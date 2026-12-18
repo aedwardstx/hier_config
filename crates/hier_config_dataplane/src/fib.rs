@@ -2000,10 +2000,16 @@ impl VrfFib {
 
     /// Looks up the longest-prefix-matching [`FibAction`] set for `dst_ip`.
     pub fn lookup(&self, dst_ip: IpAddr) -> Option<&[FibAction]> {
+        self.lookup_with_prefix_len(dst_ip)
+            .map(|(_, actions)| actions)
+    }
+
+    /// Looks up the longest-prefix-matching `(prefix_len, actions)` for `dst_ip`.
+    pub fn lookup_with_prefix_len(&self, dst_ip: IpAddr) -> Option<(u8, &[FibAction])> {
         match dst_ip {
             IpAddr::V4(v4) => {
                 if self.binding.local_v4.binary_search(&v4).is_ok() {
-                    return Some(&ACCEPT_ACTIONS);
+                    return Some((32, &ACCEPT_ACTIONS));
                 }
                 let bits = v4.to_bits();
                 let (shared_len, shared_id) = self.relative.v4.lookup_v4_with_len(bits);
@@ -2019,16 +2025,22 @@ impl VrfFib {
                     }
                 }
                 if local_best_len >= shared_len && local_best_id != NO_VALUE {
-                    Some(self.local_action_sets[local_best_id as usize].as_slice())
+                    Some((
+                        u8::try_from(local_best_len).unwrap_or(0),
+                        self.local_action_sets[local_best_id as usize].as_slice(),
+                    ))
                 } else if shared_id != NO_VALUE {
-                    Some(self.resolved_action_sets[shared_id as usize].as_slice())
+                    Some((
+                        u8::try_from(shared_len).unwrap_or(0),
+                        self.resolved_action_sets[shared_id as usize].as_slice(),
+                    ))
                 } else {
                     None
                 }
             }
             IpAddr::V6(v6) => {
                 if self.binding.local_v6.binary_search(&v6).is_ok() {
-                    return Some(&ACCEPT_ACTIONS);
+                    return Some((128, &ACCEPT_ACTIONS));
                 }
                 let bits = v6.to_bits();
                 let (shared_len, shared_id) = self.relative.v6.lookup_v6_with_len(bits);
@@ -2044,9 +2056,15 @@ impl VrfFib {
                     }
                 }
                 if local_best_len >= shared_len && local_best_id != NO_VALUE {
-                    Some(self.local_action_sets[local_best_id as usize].as_slice())
+                    Some((
+                        u8::try_from(local_best_len).unwrap_or(0),
+                        self.local_action_sets[local_best_id as usize].as_slice(),
+                    ))
                 } else if shared_id != NO_VALUE {
-                    Some(self.resolved_action_sets[shared_id as usize].as_slice())
+                    Some((
+                        u8::try_from(shared_len).unwrap_or(0),
+                        self.resolved_action_sets[shared_id as usize].as_slice(),
+                    ))
                 } else {
                     None
                 }

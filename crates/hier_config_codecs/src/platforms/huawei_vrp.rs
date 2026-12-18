@@ -1104,6 +1104,10 @@ fn parse_vrp_acl_rule(text: &str) -> Option<AclLine> {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     })
 }
 
@@ -1528,6 +1532,8 @@ fn push_vrp_nat_policy_rule(
                 interface: dst_zone,
                 vrf: None,
                 overload: true,
+                match_route_map: None,
+                reversible: false,
             });
         }
         VrpNatAction::SourcePool { pool, overload } => {
@@ -1545,6 +1551,8 @@ fn push_vrp_nat_policy_rule(
                 interface: dst_zone,
                 vrf: None,
                 overload,
+                match_route_map: None,
+                reversible: false,
             });
         }
         VrpNatAction::DestinationStatic { ip } => {
@@ -1563,6 +1571,8 @@ fn push_vrp_nat_policy_rule(
                     interface: dst_zone,
                     vrf: None,
                     overload: false,
+                    match_route_map: None,
+                    reversible: false,
                 });
             }
         }
@@ -1684,6 +1694,8 @@ fn lower_vrp_nat_server(rest: &str, model: &mut NeutralConfig) -> bool {
         interface: zone,
         vrf,
         overload: false,
+        match_route_map: None,
+        reversible: false,
     });
     true
 }

@@ -2923,6 +2923,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             interface: None,
             vrf: Some("OTHER".to_string()),
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
         // Rule 1: Empty match rule (neither acl nor prefix) -> false in symbolic
         NatRule {
@@ -2939,6 +2941,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             interface: None,
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
         // Rule 2: IPv4 Static /24 SNAT with L4 port translation
         NatRule {
@@ -2955,6 +2959,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             interface: Some("GigabitEthernet0/0".to_string()),
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
         // Rule 3: IPv4 DynamicPool SNAT via ACL + object-group
         NatRule {
@@ -2971,6 +2977,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             interface: None,
             vrf: None,
             overload: true,
+            match_route_map: None,
+            reversible: false,
         },
         // Rule 4: IPv4 Static /0 identity SNAT
         NatRule {
@@ -2987,6 +2995,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             interface: None,
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
         // Rule 5: IPv4 interface-overload SNAT
         NatRule {
@@ -3003,6 +3013,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             interface: Some("GigabitEthernet0/0".to_string()),
             vrf: None,
             overload: true,
+            match_route_map: None,
+            reversible: false,
         },
         // Rule 6: IPv4 DNAT port-forwarding (/32 host)
         NatRule {
@@ -3019,6 +3031,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             interface: None,
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
         // Rule 7: NAT66 Static /64 prefix (NPTv6) + IPv6 ACL
         NatRule {
@@ -3035,6 +3049,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             interface: None,
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
         // Rule 8: NAT66 Static /128 host + DynamicPool + /0 identity + interface IPv6
         NatRule {
@@ -3051,6 +3067,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             interface: None,
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
         NatRule {
             name: "nat66-zero".to_string(),
@@ -3066,6 +3084,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             interface: None,
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
         NatRule {
             name: "nat66-iface".to_string(),
@@ -3081,6 +3101,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             interface: Some("GigabitEthernet0/1".to_string()),
             vrf: None,
             overload: true,
+            match_route_map: None,
+            reversible: false,
         },
         // Rule 11: NAT64 RFC 6052 prefix (/24)
         NatRule {
@@ -3097,6 +3119,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             interface: None,
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
         // Rule 12: NAT64 host (/32)
         NatRule {
@@ -3113,6 +3137,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             interface: None,
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
         // Rule 13: NAT46 RFC 6052 /96 prefix
         NatRule {
@@ -3129,6 +3155,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             interface: None,
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
         // Rule 14: NAT46 /0 prefix and /128 host
         NatRule {
@@ -3145,6 +3173,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             interface: None,
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
         NatRule {
             name: "nat46-host".to_string(),
@@ -3160,6 +3190,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             interface: None,
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
         // Rule 16: Missing ACL guard
         NatRule {
@@ -3176,6 +3208,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             interface: None,
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
     ];
 
@@ -4914,6 +4948,10 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 },
                 AclLine {
                     name: Some("deny-rest".into()),
@@ -4931,6 +4969,10 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 },
             ],
         },
@@ -4965,6 +5007,8 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
         match_port: Some(443),
         translated_port: Some(8443),
         overload: false,
+        match_route_map: None,
+        reversible: false,
     });
     fw.nat_rules.push(NatRule {
         name: "snat-dmz".into(),
@@ -4980,6 +5024,8 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
         match_port: None,
         translated_port: None,
         overload: true,
+        match_route_map: None,
+        reversible: false,
     });
     let client = HostEndpoint::new("client", "eth0")
         .with_ipv4("10.0.1.10/24".parse().expect("v4"))
@@ -5045,6 +5091,10 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             }],
         },
     );
@@ -5163,6 +5213,10 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             },
             AclLine {
                 name: Some("deny-all".into()),
@@ -5180,6 +5234,10 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             },
         ],
     };
@@ -5392,6 +5450,10 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
                     icmp_code: None,
                     tcp_flags: None,
                     log: false,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 },
                 AclLine {
                     sequence: Some(20),
@@ -5409,6 +5471,10 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
                     icmp_code: None,
                     tcp_flags: None,
                     log: false,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 },
             ],
         },

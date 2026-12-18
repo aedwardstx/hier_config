@@ -516,6 +516,7 @@ const fn structure_kind_name(kind: StructureKind) -> &'static str {
         StructureKind::VirtualServer => "virtual_server",
         StructureKind::NacUserRole => "nac_user_role",
         StructureKind::RouteCondition => "route_condition",
+        StructureKind::QosClassMap => "qos_class_map",
     }
 }
 
@@ -4317,6 +4318,8 @@ impl InterfacePropertiesQuestion {
             AnswerColumn::new("vrf", AnswerColumnType::String),
             AnswerColumn::new("description", AnswerColumnType::String),
             AnswerColumn::new("mtu", AnswerColumnType::Integer),
+            AnswerColumn::new("bandwidth", AnswerColumnType::Integer),
+            AnswerColumn::new("snmp_trap_link_status", AnswerColumnType::Boolean),
             AnswerColumn::new("ipv4_addresses", AnswerColumnType::List),
             AnswerColumn::new("ipv6_addresses", AnswerColumnType::List),
             AnswerColumn::new("switchport_mode", AnswerColumnType::String),
@@ -4368,6 +4371,18 @@ impl InterfacePropertiesQuestion {
                         .with_value("vrf", effective_vrf)
                         .with_value("description", iface.description.clone())
                         .with_value("mtu", iface.mtu)
+                        .with_value(
+                            "bandwidth",
+                            hier_config_ir::effective_interface_bandwidth_kbps(
+                                &device.model,
+                                iface_name,
+                            )
+                            .and_then(|bw| i64::try_from(bw).ok()),
+                        )
+                        .with_value(
+                            "snmp_trap_link_status",
+                            iface.snmp_trap_link_status.unwrap_or(true),
+                        )
                         .with_value("ipv4_addresses", AnswerValue::List(ipv4s))
                         .with_value("ipv6_addresses", AnswerValue::List(ipv6s))
                         .with_value(
@@ -4435,6 +4450,7 @@ fn is_lag_interface_name(lower: &str) -> bool {
         || has_prefix_followed_by_digit(lower, "po")
         || has_prefix_followed_by_digit(lower, "be")
         || has_prefix_followed_by_digit(lower, "ae")
+        || has_prefix_followed_by_digit(lower, "reth")
 }
 
 fn is_virtual_interface_name(lower: &str) -> bool {
@@ -4955,6 +4971,7 @@ fn is_defined_in_model_tables(model: &hier_config_ir::NeutralConfig, target: &St
         StructureKind::VirtualServer => model.virtual_servers.contains_key(name),
         StructureKind::NacUserRole => model.nac_user_roles.contains_key(name),
         StructureKind::RouteCondition => model.route_conditions.contains_key(name),
+        StructureKind::QosClassMap => model.qos_class_maps.contains_key(name),
     }
 }
 

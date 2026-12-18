@@ -1115,6 +1115,10 @@ fn parse_procurve_acl_line(line: &str, default_seq: u32) -> Option<AclLine> {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     })
 }
 
@@ -1266,6 +1270,10 @@ fn parse_procurve_ipv6_acl_line(line: &str, default_seq: u32) -> Option<Ipv6AclL
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     })
 }
 

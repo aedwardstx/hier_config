@@ -6,7 +6,7 @@ use crate::stp_codecs::{emit_junos_stp, lower_junos_stp_tokens};
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::evpn::{VlanRewrite, VxlanVniConfig};
-use hier_config_ir::firewall::{ApplicationGroup, ZonePolicyRule};
+use hier_config_ir::firewall::{ApplicationGroup, FilterInterfaceMatch, ZonePolicyRule};
 use hier_config_ir::ipv6_routing::{Ospfv3InterfaceConfig, Ospfv3Process};
 use hier_config_ir::isis::{
     IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType, IsisProcess,
@@ -16,7 +16,7 @@ use hier_config_ir::policy_fwd::{
     NatDirection, NatKind, NatPool, NatRule, ServiceObjectEntry, ServiceObjectGroup,
 };
 use hier_config_ir::primitives::{
-    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
+    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags, format_junos_dscp_value,
 };
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::routing::{
@@ -26,10 +26,10 @@ use hier_config_ir::routing::{
     parse_ospf_area,
 };
 use hier_config_ir::schema::{
-    AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
-    NeutralInterface, NeutralVlan, NeutralVrf, PrefixList, PrefixListEntry, RoutePolicy,
-    RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureId,
-    StructureKind, StructureRef, SwitchportMode,
+    AclAction, AclLine, DEFAULT_VRF, FabricRedundancyMode, IpAccessList, Ipv6AccessList,
+    Ipv6AclLine, NeutralConfig, NeutralInterface, NeutralVlan, NeutralVrf, PrefixList,
+    PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute,
+    StaticRouteNextHop, StructureId, StructureKind, StructureRef, SwitchportMode, UrpfMode,
 };
 use hier_config_ir::secret::SecretValue;
 use hier_config_ir::stp::{StpConfig, StpInterfaceConfig, StpMode};
@@ -137,6 +137,18 @@ impl PlatformCodec for JuniperJunosCodec {
             tree.add_child(
                 tree.root,
                 &format!("set system host-name {hostname}"),
+                false,
+                false,
+            )?;
+        }
+        if let Some(mode) = model.fabric_redundancy_mode {
+            let mode_str = match mode {
+                FabricRedundancyMode::Redundant => "redundant",
+                FabricRedundancyMode::IncreasedBandwidth => "increased-bandwidth",
+            };
+            tree.add_child(
+                tree.root,
+                &format!("set chassis fabric redundancy-mode {mode_str}"),
                 false,
                 false,
             )?;
@@ -447,6 +459,7 @@ struct TermBuilder<P> {
     icmp_type: Option<u8>,
     icmp_code: Option<u8>,
     dscp_values: Vec<u8>,
+    interface_match: FilterInterfaceMatch,
     log: bool,
     node_ids: Vec<NodeId>,
 }
@@ -464,6 +477,7 @@ impl<P> Default for TermBuilder<P> {
             icmp_type: None,
             icmp_code: None,
             dscp_values: Vec::new(),
+            interface_match: FilterInterfaceMatch::new(),
             log: false,
             node_ids: Vec::new(),
         }
@@ -1044,6 +1058,19 @@ fn lower_set_tokens(
             model.hostname = Some((*host).to_string());
             true
         }
+        ["chassis", "fabric", "redundancy-mode", "redundant"] => {
+            model.fabric_redundancy_mode = Some(FabricRedundancyMode::Redundant);
+            true
+        }
+        [
+            "chassis",
+            "fabric",
+            "redundancy-mode",
+            "increased-bandwidth",
+        ] => {
+            model.fabric_redundancy_mode = Some(FabricRedundancyMode::IncreasedBandwidth);
+            true
+        }
         ["system", "authentication-order", ..] | ["snmp", "community", ..] => {
             crate::aaa_snmp_codecs::lower_junos_aaa_snmp_tokens(tokens, line_text, model)
         }
@@ -1232,10 +1259,13 @@ fn lower_interface_tokens(
             ensure_interface(model, phys_name).enabled = false;
             true
         }
-        ["no-traps" | "traps"] => {
-            // Ensure interface is modeled while preserving SNMP trap setting in residual (#5686).
-            ensure_interface(model, phys_name);
-            false
+        ["no-traps"] => {
+            ensure_interface(model, phys_name).snmp_trap_link_status = Some(false);
+            true
+        }
+        ["traps"] => {
+            ensure_interface(model, phys_name).snmp_trap_link_status = Some(true);
+            true
         }
         ["mtu", mtu_str] => {
             if let Ok(mtu) = mtu_str.parse::<u32>() {
@@ -1330,9 +1360,13 @@ fn lower_unit_tokens(
             ensure_interface(model, logical_name).enabled = false;
             true
         }
-        ["no-traps" | "traps"] => {
-            ensure_interface(model, logical_name);
-            false
+        ["no-traps"] => {
+            ensure_interface(model, logical_name).snmp_trap_link_status = Some(false);
+            true
+        }
+        ["traps"] => {
+            ensure_interface(model, logical_name).snmp_trap_link_status = Some(true);
+            true
         }
         ["encapsulation", "vlan-bridge"] => {
             // Preserve `encapsulation vlan-bridge` in residual for lossless round-trip.
@@ -1517,6 +1551,14 @@ fn lower_unit_family_tokens(
                 false
             }
         }
+        ("inet" | "inet6", ["rpf-check"]) => {
+            ensure_interface(model, logical_name).urpf_mode = Some(UrpfMode::Strict);
+            true
+        }
+        ("inet" | "inet6", ["rpf-check", "mode", "loose"]) => {
+            ensure_interface(model, logical_name).urpf_mode = Some(UrpfMode::Loose);
+            true
+        }
         ("inet" | "inet6", ["filter", filter_rest @ ..]) => {
             lower_unit_filter_tokens(logical_name, family, filter_rest, line_text, model)
         }
@@ -1588,6 +1630,10 @@ fn lower_unit_filter_tokens(
     model: &mut NeutralConfig,
 ) -> bool {
     match filter_rest {
+        ["group", grp] => {
+            ensure_interface(model, logical_name).filter_group = Some((*grp).to_string());
+            true
+        }
         [dir @ ("input" | "output"), acl_name]
         | [dir @ ("input" | "output"), "filter-name", acl_name] => {
             lower_unit_filter_ref(logical_name, family, dir, acl_name, line_text, model, true);
@@ -2148,20 +2194,14 @@ fn apply_common_term_tokens<P>(term: &mut TermBuilder<P>, rest: &[&str]) -> bool
                 false
             }
         }
+        ["from", "dscp" | "traffic-class", dscp_toks @ ..] if !dscp_toks.is_empty() => {
+            apply_term_dscp_tokens(&mut term.dscp_values, dscp_toks)
+        }
         [
             "from",
-            "dscp" | "dscp-except" | "traffic-class",
-            dscp_toks @ ..,
-        ] if !dscp_toks.is_empty() => {
-            for &raw in dscp_toks {
-                let cleaned = raw.trim_matches(|c| c == '[' || c == ']');
-                if let Some(dscp) = parse_junos_dscp(cleaned) {
-                    term.dscp_values.push(dscp);
-                }
-            }
-            // Keep `from dscp` line in residual for lossless round-tripping (#7950).
-            false
-        }
+            kw @ ("interface" | "interface-group" | "interface-group-except"),
+            toks @ ..,
+        ] if !toks.is_empty() => apply_term_interface_tokens(&mut term.interface_match, kw, toks),
         ["then", "accept"] => {
             term.action = Some(AclAction::Permit);
             true
@@ -2176,6 +2216,59 @@ fn apply_common_term_tokens<P>(term: &mut TermBuilder<P>, rest: &[&str]) -> bool
         }
         _ => false,
     }
+}
+
+fn apply_term_dscp_tokens(dscp_values: &mut Vec<u8>, dscp_toks: &[&str]) -> bool {
+    let mut parsed = Vec::new();
+    for &raw in dscp_toks {
+        let cleaned = raw.trim_matches(|c| c == '[' || c == ']');
+        if cleaned.is_empty() {
+            continue;
+        }
+        let Some(dscp) = parse_junos_dscp(cleaned) else {
+            return false;
+        };
+        if !parsed.contains(&dscp) {
+            parsed.push(dscp);
+        }
+    }
+    if parsed.is_empty() {
+        return false;
+    }
+    for dscp in parsed {
+        if !dscp_values.contains(&dscp) {
+            dscp_values.push(dscp);
+        }
+    }
+    true
+}
+
+fn apply_term_interface_tokens(
+    interface_match: &mut FilterInterfaceMatch,
+    kw: &str,
+    toks: &[&str],
+) -> bool {
+    let mut any = false;
+    for &raw in toks {
+        let cleaned = raw.trim_matches(|c| c == '[' || c == ']');
+        if cleaned.is_empty() {
+            continue;
+        }
+        any = true;
+        match kw {
+            "interface" => {
+                interface_match.interfaces.insert(cleaned.to_string());
+            }
+            "interface-group" => {
+                *interface_match = std::mem::take(interface_match).with_group_token(cleaned);
+            }
+            "interface-group-except" => {
+                *interface_match = std::mem::take(interface_match).with_group_except_token(cleaned);
+            }
+            _ => {}
+        }
+    }
+    any
 }
 
 fn finalize_junos_state(
@@ -2491,6 +2584,8 @@ fn finalize_junos_nat(nat: &JunosNatLowerState, model: &mut NeutralConfig) {
                 interface: rs.to_scope.clone().or_else(|| rs.from_scope.clone()),
                 vrf: None,
                 overload: true,
+                match_route_map: None,
+                reversible: false,
             });
         }
     }
@@ -2527,6 +2622,8 @@ fn finalize_junos_nat(nat: &JunosNatLowerState, model: &mut NeutralConfig) {
                 interface: rs.from_scope.clone().or_else(|| rs.to_scope.clone()),
                 vrf: None,
                 overload: pool.is_some_and(|p| p.port.is_some()),
+                match_route_map: None,
+                reversible: false,
             });
         }
     }
@@ -2950,6 +3047,11 @@ fn finalize_v4_filters(
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: term.dscp_values.clone(),
+                ttl: None,
+                tracked: false,
+                interface_match: (!term.interface_match.is_empty())
+                    .then(|| term.interface_match.clone()),
             });
         }
         if !lines.is_empty() {
@@ -3002,6 +3104,11 @@ fn finalize_v6_filters(
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: term.dscp_values.clone(),
+                ttl: None,
+                tracked: false,
+                interface_match: (!term.interface_match.is_empty())
+                    .then(|| term.interface_match.clone()),
             });
         }
         if !lines.is_empty() {
@@ -3106,6 +3213,25 @@ fn emit_physical_or_unsplit_interface(
             false,
         )?;
     }
+    match iface.snmp_trap_link_status {
+        Some(false) => {
+            tree.add_child(
+                tree.root,
+                &format!("set interfaces {name} no-traps"),
+                false,
+                false,
+            )?;
+        }
+        Some(true) => {
+            tree.add_child(
+                tree.root,
+                &format!("set interfaces {name} traps"),
+                false,
+                false,
+            )?;
+        }
+        None => {}
+    }
     if let Some(mtu) = iface.mtu {
         tree.add_child(
             tree.root,
@@ -3175,6 +3301,25 @@ fn emit_unit_interface(
             false,
             false,
         )?;
+    }
+    match iface.snmp_trap_link_status {
+        Some(false) => {
+            tree.add_child(
+                tree.root,
+                &format!("set interfaces {phys} unit {unit} no-traps"),
+                false,
+                false,
+            )?;
+        }
+        Some(true) => {
+            tree.add_child(
+                tree.root,
+                &format!("set interfaces {phys} unit {unit} traps"),
+                false,
+                false,
+            )?;
+        }
+        None => {}
     }
     if let Some(mtu) = iface.mtu {
         tree.add_child(
@@ -3325,6 +3470,44 @@ fn emit_unit_l3_and_filters(
             false,
             false,
         )?;
+    }
+    let default_fam = if iface.ipv4_addresses.is_empty()
+        && (!iface.ipv6_addresses.is_empty()
+            || iface.ingress_ipv6_acl.is_some()
+            || iface.egress_ipv6_acl.is_some())
+    {
+        "inet6"
+    } else {
+        "inet"
+    };
+    if let Some(grp) = &iface.filter_group {
+        tree.add_child(
+            tree.root,
+            &format!("set interfaces {phys} unit {unit} family {default_fam} filter group {grp}"),
+            false,
+            false,
+        )?;
+    }
+    match iface.urpf_mode {
+        Some(UrpfMode::Strict) => {
+            tree.add_child(
+                tree.root,
+                &format!("set interfaces {phys} unit {unit} family {default_fam} rpf-check"),
+                false,
+                false,
+            )?;
+        }
+        Some(UrpfMode::Loose) => {
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "set interfaces {phys} unit {unit} family {default_fam} rpf-check mode loose"
+                ),
+                false,
+                false,
+            )?;
+        }
+        Some(UrpfMode::Disabled) | None => {}
     }
 
     Ok(())
@@ -3606,6 +3789,8 @@ fn emit_ipv4_filters(
                 line.tcp_flags,
                 line.icmp_type,
                 line.icmp_code,
+                &line.dscps,
+                line.interface_match.as_ref(),
                 line.log,
                 line.action,
             )?;
@@ -3654,6 +3839,8 @@ fn emit_ipv6_filters(
                 line.tcp_flags,
                 line.icmp_type,
                 line.icmp_code,
+                &line.dscps,
+                line.interface_match.as_ref(),
                 line.log,
                 line.action,
             )?;
@@ -3671,6 +3858,8 @@ fn emit_common_term_lines(
     tcp_flags: Option<TcpFlags>,
     icmp_type: Option<u8>,
     icmp_code: Option<u8>,
+    dscps: &[u8],
+    interface_match: Option<&FilterInterfaceMatch>,
     log: bool,
     action: AclAction,
 ) -> Result<(), RenderError> {
@@ -3716,6 +3905,7 @@ fn emit_common_term_lines(
             false,
         )?;
     }
+    emit_term_dscp_and_interface_lines(tree, base, dscps, interface_match)?;
     if log {
         tree.add_child(tree.root, &format!("{base} then log"), false, false)?;
     }
@@ -3729,6 +3919,78 @@ fn emit_common_term_lines(
         false,
         false,
     )?;
+    Ok(())
+}
+
+fn emit_term_dscp_and_interface_lines(
+    tree: &mut Tree,
+    base: &str,
+    dscps: &[u8],
+    interface_match: Option<&FilterInterfaceMatch>,
+) -> Result<(), RenderError> {
+    if dscps.len() == 1 {
+        tree.add_child(
+            tree.root,
+            &format!("{base} from dscp {}", format_junos_dscp_value(dscps[0])),
+            false,
+            false,
+        )?;
+    } else if dscps.len() > 1 {
+        let joined = dscps
+            .iter()
+            .map(|&d| format_junos_dscp_value(d))
+            .collect::<Vec<_>>()
+            .join(" ");
+        tree.add_child(
+            tree.root,
+            &format!("{base} from dscp [ {joined} ]"),
+            false,
+            false,
+        )?;
+    }
+    let Some(im) = interface_match else {
+        return Ok(());
+    };
+    for iface in &im.interfaces {
+        tree.add_child(
+            tree.root,
+            &format!("{base} from interface {iface}"),
+            false,
+            false,
+        )?;
+    }
+    for &g in &im.interface_groups {
+        tree.add_child(
+            tree.root,
+            &format!("{base} from interface-group {g}"),
+            false,
+            false,
+        )?;
+    }
+    for g in &im.named_interface_groups {
+        tree.add_child(
+            tree.root,
+            &format!("{base} from interface-group {g}"),
+            false,
+            false,
+        )?;
+    }
+    for &g in &im.interface_group_except {
+        tree.add_child(
+            tree.root,
+            &format!("{base} from interface-group-except {g}"),
+            false,
+            false,
+        )?;
+    }
+    for g in &im.named_interface_group_except {
+        tree.add_child(
+            tree.root,
+            &format!("{base} from interface-group-except {g}"),
+            false,
+            false,
+        )?;
+    }
     Ok(())
 }
 

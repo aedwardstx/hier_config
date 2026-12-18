@@ -90,6 +90,7 @@ const fn structure_kind_str(kind: StructureKind) -> &'static str {
         StructureKind::VirtualServer => "virtual_server",
         StructureKind::NacUserRole => "nac_user_role",
         StructureKind::RouteCondition => "route_condition",
+        StructureKind::QosClassMap => "qos_class_map",
     }
 }
 
@@ -3108,6 +3109,10 @@ mod tests {
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 })
                 .collect(),
         }

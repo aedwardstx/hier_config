@@ -498,7 +498,7 @@ where
         let (Ok(ip1), Ok(ip2)) = (ip1_str.parse::<Ipv4Addr>(), ip2_str.parse::<Ipv4Addr>()) else {
             return false;
         };
-        let (vrf, _) = parse_nat_tail(tail);
+        let (vrf, _, reversible) = parse_nat_tail(tail);
         let (direction, match_ip, match_port, trans_ip, translated_port, prefix_name) = if is_inside
         {
             (
@@ -540,6 +540,8 @@ where
             interface: None,
             vrf,
             overload: ip_protocol.is_some(),
+            match_route_map: None,
+            reversible,
         });
         consumed.mark(node_id);
         return true;
@@ -549,7 +551,7 @@ where
         let acl_name = tokens[5];
         let target_kind = tokens[6];
         let target_val = tokens[7];
-        let (vrf, overload) = parse_nat_tail(&tokens[8..]);
+        let (vrf, overload, reversible) = parse_nat_tail(&tokens[8..]);
         let (pool_name, interface, prefix_name) = match target_kind {
             "pool" => (Some(target_val.to_string()), None, "nat_inside_pool"),
             "interface" => (
@@ -578,6 +580,8 @@ where
             interface,
             vrf,
             overload,
+            match_route_map: None,
+            reversible,
         });
         consumed.mark(node_id);
         return true;
@@ -587,7 +591,7 @@ where
         let rm_name = tokens[5];
         let target_kind = tokens[6];
         let target_val = tokens[7];
-        let (vrf, overload) = parse_nat_tail(&tokens[8..]);
+        let (vrf, overload, reversible) = parse_nat_tail(&tokens[8..]);
         let (pool_name, interface) = match target_kind {
             "pool" => (Some(target_val.to_string()), None),
             "interface" => (None, Some(canonicalize_iface(target_val))),
@@ -613,6 +617,8 @@ where
             interface,
             vrf,
             overload,
+            match_route_map: Some(rm_name.to_string()),
+            reversible,
         });
         consumed.mark(node_id);
         return true;
@@ -621,9 +627,10 @@ where
     false
 }
 
-fn parse_nat_tail(tail: &[&str]) -> (Option<String>, bool) {
+fn parse_nat_tail(tail: &[&str]) -> (Option<String>, bool, bool) {
     let mut vrf = None;
     let mut overload = false;
+    let mut reversible = false;
     let mut i = 0;
     while i < tail.len() {
         match tail[i] {
@@ -635,10 +642,14 @@ fn parse_nat_tail(tail: &[&str]) -> (Option<String>, bool) {
                 overload = true;
                 i += 1;
             }
+            "reversible" => {
+                reversible = true;
+                i += 1;
+            }
             _ => i += 1,
         }
     }
-    (vrf, overload)
+    (vrf, overload, reversible)
 }
 
 fn emit_network_object_groups(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
@@ -738,6 +749,34 @@ fn emit_nat_pools(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderEr
     Ok(())
 }
 
+fn format_dynamic_pool_nat_line(rule: &NatRule) -> Option<String> {
+    if let Some(acl) = &rule.match_acl {
+        if let Some(pool) = &rule.pool_name {
+            Some(format!("ip nat inside source list {acl} pool {pool}"))
+        } else {
+            rule.interface
+                .as_ref()
+                .map(|iface| format!("ip nat inside source list {acl} interface {iface}"))
+        }
+    } else if let Some(rm_name) = rule.match_route_map.as_deref().or_else(|| {
+        rule.name
+            .strip_prefix("nat_inside_route_map:")
+            .and_then(|s| s.rsplit_once(':').map(|(rm, _)| rm))
+    }) {
+        if let Some(pool) = &rule.pool_name {
+            Some(format!(
+                "ip nat inside source route-map {rm_name} pool {pool}"
+            ))
+        } else {
+            rule.interface
+                .as_ref()
+                .map(|iface| format!("ip nat inside source route-map {rm_name} interface {iface}"))
+        }
+    } else {
+        None
+    }
+}
+
 fn emit_nat_rules(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     for rule in &model.nat_rules {
         let mut line = match (rule.direction, rule.kind) {
@@ -778,29 +817,10 @@ fn emit_nat_rules(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderEr
                 }
             }
             (NatDirection::Source, NatKind::DynamicPool) => {
-                if let Some(acl) = &rule.match_acl {
-                    if let Some(pool) = &rule.pool_name {
-                        format!("ip nat inside source list {acl} pool {pool}")
-                    } else if let Some(iface) = &rule.interface {
-                        format!("ip nat inside source list {acl} interface {iface}")
-                    } else {
-                        continue;
-                    }
-                } else if let Some(rm_name) = rule
-                    .name
-                    .strip_prefix("nat_inside_route_map:")
-                    .and_then(|s| s.rsplit_once(':').map(|(rm, _)| rm))
-                {
-                    if let Some(pool) = &rule.pool_name {
-                        format!("ip nat inside source route-map {rm_name} pool {pool}")
-                    } else if let Some(iface) = &rule.interface {
-                        format!("ip nat inside source route-map {rm_name} interface {iface}")
-                    } else {
-                        continue;
-                    }
-                } else {
+                let Some(l) = format_dynamic_pool_nat_line(rule) else {
                     continue;
-                }
+                };
+                l
             }
             (NatDirection::Destination, NatKind::DynamicPool) => continue,
         };
@@ -809,6 +829,9 @@ fn emit_nat_rules(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderEr
         }
         if rule.overload {
             line.push_str(" overload");
+        }
+        if rule.reversible {
+            line.push_str(" reversible");
         }
         tree.add_child(tree.root, &line, true, true)?;
     }

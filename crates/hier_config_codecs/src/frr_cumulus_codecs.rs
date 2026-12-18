@@ -527,40 +527,21 @@ fn apply_nclu_interface_attrs(ifname: &str, attrs: &[&str], model: &mut NeutralC
                 ensure_interface(model, ifname).mtu = Some(mtu);
             }
         }
+        ["link-speed" | "speed", mbps_s, ..] => {
+            if let Ok(mbps) = mbps_s.parse::<u64>() {
+                ensure_interface(model, ifname).bandwidth_kbps = Some(mbps.saturating_mul(1_000));
+            }
+        }
+        ["bandwidth", kbps_s, ..] => {
+            if let Ok(kbps) = kbps_s.parse::<u64>() {
+                ensure_interface(model, ifname).bandwidth_kbps = Some(kbps);
+            }
+        }
         ["alias" | "description", rest @ ..] if !rest.is_empty() => {
             ensure_interface(model, ifname).description = Some(rest.join(" "));
         }
-        ["clag", "backup-ip", ip_s, rest @ ..] => {
-            if let Ok(ip) = ip_s.parse::<IpAddr>() {
-                if rest.len() >= 2 && rest[0] == "vrf" {
-                    ensure_vrf(model, rest[1]);
-                }
-                let mlag = ensure_mlag(model);
-                if mlag.peer_address.is_none() {
-                    mlag.peer_address = Some(ip);
-                }
-                if mlag.peer_link.is_none() {
-                    mlag.peer_link = Some(ifname.to_string());
-                }
-                mlag.local_interface = Some(ifname.to_string());
-            }
-        }
-        ["clag", "peer-ip", ip_s, ..] => {
-            if let Ok(ip) = ip_s.parse::<IpAddr>() {
-                let mlag = ensure_mlag(model);
-                mlag.peer_address = Some(ip);
-                mlag.peer_link = Some(ifname.to_string());
-            }
-        }
-        ["clag", "sys-mac", mac, ..] => {
-            ensure_mlag(model).domain_id = (*mac).to_string();
-        }
-        ["clag", "id", id_s, ..] => {
-            if let Ok(id) = id_s.parse::<u32>() {
-                ensure_mlag(model)
-                    .member_lags
-                    .insert(id, ifname.to_string());
-            }
+        ["clag", rest @ ..] => {
+            apply_nclu_clag_attrs(ifname, rest, model);
         }
         ["evpn", "mh", rest @ ..] => {
             apply_evpn_mh_attrs(ifname, rest, model);
@@ -577,6 +558,44 @@ fn apply_nclu_interface_attrs(ifname: &str, attrs: &[&str], model: &mut NeutralC
         }
         ["igmp", rest @ ..] => {
             record_interface_multicast_ref(ifname, "igmp", rest, model);
+        }
+        _ => {}
+    }
+}
+
+fn apply_nclu_clag_attrs(ifname: &str, clag_attrs: &[&str], model: &mut NeutralConfig) {
+    match clag_attrs {
+        ["backup-ip", ip_s, rest @ ..] => {
+            if let Ok(ip) = ip_s.parse::<IpAddr>() {
+                if rest.len() >= 2 && rest[0] == "vrf" {
+                    ensure_vrf(model, rest[1]);
+                }
+                let mlag = ensure_mlag(model);
+                if mlag.peer_address.is_none() {
+                    mlag.peer_address = Some(ip);
+                }
+                if mlag.peer_link.is_none() {
+                    mlag.peer_link = Some(ifname.to_string());
+                }
+                mlag.local_interface = Some(ifname.to_string());
+            }
+        }
+        ["peer-ip", ip_s, ..] => {
+            if let Ok(ip) = ip_s.parse::<IpAddr>() {
+                let mlag = ensure_mlag(model);
+                mlag.peer_address = Some(ip);
+                mlag.peer_link = Some(ifname.to_string());
+            }
+        }
+        ["sys-mac", mac, ..] => {
+            ensure_mlag(model).domain_id = (*mac).to_string();
+        }
+        ["id", id_s, ..] => {
+            if let Ok(id) = id_s.parse::<u32>() {
+                ensure_mlag(model)
+                    .member_lags
+                    .insert(id, ifname.to_string());
+            }
         }
         _ => {}
     }
@@ -737,6 +756,15 @@ fn parse_frr_conf(input: &str) -> NeutralConfig {
                 datacenter_defaults = false;
             } else if let Some(rest) = trimmed.strip_prefix("hostname ") {
                 model.hostname = Some(rest.trim().to_string());
+            } else if let Some(rest) = trimmed
+                .strip_prefix("auto ")
+                .or_else(|| trimmed.strip_prefix("allow-hotplug "))
+            {
+                for tok in rest.split_whitespace() {
+                    for ifname in expand_nclu_interface_glob(tok) {
+                        ensure_interface(&mut model, &ifname);
+                    }
+                }
             } else if let Some(rest) = trimmed
                 .strip_prefix("interface ")
                 .or_else(|| trimmed.strip_prefix("iface "))
@@ -986,6 +1014,21 @@ fn parse_frr_interface_line(ifname: &str, trimmed: &str, model: &mut NeutralConf
         if let Ok(mtu) = mtu_s.trim().parse::<u32>() {
             ensure_interface(model, ifname).mtu = Some(mtu);
         }
+    } else if let Some(speed_s) = trimmed
+        .strip_prefix("link-speed ")
+        .or_else(|| trimmed.strip_prefix("speed "))
+    {
+        if let Ok(mbps) = speed_s.trim().parse::<u64>() {
+            ensure_interface(model, ifname).bandwidth_kbps = Some(mbps.saturating_mul(1_000));
+        }
+    } else if let Some(bw_s) = trimmed.strip_prefix("bandwidth ") {
+        if let Ok(kbps) = bw_s.trim().parse::<u64>() {
+            ensure_interface(model, ifname).bandwidth_kbps = Some(kbps);
+        }
+    } else if trimmed == "link-down yes" {
+        ensure_interface(model, ifname).enabled = false;
+    } else if trimmed == "link-down no" {
+        ensure_interface(model, ifname).enabled = true;
     } else if let Some(vrf_s) = trimmed.strip_prefix("vrf ") {
         let vrf = vrf_s.trim();
         if !vrf.is_empty() {
@@ -998,36 +1041,16 @@ fn parse_frr_interface_line(ifname: &str, trimmed: &str, model: &mut NeutralConf
                 ensure_interface(model, &slave).bundle_id = Some(ifname.to_string());
             }
         }
-    } else if let Some(rest) = trimmed.strip_prefix("clagd-backup-ip ") {
-        let toks: Vec<&str> = rest.split_whitespace().collect();
-        if let Some(Ok(ip)) = toks.first().map(|s| s.parse::<IpAddr>()) {
-            if toks.len() >= 3 && toks[1] == "vrf" {
-                ensure_vrf(model, toks[2]);
-            }
-            let mlag = ensure_mlag(model);
-            if mlag.peer_address.is_none() {
-                mlag.peer_address = Some(ip);
-            }
-            if mlag.peer_link.is_none() {
-                mlag.peer_link = Some(ifname.to_string());
-            }
-            mlag.local_interface = Some(ifname.to_string());
-        }
-    } else if let Some(rest) = trimmed.strip_prefix("clagd-peer-ip ") {
-        if let Some(Ok(ip)) = rest.split_whitespace().next().map(str::parse::<IpAddr>) {
-            let mlag = ensure_mlag(model);
-            mlag.peer_address = Some(ip);
-            mlag.peer_link = Some(ifname.to_string());
-        }
-    } else if let Some(mac) = trimmed.strip_prefix("clagd-sys-mac ") {
-        ensure_mlag(model).domain_id = mac.trim().to_string();
-    } else if let Some(id_s) = trimmed.strip_prefix("clag-id ") {
-        if let Ok(id) = id_s.trim().parse::<u32>() {
-            ensure_mlag(model)
-                .member_lags
-                .insert(id, ifname.to_string());
-        }
-    } else if let Some(rest) = trimmed.strip_prefix("evpn mh ") {
+    } else {
+        parse_frr_interface_clag_and_misc(ifname, trimmed, model);
+    }
+}
+
+fn parse_frr_interface_clag_and_misc(ifname: &str, trimmed: &str, model: &mut NeutralConfig) {
+    if parse_frr_interface_clag(ifname, trimmed, model) {
+        return;
+    }
+    if let Some(rest) = trimmed.strip_prefix("evpn mh ") {
         let toks: Vec<&str> = rest.split_whitespace().collect();
         apply_evpn_mh_attrs(ifname, &toks, model);
     } else if trimmed.starts_with("bond-lacp-bypass-allow") {
@@ -1049,6 +1072,45 @@ fn parse_frr_interface_line(ifname: &str, trimmed: &str, model: &mut NeutralConf
         ensure_interface(model, ifname).enabled = false;
     } else if trimmed == "no shutdown" {
         ensure_interface(model, ifname).enabled = true;
+    }
+}
+
+fn parse_frr_interface_clag(ifname: &str, trimmed: &str, model: &mut NeutralConfig) -> bool {
+    if let Some(rest) = trimmed.strip_prefix("clagd-backup-ip ") {
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        if let Some(Ok(ip)) = toks.first().map(|s| s.parse::<IpAddr>()) {
+            if toks.len() >= 3 && toks[1] == "vrf" {
+                ensure_vrf(model, toks[2]);
+            }
+            let mlag = ensure_mlag(model);
+            if mlag.peer_address.is_none() {
+                mlag.peer_address = Some(ip);
+            }
+            if mlag.peer_link.is_none() {
+                mlag.peer_link = Some(ifname.to_string());
+            }
+            mlag.local_interface = Some(ifname.to_string());
+        }
+        true
+    } else if let Some(rest) = trimmed.strip_prefix("clagd-peer-ip ") {
+        if let Some(Ok(ip)) = rest.split_whitespace().next().map(str::parse::<IpAddr>) {
+            let mlag = ensure_mlag(model);
+            mlag.peer_address = Some(ip);
+            mlag.peer_link = Some(ifname.to_string());
+        }
+        true
+    } else if let Some(mac) = trimmed.strip_prefix("clagd-sys-mac ") {
+        ensure_mlag(model).domain_id = mac.trim().to_string();
+        true
+    } else if let Some(id_s) = trimmed.strip_prefix("clag-id ") {
+        if let Ok(id) = id_s.trim().parse::<u32>() {
+            ensure_mlag(model)
+                .member_lags
+                .insert(id, ifname.to_string());
+        }
+        true
+    } else {
+        false
     }
 }
 

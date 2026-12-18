@@ -6,7 +6,8 @@ use crate::evpn_topo_codecs::{
     lower_vlan_rewrite_line,
 };
 use crate::platforms::cisco_ios::{
-    format_cisco_extcomm_literals, is_cisco_extcommunity_list, parse_cisco_extcomm_literals,
+    emit_ios_urpf_line, format_cisco_extcomm_literals, is_cisco_extcommunity_list,
+    lower_ios_urpf_line, parse_cisco_extcomm_literals,
 };
 use crate::policy_fwd::{
     emit_policy_fwd, lower_interface_pbr_leaf, lower_policy_fwd_top_node,
@@ -21,7 +22,8 @@ use hier_config_ir::isis::{
     IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType, IsisProcess,
 };
 use hier_config_ir::primitives::{
-    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
+    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags, TtlMatch, format_dscp_value,
+    parse_dscp_value,
 };
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::routing::{
@@ -571,6 +573,24 @@ fn acl_tokens_need_canonicalization(tokens: &[&str], is_v6: bool) -> bool {
             {
                 return true;
             }
+        } else if tok == "dscp" && i + 1 < tokens.len() {
+            if let Some(d) = parse_dscp_value(tokens[i + 1])
+                && format_dscp_value(d) != tokens[i + 1]
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        } else if matches!(tok, "ttl" | "hop-limit") && i + 2 < tokens.len() {
+            if is_v6 && tok == "ttl" {
+                return true;
+            }
+            if tokens[i + 1] == "range" && i + 3 < tokens.len() {
+                i += 4;
+            } else {
+                i += 3;
+            }
+            continue;
         } else if matches!(tok, "eq" | "neq" | "lt" | "gt") && i + 1 < tokens.len() {
             if canonicalize_port_token_cow(tokens[i + 1]).as_ref() != tokens[i + 1] {
                 return true;
@@ -589,6 +609,38 @@ fn acl_tokens_need_canonicalization(tokens: &[&str], is_v6: bool) -> bool {
         i += 1;
     }
     false
+}
+
+fn canonicalize_acl_dscp_or_ttl(
+    tokens: &[&str],
+    i: usize,
+    is_v6: bool,
+    out: &mut String,
+) -> Option<usize> {
+    let tok = tokens[i];
+    if tok == "dscp" && i + 1 < tokens.len() {
+        out.push_str("dscp ");
+        if let Some(d) = parse_dscp_value(tokens[i + 1]) {
+            out.push_str(&format_dscp_value(d));
+        } else {
+            out.push_str(tokens[i + 1]);
+        }
+        return Some(2);
+    }
+    if matches!(tok, "ttl" | "hop-limit") && i + 2 < tokens.len() {
+        out.push_str(if is_v6 { "hop-limit" } else { "ttl" });
+        out.push(' ');
+        out.push_str(tokens[i + 1]);
+        out.push(' ');
+        out.push_str(tokens[i + 2]);
+        if tokens[i + 1] == "range" && i + 3 < tokens.len() {
+            out.push(' ');
+            out.push_str(tokens[i + 3]);
+            return Some(4);
+        }
+        return Some(3);
+    }
+    None
 }
 
 fn canonicalize_acl_line_cow(line: &str, is_v6: bool) -> Cow<'_, str> {
@@ -625,6 +677,10 @@ fn canonicalize_acl_line_cow(line: &str, is_v6: bool) -> Cow<'_, str> {
                 i += 2;
                 continue;
             }
+        }
+        if let Some(step) = canonicalize_acl_dscp_or_ttl(&tokens, i, is_v6, &mut out) {
+            i += step;
+            continue;
         }
         if matches!(tok, "eq" | "neq" | "lt" | "gt") && i + 1 < tokens.len() {
             out.push_str(tok);
@@ -1016,6 +1072,17 @@ fn lower_interface_l3_leaf(
 ) -> bool {
     if let Some(desc) = text.strip_prefix("description ") {
         iface.description = Some(desc.trim().to_string());
+        return true;
+    }
+    if text == "no snmp trap link-status" {
+        iface.snmp_trap_link_status = Some(false);
+        return true;
+    }
+    if text == "snmp trap link-status" {
+        iface.snmp_trap_link_status = Some(true);
+        return true;
+    }
+    if lower_ios_urpf_line(text, iface) {
         return true;
     }
     if text == "shutdown" {
@@ -1546,6 +1613,9 @@ struct AclTailOptions {
     tcp_flags: Option<TcpFlags>,
     icmp_type: Option<u8>,
     icmp_code: Option<u8>,
+    dscps: Vec<u8>,
+    ttl: Option<TtlMatch>,
+    tracked: bool,
     log: bool,
 }
 
@@ -1599,6 +1669,10 @@ fn parse_eos_ipv4_acl_line(text: &str) -> Option<AclLine> {
         src_object_group,
         dst_object_group,
         service_object_group,
+        dscps: tail.dscps,
+        ttl: tail.ttl,
+        tracked: tail.tracked,
+        interface_match: None,
     })
 }
 
@@ -1633,6 +1707,10 @@ fn parse_eos_ipv6_acl_line(text: &str) -> Option<Ipv6AclLine> {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: tail.dscps,
+        ttl: tail.ttl,
+        tracked: tail.tracked,
+        interface_match: None,
     })
 }
 
@@ -1735,63 +1813,71 @@ fn parse_acl_port_clause(tokens: &[&str], idx: usize) -> Option<(Vec<PortRange>,
     }
 }
 
+fn parse_acl_ttl_clause(tokens: &[&str], i: usize) -> Option<(TtlMatch, usize)> {
+    let op = *tokens.get(i + 1)?;
+    match op {
+        "eq" => Some((TtlMatch::eq(tokens.get(i + 2)?.parse::<u8>().ok()?), 3)),
+        "neq" => Some((TtlMatch::neq(tokens.get(i + 2)?.parse::<u8>().ok()?), 3)),
+        "gt" => Some((TtlMatch::gt(tokens.get(i + 2)?.parse::<u8>().ok()?)?, 3)),
+        "lt" => Some((TtlMatch::lt(tokens.get(i + 2)?.parse::<u8>().ok()?)?, 3)),
+        "range" => {
+            let lo = tokens.get(i + 2)?.parse::<u8>().ok()?;
+            let hi = tokens.get(i + 3)?.parse::<u8>().ok()?;
+            Some((TtlMatch::range(lo, hi)?, 4))
+        }
+        _ => None,
+    }
+}
+
+fn tcp_flag_token_bit(tok: &str) -> Option<u8> {
+    match tok {
+        "syn" => Some(TcpFlags::SYN),
+        "ack" => Some(TcpFlags::ACK),
+        "fin" => Some(TcpFlags::FIN),
+        "rst" => Some(TcpFlags::RST),
+        "psh" => Some(TcpFlags::PSH),
+        "urg" => Some(TcpFlags::URG),
+        _ => None,
+    }
+}
+
 fn parse_acl_tail_options(tokens: &[&str]) -> Option<AclTailOptions> {
     let mut tcp_bits: u8 = 0;
     let mut icmp_type = None;
     let mut icmp_code = None;
+    let mut dscps = Vec::new();
+    let mut ttl = None;
+    let mut tracked = false;
     let mut log = false;
     let mut i = 0;
 
     while i < tokens.len() {
-        match tokens[i] {
+        let tok = tokens[i];
+        if let Some(bit) = tcp_flag_token_bit(tok) {
+            tcp_bits |= bit;
+            i += 1;
+            continue;
+        }
+        match tok {
             "log" => {
                 log = true;
                 i += 1;
             }
             "tracked" => {
+                tracked = true;
                 i += 1;
+            }
+            "dscp" => {
+                let d = parse_dscp_value(tokens.get(i + 1)?)?;
+                if !dscps.contains(&d) {
+                    dscps.push(d);
+                }
+                i += 2;
             }
             "ttl" | "hop-limit" => {
-                let op = *tokens.get(i + 1)?;
-                match op {
-                    "eq" | "neq" | "gt" | "lt" => {
-                        let _val = tokens.get(i + 2)?.parse::<u8>().ok()?;
-                        i += 3;
-                    }
-                    "range" => {
-                        let lo = tokens.get(i + 2)?.parse::<u8>().ok()?;
-                        let hi = tokens.get(i + 3)?.parse::<u8>().ok()?;
-                        if lo > hi {
-                            return None;
-                        }
-                        i += 4;
-                    }
-                    _ => return None,
-                }
-            }
-            "syn" => {
-                tcp_bits |= TcpFlags::SYN;
-                i += 1;
-            }
-            "ack" => {
-                tcp_bits |= TcpFlags::ACK;
-                i += 1;
-            }
-            "fin" => {
-                tcp_bits |= TcpFlags::FIN;
-                i += 1;
-            }
-            "rst" => {
-                tcp_bits |= TcpFlags::RST;
-                i += 1;
-            }
-            "psh" => {
-                tcp_bits |= TcpFlags::PSH;
-                i += 1;
-            }
-            "urg" => {
-                tcp_bits |= TcpFlags::URG;
-                i += 1;
+                let (parsed_ttl, step) = parse_acl_ttl_clause(tokens, i)?;
+                ttl = Some(parsed_ttl);
+                i += step;
             }
             "echo" => {
                 icmp_type = Some(8);
@@ -1802,19 +1888,15 @@ fn parse_acl_tail_options(tokens: &[&str]) -> Option<AclTailOptions> {
                 i += 1;
             }
             other => {
-                if let Ok(num) = other.parse::<u8>() {
-                    if icmp_type.is_none() {
-                        icmp_type = Some(num);
-                        i += 1;
-                    } else if icmp_code.is_none() {
-                        icmp_code = Some(num);
-                        i += 1;
-                    } else {
-                        return None;
-                    }
+                let num = other.parse::<u8>().ok()?;
+                if icmp_type.is_none() {
+                    icmp_type = Some(num);
+                } else if icmp_code.is_none() {
+                    icmp_code = Some(num);
                 } else {
                     return None;
                 }
+                i += 1;
             }
         }
     }
@@ -1824,6 +1906,9 @@ fn parse_acl_tail_options(tokens: &[&str]) -> Option<AclTailOptions> {
         tcp_flags,
         icmp_type,
         icmp_code,
+        dscps,
+        ttl,
+        tracked,
         log,
     })
 }
@@ -1961,6 +2046,10 @@ fn format_eos_ipv4_acl_line(line: &AclLine) -> String {
         line.tcp_flags,
         line.icmp_type,
         line.icmp_code,
+        &line.dscps,
+        line.ttl,
+        line.tracked,
+        false,
         line.log,
     );
     parts.join(" ")
@@ -1998,6 +2087,10 @@ fn format_eos_ipv6_acl_line(line: &Ipv6AclLine) -> String {
         line.tcp_flags,
         line.icmp_type,
         line.icmp_code,
+        &line.dscps,
+        line.ttl,
+        line.tracked,
+        true,
         line.log,
     );
     parts.join(" ")
@@ -2016,39 +2109,66 @@ fn format_port_ranges(ranges: &[PortRange]) -> Option<String> {
     }
 }
 
+fn format_acl_ttl_clause(t: TtlMatch, is_v6: bool) -> String {
+    let kw = if is_v6 { "hop-limit" } else { "ttl" };
+    if t.negated && t.start == t.end {
+        format!("{kw} neq {}", t.start)
+    } else if !t.negated && t.start == t.end {
+        format!("{kw} eq {}", t.start)
+    } else if !t.negated && t.start > 0 && t.end == u8::MAX {
+        format!("{kw} gt {}", t.start - 1)
+    } else if !t.negated && t.start == 0 && t.end < u8::MAX {
+        format!("{kw} lt {}", t.end + 1)
+    } else {
+        format!("{kw} range {} {}", t.start, t.end)
+    }
+}
+
+fn append_tcp_flag_names(parts: &mut Vec<String>, flags: TcpFlags) {
+    let bits = flags.value & flags.mask;
+    for (mask, name) in [
+        (TcpFlags::SYN, "syn"),
+        (TcpFlags::ACK, "ack"),
+        (TcpFlags::FIN, "fin"),
+        (TcpFlags::RST, "rst"),
+        (TcpFlags::PSH, "psh"),
+        (TcpFlags::URG, "urg"),
+    ] {
+        if bits & mask != 0 {
+            parts.push(name.to_string());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn append_acl_tail_options(
     parts: &mut Vec<String>,
     tcp_flags: Option<TcpFlags>,
     icmp_type: Option<u8>,
     icmp_code: Option<u8>,
+    dscps: &[u8],
+    ttl: Option<TtlMatch>,
+    tracked: bool,
+    is_v6: bool,
     log: bool,
 ) {
     if let Some(flags) = tcp_flags {
-        let bits = flags.value & flags.mask;
-        if bits & TcpFlags::SYN != 0 {
-            parts.push("syn".to_string());
-        }
-        if bits & TcpFlags::ACK != 0 {
-            parts.push("ack".to_string());
-        }
-        if bits & TcpFlags::FIN != 0 {
-            parts.push("fin".to_string());
-        }
-        if bits & TcpFlags::RST != 0 {
-            parts.push("rst".to_string());
-        }
-        if bits & TcpFlags::PSH != 0 {
-            parts.push("psh".to_string());
-        }
-        if bits & TcpFlags::URG != 0 {
-            parts.push("urg".to_string());
-        }
+        append_tcp_flag_names(parts, flags);
     }
     if let Some(t) = icmp_type {
         parts.push(t.to_string());
         if let Some(c) = icmp_code {
             parts.push(c.to_string());
         }
+    }
+    if let Some(&d) = dscps.first() {
+        parts.push(format!("dscp {}", format_dscp_value(d)));
+    }
+    if let Some(t) = ttl {
+        parts.push(format_acl_ttl_clause(t, is_v6));
+    }
+    if tracked {
+        parts.push("tracked".to_string());
     }
     if log {
         parts.push("log".to_string());
@@ -2196,6 +2316,16 @@ fn emit_interface_l3_and_acls(
     }
     if let Some(pbr) = &iface.pbr_policy {
         tree.add_child(parent, &format!("ip policy route-map {pbr}"), false, false)?;
+    }
+    emit_ios_urpf_line(tree, parent, iface, false)?;
+    match iface.snmp_trap_link_status {
+        Some(false) => {
+            tree.add_child(parent, "no snmp trap link-status", false, false)?;
+        }
+        Some(true) => {
+            tree.add_child(parent, "snmp trap link-status", false, false)?;
+        }
+        None => {}
     }
     if !iface.enabled {
         tree.add_child(parent, "shutdown", false, false)?;
@@ -5587,6 +5717,8 @@ fn lower_eos_interface_nat_line(
                 interface: Some(iface_name.to_string()),
                 vrf: None,
                 overload,
+                match_route_map: None,
+                reversible: false,
             });
             true
         }
@@ -5610,6 +5742,8 @@ fn lower_eos_interface_nat_line(
                 interface: Some(iface_name.to_string()),
                 vrf: None,
                 overload: true,
+                match_route_map: None,
+                reversible: false,
             });
             true
         }
@@ -5639,6 +5773,8 @@ fn lower_eos_interface_nat_line(
                 interface: Some(iface_name.to_string()),
                 vrf: None,
                 overload: false,
+                match_route_map: None,
+                reversible: false,
             });
             true
         }

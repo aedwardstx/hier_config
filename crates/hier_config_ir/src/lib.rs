@@ -23,6 +23,7 @@ pub mod nac;
 pub mod nfv_sdwan;
 pub mod policy_fwd;
 pub mod primitives;
+pub mod qos;
 pub mod residual;
 pub mod routing;
 pub mod schema;
@@ -57,8 +58,9 @@ pub use evpn::{
     FhrpProtocol, FirstHopRedundancyGroup, MlagDomain, TunnelConfig, VlanRewrite, VxlanVniConfig,
 };
 pub use firewall::{
-    FirewallSessionConfig, SecurityZone, WebfilterProfile, WebfilterUrlAction, WebfilterUrlEntry,
-    WebfilterUrlMatchType, ZonePolicyRule, resolve_firewall_application,
+    CbacInspectGroup, FilterInterfaceMatch, FirewallSessionConfig, InterfaceFilterContext,
+    SecurityZone, WebfilterProfile, WebfilterUrlAction, WebfilterUrlEntry, WebfilterUrlMatchType,
+    ZonePolicyRule, resolve_firewall_application,
 };
 pub use ipv6_routing::{
     BgpIpv6Neighbor, BgpIpv6UnicastConfig, Ospfv3InterfaceConfig, Ospfv3Process,
@@ -83,7 +85,9 @@ pub use policy_fwd::{
 };
 pub use primitives::{
     IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, PortRangeError, PrefixError, TcpFlags,
+    TtlMatch, format_dscp_value, format_junos_dscp_value, parse_dscp_value,
 };
+pub use qos::{QosClassMap, QosClassMatchClause, QosClassMatchMode, QosMatchCriterion};
 pub use residual::{ConsumedNodes, DefinitionProvenance, ResidualConfig};
 pub use routing::{
     AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpAggregator, BgpDynamicPeerRange,
@@ -98,11 +102,12 @@ pub use routing::{
     prefix_list_matches, route_protocol_token_matches,
 };
 pub use schema::{
-    AaaLoginMethodList, AclAction, AclLine, DEFAULT_VRF, EvpnEsiConfig, IpAccessList,
-    Ipv6AccessList, Ipv6AclLine, NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVlan,
-    NeutralVrf, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement,
-    SnmpCommunity, StaticArpEntry, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
-    StructureRef, SwitchportMode,
+    AaaLoginMethodList, AclAction, AclLine, DEFAULT_VRF, EvpnEsiConfig, FabricRedundancyMode,
+    IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig, NeutralDeviceConfig,
+    NeutralInterface, NeutralVlan, NeutralVrf, PrefixList, PrefixListEntry, RoutePolicy,
+    RoutePolicyAction, RoutePolicyStatement, SnmpCommunity, StaticArpEntry, StaticRoute,
+    StaticRouteNextHop, StructureId, StructureKind, StructureRef, SwitchportMode, UrpfMode,
+    effective_interface_bandwidth_kbps,
 };
 pub use secret::{
     REDACTION_PLACEHOLDER, SecretValue, redact_lineage, redact_secret_line, serialize_with_secrets,

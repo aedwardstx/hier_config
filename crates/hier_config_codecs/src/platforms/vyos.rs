@@ -607,13 +607,14 @@ fn parse_vyos_port_range(tok: &str) -> Option<PortRange> {
     }
 }
 
-fn finalize_vyos_state(
-    mut state: VyosLowerState,
+fn finalize_vyos_static_routes(
+    route_order: Vec<(String, IpPrefix)>,
+    routes: &mut BTreeMap<(String, IpPrefix), RouteAccumulator>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    for key in state.route_order {
-        let Some(acc) = state.routes.remove(&key) else {
+    for key in route_order {
+        let Some(acc) = routes.remove(&key) else {
             continue;
         };
         let (vrf, prefix) = key;
@@ -639,6 +640,14 @@ fn finalize_vyos_state(
             consumed.mark(node_id);
         }
     }
+}
+
+fn finalize_vyos_state(
+    mut state: VyosLowerState,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    finalize_vyos_static_routes(state.route_order, &mut state.routes, model, consumed);
 
     for (name, rules) in state.v4_firewalls {
         let mut lines = Vec::new();
@@ -664,6 +673,10 @@ fn finalize_vyos_state(
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 });
             }
         }
@@ -701,6 +714,10 @@ fn finalize_vyos_state(
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 });
             }
         }

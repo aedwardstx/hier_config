@@ -189,6 +189,12 @@ pub struct NatRule {
     /// Whether PAT/overload (`overload`) is enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overload: bool,
+    /// Optional route-map name matching packets eligible for this NAT rule (`route-map <name>`, #7137).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_route_map: Option<String>,
+    /// Whether outside-initiated destination traffic to the pool is dynamically reverse-translated (`reversible`, #7137).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reversible: bool,
 }
 
 impl NatRule {

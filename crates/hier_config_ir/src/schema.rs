@@ -6,7 +6,8 @@ use crate::evpn::{
     EvpnType2Route, FirstHopRedundancyGroup, MlagDomain, TunnelConfig, VlanRewrite, VxlanVniConfig,
 };
 use crate::firewall::{
-    ApplicationGroup, FirewallSessionConfig, SecurityZone, WebfilterProfile, ZonePolicyRule,
+    ApplicationGroup, CbacInspectGroup, FilterInterfaceMatch, FirewallSessionConfig, SecurityZone,
+    WebfilterProfile, ZonePolicyRule,
 };
 use crate::ipv6_routing::{Ospfv3InterfaceConfig, Ospfv3Process};
 use crate::isis::{IsisInterfaceConfig, IsisProcess};
@@ -15,7 +16,10 @@ use crate::load_balancer::{LoadBalancerPool, VirtualServer};
 use crate::nac::{NacUserRole, SwitchportNacPolicy};
 use crate::nfv_sdwan::{SdWanOverlayConfig, TransparentBridgeChain};
 use crate::policy_fwd::{NatPool, NatRule, NetworkObjectGroup, PbrPolicy, ServiceObjectGroup};
-use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
+use crate::primitives::{
+    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags, TtlMatch,
+};
+use crate::qos::{QosClassMap, QosMatchCriterion};
 use crate::residual::ResidualConfig;
 use crate::routing::{
     AsPathAccessList, BgpOrigin, BgpProcess, CommunityList, MetricOp, OspfProcess,
@@ -82,6 +86,31 @@ impl NeutralVlan {
             active: true,
         }
     }
+}
+
+/// Unicast Reverse Path Forwarding (uRPF) anti-spoofing mode (#8078).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UrpfMode {
+    /// uRPF disabled (default).
+    #[default]
+    Disabled,
+    /// Strict uRPF: `src_ip` must have an active FIB route egressing via the ingress interface.
+    Strict,
+    /// Loose uRPF: `src_ip` must have an active non-drop FIB route in the ingress VRF.
+    Loose,
+}
+
+/// Junos SRX chassis cluster fabric redundancy mode (`set chassis fabric redundancy-mode ...`, #10400).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FabricRedundancyMode {
+    /// Active/backup redundancy mode (`redundant`, Junos SRX default).
+    Redundant,
+    /// Active/active increased-bandwidth fabric mode (`increased-bandwidth`).
+    IncreasedBandwidth,
 }
 
 /// Switchport encapsulation mode for Layer 2 / Layer 3 interfaces.
@@ -188,6 +217,27 @@ pub struct NeutralInterface {
     /// Whether explicit IPv4 forwarding (`ip forward`) is enabled on an unnumbered/IPv6-only interface.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ipv4_forwarding_enabled: bool,
+    /// Optional per-interface Unicast Reverse Path Forwarding (uRPF) mode (#8078).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub urpf_mode: Option<UrpfMode>,
+    /// Whether uRPF accepts a `0.0.0.0/0` or `::/0` default route (`allow-default`, #8078).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub urpf_allow_default: bool,
+    /// Optional Junos `family inet|inet6 filter group <grp>` membership (#6186).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_group: Option<String>,
+    /// Optional Cisco IOS inbound CBAC inspection group (`ip inspect <name> in`, #1296).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cbac_in: Option<String>,
+    /// Optional Cisco IOS outbound CBAC inspection group (`ip inspect <name> out`, #1296).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cbac_out: Option<String>,
+    /// Optional explicit interface bandwidth in kilobits per second (`kbps`, #10400, LV#43).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_kbps: Option<u64>,
+    /// Optional per-interface SNMP link-status trap setting (`Some(false)` = `no snmp trap link-status` / `no-traps`, #5686).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snmp_trap_link_status: Option<bool>,
 }
 
 /// EVPN Ethernet Segment Identifier (ESI) configuration on an aggregated interface.
@@ -248,6 +298,13 @@ impl NeutralInterface {
             static_arp_entries: Vec::new(),
             peer_interface: None,
             ipv4_forwarding_enabled: false,
+            urpf_mode: None,
+            urpf_allow_default: false,
+            filter_group: None,
+            cbac_in: None,
+            cbac_out: None,
+            bandwidth_kbps: None,
+            snmp_trap_link_status: None,
         }
     }
 }
@@ -311,6 +368,46 @@ pub struct AclLine {
     /// Optional service object-group name (`object-group <name>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_object_group: Option<String>,
+    /// Optional `DiffServ` Code Point (DSCP) match values (`0..=63`, #8232, #7950).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dscps: Vec<u8>,
+    /// Optional IPv4 TTL match condition (`ttl eq|neq|gt|lt|range ...`, #8232).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<TtlMatch>,
+    /// Whether this ACE requires an established connection-tracker session (`tracked`, #8232).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tracked: bool,
+    /// Optional Junos `from interface` / `from interface-group` match condition (#6186).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_match: Option<FilterInterfaceMatch>,
+}
+
+impl AclLine {
+    /// Creates an unconstrained [`AclLine`] with the given [`AclAction`].
+    #[must_use]
+    pub const fn new(action: AclAction) -> Self {
+        Self {
+            name: None,
+            sequence: None,
+            action,
+            protocol: IpProtocol::Any,
+            src_prefix: None,
+            dst_prefix: None,
+            src_ports: Vec::new(),
+            dst_ports: Vec::new(),
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
+            log: false,
+            src_object_group: None,
+            dst_object_group: None,
+            service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
+        }
+    }
 }
 
 /// Named IPv4 access control list.
@@ -370,6 +467,46 @@ pub struct Ipv6AclLine {
     /// Optional service object-group name (`object-group <name>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_object_group: Option<String>,
+    /// Optional `DiffServ` Code Point (DSCP) match values (`0..=63`, #8232, #7950).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dscps: Vec<u8>,
+    /// Optional IPv6 Hop-Limit match condition (`hop-limit eq|neq|gt|lt|range ...`, #8232).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<TtlMatch>,
+    /// Whether this ACE requires an established connection-tracker session (`tracked`, #8232).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tracked: bool,
+    /// Optional Junos `from interface` / `from interface-group` match condition (#6186).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_match: Option<FilterInterfaceMatch>,
+}
+
+impl Ipv6AclLine {
+    /// Creates an unconstrained [`Ipv6AclLine`] with the given [`AclAction`].
+    #[must_use]
+    pub const fn new(action: AclAction) -> Self {
+        Self {
+            name: None,
+            sequence: None,
+            action,
+            protocol: IpProtocol::Any,
+            src_prefix: None,
+            dst_prefix: None,
+            src_ports: Vec::new(),
+            dst_ports: Vec::new(),
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
+            log: false,
+            src_object_group: None,
+            dst_object_group: None,
+            service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
+        }
+    }
 }
 
 /// Named IPv6 access control list.
@@ -751,6 +888,8 @@ pub enum StructureKind {
     NacUserRole,
     /// Named route-existence condition (`policy-options condition <name> if-route-exists`).
     RouteCondition,
+    /// `QoS` traffic classification map (`class-map`, #1835).
+    QosClassMap,
 }
 
 /// Canonical identifier for a defined or referenced named structure.
@@ -959,6 +1098,15 @@ pub struct NeutralConfig {
     /// Ordered AAA (TACACS+/RADIUS/LDAP) server entries in configured priority order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aaa_servers: Vec<AaaServer>,
+    /// Cisco IOS/IOS-XE CBAC inspection groups (`ip inspect name <NAME> <proto>`, #1296).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cbac_groups: BTreeMap<String, CbacInspectGroup>,
+    /// `QoS` traffic classification maps (`class-map`, #1835).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub qos_class_maps: BTreeMap<String, QosClassMap>,
+    /// Optional Junos SRX chassis cluster fabric redundancy mode (#10400).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fabric_redundancy_mode: Option<FabricRedundancyMode>,
 }
 
 /// VLAN Trunking Protocol (VTP) operating mode on Cisco/compatible switches.
@@ -1083,6 +1231,7 @@ impl NeutralConfig {
             for line in &mut acl.lines {
                 line.src_ports.shrink_to_fit();
                 line.dst_ports.shrink_to_fit();
+                line.dscps.shrink_to_fit();
             }
         }
         for acl in self.ipv6_acls.values_mut() {
@@ -1090,6 +1239,7 @@ impl NeutralConfig {
             for line in &mut acl.lines {
                 line.src_ports.shrink_to_fit();
                 line.dst_ports.shrink_to_fit();
+                line.dscps.shrink_to_fit();
             }
         }
         for group in self.network_object_groups.values_mut() {
@@ -1221,7 +1371,12 @@ impl NeutralConfig {
                 rule.dst_prefixes.shrink_to_fit();
                 rule.ip_protocols.shrink_to_fit();
                 rule.dst_ports.shrink_to_fit();
+                rule.match_ipv4_acls.shrink_to_fit();
+                rule.match_ipv6_acls.shrink_to_fit();
             }
+        }
+        for cm in self.qos_class_maps.values_mut() {
+            cm.clauses.shrink_to_fit();
         }
         self.linux_policy_rules.shrink_to_fit();
         self.linux_mangle_rules.shrink_to_fit();
@@ -1750,6 +1905,9 @@ impl NeutralConfig {
             if let Some(acl) = &rule.match_acl {
                 enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
             }
+            if let Some(rm) = &rule.match_route_map {
+                enqueue_structure(active, worklist, StructureKind::RoutePolicy, rm);
+            }
             if let Some(pool) = &rule.pool_name {
                 enqueue_structure(active, worklist, StructureKind::NatPool, pool);
             }
@@ -1770,6 +1928,14 @@ impl NeutralConfig {
             }
         }
 
+        self.seed_zone_and_qos_roots(active, worklist);
+    }
+
+    fn seed_zone_and_qos_roots(
+        &self,
+        active: &mut BTreeSet<StructureId>,
+        worklist: &mut Vec<StructureId>,
+    ) {
         for rule in self.zone_policies.iter().filter(|r| r.enabled) {
             enqueue_structure(active, worklist, StructureKind::FirewallPolicy, &rule.name);
             for zone in rule.src_zones.iter().chain(&rule.dst_zones) {
@@ -1781,6 +1947,16 @@ impl NeutralConfig {
             for app in &rule.applications {
                 enqueue_structure(active, worklist, StructureKind::ServiceObjectGroup, app);
             }
+            for acl in &rule.match_ipv4_acls {
+                enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
+            }
+            for acl in &rule.match_ipv6_acls {
+                enqueue_structure(active, worklist, StructureKind::Ipv6Acl, acl);
+            }
+        }
+
+        for cm in self.qos_class_maps.values() {
+            enqueue_structure(active, worklist, StructureKind::QosClassMap, &cm.name);
         }
     }
 
@@ -1832,6 +2008,25 @@ impl NeutralConfig {
             StructureKind::RouteCondition => {
                 if let Some(rc) = self.route_conditions.get(&current.name) {
                     enqueue_structure(active, worklist, StructureKind::Vrf, &rc.vrf);
+                }
+            }
+            StructureKind::QosClassMap => {
+                if let Some(cm) = self.qos_class_maps.get(&current.name) {
+                    for clause in &cm.clauses {
+                        match &clause.criterion {
+                            QosMatchCriterion::Ipv4AccessGroup(acl) => {
+                                enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
+                            }
+                            QosMatchCriterion::Ipv6AccessGroup(acl) => {
+                                enqueue_structure(active, worklist, StructureKind::Ipv6Acl, acl);
+                            }
+                            QosMatchCriterion::Dscp(_)
+                            | QosMatchCriterion::Cos(_)
+                            | QosMatchCriterion::Precedence(_)
+                            | QosMatchCriterion::Protocol(_)
+                            | QosMatchCriterion::QosGroup(_) => {}
+                        }
+                    }
                 }
             }
             StructureKind::PrefixList
@@ -2157,4 +2352,155 @@ impl NeutralDeviceConfig {
     pub fn to_json(&self, include_secrets: bool) -> Result<String, serde_json::Error> {
         serialize_with_secrets(include_secrets, || serde_json::to_string_pretty(self))
     }
+}
+
+fn junos_fpc_slot(iface_name: &str) -> Option<u32> {
+    let base = iface_name.split('.').next().unwrap_or(iface_name);
+    let (_, rest) = base.split_once('-')?;
+    let fpc_str = rest.split('/').next()?;
+    fpc_str.parse::<u32>().ok()
+}
+
+fn default_physical_bandwidth_kbps(iface_name: &str) -> Option<u64> {
+    let base = iface_name.split('.').next().unwrap_or(iface_name);
+    let lower = base.to_ascii_lowercase();
+    if lower.starts_with("hundredgig") || lower.starts_with("et-") || lower.starts_with("ce") {
+        Some(100_000_000)
+    } else if lower.starts_with("fortygig") || lower.starts_with("xlge-") {
+        Some(40_000_000)
+    } else if lower.starts_with("twentyfivegig") {
+        Some(25_000_000)
+    } else if lower.starts_with("tengig")
+        || lower.starts_with("xe-")
+        || lower.starts_with("ethernet")
+    {
+        Some(10_000_000)
+    } else if lower.starts_with("fastethernet") || lower.starts_with("fe-") {
+        Some(100_000)
+    } else if lower.starts_with("gigabitethernet")
+        || lower.starts_with("ge-")
+        || lower.starts_with("eth")
+        || lower.starts_with("swp")
+        || lower.starts_with("em")
+        || lower.starts_with("fxp")
+        || lower.starts_with("mgmt")
+        || lower.starts_with("management")
+        || lower.starts_with("vlan")
+        || lower.starts_with("irb")
+        || lower.starts_with("bdi")
+    {
+        Some(1_000_000)
+    } else if lower.starts_with("lo") {
+        Some(8_000_000)
+    } else {
+        None
+    }
+}
+
+/// Computes the effective operational bandwidth of `iface_name` in kilobits per
+/// second (`kbps`), accounting for explicit `bandwidth_kbps`, EIGRP bandwidth,
+/// LAG member aggregation, Junos SRX `reth` `chassis fabric redundancy-mode`
+/// (`redundant` active-node capacity vs `increased-bandwidth` cluster capacity,
+/// #10400), logical subinterfaces, and standard physical interface speeds (LV#43).
+#[must_use]
+pub fn effective_interface_bandwidth_kbps(config: &NeutralConfig, iface_name: &str) -> Option<u64> {
+    effective_interface_bandwidth_inner(config, iface_name, 0)
+}
+
+fn effective_interface_bandwidth_inner(
+    config: &NeutralConfig,
+    iface_name: &str,
+    depth: u8,
+) -> Option<u64> {
+    if depth > 4 {
+        return None;
+    }
+    if let Some(iface) = config.interfaces.get(iface_name) {
+        if let Some(bw) = iface.bandwidth_kbps {
+            return Some(bw);
+        }
+        if let Some(eigrp_bw) = iface.eigrp.as_ref().and_then(|e| e.bandwidth_kbps) {
+            return Some(u64::from(eigrp_bw));
+        }
+    } else {
+        let has_subif_or_member = config.interfaces.values().any(|m| {
+            m.name
+                .strip_prefix(iface_name)
+                .is_some_and(|r| r.starts_with('.'))
+                || m.bundle_id
+                    .as_deref()
+                    .is_some_and(|b| b.eq_ignore_ascii_case(iface_name))
+        });
+        if !has_subif_or_member {
+            return None;
+        }
+    }
+
+    let base_name = iface_name.split('.').next().unwrap_or(iface_name);
+    if base_name != iface_name && config.interfaces.contains_key(base_name) {
+        return effective_interface_bandwidth_inner(config, base_name, depth + 1);
+    }
+
+    let members: Vec<&NeutralInterface> = config
+        .interfaces
+        .values()
+        .filter(|m| {
+            m.enabled
+                && m.name != base_name
+                && m.bundle_id
+                    .as_deref()
+                    .is_some_and(|b| b.eq_ignore_ascii_case(base_name))
+        })
+        .collect();
+
+    if !members.is_empty() {
+        let base_lower = base_name.to_ascii_lowercase();
+        let is_reth = base_lower.starts_with("reth")
+            && base_lower[4..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit());
+        if is_reth
+            && config.fabric_redundancy_mode != Some(FabricRedundancyMode::IncreasedBandwidth)
+        {
+            let mut node0_bw = 0u64;
+            let mut node1_bw = 0u64;
+            let mut per_fpc: BTreeMap<u32, u64> = BTreeMap::new();
+            let mut has_low = false;
+            let mut has_high = false;
+            for m in &members {
+                let mbw = effective_interface_bandwidth_inner(config, &m.name, depth + 1)
+                    .unwrap_or(1_000_000);
+                if let Some(fpc) = junos_fpc_slot(&m.name) {
+                    *per_fpc.entry(fpc).or_default() += mbw;
+                    if fpc >= 5 {
+                        has_high = true;
+                        node1_bw = node1_bw.saturating_add(mbw);
+                    } else {
+                        has_low = true;
+                        node0_bw = node0_bw.saturating_add(mbw);
+                    }
+                } else {
+                    node0_bw = node0_bw.saturating_add(mbw);
+                }
+            }
+            if has_low && has_high {
+                return Some(node0_bw.max(node1_bw));
+            }
+            if per_fpc.len() >= 2 {
+                return per_fpc.values().copied().max();
+            }
+            return Some(node0_bw.max(node1_bw));
+        }
+
+        let mut total = 0u64;
+        for m in &members {
+            let mbw = effective_interface_bandwidth_inner(config, &m.name, depth + 1)
+                .unwrap_or(1_000_000);
+            total = total.saturating_add(mbw);
+        }
+        return Some(total);
+    }
+
+    default_physical_bandwidth_kbps(base_name)
 }

@@ -136,6 +136,10 @@ fn build_rich_snapshot() -> NetworkSnapshot {
             src_object_group: None,
             dst_object_group: None,
             service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         }],
     };
     r1.ipv4_acls.insert("EDGE_IN".to_string(), acl_in);
@@ -166,6 +170,10 @@ fn build_rich_snapshot() -> NetworkSnapshot {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             }],
         },
     );

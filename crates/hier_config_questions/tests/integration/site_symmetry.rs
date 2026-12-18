@@ -151,6 +151,10 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 },
                 AclLine {
                     name: None,
@@ -168,6 +172,10 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 },
             ],
         },
@@ -221,6 +229,8 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
         interface: Some("GigabitEthernet0/0".to_string()),
         vrf: None,
         overload: true,
+        match_route_map: None,
+        reversible: false,
     });
     model.stp = Some(StpConfig::new(StpMode::RapidPvst).with_bridge_priority(4096));
     model

@@ -348,6 +348,10 @@ mod tests {
                         src_object_group: None,
                         dst_object_group: None,
                         service_object_group: None,
+                        dscps: Vec::new(),
+                        ttl: None,
+                        tracked: false,
+                        interface_match: None,
                     }],
                 },
             );

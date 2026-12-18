@@ -738,6 +738,8 @@ fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically()
         ip_protocol: None,
         match_port: None,
         translated_port: None,
+        match_route_map: None,
+        reversible: false,
     });
     // SNAT66 on egress eth1: 2001:db8:1::/64 -> 2001:db8:99::/64
     gw.nat_rules.push(NatRule {
@@ -754,6 +756,8 @@ fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically()
         ip_protocol: None,
         match_port: None,
         translated_port: None,
+        match_route_map: None,
+        reversible: false,
     });
 
     // Post-SNAT66 / post-DNAT66 egress IPv6 ACL: permit translated src+dst on TCP/443, deny all else.
@@ -778,6 +782,10 @@ fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically()
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 },
                 Ipv6AclLine {
                     name: Some("DENY_REST".to_string()),
@@ -795,6 +803,10 @@ fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically()
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 },
             ],
         },
@@ -917,6 +929,10 @@ fn metamorphic_junos_lo0_protect_re_symbolic_and_filter_witnesses_replay_identic
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 },
                 AclLine {
                     name: Some("DENY_ALL".to_string()),
@@ -934,6 +950,10 @@ fn metamorphic_junos_lo0_protect_re_symbolic_and_filter_witnesses_replay_identic
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 },
             ],
         },

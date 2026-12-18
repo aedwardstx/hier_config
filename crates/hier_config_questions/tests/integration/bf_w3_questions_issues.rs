@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 
+use hier_config_codecs::lower_tree;
 use hier_config_core::{Driver, Platform, Tree};
 use hier_config_dataplane::{
     Dataplane, Flow, FlowDisposition, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix,
@@ -120,6 +121,10 @@ fn bf_5147_destination_reachability_allowlist_complement() {
                     icmp_code: None,
                     tcp_flags: None,
                     log: false,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 },
                 AclLine {
                     sequence: Some(20),
@@ -137,6 +142,10 @@ fn bf_5147_destination_reachability_allowlist_complement() {
                     icmp_code: None,
                     tcp_flags: None,
                     log: false,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 },
             ],
         },
@@ -427,6 +436,10 @@ fn bf_5053_test_filters_port_without_protocol_diagnostics() {
                 icmp_code: None,
                 tcp_flags: None,
                 log: false,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             }],
         },
     );
@@ -934,6 +947,10 @@ fn audit_question_wiring_for_8904_7884_5233_and_2292() {
                 icmp_code: None,
                 tcp_flags: None,
                 log: false,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             }],
         },
     );
@@ -957,6 +974,10 @@ fn audit_question_wiring_for_8904_7884_5233_and_2292() {
                 icmp_code: None,
                 tcp_flags: Some(IrTcpFlags::require_all(TcpFlags::ACK)),
                 log: false,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             }],
         },
     );
@@ -1081,5 +1102,74 @@ fn audit_question_wiring_for_8904_7884_5233_and_2292() {
             .get("disposition")
             .and_then(AnswerValue::as_str),
         Some("accepted")
+    );
+}
+
+#[test]
+fn issues_10400_and_5686_interface_properties_reth_bandwidth_and_snmp_trap() {
+    let junos_red = "\
+set chassis fabric redundancy-mode redundant
+set interfaces ge-0/0/0 gigether-options redundant-parent reth0
+set interfaces ge-0/0/0 no-traps
+set interfaces ge-7/0/0 gigether-options redundant-parent reth0
+set interfaces reth0 no-traps
+set interfaces reth0 unit 0 family inet address 10.0.0.1/24
+";
+    let junos_inc = junos_red.replace("redundant\n", "increased-bandwidth\n");
+
+    let dev_red = lower_tree(&Tree::from_str(Platform::JuniperJunos, junos_red).unwrap()).unwrap();
+    let dev_inc = lower_tree(&Tree::from_str(Platform::JuniperJunos, &junos_inc).unwrap()).unwrap();
+
+    let snap = NetworkSnapshot::new()
+        .with_device("srx-red", dev_red)
+        .with_device("srx-inc", dev_inc);
+    let table = InterfacePropertiesQuestion::new().execute(&snap);
+
+    let find_row = |node: &str, iface: &str| {
+        table
+            .rows()
+            .iter()
+            .find(|r| {
+                r.get("node").and_then(AnswerValue::as_str) == Some(node)
+                    && r.get("interface").and_then(AnswerValue::as_str) == Some(iface)
+            })
+            .unwrap_or_else(|| panic!("missing row ({node}, {iface})"))
+    };
+
+    let reth_red = find_row("srx-red", "reth0");
+    assert_eq!(
+        reth_red.get("interface_type").and_then(AnswerValue::as_str),
+        Some("lag")
+    );
+    assert_eq!(
+        reth_red.get("bandwidth").and_then(AnswerValue::as_i64),
+        Some(1_000_000)
+    );
+    assert_eq!(
+        reth_red
+            .get("snmp_trap_link_status")
+            .and_then(AnswerValue::as_bool),
+        Some(false)
+    );
+    let ge7_red = find_row("srx-red", "ge-7/0/0");
+    assert_eq!(
+        ge7_red
+            .get("snmp_trap_link_status")
+            .and_then(AnswerValue::as_bool),
+        Some(true)
+    );
+
+    let reth_inc = find_row("srx-inc", "reth0");
+    assert_eq!(
+        reth_inc.get("bandwidth").and_then(AnswerValue::as_i64),
+        Some(2_000_000)
+    );
+
+    let ge0_red = find_row("srx-red", "ge-0/0/0");
+    assert_eq!(
+        ge0_red
+            .get("snmp_trap_link_status")
+            .and_then(AnswerValue::as_bool),
+        Some(false)
     );
 }

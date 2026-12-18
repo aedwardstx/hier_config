@@ -545,6 +545,7 @@ fn sample_full_neutral_config() -> NeutralConfig {
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    ..AclLine::new(AclAction::Permit)
                 }],
             },
         )]),
@@ -897,6 +898,7 @@ fn build_overallocated_neutral_config() -> NeutralConfig {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        ..AclLine::new(AclAction::Permit)
     };
     line.dst_ports.push(PortRange::single(443));
     acl.lines.push(line);
@@ -1011,6 +1013,7 @@ fn expanded_structure_kind_variants_serde_roundtrip() {
         StructureKind::VirtualServer,
         StructureKind::NacUserRole,
         StructureKind::RouteCondition,
+        StructureKind::QosClassMap,
     ];
     for kind in all_kinds {
         let json = serde_json::to_string(&kind).expect("serialize StructureKind");
@@ -1066,6 +1069,7 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
                 src_object_group: Some("NET_PARENT".to_string()),
                 dst_object_group: None,
                 service_object_group: Some("SVC_PARENT".to_string()),
+                ..AclLine::new(AclAction::Permit)
             }],
         },
     );
@@ -1089,6 +1093,7 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
                 src_object_group: Some("ORPHAN_NET".to_string()),
                 dst_object_group: None,
                 service_object_group: None,
+                ..AclLine::new(AclAction::Deny)
             }],
         },
     );
@@ -1199,6 +1204,8 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
         interface: None,
         vrf: None,
         overload: true,
+        match_route_map: None,
+        reversible: false,
     });
     cfg.ipv4_acls.insert(
         "NAT_ACL".to_string(),
@@ -1477,6 +1484,7 @@ fn active_structure_closure_handles_cycles_in_nested_groups_and_route_policies()
                 src_object_group: Some("G_A".to_string()),
                 dst_object_group: None,
                 service_object_group: Some("S_SELF".to_string()),
+                ..AclLine::new(AclAction::Permit)
             }],
         },
     );
@@ -1663,6 +1671,7 @@ impl PlatformCodec for MockPolicyCodec {
                             src_object_group: None,
                             dst_object_group: None,
                             service_object_group: None,
+                            ..AclLine::new(AclAction::Permit)
                         });
                         consumed.mark(child_id);
                     }

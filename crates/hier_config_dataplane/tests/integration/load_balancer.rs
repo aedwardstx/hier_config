@@ -95,6 +95,10 @@ fn build_lb_topology(
             src_object_group: None,
             dst_object_group: None,
             service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         };
         lb.ipv4_acls.insert(
             acl_name.to_string(),
@@ -246,6 +250,10 @@ fn snat_automap_and_snat_pool_rewrite_source_ip() {
             src_object_group: None,
             dst_object_group: None,
             service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         }],
     };
 
@@ -331,6 +339,10 @@ fn symbolic_bdd_equivalence_and_differential_failover() {
             src_object_group: None,
             dst_object_group: None,
             service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         }],
     };
 

@@ -644,3 +644,157 @@ impl TcpFlags {
         (packet_flags & self.mask) == (self.value & self.mask)
     }
 }
+
+/// Inclusive IPv4 TTL / IPv6 Hop-Limit match condition (`start..=end`, optionally negated) (#8232).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct TtlMatch {
+    /// Inclusive lower TTL / hop-limit bound (`0..=255`).
+    pub start: u8,
+    /// Inclusive upper TTL / hop-limit bound (`0..=255`).
+    pub end: u8,
+    /// When `true`, matches packet TTL values outside `start..=end` (`ttl neq <v>`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub negated: bool,
+}
+
+impl TtlMatch {
+    /// Matches an exact TTL / hop-limit value (`ttl eq <val>`).
+    #[must_use]
+    pub const fn eq(val: u8) -> Self {
+        Self {
+            start: val,
+            end: val,
+            negated: false,
+        }
+    }
+
+    /// Matches any TTL / hop-limit except `val` (`ttl neq <val>`).
+    #[must_use]
+    pub const fn neq(val: u8) -> Self {
+        Self {
+            start: val,
+            end: val,
+            negated: true,
+        }
+    }
+
+    /// Matches TTL / hop-limit strictly greater than `val` (`ttl gt <val>`).
+    #[must_use]
+    pub const fn gt(val: u8) -> Option<Self> {
+        if val == u8::MAX {
+            None
+        } else {
+            Some(Self {
+                start: val + 1,
+                end: u8::MAX,
+                negated: false,
+            })
+        }
+    }
+
+    /// Matches TTL / hop-limit strictly less than `val` (`ttl lt <val>`).
+    #[must_use]
+    pub const fn lt(val: u8) -> Option<Self> {
+        if val == 0 {
+            None
+        } else {
+            Some(Self {
+                start: 0,
+                end: val - 1,
+                negated: false,
+            })
+        }
+    }
+
+    /// Matches an inclusive TTL / hop-limit range (`ttl range <start> <end>`).
+    #[must_use]
+    pub const fn range(start: u8, end: u8) -> Option<Self> {
+        if start > end {
+            None
+        } else {
+            Some(Self {
+                start,
+                end,
+                negated: false,
+            })
+        }
+    }
+
+    /// Evaluates whether `packet_ttl` satisfies this TTL / hop-limit condition.
+    #[must_use]
+    pub const fn matches(self, packet_ttl: u8) -> bool {
+        let in_range = packet_ttl >= self.start && packet_ttl <= self.end;
+        if self.negated { !in_range } else { in_range }
+    }
+}
+
+/// Parses a standard `DiffServ` Code Point (DSCP) alias or numeric value (`0..=63`).
+#[must_use]
+pub fn parse_dscp_value(token: &str) -> Option<u8> {
+    let lower = token.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "default" | "be" | "cs0" | "df" => Some(0),
+        "cs1" => Some(8),
+        "af11" => Some(10),
+        "af12" => Some(12),
+        "af13" => Some(14),
+        "cs2" => Some(16),
+        "af21" => Some(18),
+        "af22" => Some(20),
+        "af23" => Some(22),
+        "cs3" => Some(24),
+        "af31" => Some(26),
+        "af32" => Some(28),
+        "af33" => Some(30),
+        "cs4" => Some(32),
+        "af41" => Some(34),
+        "af42" => Some(36),
+        "af43" => Some(38),
+        "cs5" => Some(40),
+        "va" | "voice-admit" => Some(44),
+        "ef" => Some(46),
+        "cs6" | "nc1" => Some(48),
+        "cs7" | "nc2" => Some(56),
+        other => other.parse::<u8>().ok().filter(|&v| v <= 63),
+    }
+}
+
+/// Formats a DSCP value (`0..=63`) using standard Cisco/EOS symbolic names (`0` -> `"default"`).
+#[must_use]
+pub fn format_dscp_value(val: u8) -> String {
+    match val {
+        0 => "default".to_string(),
+        8 => "cs1".to_string(),
+        10 => "af11".to_string(),
+        12 => "af12".to_string(),
+        14 => "af13".to_string(),
+        16 => "cs2".to_string(),
+        18 => "af21".to_string(),
+        20 => "af22".to_string(),
+        22 => "af23".to_string(),
+        24 => "cs3".to_string(),
+        26 => "af31".to_string(),
+        28 => "af32".to_string(),
+        30 => "af33".to_string(),
+        32 => "cs4".to_string(),
+        34 => "af41".to_string(),
+        36 => "af42".to_string(),
+        38 => "af43".to_string(),
+        40 => "cs5".to_string(),
+        44 => "va".to_string(),
+        46 => "ef".to_string(),
+        48 => "cs6".to_string(),
+        56 => "cs7".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Formats a DSCP value (`0..=63`) using standard Junos symbolic names (`0` -> `"be"`).
+#[must_use]
+pub fn format_junos_dscp_value(val: u8) -> String {
+    if val == 0 {
+        "be".to_string()
+    } else {
+        format_dscp_value(val)
+    }
+}

@@ -117,6 +117,10 @@ const fn empty_acl_line(action: AclAction) -> AclLine {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     }
 }
 
@@ -721,6 +725,8 @@ fn build_snat_acl_models() -> (NeutralConfig, NeutralConfig) {
         interface: Some("outside".to_string()),
         vrf: None,
         overload: false,
+        match_route_map: None,
+        reversible: false,
     });
 
     // Downstream router permits ONLY post-SNAT IP 203.0.113.10/32

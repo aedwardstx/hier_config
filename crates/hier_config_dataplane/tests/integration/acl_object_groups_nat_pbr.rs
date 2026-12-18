@@ -81,6 +81,10 @@ const fn empty_acl_line(action: AclAction) -> AclLine {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     }
 }
 
@@ -274,6 +278,8 @@ fn build_r_nat() -> NeutralConfig {
             interface: Some("Gi0/1".to_string()),
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
         NatRule {
             name: "static_snat_prefix".to_string(),
@@ -289,6 +295,8 @@ fn build_r_nat() -> NeutralConfig {
             interface: Some("Gi0/1".to_string()),
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
         NatRule {
             name: "dynamic_snat_pool".to_string(),
@@ -304,6 +312,8 @@ fn build_r_nat() -> NeutralConfig {
             interface: Some("Gi0/1".to_string()),
             vrf: None,
             overload: true,
+            match_route_map: None,
+            reversible: false,
         },
         NatRule {
             name: "static_dnat_vip".to_string(),
@@ -319,6 +329,8 @@ fn build_r_nat() -> NeutralConfig {
             interface: Some("Gi0/0".to_string()),
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
     ]);
     r_nat

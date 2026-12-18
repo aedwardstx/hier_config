@@ -52,10 +52,12 @@ pub mod vrf_leak;
 
 pub use acl::{
     CompiledAcl, FilterResult, ShadowedLine, compile_acl_to_bdds, compile_acl_to_bdds_with_config,
-    compile_ipv6_acl_to_bdds, encode_ipv4_acl_line, encode_ipv6_acl_line, filter_line_reachability,
-    filter_line_reachability_with_config, ipv6_filter_line_reachability,
-    ipv6_filter_line_reachability_with_config, test_filter, test_filter_with_config,
-    test_ipv6_filter, test_ipv6_filter_with_config, test_soa_filter,
+    compile_acl_to_bdds_with_config_for_interface, compile_ipv6_acl_to_bdds,
+    compile_ipv6_acl_to_bdds_with_config_for_interface, encode_ipv4_acl_line, encode_ipv6_acl_line,
+    filter_line_reachability, filter_line_reachability_with_config, ipv6_filter_line_reachability,
+    ipv6_filter_line_reachability_with_config, test_filter, test_filter_full,
+    test_filter_with_config, test_filter_with_meta, test_ipv6_filter, test_ipv6_filter_full,
+    test_ipv6_filter_with_config, test_ipv6_filter_with_meta, test_soa_filter,
 };
 pub use atomic_predicates::{
     AtomBitSet, BranchPredicateOverlay, DecInterval, DecIntervalV4, DecIntervalV6, DecTable,
@@ -84,10 +86,11 @@ pub use fib::{
     compile_host_fibs_shared,
 };
 pub use firewall::{
-    CompiledZonePolicy, FirewallSessionEntry, FirewallSessionTable, L7FlowContext,
-    ZonePolicyDecision, build_return_flow, compile_zone_policy_to_bdds,
-    compile_zone_policy_to_bdds_with_resolutions, evaluate_zone_transition,
-    evaluate_zone_transition_with_context, interface_security_zone, zone_policy_line_reachability,
+    CbacSessionEntry, CompiledZonePolicy, FirewallSessionEntry, FirewallSessionTable,
+    L7FlowContext, ZonePolicyDecision, build_return_flow, compile_zone_policy_to_bdds,
+    compile_zone_policy_to_bdds_with_resolutions, evaluate_zone_pair_with_context,
+    evaluate_zone_transition, evaluate_zone_transition_with_context, interface_security_zone,
+    resolve_local_accept_zone, zone_policy_line_reachability,
     zone_policy_line_reachability_with_resolutions, zone_rule_matches_flow,
     zone_rule_matches_flow_with_context,
 };
@@ -104,8 +107,9 @@ pub use isis::{
     IsisAdjacency, IsisInterfaceBinding, compute_isis_adjacencies, resolve_isis_interface_binding,
 };
 pub use linux_tc::{
-    LinuxPolicyDecision, PacketMeta, TcFilterOutcome, TcQosClassification, canonical_linux_table,
-    classify_tc_qos, eval_linux_mangle, eval_linux_policy_rules, eval_tc_filters, tc_match_flow,
+    DEFAULT_PACKET_TTL, LinuxPolicyDecision, PacketMeta, TcFilterOutcome, TcQosClassification,
+    canonical_linux_table, classify_tc_qos, eval_linux_mangle, eval_linux_policy_rules,
+    eval_tc_filters, tc_match_flow,
 };
 pub use load_balancer::{
     ConcreteLbBranch, ConcreteLbDecision, SymbolicLbBranch, SymbolicLbPartition, eval_concrete_lb,
@@ -153,7 +157,7 @@ pub use symbolic::{
 };
 pub use traceroute::{
     BidirectionalTraceResult, FlowDisposition, MAX_TRACEROUTE_HOPS, StartLocation, Trace, TraceHop,
-    TraceHopStep, TracerouteEngine,
+    TraceHopStep, TracerouteEngine, UrpfConfig, UrpfMode,
 };
 pub use vpn_route::{PackedVpnBgpEntry, PackedVpnTable, RouteDistinguisher, RouteTarget};
 pub use vrf_leak::has_vrf_leaking;
@@ -1092,6 +1096,8 @@ fn interface_routing_equal(
         && a.stp == b.stp
         && a.ospfv3 == b.ospfv3
         && a.local_proxy_arp == b.local_proxy_arp
+        && a.static_arp_entries == b.static_arp_entries
+        && a.bandwidth_kbps == b.bandwidth_kbps
         && a.peer_interface == b.peer_interface
 }
 

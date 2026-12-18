@@ -1433,6 +1433,10 @@ fn push_sros_filter_action(model: &mut NeutralConfig, fname: &str, action_tok: &
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     });
 }
 

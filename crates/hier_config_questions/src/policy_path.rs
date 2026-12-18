@@ -1191,6 +1191,8 @@ mod tests {
             interface: Some("port2".to_string()),
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         });
 
         let snap = NetworkSnapshot::new()

@@ -22,6 +22,7 @@ use crate::stp_codecs::{
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::eigrp_rip::{EigrpRedistributeEntry, EigrpSeedMetric};
+use hier_config_ir::firewall::CbacInspectGroup;
 use hier_config_ir::isis::{
     IsisAddressFamily, IsisInterfaceConfig, IsisL2ToL1LeakPolicy, IsisLevel, IsisMetricStyle,
     IsisNetAddress, IsisNetworkType, IsisProcess, IsisRedistributeProtocol, IsisRedistributeRule,
@@ -41,7 +42,7 @@ use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
     NeutralInterface, NeutralVlan, NeutralVrf, PrefixList, PrefixListEntry, RoutePolicy,
     RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureId,
-    StructureKind, StructureRef, SwitchportMode,
+    StructureKind, StructureRef, SwitchportMode, UrpfMode,
 };
 use hier_config_ir::secret::SecretValue;
 use hier_config_ir::stp::{StpConfig, StpMode};
@@ -301,7 +302,7 @@ impl PlatformCodec for CiscoIosCodec {
         );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
         crate::firewall_codecs::lower_ios_zbfw(canonical_tree, &mut model, consumed);
-        lower_ios_zbfw_acl_and_cbac_extras(canonical_tree, &mut model, consumed);
+        lower_ios_cbac_inspection(canonical_tree, &mut model, consumed);
         lower_ios_crypto_keyring_and_isakmp(canonical_tree, &mut model);
         crate::aaa_snmp_codecs::lower_cisco_aaa_snmp(canonical_tree, &mut model, consumed);
 
@@ -352,6 +353,7 @@ impl PlatformCodec for CiscoIosCodec {
         emit_track_objects(&mut tree, model)?;
         emit_static_routes(&mut tree, model)?;
         emit_policy_fwd(&mut tree, model)?;
+        emit_ios_cbac_groups(&mut tree, model)?;
         crate::firewall_codecs::emit_ios_zbfw(&mut tree, model)?;
 
         Ok(tree)
@@ -975,10 +977,32 @@ fn lower_interface_child(
         iface.local_proxy_arp = false;
         return true;
     }
-    if matches!(
-        trimmed,
-        "ip proxy-arp" | "no ip proxy-arp" | "no snmp trap link-status" | "snmp trap link-status"
-    ) {
+    if trimmed == "no snmp trap link-status" {
+        iface.snmp_trap_link_status = Some(false);
+        return true;
+    }
+    if trimmed == "snmp trap link-status" {
+        iface.snmp_trap_link_status = Some(true);
+        return true;
+    }
+    if lower_ios_urpf_line(trimmed, iface) {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("ip inspect ") {
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        match toks.as_slice() {
+            [cbac_name, "in"] => {
+                iface.cbac_in = Some((*cbac_name).to_string());
+                return true;
+            }
+            [cbac_name, "out"] => {
+                iface.cbac_out = Some((*cbac_name).to_string());
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if matches!(trimmed, "ip proxy-arp" | "no ip proxy-arp") {
         // Not stored on `NeutralInterface`; preserve in residual for lossless round-trip.
         return false;
     }
@@ -1851,6 +1875,41 @@ fn parse_ipv4_acl_line(text: &str, is_standard: bool) -> Option<AclLine> {
     parse_ipv4_acl_line_with_buf(text, is_standard, &mut tokens)
 }
 
+fn parse_standard_ipv4_acl_line(
+    sequence: Option<u32>,
+    action: AclAction,
+    tokens: &[&str],
+    idx: &mut usize,
+) -> Option<AclLine> {
+    let src_prefix = parse_ipv4_acl_prefix(tokens, idx, true)?.into_option();
+    let log = match tokens.get(*idx..) {
+        Some([]) => false,
+        Some(["log" | "log-input"]) => true,
+        _ => return None,
+    };
+    Some(AclLine {
+        name: None,
+        sequence,
+        action,
+        protocol: IpProtocol::Any,
+        src_prefix,
+        dst_prefix: None,
+        src_ports: Vec::new(),
+        dst_ports: Vec::new(),
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
+        log,
+        src_object_group: None,
+        dst_object_group: None,
+        service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
+    })
+}
+
 fn parse_ipv4_acl_line_with_buf<'a>(
     text: &'a str,
     is_standard: bool,
@@ -1873,29 +1932,7 @@ fn parse_ipv4_acl_line_with_buf<'a>(
     idx += 1;
 
     if is_standard {
-        let src_prefix = parse_ipv4_acl_prefix(tokens, &mut idx, true)?.into_option();
-        let log = match tokens.get(idx..) {
-            Some([]) => false,
-            Some(["log" | "log-input"]) => true,
-            _ => return None,
-        };
-        return Some(AclLine {
-            name: None,
-            sequence,
-            action,
-            protocol: IpProtocol::Any,
-            src_prefix,
-            dst_prefix: None,
-            src_ports: Vec::new(),
-            dst_ports: Vec::new(),
-            tcp_flags: None,
-            icmp_type: None,
-            icmp_code: None,
-            log,
-            src_object_group: None,
-            dst_object_group: None,
-            service_object_group: None,
-        });
+        return parse_standard_ipv4_acl_line(sequence, action, tokens, &mut idx);
     }
 
     let (protocol, service_object_group) =
@@ -1955,6 +1992,10 @@ fn parse_ipv4_acl_line_with_buf<'a>(
         src_object_group,
         dst_object_group,
         service_object_group,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     })
 }
 
@@ -2076,6 +2117,10 @@ fn parse_ipv6_acl_line(text: &str) -> Option<Ipv6AclLine> {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     })
 }
 
@@ -2297,12 +2342,37 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
         emit_stp_interface_lines(tree, iface_id, iface)?;
         emit_ios_nac_interface_lines(tree, iface_id, iface)?;
 
-        if iface.local_proxy_arp {
-            tree.add_child(iface_id, "ip local-proxy-arp", true, true)?;
+        emit_ios_interface_security_and_state(tree, iface_id, iface)?;
+    }
+    Ok(())
+}
+
+fn emit_ios_interface_security_and_state(
+    tree: &mut Tree,
+    iface_id: NodeId,
+    iface: &NeutralInterface,
+) -> Result<(), RenderError> {
+    if iface.local_proxy_arp {
+        tree.add_child(iface_id, "ip local-proxy-arp", true, true)?;
+    }
+    emit_ios_urpf_line(tree, iface_id, iface, true)?;
+    if let Some(cbac) = &iface.cbac_in {
+        tree.add_child(iface_id, &format!("ip inspect {cbac} in"), true, true)?;
+    }
+    if let Some(cbac) = &iface.cbac_out {
+        tree.add_child(iface_id, &format!("ip inspect {cbac} out"), true, true)?;
+    }
+    match iface.snmp_trap_link_status {
+        Some(false) => {
+            tree.add_child(iface_id, "no snmp trap link-status", true, true)?;
         }
-        if !iface.enabled {
-            tree.add_child(iface_id, "shutdown", true, true)?;
+        Some(true) => {
+            tree.add_child(iface_id, "snmp trap link-status", true, true)?;
         }
+        None => {}
+    }
+    if !iface.enabled {
+        tree.add_child(iface_id, "shutdown", true, true)?;
     }
     Ok(())
 }
@@ -6839,165 +6909,88 @@ fn lower_ios_crypto_keyring_and_isakmp(tree: &Tree, model: &mut NeutralConfig) {
     }
 }
 
-/// Augments ZBFW lowering for `class-map type inspect` `match access-group` clauses
-/// (#1260) and lowers legacy Cisco IOS CBAC `ip inspect name` / interface `ip inspect`
-/// stateful inspection into zone/stateful firewall IR (#1296).
-fn lower_ios_zbfw_acl_and_cbac_extras(
-    tree: &Tree,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
-    let class_acls = collect_ios_zbfw_class_acls(tree, model, consumed);
-    if !class_acls.is_empty() {
-        attach_ios_zbfw_acl_selectors(tree, &class_acls, model);
-    }
-    lower_ios_cbac_inspection(tree, model, consumed);
-}
-
-fn collect_ios_zbfw_class_acls(
-    tree: &Tree,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) -> BTreeMap<String, Vec<String>> {
-    let mut class_acls: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for top_id in tree.arena[tree.root].children.iter() {
-        let text = tree.arena[top_id].text.trim();
-        let Some(rest) = text.strip_prefix("class-map type inspect ") else {
-            continue;
-        };
-        let toks: Vec<&str> = rest.split_whitespace().collect();
-        let class_name = match toks.as_slice() {
-            ["match-any" | "match-all", name] | [name] => *name,
-            _ => continue,
-        };
-        for cid in tree.arena[top_id].children.iter() {
-            if consumed.is_consumed(cid) {
-                continue;
+/// Parses Cisco IOS / NX-OS / Arista EOS `ip|ipv6 verify unicast ...` into `iface` (#8078).
+pub(crate) fn lower_ios_urpf_line(trimmed: &str, iface: &mut NeutralInterface) -> bool {
+    let toks: Vec<&str> = trimmed.split_whitespace().collect();
+    match toks.as_slice() {
+        ["no", "ip" | "ipv6", "verify", "unicast", ..] => {
+            iface.urpf_mode = Some(UrpfMode::Disabled);
+            iface.urpf_allow_default = false;
+            true
+        }
+        ["ip" | "ipv6", "verify", "unicast", "reverse-path"] => {
+            iface.urpf_mode = Some(UrpfMode::Strict);
+            iface.urpf_allow_default = false;
+            true
+        }
+        [
+            "ip" | "ipv6",
+            "verify",
+            "unicast",
+            "source",
+            "reachable-via",
+            via @ ("rx" | "any"),
+            rest @ ..,
+        ] => {
+            if !rest.iter().all(|&t| t == "allow-default") {
+                return false;
             }
-            let line = tree.arena[cid].text.trim();
-            let ctoks: Vec<&str> = line.split_whitespace().collect();
-            let acl_opt = match ctoks.as_slice() {
-                ["match", "access-group", "name", acl] | ["match", "access-group", acl] => {
-                    Some(*acl)
-                }
-                _ => None,
-            };
-            if let Some(acl_name) = acl_opt {
-                class_acls
-                    .entry(class_name.to_string())
-                    .or_default()
-                    .push(acl_name.to_string());
-                model.structure_references.push(StructureRef {
-                    target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
-                    context: format!("class-map type inspect {class_name}"),
-                    line_text: Some(line.to_string()),
-                });
-                consumed.mark(cid);
-            }
+            iface.urpf_mode = Some(if *via == "rx" {
+                UrpfMode::Strict
+            } else {
+                UrpfMode::Loose
+            });
+            iface.urpf_allow_default = rest.contains(&"allow-default");
+            true
         }
-        let all_children_done = tree.arena[top_id]
-            .children
-            .iter()
-            .all(|cid| consumed.is_consumed(cid));
-        if all_children_done {
-            consumed.mark(top_id);
-        }
-    }
-    class_acls
-}
-
-fn merge_acl_into_zone_rule(rule: &mut hier_config_ir::ZonePolicyRule, acl: &IpAccessList) {
-    for ace in &acl.lines {
-        if ace.action != AclAction::Permit {
-            continue;
-        }
-        if let Some(sp) = ace.src_prefix {
-            let pfx = IpPrefix::V4(sp);
-            if !rule.src_prefixes.contains(&pfx) {
-                rule.src_prefixes.push(pfx);
-            }
-        }
-        if let Some(dp) = ace.dst_prefix {
-            let pfx = IpPrefix::V4(dp);
-            if !rule.dst_prefixes.contains(&pfx) {
-                rule.dst_prefixes.push(pfx);
-            }
-        }
-        if !rule.ip_protocols.contains(&ace.protocol) {
-            rule.ip_protocols.push(ace.protocol);
-        }
-        for &port in &ace.dst_ports {
-            if !rule.dst_ports.contains(&port) {
-                rule.dst_ports.push(port);
-            }
-        }
+        _ => false,
     }
 }
 
-fn attach_ios_zbfw_acl_selectors(
-    tree: &Tree,
-    class_acls: &BTreeMap<String, Vec<String>>,
-    model: &mut NeutralConfig,
-) {
-    let mut pmap_classes: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut pair_to_pmap: BTreeMap<String, String> = BTreeMap::new();
-    for top_id in tree.arena[tree.root].children.iter() {
-        let text = tree.arena[top_id].text.trim();
-        if let Some(pmap_name) = text.strip_prefix("policy-map type inspect ").map(str::trim) {
-            let classes: Vec<String> = tree.arena[top_id]
-                .children
-                .iter()
-                .filter_map(|cid| {
-                    let ct = tree.arena[cid].text.trim();
-                    ct.strip_prefix("class type inspect ")
-                        .or_else(|| ct.strip_prefix("class "))
-                        .map(|s| s.trim().to_string())
-                })
-                .collect();
-            pmap_classes.insert(pmap_name.to_string(), classes);
-        } else if let Some(rest) = text.strip_prefix("zone-pair security ") {
-            let toks: Vec<&str> = rest.split_whitespace().collect();
-            if let Some(&pair_name) = toks.first() {
-                for cid in tree.arena[top_id].children.iter() {
-                    if let Some(pmap) = tree.arena[cid]
-                        .text
-                        .trim()
-                        .strip_prefix("service-policy type inspect ")
-                        .map(str::trim)
-                    {
-                        pair_to_pmap.insert(pair_name.to_string(), pmap.to_string());
-                    }
-                }
-            }
+/// Emits Cisco IOS / NX-OS / Arista EOS `ip|ipv6 verify unicast ...` onto `iface_id` (#8078).
+pub(crate) fn emit_ios_urpf_line(
+    tree: &mut Tree,
+    iface_id: NodeId,
+    iface: &NeutralInterface,
+    dedup: bool,
+) -> Result<(), RenderError> {
+    let Some(mode) = iface.urpf_mode else {
+        return Ok(());
+    };
+    let af = if iface.ipv4_addresses.is_empty() && !iface.ipv6_addresses.is_empty() {
+        "ipv6"
+    } else {
+        "ip"
+    };
+    let allow_def = if iface.urpf_allow_default {
+        " allow-default"
+    } else {
+        ""
+    };
+    match mode {
+        UrpfMode::Strict => {
+            tree.add_child(
+                iface_id,
+                &format!("{af} verify unicast source reachable-via rx{allow_def}"),
+                dedup,
+                dedup,
+            )?;
         }
-    }
-    for rule_arc in &mut model.zone_policies {
-        let Some(pair_name) = pair_to_pmap
-            .keys()
-            .find(|p| rule_arc.name == **p || rule_arc.name.starts_with(&format!("{p}-")))
-            .cloned()
-        else {
-            continue;
-        };
-        let Some(classes) = pair_to_pmap
-            .get(&pair_name)
-            .and_then(|pm| pmap_classes.get(pm))
-        else {
-            continue;
-        };
-        let rule = std::sync::Arc::make_mut(rule_arc);
-        for cls_name in classes {
-            for acl_name in class_acls.get(cls_name).into_iter().flatten() {
-                if let Some(acl) = model.ipv4_acls.get(acl_name) {
-                    merge_acl_into_zone_rule(rule, acl);
-                }
-            }
+        UrpfMode::Loose => {
+            tree.add_child(
+                iface_id,
+                &format!("{af} verify unicast source reachable-via any{allow_def}"),
+                dedup,
+                dedup,
+            )?;
         }
+        UrpfMode::Disabled => {}
     }
+    Ok(())
 }
 
+/// Lowers legacy Cisco IOS CBAC `ip inspect name <NAME> <proto>` global rules (#1296).
 fn lower_ios_cbac_inspection(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
-    let mut cbac_rules: BTreeMap<String, (BTreeSet<String>, Vec<NodeId>)> = BTreeMap::new();
     for top_id in tree.arena[tree.root].children.iter() {
         let text = tree.arena[top_id].text.trim();
         let Some(rest) = text.strip_prefix("ip inspect name ") else {
@@ -7005,54 +6998,37 @@ fn lower_ios_cbac_inspection(tree: &Tree, model: &mut NeutralConfig, consumed: &
         };
         let toks: Vec<&str> = rest.split_whitespace().collect();
         if toks.len() >= 2 {
-            let entry = cbac_rules.entry(toks[0].to_string()).or_default();
-            entry.0.insert(toks[1].to_ascii_lowercase());
-            entry.1.push(top_id);
+            let group_name = toks[0];
+            let proto = toks[1].to_ascii_lowercase();
+            model
+                .cbac_groups
+                .entry(group_name.to_string())
+                .or_insert_with(|| CbacInspectGroup::new(group_name))
+                .protocols
+                .insert(proto);
+            consumed.mark(top_id);
         }
     }
+    if !model.cbac_groups.is_empty()
+        || model
+            .interfaces
+            .values()
+            .any(|i| i.cbac_in.is_some() || i.cbac_out.is_some())
+    {
+        model.firewall_sessions.enabled = true;
+    }
+}
 
-    for top_id in tree.arena[tree.root].children.iter() {
-        let text = tree.arena[top_id].text.trim();
-        let Some(raw_if) = text.strip_prefix("interface ") else {
-            continue;
-        };
-        let iface_name = canonicalize_interface_name(raw_if);
-        for cid in tree.arena[top_id].children.iter() {
-            let line = tree.arena[cid].text.trim();
-            let Some(rest) = line.strip_prefix("ip inspect ") else {
-                continue;
-            };
-            let toks: Vec<&str> = rest.split_whitespace().collect();
-            if let [cbac_name, dir @ ("in" | "out")] = toks.as_slice() {
-                consumed.mark(cid);
-                model.firewall_sessions.enabled = true;
-                let zone_name = format!("cbac-{iface_name}");
-                model
-                    .security_zones
-                    .entry(zone_name.clone())
-                    .or_insert_with(|| hier_config_ir::SecurityZone::new(&zone_name))
-                    .interfaces
-                    .insert(iface_name.clone());
-                let mut rule = hier_config_ir::ZonePolicyRule::new(
-                    format!("cbac-{cbac_name}-{dir}-{iface_name}"),
-                    AclAction::Permit,
-                )
-                .with_stateful(true);
-                if *dir == "out" {
-                    rule.dst_zones.insert(zone_name);
-                } else {
-                    rule.src_zones.insert(zone_name);
-                }
-                if let Some((protos, def_nodes)) = cbac_rules.get(*cbac_name) {
-                    for proto in protos {
-                        rule.applications.insert(proto.clone());
-                    }
-                    for &def_id in def_nodes {
-                        consumed.mark(def_id);
-                    }
-                }
-                model.zone_policies.push(std::sync::Arc::new(rule));
-            }
+fn emit_ios_cbac_groups(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    for grp in model.cbac_groups.values() {
+        for proto in &grp.protocols {
+            tree.add_child(
+                tree.root,
+                &format!("ip inspect name {} {proto}", grp.name),
+                true,
+                true,
+            )?;
         }
     }
+    Ok(())
 }

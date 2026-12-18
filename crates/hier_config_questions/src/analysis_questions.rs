@@ -4655,6 +4655,10 @@ mod tests {
                     icmp_type: None,
                     icmp_code: None,
                     log: false,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 }],
             },
         );

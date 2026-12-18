@@ -92,6 +92,8 @@ fn multihop_zone_firewall_and_nat_boundary_tracks_pre_and_post_nat_tuples() {
         interface: Some("eth0".into()),
         vrf: None,
         overload: false,
+        match_route_map: None,
+        reversible: false,
     });
     fw_edge.nat_rules.push(NatRule {
         name: "snat-dmz-egress".into(),
@@ -107,6 +109,8 @@ fn multihop_zone_firewall_and_nat_boundary_tracks_pre_and_post_nat_tuples() {
         interface: Some("eth1".into()),
         vrf: None,
         overload: false,
+        match_route_map: None,
+        reversible: false,
     });
     fw_edge.zone_policies.push(Arc::new(
         ZonePolicyRule::new("edge-allow-https-vip", AclAction::Permit)

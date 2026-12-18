@@ -11,7 +11,9 @@ use hier_config_ir::firewall::{
 };
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix};
 use hier_config_ir::residual::ConsumedNodes;
-use hier_config_ir::schema::{AclAction, NeutralConfig, StructureId, StructureKind};
+use hier_config_ir::schema::{
+    AclAction, IpAccessList, NeutralConfig, StructureId, StructureKind, StructureRef,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
@@ -1166,7 +1168,10 @@ fn emit_fortios_webfilter(tree: &mut Tree, model: &NeutralConfig) -> Result<(), 
 
 #[derive(Default)]
 struct IosInspectClass {
+    match_all: bool,
     protocols: BTreeSet<String>,
+    ipv4_acls: Vec<String>,
+    ipv6_acls: Vec<String>,
 }
 
 #[derive(Default)]
@@ -1201,8 +1206,8 @@ pub fn lower_ios_zbfw(tree: &Tree, model: &mut NeutralConfig, consumed: &mut Con
             consumed.mark(top_id);
         } else if let Some(iface_raw) = text.strip_prefix("interface ").map(str::trim) {
             lower_ios_interface_zone_members(tree, top_id, iface_raw, model, consumed);
-        } else if let Some(class_name) = parse_ios_inspect_class_header(text) {
-            let cls = lower_ios_inspect_class(tree, top_id, consumed);
+        } else if let Some((class_name, match_all)) = parse_ios_inspect_class_header(text) {
+            let cls = lower_ios_inspect_class(tree, top_id, match_all, consumed);
             inspect_classes.insert(class_name, cls);
         } else if let Some(pmap_name) = text.strip_prefix("policy-map type inspect ").map(str::trim)
             && !pmap_name.is_empty()
@@ -1253,22 +1258,32 @@ fn lower_ios_interface_zone_members(
 fn lower_ios_inspect_class(
     tree: &Tree,
     class_id: NodeId,
+    match_all: bool,
     consumed: &mut ConsumedNodes,
 ) -> IosInspectClass {
-    let mut cls = IosInspectClass::default();
+    let mut cls = IosInspectClass {
+        match_all,
+        ..IosInspectClass::default()
+    };
     let mut all_consumed = true;
     for child_id in tree.arena[class_id].children.iter() {
         let Some(child) = tree.get(child_id) else {
             continue;
         };
-        if let Some(proto) = child
-            .text
-            .trim()
-            .strip_prefix("match protocol ")
-            .map(str::trim)
+        let line = child.text.trim();
+        let ctoks: Vec<&str> = line.split_whitespace().collect();
+        if let Some(proto) = line.strip_prefix("match protocol ").map(str::trim)
             && !proto.is_empty()
         {
             cls.protocols.insert(proto.to_string());
+            consumed.mark(child_id);
+        } else if let ["match", "access-group", "name", acl] | ["match", "access-group", acl] =
+            ctoks.as_slice()
+        {
+            cls.ipv4_acls.push((*acl).to_string());
+            consumed.mark(child_id);
+        } else if let ["match", "ipv6", "access-group", acl] = ctoks.as_slice() {
+            cls.ipv6_acls.push((*acl).to_string());
             consumed.mark(child_id);
         } else {
             all_consumed = false;
@@ -1311,12 +1326,44 @@ fn lower_ios_zone_pair_children(
     svc_policy
 }
 
+fn populate_single_permit_acl_summary(rule: &mut ZonePolicyRule, acl: &IpAccessList) {
+    if acl.lines.len() != 1 {
+        return;
+    }
+    let ace = &acl.lines[0];
+    if ace.action != AclAction::Permit
+        || ace.src_object_group.is_some()
+        || ace.dst_object_group.is_some()
+        || ace.service_object_group.is_some()
+        || !ace.src_ports.is_empty()
+        || ace.tcp_flags.is_some()
+        || ace.icmp_type.is_some()
+        || ace.icmp_code.is_some()
+        || !ace.dscps.is_empty()
+        || ace.ttl.is_some()
+        || ace.tracked
+    {
+        return;
+    }
+    if let Some(sp) = ace.src_prefix {
+        rule.src_prefixes.push(IpPrefix::V4(sp));
+    }
+    if let Some(dp) = ace.dst_prefix {
+        rule.dst_prefixes.push(IpPrefix::V4(dp));
+    }
+    if ace.protocol != IpProtocol::Any {
+        rule.ip_protocols.push(ace.protocol);
+    }
+    rule.dst_ports.extend_from_slice(&ace.dst_ports);
+}
+
 fn synthesize_ios_zone_policies(
     zone_pairs: Vec<(String, String, String, Option<String>)>,
     inspect_policies: &BTreeMap<String, Vec<IosInspectPolicyEntry>>,
     inspect_classes: &BTreeMap<String, IosInspectClass>,
     model: &mut NeutralConfig,
 ) {
+    let mut attached_classes: BTreeSet<String> = BTreeSet::new();
     for (pair_name, src_zone, dst_zone, svc_policy) in zone_pairs {
         model
             .security_zones
@@ -1335,19 +1382,44 @@ fn synthesize_ios_zone_policies(
                 let Some(action) = entry.action else {
                     continue;
                 };
+                attached_classes.insert(entry.class_name.clone());
                 let rule_name = if entries.len() == 1 {
                     pair_name.clone()
                 } else {
                     format!("{pair_name}-{}", idx + 1)
                 };
-                let mut rule = ZonePolicyRule::new(rule_name, action)
+                let mut rule = ZonePolicyRule::new(rule_name.clone(), action)
                     .with_src_zone(&src_zone)
                     .with_dst_zone(&dst_zone)
                     .with_stateful(entry.stateful)
                     .with_log(entry.log);
                 if let Some(cls) = inspect_classes.get(&entry.class_name) {
+                    rule.match_all_selectors = cls.match_all;
                     for proto in &cls.protocols {
                         rule.applications.insert(proto.clone());
+                    }
+                    for acl_name in &cls.ipv4_acls {
+                        rule.match_ipv4_acls.push(acl_name.clone());
+                        model.structure_references.push(StructureRef {
+                            target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
+                            context: format!("zone_policy {rule_name}"),
+                            line_text: Some(format!("match access-group name {acl_name}")),
+                        });
+                    }
+                    for acl_name in &cls.ipv6_acls {
+                        rule.match_ipv6_acls.push(acl_name.clone());
+                        model.structure_references.push(StructureRef {
+                            target: StructureId::new(StructureKind::Ipv6Acl, acl_name),
+                            context: format!("zone_policy {rule_name}"),
+                            line_text: Some(format!("match ipv6 access-group {acl_name}")),
+                        });
+                    }
+                    if cls.protocols.is_empty()
+                        && cls.ipv4_acls.len() == 1
+                        && cls.ipv6_acls.is_empty()
+                        && let Some(acl) = model.ipv4_acls.get(&cls.ipv4_acls[0])
+                    {
+                        populate_single_permit_acl_summary(&mut rule, acl);
                     }
                 }
                 model.zone_policies.push(std::sync::Arc::new(rule));
@@ -1360,13 +1432,34 @@ fn synthesize_ios_zone_policies(
             model.zone_policies.push(std::sync::Arc::new(rule));
         }
     }
+
+    for (class_name, cls) in inspect_classes {
+        if attached_classes.contains(class_name) {
+            continue;
+        }
+        for acl_name in &cls.ipv4_acls {
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
+                context: format!("class-map type inspect {class_name}"),
+                line_text: Some(format!("match access-group name {acl_name}")),
+            });
+        }
+        for acl_name in &cls.ipv6_acls {
+            model.structure_references.push(StructureRef {
+                target: StructureId::new(StructureKind::Ipv6Acl, acl_name),
+                context: format!("class-map type inspect {class_name}"),
+                line_text: Some(format!("match ipv6 access-group {acl_name}")),
+            });
+        }
+    }
 }
 
-fn parse_ios_inspect_class_header(text: &str) -> Option<String> {
+fn parse_ios_inspect_class_header(text: &str) -> Option<(String, bool)> {
     let rest = text.strip_prefix("class-map type inspect ")?;
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     match tokens.as_slice() {
-        ["match-any" | "match-all", name] | [name] => Some((*name).to_string()),
+        ["match-all", name] | [name] => Some(((*name).to_string(), true)),
+        ["match-any", name] => Some(((*name).to_string(), false)),
         _ => None,
     }
 }
@@ -1491,13 +1584,37 @@ pub fn emit_ios_zbfw(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
         let class_name = format!("{}-class", rule.name);
         let pmap_name = format!("{}-pmap", rule.name);
 
-        if !rule.applications.is_empty() {
+        let has_class_selectors = !rule.applications.is_empty()
+            || !rule.match_ipv4_acls.is_empty()
+            || !rule.match_ipv6_acls.is_empty();
+        if has_class_selectors {
+            let mode = if rule.match_all_selectors {
+                "match-all"
+            } else {
+                "match-any"
+            };
             let cmap_id = tree.add_child(
                 tree.root,
-                &format!("class-map type inspect match-any {class_name}"),
+                &format!("class-map type inspect {mode} {class_name}"),
                 true,
                 true,
             )?;
+            for acl in &rule.match_ipv4_acls {
+                tree.add_child(
+                    cmap_id,
+                    &format!("match access-group name {acl}"),
+                    true,
+                    true,
+                )?;
+            }
+            for acl in &rule.match_ipv6_acls {
+                tree.add_child(
+                    cmap_id,
+                    &format!("match ipv6 access-group {acl}"),
+                    true,
+                    true,
+                )?;
+            }
             for app in &rule.applications {
                 tree.add_child(cmap_id, &format!("match protocol {app}"), true, true)?;
             }
@@ -1509,10 +1626,10 @@ pub fn emit_ios_zbfw(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
             true,
             true,
         )?;
-        let class_hdr = if rule.applications.is_empty() {
-            "class class-default".to_string()
-        } else {
+        let class_hdr = if has_class_selectors {
             format!("class type inspect {class_name}")
+        } else {
+            "class class-default".to_string()
         };
         let cls_id = tree.add_child(pmap_id, &class_hdr, true, true)?;
         let action_line = match (rule.action, rule.stateful, rule.log) {

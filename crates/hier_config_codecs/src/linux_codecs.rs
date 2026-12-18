@@ -2895,6 +2895,8 @@ fn push_static_nat_with_ports(
         interface,
         vrf: None,
         overload: false,
+        match_route_map: None,
+        reversible: false,
     });
 }
 
@@ -2918,6 +2920,8 @@ fn push_masquerade_nat(
         interface,
         vrf: None,
         overload: true,
+        match_route_map: None,
+        reversible: false,
     });
 }
 
@@ -2983,6 +2987,10 @@ fn push_firewall_acl_line(
         src_object_group: extra.src_object_group.clone(),
         dst_object_group: extra.dst_object_group.clone(),
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     });
     if let Some(iface_name) = in_iface {
         let iface = model
@@ -3050,6 +3058,10 @@ fn push_firewall_ipv6_acl_line(
         src_object_group: extra.src_object_group.clone(),
         dst_object_group: extra.dst_object_group.clone(),
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     });
     if let Some(iface_name) = in_iface {
         let iface = model

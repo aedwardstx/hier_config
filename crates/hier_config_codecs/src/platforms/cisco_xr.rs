@@ -16,8 +16,10 @@ use hier_config_ir::isis::{
     IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType, IsisProcess,
 };
 use hier_config_ir::primitives::{
-    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
+    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags, format_dscp_value,
+    parse_dscp_value,
 };
+use hier_config_ir::qos::{QosClassMap, QosClassMatchClause, QosClassMatchMode, QosMatchCriterion};
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::routing::{
     AsPathAccessList, AsPathAccessListEntry, BgpNeighbor, BgpOrigin, BgpPeerGroup, BgpProcess,
@@ -27,7 +29,7 @@ use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
     NeutralInterface, NeutralVrf, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction,
     RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
-    StructureRef,
+    StructureRef, UrpfMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -147,6 +149,7 @@ impl PlatformCodec for CiscoXrCodec {
         emit_xr_as_path_sets(&mut tree, &model.as_path_lists)?;
         emit_xr_community_sets(&mut tree, &model.community_lists)?;
         emit_xr_route_policies(&mut tree, &model.route_policies)?;
+        emit_xr_qos_class_maps(&mut tree, &model.qos_class_maps)?;
         emit_interfaces(&mut tree, &model.interfaces)?;
         emit_xr_isis_processes(&mut tree, &model.isis_processes, &model.interfaces)?;
         emit_xr_bgp_processes(&mut tree, &model.bgp_processes)?;
@@ -465,6 +468,8 @@ fn lower_xr_root_node(
         lower_xr_isis(tree, child_id, "", model, consumed);
     } else if let Some(rest) = text.strip_prefix("class-map ") {
         lower_xr_class_map(tree, child_id, rest.trim(), model, consumed);
+    } else if text == "end-class-map" {
+        consumed.mark(child_id);
     } else if let Some(rest) = text.strip_prefix("track ") {
         lower_xr_track(tree, child_id, rest.trim(), model, consumed);
     } else {
@@ -574,6 +579,9 @@ fn lower_interface_leaf(
     }
     if let Some(desc) = text.strip_prefix("description ") {
         iface.description = Some(desc.trim().to_string());
+        return true;
+    }
+    if lower_xr_urpf_line(text, iface) {
         return true;
     }
     if text == "shutdown" {
@@ -982,6 +990,10 @@ fn parse_ipv4_acl_line(line: &str) -> Option<AclLine> {
         src_object_group,
         dst_object_group,
         service_object_group,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     })
 }
 
@@ -1032,6 +1044,10 @@ fn parse_ipv6_acl_line(line: &str) -> Option<Ipv6AclLine> {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     })
 }
 
@@ -1224,6 +1240,7 @@ fn emit_interfaces(
             tree.add_child(node, &format!("ipv6 address {addr}"), false, false)?;
         }
         emit_interface_acls_and_pbr(tree, node, iface)?;
+        emit_xr_urpf_line(tree, node, iface)?;
         if !iface.enabled {
             tree.add_child(node, "shutdown", false, false)?;
         }
@@ -4064,6 +4081,78 @@ fn emit_xr_isis_processes(
     Ok(())
 }
 
+fn lower_xr_urpf_line(text: &str, iface: &mut NeutralInterface) -> bool {
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    match toks.as_slice() {
+        ["no", "ipv4" | "ipv6", "verify", "unicast", ..] => {
+            iface.urpf_mode = Some(UrpfMode::Disabled);
+            iface.urpf_allow_default = false;
+            true
+        }
+        [
+            "ipv4" | "ipv6",
+            "verify",
+            "unicast",
+            "source",
+            "reachable-via",
+            via @ ("rx" | "any"),
+            rest @ ..,
+        ] => {
+            if !rest.iter().all(|&t| t == "allow-default") {
+                return false;
+            }
+            iface.urpf_mode = Some(if *via == "rx" {
+                UrpfMode::Strict
+            } else {
+                UrpfMode::Loose
+            });
+            iface.urpf_allow_default = rest.contains(&"allow-default");
+            true
+        }
+        _ => false,
+    }
+}
+
+fn emit_xr_urpf_line(
+    tree: &mut Tree,
+    node: NodeId,
+    iface: &NeutralInterface,
+) -> Result<(), RenderError> {
+    let Some(mode) = iface.urpf_mode else {
+        return Ok(());
+    };
+    let af = if iface.ipv4_addresses.is_empty() && !iface.ipv6_addresses.is_empty() {
+        "ipv6"
+    } else {
+        "ipv4"
+    };
+    let allow_def = if iface.urpf_allow_default {
+        " allow-default"
+    } else {
+        ""
+    };
+    match mode {
+        UrpfMode::Strict => {
+            tree.add_child(
+                node,
+                &format!("{af} verify unicast source reachable-via rx{allow_def}"),
+                false,
+                false,
+            )?;
+        }
+        UrpfMode::Loose => {
+            tree.add_child(
+                node,
+                &format!("{af} verify unicast source reachable-via any{allow_def}"),
+                false,
+                false,
+            )?;
+        }
+        UrpfMode::Disabled => {}
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // IOS-XR class-map with negated match criteria (#1835)
 // ---------------------------------------------------------------------------
@@ -4073,49 +4162,236 @@ fn lower_xr_class_map(
     node_id: NodeId,
     header_rest: &str,
     model: &mut NeutralConfig,
-    _consumed: &mut ConsumedNodes,
+    consumed: &mut ConsumedNodes,
 ) {
     let toks: Vec<&str> = header_rest.split_whitespace().collect();
-    let class_name = match toks.as_slice() {
-        ["match-any" | "match-all", name]
-        | ["type", _, "match-any" | "match-all", name]
-        | [name] => *name,
+    let (class_type, match_mode, class_name) = match toks.as_slice() {
+        ["match-any", name] => (None, QosClassMatchMode::MatchAny, *name),
+        ["match-all", name] | [name] => (None, QosClassMatchMode::MatchAll, *name),
+        ["type", ctype, "match-any", name] => (
+            Some((*ctype).to_string()),
+            QosClassMatchMode::MatchAny,
+            *name,
+        ),
+        ["type", ctype, "match-all", name] | ["type", ctype, name] => (
+            Some((*ctype).to_string()),
+            QosClassMatchMode::MatchAll,
+            *name,
+        ),
         _ => return,
     };
 
-    // Record ACL structure references from `match [not] access-group` while leaving
-    // the entire unmodeled QoS `class-map` stanza in residual for lossless round-trip.
+    let mut clauses = Vec::new();
+    let mut pending_refs = Vec::new();
+    let mut child_ids = Vec::new();
+    let mut all_modeled = true;
+
     for cid in tree.arena[node_id].children.iter() {
         let Some(child) = tree.get(cid) else {
             continue;
         };
         let line = child.text.trim();
-        let Some(after_match) = line.strip_prefix("match ") else {
+        if line == "end-class-map" {
+            child_ids.push(cid);
             continue;
-        };
-        let inner = after_match
-            .strip_prefix("not ")
-            .unwrap_or(after_match)
-            .trim();
-        if let Some(acl_rest) = inner.strip_prefix("access-group ") {
-            let acl_toks: Vec<&str> = acl_rest.split_whitespace().collect();
-            match acl_toks.as_slice() {
-                ["ipv4", acl_name] | [acl_name] => {
-                    model.structure_references.push(StructureRef {
-                        target: StructureId::new(StructureKind::Ipv4Acl, *acl_name),
-                        context: format!("class-map {class_name}"),
-                        line_text: Some(line.to_string()),
-                    });
-                }
-                ["ipv6", acl_name] => {
-                    model.structure_references.push(StructureRef {
-                        target: StructureId::new(StructureKind::Ipv6Acl, *acl_name),
-                        context: format!("class-map {class_name}"),
-                        line_text: Some(line.to_string()),
-                    });
-                }
-                _ => {}
+        }
+        if let Some((clause, opt_ref)) = parse_xr_qos_match_clause(line, class_name) {
+            clauses.push(clause);
+            if let Some(r) = opt_ref {
+                pending_refs.push(r);
+            }
+            child_ids.push(cid);
+        } else {
+            all_modeled = false;
+            if let Some(opt_ref) = extract_xr_class_map_acl_ref_fallback(line, class_name) {
+                pending_refs.push(opt_ref);
             }
         }
     }
+
+    model.structure_references.extend(pending_refs);
+    if !all_modeled {
+        return;
+    }
+
+    let sid = StructureId::new(StructureKind::QosClassMap, class_name);
+    model.defined_structures.insert(sid.clone());
+    consumed.record_definition(sid, node_id);
+    consumed.mark(node_id);
+    for cid in child_ids {
+        consumed.mark(cid);
+    }
+    model.qos_class_maps.insert(
+        class_name.to_string(),
+        QosClassMap {
+            name: class_name.to_string(),
+            match_mode,
+            class_type,
+            clauses,
+        },
+    );
+}
+
+fn parse_nonempty_tokens<T>(rest: &str, f: impl Fn(&str) -> Option<T>) -> Option<Vec<T>> {
+    let vals: Option<Vec<T>> = rest.split_whitespace().map(f).collect();
+    vals.filter(|v| !v.is_empty())
+}
+
+fn parse_xr_qos_access_group(
+    acl_rest: &str,
+    class_name: &str,
+    negated: bool,
+    prefix_kw: &str,
+) -> Option<(QosClassMatchClause, Option<StructureRef>)> {
+    let acl_toks: Vec<&str> = acl_rest.split_whitespace().collect();
+    match acl_toks.as_slice() {
+        ["ipv4", acl_name] | [acl_name] => Some((
+            QosClassMatchClause {
+                negated,
+                criterion: QosMatchCriterion::Ipv4AccessGroup((*acl_name).to_string()),
+            },
+            Some(StructureRef {
+                target: StructureId::new(StructureKind::Ipv4Acl, *acl_name),
+                context: format!("class-map {class_name}"),
+                line_text: Some(format!("{prefix_kw} access-group ipv4 {acl_name}")),
+            }),
+        )),
+        ["ipv6", acl_name] => Some((
+            QosClassMatchClause {
+                negated,
+                criterion: QosMatchCriterion::Ipv6AccessGroup((*acl_name).to_string()),
+            },
+            Some(StructureRef {
+                target: StructureId::new(StructureKind::Ipv6Acl, *acl_name),
+                context: format!("class-map {class_name}"),
+                line_text: Some(format!("{prefix_kw} access-group ipv6 {acl_name}")),
+            }),
+        )),
+        _ => None,
+    }
+}
+
+fn parse_xr_qos_match_clause(
+    line: &str,
+    class_name: &str,
+) -> Option<(QosClassMatchClause, Option<StructureRef>)> {
+    let after_match = line.strip_prefix("match ")?.trim();
+    let (negated, inner) = if let Some(rest) = after_match.strip_prefix("not ") {
+        (true, rest.trim())
+    } else {
+        (false, after_match)
+    };
+    let prefix_kw = if negated { "match not" } else { "match" };
+
+    if let Some(acl_rest) = inner.strip_prefix("access-group ") {
+        return parse_xr_qos_access_group(acl_rest, class_name, negated, prefix_kw);
+    }
+    let criterion = if let Some(rest) = inner.strip_prefix("dscp ") {
+        QosMatchCriterion::Dscp(parse_nonempty_tokens(rest, parse_dscp_value)?)
+    } else if let Some(rest) = inner.strip_prefix("cos ") {
+        QosMatchCriterion::Cos(parse_nonempty_tokens(rest, |t| {
+            t.parse::<u8>().ok().filter(|&c| c <= 7)
+        })?)
+    } else if let Some(rest) = inner.strip_prefix("precedence ") {
+        QosMatchCriterion::Precedence(parse_nonempty_tokens(rest, parse_ip_precedence)?)
+    } else if let Some(rest) = inner.strip_prefix("qos-group ") {
+        QosMatchCriterion::QosGroup(parse_nonempty_tokens(rest, |t| t.parse::<u16>().ok())?)
+    } else {
+        let rest = inner.strip_prefix("protocol ")?;
+        QosMatchCriterion::Protocol(rest.trim().parse::<IpProtocol>().ok()?)
+    };
+    Some((QosClassMatchClause { negated, criterion }, None))
+}
+
+fn parse_ip_precedence(tok: &str) -> Option<u8> {
+    match tok.to_ascii_lowercase().as_str() {
+        "routine" => Some(0),
+        "priority" => Some(1),
+        "immediate" => Some(2),
+        "flash" => Some(3),
+        "flash-override" => Some(4),
+        "critical" => Some(5),
+        "internet" => Some(6),
+        "network" => Some(7),
+        other => other.parse::<u8>().ok().filter(|&v| v <= 7),
+    }
+}
+
+fn extract_xr_class_map_acl_ref_fallback(line: &str, class_name: &str) -> Option<StructureRef> {
+    let after_match = line.strip_prefix("match ")?;
+    let inner = after_match
+        .strip_prefix("not ")
+        .unwrap_or(after_match)
+        .trim();
+    let acl_rest = inner.strip_prefix("access-group ")?;
+    let acl_toks: Vec<&str> = acl_rest.split_whitespace().collect();
+    match acl_toks.as_slice() {
+        ["ipv4", acl_name] | [acl_name] => Some(StructureRef {
+            target: StructureId::new(StructureKind::Ipv4Acl, *acl_name),
+            context: format!("class-map {class_name}"),
+            line_text: Some(line.to_string()),
+        }),
+        ["ipv6", acl_name] => Some(StructureRef {
+            target: StructureId::new(StructureKind::Ipv6Acl, *acl_name),
+            context: format!("class-map {class_name}"),
+            line_text: Some(line.to_string()),
+        }),
+        _ => None,
+    }
+}
+
+fn emit_xr_qos_class_maps(
+    tree: &mut Tree,
+    class_maps: &BTreeMap<String, QosClassMap>,
+) -> Result<(), RenderError> {
+    for cm in class_maps.values() {
+        let mode = match cm.match_mode {
+            QosClassMatchMode::MatchAll => "match-all",
+            QosClassMatchMode::MatchAny => "match-any",
+        };
+        let header = match &cm.class_type {
+            Some(ct) => format!("class-map type {ct} {mode} {}", cm.name),
+            None => format!("class-map {mode} {}", cm.name),
+        };
+        let parent = tree.add_child(tree.root, &header, false, false)?;
+        for clause in &cm.clauses {
+            let prefix = if clause.negated { "match not" } else { "match" };
+            let line = match &clause.criterion {
+                QosMatchCriterion::Dscp(vals) => {
+                    let s = vals
+                        .iter()
+                        .map(|&v| format_dscp_value(v))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("{prefix} dscp {s}")
+                }
+                QosMatchCriterion::Cos(vals) => {
+                    let s = vals.iter().map(u8::to_string).collect::<Vec<_>>().join(" ");
+                    format!("{prefix} cos {s}")
+                }
+                QosMatchCriterion::Precedence(vals) => {
+                    let s = vals.iter().map(u8::to_string).collect::<Vec<_>>().join(" ");
+                    format!("{prefix} precedence {s}")
+                }
+                QosMatchCriterion::Ipv4AccessGroup(acl) => {
+                    format!("{prefix} access-group ipv4 {acl}")
+                }
+                QosMatchCriterion::Ipv6AccessGroup(acl) => {
+                    format!("{prefix} access-group ipv6 {acl}")
+                }
+                QosMatchCriterion::Protocol(proto) => format!("{prefix} protocol {proto}"),
+                QosMatchCriterion::QosGroup(vals) => {
+                    let s = vals
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("{prefix} qos-group {s}")
+                }
+            };
+            tree.add_child(parent, &line, false, false)?;
+        }
+        tree.add_child(parent, "end-class-map", false, false)?;
+    }
+    Ok(())
 }

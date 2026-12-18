@@ -2018,6 +2018,10 @@ fn build_pbr_route_acl_lines(
             src_object_group: None,
             dst_object_group: None,
             service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         });
         seq = seq.saturating_add(10);
     }
@@ -2037,6 +2041,10 @@ fn build_pbr_route_acl_lines(
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     });
     lines
 }
@@ -2103,6 +2111,10 @@ fn lower_aws_nat_gateways(
                         src_object_group: None,
                         dst_object_group: None,
                         service_object_group: None,
+                        dscps: Vec::new(),
+                        ttl: None,
+                        tracked: false,
+                        interface_match: None,
                     },
                     AclLine {
                         name: None,
@@ -2120,6 +2132,10 @@ fn lower_aws_nat_gateways(
                         src_object_group: None,
                         dst_object_group: None,
                         service_object_group: None,
+                        dscps: Vec::new(),
+                        ttl: None,
+                        tracked: false,
+                        interface_match: None,
                     },
                     AclLine {
                         name: None,
@@ -2137,6 +2153,10 @@ fn lower_aws_nat_gateways(
                         src_object_group: None,
                         dst_object_group: None,
                         service_object_group: None,
+                        dscps: Vec::new(),
+                        ttl: None,
+                        tracked: false,
+                        interface_match: None,
                     },
                 ],
             },
@@ -2256,6 +2276,8 @@ fn lower_aws_nat_gateways(
                     interface: Some(igw_id.clone()),
                     vrf: None,
                     overload: true,
+                    match_route_map: None,
+                    reversible: false,
                 });
             }
         }
@@ -2344,6 +2366,10 @@ fn lower_nacl_entry(entry: &AwsNetworkAclEntry) -> AclLine {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     }
 }
 
@@ -2385,6 +2411,10 @@ fn build_s3_endpoint_acl(name: String) -> IpAccessList {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             },
             AclLine {
                 name: None,
@@ -2402,6 +2432,10 @@ fn build_s3_endpoint_acl(name: String) -> IpAccessList {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             },
             AclLine {
                 name: None,
@@ -2419,6 +2453,10 @@ fn build_s3_endpoint_acl(name: String) -> IpAccessList {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             },
             AclLine {
                 name: None,
@@ -2436,6 +2474,10 @@ fn build_s3_endpoint_acl(name: String) -> IpAccessList {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             },
         ],
     }
@@ -2732,6 +2774,10 @@ fn lower_aws_nfw_rule(rule: &AwsNetworkFirewallRule) -> AclLine {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     }
 }
 
@@ -3165,6 +3211,10 @@ fn build_vgw_endpoint_acl(name: String, peer_endpoints: &[(Ipv4Addr, Ipv4Addr)])
             src_object_group: None,
             dst_object_group: None,
             service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         });
         seq = seq.saturating_add(10);
 
@@ -3185,6 +3235,10 @@ fn build_vgw_endpoint_acl(name: String, peer_endpoints: &[(Ipv4Addr, Ipv4Addr)])
             src_object_group: None,
             dst_object_group: None,
             service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         });
         seq = seq.saturating_add(10);
 
@@ -3205,6 +3259,10 @@ fn build_vgw_endpoint_acl(name: String, peer_endpoints: &[(Ipv4Addr, Ipv4Addr)])
             src_object_group: None,
             dst_object_group: None,
             service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         });
         seq = seq.saturating_add(10);
 
@@ -3225,6 +3283,10 @@ fn build_vgw_endpoint_acl(name: String, peer_endpoints: &[(Ipv4Addr, Ipv4Addr)])
             src_object_group: None,
             dst_object_group: None,
             service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         });
         seq = seq.saturating_add(10);
 
@@ -3245,6 +3307,10 @@ fn build_vgw_endpoint_acl(name: String, peer_endpoints: &[(Ipv4Addr, Ipv4Addr)])
             src_object_group: None,
             dst_object_group: None,
             service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         });
         seq = seq.saturating_add(10);
 
@@ -3265,6 +3331,10 @@ fn build_vgw_endpoint_acl(name: String, peer_endpoints: &[(Ipv4Addr, Ipv4Addr)])
             src_object_group: None,
             dst_object_group: None,
             service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         });
         seq = seq.saturating_add(10);
 
@@ -3284,6 +3354,10 @@ fn build_vgw_endpoint_acl(name: String, peer_endpoints: &[(Ipv4Addr, Ipv4Addr)])
             src_object_group: None,
             dst_object_group: None,
             service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         });
         seq = seq.saturating_add(10);
     }
@@ -3305,6 +3379,10 @@ fn build_vgw_endpoint_acl(name: String, peer_endpoints: &[(Ipv4Addr, Ipv4Addr)])
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     });
 
     IpAccessList { name, lines }
@@ -3614,6 +3692,10 @@ fn lower_aws_client_vpn_endpoints(
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             });
             ret_lines.push(AclLine {
                 name: None,
@@ -3631,6 +3713,10 @@ fn lower_aws_client_vpn_endpoints(
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             });
             seq = seq.saturating_add(10);
         }
@@ -3651,6 +3737,10 @@ fn lower_aws_client_vpn_endpoints(
             src_object_group: None,
             dst_object_group: None,
             service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         };
         out_lines.push(deny_any.clone());
         ret_lines.push(deny_any);
@@ -3886,6 +3976,10 @@ fn synthesize_eni_sg_acls(
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 });
                 in_seq = in_seq.saturating_add(10);
             }
@@ -3911,6 +4005,10 @@ fn synthesize_eni_sg_acls(
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 });
                 out_seq = out_seq.saturating_add(10);
             }
@@ -3942,6 +4040,10 @@ fn synthesize_eni_sg_acls(
                         src_object_group: None,
                         dst_object_group: None,
                         service_object_group: None,
+                        dscps: Vec::new(),
+                        ttl: None,
+                        tracked: false,
+                        interface_match: None,
                     });
                     in_seq = in_seq.saturating_add(10);
                 }
@@ -3962,6 +4064,10 @@ fn synthesize_eni_sg_acls(
                         src_object_group: None,
                         dst_object_group: None,
                         service_object_group: None,
+                        dscps: Vec::new(),
+                        ttl: None,
+                        tracked: false,
+                        interface_match: None,
                     });
                     in_seq = in_seq.saturating_add(10);
                 }
@@ -3982,6 +4088,10 @@ fn synthesize_eni_sg_acls(
                         src_object_group: None,
                         dst_object_group: None,
                         service_object_group: None,
+                        dscps: Vec::new(),
+                        ttl: None,
+                        tracked: false,
+                        interface_match: None,
                     });
                     in_seq = in_seq.saturating_add(10);
                 }
@@ -4009,6 +4119,10 @@ fn synthesize_eni_sg_acls(
                         src_object_group: None,
                         dst_object_group: None,
                         service_object_group: None,
+                        dscps: Vec::new(),
+                        ttl: None,
+                        tracked: false,
+                        interface_match: None,
                     });
                     out_seq = out_seq.saturating_add(10);
                 }
@@ -4029,6 +4143,10 @@ fn synthesize_eni_sg_acls(
                         src_object_group: None,
                         dst_object_group: None,
                         service_object_group: None,
+                        dscps: Vec::new(),
+                        ttl: None,
+                        tracked: false,
+                        interface_match: None,
                     });
                     out_seq = out_seq.saturating_add(10);
                 }
@@ -4049,6 +4167,10 @@ fn synthesize_eni_sg_acls(
                         src_object_group: None,
                         dst_object_group: None,
                         service_object_group: None,
+                        dscps: Vec::new(),
+                        ttl: None,
+                        tracked: false,
+                        interface_match: None,
                     });
                     out_seq = out_seq.saturating_add(10);
                 }
@@ -4073,6 +4195,10 @@ fn synthesize_eni_sg_acls(
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     });
     out_lines.push(AclLine {
         name: None,
@@ -4090,6 +4216,10 @@ fn synthesize_eni_sg_acls(
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     });
 
     Some((

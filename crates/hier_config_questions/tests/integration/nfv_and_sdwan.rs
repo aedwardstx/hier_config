@@ -67,6 +67,10 @@ fn assert_traffic_traverses_nfv_verifies_network_a_to_z_inline_inspection() {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             }],
         },
     );

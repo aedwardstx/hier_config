@@ -121,6 +121,16 @@ pub struct ZonePolicyRule {
     /// Whether matches on this rule are logged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub log: bool,
+    /// Ordered IPv4 ACL names attached to this rule (e.g. IOS ZBFW `match access-group [name] <acl>`, #1260).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_ipv4_acls: Vec<String>,
+    /// Ordered IPv6 ACL names attached to this rule (`match ipv6 access-group <acl>`, #1260).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_ipv6_acls: Vec<String>,
+    /// When `true` (`class-map type inspect match-all`), requires both protocol/application
+    /// selectors AND attached ACL selectors to permit the packet (#1260).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub match_all_selectors: bool,
 }
 
 impl ZonePolicyRule {
@@ -146,6 +156,9 @@ impl ZonePolicyRule {
             enabled: true,
             stateful: true,
             log: false,
+            match_ipv4_acls: Vec::new(),
+            match_ipv6_acls: Vec::new(),
+            match_all_selectors: false,
         }
     }
 
@@ -265,6 +278,27 @@ impl ZonePolicyRule {
     #[must_use]
     pub const fn with_log(mut self, log: bool) -> Self {
         self.log = log;
+        self
+    }
+
+    /// Attaches an IPv4 ACL name (`match access-group [name] <acl>`) to this rule (#1260).
+    #[must_use]
+    pub fn with_match_ipv4_acl(mut self, acl: impl Into<String>) -> Self {
+        self.match_ipv4_acls.push(acl.into());
+        self
+    }
+
+    /// Attaches an IPv6 ACL name (`match ipv6 access-group <acl>`) to this rule (#1260).
+    #[must_use]
+    pub fn with_match_ipv6_acl(mut self, acl: impl Into<String>) -> Self {
+        self.match_ipv6_acls.push(acl.into());
+        self
+    }
+
+    /// Sets `match-all` vs `match-any` selector conjunction on this rule (#1260).
+    #[must_use]
+    pub const fn with_match_all_selectors(mut self, match_all: bool) -> Self {
+        self.match_all_selectors = match_all;
         self
     }
 
@@ -492,23 +526,73 @@ impl FirewallSessionConfig {
     }
 }
 
+/// Cisco IOS / IOS-XE Context-Based Access Control (`ip inspect name <NAME> <proto>`)
+/// stateful inspection rule-set (#1296).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CbacInspectGroup {
+    /// Canonical inspection rule-set name (`ip inspect name <name> <proto>`).
+    pub name: String,
+    /// Lowercase protocol/application names inspected by this group (`tcp`, `udp`, `icmp`, `http`, `https`, etc.).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub protocols: BTreeSet<String>,
+}
+
+impl CbacInspectGroup {
+    /// Creates an empty [`CbacInspectGroup`] with the given name.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            protocols: BTreeSet::new(),
+        }
+    }
+
+    /// Inserts an inspected protocol/application token into this group.
+    #[must_use]
+    pub fn with_protocol(mut self, proto: impl Into<String>) -> Self {
+        self.protocols.insert(proto.into().to_ascii_lowercase());
+        self
+    }
+
+    /// Evaluates whether a packet (`ip_protocol`, `src_port`, `dst_port`) matches
+    /// at least one protocol/application configured in this CBAC inspection group.
+    #[must_use]
+    pub fn matches_packet(&self, ip_protocol: u8, src_port: u16, dst_port: u16) -> bool {
+        self.protocols.iter().any(|proto| match proto.as_str() {
+            "ip" | "any" => true,
+            "tcp" => ip_protocol == 6,
+            "udp" => ip_protocol == 17,
+            "icmp" => ip_protocol == 1 || ip_protocol == 58,
+            other => resolve_firewall_application(other).is_some_and(|(p, range)| {
+                p.to_number().is_none_or(|n| n == ip_protocol)
+                    && range.is_none_or(|r| r.contains(dst_port) || r.contains(src_port))
+            }),
+        })
+    }
+}
+
 /// Junos stateless firewall filter `from interface` / `from interface-group` match
 /// conditions for an ACL term (#6186).
 ///
 /// Empty `interfaces` and `interface_groups` selectors act as wildcards for their
 /// respective dimension. Interface patterns support exact names and Junos `*` / `?`
 /// glob wildcards (e.g. `ge-0/0/*`, `xe-*`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FilterInterfaceMatch {
     /// Exact interface names or glob patterns (`from interface <name-or-pattern>`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub interfaces: BTreeSet<String>,
-    /// Included Junos `family inet filter group` IDs (`from interface-group <0..255>`).
+    /// Included Junos `family inet filter group` numeric IDs (`from interface-group <0..255>`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub interface_groups: BTreeSet<u8>,
-    /// Excluded Junos `family inet filter group` IDs (`from interface-group-except <0..255>`).
+    /// Excluded Junos `family inet filter group` numeric IDs (`from interface-group-except <0..255>`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub interface_group_except: BTreeSet<u8>,
+    /// Included named or numeric `filter group` tokens (`from interface-group <group>`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub named_interface_groups: BTreeSet<String>,
+    /// Excluded named or numeric `filter group` tokens (`from interface-group-except <group>`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub named_interface_group_except: BTreeSet<String>,
 }
 
 impl FilterInterfaceMatch {
@@ -539,18 +623,56 @@ impl FilterInterfaceMatch {
         self
     }
 
+    /// Adds a named or numeric interface-group token (`from interface-group <token>`).
+    #[must_use]
+    pub fn with_group_token(mut self, token: impl Into<String>) -> Self {
+        let s = token.into();
+        if let Ok(id) = s.parse::<u8>() {
+            self.interface_groups.insert(id);
+        } else {
+            self.named_interface_groups.insert(s);
+        }
+        self
+    }
+
+    /// Adds an excluded named or numeric interface-group token (`from interface-group-except <token>`).
+    #[must_use]
+    pub fn with_group_except_token(mut self, token: impl Into<String>) -> Self {
+        let s = token.into();
+        if let Ok(id) = s.parse::<u8>() {
+            self.interface_group_except.insert(id);
+        } else {
+            self.named_interface_group_except.insert(s);
+        }
+        self
+    }
+
     /// Returns `true` if this selector has no interface or interface-group constraints.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.interfaces.is_empty()
             && self.interface_groups.is_empty()
             && self.interface_group_except.is_empty()
+            && self.named_interface_groups.is_empty()
+            && self.named_interface_group_except.is_empty()
     }
 
     /// Evaluates whether `iface` (belonging to `iface_groups`, if any) satisfies this
     /// Junos `from interface` / `from interface-group` selector.
     #[must_use]
     pub fn matches(&self, iface: &str, iface_groups: Option<&BTreeSet<u8>>) -> bool {
+        self.matches_with_filter_group(iface, None, iface_groups)
+    }
+
+    /// Evaluates whether `iface` (with optional `NeutralInterface.filter_group` and/or
+    /// explicit `iface_groups` numeric set) satisfies this selector (#6186).
+    #[must_use]
+    pub fn matches_with_filter_group(
+        &self,
+        iface: &str,
+        filter_group: Option<&str>,
+        iface_groups: Option<&BTreeSet<u8>>,
+    ) -> bool {
         if !self.interfaces.is_empty() {
             let iface_lower = iface.to_ascii_lowercase();
             let iface_ok = self.interfaces.iter().any(|pat| {
@@ -565,20 +687,44 @@ impl FilterInterfaceMatch {
                 return false;
             }
         }
-        if !self.interface_groups.is_empty() {
-            let group_ok = iface_groups
-                .is_some_and(|groups| groups.iter().any(|g| self.interface_groups.contains(g)));
-            if !group_ok {
+
+        let parsed_fg_u8 = filter_group.and_then(|fg| fg.parse::<u8>().ok());
+        if !self.interface_groups.is_empty() || !self.named_interface_groups.is_empty() {
+            let num_ok = iface_groups
+                .is_some_and(|groups| groups.iter().any(|g| self.interface_groups.contains(g)))
+                || parsed_fg_u8.is_some_and(|g| self.interface_groups.contains(&g));
+            let name_ok = filter_group.is_some_and(|fg| {
+                self.named_interface_groups
+                    .iter()
+                    .any(|cand| cand.eq_ignore_ascii_case(fg))
+            }) || iface_groups.is_some_and(|groups| {
+                groups
+                    .iter()
+                    .any(|g| self.named_interface_groups.contains(&g.to_string()))
+            });
+            if !num_ok && !name_ok {
                 return false;
             }
         }
-        if !self.interface_group_except.is_empty() {
-            let excluded = iface_groups.is_some_and(|groups| {
+
+        if !self.interface_group_except.is_empty() || !self.named_interface_group_except.is_empty()
+        {
+            let num_excl = iface_groups.is_some_and(|groups| {
                 groups
                     .iter()
                     .any(|g| self.interface_group_except.contains(g))
+            }) || parsed_fg_u8
+                .is_some_and(|g| self.interface_group_except.contains(&g));
+            let name_excl = filter_group.is_some_and(|fg| {
+                self.named_interface_group_except
+                    .iter()
+                    .any(|cand| cand.eq_ignore_ascii_case(fg))
+            }) || iface_groups.is_some_and(|groups| {
+                groups
+                    .iter()
+                    .any(|g| self.named_interface_group_except.contains(&g.to_string()))
             });
-            if excluded {
+            if num_excl || name_excl {
                 return false;
             }
         }

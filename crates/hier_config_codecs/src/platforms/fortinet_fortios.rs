@@ -1966,6 +1966,8 @@ fn lower_firewall_vip(
                 interface: entry.extintf,
                 vrf: vdom.map(str::to_string),
                 overload: entry.portforward,
+                match_route_map: None,
+                reversible: false,
             });
 
             if entry.portforward {
@@ -2077,6 +2079,8 @@ fn lower_firewall_ippool(
                 interface: None,
                 vrf: vdom.map(str::to_string),
                 overload,
+                match_route_map: None,
+                reversible: false,
             });
             for id in matched_ids {
                 consumed.mark(id);
@@ -4482,6 +4486,8 @@ fn lower_firewall_central_snat(
                 interface: dst_intf,
                 vrf: vdom.map(str::to_string),
                 overload: true,
+                match_route_map: None,
+                reversible: false,
             });
         }
     }

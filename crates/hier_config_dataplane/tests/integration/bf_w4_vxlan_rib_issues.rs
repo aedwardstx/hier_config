@@ -200,6 +200,10 @@ fn test_vxlan_9190_underlay_blocked_by_udp_4789_acl() {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             },
             AclLine {
                 name: None,
@@ -217,6 +221,10 @@ fn test_vxlan_9190_underlay_blocked_by_udp_4789_acl() {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             },
         ],
     };

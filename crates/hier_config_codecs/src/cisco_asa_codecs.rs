@@ -1050,6 +1050,10 @@ fn parse_asa_acl_line(
             src_object_group: src_og.clone(),
             dst_object_group: dst_og.clone(),
             service_object_group: spec.service_group,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         });
     }
     model
@@ -1532,6 +1536,8 @@ fn materialize_asa_nat_section(
             interface: resolve_asa_iface(&entry.dst_if, nameif_to_iface),
             vrf: None,
             overload: entry.src_overload,
+            match_route_map: None,
+            reversible: false,
         });
 
         // ASA Static Object Auto-NAT is bidirectional: when port-forwarding (`service`)
@@ -1560,6 +1566,8 @@ fn materialize_asa_nat_section(
                 interface: dst_iface_name,
                 vrf: None,
                 overload: false,
+                match_route_map: None,
+                reversible: false,
             });
         }
 
@@ -1580,6 +1588,8 @@ fn materialize_asa_nat_section(
                 interface: resolve_asa_iface(&entry.src_if, nameif_to_iface),
                 vrf: None,
                 overload: false,
+                match_route_map: None,
+                reversible: false,
             });
         }
     }

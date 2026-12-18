@@ -1677,6 +1677,10 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 },
                 AclLine {
                     name: None,
@@ -1694,6 +1698,10 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 },
             ],
         };

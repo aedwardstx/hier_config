@@ -349,16 +349,21 @@ interface GigabitEthernet0/0
     let ir = lower_raw(Platform::CiscoIos, cfg);
     assert!(ir.residual.is_empty(), "expected zero residual for #1296");
     assert!(ir.model.firewall_sessions.enabled);
-    let rule = ir
+    let grp = ir
         .model
-        .zone_policies
-        .iter()
-        .find(|r| r.name == "cbac-CBAC_FW-out-GigabitEthernet0/0")
-        .expect("CBAC stateful rule synthesized");
-    assert!(rule.stateful);
-    assert!(rule.applications.contains("tcp"));
-    assert!(rule.applications.contains("udp"));
-    assert!(rule.applications.contains("icmp"));
+        .cbac_groups
+        .get("CBAC_FW")
+        .expect("CBAC group lowered");
+    assert!(grp.protocols.contains("tcp"));
+    assert!(grp.protocols.contains("udp"));
+    assert!(grp.protocols.contains("icmp"));
+    assert_eq!(
+        ir.model.interfaces["GigabitEthernet0/0"]
+            .cbac_out
+            .as_deref(),
+        Some("CBAC_FW")
+    );
+    assert_strict_roundtrip(Platform::CiscoIos, &ir);
 }
 
 // ---------------------------------------------------------------------------

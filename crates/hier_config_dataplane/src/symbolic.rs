@@ -18,16 +18,17 @@ use rustc_hash::FxHashMap;
 
 use crate::Dataplane;
 use crate::acl::{
-    CompiledAcl, compile_acl_to_bdds, compile_acl_to_bdds_for_interface, compile_ipv6_acl_to_bdds,
-    compile_ipv6_acl_to_bdds_for_interface, encode_ipv4_acl_line, encode_ipv6_acl_line,
+    CompiledAcl, compile_acl_to_bdds, compile_acl_to_bdds_with_config_for_interface,
+    compile_ipv6_acl_to_bdds, compile_ipv6_acl_to_bdds_with_config_for_interface,
+    encode_ipv4_acl_line, encode_ipv6_acl_line,
 };
 use crate::bdd::{BddArena, BddId, BddLimitError};
 use crate::fib::{FibAction, RelativeVrfFib, VrfFib};
-use crate::firewall::{ZonePolicyBddCache, ZonePolicyIndex};
+use crate::firewall::{ZonePolicyBddCache, ZonePolicyIndex, resolve_local_accept_zone};
 use crate::header_space::{
     Flow, HEADER_VAR_COUNT, HeaderSpace, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
-    VAR_DST_IP_BASE, VAR_DST_PORT_BASE, VAR_IP_PROTOCOL_BASE, VAR_IP_VERSION, VAR_SRC_IP_BASE,
-    VAR_SRC_PORT_BASE,
+    VAR_DSCP_BASE, VAR_DST_IP_BASE, VAR_DST_PORT_BASE, VAR_IP_PROTOCOL_BASE, VAR_IP_VERSION,
+    VAR_SRC_IP_BASE, VAR_SRC_PORT_BASE,
 };
 use crate::load_balancer::{partition_symbolic_lb, symbolic_lb_pullback};
 use crate::nat_pbr::{
@@ -37,13 +38,14 @@ use crate::nat_pbr::{
 };
 use crate::nfv_sdwan::apply_symbolic_inline_nfv_chain;
 use crate::traceroute::{
-    FlowDisposition, MAX_TRACEROUTE_HOPS, StartLocation, UrpfConfig, UrpfMode, urpf_actions_pass,
+    FlowDisposition, MAX_TRACEROUTE_HOPS, StartLocation, StaticArpResolution, UrpfConfig, UrpfMode,
+    local_proxy_arp_edges, resolve_effective_urpf, resolve_static_arp_target, urpf_actions_pass,
 };
 
 type VisitKey = (String, String, Option<String>);
 type VrfKey = (String, String);
 type AclCacheKey = (String, String, String, bool, bool);
-type UrpfCacheKey = (String, String, String, UrpfMode);
+type UrpfCacheKey = (String, String, String, UrpfMode, bool);
 type FibPartition = Arc<(Vec<(FibAction, BddId)>, BddId)>;
 
 const CONSTRAINED_LINEAR_THRESHOLD: usize = 128;
@@ -734,13 +736,16 @@ pub fn is_singleton_flow(arena: &BddArena, bdd: BddId) -> bool {
         return false;
     };
 
-    // Active header vars: IPv6 uses all 321 vars (1 version + 320 fields);
-    // IPv4 uses 129 vars (1 version + 32 dst + 8 proto + 16 dport + 32 src + 16 sport + 8 itype + 8 icode + 8 flags).
-    let expected_remaining: u16 = if is_v6 { HEADER_VAR_COUNT - 1 } else { 128 };
+    // Core header vars live in `0..VAR_DSCP_BASE` (321 vars):
+    // IPv6 uses 320 core field vars (`1..321`); IPv4 uses 128 core field vars.
+    let expected_core: u16 = if is_v6 { VAR_DSCP_BASE - 1 } else { 128 };
     let mut fixed = 0u16;
     while let Some((var, low, high)) = arena.node(curr) {
         if var >= HEADER_VAR_COUNT {
             return false;
+        }
+        if var >= VAR_DSCP_BASE {
+            return arena.is_sat(curr) && fixed == expected_core;
         }
         if !is_v6 && !is_ipv4_active_header_var(var) {
             return false;
@@ -755,14 +760,14 @@ pub fn is_singleton_flow(arena: &BddArena, bdd: BddId) -> bool {
             return false;
         }
     }
-    curr.is_true() && fixed == expected_remaining
+    curr.is_true() && fixed == expected_core
 }
 
 const fn is_ipv4_active_header_var(var: u16) -> bool {
     let in_dst_v4 = var >= VAR_DST_IP_BASE && var < VAR_DST_IP_BASE + 32;
     let in_proto_dport = var >= VAR_IP_PROTOCOL_BASE && var < VAR_SRC_IP_BASE;
     let in_src_v4 = var >= VAR_SRC_IP_BASE && var < VAR_SRC_IP_BASE + 32;
-    let in_tail = var >= VAR_SRC_PORT_BASE && var < HEADER_VAR_COUNT;
+    let in_tail = var >= VAR_SRC_PORT_BASE && var < VAR_DSCP_BASE;
     in_dst_v4 || in_proto_dport || in_src_v4 || in_tail
 }
 
@@ -1106,10 +1111,8 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         flows: BddId,
         caches: &mut SymbolicCaches,
     ) -> Result<(BddId, BddId), BddLimitError> {
-        let Some(urpf) = self.urpf else {
-            return Ok((flows, BddId::FALSE));
-        };
-        let mode = urpf.mode_for(node, ingress_iface);
+        let (mode, allow_default) =
+            resolve_effective_urpf(self.dataplane, self.urpf, node, ingress_iface);
         if mode == UrpfMode::Disabled {
             return Ok((flows, BddId::FALSE));
         }
@@ -1118,6 +1121,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             vrf.to_string(),
             ingress_iface.to_string(),
             mode,
+            allow_default,
         );
         let permit_bdd = if let Some(&cached) = caches.urpf_permits.get(&cache_key) {
             cached
@@ -1128,6 +1132,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     fib,
                     ingress_iface,
                     mode,
+                    allow_default,
                     caches.ipv4_only,
                     caches.ipv6_only,
                 )?
@@ -1398,6 +1403,15 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     && d.model.zone_policies.is_empty()
                     && d.model.nat_rules.is_empty()
                     && d.model.virtual_servers.is_empty()
+                    && d.model.interfaces.values().all(|i| !i.local_proxy_arp)
+                    && d.model
+                        .ipv4_acls
+                        .values()
+                        .all(|a| a.lines.iter().all(|l| l.interface_match.is_none()))
+                    && d.model
+                        .ipv6_acls
+                        .values()
+                        .all(|a| a.lines.iter().all(|l| l.interface_match.is_none()))
             });
 
         if memo_eligible {
@@ -2120,6 +2134,8 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 let step_res = self.symbolic_deliver_to_subnet_inner(
                     arena,
                     node,
+                    vrf,
+                    ingress_iface,
                     iface,
                     is_transit,
                     m.transformed(),
@@ -2134,19 +2150,43 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 pullback_nat_result(arena, &m, &sub_result, result)?;
             }
             return self.symbolic_deliver_to_subnet_inner(
-                arena, node, iface, is_transit, unmatched, is_v6, depth, visited, caches, result,
+                arena,
+                node,
+                vrf,
+                ingress_iface,
+                iface,
+                is_transit,
+                unmatched,
+                is_v6,
+                depth,
+                visited,
+                caches,
+                result,
             );
         }
         self.symbolic_deliver_to_subnet_inner(
-            arena, node, iface, is_transit, flows, is_v6, depth, visited, caches, result,
+            arena,
+            node,
+            vrf,
+            ingress_iface,
+            iface,
+            is_transit,
+            flows,
+            is_v6,
+            depth,
+            visited,
+            caches,
+            result,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn symbolic_deliver_to_subnet_inner(
         &self,
         arena: &mut BddArena,
         node: &str,
+        vrf: &str,
+        ingress_iface: Option<&str>,
         iface: &str,
         is_transit: bool,
         flows: BddId,
@@ -2206,10 +2246,30 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 }
             }
 
-            let arp_failed = arena.diff(egress_ok, any_peer_dst)?;
+            let mut arp_failed = arena.diff(egress_ok, any_peer_dst)?;
             if arp_failed.is_false() {
                 return Ok(());
             }
+
+            arp_failed = self.apply_symbolic_static_and_proxy_arp(
+                arena,
+                node,
+                vrf,
+                ingress_iface,
+                iface,
+                arp_failed,
+                is_v6,
+                dst_v4_bound,
+                dst_v6_bound,
+                depth,
+                visited,
+                caches,
+                result,
+            )?;
+            if arp_failed.is_false() {
+                return Ok(());
+            }
+
             if let Some(is_owned) =
                 exact_host_owned_check(arena, arp_failed, is_v6, caches, self.dataplane)
             {
@@ -2294,6 +2354,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 let step_res = self.symbolic_forward_inner(
                     arena,
                     node,
+                    vrf,
                     egress_iface,
                     is_transit,
                     arp_ip,
@@ -2311,6 +2372,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             return self.symbolic_forward_inner(
                 arena,
                 node,
+                vrf,
                 egress_iface,
                 is_transit,
                 arp_ip,
@@ -2325,6 +2387,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         self.symbolic_forward_inner(
             arena,
             node,
+            vrf,
             egress_iface,
             is_transit,
             arp_ip,
@@ -2342,6 +2405,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         &self,
         arena: &mut BddArena,
         node: &str,
+        vrf: &str,
         egress_iface: &str,
         is_transit: bool,
         arp_ip: Option<IpAddr>,
@@ -2389,12 +2453,17 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     .filter(|edge| edge.ip2 == target_ip)
                     .collect();
                 if matching.is_empty() {
-                    return self.record_terminal(
+                    return self.finish_forward_missing_l3_peer(
                         arena,
+                        node,
+                        vrf,
+                        egress_iface,
+                        target_ip,
+                        egress_ok,
+                        depth,
+                        visited,
                         caches,
                         result,
-                        FlowDisposition::NeighborUnreachable,
-                        egress_ok,
                     );
                 }
                 for peer in matching {
@@ -2510,6 +2579,18 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         if self.ignore_filters {
             return self.record_terminal(arena, caches, result, FlowDisposition::Accepted, flows);
         }
+        let (flows, zone_denied) =
+            self.apply_accept_zone_policy(arena, node, vrf, ingress_iface, flows, is_v6, caches)?;
+        self.record_terminal(
+            arena,
+            caches,
+            result,
+            FlowDisposition::DeniedIn,
+            zone_denied,
+        )?;
+        if flows.is_false() {
+            return Ok(());
+        }
         let protect_re_iface = self.dataplane.snapshot().device(node).and_then(|device| {
             device
                 .model
@@ -2544,6 +2625,305 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             );
         }
         self.record_terminal(arena, caches, result, FlowDisposition::Accepted, flows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_symbolic_static_and_proxy_arp(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        vrf: &str,
+        ingress_iface: Option<&str>,
+        iface: &str,
+        mut arp_failed: BddId,
+        is_v6: bool,
+        dst_v4_bound: Option<HsIpv4Prefix>,
+        dst_v6_bound: Option<HsIpv6Prefix>,
+        depth: usize,
+        visited: &mut Vec<VisitKey>,
+        caches: &mut SymbolicCaches,
+        result: &mut ReachabilityResult,
+    ) -> Result<BddId, BddLimitError> {
+        arp_failed = self.apply_symbolic_static_arp_entries(
+            arena,
+            node,
+            vrf,
+            iface,
+            arp_failed,
+            is_v6,
+            dst_v4_bound,
+            dst_v6_bound,
+            depth,
+            visited,
+            caches,
+            result,
+        )?;
+        if arp_failed.is_false() {
+            return Ok(arp_failed);
+        }
+        let proxy_edges = local_proxy_arp_edges(self.dataplane, node, iface, ingress_iface, is_v6);
+        if proxy_edges.is_empty() {
+            return Ok(arp_failed);
+        }
+        let mut proxy_covered = BddId::FALSE;
+        for (edge, peer_if) in proxy_edges {
+            let mut subnet_bdd = encode_peer_interface_subnets(arena, caches, peer_if, is_v6)?;
+            let self_dst = caches.dst_host(arena, edge.ip1)?;
+            subnet_bdd = arena.diff(subnet_bdd, self_dst)?;
+            let to_proxy = arena.and(arp_failed, subnet_bdd)?;
+            if !to_proxy.is_false() {
+                proxy_covered = arena.or(proxy_covered, subnet_bdd)?;
+                self.propagate_across_edge(arena, edge, to_proxy, depth, visited, caches, result)?;
+            }
+        }
+        arena.diff(arp_failed, proxy_covered)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_symbolic_static_arp_entries(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        vrf: &str,
+        iface: &str,
+        mut arp_failed: BddId,
+        is_v6: bool,
+        dst_v4_bound: Option<HsIpv4Prefix>,
+        dst_v6_bound: Option<HsIpv6Prefix>,
+        depth: usize,
+        visited: &mut Vec<VisitKey>,
+        caches: &mut SymbolicCaches,
+        result: &mut ReachabilityResult,
+    ) -> Result<BddId, BddLimitError> {
+        let Some(iface_cfg) = self
+            .dataplane
+            .snapshot()
+            .device(node)
+            .and_then(|d| d.model.interfaces.get(iface))
+        else {
+            return Ok(arp_failed);
+        };
+        let static_ips: Vec<IpAddr> = iface_cfg
+            .static_arp_entries
+            .iter()
+            .filter(|e| e.ip.is_ipv6() == is_v6)
+            .map(|e| e.ip)
+            .collect();
+        for target_ip in static_ips {
+            if !peer_ip_in_dst_bound(target_ip, dst_v4_bound, dst_v6_bound) {
+                continue;
+            }
+            let host_bdd = caches.dst_host(arena, target_ip)?;
+            let matched = arena.and(arp_failed, host_bdd)?;
+            if matched.is_false() {
+                continue;
+            }
+            if let Some(arp_res) = resolve_static_arp_target(self.dataplane, node, iface, target_ip)
+            {
+                arp_failed = arena.diff(arp_failed, host_bdd)?;
+                self.dispatch_static_arp_resolution(
+                    arena, vrf, arp_res, matched, depth, visited, caches, result,
+                )?;
+            }
+            if arp_failed.is_false() {
+                break;
+            }
+        }
+        Ok(arp_failed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_forward_missing_l3_peer(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        vrf: &str,
+        egress_iface: &str,
+        target_ip: IpAddr,
+        egress_ok: BddId,
+        depth: usize,
+        visited: &mut Vec<VisitKey>,
+        caches: &mut SymbolicCaches,
+        result: &mut ReachabilityResult,
+    ) -> Result<(), BddLimitError> {
+        if let Some(arp_res) =
+            resolve_static_arp_target(self.dataplane, node, egress_iface, target_ip)
+        {
+            return self.dispatch_static_arp_resolution(
+                arena, vrf, arp_res, egress_ok, depth, visited, caches, result,
+            );
+        }
+        self.record_terminal(
+            arena,
+            caches,
+            result,
+            FlowDisposition::NeighborUnreachable,
+            egress_ok,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_static_arp_resolution(
+        &self,
+        arena: &mut BddArena,
+        vrf: &str,
+        arp_res: StaticArpResolution,
+        flows: BddId,
+        depth: usize,
+        visited: &mut Vec<VisitKey>,
+        caches: &mut SymbolicCaches,
+        result: &mut ReachabilityResult,
+    ) -> Result<(), BddLimitError> {
+        match arp_res {
+            StaticArpResolution::Peers {
+                peers: arp_peers, ..
+            } => {
+                for peer_ep in arp_peers {
+                    let next_vrf = self
+                        .interface_vrf(&peer_ep.node, &peer_ep.interface)
+                        .unwrap_or_else(|| vrf.to_string());
+                    self.propagate(
+                        arena,
+                        &peer_ep.node,
+                        &next_vrf,
+                        Some(&peer_ep.interface),
+                        flows,
+                        depth + 1,
+                        visited,
+                        caches,
+                        result,
+                    )?;
+                }
+                Ok(())
+            }
+            StaticArpResolution::Deliver { .. } => self.record_terminal(
+                arena,
+                caches,
+                result,
+                FlowDisposition::DeliveredToSubnet,
+                flows,
+            ),
+        }
+    }
+
+    fn compile_cached_zone_pair(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        config: &hier_config_ir::NeutralConfig,
+        src_zone: &str,
+        dst_zone: &str,
+        caches: &mut SymbolicCaches,
+    ) -> Result<crate::firewall::CompiledZonePolicy, BddLimitError> {
+        let z_idx = caches
+            .zone_indices
+            .entry(node.to_string())
+            .or_insert_with(|| ZonePolicyIndex::from_config(config));
+        let zone_cache = caches.zone_bdd_caches.entry(node.to_string()).or_default();
+        z_idx.compile_zone_policy_cached(
+            arena,
+            config,
+            src_zone,
+            dst_zone,
+            Some(self.dataplane.snapshot().resolutions()),
+            zone_cache,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_accept_zone_policy(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        vrf: &str,
+        ingress_iface: Option<&str>,
+        flows: BddId,
+        is_v6: bool,
+        caches: &mut SymbolicCaches,
+    ) -> Result<(BddId, BddId), BddLimitError> {
+        let Some(ingress) = ingress_iface else {
+            return Ok((flows, BddId::FALSE));
+        };
+        let Some(device) = self.dataplane.snapshot().device(node) else {
+            return Ok((flows, BddId::FALSE));
+        };
+        if device.model.security_zones.is_empty() && device.model.zone_policies.is_empty() {
+            return Ok((flows, BddId::FALSE));
+        }
+        let Some(src_zone) = caches
+            .zone_indices
+            .entry(node.to_string())
+            .or_insert_with(|| ZonePolicyIndex::from_config(&device.model))
+            .interface_zone(ingress)
+            .map(str::to_owned)
+        else {
+            return Ok((flows, BddId::FALSE));
+        };
+        let Some(fib) = self.dataplane.vrf_fib(node, vrf) else {
+            return Ok((flows, BddId::FALSE));
+        };
+
+        let ip_zones = collect_accept_ip_zones(&device.model, vrf, fib, is_v6);
+        if ip_zones.is_empty() {
+            return Ok((flows, BddId::FALSE));
+        }
+        let first_dz = &ip_zones[0].1;
+        if ip_zones.iter().any(|(_, dz)| dz != first_dz) {
+            return self.partition_accept_flows_by_ip_zone(
+                arena,
+                node,
+                &device.model,
+                &src_zone,
+                ip_zones,
+                flows,
+                caches,
+            );
+        }
+        let Some(dst_zone) = first_dz.as_deref().filter(|&dz| dz != src_zone) else {
+            return Ok((flows, BddId::FALSE));
+        };
+        let compiled =
+            self.compile_cached_zone_pair(arena, node, &device.model, &src_zone, dst_zone, caches)?;
+        Ok((
+            arena.and(flows, compiled.permit_bdd)?,
+            arena.and(flows, compiled.deny_bdd)?,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn partition_accept_flows_by_ip_zone(
+        &self,
+        arena: &mut BddArena,
+        node: &str,
+        config: &hier_config_ir::NeutralConfig,
+        src_zone: &str,
+        ip_zones: Vec<(IpAddr, Option<String>)>,
+        flows: BddId,
+        caches: &mut SymbolicCaches,
+    ) -> Result<(BddId, BddId), BddLimitError> {
+        let mut remaining = flows;
+        let mut permitted = BddId::FALSE;
+        let mut denied = BddId::FALSE;
+        for (ip, dz_opt) in ip_zones {
+            let host_bdd = caches.dst_host(arena, ip)?;
+            let ip_flows = arena.and(remaining, host_bdd)?;
+            if ip_flows.is_false() {
+                continue;
+            }
+            remaining = arena.diff(remaining, host_bdd)?;
+            let Some(dst_zone) = dz_opt.as_deref().filter(|&dz| dz != src_zone) else {
+                permitted = arena.or(permitted, ip_flows)?;
+                continue;
+            };
+            let compiled =
+                self.compile_cached_zone_pair(arena, node, config, src_zone, dst_zone, caches)?;
+            let ip_perm = arena.and(ip_flows, compiled.permit_bdd)?;
+            let ip_deny = arena.and(ip_flows, compiled.deny_bdd)?;
+            permitted = arena.or(permitted, ip_perm)?;
+            denied = arena.or(denied, ip_deny)?;
+        }
+        permitted = arena.or(permitted, remaining)?;
+        Ok((permitted, denied))
     }
 
     fn apply_zone_policy(
@@ -2614,9 +2994,13 @@ impl<'a> SymbolicReachabilityEngine<'a> {
 
         let (v4_in, v6_in) = split_ipv4_ipv6(arena, flows, caches.ipv4_only, caches.ipv6_only)?;
 
+        let has_line_iface_match = v4_acl
+            .is_some_and(|a| a.lines.iter().any(|l| l.interface_match.is_some()))
+            || v6_acl.is_some_and(|a| a.lines.iter().any(|l| l.interface_match.is_some()));
         let use_restricted = !caches.is_multi_start
             && caches.query_constraint != BddId::TRUE
-            && self.interface_filter_ctx.is_none();
+            && self.interface_filter_ctx.is_none()
+            && !has_line_iface_match;
 
         let (v4_perm, v4_deny) = if v4_in.is_false() {
             (BddId::FALSE, BddId::FALSE)
@@ -2687,14 +3071,16 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     arena.and(v4_in, cached.deny_bdd)?,
                 ));
             }
-            let expanded = if let Some(device) = self.dataplane.snapshot().device(node) {
-                expand_object_groups_cow(&device.model, acl)
-            } else {
-                std::borrow::Cow::Borrowed(acl)
-            };
-            if let Some(ctx) = self.interface_filter_ctx {
-                let compiled =
-                    compile_acl_to_bdds_for_interface(arena, &expanded, effective_iface, ctx)?;
+            let device_cfg = self.dataplane.snapshot().device(node).map(|d| &d.model);
+            let has_line_im = acl.lines.iter().any(|l| l.interface_match.is_some());
+            if self.interface_filter_ctx.is_some() || has_line_im {
+                let compiled = compile_acl_to_bdds_with_config_for_interface(
+                    arena,
+                    device_cfg,
+                    acl,
+                    effective_iface,
+                    self.interface_filter_ctx,
+                )?;
                 let res = (
                     arena.and(v4_in, compiled.permit_bdd)?,
                     arena.and(v4_in, compiled.deny_bdd)?,
@@ -2702,6 +3088,11 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 acl_cache.insert(key, compiled);
                 return Ok(res);
             }
+            let expanded = if let Some(cfg) = device_cfg {
+                expand_object_groups_cow(cfg, acl)
+            } else {
+                std::borrow::Cow::Borrowed(acl)
+            };
             if expanded.lines.len() <= 64 {
                 let compiled = compile_acl_to_bdds(arena, &expanded)?;
                 let res = (
@@ -2749,14 +3140,16 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     arena.and(v6_in, cached.deny_bdd)?,
                 ));
             }
-            let expanded = if let Some(device) = self.dataplane.snapshot().device(node) {
-                expand_ipv6_object_groups_cow(&device.model, acl)
-            } else {
-                std::borrow::Cow::Borrowed(acl)
-            };
-            if let Some(ctx) = self.interface_filter_ctx {
-                let compiled =
-                    compile_ipv6_acl_to_bdds_for_interface(arena, &expanded, effective_iface, ctx)?;
+            let device_cfg = self.dataplane.snapshot().device(node).map(|d| &d.model);
+            let has_line_im = acl.lines.iter().any(|l| l.interface_match.is_some());
+            if self.interface_filter_ctx.is_some() || has_line_im {
+                let compiled = compile_ipv6_acl_to_bdds_with_config_for_interface(
+                    arena,
+                    device_cfg,
+                    acl,
+                    effective_iface,
+                    self.interface_filter_ctx,
+                )?;
                 let res = (
                     arena.and(v6_in, compiled.permit_bdd)?,
                     arena.and(v6_in, compiled.deny_bdd)?,
@@ -2764,6 +3157,11 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                 acl_cache.insert(key, compiled);
                 return Ok(res);
             }
+            let expanded = if let Some(cfg) = device_cfg {
+                expand_ipv6_object_groups_cow(cfg, acl)
+            } else {
+                std::borrow::Cow::Borrowed(acl)
+            };
             if expanded.lines.len() <= 64 {
                 let compiled = compile_ipv6_acl_to_bdds(arena, &expanded)?;
                 let res = (
@@ -2826,6 +3224,58 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         }
         None
     }
+}
+
+fn encode_peer_interface_subnets(
+    arena: &mut BddArena,
+    caches: &mut SymbolicCaches,
+    peer_if: &hier_config_ir::NeutralInterface,
+    is_v6: bool,
+) -> Result<BddId, BddLimitError> {
+    let mut subnet_bdd = BddId::FALSE;
+    if is_v6 {
+        for pfx in &peer_if.ipv6_addresses {
+            if let Ok(hs) = HsIpv6Prefix::new(pfx.network(), pfx.prefix_len()) {
+                let b = caches.dst_v6_prefix(arena, hs)?;
+                subnet_bdd = arena.or(subnet_bdd, b)?;
+            }
+        }
+    } else {
+        for pfx in &peer_if.ipv4_addresses {
+            if let Ok(hs) = HsIpv4Prefix::new(pfx.network(), pfx.prefix_len()) {
+                let b = caches.dst_v4_prefix(arena, hs)?;
+                subnet_bdd = arena.or(subnet_bdd, b)?;
+            }
+        }
+    }
+    Ok(subnet_bdd)
+}
+
+fn collect_accept_ip_zones(
+    config: &hier_config_ir::NeutralConfig,
+    vrf: &str,
+    fib: &VrfFib,
+    is_v6: bool,
+) -> Vec<(IpAddr, Option<String>)> {
+    let mut ip_zones = Vec::new();
+    if is_v6 {
+        for &ip6 in &fib.device_binding().local_v6 {
+            let ip = IpAddr::V6(ip6);
+            ip_zones.push((
+                ip,
+                resolve_local_accept_zone(config, vrf, ip).map(str::to_owned),
+            ));
+        }
+    } else {
+        for &ip4 in &fib.device_binding().local_v4 {
+            let ip = IpAddr::V4(ip4);
+            ip_zones.push((
+                ip,
+                resolve_local_accept_zone(config, vrf, ip).map(str::to_owned),
+            ));
+        }
+    }
+    ip_zones
 }
 
 /// Splits `flows` into `(v4_flows, v6_flows)` in `O(1)` by inspecting the root
@@ -3174,6 +3624,7 @@ fn compile_urpf_permit_bdd(
     fib: &VrfFib,
     ingress_iface: &str,
     mode: UrpfMode,
+    allow_default: bool,
     ipv4_only: BddId,
     ipv6_only: BddId,
 ) -> Result<BddId, BddLimitError> {
@@ -3194,7 +3645,9 @@ fn compile_urpf_permit_bdd(
         let matched = arena.and(uncovered_v4, pfx_bdd)?;
         if !matched.is_false() {
             uncovered_v4 = arena.diff(uncovered_v4, matched)?;
-            if urpf_actions_pass(actions, ingress_iface, mode) {
+            if (pfx.prefix_len() > 0 || allow_default)
+                && urpf_actions_pass(actions, ingress_iface, mode)
+            {
                 permit = arena.or(permit, matched)?;
             }
         }
@@ -3212,7 +3665,9 @@ fn compile_urpf_permit_bdd(
         let matched = arena.and(uncovered_v6, pfx_bdd)?;
         if !matched.is_false() {
             uncovered_v6 = arena.diff(uncovered_v6, matched)?;
-            if urpf_actions_pass(actions, ingress_iface, mode) {
+            if (pfx.prefix_len() > 0 || allow_default)
+                && urpf_actions_pass(actions, ingress_iface, mode)
+            {
                 permit = arena.or(permit, matched)?;
             }
         }

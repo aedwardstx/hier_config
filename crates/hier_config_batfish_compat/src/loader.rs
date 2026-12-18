@@ -1605,6 +1605,10 @@ pub fn parse_iptables_filter_table(text: &str) -> BTreeMap<String, IpAccessList>
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             });
         }
         out.insert(
@@ -1724,6 +1728,10 @@ fn parse_iptables_rule(line: &str) -> Option<(String, AclLine)> {
             src_object_group: None,
             dst_object_group: None,
             service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         },
     ))
 }

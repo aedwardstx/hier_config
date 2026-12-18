@@ -59,6 +59,10 @@ const fn ipv4_line(action: AclAction, proto: IpProtocol) -> AclLine {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     }
 }
 
@@ -79,6 +83,10 @@ const fn ipv6_line(action: AclAction, proto: IpProtocol) -> Ipv6AclLine {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     }
 }
 

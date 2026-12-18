@@ -2242,6 +2242,10 @@ fn parse_aoscx_acl_line(text: &str) -> Option<AclLine> {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     })
 }
 

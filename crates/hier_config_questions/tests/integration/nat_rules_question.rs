@@ -39,6 +39,8 @@ fn concrete_nat_supports_port_forwarding_nat66_and_nat64() {
             interface: Some("wan1".into()),
             vrf: None,
             overload: true,
+            match_route_map: None,
+            reversible: false,
         },
         NatRule {
             name: "dnat-nat66".into(),
@@ -54,6 +56,8 @@ fn concrete_nat_supports_port_forwarding_nat66_and_nat64() {
             interface: None,
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
         NatRule {
             name: "dnat-nat64".into(),
@@ -69,6 +73,8 @@ fn concrete_nat_supports_port_forwarding_nat66_and_nat64() {
             interface: None,
             vrf: None,
             overload: false,
+            match_route_map: None,
+            reversible: false,
         },
     ]);
 
@@ -213,6 +219,8 @@ fn nat_rules_question_queries_all_dnats_and_deduplicates_virtual_servers() {
         interface: None,
         vrf: None,
         overload: false,
+        match_route_map: None,
+        reversible: false,
     });
 
     let snap = NetworkSnapshot::new()

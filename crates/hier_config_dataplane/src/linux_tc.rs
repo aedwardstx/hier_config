@@ -13,14 +13,23 @@ use serde::{Deserialize, Serialize};
 use crate::Dataplane;
 use crate::header_space::Flow;
 
+/// Default IPv4/IPv6 initial packet TTL / hop-limit when [`PacketMeta::ttl`] is `None`.
+pub const DEFAULT_PACKET_TTL: u8 = 64;
+
 /// Per-packet kernel metadata carried alongside a concrete [`Flow`] during
-/// Linux dataplane evaluation.
+/// Linux and extended ACL/QoS dataplane evaluation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PacketMeta {
     /// Netfilter / `skbedit` firewall mark (`skb->mark`, reset to `0` at each device hop).
     pub fwmark: u32,
     /// 6-bit IP DSCP value (`0..=63`, preserved across L3 hops unless rewritten).
     pub dscp: u8,
+    /// Optional explicit IPv4 TTL / IPv6 hop-limit (`None` defaults to [`DEFAULT_PACKET_TTL`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<u8>,
+    /// Whether the packet matches an established / tracked conntrack or firewall session (`#8232`).
+    #[serde(default)]
+    pub tracked: bool,
 }
 
 impl PacketMeta {
@@ -30,6 +39,31 @@ impl PacketMeta {
         Self {
             fwmark: 0,
             dscp: dscp & 0x3f,
+            ttl: None,
+            tracked: false,
+        }
+    }
+
+    /// Returns a copy of `self` with an explicit TTL / hop-limit.
+    #[must_use]
+    pub const fn with_ttl(mut self, ttl: u8) -> Self {
+        self.ttl = Some(ttl);
+        self
+    }
+
+    /// Returns a copy of `self` with `tracked` session state set.
+    #[must_use]
+    pub const fn with_tracked(mut self, tracked: bool) -> Self {
+        self.tracked = tracked;
+        self
+    }
+
+    /// Returns the effective TTL / hop-limit (`self.ttl.unwrap_or(DEFAULT_PACKET_TTL)`).
+    #[must_use]
+    pub const fn effective_ttl(self) -> u8 {
+        match self.ttl {
+            Some(ttl) => ttl,
+            None => DEFAULT_PACKET_TTL,
         }
     }
 }
@@ -394,6 +428,8 @@ pub fn classify_tc_qos(
         PacketMeta {
             fwmark,
             dscp: dscp & 0x3f,
+            ttl: None,
+            tracked: false,
         },
     );
 

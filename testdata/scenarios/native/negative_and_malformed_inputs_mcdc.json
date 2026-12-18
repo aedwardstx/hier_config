@@ -11,7 +11,7 @@
     {
       "name": "faulty-r1",
       "platform": "CISCO_IOS",
-      "config": "hostname faulty-r1\ninterface Loopback0\n  ip address 10.1.1.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.0.12.1 255.255.255.252\n  ip access-group MISSING_EDGE_ACL in\nrouter bgp 65001\n  bgp router-id 10.1.1.1\n  neighbor 10.0.12.2 remote-as 65002\n  neighbor 10.0.12.2 route-map MISSING_IMPORT_RMAP in\n  network 10.1.1.1 mask 255.255.255.255\nip access-list extended UNUSED_LEGACY_ACL\n  permit tcp 10.0.0.0 0.0.0.255 any eq 443\n  deny ip any any\nroute-map UNUSED_EXPORT_RMAP permit 10\n  set local-preference 200\nip inspect name UNMODELED_CBAC_FW tcp\n"
+      "config": "hostname faulty-r1\ninterface Loopback0\n  ip address 10.1.1.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.0.12.1 255.255.255.252\n  ip access-group MISSING_EDGE_ACL in\nrouter bgp 65001\n  bgp router-id 10.1.1.1\n  neighbor 10.0.12.2 remote-as 65002\n  neighbor 10.0.12.2 route-map MISSING_IMPORT_RMAP in\n  network 10.1.1.1 mask 255.255.255.255\nip access-list extended UNUSED_LEGACY_ACL\n  permit tcp 10.0.0.0 0.0.0.255 any eq 443\n  deny ip any any\nroute-map UNUSED_EXPORT_RMAP permit 10\n  set local-preference 200\nip ips name UNMODELED_IPS_RULE\n"
     },
     {
       "name": "peer-r2",
@@ -68,7 +68,7 @@
       "expect": {
         "verdict": "conditional",
         "contains_lineages": [
-          ["ip inspect name UNMODELED_CBAC_FW tcp"]
+          ["ip ips name UNMODELED_IPS_RULE"]
         ]
       }
     },
@@ -86,7 +86,7 @@
       "condition": "no_affecting_residual",
       "replace_cli": {
         "device": "faulty-r1",
-        "target": "ip inspect name UNMODELED_CBAC_FW tcp\n",
+        "target": "ip ips name UNMODELED_IPS_RULE\n",
         "replacement": ""
       },
       "checks": [
@@ -155,7 +155,7 @@
       "condition": "critical_unmodeled_protocol",
       "replace_cli": {
         "device": "faulty-r1",
-        "target": "ip inspect name UNMODELED_CBAC_FW tcp\n",
+        "target": "ip ips name UNMODELED_IPS_RULE\n",
         "replacement": "mpls ldp router-id Loopback0\n"
       },
       "checks": [

@@ -776,6 +776,31 @@ mod tests {
         assert_eq!(back, set);
     }
 
+    fn assert_overlay_serde_and_mutation(
+        overlay: &mut CatalogMap<u32>,
+        owned: &CatalogMap<u32>,
+        base: &Arc<BTreeMap<Arc<str>, Arc<u32>>>,
+    ) {
+        let json_overlay = serde_json::to_string(overlay).expect("serialize overlay");
+        let json_owned = serde_json::to_string(owned).expect("serialize owned");
+        assert_eq!(json_overlay, json_owned);
+
+        let back: CatalogMap<u32> = serde_json::from_str(&json_overlay).expect("deserialize");
+        assert_eq!(&back, overlay);
+
+        // Mutations on overlay isolate from base and preserve base sharing.
+        assert_eq!(overlay.insert("E", Arc::new(5u32)), None);
+        assert_eq!(overlay.remove("A"), Some(Arc::new(1u32)));
+        assert!(overlay.is_overlay());
+        assert!(Arc::ptr_eq(overlay.base_arc().expect("base"), base));
+        assert_eq!(base.len(), 3);
+        assert_eq!(overlay.len(), 3);
+        assert_eq!(
+            overlay.keys().map(AsRef::as_ref).collect::<Vec<_>>(),
+            vec!["C", "D", "E"]
+        );
+    }
+
     #[test]
     fn catalog_map_overlay_equality_iteration_mutation_and_serde() {
         let mut base_map = BTreeMap::new();
@@ -806,23 +831,6 @@ mod tests {
         let keys: Vec<&str> = overlay.keys().map(AsRef::as_ref).collect();
         assert_eq!(keys, vec!["A", "C", "D"]);
 
-        let json_overlay = serde_json::to_string(&overlay).expect("serialize overlay");
-        let json_owned = serde_json::to_string(&owned).expect("serialize owned");
-        assert_eq!(json_overlay, json_owned);
-
-        let back: CatalogMap<u32> = serde_json::from_str(&json_overlay).expect("deserialize");
-        assert_eq!(back, overlay);
-
-        // Mutations on overlay isolate from base and preserve base sharing.
-        assert_eq!(overlay.insert("E", Arc::new(5u32)), None);
-        assert_eq!(overlay.remove("A"), Some(Arc::new(1u32)));
-        assert!(overlay.is_overlay());
-        assert!(Arc::ptr_eq(overlay.base_arc().expect("base"), &base));
-        assert_eq!(base.len(), 3);
-        assert_eq!(overlay.len(), 3);
-        assert_eq!(
-            overlay.keys().map(AsRef::as_ref).collect::<Vec<_>>(),
-            vec!["C", "D", "E"]
-        );
+        assert_overlay_serde_and_mutation(&mut overlay, &owned, &base);
     }
 }

@@ -387,6 +387,8 @@ fn parse_f5_standalone_snat(name: &str, block: &[&str], model: &mut NeutralConfi
             interface: None,
             vrf: None,
             overload: true,
+            match_route_map: None,
+            reversible: false,
         });
     }
 }
@@ -1363,6 +1365,8 @@ fn build_lb_snat_nat_rule(
             Some(vrf.to_string())
         },
         overload: true,
+        match_route_map: None,
+        reversible: false,
     }
 }
 
@@ -1512,6 +1516,8 @@ fn parse_f5_virtual_block(
                 Some(vrf.clone())
             },
             overload: true,
+            match_route_map: None,
+            reversible: false,
         });
     }
 

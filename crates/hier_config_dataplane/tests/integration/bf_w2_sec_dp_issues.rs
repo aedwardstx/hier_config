@@ -84,6 +84,10 @@ fn acl_line(
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     }
 }
 
@@ -141,6 +145,8 @@ fn issue_8859_bidirectional_post_nat_destination_and_reverse_nat() {
         match_port: Some(443),
         translated_port: Some(8443),
         overload: false,
+        match_route_map: None,
+        reversible: false,
     });
 
     // SNAT: 10.0.1.0/24 -> 192.168.10.1/32 on egress eth1
@@ -158,6 +164,8 @@ fn issue_8859_bidirectional_post_nat_destination_and_reverse_nat() {
         match_port: None,
         translated_port: None,
         overload: true,
+        match_route_map: None,
+        reversible: false,
     });
 
     let client = HostEndpoint::new("client", "eth0")

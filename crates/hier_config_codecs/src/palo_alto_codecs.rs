@@ -2117,6 +2117,8 @@ fn finalize_panos_nat_rules(
                 interface: iface,
                 vrf: None,
                 overload,
+                match_route_map: None,
+                reversible: false,
             });
         }
         let resolved_t_dst = pending
@@ -2145,6 +2147,8 @@ fn finalize_panos_nat_rules(
                 interface: pending.src_zones.first().cloned(),
                 vrf: None,
                 overload: false,
+                match_route_map: None,
+                reversible: false,
             });
         }
     }

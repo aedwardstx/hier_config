@@ -2375,6 +2375,10 @@ fn parse_ipv4_acl_entry(entry: &Map<String, Value>) -> Result<AclLine, OpenConfi
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     })
 }
 
@@ -2423,6 +2427,10 @@ fn parse_ipv6_acl_entry(entry: &Map<String, Value>) -> Result<Ipv6AclLine, OpenC
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     })
 }
 

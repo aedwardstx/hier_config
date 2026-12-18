@@ -15,7 +15,8 @@ use crate::ospf_vrf_codecs::{
 };
 use crate::platforms::arista_eos::canonicalize_port_token_cow;
 use crate::platforms::cisco_ios::{
-    format_cisco_extcomm_literals, is_cisco_extcommunity_list, parse_cisco_extcomm_literals,
+    emit_ios_urpf_line, format_cisco_extcomm_literals, is_cisco_extcommunity_list,
+    lower_ios_urpf_line, parse_cisco_extcomm_literals,
 };
 use crate::policy_fwd::{
     emit_policy_fwd, lower_interface_pbr_leaf, lower_policy_fwd_top_node,
@@ -1567,6 +1568,17 @@ fn lower_interface_l3_leaf(
         iface.description = Some(desc.trim().to_string());
         return true;
     }
+    if text == "no snmp trap link-status" {
+        iface.snmp_trap_link_status = Some(false);
+        return true;
+    }
+    if text == "snmp trap link-status" {
+        iface.snmp_trap_link_status = Some(true);
+        return true;
+    }
+    if lower_ios_urpf_line(text, iface) {
+        return true;
+    }
     if text == "shutdown" {
         iface.enabled = false;
         return true;
@@ -2030,6 +2042,10 @@ fn parse_ipv4_acl_line(line: &str) -> Option<AclLine> {
         src_object_group,
         dst_object_group,
         service_object_group,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     })
 }
 
@@ -2081,6 +2097,10 @@ fn parse_ipv6_acl_line(line: &str) -> Option<Ipv6AclLine> {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     })
 }
 
@@ -2425,6 +2445,16 @@ fn emit_interface_l3_and_acl(
             false,
             false,
         )?;
+    }
+    emit_ios_urpf_line(tree, node, iface, false)?;
+    match iface.snmp_trap_link_status {
+        Some(false) => {
+            tree.add_child(node, "no snmp trap link-status", false, false)?;
+        }
+        Some(true) => {
+            tree.add_child(node, "snmp trap link-status", false, false)?;
+        }
+        None => {}
     }
     if !iface.enabled {
         tree.add_child(node, "shutdown", false, false)?;

@@ -6,21 +6,27 @@ use std::net::IpAddr;
 
 use hier_config_ir::firewall::ApplicationGroup;
 use hier_config_ir::{
-    AclAction, IpPrefix, IpProtocol, NatDirection, NeutralConfig, PortRange as IrPortRange,
-    SecurityZone, ServiceObjectEntry, WebfilterUrlAction, ZonePolicyRule,
+    AclAction, DEFAULT_VRF, IpPrefix, IpProtocol, NatDirection, NeutralConfig,
+    PortRange as IrPortRange, SecurityZone, ServiceObjectEntry, WebfilterUrlAction, ZonePolicyRule,
     resolve_firewall_application,
 };
 use hier_config_topology::{IsdbServiceEndpoint, RuntimeResolutions};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::acl::ShadowedLine;
+use crate::acl::{
+    ShadowedLine, compile_acl_to_bdds_with_config, compile_ipv6_acl_to_bdds,
+    test_filter_with_config, test_ipv6_filter_with_config,
+};
 use crate::bdd::{BddArena, BddId, BddLimitError};
 use crate::header_space::{
     Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
     PortRange as HsPortRange, TcpFlags,
 };
-use crate::nat_pbr::{resolve_network_object_group_with_resolutions, resolve_service_object_group};
+use crate::nat_pbr::{
+    expand_ipv6_object_groups_cow, resolve_network_object_group_with_resolutions,
+    resolve_service_object_group,
+};
 
 /// Optional Layer 7 flow metadata (TLS SNI, HTTP `Host`, HTTP URL) used to
 /// evaluate L7 webfilter / URL-filter profiles during concrete firewall checks.
@@ -147,12 +153,85 @@ pub struct NatSessionEntry {
     pub rule_name: String,
 }
 
+/// A stateful interface-scoped CBAC (`ip inspect`) session installed during forward
+/// traversal so return traffic entering/exiting the inspected interface dynamically
+/// bypasses its return ACL (#1296).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CbacSessionEntry {
+    /// Device name where this CBAC session was installed.
+    pub node: String,
+    /// Canonical interface name carrying `ip inspect <NAME> in|out`.
+    pub inspected_iface: String,
+    /// `true` when inspected on egress (`ip inspect <NAME> out`), so return traffic
+    /// entering `inspected_iface` on ingress bypasses its ingress ACL; `false` when
+    /// inspected on ingress (`ip inspect <NAME> in`), bypassing egress ACL on return.
+    pub inspected_on_egress: bool,
+    /// Forward packet source IP at the inspection point.
+    pub src_ip: IpAddr,
+    /// Forward packet destination IP at the inspection point.
+    pub dst_ip: IpAddr,
+    /// Forward IP protocol number.
+    pub ip_protocol: u8,
+    /// Forward source L4 port.
+    pub src_port: u16,
+    /// Forward destination L4 port.
+    pub dst_port: u16,
+    /// Name of the `CbacInspectGroup`.
+    pub group_name: String,
+}
+
+impl CbacSessionEntry {
+    /// Returns `true` if `return_flow` on `(node, iface)` in `return_is_ingress`
+    /// matches the reverse 5-tuple of this CBAC session.
+    #[must_use]
+    pub fn matches_return(
+        &self,
+        node: &str,
+        iface: &str,
+        return_is_ingress: bool,
+        return_flow: Flow,
+    ) -> bool {
+        if self.node != node
+            || self.inspected_iface != iface
+            || self.inspected_on_egress != return_is_ingress
+        {
+            return false;
+        }
+        self.matches_reversed_five_tuple(return_flow)
+    }
+
+    #[must_use]
+    fn matches_reversed_five_tuple(&self, return_flow: Flow) -> bool {
+        if self.src_ip != return_flow.dst_ip
+            || self.dst_ip != return_flow.src_ip
+            || self.ip_protocol != return_flow.ip_protocol
+        {
+            return false;
+        }
+        if self.ip_protocol == 6 {
+            let bits = return_flow.tcp_flags.bits();
+            let is_unsolicited_syn = (bits & TcpFlags::SYN) != 0 && (bits & TcpFlags::ACK) == 0;
+            if is_unsolicited_syn {
+                return false;
+            }
+            return self.src_port == return_flow.dst_port && self.dst_port == return_flow.src_port;
+        }
+        if self.ip_protocol == 17 {
+            self.src_port == return_flow.dst_port && self.dst_port == return_flow.src_port
+        } else {
+            true
+        }
+    }
+}
+
 /// Table of active stateful firewall sessions across devices in a [`crate::Dataplane`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallSessionTable {
     entries: Vec<FirewallSessionEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     nat_entries: Vec<NatSessionEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cbac_entries: Vec<CbacSessionEntry>,
 }
 
 impl FirewallSessionTable {
@@ -161,6 +240,7 @@ impl FirewallSessionTable {
         Self {
             entries: Vec::new(),
             nat_entries: Vec::new(),
+            cbac_entries: Vec::new(),
         }
     }
 
@@ -172,6 +252,67 @@ impl FirewallSessionTable {
     /// Returns all active stateful NAT session entries.
     pub fn nat_entries(&self) -> &[NatSessionEntry] {
         &self.nat_entries
+    }
+
+    /// Returns all active CBAC (`ip inspect`) session entries (#1296).
+    pub fn cbac_entries(&self) -> &[CbacSessionEntry] {
+        &self.cbac_entries
+    }
+
+    /// Inserts a forward CBAC session entry if not already present (#1296).
+    pub fn insert_cbac_session(&mut self, entry: CbacSessionEntry) {
+        if !self.cbac_entries.contains(&entry) {
+            self.cbac_entries.push(entry);
+        }
+    }
+
+    /// Searches for an active CBAC session permitting `return_flow` on `(node, iface)`
+    /// (`return_is_ingress == true` bypasses ingress ACL; `false` bypasses egress ACL).
+    #[must_use]
+    pub fn find_cbac_return_session(
+        &self,
+        node: &str,
+        iface: &str,
+        return_is_ingress: bool,
+        return_flow: Flow,
+    ) -> Option<&CbacSessionEntry> {
+        self.cbac_entries
+            .iter()
+            .find(|entry| entry.matches_return(node, iface, return_is_ingress, return_flow))
+    }
+
+    /// Returns `true` if `flow` matches any established zone-firewall or CBAC session
+    /// on `node` (used for ACL `tracked` connection-state matching, #8232).
+    #[must_use]
+    pub fn has_tracked_session(&self, node: &str, flow: Flow) -> bool {
+        let cbac_hit = self
+            .cbac_entries
+            .iter()
+            .any(|e| e.node == node && e.matches_reversed_five_tuple(flow));
+        if cbac_hit {
+            return true;
+        }
+        self.entries.iter().any(|e| {
+            if e.node != node
+                || e.src_ip != flow.dst_ip
+                || e.dst_ip != flow.src_ip
+                || e.ip_protocol != flow.ip_protocol
+            {
+                return false;
+            }
+            if e.ip_protocol == 6 {
+                let bits = flow.tcp_flags.bits();
+                if (bits & TcpFlags::SYN) != 0 && (bits & TcpFlags::ACK) == 0 {
+                    return false;
+                }
+                return e.src_port == flow.dst_port && e.dst_port == flow.src_port;
+            }
+            if e.ip_protocol == 17 {
+                e.src_port == flow.dst_port && e.dst_port == flow.src_port
+            } else {
+                true
+            }
+        })
     }
 
     /// Returns the number of active session entries.
@@ -720,26 +861,47 @@ pub fn evaluate_zone_transition_with_context(
     let ingress = ingress_iface?;
     let src_zone = interface_security_zone(config, ingress)?;
     let dst_zone = interface_security_zone(config, egress_iface)?;
+    Some(evaluate_zone_pair_with_context(
+        node,
+        config,
+        &src_zone.name,
+        &dst_zone.name,
+        flow,
+        sessions,
+        resolutions,
+        l7,
+    ))
+}
 
-    // 1. Check active stateful sessions for matching return flow first.
+/// Evaluates security-zone policies directly between named zones `(src_zone, dst_zone)`
+/// on `node` (including control-plane `SELF` / `junos-host` transitions on `FibAction::Accept`).
+#[expect(clippy::too_many_arguments)]
+pub fn evaluate_zone_pair_with_context(
+    node: &str,
+    config: &NeutralConfig,
+    src_zone: &str,
+    dst_zone: &str,
+    flow: Flow,
+    sessions: Option<&mut FirewallSessionTable>,
+    resolutions: Option<&RuntimeResolutions>,
+    l7: Option<&L7FlowContext>,
+) -> ZonePolicyDecision {
     if config.firewall_sessions.enabled
         && config.firewall_sessions.match_return_flows
         && let Some(table) = sessions.as_deref()
-        && let Some(hit) = table.find_return_session(node, flow, &src_zone.name, &dst_zone.name)
+        && let Some(hit) = table.find_return_session(node, flow, src_zone, dst_zone)
     {
-        return Some(ZonePolicyDecision {
-            src_zone: src_zone.name.clone(),
-            dst_zone: dst_zone.name.clone(),
+        return ZonePolicyDecision {
+            src_zone: src_zone.to_string(),
+            dst_zone: dst_zone.to_string(),
             action: AclAction::Permit,
             rule_name: Some(hit.rule_name.clone()),
             matched_session: true,
-        });
+        };
     }
 
-    // 2. Evaluate explicit zone policy rules top-down (8-wide SIMD fast path for
-    //    pure single-prefix/port IPv4 rules).
     if let Some(matched_rule) =
-        find_first_matching_zone_rule(config, &src_zone.name, &dst_zone.name, flow, resolutions)
+        find_first_matching_zone_rule(config, src_zone, dst_zone, flow, resolutions)
     {
         let mut effective_action = matched_rule.action;
         if effective_action == AclAction::Permit
@@ -757,37 +919,88 @@ pub fn evaluate_zone_transition_with_context(
             && config.firewall_sessions.enabled
             && let Some(table) = sessions
         {
-            table.insert_forward_session(
-                node,
-                flow,
-                &src_zone.name,
-                &dst_zone.name,
-                &matched_rule.name,
-            );
+            table.insert_forward_session(node, flow, src_zone, dst_zone, &matched_rule.name);
         }
-        return Some(ZonePolicyDecision {
-            src_zone: src_zone.name.clone(),
-            dst_zone: dst_zone.name.clone(),
+        return ZonePolicyDecision {
+            src_zone: src_zone.to_string(),
+            dst_zone: dst_zone.to_string(),
             action: effective_action,
             rule_name: Some(matched_rule.name.clone()),
             matched_session: false,
-        });
+        };
     }
 
-    // 3. Default action: intra-zone uses SecurityZone.intra_zone_action; inter-zone denies.
-    let default_action = if src_zone.name == dst_zone.name {
-        src_zone.intra_zone_action
+    let default_action = if src_zone == dst_zone {
+        config
+            .security_zones
+            .get(src_zone)
+            .map_or(AclAction::Permit, |z| z.intra_zone_action)
     } else {
         AclAction::Deny
     };
 
-    Some(ZonePolicyDecision {
-        src_zone: src_zone.name.clone(),
-        dst_zone: dst_zone.name.clone(),
+    ZonePolicyDecision {
+        src_zone: src_zone.to_string(),
+        dst_zone: dst_zone.to_string(),
         action: default_action,
         rule_name: None,
         matched_session: false,
-    })
+    }
+}
+
+/// Resolves the target security zone for locally accepted (`FibAction::Accept`) traffic
+/// to `dst_ip` in `vrf` (`LV#34`):
+/// 1. The security zone of the enabled interface in `vrf` owning `dst_ip`, if zoned;
+/// 2. Otherwise the security zone of `lo0.0` / `lo0` in `vrf`, if zoned;
+/// 3. Otherwise an explicit `SELF` / `junos-host` control-plane zone in `config`.
+#[must_use]
+pub fn resolve_local_accept_zone<'a>(
+    config: &'a NeutralConfig,
+    vrf: &str,
+    dst_ip: IpAddr,
+) -> Option<&'a str> {
+    if config.security_zones.is_empty() && config.zone_policies.is_empty() {
+        return None;
+    }
+    let owning_iface = config.interfaces.values().find(|iface| {
+        if !iface.enabled || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf {
+            return false;
+        }
+        match dst_ip {
+            IpAddr::V4(v4) => iface.ipv4_addresses.iter().any(|p| p.addr() == v4),
+            IpAddr::V6(v6) => iface.ipv6_addresses.iter().any(|p| p.addr() == v6),
+        }
+    });
+    if let Some(owner) = owning_iface
+        && let Some(zone) = interface_security_zone(config, &owner.name)
+    {
+        return Some(zone.name.as_str());
+    }
+    for lo_name in ["lo0.0", "lo0"] {
+        if let Some(lo_if) = config.interfaces.get(lo_name)
+            && lo_if.enabled
+            && lo_if.vrf.as_deref().unwrap_or(DEFAULT_VRF) == vrf
+            && let Some(zone) = interface_security_zone(config, lo_name)
+        {
+            return Some(zone.name.as_str());
+        }
+    }
+    for zone_name in config.security_zones.keys() {
+        if zone_name.eq_ignore_ascii_case("junos-host") || zone_name.eq_ignore_ascii_case("self") {
+            return Some(zone_name.as_str());
+        }
+    }
+    for rule in &config.zone_policies {
+        if !rule.enabled {
+            continue;
+        }
+        for dz in &rule.dst_zones {
+            if dz.eq_ignore_ascii_case("junos-host") {
+                return Some(dz);
+            }
+        }
+    }
+    None
 }
 
 /// Evaluates whether a single [`ZonePolicyRule`]'s header selectors match `flow`.
@@ -799,6 +1012,8 @@ fn is_simd_ipv4_zone_rule(rule: &ZonePolicyRule, flow_is_tcp_or_udp: bool) -> bo
     !rule.negate_src_addresses
         && !rule.negate_dst_addresses
         && !rule.negate_services
+        && rule.match_ipv4_acls.is_empty()
+        && rule.match_ipv6_acls.is_empty()
         && rule.applications.is_empty()
         && rule.src_object_groups.is_empty()
         && rule.dst_object_groups.is_empty()
@@ -992,6 +1207,11 @@ pub fn zone_rule_matches_flow_with_context(
         }
     }
 
+    let has_acls = !rule.match_ipv4_acls.is_empty() || !rule.match_ipv6_acls.is_empty();
+    let has_svc = !rule.ip_protocols.is_empty()
+        || !rule.dst_ports.is_empty()
+        || !rule.applications.is_empty();
+
     let proto_ok = rule.ip_protocols.is_empty()
         || rule
             .ip_protocols
@@ -1000,16 +1220,64 @@ pub fn zone_rule_matches_flow_with_context(
     let port_ok = rule.dst_ports.is_empty()
         || (matches!(flow.ip_protocol, 6 | 17)
             && rule.dst_ports.iter().any(|r| r.contains(flow.dst_port)));
-    let app_ok = rule.applications.is_empty()
-        || rule.applications.iter().any(|app| {
+    let app_ok = if rule.applications.is_empty() {
+        true
+    } else if rule.match_all_selectors {
+        rule.applications.iter().all(|app| {
             let mut visited = BTreeSet::new();
             application_or_group_matches_flow_with_config(app, flow, config, &mut visited)
-        });
-    let service_matched = proto_ok && port_ok && app_ok;
+        })
+    } else {
+        rule.applications.iter().any(|app| {
+            let mut visited = BTreeSet::new();
+            application_or_group_matches_flow_with_config(app, flow, config, &mut visited)
+        })
+    };
+    let svc_ok = proto_ok && port_ok && app_ok;
+
+    let service_matched = if has_acls {
+        let acls_ok = zone_rule_acls_match_flow(rule, flow, config);
+        if rule.match_all_selectors {
+            acls_ok && svc_ok
+        } else if has_svc {
+            acls_ok || svc_ok
+        } else {
+            acls_ok
+        }
+    } else {
+        svc_ok
+    };
     if rule.negate_services {
         !service_matched
     } else {
         service_matched
+    }
+}
+
+fn zone_rule_acls_match_flow(rule: &ZonePolicyRule, flow: Flow, config: &NeutralConfig) -> bool {
+    let eval_v4 = |acl_name: &str| -> bool {
+        config.ipv4_acls.get(acl_name).is_some_and(|acl| {
+            test_filter_with_config(config, acl, flow).action == AclAction::Permit
+        })
+    };
+    let eval_v6 = |acl_name: &str| -> bool {
+        config.ipv6_acls.get(acl_name).is_some_and(|acl6| {
+            test_ipv6_filter_with_config(config, acl6, flow).action == AclAction::Permit
+        })
+    };
+    if rule.match_all_selectors {
+        if !rule.match_ipv4_acls.is_empty() && !rule.match_ipv6_acls.is_empty() {
+            return false;
+        }
+        if flow.dst_ip.is_ipv6() {
+            rule.match_ipv4_acls.is_empty() && rule.match_ipv6_acls.iter().all(|name| eval_v6(name))
+        } else {
+            rule.match_ipv6_acls.is_empty() && rule.match_ipv4_acls.iter().all(|name| eval_v4(name))
+        }
+    } else if flow.dst_ip.is_ipv6() {
+        rule.match_ipv6_acls.iter().any(|name| eval_v6(name))
+    } else {
+        rule.match_ipv4_acls.iter().any(|name| eval_v4(name))
     }
 }
 
@@ -1406,6 +1674,39 @@ fn encode_zone_rule_bdd(
         acc = arena.and(acc, disj)?;
     }
 
+    let has_acls = !rule.match_ipv4_acls.is_empty() || !rule.match_ipv6_acls.is_empty();
+    let has_svc = !rule.ip_protocols.is_empty()
+        || !rule.dst_ports.is_empty()
+        || !rule.applications.is_empty();
+
+    let service_bdd = encode_zone_rule_service_bdd(arena, rule, config)?;
+
+    let mut combined_bdd = if has_acls {
+        let acl_bdd = encode_zone_rule_acls_bdd(arena, rule, config)?;
+        if rule.match_all_selectors {
+            arena.and(acl_bdd, service_bdd)?
+        } else if has_svc {
+            arena.or(acl_bdd, service_bdd)?
+        } else {
+            acl_bdd
+        }
+    } else {
+        service_bdd
+    };
+
+    if rule.negate_services {
+        combined_bdd = arena.diff(BddId::TRUE, combined_bdd)?;
+    }
+    acc = arena.and(acc, combined_bdd)?;
+
+    Ok(acc)
+}
+
+fn encode_zone_rule_service_bdd(
+    arena: &mut BddArena,
+    rule: &ZonePolicyRule,
+    config: &NeutralConfig,
+) -> Result<BddId, BddLimitError> {
     let mut service_bdd = BddId::TRUE;
     if !rule.ip_protocols.is_empty() {
         let mut disj = BddId::FALSE;
@@ -1428,16 +1729,68 @@ fn encode_zone_rule_bdd(
     }
 
     if !rule.applications.is_empty() {
-        let disj = encode_zone_applications(arena, &rule.applications, config)?;
-        service_bdd = arena.and(service_bdd, disj)?;
+        let app_bdd = if rule.match_all_selectors {
+            let mut conj = BddId::TRUE;
+            for app in &rule.applications {
+                let mut group_disj = BddId::FALSE;
+                for leaf in expand_application_name(app, &config.application_groups) {
+                    let leaf_bdd = encode_zone_application_leaf(arena, &leaf, config)?;
+                    group_disj = arena.or(group_disj, leaf_bdd)?;
+                }
+                conj = arena.and(conj, group_disj)?;
+            }
+            conj
+        } else {
+            encode_zone_applications(arena, &rule.applications, config)?
+        };
+        service_bdd = arena.and(service_bdd, app_bdd)?;
     }
+    Ok(service_bdd)
+}
 
-    if rule.negate_services {
-        service_bdd = arena.diff(BddId::TRUE, service_bdd)?;
+fn encode_zone_rule_acls_bdd(
+    arena: &mut BddArena,
+    rule: &ZonePolicyRule,
+    config: &NeutralConfig,
+) -> Result<BddId, BddLimitError> {
+    if rule.match_all_selectors {
+        if !rule.match_ipv4_acls.is_empty() && !rule.match_ipv6_acls.is_empty() {
+            return Ok(BddId::FALSE);
+        }
+        let mut conj = BddId::TRUE;
+        for acl_name in &rule.match_ipv4_acls {
+            let Some(acl) = config.ipv4_acls.get(acl_name) else {
+                return Ok(BddId::FALSE);
+            };
+            let compiled = compile_acl_to_bdds_with_config(arena, config, acl)?;
+            conj = arena.and(conj, compiled.permit_bdd)?;
+        }
+        for acl_name in &rule.match_ipv6_acls {
+            let Some(acl6) = config.ipv6_acls.get(acl_name) else {
+                return Ok(BddId::FALSE);
+            };
+            let expanded = expand_ipv6_object_groups_cow(config, acl6);
+            let compiled = compile_ipv6_acl_to_bdds(arena, &expanded)?;
+            conj = arena.and(conj, compiled.permit_bdd)?;
+        }
+        Ok(conj)
+    } else {
+        let mut disj = BddId::FALSE;
+        for acl_name in &rule.match_ipv4_acls {
+            if let Some(acl) = config.ipv4_acls.get(acl_name) {
+                let compiled = compile_acl_to_bdds_with_config(arena, config, acl)?;
+                disj = arena.or(disj, compiled.permit_bdd)?;
+            }
+        }
+        for acl_name in &rule.match_ipv6_acls {
+            if let Some(acl6) = config.ipv6_acls.get(acl_name) {
+                let expanded = expand_ipv6_object_groups_cow(config, acl6);
+                let compiled = compile_ipv6_acl_to_bdds(arena, &expanded)?;
+                disj = arena.or(disj, compiled.permit_bdd)?;
+            }
+        }
+        Ok(disj)
     }
-    acc = arena.and(acc, service_bdd)?;
-
-    Ok(acc)
 }
 
 fn encode_zone_isdb_services(

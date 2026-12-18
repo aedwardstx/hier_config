@@ -14,12 +14,18 @@
 //! 7. **ICMP type** (`297..=304`): 8 bits, MSB-first.
 //! 8. **ICMP code** (`305..=312`): 8 bits, MSB-first.
 //! 9. **TCP flags** (`313..=320`): 8 bits, MSB-first (`CWR..FIN`).
+//! 10. **DSCP** (`321..=326`): 6 bits, MSB-first (`0..=63`).
+//! 11. **TTL / Hop-limit** (`327..=334`): 8 bits, MSB-first (`0..=255`).
+//! 12. **Tracked session state** (`335`): 1 bit (`false` = untracked, `true` = tracked).
 
 use std::error::Error;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use hier_config_ir::TtlMatch;
+
 use crate::bdd::{BddArena, BddId, BddLimitError, BddVar};
+use crate::linux_tc::PacketMeta;
 
 /// Variable index for IP version (`false` = IPv4, `true` = IPv6).
 pub const VAR_IP_VERSION: BddVar = 0;
@@ -43,8 +49,14 @@ pub const VAR_ICMP_TYPE_BASE: BddVar = 297;
 pub const VAR_ICMP_CODE_BASE: BddVar = 305;
 /// Starting variable index for the 8-bit TCP flags field.
 pub const VAR_TCP_FLAGS_BASE: BddVar = 313;
+/// Starting variable index for the 6-bit IP DSCP field (`321..=326`).
+pub const VAR_DSCP_BASE: BddVar = 321;
+/// Starting variable index for the 8-bit IPv4 TTL / IPv6 hop-limit field (`327..=334`).
+pub const VAR_TTL_BASE: BddVar = 327;
+/// Variable index for the 1-bit stateful session `tracked` predicate (`335`).
+pub const VAR_TRACKED: BddVar = 335;
 /// Total number of BDD variables reserved for packet headers.
-pub const HEADER_VAR_COUNT: u16 = 321;
+pub const HEADER_VAR_COUNT: u16 = 336;
 
 /// Validation error for packet header constraints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -387,6 +399,28 @@ impl HeaderSpace {
         var_range_8(VAR_TCP_FLAGS_BASE)
     }
 
+    /// Returns the 6 BDD variables for `dscp` (MSB-first).
+    pub const fn dscp_vars() -> [BddVar; 6] {
+        [
+            VAR_DSCP_BASE,
+            VAR_DSCP_BASE + 1,
+            VAR_DSCP_BASE + 2,
+            VAR_DSCP_BASE + 3,
+            VAR_DSCP_BASE + 4,
+            VAR_DSCP_BASE + 5,
+        ]
+    }
+
+    /// Returns the 8 BDD variables for `ttl` / `hop-limit` (MSB-first).
+    pub const fn ttl_vars() -> [BddVar; 8] {
+        var_range_8(VAR_TTL_BASE)
+    }
+
+    /// Returns the BDD variable for `tracked` stateful session matching.
+    pub const fn tracked_var() -> BddVar {
+        VAR_TRACKED
+    }
+
     /// Encodes the IPv4 address-family predicate (`ip_version == false`).
     ///
     /// # Errors
@@ -541,6 +575,62 @@ impl HeaderSpace {
         Ok(acc)
     }
 
+    /// Encodes an exact 6-bit IP DSCP value (`0..=63`).
+    ///
+    /// Returns [`BddId::FALSE`] if `dscp > 63`.
+    ///
+    /// # Errors
+    /// Returns [`BddLimitError`] if the arena node limit is exceeded.
+    pub fn encode_dscp(arena: &mut BddArena, dscp: u8) -> Result<BddId, BddLimitError> {
+        if dscp > 63 {
+            return Ok(BddId::FALSE);
+        }
+        let vars = Self::dscp_vars();
+        let mut acc = BddId::TRUE;
+        for (i, &var) in vars.iter().enumerate().rev() {
+            let bit = ((dscp >> (5 - i)) & 1) != 0;
+            acc = arena.conj_var_above(var, bit, acc)?;
+        }
+        Ok(acc)
+    }
+
+    /// Encodes a [`TtlMatch`] range predicate (with optional negation) over `ttl_vars()`.
+    ///
+    /// # Errors
+    /// Returns [`BddLimitError`] if the arena node limit is exceeded.
+    pub fn encode_ttl_match(arena: &mut BddArena, ttl: TtlMatch) -> Result<BddId, BddLimitError> {
+        if ttl.start > ttl.end {
+            return Ok(if ttl.negated {
+                BddId::TRUE
+            } else {
+                BddId::FALSE
+            });
+        }
+        let vars = Self::ttl_vars();
+        let in_range = if ttl.start == 0 && ttl.end == u8::MAX {
+            BddId::TRUE
+        } else if ttl.start == ttl.end {
+            encode_u8_eq(arena, &vars, ttl.start)?
+        } else {
+            let ge = encode_u8_ge(arena, &vars, ttl.start)?;
+            let le = encode_u8_le(arena, &vars, ttl.end)?;
+            arena.and(ge, le)?
+        };
+        Ok(if ttl.negated {
+            in_range.negate()
+        } else {
+            in_range
+        })
+    }
+
+    /// Encodes the 1-bit `tracked` session predicate.
+    ///
+    /// # Errors
+    /// Returns [`BddLimitError`] if the arena node limit is exceeded.
+    pub fn encode_tracked(arena: &mut BddArena, tracked: bool) -> Result<BddId, BddLimitError> {
+        arena.literal(VAR_TRACKED, tracked)
+    }
+
     /// Encodes an exact singleton [`Flow`] into a BDD.
     ///
     /// Returns [`BddId::FALSE`] if `flow.src_ip` and `flow.dst_ip` have mismatched
@@ -599,20 +689,34 @@ impl HeaderSpace {
         arena.and(acc, flags)
     }
 
-    /// Evaluates a header-space BDD against a concrete [`Flow`].
+    /// Evaluates a header-space BDD against a concrete [`Flow`] (using default [`PacketMeta`]).
     ///
     /// Returns `false` if `flow.src_ip` and `flow.dst_ip` have mismatched address families.
     pub fn eval_flow(arena: &BddArena, bdd: BddId, flow: Flow) -> bool {
+        Self::eval_flow_with_meta(arena, bdd, flow, PacketMeta::default())
+    }
+
+    /// Evaluates a header-space BDD against a concrete [`Flow`] and [`PacketMeta`].
+    ///
+    /// Returns `false` if `flow.src_ip` and `flow.dst_ip` have mismatched address families.
+    pub fn eval_flow_with_meta(arena: &BddArena, bdd: BddId, flow: Flow, meta: PacketMeta) -> bool {
         if flow.src_ip.is_ipv6() != flow.dst_ip.is_ipv6() {
             return false;
         }
-        arena.eval(bdd, |var| flow_bit(flow, var))
+        arena.eval(bdd, |var| flow_bit_with_meta(flow, meta, var))
     }
 
     /// Extracts one concrete [`Flow`] witness satisfying `bdd`, or `None` if `bdd` is `FALSE`.
     pub fn sat_flow(arena: &BddArena, bdd: BddId) -> Option<Flow> {
         let assignment = arena.sat_one(bdd)?;
-        Some(decode_assignment(&assignment))
+        Some(decode_assignment_with_meta(&assignment).0)
+    }
+
+    /// Extracts one concrete `(`[`Flow`]`, `[`PacketMeta`]`)` witness satisfying `bdd`,
+    /// or `None` if `bdd` is `FALSE`.
+    pub fn sat_flow_with_meta(arena: &BddArena, bdd: BddId) -> Option<(Flow, PacketMeta)> {
+        let assignment = arena.sat_one(bdd)?;
+        Some(decode_assignment_with_meta(&assignment))
     }
 }
 
@@ -696,6 +800,42 @@ fn encode_u8_eq(
     Ok(acc)
 }
 
+fn encode_u8_ge(
+    arena: &mut BddArena,
+    vars: &[BddVar; 8],
+    bound: u8,
+) -> Result<BddId, BddLimitError> {
+    let mut acc = BddId::TRUE;
+    for (i, &var) in vars.iter().enumerate().rev() {
+        let bit = ((bound >> (7 - i)) & 1) != 0;
+        let v = arena.var(var)?;
+        acc = if bit {
+            arena.and(v, acc)?
+        } else {
+            arena.or(v, acc)?
+        };
+    }
+    Ok(acc)
+}
+
+fn encode_u8_le(
+    arena: &mut BddArena,
+    vars: &[BddVar; 8],
+    bound: u8,
+) -> Result<BddId, BddLimitError> {
+    let mut acc = BddId::TRUE;
+    for (i, &var) in vars.iter().enumerate().rev() {
+        let bit = ((bound >> (7 - i)) & 1) != 0;
+        let not_v = arena.literal(var, false)?;
+        acc = if bit {
+            arena.or(not_v, acc)?
+        } else {
+            arena.and(not_v, acc)?
+        };
+    }
+    Ok(acc)
+}
+
 fn encode_u16_eq(
     arena: &mut BddArena,
     vars: &[BddVar; 16],
@@ -761,7 +901,7 @@ fn encode_u16_range(
     arena.and(ge, le)
 }
 
-const fn flow_bit(flow: Flow, var: BddVar) -> bool {
+const fn flow_bit_with_meta(flow: Flow, meta: PacketMeta, var: BddVar) -> bool {
     if var == VAR_IP_VERSION {
         return flow.src_ip.is_ipv6();
     }
@@ -793,9 +933,20 @@ const fn flow_bit(flow: Flow, var: BddVar) -> bool {
         let bit_idx = var - VAR_ICMP_CODE_BASE;
         return ((flow.icmp_code >> (7 - bit_idx)) & 1) != 0;
     }
-    if var < HEADER_VAR_COUNT {
+    if var < VAR_DSCP_BASE {
         let bit_idx = var - VAR_TCP_FLAGS_BASE;
         return ((flow.tcp_flags.bits() >> (7 - bit_idx)) & 1) != 0;
+    }
+    if var < VAR_TTL_BASE {
+        let bit_idx = var - VAR_DSCP_BASE;
+        return (((meta.dscp & 0x3f) >> (5 - bit_idx)) & 1) != 0;
+    }
+    if var < VAR_TRACKED {
+        let bit_idx = var - VAR_TTL_BASE;
+        return ((meta.effective_ttl() >> (7 - bit_idx)) & 1) != 0;
+    }
+    if var == VAR_TRACKED {
+        return meta.tracked;
     }
     false
 }
@@ -813,54 +964,85 @@ const fn ip_addr_bit(ip: IpAddr, bit_idx: u16) -> bool {
     }
 }
 
-fn decode_assignment(assignment: &[(BddVar, bool)]) -> Flow {
+#[derive(Default)]
+struct DecodedHeaderBits {
+    has_high_ip_bit: bool,
+    src_ip_bits: u128,
+    dst_ip_bits: u128,
+    ip_protocol: u8,
+    src_port: u16,
+    dst_port: u16,
+    icmp_type: u8,
+    icmp_code: u8,
+    tcp_flags: u8,
+    dscp: u8,
+    tracked: bool,
+}
+
+impl DecodedHeaderBits {
+    const fn set_positive_var(&mut self, var: BddVar) {
+        if var < VAR_IP_PROTOCOL_BASE {
+            let bit_idx = var - VAR_DST_IP_BASE;
+            if bit_idx >= 32 {
+                self.has_high_ip_bit = true;
+            }
+            self.dst_ip_bits |= 1u128 << (127 - bit_idx);
+        } else if var < VAR_DST_PORT_BASE {
+            self.ip_protocol |= 1u8 << (7 - (var - VAR_IP_PROTOCOL_BASE));
+        } else if var < VAR_SRC_IP_BASE {
+            self.dst_port |= 1u16 << (15 - (var - VAR_DST_PORT_BASE));
+        } else if var < VAR_SRC_PORT_BASE {
+            let bit_idx = var - VAR_SRC_IP_BASE;
+            if bit_idx >= 32 {
+                self.has_high_ip_bit = true;
+            }
+            self.src_ip_bits |= 1u128 << (127 - bit_idx);
+        } else if var < VAR_ICMP_TYPE_BASE {
+            self.src_port |= 1u16 << (15 - (var - VAR_SRC_PORT_BASE));
+        } else if var < VAR_ICMP_CODE_BASE {
+            self.icmp_type |= 1u8 << (7 - (var - VAR_ICMP_TYPE_BASE));
+        } else if var < VAR_TCP_FLAGS_BASE {
+            self.icmp_code |= 1u8 << (7 - (var - VAR_ICMP_CODE_BASE));
+        } else if var < VAR_DSCP_BASE {
+            self.tcp_flags |= 1u8 << (7 - (var - VAR_TCP_FLAGS_BASE));
+        } else if var < VAR_TTL_BASE {
+            self.dscp |= 1u8 << (5 - (var - VAR_DSCP_BASE));
+        } else if var == VAR_TRACKED {
+            self.tracked = true;
+        }
+    }
+}
+
+fn decode_assignment_with_meta(assignment: &[(BddVar, bool)]) -> (Flow, PacketMeta) {
     let mut ip_version: Option<bool> = None;
-    let mut has_high_ip_bit = false;
-    let mut src_ip_bits = 0u128;
-    let mut dst_ip_bits = 0u128;
-    let mut ip_protocol = 0u8;
-    let mut src_port = 0u16;
-    let mut dst_port = 0u16;
-    let mut icmp_type = 0u8;
-    let mut icmp_code = 0u8;
-    let mut tcp_flags = 0u8;
+    let mut bits = DecodedHeaderBits::default();
+    let mut ttl_bits = 0u8;
+    let mut ttl_constrained = false;
 
     for &(var, value) in assignment {
         if var == VAR_IP_VERSION {
             ip_version = Some(value);
-            continue;
-        }
-        if !value {
-            continue;
-        }
-        if var < VAR_IP_PROTOCOL_BASE {
-            let bit_idx = var - VAR_DST_IP_BASE;
-            if bit_idx >= 32 {
-                has_high_ip_bit = true;
+        } else if (VAR_TTL_BASE..VAR_TRACKED).contains(&var) {
+            ttl_constrained = true;
+            if value {
+                ttl_bits |= 1u8 << (7 - (var - VAR_TTL_BASE));
             }
-            dst_ip_bits |= 1u128 << (127 - bit_idx);
-        } else if var < VAR_DST_PORT_BASE {
-            ip_protocol |= 1u8 << (7 - (var - VAR_IP_PROTOCOL_BASE));
-        } else if var < VAR_SRC_IP_BASE {
-            dst_port |= 1u16 << (15 - (var - VAR_DST_PORT_BASE));
-        } else if var < VAR_SRC_PORT_BASE {
-            let bit_idx = var - VAR_SRC_IP_BASE;
-            if bit_idx >= 32 {
-                has_high_ip_bit = true;
-            }
-            src_ip_bits |= 1u128 << (127 - bit_idx);
-        } else if var < VAR_ICMP_TYPE_BASE {
-            src_port |= 1u16 << (15 - (var - VAR_SRC_PORT_BASE));
-        } else if var < VAR_ICMP_CODE_BASE {
-            icmp_type |= 1u8 << (7 - (var - VAR_ICMP_TYPE_BASE));
-        } else if var < VAR_TCP_FLAGS_BASE {
-            icmp_code |= 1u8 << (7 - (var - VAR_ICMP_CODE_BASE));
-        } else if var < HEADER_VAR_COUNT {
-            tcp_flags |= 1u8 << (7 - (var - VAR_TCP_FLAGS_BASE));
+        } else if value {
+            bits.set_positive_var(var);
         }
     }
 
-    let is_v6 = ip_version.unwrap_or(has_high_ip_bit);
+    let is_v6 = ip_version.unwrap_or(bits.has_high_ip_bit);
+    let src_ip_bits = bits.src_ip_bits;
+    let dst_ip_bits = bits.dst_ip_bits;
+    let ip_protocol = bits.ip_protocol;
+    let src_port = bits.src_port;
+    let dst_port = bits.dst_port;
+    let icmp_type = bits.icmp_type;
+    let icmp_code = bits.icmp_code;
+    let tcp_flags = bits.tcp_flags;
+    let dscp = bits.dscp;
+    let tracked = bits.tracked;
     let (src_ip, dst_ip) = if is_v6 {
         (
             IpAddr::V6(Ipv6Addr::from_bits(src_ip_bits)),
@@ -875,14 +1057,22 @@ fn decode_assignment(assignment: &[(BddVar, bool)]) -> Flow {
         )
     };
 
-    Flow {
-        src_ip,
-        dst_ip,
-        ip_protocol,
-        src_port,
-        dst_port,
-        icmp_type,
-        icmp_code,
-        tcp_flags: TcpFlags::from_bits(tcp_flags),
-    }
+    (
+        Flow {
+            src_ip,
+            dst_ip,
+            ip_protocol,
+            src_port,
+            dst_port,
+            icmp_type,
+            icmp_code,
+            tcp_flags: TcpFlags::from_bits(tcp_flags),
+        },
+        PacketMeta {
+            fwmark: 0,
+            dscp,
+            ttl: ttl_constrained.then_some(ttl_bits),
+            tracked,
+        },
+    )
 }

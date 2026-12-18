@@ -1360,6 +1360,10 @@ fn run_acl_scale_once() -> Result<RunOutcome, String> {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             });
         }
         unique_templates.push(IpAccessList {
@@ -1453,6 +1457,10 @@ fn run_acl_scale_once() -> Result<RunOutcome, String> {
             src_object_group: Some("SRC_1K".to_owned()),
             dst_object_group: Some("DST_1K".to_owned()),
             service_object_group: Some("SVC_100".to_owned()),
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         }],
     };
     let og_start = Instant::now();

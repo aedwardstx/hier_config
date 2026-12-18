@@ -590,6 +590,10 @@ fn supports_acls_as_path_lists_negated_predicates_and_ipv6() {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             }],
         },
     );

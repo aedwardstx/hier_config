@@ -82,6 +82,10 @@ fn sample_ipv4_acl() -> IpAccessList {
                 src_object_group: Some("CORP_NETS".to_string()),
                 dst_object_group: Some("WEB_VIP_NETS".to_string()),
                 service_object_group: Some("WEB_SERVICES".to_string()),
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             },
             AclLine {
                 name: Some("allow-ping".to_string()),
@@ -99,6 +103,10 @@ fn sample_ipv4_acl() -> IpAccessList {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             },
             AclLine {
                 name: None,
@@ -116,6 +124,10 @@ fn sample_ipv4_acl() -> IpAccessList {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             },
         ],
     }
@@ -150,6 +162,10 @@ fn packed_acl_line_sizes_and_lossless_round_trip() {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             },
             Ipv6AclLine {
                 name: Some("junos-term-v6-nd".to_string()),
@@ -167,6 +183,10 @@ fn packed_acl_line_sizes_and_lossless_round_trip() {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             },
         ],
     };
@@ -224,6 +244,10 @@ fn fleet_scale_250m_deployed_lines_dedup_under_50_mib() {
                                     src_object_group: None,
                                     dst_object_group: None,
                                     service_object_group: None,
+                                    dscps: Vec::new(),
+                                    ttl: None,
+                                    tracked: false,
+                                    interface_match: None,
                                 });
                             }
                             IpAccessList {
@@ -372,6 +396,10 @@ fn build_3d_object_group_config() -> (NeutralConfig, IpAccessList) {
                 src_object_group: None,
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             },
             AclLine {
                 name: Some("permit-3d-matrix".to_string()),
@@ -389,6 +417,10 @@ fn build_3d_object_group_config() -> (NeutralConfig, IpAccessList) {
                 src_object_group: Some("SRC_1000".to_string()),
                 dst_object_group: Some("DST_1000".to_string()),
                 service_object_group: Some("SVC_100".to_string()),
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             },
         ],
     };
@@ -566,6 +598,10 @@ fn build_cyclic_object_group_config() -> (NeutralConfig, IpAccessList) {
                 src_object_group: Some("EMPTY_A".to_string()),
                 dst_object_group: None,
                 service_object_group: None,
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             },
             AclLine {
                 name: Some("cyclic-permit".to_string()),
@@ -583,6 +619,10 @@ fn build_cyclic_object_group_config() -> (NeutralConfig, IpAccessList) {
                 src_object_group: Some("NET_A".to_string()),
                 dst_object_group: None,
                 service_object_group: Some("SVC_A".to_string()),
+                dscps: Vec::new(),
+                ttl: None,
+                tracked: false,
+                interface_match: None,
             },
         ],
     };
@@ -657,6 +697,10 @@ fn soa_ipv4_acl_matcher_agrees_with_test_filter_across_chunks() {
             src_object_group: None,
             dst_object_group: None,
             service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         });
     }
     let acl = IpAccessList {

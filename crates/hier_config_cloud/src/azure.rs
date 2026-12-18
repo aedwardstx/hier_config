@@ -507,6 +507,10 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                                     src_object_group: None,
                                     dst_object_group: None,
                                     service_object_group: None,
+                                    dscps: Vec::new(),
+                                    ttl: None,
+                                    tracked: false,
+                                    interface_match: None,
                                 }],
                             },
                         );
@@ -1078,6 +1082,10 @@ fn lower_azure_firewall_acl(fw: &AzureFirewall) -> IpAccessList {
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 });
             }
         }
@@ -1167,6 +1175,10 @@ fn lower_nsg_rule(rule: &AzureNsgRule) -> AclLine {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     }
 }
 

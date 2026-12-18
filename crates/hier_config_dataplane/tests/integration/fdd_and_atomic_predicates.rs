@@ -99,6 +99,10 @@ fn fdd_matches_bdd_and_test_filter_on_complex_acl_and_nat_rewrite() {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     });
     acl.lines.push(AclLine {
         name: Some("20".to_owned()),
@@ -116,6 +120,10 @@ fn fdd_matches_bdd_and_test_filter_on_complex_acl_and_nat_rewrite() {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     });
     acl.lines.push(AclLine {
         name: Some("30".to_owned()),
@@ -133,6 +141,10 @@ fn fdd_matches_bdd_and_test_filter_on_complex_acl_and_nat_rewrite() {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     });
 
     let mut fdd = FddArena::new();
@@ -613,6 +625,10 @@ interface GigabitEthernet0/1
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 },
                 Ipv6AclLine {
                     name: Some("20".to_owned()),
@@ -630,6 +646,10 @@ interface GigabitEthernet0/1
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 },
             ],
         },

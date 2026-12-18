@@ -261,6 +261,10 @@ fn acl_deny_all(name: &str) -> IpAccessList {
             src_object_group: None,
             dst_object_group: None,
             service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         }],
     }
 }
@@ -284,6 +288,10 @@ fn acl_permit_dst(name: &str, dst: &str) -> IpAccessList {
             src_object_group: None,
             dst_object_group: None,
             service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
         }],
     }
 }
@@ -2137,6 +2145,8 @@ fn test_21_traceroute_dnat_and_acl_interaction() {
         interface: Some("outside".into()),
         vrf: None,
         overload: false,
+        match_route_map: None,
+        reversible: false,
     });
 
     let snap = snapshot_from_devices([("fw".into(), Platform::CiscoIos, fw)])

@@ -806,6 +806,8 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
                         interface: sub_opt,
                         vrf: None,
                         overload: true,
+                        match_route_map: None,
+                        reversible: false,
                     });
                 }
             }
@@ -1291,6 +1293,10 @@ fn expand_firewall_rule_lines(
                     src_object_group: None,
                     dst_object_group: None,
                     service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
                 });
             }
         }
@@ -1314,6 +1320,10 @@ fn implied_acl_line(name: &str, sequence: u32, action: AclAction) -> AclLine {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     }
 }
 

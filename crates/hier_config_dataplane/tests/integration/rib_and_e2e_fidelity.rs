@@ -1226,6 +1226,10 @@ fn fork_with_snapshot_reuses_routing_state_on_acl_only_delta() {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     };
     let permit_any = hier_config_ir::AclLine {
         name: None,
@@ -1243,6 +1247,10 @@ fn fork_with_snapshot_reuses_routing_state_on_acl_only_delta() {
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
     };
     leaf1.ipv4_acls.insert(
         "BLOCK_HOST4".to_string(),
