@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "name": "management_multivendor_exhaustive_mcdc",
+  "description": "Exhaustive multi-vendor management codec coverage across Junos, Huawei VRP, Comware, FortiOS, Nokia SRL, VyOS, Arista EOS, and Cisco XR with cross-vendor render_targets and posture/telemetry checks.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "devices": [
+    {
+      "name": "junos-mgmt-1",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name junos-mgmt-1\nset system domain-name corp.example\nset system domain-search lab.example\nset system time-zone UTC\nset system login message \"Authorized access only\"\nset system login announcement \"Welcome to junos-mgmt-1\"\nset system login user netops class super-user\nset system login user netops authentication encrypted-password \"$6$SYNTHETIC_HASH\"\nset system login user netops authentication ssh-ed25519 \"ssh-ed25519 AAAAC3SYNTHETIC\"\nset system ntp authentication-key 10 type md5 value \"SYNTHETIC_NTP_KEY\"\nset system ntp server 192.0.2.10 routing-instance MGMT key 10 prefer\nset system ntp source-address 192.0.2.1\nset system name-server 192.0.2.53 routing-instance MGMT\nset system tacplus-server 192.0.2.49 routing-instance MGMT secret \"SYNTHETIC_TAC\"\nset system radius-server 192.0.2.48 routing-instance MGMT secret \"SYNTHETIC_RAD\"\nset system services ssh protocol-version v2\nset system services netconf ssh\nset system services rest http port 8443\nset system services extension-service request-response grpc ssl port 50051\nset system syslog host 192.0.2.200 any info routing-instance MGMT\nset system syslog source-address 192.0.2.1\nset snmp location \"DC1 Rack 4\"\nset snmp contact \"noc@corp.example\"\nset snmp view ISO_VIEW oid .1.3.6.1 include\nset snmp view PRIV_VIEW oid .1.3.6.1.6.3.15 exclude\nset snmp v3 usm local-engine user mon_user authentication-sha authentication-key \"SYNTHETIC_AUTH\"\nset snmp v3 usm local-engine user mon_user privacy-aes128 privacy-key \"SYNTHETIC_PRIV\"\nset snmp v3 vacm security-to-group security-model usm security-name mon_user group NOC_V3\nset snmp v3 vacm access group NOC_V3 default-context-prefix security-model usm security-level privacy read-view ISO_VIEW\nset snmp trap-group NOC_TRAPS targets 192.0.2.210\nset protocols sflow collector 192.0.2.63 udp-port 6343\nset routing-instances MGMT instance-type virtual-router\nset interfaces lo0 unit 0 family inet address 10.255.1.1/32\n",
+      "render_targets": [
+        "JUNIPER_JUNOS",
+        "CISCO_IOS",
+        "ARISTA_EOS",
+        "HUAWEI_VRP",
+        "FORTINET_FORTIOS",
+        "NOKIA_SRL",
+        "VYOS"
+      ]
+    },
+    {
+      "name": "vrp-mgmt-1",
+      "platform": "HUAWEI_VRP",
+      "config": "sysname vrp-mgmt-1\nip vpn-instance MGMT\n ipv4-family\ndns domain corp.example\ndns server 192.0.2.53 vpn-instance MGMT\nclock timezone UTC add 00:00:00\nheader login information Authorized access only\nntp-service unicast-server 192.0.2.10 vpn-instance MGMT source-interface LoopBack0 preference authentication-keyid 10\nstelnet server enable -i LoopBack0\nsnetconf server enable\nuser-interface vty 0 4\n protocol inbound ssh\n acl 2000 inbound\n authentication-mode aaa\nhwtacacs-template TAC_VRP\n hwtacacs-server authentication 192.0.2.49\n hwtacacs-server shared-key SYNTHETIC_TAC_KEY\ninfo-center loghost 192.0.2.200 vpn-instance MGMT facility local7\nsnmp-agent sys-info location DC1-VRP\nsnmp-agent sys-info contact noc@corp.example\nsnmp-agent community read SYNTHETIC_RO acl 2000\nsnmp-agent community write SYNTHETIC_RW acl 2000\nsnmp-agent mib-view included ISO_VIEW 1.3.6.1\nsnmp-agent mib-view excluded PRIV_VIEW 1.3.6.1.6.3.15\nsnmp-agent group v3 NOC_V3 privacy read-view ISO_VIEW write-view ISO_VIEW acl 2000\nsnmp-agent group v3 NOC_AUTH authentication read-view ISO_VIEW\nsnmp-agent group v3 NOC_NOAUTH noauthentication read-view ISO_VIEW\nsnmp-agent usm-user v3 mon_user NOC_V3 authentication-mode sha SYNTHETIC_AUTH privacy-mode aes128 SYNTHETIC_PRIV\nsflow collector 1 ip 192.0.2.63 port 6343\ncpu-defend policy COPP_VRP\ninterface LoopBack0\n ip address 10.255.1.2 255.255.255.255\n",
+      "render_targets": [
+        "HUAWEI_VRP",
+        "HP_COMWARE5"
+      ]
+    },
+    {
+      "name": "forti-mgmt-1",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n set hostname \"forti-mgmt-1\"\nend\nconfig system dns\n set primary 192.0.2.53\n set secondary 192.0.2.54\n set domain \"corp.example\"\nend\nconfig system ntp\n set ntpsync enable\n config ntpserver\n  edit 1\n   set server \"192.0.2.10\"\n  next\n end\nend\nconfig log syslogd setting\n set status enable\n set server \"192.0.2.200\"\n set port 514\n set facility local7\nend\nconfig system snmp sysinfo\n set status enable\n set location \"DC1-Forti\"\n set contact-info \"noc@corp.example\"\nend\nconfig system snmp user\n edit \"mon_user\"\n  set auth-proto sha\n  set auth-pwd SYNTHETIC_AUTH\n  set priv-proto aes128\n  set priv-pwd SYNTHETIC_PRIV\n next\nend\nconfig system admin\n edit \"netops\"\n  set accprofile \"super_admin\"\n  set password SYNTHETIC_ADMIN_PWD\n next\nend\nconfig system netflow\n set collector-ip 192.0.2.205\n set collector-port 2055\nend\nconfig system sflow\n set collector-ip 192.0.2.63\n set collector-port 6343\nend\n",
+      "render_targets": [
+        "FORTINET_FORTIOS"
+      ]
+    },
+    {
+      "name": "srl-mgmt-1",
+      "platform": "NOKIA_SRL",
+      "config": "set / system name host-name srl-mgmt-1\nset / system clock timezone UTC\nset / system banner login-banner \"Authorized SRL access\"\nset / system dns network-instance MGMT server-list [ 192.0.2.53, 192.0.2.54 ]\nset / system dns network-instance MGMT search-list [ corp.example ]\nset / system ntp network-instance MGMT server 192.0.2.10 prefer\nset / system ssh-server mgmt network-instance MGMT admin-state enable\nset / system gnmi-server mgmt network-instance MGMT port 57400 tls-profile TLS_CORP\nset / system logging network-instance MGMT remote-server 192.0.2.200 transport tls remote-port 6514\nset / system sflow collector-address 192.0.2.63 network-instance MGMT port 6343\nset / system snmp location \"DC1-SRL\"\nset / system snmp contact \"noc@corp.example\"\nset / acl cpm-filter ipv4-filter CPM_V4\n",
+      "render_targets": [
+        "NOKIA_SRL"
+      ]
+    },
+    {
+      "name": "vyos-mgmt-1",
+      "platform": "VYOS",
+      "config": "set system host-name vyos-mgmt-1\nset system domain-name corp.example\nset system time-zone UTC\nset system ntp server 192.0.2.10 vrf MGMT prefer\nset system name-server 192.0.2.53\nset system login banner pre-login \"Authorized VyOS access\"\nset system login user netops authentication encrypted-password \"$6$SYNTHETIC_VYOS\"\nset system syslog host 192.0.2.200 facility local7 level info\nset system sflow server 192.0.2.63 port 6343\nset service ssh vrf MGMT port 22\nset service https port 8443 vrf MGMT\nset service snmp location \"DC1-VyOS\"\nset service snmp contact \"noc@corp.example\"\nset service snmp community SYNTHETIC_RO authorization ro\nset service snmp v3 view ISO_VIEW oid 1.3.6.1\nset service snmp v3 group NOC_V3 view ISO_VIEW\nset service snmp v3 user mon_user auth encrypted-password SYNTHETIC_AUTH\nset service snmp v3 user mon_user privacy encrypted-password SYNTHETIC_PRIV\nset service snmp v3 user mon_user group NOC_V3\n",
+      "render_targets": [
+        "VYOS"
+      ]
+    },
+    {
+      "name": "eos-mgmt-1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname eos-mgmt-1\nvrf instance MGMT\ninterface Loopback0\n ip address 10.255.1.6/32\nmanagement api gnmi\n transport grpc default\n  vrf MGMT\n  port 6030\n  ssl profile TLS_CORP\n no shutdown\nmanagement api http-commands\n protocol https\n vrf MGMT\n  no shutdown\n no shutdown\n",
+      "render_targets": [
+        "ARISTA_EOS"
+      ]
+    },
+    {
+      "name": "xr-mgmt-1",
+      "platform": "CISCO_XR",
+      "config": "hostname xr-mgmt-1\nvrf MGMT\n address-family ipv4 unicast\ninterface Loopback0\n ipv4 address 10.255.1.7 255.255.255.255\ntelemetry model-driven\n subscription SUB_IFACE\n  sensor-path Cisco-IOS-XR-infra-statsd-oper:infra-statistics/interfaces/interface/latest/generic-counters\n  destination 192.0.2.220\n  sample-interval 10000\n",
+      "render_targets": [
+        "CISCO_XR"
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "question": "management_posture",
+      "params": {
+        "nodes": ["junos-mgmt-1", "vrp-mgmt-1", "srl-mgmt-1", "vyos-mgmt-1"]
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "telemetry_and_flow",
+      "params": {
+        "nodes": ["junos-mgmt-1", "vrp-mgmt-1", "forti-mgmt-1", "srl-mgmt-1", "vyos-mgmt-1", "eos-mgmt-1", "xr-mgmt-1"]
+      },
+      "expect": {
+        "min_rows": 5
+      }
+    }
+  ]
+}

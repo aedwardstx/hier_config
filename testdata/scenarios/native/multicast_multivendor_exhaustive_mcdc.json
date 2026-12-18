@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "name": "multicast_multivendor_exhaustive_mcdc",
+  "description": "Exhaustive multi-vendor multicast codec, RP/MSDP, RPF, MVPN, BIER, EVPN SMET, and IPv6 embedded-RP coverage across IOS, XR, NXOS, EOS, Junos, FRR, and SR-OS.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "devices": [
+    {
+      "name": "ios-rp-1",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-rp-1\nvrf definition CUST_A\n rd 65000:10\n route-target import 65000:10\n route-target export 65000:10\n mdt default mpls mldp in-band recursive-fec\n mdt overlay use-bgp\n mdt data mpls mldp list DATA_MDT_ACL threshold 500\nvrf definition CUST_B\n rd 65000:20\n route-target import 65000:20\n route-target export 65000:20\n mdt default ingress-replication\n mdt overlay use-bgp spt-only\n mdt data ingress-replication list DATA_IR_ACL threshold 200\nvrf definition CUST_C\n rd 65000:30\n mdt default 239.255.1.1\n mdt data 239.255.2.0 list DATA_GRE_ACL threshold 100\nvrf definition CUST_BIER\n rd 65000:40\n mdt default bier sub-domain 0 bsl 256\nip multicast-routing\nip multicast-routing vrf CUST_A\nipv6 multicast-routing\nip access-list standard RP_GRP_ACL\n permit 239.10.0.0 0.0.255.255\nip access-list standard SSM_ACL\n permit 232.10.0.0 0.0.255.255\nip access-list standard MSDP_SA_IN\n permit 239.0.0.0 0.255.255.255\nip access-list standard MSDP_SA_OUT\n permit 239.0.0.0 0.255.255.255\nip pim rp-address 10.255.10.1 RP_GRP_ACL override\nip pim rp-address 10.255.10.2 bidir\nip pim ssm range SSM_ACL\nip pim spt-threshold infinity group-list RP_GRP_ACL\nip pim bsr-candidate Loopback0 30 200\nip pim rp-candidate Loopback0 group-list RP_GRP_ACL priority 100\nip pim send-rp-announce Loopback0 scope 16 group-list RP_GRP_ACL\nip pim send-rp-discovery Loopback0 scope 16\nip pim autorp listener\nip pim anycast-rp 10.255.10.1 10.255.10.2\nip pim vrf CUST_A rp-address 10.255.10.1\nip pim vrf CUST_A spt-threshold 0\nipv6 pim rp-address 2001:db8:ff::1\nipv6 pim embedded-rp\nip mroute 192.168.100.0 255.255.255.0 10.10.12.2 10\nip mroute vrf CUST_A 192.168.101.0/24 GigabitEthernet0/1 5\nipv6 mroute 2001:db8:100::/48 2001:db8:12::2\nip msdp originator-id Loopback0\nip msdp peer 10.255.10.2 connect-source Loopback0\nip msdp mesh-group ANYCAST_RP 10.255.10.2\nip msdp password peer 10.255.10.2 SYNTHETIC_MSDP_PWD\nip msdp sa-filter in 10.255.10.2 list MSDP_SA_IN\nip msdp sa-filter out 10.255.10.2 list MSDP_SA_OUT\nip msdp default-peer 10.255.10.2\nip igmp snooping vlan 100 querier address 192.168.100.1\nip igmp snooping vlan 100 immediate-leave\nip igmp snooping vlan 100 mrouter interface GigabitEthernet0/1\nip igmp snooping vlan 100 static 239.10.1.1 interface GigabitEthernet0/2\ninterface Loopback0\n ip address 10.255.10.1 255.255.255.255\n ipv6 address 2001:db8:ff::1/128\n ip pim sparse-mode\n ipv6 pim sparse-mode\ninterface GigabitEthernet0/1\n ip address 10.10.12.1 255.255.255.252\n ipv6 address 2001:db8:12::1/64\n ip pim sparse-mode\n ip pim dr-priority 200\n ip igmp version 3\n ip igmp static-group 239.10.1.1\n ip igmp static-group 232.10.1.1 source 192.168.100.10\n ipv6 pim sparse-mode\n no shutdown\ninterface GigabitEthernet0/2\n ip address 192.168.100.1 255.255.255.0\n ip pim sparse-mode\n no shutdown\nrouter bgp 65000\n bgp router-id 10.255.10.1\n neighbor 10.255.10.2 remote-as 65000\n address-family ipv4 multicast\n  network 192.168.100.0/24\n  neighbor 10.255.10.2 activate\n  neighbor 10.255.10.2 route-map MBGP_IN in\n  neighbor 10.255.10.2 route-map MBGP_OUT out\n exit-address-family\n address-family ipv6 multicast\n  network 2001:db8:100::/48\n  neighbor 2001:db8:ff::2 activate\n exit-address-family\n address-family ipv4 mvpn\n  neighbor 10.255.10.2 activate\n  neighbor 10.255.10.2 route-reflector-client\n  retain route-target all\n exit-address-family\n address-family ipv6 mvpn\n  neighbor 2001:db8:ff::2 activate\n exit-address-family\n",
+      "render_targets": [
+        "CISCO_IOS",
+        "CISCO_XR",
+        "CISCO_NXOS",
+        "ARISTA_EOS",
+        "JUNIPER_JUNOS"
+      ]
+    },
+    {
+      "name": "xr-rp-2",
+      "platform": "CISCO_XR",
+      "config": "hostname xr-rp-2\ninterface Loopback0\n ipv4 address 10.255.10.2 255.255.255.255\n ipv6 address 2001:db8:ff::2/128\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.10.12.2 255.255.255.252\n ipv6 address 2001:db8:12::2/64\nmulticast-routing\n address-family ipv4\n vrf CUST_A\n  address-family ipv4\n   mdt default mpls mldp\n   mdt overlay use-bgp\nrouter pim\n address-family ipv4\n  rp-address 10.255.10.1 RP_GRP_ACL override\n  ssm range SSM_ACL\n  interface GigabitEthernet0/0/0/0\n   enable\n   dr-priority 150\n address-family ipv6\n  rp-address 2001:db8:ff::1\n  interface GigabitEthernet0/0/0/0\n   enable\n vrf CUST_A\n  address-family ipv4\n   rp-address 10.255.10.1\nrouter igmp\n interface GigabitEthernet0/0/0/0\n  version 3\n  static-group 239.10.1.1\n  static-group 232.10.1.1 source 192.168.100.10\nrouter msdp\n originator-id Loopback0\n peer 10.255.10.1\n  connect-source Loopback0\n  mesh-group ANYCAST_RP\n  password encrypted SYNTHETIC_MSDP_PWD\nbier\n sub-domain 0\n  bfr-id 2\n  bfr-prefix 10.255.10.2/32\n  bit-string-length 256\n  encapsulation mpls 16000 16015\n",
+      "render_targets": [
+        "CISCO_XR"
+      ]
+    },
+    {
+      "name": "eos-mcast-1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname eos-mcast-1\ninterface Loopback0\n ip address 10.255.10.3/32\ninterface Ethernet1\n no switchport\n ip address 10.10.13.2/30\n pim ipv4 sparse-mode\n no shutdown\nrouter multicast\n ipv4\n  routing\nrouter pim sparse-mode\n ipv4\n  rp address 10.255.10.1 239.10.0.0/16 override\n  ssm range standard\n",
+      "render_targets": [
+        "ARISTA_EOS"
+      ]
+    },
+    {
+      "name": "junos-mcast-1",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name junos-mcast-1\nset interfaces lo0 unit 0 family inet address 10.255.10.4/32\nset interfaces ge-0/0/0 unit 0 family inet address 10.10.14.2/30\nset protocols pim rp static address 10.255.10.1\nset protocols pim interface ge-0/0/0.0 mode sparse\nset protocols pim interface ge-0/0/0.0 priority 120\nset protocols igmp interface ge-0/0/0.0 version 3\nset protocols igmp interface ge-0/0/0.0 static group 239.10.1.1\nset routing-instances CUST_A instance-type vrf\nset routing-instances CUST_A protocols mvpn\nset routing-instances CUST_A provider-tunnel ldp-p2mp\nset routing-instances CUST_B instance-type vrf\nset routing-instances CUST_B protocols mvpn mvpn-mode spt-only\nset routing-instances CUST_B provider-tunnel ingress-replication\nset routing-instances CUST_C instance-type vrf\nset routing-instances CUST_C provider-tunnel rsvp-te label-switched-path-template P2MP_TMPL\nset routing-instances CUST_BIER instance-type vrf\nset routing-instances CUST_BIER provider-tunnel bier sub-domain 0\nset protocols evpn igmp-snooping proxy\n",
+      "render_targets": [
+        "JUNIPER_JUNOS"
+      ]
+    },
+    {
+      "name": "frr-mcast-1",
+      "platform": "FRR",
+      "config": "hostname frr-mcast-1\nip pim rp 10.255.10.1\nip pim ssm prefix-list SSM_ACL\nip mroute 192.168.100.0/24 10.10.15.1\nip msdp peer 10.255.10.1 connect-source lo\ninterface lo\n ip address 10.255.10.5/32\ninterface eth0\n ip address 10.10.15.2/30\n ip pim sm\n ip igmp\n ip igmp join 239.10.1.1 192.168.100.10\nrouter bgp 65000\n address-family ipv4 multicast\n  neighbor 10.255.10.1 activate\n",
+      "render_targets": []
+    },
+    {
+      "name": "sros-mcast-1",
+      "platform": "NOKIA_SROS",
+      "config": "configure\n system\n  name \"sros-mcast-1\"\n router\n  pim\n   address 10.255.10.1\n  exit\n service\n  vprn 100\n   pim\n    address 10.255.10.1\n   exit\n   mvpn\n    mldp\n    rsvp-p2mp P2MP_SROS\n   exit\n",
+      "render_targets": []
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "ios-rp-1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "xr-rp-2",
+      "iface2": "GigabitEthernet0/0/0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "multicast_rp_status",
+      "params": {
+        "nodes": ["ios-rp-1", "xr-rp-2", "eos-mcast-1", "junos-mcast-1"]
+      },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "multicast_rpf_audit",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "mvpn_pmsi_status",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "evpn_multicast_smet",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "ios-rp-1",
+        "source": "192.168.100.10",
+        "group": "239.10.1.1",
+        "vrf": "default",
+        "phase": "both"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "ios-rp-1",
+        "source": "192.168.100.10",
+        "group": "239.10.1.1",
+        "vrf": "default",
+        "phase": "rpt"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ]
+}

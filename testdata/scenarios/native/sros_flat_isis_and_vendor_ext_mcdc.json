@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "name": "sros_flat_isis_and_vendor_ext_mcdc",
+  "description": "Covers Nokia SR-OS flat & hierarchical router/vprn/isis/ospf/bgp/policy-options codec paths plus multi-vendor routing & interface checks.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "devices": [
+    {
+      "name": "sros-core-1",
+      "platform": "NOKIA_SROS",
+      "config": "configure {\n    system {\n        name \"sros-core-1\"\n    }\n    router \"Base\" {\n        autonomous-system 65100\n        router-id 10.255.30.1\n        interface \"system\" {\n            ipv4 {\n                primary {\n                    address 10.255.30.1\n                    prefix-length 32\n                }\n            }\n        }\n        interface \"to-sros-2\" {\n            ipv4 {\n                primary {\n                    address 10.30.12.1\n                    prefix-length 30\n                }\n            }\n        }\n        isis 0 {\n            level-capability level-2\n            area-address [49.0001]\n            system-id 0102.5503.0001\n            interface \"system\" {\n                passive true\n            }\n            interface \"to-sros-2\" {\n                interface-type point-to-point\n                metric 25\n            }\n        }\n        ospf 0 {\n            router-id 10.255.30.1\n            area 0.0.0.0 {\n                interface \"system\" {\n                    passive true\n                }\n            }\n        }\n        bgp {\n            group \"IBGP\" {\n                peer-as 65100\n                export \"EXPORT_CONNECTED\"\n                neighbor 10.255.30.2 {\n                }\n            }\n        }\n        policy-options {\n            prefix-list \"LOOPBACKS\" {\n                prefix 10.255.30.0/24 longer\n            }\n            policy-statement \"EXPORT_CONNECTED\" {\n                entry 10 {\n                    from {\n                        protocol direct\n                        prefix-list \"LOOPBACKS\"\n                    }\n                    action accept\n                }\n            }\n        }\n    }\n    service {\n        vprn \"100\" {\n            route-distinguisher \"65100:100\"\n            vrf-target \"target:65100:100\"\n            interface \"cust-if\" {\n                ipv4 {\n                    primary {\n                        address 172.16.100.1\n                        prefix-length 24\n                    }\n                }\n            }\n        }\n    }\n}\n"
+    },
+    {
+      "name": "sros-flat-2",
+      "platform": "NOKIA_SROS",
+      "config": "/configure system name \"sros-flat-2\"\n/configure router \"Base\" autonomous-system 65100\n/configure router \"Base\" router-id 10.255.30.2\n/configure router \"Base\" interface \"system\" address 10.255.30.2/32\n/configure router \"Base\" interface \"to-sros-1\" address 10.30.12.2/30\n/configure router \"Base\" policy-options prefix-list \"CUST_PFX\" prefix 172.16.200.0/24 exact\n/configure router \"Base\" policy-options policy-statement \"EXPORT_STATIC\" entry 10 from protocol static\n/configure router \"Base\" policy-options policy-statement \"EXPORT_STATIC\" entry 10 from prefix-list \"CUST_PFX\"\n/configure router \"Base\" policy-options policy-statement \"EXPORT_STATIC\" entry 10 action accept\n/configure router \"Base\" ospf 0 router-id 10.255.30.2\n/configure router \"Base\" ospf 0 area 0.0.0.0 interface \"to-sros-1\" interface-type point-to-point\n/configure router \"Base\" bgp group \"IBGP\" peer-as 65100\n/configure router \"Base\" bgp neighbor 10.255.30.1 group \"IBGP\"\n/configure router \"Base\" static-routes route 172.16.200.0/24 route-type unicast next-hop 10.30.12.1\n/configure router \"Base\" static-route-entry 172.16.201.0/24 next-hop 10.30.12.1\n/configure service vprn 200 route-distinguisher 65100:200\n/configure service vprn 200 auto-bind-tunnel resolution disabled\n/configure service vprn 200 ospf 0 router-id 10.255.30.200\n/configure service vprn 200 bgp group \"CE\" peer-as 65200\n/configure service vprn 200 static-routes route 172.16.202.0/24 route-type unicast next-hop 10.30.12.1\n/configure service vprn 200 static-route-entry 172.16.203.0/24 next-hop 10.30.12.1\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "sros-core-1",
+      "iface1": "to-sros-2",
+      "node2": "sros-flat-2",
+      "iface2": "to-sros-1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["sros-core-1", "sros-flat-2"]
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "bgp_session_status",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "ospf_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    }
+  ]
+}

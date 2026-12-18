@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "name": "mpls_srv6_multivendor_exhaustive_mcdc",
+  "description": "Exhaustive multi-vendor MPLS, LDP, RSVP-TE, SR-MPLS, SR-TE, ODN, and SRv6 codec and dataplane coverage across IOS-XR, IOS, EOS, Junos, and FRR.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "devices": [
+    {
+      "name": "xr-pe1",
+      "platform": "CISCO_XR",
+      "config": "hostname xr-pe1\ninterface Loopback0\n ipv4 address 10.255.20.1 255.255.255.255\n ipv6 address fc00:0:1::1/128\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.20.12.1 255.255.255.252\n ipv6 address 2001:db8:20:12::1/64\ninterface GigabitEthernet0/0/0/1\n ipv4 address 10.20.13.1 255.255.255.252\n ipv6 address 2001:db8:20:13::1/64\nrouter isis CORE\n net 49.0001.0102.5502.0001.00\n address-family ipv4 unicast\n  metric-style wide\n  segment-routing mpls\n address-family ipv6 unicast\n  metric-style wide\n  segment-routing srv6\n   locator MAIN\n interface Loopback0\n  passive\n  address-family ipv4 unicast\n   prefix-sid index 1\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv4 unicast\n   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\n  address-family ipv6 unicast\n   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv4 unicast\n   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\nsegment-routing\n global-block 16000 23999\n local-block 15000 15999\n adjacency-sid\n  interface GigabitEthernet0/0/0/0\n   address-family ipv4 unicast\n    adjacency-sid index 100 protected\n    adjacency-sid absolute 24001 unprotected\n   address-family ipv6 unicast\n    adjacency-sid index 101 protected\n traffic-eng\n  maximum-sid-depth 10\n  segment-list name SL_MPLS\n   index 10 mpls label 16002\n   index 20 mpls adjacency 10.20.12.2\n   index 30 address ipv4 10.255.20.2\n  srv6-segment-list SL_SRV6\n   index 10 srv6 sid fc00:0:2::1\n   index 20 srv6 sid fc00:0:2::2\n  srv6-policy SRV6_POL_1\n   color 200 end-point ipv6 fc00:0:2::1\n   srv6 locator MAIN\n   binding-sid srv6 fc00:0:1:b::1\n   autoroute announce\n   candidate-paths\n    preference 100\n     explicit segment-list SL_SRV6\n    preference 200\n     dynamic metric type te\n  on-demand color 100\n   dynamic\n    metric\n     type te\n   constraints\n    affinity\n     exclude-any\n      name RED\n     include-any\n      BLUE\n     include-all name GOLD\n   maximum-sid-depth 8\n srv6\n  encapsulation\n   source-address fc00:0:1::1\n  formats\n   format f3216\n  locators\n   locator MAIN\n    micro-segment behavior unode psp-usd\n    prefix fc00:0:1::/48\n    algorithm 128\n    anycast\n  maximum-sid-depth 6\nrsvp\n interface GigabitEthernet0/0/0/0\n  bandwidth 1000000\nmpls ldp\n router-id 10.255.20.1\n explicit-null\n igp sync delay 10\n interface GigabitEthernet0/0/0/0\n neighbor 10.255.20.2 targeted\nmpls traffic-eng\n interface GigabitEthernet0/0/0/0\n  admin-weight 50\n  attribute-names BLUE GOLD\nperformance-measurement\n interface GigabitEthernet0/0/0/0\n  delay-measurement\n   advertise-delay 250\nsrlg\n interface GigabitEthernet0/0/0/0\n  value 42\n",
+      "render_targets": [
+        "CISCO_XR"
+      ]
+    },
+    {
+      "name": "xr-pe2",
+      "platform": "CISCO_XR",
+      "config": "hostname xr-pe2\ninterface Loopback0\n ipv4 address 10.255.20.2 255.255.255.255\n ipv6 address fc00:0:2::1/128\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.20.12.2 255.255.255.252\n ipv6 address 2001:db8:20:12::2/64\ninterface GigabitEthernet0/0/0/1\n ipv4 address 10.20.23.1 255.255.255.252\n ipv6 address 2001:db8:20:23::1/64\nrouter isis CORE\n net 49.0001.0102.5502.0002.00\n address-family ipv4 unicast\n  metric-style wide\n  segment-routing mpls\n address-family ipv6 unicast\n  metric-style wide\n  segment-routing srv6\n   locator MAIN\n interface Loopback0\n  passive\n  address-family ipv4 unicast\n   prefix-sid index 2\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv4 unicast\n   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv4 unicast\n   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\nsegment-routing\n global-block 16000 23999\n srv6\n  encapsulation\n   source-address fc00:0:2::1\n  locators\n   locator MAIN\n    micro-segment behavior unode psp-usd\n    prefix fc00:0:2::/48\nmpls ldp\n router-id 10.255.20.2\n interface GigabitEthernet0/0/0/0\n",
+      "render_targets": [
+        "CISCO_XR"
+      ]
+    },
+    {
+      "name": "ios-p1",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-p1\nmpls ip\nmpls label range 16000 23999\nmpls ldp explicit-null\nmpls ldp\n no shutdown\n router-id 10.255.20.3\n explicit-null\nsegment-routing mpls\n global-block 16000 23999\nip explicit-path name EP_P1 enable\n next-address 10.20.12.2\ninterface Loopback0\n ip address 10.255.20.3 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.20.13.2 255.255.255.252\n mpls ip\n mpls traffic-eng tunnels\n mpls traffic-eng administrative-weight 20\n ip rsvp bandwidth 500000\n isis mpls ldp sync\n isis address-family fast-reroute ti-lfa mode node-protection\n no shutdown\ninterface GigabitEthernet0/1\n ip address 10.20.23.2 255.255.255.252\n mpls ip\n no shutdown\nrouter isis CORE\n net 49.0001.0102.5502.0003.00\n metric-style wide\n",
+      "render_targets": [
+        "CISCO_IOS"
+      ]
+    },
+    {
+      "name": "eos-pe3",
+      "platform": "ARISTA_EOS",
+      "config": "hostname eos-pe3\ninterface Loopback0\n ip address 10.255.20.4/32\n ipv6 address fc00:0:3::1/128\nrouter traffic-engineering\n segment-routing\n  srv6\n   encapsulation source-address fc00:0:3::1\n   locator EOS_USID prefix fc00:0:3::/48 micro-segment\n   locator EOS_FULL prefix fc00:0:33::/48\n",
+      "render_targets": [
+        "ARISTA_EOS"
+      ]
+    },
+    {
+      "name": "junos-pe4",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name junos-pe4\nset interfaces lo0 unit 0 family inet address 10.255.20.5/32\nset interfaces ge-0/0/0 unit 0 family inet address 10.20.14.2/30\nset protocols mpls interface ge-0/0/0.0\nset protocols mpls interface ge-0/0/0.0 te-metric 30\nset protocols mpls interface ge-0/0/0.0 srlg SRLG1\nset protocols rsvp interface ge-0/0/0.0\nset protocols rsvp interface ge-0/0/0.0 bandwidth 1000000\nset protocols ldp interface ge-0/0/0.0\nset protocols ldp transport-address 10.255.20.5\nset protocols source-packet-routing srgb start-label 16000\nset protocols source-packet-routing srgb index-range 8000\nset protocols mpls label-switched-path LSP_1 to 10.255.20.2\nset protocols mpls label-switched-path LSP_1 bandwidth 250000\nset protocols mpls label-switched-path LSP_1 priority 3 3\nset routing-options source-packet-routing srv6 locator JUNOS_LOC fc00:0:4::/48 micro-sid\nset routing-options source-packet-routing srv6 encapsulation source-address fc00:0:4::1\n",
+      "render_targets": [
+        "JUNIPER_JUNOS"
+      ]
+    },
+    {
+      "name": "frr-pe5",
+      "platform": "FRR",
+      "config": "hostname frr-pe5\ninterface lo\n ip address 10.255.20.6/32\n ipv6 address fc00:0:5::1/128\nsegment-routing\n srv6\n  encapsulation source-address fc00:0:5::1\n  locator FRR_LOC\n   prefix fc00:0:5::/48 format usid-f3216\n  exit\n exit\n",
+      "render_targets": []
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "xr-pe1",
+      "iface1": "GigabitEthernet0/0/0/0",
+      "node2": "xr-pe2",
+      "iface2": "GigabitEthernet0/0/0/0"
+    },
+    {
+      "node1": "xr-pe1",
+      "iface1": "GigabitEthernet0/0/0/1",
+      "node2": "ios-p1",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "xr-pe2",
+      "iface1": "GigabitEthernet0/0/0/1",
+      "node2": "ios-p1",
+      "iface2": "GigabitEthernet0/1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "mpls_lfib",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "ti_lfa_backups",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "mpls_te_tunnels",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "srv6_locators",
+      "params": {},
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "srv6_sid_table",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "srv6_te_policies",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "srv6_ti_lfa_backups",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    }
+  ]
+}
