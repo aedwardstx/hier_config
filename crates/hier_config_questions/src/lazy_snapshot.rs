@@ -303,6 +303,12 @@ impl LazySnapshot {
         self.stats
     }
 
+    /// Returns `true` if `name` has already been read and parsed into memory.
+    #[must_use]
+    pub fn is_hydrated(&self, name: &str) -> bool {
+        self.hydrated.contains_key(name)
+    }
+
     /// Hydrates all remaining unread devices (reusing any already-hydrated
     /// devices) and returns a standard eager [`NetworkSnapshot`].
     ///

@@ -394,8 +394,22 @@ fn verify_one_scenario_eager_vs_lazy(scenario_path: &std::path::Path) -> bool {
         }
     }
 
+    const DECOY_NAME: &str = "__lazy_decoy_unrelated__";
+    const DECOY_CFG: &str = "\
+hostname __lazy_decoy_unrelated__
+interface GigabitEthernet0/0
+ ip address 198.18.250.1 255.255.255.252
+ no shutdown
+";
+
     let mut eager_snap = NetworkSnapshot::new();
     eager_snap.insert_devices(eager_devs);
+    // Automatically inject an isolated decoy device into LazySnapshot on every
+    // scenario so Tier 0 and Tier 1 checks prove unrelated devices stay unread!
+    lazy_map.insert(
+        DECOY_NAME.to_string(),
+        (Some(Platform::CiscoIos), DECOY_CFG.to_string()),
+    );
     let mut lazy = LazySnapshot::from_map(lazy_map);
     if !l1_edges.is_empty() {
         let l1 = hier_config_topology::Layer1Topology::from_edges(l1_edges);
@@ -405,9 +419,15 @@ fn verify_one_scenario_eager_vs_lazy(scenario_path: &std::path::Path) -> bool {
     let eager_dp = Dataplane::from_snapshot(&eager_snap);
 
     assert_eq!(lazy.stats().blobs_read, 0);
+    assert!(!lazy.is_hydrated(DECOY_NAME));
 
-    // Tier 0 parity on first device: must hydrate ONLY 1 device and skip dataplane.
-    let first_dev = lazy.device_names()[0].clone();
+    // Tier 0 parity on first real device: must hydrate ONLY 1 device, skip dataplane,
+    // and never touch the injected decoy device.
+    let first_dev = lazy
+        .device_names()
+        .into_iter()
+        .find(|n| n != DECOY_NAME)
+        .expect("at least one scenario device");
     let lazy_flr = lazy
         .filter_line_reachability(&[first_dev.clone()])
         .expect("lazy flr");
@@ -423,6 +443,7 @@ fn verify_one_scenario_eager_vs_lazy(scenario_path: &std::path::Path) -> bool {
     );
     assert_eq!(lazy.stats().hydrated_devices, 1);
     assert_eq!(lazy.stats().dataplane_builds, 0);
+    assert!(!lazy.is_hydrated(DECOY_NAME));
 
     let lazy_def = lazy
         .defined_structures(&[first_dev.clone()])
@@ -440,8 +461,9 @@ fn verify_one_scenario_eager_vs_lazy(scenario_path: &std::path::Path) -> bool {
         .execute(&eager_snap);
     assert_eq!(lazy_unused.rows(), eager_unused.rows());
     assert_eq!(lazy.stats().hydrated_devices, 1);
+    assert!(!lazy.is_hydrated(DECOY_NAME));
 
-    // Tier 1 parity on Layer 3 edges for first device.
+    // Tier 1 parity on Layer 3 edges for first device: decoy must STILL stay unhydrated!
     let lazy_l3 = lazy
         .layer3_edges(&[first_dev.clone()])
         .expect("lazy l3_edges");
@@ -454,10 +476,19 @@ fn verify_one_scenario_eager_vs_lazy(scenario_path: &std::path::Path) -> bool {
         "L3 edges mismatch on {}",
         scenario_path.display()
     );
+    assert!(
+        !lazy.is_hydrated(DECOY_NAME),
+        "Tier 1 over-hydrated unrelated decoy device on {}",
+        scenario_path.display()
+    );
 
-    // Tier 3 parity on routes + zero duplicate parses across all devices.
-    let lazy_routes = lazy.routes(&[]).expect("lazy routes");
-    let eager_routes = RoutesQuestion::new().execute(&eager_dp);
+    // Tier 3 parity on routes (scoped to real scenario devices so decoy's route is excluded)
+    // and zero duplicate parses across all devices.
+    let real_nodes: Vec<String> = eager_snap.devices().keys().cloned().collect();
+    let lazy_routes = lazy.routes(&real_nodes).expect("lazy routes");
+    let eager_routes = RoutesQuestion::new()
+        .with_nodes(real_nodes)
+        .execute(&eager_dp);
     assert_eq!(
         lazy_routes.rows(),
         eager_routes.rows(),
@@ -466,8 +497,8 @@ fn verify_one_scenario_eager_vs_lazy(scenario_path: &std::path::Path) -> bool {
     );
     assert_eq!(
         lazy.stats().blobs_read,
-        eager_snap.devices().len(),
-        "each device must be parsed at most once on {}",
+        eager_snap.devices().len() + 1,
+        "each device (+ decoy on Tier 3) must be parsed at most once on {}",
         scenario_path.display()
     );
 
@@ -1118,4 +1149,73 @@ fn full_check_level_parity_across_declarative_scenarios() {
         total_checks_replayed >= 100,
         "expected >= 100 scenario checks replayed under Eager == LazySnapshot, got {total_checks_replayed}"
     );
+}
+
+#[test]
+fn multi_site_decoy_scenario_keeps_unrelated_ipv4_and_ipv6_sites_unhydrated() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir
+        .join("../../testdata/scenarios/native/lazy_isolation_and_decoy_sites_mcdc.json");
+    let raw = fs::read_to_string(&path).expect("read decoy scenario");
+    let json: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
+
+    let mut lazy_map: BTreeMap<String, (Option<Platform>, String)> = BTreeMap::new();
+    let mut eager_devs = Vec::new();
+    for dev in json["devices"].as_array().expect("devices array") {
+        let name = dev["name"].as_str().expect("name").to_string();
+        let cfg = dev["config"].as_str().expect("config").to_string();
+        let tree = Tree::from_str(Platform::CiscoIos, &cfg).expect("parse ios");
+        let lowered = lower_tree(&tree).expect("lower ios");
+        lazy_map.insert(name.clone(), (Some(Platform::CiscoIos), cfg));
+        eager_devs.push((name, lowered));
+    }
+
+    let mut eager = NetworkSnapshot::new();
+    eager.insert_devices(eager_devs);
+    let eager_dp = Dataplane::from_snapshot(&eager);
+    let mut lazy = LazySnapshot::from_map(lazy_map);
+
+    // Tier 0 on alpha-fw
+    let _ = lazy
+        .filter_line_reachability(&["alpha-fw".to_string()])
+        .expect("tier 0");
+    assert!(lazy.is_hydrated("alpha-fw"));
+    assert!(!lazy.is_hydrated("alpha-r1"));
+    assert!(!lazy.is_hydrated("beta-r1"));
+    assert!(!lazy.is_hydrated("beta-sw1"));
+    assert!(!lazy.is_hydrated("gamma-r1"));
+
+    // Tier 1 + Tier 2 on site-alpha
+    let _ = lazy
+        .bgp_session_compatibility(&["alpha-r1".to_string()])
+        .expect("tier 1");
+    let flow = Flow {
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 110, 1, 1)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 110, 2, 10)),
+        ip_protocol: 6,
+        src_port: 50_000,
+        dst_port: 443,
+        icmp_type: 0,
+        icmp_code: 0,
+        tcp_flags: TcpFlags::NONE,
+    };
+    let lazy_trace = lazy.traceroute("alpha-r1", flow).expect("tier 2");
+    let eager_trace = TracerouteQuestion::new(
+        StartLocation::NodeVrf {
+            node: "alpha-r1".to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+        },
+        flow,
+    )
+    .execute(&eager_dp);
+    assert_eq!(lazy_trace.rows(), eager_trace.rows());
+
+    // Site-beta (IPv4) and site-gamma (IPv6) must NEVER have been hydrated!
+    assert!(lazy.is_hydrated("alpha-r1"));
+    assert!(lazy.is_hydrated("alpha-r2"));
+    assert!(lazy.is_hydrated("alpha-fw"));
+    assert!(!lazy.is_hydrated("beta-r1"));
+    assert!(!lazy.is_hydrated("beta-sw1"));
+    assert!(!lazy.is_hydrated("gamma-r1"));
+    assert_eq!(lazy.stats().hydrated_devices, 3);
 }
