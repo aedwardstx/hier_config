@@ -18,14 +18,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use hier_config_codecs::lower_tree_with_opts;
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{Dataplane, Flow, StartLocation};
 use hier_config_ir::{
-    AclAction, DEFAULT_VRF, Ipv4Prefix, LoweringMode, LoweringOptions, NeutralDeviceConfig,
+    AclAction, DEFAULT_VRF, Ipv4Prefix, Ipv6Prefix, LoweringMode, LoweringOptions,
+    NeutralDeviceConfig,
 };
 use hier_config_topology::{Layer1Topology, NetworkSnapshot, OperationalFactBundle};
 use serde::{Deserialize, Serialize};
@@ -116,10 +117,12 @@ enum LazyDeviceSource {
 
 #[derive(Debug, Default)]
 struct LazyIpIndex {
-    ip_to_devices: BTreeMap<Ipv4Addr, BTreeSet<String>>,
-    subnet_to_devices: BTreeMap<Ipv4Prefix, BTreeSet<String>>,
-    device_subnets: BTreeMap<String, Vec<Ipv4Prefix>>,
-    device_ips: BTreeMap<String, Vec<Ipv4Addr>>,
+    ip_to_devices: BTreeMap<IpAddr, BTreeSet<String>>,
+    v4_subnet_to_devices: BTreeMap<Ipv4Prefix, BTreeSet<String>>,
+    v6_subnet_to_devices: BTreeMap<Ipv6Prefix, BTreeSet<String>>,
+    device_v4_subnets: BTreeMap<String, Vec<Ipv4Prefix>>,
+    device_v6_subnets: BTreeMap<String, Vec<Ipv6Prefix>>,
+    device_ips: BTreeMap<String, Vec<IpAddr>>,
 }
 
 /// Demand-driven snapshot that reads and parses device configs only when
@@ -755,11 +758,9 @@ impl LazySnapshot {
 
         if let Some(idx) = &self.ip_index {
             for ip in [src_ip, dst_ip].into_iter().flatten() {
-                if let IpAddr::V4(v4) = ip {
-                    for owner in idx.owners_of_ipv4(v4) {
-                        if visited.insert(owner.clone()) {
-                            seeds.push_back(owner);
-                        }
+                for owner in idx.owners_of_ip(ip) {
+                    if visited.insert(owner.clone()) {
+                        seeds.push_back(owner);
                     }
                 }
             }
@@ -905,21 +906,28 @@ impl LazySnapshot {
         for (name, source) in &self.sources {
             let (raw, _) = read_source_text(source)?;
             self.stats.ip_index_scans += 1;
-            let (ips, subnets) = scan_ipv4_tokens(&raw);
+            let (ips, v4_subnets, v6_subnets) = scan_ip_tokens(&raw);
             for ip in &ips {
                 idx.ip_to_devices
                     .entry(*ip)
                     .or_default()
                     .insert(name.clone());
             }
-            for subnet in &subnets {
-                idx.subnet_to_devices
+            for subnet in &v4_subnets {
+                idx.v4_subnet_to_devices
+                    .entry(*subnet)
+                    .or_default()
+                    .insert(name.clone());
+            }
+            for subnet in &v6_subnets {
+                idx.v6_subnet_to_devices
                     .entry(*subnet)
                     .or_default()
                     .insert(name.clone());
             }
             idx.device_ips.insert(name.clone(), ips);
-            idx.device_subnets.insert(name.clone(), subnets);
+            idx.device_v4_subnets.insert(name.clone(), v4_subnets);
+            idx.device_v6_subnets.insert(name.clone(), v6_subnets);
         }
         self.ip_index = Some(idx);
         Ok(())
@@ -929,9 +937,16 @@ impl LazySnapshot {
 impl LazyIpIndex {
     fn direct_neighbors_of(&self, device: &str) -> BTreeSet<String> {
         let mut peers = BTreeSet::new();
-        if let Some(subnets) = self.device_subnets.get(device) {
+        if let Some(subnets) = self.device_v4_subnets.get(device) {
             for subnet in subnets {
-                if let Some(owners) = self.subnet_to_devices.get(subnet) {
+                if let Some(owners) = self.v4_subnet_to_devices.get(subnet) {
+                    peers.extend(owners.iter().filter(|o| o.as_str() != device).cloned());
+                }
+            }
+        }
+        if let Some(subnets) = self.device_v6_subnets.get(device) {
+            for subnet in subnets {
+                if let Some(owners) = self.v6_subnet_to_devices.get(subnet) {
                     peers.extend(owners.iter().filter(|o| o.as_str() != device).cloned());
                 }
             }
@@ -946,14 +961,25 @@ impl LazyIpIndex {
         peers
     }
 
-    fn owners_of_ipv4(&self, ip: Ipv4Addr) -> BTreeSet<String> {
+    fn owners_of_ip(&self, ip: IpAddr) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         if let Some(owners) = self.ip_to_devices.get(&ip) {
             out.extend(owners.iter().cloned());
         }
-        for (subnet, owners) in &self.subnet_to_devices {
-            if subnet.contains(ip) {
-                out.extend(owners.iter().cloned());
+        match ip {
+            IpAddr::V4(v4) => {
+                for (subnet, owners) in &self.v4_subnet_to_devices {
+                    if subnet.contains(v4) {
+                        out.extend(owners.iter().cloned());
+                    }
+                }
+            }
+            IpAddr::V6(v6) => {
+                for (subnet, owners) in &self.v6_subnet_to_devices {
+                    if subnet.contains(v6) {
+                        out.extend(owners.iter().cloned());
+                    }
+                }
             }
         }
         out
@@ -1036,11 +1062,13 @@ pub fn detect_platform_from_text(text: &str) -> Platform {
     Platform::CiscoIos
 }
 
-/// Zero-AST fast token scan extracting IPv4 addresses and non-default subnets
-/// (`/8..=/31`) for lightweight peer/CoI discovery without full parsing.
-fn scan_ipv4_tokens(text: &str) -> (Vec<Ipv4Addr>, Vec<Ipv4Prefix>) {
+/// Zero-AST fast token scan extracting IPv4 and IPv6 addresses and non-default
+/// subnets (`/8..=/31` for IPv4, `/16..=/127` for IPv6) for lightweight peer
+/// and Cone-of-Influence discovery without full parsing.
+fn scan_ip_tokens(text: &str) -> (Vec<IpAddr>, Vec<Ipv4Prefix>, Vec<Ipv6Prefix>) {
     let mut ips = Vec::new();
-    let mut subnets = Vec::new();
+    let mut v4_subnets = Vec::new();
+    let mut v6_subnets = Vec::new();
 
     for line in text.lines() {
         let trimmed = line.trim();
@@ -1052,12 +1080,24 @@ fn scan_ipv4_tokens(text: &str) -> (Vec<Ipv4Addr>, Vec<Ipv4Prefix>) {
             let clean = tok.trim_end_matches(';');
             if let Some((ip_part, len_part)) = clean.split_once('/') {
                 if let (Ok(ip), Ok(len)) = (ip_part.parse::<Ipv4Addr>(), len_part.parse::<u8>()) {
-                    ips.push(ip);
+                    ips.push(IpAddr::V4(ip));
                     if (8..=31).contains(&len)
                         && let Ok(pfx) = Ipv4Prefix::new(ip, len)
                         && let Ok(canon) = Ipv4Prefix::new(pfx.network(), len)
                     {
-                        subnets.push(canon);
+                        v4_subnets.push(canon);
+                    }
+                } else if let (Ok(ip), Ok(len)) =
+                    (ip_part.parse::<Ipv6Addr>(), len_part.parse::<u8>())
+                {
+                    if !ip.is_unspecified() && !ip.is_loopback() {
+                        ips.push(IpAddr::V6(ip));
+                    }
+                    if (16..=127).contains(&len)
+                        && let Ok(pfx) = Ipv6Prefix::new(ip, len)
+                        && let Ok(canon) = Ipv6Prefix::new(pfx.network(), len)
+                    {
+                        v6_subnets.push(canon);
                     }
                 }
             } else if let Ok(ip) = clean.parse::<Ipv4Addr>() {
@@ -1075,14 +1115,20 @@ fn scan_ipv4_tokens(text: &str) -> (Vec<Ipv4Addr>, Vec<Ipv4Prefix>) {
                     && let Ok(pfx) = Ipv4Prefix::new(ip, len)
                     && let Ok(canon) = Ipv4Prefix::new(pfx.network(), len)
                 {
-                    subnets.push(canon);
+                    v4_subnets.push(canon);
                 }
-                ips.push(ip);
+                ips.push(IpAddr::V4(ip));
+            } else if clean.contains(':')
+                && let Ok(ip) = clean.parse::<Ipv6Addr>()
+                && !ip.is_unspecified()
+                && !ip.is_loopback()
+            {
+                ips.push(IpAddr::V6(ip));
             }
         }
     }
 
-    (ips, subnets)
+    (ips, v4_subnets, v6_subnets)
 }
 
 fn netmask_to_prefix_len(mask: Ipv4Addr) -> Option<u8> {

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,9 +11,11 @@ use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{Dataplane, Flow, StartLocation, TcpFlags};
 use hier_config_ir::{DEFAULT_VRF, LoweringMode};
 use hier_config_questions::{
-    BgpSessionCompatibilityQuestion, DefinedStructuresQuestion, FilterLineReachabilityQuestion,
-    Layer3EdgesQuestion, LazySnapshot, PolicyPathQuestion, RoutesQuestion, TracerouteQuestion,
-    UnusedStructuresQuestion,
+    BgpSessionCompatibilityQuestion, DefinedStructuresQuestion, DetectLoopsQuestion,
+    FilterLineReachabilityQuestion, HeaderConstraint, InterfacePropertiesQuestion,
+    Layer3EdgesQuestion, LazySnapshot, NatRulesQuestion, OspfSessionCompatibilityQuestion,
+    PolicyPathQuestion, RoutesQuestion, StpTopologyQuestion, TracerouteQuestion,
+    UndefinedReferencesQuestion, UnusedStructuresQuestion,
 };
 use hier_config_topology::NetworkSnapshot;
 
@@ -493,5 +495,627 @@ fn dual_entrypoint_parity_across_all_declarative_scenarios() {
     assert!(
         verified_count >= 35,
         "expected >= 35 built-in platform scenarios verified under Eager == LazySnapshot, got {verified_count}"
+    );
+}
+
+// -------------------------------------------------------------------------
+// Part 2 Idea #1: Poison Canary File (Proves Unrelated Files Are Never Parsed)
+// -------------------------------------------------------------------------
+
+#[test]
+fn poison_canary_proves_unrelated_files_never_parsed() {
+    let cfgs = two_site_configs();
+    let tmp = TempDirGuard::new("poison_canary");
+    for (name, body) in &cfgs {
+        if name.ends_with("-a") {
+            fs::write(tmp.path.join("configs").join(format!("{name}.cfg")), body)
+                .expect("write site a cfg");
+        }
+    }
+    // Syntactically corrupt duplicate-child IOS config in an isolated subnet.
+    // Tree::from_str strictly rejects duplicate sibling sections with DuplicateChild!
+    let poison = "\
+hostname canary-poison
+interface GigabitEthernet0/0
+ ip address 10.99.99.1 255.255.255.252
+interface GigabitEthernet0/0
+ ip address 10.99.99.1 255.255.255.252
+";
+    fs::write(tmp.path.join("configs").join("canary-poison.cfg"), poison)
+        .expect("write poison canary");
+
+    let mut lazy = LazySnapshot::from_dir(&tmp.path).expect("from_dir");
+    assert_eq!(lazy.device_names().len(), 4);
+
+    // Tier 0, Tier 1, and Tier 2 on Site A MUST succeed without ever parsing canary-poison.cfg.
+    let _ = lazy
+        .filter_line_reachability(&["fw-a".to_string()])
+        .expect("tier 0 must ignore poison canary");
+    let _ = lazy
+        .unused_structures(&["fw-a".to_string()])
+        .expect("tier 0 unused must ignore poison canary");
+    let _ = lazy
+        .bgp_session_compatibility(&["r1-a".to_string()])
+        .expect("tier 1 bgp must ignore poison canary");
+    let _ = lazy
+        .layer3_edges(&["r1-a".to_string()])
+        .expect("tier 1 l3 must ignore poison canary");
+    let flow = Flow {
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 1, 1)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 2, 10)),
+        ip_protocol: 6,
+        src_port: 49_152,
+        dst_port: 443,
+        icmp_type: 0,
+        icmp_code: 0,
+        tcp_flags: TcpFlags::NONE,
+    };
+    let _ = lazy
+        .traceroute("r1-a", flow)
+        .expect("tier 2 traceroute must ignore poison canary");
+    let _ = lazy
+        .policy_path("r1-a", flow)
+        .expect("tier 2 policy_path must ignore poison canary");
+    let _ = lazy
+        .reachability(Some("r1-a"), HeaderConstraint::ipv4())
+        .expect("tier 2 reachability must ignore poison canary");
+    assert_eq!(lazy.stats().hydrated_devices, 3);
+
+    // Prove the canary is genuinely lethal when Tier 3 materializes everything.
+    let err = lazy
+        .materialize()
+        .expect_err("materialize must trip the poison canary");
+    assert!(
+        err.to_string().contains("canary-poison"),
+        "expected canary-poison parse error, got: {err}"
+    );
+}
+
+// -------------------------------------------------------------------------
+// Part 2 Idea #2: Query-Order Permutation & ActiveOnly -> Full Upgrade Parity
+// -------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum PermQuery {
+    Flr,
+    Unused,
+    Defined,
+    BgpCompat,
+    L3Edges,
+    Traceroute,
+    Routes,
+}
+
+fn run_perm_query(lazy: &mut LazySnapshot, q: PermQuery) -> Vec<hier_config_questions::AnswerRow> {
+    let flow = Flow {
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 1, 1)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 2, 10)),
+        ip_protocol: 6,
+        src_port: 50_000,
+        dst_port: 443,
+        icmp_type: 0,
+        icmp_code: 0,
+        tcp_flags: TcpFlags::NONE,
+    };
+    let tbl = match q {
+        PermQuery::Flr => lazy
+            .filter_line_reachability(&["fw-a".to_string()])
+            .expect("flr"),
+        PermQuery::Unused => lazy
+            .unused_structures(&["fw-a".to_string()])
+            .expect("unused"),
+        PermQuery::Defined => lazy
+            .defined_structures(&["fw-a".to_string()])
+            .expect("defined"),
+        PermQuery::BgpCompat => lazy
+            .bgp_session_compatibility(&["r1-a".to_string()])
+            .expect("bgp"),
+        PermQuery::L3Edges => lazy.layer3_edges(&["r1-a".to_string()]).expect("l3"),
+        PermQuery::Traceroute => lazy.traceroute("r1-a", flow).expect("trace"),
+        PermQuery::Routes => lazy.routes(&[]).expect("routes"),
+    };
+    tbl.rows().to_vec()
+}
+
+#[test]
+fn query_order_permutations_and_lowering_modes_match_eager() {
+    let cfgs = two_site_configs();
+    let eager = build_eager_snapshot(&cfgs);
+    let eager_dp = Dataplane::from_snapshot(&eager);
+    let flow = Flow {
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 1, 1)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 2, 10)),
+        ip_protocol: 6,
+        src_port: 50_000,
+        dst_port: 443,
+        icmp_type: 0,
+        icmp_code: 0,
+        tcp_flags: TcpFlags::NONE,
+    };
+
+    let eager_answers: Vec<(PermQuery, Vec<hier_config_questions::AnswerRow>)> = vec![
+        (
+            PermQuery::Flr,
+            FilterLineReachabilityQuestion::new()
+                .with_nodes(vec!["fw-a".to_string()])
+                .execute(&eager)
+                .expect("eager flr")
+                .rows()
+                .to_vec(),
+        ),
+        (
+            PermQuery::Unused,
+            UnusedStructuresQuestion::new()
+                .with_nodes(vec!["fw-a".to_string()])
+                .execute(&eager)
+                .rows()
+                .to_vec(),
+        ),
+        (
+            PermQuery::Defined,
+            DefinedStructuresQuestion::new()
+                .with_nodes(vec!["fw-a".to_string()])
+                .execute(&eager)
+                .rows()
+                .to_vec(),
+        ),
+        (
+            PermQuery::BgpCompat,
+            BgpSessionCompatibilityQuestion::new()
+                .with_nodes(vec!["r1-a".to_string()])
+                .execute(&eager_dp)
+                .rows()
+                .to_vec(),
+        ),
+        (
+            PermQuery::L3Edges,
+            Layer3EdgesQuestion::new()
+                .with_nodes(vec!["r1-a".to_string()])
+                .execute(&eager)
+                .rows()
+                .to_vec(),
+        ),
+        (
+            PermQuery::Traceroute,
+            TracerouteQuestion::new(
+                StartLocation::NodeVrf {
+                    node: "r1-a".to_string(),
+                    vrf: DEFAULT_VRF.to_string(),
+                },
+                flow,
+            )
+            .execute(&eager_dp)
+            .rows()
+            .to_vec(),
+        ),
+        (
+            PermQuery::Routes,
+            RoutesQuestion::new().execute(&eager_dp).rows().to_vec(),
+        ),
+    ];
+
+    let permutations: [&[usize]; 4] = [
+        &[0, 1, 2, 3, 4, 5, 6],
+        &[6, 5, 4, 3, 2, 1, 0],
+        &[5, 0, 3, 1, 6, 2, 4],
+        &[1, 5, 0, 4, 2, 3, 6],
+    ];
+
+    for mode in [LoweringMode::ActiveOnly, LoweringMode::Full] {
+        for perm in permutations {
+            let map = cfgs
+                .iter()
+                .map(|(k, v)| (k.clone(), (Some(Platform::CiscoIos), v.clone())))
+                .collect();
+            let mut lazy = LazySnapshot::from_map(map).with_lowering_mode(mode);
+            for &idx in perm {
+                let (q, expected) = &eager_answers[idx];
+                let got = run_perm_query(&mut lazy, *q);
+                assert_eq!(
+                    &got, expected,
+                    "permutation mismatch for mode={mode:?} idx={idx}"
+                );
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------------------
+// Part 2 Idea #3: Adversarial Tier 2 Topologies (IPv6-Only & DNAT VIP)
+// -------------------------------------------------------------------------
+
+#[test]
+fn adversarial_ipv6_only_and_dnat_vip_tier2_match_eager_without_touching_canary() {
+    let mut cfgs = BTreeMap::new();
+
+    // IPv6-only transit pair (no layer1_topology.json, zero IPv4 addresses!)
+    cfgs.insert(
+        "v6-r1".to_string(),
+        "\
+hostname v6-r1
+ipv6 unicast-routing
+interface GigabitEthernet0/0
+ ipv6 address 2001:db8:12::1/64
+ no shutdown
+ipv6 route 2001:db8:2::/64 2001:db8:12::2
+"
+        .to_string(),
+    );
+    cfgs.insert(
+        "v6-r2".to_string(),
+        "\
+hostname v6-r2
+ipv6 unicast-routing
+interface GigabitEthernet0/0
+ ipv6 address 2001:db8:12::2/64
+ no shutdown
+interface GigabitEthernet0/1
+ ipv6 address 2001:db8:2::1/64
+ no shutdown
+"
+        .to_string(),
+    );
+
+    // DNAT VIP chain (public VIP 198.51.100.10 -> internal 10.50.2.10)
+    cfgs.insert(
+        "nat-edge".to_string(),
+        "\
+hostname nat-edge
+interface GigabitEthernet0/0
+ ip address 10.50.1.1 255.255.255.252
+ no shutdown
+ip route 198.51.100.0 255.255.255.0 10.50.1.2
+"
+        .to_string(),
+    );
+    cfgs.insert(
+        "nat-fw".to_string(),
+        "\
+hostname nat-fw
+interface GigabitEthernet0/0
+ ip address 10.50.1.2 255.255.255.252
+ ip nat outside
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 10.50.2.1 255.255.255.0
+ ip nat inside
+ no shutdown
+ip nat inside source static 10.50.2.10 198.51.100.10
+"
+        .to_string(),
+    );
+
+    let eager = build_eager_snapshot(&cfgs);
+    let eager_dp = Dataplane::from_snapshot(&eager);
+
+    let mut lazy_map: BTreeMap<String, (Option<Platform>, String)> = cfgs
+        .into_iter()
+        .map(|(k, v)| (k, (Some(Platform::CiscoIos), v)))
+        .collect();
+    // Inject isolated poison canary!
+    lazy_map.insert(
+        "canary-poison".to_string(),
+        (
+            Some(Platform::CiscoIos),
+            "hostname canary-poison\ninterface Lo0\n ip address 10.99.99.1 255.255.255.255\ninterface Lo0\n ip address 10.99.99.1 255.255.255.255\n".to_string(),
+        ),
+    );
+
+    let mut lazy = LazySnapshot::from_map(lazy_map);
+
+    // 1) IPv6-only Tier 2 traceroute
+    let v6_flow = Flow {
+        src_ip: IpAddr::V6("2001:db8:12::1".parse::<Ipv6Addr>().expect("src v6")),
+        dst_ip: IpAddr::V6("2001:db8:2::10".parse::<Ipv6Addr>().expect("dst v6")),
+        ip_protocol: 6,
+        src_port: 50_000,
+        dst_port: 443,
+        icmp_type: 0,
+        icmp_code: 0,
+        tcp_flags: TcpFlags::NONE,
+    };
+    let lazy_v6 = lazy.traceroute("v6-r1", v6_flow).expect("lazy v6 trace");
+    let eager_v6 = TracerouteQuestion::new(
+        StartLocation::NodeVrf {
+            node: "v6-r1".to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+        },
+        v6_flow,
+    )
+    .execute(&eager_dp);
+    assert_eq!(lazy_v6.rows(), eager_v6.rows());
+    assert_eq!(
+        lazy.stats().hydrated_devices,
+        2,
+        "only v6-r1 and v6-r2 hydrated"
+    );
+
+    // 2) DNAT VIP Tier 2 traceroute + policy_path
+    let vip_flow = Flow {
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 50, 1, 1)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+        ip_protocol: 6,
+        src_port: 49_152,
+        dst_port: 443,
+        icmp_type: 0,
+        icmp_code: 0,
+        tcp_flags: TcpFlags::NONE,
+    };
+    let lazy_vip = lazy
+        .traceroute("nat-edge", vip_flow)
+        .expect("lazy vip trace");
+    let eager_vip = TracerouteQuestion::new(
+        StartLocation::NodeVrf {
+            node: "nat-edge".to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+        },
+        vip_flow,
+    )
+    .execute(&eager_dp);
+    assert_eq!(lazy_vip.rows(), eager_vip.rows());
+
+    let lazy_pp = lazy
+        .policy_path("nat-edge", vip_flow)
+        .expect("lazy vip policy_path");
+    let eager_pp = PolicyPathQuestion::new(
+        StartLocation::NodeVrf {
+            node: "nat-edge".to_string(),
+            vrf: DEFAULT_VRF.to_string(),
+        },
+        vip_flow,
+    )
+    .execute(&eager_dp);
+    assert_eq!(lazy_pp.forward_paths.len(), eager_pp.forward_paths.len());
+    assert_eq!(
+        lazy.stats().hydrated_devices,
+        4,
+        "canary-poison must remain completely untouched"
+    );
+}
+
+// -------------------------------------------------------------------------
+// Part 2 Idea #4: Check-Level Scenario Replay (Actual Scenario `checks[]`)
+// -------------------------------------------------------------------------
+
+fn extract_str_list(params: &serde_json::Value, key: &str) -> Vec<String> {
+    params
+        .get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn replay_scenario_checks_eager_vs_lazy(scenario_path: &std::path::Path) -> usize {
+    let raw = fs::read_to_string(scenario_path).expect("read scenario");
+    let json: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
+    let Some(devices_arr) = json.get("devices").and_then(|v| v.as_array()) else {
+        return 0;
+    };
+    let Some(checks_arr) = json.get("checks").and_then(|v| v.as_array()) else {
+        return 0;
+    };
+    if devices_arr.is_empty() || checks_arr.is_empty() {
+        return 0;
+    }
+
+    let mut lazy_map: BTreeMap<String, (Option<Platform>, String)> = BTreeMap::new();
+    let mut eager_devs = Vec::new();
+    for dev_val in devices_arr {
+        let Some(name) = dev_val.get("name").and_then(|n| n.as_str()) else {
+            return 0;
+        };
+        let Some(cfg_text) = dev_val.get("config").and_then(|c| c.as_str()) else {
+            return 0;
+        };
+        let Some(platform) = dev_val
+            .get("platform")
+            .and_then(|p| p.as_str())
+            .and_then(parse_builtin_platform)
+        else {
+            return 0;
+        };
+        let Ok(tree) = Tree::from_str(platform, cfg_text) else {
+            return 0;
+        };
+        let Ok(lowered) = lower_tree(&tree) else {
+            return 0;
+        };
+        lazy_map.insert(name.to_string(), (Some(platform), cfg_text.to_string()));
+        eager_devs.push((name.to_string(), lowered));
+    }
+
+    let mut l1_edges = Vec::new();
+    if let Some(edges_arr) = json.get("layer1_edges").and_then(|v| v.as_array()) {
+        for edge in edges_arr {
+            if let (Some(n1), Some(i1), Some(n2), Some(i2)) = (
+                edge.get("node1").and_then(|v| v.as_str()),
+                edge.get("iface1").and_then(|v| v.as_str()),
+                edge.get("node2").and_then(|v| v.as_str()),
+                edge.get("iface2").and_then(|v| v.as_str()),
+            ) {
+                l1_edges.push(hier_config_topology::Layer1Edge::new(
+                    hier_config_topology::NodeInterface::new(n1, i1),
+                    hier_config_topology::NodeInterface::new(n2, i2),
+                ));
+            }
+        }
+    }
+
+    let mut eager_snap = NetworkSnapshot::new();
+    eager_snap.insert_devices(eager_devs);
+    let mut lazy = LazySnapshot::from_map(lazy_map);
+    if !l1_edges.is_empty() {
+        let l1 = hier_config_topology::Layer1Topology::from_edges(l1_edges);
+        eager_snap = eager_snap.with_layer1(l1.clone());
+        lazy = lazy.with_layer1_topology(l1);
+    }
+    let eager_dp = Dataplane::from_snapshot(&eager_snap);
+
+    let mut replayed = 0usize;
+    for check in checks_arr {
+        let Some(q_name) = check.get("question").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let params = check
+            .get("params")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let nodes = extract_str_list(&params, "nodes");
+
+        let pair: Option<(
+            hier_config_questions::AnswerTable,
+            hier_config_questions::AnswerTable,
+        )> = match q_name {
+            "filter_line_reachability" => {
+                let mut eq = FilterLineReachabilityQuestion::new();
+                if !nodes.is_empty() {
+                    eq = eq.with_nodes(nodes.clone());
+                }
+                Some((
+                    lazy.filter_line_reachability(&nodes).expect("lazy flr"),
+                    eq.execute(&eager_snap).expect("eager flr"),
+                ))
+            }
+            "defined_structures" => {
+                let mut eq = DefinedStructuresQuestion::new();
+                if !nodes.is_empty() {
+                    eq = eq.with_nodes(nodes.clone());
+                }
+                Some((
+                    lazy.defined_structures(&nodes).expect("lazy def"),
+                    eq.execute(&eager_snap),
+                ))
+            }
+            "unused_structures" => {
+                let mut eq = UnusedStructuresQuestion::new();
+                if !nodes.is_empty() {
+                    eq = eq.with_nodes(nodes.clone());
+                }
+                Some((
+                    lazy.unused_structures(&nodes).expect("lazy unused"),
+                    eq.execute(&eager_snap),
+                ))
+            }
+            "undefined_references" => {
+                let mut eq = UndefinedReferencesQuestion::new();
+                if !nodes.is_empty() {
+                    eq = eq.with_nodes(nodes.clone());
+                }
+                Some((
+                    lazy.undefined_references(&nodes).expect("lazy undef"),
+                    eq.execute(&eager_snap),
+                ))
+            }
+            "nat_rules" => {
+                let mut eq = NatRulesQuestion::new();
+                if !nodes.is_empty() {
+                    eq = eq.with_nodes(nodes.clone());
+                }
+                Some((
+                    lazy.nat_rules(&nodes).expect("lazy nat"),
+                    eq.execute(&eager_snap),
+                ))
+            }
+            "interface_properties" => {
+                let mut eq = InterfacePropertiesQuestion::new();
+                if !nodes.is_empty() {
+                    eq = eq.with_nodes(nodes.clone());
+                }
+                Some((
+                    lazy.interface_properties(&nodes).expect("lazy iface"),
+                    eq.execute(&eager_snap),
+                ))
+            }
+            "layer3_edges" => {
+                let mut eq = Layer3EdgesQuestion::new();
+                if !nodes.is_empty() {
+                    eq = eq.with_nodes(nodes.clone());
+                }
+                Some((
+                    lazy.layer3_edges(&nodes).expect("lazy l3"),
+                    eq.execute(&eager_snap),
+                ))
+            }
+            "stp_topology" => {
+                let mut eq = StpTopologyQuestion::new();
+                if !nodes.is_empty() {
+                    eq = eq.with_nodes(nodes.clone());
+                }
+                Some((
+                    lazy.stp_topology(&nodes).expect("lazy stp"),
+                    eq.execute(&eager_snap),
+                ))
+            }
+            "bgp_session_compatibility" => {
+                let mut eq = BgpSessionCompatibilityQuestion::new();
+                if !nodes.is_empty() {
+                    eq = eq.with_nodes(nodes.clone());
+                }
+                Some((
+                    lazy.bgp_session_compatibility(&nodes).expect("lazy bgp"),
+                    eq.execute(&eager_dp),
+                ))
+            }
+            "ospf_session_compatibility" => {
+                let mut eq = OspfSessionCompatibilityQuestion::new();
+                if !nodes.is_empty() {
+                    eq = eq.with_nodes(nodes.clone());
+                }
+                Some((
+                    lazy.ospf_session_compatibility(&nodes).expect("lazy ospf"),
+                    eq.execute(&eager_dp),
+                ))
+            }
+            "routes" => {
+                let mut eq = RoutesQuestion::new();
+                if !nodes.is_empty() {
+                    eq = eq.with_nodes(nodes.clone());
+                }
+                Some((
+                    lazy.routes(&nodes).expect("lazy routes"),
+                    eq.execute(&eager_dp),
+                ))
+            }
+            "detect_loops" => Some((
+                lazy.detect_loops().expect("lazy loops"),
+                DetectLoopsQuestion::new()
+                    .execute(&eager_dp)
+                    .expect("eager loops"),
+            )),
+            _ => None,
+        };
+
+        if let Some((lazy_tbl, eager_tbl)) = pair {
+            assert_eq!(
+                lazy_tbl.rows(),
+                eager_tbl.rows(),
+                "check-level parity mismatch for question={q_name} in {}",
+                scenario_path.display()
+            );
+            replayed += 1;
+        }
+    }
+
+    replayed
+}
+
+#[test]
+fn full_check_level_parity_across_declarative_scenarios() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let scenarios_root = manifest_dir.join("../../testdata/scenarios");
+    let mut files = Vec::new();
+    collect_scenario_files(&scenarios_root, &mut files);
+
+    let mut total_checks_replayed = 0usize;
+    for path in &files {
+        total_checks_replayed += replay_scenario_checks_eager_vs_lazy(path);
+    }
+    assert!(
+        total_checks_replayed >= 100,
+        "expected >= 100 scenario checks replayed under Eager == LazySnapshot, got {total_checks_replayed}"
     );
 }
