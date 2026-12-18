@@ -7,7 +7,7 @@
 - **Last updated:** 2026-12-18
 - **Workflow:** proactive
 - **Jira:** skipped (side-thread design plan; link on execution kickoff)
-- **Related:** `crates/hier_config_ir/src/schema.rs`, `crates/hier_config_ir/src/residual.rs`, `crates/hier_config_codecs/src/lib.rs`, [Vendor-Neutral Configs](../experimental/vendor-neutral-configs.md)
+- **Related:** `crates/hier_config_ir/src/schema.rs`, `crates/hier_config_ir/src/residual.rs`, `crates/hier_config_codecs/src/lib.rs`, [Vendor-Neutral Configs](../../experimental/vendor-neutral-configs.md)
 
 On ship, route durable architecture and user guides into `docs/experimental/architecture/` and `docs/experimental/vendor-neutral-configs.md`, then archive this plan to `docs/plans/archived/`.
 
@@ -231,10 +231,10 @@ Resolve each into a decision or follow-up issue before ✅ Shipped.
 
 ## Cross-references
 
-- [Vendor-Neutral Configs Guide](../experimental/vendor-neutral-configs.md)
-- [Memory & Data Structures Architecture](../experimental/architecture/memory-and-data-structures.md)
-- [Scenario-Driven MC/DC Testing Plan](../experimental/verification/mcdc-scenario-testing-plan.md)
-- [Core Architecture](../dev/architecture.md)
+- [Vendor-Neutral Configs Guide](../../experimental/vendor-neutral-configs.md)
+- [Memory & Data Structures Architecture](../../experimental/architecture/memory-and-data-structures.md)
+- [Scenario-Driven MC/DC Testing Plan](../../experimental/verification/mcdc-scenario-testing-plan.md)
+- [Core Architecture](../../dev/architecture.md)
 - `crates/hier_config_ir/src/schema.rs` (`NeutralConfig`, `NeutralDeviceConfig`)
 - `crates/hier_config_ir/src/residual.rs` (`ConsumedNodes`, `ResidualConfig`)
 - `crates/hier_config_questions/src/unknowns.rs` (`FleetUnknownsSummaryQuestion`, `EpistemicVerdict`)
