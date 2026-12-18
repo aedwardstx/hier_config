@@ -69,8 +69,7 @@ For large multi-pod and WAN snapshots, re-running full BGP/OSPF fixed-point conv
 Enterprise networks with hundreds or thousands of standardized branches, campuses, or remote sites exhibit massive structural symmetry:
 
 1. **Template-Level Verification:** Compress structurally isomorphic sites into a **canonical abstract site template** (inspired by **Bonsai**). Prove reachability, segmentation, and failover invariants **once** on the canonical template.
-2. **Per-Site Delta Verification:** For each concrete site $i$, verify only its **structural delta** relative to the canonical template (e.g., site-specific IP prefixes, ASNs, local WAN circuits, and any non-standard ACL exceptions).
-3. **Automated Snowflake Detection:** Cluster all sites in the fleet by normalized IR graph similarity (`NeutralConfig` structural fingerprints). Automatically flag **one-off ("snowflake") designs**—sites that drifted from their cohort template—for remediation or standardization.
+3. **Per-Site Delta Verification:** For each concrete site $i$, verify only its **structural delta** relative to the canonical template (e.g., site-specific IP prefixes, ASNs, local WAN circuits, and any non-standard ACL exceptions).
 
 ---
 
@@ -87,5 +86,4 @@ Scaling to `1,000,000` devices is as much an **organizational scaling problem** 
 
 ## 7. Additional Enhancements in the Same Spirit
 
-- **Multi-Tenant VRF Sub-Graph Memoization:** In carrier or multi-tenant data-center fabrics with hundreds of isolated VRFs sharing a common underlay, memoize underlay reachability once and evaluate tenant VRF overlays independently in parallel.
 - **Zero-Copy `mmap` Snapshot Bundles:** Package a branch's hot CSR topology, Arrow FIBs, and Roaring Atomic Predicates into a single read-only `.hcsnap` memory-mapped file so ephemeral CI runners can attach a 50,000-device snapshot in `<10 ms` with near-zero startup parsing.

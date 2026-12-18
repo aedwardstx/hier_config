@@ -211,6 +211,16 @@ Beyond routers and L3 fabrics, `NetworkSnapshot` exposes five additional device-
 - `snapshot.sdwan_paths(*, src_nodes=None, dst_nodes=None, dst_ip=None, dscp=None)` — evaluates SD-WAN overlay path selections across site pairs under SLA classes and preferred/backup transport colors.
 - `snapshot.linux_tc_qos(node, egress_iface, src_ip, dst_ip, protocol="tcp", src_port=None, dst_port=None, dscp=0, fwmark=0)` — classifies a concrete packet flow through a Linux device interface's egress `tc` qdisc/class/filter hierarchy (`htb`, `tbf`, `fq_codel`, `prio`, `flower`/`u32`/`fw`). Parse Linux `ip`/`iptables-save`/`nftables`/`tc` snippets directly into a `NeutralConfig` with `NeutralConfig.from_linux_text(text)`, or deserialize modeled `NeutralConfig` JSON envelopes via `NeutralConfig.from_json(json_str)`.
 
+## Policy-Path Awareness, Resiliency, Control-Plane Security & Site Symmetry
+
+`NetworkSnapshot` also exposes five high-level operational verification queries built directly on the converged dataplane and vendor-neutral IR:
+
+- `snapshot.policy_path(start_node, flow, *, start_vrf="default", start_interface=None, bidirectional=True, max_hops=None)` — traces forward and stateful reverse ECMP paths with per-hop VRF, ingress/egress interfaces and security zones, pre-/post-NAT 5-tuples, matched ACL/zone-policy rules and actions, asymmetric stateful return-path risk, exact minimal enforcement cut-set, and epistemic verdict.
+- `snapshot.find_resiliency_issues(*, nodes=None, min_bandwidth_bps=None, max_detection_ms=None, max_recovery_ms=None)` — zero-config resiliency scanner detecting single-link/single-device SPOFs (Tarjan bridges), MLAG orphan ports, untracked static routes, FHRP/STP tromboning, post-failure asymmetric stateful firewall failover, OSPF/BGP/IS-IS + BFD recovery-timer SLO violations, and post-failover LAG/path bandwidth degradation.
+- `snapshot.control_plane_security(*, nodes=None, require_max_prefix_on_ibgp=True, require_auth_on_ibgp=True, check_copp=True)` — audits BGP `maximum-prefix` limits, MD5/TCP-AO session authentication presence and reciprocal mismatches, eBGP inbound/outbound policy guards, and Control Plane Policing (`CoPP`) / protect-RE filters.
+- `snapshot.simulate_route_leak(target_node, *, scenario="rfc1918", prefix=None, vrf="default", origin_as=65500, quarantine_nodes=None)` — injects simulated RFC 1918 (`"rfc1918"`), default-route (`"default"`), or more-specific hijack (`"hijack"`) BGP leaks and quantifies affected devices/VRFs with optional quarantine simulation.
+- `snapshot.site_symmetry(*, nodes=None, site_map=None, site_delimiter="-", snowflake_max_size=1)` — computes IP/ASN/hostname-agnostic structural fingerprints, clusters isomorphic sites into canonical cohorts, and flags drifted "snowflake" sites with nearest-cohort Jaccard similarity and missing/extra feature diffs.
+
 Executable end-to-end scripts demonstrating multi-vendor OSPF change-impact analysis, STP ring failover with stateful firewalling and VIP load balancing, and Linux `tc`/SD-WAN/NFV service chaining are included under `examples/`. Each script prints stage-by-stage loading, topology synthesis, control-plane/policy evaluation, Unknowns Ledger verdicts, and per-stage timings:
 
 ```bash

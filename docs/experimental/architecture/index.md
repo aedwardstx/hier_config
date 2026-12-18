@@ -15,8 +15,9 @@
                                          v
 +-----------------------------------------------------------------------------------+
 |  Verification & Compatibility Crates                                              |
-|  - hier_config_questions      | 75 Batfish-analogous questions, AnswerTable,      |
-|                               | specifiers, NetworkAuditSuite, UnknownsLedger     |
+|  - hier_config_questions      | 75+ Batfish-analogous questions, PolicyPath,      |
+|                               | Resiliency/Control-Plane Security/Route-Leak,     |
+|                               | Bonsai SiteSymmetry, NetworkAuditSuite, Unknowns  |
 |  - hier_config_batfish_compat | Batfish snapshot loader, .ref & testrig runner    |
 |  - hier_config_cloud          | AWS, Azure & GCP VPC lowering into NetworkSnapshot|
 +-----------------------------------------------------------------------------------+
@@ -58,7 +59,7 @@
 2. **Lower (`hier_config_codecs` → `hier_config_ir`):** A `PlatformCodec` canonicalizes the tree and lowers modeled constructs (interfaces, VRFs, VLANs, STP, ACLs, object-groups, NAT, PBR, static/dynamic routing, EVPN/VXLAN, security zones, load balancers, AAA/SNMP) into `NeutralConfig`, while preserving every unmodeled command verbatim in `ResidualConfig`.
    - Under `LoweringMode::ActiveOnly`, unreferenced or disabled policies/objects stay out of hot RAM in `dormant_structures` and hydrate lazily on targeted queries or `bind_and_hydrate()`.
 3. **Assemble & Synthesize (`hier_config_topology`, `hier_config_cloud`):** Devices, cloud snapshots (AWS/Azure/GCP), host endpoints, and optional `OperationalFactBundle` facts (`LLDP`, `ARP`/`ND`, `MAC`, `oper_up`) are inserted into an `Arc`-backed `NetworkSnapshot` (supporting `O(1)` copy-on-write `fork()`). Topology synthesis computes L1, L2 (with STP pruning and L3-bounded `BroadcastDomainBoundary` isolation), L3, VXLAN, MLAG, and IPsec graphs.
-4. **Converge & Verify (`hier_config_dataplane`, `hier_config_questions`):** `Dataplane::from_snapshot()` runs dirty-set multi-protocol fixed-point convergence (Static, OSPF, OSPFv3, IS-IS, EIGRP, RIP, eBGP/iBGP, BGPv6, RFC 5549, EVPN Type-2/3/5, VRF route-leaking, and dataplane-coupled `TrackEvaluator`). Queries execute concrete `TracerouteEngine` flows, 3-layer symbolic reachability (`BddArena` / `FactoredReachabilityEngine` / `FddArena`), pure-Rust `minesweeper` route-policy checks, and `NetworkAuditSuite` assertions.
+4. **Converge & Verify (`hier_config_dataplane`, `hier_config_questions`):** `Dataplane::from_snapshot_lazy()` (or `from_snapshot()`) runs dirty-set multi-protocol fixed-point convergence (Static, OSPF, OSPFv3, IS-IS, EIGRP, RIP, eBGP/iBGP, BGPv6, RFC 5549, EVPN Type-2/3/5, VRF route-leaking, and dataplane-coupled `TrackEvaluator`). Queries execute concrete `TracerouteEngine` flows, policy-placement tracing (`PolicyPathQuestion`), zero-config resiliency & control-plane security/route-leak verification (`ResiliencyScannerQuestion`, `ControlPlaneSecurityQuestion`, `RouteLeakSimulationQuestion`), Bonsai-style site symmetry & snowflake detection (`SiteSymmetryQuestion`), 3-layer symbolic reachability (`BddArena` / `FactoredReachabilityEngine` / `FddArena`), pure-Rust `minesweeper` route-policy checks, and `NetworkAuditSuite` assertions.
 5. **Closed-Loop Render & Remediate (`hier_config_codecs` → `hier_config_core`):** Mutated `NeutralDeviceConfig` models render back to vendor CLI (`RenderMode::Strict` fails closed on unmodeled cross-vendor residuals; `RenderMode::AuditDropResidual` reports dropped residuals explicitly) and feed `WorkflowRemediation` to produce minimal, idempotent remediation and rollback commands.
 
 ---

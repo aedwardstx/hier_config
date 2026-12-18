@@ -1,9 +1,6 @@
 # Priority 1 Implementation Roadmap (`hier_config.experimental`)
 
-This document is the canonical **Priority 1 (P1)** execution tracker for the initial `hier_config.experimental` v4 foundation. While the broader [Architecture Ideation](index.md) collection and [Master Prioritized Ideation Backlog](prioritized-master-backlog.md) map out all tiers from [Sub-2 GiB Fleet Memory](sub-2gb-fleet-memory.md) to million-device sharding and verified intent compilers, this roadmap scopes the **six highest-leverage operational capabilities**—noting which foundational pieces have already landed on the branch and what remains to complete P1.
-
-!!! note "Progress snapshot on current branch"
-    Foundational building blocks for several P1 items are already shipped—including `SecretValue` baseline redaction (`P1.1`), `OperationalFactBundle` (`LLDP`, `ARP`/`ND`, `MAC`, `oper_up`) + 14-platform `reversibility_invariants` (`P1.2`), cold SoA `BmpStore` ingestion (`P1.3`), L2 broadcast-domain boundary analysis (`BroadcastDomainBoundary`), and `LoweringMode::ActiveOnly` + `FleetPolicyStore` (see [Sub-2 GiB Fleet Memory](sub-2gb-fleet-memory.md) for the Tier-0 push below `2.0 GiB`). The remaining work in P1.1–P1.6 completes keyed `$HC_HMAC$` tokenization, Git bundle CLI/SDK sync, BMP `Loc-RIB` oracle diffing, `find_resiliency_issues()` / timers / `min_bandwidth_bps`, control-plane security/route-leak fault injection, and `simulate_mop_sequence`.
+This document tracks the remaining **Priority 1 (P1)** operational deliverables for `hier_config.experimental`. For shipped verification capabilities (`find_resiliency_issues()`, `control_plane_security()`, `simulate_route_leak()`, `policy_path()`, `site_symmetry()`), see [Network Analysis](../network-analysis.md).
 
 ---
 
@@ -22,8 +19,6 @@ This document is the canonical **Priority 1 (P1)** execution tracker for the ini
 | **P1.1** | Vendor-Aware Secret Scanner & `$HC_HMAC$` Equality-Preserving Redactor | `hier_config_codecs`, `hier_config_ir`, `hier_config_py` | Safe Git/AI ingestion with intact BGP/OSPF/IPsec/FHRP auth-match checks | [Dev Loop, Secrets, Facts & GitOps](../verification/dev-loop-facts-secrets-and-gitops.md) |
 | **P1.2** | Canonical Git Fact Bundle Loader/Exporter & Bidirectional Round-Trip Verifier | `hier_config_topology`, `hier_config_batfish_compat`, `hier_config_questions` | Ground-truth L1/endpoint/health ingestion + empty-diff syntax & dataplane round-trip proof | [Dev Loop, Secrets, Facts & GitOps](../verification/dev-loop-facts-secrets-and-gitops.md) |
 | **P1.3** | Operational BMP Feed Ingestion (`Adj-RIB-In` & `Loc-RIB` Oracle Diff) | `hier_config_topology`, `hier_config_dataplane`, `hier_config_questions` | Real upstream ISP/carrier/cloud prefixes + continuous modeled-vs.-live `Loc-RIB` verification | [Trust, Fidelity & Oracles](../verification/fidelity-and-oracles.md) |
-| **P1.4** | Automated Resiliency Scanner, Failure-Detection Timers & Capacity-Annotated Reachability | `hier_config_ir`, `hier_config_dataplane`, `hier_config_questions` | Zero-config SPOF/MLAG/static/asymmetric-FW detection, `RecoverySloPolicy`, and `min_bandwidth_bps` | [Resilience & Recovery Timing](../verification/resilience-and-recovery-timing.md) |
-| **P1.5** | Control-Plane Security Assertions & Accidental Route-Advertisement Fault Injection | `hier_config_dataplane`, `hier_config_questions` | `max-prefix`, `$HC_HMAC$` auth, bogon/CoPP checks, and one-call route-leak blast-radius simulation | [Identity, Policy & Compliance](../verification/identity-policy-and-security.md) |
 | **P1.6** | Multi-Step MOP / Drain Verifier with Live Interface-State Overlay | `hier_config_topology`, `hier_config_questions`, `hier_config_py` | Intermediate-state `[S_0..S_k]` change/drain verification gated by live oper/loss/flap state | [Safe Changes & Agent Gating](../verification/safe-changes-and-agent-gating.md) |
 
 ### Execution Dependency Flow
@@ -31,11 +26,8 @@ This document is the canonical **Priority 1 (P1)** execution tracker for the ini
 ```mermaid
 flowchart LR
     P11["P1.1: Secret Scanner &\n$HC_HMAC$ Redactor"] --> P12["P1.2: Git Fact Bundle &\nRound-Trip Verifier"]
-    P11 --> P15["P1.5: Control-Plane Security &\nRoute-Leak Fault Injection"]
     P12 --> P13["P1.3: BMP Adj-RIB-In &\nLoc-RIB Oracle Diff"]
-    P12 --> P14["P1.4: Resiliency Scanner,\nTimers & min_bandwidth_bps"]
     P12 --> P16["P1.6: Multi-Step MOP / Drain\nVerifier + Live Overlay"]
-    P14 --> P16
 ```
 
 ---
@@ -106,49 +98,6 @@ flowchart LR
 - **Parser & schema tests:** Unit tests covering IPv4/IPv6 unicast prefixes, standard/extended/large communities, local-pref, MED, AS-path prepending, and malformed-record handling.
 - **External-prefix grounding tests:** End-to-end dataplane tests proving BMP `Adj-RIB-In` feeds drive BGP best-path selection, route-map filtering, and downstream `traceroute()` / `reachability()` results.
 - **Oracle diff accuracy:** Controlled tests introducing (a) an intentional route-map mismatch, (b) a down peer in live state, and (c) an unexpected external prefix, verifying exact diff rows and bucket classification with zero false positives on a matching `Loc-RIB`.
-
----
-
-## P1.4 — Automated Resiliency Scanner, Failure-Detection Timers & Capacity-Annotated Reachability
-
-**Target crates:** `hier_config_ir`, `hier_config_dataplane`, `hier_config_questions`
-
-### Scope
-- **Zero-config resiliency scanner (`find_resiliency_issues()`):** Sweep a snapshot automatically and report ranked structural resiliency findings without requiring custom per-site queries:
-  - Single points of failure (`min_cut == 1`) between non-access tiers (core, distribution, WAN, firewall).
-  - MLAG / vPC orphan ports and missing `peer-gateway` / keepalive separation.
-  - Untracked static routes pointing over L2/tunnel/carrier handoffs without BFD or IP SLA `track`.
-  - HSRP / VRRP active-gateway vs. STP root misalignment causing L2 tromboning.
-  - Post-failure asymmetric stateful firewall return paths detected by running `bidirectional_traceroute` across every single-link and single-node failure.
-- **Failure-detection timer extraction & `RecoverySloPolicy`:** Extract configured and platform-default timers into `hier_config_ir` (`BFD min_rx * detect_mult`, OSPF/IS-IS hello/dead intervals, BGP keepalive/hold timers, LACP fast `3s` vs. slow `90s`, HSRP/VRRP timers). Evaluate declarative `RecoverySloPolicy` budgets (`max_detection_ms`, `max_recovery_ms`, `failure_scope`) and pinpoint the exact bottleneck protocol/interface when a flow violates its budget.
-- **Capacity-annotated reachability (`min_bandwidth_bps`):** Derive effective link and bundle capacity from `NeutralConfig` plus P1.2 operational facts (physical/negotiated speed, active LACP member count & `min-links`, configured `bandwidth`/shaper/policer ceilings, IPsec/GRE overhead) and extend `reachability()` and `NetworkAuditSuite` to assert both single-path bottleneck capacity and aggregate ECMP/LAG capacity (including under single-link failure).
-
-### Acceptance Criteria & Test Strategy
-- **Resiliency anti-pattern suite:** Dedicated positive and negative fixtures for each finding class (SPOF, MLAG orphan, untracked static, FHRP/STP mismatch, post-failure asymmetric stateful firewall) proving exact detection on broken designs and zero findings on remediated designs.
-- **Timer extraction & SLO tests:** Cross-vendor unit tests verifying explicit and vendor-default timer extraction (e.g., BFD `300ms x 3 = 900ms` vs. default OSPF dead `40,000ms` vs. default BGP hold `180,000ms`) and `RecoverySloPolicy` pass/fail diagnostics naming the offending link.
-- **Bandwidth tests:** Integration tests proving a `10 Gbps -> 100 Mbps` backup failover and a 4x10G LAG degraded to 2x10G fail `min_bandwidth_bps` assertions even when boolean reachability succeeds.
-
----
-
-## P1.5 — Control-Plane Security Assertions & Accidental Route-Advertisement Fault Injection
-
-**Target crates:** `hier_config_dataplane`, `hier_config_questions`
-
-### Scope
-- **Declarative control-plane security assertions (`NetworkAuditSuite`):**
-  - **Session hardening:** Assert BGP `maximum-prefix` limits, cryptographic session authentication (`TCP-AO` / `MD5` verified via P1.1 `$HC_HMAC$` equality tokens across BGP, OSPF, IS-IS, and FHRP), and `ttl-security` / scoped `ebgp-multihop` hygiene.
-  - **Edge prefix & spoofing guards:** Assert inbound bogon/martian and unexpected `0.0.0.0/0` default-route rejection on external peers, plus explicit inbound/outbound route-maps or prefix-lists on every eBGP session.
-  - **Control-plane & management hygiene:** Assert Control Plane Policing (CoPP) presence on routers/switches and management-plane (`SSH`/`NETCONF`/`gNMI`/`SNMP`) binding to management VRFs and source ACLs.
-- **One-call accidental route-advertisement fault injection:** Automatically simulate common "fat-finger" routing mistakes on edge, branch, and partner routers and measure blast radius:
-  - Accidental `redistribute connected` / `redistribute static` / `network 0.0.0.0/0` without a route-map.
-  - Accidental leak of internal RFC 1918 space or `/32` host routes to external eBGP peers.
-  - Accidental more-specific `/24` branch advertisement hijacking a data-center `/16` summary.
-  - Transit route leak (re-advertising Provider A prefixes to Provider B).
-  Assert that aggregation/core inbound prefix-lists, AS-path filters, community scrubbers, and `maximum-prefix` caps quarantine the fault locally.
-
-### Acceptance Criteria & Test Strategy
-- **Assertion matrix:** Unit and multi-device tests for each control-plane check (missing `max-prefix`, missing/mismatched `$HC_HMAC$` auth, missing bogon/default filter, missing CoPP) confirming exact `AuditFinding` rows and clean pass on hardened configs.
-- **Fault-injection regression tests:** Multi-AS topologies running one-call fault injection against (a) an unguarded hub/edge (must fail with exact leaked-prefix and affected-router witnesses) and (b) a properly filtered hub/edge (must pass with zero routes escaping the quarantine boundary).
 
 ---
 
