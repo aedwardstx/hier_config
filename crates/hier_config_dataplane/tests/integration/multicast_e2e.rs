@@ -375,3 +375,236 @@ fn msdp_mesh_group_propagates_sa_across_anycast_rps() {
         && sa.group == v4(239, 1, 1, 1)
         && sa.peer_rpf_accepted));
 }
+
+#[test]
+fn ng_mvpn_types_1_to_7_umh_and_spmsi_switchover() {
+    use hier_config_dataplane::MvpnRouteType;
+    use hier_config_ir::{
+        BgpProcess, IrLabelMode, MvpnSignalingMode, MvpnVrfConfig, NeutralVrf, PmsiTunnelSpec,
+        SPmsiPolicySpec, UmhSelection,
+    };
+
+    let make_pe = |name: &str, lo: Ipv4Addr, is_source: bool, rt: &str| {
+        let mut pe = NeutralConfig::new();
+        pe.hostname = Some(name.into());
+        let mut vrf = NeutralVrf {
+            name: "CUST_A".into(),
+            description: None,
+            route_distinguisher: Some(format!("65001:{}", lo.octets()[3])),
+            import_route_targets: [rt.to_string()].into_iter().collect(),
+            export_route_targets: [rt.to_string()].into_iter().collect(),
+            max_ecmp_paths: None,
+        };
+        vrf.name = "CUST_A".into();
+        pe.vrfs.insert("CUST_A".into(), vrf);
+        pe.bgp_processes.push(BgpProcess::new(65001));
+        pe.interfaces.insert(
+            "Loopback0".into(),
+            make_iface("Loopback0", Ipv4Prefix::new(lo, 32).unwrap()),
+        );
+        let mut cust_if = make_iface("Ethernet0", p4(10, 10, lo.octets()[3], 1, 24));
+        cust_if.vrf = Some("CUST_A".into());
+        pe.interfaces.insert("Ethernet0".into(), cust_if);
+
+        let m = pe.multicast_mut();
+        let mvrf = m.vrf_mut("CUST_A");
+        mvrf.enabled = true;
+        mvrf.mvpn = Some(MvpnVrfConfig {
+            mode: MvpnSignalingMode::BgpNgMvpnRfc6514,
+            umh_selection: UmhSelection::HighestPeIp,
+            auto_discovery_only: false,
+            rpt_spt_mode: true,
+            vrf_import_rt_override: None,
+            default_mdt_or_ipmsi: Some(PmsiTunnelSpec::MldpP2mp {
+                in_band_signaling: false,
+                recursive_fec: false,
+            }),
+            data_mdt_or_spmsi: vec![SPmsiPolicySpec {
+                name: "HIGH_RATE".into(),
+                c_source_prefix: None,
+                c_group_prefix: Some(hier_config_ir::IpPrefix::V4(p4(239, 10, 0, 0, 16))),
+                acl_match: None,
+                threshold_kbps: Some(500),
+                tunnel: PmsiTunnelSpec::IngressReplication {
+                    label_mode: IrLabelMode::PerTunnel,
+                },
+                max_tunnels: None,
+            }],
+        });
+        if is_source {
+            mvrf.active_sources.push(MulticastActiveSource {
+                source: v4(10, 10, 1, 50),
+                group: v4(239, 10, 1, 1),
+                ingress_iface: Some("Ethernet0".into()),
+                rate_kbps: Some(1500),
+            });
+        }
+        m.interface_mut("Ethernet0").pim_mode = Some(PimMode::Sparse);
+        if !is_source {
+            m.interface_mut("Ethernet0")
+                .static_joins
+                .push(MulticastGroupJoin {
+                    group: v4(239, 10, 1, 1),
+                    source: None,
+                });
+        }
+        pe
+    };
+
+    let mut snap = NetworkSnapshot::new();
+    snap.insert_devices([
+        (
+            "pe1".into(),
+            NeutralDeviceConfig::from_model(make_pe(
+                "pe1",
+                Ipv4Addr::new(10, 0, 0, 1),
+                true,
+                "65001:100",
+            )),
+        ),
+        (
+            "pe2".into(),
+            NeutralDeviceConfig::from_model(make_pe(
+                "pe2",
+                Ipv4Addr::new(10, 0, 0, 2),
+                false,
+                "65001:100",
+            )),
+        ),
+        (
+            "pe3".into(),
+            NeutralDeviceConfig::from_model(make_pe(
+                "pe3",
+                Ipv4Addr::new(10, 0, 0, 3),
+                false,
+                "65001:100",
+            )),
+        ),
+        // Asymmetric RT PE4 must NOT receive UMH or join!
+        (
+            "pe4".into(),
+            NeutralDeviceConfig::from_model(make_pe(
+                "pe4",
+                Ipv4Addr::new(10, 0, 0, 4),
+                false,
+                "65001:999",
+            )),
+        ),
+    ]);
+
+    let dp = Dataplane::from_snapshot(&snap);
+    let mvpn = &dp.multicast().mvpn;
+    assert!(
+        mvpn.routes
+            .iter()
+            .any(|r| r.route_type == MvpnRouteType::Type1IntraAsIpmsi)
+    );
+    assert!(
+        mvpn.routes
+            .iter()
+            .any(|r| r.route_type == MvpnRouteType::Type3SpmsiAd)
+    );
+    assert!(
+        mvpn.routes
+            .iter()
+            .any(|r| r.route_type == MvpnRouteType::Type4LeafAd)
+    );
+    assert!(
+        mvpn.routes
+            .iter()
+            .any(|r| r.route_type == MvpnRouteType::Type5SourceActive)
+    );
+    assert!(
+        mvpn.routes
+            .iter()
+            .any(|r| r.route_type == MvpnRouteType::Type6SharedTreeJoin)
+    );
+    assert!(
+        mvpn.routes
+            .iter()
+            .any(|r| r.route_type == MvpnRouteType::Type7SourceTreeJoin)
+    );
+
+    // PE4 had mismatched RT 65001:999 -> selected_umh_pe must be None.
+    assert!(
+        mvpn.umh_elections
+            .iter()
+            .any(|u| u.egress_pe == "pe4" && u.selected_umh_pe.is_none())
+    );
+
+    // S-PMSI trace from pe1 delivers to pe2 & pe3 (not pe4).
+    let dag = dp.trace_multicast(
+        "pe1",
+        "CUST_A",
+        v4(10, 10, 1, 50),
+        v4(239, 10, 1, 1),
+        MulticastPhase::ShortestPathTree,
+    );
+    assert_eq!(dag.delivered_receivers.len(), 2);
+    assert!(
+        dag.delivered_receivers
+            .contains(&("pe2".into(), "Ethernet0".into()))
+    );
+    assert!(
+        dag.delivered_receivers
+            .contains(&("pe3".into(), "Ethernet0".into()))
+    );
+}
+
+#[test]
+fn evpn_type6_smet_prunes_imet_bum_flood_list() {
+    use hier_config_ir::{EvpnMulticastConfig, VxlanVniConfig};
+
+    let make_vtep = |name: &str, has_rx: bool| {
+        let mut vtep = NeutralConfig::new();
+        vtep.hostname = Some(name.into());
+        vtep.vxlan_vnis.insert(10010, VxlanVniConfig::l2(10010, 10));
+        let m = vtep.multicast_mut();
+        m.evpn = Some(EvpnMulticastConfig {
+            igmp_snooping_proxy: true,
+            mld_snooping_proxy: false,
+            smet_enabled: true,
+            oism_enabled: true,
+            sbd_vni: Some(50000),
+            underlay_tunnel: None,
+        });
+        if has_rx {
+            m.interface_mut("Vlan10")
+                .static_joins
+                .push(MulticastGroupJoin {
+                    group: v4(239, 5, 5, 5),
+                    source: None,
+                });
+        }
+        vtep
+    };
+
+    let mut snap = NetworkSnapshot::new();
+    snap.insert_devices([
+        (
+            "vtep1".into(),
+            NeutralDeviceConfig::from_model(make_vtep("vtep1", false)),
+        ),
+        (
+            "vtep2".into(),
+            NeutralDeviceConfig::from_model(make_vtep("vtep2", true)),
+        ),
+        (
+            "vtep3".into(),
+            NeutralDeviceConfig::from_model(make_vtep("vtep3", false)),
+        ),
+    ]);
+
+    let dp = Dataplane::from_snapshot(&snap);
+    let smet = dp
+        .multicast()
+        .mvpn
+        .evpn_smet
+        .iter()
+        .find(|c| c.node == "vtep1" && c.vni == 10010)
+        .expect("vtep1 SMET record");
+    assert_eq!(smet.imet_flood_vteps, vec!["vtep2", "vtep3"]);
+    assert_eq!(smet.smet_pruned_vteps, vec!["vtep2"]);
+    assert_eq!(smet.pruned_count, 1);
+    assert_eq!(smet.oism_sbd_vni, Some(50000));
+}

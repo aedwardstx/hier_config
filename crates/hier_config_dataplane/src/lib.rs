@@ -139,11 +139,13 @@ pub use mpls::{
     TrafficEngineeringDb, compute_mpls_dataplane, solve_cspf,
 };
 pub use multicast::{
-    IncomingSource, MbgpRoute, MfibEntry, MsdpSaEntry, MulticastDataplane, MulticastDisposition,
-    MulticastPhase, MulticastStats, OutgoingTarget, ReplicationDag, ReplicationHop,
-    ResolvedRpMapping, RpOrigin, RpfCandidate, RpfOutcome, RpfSource, compute_multicast_dataplane,
-    converge_mbgp_safi2, converge_rp_and_msdp, is_group_in_ssm_range, resolve_rp_for_group,
-    resolve_rpf, rfc5059_bsr_hash, snapshot_has_multicast, synthesize_mfibs, trace_multicast,
+    EvpnSmetComparison, IncomingSource, MbgpRoute, MfibEntry, MsdpSaEntry, MulticastDataplane,
+    MulticastDisposition, MulticastPhase, MulticastStats, MvpnDataplane, MvpnRoute, MvpnRouteType,
+    OutgoingTarget, PmsiBinding, PmsiTunnelAttribute, ReplicationDag, ReplicationHop,
+    ResolvedRpMapping, RpOrigin, RpfCandidate, RpfOutcome, RpfSource, UmhElectionRecord,
+    compute_multicast_dataplane, converge_mbgp_safi2, converge_mvpn_and_evpn_smet,
+    converge_rp_and_msdp, is_group_in_ssm_range, resolve_rp_for_group, resolve_rpf,
+    rfc5059_bsr_hash, snapshot_has_multicast, synthesize_mfibs, trace_multicast,
 };
 pub use nat_pbr::{
     NatTransformResult, ResolvedPbrAction, SymbolicNatMatch, apply_concrete_nat, eval_concrete_pbr,

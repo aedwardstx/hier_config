@@ -6,6 +6,7 @@
 //! in `O(N)` and returns [`MulticastDataplane::empty()`].
 
 pub mod mfib;
+pub mod mvpn;
 pub mod rp_msdp;
 pub mod rpf;
 pub mod trace;
@@ -19,6 +20,10 @@ use serde::{Deserialize, Serialize};
 pub use mfib::{
     IncomingSource, MfibEntry, MulticastPhase, OutgoingTarget, is_group_in_ssm_range,
     synthesize_mfibs,
+};
+pub use mvpn::{
+    EvpnSmetComparison, MvpnDataplane, MvpnRoute, MvpnRouteType, PmsiBinding, PmsiTunnelAttribute,
+    UmhElectionRecord, converge_mvpn_and_evpn_smet,
 };
 pub use rp_msdp::{
     MsdpSaEntry, ResolvedRpMapping, RpOrigin, converge_rp_and_msdp, resolve_rp_for_group,
@@ -56,6 +61,8 @@ pub struct MulticastDataplane {
     pub msdp_sa_caches: BTreeMap<(String, String), Vec<MsdpSaEntry>>,
     /// Per-`(device, vrf)` converged `MFIB` entries (`(*,G)` and `(S,G)`).
     pub mfibs: BTreeMap<(String, String), Vec<MfibEntry>>,
+    /// Converged BGP `NG-MVPN` (`SAFI 5` Types 1–7), Draft-Rosen, and `EVPN SMET` state.
+    pub mvpn: MvpnDataplane,
     /// Per-VRF elected BSR candidate tuples `(candidates, hash_mask_len)`.
     pub bsr_by_vrf: BTreeMap<String, (Vec<(std::net::IpAddr, u8, bool)>, u8)>,
     /// Observability statistics.
@@ -76,6 +83,7 @@ impl MulticastDataplane {
             && self.rp_tables.is_empty()
             && self.msdp_sa_caches.is_empty()
             && self.mfibs.is_empty()
+            && self.mvpn.is_empty()
     }
 }
 
@@ -110,7 +118,7 @@ pub fn compute_multicast_dataplane(
         converge_rp_and_msdp(snapshot, topology, packed_ribs, route_arena, &mbgp_ribs);
 
     // Step 3: Native MFIB synthesis (RPT (*,G) + SPT (S,G) + L2 IGMP snooping).
-    let mfibs = synthesize_mfibs(
+    let mut mfibs = synthesize_mfibs(
         snapshot,
         topology,
         packed_ribs,
@@ -119,10 +127,14 @@ pub fn compute_multicast_dataplane(
         &bsr_by_vrf,
     );
 
+    // Step 4: BGP NG-MVPN (RFC 6513/6514 Types 1-7), Draft-Rosen GRE MDT & EVPN Type-6 SMET / OISM.
+    let mvpn = converge_mvpn_and_evpn_smet(snapshot, &mut mfibs);
+
     let mfib_entries = mfibs.values().map(Vec::len).sum();
+    let mvpn_routes = mvpn.routes.len();
     let stats = MulticastStats {
         mfib_entries,
-        mvpn_routes: 0,
+        mvpn_routes,
         mlfib_branches: 0,
         bier_bift_entries: 0,
     };
@@ -132,6 +144,7 @@ pub fn compute_multicast_dataplane(
         rp_tables,
         msdp_sa_caches,
         mfibs,
+        mvpn,
         bsr_by_vrf,
         stats,
     }
