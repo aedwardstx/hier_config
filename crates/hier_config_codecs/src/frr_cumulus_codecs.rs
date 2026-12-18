@@ -42,7 +42,9 @@ pub fn parse_frr_cumulus_sonic_config(input: &str) -> NeutralConfig {
     {
         return parse_cumulus_nclu(trimmed);
     }
-    parse_frr_conf(trimmed)
+    let mut cfg = parse_frr_conf(trimmed);
+    crate::multicast_codecs::lower_frr_multicast_lines(trimmed, &mut cfg);
+    cfg
 }
 
 #[derive(Default)]
