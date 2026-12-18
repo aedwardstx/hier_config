@@ -687,16 +687,10 @@ impl PolicyEvalOptions {
         }
     }
 
-    /// Creates [`PolicyEvalOptions`] inheriting `config.policy_vendor_semantics` when present (#8853).
+    /// Creates default [`PolicyEvalOptions`] (per-statement `TermFlow` governs semantics).
     #[must_use]
-    pub fn from_config(config: &NeutralConfig) -> Self {
-        Self {
-            vendor_semantics: config
-                .policy_vendor_semantics
-                .unwrap_or(PolicyVendorSemantics::ReadIntermediate),
-            session_context: None,
-            statement_extensions: BTreeMap::new(),
-        }
+    pub const fn from_config(_config: &NeutralConfig) -> Self {
+        Self::new()
     }
 
     /// Sets the per-vendor read-modify-write semantics.
@@ -1196,6 +1190,7 @@ fn policy_has_auto_as(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn evaluate_policy_outcome_with_options(
     config: &NeutralConfig,
     policy: &RoutePolicy,
@@ -1213,15 +1208,12 @@ fn evaluate_policy_outcome_with_options(
     let mut steps = 0usize;
     let max_steps = policy.statements.len().saturating_add(1);
     let mut matched_permit = false;
+    let mut match_against_orig = options.vendor_semantics.matches_read_original();
 
     while idx < policy.statements.len() && steps < max_steps {
         steps += 1;
         let stmt = &policy.statements[idx];
-        let read_ctx: &RoutePolicyContext = if options.vendor_semantics.matches_read_original() {
-            orig_ctx
-        } else {
-            &*ctx
-        };
+        let read_ctx: &RoutePolicyContext = if match_against_orig { orig_ctx } else { &*ctx };
         if !statement_matches_concrete(stmt, read_ctx, config, options, session, depth) {
             idx += 1;
             continue;
@@ -1243,9 +1235,34 @@ fn evaluate_policy_outcome_with_options(
             session,
         );
 
+        let flow = stmt.effective_on_match();
         if stmt.fallthrough {
-            idx += 1;
-            continue;
+            match flow {
+                hier_config_ir::TermFlow::NextPolicy { .. } => {
+                    return SymbolicOutcome::Fallthrough;
+                }
+                hier_config_ir::TermFlow::NextTerm {
+                    target_seq,
+                    match_original,
+                } => {
+                    if match_original {
+                        match_against_orig = true;
+                    }
+                    if let Some(seq) = target_seq {
+                        if let Some(next) = resolve_continue_target(policy, idx, seq) {
+                            idx = next;
+                            continue;
+                        }
+                        return SymbolicOutcome::Fallthrough;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                hier_config_ir::TermFlow::Terminate => {
+                    idx += 1;
+                    continue;
+                }
+            }
         }
         matched_permit = true;
 
@@ -1279,14 +1296,24 @@ fn evaluate_policy_outcome_with_options(
             }
         }
 
-        if let Some(target_seq) = stmt.continue_seq {
-            if let Some(next) = resolve_continue_target(policy, idx, target_seq) {
-                idx = next;
-                continue;
+        match flow {
+            hier_config_ir::TermFlow::Terminate => return SymbolicOutcome::Permit,
+            hier_config_ir::TermFlow::NextPolicy { .. } => return SymbolicOutcome::Fallthrough,
+            hier_config_ir::TermFlow::NextTerm {
+                target_seq,
+                match_original,
+            } => {
+                if match_original {
+                    match_against_orig = true;
+                }
+                let seq = target_seq.unwrap_or(0);
+                if let Some(next) = resolve_continue_target(policy, idx, seq) {
+                    idx = next;
+                    continue;
+                }
+                return SymbolicOutcome::Permit;
             }
-            return SymbolicOutcome::Permit;
         }
-        return SymbolicOutcome::Permit;
     }
 
     if matched_permit {
@@ -1939,6 +1966,7 @@ struct SymbolicPathState {
     set_origin: Option<BgpOrigin>,
     set_next_hop: Option<IpAddr>,
     default_action: Option<RoutePolicyAction>,
+    match_against_orig: bool,
 }
 
 impl SymbolicPathState {
@@ -2615,7 +2643,7 @@ fn push_stmt_guards(
     semantics: PolicyVendorSemantics,
     session: BgpSessionContext,
 ) {
-    let read_orig = semantics.matches_read_original();
+    let read_orig = state.match_against_orig || semantics.matches_read_original();
     if stmt_has_community_predicates(stmt) {
         state.comm_guards.push(CommunityGuard {
             ops_before: if read_orig {
@@ -2848,7 +2876,7 @@ fn explore_unmatched_statement(
 ) {
     let has_comm = stmt_has_community_predicates(stmt);
     let has_as = stmt_has_as_path_predicates(stmt);
-    let read_orig = options.vendor_semantics.matches_read_original();
+    let read_orig = state.match_against_orig || options.vendor_semantics.matches_read_original();
 
     if has_comm && has_as {
         let mut fail_comm = state.clone();
@@ -3046,7 +3074,11 @@ fn resolve_symbolic_match_policies(
     active_states
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity
+)]
 fn explore_matched_statement(
     config: &NeutralConfig,
     policy: &RoutePolicy,
@@ -3090,20 +3122,58 @@ fn explore_matched_statement(
         let ext = options.extension_for(&policy.name, idx);
         cur_state.apply_mutations_with_options(stmt, ext, options.vendor_semantics);
 
+        let flow = stmt.effective_on_match();
         if stmt.fallthrough {
-            explore_policy(
-                config,
-                policy,
-                prefix,
-                idx + 1,
-                steps + 1,
-                matched_permit,
-                depth,
-                options,
-                session,
-                cur_state,
-                out,
-            );
+            match flow {
+                hier_config_ir::TermFlow::NextPolicy { match_original } => {
+                    if match_original {
+                        cur_state.match_against_orig = true;
+                    }
+                    out.push(TerminalPath {
+                        outcome: SymbolicOutcome::Fallthrough,
+                        state: cur_state,
+                    });
+                }
+                hier_config_ir::TermFlow::NextTerm {
+                    target_seq,
+                    match_original,
+                } => {
+                    if match_original {
+                        cur_state.match_against_orig = true;
+                    }
+                    let next_idx = target_seq
+                        .and_then(|seq| resolve_continue_target(policy, idx, seq))
+                        .unwrap_or(idx + 1);
+                    explore_policy(
+                        config,
+                        policy,
+                        prefix,
+                        next_idx,
+                        steps + 1,
+                        matched_permit,
+                        depth,
+                        options,
+                        session,
+                        cur_state,
+                        out,
+                    );
+                }
+                hier_config_ir::TermFlow::Terminate => {
+                    explore_policy(
+                        config,
+                        policy,
+                        prefix,
+                        idx + 1,
+                        steps + 1,
+                        matched_permit,
+                        depth,
+                        options,
+                        session,
+                        cur_state,
+                        out,
+                    );
+                }
+            }
             continue;
         }
 
@@ -3156,34 +3226,52 @@ fn explore_matched_statement(
             vec![cur_state]
         };
 
-        for st in post_call_states {
-            if let Some(target_seq) = stmt.continue_seq {
-                let next_idx = resolve_continue_target(policy, idx, target_seq);
-                if let Some(next) = next_idx {
-                    explore_policy(
-                        config,
-                        policy,
-                        prefix,
-                        next,
-                        steps + 1,
-                        true,
-                        depth,
-                        options,
-                        session,
-                        st,
-                        out,
-                    );
-                } else {
+        for mut st in post_call_states {
+            match flow {
+                hier_config_ir::TermFlow::NextTerm {
+                    target_seq,
+                    match_original,
+                } => {
+                    if match_original {
+                        st.match_against_orig = true;
+                    }
+                    let next_idx = resolve_continue_target(policy, idx, target_seq.unwrap_or(0));
+                    if let Some(next) = next_idx {
+                        explore_policy(
+                            config,
+                            policy,
+                            prefix,
+                            next,
+                            steps + 1,
+                            true,
+                            depth,
+                            options,
+                            session,
+                            st,
+                            out,
+                        );
+                    } else {
+                        out.push(TerminalPath {
+                            outcome: SymbolicOutcome::Permit,
+                            state: st,
+                        });
+                    }
+                }
+                hier_config_ir::TermFlow::NextPolicy { match_original } => {
+                    if match_original {
+                        st.match_against_orig = true;
+                    }
+                    out.push(TerminalPath {
+                        outcome: SymbolicOutcome::Fallthrough,
+                        state: st,
+                    });
+                }
+                hier_config_ir::TermFlow::Terminate => {
                     out.push(TerminalPath {
                         outcome: SymbolicOutcome::Permit,
                         state: st,
                     });
                 }
-            } else {
-                out.push(TerminalPath {
-                    outcome: SymbolicOutcome::Permit,
-                    state: st,
-                });
             }
         }
     }

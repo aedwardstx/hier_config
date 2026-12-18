@@ -131,9 +131,6 @@ impl PlatformCodec for JuniperJunosCodec {
         }
 
         finalize_junos_state(state, &mut model, consumed);
-        if !model.policy.route_policies.is_empty() {
-            model.policy_vendor_semantics = Some(hier_config_ir::PolicyVendorSemantics::junos());
-        }
         model.structure_references_mut().sort_by(|a, b| {
             (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
         });
@@ -5928,6 +5925,18 @@ fn build_junos_policy_statement(
         set_default_action: term.set_default_action,
         fallthrough,
         continue_seq,
+        on_match: if continue_seq == Some(u32::MAX) {
+            hier_config_ir::TermFlow::NextPolicy {
+                match_original: false,
+            }
+        } else if continue_seq.is_some() || fallthrough {
+            hier_config_ir::TermFlow::NextTerm {
+                target_seq: None,
+                match_original: false,
+            }
+        } else {
+            hier_config_ir::TermFlow::Terminate
+        },
         call_policy: term.call_policy.clone(),
         ..RoutePolicyStatement::new(action)
     }

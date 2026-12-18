@@ -410,3 +410,60 @@ fn all_eleven_new_structure_kinds_roundtrip_through_defined_and_unused_questions
     assert_eq!(unused_active, unused_full);
     assert_eq!(unused_active.rows().len(), new_kinds.len());
 }
+
+#[test]
+fn programmatic_neutral_config_structure_hygiene_via_derived_structure_graph() {
+    use hier_config_ir::{InterfaceConfig, IpAccessList};
+    use hier_config_questions::UndefinedReferencesQuestion;
+
+    // 1. Purely programmatic NeutralConfig (no parser call): interface references "EDGE_IN".
+    let mut model = NeutralConfig::new();
+    model.system.hostname = Some("prog-r1".to_string());
+    let mut gi0 = InterfaceConfig::new("GigabitEthernet0/0");
+    gi0.security_mut().ingress_ipv4_acl = Some("EDGE_IN".to_string());
+    model.interfaces.insert(gi0.name.clone(), gi0);
+
+    let snap_undef = NetworkSnapshot::new()
+        .with_device("prog-r1", NeutralDeviceConfig::from_model(model.clone()));
+    let undef = UndefinedReferencesQuestion::new().execute(&snap_undef);
+    assert_eq!(undef.len(), 1);
+    assert_eq!(
+        undef.rows()[0]
+            .get("structure_name")
+            .and_then(|v| v.as_str()),
+        Some("EDGE_IN")
+    );
+
+    // 2. Define "EDGE_IN" plus an unreferenced "ORPHAN_ACL": UndefinedReferences clears and
+    //    UnusedStructuresQuestion reports "ORPHAN_ACL".
+    model.security_mut().ipv4_acls.insert(
+        "EDGE_IN".to_string(),
+        IpAccessList {
+            name: "EDGE_IN".to_string(),
+            lines: Vec::new(),
+        },
+    );
+    model.security_mut().ipv4_acls.insert(
+        "ORPHAN_ACL".to_string(),
+        IpAccessList {
+            name: "ORPHAN_ACL".to_string(),
+            lines: Vec::new(),
+        },
+    );
+    let snap_hygiene =
+        NetworkSnapshot::new().with_device("prog-r1", NeutralDeviceConfig::from_model(model));
+    assert_eq!(
+        UndefinedReferencesQuestion::new()
+            .execute(&snap_hygiene)
+            .len(),
+        0
+    );
+    let unused = UnusedStructuresQuestion::new().execute(&snap_hygiene);
+    assert_eq!(unused.len(), 1);
+    assert_eq!(
+        unused.rows()[0]
+            .get("structure_name")
+            .and_then(|v| v.as_str()),
+        Some("ORPHAN_ACL")
+    );
+}

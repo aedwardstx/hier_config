@@ -2442,7 +2442,11 @@ fn find_continue_target_index(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity
+)]
 fn evaluate_route_policy_outcome_inner(
     policy: &RoutePolicy,
     ctx: &mut RoutePolicyContext,
@@ -2464,11 +2468,22 @@ fn evaluate_route_policy_outcome_inner(
     let mut steps = 0usize;
     let max_steps = policy.statements.len().saturating_add(1);
     let mut matched_permit = false;
+    let mut orig_ctx: Option<RoutePolicyContext> = None;
+    let mut match_against_orig = false;
 
     while idx < policy.statements.len() && steps < max_steps {
         steps += 1;
         let stmt = &policy.statements[idx];
-        if reject_bgp_only_matches && statement_rejected_for_non_bgp(stmt, ctx) {
+        if reject_bgp_only_matches
+            && statement_rejected_for_non_bgp(
+                stmt,
+                if match_against_orig {
+                    orig_ctx.as_ref().unwrap_or(&*ctx)
+                } else {
+                    &*ctx
+                },
+            )
+        {
             idx += 1;
             continue;
         }
@@ -2491,9 +2506,14 @@ fn evaluate_route_policy_outcome_inner(
             idx += 1;
             continue;
         }
+        let match_ctx: &RoutePolicyContext = if match_against_orig {
+            orig_ctx.as_ref().unwrap_or(&*ctx)
+        } else {
+            &*ctx
+        };
         if !statement_matches_context(
             stmt,
-            ctx,
+            match_ctx,
             prefix_lists,
             community_lists,
             as_path_lists,
@@ -2504,19 +2524,56 @@ fn evaluate_route_policy_outcome_inner(
             idx += 1;
             continue;
         }
-        if !stmt.fallthrough && stmt.action == RoutePolicyAction::Deny {
+        let flow = stmt.effective_on_match();
+        let is_non_terminating_fallthrough =
+            stmt.fallthrough || matches!(flow, crate::schema::TermFlow::NextPolicy { .. });
+        if !is_non_terminating_fallthrough && stmt.action == RoutePolicyAction::Deny {
             return PolicyOutcome::Deny;
+        }
+        if matches!(
+            flow,
+            crate::schema::TermFlow::NextTerm {
+                match_original: true,
+                ..
+            } | crate::schema::TermFlow::NextPolicy {
+                match_original: true,
+            }
+        ) && orig_ctx.is_none()
+        {
+            orig_ctx = Some(ctx.clone());
         }
         apply_statement_mutations(stmt, ctx, community_lists);
         if let Some(def_act) = stmt.set_default_action {
             *chain_default_action = Some(def_act);
         }
         if stmt.fallthrough {
-            if stmt.continue_seq == Some(u32::MAX) {
-                return PolicyOutcome::Fallthrough;
+            match flow {
+                crate::schema::TermFlow::NextPolicy { .. } => {
+                    return PolicyOutcome::Fallthrough;
+                }
+                crate::schema::TermFlow::NextTerm {
+                    target_seq,
+                    match_original,
+                } => {
+                    if match_original {
+                        match_against_orig = true;
+                    }
+                    if let Some(seq) = target_seq {
+                        if let Some(next) = find_continue_target_index(&policy.statements, idx, seq)
+                        {
+                            idx = next;
+                            continue;
+                        }
+                        return PolicyOutcome::Fallthrough;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                crate::schema::TermFlow::Terminate => {
+                    idx += 1;
+                    continue;
+                }
             }
-            idx += 1;
-            continue;
         }
         matched_permit = true;
 
@@ -2539,14 +2596,24 @@ fn evaluate_route_policy_outcome_inner(
             return PolicyOutcome::Deny;
         }
 
-        if let Some(target_seq) = stmt.continue_seq {
-            if let Some(next) = find_continue_target_index(&policy.statements, idx, target_seq) {
-                idx = next;
-                continue;
+        match flow {
+            crate::schema::TermFlow::Terminate => return PolicyOutcome::Permit,
+            crate::schema::TermFlow::NextPolicy { .. } => return PolicyOutcome::Fallthrough,
+            crate::schema::TermFlow::NextTerm {
+                target_seq,
+                match_original,
+            } => {
+                if match_original {
+                    match_against_orig = true;
+                }
+                let seq = target_seq.unwrap_or(0);
+                if let Some(next) = find_continue_target_index(&policy.statements, idx, seq) {
+                    idx = next;
+                    continue;
+                }
+                return PolicyOutcome::Permit;
             }
-            return PolicyOutcome::Permit;
         }
-        return PolicyOutcome::Permit;
     }
 
     if matched_permit {

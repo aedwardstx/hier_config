@@ -1793,6 +1793,10 @@ fn parse_frr_route_map_line(
         }
         ["on-match", "next", ..] => {
             stmt.fallthrough = true;
+            stmt.on_match = hier_config_ir::TermFlow::NextTerm {
+                target_seq: None,
+                match_original: false,
+            };
         }
         ["set", "local-preference", lp] => {
             stmt.set_local_preference = lp.parse::<u32>().ok();

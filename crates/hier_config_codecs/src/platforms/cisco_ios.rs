@@ -314,10 +314,6 @@ impl PlatformCodec for CiscoIosCodec {
         lower_ios_cbac_inspection(canonical_tree, &mut model, vendor_ext, consumed);
         lower_ios_crypto_keyring_and_isakmp(canonical_tree, &mut model);
 
-        if !model.policy.route_policies.is_empty() {
-            model.policy_vendor_semantics =
-                Some(hier_config_ir::PolicyVendorSemantics::cisco_ios());
-        }
         model.structure_references_mut().sort_by(|a, b| {
             a.context
                 .cmp(&b.context)
@@ -3162,11 +3158,19 @@ fn lower_route_map_child(
         return true;
     } else if child == "continue" {
         stmt.continue_seq = Some(0);
+        stmt.on_match = hier_config_ir::TermFlow::NextTerm {
+            target_seq: None,
+            match_original: true,
+        };
         return true;
     } else if let Some(seq_s) = child.strip_prefix("continue ")
         && let Ok(seq) = seq_s.trim().parse::<u32>()
     {
         stmt.continue_seq = Some(seq);
+        stmt.on_match = hier_config_ir::TermFlow::NextTerm {
+            target_seq: if seq == 0 { None } else { Some(seq) },
+            match_original: true,
+        };
         return true;
     } else if let Some(callee) = child
         .strip_prefix("call ")

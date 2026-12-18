@@ -738,14 +738,16 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
         ]
     );
 
-    // Unused structures must ONLY report PL_UNUSED (the 4 referenced ones are used).
+    // Unused structures must report PL_UNUSED (and EXPORT_POLICY, which is never bound to a peer),
+    // while none of the 4 referenced structures (PL_DEF, ASP_DEF, CL_DEF, ACL_DEF) are reported.
     let unused = UnusedStructuresQuestion::new().execute(&snap);
-    let unused_names: Vec<&str> = unused
+    let mut unused_names: Vec<&str> = unused
         .rows()
         .iter()
         .filter_map(|r| r.get("structure_name").and_then(AnswerValue::as_str))
         .collect();
-    assert_eq!(unused_names, vec!["PL_UNUSED"]);
+    unused_names.sort_unstable();
+    assert_eq!(unused_names, vec!["EXPORT_POLICY", "PL_UNUSED"]);
 
     // Referenced structures includes all 4 structure types with accurate is_defined flags.
     let refs = ReferencedStructuresQuestion::new().execute(&snap);

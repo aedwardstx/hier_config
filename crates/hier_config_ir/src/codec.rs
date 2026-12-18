@@ -409,6 +409,18 @@ pub fn lower_tree_with_codec_opts(
     if vendor_ext.as_deref().is_some_and(|ve| ve.data().is_empty()) {
         vendor_ext = None;
     }
+    let provenance = opts.retain_provenance.then(|| {
+        let mut prov = crate::device::SourceProvenance::default();
+        if let Some(refs) = neutral.structure_references.as_deref() {
+            for r in refs {
+                if let Some(line) = &r.line_text {
+                    prov.reference_lines
+                        .insert((r.target.clone(), r.context.clone()), line.clone());
+                }
+            }
+        }
+        std::sync::Arc::new(prov)
+    });
     neutral.shrink_to_fit();
     let residual =
         ResidualConfig::from_unconsumed_with_dormant(&canonical, &consumed, &dormant_source_roots)?;
@@ -416,7 +428,7 @@ pub fn lower_tree_with_codec_opts(
         neutral,
         vendor_ext,
         residual,
-        provenance: None,
+        provenance,
     })
 }
 

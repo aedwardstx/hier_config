@@ -38,8 +38,8 @@ use hier_config_dataplane::{
     test_filter_full, test_ipv6_filter_with_config,
 };
 use hier_config_ir::{
-    AclAction, DEFAULT_VRF, IpPrefix, MetricOp, NeutralConfig, NeutralDeviceConfig,
-    PolicyVendorSemantics, RenderMode, RoutePolicyAction,
+    AclAction, DEFAULT_VRF, IpPrefix, MetricOp, NeutralConfig, NeutralDeviceConfig, RenderMode,
+    RoutePolicyAction,
 };
 use hier_config_questions::CompareRoutePoliciesQuestion;
 use hier_config_topology::NetworkSnapshot;
@@ -321,8 +321,11 @@ route-map RM_CONT permit 20
 ";
     let nxos_ir = lower_cli(Platform::CiscoNxos, nxos_clean);
     assert_eq!(
-        nxos_ir.neutral.policy_vendor_semantics,
-        Some(PolicyVendorSemantics::ReadOriginalMatches)
+        nxos_ir.neutral.policy.route_policies["RM_CONT"].statements[0].on_match,
+        hier_config_ir::TermFlow::NextTerm {
+            target_seq: Some(20),
+            match_original: true,
+        }
     );
     let stmt = &nxos_ir.neutral.policy.route_policies["RM_EVPN_OUT"].statements[0];
     assert_eq!(stmt.set_local_preference_op, Some(MetricOp::Add(50)));
@@ -388,8 +391,11 @@ set policy-options policy-statement POL_CONT term t2 then accept
 ";
     let junos_ir = lower_cli(Platform::JuniperJunos, junos_cfg);
     assert_eq!(
-        junos_ir.neutral.policy_vendor_semantics,
-        Some(PolicyVendorSemantics::ReadIntermediate)
+        junos_ir.neutral.policy.route_policies["POL_CONT"].statements[0].on_match,
+        hier_config_ir::TermFlow::NextTerm {
+            target_seq: None,
+            match_original: false,
+        }
     );
     let jw = search_route_policy(
         &junos_ir.neutral,
@@ -401,6 +407,72 @@ set policy-options policy-statement POL_CONT term t2 then accept
     .expect("Junos ReadIntermediate matches intermediate community in t2");
     // 100 + 40 - 15 = 125!
     assert_eq!(jw.output_route.expect("out").local_preference, 125);
+
+    // Phase 4: Combine NX-OS `continue` (`match_original: true`) and Junos `next term`
+    // (`match_original: false`) on the SAME NeutralConfig; both concrete `evaluate_route_policy`
+    // and symbolic `CompareRoutePoliciesQuestion` / `search_route_policy` must agree 100%!
+    let mut mixed = junos_ir.neutral.clone();
+    mixed.policy_mut().route_policies.insert(
+        "RM_CONT".to_string(),
+        nxos_ir.neutral.policy.route_policies["RM_CONT"].clone(),
+    );
+    let mut ctx_nxos = hier_config_ir::RoutePolicyContext::new("10.0.0.0/24".parse().expect("pfx"));
+    ctx_nxos.local_preference = 100;
+    assert!(hier_config_ir::evaluate_route_policy_full(
+        &mixed.policy.route_policies["RM_CONT"],
+        &mut ctx_nxos,
+        &mixed.policy.prefix_lists,
+        &mixed.policy.community_lists,
+        &mixed.policy.as_path_lists,
+        mixed.ipv4_acls_or_empty(),
+        &mixed.policy.route_policies,
+    ));
+    assert_eq!(
+        ctx_nxos.local_preference, 100,
+        "concrete evaluate_route_policy must honor match_original=true on RM_CONT"
+    );
+    let mut ctx_junos =
+        hier_config_ir::RoutePolicyContext::new("10.0.0.0/24".parse().expect("pfx"));
+    ctx_junos.local_preference = 100;
+    assert!(hier_config_ir::evaluate_route_policy_full(
+        &mixed.policy.route_policies["POL_CONT"],
+        &mut ctx_junos,
+        &mixed.policy.prefix_lists,
+        &mixed.policy.community_lists,
+        &mixed.policy.as_path_lists,
+        mixed.ipv4_acls_or_empty(),
+        &mixed.policy.route_policies,
+    ));
+    assert_eq!(
+        ctx_junos.local_preference, 125,
+        "concrete evaluate_route_policy must honor match_original=false on POL_CONT"
+    );
+    assert!(
+        search_route_policy(
+            &mixed,
+            "RM_CONT",
+            &in_without_200,
+            RoutePolicyAction::Permit,
+            Some(&out_lp_70),
+        )
+        .is_none(),
+        "symbolic search_route_policy must honor match_original=true on RM_CONT when co-located with Junos POL_CONT"
+    );
+    let mixed_snap =
+        NetworkSnapshot::new().with_device("mixed-pe", NeutralDeviceConfig::from_model(mixed));
+    assert_eq!(
+        CompareRoutePoliciesQuestion::new("POL_CONT", "POL_CONT")
+            .execute(&mixed_snap)
+            .len(),
+        0
+    );
+    assert_eq!(
+        CompareRoutePoliciesQuestion::new("RM_CONT", "POL_CONT")
+            .execute(&mixed_snap)
+            .len(),
+        1,
+        "CompareRoutePoliciesQuestion must detect divergence between match_original=true and match_original=false policies on the same device"
+    );
 
     let snap = NetworkSnapshot::new().with_device("junos-pe1", junos_ir);
     let cmp = CompareRoutePoliciesQuestion::new("POL_CONT", "POL_CONT").execute(&snap);

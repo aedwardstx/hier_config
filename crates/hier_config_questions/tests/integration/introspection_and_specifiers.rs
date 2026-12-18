@@ -804,11 +804,15 @@ fn structures_and_properties_questions() {
         .execute(&snap);
     assert_eq!(def.len(), 2);
 
-    // 7. ReferencedStructuresQuestion
+    // 7. ReferencedStructuresQuestion (derived StructureGraph + explicit references)
     let refs = ReferencedStructuresQuestion::new()
         .with_nodes(vec!["edge-r1".to_string()])
         .execute(&snap);
-    assert_eq!(refs.len(), 2);
+    assert!(refs.len() >= 2);
+    assert!(refs.rows().iter().any(|r| {
+        r.get("structure_name").and_then(AnswerValue::as_str) == Some("EDGE_IN")
+            && r.get("is_defined").and_then(AnswerValue::as_bool) == Some(true)
+    }));
     assert!(refs.rows().iter().any(|r| {
         r.get("structure_name").and_then(AnswerValue::as_str) == Some("MISSING_ACL")
             && r.get("is_defined").and_then(AnswerValue::as_bool) == Some(false)

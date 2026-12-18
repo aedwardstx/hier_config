@@ -113,10 +113,6 @@ impl PlatformCodec for CiscoNxosCodec {
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
         lower_nxos_isis(canonical_tree, &mut model);
 
-        if !model.policy.route_policies.is_empty() {
-            model.policy_vendor_semantics =
-                Some(hier_config_ir::PolicyVendorSemantics::cisco_nxos());
-        }
         model.structure_references_mut().sort_by(|a, b| {
             (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
         });
@@ -3028,11 +3024,19 @@ fn lower_nxos_route_map(
             true
         } else if line == "continue" {
             stmt.continue_seq = Some(0);
+            stmt.on_match = hier_config_ir::TermFlow::NextTerm {
+                target_seq: None,
+                match_original: true,
+            };
             true
         } else if let Some(seq_s) = line.strip_prefix("continue ")
             && let Ok(seq) = seq_s.trim().parse::<u32>()
         {
             stmt.continue_seq = Some(seq);
+            stmt.on_match = hier_config_ir::TermFlow::NextTerm {
+                target_seq: if seq == 0 { None } else { Some(seq) },
+                match_original: true,
+            };
             true
         } else {
             crate::eigrp_rip_codecs::lower_route_map_metric_and_source_protocol(line, &mut stmt)

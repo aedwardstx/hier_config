@@ -165,10 +165,6 @@ impl PlatformCodec for AristaEosCodec {
             consumed.mark(node_id);
         }
 
-        if !model.policy.route_policies.is_empty() {
-            model.policy_vendor_semantics =
-                Some(hier_config_ir::PolicyVendorSemantics::arista_eos());
-        }
         model.structure_references_mut().sort_by(|a, b| {
             (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
         });
@@ -3172,11 +3168,19 @@ fn lower_eos_route_map_child(
         return true;
     } else if child == "continue" {
         stmt.continue_seq = Some(0);
+        stmt.on_match = hier_config_ir::TermFlow::NextTerm {
+            target_seq: None,
+            match_original: true,
+        };
         return true;
     } else if let Some(seq_s) = child.strip_prefix("continue ")
         && let Ok(seq) = seq_s.trim().parse::<u32>()
     {
         stmt.continue_seq = Some(seq);
+        stmt.on_match = hier_config_ir::TermFlow::NextTerm {
+            target_seq: if seq == 0 { None } else { Some(seq) },
+            match_original: true,
+        };
         return true;
     } else if let Some(callee) = child.strip_prefix("sub-route-map ") {
         let callee = callee.trim();

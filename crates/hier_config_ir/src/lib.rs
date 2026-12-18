@@ -38,6 +38,7 @@ pub mod security;
 pub mod services;
 pub mod srv6;
 pub mod stp;
+pub mod structure_graph;
 pub mod switching;
 pub mod system;
 pub mod vendor_ext;
@@ -149,7 +150,7 @@ pub use schema::{
     FabricRedundancyMode, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig, NeutralVlan,
     NeutralVrf, PolicyVendorSemantics, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction,
     RoutePolicyStatement, SnmpCommunity, StaticRoute, StaticRouteNextHop, StructureId,
-    StructureKind, StructureRef, VrfConfig, VtpMode, effective_interface_bandwidth_kbps,
+    StructureKind, StructureRef, TermFlow, VrfConfig, VtpMode, effective_interface_bandwidth_kbps,
     effective_interface_bandwidth_kbps_with_ext,
 };
 pub use secret::{
@@ -165,6 +166,7 @@ pub use stp::{
     DEFAULT_STP_BRIDGE_PRIORITY, DEFAULT_STP_PORT_COST, DEFAULT_STP_PORT_PRIORITY, DeviceRole,
     StpConfig, StpInterfaceConfig, StpMode,
 };
+pub use structure_graph::StructureGraph;
 pub use switching::SwitchingConfig;
 pub use system::SystemIdentity;
 pub use vendor_ext::{

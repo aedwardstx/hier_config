@@ -505,9 +505,85 @@ pub struct RoutePolicyStatement {
     /// Optional relative or absolute `local-preference` operation (`add` / `subtract` / `set`, #8172).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_local_preference_op: Option<MetricOp>,
+    /// Explicit post-match control flow and original-vs-intermediate match semantics.
+    #[serde(default, skip_serializing_if = "TermFlow::is_default")]
+    pub on_match: TermFlow,
+}
+
+/// Explicit per-statement post-match control flow for a [`RoutePolicyStatement`].
+///
+/// Makes [`RoutePolicy`] 100% self-contained and vendor-neutral so policies from
+/// Cisco IOS/NX-OS/Arista EOS (`continue`, `match_original: true`) and Juniper Junos /
+/// Cisco IOS-XR (`next term` / `pass`, `match_original: false`) compose cleanly on the
+/// same [`NeutralConfig`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TermFlow {
+    /// Terminate policy evaluation with this statement's [`RoutePolicyAction`].
+    #[default]
+    Terminate,
+    /// Continue evaluating subsequent terms in the same policy.
+    NextTerm {
+        /// Optional jump target sequence number (`None` = immediately following statement).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_seq: Option<u32>,
+        /// When `true` (Cisco IOS/NX-OS/Arista EOS `continue`), subsequent statements match
+        /// against the **original** incoming route attributes while mutations accumulate.
+        /// When `false` (Junos `next term` / IOS-XR `pass`), subsequent statements match
+        /// against the **intermediate** mutated route.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        match_original: bool,
+    },
+    /// Exit the current policy and fall through to the next policy in the chain
+    /// (Junos `next policy`).
+    NextPolicy {
+        /// When `true`, subsequent policies match against the original incoming route.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        match_original: bool,
+    },
+}
+
+impl TermFlow {
+    /// Returns `true` when `self` is [`Self::Terminate`] (used by serde skip).
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Terminate)
+    }
 }
 
 impl RoutePolicyStatement {
+    /// Resolves the effective [`TermFlow`] for this statement, honoring explicit
+    /// `on_match` first and falling back to legacy `continue_seq` / `fallthrough` flags.
+    #[must_use]
+    pub const fn effective_on_match(&self) -> TermFlow {
+        if !matches!(self.on_match, TermFlow::Terminate) {
+            return self.on_match;
+        }
+        if self.fallthrough {
+            if matches!(self.continue_seq, Some(u32::MAX)) {
+                return TermFlow::NextPolicy {
+                    match_original: false,
+                };
+            }
+            return TermFlow::NextTerm {
+                target_seq: None,
+                match_original: false,
+            };
+        }
+        if let Some(seq) = self.continue_seq {
+            if seq == u32::MAX {
+                return TermFlow::NextPolicy {
+                    match_original: false,
+                };
+            }
+            return TermFlow::NextTerm {
+                target_seq: if seq == 0 { None } else { Some(seq) },
+                match_original: false,
+            };
+        }
+        TermFlow::Terminate
+    }
+
     /// Creates an empty [`RoutePolicyStatement`] with the given [`RoutePolicyAction`].
     #[must_use]
     pub const fn new(action: RoutePolicyAction) -> Self {
@@ -557,6 +633,7 @@ impl RoutePolicyStatement {
             match_metric: None,
             match_source_protocols: Vec::new(),
             set_local_preference_op: None,
+            on_match: TermFlow::Terminate,
         }
     }
 }
@@ -813,9 +890,6 @@ pub struct NeutralConfig {
     /// Temporary Milestone A field (removed in Milestone B Phase 3 when replaced by derived `StructureGraph`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structure_references: Option<Box<Vec<StructureRef>>>,
-    /// Temporary Milestone A field (removed in Milestone B Phase 4 when replaced by per-statement `TermFlow`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_vendor_semantics: Option<PolicyVendorSemantics>,
 }
 
 /// Per-vendor read-modify-write semantics for multi-term BGP route policies

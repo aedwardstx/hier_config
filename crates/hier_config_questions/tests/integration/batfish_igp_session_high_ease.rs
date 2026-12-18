@@ -22,7 +22,7 @@ use hier_config_ir::{
     Ipv6Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface, OspfAdvancedConfig,
     OspfDefaultOriginate, OspfExternalMetricType, OspfNetworkType, OspfProcess,
     OspfRedistributePolicy, OspfRedistributeSource, SecretValue, StaticRoute, StaticRouteNextHop,
-    SwitchportMode, VrfLeakConfig, VxlanVniConfig, infer_ospf_router_id, ospf_advanced_key,
+    SwitchportMode, VrfLeakConfig, VxlanVniConfig, infer_ospf_router_id,
 };
 use hier_config_questions::{
     AnswerValue, BgpPeerConfigurationQuestion, BgpSessionCompatibilityQuestion, BgpSessionStatus,

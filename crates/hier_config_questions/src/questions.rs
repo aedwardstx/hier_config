@@ -4654,6 +4654,7 @@ impl UnusedStructuresQuestion {
                 }
             }
 
+            let graph = hier_config_ir::StructureGraph::from_device(device);
             let mut unused: BTreeSet<StructureId> = BTreeSet::new();
             for defined in device
                 .neutral
@@ -4665,6 +4666,13 @@ impl UnusedStructuresQuestion {
             {
                 if !is_structure_referenced(&referenced, defined) {
                     unused.insert(defined.clone());
+                }
+            }
+            for derived_unused in
+                graph.unused_structures(device.neutral.dormant_structures.as_deref())
+            {
+                if !is_structure_referenced(&referenced, &derived_unused) {
+                    unused.insert(derived_unused);
                 }
             }
             for dormant in device
@@ -4976,6 +4984,9 @@ pub(crate) fn effective_structure_analysis(
             existing.target.name.clone()
         };
         seen.insert((existing.target.kind, norm_name));
+    }
+    for sref in hier_config_ir::StructureGraph::from_device(device).references {
+        push_unique_ref(&mut out, &mut seen, sref);
     }
     for sref in collect_route_policy_references(&device.neutral) {
         push_unique_ref(&mut out, &mut seen, sref);
