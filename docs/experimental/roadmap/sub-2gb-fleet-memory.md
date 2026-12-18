@@ -2,7 +2,7 @@
 
 While [Scaling to 1,000,000 Devices](million-device-scale.md) designs an out-of-core hot/cold storage engine for hyperscale deployments, most enterprise networks (`2,000–10,000` routers, campus/branch switches, and templated next-generation firewalls) fit **100% in RAM inside a single `< 2.0 GiB` process**.
 
-For the memory architecture already shipped today (`LoweringMode::ActiveOnly`, `FleetPolicyStore` + `CatalogMap` + `SharedStrSet`, compact `VlanSet`, zero-rules `ResidualConfig::empty_for_platform`, `StructureRef` compaction, CSR `Layer2Topology`, bounded-channel ingest + `mimalloc` purge, `RouteArena`, `SharedRibCache`, `SharedFibCache`, lazy per-VRF FIBs, and prefix-independent BGP policy memoization), see [Memory & Data Structures](../architecture/memory-and-data-structures.md).
+For the in-memory architecture already shipped today, see [Memory & Data Structures](../architecture/memory-and-data-structures.md).
 
 Two remaining in-memory optimizations stay on the roadmap:
 

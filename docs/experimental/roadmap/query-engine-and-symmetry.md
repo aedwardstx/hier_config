@@ -1,6 +1,6 @@
 # Query Engine, Incremental Recomputation, Atomic Predicates & Fleet Symmetry
 
-While [Sub-2 GiB Fleet Memory](sub-2gb-fleet-memory.md) optimizes single-process enterprise snapshots (`~5,000` devices), [Scaling to 1,000,000 Devices](million-device-scale.md) establishes the out-of-core hot/cold memory budget, and [Branching & Storage](branching-and-storage.md) defines the `BLAKE3` Merkle DAG on SQLite/PostgreSQL, achieving interactive latency across branches and hyperscale fleets benefits from four deeper query-engine and symmetry enhancements *(note: Roaring-style `HybridBitSet` atomic predicates in Section 3 and dirty-set incremental convergence in Section 4 already have first-generation implementations shipped in `hier_config_dataplane`)*.
+While [Sub-2 GiB Fleet Memory](sub-2gb-fleet-memory.md) optimizes single-process enterprise snapshots (`~5,000` devices), [Scaling to 1,000,000 Devices](million-device-scale.md) establishes the out-of-core hot/cold memory budget, and [Branching & Storage](branching-and-storage.md) defines the `BLAKE3` Merkle DAG on SQLite/PostgreSQL, achieving interactive latency across branches and hyperscale fleets benefits from deeper query-engine and symmetry enhancements.
 
 ---
 
@@ -69,7 +69,7 @@ For large multi-pod and WAN snapshots, re-running full BGP/OSPF fixed-point conv
 Enterprise networks with hundreds or thousands of standardized branches, campuses, or remote sites exhibit massive structural symmetry:
 
 1. **Template-Level Verification:** Compress structurally isomorphic sites into a **canonical abstract site template** (inspired by **Bonsai**). Prove reachability, segmentation, and failover invariants **once** on the canonical template.
-3. **Per-Site Delta Verification:** For each concrete site $i$, verify only its **structural delta** relative to the canonical template (e.g., site-specific IP prefixes, ASNs, local WAN circuits, and any non-standard ACL exceptions).
+2. **Per-Site Delta Verification:** For each concrete site $i$, verify only its **structural delta** relative to the canonical template (e.g., site-specific IP prefixes, ASNs, local WAN circuits, and any non-standard ACL exceptions).
 
 ---
 

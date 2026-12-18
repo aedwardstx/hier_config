@@ -1,23 +1,10 @@
 # Master Prioritized Ideation Backlog
 
-This document provides a **single, unified, prioritized view of remaining architectural roadmap items** across `docs/experimental/roadmap/`, `docs/experimental/architecture/`, and `docs/experimental/verification/`, calibrated against what is already shipped in `hier_config` v4 (`hier_config.experimental`).
+This document provides a **single, unified, prioritized view of remaining architectural roadmap items** across `docs/experimental/roadmap/`, `docs/experimental/architecture/`, and `docs/experimental/verification/`. For capabilities already shipped today, see [System Architecture](../architecture/index.md), [Memory & Data Structures](../architecture/memory-and-data-structures.md), and [Network Analysis](../network-analysis.md).
 
 ---
 
-## 1. Current Project Baseline (Shipped Today)
-
-See [System Architecture](../architecture/index.md), [Memory & Data Structures](../architecture/memory-and-data-structures.md), and [Network Analysis](../network-analysis.md) for full details of the shipped stack across `crates/hier_config_{ir,codecs,topology,dataplane,questions,cloud,batfish_compat,simd,py}`:
-
-| Pillar | Shipped Capabilities |
-|---|---|
-| **Bidirectional Vendor & Cloud Codecs** | Lossless `NeutralConfig + ResidualConfig` round-tripping across all **14 built-in `Platform`s**, extended NGFW/Linux/ADC codecs (PAN-OS, ASA, Check Point, FRR/SONiC, F5, A10, HAProxy, Linux `ip`/`nftables`/`tc`, SR OS, FASTPATH, MRV), and **`hier_config_cloud` (AWS, Azure & GCP)**. |
-| **Compact Ingest, IR & Topology** | Single-scope heaviest-first bounded-channel streaming ingest + post-ingest `mimalloc` purge, `LoweringMode::ActiveOnly` + dormant auto-hydration, `FleetPolicyStore` (`CatalogMap` cohort overlays + `SharedStrSet`), compact `VlanSet`, zero-rules `ResidualConfig::empty_for_platform`, `StructureRef` `line_text` stripping, CSR `Layer2Topology` + `Arc<StpTopology>`, L1/L2/L3/VXLAN/MLAG/IPsec/SD-WAN/NFV synthesis, `BroadcastDomainBoundary`, and `OperationalFactBundle`. |
-| **Converged Control Plane & SIMD** | Dirty-set zero-unpack Static/OSPF/OSPFv3/IS-IS/EIGRP/RIP/BGP/EVPN/VRF-leak convergence, `RouteArena` + `DirectVrfRib` + `SharedRibCache` + `SharedFibCache` + lazy per-VRF FIB defaults (`from_snapshot_lazy`), single-scope `AtomicUsize` RIB streaming, prefix-independent `(PathAttrId)` BGP policy memoization, multi-tenant VRF/VTEP underlay memoization, `CompactEvpnTables`, cold SoA `BmpStore`, 3-layer symbolic engine (`BddArena` with 16-slot SIMD GC/rehash, `FactoredReachabilityEngine`, `FddArena`), and `hier_config_simd`. |
-| **Verification, Resiliency & Symmetry** | 75+ Batfish-parity questions, segmented `ColumnarTable` (`Constant`/`RLE`), `PolicyPathQuestion` (`policy_path()`), `ResiliencyScannerQuestion` (`find_resiliency_issues()`), `ControlPlaneSecurityQuestion` (`control_plane_security()`), `RouteLeakSimulationQuestion` (`simulate_route_leak()`), `SiteSymmetryQuestion` (`site_symmetry()`), pure-Rust `minesweeper`, `UnknownsLedger`, `NetworkAuditSuite`, and CI-enforced declarative JSON (`>= 88%`) & combined (`>= 92%`) Rust coverage gates. |
-
----
-
-## 2. Prioritized Roadmap Across All Remaining Themes
+## Prioritized Roadmap Across All Remaining Themes
 
 Ideas are grouped into **five execution tiers** ordered by **engineering leverage, prerequisite dependencies, and confidence**:
 

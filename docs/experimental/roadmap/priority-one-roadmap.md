@@ -138,9 +138,9 @@ To keep Priority 1 focused, fast to ship, and easy to validate, the following ca
 
 ## Priority 1 Exit Gate
 
-Priority 1 is complete when all six deliverables (P1.1–P1.6) meet the repository quality gates and end-to-end operational proof:
+Priority 1 is complete when the remaining deliverables (`P1.1`, `P1.2`, `P1.3`, `P1.6`) meet the repository quality gates and end-to-end operational proof:
 
 1. **Zero-secret Git workflow:** A pilot snapshot redacted by P1.1 and bundled by P1.2 passes the pre-push secret scanner, round-trips losslessly through `verify_bidirectional_roundtrip()`, and preserves BGP/OSPF/IPsec/FHRP auth verification.
 2. **Live-oracle grounding:** P1.3 ingests live BMP `Adj-RIB-In` feeds and reports modeled-vs.-live `Loc-RIB` oracle parity on the pilot scope.
-3. **Automated risk & change gating:** P1.4 (`find_resiliency_issues()`, `RecoverySloPolicy`, `min_bandwidth_bps`), P1.5 (control-plane assertions + route-leak fault injection), and P1.6 (`simulate_mop_sequence` with live interface-state overlay) run end-to-end from both Rust and `hier_config.experimental` in Python.
+3. **Multi-step change gating:** P1.6 (`simulate_mop_sequence` with live interface-state overlay) runs end-to-end from both Rust and `hier_config.experimental` in Python.
 4. **CI verification:** `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo test --locked --workspace --all-features`, `cargo llvm-cov` (>= 90% core), `uv run --no-sync ./scripts/build.py lint-and-test` (>= 95% Python), and `uv run --no-sync mkdocs build --strict` all exit 0.
