@@ -286,6 +286,7 @@ ntp server 10.0.0.1
             "\
 set system host-name junos-r1
 set system ntp server 10.0.0.1
+set protocols lldp advertisement-interval 30
 set interfaces ge-0/0/0 unit 0 description Uplink
 set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/30
 "
@@ -325,6 +326,7 @@ set interfaces ethernet eth0 description \"WAN Uplink\"
 set interfaces ethernet eth0 address 192.0.2.1/30
 set protocols static route 0.0.0.0/0 next-hop 192.0.2.2
 set system ntp server 10.0.0.1
+set system conntrack table-size 262144
 "
         }
         Platform::FortinetFortios => {
@@ -372,6 +374,7 @@ interface 1/1/1
 interface 1/1/2
  shutdown
 ntp server 10.0.0.1
+lldp timer 30
 "
         }
         Platform::HpProcurve => {
@@ -398,6 +401,7 @@ interface GigabitEthernet1/0/1
 interface GigabitEthernet1/0/2
  shutdown
 ntp-service unicast-server 10.0.0.1
+lldp global enable
 "
         }
         Platform::HuaweiVrp => {
@@ -411,6 +415,7 @@ interface GigabitEthernet0/0/0
 interface GigabitEthernet0/0/1
  shutdown
 ntp-service unicast-server 10.0.0.1
+lldp enable
 "
         }
         Platform::RuckusFastiron => {
@@ -719,6 +724,7 @@ set firewall ipv6-name EDGE_V6 rule 10 source address 2001:db8::/32
 set firewall ipv6-name EDGE_V6 rule 10 destination port 443
 set firewall ipv6-name EDGE_V6 rule 20 action drop
 set system ntp server 10.0.0.1
+set system conntrack table-size 262144
 ";
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::Vyos, raw);
     assert_eq!(lowered.model.hostname.as_deref(), Some("vyos-edge"));

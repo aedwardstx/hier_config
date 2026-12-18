@@ -175,6 +175,8 @@ impl PlatformCodec for HpProcurveCodec {
         Platform::HpProcurve
     }
 
+    crate::impl_management_and_vendor_ext_hooks!();
+
     fn canonicalize_tree(&self, tree: &Tree) -> Result<Tree, LowerError> {
         let mut out = Tree::new(tree.driver.clone());
         let root = out.root;
@@ -228,6 +230,7 @@ impl PlatformCodec for HpProcurveCodec {
         emit_interfaces(&mut tree, root, model)?;
         emit_routes(&mut tree, root, model)?;
         emit_routing_protocols(&mut tree, root, model)?;
+        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
 
         Ok(tree)
     }

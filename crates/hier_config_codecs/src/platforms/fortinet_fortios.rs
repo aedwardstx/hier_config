@@ -67,6 +67,8 @@ impl PlatformCodec for FortinetFortiosCodec {
         Platform::FortinetFortios
     }
 
+    crate::impl_management_and_vendor_ext_hooks!();
+
     fn redact_secret_line(&self, line: &str) -> String {
         let base = hier_config_ir::redact_secret_line(line);
         if let Some((prefix, _)) = base.split_once(" ENC ") {
@@ -207,6 +209,7 @@ impl PlatformCodec for FortinetFortiosCodec {
         emit_router_ospf(&mut tree, &model.ospf_processes)?;
         emit_static_routes(&mut tree, &model.static_routes)?;
         crate::firewall_codecs::emit_fortios_firewall(&mut tree, model)?;
+        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
 
         Ok(tree)
     }

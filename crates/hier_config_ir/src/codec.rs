@@ -24,6 +24,9 @@ pub enum LoweringMode {
     /// [`NeutralConfig::dormant_structures`], unmarked in [`ConsumedNodes`],
     /// and tagged in [`ResidualConfig::dormant_roots`].
     ActiveOnly,
+    /// Skip Ring 1b management-plane and Ring 2 vendor-extension lowering for
+    /// maximum speed and zero management memory overhead on forwarding-only queries.
+    ForwardingOnly,
 }
 
 /// Options controlling vendor tree lowering behavior.
@@ -48,6 +51,14 @@ impl LoweringOptions {
     pub const fn active_only() -> Self {
         Self {
             mode: LoweringMode::ActiveOnly,
+        }
+    }
+
+    /// Creates [`LoweringOptions`] with [`LoweringMode::ForwardingOnly`].
+    #[must_use]
+    pub const fn forwarding_only() -> Self {
+        Self {
+            mode: LoweringMode::ForwardingOnly,
         }
     }
 }
@@ -299,6 +310,23 @@ pub trait PlatformCodec: Send + Sync {
     ///
     /// Returns [`RenderError`] if the model cannot be emitted for this platform.
     fn emit(&self, model: &NeutralConfig) -> Result<Tree, RenderError>;
+
+    /// Lowers Ring 1b [`crate::ManagementConfig`] and Ring 2 [`crate::VendorExtension`]
+    /// stanzas from `canonical_tree` into `model`, marking consumed nodes in `consumed`.
+    ///
+    /// Skipped automatically when [`LoweringMode::ForwardingOnly`] is active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LowerError`] if a management or extension construct cannot be parsed.
+    fn lower_management_and_extensions(
+        &self,
+        _canonical_tree: &Tree,
+        _model: &mut NeutralConfig,
+        _consumed: &mut ConsumedNodes,
+    ) -> Result<(), LowerError> {
+        Ok(())
+    }
 }
 
 /// Lowers `tree` using an explicit [`PlatformCodec`], returning a
@@ -337,6 +365,9 @@ pub fn lower_tree_with_codec_opts(
     let canonical = codec.canonicalize_tree_cow(tree)?;
     let mut consumed = ConsumedNodes::for_tree(&canonical);
     let mut model = codec.lower(&canonical, &mut consumed)?;
+    if opts.mode != LoweringMode::ForwardingOnly {
+        codec.lower_management_and_extensions(&canonical, &mut model, &mut consumed)?;
+    }
     let mut dormant_source_roots: BTreeSet<NodeId> = BTreeSet::new();
 
     if opts.mode == LoweringMode::ActiveOnly {
@@ -388,6 +419,9 @@ pub fn lower_tree_model_only_ref_with_codec_opts(
     let canonical = codec.canonicalize_tree_cow(tree)?;
     let mut consumed = ConsumedNodes::for_tree(&canonical);
     let mut model = codec.lower(&canonical, &mut consumed)?;
+    if opts.mode != LoweringMode::ForwardingOnly {
+        codec.lower_management_and_extensions(&canonical, &mut model, &mut consumed)?;
+    }
     if opts.mode == LoweringMode::ActiveOnly {
         let active = model.compute_active_structure_closure();
         let _pruned = model.prune_unreachable_structures(&active);
@@ -435,6 +469,9 @@ pub fn lower_tree_model_only_with_codec_opts(
     let canonical = codec.canonicalize_owned_tree(tree)?;
     let mut consumed = ConsumedNodes::for_tree(&canonical);
     let mut model = codec.lower(&canonical, &mut consumed)?;
+    if opts.mode != LoweringMode::ForwardingOnly {
+        codec.lower_management_and_extensions(&canonical, &mut model, &mut consumed)?;
+    }
     if opts.mode == LoweringMode::ActiveOnly {
         let active = model.compute_active_structure_closure();
         let _pruned = model.prune_unreachable_structures(&active);

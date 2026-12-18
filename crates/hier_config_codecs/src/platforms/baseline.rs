@@ -48,6 +48,8 @@ impl PlatformCodec for NokiaSrlCodec {
         Platform::NokiaSrl
     }
 
+    crate::impl_management_and_vendor_ext_hooks!();
+
     fn canonicalize_tree(&self, tree: &Tree) -> Result<Tree, LowerError> {
         let mut out = Tree::new(tree.driver.clone());
         for child_id in tree.arena[tree.root].children.iter() {
@@ -132,6 +134,7 @@ impl PlatformCodec for NokiaSrlCodec {
                 )?;
             }
         }
+        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
         Ok(tree)
     }
 }
@@ -304,6 +307,8 @@ macro_rules! impl_hierarchical_baseline_codec {
                 $syntax.platform
             }
 
+            crate::impl_management_and_vendor_ext_hooks!();
+
             fn canonicalize_tree(&self, tree: &Tree) -> Result<Tree, LowerError> {
                 canonicalize_hierarchical(tree, &$syntax)
             }
@@ -317,7 +322,9 @@ macro_rules! impl_hierarchical_baseline_codec {
             }
 
             fn emit(&self, model: &NeutralConfig) -> Result<Tree, RenderError> {
-                emit_hierarchical(model, &$syntax)
+                let mut tree = emit_hierarchical(model, &$syntax)?;
+                crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
+                Ok(tree)
             }
         }
     };

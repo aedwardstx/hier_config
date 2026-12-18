@@ -1166,6 +1166,12 @@ pub struct NeutralConfig {
     /// Optional device-level `SRv6` (RFC 8986 / RFC 9800 `uSID`) config (`8 B` when absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub srv6: Option<Box<crate::srv6::Srv6Config>>,
+    /// Ring 1b vendor-neutral Management-Plane config (`Arc`-deduplicated, `8 B` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management: Option<Arc<crate::management::ManagementConfig>>,
+    /// Ring 2 typed vendor hardware/OS extension config (`8 B` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_ext: Option<Box<crate::vendor_ext::VendorExtension>>,
 }
 
 /// Per-vendor read-modify-write semantics for multi-term BGP route policies
@@ -1291,7 +1297,7 @@ impl AaaServer {
 }
 
 /// Vendor-neutral AAA login authentication method list.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AaaLoginMethodList {
     /// Method list name (e.g. `"default"`, `"CONSOLE"`).
     pub list_name: String,
@@ -1304,7 +1310,7 @@ pub struct AaaLoginMethodList {
 }
 
 /// Vendor-neutral SNMP community access entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SnmpCommunity {
     /// Community string (stored in [`SecretValue`] for safe redaction).
     pub community: SecretValue,
@@ -1331,6 +1337,79 @@ impl NeutralConfig {
     pub fn srv6_mut(&mut self) -> &mut crate::srv6::Srv6Config {
         self.srv6
             .get_or_insert_with(|| Box::new(crate::srv6::Srv6Config::default()))
+    }
+
+    /// Returns a mutable reference to this device's Ring 1b [`crate::management::ManagementConfig`],
+    /// allocating or copy-on-write cloning the `Arc` on demand.
+    pub fn management_mut(&mut self) -> &mut crate::management::ManagementConfig {
+        let arc = self
+            .management
+            .get_or_insert_with(|| Arc::new(crate::management::ManagementConfig::default()));
+        Arc::make_mut(arc)
+    }
+
+    /// Returns a mutable reference to this device's Ring 2 [`crate::vendor_ext::VendorExtension`],
+    /// initializing it for `platform` on demand.
+    pub fn vendor_ext_mut(
+        &mut self,
+        platform: hier_config_core::Platform,
+    ) -> &mut crate::vendor_ext::VendorExtension {
+        self.vendor_ext.get_or_insert_with(|| {
+            Box::new(crate::vendor_ext::VendorExtension::for_platform(platform))
+        })
+    }
+
+    /// Returns a merged [`crate::management::ManagementConfig`] view combining `self.management`
+    /// with any legacy top-level `ntp_servers`, `dns_servers`, `aaa_servers`, `aaa_login_lists`,
+    /// and `snmp_communities` entries.
+    #[must_use]
+    pub fn effective_management(&self) -> crate::management::ManagementConfig {
+        let mut out = self.management.as_deref().cloned().unwrap_or_default();
+        for s in &self.ntp_servers {
+            if !out
+                .time_and_naming
+                .ntp_servers
+                .iter()
+                .any(|e| &e.address == s)
+            {
+                out.time_and_naming
+                    .ntp_servers
+                    .push(crate::management::NtpServerEntry {
+                        address: s.clone(),
+                        vrf: None,
+                        source_iface: None,
+                        prefer: false,
+                        key_id: None,
+                    });
+            }
+        }
+        for s in &self.dns_servers {
+            if !out
+                .time_and_naming
+                .dns_servers
+                .iter()
+                .any(|e| &e.address == s)
+            {
+                out.time_and_naming
+                    .dns_servers
+                    .push(crate::management::DnsServerEntry {
+                        address: s.clone(),
+                        vrf: None,
+                        source_iface: None,
+                    });
+            }
+        }
+        for list in &self.aaa_login_lists {
+            if !out.aaa.login_lists.contains(list) {
+                out.aaa.login_lists.push(list.clone());
+            }
+        }
+        for comm in &self.snmp_communities {
+            if !out.observability.snmp.communities.contains(comm) {
+                out.observability.snmp.communities.push(comm.clone());
+            }
+        }
+        out
     }
 
     /// Recursively shrinks heap-allocated `Vec` capacities across the entire

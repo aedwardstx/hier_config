@@ -18,6 +18,7 @@ pub mod frr_cumulus_codecs;
 pub mod ipv6_routing_codecs;
 pub mod lb_codecs;
 pub mod linux_codecs;
+pub mod management_codecs;
 pub mod mpls_codecs;
 pub mod nac_codecs;
 pub mod openconfig_codecs;
@@ -29,6 +30,52 @@ pub mod preprocess;
 pub mod sros_and_legacy_codecs;
 pub mod srv6_codecs;
 pub mod stp_codecs;
+pub mod translate;
+pub mod vendor_ext_codecs;
+
+/// Emits Ring 1b (`ManagementConfig`) and Ring 2 (`VendorExtension`) stanzas
+/// from `model` into `tree` for `platform`.
+///
+/// # Errors
+/// Propagates tree insertion errors as [`RenderError`].
+pub fn emit_platform_management_and_ext(
+    platform: Platform,
+    model: &NeutralConfig,
+    tree: &mut Tree,
+) -> Result<(), RenderError> {
+    management_codecs::emit_platform_management(platform, model, tree)?;
+    vendor_ext_codecs::emit_platform_vendor_ext(platform, model, tree)?;
+    Ok(())
+}
+
+/// Wires Ring 1b (`ManagementConfig`) and Ring 2 (`VendorExtension`) lowering
+/// hooks into a [`PlatformCodec`] implementation.
+#[macro_export]
+macro_rules! impl_management_and_vendor_ext_hooks {
+    () => {
+        fn lower_management_and_extensions(
+            &self,
+            canonical_tree: &hier_config_core::Tree,
+            model: &mut hier_config_ir::NeutralConfig,
+            consumed: &mut hier_config_ir::ConsumedNodes,
+        ) -> Result<(), hier_config_ir::LowerError> {
+            let platform = self.platform();
+            $crate::management_codecs::lower_platform_management(
+                platform,
+                canonical_tree,
+                model,
+                consumed,
+            );
+            $crate::vendor_ext_codecs::lower_platform_vendor_ext(
+                platform,
+                canonical_tree,
+                model,
+                consumed,
+            );
+            Ok(())
+        }
+    };
+}
 
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{
@@ -75,6 +122,10 @@ pub use platforms::{
 pub use preprocess::{detect_platform_override, preprocess_config_text};
 pub use sros_and_legacy_codecs::{
     parse_fastpath_config, parse_mrv_config, parse_nokia_sros_config,
+};
+pub use translate::{
+    InterfaceNamingPolicy, MigrationSpec, TranslatedDevice, TranslationDispositionEntry,
+    TranslationError, TranslationReport, translate_device,
 };
 
 /// Looks up the built-in [`PlatformCodec`] for `platform`.

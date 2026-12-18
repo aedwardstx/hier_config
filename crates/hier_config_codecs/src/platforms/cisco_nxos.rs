@@ -62,6 +62,8 @@ impl PlatformCodec for CiscoNxosCodec {
         Platform::CiscoNxos
     }
 
+    crate::impl_management_and_vendor_ext_hooks!();
+
     fn canonicalize_tree(&self, tree: &Tree) -> Result<Tree, LowerError> {
         self.canonicalize_owned_tree(tree.clone())
     }
@@ -150,6 +152,7 @@ impl PlatformCodec for CiscoNxosCodec {
         emit_nxos_track_objects(&mut tree, &model.track_objects)?;
         emit_global_static_routes(&mut tree, &model.static_routes)?;
         emit_policy_fwd(&mut tree, model)?;
+        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
 
         Ok(tree)
     }

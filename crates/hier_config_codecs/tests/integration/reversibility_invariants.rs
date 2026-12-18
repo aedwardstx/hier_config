@@ -158,6 +158,7 @@ ip route 0.0.0.0 0.0.0.0 10.0.12.2
 ip route vrf TENANT 203.0.113.0 255.255.255.0 192.0.2.2
 ipv6 route 2001:db8:20::/48 2001:db8:1::2
 ntp server 10.0.0.1
+lldp timer 30
 "
         }
         Platform::AristaEos => {
@@ -268,12 +269,14 @@ ip route 0.0.0.0/0 10.0.12.2
 ip route vrf TENANT 203.0.113.0/24 192.0.2.2
 ipv6 route 2001:db8:20::/48 2001:db8:1::2
 ntp server 10.0.0.1
+lldp timer 30
 "
         }
         Platform::JuniperJunos => {
             "\
 set system host-name junos-reversibility-1
 set system ntp server 10.0.0.1
+set protocols lldp advertisement-interval 30
 set interfaces lo0 unit 0 family inet address 10.255.0.1/32
 set interfaces ge-0/0/0 description \"WAN Uplink\"
 set interfaces ge-0/0/0 mtu 9000
@@ -415,6 +418,7 @@ router bgp 65001
    route-map IN_POLICY in
 ip route 0.0.0.0/0 10.0.12.2
 ntp server 10.0.0.1 use-vrf default
+lldp timer 30
 "
         }
         Platform::CiscoXr => {
@@ -600,6 +604,7 @@ sntp server 10.0.0.1
             "\
 set system host-name vyos-reversibility-1
 set system ntp server 10.0.0.1
+set system conntrack table-size 262144
 set vrf name TENANT description \"Customer VRF\"
 set vrf name TENANT protocols static route 203.0.113.0/24 next-hop 192.0.2.2
 set interfaces loopback lo address 10.255.0.1/32
@@ -652,6 +657,7 @@ interface GigabitEthernet1/0/2
  description Disabled Port
  shutdown
 ntp-service unicast-server 10.0.0.1
+lldp global enable
 "
         }
         Platform::HuaweiVrp => {
@@ -666,6 +672,7 @@ interface GigabitEthernet0/0/1
  description Disabled Port
  shutdown
 ntp-service unicast-server 10.0.0.1
+lldp enable
 "
         }
         Platform::RuckusFastiron => {

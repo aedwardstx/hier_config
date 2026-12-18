@@ -218,6 +218,8 @@ impl PlatformCodec for CiscoIosCodec {
         Platform::CiscoIos
     }
 
+    crate::impl_management_and_vendor_ext_hooks!();
+
     fn canonicalize_tree(&self, tree: &Tree) -> Result<Tree, LowerError> {
         self.canonicalize_owned_tree(tree.clone())
     }
@@ -366,6 +368,7 @@ impl PlatformCodec for CiscoIosCodec {
         emit_policy_fwd(&mut tree, model)?;
         emit_ios_cbac_groups(&mut tree, model)?;
         crate::firewall_codecs::emit_ios_zbfw(&mut tree, model)?;
+        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
 
         Ok(tree)
     }

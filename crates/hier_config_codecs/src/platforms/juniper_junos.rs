@@ -53,6 +53,8 @@ impl PlatformCodec for JuniperJunosCodec {
         Platform::JuniperJunos
     }
 
+    crate::impl_management_and_vendor_ext_hooks!();
+
     fn canonicalize_tree(&self, tree: &Tree) -> Result<Tree, LowerError> {
         self.canonicalize_owned_tree(tree.clone())
     }
@@ -175,6 +177,7 @@ impl PlatformCodec for JuniperJunosCodec {
         crate::firewall_codecs::emit_junos_srx_firewall(&mut tree, model)?;
         emit_junos_srx_address_exclusions(&mut tree, model)?;
         emit_junos_srx_nat(&mut tree, model)?;
+        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
 
         Ok(tree)
     }

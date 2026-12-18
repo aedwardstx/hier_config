@@ -32,6 +32,8 @@ impl PlatformCodec for VyosCodec {
         Platform::Vyos
     }
 
+    crate::impl_management_and_vendor_ext_hooks!();
+
     fn canonicalize_tree(&self, tree: &Tree) -> Result<Tree, LowerError> {
         let mut out = Tree::new(tree.driver.clone());
         let root_children: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
@@ -107,6 +109,7 @@ impl PlatformCodec for VyosCodec {
         emit_static_routes(&mut tree, &model.static_routes)?;
         emit_ipv4_firewalls(&mut tree, &model.ipv4_acls)?;
         emit_ipv6_firewalls(&mut tree, &model.ipv6_acls)?;
+        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
 
         Ok(tree)
     }

@@ -56,6 +56,8 @@ impl PlatformCodec for CiscoXrCodec {
         Platform::CiscoXr
     }
 
+    crate::impl_management_and_vendor_ext_hooks!();
+
     fn canonicalize_tree(&self, tree: &Tree) -> Result<Tree, LowerError> {
         let mut out = Tree::new(tree.driver.clone());
         let root_children: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
@@ -168,6 +170,7 @@ impl PlatformCodec for CiscoXrCodec {
         emit_router_static(&mut tree, &model.static_routes)?;
         crate::mpls_codecs::emit_xr_mpls_config(&mut tree, model)?;
         emit_policy_fwd(&mut tree, model)?;
+        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
 
         Ok(tree)
     }

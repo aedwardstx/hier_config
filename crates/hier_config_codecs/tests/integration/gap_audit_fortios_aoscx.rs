@@ -533,10 +533,18 @@ ntp server 10.0.0.1
         .residual
         .tree
         .lines(lowered.residual.tree.root, false);
+    assert!(
+        residual_lines.is_empty(),
+        "expected zero residual lines now that ntp server is modeled in Ring 1b, got: {residual_lines:?}"
+    );
     assert_eq!(
-        residual_lines,
-        vec!["ntp server 10.0.0.1".to_string()],
-        "unexpected residual lines: {residual_lines:?}"
+        lowered
+            .model
+            .effective_management()
+            .time_and_naming
+            .ntp_servers
+            .len(),
+        1
     );
 
     assert_full_reversibility(Platform::ArubaAoscx, raw);

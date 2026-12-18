@@ -36,6 +36,8 @@ impl PlatformCodec for HpComware5Codec {
         Platform::HpComware5
     }
 
+    crate::impl_management_and_vendor_ext_hooks!();
+
     fn canonicalize_tree(&self, tree: &Tree) -> Result<Tree, LowerError> {
         canonicalize_comware(tree)
     }
@@ -65,6 +67,7 @@ impl PlatformCodec for HpComware5Codec {
         emit_comware_static_routes(&mut tree, model)?;
         emit_comware_ospf(&mut tree, model)?;
         emit_comware_bgp(&mut tree, model)?;
+        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
         Ok(tree)
     }
 }

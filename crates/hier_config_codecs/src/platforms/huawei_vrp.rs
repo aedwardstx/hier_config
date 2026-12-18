@@ -38,6 +38,8 @@ impl PlatformCodec for HuaweiVrpCodec {
         Platform::HuaweiVrp
     }
 
+    crate::impl_management_and_vendor_ext_hooks!();
+
     fn canonicalize_tree(&self, tree: &Tree) -> Result<Tree, LowerError> {
         canonicalize_vrp(tree)
     }
@@ -72,6 +74,7 @@ impl PlatformCodec for HuaweiVrpCodec {
         emit_vrp_static_routes(&mut tree, model)?;
         emit_vrp_ospf(&mut tree, model)?;
         emit_vrp_bgp(&mut tree, model)?;
+        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
         Ok(tree)
     }
 }

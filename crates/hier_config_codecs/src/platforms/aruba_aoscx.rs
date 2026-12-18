@@ -38,6 +38,8 @@ impl PlatformCodec for ArubaAoscxCodec {
         Platform::ArubaAoscx
     }
 
+    crate::impl_management_and_vendor_ext_hooks!();
+
     fn canonicalize_tree(&self, tree: &Tree) -> Result<Tree, LowerError> {
         canonicalize_aoscx(tree)
     }
@@ -77,6 +79,7 @@ impl PlatformCodec for ArubaAoscxCodec {
         emit_aoscx_static_routes(&mut tree, model)?;
         emit_aoscx_ospf(&mut tree, model)?;
         emit_aoscx_bgp(&mut tree, model)?;
+        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
 
         Ok(tree)
     }

@@ -20,6 +20,7 @@ pub mod ipv6_routing;
 pub mod isis;
 pub mod linux_tc;
 pub mod load_balancer;
+pub mod management;
 pub mod mpls;
 pub mod nac;
 pub mod nfv_sdwan;
@@ -32,6 +33,7 @@ pub mod schema;
 pub mod secret;
 pub mod srv6;
 pub mod stp;
+pub mod vendor_ext;
 pub mod vlan_set;
 pub mod vrf_leak;
 
@@ -82,6 +84,14 @@ pub use linux_tc::{
     TcDirection, TcFilter, TcMatch, TcQdisc, TcQdiscKind,
 };
 pub use load_balancer::{LbAlgorithm, LoadBalancerPool, PoolMember, SnatMode, VirtualServer};
+pub use management::{
+    AaaGroupMember, AaaGroupProtocol, AaaManagementConfig, AaaMethodList, AaaServerGroup,
+    AccessServicesConfig, ControlPlanePolicingConfig, DnsServerEntry, FlowExportProtocol,
+    FlowExporterConfig, LineAccessConfig, LocalUser, ManagementApiConfig, ManagementApiKind,
+    ManagementConfig, NtpServerEntry, ObservabilityConfig, SnmpConfig, SnmpTrapHost, SnmpV3Group,
+    SnmpV3SecurityLevel, SnmpV3User, SnmpV3View, SshServiceConfig, SyslogTarget,
+    SystemIdentityConfig, TelemetrySubscription, TimeAndNamingConfig,
+};
 pub use mpls::{
     DEFAULT_DYNAMIC_LABEL_END, DEFAULT_DYNAMIC_LABEL_START, DEFAULT_MAXIMUM_SID_DEPTH,
     DEFAULT_SRGB_END, DEFAULT_SRGB_START, DEFAULT_SRLB_END, DEFAULT_SRLB_START, ExplicitPath,
@@ -138,6 +148,10 @@ pub use srv6::{
 pub use stp::{
     DEFAULT_STP_BRIDGE_PRIORITY, DEFAULT_STP_PORT_COST, DEFAULT_STP_PORT_PRIORITY, DeviceRole,
     StpConfig, StpInterfaceConfig, StpMode,
+};
+pub use vendor_ext::{
+    PlatformExtensionData, TelemetryAgentPosture, VendorExtDisposition, VendorExtRow,
+    VendorExtension,
 };
 pub use vlan_set::{VlanSet, VlanSetIter};
 pub use vrf_leak::{
