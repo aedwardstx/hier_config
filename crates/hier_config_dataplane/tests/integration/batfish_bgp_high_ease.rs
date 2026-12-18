@@ -221,6 +221,9 @@ fn bgp_next_hop_local_ip_rejection_is_strictly_vrf_scoped() {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     let mut bgp2 = BgpProcess::new(65_002);
     bgp2.vrf = "VRF_A".to_string();
@@ -677,6 +680,8 @@ fn bgp_custom_admin_distances_applied_in_main_rib() {
     bgp1.aggregates.push(BgpAggregate {
         prefix: ip_pfx("10.10.0.0/16"),
         summary_only: false,
+        aggregator: None,
+        attribute_policy: None,
     });
     bgp1.neighbors
         .insert(ip4(10, 0, 12, 2), make_neighbor(ip4(10, 0, 12, 2), 65_002));
@@ -1106,6 +1111,9 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     let mut o_asbr = OspfProcess::new("1");
     o_asbr.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
@@ -1199,6 +1207,9 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     let mut o_bgp = OspfProcess::new("1");
     o_bgp.router_id = Some(Ipv4Addr::new(3, 3, 3, 3));

@@ -723,6 +723,8 @@ fn parse_a10_bgp(asn: u32, children: &[&str], model: &mut NeutralConfig) -> bool
                 proc.aggregates.push(BgpAggregate {
                     prefix: IpPrefix::V4(v4),
                     summary_only: toks.contains(&"summary-only"),
+                    aggregator: None,
+                    attribute_policy: None,
                 });
             }
         } else if let Some(rest) = line.strip_prefix("neighbor ") {

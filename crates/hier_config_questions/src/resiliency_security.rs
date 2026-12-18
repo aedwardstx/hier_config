@@ -2421,6 +2421,9 @@ mod tests {
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
         r1.model.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
@@ -2431,6 +2434,9 @@ mod tests {
             admin_distance: None,
             tag: None,
             track_id: Some(10),
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
         r1.model.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
@@ -2439,6 +2445,9 @@ mod tests {
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
 
         let snap = NetworkSnapshot::new().with_device("r1", r1);

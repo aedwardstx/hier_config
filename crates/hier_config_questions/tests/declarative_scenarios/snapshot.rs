@@ -563,6 +563,9 @@ pub(crate) fn verify_dataplane_and_ir_engines(
                     confed_as_path: route.confed_as_path.clone().into_boxed_slice(),
                     communities: Box::new([]),
                     ext_communities: Box::new([]),
+                    aggregator: route.aggregator,
+                    color: route.color,
+                    color2: route.color2,
                 };
                 ingestor
                     .ingest(route.peer_ip, prefix, attrs)
@@ -636,6 +639,9 @@ pub(crate) fn verify_dataplane_and_ir_engines(
                 confed_as_path: Box::new([]),
                 communities: Box::new([]),
                 ext_communities: Box::new([]),
+                aggregator: None,
+                color: None,
+                color2: None,
             };
             assert!(
                 capped
@@ -976,6 +982,9 @@ pub(crate) fn build_snapshot_with_cache(
                         admin_distance: None,
                         tag: None,
                         track_id: None,
+                        as_path: Vec::new(),
+                        color: None,
+                        color2: None,
                     });
             }
         }

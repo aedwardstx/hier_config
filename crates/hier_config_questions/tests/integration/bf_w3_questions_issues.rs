@@ -81,6 +81,9 @@ fn bf_5147_destination_reachability_allowlist_complement() {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let mut r2 = named_config("r2");

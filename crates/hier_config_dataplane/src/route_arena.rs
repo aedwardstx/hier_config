@@ -309,6 +309,15 @@ pub struct BgpPathAttrs {
     pub communities: Box<[u64]>,
     /// Sorted interned rare/extended string community IDs.
     pub ext_communities: Box<[ExtCommunityId]>,
+    /// Optional BGP AGGREGATOR attribute (`#1238`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregator: Option<hier_config_ir::BgpAggregator>,
+    /// Optional Junos primary route `color` attribute (`#10488`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+    /// Optional Junos secondary route `color2` attribute (`#10488`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color2: Option<u32>,
 }
 
 impl BgpPathAttrs {
@@ -719,6 +728,9 @@ impl BgpPathAttrArena {
             confed_as_path: route.confed_as_path.clone().into_boxed_slice(),
             communities: packed.into_boxed_slice(),
             ext_communities: ext.into_boxed_slice(),
+            aggregator: route.aggregator,
+            color: route.color,
+            color2: route.color2,
         };
         self.intern(attrs)
     }
@@ -754,6 +766,9 @@ impl BgpPathAttrArena {
             confed_as_path: route.confed_as_path().into(),
             communities: packed.into_boxed_slice(),
             ext_communities: ext.into_boxed_slice(),
+            aggregator: route.attrs.aggregator,
+            color: route.attrs.color,
+            color2: route.attrs.color2,
         };
         self.intern(attrs)
     }
@@ -2497,6 +2512,9 @@ impl PackedBgpTable {
                 origin_router_id,
                 peer_ip,
                 locally_originated: attrs.locally_originated,
+                aggregator: attrs.aggregator,
+                color: attrs.color,
+                color2: attrs.color2,
             },
         ))
     }
@@ -2887,6 +2905,9 @@ mod tests {
                     origin_router_id: Ipv4Addr::new(192, 0, 2, 10),
                     peer_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
                     locally_originated: false,
+                    aggregator: None,
+                    color: None,
+                    color2: None,
                 },
             );
             loc2.insert(
@@ -2906,6 +2927,9 @@ mod tests {
                     origin_router_id: Ipv4Addr::new(192, 0, 2, 20),
                     peer_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)),
                     locally_originated: false,
+                    aggregator: None,
+                    color: None,
+                    color2: None,
                 },
             );
         }
@@ -2929,6 +2953,9 @@ mod tests {
                 origin_router_id: Ipv4Addr::new(192, 0, 2, 10),
                 peer_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
                 locally_originated: false,
+                aggregator: None,
+                color: None,
+                color2: None,
             },
         );
 
@@ -2975,6 +3002,9 @@ mod tests {
                     origin_router_id: Ipv4Addr::new(192, 0, 2, router_id_octet),
                     peer_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, peer_octet)),
                     locally_originated: false,
+                    aggregator: None,
+                    color: None,
+                    color2: None,
                 },
             );
         }
@@ -3232,6 +3262,9 @@ mod tests {
                         spine_ip
                     },
                     locally_originated: is_self,
+                    aggregator: None,
+                    color: None,
+                    color2: None,
                 },
             );
         }
@@ -3253,6 +3286,9 @@ mod tests {
                     origin_router_id: router_id,
                     peer_ip: spine_ip,
                     locally_originated: false,
+                    aggregator: None,
+                    color: None,
+                    color2: None,
                 },
             );
         }

@@ -399,7 +399,7 @@ fn effective_interface_bw_delay(iface: &NeutralInterface) -> (u32, u32) {
     (bw, delay)
 }
 
-const fn is_active_l3_interface(iface: &NeutralInterface) -> bool {
+pub(crate) const fn is_active_l3_interface(iface: &NeutralInterface) -> bool {
     iface.enabled
         && iface.bundle_id.is_none()
         && !matches!(

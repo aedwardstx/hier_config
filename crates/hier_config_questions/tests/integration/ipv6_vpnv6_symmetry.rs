@@ -360,6 +360,9 @@ fn ipv6_route_policy_acl_and_vpnv6_evpn_type5_export_symmetry() {
             admin_distance: Some(1),
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
 
         let mut vrf_bgp = BgpProcess::new(65000);

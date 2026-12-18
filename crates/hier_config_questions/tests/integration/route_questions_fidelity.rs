@@ -72,6 +72,9 @@ fn make_static(
         admin_distance: None,
         tag,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     }
 }
 

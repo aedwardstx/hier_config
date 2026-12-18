@@ -67,6 +67,9 @@ fn build_r_a_and_r_z() -> (NeutralDeviceConfig, NeutralDeviceConfig) {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let mut r_z = NeutralConfig::new();
@@ -90,6 +93,9 @@ fn build_r_a_and_r_z() -> (NeutralDeviceConfig, NeutralDeviceConfig) {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     (

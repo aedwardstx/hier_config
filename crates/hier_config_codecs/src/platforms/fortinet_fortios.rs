@@ -1472,6 +1472,9 @@ fn lower_router_static(
             admin_distance: draft.distance,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
     }
 }
@@ -2647,6 +2650,8 @@ fn lower_bgp_aggregates(
             bgp.aggregates.push(BgpAggregate {
                 prefix,
                 summary_only,
+                aggregator: None,
+                attribute_policy: None,
             });
             for id in matched_ids {
                 consumed.mark(id);

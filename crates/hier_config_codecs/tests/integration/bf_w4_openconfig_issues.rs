@@ -651,6 +651,13 @@ fn openconfig_acl_and_routing_policy_evaluation() {
         next_hop: None,
         origin: None,
         tag: None,
+        color: None,
+        color2: None,
+        satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
+        source_vrf: None,
+        next_hop_self: false,
+        protocol: None,
+        weight: None,
     };
     assert!(evaluate_route_policy_full(
         policy,
@@ -676,6 +683,13 @@ fn openconfig_acl_and_routing_policy_evaluation() {
         next_hop: None,
         origin: None,
         tag: None,
+        color: None,
+        color2: None,
+        satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
+        source_vrf: None,
+        next_hop_self: false,
+        protocol: None,
+        weight: None,
     };
     assert!(!evaluate_route_policy_full(
         policy,

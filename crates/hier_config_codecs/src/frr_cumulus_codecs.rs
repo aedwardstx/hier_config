@@ -433,6 +433,9 @@ fn parse_cumulus_nclu(input: &str) -> NeutralConfig {
                             admin_distance: ad,
                             tag: None,
                             track_id: None,
+                            as_path: Vec::new(),
+                            color: None,
+                            color2: None,
                         },
                     );
                 }
@@ -482,6 +485,17 @@ fn parse_cumulus_nclu(input: &str) -> NeutralConfig {
         }
         if let Some(ip) = info.vtep_ip {
             cfg.vtep_ip = Some(ip);
+        }
+    }
+
+    for proc in &mut model.bgp_processes {
+        let groups = proc.peer_groups.clone();
+        for nbr in proc.neighbors.values_mut() {
+            if let Some(pg_name) = &nbr.peer_group
+                && let Some(pg) = groups.get(pg_name)
+            {
+                nbr.apply_peer_group(pg);
+            }
         }
     }
 
@@ -632,38 +646,10 @@ fn parse_nclu_bgp(toks: &[&str], model: &mut NeutralConfig) {
                         line_text: None,
                     });
                 }
-            } else if rest.len() >= 4 && rest[2] == "remote-as" {
-                if let (Ok(peer_ip), Ok(remote_as)) =
-                    (target.parse::<Ipv4Addr>(), rest[3].parse::<u32>())
-                {
-                    let proc = ensure_bgp_vrf(model, vrf, 0);
-                    let nbr = proc
-                        .neighbors
-                        .entry(IpAddr::V4(peer_ip))
-                        .or_insert_with(|| BgpNeighbor::new(IpAddr::V4(peer_ip)));
-                    nbr.remote_as = Some(remote_as);
-                } else if let Ok(remote_as) = rest[3].parse::<u32>() {
-                    let proc = ensure_bgp_vrf(model, vrf, 0);
-                    proc.peer_groups
-                        .entry(target.to_string())
-                        .or_insert_with(|| BgpPeerGroup::new(target))
-                        .remote_as = Some(remote_as);
-                }
-            } else if rest[2] == "peer-group" {
-                let proc = ensure_bgp_vrf(model, vrf, 0);
-                if rest.len() == 3 {
-                    proc.peer_groups
-                        .entry(target.to_string())
-                        .or_insert_with(|| BgpPeerGroup::new(target));
-                } else if let Ok(peer_ip) = target.parse::<IpAddr>() {
-                    let pg = rest[3].to_string();
-                    proc.peer_groups
-                        .entry(pg.clone())
-                        .or_insert_with(|| BgpPeerGroup::new(&pg));
-                    proc.neighbors
-                        .entry(peer_ip)
-                        .or_insert_with(|| BgpNeighbor::new(peer_ip))
-                        .peer_group = Some(pg);
+            } else {
+                let _ = ensure_bgp_vrf(model, vrf, 0);
+                if let Some(bgp_idx) = model.bgp_processes.iter().position(|p| p.vrf == vrf) {
+                    parse_frr_bgp_neighbor(bgp_idx, &rest[1..], model);
                 }
             }
         }
@@ -683,6 +669,12 @@ fn parse_nclu_bgp(toks: &[&str], model: &mut NeutralConfig) {
                 if !proc.networks.contains(&ip_pfx) {
                     proc.networks.push(ip_pfx);
                 }
+            }
+        }
+        "ipv4" if rest.len() >= 5 && rest[1] == "unicast" && rest[2] == "neighbor" => {
+            let _ = ensure_bgp_vrf(model, vrf, 0);
+            if let Some(bgp_idx) = model.bgp_processes.iter().position(|p| p.vrf == vrf) {
+                parse_frr_bgp_neighbor(bgp_idx, &rest[3..], model);
             }
         }
         "l2vpn" if rest.len() >= 2 && rest[1] == "evpn" => {
@@ -952,6 +944,9 @@ fn parse_frr_static_route(rest: &str, default_vrf: &str, model: &mut NeutralConf
             admin_distance: ad,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         },
     );
 }
@@ -1165,6 +1160,8 @@ fn parse_frr_bgp_line(
         proc.aggregates.push(BgpAggregate {
             prefix: IpPrefix::V4(pfx),
             summary_only: toks.contains(&"summary-only"),
+            aggregator: None,
+            attribute_policy: None,
         });
     } else if toks.len() >= 2 && toks[0] == "maximum-paths" {
         if toks.len() >= 3 && toks[1] == "ibgp" {
@@ -1306,6 +1303,33 @@ fn apply_frr_neighbor_attrs(nbr: &mut BgpNeighbor, attrs: &[&str], local_as: u32
         ["default-originate", ..] => nbr.default_originate = true,
         ["route-map", rm, "in", ..] => nbr.import_policy = Some((*rm).to_string()),
         ["route-map", rm, "out", ..] => nbr.export_policy = Some((*rm).to_string()),
+        ["capability", "extended-nexthop", ..] | ["extended-nexthop", ..] => {
+            nbr.extended_nexthop = true;
+        }
+        ["remove-private-AS" | "remove-private-as", tail @ ..] => {
+            nbr.remove_private_as = true;
+            for &opt in tail {
+                if opt.eq_ignore_ascii_case("all") {
+                    nbr.remove_private_as_all = true;
+                } else if opt.eq_ignore_ascii_case("replace-as") {
+                    nbr.remove_private_as_replace_as = true;
+                }
+            }
+        }
+        ["local-as", asn_s, tail @ ..] => {
+            if let Ok(asn) = asn_s.parse::<u32>() {
+                nbr.local_as = Some(asn);
+                for &opt in tail {
+                    if opt.eq_ignore_ascii_case("no-prepend") {
+                        nbr.local_as_no_prepend = true;
+                    } else if opt.eq_ignore_ascii_case("replace-as") {
+                        nbr.local_as_replace_as = true;
+                    }
+                }
+            }
+        }
+        ["allowas-in"] => nbr.allowas_in = Some(3),
+        ["allowas-in", count_s, ..] => nbr.allowas_in = count_s.parse::<u8>().ok(),
         _ => {}
     }
 }
@@ -1344,6 +1368,33 @@ fn apply_frr_peer_group_attrs(pg: &mut BgpPeerGroup, attrs: &[&str], local_as: u
         ["default-originate", ..] => pg.default_originate = true,
         ["route-map", rm, "in", ..] => pg.import_policy = Some((*rm).to_string()),
         ["route-map", rm, "out", ..] => pg.export_policy = Some((*rm).to_string()),
+        ["capability", "extended-nexthop", ..] | ["extended-nexthop", ..] => {
+            pg.extended_nexthop = true;
+        }
+        ["remove-private-AS" | "remove-private-as", tail @ ..] => {
+            pg.remove_private_as = true;
+            for &opt in tail {
+                if opt.eq_ignore_ascii_case("all") {
+                    pg.remove_private_as_all = true;
+                } else if opt.eq_ignore_ascii_case("replace-as") {
+                    pg.remove_private_as_replace_as = true;
+                }
+            }
+        }
+        ["local-as", asn_s, tail @ ..] => {
+            if let Ok(asn) = asn_s.parse::<u32>() {
+                pg.local_as = Some(asn);
+                for &opt in tail {
+                    if opt.eq_ignore_ascii_case("no-prepend") {
+                        pg.local_as_no_prepend = true;
+                    } else if opt.eq_ignore_ascii_case("replace-as") {
+                        pg.local_as_replace_as = true;
+                    }
+                }
+            }
+        }
+        ["allowas-in"] => pg.allowas_in = Some(3),
+        ["allowas-in", count_s, ..] => pg.allowas_in = count_s.parse::<u8>().ok(),
         _ => {}
     }
 }
@@ -1532,6 +1583,9 @@ fn parse_sonic_config_db(root: &serde_json::Value) -> NeutralConfig {
                     admin_distance: None,
                     tag: None,
                     track_id: None,
+                    as_path: Vec::new(),
+                    color: None,
+                    color2: None,
                 });
             }
         }

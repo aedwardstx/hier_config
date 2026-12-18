@@ -1230,6 +1230,9 @@ fn run_bmp_scale_once(peers: usize, prefixes_per_peer: usize) -> Result<RunOutco
                 communities: communities.into_boxed_slice(),
                 ext_communities: Box::new([]),
                 tag: None,
+                aggregator: None,
+                color: None,
+                color2: None,
             }
         })
         .collect();

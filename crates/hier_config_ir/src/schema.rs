@@ -18,7 +18,8 @@ use crate::policy_fwd::{NatPool, NatRule, NetworkObjectGroup, PbrPolicy, Service
 use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags};
 use crate::residual::ResidualConfig;
 use crate::routing::{
-    AsPathAccessList, BgpOrigin, BgpProcess, CommunityList, OspfProcess, TrackKind, TrackObject,
+    AsPathAccessList, BgpOrigin, BgpProcess, CommunityList, MetricOp, OspfProcess,
+    RouteExistenceCondition, TrackKind, TrackObject,
 };
 use crate::secret::{SecretValue, serialize_with_secrets};
 use crate::stp::{DeviceRole, StpConfig, StpInterfaceConfig};
@@ -184,6 +185,9 @@ pub struct NeutralInterface {
     /// Optional intra-device logical peer interface (e.g. Junos `lt-*` `peer-unit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_interface: Option<String>,
+    /// Whether explicit IPv4 forwarding (`ip forward`) is enabled on an unnumbered/IPv6-only interface.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ipv4_forwarding_enabled: bool,
 }
 
 /// EVPN Ethernet Segment Identifier (ESI) configuration on an aggregated interface.
@@ -243,6 +247,7 @@ impl NeutralInterface {
             evpn_esi: None,
             static_arp_entries: Vec::new(),
             peer_interface: None,
+            ipv4_forwarding_enabled: false,
         }
     }
 }
@@ -495,6 +500,54 @@ pub struct RoutePolicyStatement {
     /// Next-hop/egress interface names matched by this statement (`match interface <iface>`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub match_interfaces: Vec<String>,
+    /// Optional Junos `from color <n>` predicate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_color: Option<u32>,
+    /// Optional Junos `from color2 <n>` predicate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_color2: Option<u32>,
+    /// Optional Junos `then color <n>` mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_color: Option<u32>,
+    /// Optional Junos `then color2 <n>` mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_color2: Option<u32>,
+    /// Subroutine policies evaluated as boolean match predicates (`from policy <P>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_policies: Vec<String>,
+    /// Optional Junos `then default-action accept|reject` setting protocol/chain fallback action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_default_action: Option<RoutePolicyAction>,
+    /// Non-terminating fallthrough flag (advances to next term/policy without setting `matched_permit`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallthrough: bool,
+    /// Optional signed or absolute metric mutation (`set metric <val>|+<val>|-<val>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_metric_op: Option<MetricOp>,
+    /// Named route-existence conditions matched by this statement (`from condition <name>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_conditions: Vec<String>,
+    /// Routing-instance / VRF names matched by this statement (`from instance <name>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_instances: Vec<String>,
+    /// Whether `then next-hop self` is enabled on this statement (applied on BGP export only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub set_next_hop_self: bool,
+    /// Optional Junos `then metric expression metric multiplier <m>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_metric_multiplier: Option<u32>,
+    /// Optional Junos `then metric expression ... offset <o>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_metric_offset: Option<i64>,
+    /// Source routing protocols matched by this statement (`from protocol <proto>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_protocols: Vec<String>,
+    /// Optional Cisco/EOS BGP weight mutation (`set weight <w>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_weight: Option<u32>,
+    /// Whether communities are explicitly cleared (`set` followed by `delete` removing all members).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_communities: bool,
 }
 
 impl RoutePolicyStatement {
@@ -528,6 +581,22 @@ impl RoutePolicyStatement {
             match_not_as_path_regex: None,
             set_as_path_replace_all: None,
             match_interfaces: Vec::new(),
+            match_color: None,
+            match_color2: None,
+            set_color: None,
+            set_color2: None,
+            match_policies: Vec::new(),
+            set_default_action: None,
+            fallthrough: false,
+            set_metric_op: None,
+            match_conditions: Vec::new(),
+            match_instances: Vec::new(),
+            set_next_hop_self: false,
+            set_metric_multiplier: None,
+            set_metric_offset: None,
+            match_protocols: Vec::new(),
+            set_weight: None,
+            clear_communities: false,
         }
     }
 }
@@ -555,6 +624,9 @@ impl RoutePolicy {
                 && stmt.match_acls.is_empty()
                 && stmt.match_interfaces.is_empty()
                 && stmt.call_policy.is_none()
+                && stmt.match_policies.is_empty()
+                && stmt.match_conditions.is_empty()
+                && stmt.match_protocols.is_empty()
         })
     }
 }
@@ -608,6 +680,33 @@ pub struct StaticRoute {
     /// Optional object tracker ID gating installation of this static route (`track <id>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_id: Option<u32>,
+    /// Optional explicit BGP AS path configured on this static route (e.g. Junos `as-path path`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub as_path: Vec<u32>,
+    /// Optional Junos `color` attribute on this static route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+    /// Optional Junos `color2` attribute on this static route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color2: Option<u32>,
+}
+
+impl StaticRoute {
+    /// Creates a new [`StaticRoute`] in [`DEFAULT_VRF`] with default optional attributes.
+    #[must_use]
+    pub fn new(prefix: IpPrefix, next_hop: StaticRouteNextHop) -> Self {
+        Self {
+            vrf: DEFAULT_VRF.to_string(),
+            prefix,
+            next_hop,
+            admin_distance: None,
+            tag: None,
+            track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
+        }
+    }
 }
 
 /// Kind of named configuration structure tracked for reference analysis.
@@ -650,6 +749,8 @@ pub enum StructureKind {
     VirtualServer,
     /// AAA / NAC authorization user role.
     NacUserRole,
+    /// Named route-existence condition (`policy-options condition <name> if-route-exists`).
+    RouteCondition,
 }
 
 /// Canonical identifier for a defined or referenced named structure.
@@ -740,6 +841,9 @@ pub struct NeutralConfig {
     /// Configured route policies keyed by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub route_policies: BTreeMap<String, RoutePolicy>,
+    /// Named route-existence conditions keyed by condition name (`policy-options condition`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub route_conditions: BTreeMap<String, RouteExistenceCondition>,
     /// Configured OSPF routing processes across VRFs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ospf_processes: Vec<OspfProcess>,
@@ -1011,6 +1115,11 @@ impl NeutralConfig {
     }
 
     fn shrink_routing_and_policies(&mut self) {
+        self.shrink_policy_lists_and_maps();
+        self.shrink_igp_and_bgp_processes();
+    }
+
+    fn shrink_policy_lists_and_maps(&mut self) {
         for pl in self.prefix_lists.values_mut() {
             pl.entries.shrink_to_fit();
         }
@@ -1036,8 +1145,16 @@ impl NeutralConfig {
                 stmt.delete_communities.shrink_to_fit();
                 stmt.match_not_prefix_lists.shrink_to_fit();
                 stmt.match_not_communities.shrink_to_fit();
+                stmt.match_interfaces.shrink_to_fit();
+                stmt.match_policies.shrink_to_fit();
+                stmt.match_conditions.shrink_to_fit();
+                stmt.match_instances.shrink_to_fit();
+                stmt.match_protocols.shrink_to_fit();
             }
         }
+    }
+
+    fn shrink_igp_and_bgp_processes(&mut self) {
         self.ospf_processes.shrink_to_fit();
         for proc in &mut self.ospf_processes {
             proc.networks.shrink_to_fit();
@@ -1075,6 +1192,9 @@ impl NeutralConfig {
             }
         }
         self.static_routes.shrink_to_fit();
+        for sr in &mut self.static_routes {
+            sr.as_path.shrink_to_fit();
+        }
     }
 
     fn shrink_firewall_and_services(&mut self) {
@@ -1209,6 +1329,12 @@ impl NeutralConfig {
         prune_structure_map(
             &mut self.route_policies,
             StructureKind::RoutePolicy,
+            active,
+            &mut pruned,
+        );
+        prune_structure_map(
+            &mut self.route_conditions,
+            StructureKind::RouteCondition,
             active,
             &mut pruned,
         );
@@ -1542,11 +1668,23 @@ impl NeutralConfig {
                 &proc.redistribute_ospf_policy,
                 &proc.redistribute_rip_policy,
                 &proc.redistribute_eigrp_policy,
+                &proc.resolution_import_policy,
             ]
             .into_iter()
             .flatten()
             {
                 enqueue_structure(active, worklist, StructureKind::RoutePolicy, policy);
+            }
+            for policy in proc.network_policies.values() {
+                enqueue_structure(active, worklist, StructureKind::RoutePolicy, policy);
+            }
+            for agg in &proc.aggregates {
+                enqueue_opt(
+                    active,
+                    worklist,
+                    StructureKind::RoutePolicy,
+                    agg.attribute_policy.as_deref(),
+                );
             }
             for pg in proc.peer_groups.values() {
                 seed_bgp_peer_policies(
@@ -1691,6 +1829,11 @@ impl NeutralConfig {
             StructureKind::NacUserRole => {
                 self.expand_nac_user_role(&current.name, active, worklist);
             }
+            StructureKind::RouteCondition => {
+                if let Some(rc) = self.route_conditions.get(&current.name) {
+                    enqueue_structure(active, worklist, StructureKind::Vrf, &rc.vrf);
+                }
+            }
             StructureKind::PrefixList
             | StructureKind::CommunityList
             | StructureKind::AsPathAccessList
@@ -1797,15 +1940,34 @@ impl NeutralConfig {
             {
                 enqueue_structure(active, worklist, StructureKind::CommunityList, cl);
             }
+            for cl in stmt.set_communities.iter().chain(&stmt.add_communities) {
+                if self.community_lists.contains_key(cl) {
+                    enqueue_structure(active, worklist, StructureKind::CommunityList, cl);
+                }
+            }
             for apl in &stmt.match_as_path_lists {
                 enqueue_structure(active, worklist, StructureKind::AsPathAccessList, apl);
             }
-            enqueue_opt(
-                active,
-                worklist,
-                StructureKind::RoutePolicy,
-                stmt.call_policy.as_deref(),
-            );
+            if let Some(callee) = &stmt.call_policy {
+                let clean = callee.strip_prefix('!').map_or(callee.as_str(), str::trim);
+                enqueue_structure(active, worklist, StructureKind::RoutePolicy, clean);
+            }
+            for mp in &stmt.match_policies {
+                let clean = mp.strip_prefix('!').map_or(mp.as_str(), str::trim);
+                enqueue_structure(active, worklist, StructureKind::RoutePolicy, clean);
+            }
+            for cond in &stmt.match_conditions {
+                let clean = cond.strip_prefix('!').map_or(cond.as_str(), str::trim);
+                enqueue_structure(active, worklist, StructureKind::RouteCondition, clean);
+            }
+            for inst in &stmt.match_instances {
+                let vrf = if inst.eq_ignore_ascii_case("master") {
+                    DEFAULT_VRF
+                } else {
+                    inst.as_str()
+                };
+                enqueue_structure(active, worklist, StructureKind::Vrf, vrf);
+            }
         }
     }
 

@@ -20,9 +20,10 @@ use hier_config_ir::primitives::{
 };
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::routing::{
-    AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpDynamicPeerRange, BgpNeighbor,
-    BgpOrigin, BgpProcess, CommunityList, CommunityListEntry, OspfArea, OspfProcess,
-    format_ospf_area_dotted, parse_ospf_area,
+    AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpAggregator, BgpDynamicPeerRange,
+    BgpNeighbor, BgpOrigin, BgpProcess, CommunityList, CommunityListEntry, MetricOp, OspfArea,
+    OspfProcess, RouteExistenceCondition, expand_community_list_literals, format_ospf_area_dotted,
+    parse_ospf_area,
 };
 use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
@@ -35,6 +36,7 @@ use hier_config_ir::stp::{StpConfig, StpInterfaceConfig, StpMode};
 use hier_config_ir::vrf_leak::{OspfAreaRange, ospf_advanced_key};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
@@ -181,6 +183,12 @@ struct JunosLowerState {
     router_id: Option<(Ipv4Addr, NodeId)>,
     /// Global autonomous-system (`set routing-options autonomous-system <asn>`).
     autonomous_system: Option<(u32, NodeId)>,
+    /// Global AS-path loop allowance (`set routing-options autonomous-system [asn] loops <N>`, LV#44).
+    as_loops: Option<(u8, NodeId)>,
+    /// Global BGP AS-path loop allowance (`set protocols bgp [family inet unicast] loops <N>`, LV#44).
+    bgp_loops: Option<u8>,
+    /// Policy-options route-existence condition builders (`#6765`).
+    conditions: BTreeMap<String, JunosConditionBuilder>,
     /// Global confederation ID (`set routing-options confederation <id>`).
     confederation_id: Option<(u32, NodeId)>,
     /// Global confederation member ASNs (`set routing-options confederation members <asn>`).
@@ -253,11 +261,19 @@ struct JunosLowerState {
 }
 
 #[derive(Default)]
+struct JunosConditionBuilder {
+    prefix: Option<IpPrefix>,
+    vrf: Option<String>,
+    node_ids: Vec<NodeId>,
+}
+
+#[derive(Default)]
 struct JunosAggregateBuilder {
     discard: bool,
     policy: Option<String>,
     aggregator_asn: Option<u32>,
     aggregator_ip: Option<Ipv4Addr>,
+    node_ids: Vec<NodeId>,
 }
 
 #[derive(Default)]
@@ -329,28 +345,45 @@ struct PolicyBuilder {
     terms: BTreeMap<String, PolicyTermBuilder>,
 }
 
+#[derive(Clone, Debug)]
+enum JunosCommunityOp {
+    Set(String),
+    Add(String),
+    Delete(String),
+}
+
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Default)]
 struct PolicyTermBuilder {
     action: Option<RoutePolicyAction>,
     match_prefix_lists: Vec<String>,
     match_communities: Vec<String>,
     match_as_path_lists: Vec<String>,
+    match_policies: Vec<String>,
+    match_conditions: Vec<String>,
+    match_instances: Vec<String>,
+    match_protocols: Vec<String>,
     route_filters: Vec<JunosRouteFilterEntry>,
     prefix_list_filters: Vec<JunosPrefixListFilterEntry>,
     set_local_preference: Option<u32>,
     set_metric: Option<u32>,
+    set_metric_op: Option<MetricOp>,
+    set_metric_multiplier: Option<u32>,
+    set_metric_offset: Option<i64>,
     set_next_hop: Option<IpAddr>,
+    set_next_hop_self: bool,
     set_as_path_prepend: Vec<u32>,
-    set_communities: Vec<String>,
-    add_communities: Vec<String>,
-    delete_communities: Vec<String>,
+    community_ops: Vec<JunosCommunityOp>,
     set_origin: Option<BgpOrigin>,
     set_tag: Option<u32>,
     match_color: Option<u32>,
     match_color2: Option<u32>,
     set_color: Option<u32>,
     set_color2: Option<u32>,
-    continue_seq: Option<u32>,
+    set_default_action: Option<RoutePolicyAction>,
+    next_term: bool,
+    has_then_mutation: bool,
+    has_unrecognized_line: bool,
     call_policy: Option<String>,
     node_ids: Vec<NodeId>,
 }
@@ -366,11 +399,13 @@ struct JunosBgpGroup {
     password: Option<SecretValue>,
     route_reflector_client: bool,
     local_as: Option<u32>,
+    loops: Option<u8>,
     remove_private_as: bool,
     advertise_peer_as: bool,
     add_path_send: bool,
     add_path_receive: bool,
     family_inet6_unicast: bool,
+    extended_nexthop: bool,
     neighbors: BTreeMap<IpAddr, BgpNeighbor>,
 }
 
@@ -380,11 +415,11 @@ struct RouteAccumulator {
     preference: Option<(u8, NodeId)>,
     tag: Option<(u32, NodeId)>,
     /// Parsed `as-path path <asns>` attribute on Junos static routes (#7001).
-    /// Preserved in residual until `StaticRoute.as_path` is added to the IR.
     as_path: Vec<u32>,
+    as_path_nodes: Vec<NodeId>,
     /// Parsed `color <u32>` / `color2 <u32>` attributes on Junos static routes (#10488).
-    color: Option<u32>,
-    color2: Option<u32>,
+    color: Option<(u32, NodeId)>,
+    color2: Option<(u32, NodeId)>,
 }
 
 struct FilterBuilder<P> {
@@ -880,12 +915,24 @@ pub fn parse_junos_dscp(raw: &str) -> Option<u8> {
 }
 
 fn is_junos_community_regex_expr(expr: &str) -> bool {
-    expr.chars().any(|c| {
+    let has_non_dot_meta = expr.chars().any(|c| {
         matches!(
             c,
-            '*' | '?' | '+' | '[' | ']' | '(' | ')' | '^' | '$' | '|' | '.' | '_' | '\\'
+            '*' | '?' | '+' | '[' | ']' | '(' | ')' | '^' | '$' | '|' | '_' | '\\'
         )
-    })
+    });
+    if has_non_dot_meta {
+        return true;
+    }
+    if !expr.contains('.') {
+        return false;
+    }
+    // IPv4-admin extended communities such as `target:192.0.2.1:100` or `192.0.2.1:100`
+    // contain dots in the IPv4 administrator field and are literal communities, not regexes.
+    !expr
+        .split(':')
+        .filter(|seg| seg.contains('.'))
+        .all(|seg| seg.parse::<Ipv4Addr>().is_ok())
 }
 
 /// Translates a Junos BGP community member regex/wildcard expression into a Rust regex
@@ -1796,9 +1843,14 @@ fn lower_routing_options_tokens(
                 .entry((vrf_name.to_string(), prefix))
                 .or_default();
             match agg_tail {
-                ["discard"] => agg.discard = true,
+                [] => agg.node_ids.push(node_id),
+                ["discard"] => {
+                    agg.discard = true;
+                    agg.node_ids.push(node_id);
+                }
                 ["policy", pol] => {
                     agg.policy = Some((*pol).to_string());
+                    agg.node_ids.push(node_id);
                     model.structure_references.push(StructureRef {
                         target: StructureId::new(StructureKind::RoutePolicy, *pol),
                         context: format!("routing-options aggregate route {prefix_str} policy"),
@@ -1809,12 +1861,13 @@ fn lower_routing_options_tokens(
                     if let (Ok(asn), Ok(ip)) = (asn_s.parse::<u32>(), ip_s.parse::<Ipv4Addr>()) {
                         agg.aggregator_asn = Some(asn);
                         agg.aggregator_ip = Some(ip);
+                        agg.node_ids.push(node_id);
                     }
                 }
                 _ => {}
             }
         }
-        // Preserve aggregate route lines in residual for lossless round-tripping (#1238).
+        // Marked consumed in `finalize_aggregate_routes` when a matching BGP process exists (#1238).
         return false;
     }
     if vrf_name == DEFAULT_VRF {
@@ -1829,6 +1882,21 @@ fn lower_routing_options_tokens(
             ["autonomous-system", asn_s] => {
                 if let Ok(asn) = asn_s.parse::<u32>() {
                     state.autonomous_system = Some((asn, node_id));
+                    return false;
+                }
+                return false;
+            }
+            ["autonomous-system", asn_s, "loops", loops_s] => {
+                if let (Ok(asn), Ok(loops)) = (asn_s.parse::<u32>(), loops_s.parse::<u8>()) {
+                    state.autonomous_system = Some((asn, node_id));
+                    state.as_loops = Some((loops, node_id));
+                    return false;
+                }
+                return false;
+            }
+            ["autonomous-system", "loops", loops_s] => {
+                if let Ok(loops) = loops_s.parse::<u8>() {
+                    state.as_loops = Some((loops, node_id));
                     return false;
                 }
                 return false;
@@ -1917,27 +1985,32 @@ fn lower_routing_options_tokens(
         }
         ["color", color_s] => {
             if let Ok(c) = color_s.parse::<u32>() {
-                acc.color = Some(c);
+                acc.color = Some((c, node_id));
             }
-            // Preserved in residual until StaticRoute.color is added to IR (#10488).
             false
         }
         ["color2", color_s] => {
             if let Ok(c) = color_s.parse::<u32>() {
-                acc.color2 = Some(c);
+                acc.color2 = Some((c, node_id));
             }
             false
         }
         ["as-path", "path", path_tokens @ ..] if !path_tokens.is_empty() => {
             // Parse Junos static route `as-path path "..."` / `as-path path <asn>...` (#7001).
-            // Leave unconsumed so `NeutralDeviceConfig.residual` preserves it losslessly
-            // until `StaticRoute.as_path` is added to the IR.
+            let mut parsed = Vec::new();
+            let mut all_valid = true;
             for &tok in path_tokens {
                 for sub in tok.split_ascii_whitespace() {
                     if let Ok(asn) = sub.parse::<u32>() {
-                        acc.as_path.push(asn);
+                        parsed.push(asn);
+                    } else {
+                        all_valid = false;
                     }
                 }
+            }
+            if all_valid && !parsed.is_empty() {
+                acc.as_path.extend(parsed);
+                acc.as_path_nodes.push(node_id);
             }
             false
         }
@@ -2138,10 +2211,13 @@ fn finalize_junos_state(
     finalize_static_routes(state.route_order, &state.routes, model, consumed);
     finalize_v4_filters(state.v4_filters, model, consumed);
     finalize_v6_filters(state.v6_filters, model, consumed);
+    finalize_conditions(state.conditions, model, consumed);
     finalize_policies(state.policies, model, consumed);
     finalize_routing_protocols(
         state.router_id,
         state.autonomous_system,
+        state.as_loops,
+        state.bgp_loops,
         state.confederation_id,
         state.confederation_peers,
         state.resolution_import_policy,
@@ -2154,7 +2230,7 @@ fn finalize_junos_state(
         model,
         consumed,
     );
-    finalize_aggregate_routes(&state.aggregate_routes, model);
+    finalize_aggregate_routes(&state.aggregate_routes, model, consumed);
     finalize_isis(state.isis, model);
     finalize_junos_evpn_vnis(
         state.pending_vlan_vnis,
@@ -2796,12 +2872,23 @@ fn finalize_static_routes(
         let (vrf, prefix) = key;
         let admin_distance = acc.preference.map(|(ad, _)| ad);
         let tag = acc.tag.map(|(t, _)| t);
+        let color = acc.color.map(|(c, _)| c);
+        let color2 = acc.color2.map(|(c, _)| c);
 
         if let Some((_, pref_id)) = acc.preference {
             consumed.mark(pref_id);
         }
         if let Some((_, tag_id)) = acc.tag {
             consumed.mark(tag_id);
+        }
+        if let Some((_, color_id)) = acc.color {
+            consumed.mark(color_id);
+        }
+        if let Some((_, color2_id)) = acc.color2 {
+            consumed.mark(color2_id);
+        }
+        for &ap_id in &acc.as_path_nodes {
+            consumed.mark(ap_id);
         }
 
         for (next_hop, node_id, line_text) in &acc.next_hops {
@@ -2819,6 +2906,9 @@ fn finalize_static_routes(
                 admin_distance,
                 tag,
                 track_id: None,
+                as_path: acc.as_path.clone(),
+                color,
+                color2,
             });
             consumed.mark(*node_id);
         }
@@ -3354,6 +3444,13 @@ fn emit_routing_instances(tree: &mut Tree, model: &NeutralConfig) -> Result<(), 
             }
         }
         emit_vrf_static_routes(tree, name, &model.static_routes)?;
+        for bgp in model.bgp_processes.iter().filter(|p| p.vrf == *name) {
+            emit_junos_bgp_aggregates(
+                tree,
+                &format!("set routing-instances {name} routing-options"),
+                &bgp.aggregates,
+            )?;
+        }
     }
     Ok(())
 }
@@ -3445,6 +3542,26 @@ fn emit_single_static_route(
     }
     if let Some(tag) = route.tag {
         tree.add_child(tree.root, &format!("{base} tag {tag}"), false, false)?;
+    }
+    if let Some(c) = route.color {
+        tree.add_child(tree.root, &format!("{base} color {c}"), false, false)?;
+    }
+    if let Some(c2) = route.color2 {
+        tree.add_child(tree.root, &format!("{base} color2 {c2}"), false, false)?;
+    }
+    if !route.as_path.is_empty() {
+        let asns = route
+            .as_path
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        tree.add_child(
+            tree.root,
+            &format!("{base} as-path path \"{asns}\""),
+            false,
+            false,
+        )?;
     }
     Ok(())
 }
@@ -3740,6 +3857,10 @@ fn lower_policy_options_tokens(
                 });
             true
         }
+        ["condition", cond_name, "if-route-exists", cond_rest @ ..] if !cond_rest.is_empty() => {
+            lower_policy_condition_tokens(cond_name, cond_rest, line_text, node_id, model, state);
+            false
+        }
         [
             "policy-statement",
             pol_name,
@@ -3753,8 +3874,144 @@ fn lower_policy_options_tokens(
             // Consumed in finalize_policies once term action is verified.
             false
         }
+        ["policy-statement", pol_name, dir @ ("from" | "then"), ..] => {
+            let term_rest = &rest[2..];
+            let _ = dir;
+            lower_policy_statement_term(
+                pol_name,
+                "__policy_default__",
+                term_rest,
+                line_text,
+                node_id,
+                model,
+                state,
+            );
+            false
+        }
         _ => false,
     }
+}
+
+fn lower_policy_condition_tokens(
+    cond_name: &str,
+    cond_rest: &[&str],
+    line_text: &str,
+    node_id: NodeId,
+    model: &mut NeutralConfig,
+    state: &mut JunosLowerState,
+) {
+    let mut rest = cond_rest;
+    if let ["address-family", "inet" | "inet6", tail @ ..] = rest {
+        rest = tail;
+    }
+    let mut parsed_pfx: Option<IpPrefix> = None;
+    let mut parsed_vrf: Option<String> = None;
+    let mut idx = 0;
+    let mut ok = true;
+    while idx < rest.len() {
+        match rest[idx] {
+            "address" => {
+                if let Some(p_s) = rest.get(idx + 1)
+                    && let Ok(pfx) = p_s.parse::<IpPrefix>()
+                {
+                    parsed_pfx = Some(pfx.canonical());
+                    idx += 2;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            "table" => {
+                if let Some(&tbl_s) = rest.get(idx + 1) {
+                    let (vrf, _) = resolve_junos_rib_table(DEFAULT_VRF, tbl_s);
+                    if vrf != DEFAULT_VRF && !is_junos_non_default_rib_name(&vrf) {
+                        model.structure_references.push(StructureRef {
+                            target: StructureId::new(StructureKind::Vrf, &vrf),
+                            context: format!("policy-options condition {cond_name} table"),
+                            line_text: Some(line_text.to_string()),
+                        });
+                    }
+                    parsed_vrf = Some(vrf);
+                    idx += 2;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            tok => {
+                if parsed_pfx.is_none()
+                    && let Ok(pfx) = tok.parse::<IpPrefix>()
+                {
+                    parsed_pfx = Some(pfx.canonical());
+                    idx += 1;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    if ok && (parsed_pfx.is_some() || parsed_vrf.is_some()) {
+        let cb = state.conditions.entry(cond_name.to_string()).or_default();
+        if let Some(pfx) = parsed_pfx {
+            cb.prefix = Some(pfx);
+        }
+        if let Some(vrf) = parsed_vrf {
+            cb.vrf = Some(vrf);
+        }
+        cb.node_ids.push(node_id);
+    }
+}
+
+fn finalize_conditions(
+    conditions: BTreeMap<String, JunosConditionBuilder>,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
+    for (cond_name, cb) in conditions {
+        let Some(prefix) = cb.prefix else {
+            continue;
+        };
+        let sid = StructureId::new(StructureKind::RouteCondition, &cond_name);
+        model.defined_structures.insert(sid.clone());
+        for &nid in &cb.node_ids {
+            consumed.mark(nid);
+            consumed.record_definition(sid.clone(), nid);
+        }
+        model.route_conditions.insert(
+            cond_name.clone(),
+            RouteExistenceCondition {
+                name: cond_name,
+                prefix,
+                vrf: cb.vrf.unwrap_or_else(|| DEFAULT_VRF.to_string()),
+            },
+        );
+    }
+}
+
+fn parse_junos_metric_expression(tokens: &[&str]) -> Option<(Option<u32>, Option<i64>)> {
+    let mut mult: Option<u32> = None;
+    let mut offset: Option<i64> = None;
+    let mut idx = 0;
+    while idx < tokens.len() {
+        match tokens[idx] {
+            "metric" => idx += 1,
+            "multiplier" => {
+                let m = tokens.get(idx + 1)?.parse::<u32>().ok()?;
+                mult = Some(m);
+                idx += 2;
+            }
+            "offset" => {
+                let raw = tokens.get(idx + 1)?;
+                let stripped = raw.strip_prefix('+').unwrap_or(raw);
+                let o = stripped.parse::<i64>().ok()?;
+                offset = Some(o);
+                idx += 2;
+            }
+            _ => return None,
+        }
+    }
+    (mult.is_some() || offset.is_some()).then_some((mult, offset))
 }
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
@@ -3811,27 +4068,36 @@ fn lower_policy_statement_term(
         ["from", "color", color_s] => {
             if let Ok(c) = color_s.parse::<u32>() {
                 term.match_color = Some(c);
+                true
+            } else {
+                false
             }
-            // Keep in residual until RoutePolicyStatement.match_color is added to IR (#10488).
-            false
         }
         ["from", "color2", color_s] => {
             if let Ok(c) = color_s.parse::<u32>() {
                 term.match_color2 = Some(c);
+                true
+            } else {
+                false
             }
-            false
         }
         ["then", "color", color_s] => {
             if let Ok(c) = color_s.parse::<u32>() {
                 term.set_color = Some(c);
+                term.has_then_mutation = true;
+                true
+            } else {
+                false
             }
-            false
         }
         ["then", "color2", color_s] => {
             if let Ok(c) = color_s.parse::<u32>() {
                 term.set_color2 = Some(c);
+                term.has_then_mutation = true;
+                true
+            } else {
+                false
             }
-            false
         }
         ["from", "community", cl] => {
             term.match_communities.push((*cl).to_string());
@@ -3841,6 +4107,57 @@ fn lower_policy_statement_term(
             term.match_as_path_lists.push((*ap).to_string());
             true
         }
+        ["from", "condition", cond_toks @ ..] if !cond_toks.is_empty() => {
+            let mut any = false;
+            for &raw in cond_toks {
+                let cleaned = raw.trim_matches(|c| c == '[' || c == ']');
+                if !cleaned.is_empty() {
+                    term.match_conditions.push(cleaned.to_string());
+                    model.structure_references.push(StructureRef {
+                        target: StructureId::new(StructureKind::RouteCondition, cleaned),
+                        context: format!("policy-statement {pol_name} term {term_name}"),
+                        line_text: Some(line_text.to_string()),
+                    });
+                    any = true;
+                }
+            }
+            any
+        }
+        ["from", "protocol", proto_toks @ ..] if !proto_toks.is_empty() => {
+            let mut any = false;
+            let mut all_ok = true;
+            for &raw in proto_toks {
+                let cleaned = raw
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .to_ascii_lowercase();
+                if cleaned.is_empty() {
+                    continue;
+                }
+                if matches!(
+                    cleaned.as_str(),
+                    "bgp"
+                        | "direct"
+                        | "connected"
+                        | "static"
+                        | "ospf"
+                        | "ospf2"
+                        | "ospf3"
+                        | "isis"
+                        | "evpn"
+                        | "aggregate"
+                        | "local"
+                        | "rip"
+                        | "eigrp"
+                        | "pim"
+                ) {
+                    term.match_protocols.push(cleaned);
+                    any = true;
+                } else {
+                    all_ok = false;
+                }
+            }
+            any && all_ok
+        }
         ["then", "accept"] => {
             term.action = Some(RoutePolicyAction::Permit);
             true
@@ -3849,9 +4166,48 @@ fn lower_policy_statement_term(
             term.action = Some(RoutePolicyAction::Deny);
             true
         }
+        ["then", "default-action", "accept"] => {
+            term.set_default_action = Some(RoutePolicyAction::Permit);
+            term.has_then_mutation = true;
+            true
+        }
+        ["then", "default-action", "reject"] => {
+            term.set_default_action = Some(RoutePolicyAction::Deny);
+            term.has_then_mutation = true;
+            true
+        }
         ["then", "local-preference", lp_s] => {
             if let Ok(lp) = lp_s.parse::<u32>() {
                 term.set_local_preference = Some(lp);
+                term.has_then_mutation = true;
+                true
+            } else {
+                false
+            }
+        }
+        ["then", "metric", "expression", expr_tail @ ..] if !expr_tail.is_empty() => {
+            if let Some((mult, offset)) = parse_junos_metric_expression(expr_tail) {
+                term.set_metric_multiplier = mult;
+                term.set_metric_offset = offset;
+                term.has_then_mutation = true;
+                true
+            } else {
+                false
+            }
+        }
+        ["then", "metric", "add", delta_s] => {
+            if let Ok(delta) = delta_s.parse::<u32>() {
+                term.set_metric_op = Some(MetricOp::Add(delta));
+                term.has_then_mutation = true;
+                true
+            } else {
+                false
+            }
+        }
+        ["then", "metric", "subtract", delta_s] => {
+            if let Ok(delta) = delta_s.parse::<u32>() {
+                term.set_metric_op = Some(MetricOp::Subtract(delta));
+                term.has_then_mutation = true;
                 true
             } else {
                 false
@@ -3860,14 +4216,21 @@ fn lower_policy_statement_term(
         ["then", "metric", med_s] => {
             if let Ok(med) = med_s.parse::<u32>() {
                 term.set_metric = Some(med);
+                term.has_then_mutation = true;
                 true
             } else {
                 false
             }
         }
+        ["then", "next-hop", "self"] => {
+            term.set_next_hop_self = true;
+            term.has_then_mutation = true;
+            true
+        }
         ["then", "next-hop", nh_s] => {
             if let Ok(nh) = nh_s.parse::<IpAddr>() {
                 term.set_next_hop = Some(nh);
+                term.has_then_mutation = true;
                 true
             } else {
                 false
@@ -3882,21 +4245,28 @@ fn lower_policy_statement_term(
                 && !list.is_empty()
             {
                 term.set_as_path_prepend = list;
+                term.has_then_mutation = true;
                 true
             } else {
                 false
             }
         }
         ["then", "community", "add", comm] => {
-            term.add_communities.push((*comm).to_string());
+            term.community_ops
+                .push(JunosCommunityOp::Add((*comm).to_string()));
+            term.has_then_mutation = true;
             true
         }
         ["then", "community", "set", comm] => {
-            term.set_communities.push((*comm).to_string());
+            term.community_ops
+                .push(JunosCommunityOp::Set((*comm).to_string()));
+            term.has_then_mutation = true;
             true
         }
         ["then", "community", "delete", comm] => {
-            term.delete_communities.push((*comm).to_string());
+            term.community_ops
+                .push(JunosCommunityOp::Delete((*comm).to_string()));
+            term.has_then_mutation = true;
             true
         }
         ["then", "origin", origin_s] => {
@@ -3908,6 +4278,7 @@ fn lower_policy_statement_term(
             };
             if let Some(o) = origin {
                 term.set_origin = Some(o);
+                term.has_then_mutation = true;
                 true
             } else {
                 false
@@ -3916,20 +4287,18 @@ fn lower_policy_statement_term(
         ["then", "tag", tag_s] => {
             if let Ok(tag) = tag_s.parse::<u32>() {
                 term.set_tag = Some(tag);
+                term.has_then_mutation = true;
                 true
             } else {
                 false
             }
         }
         ["then", "next", "term"] => {
-            term.continue_seq = Some(0);
-            if term.action.is_none() {
-                term.action = Some(RoutePolicyAction::Permit);
-            }
+            term.next_term = true;
             true
         }
         ["from", "policy", "(", "!", callee, ")"] | ["from", "policy", "!", callee] => {
-            term.call_policy = Some(format!("! {callee}"));
+            term.match_policies.push(format!("! {callee}"));
             model.structure_references.push(StructureRef {
                 target: StructureId::new(StructureKind::RoutePolicy, *callee),
                 context: format!("policy-statement {pol_name} term {term_name}"),
@@ -3937,14 +4306,21 @@ fn lower_policy_statement_term(
             });
             true
         }
-        ["from", "policy", callee] => {
-            term.call_policy = Some((*callee).to_string());
-            model.structure_references.push(StructureRef {
-                target: StructureId::new(StructureKind::RoutePolicy, *callee),
-                context: format!("policy-statement {pol_name} term {term_name}"),
-                line_text: Some(line_text.to_string()),
-            });
-            true
+        ["from", "policy", pol_toks @ ..] if !pol_toks.is_empty() => {
+            let mut any = false;
+            for &raw in pol_toks {
+                let cleaned = raw.trim_matches(|c| c == '[' || c == ']');
+                if !cleaned.is_empty() {
+                    term.match_policies.push(cleaned.to_string());
+                    model.structure_references.push(StructureRef {
+                        target: StructureId::new(StructureKind::RoutePolicy, cleaned),
+                        context: format!("policy-statement {pol_name} term {term_name}"),
+                        line_text: Some(line_text.to_string()),
+                    });
+                    any = true;
+                }
+            }
+            any
         }
         ["from", "instance", inst] => {
             // Treat Junos `master` routing-instance name as an alias for DEFAULT_VRF (#6398).
@@ -3960,9 +4336,18 @@ fn lower_policy_statement_term(
                     line_text: Some(line_text.to_string()),
                 });
             }
+            term.match_instances.push((*inst).to_string());
             true
         }
-        _ => false,
+        _ => {
+            if !matches!(
+                term_rest,
+                ["from", "route-filter" | "prefix-list-filter", ..]
+            ) {
+                term.has_unrecognized_line = true;
+            }
+            false
+        }
     };
     if matched {
         term.node_ids.push(node_id);
@@ -4190,6 +4575,17 @@ fn lower_bgp_tokens(
     model: &mut NeutralConfig,
     state: &mut JunosLowerState,
 ) -> bool {
+    if let ["loops", loops_s] | ["family", "inet", "unicast", "loops", loops_s] = rest {
+        if let Ok(loops) = loops_s.parse::<u8>() {
+            state.bgp_loops = Some(loops);
+            return true;
+        }
+        return false;
+    }
+    if let ["multipath", "multiple-as"] = rest {
+        state.bgp_multipath_relax = true;
+        return true;
+    }
     let ["group", group_name, tail @ ..] = rest else {
         return false;
     };
@@ -4250,6 +4646,29 @@ fn lower_bgp_tokens(
                 false
             }
         }
+        ["local-as", "loops", loops_s]
+        | ["loops", loops_s]
+        | ["family", "inet", "unicast", "loops", loops_s] => {
+            if let Ok(loops) = loops_s.parse::<u8>() {
+                group.loops = Some(loops);
+                true
+            } else {
+                false
+            }
+        }
+        ["local-as", asn_s, "loops", loops_s] => {
+            if let (Ok(asn), Ok(loops)) = (asn_s.parse::<u32>(), loops_s.parse::<u8>()) {
+                group.local_as = Some(asn);
+                group.loops = Some(loops);
+                true
+            } else {
+                false
+            }
+        }
+        ["extended-nexthop"] | ["family", "inet", "unicast", "extended-nexthop"] => {
+            group.extended_nexthop = true;
+            true
+        }
         ["remove-private"] => {
             group.remove_private_as = true;
             true
@@ -4304,6 +4723,7 @@ fn lower_bgp_tokens(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn lower_bgp_neighbor_tokens(
     group_name: &str,
     ip_s: &str,
@@ -4389,6 +4809,29 @@ fn lower_bgp_neighbor_tokens(
                 false
             }
         }
+        ["local-as", "loops", loops_s]
+        | ["loops", loops_s]
+        | ["family", "inet", "unicast", "loops", loops_s] => {
+            if let Ok(loops) = loops_s.parse::<u8>() {
+                nbr.allowas_in = Some(loops.saturating_sub(1));
+                true
+            } else {
+                false
+            }
+        }
+        ["local-as", asn_s, "loops", loops_s] => {
+            if let (Ok(asn), Ok(loops)) = (asn_s.parse::<u32>(), loops_s.parse::<u8>()) {
+                nbr.local_as = Some(asn);
+                nbr.allowas_in = Some(loops.saturating_sub(1));
+                true
+            } else {
+                false
+            }
+        }
+        ["extended-nexthop"] | ["family", "inet", "unicast", "extended-nexthop"] => {
+            nbr.extended_nexthop = true;
+            true
+        }
         ["remove-private"] => {
             nbr.remove_private_as = true;
             true
@@ -4409,7 +4852,187 @@ fn lower_bgp_neighbor_tokens(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+fn community_token_matches_delete(
+    comm: &str,
+    del_tok: &str,
+    community_lists: &BTreeMap<String, CommunityList>,
+) -> bool {
+    if del_tok == "*" {
+        return true;
+    }
+    if let Some(cl) = community_lists.get(del_tok) {
+        return cl.matches(&BTreeSet::from([comm.to_string()]));
+    }
+    comm == del_tok
+}
+
+fn filter_community_tokens_against_delete(
+    tokens: Vec<String>,
+    del_tok: &str,
+    community_lists: &BTreeMap<String, CommunityList>,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        let expanded: Vec<String> = expand_community_list_literals(&tok, community_lists)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if expanded
+            .iter()
+            .any(|c| community_token_matches_delete(c, del_tok, community_lists))
+        {
+            for c in expanded {
+                if !community_token_matches_delete(&c, del_tok, community_lists)
+                    && !out.contains(&c)
+                {
+                    out.push(c);
+                }
+            }
+        } else if !out.contains(&tok) {
+            out.push(tok);
+        }
+    }
+    out
+}
+
+fn fold_junos_community_ops(
+    ops: &[JunosCommunityOp],
+    community_lists: &BTreeMap<String, CommunityList>,
+) -> (bool, Vec<String>, Vec<String>, Vec<String>) {
+    let mut replace_all = false;
+    let mut clear_communities = false;
+    let mut set_communities: Vec<String> = Vec::new();
+    let mut delete_communities: Vec<String> = Vec::new();
+    let mut add_communities: Vec<String> = Vec::new();
+
+    for op in ops {
+        match op {
+            JunosCommunityOp::Set(comm) => {
+                replace_all = true;
+                clear_communities = false;
+                set_communities.clear();
+                set_communities.push(comm.clone());
+                delete_communities.clear();
+                add_communities.clear();
+            }
+            JunosCommunityOp::Add(comm) => {
+                if replace_all {
+                    clear_communities = false;
+                    if !set_communities.contains(comm) {
+                        set_communities.push(comm.clone());
+                    }
+                } else if !add_communities.contains(comm) {
+                    add_communities.push(comm.clone());
+                }
+            }
+            JunosCommunityOp::Delete(del_tok) => {
+                if *del_tok == "*" {
+                    replace_all = true;
+                    clear_communities = true;
+                    set_communities.clear();
+                    delete_communities.clear();
+                    add_communities.clear();
+                } else if replace_all {
+                    set_communities = filter_community_tokens_against_delete(
+                        set_communities,
+                        del_tok,
+                        community_lists,
+                    );
+                    if set_communities.is_empty() {
+                        clear_communities = true;
+                    }
+                } else {
+                    add_communities = filter_community_tokens_against_delete(
+                        add_communities,
+                        del_tok,
+                        community_lists,
+                    );
+                    if !delete_communities.contains(del_tok) {
+                        delete_communities.push(del_tok.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    (
+        clear_communities,
+        set_communities,
+        delete_communities,
+        add_communities,
+    )
+}
+
+fn resolve_junos_term_control(
+    term: &PolicyTermBuilder,
+) -> Option<(RoutePolicyAction, Option<u32>, bool)> {
+    if term.action == Some(RoutePolicyAction::Deny) {
+        return Some((RoutePolicyAction::Deny, None, false));
+    }
+    if term.next_term {
+        // LV#184 & LV#185: `accept` + `next term` collapses to non-terminating `next term`.
+        return Some((RoutePolicyAction::Permit, Some(0), true));
+    }
+    if let Some(act) = term.action {
+        return Some((act, None, false));
+    }
+    if term.set_default_action.is_some() || (term.has_then_mutation && !term.has_unrecognized_line)
+    {
+        // Attribute-only or `default-action`-only Junos term falls through to next term/policy.
+        return Some((RoutePolicyAction::Permit, None, true));
+    }
+    None
+}
+
+fn build_junos_policy_statement(
+    term_name: Option<String>,
+    term: &PolicyTermBuilder,
+    action: RoutePolicyAction,
+    continue_seq: Option<u32>,
+    fallthrough: bool,
+    match_prefix_lists: Vec<String>,
+    community_lists: &BTreeMap<String, CommunityList>,
+) -> RoutePolicyStatement {
+    let (clear_communities, set_communities, delete_communities, add_communities) =
+        fold_junos_community_ops(&term.community_ops, community_lists);
+    RoutePolicyStatement {
+        name: term_name,
+        sequence: None,
+        action,
+        match_prefix_lists,
+        match_communities: term.match_communities.clone(),
+        match_as_path_lists: term.match_as_path_lists.clone(),
+        match_policies: term.match_policies.clone(),
+        match_conditions: term.match_conditions.clone(),
+        match_instances: term.match_instances.clone(),
+        match_protocols: term.match_protocols.clone(),
+        match_color: term.match_color,
+        match_color2: term.match_color2,
+        set_local_preference: term.set_local_preference,
+        set_metric: term.set_metric,
+        set_metric_op: term.set_metric_op,
+        set_metric_multiplier: term.set_metric_multiplier,
+        set_metric_offset: term.set_metric_offset,
+        set_next_hop: term.set_next_hop,
+        set_next_hop_self: term.set_next_hop_self,
+        set_as_path_prepend: term.set_as_path_prepend.clone(),
+        clear_communities,
+        set_communities,
+        add_communities,
+        delete_communities,
+        set_origin: term.set_origin,
+        set_tag: term.set_tag,
+        set_color: term.set_color,
+        set_color2: term.set_color2,
+        set_default_action: term.set_default_action,
+        fallthrough,
+        continue_seq,
+        call_policy: term.call_policy.clone(),
+        ..RoutePolicyStatement::new(action)
+    }
+}
+
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn finalize_policies(
     policies: BTreeMap<String, PolicyBuilder>,
     model: &mut NeutralConfig,
@@ -4417,7 +5040,16 @@ fn finalize_policies(
 ) {
     for (pol_name, builder) in policies {
         let mut statements = Vec::new();
-        for term_name in builder.term_order {
+        let mut ordered_terms: Vec<String> = builder
+            .term_order
+            .iter()
+            .filter(|t| t.as_str() != "__policy_default__")
+            .cloned()
+            .collect();
+        if builder.terms.contains_key("__policy_default__") {
+            ordered_terms.push("__policy_default__".to_string());
+        }
+        for term_name in ordered_terms {
             let Some(term) = builder.terms.get(&term_name) else {
                 continue;
             };
@@ -4448,10 +5080,16 @@ fn finalize_policies(
                 });
                 let has_inline_actions = combined_rfs.iter().any(|rf| rf.inline_action.is_some());
                 if has_inline_actions {
+                    let term_ctrl = resolve_junos_term_control(term);
                     for (idx, rf) in combined_rfs.iter().enumerate() {
-                        let Some(eff_action) = rf.inline_action.or(term.action) else {
-                            continue;
-                        };
+                        let (eff_action, continue_seq, fallthrough) =
+                            if let Some(inline_act) = rf.inline_action {
+                                (inline_act, None, false)
+                            } else if let Some(ctrl) = term_ctrl {
+                                ctrl
+                            } else {
+                                continue;
+                            };
                         let synth_pl = format!("__junos_rf_{pol_name}_{term_name}_{idx}");
                         model.prefix_lists.insert(
                             synth_pl.clone(),
@@ -4468,30 +5106,20 @@ fn finalize_policies(
                         );
                         let mut pls = term.match_prefix_lists.clone();
                         pls.push(synth_pl);
-                        statements.push(RoutePolicyStatement {
-                            name: Some(format!("{term_name}__rf_{idx}")),
-                            sequence: None,
-                            action: eff_action,
-                            match_prefix_lists: pls,
-                            match_communities: term.match_communities.clone(),
-                            match_as_path_lists: term.match_as_path_lists.clone(),
-                            set_local_preference: term.set_local_preference,
-                            set_metric: term.set_metric,
-                            set_next_hop: term.set_next_hop,
-                            set_as_path_prepend: term.set_as_path_prepend.clone(),
-                            set_communities: term.set_communities.clone(),
-                            add_communities: term.add_communities.clone(),
-                            delete_communities: term.delete_communities.clone(),
-                            set_origin: term.set_origin,
-                            set_tag: term.set_tag,
-                            continue_seq: term.continue_seq,
-                            call_policy: term.call_policy.clone(),
-                            ..RoutePolicyStatement::new(eff_action)
-                        });
+                        statements.push(build_junos_policy_statement(
+                            Some(format!("{term_name}__rf_{idx}")),
+                            term,
+                            eff_action,
+                            continue_seq,
+                            fallthrough,
+                            pls,
+                            &model.community_lists,
+                        ));
                     }
                     continue;
                 }
-                let Some(action) = term.action else {
+                let Some((action, continue_seq, fallthrough)) = resolve_junos_term_control(term)
+                else {
                     continue;
                 };
                 let synth_pl = format!("__junos_rf_{pol_name}_{term_name}");
@@ -4522,30 +5150,19 @@ fn finalize_policies(
                         nid,
                     );
                 }
-                statements.push(RoutePolicyStatement {
-                    name: Some(term_name),
-                    sequence: None,
+                statements.push(build_junos_policy_statement(
+                    Some(term_name),
+                    term,
                     action,
-                    match_prefix_lists: pls,
-                    match_communities: term.match_communities.clone(),
-                    match_as_path_lists: term.match_as_path_lists.clone(),
-                    set_local_preference: term.set_local_preference,
-                    set_metric: term.set_metric,
-                    set_next_hop: term.set_next_hop,
-                    set_as_path_prepend: term.set_as_path_prepend.clone(),
-                    set_communities: term.set_communities.clone(),
-                    add_communities: term.add_communities.clone(),
-                    delete_communities: term.delete_communities.clone(),
-                    set_origin: term.set_origin,
-                    set_tag: term.set_tag,
-                    continue_seq: term.continue_seq,
-                    call_policy: term.call_policy.clone(),
-                    ..RoutePolicyStatement::new(action)
-                });
+                    continue_seq,
+                    fallthrough,
+                    pls,
+                    &model.community_lists,
+                ));
                 continue;
             }
 
-            let Some(action) = term.action else {
+            let Some((action, continue_seq, fallthrough)) = resolve_junos_term_control(term) else {
                 continue;
             };
             for &nid in &term.node_ids {
@@ -4555,26 +5172,15 @@ fn finalize_policies(
                     nid,
                 );
             }
-            statements.push(RoutePolicyStatement {
-                name: Some(term_name),
-                sequence: None,
+            statements.push(build_junos_policy_statement(
+                Some(term_name),
+                term,
                 action,
-                match_prefix_lists: term.match_prefix_lists.clone(),
-                match_communities: term.match_communities.clone(),
-                match_as_path_lists: term.match_as_path_lists.clone(),
-                set_local_preference: term.set_local_preference,
-                set_metric: term.set_metric,
-                set_next_hop: term.set_next_hop,
-                set_as_path_prepend: term.set_as_path_prepend.clone(),
-                set_communities: term.set_communities.clone(),
-                add_communities: term.add_communities.clone(),
-                delete_communities: term.delete_communities.clone(),
-                set_origin: term.set_origin,
-                set_tag: term.set_tag,
-                continue_seq: term.continue_seq,
-                call_policy: term.call_policy.clone(),
-                ..RoutePolicyStatement::new(action)
-            });
+                continue_seq,
+                fallthrough,
+                term.match_prefix_lists.clone(),
+                &model.community_lists,
+            ));
         }
         if !statements.is_empty() {
             model
@@ -4595,6 +5201,8 @@ fn finalize_policies(
 fn finalize_routing_protocols(
     router_id: Option<(Ipv4Addr, NodeId)>,
     autonomous_system: Option<(u32, NodeId)>,
+    as_loops: Option<(u8, NodeId)>,
+    bgp_loops: Option<u8>,
     confederation_id: Option<(u32, NodeId)>,
     confederation_peers: Vec<(u32, NodeId)>,
     resolution_import_policy: Option<(String, NodeId)>,
@@ -4629,6 +5237,10 @@ fn finalize_routing_protocols(
         if let Some((_, nid)) = autonomous_system {
             consumed.mark(nid);
         }
+        if let Some((_, nid)) = as_loops {
+            consumed.mark(nid);
+        }
+        let global_loops = bgp_loops.or_else(|| as_loops.map(|(l, _)| l));
         let mut bgp = BgpProcess::new(local_as);
         // Junos always applies deterministic-med and active main-RIB export semantics by default (#10535, #7611).
         bgp.deterministic_med = true;
@@ -4653,7 +5265,10 @@ fn finalize_routing_protocols(
         }
         bgp.dynamic_peer_ranges = bgp_dynamic_ranges;
         bgp.multipath_relax = bgp_multipath_relax;
-        for (group_name, group) in bgp_groups {
+        for (group_name, mut group) in bgp_groups {
+            if group.loops.is_none() {
+                group.loops = global_loops;
+            }
             merge_bgp_group_into_process(&group_name, group, &mut bgp);
         }
         model.bgp_processes.push(bgp);
@@ -4717,6 +5332,12 @@ fn apply_junos_group_advanced(nbr: &mut BgpNeighbor, group: &JunosBgpGroup, grou
     if nbr.local_as.is_none() {
         nbr.local_as = group.local_as;
     }
+    if nbr.allowas_in.is_none()
+        && let Some(loops) = group.loops
+    {
+        nbr.allowas_in = Some(loops.saturating_sub(1));
+    }
+    nbr.extended_nexthop |= group.extended_nexthop;
     nbr.remove_private_as |= group.remove_private_as;
     nbr.advertise_peer_as |= group.advertise_peer_as;
     nbr.suppress_peer_as_on_export = !nbr.advertise_peer_as;
@@ -4777,8 +5398,43 @@ fn emit_routing_options_globals(tree: &mut Tree, model: &NeutralConfig) -> Resul
             )?;
         }
     }
+    for bgp in model.bgp_processes.iter().filter(|p| p.vrf == DEFAULT_VRF) {
+        emit_junos_bgp_aggregates(tree, "set routing-options", &bgp.aggregates)?;
+    }
     emit_junos_rib_groups_local(tree, model)?;
     crate::aaa_snmp_codecs::emit_junos_aaa_snmp(tree, model)?;
+    Ok(())
+}
+
+fn emit_junos_bgp_aggregates(
+    tree: &mut Tree,
+    ro_prefix: &str,
+    aggregates: &[BgpAggregate],
+) -> Result<(), RenderError> {
+    for agg in aggregates {
+        let base = format!("{ro_prefix} aggregate route {}", agg.prefix);
+        let mut emitted = false;
+        if agg.summary_only {
+            tree.add_child(tree.root, &format!("{base} discard"), false, false)?;
+            emitted = true;
+        }
+        if let Some(aggr) = agg.aggregator {
+            tree.add_child(
+                tree.root,
+                &format!("{base} as-path aggregator {} {}", aggr.asn, aggr.router_id),
+                false,
+                false,
+            )?;
+            emitted = true;
+        }
+        if let Some(pol) = &agg.attribute_policy {
+            tree.add_child(tree.root, &format!("{base} policy {pol}"), false, false)?;
+            emitted = true;
+        }
+        if !emitted {
+            tree.add_child(tree.root, &base, false, false)?;
+        }
+    }
     Ok(())
 }
 
@@ -4825,6 +5481,35 @@ fn emit_policy_options(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
             )?;
         }
     }
+    for cond in model.route_conditions.values() {
+        tree.add_child(
+            tree.root,
+            &format!(
+                "set policy-options condition {} if-route-exists address {}",
+                cond.name, cond.prefix
+            ),
+            false,
+            false,
+        )?;
+        if cond.vrf != DEFAULT_VRF {
+            let tbl = if is_junos_non_default_rib_name(&cond.vrf) {
+                cond.vrf.clone()
+            } else if cond.prefix.is_ipv6() {
+                format!("{}.inet6.0", cond.vrf)
+            } else {
+                format!("{}.inet.0", cond.vrf)
+            };
+            tree.add_child(
+                tree.root,
+                &format!(
+                    "set policy-options condition {} if-route-exists table {tbl}",
+                    cond.name
+                ),
+                false,
+                false,
+            )?;
+        }
+    }
     for pol in model.route_policies.values() {
         emit_policy_statement(tree, pol)?;
     }
@@ -4836,16 +5521,21 @@ fn emit_policy_statement(tree: &mut Tree, pol: &RoutePolicy) -> Result<(), Rende
         if stmt.name.as_deref().is_some_and(|n| n.contains("__rf_")) {
             continue;
         }
-        let term = term_name_for_line(stmt.name.as_deref(), stmt.sequence, idx);
-        let base = format!(
-            "set policy-options policy-statement {} term {term}",
-            pol.name
-        );
+        let base = if stmt.name.as_deref() == Some("__policy_default__") {
+            format!("set policy-options policy-statement {}", pol.name)
+        } else {
+            let term = term_name_for_line(stmt.name.as_deref(), stmt.sequence, idx);
+            format!(
+                "set policy-options policy-statement {} term {term}",
+                pol.name
+            )
+        };
         emit_policy_statement_term(tree, &base, stmt)?;
     }
     Ok(())
 }
 
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn emit_policy_statement_term(
     tree: &mut Tree,
     base: &str,
@@ -4878,6 +5568,36 @@ fn emit_policy_statement_term(
             false,
         )?;
     }
+    for cond in &stmt.match_conditions {
+        tree.add_child(
+            tree.root,
+            &format!("{base} from condition {cond}"),
+            false,
+            false,
+        )?;
+    }
+    for inst in &stmt.match_instances {
+        tree.add_child(
+            tree.root,
+            &format!("{base} from instance {inst}"),
+            false,
+            false,
+        )?;
+    }
+    for proto in &stmt.match_protocols {
+        tree.add_child(
+            tree.root,
+            &format!("{base} from protocol {proto}"),
+            false,
+            false,
+        )?;
+    }
+    if let Some(c) = stmt.match_color {
+        tree.add_child(tree.root, &format!("{base} from color {c}"), false, false)?;
+    }
+    if let Some(c2) = stmt.match_color2 {
+        tree.add_child(tree.root, &format!("{base} from color2 {c2}"), false, false)?;
+    }
     if let Some(lp) = stmt.set_local_preference {
         tree.add_child(
             tree.root,
@@ -4886,7 +5606,23 @@ fn emit_policy_statement_term(
             false,
         )?;
     }
-    if let Some(med) = stmt.set_metric {
+    if stmt.set_metric_multiplier.is_some() || stmt.set_metric_offset.is_some() {
+        let mut expr = format!("{base} then metric expression metric");
+        if let Some(m) = stmt.set_metric_multiplier {
+            let _ = write!(expr, " multiplier {m}");
+        }
+        if let Some(o) = stmt.set_metric_offset {
+            let _ = write!(expr, " offset {o}");
+        }
+        tree.add_child(tree.root, &expr, false, false)?;
+    } else if let Some(op) = stmt.set_metric_op {
+        let line = match op {
+            MetricOp::Set(n) => format!("{base} then metric {n}"),
+            MetricOp::Add(n) => format!("{base} then metric add {n}"),
+            MetricOp::Subtract(n) => format!("{base} then metric subtract {n}"),
+        };
+        tree.add_child(tree.root, &line, false, false)?;
+    } else if let Some(med) = stmt.set_metric {
         tree.add_child(
             tree.root,
             &format!("{base} then metric {med}"),
@@ -4894,7 +5630,14 @@ fn emit_policy_statement_term(
             false,
         )?;
     }
-    if let Some(nh) = stmt.set_next_hop {
+    if stmt.set_next_hop_self {
+        tree.add_child(
+            tree.root,
+            &format!("{base} then next-hop self"),
+            false,
+            false,
+        )?;
+    } else if let Some(nh) = stmt.set_next_hop {
         tree.add_child(
             tree.root,
             &format!("{base} then next-hop {nh}"),
@@ -4916,10 +5659,27 @@ fn emit_policy_statement_term(
             false,
         )?;
     }
-    for comm in &stmt.set_communities {
+    if stmt.clear_communities && stmt.set_communities.is_empty() {
         tree.add_child(
             tree.root,
-            &format!("{base} then community set {comm}"),
+            &format!("{base} then community delete *"),
+            false,
+            false,
+        )?;
+    }
+    for (idx, comm) in stmt.set_communities.iter().enumerate() {
+        let verb = if idx == 0 { "set" } else { "add" };
+        tree.add_child(
+            tree.root,
+            &format!("{base} then community {verb} {comm}"),
+            false,
+            false,
+        )?;
+    }
+    for comm in &stmt.delete_communities {
+        tree.add_child(
+            tree.root,
+            &format!("{base} then community delete {comm}"),
             false,
             false,
         )?;
@@ -4940,14 +5700,6 @@ fn emit_policy_statement_term_tail(
     base: &str,
     stmt: &RoutePolicyStatement,
 ) -> Result<(), RenderError> {
-    for comm in &stmt.delete_communities {
-        tree.add_child(
-            tree.root,
-            &format!("{base} then community delete {comm}"),
-            false,
-            false,
-        )?;
-    }
     if let Some(origin) = stmt.set_origin {
         let origin_s = match origin {
             BgpOrigin::Igp => "igp",
@@ -4964,6 +5716,35 @@ fn emit_policy_statement_term_tail(
     if let Some(tag) = stmt.set_tag {
         tree.add_child(tree.root, &format!("{base} then tag {tag}"), false, false)?;
     }
+    if let Some(c) = stmt.set_color {
+        tree.add_child(tree.root, &format!("{base} then color {c}"), false, false)?;
+    }
+    if let Some(c2) = stmt.set_color2 {
+        tree.add_child(tree.root, &format!("{base} then color2 {c2}"), false, false)?;
+    }
+    if let Some(def_act) = stmt.set_default_action {
+        let act_s = match def_act {
+            RoutePolicyAction::Permit => "accept",
+            RoutePolicyAction::Deny => "reject",
+        };
+        tree.add_child(
+            tree.root,
+            &format!("{base} then default-action {act_s}"),
+            false,
+            false,
+        )?;
+    }
+    for callee in &stmt.match_policies {
+        let rendered_callee = callee
+            .strip_prefix('!')
+            .map_or_else(|| callee.clone(), |inner| format!("( ! {} )", inner.trim()));
+        tree.add_child(
+            tree.root,
+            &format!("{base} from policy {rendered_callee}"),
+            false,
+            false,
+        )?;
+    }
     if let Some(callee) = &stmt.call_policy {
         let rendered_callee = callee
             .strip_prefix('!')
@@ -4977,7 +5758,7 @@ fn emit_policy_statement_term_tail(
     }
     if stmt.continue_seq.is_some() {
         tree.add_child(tree.root, &format!("{base} then next term"), false, false)?;
-    } else {
+    } else if !stmt.fallthrough {
         let act = match stmt.action {
             RoutePolicyAction::Permit => "accept",
             RoutePolicyAction::Deny => "reject",
@@ -5164,6 +5945,22 @@ fn emit_junos_bgp_neighbor_policies(
     }
     if let Some(las) = nbr.local_as {
         tree.add_child(tree.root, &format!("{base} local-as {las}"), false, false)?;
+    }
+    if let Some(allow) = nbr.allowas_in {
+        tree.add_child(
+            tree.root,
+            &format!("{base} loops {}", allow.saturating_add(1)),
+            false,
+            false,
+        )?;
+    }
+    if nbr.extended_nexthop {
+        tree.add_child(
+            tree.root,
+            &format!("{base} family inet unicast extended-nexthop"),
+            false,
+            false,
+        )?;
     }
     if nbr.remove_private_as {
         tree.add_child(tree.root, &format!("{base} remove-private"), false, false)?;
@@ -6801,12 +7598,22 @@ fn lower_junos_ospf3_realm_tokens(
 fn finalize_aggregate_routes(
     aggregates: &BTreeMap<(String, IpPrefix), JunosAggregateBuilder>,
     model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
 ) {
     for ((vrf_name, prefix), agg) in aggregates {
         if let Some(bgp) = model.bgp_processes.iter_mut().find(|p| p.vrf == *vrf_name) {
+            for &nid in &agg.node_ids {
+                consumed.mark(nid);
+            }
+            let aggregator = agg
+                .aggregator_asn
+                .zip(agg.aggregator_ip)
+                .map(|(asn, router_id)| BgpAggregator { asn, router_id });
             let entry = BgpAggregate {
                 prefix: *prefix,
                 summary_only: agg.discard,
+                aggregator,
+                attribute_policy: agg.policy.clone(),
             };
             if !bgp.aggregates.contains(&entry) {
                 bgp.aggregates.push(entry);

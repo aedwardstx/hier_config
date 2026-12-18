@@ -89,6 +89,7 @@ const fn structure_kind_str(kind: StructureKind) -> &'static str {
         StructureKind::LbPool => "lb_pool",
         StructureKind::VirtualServer => "virtual_server",
         StructureKind::NacUserRole => "nac_user_role",
+        StructureKind::RouteCondition => "route_condition",
     }
 }
 

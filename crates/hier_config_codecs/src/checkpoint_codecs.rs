@@ -235,6 +235,9 @@ fn parse_gaia_static_route(state: &mut GaiaParseState, toks: &[&str]) {
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
         return;
     }
@@ -254,6 +257,9 @@ fn parse_gaia_static_route(state: &mut GaiaParseState, toks: &[&str]) {
             admin_distance: ad,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
     }
 }

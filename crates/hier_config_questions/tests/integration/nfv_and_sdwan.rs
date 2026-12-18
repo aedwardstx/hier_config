@@ -37,6 +37,9 @@ fn assert_traffic_traverses_nfv_verifies_network_a_to_z_inline_inspection() {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let mut vfw = NeutralConfig::new();

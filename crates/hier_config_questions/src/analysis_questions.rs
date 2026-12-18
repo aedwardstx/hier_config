@@ -1956,7 +1956,7 @@ fn is_symmetric_ecmp_entry(
         };
         let ep = hier_config_topology::NodeInterface::new(node, egress_iface);
         let mut peer_candidates = l3.neighbors(&ep).into_iter().filter(|edge| {
-            edge.ip2.is_ipv6() == dst_ip.is_ipv6()
+            edge.ip2.is_ipv6() == arp_ip.map_or_else(|| dst_ip.is_ipv6(), |nh| nh.is_ipv6())
                 && arp_ip.is_none_or(|nh| {
                     dataplane
                         .snapshot()
@@ -2017,7 +2017,7 @@ fn is_symmetric_ecmp_entry(
             };
             let next_ep = hier_config_topology::NodeInterface::new(&cur_node, next_if);
             let mut peers = l3.neighbors(&next_ep).into_iter().filter(|edge| {
-                edge.ip2.is_ipv6() == dst_ip.is_ipv6()
+                edge.ip2.is_ipv6() == next_nh.map_or_else(|| dst_ip.is_ipv6(), |nh| nh.is_ipv6())
                     && next_nh.is_none_or(|nh| {
                         dataplane
                             .snapshot()
@@ -2090,7 +2090,7 @@ fn resolve_policy_free_ecmp_first_hops(
         };
         let ep = hier_config_topology::NodeInterface::new(node, egress_iface);
         let mut peer_candidates = l3.neighbors(&ep).into_iter().filter(|edge| {
-            edge.ip2.is_ipv6() == is_v6
+            edge.ip2.is_ipv6() == arp_ip.map_or(is_v6, |nh| nh.is_ipv6())
                 && arp_ip.is_none_or(|nh| {
                     dataplane
                         .snapshot()
@@ -2169,7 +2169,7 @@ fn ecmp_reconvergence_node(
             };
             let next_ep = hier_config_topology::NodeInterface::new(&cur_node, next_if);
             let mut peers = l3.neighbors(&next_ep).into_iter().filter(|edge| {
-                edge.ip2.is_ipv6() == dst_ip.is_ipv6()
+                edge.ip2.is_ipv6() == next_nh.map_or_else(|| dst_ip.is_ipv6(), |nh| nh.is_ipv6())
                     && next_nh.is_none_or(|nh| {
                         dataplane
                             .snapshot()
@@ -3723,6 +3723,13 @@ fn bgp_route_to_policy_context(route: &BgpRoute) -> RoutePolicyContext {
         next_hop: Some(route.next_hop),
         origin: Some(route.origin),
         tag: route.tag,
+        color: route.color,
+        color2: route.color2,
+        satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
+        source_vrf: None,
+        next_hop_self: false,
+        protocol: Some("bgp"),
+        weight: Some(route.weight),
     }
 }
 
@@ -4298,6 +4305,9 @@ mod tests {
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
     }
 
@@ -4335,6 +4345,9 @@ mod tests {
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
         snap = snap.with_device("spine", NeutralDeviceConfig::from_model(spine));
 

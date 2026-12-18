@@ -1447,6 +1447,9 @@ mod tests {
                 admin_distance: None,
                 tag: None,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
 
             let mut l3_vni = VxlanVniConfig::l3(10001, "tenant");

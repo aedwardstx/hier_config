@@ -34,8 +34,8 @@ use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::routing::{
     AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpConditionalAdvertisement,
     BgpConditionalInjection, BgpDynamicPeerRange, BgpNeighbor, BgpOrigin, BgpPeerGroup, BgpProcess,
-    CommunityList, CommunityListEntry, OspfArea, OspfNetwork, OspfProcess, TrackKind, TrackObject,
-    parse_ospf_area,
+    CommunityList, CommunityListEntry, MetricOp, OspfArea, OspfNetwork, OspfProcess, TrackKind,
+    TrackObject, parse_ospf_area,
 };
 use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
@@ -1364,6 +1364,9 @@ fn parse_ipv4_static_route(text: &str) -> Option<StaticRoute> {
         admin_distance,
         tag,
         track_id,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     })
 }
 
@@ -1417,6 +1420,9 @@ fn parse_ipv6_static_route(text: &str) -> Option<StaticRoute> {
         admin_distance,
         tag,
         track_id,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     })
 }
 
@@ -2630,6 +2636,97 @@ fn lower_prefix_list_line(text: &str, model: &mut NeutralConfig) -> bool {
     true
 }
 
+pub(crate) fn parse_cisco_extcomm_literals(tokens: &[&str]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut current_kind: Option<&str> = None;
+    for &tok in tokens {
+        if tok.eq_ignore_ascii_case("rt") {
+            current_kind = Some("rt");
+        } else if tok.eq_ignore_ascii_case("soo") {
+            current_kind = Some("soo");
+        } else {
+            let kind = current_kind?;
+            out.push(format!("{kind}:{tok}"));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+pub(crate) fn format_cisco_extcomm_literals(comms: &[&str]) -> String {
+    comms
+        .iter()
+        .map(|c| {
+            if let Some(v) = c.strip_prefix("rt:") {
+                format!("rt {v}")
+            } else if let Some(v) = c.strip_prefix("soo:") {
+                format!("soo {v}")
+            } else {
+                (*c).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn is_cisco_extcommunity_list(cl: &CommunityList) -> bool {
+    !cl.entries.is_empty()
+        && cl.entries.iter().all(|e| {
+            !e.communities.is_empty()
+                && e.communities.iter().all(|c| {
+                    c.starts_with("rt:") || c.starts_with("soo:") || c.starts_with("extcomm:")
+                })
+        })
+}
+
+fn lower_extcommunity_list_line(text: &str, model: &mut NeutralConfig) -> Option<String> {
+    let rest = text.strip_prefix("ip extcommunity-list ")?;
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let (expanded, name, idx) = match tokens.as_slice() {
+        ["standard", name, ..] => (false, *name, 2),
+        ["expanded" | "regexp", name, ..] => (true, *name, 2),
+        [name, "permit" | "deny", ..] => {
+            let is_exp = name
+                .parse::<u16>()
+                .is_ok_and(|num| (100..=500).contains(&num));
+            (is_exp, *name, 1)
+        }
+        _ => return None,
+    };
+    let action = match tokens.get(idx).copied() {
+        Some("permit") => AclAction::Permit,
+        Some("deny") => AclAction::Deny,
+        _ => return None,
+    };
+    let tail = tokens.get(idx + 1..)?;
+    if tail.is_empty() {
+        return None;
+    }
+    let communities = if expanded {
+        vec![format!("extcomm:{}", tail.join(" "))]
+    } else {
+        parse_cisco_extcomm_literals(tail)?
+    };
+    model
+        .defined_structures
+        .insert(StructureId::new(StructureKind::CommunityList, name));
+    let cl = model
+        .community_lists
+        .entry(name.to_string())
+        .or_insert_with(|| CommunityList {
+            name: name.to_string(),
+            expanded,
+            entries: Vec::new(),
+        });
+    if expanded {
+        cl.expanded = true;
+    }
+    cl.entries.push(CommunityListEntry {
+        action,
+        communities,
+    });
+    Some(name.to_string())
+}
+
 fn lower_community_list_line(text: &str, model: &mut NeutralConfig) -> bool {
     let Some(rest) = text.strip_prefix("ip community-list ") else {
         return false;
@@ -2794,10 +2891,23 @@ fn lower_route_map_child(
             }
             return true;
         }
-    } else if let Some(cl) = child.strip_prefix("match community ") {
-        let cl_name = cl.trim();
-        if !cl_name.is_empty() && !cl_name.contains(char::is_whitespace) {
-            stmt.match_communities.push(cl_name.to_string());
+    } else if let Some(cl) = child
+        .strip_prefix("match community ")
+        .or_else(|| child.strip_prefix("match extcommunity "))
+    {
+        let names: Vec<&str> = cl
+            .split_whitespace()
+            .filter(|t| *t != "exact-match")
+            .collect();
+        if !names.is_empty() {
+            for cl_name in names {
+                stmt.match_communities.push(cl_name.to_string());
+                refs.push(StructureRef {
+                    target: StructureId::new(StructureKind::CommunityList, cl_name),
+                    context: format!("route-map {rm_name} match_community"),
+                    line_text: Some(child.to_string()),
+                });
+            }
             return true;
         }
     } else if let Some(ap) = child.strip_prefix("match as-path ") {
@@ -2806,16 +2916,34 @@ fn lower_route_map_child(
             stmt.match_as_path_lists.push(ap_name.to_string());
             return true;
         }
+    } else if let Some(w_s) = child.strip_prefix("set weight ")
+        && let Ok(w) = w_s.trim().parse::<u32>()
+    {
+        stmt.set_weight = Some(w);
+        return true;
     } else if let Some(lp_s) = child.strip_prefix("set local-preference ")
         && let Ok(lp) = lp_s.trim().parse::<u32>()
     {
         stmt.set_local_preference = Some(lp);
         return true;
-    } else if let Some(med_s) = child.strip_prefix("set metric ")
-        && let Ok(med) = med_s.trim().parse::<u32>()
-    {
-        stmt.set_metric = Some(med);
-        return true;
+    } else if let Some(med_s) = child.strip_prefix("set metric ") {
+        let trimmed_med = med_s.trim();
+        if let Some(plus) = trimmed_med.strip_prefix('+')
+            && let Ok(delta) = plus.parse::<u32>()
+        {
+            stmt.set_metric_op = Some(MetricOp::Add(delta));
+            return true;
+        }
+        if let Some(minus) = trimmed_med.strip_prefix('-')
+            && let Ok(delta) = minus.parse::<u32>()
+        {
+            stmt.set_metric_op = Some(MetricOp::Subtract(delta));
+            return true;
+        }
+        if let Ok(med) = trimmed_med.parse::<u32>() {
+            stmt.set_metric = Some(med);
+            return true;
+        }
     } else if let Some(nh_s) = child.strip_prefix("set ip next-hop ")
         && let Ok(nh) = nh_s.trim().parse::<IpAddr>()
     {
@@ -2830,6 +2958,21 @@ fn lower_route_map_child(
             && !list.is_empty()
         {
             stmt.set_as_path_prepend = list;
+            return true;
+        }
+    } else if let Some(rest) = child.strip_prefix("set extcommunity ") {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        let (additive, body) = if tokens.last() == Some(&"additive") && tokens.len() >= 2 {
+            (true, &tokens[..tokens.len() - 1])
+        } else {
+            (false, tokens.as_slice())
+        };
+        if let Some(parsed) = parse_cisco_extcomm_literals(body) {
+            if additive {
+                stmt.add_communities.extend(parsed);
+            } else {
+                stmt.set_communities.extend(parsed);
+            }
             return true;
         }
     } else if let Some(rest) = child.strip_prefix("set community ") {
@@ -3364,33 +3507,54 @@ fn lower_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<StructureR
     if let Some(rest) = child.strip_prefix("network ") {
         let tokens: Vec<&str> = rest.split_whitespace().collect();
         match tokens.as_slice() {
-            [ip_s, "mask", mask_s] => {
+            [ip_s, "mask", mask_s] | [ip_s, "mask", mask_s, "route-map", _] => {
                 if let (Ok(ip), Ok(mask)) = (ip_s.parse::<Ipv4Addr>(), mask_s.parse::<Ipv4Addr>())
                     && let Some(len) = mask_to_prefix_len(mask)
                     && let Ok(prefix) = Ipv4Prefix::new(ip, len)
                 {
-                    proc.networks.push(IpPrefix::V4(prefix.canonical()));
+                    let canon = IpPrefix::V4(prefix.canonical());
+                    proc.networks.push(canon);
+                    if let [_, "mask", _, "route-map", rm] = tokens.as_slice() {
+                        proc.network_policies.insert(canon, (*rm).to_string());
+                        refs.push(StructureRef {
+                            target: StructureId::new(StructureKind::RoutePolicy, *rm),
+                            context: format!("router bgp {} network route-map", proc.local_as),
+                            line_text: Some(child.to_string()),
+                        });
+                    }
                     return true;
                 }
             }
-            [cidr] => {
-                if let Ok(prefix) = cidr.parse::<IpPrefix>() {
-                    proc.networks.push(prefix);
-                    return true;
-                }
-                if let Ok(ip) = cidr.parse::<Ipv4Addr>() {
-                    let first = ip.octets()[0];
-                    let len = if first < 128 {
-                        8
-                    } else if first < 192 {
-                        16
-                    } else {
-                        24
-                    };
-                    if let Ok(prefix) = Ipv4Prefix::new(ip, len) {
-                        proc.networks.push(IpPrefix::V4(prefix.canonical()));
-                        return true;
+            [cidr] | [cidr, "route-map", _] => {
+                let parsed_pfx = cidr
+                    .parse::<IpPrefix>()
+                    .ok()
+                    .map(IpPrefix::canonical)
+                    .or_else(|| {
+                        let ip = cidr.parse::<Ipv4Addr>().ok()?;
+                        let first = ip.octets()[0];
+                        let len = if first < 128 {
+                            8
+                        } else if first < 192 {
+                            16
+                        } else {
+                            24
+                        };
+                        Ipv4Prefix::new(ip, len)
+                            .ok()
+                            .map(|p| IpPrefix::V4(p.canonical()))
+                    });
+                if let Some(canon) = parsed_pfx {
+                    proc.networks.push(canon);
+                    if let [_, "route-map", rm] = tokens.as_slice() {
+                        proc.network_policies.insert(canon, (*rm).to_string());
+                        refs.push(StructureRef {
+                            target: StructureId::new(StructureKind::RoutePolicy, *rm),
+                            context: format!("router bgp {} network route-map", proc.local_as),
+                            line_text: Some(child.to_string()),
+                        });
                     }
+                    return true;
                 }
             }
             _ => {}
@@ -3404,6 +3568,8 @@ fn lower_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<StructureR
                     proc.aggregates.push(BgpAggregate {
                         prefix,
                         summary_only: false,
+                        aggregator: None,
+                        attribute_policy: None,
                     });
                     return true;
                 }
@@ -3413,6 +3579,8 @@ fn lower_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<StructureR
                     proc.aggregates.push(BgpAggregate {
                         prefix,
                         summary_only: true,
+                        aggregator: None,
+                        attribute_policy: None,
                     });
                     return true;
                 }
@@ -3425,6 +3593,8 @@ fn lower_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<StructureR
                     proc.aggregates.push(BgpAggregate {
                         prefix: IpPrefix::V4(prefix.canonical()),
                         summary_only: tokens.len() == 3,
+                        aggregator: None,
+                        attribute_policy: None,
                     });
                     return true;
                 }
@@ -3566,6 +3736,21 @@ fn lower_bgp_redistribute(rest: &str, proc: &mut BgpProcess, refs: &mut Vec<Stru
                     target: StructureId::new(StructureKind::RoutePolicy, rm),
                     context: format!("router bgp {} redistribute rip", proc.local_as),
                     line_text: Some(format!("redistribute rip route-map {rm}")),
+                });
+            }
+            true
+        }
+        ["eigrp", asn_s, tail @ ..] if asn_s.parse::<u32>().is_ok() => {
+            let Ok(rm) = extract_route_map_from_tail(tail) else {
+                return false;
+            };
+            proc.redistribute_eigrp = true;
+            if let Some(rm) = rm {
+                proc.redistribute_eigrp_policy = Some(rm.to_string());
+                refs.push(StructureRef {
+                    target: StructureId::new(StructureKind::RoutePolicy, rm),
+                    context: format!("router bgp {} redistribute eigrp", proc.local_as),
+                    line_text: Some(format!("redistribute eigrp {asn_s} route-map {rm}")),
                 });
             }
             true
@@ -4071,6 +4256,10 @@ fn apply_bgp_peer_group_tokens(
             pg.enabled = false;
             true
         }
+        ["capability", "extended-nexthop"] | ["extended-nexthop"] => {
+            pg.extended_nexthop = true;
+            true
+        }
         ["activate"] => true,
         _ => false,
     }
@@ -4278,6 +4467,10 @@ fn apply_bgp_neighbor_tokens(
             nbr.activated = Some(true);
             true
         }
+        ["capability", "extended-nexthop"] | ["extended-nexthop"] => {
+            nbr.extended_nexthop = true;
+            true
+        }
         ["shutdown"] => {
             nbr.enabled = false;
             true
@@ -4475,6 +4668,12 @@ fn lower_top_routing_and_secrets(
                 }
             }
         }
+    } else if text.starts_with("ip extcommunity-list ") {
+        if let Some(name) = lower_extcommunity_list_line(text, model) {
+            consumed.mark(top_id);
+            consumed
+                .record_definition(StructureId::new(StructureKind::CommunityList, name), top_id);
+        }
     } else if text.starts_with("ip community-list ") {
         if lower_community_list_line(text, model) {
             consumed.mark(top_id);
@@ -4569,17 +4768,33 @@ fn emit_prefix_lists(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
 
 fn emit_community_lists(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     for cl in model.community_lists.values() {
+        let is_ext = is_cisco_extcommunity_list(cl);
         let kind = if cl.expanded { "expanded" } else { "standard" };
         for entry in &cl.entries {
             let act = match entry.action {
                 AclAction::Permit => "permit",
                 AclAction::Deny => "deny",
             };
-            let line = format!(
-                "ip community-list {kind} {} {act} {}",
-                cl.name,
-                entry.communities.join(" ")
-            );
+            let line = if is_ext {
+                let body = if cl.expanded {
+                    entry
+                        .communities
+                        .iter()
+                        .map(|c| c.strip_prefix("extcomm:").unwrap_or(c.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else {
+                    let refs: Vec<&str> = entry.communities.iter().map(String::as_str).collect();
+                    format_cisco_extcomm_literals(&refs)
+                };
+                format!("ip extcommunity-list {kind} {} {act} {body}", cl.name)
+            } else {
+                format!(
+                    "ip community-list {kind} {} {act} {}",
+                    cl.name,
+                    entry.communities.join(" ")
+                )
+            };
             tree.add_child(tree.root, &line, true, true)?;
         }
     }
@@ -4600,7 +4815,7 @@ fn emit_as_path_lists(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rend
     Ok(())
 }
 
-#[allow(clippy::cognitive_complexity)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn emit_route_policies(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     for policy in model.route_policies.values() {
         for (idx, stmt) in policy.statements.iter().enumerate() {
@@ -4631,15 +4846,34 @@ fn emit_route_policies(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
                 tree.add_child(rm_id, &format!("match ip address {acl}"), true, true)?;
             }
             for cl in &stmt.match_communities {
-                tree.add_child(rm_id, &format!("match community {cl}"), true, true)?;
+                let kw = if model
+                    .community_lists
+                    .get(cl)
+                    .is_some_and(is_cisco_extcommunity_list)
+                {
+                    "extcommunity"
+                } else {
+                    "community"
+                };
+                tree.add_child(rm_id, &format!("match {kw} {cl}"), true, true)?;
             }
             for ap in &stmt.match_as_path_lists {
                 tree.add_child(rm_id, &format!("match as-path {ap}"), true, true)?;
             }
+            if let Some(w) = stmt.set_weight {
+                tree.add_child(rm_id, &format!("set weight {w}"), true, true)?;
+            }
             if let Some(lp) = stmt.set_local_preference {
                 tree.add_child(rm_id, &format!("set local-preference {lp}"), true, true)?;
             }
-            if let Some(med) = stmt.set_metric {
+            if let Some(op) = stmt.set_metric_op {
+                let line = match op {
+                    MetricOp::Set(n) => format!("set metric {n}"),
+                    MetricOp::Add(n) => format!("set metric +{n}"),
+                    MetricOp::Subtract(n) => format!("set metric -{n}"),
+                };
+                tree.add_child(rm_id, &line, true, true)?;
+            } else if let Some(med) = stmt.set_metric {
                 tree.add_child(rm_id, &format!("set metric {med}"), true, true)?;
             }
             if let Some(nh) = stmt.set_next_hop {
@@ -4655,20 +4889,53 @@ fn emit_route_policies(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
                 tree.add_child(rm_id, &format!("set as-path prepend {asns}"), true, true)?;
             }
             if !stmt.set_communities.is_empty() {
-                tree.add_child(
-                    rm_id,
-                    &format!("set community {}", stmt.set_communities.join(" ")),
-                    true,
-                    true,
-                )?;
+                let (ext, std_c): (Vec<&str>, Vec<&str>) = stmt
+                    .set_communities
+                    .iter()
+                    .map(String::as_str)
+                    .partition(|c| c.starts_with("rt:") || c.starts_with("soo:"));
+                if !std_c.is_empty() {
+                    tree.add_child(
+                        rm_id,
+                        &format!("set community {}", std_c.join(" ")),
+                        true,
+                        true,
+                    )?;
+                }
+                if !ext.is_empty() {
+                    tree.add_child(
+                        rm_id,
+                        &format!("set extcommunity {}", format_cisco_extcomm_literals(&ext)),
+                        true,
+                        true,
+                    )?;
+                }
             }
             if !stmt.add_communities.is_empty() {
-                tree.add_child(
-                    rm_id,
-                    &format!("set community {} additive", stmt.add_communities.join(" ")),
-                    true,
-                    true,
-                )?;
+                let (ext, std_c): (Vec<&str>, Vec<&str>) = stmt
+                    .add_communities
+                    .iter()
+                    .map(String::as_str)
+                    .partition(|c| c.starts_with("rt:") || c.starts_with("soo:"));
+                if !std_c.is_empty() {
+                    tree.add_child(
+                        rm_id,
+                        &format!("set community {} additive", std_c.join(" ")),
+                        true,
+                        true,
+                    )?;
+                }
+                if !ext.is_empty() {
+                    tree.add_child(
+                        rm_id,
+                        &format!(
+                            "set extcommunity {} additive",
+                            format_cisco_extcomm_literals(&ext)
+                        ),
+                        true,
+                        true,
+                    )?;
+                }
             }
             for del in &stmt.delete_communities {
                 tree.add_child(rm_id, &format!("set comm-list {del} delete"), true, true)?;
@@ -4792,7 +5059,13 @@ fn emit_bgp_processes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rend
                     true,
                 )?
             };
-            emit_bgp_process_body(tree, parent_id, proc, default_ospf_id)?;
+            let default_eigrp_asn = model
+                .eigrp_processes
+                .iter()
+                .find(|p| p.vrf == proc.vrf)
+                .or_else(|| model.eigrp_processes.first())
+                .map_or(1, |p| p.asn);
+            emit_bgp_process_body(tree, parent_id, proc, default_ospf_id, default_eigrp_asn)?;
         }
     }
     Ok(())
@@ -4916,6 +5189,7 @@ fn emit_bgp_process_body(
     parent_id: NodeId,
     proc: &BgpProcess,
     default_ospf_id: &str,
+    default_eigrp_asn: u32,
 ) -> Result<(), RenderError> {
     emit_bgp_process_knobs(tree, parent_id, proc)?;
     for pg in proc.peer_groups.values() {
@@ -4929,12 +5203,16 @@ fn emit_bgp_process_body(
         emit_bgp_neighbor(tree, parent_id, nbr, pg)?;
     }
     for prefix in &proc.networks {
+        let rm_suffix = proc
+            .network_policies
+            .get(prefix)
+            .map_or_else(String::new, |rm| format!(" route-map {rm}"));
         let line = match prefix {
             IpPrefix::V4(v4) => {
                 let c = v4.canonical();
-                format!("network {} mask {}", c.addr(), c.mask())
+                format!("network {} mask {}{rm_suffix}", c.addr(), c.mask())
             }
-            IpPrefix::V6(v6) => format!("network {v6}"),
+            IpPrefix::V6(v6) => format!("network {v6}{rm_suffix}"),
         };
         tree.add_child(parent_id, &line, true, true)?;
     }
@@ -4964,7 +5242,7 @@ fn emit_bgp_process_body(
     if let Some(mp) = proc.maximum_paths_eibgp {
         tree.add_child(parent_id, &format!("maximum-paths eibgp {mp}"), true, true)?;
     }
-    emit_bgp_redistributions(tree, parent_id, proc, default_ospf_id)?;
+    emit_bgp_redistributions(tree, parent_id, proc, default_ospf_id, default_eigrp_asn)?;
     crate::ipv6_routing_codecs::emit_ios_eos_bgp_ipv6_af(tree, parent_id, proc, true, true)
 }
 
@@ -4973,6 +5251,7 @@ fn emit_bgp_redistributions(
     parent_id: NodeId,
     proc: &BgpProcess,
     default_ospf_id: &str,
+    default_eigrp_asn: u32,
 ) -> Result<(), RenderError> {
     if proc.redistribute_connected {
         let line = proc.redistribute_connected_policy.as_ref().map_or_else(
@@ -4999,6 +5278,13 @@ fn emit_bgp_redistributions(
         let line = proc.redistribute_rip_policy.as_ref().map_or_else(
             || "redistribute rip".to_string(),
             |rm| format!("redistribute rip route-map {rm}"),
+        );
+        tree.add_child(parent_id, &line, true, true)?;
+    }
+    if proc.redistribute_eigrp {
+        let line = proc.redistribute_eigrp_policy.as_ref().map_or_else(
+            || format!("redistribute eigrp {default_eigrp_asn}"),
+            |rm| format!("redistribute eigrp {default_eigrp_asn} route-map {rm}"),
         );
         tree.add_child(parent_id, &line, true, true)?;
     }
@@ -5207,6 +5493,14 @@ fn emit_bgp_peer_group(
         tree.add_child(
             parent_id,
             &format!("neighbor {name} distribute-list {dl} out"),
+            true,
+            true,
+        )?;
+    }
+    if pg.extended_nexthop {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {name} capability extended-nexthop"),
             true,
             true,
         )?;
@@ -5471,6 +5765,14 @@ fn emit_bgp_neighbor_flags(
         tree.add_child(
             parent_id,
             &format!("neighbor {ip} distribute-list {dl} out"),
+            true,
+            true,
+        )?;
+    }
+    if nbr.extended_nexthop && !pg.is_some_and(|g| g.extended_nexthop) {
+        tree.add_child(
+            parent_id,
+            &format!("neighbor {ip} capability extended-nexthop"),
             true,
             true,
         )?;

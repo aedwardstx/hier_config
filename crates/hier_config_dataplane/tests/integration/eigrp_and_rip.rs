@@ -302,6 +302,9 @@ fn eigrp_internal_vs_external_admin_distance() {
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
     }
     let mut e2 = EigrpProcess::new(100);

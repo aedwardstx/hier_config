@@ -632,6 +632,9 @@ fn finalize_vyos_state(
                 admin_distance,
                 tag: None,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
             consumed.mark(node_id);
         }

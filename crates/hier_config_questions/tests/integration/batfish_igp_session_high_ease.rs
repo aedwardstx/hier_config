@@ -635,6 +635,9 @@ fn eigrp_redistribute_without_explicit_metric_and_multiple_distinct_asns() {
         admin_distance: Some(1),
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     let mut eigrp1 = EigrpProcess::new(100);
     eigrp1.networks.push(EigrpNetwork::new(v4("10.0.12.0/30")));

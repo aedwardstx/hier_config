@@ -238,6 +238,9 @@ impl BgpV6Route {
             origin_router_id: self.origin_router_id,
             peer_ip: IpAddr::V6(self.peer_ip),
             locally_originated: self.locally_originated,
+            aggregator: None,
+            color: None,
+            color2: None,
         }
     }
 }
@@ -932,7 +935,7 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
                         next_hop: Ipv6Addr::UNSPECIFIED,
                         egress_iface: None,
                         is_ebgp: false,
-                        weight: LOCAL_BGP_WEIGHT,
+                        weight: proc.default_local_weight.unwrap_or(LOCAL_BGP_WEIGHT),
                         local_preference: DEFAULT_BGP_LOCAL_PREFERENCE,
                         as_path: Vec::new(),
                         origin: BgpOrigin::Igp,
@@ -963,7 +966,7 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
                             next_hop: Ipv6Addr::UNSPECIFIED,
                             egress_iface: None,
                             is_ebgp: false,
-                            weight: LOCAL_BGP_WEIGHT,
+                            weight: proc.default_local_weight.unwrap_or(LOCAL_BGP_WEIGHT),
                             local_preference: DEFAULT_BGP_LOCAL_PREFERENCE,
                             as_path: Vec::new(),
                             origin: BgpOrigin::Incomplete,
@@ -1064,6 +1067,13 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
                         next_hop: None,
                         origin: Some(route.origin),
                         tag: route.tag,
+                        color: None,
+                        color2: None,
+                        satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
+                        source_vrf: None,
+                        next_hop_self: false,
+                        protocol: None,
+                        weight: None,
                     };
 
                     if let Some(pol_name) = export_pol_name
@@ -1143,7 +1153,10 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
                         }
                     }
 
-                    let weight = local_nbr.and_then(|n| n.weight).unwrap_or(0);
+                    let weight = ctx
+                        .weight
+                        .or_else(|| local_nbr.and_then(|n| n.weight))
+                        .unwrap_or(0);
                     candidates
                         .entry(local_nv_key.clone())
                         .or_default()
@@ -1303,6 +1316,7 @@ fn compare_bgp_v6_routes(a: &BgpV6Route, b: &BgpV6Route) -> std::cmp::Ordering {
     b.weight
         .cmp(&a.weight)
         .then_with(|| b.local_preference.cmp(&a.local_preference))
+        .then_with(|| b.locally_originated.cmp(&a.locally_originated))
         .then_with(|| a.as_path.len().cmp(&b.as_path.len()))
         .then_with(|| a.origin.cmp(&b.origin))
         .then_with(|| a.med.cmp(&b.med))

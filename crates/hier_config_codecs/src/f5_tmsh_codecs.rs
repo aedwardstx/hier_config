@@ -71,6 +71,9 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
                                 admin_distance: None,
                                 tag: None,
                                 track_id: None,
+                                as_path: Vec::new(),
+                                color: None,
+                                color2: None,
                             });
                         }
                     }
@@ -211,6 +214,8 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
                 proc.aggregates.push(BgpAggregate {
                     prefix: IpPrefix::V4(pfx),
                     summary_only: toks.contains(&"summary-only"),
+                    aggregator: None,
+                    attribute_policy: None,
                 });
             } else if toks[0] == "network"
                 && toks.len() >= 2
@@ -393,6 +398,8 @@ fn parse_f5_imish_bgp_line(
                 proc.aggregates.push(BgpAggregate {
                     prefix: IpPrefix::V4(v4),
                     summary_only: rest.contains(&"summary-only"),
+                    aggregator: None,
+                    attribute_policy: None,
                 });
             }
         }

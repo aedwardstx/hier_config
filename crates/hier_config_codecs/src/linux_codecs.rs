@@ -956,6 +956,9 @@ fn parse_ip_route(
         admin_distance: metric,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     Ok(())
 }

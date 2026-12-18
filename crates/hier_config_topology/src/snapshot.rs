@@ -1633,6 +1633,7 @@ fn merge_hydrated_model(target: &mut NeutralConfig, promoted: NeutralConfig) {
     merge_map(&mut target.community_lists, promoted.community_lists);
     merge_map(&mut target.as_path_lists, promoted.as_path_lists);
     merge_map(&mut target.route_policies, promoted.route_policies);
+    merge_map(&mut target.route_conditions, promoted.route_conditions);
     merge_map(&mut target.nat_pools, promoted.nat_pools);
     merge_map(&mut target.pbr_policies, promoted.pbr_policies);
     merge_map(&mut target.security_zones, promoted.security_zones);

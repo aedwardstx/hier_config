@@ -45,6 +45,9 @@ fn static_ip(vrf: &str, prefix: &str, nh: Ipv4Addr) -> StaticRoute {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     }
 }
 
@@ -634,6 +637,9 @@ fn build_pbr_dataplane() -> Dataplane {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     r_pbr
         .interfaces

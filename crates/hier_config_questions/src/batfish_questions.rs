@@ -1698,6 +1698,9 @@ mod tests {
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
 
         let mut r1_cand = r1_base.clone();
@@ -1708,6 +1711,9 @@ mod tests {
             admin_distance: None,
             tag: Some(42),
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
 
         let base_snap = NetworkSnapshot::new().with_device("r1", make_device(r1_base));

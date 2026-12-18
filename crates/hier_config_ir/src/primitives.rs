@@ -323,6 +323,15 @@ impl IpPrefix {
     pub const fn is_ipv6(self) -> bool {
         matches!(self, Self::V6(_))
     }
+
+    /// Returns this prefix with host bits masked to zero.
+    #[must_use]
+    pub const fn canonical(self) -> Self {
+        match self {
+            Self::V4(p) => Self::V4(p.canonical()),
+            Self::V6(p) => Self::V6(p.canonical()),
+        }
+    }
 }
 
 impl From<Ipv4Prefix> for IpPrefix {

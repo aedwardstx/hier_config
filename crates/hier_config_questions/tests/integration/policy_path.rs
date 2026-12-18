@@ -47,6 +47,9 @@ fn static_route_v4(prefix: Ipv4Prefix, next_hop: Ipv4Addr) -> StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     }
 }
 

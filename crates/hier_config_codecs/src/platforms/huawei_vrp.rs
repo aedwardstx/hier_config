@@ -688,6 +688,9 @@ fn parse_vrp_static_route(rest: &str) -> Option<StaticRoute> {
         admin_distance: ad,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     })
 }
 

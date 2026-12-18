@@ -2467,6 +2467,9 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         admin_distance: Some(5),
         tag: Some(99),
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let r_peer = lower_ios(concat!(
@@ -4797,6 +4800,9 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     let mut rip1 = RipProcess::new();
     rip1.networks.push("10.0.0.0/8".parse().expect("v4"));
@@ -5051,6 +5057,9 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     let mut r2 = NeutralConfig::new();
     r2.interfaces
@@ -5347,6 +5356,9 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     let mut d_r2 = NeutralConfig::new();
     d_r2.hostname = Some("r2".into());
@@ -6000,6 +6012,9 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
         confed_as_path: Box::from([]),
         communities: Box::from([pack_community("65001:100").expect("comm")]),
         ext_communities: Box::from([ext1]),
+        aggregator: None,
+        color: None,
+        color2: None,
     };
     let aid1 = attr_arena.intern(attrs_a.clone());
     assert_eq!(attr_arena.lookup(&attrs_a), Some(aid1));
@@ -6058,6 +6073,9 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
         origin_router_id: Ipv4Addr::new(10, 255, 0, 2),
         peer_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
         locally_originated: false,
+        aggregator: None,
+        color: None,
+        color2: None,
     };
     let bgp_route_b = BgpRoute {
         prefix: ecmp_v4,
@@ -7302,6 +7320,9 @@ fn verify_engine_invariants() {
         confed_as_path: Box::new([]),
         communities: Box::new([]),
         ext_communities: Box::new([]),
+        aggregator: None,
+        color: None,
+        color2: None,
     });
     let mut vpn_table = PackedVpnTable::new();
     let v4_pfx: IpPrefix = "10.1.0.0/24".parse().expect("v4 prefix");
@@ -8034,6 +8055,9 @@ router bgp 65001
             admin_distance: Some(1),
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
     }
     let bulk_snap =
@@ -8082,6 +8106,9 @@ router bgp 65001
             admin_distance: Some(if i % 2 == 0 { 1 } else { 5 }),
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
     }
     let med_snap =

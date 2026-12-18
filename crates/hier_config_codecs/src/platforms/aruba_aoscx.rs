@@ -1067,6 +1067,8 @@ fn lower_aoscx_bgp_leaf(text: &str, bgp: &mut BgpProcess, refs: &mut Vec<Structu
             bgp.aggregates.push(BgpAggregate {
                 prefix: IpPrefix::V4(v4),
                 summary_only,
+                aggregator: None,
+                attribute_policy: None,
             });
             return true;
         }
@@ -1825,6 +1827,9 @@ fn parse_aoscx_static_route(text: &str) -> Option<StaticRoute> {
         admin_distance,
         tag,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     })
 }
 

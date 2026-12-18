@@ -430,6 +430,9 @@ impl BmpFeedIngestor {
                     origin_router_id,
                     peer_ip,
                     locally_originated: attrs.locally_originated,
+                    aggregator: attrs.aggregator,
+                    color: attrs.color,
+                    color2: attrs.color2,
                 },
             );
         }

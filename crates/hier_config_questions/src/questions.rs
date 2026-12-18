@@ -515,6 +515,7 @@ const fn structure_kind_name(kind: StructureKind) -> &'static str {
         StructureKind::LbPool => "lb_pool",
         StructureKind::VirtualServer => "virtual_server",
         StructureKind::NacUserRole => "nac_user_role",
+        StructureKind::RouteCondition => "route_condition",
     }
 }
 
@@ -4849,10 +4850,26 @@ fn collect_route_policy_references(
                 });
             }
             if let Some(sub) = &stmt.call_policy {
+                let sub_name = sub.strip_prefix('!').map_or(sub.as_str(), str::trim);
                 refs.push(hier_config_ir::StructureRef {
-                    target: StructureId::new(StructureKind::RoutePolicy, sub.clone()),
+                    target: StructureId::new(StructureKind::RoutePolicy, sub_name.to_string()),
                     context: format!("route_policy:{policy_name}:call_policy"),
                     line_text: Some(format!("call {sub}")),
+                });
+            }
+            for sub in &stmt.match_policies {
+                let sub_name = sub.strip_prefix('!').map_or(sub.as_str(), str::trim);
+                refs.push(hier_config_ir::StructureRef {
+                    target: StructureId::new(StructureKind::RoutePolicy, sub_name.to_string()),
+                    context: format!("route_policy:{policy_name}:match_policy"),
+                    line_text: Some(format!("from policy {sub}")),
+                });
+            }
+            for cond in &stmt.match_conditions {
+                refs.push(hier_config_ir::StructureRef {
+                    target: StructureId::new(StructureKind::RouteCondition, cond.clone()),
+                    context: format!("route_policy:{policy_name}:match_condition"),
+                    line_text: Some(format!("from condition {cond}")),
                 });
             }
             for iface in &stmt.match_interfaces {
@@ -4937,6 +4954,7 @@ fn is_defined_in_model_tables(model: &hier_config_ir::NeutralConfig, target: &St
         StructureKind::LbPool => model.lb_pools.contains_key(name),
         StructureKind::VirtualServer => model.virtual_servers.contains_key(name),
         StructureKind::NacUserRole => model.nac_user_roles.contains_key(name),
+        StructureKind::RouteCondition => model.route_conditions.contains_key(name),
     }
 }
 
@@ -5215,6 +5233,9 @@ mod tests {
                     admin_distance: None,
                     tag: None,
                     track_id: None,
+                    as_path: Vec::new(),
+                    color: None,
+                    color2: None,
                 });
             }
             snapshot =
@@ -5332,6 +5353,9 @@ mod tests {
                     admin_distance: Some(if r % 2 == 0 { 1 } else { 5 }),
                     tag: (r % 5 == 0).then_some(u32::from(r) + 100),
                     track_id: None,
+                    as_path: Vec::new(),
+                    color: None,
+                    color2: None,
                 });
             }
             snapshot =

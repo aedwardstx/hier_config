@@ -291,6 +291,9 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         admin_distance: Some(10),
         tag: None,
         track_id: Some(1),
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     r_left.model.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
@@ -301,6 +304,9 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         admin_distance: Some(20),
         tag: None,
         track_id: Some(2),
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let allow_trust_to_untrust = Arc::new(
@@ -356,6 +362,9 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         admin_distance: Some(10),
         tag: None,
         track_id: Some(1),
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     fw_a.model.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
@@ -366,6 +375,9 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         admin_distance: Some(10),
         tag: None,
         track_id: Some(1),
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let mut fw_b = make_dev("fw-b");
@@ -406,6 +418,9 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         admin_distance: Some(10),
         tag: None,
         track_id: Some(1),
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     fw_b.model.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
@@ -416,6 +431,9 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         admin_distance: Some(10),
         tag: None,
         track_id: Some(1),
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let mut r_right = make_dev("r-right");
@@ -452,6 +470,9 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         admin_distance: Some(10),
         tag: None,
         track_id: Some(1),
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     r_right.model.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
@@ -462,6 +483,9 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         admin_distance: Some(20),
         tag: None,
         track_id: Some(2),
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let host_a = HostEndpoint::new("host-a", "eth0")
@@ -590,6 +614,9 @@ fn post_failover_capacity_violation_detects_10g_to_100m_backup_failover() {
         admin_distance: Some(10),
         tag: None,
         track_id: Some(1),
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     r1.model.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
@@ -600,6 +627,9 @@ fn post_failover_capacity_violation_detects_10g_to_100m_backup_failover() {
         admin_distance: Some(20),
         tag: None,
         track_id: Some(2),
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let mut r2 = make_dev("r2");

@@ -262,6 +262,9 @@ impl PackedVpnTable {
                 confed_as_path: Box::new([]),
                 communities: Box::new([]),
                 ext_communities,
+                aggregator: None,
+                color: None,
+                color2: None,
             });
             table.insert_route(
                 rd,
@@ -397,6 +400,9 @@ mod tests {
             confed_as_path: Box::new([]),
             communities: Box::new([]),
             ext_communities: Box::new([]),
+            aggregator: None,
+            color: None,
+            color2: None,
         });
 
         let rd_a = RouteDistinguisher::type0(65000, 100);
@@ -441,6 +447,9 @@ mod tests {
             confed_as_path: Box::new([]),
             communities: Box::new([]),
             ext_communities: Box::new([]),
+            aggregator: None,
+            color: None,
+            color2: None,
         });
         let pfx = IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24).expect("v4"));
         let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));

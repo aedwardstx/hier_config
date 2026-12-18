@@ -593,6 +593,9 @@ fn sample_full_neutral_config() -> NeutralConfig {
             admin_distance: Some(1),
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         }],
         defined_structures: BTreeSet::from([StructureId::new(StructureKind::Ipv4Acl, "EDGE_IN")]),
         structure_references: vec![StructureRef {
@@ -929,6 +932,9 @@ fn build_overallocated_neutral_config() -> NeutralConfig {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     cfg.bgp_processes = Vec::with_capacity(16);
@@ -1004,6 +1010,7 @@ fn expanded_structure_kind_variants_serde_roundtrip() {
         StructureKind::LbPool,
         StructureKind::VirtualServer,
         StructureKind::NacUserRole,
+        StructureKind::RouteCondition,
     ];
     for kind in all_kinds {
         let json = serde_json::to_string(&kind).expect("serialize StructureKind");

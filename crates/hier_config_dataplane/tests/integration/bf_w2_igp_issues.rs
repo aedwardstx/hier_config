@@ -452,6 +452,9 @@ fn bf_7280_and_936_rip_network_matching_and_default_metric_redistribution() {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let mut rip1 = RipProcess::new();

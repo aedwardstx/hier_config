@@ -47,6 +47,9 @@ fn sample_attrs(local_pref: u32, med: u32, as_path: &[u32]) -> BgpPathAttrs {
         confed_as_path: Box::new([]),
         communities: vec![pack_community("65000:100").expect("std comm")].into_boxed_slice(),
         ext_communities: Box::new([]),
+        aggregator: None,
+        color: None,
+        color2: None,
     }
 }
 
@@ -144,6 +147,9 @@ fn packed_vrf_rib_and_bgp_table_round_trip_losslessly() {
         admin_distance: Some(5),
         tag: Some(42),
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     cfg.static_routes.push(StaticRoute {
         prefix: v4_prefix(198, 51, 100, 0, 24),
@@ -152,6 +158,9 @@ fn packed_vrf_rib_and_bgp_table_round_trip_losslessly() {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     cfg.static_routes.push(StaticRoute {
         prefix: v6_prefix("2001:db8:2::".parse().expect("v6"), 48),
@@ -163,6 +172,9 @@ fn packed_vrf_rib_and_bgp_table_round_trip_losslessly() {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let ribs = compute_device_ribs(&cfg);
@@ -200,6 +212,9 @@ fn packed_vrf_rib_and_bgp_table_round_trip_losslessly() {
             origin_router_id: Ipv4Addr::new(192, 0, 2, 2),
             peer_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
             locally_originated: false,
+            aggregator: None,
+            color: None,
+            color2: None,
         },
     );
     let packed_bgp = PackedBgpTable::from_bgp_loc_rib(&loc_rib, &mut arena);
@@ -240,6 +255,9 @@ fn build_fifty_leaf_snapshot() -> NetworkSnapshot {
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
         for j in 0u8..16 {
             cfg.static_routes.push(StaticRoute {
@@ -252,6 +270,9 @@ fn build_fifty_leaf_snapshot() -> NetworkSnapshot {
                 admin_distance: None,
                 tag: None,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
         }
         cfg.static_routes.push(StaticRoute {
@@ -261,6 +282,9 @@ fn build_fifty_leaf_snapshot() -> NetworkSnapshot {
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
 
         snapshot = snapshot.with_device(name, NeutralDeviceConfig::from_model(cfg));
@@ -481,6 +505,9 @@ fn make_bgp_route(prefix: IpPrefix, peer_octet: u8, lp: u32, as_path: Vec<u32>) 
         origin_router_id: Ipv4Addr::new(192, 0, 2, peer_octet),
         peer_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, peer_octet)),
         locally_originated: false,
+        aggregator: None,
+        color: None,
+        color2: None,
     }
 }
 
@@ -560,6 +587,9 @@ fn simd_packed_rib_lookup_and_bgp_attr_membership() {
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
     }
 

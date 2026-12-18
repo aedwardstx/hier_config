@@ -347,6 +347,13 @@ fn route_policy_evaluation_mutates_attributes_on_match() {
         next_hop: None,
         origin: None,
         tag: None,
+        color: None,
+        color2: None,
+        satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
+        source_vrf: None,
+        next_hop_self: false,
+        protocol: None,
+        weight: None,
     };
     let ok = evaluate_route_policy(
         &policy,
@@ -501,6 +508,13 @@ route-map as1_to_as2 permit 1
         next_hop: None,
         origin: None,
         tag: None,
+        color: None,
+        color2: None,
+        satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
+        source_vrf: None,
+        next_hop_self: false,
+        protocol: None,
+        weight: None,
     };
     assert!(evaluate_route_policy_with_acls(
         rm_out,
@@ -1132,6 +1146,13 @@ fn route_policy_continue_delete_community_origin_tag_call_and_chain_semantics() 
         next_hop: None,
         origin: None,
         tag: None,
+        color: None,
+        color2: None,
+        satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
+        source_vrf: None,
+        next_hop_self: false,
+        protocol: None,
+        weight: None,
     };
     assert!(evaluate_route_policy_full(
         &main_pol,

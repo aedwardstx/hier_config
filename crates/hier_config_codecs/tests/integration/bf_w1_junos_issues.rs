@@ -837,10 +837,7 @@ set protocols bgp group EBGP neighbor 192.0.2.3 advertise-peer-as
     assert!(!n3.suppress_peer_as_on_export);
 
     let caller = &lowered.model.route_policies["P_CALLER"];
-    assert_eq!(
-        caller.statements[0].call_policy.as_deref(),
-        Some("! P_BLOCK")
-    );
+    assert_eq!(caller.statements[0].match_policies, vec!["! P_BLOCK"]);
 
     let lines = render_lines(&lowered);
     assert!(

@@ -1473,6 +1473,9 @@ pub(crate) fn parse_structure_kind(raw: &str) -> Option<StructureKind> {
         "security_zone" => Some(StructureKind::SecurityZone),
         "firewall_policy" => Some(StructureKind::FirewallPolicy),
         "lb_pool" => Some(StructureKind::LbPool),
+        "virtual_server" => Some(StructureKind::VirtualServer),
+        "nac_user_role" => Some(StructureKind::NacUserRole),
+        "route_condition" => Some(StructureKind::RouteCondition),
         _ => None,
     }
 }
@@ -1554,6 +1557,9 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                         admin_distance: None,
                         tag: None,
                         track_id: None,
+                        as_path: Vec::new(),
+                        color: None,
+                        color2: None,
                     });
                 }
                 let mut vni1 = VxlanVniConfig::l2(10_010, 10);
@@ -1586,6 +1592,9 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                     admin_distance: None,
                     tag: None,
                     track_id: None,
+                    as_path: Vec::new(),
+                    color: None,
+                    color2: None,
                 });
                 spine.static_routes.push(StaticRoute {
                     vrf: DEFAULT_VRF.into(),
@@ -1596,6 +1605,9 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                     admin_distance: None,
                     tag: None,
                     track_id: None,
+                    as_path: Vec::new(),
+                    color: None,
+                    color2: None,
                 });
 
                 let mut leaf2 = NeutralConfig::new();
@@ -1620,6 +1632,9 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                         admin_distance: None,
                         tag: None,
                         track_id: None,
+                        as_path: Vec::new(),
+                        color: None,
+                        color2: None,
                     });
                 }
                 let mut vni2 = VxlanVniConfig::l2(10_010, 10);
@@ -1729,6 +1744,9 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
         let mut v6_vni1 = VxlanVniConfig::l2(20_020, 20);
         v6_vni1.source_interface = Some("Loopback0".into());
@@ -1755,6 +1773,9 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
         let mut v6_vni2 = VxlanVniConfig::l2(20_020, 20);
         v6_vni2.source_interface = Some("Loopback0".into());

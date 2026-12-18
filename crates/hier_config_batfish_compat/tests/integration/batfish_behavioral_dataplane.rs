@@ -145,6 +145,9 @@ fn add_static(cfg: &mut NeutralConfig, prefix: &str, next_hop: StaticRouteNextHo
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 }
 
@@ -1758,6 +1761,9 @@ fn test_17_track_interface_route_reachability_and_sla_override() {
             admin_distance: Some(1),
             tag: None,
             track_id: Some(tid),
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
     }
 

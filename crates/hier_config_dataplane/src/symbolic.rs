@@ -2373,13 +2373,14 @@ impl<'a> SymbolicReachabilityEngine<'a> {
 
         let step_res = (|| -> Result<(), BddLimitError> {
             let endpoint = NodeInterface::new(node.to_string(), egress_iface.to_string());
+            let peer_is_v6 = arp_ip.map_or(is_v6, |ip| ip.is_ipv6());
             let peers: Vec<&Layer3Edge> = self
                 .dataplane
                 .topology()
                 .layer3
                 .neighbors(&endpoint)
                 .into_iter()
-                .filter(|edge| edge.ip2.is_ipv6() == is_v6)
+                .filter(|edge| edge.ip2.is_ipv6() == peer_is_v6)
                 .collect();
 
             if let Some(target_ip) = arp_ip {

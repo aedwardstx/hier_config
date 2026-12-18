@@ -411,6 +411,13 @@ impl SymbolicBgpRoute {
             next_hop: self.next_hop,
             origin: Some(self.origin),
             tag: Some(self.tag),
+            color: None,
+            color2: None,
+            satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
+            source_vrf: None,
+            next_hop_self: false,
+            protocol: Some("bgp"),
+            weight: None,
         }
     }
 
@@ -1078,10 +1085,25 @@ impl EffectivePolicy {
                 };
                 let orig = route.to_policy_context();
                 let mut ctx = orig.clone();
+                let mut chain_default_action = None;
                 let outcome = evaluate_policy_outcome_with_options(
-                    config, policy, &orig, &mut ctx, options, session, 0,
+                    config,
+                    policy,
+                    &orig,
+                    &mut ctx,
+                    options,
+                    session,
+                    0,
+                    &mut chain_default_action,
                 );
-                if outcome == SymbolicOutcome::Permit {
+                let permitted = match outcome {
+                    SymbolicOutcome::Permit => true,
+                    SymbolicOutcome::Deny => false,
+                    SymbolicOutcome::Fallthrough => {
+                        chain_default_action == Some(RoutePolicyAction::Permit)
+                    }
+                };
+                if permitted {
                     let out = SymbolicBgpRoute::from_policy_context(&ctx, route.origin, route.tag);
                     (RoutePolicyAction::Permit, Some(out))
                 } else {
@@ -1091,6 +1113,7 @@ impl EffectivePolicy {
             Self::Chain(names) => {
                 let orig = route.to_policy_context();
                 let mut ctx = orig.clone();
+                let mut chain_default_action = None;
                 for name in names {
                     let Some(policy) = config.route_policies.get(name) else {
                         return (RoutePolicyAction::Deny, None);
@@ -1108,6 +1131,7 @@ impl EffectivePolicy {
                         options,
                         session,
                         0,
+                        &mut chain_default_action,
                     );
                     match outcome {
                         SymbolicOutcome::Permit => {
@@ -1122,7 +1146,12 @@ impl EffectivePolicy {
                         SymbolicOutcome::Fallthrough => {}
                     }
                 }
-                (RoutePolicyAction::Deny, None)
+                if chain_default_action == Some(RoutePolicyAction::Permit) {
+                    let out = SymbolicBgpRoute::from_policy_context(&ctx, route.origin, route.tag);
+                    (RoutePolicyAction::Permit, Some(out))
+                } else {
+                    (RoutePolicyAction::Deny, None)
+                }
             }
         }
     }
@@ -1199,10 +1228,16 @@ fn policy_has_auto_as(
         {
             return true;
         }
+        for sub in &stmt.match_policies {
+            if policy_has_auto_as(config, sub, visited) {
+                return true;
+            }
+        }
     }
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_policy_outcome_with_options(
     config: &NeutralConfig,
     policy: &RoutePolicy,
@@ -1211,6 +1246,7 @@ fn evaluate_policy_outcome_with_options(
     options: &PolicyEvalOptions,
     session: BgpSessionContext,
     depth: usize,
+    chain_default_action: &mut Option<RoutePolicyAction>,
 ) -> SymbolicOutcome {
     if depth >= MAX_POLICY_CALL_DEPTH {
         return SymbolicOutcome::Deny;
@@ -1228,9 +1264,12 @@ fn evaluate_policy_outcome_with_options(
         } else {
             &*ctx
         };
-        if !statement_matches_concrete(stmt, read_ctx, config) {
+        if !statement_matches_concrete(stmt, read_ctx, config, options, session, depth) {
             idx += 1;
             continue;
+        }
+        if let Some(def_act) = stmt.set_default_action {
+            *chain_default_action = Some(def_act);
         }
         if stmt.action == RoutePolicyAction::Deny {
             return SymbolicOutcome::Deny;
@@ -1245,6 +1284,11 @@ fn evaluate_policy_outcome_with_options(
             options.vendor_semantics,
             session,
         );
+
+        if stmt.fallthrough {
+            idx += 1;
+            continue;
+        }
         matched_permit = true;
 
         if let Some(callee_name) = &stmt.call_policy {
@@ -1256,6 +1300,7 @@ fn evaluate_policy_outcome_with_options(
             } else {
                 ctx.clone()
             };
+            let mut sub_default = None;
             let callee_outcome = evaluate_policy_outcome_with_options(
                 config,
                 callee,
@@ -1264,8 +1309,14 @@ fn evaluate_policy_outcome_with_options(
                 options,
                 session,
                 depth + 1,
+                &mut sub_default,
             );
-            if callee_outcome != SymbolicOutcome::Permit {
+            let callee_ok = match callee_outcome {
+                SymbolicOutcome::Permit => true,
+                SymbolicOutcome::Deny => false,
+                SymbolicOutcome::Fallthrough => sub_default == Some(RoutePolicyAction::Permit),
+            };
+            if !callee_ok {
                 return SymbolicOutcome::Deny;
             }
         }
@@ -1291,6 +1342,9 @@ fn statement_matches_concrete(
     stmt: &RoutePolicyStatement,
     ctx: &RoutePolicyContext,
     config: &NeutralConfig,
+    options: &PolicyEvalOptions,
+    session: BgpSessionContext,
+    depth: usize,
 ) -> bool {
     if !prefix_predicates_match(
         stmt,
@@ -1350,6 +1404,41 @@ fn statement_matches_concrete(
     {
         return false;
     }
+    if let Some(c) = stmt.match_color
+        && ctx.color != Some(c)
+    {
+        return false;
+    }
+    if let Some(c2) = stmt.match_color2
+        && ctx.color2 != Some(c2)
+    {
+        return false;
+    }
+    for pol_name in &stmt.match_policies {
+        let Some(sub_pol) = config.route_policies.get(pol_name) else {
+            return false;
+        };
+        let mut sub_ctx = ctx.clone();
+        let mut sub_default = None;
+        let sub_out = evaluate_policy_outcome_with_options(
+            config,
+            sub_pol,
+            ctx,
+            &mut sub_ctx,
+            options,
+            session,
+            depth + 1,
+            &mut sub_default,
+        );
+        let ok = match sub_out {
+            SymbolicOutcome::Permit => true,
+            SymbolicOutcome::Deny => false,
+            SymbolicOutcome::Fallthrough => sub_default == Some(RoutePolicyAction::Permit),
+        };
+        if !ok {
+            return false;
+        }
+    }
     true
 }
 
@@ -1400,6 +1489,43 @@ fn apply_concrete_as_path_mutations(
     }
 }
 
+fn is_ext_comm(c: &str) -> bool {
+    c.starts_with("rt:")
+        || c.starts_with("soo:")
+        || c.starts_with("target:")
+        || c.starts_with("origin:")
+}
+
+fn apply_concrete_set_communities(
+    stmt: &RoutePolicyStatement,
+    ctx: &mut RoutePolicyContext,
+    community_lists: &BTreeMap<String, CommunityList>,
+) {
+    if stmt.clear_communities {
+        ctx.communities.retain(|c| is_ext_comm(c));
+    }
+    if stmt.set_communities.is_empty() {
+        return;
+    }
+    let mut expanded = Vec::new();
+    for item in &stmt.set_communities {
+        for lit in hier_config_ir::routing::expand_community_list_literals(item, community_lists) {
+            expanded.push(lit.to_string());
+        }
+    }
+    let has_std = expanded.iter().any(|c| !is_ext_comm(c));
+    let has_ext = expanded.iter().any(|c| is_ext_comm(c));
+    if has_std && has_ext {
+        ctx.communities = expanded.into_iter().collect();
+    } else if has_ext {
+        ctx.communities.retain(|c| !is_ext_comm(c));
+        ctx.communities.extend(expanded);
+    } else {
+        ctx.communities.retain(|c| is_ext_comm(c));
+        ctx.communities.extend(expanded);
+    }
+}
+
 fn apply_concrete_community_mutations(
     stmt: &RoutePolicyStatement,
     orig_ctx: &RoutePolicyContext,
@@ -1407,9 +1533,7 @@ fn apply_concrete_community_mutations(
     community_lists: &BTreeMap<String, CommunityList>,
     rmw_orig: bool,
 ) {
-    if !stmt.set_communities.is_empty() {
-        ctx.communities = stmt.set_communities.iter().cloned().collect();
-    }
+    apply_concrete_set_communities(stmt, ctx, community_lists);
     if !stmt.delete_communities.is_empty() {
         let mut base = if rmw_orig {
             orig_ctx.communities.clone()
@@ -1417,7 +1541,9 @@ fn apply_concrete_community_mutations(
             ctx.communities.clone()
         };
         for del in &stmt.delete_communities {
-            if let Some(cl) = community_lists.get(del) {
+            if del == "*" {
+                base.clear();
+            } else if let Some(cl) = community_lists.get(del) {
                 base.retain(|c| !cl.matches(&BTreeSet::from([c.clone()])));
             } else {
                 base.remove(del);
@@ -1432,7 +1558,11 @@ fn apply_concrete_community_mutations(
             ctx.communities.clone()
         };
         for comm in &stmt.add_communities {
-            base.insert(comm.clone());
+            for lit in
+                hier_config_ir::routing::expand_community_list_literals(comm, community_lists)
+            {
+                base.insert(lit.to_string());
+            }
         }
         ctx.communities = base;
     }
@@ -1464,9 +1594,22 @@ fn apply_concrete_mutations_with_options(
             ctx.metric
         };
         ctx.metric = med_op.apply(base);
+    } else if stmt.set_metric_multiplier.is_some() || stmt.set_metric_offset.is_some() {
+        let base = if rmw_orig {
+            orig_ctx.metric
+        } else {
+            ctx.metric
+        };
+        let mult = i128::from(stmt.set_metric_multiplier.unwrap_or(1));
+        let off = i128::from(stmt.set_metric_offset.unwrap_or(0));
+        let computed = (i128::from(base) * mult + off).clamp(0, i128::from(u32::MAX));
+        ctx.metric = u32::try_from(computed).unwrap_or(u32::MAX);
     }
     if let Some(nh) = stmt.set_next_hop {
         ctx.next_hop = Some(nh);
+    }
+    if stmt.set_next_hop_self {
+        ctx.next_hop_self = true;
     }
     apply_concrete_as_path_mutations(stmt, ext, orig_ctx, ctx, rmw_orig, session);
     apply_concrete_community_mutations(stmt, orig_ctx, ctx, community_lists, rmw_orig);
@@ -1475,6 +1618,15 @@ fn apply_concrete_mutations_with_options(
     }
     if let Some(tag) = stmt.set_tag {
         ctx.tag = Some(tag);
+    }
+    if let Some(c) = stmt.set_color {
+        ctx.color = Some(c);
+    }
+    if let Some(c2) = stmt.set_color2 {
+        ctx.color2 = Some(c2);
+    }
+    if let Some(w) = stmt.set_weight {
+        ctx.weight = Some(w);
     }
 }
 
@@ -1491,6 +1643,13 @@ fn effective_med_op(
     ext: Option<&StatementExtension>,
 ) -> Option<Uint32Op> {
     ext.and_then(|e| e.med_op)
+        .or_else(|| {
+            stmt.set_metric_op.map(|op| match op {
+                hier_config_ir::MetricOp::Set(v) => Uint32Op::Set(v),
+                hier_config_ir::MetricOp::Add(v) => Uint32Op::Add(v),
+                hier_config_ir::MetricOp::Subtract(v) => Uint32Op::Subtract(v),
+            })
+        })
         .or_else(|| stmt.set_metric.map(Uint32Op::Set))
 }
 
@@ -1567,6 +1726,7 @@ fn resolve_peer_group_policy_and_session(
 
 #[derive(Debug, Clone)]
 enum CommunityOp {
+    ClearStandard,
     Set(Vec<String>),
     Delete(Vec<String>),
     Add(Vec<String>),
@@ -1812,6 +1972,7 @@ struct SymbolicPathState {
     set_tag: Option<u32>,
     set_origin: Option<BgpOrigin>,
     set_next_hop: Option<IpAddr>,
+    default_action: Option<RoutePolicyAction>,
 }
 
 impl SymbolicPathState {
@@ -1837,6 +1998,9 @@ impl SymbolicPathState {
     }
 
     fn apply_community_mutations(&mut self, stmt: &RoutePolicyStatement, rmw_orig: bool) {
+        if stmt.clear_communities {
+            self.comm_ops.push(CommunityOp::ClearStandard);
+        }
         if !stmt.set_communities.is_empty() {
             self.comm_ops
                 .push(CommunityOp::Set(stmt.set_communities.clone()));
@@ -1880,6 +2044,19 @@ impl SymbolicPathState {
                 self.metric
             };
             self.metric = base.apply_op(med_op);
+        } else if stmt.set_metric_multiplier.unwrap_or(1) == 1
+            && let Some(off) = stmt.set_metric_offset
+        {
+            let base = if rmw_orig {
+                Uint32Transform::identity()
+            } else {
+                self.metric
+            };
+            if let Ok(pos) = u32::try_from(off) {
+                self.metric = base.apply_op(Uint32Op::Add(pos));
+            } else if let Ok(neg) = u32::try_from(off.saturating_neg()) {
+                self.metric = base.apply_op(Uint32Op::Subtract(neg));
+            }
         }
         if let Some(nh) = stmt.set_next_hop {
             self.set_next_hop = Some(nh);
@@ -1973,6 +2150,9 @@ fn collect_policy_refs(
         if let Some(callee) = &stmt.call_policy {
             collect_policy_refs(config, callee, visited, refs);
         }
+        for sub in &stmt.match_policies {
+            collect_policy_refs(config, sub, visited, refs);
+        }
     }
 }
 
@@ -1987,6 +2167,9 @@ fn collect_community_refs(
         .chain(&stmt.match_not_communities)
         .chain(&stmt.delete_communities);
     for name in names {
+        if name == "*" {
+            continue;
+        }
         if let Some(cl) = config.community_lists.get(name) {
             extract_community_list_atoms(cl, &mut refs.community_atoms);
         } else {
@@ -1994,16 +2177,31 @@ fn collect_community_refs(
         }
     }
     for c in stmt.set_communities.iter().chain(&stmt.add_communities) {
-        refs.community_atoms.insert(c.clone());
+        if let Some(cl) = config.community_lists.get(c) {
+            extract_community_list_atoms(cl, &mut refs.community_atoms);
+        } else {
+            refs.community_atoms.insert(c.clone());
+        }
     }
 }
 
 fn extract_community_list_atoms(cl: &CommunityList, out: &mut BTreeSet<String>) {
     for entry in &cl.entries {
         if cl.expanded {
-            let pattern = entry.communities.join(" ");
+            let stripped: Vec<&str> = entry
+                .communities
+                .iter()
+                .map(|s| s.strip_prefix("extcomm:").unwrap_or(s.as_str()))
+                .collect();
+            let pattern = stripped.join(" ");
+            let has_ext = entry.communities.iter().any(|s| s.starts_with("extcomm:"));
             for token in extract_community_tokens_from_regex(&pattern) {
-                out.insert(token);
+                if has_ext && !is_ext_comm(&token) {
+                    out.insert(format!("rt:{token}"));
+                    out.insert(format!("soo:{token}"));
+                } else {
+                    out.insert(token);
+                }
             }
         } else {
             for c in &entry.communities {
@@ -2510,6 +2708,14 @@ fn enumerate_effective_paths(
                 SymbolicPathState::default(),
                 &mut out,
             );
+            for p in &mut out {
+                if p.outcome == SymbolicOutcome::Fallthrough {
+                    p.outcome = match p.state.default_action {
+                        Some(RoutePolicyAction::Permit) => SymbolicOutcome::Permit,
+                        _ => SymbolicOutcome::Deny,
+                    };
+                }
+            }
             out
         }
         EffectivePolicy::Chain(names) => {
@@ -2544,10 +2750,11 @@ fn enumerate_effective_paths(
                 }
             }
             for st in active {
-                finished.push(TerminalPath {
-                    outcome: SymbolicOutcome::Deny,
-                    state: st,
-                });
+                let outcome = match st.default_action {
+                    Some(RoutePolicyAction::Permit) => SymbolicOutcome::Permit,
+                    _ => SymbolicOutcome::Deny,
+                };
+                finished.push(TerminalPath { outcome, state: st });
             }
             finished
         }
@@ -2627,6 +2834,7 @@ fn explore_policy(
             prefix,
             idx,
             steps,
+            matched_permit,
             depth,
             options,
             session,
@@ -2761,6 +2969,113 @@ fn explore_unmatched_statement(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn resolve_symbolic_match_policies(
+    config: &NeutralConfig,
+    policy: &RoutePolicy,
+    match_policies: &[String],
+    prefix: IpPrefix,
+    idx: usize,
+    steps: usize,
+    matched_permit: bool,
+    depth: usize,
+    options: &PolicyEvalOptions,
+    session: BgpSessionContext,
+    initial_state: SymbolicPathState,
+    out: &mut Vec<TerminalPath>,
+) -> Vec<SymbolicPathState> {
+    let mut active_states = vec![initial_state];
+    for sub_name in match_policies {
+        let Some(sub_pol) = config.route_policies.get(sub_name) else {
+            for st in active_states {
+                explore_policy(
+                    config,
+                    policy,
+                    prefix,
+                    idx + 1,
+                    steps + 1,
+                    matched_permit,
+                    depth,
+                    options,
+                    session,
+                    st,
+                    out,
+                );
+            }
+            return Vec::new();
+        };
+        let mut next_matched = Vec::new();
+        for st in active_states {
+            let saved_ops = (
+                st.comm_ops.clone(),
+                st.as_ops.clone(),
+                st.local_preference,
+                st.metric,
+                st.set_tag,
+                st.set_origin,
+                st.set_next_hop,
+                st.default_action,
+            );
+            let mut sub_state = st;
+            sub_state.default_action = None;
+            let mut sub_paths = Vec::new();
+            explore_policy(
+                config,
+                sub_pol,
+                prefix,
+                0,
+                0,
+                false,
+                depth + 1,
+                options,
+                session,
+                sub_state,
+                &mut sub_paths,
+            );
+            for sp in sub_paths {
+                let mut restored = sp.state;
+                restored.comm_ops.clone_from(&saved_ops.0);
+                restored.as_ops.clone_from(&saved_ops.1);
+                restored.local_preference = saved_ops.2;
+                restored.metric = saved_ops.3;
+                restored.set_tag = saved_ops.4;
+                restored.set_origin = saved_ops.5;
+                restored.set_next_hop = saved_ops.6;
+                let sub_ok = match sp.outcome {
+                    SymbolicOutcome::Permit => true,
+                    SymbolicOutcome::Deny => false,
+                    SymbolicOutcome::Fallthrough => {
+                        restored.default_action == Some(RoutePolicyAction::Permit)
+                    }
+                };
+                restored.default_action = saved_ops.7;
+                if sub_ok {
+                    next_matched.push(restored);
+                } else {
+                    explore_policy(
+                        config,
+                        policy,
+                        prefix,
+                        idx + 1,
+                        steps + 1,
+                        matched_permit,
+                        depth,
+                        options,
+                        session,
+                        restored,
+                        out,
+                    );
+                }
+            }
+        }
+        active_states = next_matched;
+        if active_states.is_empty() {
+            return Vec::new();
+        }
+    }
+    active_states
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn explore_matched_statement(
     config: &NeutralConfig,
     policy: &RoutePolicy,
@@ -2768,89 +3083,137 @@ fn explore_matched_statement(
     prefix: IpPrefix,
     idx: usize,
     steps: usize,
+    matched_permit: bool,
     depth: usize,
     options: &PolicyEvalOptions,
     session: BgpSessionContext,
-    mut state: SymbolicPathState,
+    state: SymbolicPathState,
     out: &mut Vec<TerminalPath>,
 ) {
-    if stmt.action == RoutePolicyAction::Deny {
-        out.push(TerminalPath {
-            outcome: SymbolicOutcome::Deny,
-            state,
-        });
-        return;
-    }
-
-    let ext = options.extension_for(&policy.name, idx);
-    state.apply_mutations_with_options(stmt, ext, options.vendor_semantics);
-
-    let post_call_states: Vec<SymbolicPathState> = if let Some(callee_name) = &stmt.call_policy {
-        let Some(callee) = config.route_policies.get(callee_name) else {
+    let active_states = resolve_symbolic_match_policies(
+        config,
+        policy,
+        &stmt.match_policies,
+        prefix,
+        idx,
+        steps,
+        matched_permit,
+        depth,
+        options,
+        session,
+        state,
+        out,
+    );
+    for mut cur_state in active_states {
+        if let Some(def_act) = stmt.set_default_action {
+            cur_state.default_action = Some(def_act);
+        }
+        if stmt.action == RoutePolicyAction::Deny {
             out.push(TerminalPath {
                 outcome: SymbolicOutcome::Deny,
-                state,
+                state: cur_state,
             });
-            return;
-        };
-        let mut callee_paths = Vec::new();
-        explore_policy(
-            config,
-            callee,
-            prefix,
-            0,
-            0,
-            false,
-            depth + 1,
-            options,
-            session,
-            state,
-            &mut callee_paths,
-        );
-        let mut permitted_states = Vec::new();
-        for cp in callee_paths {
-            if cp.outcome == SymbolicOutcome::Permit {
-                permitted_states.push(cp.state);
-            } else {
+            continue;
+        }
+
+        let ext = options.extension_for(&policy.name, idx);
+        cur_state.apply_mutations_with_options(stmt, ext, options.vendor_semantics);
+
+        if stmt.fallthrough {
+            explore_policy(
+                config,
+                policy,
+                prefix,
+                idx + 1,
+                steps + 1,
+                matched_permit,
+                depth,
+                options,
+                session,
+                cur_state,
+                out,
+            );
+            continue;
+        }
+
+        let post_call_states: Vec<SymbolicPathState> = if let Some(callee_name) = &stmt.call_policy
+        {
+            let Some(callee) = config.route_policies.get(callee_name) else {
                 out.push(TerminalPath {
                     outcome: SymbolicOutcome::Deny,
-                    state: cp.state,
+                    state: cur_state,
                 });
+                continue;
+            };
+            let saved_def = cur_state.default_action;
+            cur_state.default_action = None;
+            let mut callee_paths = Vec::new();
+            explore_policy(
+                config,
+                callee,
+                prefix,
+                0,
+                0,
+                false,
+                depth + 1,
+                options,
+                session,
+                cur_state,
+                &mut callee_paths,
+            );
+            let mut permitted_states = Vec::new();
+            for mut cp in callee_paths {
+                let callee_ok = match cp.outcome {
+                    SymbolicOutcome::Permit => true,
+                    SymbolicOutcome::Deny => false,
+                    SymbolicOutcome::Fallthrough => {
+                        cp.state.default_action == Some(RoutePolicyAction::Permit)
+                    }
+                };
+                cp.state.default_action = saved_def;
+                if callee_ok {
+                    permitted_states.push(cp.state);
+                } else {
+                    out.push(TerminalPath {
+                        outcome: SymbolicOutcome::Deny,
+                        state: cp.state,
+                    });
+                }
             }
-        }
-        permitted_states
-    } else {
-        vec![state]
-    };
+            permitted_states
+        } else {
+            vec![cur_state]
+        };
 
-    for st in post_call_states {
-        if let Some(target_seq) = stmt.continue_seq {
-            let next_idx = resolve_continue_target(policy, idx, target_seq);
-            if let Some(next) = next_idx {
-                explore_policy(
-                    config,
-                    policy,
-                    prefix,
-                    next,
-                    steps + 1,
-                    true,
-                    depth,
-                    options,
-                    session,
-                    st,
-                    out,
-                );
+        for st in post_call_states {
+            if let Some(target_seq) = stmt.continue_seq {
+                let next_idx = resolve_continue_target(policy, idx, target_seq);
+                if let Some(next) = next_idx {
+                    explore_policy(
+                        config,
+                        policy,
+                        prefix,
+                        next,
+                        steps + 1,
+                        true,
+                        depth,
+                        options,
+                        session,
+                        st,
+                        out,
+                    );
+                } else {
+                    out.push(TerminalPath {
+                        outcome: SymbolicOutcome::Permit,
+                        state: st,
+                    });
+                }
             } else {
                 out.push(TerminalPath {
                     outcome: SymbolicOutcome::Permit,
                     state: st,
                 });
             }
-        } else {
-            out.push(TerminalPath {
-                outcome: SymbolicOutcome::Permit,
-                state: st,
-            });
         }
     }
 }
@@ -2881,12 +3244,36 @@ fn apply_community_ops(
     let mut current = initial.clone();
     for op in ops {
         match op {
+            CommunityOp::ClearStandard => {
+                current.retain(|c| is_ext_comm(c));
+            }
             CommunityOp::Set(set_comms) => {
-                current = set_comms.iter().cloned().collect();
+                let mut expanded = Vec::new();
+                for item in set_comms {
+                    for lit in hier_config_ir::routing::expand_community_list_literals(
+                        item,
+                        community_lists,
+                    ) {
+                        expanded.push(lit.to_string());
+                    }
+                }
+                let has_std = expanded.iter().any(|c| !is_ext_comm(c));
+                let has_ext = expanded.iter().any(|c| is_ext_comm(c));
+                if has_std && has_ext {
+                    current = expanded.into_iter().collect();
+                } else if has_ext {
+                    current.retain(|c| !is_ext_comm(c));
+                    current.extend(expanded);
+                } else {
+                    current.retain(|c| is_ext_comm(c));
+                    current.extend(expanded);
+                }
             }
             CommunityOp::Delete(del_comms) => {
                 for del in del_comms {
-                    if let Some(cl) = community_lists.get(del) {
+                    if del == "*" {
+                        current.clear();
+                    } else if let Some(cl) = community_lists.get(del) {
                         current.retain(|c| !cl.matches(&BTreeSet::from([c.clone()])));
                     } else {
                         current.remove(del);
@@ -2895,7 +3282,11 @@ fn apply_community_ops(
             }
             CommunityOp::Add(add_comms) => {
                 for c in add_comms {
-                    current.insert(c.clone());
+                    for lit in
+                        hier_config_ir::routing::expand_community_list_literals(c, community_lists)
+                    {
+                        current.insert(lit.to_string());
+                    }
                 }
             }
         }

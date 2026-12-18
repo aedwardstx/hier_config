@@ -440,6 +440,9 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                 admin_distance: None,
                 tag: None,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
         }
 
@@ -571,6 +574,9 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                         admin_distance: None,
                         tag: None,
                         track_id: None,
+                        as_path: Vec::new(),
+                        color: None,
+                        color2: None,
                     });
                 }
             }
@@ -833,6 +839,9 @@ fn push_unique_azure_route(
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
     }
 }

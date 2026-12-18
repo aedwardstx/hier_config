@@ -84,6 +84,9 @@ fn static_route(vrf: &str, prefix: &str, next_hop: StaticRouteNextHop) -> Static
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     }
 }
 

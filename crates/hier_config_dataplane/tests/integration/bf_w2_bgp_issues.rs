@@ -785,6 +785,9 @@ fn bf_6333_redistribution_bgp_only_match_clauses_fail_on_static() {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     r1.model.prefix_lists.insert(
         "PL_STATIC".to_string(),
@@ -1101,6 +1104,8 @@ fn bf_1810_aggregate_discard_route_and_ad_from_explicit_ir_fields() {
         b1.aggregates.push(BgpAggregate {
             prefix: pfx("10.1.0.0/16"),
             summary_only: true,
+            aggregator: None,
+            attribute_policy: None,
         });
         b1.distance_aggregate = distance_aggregate;
         b1.install_aggregate_discard_route = install_discard;

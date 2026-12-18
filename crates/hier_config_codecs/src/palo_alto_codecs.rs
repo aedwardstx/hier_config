@@ -413,6 +413,7 @@ struct PendingRedistProfile {
     action_redist: bool,
     filter_types: BTreeSet<String>,
     destinations: Vec<Ipv4Prefix>,
+    interfaces: Vec<String>,
 }
 
 impl Default for PendingRedistProfile {
@@ -421,6 +422,7 @@ impl Default for PendingRedistProfile {
             action_redist: true,
             filter_types: BTreeSet::new(),
             destinations: Vec::new(),
+            interfaces: Vec::new(),
         }
     }
 }
@@ -517,6 +519,7 @@ struct PendingBgpVr {
     always_compare_med: bool,
     default_local_pref: Option<u32>,
     peer_groups: BTreeSet<String>,
+    peer_group_remove_private_as: BTreeMap<String, bool>,
     peers: BTreeMap<String, PendingBgpPeer>,
     import_rules: OrderedMap<PendingBgpRule>,
     export_rules: OrderedMap<PendingBgpRule>,
@@ -1286,6 +1289,15 @@ fn handle_redist_profile(
                 }
                 i += 1 + c.max(1);
             }
+            "interface" if i + 1 < attrs.len() => {
+                let (vals, c) = parse_bracket_list_slice(&attrs[i + 1..]);
+                for v in vals {
+                    if !prof.interfaces.contains(&v) {
+                        prof.interfaces.push(v);
+                    }
+                }
+                i += 1 + c.max(1);
+            }
             _ => i += 1,
         }
     }
@@ -1476,6 +1488,13 @@ fn handle_bgp_are_redist_profile(rest: &[String], bgp: &mut PendingBgpVr) {
 fn handle_bgp_peer_group(rest: &[String], bgp: &mut PendingBgpVr) {
     let pg_name = rest[0].clone();
     bgp.peer_groups.insert(pg_name.clone());
+    if let Some(eo_pos) = rest.iter().position(|t| t == "export-options") {
+        let eo_tail = &rest[eo_pos + 1..];
+        if eo_tail.len() >= 2 && eo_tail[0] == "remove-private-as" {
+            bgp.peer_group_remove_private_as
+                .insert(pg_name.clone(), !eo_tail[1].eq_ignore_ascii_case("no"));
+        }
+    }
     if let Some(peer_pos) = rest.iter().position(|t| t == "peer")
         && peer_pos + 2 < rest.len()
     {
@@ -1995,6 +2014,9 @@ fn finalize_panos_static_routes(
             admin_distance: pending.metric,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
     }
 }
@@ -2150,6 +2172,7 @@ fn finalize_panos_bgp(
             pending.redist_rules,
             &pending.are_redist_profiles,
             redist_profiles,
+            model,
             &mut proc,
         );
 
@@ -2158,6 +2181,12 @@ fn finalize_panos_bgp(
 
         for pg_name in pending.peer_groups {
             let mut pg = BgpPeerGroup::new(&pg_name);
+            // LV#50: PAN-OS removes private ASNs by default unless `export-options remove-private-as no`.
+            pg.remove_private_as = pending
+                .peer_group_remove_private_as
+                .get(&pg_name)
+                .copied()
+                .unwrap_or(true);
             pg.import_policy.clone_from(&import_policy_name);
             pg.export_policy.clone_from(&export_policy_name);
             proc.peer_groups.insert(pg_name, pg);
@@ -2169,6 +2198,11 @@ fn finalize_panos_bgp(
             };
             let mut nbr = BgpNeighbor::new(ip);
             nbr.remote_as = peer.remote_as;
+            nbr.remove_private_as = pending
+                .peer_group_remove_private_as
+                .get(&peer.peer_group)
+                .copied()
+                .unwrap_or(true);
             if !peer.peer_group.is_empty() {
                 nbr.peer_group = Some(peer.peer_group);
             }
@@ -2187,11 +2221,105 @@ fn finalize_panos_bgp(
     }
 }
 
+fn resolve_panos_redist_prefix(
+    vr: &str,
+    pfx: Ipv4Prefix,
+    interfaces: &BTreeMap<String, NeutralInterface>,
+) -> IpPrefix {
+    if pfx.prefix_len() == 32 {
+        let host_ip = pfx.network();
+        for iface in interfaces.values() {
+            let iface_vr = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+            if iface.enabled
+                && iface_vr == vr
+                && let Some(owned) = iface.ipv4_addresses.iter().find(|a| a.addr() == host_ip)
+            {
+                // LV#47: PAN-OS redist-rules specifying an interface's host IP advertise its connected subnet.
+                return IpPrefix::V4(owned.canonical());
+            }
+        }
+    }
+    IpPrefix::V4(pfx.canonical())
+}
+
+fn apply_panos_redist_profile(
+    vr: &str,
+    rule_name: &str,
+    profile: &PendingRedistProfile,
+    model: &mut NeutralConfig,
+    bgp_proc: &mut BgpProcess,
+) {
+    if !profile.action_redist {
+        return;
+    }
+    let mut resolved_prefixes: Vec<IpPrefix> = Vec::new();
+    for &pfx in &profile.destinations {
+        let ip_pfx = resolve_panos_redist_prefix(vr, pfx, &model.interfaces);
+        if !bgp_proc.networks.contains(&ip_pfx) {
+            bgp_proc.networks.push(ip_pfx);
+        }
+        if !resolved_prefixes.contains(&ip_pfx) {
+            resolved_prefixes.push(ip_pfx);
+        }
+    }
+    for ifname in &profile.interfaces {
+        if let Some(iface) = model.interfaces.get(ifname)
+            && iface.enabled
+            && iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) == vr
+        {
+            for addr in &iface.ipv4_addresses {
+                let ip_pfx = IpPrefix::V4(addr.canonical());
+                if !bgp_proc.networks.contains(&ip_pfx) {
+                    bgp_proc.networks.push(ip_pfx);
+                }
+                if !resolved_prefixes.contains(&ip_pfx) {
+                    resolved_prefixes.push(ip_pfx);
+                }
+            }
+        }
+    }
+    if !resolved_prefixes.is_empty() && !model.route_policies.contains_key(rule_name) {
+        let pl_name = format!("__panos_redist_{vr}_{rule_name}");
+        let entries = resolved_prefixes
+            .iter()
+            .enumerate()
+            .map(|(idx, &prefix)| PrefixListEntry {
+                sequence: Some(u32::try_from((idx + 1) * 10).unwrap_or(u32::MAX)),
+                action: AclAction::Permit,
+                prefix,
+                min_prefix_len: None,
+                max_prefix_len: None,
+            })
+            .collect();
+        model.prefix_lists.insert(
+            pl_name.clone(),
+            PrefixList {
+                name: pl_name.clone(),
+                entries,
+            },
+        );
+        let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
+        stmt.sequence = Some(10);
+        stmt.match_prefix_lists.push(pl_name);
+        model.route_policies.insert(
+            rule_name.to_string(),
+            RoutePolicy {
+                name: rule_name.to_string(),
+                statements: vec![stmt],
+            },
+        );
+    }
+    for ft in &profile.filter_types {
+        set_bgp_redist_proto(bgp_proc, ft, Some(rule_name));
+    }
+}
+
 fn apply_panos_bgp_redistribution(
     vr: &str,
     redist_rules: OrderedMap<PendingBgpRedistRule>,
     are_redist_profiles: &BTreeMap<String, String>,
     redist_profiles: &BTreeMap<(String, String), PendingRedistProfile>,
+    model: &mut NeutralConfig,
     proc: &mut BgpProcess,
 ) {
     for (rule_name, rule) in redist_rules.into_ordered_vec() {
@@ -2199,22 +2327,20 @@ fn apply_panos_bgp_redistribution(
             continue;
         }
         if let Some(prof) = redist_profiles.get(&(vr.to_string(), rule_name.clone())) {
-            if !prof.action_redist {
-                continue;
-            }
-            for ft in &prof.filter_types {
-                set_bgp_redist_proto(proc, ft, Some(&rule_name));
-            }
-            for &pfx in &prof.destinations {
-                let ip_pfx = IpPrefix::V4(pfx);
-                if !proc.networks.contains(&ip_pfx) {
-                    proc.networks.push(ip_pfx);
-                }
-            }
+            apply_panos_redist_profile(vr, &rule_name, prof, model, proc);
         } else if let Some(pfx) = parse_host_or_cidr(&rule_name) {
-            let ip_pfx = IpPrefix::V4(pfx);
+            let ip_pfx = resolve_panos_redist_prefix(vr, pfx, &model.interfaces);
             if !proc.networks.contains(&ip_pfx) {
                 proc.networks.push(ip_pfx);
+            }
+        } else if let Some(iface) = model.interfaces.get(&rule_name) {
+            if iface.enabled && iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) == vr {
+                for addr in &iface.ipv4_addresses {
+                    let ip_pfx = IpPrefix::V4(addr.canonical());
+                    if !proc.networks.contains(&ip_pfx) {
+                        proc.networks.push(ip_pfx);
+                    }
+                }
             }
         } else {
             set_bgp_redist_proto(proc, &rule_name.to_ascii_lowercase(), None);

@@ -101,6 +101,9 @@ fn build_loop_snapshot(create_loop: bool) -> NetworkSnapshot {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let mut r2 = NeutralConfig::new();
@@ -119,6 +122,9 @@ fn build_loop_snapshot(create_loop: bool) -> NetworkSnapshot {
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
     } else {
         let mut r2_e1 = NeutralInterface::new("GigabitEthernet0/1");
@@ -217,6 +223,9 @@ fn build_diamond_ecmp_snapshot(block_on_r3: bool) -> NetworkSnapshot {
                 admin_distance: None,
                 tag: None,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
         }
     }
@@ -240,6 +249,9 @@ fn build_diamond_ecmp_snapshot(block_on_r3: bool) -> NetworkSnapshot {
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
     }
 
@@ -275,6 +287,9 @@ fn build_diamond_ecmp_snapshot(block_on_r3: bool) -> NetworkSnapshot {
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
     }
 
@@ -917,6 +932,9 @@ fn build_bgp_prefix_tracer_snapshot() -> NetworkSnapshot {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     let mut bgp3 = BgpProcess::new(65_003);
     bgp3.router_id = Some(Ipv4Addr::new(192, 0, 2, 6));

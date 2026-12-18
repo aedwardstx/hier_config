@@ -86,14 +86,16 @@ pub use primitives::{
 };
 pub use residual::{ConsumedNodes, DefinitionProvenance, ResidualConfig};
 pub use routing::{
-    AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpDynamicPeerRange, BgpNeighbor,
-    BgpOrigin, BgpPeerGroup, BgpProcess, CommunityList, CommunityListEntry, OspfArea, OspfNetwork,
-    OspfProcess, RoutePolicyContext, TrackKind, TrackObject, acl_matches_route_prefix,
-    evaluate_policy_chain, evaluate_policy_chain_with_interface, evaluate_route_policy,
-    evaluate_route_policy_full, evaluate_route_policy_full_with_interface,
-    evaluate_route_policy_with_acls, evaluate_route_policy_with_all_acls, format_as_path,
-    format_ospf_area_dotted, ipv6_acl_matches_route_prefix, is_private_as, matches_as_path_regex,
-    parse_ospf_area, prefix_list_matches,
+    AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpAggregator, BgpDynamicPeerRange,
+    BgpNeighbor, BgpOrigin, BgpPeerGroup, BgpProcess, CommunityList, CommunityListEntry, MetricOp,
+    OspfArea, OspfNetwork, OspfProcess, RouteExistenceCondition, RoutePolicyContext, TrackKind,
+    TrackObject, acl_matches_route_prefix, empty_satisfied_conditions, evaluate_policy_chain,
+    evaluate_policy_chain_with_interface, evaluate_route_policy, evaluate_route_policy_full,
+    evaluate_route_policy_full_with_all_acls, evaluate_route_policy_full_with_interface,
+    evaluate_route_policy_with_acls, evaluate_route_policy_with_all_acls,
+    expand_community_list_literals, format_as_path, format_ospf_area_dotted,
+    ipv6_acl_matches_route_prefix, is_private_as, matches_as_path_regex, parse_ospf_area,
+    prefix_list_matches, route_protocol_token_matches,
 };
 pub use schema::{
     AaaLoginMethodList, AclAction, AclLine, DEFAULT_VRF, EvpnEsiConfig, IpAccessList,

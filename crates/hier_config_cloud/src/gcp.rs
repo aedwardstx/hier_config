@@ -988,6 +988,9 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
                 admin_distance: Some(ad),
                 tag: None,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
             vpc_custom_routes
                 .entry(vpc_name)
@@ -1394,5 +1397,8 @@ fn push_unique_static_route(
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 }

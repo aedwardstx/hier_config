@@ -3463,6 +3463,13 @@ fn seed_redistributed_routes(
             next_hop: None,
             origin: None,
             tag: None,
+            color: None,
+            color2: None,
+            satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
+            source_vrf: None,
+            next_hop_self: false,
+            protocol: None,
+            weight: None,
         };
         if let Some(rm_name) = &policy.route_map {
             let Some(pol) = config.route_policies.get(rm_name) else {
@@ -3575,6 +3582,13 @@ fn seed_default_information_originate(
         next_hop: None,
         origin: None,
         tag: None,
+        color: None,
+        color2: None,
+        satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
+        source_vrf: None,
+        next_hop_self: false,
+        protocol: None,
+        weight: None,
     };
     if let Some(rm_name) = &def_cfg.route_map {
         let Some(pol) = config.route_policies.get(rm_name) else {

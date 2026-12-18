@@ -185,6 +185,15 @@ pub struct BgpRoute {
     pub peer_ip: IpAddr,
     /// `true` if originated locally on this router (not installed as a remote BGP route in RIB).
     pub locally_originated: bool,
+    /// Optional BGP AGGREGATOR attribute (`#1238`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregator: Option<hier_config_ir::BgpAggregator>,
+    /// Optional Junos primary route `color` attribute (`#10488`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+    /// Optional Junos secondary route `color2` attribute (`#10488`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color2: Option<u32>,
 }
 
 /// Default BGP weight assigned to locally originated routes.
@@ -199,6 +208,9 @@ pub(crate) struct SharedBgpAttrs {
     pub as_path: Box<[u32]>,
     pub confed_as_path: Box<[u32]>,
     pub communities: Arc<BTreeSet<String>>,
+    pub aggregator: Option<hier_config_ir::BgpAggregator>,
+    pub color: Option<u32>,
+    pub color2: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +257,9 @@ fn empty_shared_bgp_attrs() -> SharedBgpAttrsHandle {
                 as_path: Box::default(),
                 confed_as_path: Box::default(),
                 communities: empty_communities(),
+                aggregator: None,
+                color: None,
+                color2: None,
             }))
         })
         .clone()
@@ -265,13 +280,22 @@ impl BgpAttrCache {
         }
     }
 
-    fn intern(
+    fn intern_full(
         &mut self,
         as_path: Vec<u32>,
         confed_as_path: Vec<u32>,
         communities: Arc<BTreeSet<String>>,
+        aggregator: Option<hier_config_ir::BgpAggregator>,
+        color: Option<u32>,
+        color2: Option<u32>,
     ) -> SharedBgpAttrsHandle {
-        if as_path.is_empty() && confed_as_path.is_empty() && communities.is_empty() {
+        if as_path.is_empty()
+            && confed_as_path.is_empty()
+            && communities.is_empty()
+            && aggregator.is_none()
+            && color.is_none()
+            && color2.is_none()
+        {
             return self.empty_attrs.clone();
         }
         let comm = if communities.is_empty() {
@@ -283,6 +307,9 @@ impl BgpAttrCache {
             as_path: as_path.into_boxed_slice(),
             confed_as_path: confed_as_path.into_boxed_slice(),
             communities: comm,
+            aggregator,
+            color,
+            color2,
         }));
         if let Some(existing) = self.interned.get(&handle) {
             return existing.clone();
@@ -291,13 +318,22 @@ impl BgpAttrCache {
         handle
     }
 
-    fn intern_owned(
+    fn intern_owned_full(
         &mut self,
         as_path: Vec<u32>,
         confed_as_path: Vec<u32>,
         communities: BTreeSet<String>,
+        aggregator: Option<hier_config_ir::BgpAggregator>,
+        color: Option<u32>,
+        color2: Option<u32>,
     ) -> SharedBgpAttrsHandle {
-        if as_path.is_empty() && confed_as_path.is_empty() && communities.is_empty() {
+        if as_path.is_empty()
+            && confed_as_path.is_empty()
+            && communities.is_empty()
+            && aggregator.is_none()
+            && color.is_none()
+            && color2.is_none()
+        {
             return self.empty_attrs.clone();
         }
         let comm = if communities.is_empty() {
@@ -305,7 +341,7 @@ impl BgpAttrCache {
         } else {
             Arc::new(communities)
         };
-        self.intern(as_path, confed_as_path, comm)
+        self.intern_full(as_path, confed_as_path, comm, aggregator, color, color2)
     }
 }
 
@@ -355,6 +391,9 @@ impl ConvBgpRoute {
             origin_router_id: self.origin_router_id,
             peer_ip: self.peer_ip,
             locally_originated: self.locally_originated,
+            aggregator: self.attrs.aggregator,
+            color: self.attrs.color,
+            color2: self.attrs.color2,
         }
     }
 }
@@ -2032,6 +2071,7 @@ struct CachedExportEntry {
     origin: BgpOrigin,
     tag: Option<u32>,
     next_hop_override: Option<IpAddr>,
+    next_hop_self: bool,
     route_peer_ip: IpAddr,
     route_origin_router_id: Ipv4Addr,
     route_next_hop: IpAddr,
@@ -2100,12 +2140,100 @@ struct MemoizedExportOutcome {
     origin: BgpOrigin,
     tag: Option<u32>,
     next_hop_override: Option<IpAddr>,
+    next_hop_self: bool,
     orig_community_suppression: u8,
+}
+
+fn compute_satisfied_route_conditions(
+    node: &str,
+    model: &NeutralConfig,
+    packed_ribs: &PackedRibMap,
+    prev_bgp: &PackedBgpTableMap,
+    route_arena: &RouteArena,
+) -> Arc<BTreeSet<String>> {
+    if model.route_conditions.is_empty() {
+        return hier_config_ir::empty_satisfied_conditions();
+    }
+    let mut set = BTreeSet::new();
+    for (name, cond) in &model.route_conditions {
+        let eff_vrf = if cond.vrf == "master" {
+            DEFAULT_VRF
+        } else {
+            cond.vrf.as_str()
+        };
+        let canon = canonical_prefix(cond.prefix);
+        let in_rib = packed_ribs
+            .get(node)
+            .and_then(|m| m.get(eff_vrf))
+            .is_some_and(|rib| !rib.lookup_prefix(canon, route_arena).is_empty());
+        let in_bgp = !in_rib
+            && bgp_table_get(prev_bgp, node, eff_vrf)
+                .is_some_and(|tbl| !tbl.lookup_prefix(canon, route_arena).is_empty());
+        if in_rib || in_bgp {
+            set.insert(name.clone());
+        }
+    }
+    if set.is_empty() {
+        hier_config_ir::empty_satisfied_conditions()
+    } else {
+        Arc::new(set)
+    }
+}
+
+fn bgp_route_export_protocol(
+    prefix: IpPrefix,
+    route_attrs: &BgpPathAttrs,
+    peer_bgp: Option<&BgpProcess>,
+) -> &'static str {
+    if route_attrs.locally_originated
+        && let Some(bgp) = peer_bgp
+        && bgp.export_active_rib_routes
+        && bgp
+            .aggregates
+            .iter()
+            .any(|a| canonical_prefix(a.prefix) == prefix)
+    {
+        "aggregate"
+    } else {
+        "bgp"
+    }
+}
+
+const fn rib_protocol_policy_name(proto: RouteProtocol) -> &'static str {
+    match proto {
+        RouteProtocol::Connected => "connected",
+        RouteProtocol::Static => "static",
+        RouteProtocol::Ospf
+        | RouteProtocol::OspfInterArea
+        | RouteProtocol::OspfE1
+        | RouteProtocol::OspfE2 => "ospf",
+        RouteProtocol::IsisL1 | RouteProtocol::IsisL2 => "isis",
+        RouteProtocol::EigrpInternal | RouteProtocol::EigrpExternal => "eigrp",
+        RouteProtocol::Rip => "rip",
+        RouteProtocol::Ebgp | RouteProtocol::Ibgp => "bgp",
+        RouteProtocol::EvpnType5 => "evpn",
+    }
+}
+
+fn find_static_route_attrs<'a>(
+    config: &'a NeutralConfig,
+    vrf: &str,
+    prefix: IpPrefix,
+) -> (&'a [u32], Option<u32>, Option<u32>) {
+    config
+        .static_routes
+        .iter()
+        .filter(|sr| sr.vrf == vrf && canonical_prefix(sr.prefix) == prefix)
+        .min_by_key(|sr| sr.admin_distance.unwrap_or(1))
+        .map_or((&[], None, None), |sr| {
+            (sr.as_path.as_slice(), sr.color, sr.color2)
+        })
 }
 
 fn compute_peer_export_entries(
     key: &PeerExportCacheKey,
     snapshot: &NetworkSnapshot,
+    packed_ribs: &PackedRibMap,
     prev_bgp: &PackedBgpTableMap,
     route_arena: &RouteArena,
 ) -> Option<Vec<CachedExportEntry>> {
@@ -2115,6 +2243,14 @@ fn compute_peer_export_entries(
     if peer_table.is_empty() {
         return None;
     }
+    let peer_bgp = peer_model.bgp_processes.iter().find(|p| p.vrf == key.vrf);
+    let peer_conditions = compute_satisfied_route_conditions(
+        &key.node,
+        peer_model,
+        packed_ribs,
+        prev_bgp,
+        route_arena,
+    );
     let prefix_indep = neighbor_policy_is_prefix_independent(
         peer_model,
         key.export_policy.as_deref(),
@@ -2143,6 +2279,8 @@ fn compute_peer_export_entries(
             } else {
                 let computed = evaluate_single_peer_export_policy(
                     peer_model,
+                    peer_bgp,
+                    &peer_conditions,
                     key,
                     prefix,
                     route_attrs,
@@ -2155,6 +2293,8 @@ fn compute_peer_export_entries(
         } else {
             evaluate_single_peer_export_policy(
                 peer_model,
+                peer_bgp,
+                &peer_conditions,
                 key,
                 prefix,
                 route_attrs,
@@ -2174,6 +2314,7 @@ fn compute_peer_export_entries(
             origin: res.origin,
             tag: res.tag,
             next_hop_override: res.next_hop_override,
+            next_hop_self: res.next_hop_self,
             route_peer_ip,
             route_origin_router_id,
             route_next_hop,
@@ -2185,8 +2326,11 @@ fn compute_peer_export_entries(
     Some(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_single_peer_export_policy(
     peer_model: &NeutralConfig,
+    peer_bgp: Option<&BgpProcess>,
+    peer_conditions: &Arc<BTreeSet<String>>,
     key: &PeerExportCacheKey,
     prefix: IpPrefix,
     route_attrs: &BgpPathAttrs,
@@ -2209,6 +2353,13 @@ fn evaluate_single_peer_export_policy(
         next_hop: None,
         origin: Some(route_attrs.origin),
         tag: route_attrs.tag,
+        color: route_attrs.color,
+        color2: route_attrs.color2,
+        satisfied_conditions: Arc::clone(peer_conditions),
+        source_vrf: Some(key.vrf.clone()),
+        next_hop_self: false,
+        protocol: Some(bgp_route_export_protocol(prefix, route_attrs, peer_bgp)),
+        weight: None,
     };
     if !apply_neighbor_policy(
         peer_model,
@@ -2219,10 +2370,13 @@ fn evaluate_single_peer_export_policy(
     ) {
         return None;
     }
-    let exported_attrs = local_attr_cache.intern_owned(
+    let exported_attrs = local_attr_cache.intern_owned_full(
         ctx.as_path,
         route_attrs.confed_as_path.to_vec(),
         ctx.communities,
+        route_attrs.aggregator,
+        ctx.color,
+        ctx.color2,
     );
     Some(MemoizedExportOutcome {
         exported_attrs,
@@ -2231,6 +2385,7 @@ fn evaluate_single_peer_export_policy(
         origin: ctx.origin.unwrap_or(route_attrs.origin),
         tag: ctx.tag,
         next_hop_override: ctx.next_hop,
+        next_hop_self: ctx.next_hop_self,
         orig_community_suppression,
     })
 }
@@ -2238,6 +2393,7 @@ fn evaluate_single_peer_export_policy(
 fn build_peer_export_cache(
     active_keys: &[&PeerExportCacheKey],
     snapshot: &NetworkSnapshot,
+    packed_ribs: &PackedRibMap,
     prev_bgp: &PackedBgpTableMap,
     route_arena: &RouteArena,
 ) -> PeerExportCache {
@@ -2253,7 +2409,7 @@ fn build_peer_export_cache(
         active_keys
             .iter()
             .filter_map(|key| {
-                compute_peer_export_entries(key, snapshot, prev_bgp, route_arena)
+                compute_peer_export_entries(key, snapshot, packed_ribs, prev_bgp, route_arena)
                     .map(|entries| ((*key).clone(), entries))
             })
             .collect()
@@ -2267,8 +2423,14 @@ fn build_peer_export_cache(
                         chunk
                             .iter()
                             .filter_map(|key| {
-                                compute_peer_export_entries(key, snapshot, prev_bgp, route_arena)
-                                    .map(|entries| ((*key).clone(), entries))
+                                compute_peer_export_entries(
+                                    key,
+                                    snapshot,
+                                    packed_ribs,
+                                    prev_bgp,
+                                    route_arena,
+                                )
+                                .map(|entries| ((*key).clone(), entries))
                             })
                             .collect::<Vec<_>>()
                     })
@@ -2399,7 +2561,24 @@ impl BgpPrecomputedContext {
                 rib_dependents_by_key.entry(self_key).or_default().push(idx);
                 let mut enabled_nbr_count = 0usize;
                 let mut single_nbr: Option<&BgpNeighbor> = None;
-                let mut bgp_rib_self_sensitive = device_leak_or_track;
+                let mut bgp_rib_self_sensitive =
+                    device_leak_or_track || !model.route_conditions.is_empty();
+                for cond in model.route_conditions.values() {
+                    let cond_vrf = if cond.vrf == "master" {
+                        DEFAULT_VRF
+                    } else {
+                        cond.vrf.as_str()
+                    };
+                    let cond_key = (device_name.clone(), cond_vrf.to_string());
+                    rib_dependents_by_key
+                        .entry(cond_key.clone())
+                        .or_default()
+                        .push(idx);
+                    peer_dependents_by_key
+                        .entry(cond_key)
+                        .or_default()
+                        .push(idx);
+                }
                 for nbr in &effective_neighbors {
                     if !nbr.enabled || nbr.remote_as.is_none() {
                         continue;
@@ -2411,12 +2590,16 @@ impl BgpPrecomputedContext {
                             || nbr.ebgp_multihop.is_some_and(|h| h > 1)
                             || nbr.import_policy.as_deref().is_some_and(|p| {
                                 model.route_policies.get(p).is_some_and(|rp| {
-                                    rp.statements.iter().any(|s| s.set_next_hop.is_some())
+                                    rp.statements.iter().any(|s| {
+                                        s.set_next_hop.is_some() || !s.match_conditions.is_empty()
+                                    })
                                 })
                             })
                             || nbr.import_policy_chain.iter().any(|p| {
                                 model.route_policies.get(p).is_some_and(|rp| {
-                                    rp.statements.iter().any(|s| s.set_next_hop.is_some())
+                                    rp.statements.iter().any(|s| {
+                                        s.set_next_hop.is_some() || !s.match_conditions.is_empty()
+                                    })
                                 })
                             }))
                     {
@@ -2425,10 +2608,18 @@ impl BgpPrecomputedContext {
                     if let Some(owners) = ip_owner_index.get(&nbr.peer_ip) {
                         for (cand_vrf, cand_node) in owners {
                             if cand_node != device_name {
+                                let cand_key = (cand_node.clone(), cand_vrf.clone());
                                 peer_dependents_by_key
-                                    .entry((cand_node.clone(), cand_vrf.clone()))
+                                    .entry(cand_key.clone())
                                     .or_default()
                                     .push(idx);
+                                if snapshot.devices().get(cand_node).is_some_and(|peer_dev| {
+                                    peer_dev.model.bgp_processes.iter().any(|pb| {
+                                        &pb.vrf == cand_vrf && pb.export_active_rib_routes
+                                    })
+                                }) {
+                                    rib_dependents_by_key.entry(cand_key).or_default().push(idx);
+                                }
                             }
                         }
                     }
@@ -2456,7 +2647,11 @@ impl BgpPrecomputedContext {
                 let stub_bgp_advanced = !bgp.export_active_rib_routes
                     && !bgp.auto_summary
                     && bgp.conditional_injections.is_empty()
-                    && bgp.resolution_import_policy.is_none();
+                    && bgp.resolution_import_policy.is_none()
+                    && bgp.default_local_weight.is_none()
+                    && bgp.default_aggregate_origin.is_none()
+                    && bgp.network_policies.is_empty()
+                    && model.route_conditions.is_empty();
                 let stub_bgp_ok = stub_bgp_basic && stub_bgp_advanced;
                 let is_pure_stub = stub_env_ok
                     && stub_bgp_ok
@@ -2479,6 +2674,22 @@ impl BgpPrecomputedContext {
                 let is_silent_stub_after_iter1 = is_pure_stub
                     && single_nbr.is_some_and(|n| {
                         if n.weight.is_some_and(|w| w >= LOCAL_BGP_WEIGHT) {
+                            return false;
+                        }
+                        let policy_sets_high_weight = |pol_name: &str| -> bool {
+                            model.route_policies.get(pol_name).is_some_and(|rp| {
+                                rp.statements
+                                    .iter()
+                                    .any(|s| s.set_weight.is_some_and(|w| w >= LOCAL_BGP_WEIGHT))
+                            })
+                        };
+                        if n.import_policy
+                            .as_deref()
+                            .is_some_and(policy_sets_high_weight)
+                            || n.import_policy_chain
+                                .iter()
+                                .any(|p| policy_sets_high_weight(p))
+                        {
                             return false;
                         }
                         ip_owner_index.get(&n.peer_ip).is_some_and(|owners| {
@@ -2567,6 +2778,9 @@ impl BgpPrecomputedContext {
             let Some(dev) = snapshot.devices().get(&proc.device_name) else {
                 return false;
             };
+            if !dev.model.route_conditions.is_empty() {
+                return false;
+            }
             let bgp = &dev.model.bgp_processes[proc.proc_idx];
             if bgp.redistribute_ospf || bgp.redistribute_rip || bgp.redistribute_eigrp {
                 return false;
@@ -2579,12 +2793,16 @@ impl BgpPrecomputedContext {
                 if nbr.default_originate_route_map.is_some()
                     || nbr.export_policy.as_deref().is_some_and(|p| {
                         dev.model.route_policies.get(p).is_some_and(|rp| {
-                            rp.statements.iter().any(|s| s.set_next_hop.is_some())
+                            rp.statements
+                                .iter()
+                                .any(|s| s.set_next_hop.is_some() || s.set_next_hop_self)
                         })
                     })
                     || nbr.export_policy_chain.iter().any(|p| {
                         dev.model.route_policies.get(p).is_some_and(|rp| {
-                            rp.statements.iter().any(|s| s.set_next_hop.is_some())
+                            rp.statements
+                                .iter()
+                                .any(|s| s.set_next_hop.is_some() || s.set_next_hop_self)
                         })
                     })
                 {
@@ -2683,7 +2901,7 @@ struct BgpProcessOutcome {
     all_overrides: BTreeMap<IpPrefix, Vec<ConvBgpRoute>>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn evaluate_bgp_process(
     p: &PrecomputedBgpProcess,
     bctx: &BgpPrecomputedContext,
@@ -2702,6 +2920,13 @@ fn evaluate_bgp_process(
     let vrf = &bgp.vrf;
     let key = (device_name.clone(), vrf.clone());
     let local_rib = packed_ribs.get(device_name).and_then(|m| m.get(vrf));
+    let local_conditions = compute_satisfied_route_conditions(
+        device_name,
+        &device.model,
+        packed_ribs,
+        prev_bgp,
+        route_arena,
+    );
     let router_id = p.router_id;
     nh_cache.clear();
 
@@ -2712,6 +2937,7 @@ fn evaluate_bgp_process(
             bgp,
             router_id,
             vrf_rib,
+            &local_conditions,
             route_arena,
             attr_cache,
             &mut candidates,
@@ -2727,6 +2953,7 @@ fn evaluate_bgp_process(
             &pn.nbr,
             Some(&pn.static_peer),
             local_rib,
+            &local_conditions,
             snapshot,
             packed_ribs,
             route_arena,
@@ -2757,6 +2984,7 @@ fn evaluate_bgp_process(
             &device.model,
             bgp,
             &nbrs,
+            &local_conditions,
             snapshot,
             nh_cache,
             attr_cache,
@@ -2787,8 +3015,24 @@ fn evaluate_bgp_process(
         &mut mp_overrides,
         &mut all_overrides,
     );
-    originate_bgp_aggregates(bgp, router_id, attr_cache, &mut best_table);
-    apply_bgp_conditional_injections(&device.model, bgp, router_id, attr_cache, &mut best_table);
+    originate_bgp_aggregates(
+        &device.model,
+        bgp,
+        router_id,
+        local_rib,
+        &local_conditions,
+        route_arena,
+        attr_cache,
+        &mut best_table,
+    );
+    apply_bgp_conditional_injections(
+        &device.model,
+        bgp,
+        router_id,
+        &local_conditions,
+        attr_cache,
+        &mut best_table,
+    );
 
     Some(BgpProcessOutcome {
         key,
@@ -2852,6 +3096,13 @@ pub(crate) fn compute_single_vrf_bgp_backup_rib(
     let direct_l3_pairs = &backup_index.direct_l3_pairs;
     let has_external_announcements = !snapshot.external_bgp_announcements().is_empty();
     let local_rib = packed_ribs.get(node).and_then(|m| m.get(vrf));
+    let local_conditions = compute_satisfied_route_conditions(
+        node,
+        &device.model,
+        packed_ribs,
+        packed_bgp_loc,
+        route_arena,
+    );
     let mut nh_cache = BgpNhResolutionCache::new();
     let mut attr_cache = BgpAttrCache::new();
 
@@ -2868,6 +3119,7 @@ pub(crate) fn compute_single_vrf_bgp_backup_rib(
                 bgp,
                 router_id,
                 vrf_rib,
+                &local_conditions,
                 route_arena,
                 &mut attr_cache,
                 &mut candidates,
@@ -2882,6 +3134,7 @@ pub(crate) fn compute_single_vrf_bgp_backup_rib(
                 nbr,
                 None,
                 local_rib,
+                &local_conditions,
                 snapshot,
                 packed_ribs,
                 route_arena,
@@ -2901,6 +3154,7 @@ pub(crate) fn compute_single_vrf_bgp_backup_rib(
                 &device.model,
                 bgp,
                 &effective_neighbors,
+                &local_conditions,
                 snapshot,
                 &mut nh_cache,
                 &mut attr_cache,
@@ -3093,7 +3347,7 @@ fn select_dirty_bgp_indices(
                 let device = snapshot.devices().get(&key.0);
                 for &idx in deps {
                     let proc = &bctx.processes[idx];
-                    if proc.bgp_rib_self_sensitive {
+                    if proc.bgp_rib_self_sensitive || proc.device_name != key.0 {
                         set.push(idx);
                         continue;
                     }
@@ -3146,6 +3400,7 @@ fn build_active_peer_export_cache(
     bctx: &BgpPrecomputedContext,
     dirty_indices: &[usize],
     snapshot: &NetworkSnapshot,
+    packed_ribs: &PackedRibMap,
     bgp_tables: &PackedBgpTableMap,
     route_arena: &RouteArena,
 ) -> Option<PeerExportCache> {
@@ -3174,6 +3429,7 @@ fn build_active_peer_export_cache(
         Some(build_peer_export_cache(
             &active_export_keys,
             snapshot,
+            packed_ribs,
             bgp_tables,
             route_arena,
         ))
@@ -3217,7 +3473,14 @@ fn step_bgp_tables_dirty(
     }
 
     let peer_export_cache = if enable_bgp_fast_paths {
-        build_active_peer_export_cache(bctx, &dirty_indices, snapshot, bgp_tables, route_arena)
+        build_active_peer_export_cache(
+            bctx,
+            &dirty_indices,
+            snapshot,
+            packed_ribs,
+            bgp_tables,
+            route_arena,
+        )
     } else {
         None
     };
@@ -3454,9 +3717,9 @@ fn resolve_ip_egress_interface<'a>(
 
 #[inline]
 fn bgp_primary_rank_key(r: &ConvBgpRoute, missing_med_as_worst: bool) -> u64 {
-    let not_local = u64::from(!r.locally_originated);
     let inv_weight = u64::from(0xFFFFu32.saturating_sub(r.weight.min(0xFFFF)));
     let inv_lp = u64::from(0xFFFFu32.saturating_sub(r.local_preference.min(0xFFFF)));
+    let not_local = u64::from(!r.locally_originated);
     let as_len = u64::from(u8::try_from(r.as_path().len()).unwrap_or(u8::MAX));
     let origin = match r.origin {
         BgpOrigin::Igp => 0u64,
@@ -3465,9 +3728,9 @@ fn bgp_primary_rank_key(r: &ConvBgpRoute, missing_med_as_worst: bool) -> u64 {
     };
     let med = u64::from(effective_bgp_med(r.med, missing_med_as_worst).min(0xFFFFF));
     let not_ebgp = u64::from(!r.is_ebgp);
-    (not_local << 63)
-        | (inv_weight << 47)
-        | (inv_lp << 31)
+    (inv_weight << 48)
+        | (inv_lp << 32)
+        | (not_local << 31)
         | (as_len << 23)
         | (origin << 21)
         | (med << 1)
@@ -3660,38 +3923,122 @@ fn rank_bgp_candidates(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn originate_bgp_aggregates(
+    device_model: &NeutralConfig,
     bgp: &BgpProcess,
     router_id: Ipv4Addr,
-    attr_cache: &BgpAttrCache,
+    local_rib: Option<&PackedVrfRib>,
+    local_conditions: &Arc<BTreeSet<String>>,
+    route_arena: &RouteArena,
+    attr_cache: &mut BgpAttrCache,
     best_table: &mut BTreeMap<IpPrefix, ConvBgpRoute>,
 ) {
     if bgp.aggregates.is_empty() {
         return;
     }
     let self_ip = IpAddr::V4(router_id);
+    let default_weight = bgp.default_local_weight.unwrap_or(LOCAL_BGP_WEIGHT);
+    let default_origin = bgp.default_aggregate_origin.unwrap_or(BgpOrigin::Igp);
+    let default_lp = effective_default_local_pref(bgp);
     for agg in &bgp.aggregates {
         let canonical_agg = canonical_prefix(agg.prefix);
+        if best_table.contains_key(&canonical_agg) {
+            continue;
+        }
         let has_contributor = best_table
             .keys()
-            .any(|&pref| prefix_is_more_specific(pref, canonical_agg));
-        if has_contributor {
-            best_table
-                .entry(canonical_agg)
-                .or_insert_with(|| ConvBgpRoute {
+            .any(|&pref| prefix_is_more_specific(pref, canonical_agg))
+            || (bgp.export_active_rib_routes
+                && local_rib.is_some_and(|rib| {
+                    rib_has_more_specific_prefix(rib, route_arena, canonical_agg)
+                }));
+        if !has_contributor {
+            continue;
+        }
+        if let Some(pol_name) = &agg.attribute_policy {
+            let Some(pol) = device_model.route_policies.get(pol_name) else {
+                continue;
+            };
+            let mut ctx = RoutePolicyContext {
+                prefix: canonical_agg,
+                local_preference: default_lp,
+                metric: 0,
+                as_path: Vec::new(),
+                communities: BTreeSet::new(),
+                next_hop: None,
+                origin: Some(default_origin),
+                tag: None,
+                color: None,
+                color2: None,
+                satisfied_conditions: Arc::clone(local_conditions),
+                source_vrf: Some(bgp.vrf.clone()),
+                next_hop_self: false,
+                protocol: Some("aggregate"),
+                weight: None,
+            };
+            if !evaluate_route_policy_full(
+                pol,
+                &mut ctx,
+                &device_model.prefix_lists,
+                &device_model.community_lists,
+                &device_model.as_path_lists,
+                &device_model.ipv4_acls,
+                &device_model.route_policies,
+            ) {
+                continue;
+            }
+            let attrs = attr_cache.intern_owned_full(
+                ctx.as_path,
+                Vec::new(),
+                ctx.communities,
+                agg.aggregator,
+                ctx.color,
+                ctx.color2,
+            );
+            best_table.insert(
+                canonical_agg,
+                ConvBgpRoute {
+                    prefix: canonical_agg,
+                    next_hop: ctx.next_hop.unwrap_or(self_ip),
+                    is_ebgp: false,
+                    weight: ctx.weight.unwrap_or(default_weight),
+                    local_preference: ctx.local_preference,
+                    origin: ctx.origin.unwrap_or(default_origin),
+                    med: ctx.metric,
+                    tag: ctx.tag,
+                    origin_router_id: router_id,
+                    peer_ip: self_ip,
+                    locally_originated: true,
+                    attrs,
+                },
+            );
+        } else {
+            let attrs = attr_cache.intern_owned_full(
+                Vec::new(),
+                Vec::new(),
+                BTreeSet::new(),
+                agg.aggregator,
+                None,
+                None,
+            );
+            best_table.insert(
+                canonical_agg,
+                ConvBgpRoute {
                     prefix: canonical_agg,
                     next_hop: self_ip,
                     is_ebgp: false,
-                    weight: LOCAL_BGP_WEIGHT,
-                    local_preference: effective_default_local_pref(bgp),
-                    origin: BgpOrigin::Igp,
+                    weight: default_weight,
+                    local_preference: default_lp,
+                    origin: default_origin,
                     med: 0,
                     tag: None,
                     origin_router_id: router_id,
                     peer_ip: self_ip,
                     locally_originated: true,
-                    attrs: attr_cache.empty_attrs.clone(),
-                });
+                    attrs,
+                },
+            );
         }
     }
 }
@@ -3720,10 +4067,12 @@ fn collect_inject_map_prefixes(
     prefixes
 }
 
+#[allow(clippy::too_many_lines)]
 fn apply_bgp_conditional_injections(
     device_model: &NeutralConfig,
     bgp: &BgpProcess,
     router_id: Ipv4Addr,
+    local_conditions: &Arc<BTreeSet<String>>,
     attr_cache: &mut BgpAttrCache,
     best_table: &mut BTreeMap<IpPrefix, ConvBgpRoute>,
 ) {
@@ -3732,6 +4081,7 @@ fn apply_bgp_conditional_injections(
     }
     let self_ip = IpAddr::V4(router_id);
     let default_lp = effective_default_local_pref(bgp);
+    let default_weight = bgp.default_local_weight.unwrap_or(LOCAL_BGP_WEIGHT);
     let snapshot_routes: Vec<ConvBgpRoute> = best_table.values().cloned().collect();
     for inj in &bgp.conditional_injections {
         let Some(exist_pol) = device_model.route_policies.get(&inj.exist_map) else {
@@ -3750,6 +4100,13 @@ fn apply_bgp_conditional_injections(
                 next_hop: Some(r.next_hop),
                 origin: Some(r.origin),
                 tag: r.tag,
+                color: r.attrs.color,
+                color2: r.attrs.color2,
+                satisfied_conditions: Arc::clone(local_conditions),
+                source_vrf: Some(bgp.vrf.clone()),
+                next_hop_self: false,
+                protocol: Some("bgp"),
+                weight: None,
             };
             evaluate_route_policy_full(
                 exist_pol,
@@ -3778,11 +4135,21 @@ fn apply_bgp_conditional_injections(
                     next_hop: None,
                     origin: Some(agg.origin),
                     tag: agg.tag,
+                    color: agg.attrs.color,
+                    color2: agg.attrs.color2,
+                    satisfied_conditions: Arc::clone(local_conditions),
+                    source_vrf: Some(bgp.vrf.clone()),
+                    next_hop_self: false,
+                    protocol: Some("bgp"),
+                    weight: None,
                 }
             } else {
                 let mut c = RoutePolicyContext::new(pfx);
                 c.local_preference = default_lp;
                 c.origin = Some(BgpOrigin::Igp);
+                c.satisfied_conditions = Arc::clone(local_conditions);
+                c.source_vrf = Some(bgp.vrf.clone());
+                c.protocol = Some("bgp");
                 c
             };
             if !evaluate_route_policy_full(
@@ -3796,14 +4163,21 @@ fn apply_bgp_conditional_injections(
             ) {
                 continue;
             }
-            let attrs = attr_cache.intern_owned(ctx.as_path, Vec::new(), ctx.communities);
+            let attrs = attr_cache.intern_owned_full(
+                ctx.as_path,
+                Vec::new(),
+                ctx.communities,
+                None,
+                ctx.color,
+                ctx.color2,
+            );
             best_table.insert(
                 pfx,
                 ConvBgpRoute {
                     prefix: pfx,
                     next_hop: ctx.next_hop.unwrap_or(self_ip),
                     is_ebgp: false,
-                    weight: LOCAL_BGP_WEIGHT,
+                    weight: ctx.weight.unwrap_or(default_weight),
                     local_preference: ctx.local_preference,
                     origin: ctx.origin.unwrap_or(BgpOrigin::Igp),
                     med: ctx.metric,
@@ -3873,6 +4247,7 @@ fn collect_external_bgp_announcements(
     device_model: &NeutralConfig,
     bgp: &BgpProcess,
     effective_neighbors: &[BgpNeighbor],
+    local_conditions: &Arc<BTreeSet<String>>,
     snapshot: &NetworkSnapshot,
     nh_cache: &mut BgpNhResolutionCache,
     attr_cache: &mut BgpAttrCache,
@@ -3913,6 +4288,13 @@ fn collect_external_bgp_announcements(
             next_hop: Some(ann.next_hop_ip),
             origin: Some(ann.origin),
             tag: ann.tag,
+            color: None,
+            color2: None,
+            satisfied_conditions: Arc::clone(local_conditions),
+            source_vrf: Some(bgp.vrf.clone()),
+            next_hop_self: false,
+            protocol: Some("bgp"),
+            weight: None,
         };
 
         if let Some(nbr) = matching_nbr
@@ -3928,12 +4310,22 @@ fn collect_external_bgp_announcements(
         if nh_cache.is_local_active_ip(device_model, &bgp.vrf, final_nh) {
             continue;
         }
-        let attrs = attr_cache.intern_owned(ctx.as_path, Vec::new(), ctx.communities);
+        let attrs = attr_cache.intern_owned_full(
+            ctx.as_path,
+            Vec::new(),
+            ctx.communities,
+            None,
+            ctx.color,
+            ctx.color2,
+        );
         let route = ConvBgpRoute {
             prefix: canonical_net,
             next_hop: final_nh,
             is_ebgp: ann.is_ebgp,
-            weight: matching_nbr.and_then(|n| n.weight).unwrap_or(0),
+            weight: ctx
+                .weight
+                .or_else(|| matching_nbr.and_then(|n| n.weight))
+                .unwrap_or(0),
             local_preference: ctx.local_preference,
             origin: ctx.origin.unwrap_or(ann.origin),
             med: ctx.metric,
@@ -4355,6 +4747,7 @@ fn collect_peer_bgp_routes<'a>(
     nbr: &BgpNeighbor,
     static_peer: Option<&'a StaticPeerResolution>,
     local_rib: Option<&PackedVrfRib>,
+    local_conditions: &Arc<BTreeSet<String>>,
     snapshot: &'a NetworkSnapshot,
     packed_ribs: &PackedRibMap,
     route_arena: &RouteArena,
@@ -4468,6 +4861,14 @@ fn collect_peer_bgp_routes<'a>(
         return;
     }
 
+    let peer_conditions = compute_satisfied_route_conditions(
+        peer.node,
+        &peer.dev.model,
+        packed_ribs,
+        prev_bgp,
+        route_arena,
+    );
+
     if peer.nbr.default_originate
         && let Some(default_route) = evaluate_default_originate(
             peer.session_kind,
@@ -4476,9 +4877,11 @@ fn collect_peer_bgp_routes<'a>(
             bgp,
             nbr,
             device_model,
+            local_conditions,
             peer.bgp,
             &peer.nbr,
             &peer.dev.model,
+            &peer_conditions,
             peer_router_id,
             local_rib,
             peer_rib,
@@ -4508,11 +4911,13 @@ fn collect_peer_bgp_routes<'a>(
                     slice.iter().map(move |&e| (tbl, e))
                 }),
                 &peer,
+                &peer_conditions,
                 local_ip,
                 local_router_id,
                 bgp,
                 nbr,
                 device_model,
+                local_conditions,
                 peer_router_id,
                 local_rib,
                 route_arena,
@@ -4545,11 +4950,13 @@ fn collect_peer_bgp_routes<'a>(
                     std::iter::once((peer_loc, entry)).chain(extra_ebgp)
                 }),
                 &peer,
+                &peer_conditions,
                 local_ip,
                 local_router_id,
                 bgp,
                 nbr,
                 device_model,
+                local_conditions,
                 peer_router_id,
                 local_rib,
                 route_arena,
@@ -4579,6 +4986,7 @@ fn collect_peer_bgp_routes<'a>(
                 bgp,
                 nbr,
                 device_model,
+                local_conditions,
                 peer_router_id,
                 local_rib,
                 route_arena,
@@ -4590,11 +4998,13 @@ fn collect_peer_bgp_routes<'a>(
             ingest_peer_advertisements(
                 peer_loc.iter().map(|&e| (peer_loc, e)),
                 &peer,
+                &peer_conditions,
                 local_ip,
                 local_router_id,
                 bgp,
                 nbr,
                 device_model,
+                local_conditions,
                 peer_router_id,
                 local_rib,
                 route_arena,
@@ -4612,9 +5022,11 @@ fn collect_peer_bgp_routes<'a>(
         export_peer_active_rib_routes(
             active_peer_rib,
             &peer,
+            &peer_conditions,
             bgp,
             nbr,
             device_model,
+            local_conditions,
             peer_router_id,
             local_rib,
             route_arena,
@@ -4625,6 +5037,209 @@ fn collect_peer_bgp_routes<'a>(
     }
 }
 
+fn export_policy_mentions_local_protocol(
+    model: &NeutralConfig,
+    single: Option<&str>,
+    chain: &[String],
+) -> bool {
+    fn visit(model: &NeutralConfig, name: &str, visited: &mut BTreeSet<String>) -> bool {
+        if !visited.insert(name.to_string()) {
+            return false;
+        }
+        let Some(rp) = model.route_policies.get(name) else {
+            return false;
+        };
+        for stmt in &rp.statements {
+            if stmt
+                .match_protocols
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case("local"))
+            {
+                return true;
+            }
+            if let Some(c) = &stmt.call_policy
+                && visit(model, c, visited)
+            {
+                return true;
+            }
+            for m in &stmt.match_policies {
+                if visit(model, m, visited) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    let mut visited = BTreeSet::new();
+    if !chain.is_empty() {
+        chain.iter().any(|p| visit(model, p, &mut visited))
+    } else if let Some(s) = single {
+        visit(model, s, &mut visited)
+    } else {
+        false
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity
+)]
+fn export_single_active_rib_candidate(
+    prefix: IpPrefix,
+    metric: u32,
+    tag: Option<u32>,
+    origin: BgpOrigin,
+    protocol_str: &'static str,
+    init_as_path: &[u32],
+    init_color: Option<u32>,
+    init_color2: Option<u32>,
+    nh_iface: Option<&str>,
+    default_lp: u32,
+    peer: &MatchedBgpPeer<'_>,
+    peer_conditions: &Arc<BTreeSet<String>>,
+    bgp: &BgpProcess,
+    nbr: &BgpNeighbor,
+    device_model: &NeutralConfig,
+    local_conditions: &Arc<BTreeSet<String>>,
+    peer_router_id: Ipv4Addr,
+    local_rib: Option<&PackedVrfRib>,
+    route_arena: &RouteArena,
+    nh_cache: &mut BgpNhResolutionCache,
+    attr_cache: &mut BgpAttrCache,
+    candidates: &mut FxHashMap<IpPrefix, Vec<ConvBgpRoute>>,
+) {
+    if let Some(dl) = &peer.nbr.distribute_list_out
+        && !distribute_list_permits(&peer.dev.model, dl, prefix)
+    {
+        return;
+    }
+    let mut ctx = RoutePolicyContext {
+        prefix,
+        local_preference: default_lp,
+        metric,
+        as_path: init_as_path.to_vec(),
+        communities: BTreeSet::new(),
+        next_hop: None,
+        origin: Some(origin),
+        tag,
+        color: init_color,
+        color2: init_color2,
+        satisfied_conditions: Arc::clone(peer_conditions),
+        source_vrf: Some(peer.vrf.to_string()),
+        next_hop_self: false,
+        protocol: Some(protocol_str),
+        weight: None,
+    };
+    if !apply_neighbor_policy(
+        &peer.dev.model,
+        peer.nbr.export_policy.as_deref(),
+        &peer.nbr.export_policy_chain,
+        &mut ctx,
+        nh_iface,
+    ) {
+        return;
+    }
+    if let Some(fl) = &peer.nbr.filter_list_out
+        && !filter_list_permits(&peer.dev.model, fl, &ctx.as_path)
+    {
+        return;
+    }
+    let mut confed_as_path = Vec::new();
+    if !apply_as_path_and_loop_check(
+        peer.session_kind,
+        peer.local_as_seen,
+        peer.peer_as_seen,
+        bgp,
+        nbr,
+        peer.bgp,
+        &peer.nbr,
+        &mut ctx,
+        &mut confed_as_path,
+    ) {
+        return;
+    }
+    let advertised_nh = ctx.next_hop.unwrap_or(nbr.peer_ip);
+    if nh_cache.is_local_active_ip(device_model, &bgp.vrf, advertised_nh) {
+        return;
+    }
+    ctx.next_hop = Some(advertised_nh);
+    ctx.next_hop_self = false;
+    ctx.weight = None;
+    if let Some(dl) = &nbr.distribute_list_in
+        && !distribute_list_permits(device_model, dl, prefix)
+    {
+        return;
+    }
+    if let Some(fl) = &nbr.filter_list_in
+        && !filter_list_permits(device_model, fl, &ctx.as_path)
+    {
+        return;
+    }
+    if nbr.import_policy.is_some() || !nbr.import_policy_chain.is_empty() {
+        ctx.satisfied_conditions = Arc::clone(local_conditions);
+        ctx.source_vrf = Some(bgp.vrf.clone());
+        ctx.protocol = Some("bgp");
+        let in_iface = nh_cache.resolve_egress_iface(local_rib, route_arena, advertised_nh);
+        if !apply_neighbor_policy(
+            device_model,
+            nbr.import_policy.as_deref(),
+            &nbr.import_policy_chain,
+            &mut ctx,
+            in_iface,
+        ) {
+            return;
+        }
+    }
+    if peer.session_kind == BgpSessionKind::ExternalEbgp
+        && has_graceful_shutdown_community(&ctx.communities)
+    {
+        ctx.local_preference = 0;
+    }
+    let final_nh = ctx.next_hop.unwrap_or(advertised_nh);
+    if !next_hop_family_compatible(prefix, final_nh, nbr, &peer.nbr) {
+        return;
+    }
+    if final_nh != advertised_nh && nh_cache.is_local_active_ip(device_model, &bgp.vrf, final_nh) {
+        return;
+    }
+    if resolve_bgp_next_hop_cost_with_policy(
+        device_model,
+        bgp,
+        local_rib,
+        route_arena,
+        prefix,
+        final_nh,
+        nh_cache,
+    )
+    .is_none()
+    {
+        return;
+    }
+    let attrs = attr_cache.intern_owned_full(
+        ctx.as_path,
+        confed_as_path,
+        ctx.communities,
+        None,
+        ctx.color,
+        ctx.color2,
+    );
+    candidates.entry(prefix).or_default().push(ConvBgpRoute {
+        prefix,
+        next_hop: final_nh,
+        is_ebgp: peer.session_kind == BgpSessionKind::ExternalEbgp,
+        weight: ctx.weight.or(nbr.weight).unwrap_or(0),
+        local_preference: ctx.local_preference,
+        origin: ctx.origin.unwrap_or(origin),
+        med: ctx.metric,
+        tag: ctx.tag,
+        origin_router_id: peer_router_id,
+        peer_ip: nbr.peer_ip,
+        locally_originated: false,
+        attrs,
+    });
+}
+
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -4633,9 +5248,11 @@ fn collect_peer_bgp_routes<'a>(
 fn export_peer_active_rib_routes(
     peer_rib: &PackedVrfRib,
     peer: &MatchedBgpPeer<'_>,
+    peer_conditions: &Arc<BTreeSet<String>>,
     bgp: &BgpProcess,
     nbr: &BgpNeighbor,
     device_model: &NeutralConfig,
+    local_conditions: &Arc<BTreeSet<String>>,
     peer_router_id: Ipv4Addr,
     local_rib: Option<&PackedVrfRib>,
     route_arena: &RouteArena,
@@ -4645,20 +5262,13 @@ fn export_peer_active_rib_routes(
 ) {
     let default_lp = effective_default_local_pref(peer.bgp);
     for entry in peer_rib.iter() {
-        if matches!(
-            entry.protocol(),
-            RouteProtocol::Ebgp | RouteProtocol::Ibgp | RouteProtocol::EvpnType5
-        ) {
+        let proto = entry.protocol();
+        if matches!(proto, RouteProtocol::Ebgp | RouteProtocol::Ibgp) {
             continue;
         }
         let Some(prefix) = route_arena.prefixes.get(entry.prefix) else {
             continue;
         };
-        if let Some(dl) = &peer.nbr.distribute_list_out
-            && !distribute_list_permits(&peer.dev.model, dl, prefix)
-        {
-            continue;
-        }
         let (metric, tag) = peer_rib.decode_metric_tag(*entry);
         let nh_iface = route_arena
             .next_hop_groups
@@ -4674,117 +5284,87 @@ fn export_peer_active_rib_routes(
                     _ => None,
                 })
             });
-        let mut ctx = RoutePolicyContext {
-            prefix,
-            local_preference: default_lp,
-            metric,
-            as_path: Vec::new(),
-            communities: BTreeSet::new(),
-            next_hop: None,
-            origin: Some(if entry.protocol() == RouteProtocol::Connected {
-                BgpOrigin::Igp
-            } else {
-                BgpOrigin::Incomplete
-            }),
-            tag,
+        let (st_as, st_c1, st_c2) = if proto == RouteProtocol::Static {
+            find_static_route_attrs(&peer.dev.model, peer.vrf, prefix)
+        } else {
+            (&[][..], None, None)
         };
-        if !apply_neighbor_policy(
-            &peer.dev.model,
-            peer.nbr.export_policy.as_deref(),
-            &peer.nbr.export_policy_chain,
-            &mut ctx,
+        let origin = if matches!(proto, RouteProtocol::Connected | RouteProtocol::EvpnType5) {
+            BgpOrigin::Igp
+        } else {
+            BgpOrigin::Incomplete
+        };
+        export_single_active_rib_candidate(
+            prefix,
+            metric,
+            tag,
+            origin,
+            rib_protocol_policy_name(proto),
+            st_as,
+            st_c1,
+            st_c2,
             nh_iface,
-        ) {
-            continue;
-        }
-        if let Some(fl) = &peer.nbr.filter_list_out
-            && !filter_list_permits(&peer.dev.model, fl, &ctx.as_path)
-        {
-            continue;
-        }
-        let mut confed_as_path = Vec::new();
-        if !apply_as_path_and_loop_check(
-            peer.session_kind,
-            peer.local_as_seen,
-            peer.peer_as_seen,
+            default_lp,
+            peer,
+            peer_conditions,
             bgp,
             nbr,
-            peer.bgp,
-            &peer.nbr,
-            &mut ctx,
-            &mut confed_as_path,
-        ) {
-            continue;
-        }
-        let advertised_nh = ctx.next_hop.unwrap_or(nbr.peer_ip);
-        if nh_cache.is_local_active_ip(device_model, &bgp.vrf, advertised_nh) {
-            continue;
-        }
-        ctx.next_hop = Some(advertised_nh);
-        if let Some(dl) = &nbr.distribute_list_in
-            && !distribute_list_permits(device_model, dl, prefix)
-        {
-            continue;
-        }
-        if let Some(fl) = &nbr.filter_list_in
-            && !filter_list_permits(device_model, fl, &ctx.as_path)
-        {
-            continue;
-        }
-        if nbr.import_policy.is_some() || !nbr.import_policy_chain.is_empty() {
-            let in_iface = nh_cache.resolve_egress_iface(local_rib, route_arena, advertised_nh);
-            if !apply_neighbor_policy(
-                device_model,
-                nbr.import_policy.as_deref(),
-                &nbr.import_policy_chain,
-                &mut ctx,
-                in_iface,
-            ) {
-                continue;
-            }
-        }
-        if peer.session_kind == BgpSessionKind::ExternalEbgp
-            && has_graceful_shutdown_community(&ctx.communities)
-        {
-            ctx.local_preference = 0;
-        }
-        let final_nh = ctx.next_hop.unwrap_or(advertised_nh);
-        if !next_hop_family_compatible(prefix, final_nh, nbr, &peer.nbr) {
-            continue;
-        }
-        if final_nh != advertised_nh
-            && nh_cache.is_local_active_ip(device_model, &bgp.vrf, final_nh)
-        {
-            continue;
-        }
-        if resolve_bgp_next_hop_cost_with_policy(
             device_model,
-            bgp,
+            local_conditions,
+            peer_router_id,
             local_rib,
             route_arena,
-            prefix,
-            final_nh,
             nh_cache,
-        )
-        .is_none()
-        {
-            continue;
+            attr_cache,
+            candidates,
+        );
+    }
+
+    // LV#129: synthesize Junos `[Local/0]` /32 host routes for active `<32` interface
+    // addresses when the export policy matches `from protocol local`.
+    if export_policy_mentions_local_protocol(
+        &peer.dev.model,
+        peer.nbr.export_policy.as_deref(),
+        &peer.nbr.export_policy_chain,
+    ) {
+        for iface in peer.dev.model.interfaces.values() {
+            if !iface.enabled || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != peer.vrf {
+                continue;
+            }
+            for addr in &iface.ipv4_addresses {
+                if addr.prefix_len() >= 32 {
+                    continue;
+                }
+                let Ok(host_v4) = Ipv4Prefix::new(addr.addr(), 32) else {
+                    continue;
+                };
+                let host_pfx = IpPrefix::V4(host_v4);
+                export_single_active_rib_candidate(
+                    host_pfx,
+                    0,
+                    None,
+                    BgpOrigin::Igp,
+                    "local",
+                    &[],
+                    None,
+                    None,
+                    Some(iface.name.as_str()),
+                    default_lp,
+                    peer,
+                    peer_conditions,
+                    bgp,
+                    nbr,
+                    device_model,
+                    local_conditions,
+                    peer_router_id,
+                    local_rib,
+                    route_arena,
+                    nh_cache,
+                    attr_cache,
+                    candidates,
+                );
+            }
         }
-        let attrs = attr_cache.intern_owned(ctx.as_path, confed_as_path, ctx.communities);
-        candidates.entry(prefix).or_default().push(ConvBgpRoute {
-            prefix,
-            next_hop: final_nh,
-            is_ebgp: peer.session_kind == BgpSessionKind::ExternalEbgp,
-            weight: nbr.weight.unwrap_or(0),
-            local_preference: ctx.local_preference,
-            origin: ctx.origin.unwrap_or(BgpOrigin::Incomplete),
-            med: ctx.metric,
-            tag: ctx.tag,
-            origin_router_id: peer_router_id,
-            peer_ip: nbr.peer_ip,
-            locally_originated: false,
-            attrs,
-        });
     }
 }
 
@@ -4792,11 +5372,13 @@ fn export_peer_active_rib_routes(
 fn ingest_peer_advertisements<'a>(
     routes: impl Iterator<Item = (&'a PackedBgpTable, PackedBgpEntry)>,
     peer: &MatchedBgpPeer<'_>,
+    peer_conditions: &Arc<BTreeSet<String>>,
     local_ip: IpAddr,
     local_router_id: Ipv4Addr,
     bgp: &BgpProcess,
     nbr: &BgpNeighbor,
     device_model: &NeutralConfig,
+    local_conditions: &Arc<BTreeSet<String>>,
     peer_router_id: Ipv4Addr,
     local_rib: Option<&PackedVrfRib>,
     route_arena: &RouteArena,
@@ -4819,9 +5401,11 @@ fn ingest_peer_advertisements<'a>(
             bgp,
             nbr,
             device_model,
+            local_conditions,
             peer.bgp,
             &peer.nbr,
             &peer.dev.model,
+            peer_conditions,
             peer_router_id,
             local_rib,
             route_arena,
@@ -4844,6 +5428,7 @@ fn ingest_cached_peer_advertisements(
     bgp: &BgpProcess,
     nbr: &BgpNeighbor,
     device_model: &NeutralConfig,
+    local_conditions: &Arc<BTreeSet<String>>,
     peer_router_id: Ipv4Addr,
     local_rib: Option<&PackedVrfRib>,
     route_arena: &RouteArena,
@@ -4866,6 +5451,7 @@ fn ingest_cached_peer_advertisements(
             bgp,
             nbr,
             device_model,
+            local_conditions,
             peer.bgp,
             &peer.nbr,
             &peer.dev.model,
@@ -4969,12 +5555,21 @@ fn policy_has_match_clauses(pol: &RoutePolicy) -> bool {
             || !s.match_not_communities.is_empty()
             || s.match_not_as_path_regex.is_some()
             || !s.match_interfaces.is_empty()
+            || s.match_color.is_some()
+            || s.match_color2.is_some()
+            || !s.match_conditions.is_empty()
+            || !s.match_instances.is_empty()
+            || !s.match_protocols.is_empty()
+            || !s.match_policies.is_empty()
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn default_originate_condition_met(
     pol: &RoutePolicy,
     peer_model: &NeutralConfig,
+    peer_vrf: &str,
+    peer_conditions: &Arc<BTreeSet<String>>,
     peer_rib: Option<&PackedVrfRib>,
     route_arena: &RouteArena,
     peer_bgp_routes: Option<&PackedBgpTable>,
@@ -5001,6 +5596,9 @@ fn default_originate_condition_met(
             let mut probe = RoutePolicyContext::new(prefix);
             probe.metric = metric;
             probe.tag = tag;
+            probe.satisfied_conditions = Arc::clone(peer_conditions);
+            probe.source_vrf = Some(peer_vrf.to_string());
+            probe.protocol = Some(rib_protocol_policy_name(entry.protocol()));
             if evaluate_route_policy_full_with_interface(
                 pol,
                 &mut probe,
@@ -5040,6 +5638,13 @@ fn default_originate_condition_met(
                 next_hop: Some(next_hop),
                 origin: Some(attrs.origin),
                 tag: attrs.tag,
+                color: attrs.color,
+                color2: attrs.color2,
+                satisfied_conditions: Arc::clone(peer_conditions),
+                source_vrf: Some(peer_vrf.to_string()),
+                next_hop_self: false,
+                protocol: Some("bgp"),
+                weight: None,
             };
             if evaluate_route_policy_full(
                 pol,
@@ -5114,9 +5719,11 @@ fn evaluate_default_originate(
     bgp: &BgpProcess,
     nbr: &BgpNeighbor,
     device_model: &NeutralConfig,
+    local_conditions: &Arc<BTreeSet<String>>,
     peer_bgp: &BgpProcess,
     peer_nbr: &BgpNeighbor,
     peer_model: &NeutralConfig,
+    peer_conditions: &Arc<BTreeSet<String>>,
     peer_router_id: Ipv4Addr,
     local_rib: Option<&PackedVrfRib>,
     peer_rib: Option<&PackedVrfRib>,
@@ -5129,6 +5736,8 @@ fn evaluate_default_originate(
     let mut ctx = RoutePolicyContext::new(default_prefix);
     ctx.local_preference = effective_default_local_pref(bgp);
     ctx.origin = Some(BgpOrigin::Igp);
+    ctx.satisfied_conditions = Arc::clone(peer_conditions);
+    ctx.source_vrf = Some(peer_bgp.vrf.clone());
 
     if let Some(rm_name) = &peer_nbr.default_originate_route_map {
         let pol = peer_model.route_policies.get(rm_name)?;
@@ -5136,6 +5745,8 @@ fn evaluate_default_originate(
             if !default_originate_condition_met(
                 pol,
                 peer_model,
+                &peer_bgp.vrf,
+                peer_conditions,
                 peer_rib,
                 route_arena,
                 peer_bgp_routes,
@@ -5186,6 +5797,8 @@ fn evaluate_default_originate(
         return None;
     }
     ctx.next_hop = Some(advertised_nh);
+    ctx.next_hop_self = false;
+    ctx.weight = None;
 
     if let Some(dl) = &nbr.distribute_list_in
         && !distribute_list_permits(device_model, dl, default_prefix)
@@ -5199,6 +5812,9 @@ fn evaluate_default_originate(
     }
 
     if nbr.import_policy.is_some() || !nbr.import_policy_chain.is_empty() {
+        ctx.satisfied_conditions = Arc::clone(local_conditions);
+        ctx.source_vrf = Some(bgp.vrf.clone());
+        ctx.protocol = Some("bgp");
         let nh_iface = nh_cache.resolve_egress_iface(local_rib, route_arena, advertised_nh);
         if !apply_neighbor_policy(
             device_model,
@@ -5234,12 +5850,19 @@ fn evaluate_default_originate(
         nh_cache,
     )?;
 
-    let attrs = attr_cache.intern_owned(ctx.as_path, confed_as_path, ctx.communities);
+    let attrs = attr_cache.intern_owned_full(
+        ctx.as_path,
+        confed_as_path,
+        ctx.communities,
+        None,
+        ctx.color,
+        ctx.color2,
+    );
     Some(ConvBgpRoute {
         prefix: default_prefix,
         next_hop: final_nh,
         is_ebgp: session_kind == BgpSessionKind::ExternalEbgp,
-        weight: nbr.weight.unwrap_or(0),
+        weight: ctx.weight.or(nbr.weight).unwrap_or(0),
         local_preference: ctx.local_preference,
         origin: ctx.origin.unwrap_or(BgpOrigin::Igp),
         med: ctx.metric,
@@ -5307,19 +5930,24 @@ fn apply_as_path_and_loop_check(
     match session_kind {
         BgpSessionKind::ExternalEbgp => {
             confed_as_path.clear();
-            if peer_nbr.remove_private_as_replace_as {
+            let all_private =
+                !ctx.as_path.is_empty() && ctx.as_path.iter().all(|&asn| is_private_as(asn));
+            if peer_nbr.remove_private_as_replace_as
+                && (peer_nbr.remove_private_as_all || all_private)
+            {
                 for asn in &mut ctx.as_path {
                     if is_private_as(*asn) {
                         *asn = peer_as_seen;
                     }
                 }
-            } else if peer_nbr.remove_private_as_all {
-                ctx.as_path.retain(|&asn| !is_private_as(asn));
-            } else if peer_nbr.remove_private_as
-                && !ctx.as_path.is_empty()
-                && ctx.as_path.iter().all(|&asn| is_private_as(asn))
+            } else if peer_nbr.remove_private_as_all || (peer_nbr.remove_private_as && all_private)
             {
-                ctx.as_path.clear();
+                // LV#265: on vendors without post-strip `suppress_peer_as_on_export` (FRR/Cisco),
+                // retain any occurrence of the receiving peer's AS (`local_as_seen`) so downstream
+                // BGP AS-loop detection still rejects looped private-AS routes.
+                let retain_peer_as = !peer_nbr.suppress_peer_as_on_export;
+                ctx.as_path
+                    .retain(|&asn| !is_private_as(asn) || (retain_peer_as && asn == local_as_seen));
             }
             // Issue #10482: evaluate eBGP peer-AS export suppression against post-remove-private AS_PATH.
             if peer_nbr.suppress_peer_as_on_export
@@ -5400,6 +6028,9 @@ fn apply_as_path_and_loop_check_slices(
     as_path: &[u32],
     confed_as_path: &[u32],
     communities_arc: impl FnOnce() -> Arc<BTreeSet<String>>,
+    aggregator: Option<hier_config_ir::BgpAggregator>,
+    color: Option<u32>,
+    color2: Option<u32>,
     session_kind: BgpSessionKind,
     local_as_seen: u32,
     peer_as_seen: u32,
@@ -5416,11 +6047,21 @@ fn apply_as_path_and_loop_check_slices(
             {
                 return None;
             }
-            Some(attr_cache.intern(as_path.to_vec(), confed_as_path.to_vec(), communities_arc()))
+            Some(attr_cache.intern_full(
+                as_path.to_vec(),
+                confed_as_path.to_vec(),
+                communities_arc(),
+                aggregator,
+                color,
+                color2,
+            ))
         }
         BgpSessionKind::ExternalEbgp => {
+            let all_private = !as_path.is_empty() && as_path.iter().all(|&asn| is_private_as(asn));
             let owned_base: Vec<u32>;
-            let base: &[u32] = if peer_nbr.remove_private_as_replace_as {
+            let base: &[u32] = if peer_nbr.remove_private_as_replace_as
+                && (peer_nbr.remove_private_as_all || all_private)
+            {
                 owned_base = as_path
                     .iter()
                     .map(|&asn| {
@@ -5432,18 +6073,15 @@ fn apply_as_path_and_loop_check_slices(
                     })
                     .collect();
                 &owned_base
-            } else if peer_nbr.remove_private_as_all {
+            } else if peer_nbr.remove_private_as_all || (peer_nbr.remove_private_as && all_private)
+            {
+                let retain_peer_as = !peer_nbr.suppress_peer_as_on_export;
                 owned_base = as_path
                     .iter()
                     .copied()
-                    .filter(|&asn| !is_private_as(asn))
+                    .filter(|&asn| !is_private_as(asn) || (retain_peer_as && asn == local_as_seen))
                     .collect();
                 &owned_base
-            } else if peer_nbr.remove_private_as
-                && !as_path.is_empty()
-                && as_path.iter().all(|&asn| is_private_as(asn))
-            {
-                &[]
             } else {
                 as_path
             };
@@ -5490,7 +6128,14 @@ fn apply_as_path_and_loop_check_slices(
                     new_as_path.push(p2);
                 }
                 new_as_path.extend_from_slice(base);
-                Some(attr_cache.intern(new_as_path, Vec::new(), communities_arc()))
+                Some(attr_cache.intern_full(
+                    new_as_path,
+                    Vec::new(),
+                    communities_arc(),
+                    aggregator,
+                    color,
+                    color2,
+                ))
             } else {
                 None
             }
@@ -5518,7 +6163,14 @@ fn apply_as_path_and_loop_check_slices(
                 let mut new_confed = Vec::with_capacity(confed_as_path.len() + 1);
                 new_confed.push(prep);
                 new_confed.extend_from_slice(confed_as_path);
-                Some(attr_cache.intern(as_path.to_vec(), new_confed, communities_arc()))
+                Some(attr_cache.intern_full(
+                    as_path.to_vec(),
+                    new_confed,
+                    communities_arc(),
+                    aggregator,
+                    color,
+                    color2,
+                ))
             } else {
                 None
             }
@@ -5555,6 +6207,9 @@ fn apply_as_path_and_loop_check_fast(
                 Arc::new(route_arena.path_attrs.reconstruct_communities(route_attrs))
             }
         },
+        route_attrs.aggregator,
+        route_attrs.color,
+        route_attrs.color2,
         session_kind,
         local_as_seen,
         peer_as_seen,
@@ -5597,6 +6252,9 @@ fn apply_as_path_and_loop_check_from_shared(
         &exported.as_path,
         &exported.confed_as_path,
         || Arc::clone(&exported.communities),
+        exported.aggregator,
+        exported.color,
+        exported.color2,
         session_kind,
         local_as_seen,
         peer_as_seen,
@@ -5713,6 +6371,8 @@ fn evaluate_bgp_advertisement_no_policy(
 fn bgp_entry_matches_policy(
     policy: &RoutePolicy,
     peer_model: &NeutralConfig,
+    peer_vrf: &str,
+    peer_conditions: &Arc<BTreeSet<String>>,
     prefix: IpPrefix,
     route_attrs: &BgpPathAttrs,
     route_arena: &RouteArena,
@@ -5731,6 +6391,13 @@ fn bgp_entry_matches_policy(
         next_hop: None,
         origin: Some(route_attrs.origin),
         tag: route_attrs.tag,
+        color: route_attrs.color,
+        color2: route_attrs.color2,
+        satisfied_conditions: Arc::clone(peer_conditions),
+        source_vrf: Some(peer_vrf.to_string()),
+        next_hop_self: false,
+        protocol: Some("bgp"),
+        weight: None,
     };
     evaluate_route_policy_full(
         policy,
@@ -5743,9 +6410,12 @@ fn bgp_entry_matches_policy(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn conditional_advertisement_permits(
     peer_table: &PackedBgpTable,
     peer_model: &NeutralConfig,
+    peer_vrf: &str,
+    peer_conditions: &Arc<BTreeSet<String>>,
     peer_nbr: &BgpNeighbor,
     prefix: IpPrefix,
     route_attrs: &BgpPathAttrs,
@@ -5755,7 +6425,15 @@ fn conditional_advertisement_permits(
         let Some(adv_pol) = peer_model.route_policies.get(&cond.advertise_map) else {
             continue;
         };
-        if !bgp_entry_matches_policy(adv_pol, peer_model, prefix, route_attrs, route_arena) {
+        if !bgp_entry_matches_policy(
+            adv_pol,
+            peer_model,
+            peer_vrf,
+            peer_conditions,
+            prefix,
+            route_attrs,
+            route_arena,
+        ) {
             continue;
         }
         let cond_exists = peer_model
@@ -5769,7 +6447,15 @@ fn conditional_advertisement_permits(
                     let Some(eattrs) = route_arena.path_attrs.get(e.attr) else {
                         return false;
                     };
-                    bgp_entry_matches_policy(cond_pol, peer_model, epfx, eattrs, route_arena)
+                    bgp_entry_matches_policy(
+                        cond_pol,
+                        peer_model,
+                        peer_vrf,
+                        peer_conditions,
+                        epfx,
+                        eattrs,
+                        route_arena,
+                    )
                 })
             });
         if cond_exists != cond.advertise_when_exists {
@@ -5795,9 +6481,11 @@ fn evaluate_bgp_advertisement(
     bgp: &BgpProcess,
     nbr: &BgpNeighbor,
     device_model: &NeutralConfig,
+    local_conditions: &Arc<BTreeSet<String>>,
     peer_bgp: &BgpProcess,
     peer_nbr: &BgpNeighbor,
     peer_model: &NeutralConfig,
+    peer_conditions: &Arc<BTreeSet<String>>,
     peer_router_id: Ipv4Addr,
     local_rib: Option<&PackedVrfRib>,
     route_arena: &RouteArena,
@@ -5870,6 +6558,8 @@ fn evaluate_bgp_advertisement(
         && !conditional_advertisement_permits(
             peer_table,
             peer_model,
+            &peer_bgp.vrf,
+            peer_conditions,
             peer_nbr,
             prefix,
             route_attrs,
@@ -5922,6 +6612,17 @@ fn evaluate_bgp_advertisement(
         next_hop: None,
         origin: Some(route_attrs.origin),
         tag: route_attrs.tag,
+        color: route_attrs.color,
+        color2: route_attrs.color2,
+        satisfied_conditions: Arc::clone(peer_conditions),
+        source_vrf: Some(peer_bgp.vrf.clone()),
+        next_hop_self: false,
+        protocol: Some(bgp_route_export_protocol(
+            prefix,
+            route_attrs,
+            Some(peer_bgp),
+        )),
+        weight: None,
     };
 
     if !apply_neighbor_policy(
@@ -5933,6 +6634,7 @@ fn evaluate_bgp_advertisement(
     ) {
         return None;
     }
+    let export_nh_self = ctx.next_hop_self;
 
     let mut confed_as_path = route_attrs.confed_as_path.to_vec();
     if !apply_as_path_and_loop_check(
@@ -5953,6 +6655,7 @@ fn evaluate_bgp_advertisement(
         nh
     } else if (is_ebgp && !is_intra_confed)
         || peer_nbr.next_hop_self
+        || export_nh_self
         || route_attrs.locally_originated
     {
         nbr.peer_ip
@@ -5963,6 +6666,8 @@ fn evaluate_bgp_advertisement(
         return None;
     }
     ctx.next_hop = Some(advertised_nh);
+    ctx.next_hop_self = false;
+    ctx.weight = None;
 
     if let Some(dl) = &nbr.distribute_list_in
         && !distribute_list_permits(device_model, dl, prefix)
@@ -5976,6 +6681,9 @@ fn evaluate_bgp_advertisement(
     }
 
     if has_import_policy {
+        ctx.satisfied_conditions = Arc::clone(local_conditions);
+        ctx.source_vrf = Some(bgp.vrf.clone());
+        ctx.protocol = Some("bgp");
         let nh_iface = nh_cache.resolve_egress_iface(local_rib, route_arena, advertised_nh);
         if !apply_neighbor_policy(
             device_model,
@@ -6010,13 +6718,20 @@ fn evaluate_bgp_advertisement(
         nh_cache,
     )?;
 
-    let attrs = attr_cache.intern_owned(ctx.as_path, confed_as_path, ctx.communities);
+    let attrs = attr_cache.intern_owned_full(
+        ctx.as_path,
+        confed_as_path,
+        ctx.communities,
+        route_attrs.aggregator,
+        ctx.color,
+        ctx.color2,
+    );
 
     Some(ConvBgpRoute {
         prefix,
         next_hop: final_nh,
         is_ebgp: session_kind == BgpSessionKind::ExternalEbgp,
-        weight: nbr.weight.unwrap_or(0),
+        weight: ctx.weight.or(nbr.weight).unwrap_or(0),
         local_preference: ctx.local_preference,
         origin: ctx.origin.unwrap_or(route_attrs.origin),
         med: ctx.metric,
@@ -6044,6 +6759,7 @@ fn evaluate_cached_bgp_advertisement(
     bgp: &BgpProcess,
     nbr: &BgpNeighbor,
     device_model: &NeutralConfig,
+    local_conditions: &Arc<BTreeSet<String>>,
     peer_bgp: &BgpProcess,
     peer_nbr: &BgpNeighbor,
     peer_model: &NeutralConfig,
@@ -6111,6 +6827,7 @@ fn evaluate_cached_bgp_advertisement(
             bgp,
             nbr,
             device_model,
+            local_conditions,
             peer_bgp,
             peer_nbr,
             peer_router_id,
@@ -6138,6 +6855,7 @@ fn evaluate_cached_bgp_advertisement(
         nh
     } else if (is_ebgp && !is_intra_confed)
         || peer_nbr.next_hop_self
+        || cached.next_hop_self
         || cached.locally_originated_orig
     {
         nbr.peer_ip
@@ -6206,6 +6924,7 @@ fn evaluate_cached_bgp_advertisement_with_import(
     bgp: &BgpProcess,
     nbr: &BgpNeighbor,
     device_model: &NeutralConfig,
+    local_conditions: &Arc<BTreeSet<String>>,
     peer_bgp: &BgpProcess,
     peer_nbr: &BgpNeighbor,
     peer_router_id: Ipv4Addr,
@@ -6247,6 +6966,13 @@ fn evaluate_cached_bgp_advertisement_with_import(
         next_hop: cached.next_hop_override,
         origin: Some(cached.origin),
         tag: cached.tag,
+        color: cached.exported_attrs.color,
+        color2: cached.exported_attrs.color2,
+        satisfied_conditions: Arc::clone(local_conditions),
+        source_vrf: Some(bgp.vrf.clone()),
+        next_hop_self: false,
+        protocol: Some("bgp"),
+        weight: None,
     };
     let mut confed_as_path = cached.exported_attrs.confed_as_path.to_vec();
     if !apply_as_path_and_loop_check(
@@ -6267,6 +6993,7 @@ fn evaluate_cached_bgp_advertisement_with_import(
         nh
     } else if (is_ebgp && !is_intra_confed)
         || peer_nbr.next_hop_self
+        || cached.next_hop_self
         || cached.locally_originated_orig
     {
         nbr.peer_ip
@@ -6277,6 +7004,8 @@ fn evaluate_cached_bgp_advertisement_with_import(
         return None;
     }
     ctx.next_hop = Some(advertised_nh);
+    ctx.next_hop_self = false;
+    ctx.weight = None;
 
     if let Some(fl) = &nbr.filter_list_in
         && !filter_list_permits(device_model, fl, &ctx.as_path)
@@ -6325,12 +7054,22 @@ fn evaluate_cached_bgp_advertisement_with_import(
     )?;
 
     let attrs = if has_import_policy {
-        attr_cache.intern_owned(ctx.as_path, confed_as_path, ctx.communities)
+        attr_cache.intern_owned_full(
+            ctx.as_path,
+            confed_as_path,
+            ctx.communities,
+            cached.exported_attrs.aggregator,
+            ctx.color,
+            ctx.color2,
+        )
     } else {
-        attr_cache.intern(
+        attr_cache.intern_full(
             ctx.as_path,
             confed_as_path,
             Arc::clone(&cached.exported_attrs.communities),
+            cached.exported_attrs.aggregator,
+            cached.exported_attrs.color,
+            cached.exported_attrs.color2,
         )
     };
 
@@ -6338,7 +7077,7 @@ fn evaluate_cached_bgp_advertisement_with_import(
         prefix,
         next_hop: final_nh,
         is_ebgp: session_kind == BgpSessionKind::ExternalEbgp,
-        weight: nbr.weight.unwrap_or(0),
+        weight: ctx.weight.or(nbr.weight).unwrap_or(0),
         local_preference: ctx.local_preference,
         origin: ctx.origin.unwrap_or(cached.origin),
         med: ctx.metric,
@@ -6370,22 +7109,38 @@ const fn prefix_is_more_specific(candidate: IpPrefix, aggregate: IpPrefix) -> bo
 fn redistribute_rib_route_to_bgp(
     config: &NeutralConfig,
     bgp: &BgpProcess,
+    proto: RouteProtocol,
     prefix: IpPrefix,
     metric: u32,
     tag: Option<u32>,
     next_hop_interface: Option<&str>,
     policy_name: Option<&str>,
+    local_conditions: &Arc<BTreeSet<String>>,
     local_rid: Ipv4Addr,
     self_ip: IpAddr,
     attr_cache: &mut BgpAttrCache,
 ) -> Option<ConvBgpRoute> {
     let default_lp = effective_default_local_pref(bgp);
+    let default_weight = bgp.default_local_weight.unwrap_or(LOCAL_BGP_WEIGHT);
+    let (st_as, st_c1, st_c2) = if proto == RouteProtocol::Static {
+        find_static_route_attrs(config, &bgp.vrf, prefix)
+    } else {
+        (&[][..], None, None)
+    };
     let Some(pol_name) = policy_name else {
+        let attrs = attr_cache.intern_owned_full(
+            st_as.to_vec(),
+            Vec::new(),
+            BTreeSet::new(),
+            None,
+            st_c1,
+            st_c2,
+        );
         return Some(ConvBgpRoute {
             prefix,
             next_hop: self_ip,
             is_ebgp: false,
-            weight: LOCAL_BGP_WEIGHT,
+            weight: default_weight,
             local_preference: default_lp,
             origin: BgpOrigin::Incomplete,
             med: metric,
@@ -6393,7 +7148,7 @@ fn redistribute_rib_route_to_bgp(
             origin_router_id: local_rid,
             peer_ip: self_ip,
             locally_originated: true,
-            attrs: attr_cache.empty_attrs.clone(),
+            attrs,
         });
     };
     let pol = config.route_policies.get(pol_name)?;
@@ -6401,11 +7156,18 @@ fn redistribute_rib_route_to_bgp(
         prefix,
         local_preference: default_lp,
         metric,
-        as_path: Vec::new(),
+        as_path: st_as.to_vec(),
         communities: BTreeSet::new(),
         next_hop: None,
         origin: Some(BgpOrigin::Incomplete),
         tag,
+        color: st_c1,
+        color2: st_c2,
+        satisfied_conditions: Arc::clone(local_conditions),
+        source_vrf: Some(bgp.vrf.clone()),
+        next_hop_self: false,
+        protocol: Some(rib_protocol_policy_name(proto)),
+        weight: None,
     };
     if !evaluate_redistribution_policy_with_interface(
         pol,
@@ -6419,12 +7181,19 @@ fn redistribute_rib_route_to_bgp(
     ) {
         return None;
     }
-    let attrs = attr_cache.intern_owned(ctx.as_path, Vec::new(), ctx.communities);
+    let attrs = attr_cache.intern_owned_full(
+        ctx.as_path,
+        Vec::new(),
+        ctx.communities,
+        None,
+        ctx.color,
+        ctx.color2,
+    );
     Some(ConvBgpRoute {
         prefix,
         next_hop: ctx.next_hop.unwrap_or(self_ip),
         is_ebgp: false,
-        weight: LOCAL_BGP_WEIGHT,
+        weight: ctx.weight.unwrap_or(default_weight),
         local_preference: ctx.local_preference,
         origin: ctx.origin.unwrap_or(BgpOrigin::Incomplete),
         med: ctx.metric,
@@ -6433,6 +7202,42 @@ fn redistribute_rib_route_to_bgp(
         peer_ip: self_ip,
         locally_originated: true,
         attrs,
+    })
+}
+
+fn connected_prefix_participates_in_eigrp(
+    config: &NeutralConfig,
+    vrf: &str,
+    prefix: IpPrefix,
+    nh_iface: Option<&str>,
+) -> bool {
+    let IpPrefix::V4(v4_pfx) = prefix else {
+        return false;
+    };
+    let canon = v4_pfx.canonical();
+    config.eigrp_processes.iter().any(|eigrp| {
+        if eigrp.vrf != vrf {
+            return false;
+        }
+        let check_iface = |iface: &hier_config_ir::NeutralInterface| -> bool {
+            if !crate::eigrp_rip::is_active_l3_interface(iface)
+                || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf
+            {
+                return false;
+            }
+            let Some(addr) = iface.ipv4_addresses.iter().find(|p| p.canonical() == canon) else {
+                return false;
+            };
+            iface.eigrp.as_ref().and_then(|e| e.asn) == Some(eigrp.asn)
+                || eigrp.matches_ipv4(addr.addr())
+        };
+        if let Some(ifname) = nh_iface
+            && let Some(iface) = config.interfaces.get(ifname)
+        {
+            check_iface(iface)
+        } else {
+            config.interfaces.values().any(check_iface)
+        }
     })
 }
 
@@ -6462,40 +7267,103 @@ fn rib_has_more_specific_prefix(
     })
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn collect_local_bgp_originations(
     config: &NeutralConfig,
     bgp: &BgpProcess,
     local_rid: Ipv4Addr,
     vrf_rib: &PackedVrfRib,
+    local_conditions: &Arc<BTreeSet<String>>,
     route_arena: &RouteArena,
     attr_cache: &mut BgpAttrCache,
     candidates: &mut FxHashMap<IpPrefix, Vec<ConvBgpRoute>>,
 ) {
     let self_ip = IpAddr::V4(local_rid);
     let default_lp = effective_default_local_pref(bgp);
+    let default_weight = bgp.default_local_weight.unwrap_or(LOCAL_BGP_WEIGHT);
 
     for &net in &bgp.networks {
         let canonical = canonical_prefix(net);
-        let exact_hit = !vrf_rib.lookup_prefix(canonical, route_arena).is_empty();
+        let rib_hits = vrf_rib.lookup_prefix(canonical, route_arena);
+        let exact_hit = !rib_hits.is_empty();
         let auto_summary_hit = !exact_hit
             && bgp.auto_summary
             && matches!(canonical, IpPrefix::V4(v4) if ipv4_classful_prefix_len(v4.addr()) == Some(v4.prefix_len()))
             && rib_has_more_specific_prefix(vrf_rib, route_arena, canonical);
         if exact_hit || auto_summary_hit {
-            candidates.entry(canonical).or_default().push(ConvBgpRoute {
-                prefix: canonical,
-                next_hop: self_ip,
-                is_ebgp: false,
-                weight: LOCAL_BGP_WEIGHT,
-                local_preference: default_lp,
-                origin: BgpOrigin::Igp,
-                med: 0,
-                tag: None,
-                origin_router_id: local_rid,
-                peer_ip: self_ip,
-                locally_originated: true,
-                attrs: attr_cache.empty_attrs.clone(),
-            });
+            if let Some(pol_name) = bgp.network_policies.get(&canonical) {
+                let Some(pol) = config.route_policies.get(pol_name) else {
+                    continue;
+                };
+                let (rib_metric, rib_tag) = rib_hits
+                    .first()
+                    .map_or((0, None), |e| vrf_rib.decode_metric_tag(*e));
+                let mut ctx = RoutePolicyContext {
+                    prefix: canonical,
+                    local_preference: default_lp,
+                    metric: rib_metric,
+                    as_path: Vec::new(),
+                    communities: BTreeSet::new(),
+                    next_hop: None,
+                    origin: Some(BgpOrigin::Igp),
+                    tag: rib_tag,
+                    color: None,
+                    color2: None,
+                    satisfied_conditions: Arc::clone(local_conditions),
+                    source_vrf: Some(bgp.vrf.clone()),
+                    next_hop_self: false,
+                    protocol: Some("bgp"),
+                    weight: None,
+                };
+                if !evaluate_route_policy_full(
+                    pol,
+                    &mut ctx,
+                    &config.prefix_lists,
+                    &config.community_lists,
+                    &config.as_path_lists,
+                    &config.ipv4_acls,
+                    &config.route_policies,
+                ) {
+                    continue;
+                }
+                let attrs = attr_cache.intern_owned_full(
+                    ctx.as_path,
+                    Vec::new(),
+                    ctx.communities,
+                    None,
+                    ctx.color,
+                    ctx.color2,
+                );
+                candidates.entry(canonical).or_default().push(ConvBgpRoute {
+                    prefix: canonical,
+                    next_hop: ctx.next_hop.unwrap_or(self_ip),
+                    is_ebgp: false,
+                    weight: ctx.weight.unwrap_or(default_weight),
+                    local_preference: ctx.local_preference,
+                    origin: ctx.origin.unwrap_or(BgpOrigin::Igp),
+                    med: ctx.metric,
+                    tag: ctx.tag,
+                    origin_router_id: local_rid,
+                    peer_ip: self_ip,
+                    locally_originated: true,
+                    attrs,
+                });
+            } else {
+                candidates.entry(canonical).or_default().push(ConvBgpRoute {
+                    prefix: canonical,
+                    next_hop: self_ip,
+                    is_ebgp: false,
+                    weight: default_weight,
+                    local_preference: default_lp,
+                    origin: BgpOrigin::Igp,
+                    med: 0,
+                    tag: None,
+                    origin_router_id: local_rid,
+                    peer_ip: self_ip,
+                    locally_originated: true,
+                    attrs: attr_cache.empty_attrs.clone(),
+                });
+            }
         }
     }
 
@@ -6509,11 +7377,38 @@ fn collect_local_bgp_originations(
     }
 
     for entry in vrf_rib.iter() {
-        let (enabled, policy_name) = match entry.protocol() {
-            RouteProtocol::Connected => (
-                bgp.redistribute_connected,
-                bgp.redistribute_connected_policy.as_deref(),
-            ),
+        let Some(prefix) = route_arena.prefixes.get(entry.prefix) else {
+            continue;
+        };
+        let nh_iface = route_arena
+            .next_hop_groups
+            .get(entry.nh_group)
+            .and_then(|nhs| {
+                nhs.iter().find_map(|nh| match *nh {
+                    CompactNextHop::Connected { iface } | CompactNextHop::Forward { iface, .. } => {
+                        vrf_rib
+                            .ifaces()
+                            .get(usize::from(iface.0))
+                            .map(String::as_str)
+                    }
+                    _ => None,
+                })
+            });
+        let proto = entry.protocol();
+        let (enabled, policy_name) = match proto {
+            RouteProtocol::Connected => {
+                if bgp.redistribute_connected {
+                    (true, bgp.redistribute_connected_policy.as_deref())
+                } else if bgp.redistribute_eigrp
+                    && connected_prefix_participates_in_eigrp(config, &bgp.vrf, prefix, nh_iface)
+                {
+                    // LV#19: `redistribute eigrp` in BGP also redistributes connected subnets
+                    // of active interfaces participating in any EIGRP process in the same VRF.
+                    (true, bgp.redistribute_eigrp_policy.as_deref())
+                } else {
+                    (false, None)
+                }
+            }
             RouteProtocol::Static => (
                 bgp.redistribute_static,
                 bgp.redistribute_static_policy.as_deref(),
@@ -6539,32 +7434,17 @@ fn collect_local_bgp_originations(
         if !enabled {
             continue;
         }
-        let Some(prefix) = route_arena.prefixes.get(entry.prefix) else {
-            continue;
-        };
         let (metric, tag) = vrf_rib.decode_metric_tag(*entry);
-        let nh_iface = route_arena
-            .next_hop_groups
-            .get(entry.nh_group)
-            .and_then(|nhs| {
-                nhs.iter().find_map(|nh| match *nh {
-                    CompactNextHop::Connected { iface } | CompactNextHop::Forward { iface, .. } => {
-                        vrf_rib
-                            .ifaces()
-                            .get(usize::from(iface.0))
-                            .map(String::as_str)
-                    }
-                    _ => None,
-                })
-            });
         if let Some(conv) = redistribute_rib_route_to_bgp(
             config,
             bgp,
+            proto,
             prefix,
             metric,
             tag,
             nh_iface,
             policy_name,
+            local_conditions,
             local_rid,
             self_ip,
             attr_cache,
@@ -6577,9 +7457,9 @@ fn collect_local_bgp_originations(
 /// Deterministic BGP best-path comparator (`Ordering::Less` means `a` is preferred over `b`).
 ///
 /// Order:
-/// 1. Locally originated preferred over learned (prevents self-override)
-/// 2. Highest `weight` (Cisco/EOS highest-priority tie-breaker)
-/// 3. Highest `local_preference`
+/// 1. Highest `weight` (Cisco/EOS highest-priority tie-breaker; `32768` default local except EOS `0`)
+/// 2. Highest `local_preference`
+/// 3. Locally originated preferred over learned
 /// 4. Shortest `as_path.len()`
 /// 5. Lowest `origin` (`Igp < Egp < Incomplete`)
 /// 6. Lowest `med`
@@ -6603,10 +7483,10 @@ fn compare_bgp_best_path_with_med_mode(
     compare_med: bool,
     igp_cost_cache: &FxHashMap<IpAddr, Option<u32>>,
 ) -> std::cmp::Ordering {
-    b.locally_originated
-        .cmp(&a.locally_originated)
-        .then_with(|| b.weight.cmp(&a.weight))
+    b.weight
+        .cmp(&a.weight)
         .then_with(|| b.local_preference.cmp(&a.local_preference))
+        .then_with(|| b.locally_originated.cmp(&a.locally_originated))
         .then_with(|| a.as_path().len().cmp(&b.as_path().len()))
         .then_with(|| a.origin.cmp(&b.origin))
         .then_with(|| {
@@ -6914,7 +7794,10 @@ fn resolve_bgp_next_hop_cost_for_prefix(
         computed
     };
     let info = entry?;
-    if info.matched_prefix == route_prefix {
+    if info.matched_prefix == route_prefix
+        || (prefix_contains(route_prefix, ip)
+            && route_prefix.prefix_len() >= info.matched_prefix.prefix_len())
+    {
         return None;
     }
     if info.all_direct {
@@ -9024,6 +9907,7 @@ fn precompute_stub_remote_templates(
             if model.bgp_processes.iter().any(|p| {
                 p.vrf == vrf
                     && (!p.aggregates.is_empty()
+                        || p.default_local_weight.is_some()
                         || p.distance_ebgp.is_some()
                         || p.distance_ibgp.is_some()
                         || p.distance_local.is_some())
@@ -9653,6 +10537,9 @@ mod direct_rib_parity_tests {
             admin_distance: None,
             tag: Some(42),
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
         r1.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
@@ -9664,6 +10551,9 @@ mod direct_rib_parity_tests {
             admin_distance: Some(5),
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
         r1.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
@@ -9674,6 +10564,9 @@ mod direct_rib_parity_tests {
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
         r1.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
@@ -9682,6 +10575,9 @@ mod direct_rib_parity_tests {
             admin_distance: None,
             tag: Some(99),
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
         r1.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
@@ -9690,12 +10586,17 @@ mod direct_rib_parity_tests {
             admin_distance: Some(210),
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
         let mut bgp_r1 = BgpProcess::new(65001);
         bgp_r1.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
         bgp_r1.aggregates.push(BgpAggregate {
             prefix: v4(172, 16, 0, 0, 16),
             summary_only: false,
+            aggregator: None,
+            attribute_policy: None,
         });
         r1.bgp_processes.push(bgp_r1);
 
@@ -9763,6 +10664,9 @@ mod direct_rib_parity_tests {
             origin_router_id: Ipv4Addr::new(2, 2, 2, 2),
             peer_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)),
             locally_originated: false,
+            aggregator: None,
+            color: None,
+            color2: None,
         };
         let ebgp_2 = BgpRoute {
             next_hop: IpAddr::V4(Ipv4Addr::new(10, 0, 13, 2)),
@@ -9784,6 +10688,9 @@ mod direct_rib_parity_tests {
             origin_router_id: Ipv4Addr::new(2, 2, 2, 2),
             peer_ip: IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2)),
             locally_originated: false,
+            aggregator: None,
+            color: None,
+            color2: None,
         };
         let agg_route = BgpRoute {
             prefix: v4(172, 16, 0, 0, 16),
@@ -9800,6 +10707,9 @@ mod direct_rib_parity_tests {
             origin_router_id: Ipv4Addr::new(1, 1, 1, 1),
             peer_ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
             locally_originated: true,
+            aggregator: None,
+            color: None,
+            color2: None,
         };
         loc_map.insert(ebgp_1.prefix, ebgp_1.clone());
         loc_map.insert(ibgp_route.prefix, ibgp_route);

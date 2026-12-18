@@ -258,6 +258,9 @@ fn issue_8078_strict_and_loose_urpf_concrete_and_symbolic() {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     // Null0 discard route for 203.0.113.0/24 (must fail BOTH strict and loose uRPF).
     r1.static_routes.push(StaticRoute {
@@ -267,6 +270,9 @@ fn issue_8078_strict_and_loose_urpf_concrete_and_symbolic() {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let snapshot = NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(r1));
@@ -763,6 +769,9 @@ fn issue_5233_required_and_forbidden_transit_nodes_in_symbolic_bdd() {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let mut fw1 = NeutralConfig::new();
@@ -781,6 +790,9 @@ fn issue_5233_required_and_forbidden_transit_nodes_in_symbolic_bdd() {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let mut bypass = NeutralConfig::new();
@@ -799,6 +811,9 @@ fn issue_5233_required_and_forbidden_transit_nodes_in_symbolic_bdd() {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let mut r2 = NeutralConfig::new();
@@ -1077,6 +1092,9 @@ fn issue_2292_omitted_src_ip_selects_egress_interface_or_loopback() {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     r1.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
@@ -1087,6 +1105,9 @@ fn issue_2292_omitted_src_ip_selects_egress_interface_or_loopback() {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let snapshot = NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(r1));

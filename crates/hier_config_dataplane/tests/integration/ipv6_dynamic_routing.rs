@@ -216,6 +216,9 @@ fn ospfv3_redistribute_static_installs_ospf_e2() {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let r2 = build_ospfv3_router(

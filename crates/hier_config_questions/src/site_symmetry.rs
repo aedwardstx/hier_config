@@ -1065,6 +1065,9 @@ mod tests {
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
 
         model.ipv4_acls.insert(

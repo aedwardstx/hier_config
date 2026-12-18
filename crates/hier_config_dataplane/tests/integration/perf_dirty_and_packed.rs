@@ -167,6 +167,9 @@ fn parallel_initial_ribs_match_serial_across_32_devices() {
             admin_distance: None,
             tag: Some(u32::from(i)),
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
         cfg.static_routes.push(StaticRoute {
             prefix: v4_prefix(198, 51, 100, i.wrapping_mul(4), 30),
@@ -175,6 +178,9 @@ fn parallel_initial_ribs_match_serial_across_32_devices() {
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
 
         snap = snap.with_device(name, NeutralDeviceConfig::from_model(cfg));
@@ -387,6 +393,9 @@ fn packed_bgp_multi_rib_preserves_rank_order_and_memory_stats_dedup() {
         origin_router_id: Ipv4Addr::new(192, 0, 2, 1),
         peer_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
         locally_originated: false,
+        aggregator: None,
+        color: None,
+        color2: None,
     };
     let backup = BgpRoute {
         prefix: p,
@@ -403,6 +412,9 @@ fn packed_bgp_multi_rib_preserves_rank_order_and_memory_stats_dedup() {
         origin_router_id: Ipv4Addr::new(192, 0, 2, 2),
         peer_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)),
         locally_originated: false,
+        aggregator: None,
+        color: None,
+        color2: None,
     };
 
     let mut multi = BTreeMap::new();

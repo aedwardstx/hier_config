@@ -1554,14 +1554,14 @@ impl<'a> TracerouteEngine<'a> {
         };
 
         let endpoint = NodeInterface::new(node.to_string(), effective_iface.clone());
-        let is_v6 = flow.dst_ip.is_ipv6();
+        let peer_is_v6 = arp_ip.map_or_else(|| flow.dst_ip.is_ipv6(), |ip| ip.is_ipv6());
         let all_peers: Vec<&Layer3Edge> = self
             .dataplane
             .topology()
             .layer3
             .neighbors(&endpoint)
             .into_iter()
-            .filter(|edge| edge.ip2.is_ipv6() == is_v6)
+            .filter(|edge| edge.ip2.is_ipv6() == peer_is_v6)
             .collect();
 
         if let Some(target_ip) = arp_ip {

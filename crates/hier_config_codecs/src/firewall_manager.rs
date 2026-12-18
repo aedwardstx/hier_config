@@ -1388,6 +1388,9 @@ fn lower_static_route(route: &ManagerStaticRoute) -> Option<StaticRoute> {
         admin_distance: route.admin_distance,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     })
 }
 

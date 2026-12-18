@@ -206,6 +206,9 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
 
     let mut r2 = NeutralConfig::new();

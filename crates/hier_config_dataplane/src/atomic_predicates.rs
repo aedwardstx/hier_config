@@ -322,10 +322,10 @@ impl DecTableRef<'_> {
     }
 
     fn peer_matches_nh(self, iface: &NeutralInterface, nh: IpAddr) -> bool {
-        match (self, nh) {
-            (Self::V4(_), IpAddr::V4(v4)) => iface.ipv4_addresses.iter().any(|a| a.addr() == v4),
-            (Self::V6(_), IpAddr::V6(v6)) => iface.ipv6_addresses.iter().any(|a| a.addr() == v6),
-            _ => false,
+        let _ = self;
+        match nh {
+            IpAddr::V4(v4) => iface.ipv4_addresses.iter().any(|a| a.addr() == v4),
+            IpAddr::V6(v6) => iface.ipv6_addresses.iter().any(|a| a.addr() == v6),
         }
     }
 
@@ -1041,6 +1041,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
                         continue;
                     }
                     let ep = NodeInterface::new(node, &egress_iface);
+                    let peer_is_v6 = arp_ip.map_or_else(|| dec_table.is_ipv6(), |nh| nh.is_ipv6());
                     let peers: Vec<_> = self
                         .dataplane
                         .topology()
@@ -1048,7 +1049,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
                         .neighbors(&ep)
                         .into_iter()
                         .filter(|edge| {
-                            edge.ip2.is_ipv6() == dec_table.is_ipv6()
+                            edge.ip2.is_ipv6() == peer_is_v6
                                 && arp_ip.is_none_or(|nh| {
                                     self.dataplane
                                         .snapshot()
@@ -1409,6 +1410,9 @@ mod tests {
                     admin_distance: None,
                     tag: None,
                     track_id: None,
+                    as_path: Vec::new(),
+                    color: None,
+                    color2: None,
                 });
             }
             snap = snap.with_device(format!("leaf-{i}"), NeutralDeviceConfig::from_model(leaf));

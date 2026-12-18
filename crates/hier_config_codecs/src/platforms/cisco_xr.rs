@@ -781,6 +781,9 @@ fn lower_af_static_routes(
             admin_distance,
             tag,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
         consumed.mark(child_id);
     }
@@ -3130,6 +3133,13 @@ fn lower_xr_bgp_peer_group_line(
             return true;
         }
     }
+    if nline == "capability extended-nexthop"
+        || nline == "extended-nexthop"
+        || nline == "extended-nexthop-encoding"
+    {
+        pg.extended_nexthop = true;
+        return true;
+    }
     if nline == "shutdown" {
         pg.enabled = false;
         return true;
@@ -3196,6 +3206,11 @@ fn lower_xr_bgp_peer_group_line(
                 }),
                 ["remove-private-as" | "remove-private-AS"] => {
                     pg.remove_private_as = true;
+                    true
+                }
+                ["extended-nexthop-encoding" | "extended-nexthop"]
+                | ["capability", "extended-nexthop"] => {
+                    pg.extended_nexthop = true;
                     true
                 }
                 ["weight", w_s] => w_s.parse::<u32>().is_ok_and(|w| {
@@ -3307,6 +3322,13 @@ fn lower_xr_bgp_neighbor_line(
             return true;
         }
     }
+    if nline == "capability extended-nexthop"
+        || nline == "extended-nexthop"
+        || nline == "extended-nexthop-encoding"
+    {
+        nbr.extended_nexthop = true;
+        return true;
+    }
     if nline == "shutdown" {
         nbr.enabled = false;
         return true;
@@ -3374,6 +3396,11 @@ fn lower_xr_bgp_neighbor_line(
                 }),
                 ["remove-private-as" | "remove-private-AS"] => {
                     nbr.remove_private_as = true;
+                    true
+                }
+                ["extended-nexthop-encoding" | "extended-nexthop"]
+                | ["capability", "extended-nexthop"] => {
+                    nbr.extended_nexthop = true;
                     true
                 }
                 ["weight", w_s] => w_s.parse::<u32>().is_ok_and(|w| {
@@ -3543,6 +3570,7 @@ fn emit_xr_bgp_peer_group_af(
         || pg.default_originate
         || pg.allowas_in.is_some()
         || pg.remove_private_as
+        || pg.extended_nexthop
         || pg.weight.is_some();
     if !has_af {
         return Ok(());
@@ -3572,6 +3600,9 @@ fn emit_xr_bgp_peer_group_af(
     }
     if pg.remove_private_as {
         tree.add_child(pg_af_id, "remove-private-as", false, false)?;
+    }
+    if pg.extended_nexthop {
+        tree.add_child(pg_af_id, "extended-nexthop-encoding", false, false)?;
     }
     if let Some(w) = pg.weight {
         tree.add_child(pg_af_id, &format!("weight {w}"), false, false)?;
@@ -3629,6 +3660,7 @@ fn emit_xr_bgp_neighbor_af(
         || nbr.default_originate
         || nbr.allowas_in.is_some()
         || nbr.remove_private_as
+        || nbr.extended_nexthop
         || nbr.weight.is_some();
     if !has_af {
         return Ok(());
@@ -3658,6 +3690,9 @@ fn emit_xr_bgp_neighbor_af(
     }
     if nbr.remove_private_as {
         tree.add_child(nbr_af_id, "remove-private-as", false, false)?;
+    }
+    if nbr.extended_nexthop {
+        tree.add_child(nbr_af_id, "extended-nexthop-encoding", false, false)?;
     }
     if let Some(w) = nbr.weight {
         tree.add_child(nbr_af_id, &format!("weight {w}"), false, false)?;

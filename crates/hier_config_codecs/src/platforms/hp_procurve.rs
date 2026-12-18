@@ -770,6 +770,9 @@ fn lower_static_route(text: &str, model: &mut NeutralConfig) -> bool {
         admin_distance,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     true
 }

@@ -683,6 +683,9 @@ fn handle_sros_static_route_line(
                     admin_distance: ad,
                     tag,
                     track_id: None,
+                    as_path: Vec::new(),
+                    color: None,
+                    color2: None,
                 });
                 if opens_block {
                     state.stack.push(SrosBlock::StaticRouteSub { route_idx });
@@ -699,6 +702,9 @@ fn handle_sros_static_route_line(
                     admin_distance: None,
                     tag: None,
                     track_id: None,
+                    as_path: Vec::new(),
+                    color: None,
+                    color2: None,
                 });
                 if opens_block {
                     state.stack.push(SrosBlock::StaticRouteSub { route_idx });
@@ -714,6 +720,9 @@ fn handle_sros_static_route_line(
                 admin_distance: None,
                 tag: None,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
             if opens_block {
                 state.stack.push(SrosBlock::StaticRouteSub { route_idx });
@@ -1492,6 +1501,9 @@ pub fn parse_fastpath_config(input: &str) -> NeutralConfig {
                     admin_distance: toks.get(3).and_then(|s| s.parse::<u8>().ok()),
                     tag: None,
                     track_id: None,
+                    as_path: Vec::new(),
+                    color: None,
+                    color2: None,
                 });
             }
             continue;

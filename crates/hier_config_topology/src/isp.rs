@@ -267,6 +267,9 @@ pub fn apply_isp_configuration(
                         admin_distance: Some(250),
                         tag: None,
                         track_id: None,
+                        as_path: Vec::new(),
+                        color: None,
+                        color2: None,
                     });
                 }
             }
@@ -330,6 +333,9 @@ pub fn apply_isp_configuration(
                 admin_distance: Some(250),
                 tag: None,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
         }
         inet.bgp_processes.push(inet_bgp);

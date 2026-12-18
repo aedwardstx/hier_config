@@ -575,6 +575,9 @@ fn unsupported_next_vrf_static_route_returns_error() {
         admin_distance: None,
         tag: None,
         track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
     });
     let dev = NeutralDeviceConfig::from_model(model);
 

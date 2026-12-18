@@ -305,6 +305,9 @@ mod tests {
             admin_distance: None,
             tag: None,
             track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
         });
 
         let mut r_z = NeutralConfig::new();

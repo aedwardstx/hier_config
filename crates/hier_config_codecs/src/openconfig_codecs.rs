@@ -1134,6 +1134,9 @@ fn parse_static_routes(
                 admin_distance,
                 tag,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
         }
     }

@@ -1287,6 +1287,9 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                     admin_distance: None,
                     tag: None,
                     track_id: None,
+                    as_path: Vec::new(),
+                    color: None,
+                    color2: None,
                 });
             }
             lb_m.lb_pools.insert(pool_name, pool);
@@ -1321,6 +1324,9 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                 admin_distance: None,
                 tag: None,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
         }
         for vpc_id in &igw.vpc_ids {
@@ -1339,6 +1345,9 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                         admin_distance: None,
                         tag: None,
                         track_id: None,
+                        as_path: Vec::new(),
+                        color: None,
+                        color2: None,
                     });
                 }
                 extra_l1.push(Layer1Edge::new(
@@ -1401,6 +1410,9 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                             admin_distance: None,
                             tag: None,
                             track_id: None,
+                            as_path: Vec::new(),
+                            color: None,
+                            color2: None,
                         });
                     }
                 }
@@ -1460,6 +1472,9 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                         admin_distance: None,
                         tag: None,
                         track_id: None,
+                        as_path: Vec::new(),
+                        color: None,
+                        color2: None,
                     });
                 }
             }
@@ -1781,6 +1796,9 @@ pub fn lower_aws_into_snapshot(snapshot: &mut NetworkSnapshot, raw_aws: &AwsSnap
                 admin_distance,
                 tag: None,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
         }
 
@@ -2138,6 +2156,9 @@ fn lower_aws_nat_gateways(
                 admin_distance: None,
                 tag: None,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
         }
 
@@ -2161,6 +2182,9 @@ fn lower_aws_nat_gateways(
                 admin_distance: None,
                 tag: None,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
         }
 
@@ -2198,6 +2222,9 @@ fn lower_aws_nat_gateways(
                     admin_distance: None,
                     tag: None,
                     track_id: None,
+                    as_path: Vec::new(),
+                    color: None,
+                    color2: None,
                 });
             }
 
@@ -2211,6 +2238,9 @@ fn lower_aws_nat_gateways(
                     admin_distance: None,
                     tag: None,
                     track_id: None,
+                    as_path: Vec::new(),
+                    color: None,
+                    color2: None,
                 });
                 nat_m.nat_rules.push(NatRule {
                     name: nat.nat_gateway_id.clone(),
@@ -2454,6 +2484,9 @@ fn lower_aws_vpc_endpoints(
                             admin_distance: None,
                             tag: None,
                             track_id: None,
+                            as_path: Vec::new(),
+                            color: None,
+                            color2: None,
                         });
                         let svc_ip = if svc_pfx.prefix_len() >= 31 {
                             svc_pfx.network()
@@ -2549,6 +2582,9 @@ fn lower_aws_vpc_endpoints(
                                 admin_distance: None,
                                 tag: None,
                                 track_id: None,
+                                as_path: Vec::new(),
+                                color: None,
+                                color2: None,
                             });
                         }
                     }
@@ -2631,6 +2667,9 @@ fn lower_aws_network_firewalls(
                 admin_distance: None,
                 tag: None,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
         }
 
@@ -3021,6 +3060,9 @@ fn lower_aws_direct_connect_gateways(
                             admin_distance: None,
                             tag: None,
                             track_id: None,
+                            as_path: Vec::new(),
+                            color: None,
+                            color2: None,
                         });
                         let pfx = IpPrefix::V4(v_pfx);
                         if !bgp.networks.contains(&pfx) {
@@ -3313,6 +3355,9 @@ fn lower_aws_vpn_gateways(
                             admin_distance: None,
                             tag: None,
                             track_id: None,
+                            as_path: Vec::new(),
+                            color: None,
+                            color2: None,
                         });
                         let pfx = IpPrefix::V4(v_pfx);
                         if !bgp.networks.contains(&pfx) {
@@ -3663,6 +3708,9 @@ fn lower_aws_client_vpn_endpoints(
                 admin_distance: None,
                 tag: None,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
         }
 
@@ -3693,6 +3741,9 @@ fn lower_aws_client_vpn_endpoints(
                 admin_distance: None,
                 tag: None,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
         }
 
@@ -4173,6 +4224,9 @@ fn lower_multi_eni_instance(
                 admin_distance: None,
                 tag: None,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
         }
 
@@ -4196,6 +4250,9 @@ fn lower_multi_eni_instance(
                 admin_distance: None,
                 tag: None,
                 track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
             });
             let prio_offset = u32::try_from(ordinal).unwrap_or(0);
             inst_m.linux_policy_rules.push(LinuxPolicyRule {
