@@ -1408,6 +1408,69 @@ impl LazySnapshot {
         Ok(q.execute(&dp))
     }
 
+    /// Returns configured `SRv6` locators across devices (Tier 1 when `nodes` is non-empty).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn srv6_locators(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        let scoped = self.prepare_neighborhood(nodes)?;
+        let dp = self.build_dataplane(&scoped);
+        let mut q = crate::Srv6LocatorsQuestion::new();
+        if !nodes.is_empty() {
+            q = q.with_nodes(nodes.to_vec());
+        }
+        Ok(q.execute(&dp))
+    }
+
+    /// Returns converged `SRv6` Local SID Table (`MySID`) entries (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn srv6_sid_table(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let full = self.materialize()?;
+        let dp = self.build_dataplane(&full);
+        let mut q = crate::Srv6SidTableQuestion::new();
+        if !nodes.is_empty() {
+            q = q.with_nodes(nodes.to_vec());
+        }
+        Ok(q.execute(&dp))
+    }
+
+    /// Returns resolved `SRv6` SR-TE policies and compressed `uSID` carriers (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn srv6_te_policies(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let full = self.materialize()?;
+        let dp = self.build_dataplane(&full);
+        let mut q = crate::Srv6TePoliciesQuestion::new();
+        if !nodes.is_empty() {
+            q = q.with_nodes(nodes.to_vec());
+        }
+        Ok(q.execute(&dp))
+    }
+
+    /// Returns pre-computed RFC 9855 `SRv6` TI-LFA backup paths and loop-freedom verification (Tier 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn srv6_ti_lfa_backups(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let full = self.materialize()?;
+        let dp = self.build_dataplane(&full);
+        let mut q = crate::Srv6TiLfaBackupsQuestion::new();
+        if !nodes.is_empty() {
+            q = q.with_nodes(nodes.to_vec());
+        }
+        Ok(q.execute(&dp))
+    }
+
     /// Returns active IP-to-interface ownership (Tier 1 when `nodes` is non-empty).
     ///
     /// # Errors

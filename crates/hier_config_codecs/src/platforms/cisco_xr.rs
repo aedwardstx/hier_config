@@ -3105,6 +3105,16 @@ fn lower_xr_bgp_af(
                 line_text: Some(af_line.to_string()),
             });
             consumed.mark(af_cid);
+        } else if af_line == "segment-routing srv6" {
+            if !crate::srv6_codecs::lower_xr_bgp_srv6_block(
+                tree,
+                af_cid,
+                &mut proc.srv6_locator,
+                &mut proc.srv6_alloc_mode,
+                consumed,
+            ) {
+                af_ok = false;
+            }
         } else {
             af_ok = false;
         }
@@ -3916,6 +3926,14 @@ fn lower_xr_isis_af_sr(
     proc: &mut IsisProcess,
     consumed: &mut ConsumedNodes,
 ) -> bool {
+    if line == "segment-routing srv6" {
+        return crate::srv6_codecs::lower_xr_isis_srv6_block(
+            tree,
+            cid,
+            &mut proc.srv6_locators,
+            consumed,
+        );
+    }
     if line == "segment-routing mpls" {
         proc.sr_mpls_enabled = true;
         let Some(child) = tree.get(cid) else {

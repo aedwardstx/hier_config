@@ -27,6 +27,7 @@ pub mod platforms;
 pub mod policy_fwd;
 pub mod preprocess;
 pub mod sros_and_legacy_codecs;
+pub mod srv6_codecs;
 pub mod stp_codecs;
 
 use hier_config_core::{Platform, Tree};

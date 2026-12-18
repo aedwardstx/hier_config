@@ -633,6 +633,46 @@ pub enum TraceHopStep {
         /// Achieved protection class (`link_protecting`, `node_protecting`, or `srlg_disjoint`).
         protection: crate::mpls::TiLfaProtectionType,
     },
+    /// Headend encapsulated an inner IPv4/IPv6 packet into an outer `SRv6` IPv6 header (`H.Encaps.Red`).
+    Srv6Encapsulated {
+        /// Outer IPv6 encapsulation source address.
+        outer_src: std::net::Ipv6Addr,
+        /// Initial outer IPv6 destination address (`carriers[0]`).
+        outer_dst: std::net::Ipv6Addr,
+        /// Remaining `SRH` carrier SIDs (empty when compressed into a single `uSID` carrier).
+        srh_sids: Vec<std::net::Ipv6Addr>,
+        /// Headend behavior (`"H.Encaps.Red"`).
+        behavior: String,
+    },
+    /// Router executed a Local SID (`uN`, `End`, `uA`, `End.X`) from its `MySID` table.
+    Srv6SidExecuted {
+        /// Matched incoming IPv6 destination address.
+        sid: std::net::Ipv6Addr,
+        /// Executed RFC 8986 / RFC 9800 endpoint behavior.
+        behavior: hier_config_ir::Srv6Behavior,
+        /// Next outer IPv6 destination address after `uSID` SHIFT or `SRH` advancement.
+        next_dst: Option<std::net::Ipv6Addr>,
+        /// Remaining `SRH` `SegmentsLeft`.
+        segments_left: u8,
+    },
+    /// Egress PE decapsulated an `SRv6` packet (`uDT4`/`uDT6`/`uDT46`) and resumed IP lookup in `vrf`.
+    Srv6Decapsulated {
+        /// Matched service SID.
+        sid: std::net::Ipv6Addr,
+        /// Target VRF name for inner packet lookup.
+        vrf: String,
+    },
+    /// PLR invoked a pre-computed `SRv6` TI-LFA backup path (`uN` + `uA` carrier) upon link failure.
+    Srv6FastRerouted {
+        /// Failed primary egress interface.
+        protected_iface: String,
+        /// Backup egress interface selected by TI-LFA.
+        backup_iface: String,
+        /// Compressed `uSID` repair carrier(s) pushed by the PLR.
+        repair_sids: Vec<std::net::Ipv6Addr>,
+        /// Achieved protection class.
+        protection: crate::mpls::TiLfaProtectionType,
+    },
     /// Forwarding loop or max-hop limit was encountered.
     LoopDetected,
 }
@@ -903,6 +943,315 @@ impl<'a> TracerouteEngine<'a> {
     /// Traces `flow` starting at `start`, returning all deterministic ECMP [`Trace`] branches.
     pub fn trace(&self, start: &StartLocation, flow: Flow) -> Vec<Trace> {
         self.trace_internal(start, flow, PacketMeta::default(), None)
+    }
+
+    /// Traces `flow` through the converged `SRv6` dataplane (`H.Encaps.Red`, RFC 9800 `uSID`
+    /// `NEXT-C-SID` shift-and-forward, RFC 9252 L3VPN `uDT4`/`uDT6`/`uDT46` decapsulation, and
+    /// RFC 9855 `SRv6` TI-LFA fast-reroute cutover when `failed_edges` contains a primary link).
+    ///
+    /// Falls back to [`Self::trace`] when `SRv6` is inactive or no headend entry matches at `start`.
+    #[allow(clippy::too_many_lines, clippy::assigning_clones)]
+    pub fn trace_srv6(
+        &self,
+        start: &StartLocation,
+        flow: Flow,
+        color: Option<u32>,
+        failed_edges: &[(String, String)],
+        fast_reroute: bool,
+    ) -> Vec<Trace> {
+        let srv6 = self.dataplane.srv6();
+        if !srv6.is_active {
+            return self.trace(start, flow);
+        }
+        let (start_node, start_vrf) = match start {
+            StartLocation::NodeVrf { node, vrf } => (node.as_str(), vrf.as_str()),
+            StartLocation::Interface { node, interface } => {
+                let vrf = self
+                    .dataplane
+                    .snapshot()
+                    .device(node)
+                    .and_then(|d| d.model.interfaces.get(interface))
+                    .and_then(|i| i.vrf.as_deref())
+                    .unwrap_or("default");
+                (node.as_str(), vrf)
+            }
+        };
+
+        let Some(headend) = srv6.lookup_headend(start_node, start_vrf, flow.dst_ip, color) else {
+            return self.trace(start, flow);
+        };
+        let Some(&first_da) = headend.carriers.first() else {
+            return self.trace(start, flow);
+        };
+
+        let is_failed = |node: &str, iface: &str| -> bool {
+            failed_edges.iter().any(|(n, i)| n == node && i == iface)
+        };
+
+        let mut hops = Vec::new();
+        let mut start_steps = Vec::new();
+        let mut carriers = headend.carriers.clone();
+        let mut carrier_idx = 0usize;
+        let mut cur_da = first_da;
+
+        let (egress_iface, next_node) = if is_failed(start_node, &headend.first_hop_iface) {
+            if fast_reroute
+                && let Some(frr) = srv6.ti_lfa_backups.iter().find(|b| {
+                    b.plr == start_node
+                        && b.protected_iface == headend.first_hop_iface
+                        && b.dest_node == headend.egress_node
+                })
+                && let Some(&repair_da) = frr.usid_carriers.first()
+            {
+                start_steps.push(TraceHopStep::Srv6FastRerouted {
+                    protected_iface: frr.protected_iface.clone(),
+                    backup_iface: frr.backup_iface.clone(),
+                    repair_sids: frr.usid_carriers.clone(),
+                    protection: frr.protection,
+                });
+                let mut combined = frr.usid_carriers.clone();
+                combined.extend(carriers.iter().copied());
+                carriers = combined;
+                cur_da = repair_da;
+                (frr.backup_iface.clone(), frr.backup_neighbor.clone())
+            } else {
+                hops.push(TraceHop {
+                    node: start_node.to_string(),
+                    vrf: start_vrf.to_string(),
+                    steps: start_steps,
+                });
+                return vec![Trace {
+                    disposition: FlowDisposition::InsufficientInfo,
+                    hops,
+                }];
+            }
+        } else {
+            (
+                headend.first_hop_iface.clone(),
+                headend.first_hop_node.clone(),
+            )
+        };
+
+        start_steps.push(TraceHopStep::Srv6Encapsulated {
+            outer_src: headend.outer_src,
+            outer_dst: cur_da,
+            srh_sids: carriers.get(1..).unwrap_or(&[]).to_vec(),
+            behavior: "H.Encaps.Red".to_string(),
+        });
+        start_steps.push(TraceHopStep::Transmitted {
+            egress_iface,
+            next_hop_node: next_node.clone(),
+            next_hop_iface: String::new(),
+        });
+        hops.push(TraceHop {
+            node: start_node.to_string(),
+            vrf: start_vrf.to_string(),
+            steps: start_steps,
+        });
+
+        let mut cur_node = next_node;
+        let mut visited = BTreeSet::new();
+
+        for _ in 0..MAX_TRACEROUTE_HOPS {
+            if !visited.insert((cur_node.clone(), cur_da, carrier_idx)) {
+                hops.push(TraceHop {
+                    node: cur_node,
+                    vrf: "default".to_string(),
+                    steps: vec![TraceHopStep::LoopDetected],
+                });
+                return vec![Trace {
+                    disposition: FlowDisposition::Loop,
+                    hops,
+                }];
+            }
+
+            let mut steps = Vec::new();
+
+            // 1. Check local SRv6 MySID table on `cur_node`.
+            if let Some(sid_entry) = srv6.lookup_local_sid(&cur_node, cur_da) {
+                match sid_entry.behavior {
+                    hier_config_ir::Srv6Behavior::EndDt4
+                    | hier_config_ir::Srv6Behavior::UDt4
+                    | hier_config_ir::Srv6Behavior::EndDt6
+                    | hier_config_ir::Srv6Behavior::UDt6
+                    | hier_config_ir::Srv6Behavior::EndDt46
+                    | hier_config_ir::Srv6Behavior::UDt46 => {
+                        let target_vrf = sid_entry
+                            .vrf
+                            .clone()
+                            .unwrap_or_else(|| headend.egress_vrf.clone());
+                        steps.push(TraceHopStep::Srv6Decapsulated {
+                            sid: cur_da,
+                            vrf: target_vrf.clone(),
+                        });
+                        let owns_dst =
+                            self.dataplane
+                                .snapshot()
+                                .device(&cur_node)
+                                .is_some_and(|d| {
+                                    d.model.interfaces.values().any(|i| {
+                                        i.vrf.as_deref().unwrap_or("default") == target_vrf
+                                            && (i
+                                                .ipv4_addresses
+                                                .iter()
+                                                .any(|p| IpAddr::V4(p.addr()) == flow.dst_ip)
+                                                || i.ipv6_addresses
+                                                    .iter()
+                                                    .any(|p| IpAddr::V6(p.addr()) == flow.dst_ip))
+                                    })
+                                });
+                        if owns_dst {
+                            steps.push(TraceHopStep::Accepted {
+                                vrf: target_vrf.clone(),
+                            });
+                            hops.push(TraceHop {
+                                node: cur_node,
+                                vrf: target_vrf,
+                                steps,
+                            });
+                            return vec![Trace {
+                                disposition: FlowDisposition::Accepted,
+                                hops,
+                            }];
+                        }
+                        hops.push(TraceHop {
+                            node: cur_node.clone(),
+                            vrf: target_vrf.clone(),
+                            steps,
+                        });
+                        let tail = self.trace(
+                            &StartLocation::NodeVrf {
+                                node: cur_node,
+                                vrf: target_vrf,
+                            },
+                            flow,
+                        );
+                        return tail
+                            .into_iter()
+                            .map(|mut t| {
+                                let mut full = hops.clone();
+                                full.append(&mut t.hops);
+                                Trace {
+                                    disposition: t.disposition,
+                                    hops: full,
+                                }
+                            })
+                            .collect();
+                    }
+                    hier_config_ir::Srv6Behavior::UN | hier_config_ir::Srv6Behavior::End => {
+                        let next_da = if let Some(shifted) =
+                            crate::srv6::shift_usid_da(cur_da, sid_entry.format)
+                        {
+                            Some(shifted)
+                        } else if carrier_idx + 1 < carriers.len() {
+                            carrier_idx += 1;
+                            Some(carriers[carrier_idx])
+                        } else {
+                            None
+                        };
+                        let sl = u8::try_from(carriers.len().saturating_sub(carrier_idx + 1))
+                            .unwrap_or(0);
+                        steps.push(TraceHopStep::Srv6SidExecuted {
+                            sid: cur_da,
+                            behavior: sid_entry.behavior,
+                            next_dst: next_da,
+                            segments_left: sl,
+                        });
+                        if let Some(nda) = next_da {
+                            cur_da = nda;
+                            hops.push(TraceHop {
+                                node: cur_node.clone(),
+                                vrf: "default".to_string(),
+                                steps,
+                            });
+                            continue;
+                        }
+                        steps.push(TraceHopStep::Accepted {
+                            vrf: "default".to_string(),
+                        });
+                        hops.push(TraceHop {
+                            node: cur_node,
+                            vrf: "default".to_string(),
+                            steps,
+                        });
+                        return vec![Trace {
+                            disposition: FlowDisposition::Accepted,
+                            hops,
+                        }];
+                    }
+                    hier_config_ir::Srv6Behavior::UA | hier_config_ir::Srv6Behavior::EndX => {
+                        let next_da = if let Some(shifted) =
+                            crate::srv6::shift_usid_da(cur_da, sid_entry.format)
+                        {
+                            shifted
+                        } else if carrier_idx + 1 < carriers.len() {
+                            carrier_idx += 1;
+                            carriers[carrier_idx]
+                        } else {
+                            cur_da
+                        };
+                        let sl = u8::try_from(carriers.len().saturating_sub(carrier_idx + 1))
+                            .unwrap_or(0);
+                        steps.push(TraceHopStep::Srv6SidExecuted {
+                            sid: cur_da,
+                            behavior: sid_entry.behavior,
+                            next_dst: Some(next_da),
+                            segments_left: sl,
+                        });
+                        let Some(ref next) = sid_entry.next_hop_node else {
+                            return vec![Trace {
+                                disposition: FlowDisposition::InsufficientInfo,
+                                hops,
+                            }];
+                        };
+                        let eg = sid_entry.egress_iface.clone().unwrap_or_default();
+                        steps.push(TraceHopStep::Transmitted {
+                            egress_iface: eg,
+                            next_hop_node: next.clone(),
+                            next_hop_iface: String::new(),
+                        });
+                        hops.push(TraceHop {
+                            node: cur_node,
+                            vrf: "default".to_string(),
+                            steps,
+                        });
+                        cur_da = next_da;
+                        cur_node = next.clone();
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            // 2. Native IPv6 locator forwarding (no MPLS required in core!).
+            let Some(route) = srv6.lookup_locator_route(&cur_node, cur_da) else {
+                hops.push(TraceHop {
+                    node: cur_node,
+                    vrf: "default".to_string(),
+                    steps,
+                });
+                return vec![Trace {
+                    disposition: FlowDisposition::NoRoute,
+                    hops,
+                }];
+            };
+            steps.push(TraceHopStep::Transmitted {
+                egress_iface: route.egress_iface.clone(),
+                next_hop_node: route.next_hop_node.clone(),
+                next_hop_iface: String::new(),
+            });
+            hops.push(TraceHop {
+                node: cur_node,
+                vrf: "default".to_string(),
+                steps,
+            });
+            cur_node = route.next_hop_node.clone();
+        }
+
+        vec![Trace {
+            disposition: FlowDisposition::Loop,
+            hops,
+        }]
     }
 
     /// Traces `flow` through the converged MPLS dataplane (LDP, SR-MPLS, RSVP-TE, SR-TE/ODN,

@@ -606,6 +606,9 @@ pub struct IsisProcess {
     /// Optional process-level `TI-LFA` defaults inherited by interfaces (`RFC 9855`, `#10136`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ti_lfa: Option<TiLfaConfig>,
+    /// `SRv6` locator names advertised by this IS-IS process (`segment-routing srv6 locator <NAME>`, RFC 9352).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub srv6_locators: Vec<String>,
 }
 
 impl IsisProcess {
@@ -640,6 +643,7 @@ impl IsisProcess {
             sr_mpls_prefer: false,
             srgb: None,
             ti_lfa: None,
+            srv6_locators: Vec::new(),
         }
     }
 

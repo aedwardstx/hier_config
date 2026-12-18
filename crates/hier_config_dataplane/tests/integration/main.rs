@@ -34,3 +34,4 @@ mod ospf_virtual_links_and_abr;
 mod perf_dirty_and_packed;
 mod rib_and_e2e_fidelity;
 mod route_and_bmp_scale;
+mod srv6_e2e;

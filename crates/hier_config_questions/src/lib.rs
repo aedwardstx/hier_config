@@ -28,6 +28,7 @@ pub mod resiliency_security;
 pub mod routing_sessions;
 pub mod site_symmetry;
 pub mod specifiers;
+pub mod srv6_questions;
 pub mod stp;
 pub mod unknowns;
 pub mod vrrp_and_compat_questions;
@@ -119,6 +120,9 @@ pub use specifiers::{
     ResolveIpsOfLocationSpecifierQuestion, ResolveLocationSpecifierQuestion,
     ResolveNodeSpecifierQuestion, ResolvedLocation, SpecifierExpr, parse_specifier,
     resolve_interfaces, resolve_locations, resolve_nodes,
+};
+pub use srv6_questions::{
+    Srv6LocatorsQuestion, Srv6SidTableQuestion, Srv6TePoliciesQuestion, Srv6TiLfaBackupsQuestion,
 };
 pub use stp::{StpTopologyQuestion, assert_stp_port_state, assert_stp_root_bridge};
 pub use unknowns::{

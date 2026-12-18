@@ -1141,6 +1141,12 @@ fn lower_set_tokens(
             true
         }
         ["protocols", "evpn", rest @ ..] => lower_junos_evpn_protocol_tokens(rest, state),
+        ["routing-options", "source-packet-routing", rest @ ..]
+        | ["protocols", "isis", "source-packet-routing", rest @ ..]
+            if rest.first() == Some(&"srv6") =>
+        {
+            crate::srv6_codecs::lower_junos_srv6_tokens(rest, model)
+        }
         ["routing-options", rest @ ..] => {
             lower_junos_rib_groups_defensive(rest, line_text, model)
                 || lower_routing_options_tokens(DEFAULT_VRF, rest, line_text, node_id, model, state)

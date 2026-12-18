@@ -745,6 +745,9 @@ fn parse_frr_conf_into(input: &str, model: &mut NeutralConfig) {
     let mut explicit_no_multipath_relax: Vec<usize> = Vec::new();
     let mut explicit_no_deterministic_med: Vec<usize> = Vec::new();
 
+    let lines: Vec<&str> = input.lines().collect();
+    crate::srv6_codecs::lower_frr_srv6_lines(&lines, model);
+
     for raw in input.lines() {
         let trimmed = raw.trim();
         let indented = raw.starts_with(' ') || raw.starts_with('\t');

@@ -1020,6 +1020,12 @@ pub struct BgpProcess {
     /// Interface-scoped BGP unnumbered neighbors keyed by canonical interface name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub interface_neighbors: BTreeMap<String, BgpInterfaceNeighbor>,
+    /// Optional `SRv6` locator name bound to this BGP process / VRF (RFC 9252).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub srv6_locator: Option<String>,
+    /// Optional `SRv6` service SID allocation mode (`per-vrf` / `per-ce`, RFC 9252).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub srv6_alloc_mode: Option<crate::srv6::Srv6BgpAllocMode>,
 }
 
 impl BgpProcess {
@@ -1075,6 +1081,8 @@ impl BgpProcess {
             undefined_route_map_permits: false,
             network_import_check_disabled: false,
             interface_neighbors: BTreeMap::new(),
+            srv6_locator: None,
+            srv6_alloc_mode: None,
         }
     }
 

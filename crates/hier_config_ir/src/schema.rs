@@ -1163,6 +1163,9 @@ pub struct NeutralConfig {
     /// Optional device-level MPLS, `SR-MPLS`, `LDP`, `RSVP-TE`, and `SR-TE` config (`8 B` when absent, `#10136`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mpls: Option<Box<MplsConfig>>,
+    /// Optional device-level `SRv6` (RFC 8986 / RFC 9800 `uSID`) config (`8 B` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub srv6: Option<Box<crate::srv6::Srv6Config>>,
 }
 
 /// Per-vendor read-modify-write semantics for multi-term BGP route policies
@@ -1322,6 +1325,12 @@ impl NeutralConfig {
     pub fn mpls_mut(&mut self) -> &mut MplsConfig {
         self.mpls
             .get_or_insert_with(|| Box::new(MplsConfig::default()))
+    }
+
+    /// Returns a mutable reference to this device's [`crate::srv6::Srv6Config`], allocating it on demand.
+    pub fn srv6_mut(&mut self) -> &mut crate::srv6::Srv6Config {
+        self.srv6
+            .get_or_insert_with(|| Box::new(crate::srv6::Srv6Config::default()))
     }
 
     /// Recursively shrinks heap-allocated `Vec` capacities across the entire

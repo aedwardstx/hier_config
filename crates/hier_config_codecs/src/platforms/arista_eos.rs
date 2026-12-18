@@ -809,6 +809,8 @@ fn lower_eos_root_node(
         canonicalize_eos_interface_name,
     ) && !crate::mpls_codecs::lower_ios_eos_mpls_top_node(
         tree, child_id, text, model, consumed,
+    ) && !crate::srv6_codecs::lower_eos_router_te_srv6(
+        tree, child_id, text, model, consumed,
     ) {
         lower_eos_routing_root(tree, child_id, node.is_leaf(), text, model, consumed);
     }

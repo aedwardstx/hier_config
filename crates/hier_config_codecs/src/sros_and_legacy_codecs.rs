@@ -2378,7 +2378,9 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
         }
     }
 
-    state.finalize()
+    let mut model = state.finalize();
+    crate::srv6_codecs::lower_sros_srv6_lines(&lines, &mut model);
+    model
 }
 
 fn push_sros_filter_action(model: &mut NeutralConfig, fname: &str, action_tok: &str) {

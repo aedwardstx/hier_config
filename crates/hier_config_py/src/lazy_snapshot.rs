@@ -802,6 +802,66 @@ impl PyLazySnapshot {
         Ok(PyAnswerTable::from_table(table))
     }
 
+    /// Returns configured `SRv6` locators across devices.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn srv6_locators(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.srv6_locators(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns converged `SRv6` Local SID Table (`MySID`) entries.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn srv6_sid_table(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.srv6_sid_table(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns resolved `SRv6` SR-TE policies and compressed `uSID` carriers.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn srv6_te_policies(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.srv6_te_policies(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
+    /// Returns pre-computed RFC 9855 `SRv6` TI-LFA backups and loop-freedom verification.
+    #[pyo3(signature = (*, nodes = None))]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    fn srv6_ti_lfa_backups(
+        &self,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] nodes: Option<
+            Vec<String>,
+        >,
+    ) -> PyResult<PyAnswerTable> {
+        let mut guard = self.inner.lock().map_err(lock_err)?;
+        let target = nodes.unwrap_or_default();
+        let table = guard.srv6_ti_lfa_backups(&target).map_err(map_q_err)?;
+        Ok(PyAnswerTable::from_table(table))
+    }
+
     /// Returns active IP-to-interface ownership (Tier 1 when ``nodes`` is given).
     #[pyo3(signature = (*, nodes = None))]
     #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]

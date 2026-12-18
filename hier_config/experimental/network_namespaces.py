@@ -243,6 +243,22 @@ class RoutingNamespace:
         """Return resolved RSVP-TE tunnels, SR-TE policies, and ODN tunnels."""
         return self._lazy.mpls_te_tunnels(nodes=resolve_nodes(self._lazy, nodes))
 
+    def srv6_locators(self, nodes: _NodeSelector = None) -> AnswerTable:
+        """Return configured SRv6 locators across devices."""
+        return self._lazy.srv6_locators(nodes=resolve_nodes(self._lazy, nodes))
+
+    def srv6_sid_table(self, nodes: _NodeSelector = None) -> AnswerTable:
+        """Return converged SRv6 Local SID Table (MySID) entries."""
+        return self._lazy.srv6_sid_table(nodes=resolve_nodes(self._lazy, nodes))
+
+    def srv6_te_policies(self, nodes: _NodeSelector = None) -> AnswerTable:
+        """Return resolved SRv6 SR-TE policies and compressed uSID carriers."""
+        return self._lazy.srv6_te_policies(nodes=resolve_nodes(self._lazy, nodes))
+
+    def srv6_ti_lfa_backups(self, nodes: _NodeSelector = None) -> AnswerTable:
+        """Return RFC 9855 SRv6 TI-LFA backups and loop-freedom verification."""
+        return self._lazy.srv6_ti_lfa_backups(nodes=resolve_nodes(self._lazy, nodes))
+
     def evpn_rib(self, *, node: str | None = None) -> AnswerTable:
         """Return converged EVPN RIB routes (Tier 3)."""
         return self._lazy.evpn_rib(node=node)

@@ -1134,6 +1134,22 @@ class LazySnapshot:
         r"""
         Returns resolved RSVP-TE tunnels, SR-TE policies, and ODN tunnels.
         """
+    def srv6_locators(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns configured `SRv6` locators across devices.
+        """
+    def srv6_sid_table(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns converged `SRv6` Local SID Table (`MySID`) entries.
+        """
+    def srv6_te_policies(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns resolved `SRv6` SR-TE policies and compressed `uSID` carriers.
+        """
+    def srv6_ti_lfa_backups(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns pre-computed RFC 9855 `SRv6` TI-LFA backups and loop-freedom verification.
+        """
     def ip_owners(self, *, nodes: list[str] | None = None) -> AnswerTable:
         r"""
         Returns active IP-to-interface ownership (Tier 1 when ``nodes`` is given).

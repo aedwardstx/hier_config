@@ -1268,6 +1268,62 @@ impl RoutingApi<'_> {
         guard.mpls_te_tunnels(&resolved)
     }
 
+    /// Returns configured `SRv6` locators across devices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn srv6_locators(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.srv6_locators(&resolved)
+    }
+
+    /// Returns converged `SRv6` Local SID Table (`MySID`) entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn srv6_sid_table(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.srv6_sid_table(&resolved)
+    }
+
+    /// Returns resolved `SRv6` SR-TE policies and compressed `uSID` carriers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn srv6_te_policies(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.srv6_te_policies(&resolved)
+    }
+
+    /// Returns pre-computed RFC 9855 `SRv6` TI-LFA backups and loop-freedom verification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QuestionError`] if hydration fails.
+    pub fn srv6_ti_lfa_backups(
+        &self,
+        nodes: impl Into<NodeSelector>,
+    ) -> Result<AnswerTable, QuestionError> {
+        let resolved = self.net.resolve_selector(&nodes.into())?;
+        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+        guard.srv6_ti_lfa_backups(&resolved)
+    }
+
     /// Returns converged EVPN RIB routes (Tier 3).
     ///
     /// # Errors

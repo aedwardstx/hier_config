@@ -36,4 +36,5 @@ mod reversibility_invariants;
 mod roundtrip_cisco_ios;
 mod roundtrip_eos_junos;
 mod routing_codecs;
+mod srv6_roundtrip;
 mod stp_roundtrip;

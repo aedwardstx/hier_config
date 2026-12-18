@@ -2,7 +2,8 @@ use super::checks_security::*;
 use super::schema::*;
 use super::*;
 use hier_config_questions::{
-    IsisProcessConfigQuestion, MplsLfibQuestion, MplsTeTunnelsQuestion, TiLfaBackupsQuestion,
+    IsisProcessConfigQuestion, MplsLfibQuestion, MplsTeTunnelsQuestion, Srv6LocatorsQuestion,
+    Srv6SidTableQuestion, Srv6TePoliciesQuestion, Srv6TiLfaBackupsQuestion, TiLfaBackupsQuestion,
 };
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
@@ -119,6 +120,34 @@ pub(crate) fn run_routing_check(
         }
         "mpls_te_tunnels" => {
             let mut q = MplsTeTunnelsQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(dataplane)
+        }
+        "srv6_locators" => {
+            let mut q = Srv6LocatorsQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(dataplane)
+        }
+        "srv6_sid_table" => {
+            let mut q = Srv6SidTableQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(dataplane)
+        }
+        "srv6_te_policies" => {
+            let mut q = Srv6TePoliciesQuestion::new();
+            if !nodes.is_empty() {
+                q = q.with_nodes(nodes);
+            }
+            q.execute(dataplane)
+        }
+        "srv6_ti_lfa_backups" => {
+            let mut q = Srv6TiLfaBackupsQuestion::new();
             if !nodes.is_empty() {
                 q = q.with_nodes(nodes);
             }

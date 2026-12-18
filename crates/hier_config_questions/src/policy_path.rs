@@ -614,6 +614,10 @@ impl HopAccumulator {
             | TraceHopStep::MplsLabelSwapped { .. }
             | TraceHopStep::MplsLabelPopped { .. }
             | TraceHopStep::MplsFastRerouted { .. }
+            | TraceHopStep::Srv6Encapsulated { .. }
+            | TraceHopStep::Srv6SidExecuted { .. }
+            | TraceHopStep::Srv6Decapsulated { .. }
+            | TraceHopStep::Srv6FastRerouted { .. }
             | TraceHopStep::LoopDetected => {}
         }
     }

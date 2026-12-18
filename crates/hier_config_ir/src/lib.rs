@@ -30,6 +30,7 @@ pub mod residual;
 pub mod routing;
 pub mod schema;
 pub mod secret;
+pub mod srv6;
 pub mod stp;
 pub mod vlan_set;
 pub mod vrf_leak;
@@ -129,6 +130,10 @@ pub use schema::{
 };
 pub use secret::{
     REDACTION_PLACEHOLDER, SecretValue, redact_lineage, redact_secret_line, serialize_with_secrets,
+};
+pub use srv6::{
+    Srv6Behavior, Srv6BgpAllocMode, Srv6CandidatePath, Srv6CandidatePathKind, Srv6Config,
+    Srv6Locator, Srv6OdnTemplate, Srv6SidFormat, Srv6StaticSid, Srv6TePolicy,
 };
 pub use stp::{
     DEFAULT_STP_BRIDGE_PRIORITY, DEFAULT_STP_PORT_COST, DEFAULT_STP_PORT_PRIORITY, DeviceRole,

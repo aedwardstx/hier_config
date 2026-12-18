@@ -46,6 +46,7 @@ pub mod nfv_sdwan;
 pub mod ospf_advanced;
 pub mod rib;
 pub mod route_arena;
+pub mod srv6;
 pub mod symbolic;
 pub mod traceroute;
 pub mod vpn_route;
@@ -166,6 +167,11 @@ pub use route_arena::{
     PackedVrfRib, PathAttrId, PrefixArena, PrefixId, RouteArena, SharedRibCache, VrfId,
     pack_community, unpack_community,
 };
+pub use srv6::{
+    Srv6Dataplane, Srv6HeadendEntry, Srv6LocalSidEntry, Srv6LocalSidTable, Srv6LocatorRoute,
+    Srv6ResolvedPolicy, Srv6TiLfaBackup, compute_srv6_dataplane, pack_usid_carriers, shift_usid_da,
+    snapshot_has_srv6,
+};
 pub use symbolic::{
     DifferentialReachabilityResult, DispositionDiff, ReachabilityResult, SymbolicReachabilityEngine,
 };
@@ -233,6 +239,7 @@ struct ConvergedState {
     fibs: OnceLock<BTreeMap<String, BTreeMap<String, VrfFib>>>,
     lazy_fib_slots: BTreeMap<String, BTreeMap<String, OnceLock<VrfFib>>>,
     mpls: Arc<MplsDataplane>,
+    srv6: Arc<Srv6Dataplane>,
     tracks: TrackEvaluator,
     report: DataplaneReport,
 }
@@ -355,6 +362,19 @@ impl Dataplane {
             &topology,
             &cp.isis_adjacencies,
         ));
+        let srv6 = Arc::new(if snapshot_has_srv6(snapshot) {
+            let (ted, flex) = if mpls.is_active {
+                (mpls.ted.clone(), mpls.flex_algo.clone())
+            } else {
+                let ted =
+                    TrafficEngineeringDb::from_snapshot(snapshot, &topology, &cp.isis_adjacencies);
+                let flex = FlexAlgoTables::compute(snapshot, &ted);
+                (ted, flex)
+            };
+            compute_srv6_dataplane(snapshot, &ted, &flex)
+        } else {
+            Srv6Dataplane::empty()
+        });
         Self {
             inner: Arc::new(DataplaneInner {
                 snapshot: Arc::new(snapshot.clone()),
@@ -381,6 +401,7 @@ impl Dataplane {
                     fibs: OnceLock::from(compiled),
                     lazy_fib_slots: BTreeMap::new(),
                     mpls,
+                    srv6,
                     tracks,
                     report: cp.report,
                 }),
@@ -570,6 +591,19 @@ impl Dataplane {
             &topology,
             &cp.isis_adjacencies,
         ));
+        let srv6 = Arc::new(if snapshot_has_srv6(&snapshot) {
+            let (ted, flex) = if mpls.is_active {
+                (mpls.ted.clone(), mpls.flex_algo.clone())
+            } else {
+                let ted =
+                    TrafficEngineeringDb::from_snapshot(&snapshot, &topology, &cp.isis_adjacencies);
+                let flex = FlexAlgoTables::compute(&snapshot, &ted);
+                (ted, flex)
+            };
+            compute_srv6_dataplane(&snapshot, &ted, &flex)
+        } else {
+            Srv6Dataplane::empty()
+        });
 
         Self {
             inner: Arc::new(DataplaneInner {
@@ -597,6 +631,7 @@ impl Dataplane {
                     fibs,
                     lazy_fib_slots,
                     mpls,
+                    srv6,
                     tracks: tracks.clone(),
                     report: cp.report,
                 }),
@@ -609,6 +644,12 @@ impl Dataplane {
     #[must_use]
     pub fn mpls(&self) -> &MplsDataplane {
         &self.inner.converged.mpls
+    }
+
+    /// Returns the converged `SRv6` dataplane (Local SID tables, `uSID` carriers, SR-TE, TI-LFA).
+    #[must_use]
+    pub fn srv6(&self) -> &Srv6Dataplane {
+        &self.inner.converged.srv6
     }
 
     /// Returns `true` when `delta_snapshot` has identical routing- and topology-relevant

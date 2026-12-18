@@ -304,6 +304,11 @@ fn lower_xr_segment_routing(
                     all_ok = false;
                 }
             }
+            ["srv6"] => {
+                if !crate::srv6_codecs::lower_xr_srv6_block(tree, cid, model, consumed) {
+                    all_ok = false;
+                }
+            }
             ["traffic-eng"] => {
                 if !lower_xr_sr_te_block(tree, cid, model, consumed) {
                     all_ok = false;
@@ -436,6 +441,17 @@ fn lower_xr_sr_te_block(
             }
             ["segment-list", "name", sl_name] | ["segment-list", sl_name] => {
                 if !lower_xr_sr_segment_list(tree, cid, sl_name, model, consumed) {
+                    all_ok = false;
+                }
+            }
+            ["srv6-segment-list", name] => {
+                if !crate::srv6_codecs::lower_xr_srv6_segment_list(tree, cid, name, model, consumed)
+                {
+                    all_ok = false;
+                }
+            }
+            ["srv6-policy", name] => {
+                if !crate::srv6_codecs::lower_xr_srv6_te_policy(tree, cid, name, model, consumed) {
                     all_ok = false;
                 }
             }
@@ -1270,6 +1286,7 @@ fn lower_xr_explicit_path(
 /// Returns [`RenderError`] if inserting a child node into `tree` fails.
 pub fn emit_xr_mpls_config(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     emit_xr_perf_measurement_and_srlg(tree, model)?;
+    crate::srv6_codecs::emit_xr_srv6_config(tree, model)?;
     let Some(mpls) = model.mpls.as_deref() else {
         return Ok(());
     };
