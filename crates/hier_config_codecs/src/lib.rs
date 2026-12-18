@@ -27,6 +27,7 @@ pub mod palo_alto_codecs;
 pub mod platforms;
 pub mod policy_fwd;
 pub mod preprocess;
+pub mod registry;
 pub mod sros_and_legacy_codecs;
 pub mod srv6_codecs;
 pub mod stp_codecs;
@@ -122,6 +123,10 @@ pub use platforms::{
     RuckusFastironCodec, VYOS_CODEC, VyosCodec, expand_procurve_port_list,
 };
 pub use preprocess::{detect_platform_override, preprocess_config_text};
+pub use registry::{
+    CodecCapabilities, CodecError, CodecRegistry, NeutralCodec, PlatformId, device_from_text,
+    device_to_text, register_neutral_codec, registered_codec_ids, unregister_neutral_codec,
+};
 pub use sros_and_legacy_codecs::{
     parse_fastpath_config, parse_mrv_config, parse_nokia_sros_config,
 };
