@@ -50,10 +50,35 @@ impl StructureGraph {
         }
     }
 
-    /// Computes the complete [`StructureGraph`] for a 3-ring [`DeviceConfig`].
+    /// Computes the complete [`StructureGraph`] for a 3-ring [`DeviceConfig`],
+    /// including any optional CLI provenance entries when `LoweringOptions::retain_provenance` was enabled.
     #[must_use]
     pub fn from_device(device: &DeviceConfig) -> Self {
-        Self::from_model_with_ext(&device.neutral, device.vendor_ext.as_deref())
+        let mut graph = Self::from_model_with_ext(&device.neutral, device.vendor_ext.as_deref());
+        if let Some(prov) = device.provenance.as_deref() {
+            for sid in prov.definition_lines.keys() {
+                graph.defined.insert(sid.clone());
+            }
+            for ((target, context), line) in &prov.reference_lines {
+                let sref = StructureRef {
+                    target: target.clone(),
+                    context: context.clone(),
+                    line_text: Some(line.clone()),
+                };
+                if !graph
+                    .references
+                    .iter()
+                    .any(|r| r.target == sref.target && r.context == sref.context)
+                {
+                    graph.references.push(sref);
+                }
+            }
+            graph.references.sort_by(|a, b| {
+                (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
+            });
+            graph.references.dedup();
+        }
+        graph
     }
 
     /// Returns all references whose target is not present in [`Self::defined`].
@@ -167,6 +192,9 @@ fn collect_definitions(model: &NeutralConfig, defined: &mut BTreeSet<StructureId
                 name.as_ref(),
             ));
         }
+        for name in sec.application_groups.keys() {
+            defined.insert(StructureId::new(StructureKind::ServiceObjectGroup, name));
+        }
         for name in sec.nat_pools.keys() {
             defined.insert(StructureId::new(StructureKind::NatPool, name));
         }
@@ -203,6 +231,16 @@ fn collect_definitions(model: &NeutralConfig, defined: &mut BTreeSet<StructureId
     }
 }
 
+fn parse_svi_vlan_id(ifname: &str) -> Option<u16> {
+    let lower = ifname.to_ascii_lowercase();
+    let suffix = lower
+        .strip_prefix("irb.")
+        .or_else(|| lower.strip_prefix("vlan."))
+        .or_else(|| lower.strip_prefix("vlan"))
+        .or_else(|| lower.strip_prefix("vlanif"))?;
+    suffix.parse::<u16>().ok()
+}
+
 fn push_ref(
     out: &mut Vec<StructureRef>,
     kind: StructureKind,
@@ -233,6 +271,14 @@ fn collect_references(
     collect_overlay_and_service_references(model, out);
     collect_management_references(model, out);
     if let Some(ext) = vendor_ext {
+        for (iface, peer) in &ext.data().interface_peers {
+            push_ref(
+                out,
+                StructureKind::Interface,
+                peer.as_str(),
+                format!("interface:{iface}:peer"),
+            );
+        }
         for (rg_name, rg) in &ext.data().rib_groups {
             if let Some(pol) = &rg.import_policy {
                 push_ref(
@@ -265,6 +311,36 @@ fn collect_interface_references(model: &NeutralConfig, out: &mut Vec<StructureRe
                 StructureKind::Interface,
                 donor,
                 format!("interface:{ifname}:unnumbered_donor"),
+            );
+        }
+        if let Some(bundle) = iface.bundle_id() {
+            push_ref(
+                out,
+                StructureKind::Interface,
+                bundle,
+                format!("interface:{ifname}:bundle_id"),
+            );
+        }
+        for arp in iface.static_arp_entries() {
+            if let Some(l2_if) = &arp.l2_interface {
+                push_ref(
+                    out,
+                    StructureKind::Interface,
+                    l2_if.as_str(),
+                    format!("interface:{ifname}:static_arp:l2_interface"),
+                );
+            }
+        }
+        if let Some(svi_vid) = parse_svi_vlan_id(ifname)
+            && model
+                .vlans()
+                .is_some_and(|vlans| vlans.contains_key(&svi_vid))
+        {
+            push_ref(
+                out,
+                StructureKind::Vlan,
+                svi_vid.to_string(),
+                format!("interface:{ifname}:svi_vlan"),
             );
         }
         let has_explicit_vlan_1 = model
@@ -549,6 +625,16 @@ fn collect_vrf_and_routing_references(model: &NeutralConfig, out: &mut Vec<Struc
                 format!("isis:{}:vrf", isis.tag),
             );
         }
+        for redist in &isis.redistributions {
+            if let Some(rm) = &redist.route_map {
+                push_ref(
+                    out,
+                    StructureKind::RoutePolicy,
+                    rm.as_str(),
+                    format!("isis:{}:redistribute:route_map", isis.tag),
+                );
+            }
+        }
         for leak in &isis.l2_to_l1_leaks {
             if let Some(rm) = &leak.route_map {
                 push_ref(
@@ -572,6 +658,31 @@ fn collect_vrf_and_routing_references(model: &NeutralConfig, out: &mut Vec<Struc
                     StructureKind::Ipv4Acl,
                     acl.as_str(),
                     format!("isis:{}:level_leak:acl", isis.tag),
+                );
+            }
+        }
+    }
+    for eigrp in &model.routing.eigrp_processes {
+        if eigrp.vrf != DEFAULT_VRF {
+            push_ref(
+                out,
+                StructureKind::Vrf,
+                eigrp.vrf.as_str(),
+                format!("eigrp:{}:vrf", eigrp.asn),
+            );
+        }
+        for (src, pol) in [
+            ("connected", eigrp.redistribute_connected_policy.as_deref()),
+            ("static", eigrp.redistribute_static_policy.as_deref()),
+            ("bgp", eigrp.redistribute_bgp_policy.as_deref()),
+            ("ospf", eigrp.redistribute_ospf_policy.as_deref()),
+        ] {
+            if let Some(rm) = pol {
+                push_ref(
+                    out,
+                    StructureKind::RoutePolicy,
+                    rm,
+                    format!("eigrp:{}:redistribute_{src}", eigrp.asn),
                 );
             }
         }
@@ -683,7 +794,7 @@ fn collect_policy_references(model: &NeutralConfig, out: &mut Vec<StructureRef>)
                 push_ref(out, StructureKind::RouteCondition, cond.as_str(), &ctx);
             }
             for inst in &stmt.match_instances {
-                if inst != DEFAULT_VRF {
+                if inst != DEFAULT_VRF && !inst.eq_ignore_ascii_case("master") {
                     push_ref(out, StructureKind::Vrf, inst.as_str(), &ctx);
                 }
             }

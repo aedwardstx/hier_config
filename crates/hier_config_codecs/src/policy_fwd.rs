@@ -564,11 +564,6 @@ where
             ),
             _ => return false,
         };
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
-            context: format!("nat_rule {prefix_name}_{rule_idx}"),
-            line_text: Some(text.to_string()),
-        });
         model.security_mut().nat_rules.push(NatRule {
             name: format!("{prefix_name}_{rule_idx}"),
             direction: NatDirection::Source,
@@ -601,11 +596,6 @@ where
             _ => return false,
         };
         let rule_name = format!("nat_inside_route_map:{rm_name}:{rule_idx}");
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::RoutePolicy, rm_name),
-            context: format!("nat_rule {rule_name}"),
-            line_text: Some(text.to_string()),
-        });
         model.security_mut().nat_rules.push(NatRule {
             name: rule_name,
             direction: NatDirection::Source,

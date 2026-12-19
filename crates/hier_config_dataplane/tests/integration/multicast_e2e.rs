@@ -398,6 +398,8 @@ fn ng_mvpn_types_1_to_7_umh_and_spmsi_switchover() {
             export_route_targets: [rt.to_string()].into_iter().collect(),
             max_ecmp_paths: None,
             leak_policy: None,
+            ipv4_routing: None,
+            ipv6_routing: None,
         };
         vrf.name = "CUST_A".into();
         pe.vrfs.insert("CUST_A".into(), vrf);
@@ -677,6 +679,8 @@ fn mpls_multicast_mldp_rsvp_p2mp_treesid_and_bier_bift() {
             export_route_targets: ["65001:100".into()].into_iter().collect(),
             max_ecmp_paths: None,
             leak_policy: None,
+            ipv4_routing: None,
+            ipv6_routing: None,
         },
     );
     pe1.multicast_mut().vrf_mut("VPN1").mvpn = Some(MvpnVrfConfig {
@@ -777,6 +781,8 @@ fn mpls_multicast_mldp_rsvp_p2mp_treesid_and_bier_bift() {
             export_route_targets: ["65001:100".into()].into_iter().collect(),
             max_ecmp_paths: None,
             leak_policy: None,
+            ipv4_routing: None,
+            ipv6_routing: None,
         },
     );
     pe2.multicast_mut().vrf_mut("VPN1").mvpn = Some(MvpnVrfConfig::default());
@@ -801,6 +807,8 @@ fn mpls_multicast_mldp_rsvp_p2mp_treesid_and_bier_bift() {
             export_route_targets: ["65001:100".into()].into_iter().collect(),
             max_ecmp_paths: None,
             leak_policy: None,
+            ipv4_routing: None,
+            ipv6_routing: None,
         },
     );
     pe3.multicast_mut().vrf_mut("VPN1").mvpn = Some(MvpnVrfConfig::default());

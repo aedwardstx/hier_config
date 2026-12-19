@@ -256,7 +256,7 @@ fn assert_tier1_interfaces_preserved(actual: &NeutralConfig) {
             .values()
             .any(|i| i.ingress_ipv4_acl() == Some("EDGE_IN"))
     );
-    assert!(actual.interfaces.values().any(|i| !i.enabled));
+    assert!(actual.interfaces.values().any(|i| !i.is_enabled()));
 }
 
 // ---------------------------------------------------------------------------
@@ -583,7 +583,7 @@ ipv6 route ::/0 Eth1/1
             .map_or(0, std::collections::BTreeMap::len),
         2
     );
-    assert!(!lowered.neutral.vlans().unwrap()[&20].active);
+    assert!(!lowered.neutral.vlans().unwrap()[&20].is_active());
     assert_eq!(
         lowered.neutral.vrfs["CUST_A"]
             .route_distinguisher
@@ -700,7 +700,7 @@ router static
             .as_deref(),
         Some("Bundle-Ether10")
     );
-    assert!(!lowered.neutral.interfaces["Bundle-Ether10"].enabled);
+    assert!(!lowered.neutral.interfaces["Bundle-Ether10"].is_enabled());
     assert_eq!(lowered.neutral.routing.static_routes.len(), 6);
     assert_eq!(
         lowered.neutral.ipv4_acls().unwrap()["EDGE_V4"].lines.len(),
@@ -767,7 +767,7 @@ set system conntrack table-size 262144
             .len(),
         1
     );
-    assert!(!lowered.neutral.interfaces["bond0"].enabled);
+    assert!(!lowered.neutral.interfaces["bond0"].is_enabled());
     assert_eq!(lowered.neutral.routing.static_routes.len(), 5);
     assert_eq!(
         lowered.neutral.ipv4_acls().unwrap()["EDGE_V4"].lines.len(),
@@ -838,7 +838,7 @@ end
     );
     assert_eq!(lowered.neutral.interfaces["wan1"].vrf(), Some("root"));
     assert_eq!(lowered.neutral.interfaces["wan1"].mtu, Some(1500));
-    assert!(!lowered.neutral.interfaces["lan2"].enabled);
+    assert!(!lowered.neutral.interfaces["lan2"].is_enabled());
     assert_eq!(lowered.neutral.routing.static_routes.len(), 5);
     assert!(
         lowered
@@ -970,7 +970,11 @@ ip route 0.0.0.0/0 172.16.1.254
             iv.description(),
             "description mismatch on {name}"
         );
-        assert_eq!(iface.enabled, iv.enabled(), "enabled mismatch on {name}");
+        assert_eq!(
+            iface.is_enabled(),
+            iv.enabled(),
+            "enabled mismatch on {name}"
+        );
         assert_eq!(
             iface.vrf().unwrap_or(""),
             iv.vrf(),
@@ -1081,7 +1085,11 @@ router static
             iv.description(),
             "description mismatch on {name}"
         );
-        assert_eq!(iface.enabled, iv.enabled(), "enabled mismatch on {name}");
+        assert_eq!(
+            iface.is_enabled(),
+            iv.enabled(),
+            "enabled mismatch on {name}"
+        );
         assert_eq!(
             iface.vrf().unwrap_or(""),
             iv.vrf(),

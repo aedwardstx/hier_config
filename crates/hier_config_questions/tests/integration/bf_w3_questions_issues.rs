@@ -314,21 +314,11 @@ fn bf_8926_f5_bigip_trunk_structure_hygiene() {
 #[test]
 fn bf_8653_catalyst_system_cpp_acls_not_undefined() {
     let mut model = named_config("cat9300");
-    model.structure_references_mut().push(StructureRef {
-        target: StructureId::new(StructureKind::Ipv4Acl, "system-cpp-police-data"),
-        context: "control-plane:class-map".to_string(),
-        line_text: Some("match access-group name system-cpp-police-data".to_string()),
-    });
-    model.structure_references_mut().push(StructureRef {
-        target: StructureId::new(StructureKind::Ipv6Acl, "SYSTEM-CPP-DEFAULT"),
-        context: "control-plane:class-map".to_string(),
-        line_text: Some("match access-group name SYSTEM-CPP-DEFAULT".to_string()),
-    });
-    model.structure_references_mut().push(StructureRef {
-        target: StructureId::new(StructureKind::Ipv4Acl, "MISSING_CUSTOM_ACL"),
-        context: "interface:GigabitEthernet1/0/1".to_string(),
-        line_text: Some("ip access-group MISSING_CUSTOM_ACL in".to_string()),
-    });
+    model.management_mut().copp.host_protect_acl_v4 = Some("system-cpp-police-data".to_string());
+    model.management_mut().copp.host_protect_acl_v6 = Some("SYSTEM-CPP-DEFAULT".to_string());
+    let mut gi1 = NeutralInterface::new("GigabitEthernet1/0/1");
+    gi1.security_mut().ingress_ipv4_acl = Some("MISSING_CUSTOM_ACL".to_string());
+    model.interfaces.insert(gi1.name.clone(), gi1);
 
     let snap =
         NetworkSnapshot::new().with_device("cat9300", NeutralDeviceConfig::from_model(model));
@@ -638,10 +628,6 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
             }],
         },
     );
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::PrefixList, "PL_DEF"));
-
     model.policy_mut().prefix_lists.insert(
         "PL_UNUSED".to_string(),
         PrefixList {
@@ -649,9 +635,6 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
             entries: Vec::new(),
         },
     );
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::PrefixList, "PL_UNUSED"));
 
     model.policy_mut().as_path_lists.insert(
         "ASP_DEF".to_string(),
@@ -663,9 +646,6 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
             }],
         },
     );
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::AsPathAccessList, "ASP_DEF"));
 
     model.policy_mut().community_lists.insert(
         "CL_DEF".to_string(),
@@ -678,9 +658,6 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
             }],
         },
     );
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::CommunityList, "CL_DEF"));
 
     model.security_mut().ipv4_acls.insert(
         "ACL_DEF".to_string(),
@@ -689,9 +666,6 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
             lines: Vec::new(),
         },
     );
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv4Acl, "ACL_DEF"));
 
     // RoutePolicy referencing defined + undefined structures of all 4 types plus literal communities.
     let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
@@ -929,7 +903,7 @@ fn audit_question_wiring_for_8904_7884_5233_and_2292() {
     fw.interfaces.insert("eth1".to_string(), eth1);
 
     let mut lo0 = v4_iface("Loopback0", Ipv4Addr::new(192, 0, 2, 1), 32);
-    lo0.enabled = true;
+    lo0.enabled = Some(true);
     fw.interfaces.insert("Loopback0".to_string(), lo0);
 
     fw.security_mut().ipv4_acls.insert(

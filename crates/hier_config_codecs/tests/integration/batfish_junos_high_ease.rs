@@ -14,7 +14,11 @@ use std::net::{IpAddr, Ipv4Addr};
 
 fn lower_junos(raw: &str) -> NeutralDeviceConfig {
     let tree = Tree::from_str(Platform::JuniperJunos, raw).expect("parse Junos config");
-    lower_tree(&tree).expect("lower Junos config")
+    hier_config_codecs::lower_tree_with_opts(
+        &tree,
+        hier_config_ir::LoweringOptions::full().with_retain_provenance(true),
+    )
+    .expect("lower Junos config")
 }
 
 #[test]
@@ -255,11 +259,10 @@ set interfaces irb unit 300 family inet address 10.30.0.1/24
             .is_some_and(|m| m.contains_key(&10100))
     );
 
-    let referenced_vlans: BTreeSet<&str> = lowered
-        .neutral
-        .structure_references
+    let graph = hier_config_ir::StructureGraph::from_model(&lowered.neutral);
+    let referenced_vlans: BTreeSet<&str> = graph
+        .references
         .iter()
-        .flat_map(|v| v.iter())
         .filter(|r| r.target.kind == StructureKind::Vlan)
         .map(|r| r.target.name.as_str())
         .collect();
@@ -276,19 +279,11 @@ set interfaces irb unit 300 family inet address 10.30.0.1/24
         "IRB VLAN 300 must be referenced"
     );
 
-    let unused: BTreeSet<&StructureId> = lowered
-        .neutral
-        .defined_structures
+    let unused: BTreeSet<&StructureId> = graph
+        .defined
         .iter()
-        .flat_map(|s| s.iter())
         .filter(|id| {
-            id.kind == StructureKind::Vlan
-                && !lowered
-                    .neutral
-                    .structure_references
-                    .iter()
-                    .flat_map(|v| v.iter())
-                    .any(|r| &r.target == *id)
+            id.kind == StructureKind::Vlan && !graph.references.iter().any(|r| &r.target == *id)
         })
         .collect();
     assert!(
@@ -317,11 +312,10 @@ set interfaces ge-0/0/1 unit 0 family inet6 filter input-list [ V6_CHAIN1 V6_CHA
     assert_eq!(ge0.ingress_ipv6_acl(), Some("V6_IN"));
     assert_eq!(ge0.egress_ipv6_acl(), Some("V6_OUT"));
 
-    let referenced_v6: BTreeSet<&str> = lowered
-        .neutral
-        .structure_references
+    let graph = hier_config_ir::StructureGraph::from_device(&lowered);
+    let referenced_v6: BTreeSet<&str> = graph
+        .references
         .iter()
-        .flat_map(|v| v.iter())
         .filter(|r| r.target.kind == StructureKind::Ipv6Acl)
         .map(|r| r.target.name.as_str())
         .collect();
@@ -350,11 +344,9 @@ set interfaces ae0 unit 0 family ethernet-switching interface-mode trunk
     assert_eq!(esi.esi.as_deref(), Some("00:11:22:33:44:55:66:77:88:99"));
     assert_eq!(esi.all_active, Some(true));
     assert!(
-        lowered
-            .neutral
-            .defined_structures
-            .as_deref()
-            .is_some_and(|s| s.contains(&StructureId::new(StructureKind::Interface, "ae0")))
+        hier_config_ir::StructureGraph::from_model(&lowered.neutral)
+            .defined
+            .contains(&StructureId::new(StructureKind::Interface, "ae0"))
     );
 
     let rendered =
@@ -479,21 +471,17 @@ set policy-options policy-statement LEAK_FROM_VRF term T1 then accept
 
     // `master` aliases DEFAULT_VRF and must NOT produce an undefined VRF reference.
     assert!(
-        !lowered
-            .neutral
-            .structure_references
+        !hier_config_ir::StructureGraph::from_model(&lowered.neutral)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
             .any(|r| r.target == StructureId::new(StructureKind::Vrf, "master")),
         "master must alias DEFAULT_VRF, not reference an undefined VRF"
     );
     // Non-default VRF_A IS tracked as a VRF reference.
     assert!(
-        lowered
-            .neutral
-            .structure_references
+        hier_config_ir::StructureGraph::from_model(&lowered.neutral)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
             .any(|r| r.target == StructureId::new(StructureKind::Vrf, "VRF_A"))
     );
 }

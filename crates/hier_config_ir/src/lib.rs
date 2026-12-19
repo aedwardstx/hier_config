@@ -104,13 +104,14 @@ pub use linux_tc::{
 };
 pub use load_balancer::{LbAlgorithm, LoadBalancerPool, PoolMember, SnatMode, VirtualServer};
 pub use management::{
-    AaaGroupMember, AaaGroupProtocol, AaaManagementConfig, AaaMethodList, AaaServerGroup,
-    AccessServicesConfig, ControlPlanePolicingConfig, DnsServerEntry, FlowExportProtocol,
-    FlowExporterConfig, LineAccessConfig, LocalUser, ManagementApiConfig, ManagementApiKind,
-    ManagementConfig, NtpServerEntry, ObservabilityConfig, PkiConfig, PkiTrustpoint, SnmpConfig,
-    SnmpTrapHost, SnmpV3Group, SnmpV3SecurityLevel, SnmpV3User, SnmpV3View, SshServiceConfig,
-    SyslogTarget, SystemIdentityConfig, TelemetryDestinationGroup, TelemetrySensorGroup,
-    TelemetrySubscription, TimeAndNamingConfig, TlsSslProfile,
+    AaaGroupMember, AaaGroupProtocol, AaaLoginMethodList, AaaManagementConfig, AaaMethodList,
+    AaaServerGroup, AccessServicesConfig, ControlPlanePolicingConfig, DnsServerEntry,
+    FlowExportProtocol, FlowExporterConfig, LineAccessConfig, LocalUser, ManagementApiConfig,
+    ManagementApiKind, ManagementConfig, NtpServerEntry, ObservabilityConfig, PkiConfig,
+    PkiTrustpoint, SnmpCommunity, SnmpConfig, SnmpTrapHost, SnmpV3Group, SnmpV3SecurityLevel,
+    SnmpV3User, SnmpV3View, SshServiceConfig, SyslogTarget, SystemIdentityConfig,
+    TelemetryDestinationGroup, TelemetrySensorGroup, TelemetrySubscription, TimeAndNamingConfig,
+    TlsSslProfile,
 };
 pub use merge::{ListMergePolicy, MergeOptions};
 pub use mpls::{
@@ -166,13 +167,11 @@ pub use routing::{
     parse_ospf_area, prefix_list_matches, route_protocol_token_matches,
 };
 pub use schema::{
-    AaaLoginMethodList, AaaServer, AaaServerProtocol, AclAction, AclLine, DEFAULT_VRF,
-    DhcpHelperAddress, FabricRedundancyMode, InterfaceServicesConfig, IpAccessList, Ipv6AccessList,
-    Ipv6AclLine, NeutralConfig, NeutralVlan, NeutralVrf, PolicyVendorSemantics, PrefixList,
-    PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, SnmpCommunity,
-    StaticRoute, StaticRouteNextHop, StructureId, StructureKind, StructureRef, TermFlow,
-    VlanExtensions, VrfConfig, VtpMode, effective_interface_bandwidth_kbps,
-    effective_interface_bandwidth_kbps_with_ext,
+    AclAction, AclLine, DEFAULT_VRF, DhcpHelperAddress, InterfaceServicesConfig, IpAccessList,
+    Ipv6AccessList, Ipv6AclLine, NeutralConfig, NeutralVlan, NeutralVrf, PrefixList,
+    PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute,
+    StaticRouteNextHop, StructureId, StructureKind, StructureRef, TermFlow, VlanExtensions,
+    VrfConfig, effective_interface_bandwidth_kbps, effective_interface_bandwidth_kbps_with_ext,
 };
 pub use secret::{
     REDACTION_PLACEHOLDER, SecretValue, redact_lineage, redact_secret_line, serialize_with_secrets,
@@ -192,8 +191,8 @@ pub use structure_graph::StructureGraph;
 pub use switching::SwitchingConfig;
 pub use system::SystemIdentity;
 pub use vendor_ext::{
-    PlatformExtensionData, TelemetryAgentPosture, VendorExtDisposition, VendorExtRow,
-    VendorExtension,
+    FabricRedundancyMode, PlatformExtensionData, TelemetryAgentPosture, VendorExtDisposition,
+    VendorExtRow, VendorExtension, VtpMode,
 };
 pub use vlan_set::{VlanSet, VlanSetIter};
 pub use vrf_leak::{

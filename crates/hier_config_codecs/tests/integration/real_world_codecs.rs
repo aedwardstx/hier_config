@@ -523,12 +523,12 @@ interface vlan 10
     assert!(lowered.residual.is_empty());
 
     let p1 = model.interfaces.get("1/1/1").expect("1/1/1");
-    assert!(p1.enabled);
+    assert!(p1.is_enabled());
     assert_eq!(p1.switchport_mode(), Some(SwitchportMode::Access));
     assert_eq!(p1.bundle_id(), Some("lag 1"));
 
     let p2 = model.interfaces.get("1/1/2").expect("1/1/2");
-    assert!(!p2.enabled);
+    assert!(!p2.is_enabled());
 
     let lag1 = model.interfaces.get("lag 1").expect("lag 1");
     assert_eq!(lag1.switchport_mode(), Some(SwitchportMode::Trunk));

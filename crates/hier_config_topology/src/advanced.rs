@@ -62,7 +62,7 @@ fn wire_to_local_vlans(
         }
         return map;
     };
-    if !iface.enabled {
+    if !iface.is_enabled() {
         return map;
     }
 
@@ -99,7 +99,7 @@ fn wire_to_local_vlans(
             if let Some(dev) = snapshot.device(&endpoint.node)
                 && let Some(vlans) = dev.neutral.vlans()
             {
-                for vlan in vlans.values().filter(|v| v.active) {
+                for vlan in vlans.values().filter(|v| v.is_active()) {
                     map.entry(Some(vlan.id)).or_default().insert(local_target);
                 }
             }
@@ -162,7 +162,7 @@ fn collect_base_wire_vlans(
                     .map_or_default(|vlans| {
                         vlans
                             .values()
-                            .filter(|v| v.active && Some(v.id) != native_vlan)
+                            .filter(|v| v.is_active() && Some(v.id) != native_vlan)
                             .map(|v| v.id)
                             .collect()
                     })
@@ -308,7 +308,7 @@ pub fn mlag_member_l2_edges(
             let (Some(i1), Some(i2)) = (snapshot.interface(&ep1), snapshot.interface(&ep2)) else {
                 continue;
             };
-            if !i1.enabled || !i2.enabled {
+            if !i1.is_enabled() || !i2.is_enabled() {
                 continue;
             }
             let vlans1 = interface_local_vlans(snapshot, &pair.node1, i1);
@@ -352,7 +352,7 @@ fn interface_local_vlans(
             } else if let Some(dev) = snapshot.device(device_name)
                 && let Some(dev_vlans) = dev.neutral.vlans()
             {
-                for v in dev_vlans.values().filter(|v| v.active) {
+                for v in dev_vlans.values().filter(|v| v.is_active()) {
                     vlans.insert(v.id);
                 }
             }
@@ -413,7 +413,7 @@ impl IpOwners {
             d.neutral
                 .interfaces
                 .values()
-                .any(|i| i.enabled && i.tunnel.as_deref().is_some_and(TunnelConfig::is_ipsec))
+                .any(|i| i.is_enabled() && i.tunnel.as_deref().is_some_and(TunnelConfig::is_ipsec))
         });
         if has_ipsec_tunnels {
             let tunnel_edges = synthesize_tunnel_edges(snapshot);
@@ -495,7 +495,7 @@ fn register_device_ip_owners(
 ) {
     for (device_name, device) in snapshot.devices() {
         for iface in device.neutral.interfaces.values() {
-            if !iface.enabled
+            if !iface.is_enabled()
                 || iface.bundle_id.is_some()
                 || (iface.ipv4_addresses().is_empty() && iface.ipv6_addresses().is_empty())
             {
@@ -578,7 +578,7 @@ pub fn resolve_fhrp_active_owners(
 
     for (device_name, device) in snapshot.devices() {
         for iface in device.neutral.interfaces.values() {
-            if !iface.enabled || iface.bundle_id.is_some() || iface.fhrp_groups().is_empty() {
+            if !iface.is_enabled() || iface.bundle_id.is_some() || iface.fhrp_groups().is_empty() {
                 continue;
             }
             let vrf = iface.vrf().unwrap_or(DEFAULT_VRF).to_string();
@@ -711,7 +711,7 @@ fn collect_tunnel_endpoints(snapshot: &NetworkSnapshot) -> Vec<TunnelEndpoint<'_
     let mut endpoints = Vec::new();
     for (device_name, device) in snapshot.devices() {
         for iface in device.neutral.interfaces.values() {
-            if !iface.enabled {
+            if !iface.is_enabled() {
                 continue;
             }
             let Some(tun) = &iface.tunnel else {
@@ -908,7 +908,7 @@ pub fn failed_ipsec_tunnel_interfaces(
     let mut failed = BTreeSet::new();
     for (device_name, device) in snapshot.devices() {
         for iface in device.neutral.interfaces.values() {
-            if !iface.enabled {
+            if !iface.is_enabled() {
                 continue;
             }
             if !iface.tunnel.as_deref().is_some_and(TunnelConfig::is_ipsec) {
@@ -934,7 +934,7 @@ pub fn is_ipsec_tunnel_operationally_up(
     let Some((_, iface)) = snapshot.resolve_interface(endpoint) else {
         return false;
     };
-    if !iface.enabled || !iface.tunnel.as_deref().is_some_and(TunnelConfig::is_ipsec) {
+    if !iface.is_enabled() || !iface.tunnel.as_deref().is_some_and(TunnelConfig::is_ipsec) {
         return false;
     }
     tunnel_edges
@@ -1122,7 +1122,7 @@ pub fn resolve_vtep_ip(config: &NeutralConfig, vni_cfg: &VxlanVniConfig) -> Opti
     }
     let src_name = vni_cfg.source_interface.as_deref()?;
     let iface = config.interfaces.get(src_name)?;
-    if !iface.enabled {
+    if !iface.is_enabled() {
         return None;
     }
     iface
@@ -1234,7 +1234,7 @@ fn device_owns_ip(snapshot: &NetworkSnapshot, device_name: &str, ip: IpAddr) -> 
         return false;
     };
     dev.neutral.interfaces.values().any(|iface| {
-        if !iface.enabled {
+        if !iface.is_enabled() {
             return false;
         }
         match ip {

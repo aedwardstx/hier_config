@@ -11,9 +11,7 @@ use hier_config_ir::firewall::{
 };
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix};
 use hier_config_ir::residual::ConsumedNodes;
-use hier_config_ir::schema::{
-    AclAction, IpAccessList, NeutralConfig, StructureId, StructureKind, StructureRef,
-};
+use hier_config_ir::schema::{AclAction, IpAccessList, NeutralConfig, StructureId, StructureKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
@@ -1410,7 +1408,7 @@ fn synthesize_ios_zone_policies(
                 } else {
                     format!("{pair_name}-{}", idx + 1)
                 };
-                let mut rule = ZonePolicyRule::new(rule_name.clone(), action)
+                let mut rule = ZonePolicyRule::new(rule_name, action)
                     .with_src_zone(&src_zone)
                     .with_dst_zone(&dst_zone)
                     .with_stateful(entry.stateful)
@@ -1422,19 +1420,9 @@ fn synthesize_ios_zone_policies(
                     }
                     for acl_name in &cls.ipv4_acls {
                         rule.match_ipv4_acls.push(acl_name.clone());
-                        model.structure_references_mut().push(StructureRef {
-                            target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
-                            context: format!("zone_policy {rule_name}"),
-                            line_text: Some(format!("match access-group name {acl_name}")),
-                        });
                     }
                     for acl_name in &cls.ipv6_acls {
                         rule.match_ipv6_acls.push(acl_name.clone());
-                        model.structure_references_mut().push(StructureRef {
-                            target: StructureId::new(StructureKind::Ipv6Acl, acl_name),
-                            context: format!("zone_policy {rule_name}"),
-                            line_text: Some(format!("match ipv6 access-group {acl_name}")),
-                        });
                     }
                     if cls.protocols.is_empty()
                         && cls.ipv4_acls.len() == 1
@@ -1465,20 +1453,8 @@ fn synthesize_ios_zone_policies(
         if attached_classes.contains(class_name) {
             continue;
         }
-        for acl_name in &cls.ipv4_acls {
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
-                context: format!("class-map type inspect {class_name}"),
-                line_text: Some(format!("match access-group name {acl_name}")),
-            });
-        }
-        for acl_name in &cls.ipv6_acls {
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::Ipv6Acl, acl_name),
-                context: format!("class-map type inspect {class_name}"),
-                line_text: Some(format!("match ipv6 access-group {acl_name}")),
-            });
-        }
+        for _acl_name in &cls.ipv4_acls {}
+        for _acl_name in &cls.ipv6_acls {}
     }
 }
 

@@ -181,7 +181,7 @@ pub fn converge_mbgp_safi2(
     let mut ip_to_owner: BTreeMap<IpAddr, (String, String)> = BTreeMap::new();
     for (dev_name, dev_cfg) in snapshot.devices() {
         for (if_name, iface) in &dev_cfg.neutral.interfaces {
-            if !iface.enabled {
+            if !iface.is_enabled() {
                 continue;
             }
             for p4 in iface.ipv4_addresses() {
@@ -429,7 +429,7 @@ pub fn resolve_rpf(
 
     // 1. Check directly connected interfaces in this VRF.
     for (if_name, iface) in &dev_cfg.neutral.interfaces {
-        if !iface.enabled {
+        if !iface.is_enabled() {
             continue;
         }
         let if_vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
@@ -666,7 +666,7 @@ fn find_iface_for_ip_in_vrf(
     nh: IpAddr,
 ) -> Option<String> {
     for (if_name, iface) in &dev_cfg.neutral.interfaces {
-        if !iface.enabled {
+        if !iface.is_enabled() {
             continue;
         }
         if iface.vrf().unwrap_or(DEFAULT_VRF) != vrf_key {

@@ -527,9 +527,10 @@ impl TrackEvaluator {
             return forced;
         }
         match &track.kind {
-            TrackKind::InterfaceLineProtocol { interface } => {
-                config.interfaces.get(interface).is_some_and(|i| i.enabled)
-            }
+            TrackKind::InterfaceLineProtocol { interface } => config
+                .interfaces
+                .get(interface)
+                .is_some_and(hier_config_ir::InterfaceConfig::is_enabled),
             TrackKind::IpRouteReachability { prefix, vrf } => {
                 let target_vrf = vrf.as_deref().unwrap_or(DEFAULT_VRF);
                 let Some(rib) = ribs.get(target_vrf) else {
@@ -661,7 +662,7 @@ fn collect_connected_routes(
     per_vrf_connected: &mut BTreeMap<String, Vec<RibRoute>>,
 ) {
     for iface in config.interfaces.values() {
-        if !iface.enabled || iface.bundle_id.is_some() {
+        if !iface.is_enabled() || iface.bundle_id.is_some() {
             continue;
         }
         if matches!(
@@ -1145,7 +1146,11 @@ fn static_to_rib_route(sr: &StaticRoute, config: &NeutralConfig) -> Option<RibRo
     let next_hop = match &sr.next_hop {
         StaticRouteNextHop::Ip { address } => RibNextHop::Ip { address: *address },
         StaticRouteNextHop::Interface { interface } => {
-            if !config.interfaces.get(interface).is_some_and(|i| i.enabled) {
+            if !config
+                .interfaces
+                .get(interface)
+                .is_some_and(hier_config_ir::InterfaceConfig::is_enabled)
+            {
                 return None;
             }
             RibNextHop::Interface {
@@ -1153,7 +1158,11 @@ fn static_to_rib_route(sr: &StaticRoute, config: &NeutralConfig) -> Option<RibRo
             }
         }
         StaticRouteNextHop::InterfaceAndIp { interface, address } => {
-            if !config.interfaces.get(interface).is_some_and(|i| i.enabled) {
+            if !config
+                .interfaces
+                .get(interface)
+                .is_some_and(hier_config_ir::InterfaceConfig::is_enabled)
+            {
                 return None;
             }
             RibNextHop::InterfaceAndIp {

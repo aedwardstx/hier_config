@@ -339,7 +339,7 @@ impl SymbolicCaches {
         let mut ips = Vec::new();
         for dev in snapshot.devices().values() {
             for iface in dev.neutral.interfaces.values() {
-                if !iface.enabled {
+                if !iface.is_enabled() {
                     continue;
                 }
                 for p in iface.ipv4_addresses() {
@@ -365,7 +365,7 @@ impl SymbolicCaches {
         let mut ips = Vec::new();
         for dev in snapshot.devices().values() {
             for iface in dev.neutral.interfaces.values() {
-                if !iface.enabled {
+                if !iface.is_enabled() {
                     continue;
                 }
                 for p in iface.ipv6_addresses() {
@@ -2628,7 +2628,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     } else {
                         iface.ingress_ipv4_acl().is_some()
                     };
-                    iface.enabled
+                    iface.is_enabled()
                         && is_lo0
                         && ingress_iface != Some(iface.name.as_str())
                         && same_vrf

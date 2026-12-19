@@ -452,7 +452,7 @@ pub fn infer_ospf_router_id_for_process(
     let mut first_non_loopback: Option<Ipv4Addr> = None;
 
     for iface in model.interfaces.values() {
-        if !iface.enabled
+        if !iface.is_enabled()
             || iface.bundle_id.is_some()
             || matches!(
                 iface.switchport_mode(),

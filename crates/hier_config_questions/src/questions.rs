@@ -4357,7 +4357,7 @@ impl InterfacePropertiesQuestion {
                 if !matches_filter_list(&self.vrfs, effective_vrf) {
                     continue;
                 }
-                if self.only_active && !iface.enabled {
+                if self.only_active && !iface.is_enabled() {
                     continue;
                 }
                 let ipv4s: Vec<AnswerValue> = iface
@@ -4656,14 +4656,7 @@ impl UnusedStructuresQuestion {
 
             let graph = hier_config_ir::StructureGraph::from_device(device);
             let mut unused: BTreeSet<StructureId> = BTreeSet::new();
-            for defined in device
-                .neutral
-                .defined_structures
-                .as_deref()
-                .into_iter()
-                .flatten()
-                .chain(f5_trunks.iter())
-            {
+            for defined in &f5_trunks {
                 if !is_structure_referenced(&referenced, defined) {
                     unused.insert(defined.clone());
                 }
@@ -4776,11 +4769,7 @@ fn extract_f5_trunk_structures(
             let norm = strip_f5_partition(bundle);
             let target = StructureId::new(StructureKind::Interface, norm);
             let known_trunk = defined_trunks.contains(&target)
-                || device
-                    .neutral
-                    .defined_structures
-                    .as_deref()
-                    .is_some_and(|s| s.contains(&target));
+                || device.neutral.interfaces.contains_key(&target.name);
             if known_trunk {
                 trunk_refs.push(hier_config_ir::StructureRef {
                     target,
@@ -4970,26 +4959,45 @@ pub(crate) fn effective_structure_analysis(
     device: &hier_config_ir::NeutralDeviceConfig,
 ) -> (BTreeSet<StructureId>, Vec<hier_config_ir::StructureRef>) {
     let (f5_trunks, f5_refs) = extract_f5_trunk_structures(device);
-    let mut out = device
-        .neutral
-        .structure_references
-        .as_deref()
-        .cloned()
-        .unwrap_or_default();
+    let mut out = Vec::new();
     let mut seen: BTreeSet<(StructureKind, String)> = BTreeSet::new();
-    for existing in &out {
-        let norm_name = if existing.target.kind == StructureKind::Interface {
-            strip_f5_partition(&existing.target.name).to_string()
-        } else {
-            existing.target.name.clone()
-        };
-        seen.insert((existing.target.kind, norm_name));
-    }
-    for sref in hier_config_ir::StructureGraph::from_device(device).references {
+    for mut sref in hier_config_ir::StructureGraph::from_device(device).references {
+        if sref.line_text.is_none()
+            && let Some(prov) = device.provenance.as_deref()
+            && let Some(line) = prov
+                .reference_lines
+                .get(&(sref.target.clone(), sref.context.clone()))
+        {
+            sref.line_text = Some(line.clone());
+        }
         push_unique_ref(&mut out, &mut seen, sref);
+    }
+    if let Some(prov) = device.provenance.as_deref() {
+        for ((target, context), line) in &prov.reference_lines {
+            push_unique_ref(
+                &mut out,
+                &mut seen,
+                hier_config_ir::StructureRef {
+                    target: target.clone(),
+                    context: context.clone(),
+                    line_text: Some(line.clone()),
+                },
+            );
+        }
     }
     for sref in collect_route_policy_references(&device.neutral) {
         push_unique_ref(&mut out, &mut seen, sref);
+    }
+    if !device.residual.dormant_roots.is_empty()
+        && let Ok(dormant_dev) =
+            hier_config_codecs::lower_tree_model_only_ref(&device.residual.tree)
+    {
+        for sref in hier_config_ir::StructureGraph::from_device(&dormant_dev).references {
+            push_unique_ref(&mut out, &mut seen, sref);
+        }
+        for sref in collect_route_policy_references(&dormant_dev.neutral) {
+            push_unique_ref(&mut out, &mut seen, sref);
+        }
     }
     for sref in f5_refs {
         push_unique_ref(&mut out, &mut seen, sref);
@@ -5061,27 +5069,16 @@ pub(crate) fn is_effective_structure_defined(
     }
     if device
         .neutral
-        .defined_structures
+        .dormant_structures
         .as_deref()
         .is_some_and(|s| s.contains(target))
-        || device
-            .neutral
-            .dormant_structures
-            .as_deref()
-            .is_some_and(|s| s.contains(target))
         || f5_trunks.contains(target)
     {
         return true;
     }
     if target.kind == StructureKind::Interface {
         let norm = StructureId::new(StructureKind::Interface, strip_f5_partition(&target.name));
-        if device
-            .neutral
-            .defined_structures
-            .as_deref()
-            .is_some_and(|s| s.contains(&norm))
-            || f5_trunks.contains(&norm)
-        {
+        if f5_trunks.contains(&norm) {
             return true;
         }
     }

@@ -95,7 +95,7 @@ fn build_vrrp_snapshot() -> NetworkSnapshot {
 
     // Shutdown VRRP interface to verify `active == false` and `exclude_shut_interfaces`.
     let mut r1_vlan20 = routed_iface("Vlan20", "10.20.0.2/24", None);
-    r1_vlan20.enabled = false;
+    r1_vlan20.enabled = Some(false);
     r1_vlan20
         .protocols_mut()
         .fhrp_groups

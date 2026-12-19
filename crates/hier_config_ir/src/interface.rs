@@ -18,10 +18,6 @@ use crate::vlan_set::VlanSet;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
-const fn default_true() -> bool {
-    true
-}
-
 /// Unicast Reverse Path Forwarding (uRPF) anti-spoofing mode (#8078).
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -265,9 +261,9 @@ pub struct InterfaceConfig {
     /// Optional interface description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<Box<str>>,
-    /// Administrative status (`true` = up, `false` = shutdown).
-    #[serde(default = "default_true")]
-    pub enabled: bool,
+    /// Administrative status (`None` = inherit / default up, `Some(true)` = up, `Some(false)` = shutdown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     /// Optional Layer 3/interface MTU in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtu: Option<u32>,
@@ -298,12 +294,12 @@ pub struct InterfaceConfig {
 pub type NeutralInterface = InterfaceConfig;
 
 impl InterfaceConfig {
-    /// Creates an administratively enabled interface with the given canonical name.
+    /// Creates an interface with the given canonical name (`enabled: None`, defaulting to up).
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             description: None,
-            enabled: true,
+            enabled: None,
             mtu: None,
             bandwidth_kbps: None,
             bundle_id: None,
@@ -313,6 +309,12 @@ impl InterfaceConfig {
             protocols: None,
             tunnel: None,
         }
+    }
+
+    /// Returns whether this interface is administratively enabled (defaults to `true` when `None`).
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        !matches!(self.enabled, Some(false))
     }
 
     /// Returns the interface description as `&str`, if set.

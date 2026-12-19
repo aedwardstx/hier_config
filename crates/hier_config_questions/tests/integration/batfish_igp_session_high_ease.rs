@@ -551,7 +551,7 @@ fn ospf_automatic_router_id_inference_highest_loopback_else_highest_non_loopback
         iface_v4("Loopback1", "10.0.0.9/32"),
     );
     let mut shut_lo = iface_v4("Loopback2", "10.0.0.99/32");
-    shut_lo.enabled = false;
+    shut_lo.enabled = Some(false);
     d1.interfaces.insert(shut_lo.name.clone(), shut_lo);
     d1.interfaces.insert(
         "GigabitEthernet0/0/0/0".to_string(),

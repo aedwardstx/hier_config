@@ -874,13 +874,12 @@ class-map match-all NON_REALTIME_TCP
         "IOS-XR class-map must leave zero residual"
     );
     assert!(
-        dev.neutral
-            .defined_structures
-            .as_deref()
-            .is_some_and(|s| s.contains(&StructureId::new(
+        hier_config_ir::StructureGraph::from_model(&dev.neutral)
+            .defined
+            .contains(&StructureId::new(
                 StructureKind::QosClassMap,
                 "NON_REALTIME_TCP"
-            )))
+            ))
     );
     let cm = dev
         .neutral
@@ -985,13 +984,13 @@ iface swp2 inet static
     link-down yes
 ";
     let cum_model = parse_frr_cumulus_sonic_config(cumulus_cfg);
-    assert!(cum_model.interfaces["swp1"].enabled);
+    assert!(cum_model.interfaces["swp1"].is_enabled());
     assert_eq!(cum_model.interfaces["swp1"].mtu, Some(9216));
     assert_eq!(
         effective_interface_bandwidth_kbps(&cum_model, "swp1"),
         Some(25_000_000)
     );
-    assert!(!cum_model.interfaces["swp2"].enabled);
+    assert!(!cum_model.interfaces["swp2"].is_enabled());
 }
 
 // ============================================================================

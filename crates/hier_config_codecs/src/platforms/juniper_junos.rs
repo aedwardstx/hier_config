@@ -4,6 +4,7 @@ use crate::evpn_topo_codecs::{emit_junos_unit_evpn_topo, lower_junos_unit_evpn_t
 use crate::platforms::arista_eos::canonicalize_port_token_cow;
 use crate::stp_codecs::{emit_junos_stp, lower_junos_stp_tokens};
 use hier_config_core::{NodeId, Platform, Tree};
+use hier_config_ir::FabricRedundancyMode;
 use hier_config_ir::bfd::{BfdTimers, InterfaceBfdConfig};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::evpn::{FhrpProtocol, FirstHopRedundancyGroup, VlanRewrite, VxlanVniConfig};
@@ -27,10 +28,10 @@ use hier_config_ir::routing::{
     parse_ospf_area,
 };
 use hier_config_ir::schema::{
-    AclAction, AclLine, DEFAULT_VRF, FabricRedundancyMode, IpAccessList, Ipv6AccessList,
-    Ipv6AclLine, NeutralConfig, NeutralInterface, NeutralVlan, NeutralVrf, PrefixList,
-    PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute,
-    StaticRouteNextHop, StructureId, StructureKind, StructureRef, SwitchportMode, UrpfMode,
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
+    NeutralInterface, NeutralVlan, NeutralVrf, PrefixList, PrefixListEntry, RoutePolicy,
+    RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureId,
+    StructureKind, SwitchportMode, UrpfMode,
 };
 use hier_config_ir::secret::SecretValue;
 use hier_config_ir::stp::{StpConfig, StpInterfaceConfig, StpMode};
@@ -130,10 +131,10 @@ impl PlatformCodec for JuniperJunosCodec {
             }
         }
 
+        for (target, context, line) in &state.provenance_refs {
+            consumed.record_reference_line(target.clone(), context.clone(), line.clone());
+        }
         finalize_junos_state(state, &mut model, consumed);
-        model.structure_references_mut().sort_by(|a, b| {
-            (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
-        });
         Ok(model)
     }
 
@@ -298,6 +299,8 @@ struct JunosLowerState {
     applications: BTreeMap<String, JunosApplicationBuilder>,
     /// `applications application-set <name>` builders (#2837).
     application_sets: BTreeMap<String, Vec<String>>,
+    /// Optional CLI reference provenance lines flushed when `retain_provenance == true`.
+    provenance_refs: Vec<(StructureId, String, String)>,
 }
 
 #[derive(Default)]
@@ -1241,11 +1244,11 @@ fn lower_set_tokens(
             iface_name,
         ] => {
             ensure_interface(model, iface_name);
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::Interface, *iface_name),
-                context: format!("protocols connections interface-switch {conn_name}"),
-                line_text: Some(line_text.to_string()),
-            });
+            consumed.record_reference_line(
+                StructureId::new(StructureKind::Interface, *iface_name),
+                format!("protocols connections interface-switch {conn_name}"),
+                line_text,
+            );
             state
                 .l2_connections
                 .entry((*conn_name).to_string())
@@ -1277,9 +1280,6 @@ fn ensure_interface<'a>(
     model: &'a mut NeutralConfig,
     iface_name: &str,
 ) -> &'a mut NeutralInterface {
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Interface, iface_name));
     model
         .interfaces
         .entry(iface_name.to_string())
@@ -1316,7 +1316,7 @@ fn lower_interface_tokens(
             true
         }
         ["disable"] => {
-            ensure_interface(model, phys_name).enabled = false;
+            ensure_interface(model, phys_name).enabled = Some(false);
             true
         }
         ["no-traps"] => {
@@ -1345,11 +1345,6 @@ fn lower_interface_tokens(
             ae_name,
         ] => {
             ensure_interface(model, phys_name).set_bundle_id((*ae_name).to_string());
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::Interface, *ae_name),
-                context: format!("interface {phys_name} bundle_id"),
-                line_text: Some(line_text.to_string()),
-            });
             true
         }
         ["native-vlan-id", vid_str] => {
@@ -1358,11 +1353,6 @@ fn lower_interface_tokens(
                 && vid <= 4094
             {
                 ensure_interface(model, phys_name).l2_mut().native_vlan = Some(vid);
-                model.structure_references_mut().push(StructureRef {
-                    target: StructureId::new(StructureKind::Vlan, vid.to_string()),
-                    context: format!("interface {phys_name} native_vlan"),
-                    line_text: Some(line_text.to_string()),
-                });
                 true
             } else {
                 ensure_interface(model, phys_name);
@@ -1430,7 +1420,7 @@ fn lower_unit_tokens(
             true
         }
         ["disable"] => {
-            ensure_interface(model, logical_name).enabled = false;
+            ensure_interface(model, logical_name).enabled = Some(false);
             true
         }
         ["no-traps"] => {
@@ -1466,12 +1456,7 @@ fn lower_unit_tokens(
                     })
                     .data_mut()
                     .interface_peers
-                    .insert(logical_name.to_string(), peer_iface.clone());
-                model.structure_references_mut().push(StructureRef {
-                    target: StructureId::new(StructureKind::Interface, peer_iface),
-                    context: format!("interface {logical_name} peer-unit"),
-                    line_text: Some(line_text.to_string()),
-                });
+                    .insert(logical_name.to_string(), peer_iface);
             } else {
                 ensure_interface(model, logical_name);
             }
@@ -1483,11 +1468,6 @@ fn lower_unit_tokens(
         ["vlan-id", vid_str] => {
             if let Ok(vid) = vid_str.parse::<u16>() {
                 ensure_interface(model, logical_name).l2_mut().access_vlan = Some(vid);
-                model.structure_references_mut().push(StructureRef {
-                    target: StructureId::new(StructureKind::Vlan, vid.to_string()),
-                    context: format!("interface {logical_name} access_vlan"),
-                    line_text: Some(line_text.to_string()),
-                });
                 true
             } else {
                 false
@@ -1536,7 +1516,7 @@ fn lower_junos_static_arp(
     cidr: &str,
     arp_ip: &str,
     arp_rest: &[&str],
-    line_text: &str,
+    _line_text: &str,
     model: &mut NeutralConfig,
 ) {
     let iface = ensure_interface(model, logical_name);
@@ -1579,11 +1559,6 @@ fn lower_junos_static_arp(
     }
     if let Some(l2_if) = l2_iface {
         ensure_interface(model, l2_if);
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::Interface, l2_if),
-            context: format!("interface {logical_name} static arp l2-interface"),
-            line_text: Some(line_text.to_string()),
-        });
     }
 }
 
@@ -1717,6 +1692,7 @@ fn lower_unit_family_tokens(
             line_text,
             model,
             vendor_ext,
+            state,
         ),
         ("ethernet-switching", []) => {
             let iface = ensure_interface(model, logical_name);
@@ -1739,11 +1715,6 @@ fn lower_unit_family_tokens(
                 && vid <= 4094
             {
                 ensure_interface(model, logical_name).l2_mut().native_vlan = Some(vid);
-                model.structure_references_mut().push(StructureRef {
-                    target: StructureId::new(StructureKind::Vlan, vid.to_string()),
-                    context: format!("interface {logical_name} native_vlan"),
-                    line_text: Some(line_text.to_string()),
-                });
                 true
             } else {
                 ensure_interface(model, logical_name);
@@ -1785,6 +1756,7 @@ fn lower_unit_filter_tokens(
     line_text: &str,
     model: &mut NeutralConfig,
     vendor_ext: &mut Option<Box<VendorExtension>>,
+    state: &mut JunosLowerState,
 ) -> bool {
     match filter_rest {
         ["group", grp] => {
@@ -1811,6 +1783,11 @@ fn lower_unit_filter_tokens(
             } else {
                 "output"
             };
+            let kind = if family == "inet6" {
+                StructureKind::Ipv6Acl
+            } else {
+                StructureKind::Ipv4Acl
+            };
             let mut any = false;
             for &raw in list_tokens {
                 let acl_name = raw.trim_matches(|c| c == '[' || c == ']');
@@ -1818,6 +1795,11 @@ fn lower_unit_filter_tokens(
                     continue;
                 }
                 lower_unit_filter_ref(logical_name, family, dir, acl_name, line_text, model, false);
+                state.provenance_refs.push((
+                    StructureId::new(kind, acl_name),
+                    format!("interface:{logical_name}:{family}:{list_dir}"),
+                    line_text.to_string(),
+                ));
                 any = true;
             }
             any
@@ -1831,12 +1813,12 @@ fn lower_unit_filter_ref(
     family: &str,
     dir: &str,
     acl_name: &str,
-    line_text: &str,
+    _line_text: &str,
     model: &mut NeutralConfig,
     overwrite: bool,
 ) {
     let iface = ensure_interface(model, logical_name);
-    let (kind, field) = match (family, dir) {
+    let (_kind, _field) = match (family, dir) {
         ("inet", "input") => {
             if overwrite || iface.ingress_ipv4_acl().is_none() {
                 iface.security_mut().ingress_ipv4_acl = Some(acl_name.to_string());
@@ -1862,11 +1844,6 @@ fn lower_unit_filter_ref(
             (StructureKind::Ipv6Acl, "egress_ipv6_acl")
         }
     };
-    model.structure_references_mut().push(StructureRef {
-        target: StructureId::new(kind, acl_name),
-        context: format!("interface {logical_name} {field}"),
-        line_text: Some(line_text.to_string()),
-    });
 }
 
 fn lower_vlan_tokens(vlan_name: &str, vid_str: &str, model: &mut NeutralConfig) -> bool {
@@ -1882,16 +1859,10 @@ fn lower_vlan_tokens(vlan_name: &str, vid_str: &str, model: &mut NeutralConfig) 
         .entry(vid)
         .or_insert_with(|| NeutralVlan::new(vid));
     vlan.name = Some(vlan_name.to_string());
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Vlan, vid.to_string()));
     true
 }
 
 fn ensure_vrf<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut NeutralVrf {
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Vrf, vrf_name));
     model
         .vrfs
         .entry(vrf_name.to_string())
@@ -1984,17 +1955,7 @@ fn lower_routing_instance_tokens(
             } else {
                 ensure_vrf(model, vrf_name);
                 ensure_interface(model, iface_name).l3_mut().vrf = Some(vrf_name.to_string());
-                model.structure_references_mut().push(StructureRef {
-                    target: StructureId::new(StructureKind::Vrf, vrf_name),
-                    context: format!("routing-instances {vrf_name} interface {iface_name}"),
-                    line_text: Some(line_text.to_string()),
-                });
             }
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::Interface, *iface_name),
-                context: format!("routing-instances {vrf_name} interface"),
-                line_text: Some(line_text.to_string()),
-            });
             true
         }
         ["vlans", vlan_name, "vlan-id", vid_str] => lower_vlan_tokens(vlan_name, vid_str, model),
@@ -2062,21 +2023,11 @@ fn lower_routing_instance_tokens(
         ["vrf-import", pol] => {
             ensure_vrf(model, vrf_name);
             ensure_junos_vrf_leak(model, vrf_name).import_route_map = Some((*pol).to_string());
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::RoutePolicy, *pol),
-                context: format!("routing-instances {vrf_name} vrf-import"),
-                line_text: Some(line_text.to_string()),
-            });
             true
         }
         ["vrf-export", pol] => {
             ensure_vrf(model, vrf_name);
             ensure_junos_vrf_leak(model, vrf_name).export_route_map = Some((*pol).to_string());
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::RoutePolicy, *pol),
-                context: format!("routing-instances {vrf_name} vrf-export"),
-                line_text: Some(line_text.to_string()),
-            });
             true
         }
         ["vrf-table-label"] => true,
@@ -2138,11 +2089,11 @@ fn lower_routing_options_tokens(
                 ["policy", pol] => {
                     agg.policy = Some((*pol).to_string());
                     agg.node_ids.push(node_id);
-                    model.structure_references_mut().push(StructureRef {
-                        target: StructureId::new(StructureKind::RoutePolicy, *pol),
-                        context: format!("routing-options aggregate route {prefix_str} policy"),
-                        line_text: Some(line_text.to_string()),
-                    });
+                    state.provenance_refs.push((
+                        StructureId::new(StructureKind::RoutePolicy, *pol),
+                        format!("routing-options aggregate route {prefix_str} policy"),
+                        line_text.to_string(),
+                    ));
                 }
                 ["as-path", "aggregator", asn_s, ip_s] => {
                     if let (Ok(asn), Ok(ip)) = (asn_s.parse::<u32>(), ip_s.parse::<Ipv4Addr>()) {
@@ -2248,11 +2199,6 @@ fn lower_routing_options_tokens(
             }
             ["resolution", "rib", "inet.0", "import", pol] => {
                 state.resolution_import_policy = Some(((*pol).to_string(), node_id));
-                model.structure_references_mut().push(StructureRef {
-                    target: StructureId::new(StructureKind::RoutePolicy, *pol),
-                    context: "routing-options resolution rib inet.0 import".to_string(),
-                    line_text: None,
-                });
                 return false;
             }
             _ => {}
@@ -2854,9 +2800,6 @@ fn finalize_junos_nat(nat: &JunosNatLowerState, model: &mut NeutralConfig) {
                     prefix_len,
                 },
             );
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::NatPool, name));
         }
     }
 
@@ -3039,7 +2982,7 @@ fn finalize_junos_evpn_vnis(
     evpn_vni_rts: &BTreeMap<u32, BTreeSet<String>>,
     model: &mut NeutralConfig,
 ) {
-    for (vlan_name, vni, line_text) in pending_vlan_vnis {
+    for (vlan_name, vni, _line_text) in pending_vlan_vnis {
         if let Some(vid) = resolve_junos_vlan_name(model, &vlan_name) {
             model
                 .overlays_mut()
@@ -3047,51 +2990,24 @@ fn finalize_junos_evpn_vnis(
                 .entry(vni)
                 .or_insert_with(|| VxlanVniConfig::l2(vni, vid));
             // Track VLAN reference from VXLAN VNI binding (#6306).
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::Vlan, vid.to_string()),
-                context: format!("vlans {vlan_name} vxlan vni {vni}"),
-                line_text: Some(line_text),
-            });
         }
     }
 
     // Track VLAN and interface references from `set vlans <name> interface <iface>`
     // (including `encapsulation vlan-bridge` units) (#6306).
-    for (vlan_name, iface_name, line_text) in pending_vlan_ifaces {
-        if let Some(vid) = resolve_junos_vlan_name(model, &vlan_name) {
-            if let Some(iface) = model.interfaces.get_mut(&iface_name)
-                && iface.access_vlan().is_none()
-                && iface.switchport_mode().is_none()
-            {
-                iface.l2_mut().access_vlan = Some(vid);
-            }
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::Vlan, vid.to_string()),
-                context: format!("vlans {vlan_name} interface {iface_name}"),
-                line_text: Some(line_text.clone()),
-            });
+    for (vlan_name, iface_name, _line_text) in pending_vlan_ifaces {
+        if let Some(vid) = resolve_junos_vlan_name(model, &vlan_name)
+            && let Some(iface) = model.interfaces.get_mut(&iface_name)
+            && iface.access_vlan().is_none()
+            && iface.switchport_mode().is_none()
+        {
+            iface.l2_mut().access_vlan = Some(vid);
         }
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::Interface, iface_name),
-            context: format!("vlans {vlan_name} interface"),
-            line_text: Some(line_text),
-        });
     }
 
     // Track VLAN and IRB interface references from `set vlans <name> l3-interface <irb>` (#6306).
-    for (vlan_name, irb_name, line_text) in pending_vlan_l3_ifaces {
-        if let Some(vid) = resolve_junos_vlan_name(model, &vlan_name) {
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::Vlan, vid.to_string()),
-                context: format!("vlans {vlan_name} l3-interface {irb_name}"),
-                line_text: Some(line_text.clone()),
-            });
-        }
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::Interface, irb_name),
-            context: format!("vlans {vlan_name} l3-interface"),
-            line_text: Some(line_text),
-        });
+    for (vlan_name, _irb_name, _line_text) in pending_vlan_l3_ifaces {
+        if let Some(_vid) = resolve_junos_vlan_name(model, &vlan_name) {}
     }
 
     let resolved_vtep_ip = vtep_source_interface.and_then(|src| {
@@ -3187,7 +3103,7 @@ fn finalize_pending_iface_vlans(
         .collect();
 
     // Resolve deferred / named `native-vlan-id` references (#7289).
-    for (iface_name, raw_vlan, node_id, line_text) in pending_native {
+    for (iface_name, raw_vlan, node_id, _line_text) in pending_native {
         let resolved_vid = raw_vlan
             .parse::<u16>()
             .ok()
@@ -3199,11 +3115,6 @@ fn finalize_pending_iface_vlans(
             if iface.native_vlan().is_none() {
                 iface.l2_mut().native_vlan = Some(vid);
             }
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::Vlan, vid.to_string()),
-                context: format!("interface {iface_name} native_vlan"),
-                line_text: Some(line_text),
-            });
             consumed.mark(node_id);
         }
     }
@@ -3238,7 +3149,6 @@ fn finalize_pending_iface_vlans(
         if resolved_vids.is_empty() {
             continue;
         }
-        let mut new_refs = Vec::new();
         if let Some(iface) = model.interfaces.get_mut(&iface_name) {
             if iface.switchport_mode().is_none() {
                 iface.l2_mut().mode = if iface.native_vlan().is_some()
@@ -3259,15 +3169,14 @@ fn finalize_pending_iface_vlans(
                 } else {
                     iface.l2_mut().allowed_vlans.insert(vid);
                 }
-                new_refs.push(StructureRef {
-                    target: StructureId::new(StructureKind::Vlan, vid.to_string()),
-                    context: format!("interface {iface_name} vlan_members"),
-                    line_text: Some(line_text.clone()),
-                });
+                consumed.record_reference_line(
+                    StructureId::new(StructureKind::Vlan, vid.to_string()),
+                    format!("interface {iface_name} vlan_members"),
+                    &line_text,
+                );
             }
             consumed.mark(node_id);
         }
-        model.structure_references_mut().extend(new_refs);
     }
 }
 
@@ -3417,14 +3326,7 @@ fn finalize_static_routes(
         let vrf_default_resolve = static_defaults_resolve.get(&vrf).copied().unwrap_or(false);
         let resolves = acc.explicit_resolve.map_or(vrf_default_resolve, |(r, _)| r);
 
-        for (next_hop, node_id, line_text) in &acc.next_hops {
-            if vrf != DEFAULT_VRF {
-                model.structure_references_mut().push(StructureRef {
-                    target: StructureId::new(StructureKind::Vrf, &vrf),
-                    context: format!("static_route {prefix} vrf"),
-                    line_text: Some(line_text.clone()),
-                });
-            }
+        for (next_hop, node_id, _line_text) in &acc.next_hops {
             let is_ip_nh = matches!(next_hop, StaticRouteNextHop::Ip { .. });
             model.routing.static_routes.push(StaticRoute {
                 vrf: vrf.clone(),
@@ -3486,9 +3388,6 @@ fn finalize_v4_filters(
             });
         }
         if !lines.is_empty() {
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::Ipv4Acl, &filter_name));
             model.security_mut().ipv4_acls.insert(
                 filter_name.clone(),
                 IpAccessList {
@@ -3543,9 +3442,6 @@ fn finalize_v6_filters(
             });
         }
         if !lines.is_empty() {
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::Ipv6Acl, &filter_name));
             model.security_mut().ipv6_acls.insert(
                 filter_name.clone(),
                 Ipv6AccessList {
@@ -3638,7 +3534,7 @@ fn emit_physical_or_unsplit_interface(
             false,
         )?;
     }
-    if !iface.enabled {
+    if !iface.is_enabled() {
         tree.add_child(
             tree.root,
             &format!("set interfaces {name} disable"),
@@ -3728,7 +3624,7 @@ fn emit_unit_interface(
             false,
         )?;
     }
-    if !iface.enabled {
+    if !iface.is_enabled() {
         tree.add_child(
             tree.root,
             &format!("set interfaces {phys} unit {unit} disable"),
@@ -4512,9 +4408,6 @@ fn lower_policy_options_tokens(
 ) -> bool {
     match rest {
         ["prefix-list", name, "apply-path", path_parts @ ..] if !path_parts.is_empty() => {
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::PrefixList, *name));
             state
                 .prefix_list_apply_paths
                 .push(((*name).to_string(), path_parts.join(" ")));
@@ -4525,9 +4418,6 @@ fn lower_policy_options_tokens(
             let Ok(prefix) = cidr.parse::<IpPrefix>() else {
                 return false;
             };
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::PrefixList, *name));
             consumed.record_definition(StructureId::new(StructureKind::PrefixList, *name), node_id);
             model
                 .policy_mut()
@@ -4552,9 +4442,6 @@ fn lower_policy_options_tokens(
                 StructureId::new(StructureKind::CommunityList, *name),
                 node_id,
             );
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::CommunityList, *name));
             let cl = model
                 .policy_mut()
                 .community_lists
@@ -4647,9 +4534,9 @@ fn lower_policy_options_tokens(
 fn lower_policy_condition_tokens(
     cond_name: &str,
     cond_rest: &[&str],
-    line_text: &str,
+    _line_text: &str,
     node_id: NodeId,
-    model: &mut NeutralConfig,
+    _model: &mut NeutralConfig,
     state: &mut JunosLowerState,
 ) {
     let mut rest = cond_rest;
@@ -4676,12 +4563,8 @@ fn lower_policy_condition_tokens(
             "table" => {
                 if let Some(&tbl_s) = rest.get(idx + 1) {
                     let (vrf, _) = resolve_junos_rib_table(DEFAULT_VRF, tbl_s);
-                    if vrf != DEFAULT_VRF && !is_junos_non_default_rib_name(&vrf) {
-                        model.structure_references_mut().push(StructureRef {
-                            target: StructureId::new(StructureKind::Vrf, &vrf),
-                            context: format!("policy-options condition {cond_name} table"),
-                            line_text: Some(line_text.to_string()),
-                        });
+                    if vrf != DEFAULT_VRF {
+                        let _ = is_junos_non_default_rib_name(&vrf);
                     }
                     parsed_vrf = Some(vrf);
                     idx += 2;
@@ -4725,7 +4608,6 @@ fn finalize_conditions(
             continue;
         };
         let sid = StructureId::new(StructureKind::RouteCondition, &cond_name);
-        model.defined_structures_mut().insert(sid.clone());
         for &nid in &cb.node_ids {
             consumed.mark(nid);
             consumed.record_definition(sid.clone(), nid);
@@ -4771,9 +4653,9 @@ fn lower_policy_statement_term(
     pol_name: &str,
     term_name: &str,
     term_rest: &[&str],
-    line_text: &str,
+    _line_text: &str,
     node_id: NodeId,
-    model: &mut NeutralConfig,
+    _model: &mut NeutralConfig,
     state: &mut JunosLowerState,
 ) {
     let pol = state.policies.entry(pol_name.to_string()).or_default();
@@ -4784,11 +4666,6 @@ fn lower_policy_statement_term(
     let matched = match term_rest {
         ["from", "prefix-list", pl] => {
             term.match_prefix_lists.push((*pl).to_string());
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::PrefixList, *pl),
-                context: format!("policy-statement {pol_name} term {term_name}"),
-                line_text: Some(line_text.to_string()),
-            });
             true
         }
         ["from", "route-filter", prefix_s, rf_rest @ ..] => {
@@ -4804,11 +4681,6 @@ fn lower_policy_statement_term(
                 ["reject"] => Some(RoutePolicyAction::Deny),
                 _ => None,
             };
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::PrefixList, *pl),
-                context: format!("policy-statement {pol_name} term {term_name}"),
-                line_text: Some(line_text.to_string()),
-            });
             term.prefix_list_filters.push(JunosPrefixListFilterEntry {
                 prefix_list_name: (*pl).to_string(),
                 match_type: (*match_type).to_string(),
@@ -4865,11 +4737,6 @@ fn lower_policy_statement_term(
                 let cleaned = raw.trim_matches(|c| c == '[' || c == ']');
                 if !cleaned.is_empty() {
                     term.match_conditions.push(cleaned.to_string());
-                    model.structure_references_mut().push(StructureRef {
-                        target: StructureId::new(StructureKind::RouteCondition, cleaned),
-                        context: format!("policy-statement {pol_name} term {term_name}"),
-                        line_text: Some(line_text.to_string()),
-                    });
                     any = true;
                 }
             }
@@ -5073,11 +4940,6 @@ fn lower_policy_statement_term(
         }
         ["from", "policy", "(", "!", callee, ")"] | ["from", "policy", "!", callee] => {
             term.match_policies.push(format!("! {callee}"));
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::RoutePolicy, *callee),
-                context: format!("policy-statement {pol_name} term {term_name}"),
-                line_text: Some(line_text.to_string()),
-            });
             true
         }
         ["from", "policy", pol_toks @ ..] if !pol_toks.is_empty() => {
@@ -5089,24 +4951,13 @@ fn lower_policy_statement_term(
                 for ch in joined.chars() {
                     if ch.is_whitespace() || matches!(ch, '(' | ')' | '!' | '&' | '|' | '[' | ']') {
                         if !cur.is_empty() {
-                            model.structure_references_mut().push(StructureRef {
-                                target: StructureId::new(StructureKind::RoutePolicy, &cur),
-                                context: format!("policy-statement {pol_name} term {term_name}"),
-                                line_text: Some(line_text.to_string()),
-                            });
                             cur.clear();
                         }
                     } else {
                         cur.push(ch);
                     }
                 }
-                if !cur.is_empty() {
-                    model.structure_references_mut().push(StructureRef {
-                        target: StructureId::new(StructureKind::RoutePolicy, &cur),
-                        context: format!("policy-statement {pol_name} term {term_name}"),
-                        line_text: Some(line_text.to_string()),
-                    });
-                }
+                let _ = cur.is_empty();
                 true
             } else {
                 let mut any = false;
@@ -5114,11 +4965,6 @@ fn lower_policy_statement_term(
                     let cleaned = raw.trim_matches(|c| c == '[' || c == ']');
                     if !cleaned.is_empty() {
                         term.match_policies.push(cleaned.to_string());
-                        model.structure_references_mut().push(StructureRef {
-                            target: StructureId::new(StructureKind::RoutePolicy, cleaned),
-                            context: format!("policy-statement {pol_name} term {term_name}"),
-                            line_text: Some(line_text.to_string()),
-                        });
                         any = true;
                     }
                 }
@@ -5127,18 +4973,12 @@ fn lower_policy_statement_term(
         }
         ["from", "instance", inst] => {
             // Treat Junos `master` routing-instance name as an alias for DEFAULT_VRF (#6398).
-            let canonical = if *inst == "master" {
+            let _canonical = if *inst == "master" {
                 DEFAULT_VRF
             } else {
                 *inst
             };
-            if canonical != DEFAULT_VRF {
-                model.structure_references_mut().push(StructureRef {
-                    target: StructureId::new(StructureKind::Vrf, canonical),
-                    context: format!("policy-statement {pol_name} term {term_name} from instance"),
-                    line_text: Some(line_text.to_string()),
-                });
-            }
+
             term.match_instances.push((*inst).to_string());
             true
         }
@@ -5511,20 +5351,10 @@ fn apply_junos_bgp_group_tail(
         }
         ["import", pol] => {
             group.import_policies.push((*pol).to_string());
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::RoutePolicy, *pol),
-                context: format!("protocols bgp group {group_name} import"),
-                line_text: Some(line_text.to_string()),
-            });
             true
         }
         ["export", pol] => {
             group.export_policies.push((*pol).to_string());
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::RoutePolicy, *pol),
-                context: format!("protocols bgp group {group_name} export"),
-                line_text: Some(line_text.to_string()),
-            });
             true
         }
         ["local-as", asn_s] => {
@@ -5617,9 +5447,9 @@ fn lower_bgp_neighbor_tokens(
     group_name: &str,
     ip_s: &str,
     nbr_tail: &[&str],
-    line_text: &str,
+    _line_text: &str,
     group: &mut JunosBgpGroup,
-    model: &mut NeutralConfig,
+    _model: &mut NeutralConfig,
 ) -> bool {
     let Ok(peer_ip) = ip_s.parse::<IpAddr>() else {
         return false;
@@ -5667,11 +5497,6 @@ fn lower_bgp_neighbor_tokens(
                 }
                 nbr.import_policy_chain.push((*pol).to_string());
             }
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::RoutePolicy, *pol),
-                context: format!("protocols bgp group {group_name} neighbor {peer_ip} import"),
-                line_text: Some(line_text.to_string()),
-            });
             true
         }
         ["export", pol] => {
@@ -5683,11 +5508,6 @@ fn lower_bgp_neighbor_tokens(
                 }
                 nbr.export_policy_chain.push((*pol).to_string());
             }
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::RoutePolicy, *pol),
-                context: format!("protocols bgp group {group_name} neighbor {peer_ip} export"),
-                line_text: Some(line_text.to_string()),
-            });
             true
         }
         ["local-as", asn_s] => {
@@ -6093,9 +5913,6 @@ fn finalize_policies(
             ));
         }
         if !statements.is_empty() {
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::RoutePolicy, &pol_name));
             model.policy_mut().route_policies.insert(
                 pol_name.clone(),
                 RoutePolicy {
@@ -7697,7 +7514,7 @@ fn expand_interface_ranges(
             if range.phys_disabled || range.phys_mtu.is_some() || range.phys_description.is_some() {
                 let phys_iface = ensure_interface(model, member);
                 if range.phys_disabled {
-                    phys_iface.enabled = false;
+                    phys_iface.enabled = Some(false);
                 }
                 if phys_iface.mtu.is_none()
                     && let Some(mtu) = range.phys_mtu
@@ -7769,7 +7586,7 @@ fn expand_ospf_interface_all(
     let all_cost = ospf.interface_costs.remove("all");
 
     for (iface_name, iface) in &model.interfaces {
-        if !iface.enabled || iface.ipv4_addresses().is_empty() {
+        if !iface.is_enabled() || iface.ipv4_addresses().is_empty() {
             continue;
         }
         let iface_vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
@@ -8024,11 +7841,6 @@ fn lower_junos_rib_groups_defensive(
                 if rg.import_policy.is_none() {
                     rg.import_policy = Some(pol.to_string());
                 }
-                model.structure_references_mut().push(StructureRef {
-                    target: StructureId::new(StructureKind::RoutePolicy, pol),
-                    context: format!("routing-options rib-groups {name} import-policy"),
-                    line_text: Some(line_text.to_string()),
-                });
                 recorded_any = true;
             }
             recorded_any
@@ -8276,9 +8088,6 @@ fn finalize_junos_global_policies(
         rule.applications = builder.applications.iter().cloned().collect();
         rule.negate_src_addresses = builder.negate_src_addresses;
         rule.negate_dst_addresses = builder.negate_dst_addresses;
-        model
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::FirewallPolicy, policy_name));
         model.security_mut().zone_policies.push(Arc::new(rule));
     }
 }
@@ -8504,7 +8313,7 @@ fn apply_group_statements_globally(stmts: &[Vec<String>], model: &mut NeutralCon
                     if junos_wildcard_matches(if_pat, phys)
                         && let Some(iface) = model.interfaces.get_mut(iface_name)
                     {
-                        iface.enabled = false;
+                        iface.enabled = Some(false);
                     }
                 }
             }
@@ -8569,7 +8378,7 @@ fn apply_group_statements_to_interface(
                     if junos_wildcard_matches(if_pat, phys)
                         && let Some(iface) = model.interfaces.get_mut(name)
                     {
-                        iface.enabled = false;
+                        iface.enabled = Some(false);
                     }
                 }
             }
@@ -8593,7 +8402,7 @@ fn apply_group_statements_to_interface(
 
 fn apply_group_unit_attr(iface: &mut NeutralInterface, unit_rest: &[&str]) {
     match unit_rest {
-        ["disable"] => iface.enabled = false,
+        ["disable"] => iface.enabled = Some(false),
         ["mtu", mtu_s] | ["family", "inet", "mtu", mtu_s] => {
             if iface.mtu.is_none()
                 && let Ok(mtu) = mtu_s.parse::<u32>()
@@ -8901,7 +8710,7 @@ fn lower_junos_vlan_rewrite_translate(
     logical_name: &str,
     from_s: &str,
     to_s: &str,
-    line_text: &str,
+    _line_text: &str,
     model: &mut NeutralConfig,
 ) -> bool {
     let (Ok(from), Ok(to)) = (from_s.parse::<u16>(), to_s.parse::<u16>()) else {
@@ -8911,13 +8720,7 @@ fn lower_junos_vlan_rewrite_translate(
         return false;
     }
     ensure_interface(model, logical_name).l2_mut().vlan_rewrite = Some(VlanRewrite::Swap(from, to));
-    for vid in [from, to] {
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::Vlan, vid.to_string()),
-            context: format!("interface {logical_name} vlan_rewrite"),
-            line_text: Some(line_text.to_string()),
-        });
-    }
+    for _vid in [from, to] {}
     // Keep exact `vlan-rewrite translate` line in residual so strict render preserves it (#6576).
     false
 }
@@ -8940,16 +8743,12 @@ fn finalize_l2_connections(
 
 fn lower_junos_applications_tokens(
     rest: &[&str],
-    line_text: &str,
-    model: &mut NeutralConfig,
+    _line_text: &str,
+    _model: &mut NeutralConfig,
     state: &mut JunosLowerState,
 ) -> bool {
     match rest {
         ["application", app_name, app_rest @ ..] => {
-            model.defined_structures_mut().insert(StructureId::new(
-                StructureKind::ServiceObjectGroup,
-                *app_name,
-            ));
             let app = state
                 .applications
                 .entry((*app_name).to_string())
@@ -9012,15 +8811,6 @@ fn lower_junos_applications_tokens(
             "application" | "application-set",
             member,
         ] => {
-            model.defined_structures_mut().insert(StructureId::new(
-                StructureKind::ServiceObjectGroup,
-                *set_name,
-            ));
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::ServiceObjectGroup, *member),
-                context: format!("applications application-set {set_name}"),
-                line_text: Some(line_text.to_string()),
-            });
             state
                 .application_sets
                 .entry((*set_name).to_string())

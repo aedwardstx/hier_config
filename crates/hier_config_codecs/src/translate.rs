@@ -23,7 +23,7 @@ use std::sync::Arc;
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{
     NeutralConfig, NeutralDeviceConfig, RenderError, RenderMode, ResidualConfig,
-    StaticRouteNextHop, StructureKind, VendorExtDisposition, VendorExtension,
+    StaticRouteNextHop, VendorExtDisposition, VendorExtension,
 };
 
 use crate::render_tree;
@@ -459,26 +459,6 @@ fn rewrite_interfaces(model: &mut NeutralConfig, map: &BTreeMap<String, String>)
         }
     }
 
-    if let Some(old_defs) = model.defined_structures.take() {
-        for mut id in *old_defs {
-            if id.kind == StructureKind::Interface
-                && let Some(new_name) = map.get(id.name.as_str())
-            {
-                id.name.clone_from(new_name);
-            }
-            model.defined_structures_mut().insert(id);
-        }
-    }
-    if let Some(refs) = model.structure_references.as_deref_mut() {
-        for sref in refs {
-            if sref.target.kind == StructureKind::Interface
-                && let Some(new_name) = map.get(sref.target.name.as_str())
-            {
-                sref.target.name = new_name.clone();
-            }
-        }
-    }
-
     if let Some(mgmt_arc) = model.management.as_mut() {
         let mgmt = Arc::make_mut(mgmt_arc);
         map_opt_name(&mut mgmt.time_and_naming.ntp_source_iface, map);
@@ -532,26 +512,6 @@ fn rewrite_vrfs(model: &mut NeutralConfig, map: &BTreeMap<String, String>) {
             ospf.vrf = new_v.clone();
         }
     }
-    if let Some(old_defs) = model.defined_structures.take() {
-        for mut id in *old_defs {
-            if id.kind == StructureKind::Vrf
-                && let Some(new_name) = map.get(id.name.as_str())
-            {
-                id.name.clone_from(new_name);
-            }
-            model.defined_structures_mut().insert(id);
-        }
-    }
-    if let Some(refs) = model.structure_references.as_deref_mut() {
-        for sref in refs {
-            if sref.target.kind == StructureKind::Vrf
-                && let Some(new_name) = map.get(sref.target.name.as_str())
-            {
-                sref.target.name = new_name.clone();
-            }
-        }
-    }
-
     if let Some(mgmt_arc) = model.management.as_mut() {
         let mgmt = Arc::make_mut(mgmt_arc);
         for ntp in &mut mgmt.time_and_naming.ntp_servers {

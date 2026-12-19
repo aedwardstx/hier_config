@@ -182,7 +182,7 @@ impl VrrpPropertiesQuestion {
                 if !matches_filter(&self.interfaces, &iface.name) {
                     continue;
                 }
-                if self.exclude_shut_interfaces && !iface.enabled {
+                if self.exclude_shut_interfaces && !iface.is_enabled() {
                     continue;
                 }
                 let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
@@ -195,7 +195,7 @@ impl VrrpPropertiesQuestion {
                     {
                         continue;
                     }
-                    let is_active = iface.enabled
+                    let is_active = iface.is_enabled()
                         && fhrp_active.iter().any(|owner| {
                             owner.vrf == vrf
                                 && owner.protocol == FhrpProtocol::Vrrp

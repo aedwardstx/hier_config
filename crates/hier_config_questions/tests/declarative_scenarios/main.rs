@@ -476,11 +476,9 @@ fn prepare_scenario(path: &Path) -> PreparedScenario {
             let active = nd
                 .neutral
                 .compute_active_structure_closure_with_ext(nd.vendor_ext.as_deref());
-            nd.neutral
-                .defined_structures
-                .as_deref()
-                .into_iter()
-                .flatten()
+            hier_config_ir::StructureGraph::from_device(nd)
+                .defined
+                .iter()
                 .any(|id| !active.contains(id))
         })
         .collect();

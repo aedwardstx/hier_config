@@ -17,7 +17,6 @@ use hier_config_ir::routing::{BgpNeighbor, BgpProcess, OspfArea, OspfProcess, pa
 use hier_config_ir::schema::{
     AclAction, DEFAULT_VRF, NeutralConfig, NeutralInterface, PrefixList, PrefixListEntry,
     RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
-    StructureId, StructureKind, StructureRef,
 };
 
 /// Parses a Check Point Gaia CLI or Management JSON package into [`NeutralConfig`].
@@ -45,9 +44,6 @@ struct GaiaParseState {
 
 impl GaiaParseState {
     fn ensure_interface(&mut self, ifname: &str) -> &mut NeutralInterface {
-        self.neutral
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::Interface, ifname));
         self.neutral
             .interfaces
             .entry(ifname.to_string())
@@ -81,9 +77,6 @@ impl GaiaParseState {
     }
 
     fn ensure_route_policy_stmt(&mut self, name: &str, seq: u32) -> &mut RoutePolicyStatement {
-        self.neutral
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::RoutePolicy, name));
         let pol = self
             .neutral
             .policy_mut()
@@ -223,9 +216,9 @@ fn parse_gaia_interface(state: &mut GaiaParseState, toks: &[&str]) {
         "state" if toks.len() >= 4 => {
             let iface = state.ensure_interface(ifname);
             if toks[3] == "off" {
-                iface.enabled = false;
+                iface.enabled = Some(false);
             } else if toks[3] == "on" {
-                iface.enabled = true;
+                iface.enabled = Some(true);
             }
         }
         "mtu" if toks.len() >= 4 => {
@@ -328,21 +321,11 @@ fn parse_gaia_bgp_remote_as(state: &mut GaiaParseState, ras: u32, rest: &[&str])
         }
         ["import-routemap", rm, ..] => {
             let name = unquote_gaia(rm);
-            state.remote_as_import_policy.insert(ras, name.clone());
-            state.neutral.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::RoutePolicy, name),
-                context: format!("checkpoint bgp remote-as {ras} import-routemap"),
-                line_text: None,
-            });
+            state.remote_as_import_policy.insert(ras, name);
         }
         ["export-routemap", rm, ..] => {
             let name = unquote_gaia(rm);
-            state.remote_as_export_policy.insert(ras, name.clone());
-            state.neutral.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::RoutePolicy, name),
-                context: format!("checkpoint bgp remote-as {ras} export-routemap"),
-                line_text: None,
-            });
+            state.remote_as_export_policy.insert(ras, name);
         }
         _ => {
             let _ = state.ensure_bgp();
@@ -402,13 +385,7 @@ fn apply_gaia_bgp_peer_attrs(
             _ => {}
         }
     }
-    if let Some((name, dir)) = ref_policy {
-        state.neutral.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::RoutePolicy, name),
-            context: format!("checkpoint bgp peer {peer_ip} {dir}"),
-            line_text: None,
-        });
-    }
+    if let Some((_name, _dir)) = ref_policy {}
 }
 
 fn parse_gaia_ospf(state: &mut GaiaParseState, toks: &[&str]) {
@@ -599,10 +576,6 @@ fn parse_gaia_routemap(state: &mut GaiaParseState, toks: &[&str]) {
             if let Some(prefix) = parse_gaia_prefix(pfx_s) {
                 let (min_len, max_len) = parse_gaia_prefix_bounds(prefix, rest);
                 let pl_name = format!("cp_rm_{name}_{seq}");
-                state
-                    .neutral
-                    .defined_structures_mut()
-                    .insert(StructureId::new(StructureKind::PrefixList, &pl_name));
                 let pl = state
                     .neutral
                     .policy_mut()
@@ -695,21 +668,12 @@ fn parse_gaia_inbound_route_filter(state: &mut GaiaParseState, toks: &[&str]) {
     let tail = &toks[3..];
     if let ["routemap", rm, ..] = tail {
         let name = unquote_gaia(rm);
-        state.remote_as_import_policy.insert(asn, name.clone());
-        state.neutral.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::RoutePolicy, name),
-            context: format!("checkpoint inbound-route-filter bgp-policy {asn}"),
-            line_text: None,
-        });
+        state.remote_as_import_policy.insert(asn, name);
         return;
     }
 
     let pol_name = format!("cp_inbound_bgp_{asn}");
     state.remote_as_import_policy.insert(asn, pol_name.clone());
-    state
-        .neutral
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::RoutePolicy, &pol_name));
 
     match tail {
         ["prefix", pfx_s, rest @ ..] => {
@@ -719,13 +683,6 @@ fn parse_gaia_inbound_route_filter(state: &mut GaiaParseState, toks: &[&str]) {
             let is_deny = rest.contains(&"restrict") || rest.contains(&"deny");
             let (min_len, max_len) = parse_gaia_prefix_bounds(prefix, rest);
             let prefix_list_name = format!("cp_inbound_bgp_{asn}_pfx");
-            state
-                .neutral
-                .defined_structures_mut()
-                .insert(StructureId::new(
-                    StructureKind::PrefixList,
-                    &prefix_list_name,
-                ));
             let pl = state
                 .neutral
                 .policy_mut()

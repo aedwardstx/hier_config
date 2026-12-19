@@ -537,33 +537,17 @@ ltm virtual /Common/app-vip {
             .is_some_and(|m| m.contains_key("app-vip"))
     );
 
-    // Built-in monitor/profile/persistence are defined (not flagged undefined) AND referenced.
-    for expected in [
-        "f5-monitor:gateway_icmp",
-        "f5-profile:tcp",
-        "f5-profile:custom_http",
-        "f5-persistence:source_addr",
-    ] {
-        let id = hier_config_ir::StructureId::new(
-            hier_config_ir::StructureKind::ServiceObjectGroup,
-            expected,
-        );
-        assert!(
-            model
-                .defined_structures
-                .as_deref()
-                .is_some_and(|s| s.contains(&id)),
-            "expected defined structure {expected}"
-        );
-        assert!(
-            model
-                .structure_references
-                .iter()
-                .flat_map(|v| v.iter())
-                .any(|r| r.target == id),
-            "expected structure reference {expected}"
-        );
-    }
+    // Built-in monitor/profile/persistence are modeled without introducing undefined references.
+    let graph = hier_config_ir::StructureGraph::from_model(&model);
+    assert!(
+        graph.undefined_references().is_empty(),
+        "built-in F5 monitor/profile/persistence must not produce undefined references: {:?}",
+        graph.undefined_references()
+    );
+    assert!(graph.defined.contains(&hier_config_ir::StructureId::new(
+        hier_config_ir::StructureKind::LbPool,
+        "app-pool",
+    )));
 }
 
 #[test]

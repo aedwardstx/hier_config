@@ -9,7 +9,7 @@
 //! - `#3543`: Fast coarse-grained reachability check for control-plane/tunnel convergence
 
 use hier_config_core::Platform;
-use hier_config_ir::schema::VtpMode;
+use hier_config_ir::VtpMode;
 use hier_config_ir::{
     DEFAULT_VRF, FhrpProtocol, FirstHopRedundancyGroup, Ipv4Prefix, Ipv6Prefix, NeutralConfig,
     NeutralDeviceConfig, NeutralInterface, NeutralVlan, ResidualConfig, SecretValue,
@@ -245,7 +245,7 @@ fn bf_8569_svi_operational_status_consistent_for_standard_and_extended_vlans() {
         .vlans
         .get_mut(&2500)
         .expect("vlan 2500")
-        .active = false;
+        .active = Some(false);
 
     // Trunk carrying standard (10, 1005) and extended (1006, 2500), but NOT 4094.
     let mut trunk = NeutralInterface::new("Ethernet1");

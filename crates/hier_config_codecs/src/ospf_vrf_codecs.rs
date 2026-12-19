@@ -177,9 +177,6 @@ fn ensure_vrf_leak<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut 
 
 fn ensure_vrf<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut NeutralVrf {
     model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Vrf, vrf_name));
-    model
         .vrfs
         .entry(vrf_name.to_string())
         .or_insert_with(|| NeutralVrf {
@@ -188,12 +185,7 @@ fn ensure_vrf<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut Neutr
         })
 }
 
-fn record_route_policy_ref(model: &mut NeutralConfig, name: &str, context: String, line: &str) {
-    model.structure_references_mut().push(StructureRef {
-        target: StructureId::new(StructureKind::RoutePolicy, name),
-        context,
-        line_text: Some(line.to_string()),
-    });
+fn record_route_policy_ref(_model: &mut NeutralConfig, _name: &str, _context: String, _line: &str) {
 }
 
 /// Lowers advanced OSPF child statements inside an IOS or EOS `router ospf` stanza.
@@ -1746,7 +1738,6 @@ fn lower_single_bfd_profile_node(
     }
 
     let sid = StructureId::new(StructureKind::BfdProfile, name);
-    model.defined_structures_mut().insert(sid.clone());
     consumed.record_definition(sid, node_id);
     if all_ok {
         consumed.mark(node_id);
@@ -1761,6 +1752,7 @@ fn lower_single_bfd_profile_node(
     );
 }
 
+#[allow(clippy::too_many_lines)]
 fn lower_interface_bfd_children(
     tree: &Tree,
     iface_id: NodeId,
@@ -1853,7 +1845,12 @@ fn lower_interface_bfd_children(
         }
     }
 
-    model.structure_references_mut().extend(bfd_refs);
+    for r in bfd_refs {
+        if let Some(line) = r.line_text {
+            consumed.record_reference_line(r.target, r.context, line);
+        }
+    }
+
     if (bfd_cfg.is_some() || isis_bfd.is_some())
         && let Some(iface) = model.interfaces.get_mut(iface_name)
     {

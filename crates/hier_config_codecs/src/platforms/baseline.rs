@@ -11,7 +11,7 @@ use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::primitives::{Ipv4Prefix, Ipv6Prefix};
 use hier_config_ir::residual::ConsumedNodes;
-use hier_config_ir::schema::{NeutralConfig, NeutralInterface, StructureId, StructureKind};
+use hier_config_ir::schema::{NeutralConfig, NeutralInterface};
 use std::net::Ipv4Addr;
 
 // ---------------------------------------------------------------------------
@@ -112,7 +112,7 @@ impl PlatformCodec for NokiaSrlCodec {
                 };
                 tree.add_child(tree.root, &line, false, false)?;
             }
-            if !iface.enabled {
+            if !iface.is_enabled() {
                 let line = match sub {
                     Some(idx) => {
                         format!("set interface {base} subinterface {idx} admin-state disable")
@@ -153,9 +153,6 @@ fn split_srl_interface_name(name: &str) -> (&str, Option<&str>) {
 
 fn ensure_iface<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut NeutralInterface {
     model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Interface, name));
-    model
         .interfaces
         .entry(name.to_string())
         .or_insert_with(|| NeutralInterface::new(name))
@@ -169,7 +166,7 @@ fn lower_nokia_srl_line(text: &str, model: &mut NeutralConfig) -> bool {
             true
         }
         ["set", "interface", iface, "admin-state", "disable"] => {
-            ensure_iface(model, iface).enabled = false;
+            ensure_iface(model, iface).enabled = Some(false);
             true
         }
         ["set", "interface", iface, "description", ..] => {
@@ -189,7 +186,7 @@ fn lower_nokia_srl_line(text: &str, model: &mut NeutralConfig) -> bool {
             "disable",
         ] => {
             let logical = format!("{iface}.{idx}");
-            ensure_iface(model, &logical).enabled = false;
+            ensure_iface(model, &logical).enabled = Some(false);
             true
         }
         [
@@ -544,10 +541,10 @@ fn lower_hierarchical(
                     iface.set_description(strip_quotes(desc_rest).to_string());
                     consumed.mark(leaf_id);
                 } else if ltext == syntax.disable_kw {
-                    iface.enabled = false;
+                    iface.enabled = Some(false);
                     consumed.mark(leaf_id);
                 } else if ltext == syntax.enable_kw {
-                    iface.enabled = true;
+                    iface.enabled = Some(true);
                     consumed.mark(leaf_id);
                 } else if let Some(prefix) = parse_ipv4_cmd(ltext) {
                     iface.l3_mut().ipv4_addresses.push(prefix);
@@ -619,7 +616,7 @@ fn emit_hierarchical(
                 tree.add_child(node, &format!("ipv6 address {addr}"), false, false)?;
             }
         }
-        if !iface.enabled {
+        if !iface.is_enabled() {
             tree.add_child(node, syntax.disable_kw, false, false)?;
         }
     }

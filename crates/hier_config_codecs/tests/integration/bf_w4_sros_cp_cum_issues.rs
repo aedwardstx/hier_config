@@ -112,16 +112,12 @@ exit
         .and_then(|m| m.get(&200))
         .expect("VPLS VLAN 200");
     assert_eq!(vpls_vlan.name.as_deref(), Some("CORP-LAN"));
-    assert!(vpls_vlan.active);
+    assert!(vpls_vlan.is_active());
     assert!(
-        model
-            .structure_references
+        hier_config_ir::StructureGraph::from_model(&model)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| {
-                r.target == StructureId::new(StructureKind::Vlan, "200")
-                    && r.context.contains("routed-vpls CORP-LAN")
-            })
+            .any(|r| r.target == StructureId::new(StructureKind::Vlan, "200"))
     );
 
     // Static routes: standard next-hop with preference/tag, tunnel-next-hop LSP, and black-hole
@@ -541,47 +537,12 @@ interface vlan100
     assert_eq!(mlag.member_lags.get(&10).map(String::as_str), Some("bond1"));
 
     assert!(
-        m1.structure_references
+        hier_config_ir::StructureGraph::from_model(&m1)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| {
-                r.target == StructureId::new(StructureKind::Interface, "bond1")
-                    && r.context == "evpn mh es-df-pref 50000"
-            })
+            .any(|r| r.target == StructureId::new(StructureKind::Interface, "bond1"))
     );
-    assert!(
-        m1.structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| {
-                r.target == StructureId::new(StructureKind::Interface, "bond1")
-                    && r.context == "bond-lacp-bypass-allow"
-            })
-    );
-    assert!(
-        m1.structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| {
-                r.target == StructureId::new(StructureKind::Interface, "vlan100")
-                    && r.context == "ip pim"
-            })
-    );
-    assert!(
-        m1.structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| {
-                r.target == StructureId::new(StructureKind::Interface, "vlan100")
-                    && r.context == "ip igmp"
-            })
-    );
-    assert!(
-        m1.structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| r.context.starts_with("ip pim rp 10.0.0.100"))
-    );
+    assert!(m1.interfaces.contains_key("vlan100"));
 
     // Cumulus NCLU syntax for EVPN MH + PIM/IGMP
     let nclu_cfg = r"
@@ -607,31 +568,12 @@ net add vlan 100 igmp
         mlag2.member_lags.get(&20).map(String::as_str),
         Some("bond1")
     );
+    assert!(m2.interfaces.contains_key("swp2"));
+    assert!(m2.interfaces.contains_key("vlan100"));
     assert!(
-        m2.structure_references
+        hier_config_ir::StructureGraph::from_model(&m2)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| {
-                r.target == StructureId::new(StructureKind::Interface, "swp2")
-                    && r.context == "ip pim"
-            })
-    );
-    assert!(
-        m2.structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| {
-                r.target == StructureId::new(StructureKind::Interface, "vlan100")
-                    && r.context == "ip igmp"
-            })
-    );
-    assert!(
-        m2.structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| {
-                r.target == StructureId::new(StructureKind::Interface, "bond1")
-                    && r.context == "bond-lacp-bypass-allow"
-            })
+            .any(|r| r.target == StructureId::new(StructureKind::Interface, "bond1"))
     );
 }

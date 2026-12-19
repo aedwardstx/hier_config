@@ -86,20 +86,8 @@ const fn cisco_pim_mode_str(mode: PimMode) -> &'static str {
     }
 }
 
-fn append_structure_refs(model: &mut NeutralConfig) {
-    let Some(mcast) = model.multicast() else {
-        return;
-    };
-    let refs = mcast.collect_structure_refs();
-    for r in refs {
-        if !model
-            .structure_references_mut()
-            .iter()
-            .any(|existing| existing.target == r.target && existing.context == r.context)
-        {
-            model.structure_references_mut().push(r);
-        }
-    }
+const fn append_structure_refs(_model: &mut NeutralConfig) {
+    // StructureGraph derives multicast structure references directly from model.multicast.
 }
 
 /// Lowers platform-specific multicast, MBGP (`SAFI 2`), NG-MVPN (`SAFI 5`),

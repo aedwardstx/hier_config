@@ -22,8 +22,7 @@ use hier_config_ir::routing::{
 };
 use hier_config_ir::schema::{
     AclAction, DEFAULT_VRF, NeutralConfig, NeutralInterface, NeutralVlan, NeutralVrf, RoutePolicy,
-    RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureId,
-    StructureKind, StructureRef,
+    RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
 };
 
 /// Parses a Cumulus NCLU, FRR (`frr.conf`), or `SONiC` `config_db.json`
@@ -182,9 +181,6 @@ fn ensure_vrf(model: &mut NeutralConfig, vrf: &str) {
 
 fn ensure_interface<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut NeutralInterface {
     model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Interface, name));
-    model
         .interfaces
         .entry(name.to_string())
         .or_insert_with(|| NeutralInterface::new(name))
@@ -234,24 +230,14 @@ fn apply_evpn_mh_attrs(ifname: &str, attrs: &[&str], model: &mut NeutralConfig) 
                     .insert(id, ifname.to_string());
             }
         }
-        ["es-df-pref", pref_s, ..] => {
+        ["es-df-pref", _pref_s, ..] => {
             let _ = ensure_mlag(model);
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::Interface, ifname),
-                context: format!("evpn mh es-df-pref {pref_s}"),
-                line_text: None,
-            });
         }
         ["uplink", ..] => {
             let mlag = ensure_mlag(model);
             if mlag.peer_link.is_none() {
                 mlag.peer_link = Some(ifname.to_string());
             }
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::Interface, ifname),
-                context: "evpn mh uplink".to_string(),
-                line_text: None,
-            });
         }
         _ => {
             let _ = ensure_mlag(model);
@@ -266,41 +252,25 @@ fn record_interface_multicast_ref(
     model: &mut NeutralConfig,
 ) {
     ensure_interface(model, ifname);
-    let context = if rest.is_empty() {
+    let _context = if rest.is_empty() {
         format!("ip {proto}")
     } else {
         format!("ip {proto} {}", rest.join(" "))
     };
-    model.structure_references_mut().push(StructureRef {
-        target: StructureId::new(StructureKind::Interface, ifname),
-        context,
-        line_text: None,
-    });
 }
 
-fn parse_global_pim_tokens(toks: &[&str], model: &mut NeutralConfig) {
+fn parse_global_pim_tokens(toks: &[&str], _model: &mut NeutralConfig) {
     match toks {
         ["rp", rp_ip, rest @ ..] => {
             if let Ok(ip) = rp_ip.parse::<IpAddr>() {
-                let ctx = if rest.is_empty() {
+                let _ctx = if rest.is_empty() {
                     format!("ip pim rp {ip}")
                 } else {
                     format!("ip pim rp {ip} {}", rest.join(" "))
                 };
-                model.structure_references_mut().push(StructureRef {
-                    target: StructureId::new(StructureKind::Interface, "lo"),
-                    context: ctx,
-                    line_text: None,
-                });
             }
         }
-        ["register-accept-list", acl, ..] => {
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::Ipv4Acl, *acl),
-                context: format!("ip pim register-accept-list {acl}"),
-                line_text: None,
-            });
-        }
+        ["register-accept-list", _acl, ..] => {}
         _ => {}
     }
 }
@@ -561,13 +531,6 @@ fn apply_nclu_interface_attrs(ifname: &str, attrs: &[&str], model: &mut NeutralC
         ["evpn", "mh", rest @ ..] => {
             apply_evpn_mh_attrs(ifname, rest, model);
         }
-        ["bond", "lacp-bypass-allow", ..] | ["bond-lacp-bypass-allow", ..] => {
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::Interface, ifname),
-                context: "bond-lacp-bypass-allow".to_string(),
-                line_text: None,
-            });
-        }
         ["pim", rest @ ..] => {
             record_interface_multicast_ref(ifname, "pim", rest, model);
         }
@@ -679,11 +642,6 @@ fn parse_nclu_bgp(toks: &[&str], model: &mut NeutralConfig) {
                     proc.peer_groups
                         .entry(pg_name.to_string())
                         .or_insert_with(|| BgpPeerGroup::new(pg_name));
-                    model.structure_references_mut().push(StructureRef {
-                        target: StructureId::new(StructureKind::Interface, target),
-                        context: format!("bgp neighbor {target} peer-group {pg_name}"),
-                        line_text: None,
-                    });
                 }
             } else {
                 let _ = ensure_bgp_vrf(model, vrf, 0);
@@ -1074,9 +1032,9 @@ fn parse_frr_interface_line(ifname: &str, trimmed: &str, model: &mut NeutralConf
             ensure_interface(model, ifname).bandwidth_kbps = Some(kbps);
         }
     } else if trimmed == "link-down yes" {
-        ensure_interface(model, ifname).enabled = false;
+        ensure_interface(model, ifname).enabled = Some(false);
     } else if trimmed == "link-down no" {
-        ensure_interface(model, ifname).enabled = true;
+        ensure_interface(model, ifname).enabled = Some(true);
     } else if let Some(vrf_s) = trimmed.strip_prefix("vrf ") {
         let vrf = vrf_s.trim();
         if !vrf.is_empty() {
@@ -1103,11 +1061,6 @@ fn parse_frr_interface_clag_and_misc(ifname: &str, trimmed: &str, model: &mut Ne
         apply_evpn_mh_attrs(ifname, &toks, model);
     } else if trimmed.starts_with("bond-lacp-bypass-allow") {
         ensure_interface(model, ifname);
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::Interface, ifname),
-            context: "bond-lacp-bypass-allow".to_string(),
-            line_text: None,
-        });
     } else if trimmed == "ip pim" || trimmed.starts_with("ip pim ") {
         let rest_str = trimmed.strip_prefix("ip pim").unwrap_or("").trim();
         let rest: Vec<&str> = rest_str.split_whitespace().collect();
@@ -1119,9 +1072,9 @@ fn parse_frr_interface_clag_and_misc(ifname: &str, trimmed: &str, model: &mut Ne
     } else if let Some(rest) = trimmed.strip_prefix("ip ospf ") {
         parse_frr_interface_ospf_line(ifname, rest.trim(), model);
     } else if trimmed == "shutdown" {
-        ensure_interface(model, ifname).enabled = false;
+        ensure_interface(model, ifname).enabled = Some(false);
     } else if trimmed == "no shutdown" {
-        ensure_interface(model, ifname).enabled = true;
+        ensure_interface(model, ifname).enabled = Some(true);
     }
 }
 
@@ -1536,13 +1489,7 @@ fn parse_frr_bgp_neighbor(bgp_idx: usize, rest: &[&str], model: &mut NeutralConf
                 }
             }
         }
-        if let Some(pg_name) = pg_opt {
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::Interface, target),
-                context: format!("bgp neighbor {target} peer-group {pg_name}"),
-                line_text: None,
-            });
-        }
+        if let Some(_pg_name) = pg_opt {}
         return;
     }
 
@@ -1739,9 +1686,6 @@ fn parse_frr_route_map_header(rest: &str, model: &mut NeutralConfig) -> Option<(
         _ => return None,
     };
     let seq = toks[2].parse::<u32>().ok()?;
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::RoutePolicy, &name));
     let policy = model
         .policy_mut()
         .route_policies
@@ -1867,9 +1811,6 @@ fn parse_frr_prefix_list(rest: &str, model: &mut NeutralConfig) {
     if ge.is_some() && le.is_none() {
         le = Some(32);
     }
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::PrefixList, &name));
     let pl = model
         .policy_mut()
         .prefix_lists
@@ -1920,9 +1861,6 @@ fn parse_frr_community_list(rest: &str, model: &mut NeutralConfig) {
         .iter()
         .map(|t| normalize_bgp_community(t))
         .collect();
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::CommunityList, &name));
     let cl = model
         .policy_mut()
         .community_lists
@@ -2045,9 +1983,6 @@ fn parse_sonic_ports(
     model: &mut NeutralConfig,
 ) {
     for (ifname, vals) in ports {
-        model
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::Interface, ifname));
         let iface = model
             .interfaces
             .entry(ifname.clone())
@@ -2075,9 +2010,9 @@ fn parse_sonic_ports(
         }
         if let Some(admin) = vals.get("admin_status").and_then(serde_json::Value::as_str) {
             if admin.eq_ignore_ascii_case("down") {
-                iface.enabled = false;
+                iface.enabled = Some(false);
             } else if admin.eq_ignore_ascii_case("up") {
-                iface.enabled = true;
+                iface.enabled = Some(true);
             }
         }
         if let Some(desc) = vals.get("description").and_then(serde_json::Value::as_str)

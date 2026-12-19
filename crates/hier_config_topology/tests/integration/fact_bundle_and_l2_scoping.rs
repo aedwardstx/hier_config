@@ -282,7 +282,7 @@ fn operational_fact_bundle_json_roundtrip_and_lldp_oper_down() {
         !snapshot
             .interface(&NodeInterface::new("sw1", "GigabitEthernet1/0/2"))
             .expect("iface exists")
-            .enabled
+            .is_enabled()
     );
 
     let topo = snapshot.synthesize();
@@ -430,7 +430,7 @@ fn apply_fact_bundle_respects_apply_oper_status_false_and_preserves_none_layer1(
         snapshot
             .interface(&NodeInterface::new("sw1", "GigabitEthernet1/0/1"))
             .expect("iface exists")
-            .enabled
+            .is_enabled()
     );
 
     // Without L1 links, layer1 remains None, layer2 has no inter-device edges,

@@ -14,7 +14,11 @@ use hier_config_ir::{
 
 fn lower_raw(platform: Platform, raw: &str) -> hier_config_ir::NeutralDeviceConfig {
     let tree = Tree::from_str(platform, raw).expect("parse vendor config");
-    lower_tree(&tree).expect("lower vendor config")
+    hier_config_codecs::lower_tree_with_opts(
+        &tree,
+        hier_config_ir::LoweringOptions::full().with_retain_provenance(true),
+    )
+    .expect("lower vendor config")
 }
 
 fn assert_strict_roundtrip(platform: Platform, ir1: &hier_config_ir::NeutralDeviceConfig) {
@@ -127,17 +131,15 @@ route-map BGP_IN permit 10
         Some("CUST_MATCH")
     );
     assert!(
-        ir.neutral
-            .structure_references
+        hier_config_ir::StructureGraph::from_device(&ir)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
             .any(|r| r.target == StructureId::new(StructureKind::PrefixList, "CUST_PFX"))
     );
     assert!(
-        ir.neutral
-            .structure_references
+        hier_config_ir::StructureGraph::from_device(&ir)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
             .any(|r| r.target == StructureId::new(StructureKind::RoutePolicy, "CUST_MATCH"))
     );
     assert_strict_roundtrip(Platform::CiscoIos, &ir);
@@ -166,10 +168,9 @@ router eigrp 100
     );
     assert_eq!(ir.neutral.routing.eigrp_processes.len(), 1);
     assert!(
-        ir.neutral
-            .structure_references
+        hier_config_ir::StructureGraph::from_device(&ir)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
             .any(|r| r.target == StructureId::new(StructureKind::PrefixList, "EIGRP_IN_PFX"))
     );
     assert_strict_roundtrip(Platform::CiscoIos, &ir);
@@ -188,10 +189,9 @@ ip local policy route-map LOCAL_PBR
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
     assert!(
-        ir.neutral
-            .structure_references
+        hier_config_ir::StructureGraph::from_device(&ir)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
             .any(|r| r.target == StructureId::new(StructureKind::RoutePolicy, "LOCAL_PBR"))
     );
     assert_strict_roundtrip(Platform::CiscoIos, &ir);
@@ -235,20 +235,18 @@ crypto isakmp profile VPN_PROF
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
     assert!(
-        ir.neutral
-            .structure_references
+        hier_config_ir::StructureGraph::from_device(&ir)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
             .any(|r| {
                 r.target == StructureId::new(StructureKind::Vrf, "CUST_A")
                     && r.context == "crypto keyring VPN_KEYS vrf"
             })
     );
     assert!(
-        ir.neutral
-            .structure_references
+        hier_config_ir::StructureGraph::from_device(&ir)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
             .any(|r| {
                 r.target == StructureId::new(StructureKind::Vrf, "CUST_A")
                     && r.context == "crypto isakmp profile VPN_PROF keyring VPN_KEYS"
@@ -336,10 +334,9 @@ zone-pair security ZP_IN_OUT source INSIDE destination OUTSIDE
     let ir = lower_raw(Platform::CiscoIos, cfg);
     assert!(ir.residual.is_empty(), "expected zero residual for #1260");
     assert!(
-        ir.neutral
-            .structure_references
+        hier_config_ir::StructureGraph::from_device(&ir)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
             .any(|r| r.target == StructureId::new(StructureKind::Ipv4Acl, "WEB_TRAFFIC"))
     );
     let rule = ir
@@ -661,10 +658,9 @@ access-group OUTSIDE_IN in interface outside per-user-override
         Some("OUTSIDE_IN")
     );
     assert!(
-        model
-            .structure_references
+        hier_config_ir::StructureGraph::from_model(&model)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
             .any(|r| r.target == StructureId::new(StructureKind::Ipv4Acl, "OUTSIDE_IN"))
     );
 }
@@ -725,10 +721,9 @@ aaa-server RADIUS_GRP (mgmt) host 10.2.2.20
         Some("tacSecret1")
     );
     assert!(
-        model
-            .structure_references
+        hier_config_ir::StructureGraph::from_model(&model)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
             .any(|r| r.target == StructureId::new(StructureKind::Interface, "GigabitEthernet0/1"))
     );
 }

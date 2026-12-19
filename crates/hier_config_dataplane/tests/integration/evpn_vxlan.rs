@@ -43,6 +43,8 @@ fn build_leaf(
             export_route_targets: BTreeSet::from([l3_rt.to_string()]),
             max_ecmp_paths: None,
             leak_policy: None,
+            ipv4_routing: None,
+            ipv6_routing: None,
         },
     );
 

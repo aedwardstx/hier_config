@@ -742,7 +742,7 @@ fn collect_local_ips(snap: &NetworkSnapshot, node: &str, vrf: &str) -> BTreeSet<
     let mut locals = BTreeSet::new();
     if let Some(dev) = snap.device(node) {
         for iface in dev.neutral.interfaces.values() {
-            if !iface.enabled {
+            if !iface.is_enabled() {
                 continue;
             }
             let iface_vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
@@ -1117,7 +1117,7 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
             .interfaces
             .get("Ethernet1")
             .expect("orig Ethernet1")
-            .enabled
+            .is_enabled()
     );
     fail_one
         .devices_mut()
@@ -1127,7 +1127,7 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
         .interfaces
         .get_mut("Ethernet1")
         .expect("Ethernet1")
-        .enabled = false;
+        .enabled = Some(false);
     let dp_fail_one = Dataplane::from_snapshot(&fail_one);
     assert!(dp_fail_one.report().converged);
 
@@ -1166,7 +1166,7 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
         .interfaces
         .get_mut("Ethernet2")
         .expect("Ethernet2")
-        .enabled = false;
+        .enabled = Some(false);
     let dp_fail_both = Dataplane::from_snapshot(&fail_both);
     assert!(dp_fail_both.report().converged);
 
@@ -1326,7 +1326,7 @@ fn fork_with_snapshot_reconverges_on_routing_delta() {
         .interfaces
         .get_mut("Ethernet1")
         .expect("leaf1 Ethernet1")
-        .enabled = false;
+        .enabled = Some(false);
     leaf1.routing.static_routes.push(make_static(
         DEFAULT_VRF,
         "198.18.0.0/24",

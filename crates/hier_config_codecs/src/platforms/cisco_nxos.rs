@@ -113,10 +113,6 @@ impl PlatformCodec for CiscoNxosCodec {
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
         lower_nxos_isis(canonical_tree, &mut model);
 
-        model.structure_references_mut().sort_by(|a, b| {
-            (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
-        });
-
         Ok(model)
     }
 
@@ -974,9 +970,6 @@ fn lower_nxos_prefix_list_line(text: &str, model: &mut NeutralConfig) -> bool {
     }
 
     model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::PrefixList, name));
-    model
         .policy_mut()
         .prefix_lists
         .entry(name.to_string())
@@ -1024,9 +1017,6 @@ fn lower_nxos_extcommunity_list_line(text: &str, model: &mut NeutralConfig) -> O
     } else {
         parse_cisco_extcomm_literals(tail)?
     };
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::CommunityList, name));
     let entry = model
         .policy_mut()
         .community_lists
@@ -1102,9 +1092,6 @@ fn lower_vrf_stanza(
     if vrf_name.is_empty() || vrf_name.contains(char::is_whitespace) {
         return;
     }
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Vrf, vrf_name));
     model
         .vrfs
         .entry(vrf_name.to_string())
@@ -1251,9 +1238,6 @@ fn lower_vlan_stanza(
                     .vlans
                     .entry(vid)
                     .or_insert_with(|| NeutralVlan::new(vid));
-                model
-                    .defined_structures_mut()
-                    .insert(StructureId::new(StructureKind::Vlan, vid.to_string()));
             }
             consumed.mark(node_id);
         }
@@ -1267,9 +1251,6 @@ fn lower_vlan_stanza(
         return;
     }
 
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Vlan, vlan_id.to_string()));
     model
         .switching_mut()
         .vlans
@@ -1298,12 +1279,12 @@ fn lower_vlan_stanza(
             consumed.mark(child_id);
         } else if text == "state suspend" || text == "shutdown" {
             if let Some(vlan) = model.switching_mut().vlans.get_mut(&vlan_id) {
-                vlan.active = false;
+                vlan.active = Some(false);
             }
             consumed.mark(child_id);
         } else if text == "state active" || text == "no shutdown" {
             if let Some(vlan) = model.switching_mut().vlans.get_mut(&vlan_id) {
-                vlan.active = true;
+                vlan.active = Some(true);
             }
             consumed.mark(child_id);
         } else if matches!(
@@ -1355,9 +1336,6 @@ fn lower_interface_stanza(
         return;
     }
 
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Interface, &name));
     let iface = model
         .interfaces
         .entry(name.clone())
@@ -1455,7 +1433,6 @@ fn lower_interface_stanza(
             .member_lags
             .insert(id, name);
     }
-    model.structure_references_mut().extend(refs);
 }
 
 fn lower_nxos_hsrp_stanza(
@@ -1782,11 +1759,11 @@ fn lower_interface_l3_leaf(
         return true;
     }
     if text == "shutdown" {
-        iface.enabled = false;
+        iface.enabled = Some(false);
         return true;
     }
     if text == "no shutdown" {
-        iface.enabled = true;
+        iface.enabled = Some(true);
         return true;
     }
     if let Some(rest) = text.strip_prefix("vrf member ") {
@@ -1969,7 +1946,7 @@ fn lower_access_group(
 fn lower_ipv4_static_route(
     vrf: &str,
     rest: &str,
-    line_text: &str,
+    _line_text: &str,
     model: &mut NeutralConfig,
 ) -> bool {
     let tokens: Vec<&str> = rest.split_whitespace().collect();
@@ -1982,15 +1959,9 @@ fn lower_ipv4_static_route(
     let Some((next_hop, admin_distance, tag, track_id)) = parse_route_tail(&tokens[1..]) else {
         return false;
     };
-    if let StaticRouteNextHop::Interface { ref interface }
-    | StaticRouteNextHop::InterfaceAndIp { ref interface, .. } = next_hop
-    {
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::Interface, interface.clone()),
-            context: "static_route next_hop".to_string(),
-            line_text: Some(line_text.to_string()),
-        });
-    }
+    if let StaticRouteNextHop::Interface { interface: _ }
+    | StaticRouteNextHop::InterfaceAndIp { .. } = next_hop
+    {}
     model.routing.static_routes.push(StaticRoute {
         vrf: vrf.to_string(),
         prefix: IpPrefix::V4(prefix),
@@ -2009,7 +1980,7 @@ fn lower_ipv4_static_route(
 fn lower_ipv6_static_route(
     vrf: &str,
     rest: &str,
-    line_text: &str,
+    _line_text: &str,
     model: &mut NeutralConfig,
 ) -> bool {
     let tokens: Vec<&str> = rest.split_whitespace().collect();
@@ -2022,15 +1993,9 @@ fn lower_ipv6_static_route(
     let Some((next_hop, admin_distance, tag, track_id)) = parse_route_tail(&tokens[1..]) else {
         return false;
     };
-    if let StaticRouteNextHop::Interface { ref interface }
-    | StaticRouteNextHop::InterfaceAndIp { ref interface, .. } = next_hop
-    {
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::Interface, interface.clone()),
-            context: "static_route next_hop".to_string(),
-            line_text: Some(line_text.to_string()),
-        });
-    }
+    if let StaticRouteNextHop::Interface { interface: _ }
+    | StaticRouteNextHop::InterfaceAndIp { .. } = next_hop
+    {}
     model.routing.static_routes.push(StaticRoute {
         vrf: vrf.to_string(),
         prefix: IpPrefix::V6(prefix),
@@ -2110,9 +2075,6 @@ fn lower_ipv4_acl_stanza(
     if name.is_empty() || name.contains(char::is_whitespace) {
         return;
     }
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv4Acl, name));
     consumed.record_definition(StructureId::new(StructureKind::Ipv4Acl, name), node_id);
     let acl = model
         .security_mut()
@@ -2152,9 +2114,6 @@ fn lower_ipv6_acl_stanza(
     if name.is_empty() || name.contains(char::is_whitespace) {
         return;
     }
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv6Acl, name));
     consumed.record_definition(StructureId::new(StructureKind::Ipv6Acl, name), node_id);
     let acl = model
         .security_mut()
@@ -2457,7 +2416,7 @@ fn emit_vlans(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError>
         if let Some(name) = &vlan.name {
             tree.add_child(node, &format!("name {name}"), false, false)?;
         }
-        if !vlan.active {
+        if !vlan.is_active() {
             tree.add_child(node, "state suspend", false, false)?;
         }
         if let Some(ext) = &vlan.extensions {
@@ -2722,7 +2681,7 @@ fn emit_interface_l3_and_acl(
         }
         None => {}
     }
-    if !iface.enabled {
+    if !iface.is_enabled() {
         tree.add_child(node, "shutdown", false, false)?;
     }
     Ok(())
@@ -3053,9 +3012,6 @@ fn lower_nxos_route_map(
     };
     consumed.mark(node_id);
     consumed.record_definition(StructureId::new(StructureKind::RoutePolicy, name), node_id);
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::RoutePolicy, name));
     let mut stmt = RoutePolicyStatement {
         sequence,
         ..RoutePolicyStatement::new(action)
@@ -3093,11 +3049,6 @@ fn lower_nxos_route_map(
             } else {
                 for cl_name in names {
                     stmt.match_communities.push(cl_name.to_string());
-                    model.structure_references_mut().push(StructureRef {
-                        target: StructureId::new(StructureKind::CommunityList, cl_name),
-                        context: format!("route-map {name} match_community"),
-                        line_text: Some(line.to_string()),
-                    });
                 }
                 true
             }
@@ -3597,14 +3548,14 @@ fn lower_nxos_bgp(
             if vrf_name.is_empty() {
                 all_ok = false;
             } else {
-                let (vrf_proc, vrf_ok) = lower_nxos_bgp_vrf(
-                    tree,
-                    cid,
-                    local_as,
-                    vrf_name,
-                    model.structure_references_mut(),
-                    consumed,
-                );
+                let mut refs = Vec::new();
+                let (vrf_proc, vrf_ok) =
+                    lower_nxos_bgp_vrf(tree, cid, local_as, vrf_name, &mut refs, consumed);
+                for r in refs {
+                    if let Some(ref_line) = r.line_text {
+                        consumed.record_reference_line(r.target, r.context, ref_line);
+                    }
+                }
                 if vrf_ok {
                     consumed.mark(cid);
                 } else {
@@ -3613,17 +3564,16 @@ fn lower_nxos_bgp(
                 vrf_procs.push(vrf_proc);
             }
         } else if let Some((peer_ip, inline_remote_as)) = parse_nxos_bgp_neighbor_header(line) {
-            if lower_nxos_bgp_neighbor_stanza(
-                tree,
-                cid,
-                peer_ip,
-                &mut proc,
-                model.structure_references_mut(),
-                consumed,
-            ) {
+            let mut refs = Vec::new();
+            if lower_nxos_bgp_neighbor_stanza(tree, cid, peer_ip, &mut proc, &mut refs, consumed) {
                 consumed.mark(cid);
             } else {
                 all_ok = false;
+            }
+            for r in refs {
+                if let Some(ref_line) = r.line_text {
+                    consumed.record_reference_line(r.target, r.context, ref_line);
+                }
             }
             if let Some(ras) = inline_remote_as {
                 let nbr = proc
@@ -4736,9 +4686,6 @@ fn lower_nxos_no_route_map(text: &str, model: &mut NeutralConfig) -> bool {
     match tokens.as_slice() {
         [name] => {
             model.policy_mut().route_policies.remove(*name);
-            model
-                .defined_structures_mut()
-                .remove(&StructureId::new(StructureKind::RoutePolicy, *name));
             true
         }
         [name, "permit" | "deny", seq_s] | [name, seq_s] => {
@@ -4749,9 +4696,6 @@ fn lower_nxos_no_route_map(text: &str, model: &mut NeutralConfig) -> bool {
                 policy.statements.retain(|stmt| stmt.sequence != Some(seq));
                 if policy.statements.is_empty() {
                     model.policy_mut().route_policies.remove(*name);
-                    model
-                        .defined_structures_mut()
-                        .remove(&StructureId::new(StructureKind::RoutePolicy, *name));
                 }
             }
             true

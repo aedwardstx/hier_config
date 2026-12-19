@@ -17,7 +17,7 @@ use hier_config_ir::routing::{
 use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig, NeutralInterface, NeutralVlan,
     NeutralVrf, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement,
-    StaticRoute, StaticRouteNextHop, StructureId, StructureKind, StructureRef,
+    StaticRoute, StaticRouteNextHop,
 };
 
 fn unquote(s: &str) -> String {
@@ -216,9 +216,6 @@ impl SrosParseState {
 
     fn ensure_vrf(&mut self, vrf_name: &str) -> &mut NeutralVrf {
         self.neutral
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::Vrf, vrf_name));
-        self.neutral
             .vrfs
             .entry(vrf_name.to_string())
             .or_insert_with(|| NeutralVrf {
@@ -237,12 +234,6 @@ impl SrosParseState {
             iface.name.clone_from(&new_key);
             self.neutral.interfaces.insert(new_key.clone(), iface);
         }
-        self.neutral
-            .defined_structures_mut()
-            .remove(&StructureId::new(StructureKind::Interface, raw_name));
-        self.neutral
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::Interface, &new_key));
         if let Some(ip) = self.pending_ipv4_addr.remove(raw_name) {
             self.pending_ipv4_addr.insert(new_key.clone(), ip);
         }
@@ -302,9 +293,6 @@ impl SrosParseState {
 
     fn ensure_interface(&mut self, name: &str, vrf: Option<&str>) -> &mut NeutralInterface {
         let key = self.resolve_interface_key(name, vrf);
-        self.neutral
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::Interface, &key));
         let iface = self
             .neutral
             .interfaces
@@ -501,13 +489,10 @@ impl SrosParseState {
                     .vlans
                     .entry(vid)
                     .or_insert_with(|| NeutralVlan::new(vid));
-                vlan.active = vpls.enabled;
+                vlan.active = Some(vpls.enabled);
                 if let Some(name) = &vpls.name {
                     vlan.name = Some(name.clone());
                 }
-                self.neutral
-                    .defined_structures_mut()
-                    .insert(StructureId::new(StructureKind::Vlan, vid.to_string()));
             }
             if let Some(name) = &vpls.name {
                 vpls_by_name.insert(name.clone(), vpls.id);
@@ -523,15 +508,9 @@ impl SrosParseState {
                         .ok()
                         .filter(|v| (1..=4094).contains(v))
                 })
+                && let Some(iface) = self.neutral.interfaces.get_mut(ifname)
             {
-                if let Some(iface) = self.neutral.interfaces.get_mut(ifname) {
-                    iface.l2_mut().access_vlan = Some(vlan_id);
-                }
-                self.neutral.structure_references_mut().push(StructureRef {
-                    target: StructureId::new(StructureKind::Vlan, vlan_id.to_string()),
-                    context: format!("routed-vpls {vpls_ref} interface {ifname}"),
-                    line_text: None,
-                });
+                iface.l2_mut().access_vlan = Some(vlan_id);
             }
         }
     }
@@ -712,13 +691,13 @@ fn handle_sros_interface_line(state: &mut SrosParseState, ifname: &str, toks: &[
         }
         "admin-state" if toks.len() >= 2 => {
             let enabled = unquote(toks[1]).eq_ignore_ascii_case("enable");
-            state.ensure_interface(ifname, vrf_opt).enabled = enabled;
+            state.ensure_interface(ifname, vrf_opt).enabled = Some(enabled);
         }
         "shutdown" if line == "shutdown" => {
-            state.ensure_interface(ifname, vrf_opt).enabled = false;
+            state.ensure_interface(ifname, vrf_opt).enabled = Some(false);
         }
         "no" if line == "no shutdown" => {
-            state.ensure_interface(ifname, vrf_opt).enabled = true;
+            state.ensure_interface(ifname, vrf_opt).enabled = Some(true);
         }
         _ => {}
     }
@@ -778,11 +757,6 @@ fn handle_sros_interface_sap(
         let phys = state.ensure_interface(&port, None);
         phys.set_bundle_id(key.clone());
     }
-    state.neutral.structure_references_mut().push(StructureRef {
-        target: StructureId::new(StructureKind::Interface, port),
-        context: format!("sros sap {} on interface {key}", unquote(sap_tok)),
-        line_text: None,
-    });
 }
 
 fn clean_sros_policy_tokens(toks: &[&str]) -> Vec<String> {
@@ -2277,11 +2251,6 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
                     let m = iface.mpls_mut();
                     m.mpls_enabled = true;
                     m.ldp_enabled = Some(true);
-                    state.neutral.structure_references_mut().push(StructureRef {
-                        target: StructureId::new(StructureKind::Interface, ifname),
-                        context: "sros ldp interface".to_string(),
-                        line_text: None,
-                    });
                     if opens_block {
                         state.stack.push(SrosBlock::Generic);
                     }
@@ -2525,9 +2494,9 @@ pub fn parse_fastpath_config(input: &str) -> NeutralConfig {
                     iface.l3_mut().ipv4_addresses.push(pfx);
                 }
             } else if trimmed == "shutdown" {
-                iface.enabled = false;
+                iface.enabled = Some(false);
             } else if trimmed == "no shutdown" {
-                iface.enabled = true;
+                iface.enabled = Some(true);
             }
         }
     }
@@ -2544,9 +2513,6 @@ pub fn parse_mrv_config(input: &str) -> NeutralConfig {
 
 fn ensure_sros_prefix_list<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut PrefixList {
     model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::PrefixList, name));
-    model
         .policy_mut()
         .prefix_lists
         .entry(name.to_string())
@@ -2557,9 +2523,6 @@ fn ensure_sros_prefix_list<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a 
 }
 
 fn ensure_sros_route_policy<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut RoutePolicy {
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::RoutePolicy, name));
     model
         .policy_mut()
         .route_policies
@@ -2920,13 +2883,7 @@ fn handle_sros_policy_from_prefix_list(
         })
         .filter(|s| !s.is_empty())
         .collect();
-    for pl_name in &names {
-        state.neutral.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::PrefixList, pl_name),
-            context: format!("policy-statement {policy_name} from prefix-list"),
-            line_text: None,
-        });
-    }
+    for _pl_name in &names {}
     if let Some(pol) = state
         .neutral
         .policy_mut()

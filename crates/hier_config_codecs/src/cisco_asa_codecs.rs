@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
+use hier_config_ir::AaaLoginMethodList;
 use hier_config_ir::CatalogMap;
 use hier_config_ir::eigrp_rip::{
     EigrpInterfaceConfig, EigrpKValues, EigrpNetwork, EigrpProcess, EigrpSeedMetric,
@@ -21,9 +22,8 @@ use hier_config_ir::policy_fwd::{
 };
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, PortRange};
 use hier_config_ir::schema::{
-    AaaLoginMethodList, AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig,
-    NeutralInterface, NeutralVrf, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
-    StructureRef,
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig, NeutralInterface, NeutralVrf,
+    StaticRoute, StaticRouteNextHop,
 };
 use hier_config_ir::secret::SecretValue;
 
@@ -94,9 +94,6 @@ fn populate_builtin_asa_service_objects(model: &mut NeutralConfig) {
             .security_mut()
             .service_object_groups
             .insert(name.to_string(), Arc::new(grp));
-        model
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::ServiceObjectGroup, name));
     }
 }
 
@@ -151,9 +148,6 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                     .interfaces
                     .entry(ifname.clone())
                     .or_insert_with(|| NeutralInterface::new(ifname.clone()));
-                model
-                    .defined_structures_mut()
-                    .insert(StructureId::new(StructureKind::Interface, ifname.clone()));
                 current_stanza = Some(AsaStanza::Interface(ifname));
                 continue;
             }
@@ -164,10 +158,6 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                     .network_object_groups
                     .entry(gname.clone())
                     .or_insert_with(|| Arc::new(NetworkObjectGroup::new(gname.clone())));
-                model.defined_structures_mut().insert(StructureId::new(
-                    StructureKind::NetworkObjectGroup,
-                    gname.clone(),
-                ));
                 current_stanza = Some(AsaStanza::NetworkObjectGroup {
                     name: gname,
                     is_single_object: false,
@@ -181,10 +171,6 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                     .network_object_groups
                     .entry(gname.clone())
                     .or_insert_with(|| Arc::new(NetworkObjectGroup::new(gname.clone())));
-                model.defined_structures_mut().insert(StructureId::new(
-                    StructureKind::NetworkObjectGroup,
-                    gname.clone(),
-                ));
                 current_stanza = Some(AsaStanza::NetworkObjectGroup {
                     name: gname,
                     is_single_object: true,
@@ -206,10 +192,6 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                         .service_object_groups
                         .entry(gname.clone())
                         .or_insert_with(|| Arc::new(ServiceObjectGroup::new(gname.clone())));
-                    model.defined_structures_mut().insert(StructureId::new(
-                        StructureKind::ServiceObjectGroup,
-                        gname.clone(),
-                    ));
                     current_stanza = Some(AsaStanza::ServiceObjectGroup { name: gname, proto });
                 }
                 continue;
@@ -222,10 +204,6 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                         .service_object_groups
                         .entry(gname.clone())
                         .or_insert_with(|| Arc::new(ServiceObjectGroup::new(gname.clone())));
-                    model.defined_structures_mut().insert(StructureId::new(
-                        StructureKind::ServiceObjectGroup,
-                        gname.clone(),
-                    ));
                     current_stanza = Some(AsaStanza::ServiceObjectGroup {
                         name: gname,
                         proto: AsaServiceGroupProto::Untyped,
@@ -242,10 +220,6 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                         .service_object_groups
                         .entry(gname.clone())
                         .or_insert_with(|| Arc::new(ServiceObjectGroup::new(gname.clone())));
-                    model.defined_structures_mut().insert(StructureId::new(
-                        StructureKind::ServiceObjectGroup,
-                        gname.clone(),
-                    ));
                     current_stanza = Some(AsaStanza::ProtocolObjectGroup(gname));
                 }
                 continue;
@@ -260,9 +234,6 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                             name: ctx_name.clone(),
                             ..NeutralVrf::default()
                         });
-                    model
-                        .defined_structures_mut()
-                        .insert(StructureId::new(StructureKind::Vrf, ctx_name.clone()));
                     current_stanza = Some(AsaStanza::Context(ctx_name));
                 }
                 continue;
@@ -370,11 +341,11 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                 } else if trimmed == "shutdown"
                     && let Some(iface) = model.interfaces.get_mut(ifname)
                 {
-                    iface.enabled = false;
+                    iface.enabled = Some(false);
                 } else if trimmed == "no shutdown"
                     && let Some(iface) = model.interfaces.get_mut(ifname)
                 {
-                    iface.enabled = true;
+                    iface.enabled = Some(true);
                 }
             }
             Some(AsaStanza::Context(ctx_name)) => {
@@ -456,10 +427,6 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                                         prefix_len: 32,
                                     },
                                 );
-                                model.defined_structures_mut().insert(StructureId::new(
-                                    StructureKind::NatPool,
-                                    gname.clone(),
-                                ));
                             }
                         }
                         Some("group-object") if toks.len() >= 2 => {
@@ -497,11 +464,6 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
     }
     for entry in &pending_aaa_hosts {
         let resolved_iface = resolve_asa_nameif_or_iface(&entry.nameif, &nameif_to_iface, &model);
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::Interface, resolved_iface.clone()),
-            context: format!("aaa-server {} host {}", entry.group, entry.host),
-            line_text: Some(entry.line.clone()),
-        });
         let list = aaa_groups
             .entry(entry.group.clone())
             .or_insert_with(|| AaaLoginMethodList {
@@ -710,13 +672,7 @@ fn parse_asa_service_group_child(
         }
     }
 
-    if let Some(nested) = nested_ref {
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::ServiceObjectGroup, nested),
-            context: format!("object-group service {gname}"),
-            line_text: Some(line.to_string()),
-        });
-    }
+    if let Some(_nested) = nested_ref {}
 }
 
 fn parse_asa_protocol_group_child(
@@ -754,13 +710,8 @@ fn parse_asa_protocol_group_child(
                 .nested_groups
                 .push(nested.clone());
             if let Some(grp_arc) = model.security_mut().service_object_groups.get_mut(gname) {
-                Arc::make_mut(grp_arc).nested_groups.push(nested.clone());
+                Arc::make_mut(grp_arc).nested_groups.push(nested);
             }
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::ServiceObjectGroup, nested),
-                context: format!("object-group protocol {gname}"),
-                line_text: Some(line.to_string()),
-            });
         }
         _ => {}
     }
@@ -980,30 +931,12 @@ fn parse_asa_acl_line(
 
     let log = toks[cursor..].iter().any(|t| t.eq_ignore_ascii_case("log"));
 
-    if let Some(og) = &src_og {
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::NetworkObjectGroup, og),
-            context: format!("access-list {acl_name} src"),
-            line_text: Some(line.to_string()),
-        });
-    }
-    if let Some(og) = &dst_og {
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::NetworkObjectGroup, og),
-            context: format!("access-list {acl_name} dst"),
-            line_text: Some(line.to_string()),
-        });
-    }
-    for svc_ref in [&proto_obj_ref, &src_port_og, &dst_port_og]
+    if let Some(_og) = &src_og {}
+    if let Some(_og) = &dst_og {}
+    for _svc_ref in [&proto_obj_ref, &src_port_og, &dst_port_og]
         .into_iter()
         .flatten()
-    {
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::ServiceObjectGroup, svc_ref),
-            context: format!("access-list {acl_name} service"),
-            line_text: Some(line.to_string()),
-        });
-    }
+    {}
 
     if let Some(sp_og) = &src_port_og
         && let Some(sec) = model.security.as_deref()
@@ -1074,9 +1007,6 @@ fn parse_asa_acl_line(
             interface_match: None,
         });
     }
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv4Acl, acl_name));
 }
 
 const fn proto_sort_key(proto: IpProtocol) -> u16 {
@@ -1187,12 +1117,7 @@ fn parse_asa_access_group(
     let toks: Vec<&str> = line.split_whitespace().collect();
     // `access-group <acl> global` applies across all interfaces.
     if toks.len() >= 3 && toks[2].eq_ignore_ascii_case("global") {
-        let acl_name = toks[1].to_string();
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
-            context: "access-group global".to_string(),
-            line_text: Some(line.to_string()),
-        });
+        let _acl_name = toks[1].to_string();
         return;
     }
     if toks.len() < 5 || !toks[3].eq_ignore_ascii_case("interface") {
@@ -1215,19 +1140,9 @@ fn parse_asa_access_group(
         .entry(ifname.clone())
         .or_insert_with(|| NeutralInterface::new(ifname.clone()));
     if dir.eq_ignore_ascii_case("in") {
-        iface.security_mut().ingress_ipv4_acl = Some(acl_name.clone());
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
-            context: format!("interface {ifname} ingress_ipv4_acl"),
-            line_text: Some(line.to_string()),
-        });
+        iface.security_mut().ingress_ipv4_acl = Some(acl_name);
     } else if dir.eq_ignore_ascii_case("out") {
-        iface.security_mut().egress_ipv4_acl = Some(acl_name.clone());
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
-            context: format!("interface {ifname} egress_ipv4_acl"),
-            line_text: Some(line.to_string()),
-        });
+        iface.security_mut().egress_ipv4_acl = Some(acl_name);
     }
 }
 
@@ -1686,14 +1601,6 @@ fn parse_asa_context_child(ctx_name: &str, line: &str, model: &mut NeutralConfig
         if mapped_if != phys_if && iface.description.is_none() {
             iface.set_description(format!("allocated from {phys_if}"));
         }
-        model
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::Interface, mapped_if));
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::Vrf, ctx_name),
-            context: format!("context {ctx_name} allocate-interface {mapped_if}"),
-            line_text: Some(line.to_string()),
-        });
     }
 }
 

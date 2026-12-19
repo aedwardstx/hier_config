@@ -368,6 +368,29 @@ pub fn lower_tree_with_codec(
     lower_tree_with_codec_opts(tree, codec, LoweringOptions::full())
 }
 
+fn build_provenance(
+    canonical: &Tree,
+    consumed: &mut ConsumedNodes,
+    retain: bool,
+) -> Option<std::sync::Arc<crate::device::SourceProvenance>> {
+    if !retain {
+        return None;
+    }
+    let mut prov = consumed.provenance.take().unwrap_or_default();
+    for (sid, node_ids) in &consumed.definition_spans {
+        let entry = prov.definition_lines.entry(sid.clone()).or_default();
+        for &nid in node_ids {
+            if let Some(node) = canonical.arena.get(nid) {
+                let line = node.text.to_string();
+                if !entry.contains(&line) {
+                    entry.push(line);
+                }
+            }
+        }
+    }
+    Some(std::sync::Arc::new(prov))
+}
+
 /// Lowers `tree` using an explicit [`PlatformCodec`] and [`LoweringOptions`],
 /// returning a [`DeviceConfig`] pairing the typed model with vendor extensions and
 /// all unconsumed residuals.
@@ -381,7 +404,7 @@ pub fn lower_tree_with_codec_opts(
     opts: LoweringOptions,
 ) -> Result<DeviceConfig, LowerError> {
     let canonical = codec.canonicalize_tree_cow(tree)?;
-    let mut consumed = ConsumedNodes::for_tree(&canonical);
+    let mut consumed = ConsumedNodes::for_tree_with_provenance(&canonical, opts.retain_provenance);
     let mut vendor_ext: Option<Box<VendorExtension>> = None;
     let mut neutral = codec.lower(&canonical, &mut vendor_ext, &mut consumed)?;
     if opts.mode != LoweringMode::ForwardingOnly {
@@ -409,18 +432,7 @@ pub fn lower_tree_with_codec_opts(
     if vendor_ext.as_deref().is_some_and(|ve| ve.data().is_empty()) {
         vendor_ext = None;
     }
-    let provenance = opts.retain_provenance.then(|| {
-        let mut prov = crate::device::SourceProvenance::default();
-        if let Some(refs) = neutral.structure_references.as_deref() {
-            for r in refs {
-                if let Some(line) = &r.line_text {
-                    prov.reference_lines
-                        .insert((r.target.clone(), r.context.clone()), line.clone());
-                }
-            }
-        }
-        std::sync::Arc::new(prov)
-    });
+    let provenance = build_provenance(&canonical, &mut consumed, opts.retain_provenance);
     neutral.shrink_to_fit();
     let residual =
         ResidualConfig::from_unconsumed_with_dormant(&canonical, &consumed, &dormant_source_roots)?;
@@ -457,7 +469,7 @@ pub fn lower_tree_model_only_ref_with_codec_opts(
     opts: LoweringOptions,
 ) -> Result<DeviceConfig, LowerError> {
     let canonical = codec.canonicalize_tree_cow(tree)?;
-    let mut consumed = ConsumedNodes::for_tree(&canonical);
+    let mut consumed = ConsumedNodes::for_tree_with_provenance(&canonical, opts.retain_provenance);
     let mut vendor_ext: Option<Box<VendorExtension>> = None;
     let mut neutral = codec.lower(&canonical, &mut vendor_ext, &mut consumed)?;
     if opts.mode != LoweringMode::ForwardingOnly {
@@ -475,12 +487,13 @@ pub fn lower_tree_model_only_ref_with_codec_opts(
     if vendor_ext.as_deref().is_some_and(|ve| ve.data().is_empty()) {
         vendor_ext = None;
     }
+    let provenance = build_provenance(&canonical, &mut consumed, opts.retain_provenance);
     neutral.shrink_to_fit();
     Ok(DeviceConfig {
         neutral,
         vendor_ext,
         residual: ResidualConfig::empty_for_platform(codec.platform()),
-        provenance: None,
+        provenance,
     })
 }
 
@@ -516,7 +529,7 @@ pub fn lower_tree_model_only_with_codec_opts(
         ..DriverRules::default()
     };
     let canonical = codec.canonicalize_owned_tree(tree)?;
-    let mut consumed = ConsumedNodes::for_tree(&canonical);
+    let mut consumed = ConsumedNodes::for_tree_with_provenance(&canonical, opts.retain_provenance);
     let mut vendor_ext: Option<Box<VendorExtension>> = None;
     let mut neutral = codec.lower(&canonical, &mut vendor_ext, &mut consumed)?;
     if opts.mode != LoweringMode::ForwardingOnly {
@@ -534,12 +547,13 @@ pub fn lower_tree_model_only_with_codec_opts(
     if vendor_ext.as_deref().is_some_and(|ve| ve.data().is_empty()) {
         vendor_ext = None;
     }
+    let provenance = build_provenance(&canonical, &mut consumed, opts.retain_provenance);
     neutral.shrink_to_fit();
     Ok(DeviceConfig {
         neutral,
         vendor_ext,
         residual: ResidualConfig::empty_for_platform(codec.platform()),
-        provenance: None,
+        provenance,
     })
 }
 

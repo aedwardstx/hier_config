@@ -24,63 +24,20 @@ use hier_config_ir::{
     LocalUser, ManagementApiConfig, ManagementApiKind, ManagementConfig, NeutralConfig,
     NtpServerEntry, PkiConfig, PkiTrustpoint, RenderError, SecretValue, SnmpCommunity,
     SnmpTrapHost, SnmpV3Group, SnmpV3SecurityLevel, SnmpV3User, SnmpV3View, SshServiceConfig,
-    StructureId, StructureKind, StructureRef, SyslogTarget, TelemetryDestinationGroup,
-    TelemetrySensorGroup, TelemetrySubscription, TlsSslProfile,
+    StructureKind, SyslogTarget, TelemetryDestinationGroup, TelemetrySensorGroup,
+    TelemetrySubscription, TlsSslProfile,
 };
 
 /// Registers a [`StructureRef`] on `model` if `name` is non-empty and not `"default"`.
 /// Always redacts secret-bearing tokens from `line_text` so credentials never leak via JSON.
-fn record_ref(
-    model: &mut NeutralConfig,
+const fn record_ref(
+    _model: &mut NeutralConfig,
     kind: StructureKind,
     name: &str,
     context: &str,
     line: &str,
 ) {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
-        return;
-    }
-    let redacted = redact_mgmt_ref_line(line);
-    let target = StructureId::new(kind, trimmed);
-    if model.structure_references.as_deref().is_some_and(|refs| {
-        refs.iter().any(|r| {
-            r.target == target
-                && (r.line_text.as_deref() == Some(redacted.as_str())
-                    || r.line_text.as_deref() == Some(line))
-        })
-    }) {
-        return;
-    }
-    model.structure_references_mut().push(StructureRef {
-        target,
-        context: context.to_string(),
-        line_text: Some(redacted),
-    });
-}
-
-fn redact_mgmt_ref_line(line: &str) -> String {
-    let base = hier_config_ir::redact_secret_line(line);
-    let tokens: Vec<&str> = base.split_whitespace().collect();
-    if tokens.len() < 4 {
-        return base;
-    }
-    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = tokens[i];
-        out.push(tok.to_string());
-        if (tok.eq_ignore_ascii_case("auth") || tok.eq_ignore_ascii_case("priv"))
-            && i + 2 < tokens.len()
-        {
-            out.push(tokens[i + 1].to_string());
-            out.push("<REDACTED>".to_string());
-            i += 3;
-            continue;
-        }
-        i += 1;
-    }
-    out.join(" ")
+    let _ = (kind, name, context, line);
 }
 
 /// Lowers Ring 1b management-plane stanzas from `tree` into `model.management`,

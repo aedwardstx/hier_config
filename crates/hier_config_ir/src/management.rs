@@ -16,8 +16,32 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{AaaLoginMethodList, SnmpCommunity};
 use crate::secret::SecretValue;
+
+/// Vendor-neutral AAA login authentication method list.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AaaLoginMethodList {
+    /// Method list name (e.g. `"default"`, `"CONSOLE"`).
+    pub list_name: String,
+    /// Ordered authentication methods (e.g. `["group", "tacacs+", "local"]` or `["none"]`).
+    #[serde(default)]
+    pub methods: Vec<String>,
+    /// Optional raw source line text for reporting provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_line: Option<String>,
+}
+
+/// Vendor-neutral SNMP community access entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SnmpCommunity {
+    /// Community string (stored in [`SecretValue`] for safe redaction).
+    pub community: SecretValue,
+    /// Canonical access mode (`"ro"` or `"rw"`).
+    pub access_mode: String,
+    /// Optional client ACL name or prefix restriction (`None` = unrestricted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_filter: Option<String>,
+}
 
 /// System identity, domain naming, timezone, and login/MOTD banners.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

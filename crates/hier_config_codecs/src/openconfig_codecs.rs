@@ -30,8 +30,8 @@ use hier_config_ir::{
     IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6AccessList, Ipv6AclLine, Ipv6Prefix,
     NeutralConfig, NeutralInterface, NeutralVlan, NeutralVrf, OspfArea, OspfProcess, PortRange,
     PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute,
-    StaticRouteNextHop, StructureId, StructureKind, StructureRef, SwitchportMode, TcpFlags,
-    format_ospf_area_dotted, parse_ospf_area,
+    StaticRouteNextHop, StructureKind, SwitchportMode, TcpFlags, format_ospf_area_dotted,
+    parse_ospf_area,
 };
 use serde_json::{Map, Value, json};
 
@@ -249,13 +249,7 @@ fn get_cfg_string_list(parent: &Map<String, Value>, local_name: &str) -> Vec<Str
     Vec::new()
 }
 
-fn record_ref(model: &mut NeutralConfig, kind: StructureKind, name: &str, context: String) {
-    model.structure_references_mut().push(StructureRef {
-        target: StructureId::new(kind, name),
-        context,
-        line_text: None,
-    });
-}
+fn record_ref(_model: &mut NeutralConfig, _kind: StructureKind, _name: &str, _context: String) {}
 
 fn resolve_interface_name(base: &str, subif: Option<u32>) -> String {
     match subif {
@@ -401,13 +395,10 @@ fn parse_vlans(
             NeutralVlan {
                 id,
                 name,
-                active,
+                active: Some(active),
                 extensions: None,
             },
         );
-        model
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::Vlan, id.to_string()));
     }
     Ok(())
 }
@@ -425,7 +416,11 @@ fn emit_vlans(model: &NeutralConfig) -> Option<Value> {
             if let Some(name) = &vlan.name {
                 cfg.insert("name".to_string(), json!(name));
             }
-            let status = if vlan.active { "ACTIVE" } else { "SUSPENDED" };
+            let status = if vlan.is_active() {
+                "ACTIVE"
+            } else {
+                "SUSPENDED"
+            };
             cfg.insert("status".to_string(), json!(status));
             json!({
                 "vlan-id": vlan.id,
@@ -477,7 +472,7 @@ fn parse_single_interface(
         .interfaces
         .remove(&name)
         .unwrap_or_else(|| NeutralInterface::new(name.clone()));
-    iface.enabled = enabled;
+    iface.enabled = Some(enabled);
     if let Some(desc) = description {
         iface.set_description(desc);
     }
@@ -524,22 +519,16 @@ fn parse_single_interface(
                     .interfaces
                     .remove(&sub_name)
                     .unwrap_or_else(|| NeutralInterface::new(sub_name));
-                sub_iface.enabled = enabled && parse_interface_enabled(sub_obj);
+                sub_iface.enabled = Some(enabled && parse_interface_enabled(sub_obj));
                 parse_subinterface_into(sub_obj, &mut sub_iface)?;
                 subinterfaces_to_insert.push(sub_iface);
             }
         }
     }
 
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Interface, &iface.name));
     model.interfaces.insert(iface.name.clone(), iface);
 
     for sub in subinterfaces_to_insert {
-        model
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::Interface, &sub.name));
         model.interfaces.insert(sub.name.clone(), sub);
     }
     Ok(())
@@ -567,7 +556,7 @@ fn parse_subinterface_into(
     if let Some(enabled) = get_cfg_bool(sub_obj, "enabled")
         && !enabled
     {
-        iface.enabled = false;
+        iface.enabled = Some(false);
     }
     if let Some(vlan_obj) = get_obj(sub_obj, "vlan")
         && let Some(vlan_id) = extract_subinterface_vlan_id(vlan_obj)
@@ -804,7 +793,7 @@ fn emit_single_interface(iface: &NeutralInterface, children: &[(u32, &NeutralInt
     let mut cfg = Map::new();
     cfg.insert("name".to_string(), json!(iface.name));
     cfg.insert("type".to_string(), json!(if_type));
-    cfg.insert("enabled".to_string(), json!(iface.enabled));
+    cfg.insert("enabled".to_string(), json!(iface.is_enabled()));
     if let Some(desc) = &iface.description {
         cfg.insert("description".to_string(), json!(desc));
     }
@@ -873,7 +862,7 @@ fn emit_subinterface(idx: u32, iface: &NeutralInterface, include_meta: bool) -> 
     let mut cfg = Map::new();
     cfg.insert("index".to_string(), json!(idx));
     if include_meta {
-        cfg.insert("enabled".to_string(), json!(iface.enabled));
+        cfg.insert("enabled".to_string(), json!(iface.is_enabled()));
         if let Some(desc) = &iface.description {
             cfg.insert("description".to_string(), json!(desc));
         }
@@ -1018,9 +1007,6 @@ fn parse_single_network_instance(
         for rt in get_cfg_string_list(ni, "export-route-target") {
             vrf.export_route_targets.insert(rt);
         }
-        model
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::Vrf, &vrf_name));
     }
 
     if let Some(vlans) = get_obj(ni, "vlans") {
@@ -2362,9 +2348,6 @@ fn parse_acl_set(
             }
         }
         model
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::Ipv6Acl, &name));
-        model
             .security_mut()
             .ipv6_acls
             .insert(name.clone(), Ipv6AccessList { name, lines });
@@ -2375,9 +2358,6 @@ fn parse_acl_set(
                 lines.push(parse_ipv4_acl_entry(entry_obj)?);
             }
         }
-        model
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::Ipv4Acl, &name));
         model
             .security_mut()
             .ipv4_acls
@@ -3118,9 +3098,6 @@ fn parse_prefix_set(
         }
     }
     model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::PrefixList, &name));
-    model
         .policy_mut()
         .prefix_lists
         .insert(name.clone(), PrefixList { name, entries });
@@ -3170,9 +3147,6 @@ fn parse_bgp_defined_sets(bgp_ds: &Map<String, Value>, model: &mut NeutralConfig
                     communities: vec![m],
                 })
                 .collect();
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::CommunityList, name));
             model.policy_mut().community_lists.insert(
                 name.to_string(),
                 CommunityList {
@@ -3202,9 +3176,6 @@ fn parse_bgp_defined_sets(bgp_ds: &Map<String, Value>, model: &mut NeutralConfig
                     regex,
                 })
                 .collect();
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::AsPathAccessList, name));
             model.policy_mut().as_path_lists.insert(
                 name.to_string(),
                 AsPathAccessList {
@@ -3233,9 +3204,6 @@ fn parse_policy_definition(
             }
         }
     }
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::RoutePolicy, &name));
     model
         .policy_mut()
         .route_policies

@@ -737,7 +737,7 @@ fn extract_interface_features(model: &NeutralConfig, features: &mut BTreeMap<Str
         inc(features, format!("iface.vrf:{vrf}"));
         inc(features, format!("iface.role_vrf:{role}:{vrf}"));
 
-        if !iface.enabled {
+        if !iface.is_enabled() {
             inc(features, "iface.shutdown".to_string());
         }
         if let Some(acl) = iface.ingress_ipv4_acl() {

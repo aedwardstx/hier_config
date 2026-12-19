@@ -517,6 +517,8 @@ fn sample_full_neutral_config() -> NeutralConfig {
             export_route_targets: BTreeSet::from(["65001:100".to_string()]),
             max_ecmp_paths: None,
             leak_policy: None,
+            ipv4_routing: None,
+            ipv6_routing: None,
         },
     );
     model.switching_mut().vlans.insert(
@@ -524,7 +526,7 @@ fn sample_full_neutral_config() -> NeutralConfig {
         NeutralVlan {
             id: 100,
             name: Some("USERS".to_string()),
-            active: true,
+            active: Some(true),
             extensions: None,
         },
     );
@@ -612,14 +614,6 @@ fn sample_full_neutral_config() -> NeutralConfig {
         color: None,
         color2: None,
         no_resolve: false,
-    });
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv4Acl, "EDGE_IN"));
-    model.structure_references_mut().push(StructureRef {
-        target: StructureId::new(StructureKind::Ipv4Acl, "EDGE_IN"),
-        context: "interface GigabitEthernet0/1 ingress_ipv4_acl".to_string(),
-        line_text: Some("ip access-group EDGE_IN in".to_string()),
     });
     model
         .secrets_mut()
@@ -781,7 +775,7 @@ fn residual_consumed_and_model_constructor_helpers() {
 
     let vlan = NeutralVlan::new(42);
     assert_eq!(vlan.id, 42);
-    assert!(vlan.active);
+    assert!(vlan.is_active());
 
     let dev = NeutralDeviceConfig::new(NeutralConfig::new(), plat_res);
     assert_eq!(dev.residual.source_platform, Some(Platform::AristaEos));
@@ -1078,7 +1072,7 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
     cfg.interfaces.insert(gi0.name.clone(), gi0);
 
     let mut shut_iface = NeutralInterface::new("GigabitEthernet0/1");
-    shut_iface.enabled = false;
+    shut_iface.enabled = Some(false);
     shut_iface.security_mut().ingress_ipv6_acl = Some("SHUT_V6_ACL".to_string());
     cfg.interfaces.insert(shut_iface.name.clone(), shut_iface);
 
@@ -1422,10 +1416,6 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
             .with_enabled(false),
     ));
 
-    cfg.defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv4Acl, "ACTIVE_ACL"));
-    cfg.defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv4Acl, "ORPHAN_ACL"));
     cfg
 }
 
@@ -1492,14 +1482,12 @@ fn compute_active_structure_closure_and_prune_unreachable() {
     assert_eq!(pruned, expected_pruned);
     assert_eq!(cfg.dormant_structures.as_deref(), Some(&expected_pruned));
     assert!(
-        cfg.defined_structures
-            .as_deref()
-            .is_some_and(|s| s.contains(&StructureId::new(StructureKind::Ipv4Acl, "ACTIVE_ACL")))
+        cfg.ipv4_acls()
+            .is_some_and(|m| m.contains_key("ACTIVE_ACL"))
     );
     assert!(
-        !cfg.defined_structures
-            .as_deref()
-            .is_some_and(|s| s.contains(&StructureId::new(StructureKind::Ipv4Acl, "ORPHAN_ACL")))
+        !cfg.ipv4_acls()
+            .is_some_and(|m| m.contains_key("ORPHAN_ACL"))
     );
     assert_eq!(cfg.zone_policies().len(), 1);
     assert_eq!(cfg.zone_policies()[0].name, "FW_ENABLED");
@@ -1741,8 +1729,7 @@ impl PlatformCodec for MockPolicyCodec {
                 }
                 consumed.mark(top_id);
                 let sid = StructureId::new(StructureKind::Ipv4Acl, &acl_name);
-                consumed.record_definition(sid.clone(), top_id);
-                model.defined_structures_mut().insert(sid);
+                consumed.record_definition(sid, top_id);
                 model.security_mut().ipv4_acls.insert(acl_name, acl);
             }
         }
@@ -2042,8 +2029,8 @@ fn neutral_config_semantic_diff_domains_and_secret_redaction() {
 
     // Same semantic intent with different bookkeeping structures => empty diff
     let mut same = base.clone();
-    same.defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Interface, "Ethernet1"));
+    same.dormant_structures_mut()
+        .insert(StructureId::new(StructureKind::Ipv4Acl, "UNUSED_ACL"));
     assert!(base.semantic_diff(&same).is_empty());
 
     // Target modifies MTU, adds Loopback0, rotates secret
@@ -2164,4 +2151,149 @@ fn json_schema_v1_artifact_matches_rust_definition_byte_for_byte() {
             "NeutralConfig serialized top-level key '{key}' missing from JSON Schema v1"
         );
     }
+}
+
+#[test]
+fn wave_a_tristate_merge_and_identity_keyed_protocols_and_keyed_semantic_diff() {
+    use hier_config_ir::{
+        BgpNeighbor, BgpProcess, FhrpProtocol, FirstHopRedundancyGroup, InterfaceServicesConfig,
+        MulticastConfig, OspfProcess, VrfMulticastConfig,
+    };
+
+    // 1. Tri-state Option<bool> enabled/active preserves disabled base under partial overlay.
+    let mut base = NeutralConfig::new();
+    let mut base_eth1 = NeutralInterface::new("Ethernet1");
+    base_eth1.enabled = Some(false);
+    base_eth1.mtu = Some(1500);
+    base_eth1
+        .protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol: FhrpProtocol::Vrrp,
+            group_id: 10,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 10, 1)),
+            priority: 100,
+            preempt: false,
+        });
+    base_eth1.services_mut().speed = Some("10000".to_string());
+    base.interfaces.insert("Ethernet1".to_string(), base_eth1);
+
+    let mut base_vlan = NeutralVlan::new(100);
+    base_vlan.active = Some(false);
+    base_vlan.name = Some("OLD".to_string());
+    base.switching_mut().vlans.insert(100, base_vlan);
+
+    let mut base_bgp = BgpProcess::new(65001);
+    let mut n1 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+    n1.remote_as = Some(65002);
+    base_bgp.neighbors.insert(n1.peer_ip, n1);
+    base.routing.bgp_processes.push(base_bgp);
+
+    let mut base_ospf = OspfProcess::new("1");
+    base_ospf.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
+    base.routing.ospf_processes.push(base_ospf);
+
+    let mut base_mc = MulticastConfig::default();
+    base_mc.vrfs.insert(
+        DEFAULT_VRF.to_string(),
+        VrfMulticastConfig {
+            enabled: true,
+            ..VrfMulticastConfig::default()
+        },
+    );
+    base.routing.multicast = Some(Box::new(base_mc));
+
+    // Partial overlay: sets description & adds second BGP neighbor & enables preempt on VRRP 10
+    let mut overlay = NeutralConfig::new();
+    let mut ov_eth1 = NeutralInterface::new("Ethernet1");
+    ov_eth1.set_description("Overlay desc");
+    ov_eth1
+        .protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol: FhrpProtocol::Vrrp,
+            group_id: 10,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 10, 1)),
+            priority: 120,
+            preempt: true,
+        });
+    ov_eth1.protocols_mut().services = Some(Box::new(InterfaceServicesConfig {
+        voice_vlan: Some(200),
+        ..InterfaceServicesConfig::default()
+    }));
+    overlay.interfaces.insert("Ethernet1".to_string(), ov_eth1);
+
+    let mut ov_vlan = NeutralVlan::new(100);
+    ov_vlan.name = Some("NEW".to_string());
+    overlay.switching_mut().vlans.insert(100, ov_vlan);
+
+    let mut ov_bgp = BgpProcess::new(65001);
+    let mut n2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+    n2.remote_as = Some(65003);
+    ov_bgp.neighbors.insert(n2.peer_ip, n2);
+    overlay.routing.bgp_processes.push(ov_bgp);
+
+    let mut ov_ospf = OspfProcess::new("1");
+    ov_ospf.redistribute_connected = true;
+    overlay.routing.ospf_processes.push(ov_ospf);
+
+    let mut ov_mc = MulticastConfig::default();
+    ov_mc.vrfs.insert(
+        DEFAULT_VRF.to_string(),
+        VrfMulticastConfig {
+            ssm_enabled: true,
+            ..VrfMulticastConfig::default()
+        },
+    );
+    overlay.routing.multicast = Some(Box::new(ov_mc));
+
+    let merged = base.merge(&overlay);
+
+    // Base disabled state MUST NOT be silently un-shut by partial overlay!
+    let m_eth1 = &merged.interfaces["Ethernet1"];
+    assert!(!m_eth1.is_enabled());
+    assert_eq!(m_eth1.description(), Some("Overlay desc"));
+    assert_eq!(m_eth1.mtu, Some(1500));
+    assert_eq!(m_eth1.fhrp_groups().len(), 1);
+    assert_eq!(m_eth1.fhrp_groups()[0].priority, 120);
+    assert!(m_eth1.fhrp_groups()[0].preempt);
+    assert_eq!(
+        m_eth1.services().and_then(|s| s.speed.as_deref()),
+        Some("10000")
+    );
+    assert_eq!(m_eth1.services().and_then(|s| s.voice_vlan), Some(200));
+
+    let m_vlan = &merged.vlans().expect("vlans")[&100];
+    assert!(!m_vlan.is_active());
+    assert_eq!(m_vlan.name.as_deref(), Some("NEW"));
+
+    // Identity-keyed BGP/OSPF/Multicast merge: NO duplicate processes!
+    assert_eq!(merged.routing.bgp_processes.len(), 1);
+    assert_eq!(merged.routing.bgp_processes[0].neighbors.len(), 2);
+    assert_eq!(merged.routing.ospf_processes.len(), 1);
+    assert_eq!(
+        merged.routing.ospf_processes[0].router_id,
+        Some(Ipv4Addr::new(1, 1, 1, 1))
+    );
+    assert!(merged.routing.ospf_processes[0].redistribute_connected);
+    let m_mc = &merged.routing.multicast.as_deref().expect("mcast").vrfs[DEFAULT_VRF];
+    assert!(m_mc.enabled);
+    assert!(m_mc.ssm_enabled);
+
+    // Keyed semantic_diff reports exact element-level delta for BGP neighbor & FHRP group.
+    let diff = base.semantic_diff(&merged);
+    assert!(
+        diff.entries
+            .iter()
+            .any(|e| e.path == "routing.bgp_processes[default:65001].neighbors.10.0.0.2"),
+        "expected keyed BGP neighbor diff, got: {:?}",
+        diff.entries.iter().map(|e| &e.path).collect::<Vec<_>>()
+    );
+    assert!(
+        diff.entries
+            .iter()
+            .any(|e| e.path == "interfaces.Ethernet1.protocols.fhrp_groups[vrrp:10].priority"),
+        "expected keyed FHRP priority diff, got: {:?}",
+        diff.entries.iter().map(|e| &e.path).collect::<Vec<_>>()
+    );
 }

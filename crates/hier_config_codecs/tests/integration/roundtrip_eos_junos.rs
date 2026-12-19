@@ -131,18 +131,14 @@ fn eos_sw1_vlan_lag_vrf_fixture_lossless_roundtrip() {
     );
     assert_eq!(lowered.neutral.interfaces["Vlan10"].vrf(), Some("BLUE"));
     assert!(
-        lowered
-            .neutral
-            .defined_structures
-            .as_deref()
-            .is_some_and(|s| s.contains(&StructureId::new(StructureKind::Vrf, "BLUE")))
+        hier_config_ir::StructureGraph::from_model(&lowered.neutral)
+            .defined
+            .contains(&StructureId::new(StructureKind::Vrf, "BLUE"))
     );
     assert!(
-        lowered
-            .neutral
-            .structure_references
+        hier_config_ir::StructureGraph::from_model(&lowered.neutral)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
             .any(|r| r.target == StructureId::new(StructureKind::Interface, "Port-Channel1"))
     );
 }
@@ -297,7 +293,7 @@ fn assert_eos_mixed_residuals_model(lowered: &NeutralDeviceConfig) {
     ] {
         assert!(lowered.neutral.interfaces.contains_key(iface));
     }
-    assert!(!lowered.neutral.interfaces["Port-Channel1"].enabled);
+    assert!(!lowered.neutral.interfaces["Port-Channel1"].is_enabled());
     assert_eq!(
         lowered.neutral.interfaces["Ethernet2"].switchport_mode(),
         Some(SwitchportMode::Access)
@@ -410,7 +406,7 @@ fn assert_junos_full_feature_model(lowered: &NeutralDeviceConfig) {
         lowered.neutral.interfaces["ge-0/0/1"].bundle_id(),
         Some("ae0")
     );
-    assert!(!lowered.neutral.interfaces["ge-0/0/2"].enabled);
+    assert!(!lowered.neutral.interfaces["ge-0/0/2"].is_enabled());
     assert_eq!(
         lowered.neutral.interfaces["ge-0/0/4.0"].switchport_mode(),
         Some(SwitchportMode::Access)
@@ -720,7 +716,7 @@ fn arista_eos_differential_parity_with_config_view() {
             "description mismatch on {name}"
         );
         assert_eq!(
-            neutral_iface.enabled,
+            neutral_iface.is_enabled(),
             iface_view.enabled(),
             "enabled mismatch on {name}"
         );

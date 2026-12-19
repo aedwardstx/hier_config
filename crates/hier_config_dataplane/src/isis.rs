@@ -219,7 +219,7 @@ pub fn resolve_isis_interface_binding<'a>(
     iface_name: &str,
 ) -> Option<IsisInterfaceBinding<'a>> {
     let iface = config.interfaces.get(iface_name)?;
-    if !iface.enabled || iface.bundle_id.is_some() {
+    if !iface.is_enabled() || iface.bundle_id.is_some() {
         return None;
     }
     if matches!(

@@ -10,11 +10,34 @@
 
 use crate::firewall::CbacInspectGroup;
 use crate::linux_tc::{LinuxMangleRule, LinuxPolicyRule, LinuxTrafficControl};
-use crate::schema::{FabricRedundancyMode, VtpMode};
 use crate::vrf_leak::RibGroup;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+
+/// Junos SRX chassis cluster fabric redundancy mode (`set chassis fabric redundancy-mode ...`, #10400).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FabricRedundancyMode {
+    /// Active/backup redundancy mode (`redundant`, Junos SRX default).
+    Redundant,
+    /// Active/active increased-bandwidth fabric mode (`increased-bandwidth`).
+    IncreasedBandwidth,
+}
+
+/// VLAN Trunking Protocol (VTP) operating mode on Cisco/compatible switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VtpMode {
+    /// VTP server mode.
+    Server,
+    /// VTP client mode.
+    Client,
+    /// VTP transparent mode (only locally defined VLANs are forwarded).
+    Transparent,
+    /// VTP disabled/off.
+    Off,
+}
 
 /// Disposition classification when translating a Ring 2 vendor extension to another platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

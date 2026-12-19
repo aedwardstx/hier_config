@@ -137,7 +137,7 @@ fn collect_transparent_bridge_transitions(
             };
             // Transparent bump-in-the-wire ports must be enabled and carry NO L3 IPs.
             let is_transparent_l2 = |iface: &hier_config_ir::NeutralInterface| {
-                iface.enabled
+                iface.is_enabled()
                     && iface.ipv4_addresses().is_empty()
                     && iface.ipv6_addresses().is_empty()
             };
@@ -219,7 +219,7 @@ fn collect_l3_endpoint_addrs(
 
     for (device_name, device) in snapshot.devices() {
         for iface in device.neutral.interfaces.values() {
-            if !iface.enabled || iface.bundle_id.is_some() || iface.tunnel.is_some() {
+            if !iface.is_enabled() || iface.bundle_id.is_some() || iface.tunnel.is_some() {
                 continue;
             }
             if matches!(
@@ -524,7 +524,7 @@ fn is_sdwan_iface_enabled(snapshot: &NetworkSnapshot, node: &str, iface_name: &s
     snapshot
         .device(node)
         .and_then(|dev| dev.neutral.interfaces.get(iface_name))
-        .is_none_or(|iface| iface.enabled)
+        .is_none_or(hier_config_ir::InterfaceConfig::is_enabled)
 }
 
 #[cfg(test)]

@@ -23,7 +23,11 @@ use std::net::{IpAddr, Ipv4Addr};
 
 fn lower_junos(raw: &str) -> NeutralDeviceConfig {
     let tree = Tree::from_str(Platform::JuniperJunos, raw).expect("parse Junos config");
-    lower_tree(&tree).expect("lower Junos config")
+    hier_config_codecs::lower_tree_with_opts(
+        &tree,
+        hier_config_ir::LoweringOptions::full().with_retain_provenance(true),
+    )
+    .expect("lower Junos config")
 }
 
 fn render_lines(lowered: &NeutralDeviceConfig) -> Vec<String> {
@@ -195,7 +199,10 @@ set interfaces xe-0/0/1 unit 0 family inet address 10.0.2.1/30
         .get("ge-0/0/0.0")
         .expect("ge-0/0/0.0");
     assert_eq!(ge0.mtu, Some(9192));
-    assert!(!ge0.enabled, "ge-* disable must propagate to logical unit");
+    assert!(
+        !ge0.is_enabled(),
+        "ge-* disable must propagate to logical unit"
+    );
 
     let xe0 = lowered
         .neutral
@@ -203,7 +210,7 @@ set interfaces xe-0/0/1 unit 0 family inet address 10.0.2.1/30
         .get("xe-0/0/0.0")
         .expect("xe-0/0/0.0");
     assert_eq!(xe0.mtu, Some(9192));
-    assert!(xe0.enabled);
+    assert!(xe0.is_enabled());
 
     // Explicit MTU on xe-0/0/1 must not be overwritten by apply-groups (nor on its logical unit).
     let xe1_phys = lowered
@@ -509,11 +516,9 @@ set interfaces irb unit 10 family inet address 10.10.10.1/24 arp 10.10.10.50 l2-
         Some("xe-0/0/1.0")
     );
     assert!(
-        lowered
-            .neutral
-            .structure_references
+        hier_config_ir::StructureGraph::from_device(&lowered)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
             .any(|r| { r.target == StructureId::new(StructureKind::Interface, "xe-0/0/1.0") })
     );
 
@@ -633,11 +638,9 @@ set policy-options policy-statement AGG_POL term T1 then accept
     assert_eq!(bgp.aggregates[0].prefix.to_string(), "10.0.0.0/16");
     assert!(bgp.aggregates[0].summary_only);
     assert!(
-        lowered
-            .neutral
-            .structure_references
+        hier_config_ir::StructureGraph::from_device(&lowered)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
             .any(|r| { r.target == StructureId::new(StructureKind::RoutePolicy, "AGG_POL") })
     );
 
@@ -748,11 +751,9 @@ set protocols connections interface-switch XC1 interface ge-0/0/2.0
         Some("lt-0/0/0.0")
     );
     assert!(
-        lowered
-            .neutral
-            .structure_references
+        hier_config_ir::StructureGraph::from_device(&lowered)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
             .any(|r| { r.target == StructureId::new(StructureKind::Interface, "lt-0/0/0.1") })
     );
     assert_eq!(
@@ -869,24 +870,20 @@ set applications application-set WEB_APPS application CUSTOM_DNS
         vec!["CUSTOM_HTTPS".to_string(), "CUSTOM_DNS".to_string()]
     );
     assert!(
-        lowered
-            .neutral
-            .defined_structures
-            .as_deref()
-            .is_some_and(|s| s.contains(&StructureId::new(
+        hier_config_ir::StructureGraph::from_device(&lowered)
+            .defined
+            .contains(&StructureId::new(
                 StructureKind::ServiceObjectGroup,
                 "CUSTOM_HTTPS"
-            )))
+            ))
     );
     assert!(
-        lowered
-            .neutral
-            .defined_structures
-            .as_deref()
-            .is_some_and(|s| s.contains(&StructureId::new(
+        hier_config_ir::StructureGraph::from_device(&lowered)
+            .defined
+            .contains(&StructureId::new(
                 StructureKind::ServiceObjectGroup,
                 "WEB_APPS"
-            )))
+            ))
     );
 
     let lines = render_lines(&lowered);

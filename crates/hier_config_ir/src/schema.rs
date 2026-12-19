@@ -37,10 +37,6 @@ use std::sync::Arc;
 /// Default VRF name used when a route or interface is in the global routing table.
 pub const DEFAULT_VRF: &str = "default";
 
-const fn default_true() -> bool {
-    true
-}
-
 fn default_vrf_name() -> String {
     DEFAULT_VRF.to_string()
 }
@@ -68,6 +64,12 @@ pub struct NeutralVrf {
     /// Optional per-VRF route-leaking policy absorbed directly onto this VRF.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leak_policy: Option<Box<VrfLeakConfig>>,
+    /// Explicit per-VRF IPv4 routing / address-family activation (`Some(true)` = `ip routing vrf` / `address-family ipv4`, `Some(false)` = `no ip routing vrf`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4_routing: Option<bool>,
+    /// Explicit per-VRF IPv6 routing / address-family activation (`Some(true)` = `address-family ipv6`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_routing: Option<bool>,
 }
 
 /// Canonical alias for [`NeutralVrf`].
@@ -111,23 +113,29 @@ pub struct NeutralVlan {
     /// Optional VLAN name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Whether the VLAN is administratively active (not shut down/suspended).
-    #[serde(default = "default_true")]
-    pub active: bool,
+    /// Whether the VLAN is administratively active (`None` = inherit / default active, `Some(false)` = shut down/suspended).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
     /// Optional boxed VLAN extensions (voice, trunk groups, private-VLAN).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extensions: Option<Box<VlanExtensions>>,
 }
 
 impl NeutralVlan {
-    /// Creates an active VLAN with the given numeric ID.
+    /// Creates a VLAN with the given numeric ID (`active: None`, defaulting to active).
     pub const fn new(id: u16) -> Self {
         Self {
             id,
             name: None,
-            active: true,
+            active: None,
             extensions: None,
         }
+    }
+
+    /// Returns whether this VLAN is administratively active (defaults to `true` when `None`).
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        !matches!(self.active, Some(false))
     }
 
     /// Returns a mutable reference to the boxed [`VlanExtensions`], allocating on first use.
@@ -135,16 +143,6 @@ impl NeutralVlan {
         self.extensions
             .get_or_insert_with(|| Box::new(VlanExtensions::default()))
     }
-}
-
-/// Junos SRX chassis cluster fabric redundancy mode (`set chassis fabric redundancy-mode ...`, #10400).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FabricRedundancyMode {
-    /// Active/backup redundancy mode (`redundant`, Junos SRX default).
-    Redundant,
-    /// Active/active increased-bandwidth fabric mode (`increased-bandwidth`).
-    IncreasedBandwidth,
 }
 
 /// DHCP relay / IP helper-address entry on an interface.
@@ -1016,159 +1014,6 @@ pub struct NeutralConfig {
     /// Named structures intentionally left dormant during [`crate::LoweringMode::ActiveOnly`] lowering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dormant_structures: Option<Box<BTreeSet<StructureId>>>,
-    /// Temporary Milestone A field (removed in Milestone B Phase 3 when replaced by derived `StructureGraph`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub defined_structures: Option<Box<BTreeSet<StructureId>>>,
-    /// Temporary Milestone A field (removed in Milestone B Phase 3 when replaced by derived `StructureGraph`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub structure_references: Option<Box<Vec<StructureRef>>>,
-}
-
-/// Per-vendor read-modify-write semantics for multi-term BGP route policies
-/// (`continue`, `next term`, `call_policy`, and policy chains, #8853).
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-pub enum PolicyVendorSemantics {
-    /// Mutate-in-place / read-intermediate semantics (Junos `next term`, Cisco
-    /// IOS-XR RPL, FRR): subsequent `match` clauses and read-modify-write actions
-    /// observe mutations performed by earlier terms.
-    #[default]
-    ReadIntermediate,
-    /// Cisco IOS / Arista EOS / NX-OS `route-map ... continue` semantics:
-    /// subsequent `match` clauses evaluate against the **original** input route,
-    /// while write actions accumulate into the output route.
-    ReadOriginalMatches,
-    /// Full read-original semantics: both subsequent `match` clauses and
-    /// read-modify-write actions (additive/delete communities, relative LP/MED
-    /// updates, AS-path prepends) read from the original input route.
-    ReadOriginalAll,
-}
-
-impl PolicyVendorSemantics {
-    /// Junos `policy-statement` semantics (`ReadIntermediate`).
-    #[must_use]
-    pub const fn junos() -> Self {
-        Self::ReadIntermediate
-    }
-
-    /// Cisco IOS-XR RPL semantics (`ReadIntermediate`).
-    #[must_use]
-    pub const fn cisco_xr() -> Self {
-        Self::ReadIntermediate
-    }
-
-    /// Cisco IOS `route-map ... continue` semantics (`ReadOriginalMatches`).
-    #[must_use]
-    pub const fn cisco_ios() -> Self {
-        Self::ReadOriginalMatches
-    }
-
-    /// Arista EOS `route-map ... continue` semantics (`ReadOriginalMatches`).
-    #[must_use]
-    pub const fn arista_eos() -> Self {
-        Self::ReadOriginalMatches
-    }
-
-    /// Cisco NX-OS `route-map ... continue` semantics (`ReadOriginalMatches`).
-    #[must_use]
-    pub const fn cisco_nxos() -> Self {
-        Self::ReadOriginalMatches
-    }
-
-    /// Returns `true` if `match` clauses read the original input route rather than
-    /// intermediate mutations.
-    #[must_use]
-    pub const fn matches_read_original(self) -> bool {
-        matches!(self, Self::ReadOriginalMatches | Self::ReadOriginalAll)
-    }
-
-    /// Returns `true` if read-modify-write actions read the original input route
-    /// rather than intermediate mutations.
-    #[must_use]
-    pub const fn writes_read_original(self) -> bool {
-        matches!(self, Self::ReadOriginalAll)
-    }
-}
-
-/// VLAN Trunking Protocol (VTP) operating mode on Cisco/compatible switches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VtpMode {
-    /// VTP server mode.
-    Server,
-    /// VTP client mode.
-    Client,
-    /// VTP transparent mode (only locally defined VLANs are forwarded).
-    Transparent,
-    /// VTP disabled/off.
-    Off,
-}
-
-/// AAA server protocol type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AaaServerProtocol {
-    /// TACACS+ server.
-    TacacsPlus,
-    /// RADIUS server.
-    Radius,
-    /// LDAP directory server.
-    Ldap,
-    /// Other/vendor-specific AAA server protocol.
-    Other,
-}
-
-/// Ordered AAA server entry preserving configured failover priority.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AaaServer {
-    /// Server IP address or hostname.
-    pub address: String,
-    /// AAA protocol used to contact this server.
-    pub protocol: AaaServerProtocol,
-    /// Optional server-group name (e.g. `"TACACS-CORP"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
-    /// Optional VRF used to reach this server.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vrf: Option<String>,
-}
-
-impl AaaServer {
-    /// Creates a new [`AaaServer`] entry with the given address and protocol.
-    pub fn new(address: impl Into<String>, protocol: AaaServerProtocol) -> Self {
-        Self {
-            address: address.into(),
-            protocol,
-            group: None,
-            vrf: None,
-        }
-    }
-}
-
-/// Vendor-neutral AAA login authentication method list.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AaaLoginMethodList {
-    /// Method list name (e.g. `"default"`, `"CONSOLE"`).
-    pub list_name: String,
-    /// Ordered authentication methods (e.g. `["group", "tacacs+", "local"]` or `["none"]`).
-    #[serde(default)]
-    pub methods: Vec<String>,
-    /// Optional raw source line text for reporting provenance.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_line: Option<String>,
-}
-
-/// Vendor-neutral SNMP community access entry.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct SnmpCommunity {
-    /// Community string (stored in [`SecretValue`] for safe redaction).
-    pub community: SecretValue,
-    /// Canonical access mode (`"ro"` or `"rw"`).
-    pub access_mode: String,
-    /// Optional client ACL name or prefix restriction (`None` = unrestricted).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_filter: Option<String>,
 }
 
 impl NeutralConfig {
@@ -1268,18 +1113,6 @@ impl NeutralConfig {
     pub fn dormant_structures_mut(&mut self) -> &mut BTreeSet<StructureId> {
         self.dormant_structures
             .get_or_insert_with(|| Box::new(BTreeSet::new()))
-    }
-
-    /// Returns a mutable reference to `defined_structures` (Milestone A temporary helper).
-    pub fn defined_structures_mut(&mut self) -> &mut BTreeSet<StructureId> {
-        self.defined_structures
-            .get_or_insert_with(|| Box::new(BTreeSet::new()))
-    }
-
-    /// Returns a mutable reference to `structure_references` (Milestone A temporary helper).
-    pub fn structure_references_mut(&mut self) -> &mut Vec<StructureRef> {
-        self.structure_references
-            .get_or_insert_with(|| Box::new(Vec::new()))
     }
 
     // ---- Concise borrowing domain getters ----
@@ -1521,31 +1354,6 @@ impl NeutralConfig {
         {
             self.dormant_structures = None;
         }
-        if self
-            .defined_structures
-            .as_deref()
-            .is_some_and(BTreeSet::is_empty)
-        {
-            self.defined_structures = None;
-        }
-        if let Some(refs) = &mut self.structure_references {
-            if refs.is_empty() {
-                self.structure_references = None;
-            } else {
-                refs.shrink_to_fit();
-            }
-        }
-    }
-
-    /// Drops raw `line_text` strings from [`Self::structure_references`] to
-    /// reduce steady-state memory footprint when `retain_residual = false`.
-    pub fn strip_structure_ref_line_text(&mut self) {
-        if let Some(refs) = &mut self.structure_references {
-            for r in refs.iter_mut() {
-                r.line_text = None;
-            }
-            refs.shrink_to_fit();
-        }
     }
 
     /// Serializes this model to JSON, redacting [`SecretValue`] fields unless
@@ -1723,9 +1531,6 @@ impl NeutralConfig {
 
         if !pruned.is_empty() {
             for id in &pruned {
-                if let Some(defs) = &mut self.defined_structures {
-                    defs.remove(id);
-                }
                 self.dormant_structures_mut().insert(id.clone());
             }
         }
@@ -2731,7 +2536,7 @@ fn effective_interface_bandwidth_inner(
         .interfaces
         .values()
         .filter(|m| {
-            m.enabled
+            m.is_enabled()
                 && m.name != base_name
                 && m.bundle_id()
                     .is_some_and(|b| b.eq_ignore_ascii_case(base_name))
@@ -2746,7 +2551,10 @@ fn effective_interface_bandwidth_inner(
                 .next()
                 .is_some_and(|c| c.is_ascii_digit());
         let fabric_redundancy_mode = vendor_ext.and_then(|ve| ve.data().fabric_redundancy_mode);
-        if is_reth && fabric_redundancy_mode != Some(FabricRedundancyMode::IncreasedBandwidth) {
+        if is_reth
+            && fabric_redundancy_mode
+                != Some(crate::vendor_ext::FabricRedundancyMode::IncreasedBandwidth)
+        {
             let mut node0_bw = 0u64;
             let mut node1_bw = 0u64;
             let mut per_fpc: BTreeMap<u32, u64> = BTreeMap::new();

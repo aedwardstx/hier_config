@@ -88,7 +88,7 @@ impl Layer3Topology {
             d.neutral
                 .interfaces
                 .values()
-                .any(|i| i.enabled && i.tunnel.is_some())
+                .any(|i| i.is_enabled() && i.tunnel.is_some())
         });
         let tunnel_edges = if has_tunnels {
             synthesize_tunnel_edges(snapshot)
@@ -221,7 +221,7 @@ fn collect_subnet_buckets(snapshot: &NetworkSnapshot) -> HashMap<IpPrefix, Vec<L
     for (device_name, device) in snapshot.devices() {
         let explicit_vlans = snapshot.device_requires_explicit_vlan_definition(device_name, device);
         for iface in device.neutral.interfaces.values() {
-            if !iface.enabled
+            if !iface.is_enabled()
                 || iface.bundle_id.is_some()
                 || iface.tunnel.is_some()
                 || (iface.ipv4_addresses().is_empty() && iface.ipv6_addresses().is_empty())
@@ -240,13 +240,13 @@ fn collect_subnet_buckets(snapshot: &NetworkSnapshot) -> HashMap<IpPrefix, Vec<L
                         .neutral
                         .vlans()
                         .and_then(|vs| vs.get(&svi_vlan))
-                        .is_some_and(|vlan| vlan.active)
+                        .is_some_and(hier_config_ir::NeutralVlan::is_active)
                 } else {
                     device
                         .neutral
                         .vlans()
                         .and_then(|vs| vs.get(&svi_vlan))
-                        .is_none_or(|vlan| vlan.active)
+                        .is_none_or(hier_config_ir::NeutralVlan::is_active)
                 };
                 if !active {
                     continue;
@@ -504,7 +504,7 @@ fn synthesize_peer_interface_l3_edges(
             continue;
         };
         for (iface_name, iface_a) in &device.neutral.interfaces {
-            if !iface_a.enabled {
+            if !iface_a.is_enabled() {
                 continue;
             }
             let Some(peer_name) = peers.get(iface_name).map(String::as_str) else {
@@ -516,7 +516,7 @@ fn synthesize_peer_interface_l3_edges(
             let Some(iface_b) = device.neutral.interfaces.get(peer_name) else {
                 continue;
             };
-            if !iface_b.enabled
+            if !iface_b.is_enabled()
                 || peers.get(peer_name).map(String::as_str) != Some(iface_name.as_str())
             {
                 continue;
@@ -681,7 +681,7 @@ fn resolve_routed_unnumbered_iface<'a>(
     ifname: &str,
 ) -> Option<&'a hier_config_ir::NeutralInterface> {
     let mut cur = model.interfaces.get(ifname)?;
-    if !cur.enabled {
+    if !cur.is_enabled() {
         return None;
     }
     for _ in 0..4 {
@@ -689,7 +689,7 @@ fn resolve_routed_unnumbered_iface<'a>(
             break;
         };
         cur = model.interfaces.get(bundle)?;
-        if !cur.enabled {
+        if !cur.is_enabled() {
             return None;
         }
     }
@@ -708,7 +708,7 @@ fn resolve_donor_ipv4(
 ) -> Option<Ipv4Addr> {
     if let Some(donor_name) = iface.unnumbered_donor()
         && let Some(donor) = model.interfaces.get(donor_name)
-        && donor.enabled
+        && donor.is_enabled()
     {
         return donor.ipv4_addresses().first().map(|p| p.addr());
     }

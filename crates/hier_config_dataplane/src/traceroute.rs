@@ -256,7 +256,7 @@ fn append_static_arp_neighbor_peers(
         return;
     };
     for rem_if in rem_dev.neutral.interfaces.values() {
-        if !rem_if.enabled {
+        if !rem_if.is_enabled() {
             continue;
         }
         let same_port = rem_if.name == nbr.interface
@@ -291,7 +291,7 @@ pub(crate) fn resolve_static_arp_target(
 ) -> Option<StaticArpResolution> {
     let device = dataplane.snapshot().device(node)?;
     let iface_cfg = device.neutral.interfaces.get(iface_name)?;
-    if !iface_cfg.enabled {
+    if !iface_cfg.is_enabled() {
         return None;
     }
     let entry = iface_cfg
@@ -305,7 +305,7 @@ pub(crate) fn resolve_static_arp_target(
             .neutral
             .interfaces
             .get(l2_if)
-            .is_some_and(|i| !i.enabled)
+            .is_some_and(|i| !i.is_enabled())
         {
             return None;
         }
@@ -314,7 +314,7 @@ pub(crate) fn resolve_static_arp_target(
                 .neutral
                 .interfaces
                 .get(base)
-                .is_some_and(|i| !i.enabled)
+                .is_some_and(|i| !i.is_enabled())
             {
                 return None;
             }
@@ -372,7 +372,7 @@ pub(crate) fn local_proxy_arp_edges<'a>(
                 .neutral
                 .interfaces
                 .get(&edge.node2.interface)?;
-            (peer_if.enabled && peer_if.local_proxy_arp()).then_some((edge, peer_if))
+            (peer_if.is_enabled() && peer_if.local_proxy_arp()).then_some((edge, peer_if))
         })
         .collect()
 }
@@ -803,7 +803,7 @@ impl<'a> TracerouteEngine<'a> {
         let device = self.dataplane.snapshot().device(&node)?;
         let iface_primary_ip = |iface_name: &str| -> Option<IpAddr> {
             let iface = device.neutral.interfaces.get(iface_name)?;
-            if !iface.enabled {
+            if !iface.is_enabled() {
                 return None;
             }
             if is_v6 {
@@ -828,7 +828,7 @@ impl<'a> TracerouteEngine<'a> {
         // 3. Enabled loopback interface IP in the same VRF.
         let mut fallback_ip: Option<IpAddr> = None;
         for iface in device.neutral.interfaces.values() {
-            if !iface.enabled || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
+            if !iface.is_enabled() || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
                 continue;
             }
             let ip = if is_v6 {
@@ -3614,7 +3614,7 @@ impl<'a> TracerouteEngine<'a> {
             } else {
                 iface.ingress_ipv4_acl().is_some()
             };
-            iface.enabled
+            iface.is_enabled()
                 && is_lo0
                 && ingress_iface != Some(iface.name.as_str())
                 && same_vrf
@@ -3635,7 +3635,7 @@ impl<'a> TracerouteEngine<'a> {
     ) -> Option<(String, FilterResult)> {
         let device = self.dataplane.snapshot().device(node)?;
         let lo_iface = device.neutral.interfaces.values().find(|iface| {
-            if !iface.enabled {
+            if !iface.is_enabled() {
                 return false;
             }
             if iface.name != "lo0" && !iface.name.starts_with("lo0.") {

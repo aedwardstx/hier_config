@@ -1703,7 +1703,7 @@ fn test_17_track_interface_route_reachability_and_sla_override() {
     let mut r1 = make_device("r1", Platform::CiscoNxos);
     add_iface(&mut r1, "Ethernet1/2", "10.2.0.1/24");
     let mut down_if = NeutralInterface::new("Ethernet1/3");
-    down_if.enabled = false;
+    down_if.enabled = Some(false);
     down_if.l3_mut().ipv4_addresses.push(pfx4("10.3.0.1/24"));
     r1.interfaces.insert("Ethernet1/3".into(), down_if);
 

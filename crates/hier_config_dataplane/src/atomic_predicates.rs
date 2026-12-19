@@ -358,7 +358,7 @@ impl DecTableRef<'_> {
         let snapshot = dataplane.snapshot();
         for dev in snapshot.devices().values() {
             for iface in dev.neutral.interfaces.values() {
-                if !iface.enabled {
+                if !iface.is_enabled() {
                     continue;
                 }
                 match self {

@@ -259,7 +259,7 @@ fn compute_stp_port_info(
         return None;
     }
     let iface = snapshot.interface(endpoint)?;
-    if !iface.enabled
+    if !iface.is_enabled()
         || !matches!(
             iface.switchport_mode(),
             Some(SwitchportMode::Access | SwitchportMode::Trunk)

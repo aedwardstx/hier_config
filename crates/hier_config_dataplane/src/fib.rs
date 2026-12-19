@@ -2394,7 +2394,7 @@ pub(crate) fn collect_device_local_ips(
 ) -> BTreeMap<String, BTreeSet<IpAddr>> {
     let mut local_ips_by_vrf: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
     for iface in config.interfaces.values() {
-        if !iface.enabled || iface.bundle_id.is_some() {
+        if !iface.is_enabled() || iface.bundle_id.is_some() {
             continue;
         }
         if matches!(

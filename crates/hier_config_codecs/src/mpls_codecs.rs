@@ -8,8 +8,7 @@ use hier_config_ir::{
     ConsumedNodes, ExplicitPath, ExplicitPathHop, IsisInterfaceConfig, LabelBlock, LdpConfig,
     NeutralConfig, NeutralInterface, RenderError, RsvpPathOption, RsvpTeTunnel, SrAdjSid,
     SrCandidatePath, SrCandidatePathKind, SrExplicitSegment, SrOdnTemplate, SrPrefixSid,
-    SrTePolicy, StructureId, StructureKind, TeMetricType, TiLfaConfig, TiLfaTiebreaker,
-    TiLfaTiebreakerKind,
+    SrTePolicy, TeMetricType, TiLfaConfig, TiLfaTiebreaker, TiLfaTiebreakerKind,
 };
 
 /// Parses a `prefix-sid` token slice (supporting `algorithm <id>`, `strict-spf`, `index`/`absolute`,
@@ -260,9 +259,6 @@ fn lower_xr_tunnel_te_leaf(
 }
 
 fn ensure_iface<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut NeutralInterface {
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Interface, name));
     model
         .interfaces
         .entry(name.to_string())

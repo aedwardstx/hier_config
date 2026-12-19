@@ -41,29 +41,20 @@ fn lower_and_roundtrip(platform: Platform, raw: &str) -> NeutralDeviceConfig {
         dev.residual.tree.lines(dev.residual.tree.root, false)
     );
     let rendered = render_tree(&dev, platform, RenderMode::Strict).expect("render strict");
-    let mut re_lowered = lower_tree(&rendered.tree).expect("re-lower rendered config");
-    let lhs_targets: BTreeSet<_> = dev
-        .neutral
-        .structure_references
-        .as_deref()
+    let re_lowered = lower_tree(&rendered.tree).expect("re-lower rendered config");
+    let lhs_targets: BTreeSet<_> = hier_config_ir::StructureGraph::from_device(&dev)
+        .references
         .into_iter()
-        .flatten()
-        .map(|r| r.target.clone())
+        .map(|r| r.target)
         .collect();
-    let rhs_targets: BTreeSet<_> = re_lowered
-        .neutral
-        .structure_references
-        .as_deref()
+    let rhs_targets: BTreeSet<_> = hier_config_ir::StructureGraph::from_device(&re_lowered)
+        .references
         .into_iter()
-        .flatten()
-        .map(|r| r.target.clone())
+        .map(|r| r.target)
         .collect();
     assert_eq!(lhs_targets, rhs_targets, "referenced structures mismatch");
-    let mut lhs = dev.neutral.clone();
-    lhs.structure_references_mut().clear();
-    re_lowered.neutral.structure_references_mut().clear();
     assert_eq!(
-        lhs, re_lowered.neutral,
+        dev.neutral, re_lowered.neutral,
         "lossless Vendor -> Neutral -> Vendor model round-trip mismatch on {platform:?}"
     );
     dev
@@ -1135,6 +1126,8 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
             description: None,
             max_ecmp_paths: None,
             leak_policy: None,
+            ipv4_routing: None,
+            ipv6_routing: None,
         },
     );
     let mut r1_l3_vni = VxlanVniConfig::l3(50001, DEFAULT_VRF);
@@ -1192,6 +1185,8 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
             description: None,
             max_ecmp_paths: None,
             leak_policy: None,
+            ipv4_routing: None,
+            ipv6_routing: None,
         },
     );
     let mut v_l3_vni = VxlanVniConfig::l3(50001, DEFAULT_VRF);

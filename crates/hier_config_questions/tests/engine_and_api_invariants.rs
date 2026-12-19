@@ -5720,16 +5720,10 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
     // #8653: Catalyst system-cpp-* CoPP ACLs
     let mut cat = NeutralConfig::new();
     cat.system.hostname = Some("cat9300".into());
-    cat.structure_references_mut().push(StructureRef {
-        target: StructureId::new(StructureKind::Ipv4Acl, "system-cpp-police-data"),
-        context: "control-plane:class-map".into(),
-        line_text: Some("match access-group name system-cpp-police-data".into()),
-    });
-    cat.structure_references_mut().push(StructureRef {
-        target: StructureId::new(StructureKind::Ipv4Acl, "MISSING_CUSTOM_ACL"),
-        context: "interface:GigabitEthernet1/0/1".into(),
-        line_text: Some("ip access-group MISSING_CUSTOM_ACL in".into()),
-    });
+    cat.management_mut().copp.host_protect_acl_v4 = Some("system-cpp-police-data".into());
+    let mut gi1 = NeutralInterface::new("GigabitEthernet1/0/1");
+    gi1.security_mut().ingress_ipv4_acl = Some("MISSING_CUSTOM_ACL".into());
+    cat.interfaces.insert(gi1.name.clone(), gi1);
     let cat_snap =
         NetworkSnapshot::new().with_device("cat9300", NeutralDeviceConfig::from_model(cat));
     let cat_undef = UndefinedReferencesQuestion::new().execute(&cat_snap);
@@ -8516,23 +8510,11 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
     .execute(&dp);
     assert!(!empty_pp.to_answer_table().is_empty());
 
-    // Exercise Tier 0 scale optimizations: strip_structure_ref_line_text,
+    // Exercise Tier 0 scale optimizations: provenance elision by default,
     // ResidualConfig::empty_for_platform zero-rules driver, parallel initial RIB
     // streaming + parallel BGP AtomicUsize work-stealing (>= 64 devices).
-    let mut ref_cfg = NeutralConfig::new();
-    ref_cfg
-        .structure_references_mut()
-        .push(hier_config_ir::StructureRef {
-            target: hier_config_ir::StructureId::new(StructureKind::Ipv4Acl, "EDGE_IN"),
-            context: "interface Gi0/0".to_string(),
-            line_text: Some("ip access-group EDGE_IN in".to_string()),
-        });
-    ref_cfg.strip_structure_ref_line_text();
-    assert!(
-        ref_cfg.structure_references.as_deref().unwrap()[0]
-            .line_text
-            .is_none()
-    );
+    let ref_dev = NeutralDeviceConfig::from_model(NeutralConfig::new());
+    assert!(ref_dev.provenance.is_none());
 
     let mut par_snap = NetworkSnapshot::new();
     for idx in 0u8..68 {

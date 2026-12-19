@@ -970,7 +970,7 @@ pub fn resolve_local_accept_zone<'a>(
         return None;
     }
     let owning_iface = config.interfaces.values().find(|iface| {
-        if !iface.enabled || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
+        if !iface.is_enabled() || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
             return false;
         }
         match dst_ip {
@@ -985,7 +985,7 @@ pub fn resolve_local_accept_zone<'a>(
     }
     for lo_name in ["lo0.0", "lo0"] {
         if let Some(lo_if) = config.interfaces.get(lo_name)
-            && lo_if.enabled
+            && lo_if.is_enabled()
             && lo_if.vrf().unwrap_or(DEFAULT_VRF) == vrf
             && let Some(zone) = interface_security_zone(config, lo_name)
         {

@@ -130,7 +130,7 @@ end
     let model = &lowered.neutral;
 
     assert_eq!(model.interfaces["lag1"].vrf(), Some("root"));
-    assert!(model.interfaces["lag1"].enabled);
+    assert!(model.interfaces["lag1"].is_enabled());
     assert_eq!(model.interfaces["port1"].bundle_id(), Some("lag1"));
     assert_eq!(model.interfaces["port2"].bundle_id(), Some("lag1"));
 
@@ -141,7 +141,7 @@ end
     assert!(model.interfaces["ipsec-hq"].tunnel.is_some());
     assert_eq!(model.interfaces["ipsec-hq"].bundle_id(), Some("wan1"));
 
-    assert!(!model.interfaces["port4"].enabled);
+    assert!(!model.interfaces["port4"].is_enabled());
 
     let residual_lines = lowered
         .residual

@@ -7,14 +7,22 @@
 //! - `Arc::ptr_eq` fast paths avoid cloning unchanged `Arc<PolicyCatalog>` and
 //!   `Arc<ManagementConfig>` subtrees.
 
+use crate::eigrp_rip::{EigrpProcess, RipProcess};
+use crate::evpn::FirstHopRedundancyGroup;
 use crate::interface::{
     InterfaceConfig, InterfaceProtocols, InterfaceSecurityConfig, Layer3InterfaceConfig,
     SwitchportConfig,
 };
+use crate::ipv6_routing::Ospfv3Process;
+use crate::isis::IsisProcess;
 use crate::management::ManagementConfig;
+use crate::multicast::{
+    EvpnMulticastConfig, MbgpConfig, MplsMulticastConfig, MulticastConfig, MvpnBgpConfig,
+    VrfMulticastConfig,
+};
 use crate::overlays::OverlayTeConfig;
-use crate::routing::{PolicyCatalog, RoutingConfig};
-use crate::schema::{NeutralConfig, NeutralVrf};
+use crate::routing::{BgpProcess, OspfProcess, PolicyCatalog, RoutingConfig};
+use crate::schema::{InterfaceServicesConfig, NeutralConfig, NeutralVlan, NeutralVrf};
 use crate::security::SecurityConfig;
 use crate::services::ServiceConfig;
 use crate::switching::SwitchingConfig;
@@ -135,6 +143,8 @@ fn merge_vrf(base: &NeutralVrf, overlay: &NeutralVrf) -> NeutralVrf {
             .leak_policy
             .clone()
             .or_else(|| base.leak_policy.clone()),
+        ipv4_routing: overlay.ipv4_routing.or(base.ipv4_routing),
+        ipv6_routing: overlay.ipv6_routing.or(base.ipv6_routing),
     }
 }
 
@@ -203,6 +213,557 @@ fn merge_iface_security(
     }
 }
 
+fn merge_keyed_vec<T, SF, MF>(
+    base: &[T],
+    overlay: &[T],
+    policy: ListMergePolicy,
+    same_key: SF,
+    merge_fn: MF,
+) -> Vec<T>
+where
+    T: Clone,
+    SF: Fn(&T, &T) -> bool,
+    MF: Fn(&T, &T) -> T,
+{
+    if overlay.is_empty() {
+        return base.to_vec();
+    }
+    if base.is_empty() {
+        return overlay.to_vec();
+    }
+    match policy {
+        ListMergePolicy::Replace => overlay.to_vec(),
+        ListMergePolicy::AppendUnique => {
+            let mut out = base.to_vec();
+            for ov in overlay {
+                if let Some(existing) = out.iter_mut().find(|item| same_key(item, ov)) {
+                    *existing = merge_fn(existing, ov);
+                } else {
+                    out.push(ov.clone());
+                }
+            }
+            out
+        }
+    }
+}
+
+fn merge_vlan(base: &NeutralVlan, overlay: &NeutralVlan) -> NeutralVlan {
+    NeutralVlan {
+        id: overlay.id,
+        name: overlay.name.clone().or_else(|| base.name.clone()),
+        active: overlay.active.or(base.active),
+        extensions: overlay
+            .extensions
+            .clone()
+            .or_else(|| base.extensions.clone()),
+    }
+}
+
+const fn merge_fhrp_group(
+    base: &FirstHopRedundancyGroup,
+    overlay: &FirstHopRedundancyGroup,
+) -> FirstHopRedundancyGroup {
+    FirstHopRedundancyGroup {
+        protocol: overlay.protocol,
+        group_id: overlay.group_id,
+        virtual_ip: overlay.virtual_ip,
+        priority: overlay.priority,
+        preempt: base.preempt || overlay.preempt,
+    }
+}
+
+fn merge_interface_services(
+    base: &InterfaceServicesConfig,
+    overlay: &InterfaceServicesConfig,
+    policy: ListMergePolicy,
+) -> InterfaceServicesConfig {
+    InterfaceServicesConfig {
+        dhcp_helpers: merge_vec(&base.dhcp_helpers, &overlay.dhcp_helpers, policy),
+        voice_vlan: overlay.voice_vlan.or(base.voice_vlan),
+        poe_enabled: overlay.poe_enabled.or(base.poe_enabled),
+        speed: overlay.speed.clone().or_else(|| base.speed.clone()),
+        ip_redirects: overlay.ip_redirects.or(base.ip_redirects),
+        ipv6_redirects: overlay.ipv6_redirects.or(base.ipv6_redirects),
+        sflow_enabled: overlay.sflow_enabled.or(base.sflow_enabled),
+        pim_sparse_mode: base.pim_sparse_mode || overlay.pim_sparse_mode,
+        pim_local_interface: overlay
+            .pim_local_interface
+            .clone()
+            .or_else(|| base.pim_local_interface.clone()),
+        igmp_enabled: base.igmp_enabled || overlay.igmp_enabled,
+        active_gateway_ip: overlay.active_gateway_ip.or(base.active_gateway_ip),
+        active_gateway_mac: overlay
+            .active_gateway_mac
+            .clone()
+            .or_else(|| base.active_gateway_mac.clone()),
+        loop_protect: base.loop_protect || overlay.loop_protect,
+        loop_protect_vlans: overlay
+            .loop_protect_vlans
+            .clone()
+            .or_else(|| base.loop_protect_vlans.clone()),
+        qos_trust: overlay.qos_trust.clone().or_else(|| base.qos_trust.clone()),
+        ipv6_enabled: base.ipv6_enabled || overlay.ipv6_enabled,
+        ipv6_dhcp_mode: overlay
+            .ipv6_dhcp_mode
+            .clone()
+            .or_else(|| base.ipv6_dhcp_mode.clone()),
+        switchport_description: overlay
+            .switchport_description
+            .clone()
+            .or_else(|| base.switchport_description.clone()),
+        hsrp_auth_text: merge_map_replace(&base.hsrp_auth_text, &overlay.hsrp_auth_text),
+        udld_mode: overlay.udld_mode.clone().or_else(|| base.udld_mode.clone()),
+        cdp_enabled: overlay.cdp_enabled.or(base.cdp_enabled),
+        flow_monitors: merge_vec(&base.flow_monitors, &overlay.flow_monitors, policy),
+        service_policy_in: overlay
+            .service_policy_in
+            .clone()
+            .or_else(|| base.service_policy_in.clone()),
+        service_policy_out: overlay
+            .service_policy_out
+            .clone()
+            .or_else(|| base.service_policy_out.clone()),
+        lacp_fallback_mode: overlay
+            .lacp_fallback_mode
+            .clone()
+            .or_else(|| base.lacp_fallback_mode.clone()),
+        lacp_fallback_timeout: overlay.lacp_fallback_timeout.or(base.lacp_fallback_timeout),
+        storm_control: merge_map_replace(&base.storm_control, &overlay.storm_control),
+        extra_flags: merge_set(&base.extra_flags, &overlay.extra_flags),
+        extra_kv: merge_map_replace(&base.extra_kv, &overlay.extra_kv),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn merge_bgp_process(
+    base: &BgpProcess,
+    overlay: &BgpProcess,
+    policy: ListMergePolicy,
+) -> BgpProcess {
+    BgpProcess {
+        local_as: overlay.local_as,
+        vrf: overlay.vrf.clone(),
+        router_id: overlay.router_id.or(base.router_id),
+        confederation_id: overlay.confederation_id.or(base.confederation_id),
+        confederation_peers: merge_vec(
+            &base.confederation_peers,
+            &overlay.confederation_peers,
+            policy,
+        ),
+        dynamic_peer_ranges: merge_vec(
+            &base.dynamic_peer_ranges,
+            &overlay.dynamic_peer_ranges,
+            policy,
+        ),
+        multipath_relax: base.multipath_relax || overlay.multipath_relax,
+        peer_groups: merge_map_replace(&base.peer_groups, &overlay.peer_groups),
+        neighbors: merge_map_replace(&base.neighbors, &overlay.neighbors),
+        networks: merge_vec(&base.networks, &overlay.networks, policy),
+        aggregates: merge_vec(&base.aggregates, &overlay.aggregates, policy),
+        maximum_paths: overlay.maximum_paths.or(base.maximum_paths),
+        maximum_paths_ebgp: overlay.maximum_paths_ebgp.or(base.maximum_paths_ebgp),
+        maximum_paths_ibgp: overlay.maximum_paths_ibgp.or(base.maximum_paths_ibgp),
+        maximum_paths_eibgp: overlay.maximum_paths_eibgp.or(base.maximum_paths_eibgp),
+        distance_ebgp: overlay.distance_ebgp.or(base.distance_ebgp),
+        distance_ibgp: overlay.distance_ibgp.or(base.distance_ibgp),
+        distance_local: overlay.distance_local.or(base.distance_local),
+        maxas_limit: overlay.maxas_limit.or(base.maxas_limit),
+        bestpath_med_missing_as_worst: base.bestpath_med_missing_as_worst
+            || overlay.bestpath_med_missing_as_worst,
+        redistribute_internal: base.redistribute_internal || overlay.redistribute_internal,
+        default_local_preference: overlay
+            .default_local_preference
+            .or(base.default_local_preference),
+        redistribute_connected: base.redistribute_connected || overlay.redistribute_connected,
+        redistribute_static: base.redistribute_static || overlay.redistribute_static,
+        redistribute_ospf: base.redistribute_ospf || overlay.redistribute_ospf,
+        redistribute_rip: base.redistribute_rip || overlay.redistribute_rip,
+        redistribute_eigrp: base.redistribute_eigrp || overlay.redistribute_eigrp,
+        redistribute_connected_policy: overlay
+            .redistribute_connected_policy
+            .clone()
+            .or_else(|| base.redistribute_connected_policy.clone()),
+        redistribute_static_policy: overlay
+            .redistribute_static_policy
+            .clone()
+            .or_else(|| base.redistribute_static_policy.clone()),
+        redistribute_ospf_policy: overlay
+            .redistribute_ospf_policy
+            .clone()
+            .or_else(|| base.redistribute_ospf_policy.clone()),
+        redistribute_rip_policy: overlay
+            .redistribute_rip_policy
+            .clone()
+            .or_else(|| base.redistribute_rip_policy.clone()),
+        redistribute_eigrp_policy: overlay
+            .redistribute_eigrp_policy
+            .clone()
+            .or_else(|| base.redistribute_eigrp_policy.clone()),
+        ipv6_unicast: overlay
+            .ipv6_unicast
+            .clone()
+            .or_else(|| base.ipv6_unicast.clone()),
+        deterministic_med: base.deterministic_med || overlay.deterministic_med,
+        always_compare_med: base.always_compare_med || overlay.always_compare_med,
+        export_active_rib_routes: base.export_active_rib_routes || overlay.export_active_rib_routes,
+        auto_summary: base.auto_summary || overlay.auto_summary,
+        conditional_injections: merge_vec(
+            &base.conditional_injections,
+            &overlay.conditional_injections,
+            policy,
+        ),
+        resolution_import_policy: overlay
+            .resolution_import_policy
+            .clone()
+            .or_else(|| base.resolution_import_policy.clone()),
+        distance_aggregate: overlay.distance_aggregate.or(base.distance_aggregate),
+        install_aggregate_discard_route: overlay
+            .install_aggregate_discard_route
+            .or(base.install_aggregate_discard_route),
+        default_local_weight: overlay.default_local_weight.or(base.default_local_weight),
+        default_aggregate_origin: overlay
+            .default_aggregate_origin
+            .or(base.default_aggregate_origin),
+        network_policies: merge_map_replace(&base.network_policies, &overlay.network_policies),
+        advertise_only_aggregates: merge_set(
+            &base.advertise_only_aggregates,
+            &overlay.advertise_only_aggregates,
+        ),
+        aggregate_from_main_rib: base.aggregate_from_main_rib || overlay.aggregate_from_main_rib,
+        undefined_route_map_permits: base.undefined_route_map_permits
+            || overlay.undefined_route_map_permits,
+        network_import_check_disabled: base.network_import_check_disabled
+            || overlay.network_import_check_disabled,
+        interface_neighbors: merge_map_replace(
+            &base.interface_neighbors,
+            &overlay.interface_neighbors,
+        ),
+        srv6_locator: overlay
+            .srv6_locator
+            .clone()
+            .or_else(|| base.srv6_locator.clone()),
+        srv6_alloc_mode: overlay.srv6_alloc_mode.or(base.srv6_alloc_mode),
+    }
+}
+
+fn merge_ospf_process(
+    base: &OspfProcess,
+    overlay: &OspfProcess,
+    policy: ListMergePolicy,
+) -> OspfProcess {
+    OspfProcess {
+        process_id: overlay.process_id.clone(),
+        vrf: overlay.vrf.clone(),
+        router_id: overlay.router_id.or(base.router_id),
+        areas: merge_map_replace(&base.areas, &overlay.areas),
+        networks: merge_vec(&base.networks, &overlay.networks, policy),
+        interface_areas: merge_map_replace(&base.interface_areas, &overlay.interface_areas),
+        passive_interfaces: merge_set(&base.passive_interfaces, &overlay.passive_interfaces),
+        passive_interface_default: base.passive_interface_default
+            || overlay.passive_interface_default,
+        active_interfaces: merge_set(&base.active_interfaces, &overlay.active_interfaces),
+        interface_costs: merge_map_replace(&base.interface_costs, &overlay.interface_costs),
+        redistribute_connected: base.redistribute_connected || overlay.redistribute_connected,
+        redistribute_static: base.redistribute_static || overlay.redistribute_static,
+        router_id_selection: overlay.router_id_selection,
+        sr_mpls_enabled: base.sr_mpls_enabled || overlay.sr_mpls_enabled,
+        sr_mpls_prefer: base.sr_mpls_prefer || overlay.sr_mpls_prefer,
+        srgb: overlay.srgb.or(base.srgb),
+        ti_lfa: overlay.ti_lfa.clone().or_else(|| base.ti_lfa.clone()),
+        advanced: overlay.advanced.clone().or_else(|| base.advanced.clone()),
+    }
+}
+
+fn merge_ospfv3_process(
+    base: &Ospfv3Process,
+    overlay: &Ospfv3Process,
+    policy: ListMergePolicy,
+) -> Ospfv3Process {
+    Ospfv3Process {
+        process_id: overlay.process_id.clone(),
+        vrf: overlay.vrf.clone(),
+        router_id: overlay.router_id.or(base.router_id),
+        areas: merge_map_replace(&base.areas, &overlay.areas),
+        passive_interfaces: merge_set(&base.passive_interfaces, &overlay.passive_interfaces),
+        redistribute_connected: base.redistribute_connected || overlay.redistribute_connected,
+        redistribute_static: base.redistribute_static || overlay.redistribute_static,
+        address_family: overlay.address_family,
+        interfaces: merge_map_replace(&base.interfaces, &overlay.interfaces),
+        summary_addresses: merge_vec(&base.summary_addresses, &overlay.summary_addresses, policy),
+        summary_not_advertise: merge_set(
+            &base.summary_not_advertise,
+            &overlay.summary_not_advertise,
+        ),
+    }
+}
+
+fn merge_isis_process(
+    base: &IsisProcess,
+    overlay: &IsisProcess,
+    policy: ListMergePolicy,
+) -> IsisProcess {
+    IsisProcess {
+        tag: overlay.tag.clone(),
+        vrf: overlay.vrf.clone(),
+        net_address: overlay
+            .net_address
+            .clone()
+            .or_else(|| base.net_address.clone()),
+        level: overlay.level,
+        metric_style: overlay.metric_style,
+        passive_interfaces: merge_set(&base.passive_interfaces, &overlay.passive_interfaces),
+        passive_interface_default: base.passive_interface_default
+            || overlay.passive_interface_default,
+        active_interfaces: merge_set(&base.active_interfaces, &overlay.active_interfaces),
+        redistribute_connected: base.redistribute_connected || overlay.redistribute_connected,
+        redistribute_static: base.redistribute_static || overlay.redistribute_static,
+        redistribute_bgp: base.redistribute_bgp || overlay.redistribute_bgp,
+        redistribute_ospf: base.redistribute_ospf || overlay.redistribute_ospf,
+        redistributions: merge_vec(&base.redistributions, &overlay.redistributions, policy),
+        l2_to_l1_leaks: merge_vec(&base.l2_to_l1_leaks, &overlay.l2_to_l1_leaks, policy),
+        summary_addresses: merge_vec(&base.summary_addresses, &overlay.summary_addresses, policy),
+        ipv6_enabled: base.ipv6_enabled || overlay.ipv6_enabled,
+        ipv6_multi_topology: base.ipv6_multi_topology || overlay.ipv6_multi_topology,
+        distribute_link_state: base.distribute_link_state || overlay.distribute_link_state,
+        nsf_mode: overlay.nsf_mode.clone().or_else(|| base.nsf_mode.clone()),
+        log_adjacency_changes: base.log_adjacency_changes || overlay.log_adjacency_changes,
+        affinity_map: merge_map_replace(&base.affinity_map, &overlay.affinity_map),
+        flex_algos: merge_map_replace(&base.flex_algos, &overlay.flex_algos),
+        explicit_metric_style: overlay.explicit_metric_style.or(base.explicit_metric_style),
+        microloop_avoidance_sr: base.microloop_avoidance_sr || overlay.microloop_avoidance_sr,
+        sr_mpls_enabled: base.sr_mpls_enabled || overlay.sr_mpls_enabled,
+        sr_mpls_prefer: base.sr_mpls_prefer || overlay.sr_mpls_prefer,
+        srgb: overlay.srgb.or(base.srgb),
+        ti_lfa: overlay.ti_lfa.clone().or_else(|| base.ti_lfa.clone()),
+        srv6_locators: merge_vec(&base.srv6_locators, &overlay.srv6_locators, policy),
+    }
+}
+
+fn merge_eigrp_process(
+    base: &EigrpProcess,
+    overlay: &EigrpProcess,
+    policy: ListMergePolicy,
+) -> EigrpProcess {
+    EigrpProcess {
+        vrf: overlay.vrf.clone(),
+        asn: overlay.asn,
+        router_id: overlay.router_id.or(base.router_id),
+        k_values: if overlay.k_values.is_default() {
+            base.k_values
+        } else {
+            overlay.k_values
+        },
+        networks: merge_vec(&base.networks, &overlay.networks, policy),
+        passive_interfaces: merge_set(&base.passive_interfaces, &overlay.passive_interfaces),
+        passive_interface_default: base.passive_interface_default
+            || overlay.passive_interface_default,
+        active_interfaces: merge_set(&base.active_interfaces, &overlay.active_interfaces),
+        redistribute_connected: base.redistribute_connected || overlay.redistribute_connected,
+        redistribute_static: base.redistribute_static || overlay.redistribute_static,
+        redistribute_bgp: base.redistribute_bgp || overlay.redistribute_bgp,
+        default_metric: overlay.default_metric.or(base.default_metric),
+        redistribute_eigrp: merge_map_replace(
+            &base.redistribute_eigrp,
+            &overlay.redistribute_eigrp,
+        ),
+        internal_ad: overlay.internal_ad,
+        external_ad: overlay.external_ad,
+        rib_scale: overlay.rib_scale.or(base.rib_scale),
+        auto_summary: base.auto_summary || overlay.auto_summary,
+        redistribute_connected_policy: overlay
+            .redistribute_connected_policy
+            .clone()
+            .or_else(|| base.redistribute_connected_policy.clone()),
+        redistribute_static_policy: overlay
+            .redistribute_static_policy
+            .clone()
+            .or_else(|| base.redistribute_static_policy.clone()),
+        redistribute_bgp_policy: overlay
+            .redistribute_bgp_policy
+            .clone()
+            .or_else(|| base.redistribute_bgp_policy.clone()),
+        redistribute_ospf: base.redistribute_ospf || overlay.redistribute_ospf,
+        redistribute_ospf_policy: overlay
+            .redistribute_ospf_policy
+            .clone()
+            .or_else(|| base.redistribute_ospf_policy.clone()),
+        wide_metrics: base.wide_metrics || overlay.wide_metrics,
+    }
+}
+
+fn merge_rip_process(
+    base: &RipProcess,
+    overlay: &RipProcess,
+    policy: ListMergePolicy,
+) -> RipProcess {
+    RipProcess {
+        vrf: overlay.vrf.clone(),
+        version: overlay.version,
+        networks: merge_vec(&base.networks, &overlay.networks, policy),
+        passive_interfaces: merge_set(&base.passive_interfaces, &overlay.passive_interfaces),
+        passive_interface_default: base.passive_interface_default
+            || overlay.passive_interface_default,
+        active_interfaces: merge_set(&base.active_interfaces, &overlay.active_interfaces),
+        redistribute_connected: base.redistribute_connected || overlay.redistribute_connected,
+        redistribute_static: base.redistribute_static || overlay.redistribute_static,
+        admin_distance: overlay.admin_distance,
+        default_metric: overlay.default_metric.or(base.default_metric),
+    }
+}
+
+fn merge_vrf_multicast(
+    base: &VrfMulticastConfig,
+    overlay: &VrfMulticastConfig,
+    policy: ListMergePolicy,
+) -> VrfMulticastConfig {
+    let mut rp_config = base.rp_config.clone();
+    if !overlay.rp_config.is_empty() {
+        rp_config.static_rps = merge_vec(
+            &base.rp_config.static_rps,
+            &overlay.rp_config.static_rps,
+            policy,
+        );
+        rp_config.bsr_candidate = overlay
+            .rp_config
+            .bsr_candidate
+            .clone()
+            .or_else(|| base.rp_config.bsr_candidate.clone());
+        rp_config.rp_candidates = merge_vec(
+            &base.rp_config.rp_candidates,
+            &overlay.rp_config.rp_candidates,
+            policy,
+        );
+        rp_config.auto_rp_candidates = merge_vec(
+            &base.rp_config.auto_rp_candidates,
+            &overlay.rp_config.auto_rp_candidates,
+            policy,
+        );
+        rp_config.auto_rp_mapping_agent = overlay
+            .rp_config
+            .auto_rp_mapping_agent
+            .clone()
+            .or_else(|| base.rp_config.auto_rp_mapping_agent.clone());
+        rp_config.auto_rp_listener =
+            base.rp_config.auto_rp_listener || overlay.rp_config.auto_rp_listener;
+        rp_config.embedded_rp_v6 =
+            base.rp_config.embedded_rp_v6 || overlay.rp_config.embedded_rp_v6;
+        let mut anycast = base.rp_config.anycast_rp_peers.clone();
+        for (rp_ip, peers) in &overlay.rp_config.anycast_rp_peers {
+            anycast
+                .entry(*rp_ip)
+                .or_default()
+                .extend(peers.iter().copied());
+        }
+        rp_config.anycast_rp_peers = anycast;
+    }
+    VrfMulticastConfig {
+        enabled: base.enabled || overlay.enabled,
+        ipv6_enabled: base.ipv6_enabled || overlay.ipv6_enabled,
+        rpf_lookup_mode: overlay.rpf_lookup_mode,
+        multipath_mode: overlay.multipath_mode,
+        spt_switchover: overlay.spt_switchover.clone(),
+        ssm_enabled: base.ssm_enabled || overlay.ssm_enabled,
+        ssm_ranges_v4: merge_vec(&base.ssm_ranges_v4, &overlay.ssm_ranges_v4, policy),
+        ssm_ranges_v6: merge_vec(&base.ssm_ranges_v6, &overlay.ssm_ranges_v6, policy),
+        ssm_policy_acl: overlay
+            .ssm_policy_acl
+            .clone()
+            .or_else(|| base.ssm_policy_acl.clone()),
+        static_mroutes: merge_vec(&base.static_mroutes, &overlay.static_mroutes, policy),
+        rp_config,
+        msdp: overlay.msdp.clone().or_else(|| base.msdp.clone()),
+        mvpn: overlay.mvpn.clone().or_else(|| base.mvpn.clone()),
+        active_sources: merge_vec(&base.active_sources, &overlay.active_sources, policy),
+    }
+}
+
+fn merge_multicast(
+    base: &MulticastConfig,
+    overlay: &MulticastConfig,
+    policy: ListMergePolicy,
+) -> MulticastConfig {
+    let mut vrfs = base.vrfs.clone();
+    for (name, ov) in &overlay.vrfs {
+        let merged = vrfs
+            .get(name)
+            .map_or_else(|| ov.clone(), |bv| merge_vrf_multicast(bv, ov, policy));
+        vrfs.insert(name.clone(), merged);
+    }
+    let mbgp = match (&base.mbgp, &overlay.mbgp) {
+        (None, None) => None,
+        (Some(b), None) => Some(b.clone()),
+        (None, Some(o)) => Some(o.clone()),
+        (Some(b), Some(o)) => Some(MbgpConfig {
+            networks_v4: merge_vec(&b.networks_v4, &o.networks_v4, policy),
+            networks_v6: merge_vec(&b.networks_v6, &o.networks_v6, policy),
+            neighbors: merge_keyed_vec(
+                &b.neighbors,
+                &o.neighbors,
+                policy,
+                |a, b| a.peer_ip == b.peer_ip,
+                |_, o| o.clone(),
+            ),
+        }),
+    };
+    let mvpn_bgp = match (&base.mvpn_bgp, &overlay.mvpn_bgp) {
+        (None, None) => None,
+        (Some(b), None) => Some(b.clone()),
+        (None, Some(o)) => Some(o.clone()),
+        (Some(b), Some(o)) => Some(MvpnBgpConfig {
+            neighbors: merge_keyed_vec(
+                &b.neighbors,
+                &o.neighbors,
+                policy,
+                |a, b| a.peer_ip == b.peer_ip,
+                |_, o| o.clone(),
+            ),
+            retain_route_target_all: b.retain_route_target_all || o.retain_route_target_all,
+        }),
+    };
+    let mpls = match (&base.mpls, &overlay.mpls) {
+        (None, None) => None,
+        (Some(b), None) => Some(b.clone()),
+        (None, Some(o)) => Some(o.clone()),
+        (Some(b), Some(o)) => Some(MplsMulticastConfig {
+            mldp_enabled: b.mldp_enabled || o.mldp_enabled,
+            mldp_in_band: b.mldp_in_band || o.mldp_in_band,
+            mldp_recursive_fec: b.mldp_recursive_fec || o.mldp_recursive_fec,
+            mldp_mofrr: b.mldp_mofrr || o.mldp_mofrr,
+            rsvp_p2mp_tunnels: merge_vec(&b.rsvp_p2mp_tunnels, &o.rsvp_p2mp_tunnels, policy),
+            sr_p2mp_policies: merge_vec(&b.sr_p2mp_policies, &o.sr_p2mp_policies, policy),
+            bier_domains: merge_map_replace(&b.bier_domains, &o.bier_domains),
+        }),
+    };
+    let evpn = match (&base.evpn, &overlay.evpn) {
+        (None, None) => None,
+        (Some(b), None) => Some(b.clone()),
+        (None, Some(o)) => Some(o.clone()),
+        (Some(b), Some(o)) => Some(EvpnMulticastConfig {
+            igmp_snooping_proxy: b.igmp_snooping_proxy || o.igmp_snooping_proxy,
+            mld_snooping_proxy: b.mld_snooping_proxy || o.mld_snooping_proxy,
+            smet_enabled: b.smet_enabled || o.smet_enabled,
+            oism_enabled: b.oism_enabled || o.oism_enabled,
+            sbd_vni: o.sbd_vni.or(b.sbd_vni),
+            underlay_tunnel: o
+                .underlay_tunnel
+                .clone()
+                .or_else(|| b.underlay_tunnel.clone()),
+        }),
+    };
+    MulticastConfig {
+        vrfs,
+        interfaces: merge_map_replace(&base.interfaces, &overlay.interfaces),
+        igmp_snooping_vlans: merge_map_replace(
+            &base.igmp_snooping_vlans,
+            &overlay.igmp_snooping_vlans,
+        ),
+        mbgp,
+        mvpn_bgp,
+        mpls,
+        evpn,
+    }
+}
+
 fn merge_iface_protocols(
     base: &InterfaceProtocols,
     overlay: &InterfaceProtocols,
@@ -214,7 +775,13 @@ fn merge_iface_protocols(
         ospfv3: overlay.ospfv3.clone().or_else(|| base.ospfv3.clone()),
         mpls: overlay.mpls.clone().or_else(|| base.mpls.clone()),
         bfd: overlay.bfd.clone().or_else(|| base.bfd.clone()),
-        fhrp_groups: merge_vec(&base.fhrp_groups, &overlay.fhrp_groups, policy),
+        fhrp_groups: merge_keyed_vec(
+            &base.fhrp_groups,
+            &overlay.fhrp_groups,
+            policy,
+            |a, b| a.protocol == b.protocol && a.group_id == b.group_id,
+            merge_fhrp_group,
+        ),
         stp: overlay.stp.or(base.stp),
         nac_policy: overlay
             .nac_policy
@@ -222,7 +789,11 @@ fn merge_iface_protocols(
             .or_else(|| base.nac_policy.clone()),
         evpn_esi: overlay.evpn_esi.clone().or_else(|| base.evpn_esi.clone()),
         snmp_trap_link_status: overlay.snmp_trap_link_status.or(base.snmp_trap_link_status),
-        services: overlay.services.clone().or_else(|| base.services.clone()),
+        services: merge_opt_box(
+            base.services.as_deref(),
+            overlay.services.as_deref(),
+            |b, o| merge_interface_services(b, o, policy),
+        ),
     }
 }
 
@@ -241,7 +812,7 @@ fn merge_interface(
             .description
             .clone()
             .or_else(|| base.description.clone()),
-        enabled: overlay.enabled,
+        enabled: overlay.enabled.or(base.enabled),
         mtu: overlay.mtu.or(base.mtu),
         bandwidth_kbps: overlay.bandwidth_kbps.or(base.bandwidth_kbps),
         bundle_id: overlay.bundle_id.clone().or_else(|| base.bundle_id.clone()),
@@ -276,15 +847,55 @@ fn merge_routing(
     }
     RoutingConfig {
         static_routes: merge_vec(&base.static_routes, &overlay.static_routes, policy),
-        bgp_processes: merge_vec(&base.bgp_processes, &overlay.bgp_processes, policy),
-        ospf_processes: merge_vec(&base.ospf_processes, &overlay.ospf_processes, policy),
-        ospfv3_processes: merge_vec(&base.ospfv3_processes, &overlay.ospfv3_processes, policy),
-        isis_processes: merge_vec(&base.isis_processes, &overlay.isis_processes, policy),
-        eigrp_processes: merge_vec(&base.eigrp_processes, &overlay.eigrp_processes, policy),
-        rip_processes: merge_vec(&base.rip_processes, &overlay.rip_processes, policy),
+        bgp_processes: merge_keyed_vec(
+            &base.bgp_processes,
+            &overlay.bgp_processes,
+            policy,
+            |a, b| a.vrf == b.vrf && a.local_as == b.local_as,
+            |b, o| merge_bgp_process(b, o, policy),
+        ),
+        ospf_processes: merge_keyed_vec(
+            &base.ospf_processes,
+            &overlay.ospf_processes,
+            policy,
+            |a, b| a.vrf == b.vrf && a.process_id == b.process_id,
+            |b, o| merge_ospf_process(b, o, policy),
+        ),
+        ospfv3_processes: merge_keyed_vec(
+            &base.ospfv3_processes,
+            &overlay.ospfv3_processes,
+            policy,
+            |a, b| a.vrf == b.vrf && a.process_id == b.process_id,
+            |b, o| merge_ospfv3_process(b, o, policy),
+        ),
+        isis_processes: merge_keyed_vec(
+            &base.isis_processes,
+            &overlay.isis_processes,
+            policy,
+            |a, b| a.vrf == b.vrf && a.tag == b.tag,
+            |b, o| merge_isis_process(b, o, policy),
+        ),
+        eigrp_processes: merge_keyed_vec(
+            &base.eigrp_processes,
+            &overlay.eigrp_processes,
+            policy,
+            |a, b| a.vrf == b.vrf && a.asn == b.asn,
+            |b, o| merge_eigrp_process(b, o, policy),
+        ),
+        rip_processes: merge_keyed_vec(
+            &base.rip_processes,
+            &overlay.rip_processes,
+            policy,
+            |a, b| a.vrf == b.vrf,
+            |b, o| merge_rip_process(b, o, policy),
+        ),
         bfd_profiles: merge_map_replace(&base.bfd_profiles, &overlay.bfd_profiles),
         track_objects: merge_map_replace(&base.track_objects, &overlay.track_objects),
-        multicast: overlay.multicast.clone().or_else(|| base.multicast.clone()),
+        multicast: merge_opt_box(
+            base.multicast.as_deref(),
+            overlay.multicast.as_deref(),
+            |b, o| merge_multicast(b, o, policy),
+        ),
     }
 }
 
@@ -309,8 +920,15 @@ fn merge_switching(
     overlay: &SwitchingConfig,
     policy: ListMergePolicy,
 ) -> SwitchingConfig {
+    let mut vlans = base.vlans.clone();
+    for (&vid, ov) in &overlay.vlans {
+        let merged = vlans
+            .get(&vid)
+            .map_or_else(|| ov.clone(), |bv| merge_vlan(bv, ov));
+        vlans.insert(vid, merged);
+    }
     SwitchingConfig {
-        vlans: merge_map_replace(&base.vlans, &overlay.vlans),
+        vlans,
         stp: overlay.stp.clone().or_else(|| base.stp.clone()),
         mlag: overlay.mlag.clone().or_else(|| base.mlag.clone()),
         transparent_bridges: merge_vec(
@@ -663,16 +1281,6 @@ impl NeutralConfig {
                 self.dormant_structures.as_deref(),
                 overlay.dormant_structures.as_deref(),
                 merge_set,
-            ),
-            defined_structures: merge_opt_box(
-                self.defined_structures.as_deref(),
-                overlay.defined_structures.as_deref(),
-                merge_set,
-            ),
-            structure_references: merge_opt_box(
-                self.structure_references.as_deref(),
-                overlay.structure_references.as_deref(),
-                |b, o| merge_vec(b, o, lp),
             ),
         }
     }

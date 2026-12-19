@@ -17,7 +17,7 @@ use crate::layer3::Layer3Topology;
 use crate::nfv_sdwan::{SdWanOverlayEdge, synthesize_sdwan_overlay_edges};
 use crate::stp::StpTopology;
 use hier_config_core::Platform;
-use hier_config_ir::schema::VtpMode;
+use hier_config_ir::VtpMode;
 use hier_config_ir::{
     AclStore, BgpOrigin, CanonicalIpv4Acl, CanonicalIpv6Acl, DEFAULT_VRF, IpAccessList, IpPrefix,
     IpProtocol, Ipv4Prefix, Ipv6AccessList, Ipv6Prefix, NeutralConfig, NeutralDeviceConfig,
@@ -1099,13 +1099,13 @@ impl NetworkSnapshot {
     ) -> Option<NodeInterface> {
         if let Some((iface_name, iface)) = self.resolve_interface(endpoint) {
             return iface
-                .enabled
+                .is_enabled()
                 .then(|| NodeInterface::new(endpoint.node.clone(), iface_name.to_string()));
         }
         if let Some(device) = self.devices().get(&endpoint.node) {
             let target = canonicalize_interface_name(&endpoint.interface);
             for iface in device.neutral.interfaces.values() {
-                if !iface.enabled {
+                if !iface.is_enabled() {
                     continue;
                 }
                 if let Some((parent, _unit)) = iface.name.rsplit_once('.')
@@ -1184,13 +1184,13 @@ impl NetworkSnapshot {
                 .neutral
                 .vlans()
                 .and_then(|vs| vs.get(&vlan_id))
-                .is_some_and(|vlan| vlan.active);
+                .is_some_and(hier_config_ir::NeutralVlan::is_active);
         }
         device
             .neutral
             .vlans()
             .and_then(|vs| vs.get(&vlan_id))
-            .is_none_or(|vlan| vlan.active)
+            .is_none_or(hier_config_ir::NeutralVlan::is_active)
     }
 
     /// Returns `true` if `vlan_id` is explicitly declared with `active = false`.
@@ -1198,7 +1198,7 @@ impl NetworkSnapshot {
         self.devices()
             .get(device_name)
             .and_then(|device| device.neutral.vlans().and_then(|vs| vs.get(&vlan_id)))
-            .is_some_and(|vlan| !vlan.active)
+            .is_some_and(|vlan| !vlan.is_active())
     }
 
     /// Returns the effective switchport mode and VLAN settings for `endpoint`,
@@ -1295,7 +1295,7 @@ impl NetworkSnapshot {
                 && d.neutral
                     .interfaces
                     .values()
-                    .any(|i| i.enabled && i.tunnel.is_some())
+                    .any(|i| i.is_enabled() && i.tunnel.is_some())
             {
                 has_tunnels = true;
             }
@@ -1511,7 +1511,7 @@ fn compute_coverage_pct(modeled_lines: usize, total_lines: usize, residual_lines
 
 fn estimate_interface_lines(iface: &NeutralInterface) -> usize {
     1 + usize::from(iface.description.is_some())
-        + usize::from(!iface.enabled)
+        + usize::from(!iface.is_enabled())
         + usize::from(iface.vrf().is_some())
         + usize::from(iface.mtu.is_some())
         + iface.ipv4_addresses().len()
@@ -1701,9 +1701,6 @@ fn merge_hydrated_model(target: &mut NeutralConfig, promoted: NeutralConfig) {
         merge_map(&mut t_svc.lb_pools, p_svc.lb_pools);
         merge_map(&mut t_svc.virtual_servers, p_svc.virtual_servers);
         merge_map(&mut t_svc.nac_user_roles, p_svc.nac_user_roles);
-    }
-    if let Some(p_defs) = promoted.defined_structures {
-        target.defined_structures_mut().extend(*p_defs);
     }
 }
 

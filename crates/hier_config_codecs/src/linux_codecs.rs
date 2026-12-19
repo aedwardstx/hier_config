@@ -13,9 +13,8 @@ use hier_config_ir::{
     AclAction, AclLine, DEFAULT_VRF, DeviceConfig, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix,
     Ipv6AccessList, Ipv6AclLine, Ipv6Prefix, LinuxMangleRule, LinuxPolicyRule, LinuxRuleAction,
     NatDirection, NatKind, NatRule, NetworkObjectGroup, NeutralConfig, NeutralInterface,
-    NeutralVrf, PlatformExtensionData, PortRange, StaticRoute, StaticRouteNextHop, StructureId,
-    StructureKind, StructureRef, TcAction, TcClass, TcDirection, TcFilter, TcMatch, TcQdisc,
-    TcQdiscKind, TcpFlags, VendorExtension,
+    NeutralVrf, PlatformExtensionData, PortRange, StaticRoute, StaticRouteNextHop, TcAction,
+    TcClass, TcDirection, TcFilter, TcMatch, TcQdisc, TcQdiscKind, TcpFlags, VendorExtension,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -461,7 +460,7 @@ fn emit_interfaces(out: &mut String, model: &NeutralConfig) {
         for addr in iface.ipv6_addresses() {
             let _ = writeln!(out, "ip addr add {addr} dev {}", iface.name);
         }
-        if !iface.enabled {
+        if !iface.is_enabled() {
             let _ = writeln!(out, "ip link set dev {} down", iface.name);
         }
     }
@@ -975,7 +974,7 @@ fn parse_ip_link(tokens: &[&str], netns: Option<&str>, model: &mut NeutralConfig
             .entry(iface_name.to_string())
             .or_insert_with(|| NeutralInterface::new(iface_name));
         if let Some(en) = enabled {
-            iface.enabled = en;
+            iface.enabled = Some(en);
         }
         if let Some(v) = vrf {
             iface.l3_mut().vrf = Some(v);
@@ -1866,9 +1865,6 @@ fn add_port_spec_to_service_group(model: &mut NeutralConfig, name: &str, spec: &
     let Some(pr) = parse_port_range(port_s) else {
         return;
     };
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::ServiceObjectGroup, name));
     let arc = model
         .security_mut()
         .service_object_groups
@@ -1888,9 +1884,6 @@ fn add_port_spec_to_service_group(model: &mut NeutralConfig, name: &str, spec: &
 }
 
 fn ensure_network_object_group(model: &mut NeutralConfig, name: &str) {
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::NetworkObjectGroup, name));
     model
         .security_mut()
         .network_object_groups
@@ -3110,6 +3103,8 @@ fn ensure_vrf(model: &mut NeutralConfig, name: &str) {
                 export_route_targets: BTreeSet::new(),
                 max_ecmp_paths: None,
                 leak_policy: None,
+                ipv4_routing: None,
+                ipv6_routing: None,
             });
     }
 }
@@ -3214,27 +3209,10 @@ fn push_firewall_acl_line(
     dst_ports.extend_from_slice(&extra.extra_dst_ports);
 
     if let Some(ref og) = extra.src_object_group {
-        let base_og = og.trim_start_matches('!');
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::NetworkObjectGroup, base_og),
-            context: format!("acl {acl_name} src_object_group"),
-            line_text: None,
-        });
+        let _base_og = og.trim_start_matches('!');
     }
     if let Some(ref og) = extra.dst_object_group {
-        let base_og = og.trim_start_matches('!');
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::NetworkObjectGroup, base_og),
-            context: format!("acl {acl_name} dst_object_group"),
-            line_text: None,
-        });
-    }
-    if let Some(ref sog) = extra.service_object_group {
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::ServiceObjectGroup, sog),
-            context: format!("acl {acl_name} service_object_group"),
-            line_text: None,
-        });
+        let _base_og = og.trim_start_matches('!');
     }
 
     let acl = model
@@ -3296,27 +3274,10 @@ fn push_firewall_ipv6_acl_line(
     dst_ports.extend_from_slice(&extra.extra_dst_ports);
 
     if let Some(ref og) = extra.src_object_group {
-        let base_og = og.trim_start_matches('!');
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::NetworkObjectGroup, base_og),
-            context: format!("acl6 {acl_name} src_object_group"),
-            line_text: None,
-        });
+        let _base_og = og.trim_start_matches('!');
     }
     if let Some(ref og) = extra.dst_object_group {
-        let base_og = og.trim_start_matches('!');
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::NetworkObjectGroup, base_og),
-            context: format!("acl6 {acl_name} dst_object_group"),
-            line_text: None,
-        });
-    }
-    if let Some(ref sog) = extra.service_object_group {
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::ServiceObjectGroup, sog),
-            context: format!("acl6 {acl_name} service_object_group"),
-            line_text: None,
-        });
+        let _base_og = og.trim_start_matches('!');
     }
 
     let acl = model

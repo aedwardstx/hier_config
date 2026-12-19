@@ -120,7 +120,7 @@ fn build_r1() -> NeutralConfig {
     r1.interfaces.insert("Gi0/3".to_string(), blue_if);
 
     let mut shut_if = make_iface("Gi0/8", &["10.8.8.1/24"], &[]);
-    shut_if.enabled = false;
+    shut_if.enabled = Some(false);
     r1.interfaces.insert("Gi0/8".to_string(), shut_if);
 
     let mut sw_if = make_iface("Gi0/7", &["10.7.7.1/24"], &[]);

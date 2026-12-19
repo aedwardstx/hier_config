@@ -2674,7 +2674,7 @@ impl LoopbackMultipathConsistencyQuestion {
                 continue;
             }
             for iface in device.neutral.interfaces.values() {
-                if !iface.enabled || !is_loopback_interface_name(&iface.name) {
+                if !iface.is_enabled() || !is_loopback_interface_name(&iface.name) {
                     continue;
                 }
                 for addr in iface.ipv4_addresses() {
@@ -2771,7 +2771,7 @@ impl SubnetMultipathConsistencyQuestion {
                 continue;
             }
             for iface in device.neutral.interfaces.values() {
-                if !iface.enabled || is_loopback_interface_name(&iface.name) {
+                if !iface.is_enabled() || is_loopback_interface_name(&iface.name) {
                     continue;
                 }
                 for addr in iface.ipv4_addresses() {

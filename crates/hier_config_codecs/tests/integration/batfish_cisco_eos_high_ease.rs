@@ -12,7 +12,11 @@ use hier_config_ir::{
 
 fn lower_raw(platform: Platform, raw: &str) -> hier_config_ir::NeutralDeviceConfig {
     let tree = Tree::from_str(platform, raw).expect("parse vendor config");
-    lower_tree(&tree).expect("lower vendor config")
+    hier_config_codecs::lower_tree_with_opts(
+        &tree,
+        hier_config_ir::LoweringOptions::full().with_retain_provenance(true),
+    )
+    .expect("lower vendor config")
 }
 
 // ---------------------------------------------------------------------------
@@ -36,29 +40,29 @@ interface Ethernet4
 ";
     let ir = lower_raw(Platform::AristaEos, cfg);
     assert!(
-        ir.neutral.interfaces["Ethernet1"].enabled,
+        ir.neutral.interfaces["Ethernet1"].is_enabled(),
         "EOS interface without shutdown must default to enabled = true"
     );
     assert!(
-        ir.neutral.interfaces["Ethernet2"].enabled,
+        ir.neutral.interfaces["Ethernet2"].is_enabled(),
         "bare EOS interface must default to enabled = true"
     );
     assert!(
-        !ir.neutral.interfaces["Ethernet3"].enabled,
+        !ir.neutral.interfaces["Ethernet3"].is_enabled(),
         "EOS interface with explicit shutdown must have enabled = false"
     );
-    assert!(ir.neutral.interfaces["Ethernet4"].enabled);
+    assert!(ir.neutral.interfaces["Ethernet4"].is_enabled());
 
     // Round-trip preserves enabled state.
     let rendered = render_tree(&ir, Platform::AristaEos, RenderMode::Strict).expect("render");
     let ir2 = lower_tree(&rendered.tree).expect("re-lower");
     assert_eq!(
-        ir.neutral.interfaces["Ethernet1"].enabled,
-        ir2.neutral.interfaces["Ethernet1"].enabled
+        ir.neutral.interfaces["Ethernet1"].is_enabled(),
+        ir2.neutral.interfaces["Ethernet1"].is_enabled()
     );
     assert_eq!(
-        ir.neutral.interfaces["Ethernet3"].enabled,
-        ir2.neutral.interfaces["Ethernet3"].enabled
+        ir.neutral.interfaces["Ethernet3"].is_enabled(),
+        ir2.neutral.interfaces["Ethernet3"].is_enabled()
     );
 }
 
@@ -222,11 +226,10 @@ router isis CORE
  fast-reroute per-prefix level-2 route-map RM_FRR
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
-    let referenced_rms: Vec<&str> = ir
-        .neutral
-        .structure_references
+    let graph = hier_config_ir::StructureGraph::from_device(&ir);
+    let referenced_rms: Vec<&str> = graph
+        .references
         .iter()
-        .flat_map(|v| v.iter())
         .filter(|r| r.target.kind == StructureKind::RoutePolicy)
         .map(|r| r.target.name.as_str())
         .collect();
@@ -271,10 +274,9 @@ ip nat inside source route-map NAT_RM pool PUB_POOL vrf CUST reversible
     assert_eq!(r1.vrf.as_deref(), Some("CUST"));
 
     assert!(
-        ir.neutral
-            .structure_references
+        hier_config_ir::StructureGraph::from_model(&ir.neutral)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
             .any(|r| { r.target == StructureId::new(StructureKind::RoutePolicy, "NAT_RM") }),
         "NAT route-map reference must be recorded"
     );
@@ -574,30 +576,19 @@ access-list vpn_in extended permit object ip any4 any4
             "built-in ASA service object '{builtin}' must be pre-populated"
         );
         assert!(
-            model
-                .defined_structures
-                .as_deref()
-                .is_some_and(|s| s.contains(&StructureId::new(
+            hier_config_ir::StructureGraph::from_model(&model)
+                .defined
+                .contains(&StructureId::new(
                     StructureKind::ServiceObjectGroup,
                     builtin
-                ))),
+                )),
             "built-in ASA service object '{builtin}' must be in defined_structures"
         );
     }
 
     // Zero undefined references for built-in service objects.
-    let undefined: Vec<&StructureId> = model
-        .structure_references
-        .iter()
-        .flat_map(|v| v.iter())
-        .map(|r| &r.target)
-        .filter(|t| {
-            !model
-                .defined_structures
-                .as_deref()
-                .is_some_and(|s| s.contains(t))
-        })
-        .collect();
+    let graph = hier_config_ir::StructureGraph::from_model(&model);
+    let undefined = graph.undefined_references();
     assert!(
         undefined.is_empty(),
         "built-in service object references must not be flagged undefined: {undefined:?}"

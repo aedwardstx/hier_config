@@ -1825,7 +1825,7 @@ fn run_ospf_status_case(
         }
         for ospf in &dev.neutral.routing.ospf_processes {
             for (iface_name, iface) in &dev.neutral.interfaces {
-                if !iface.enabled {
+                if !iface.is_enabled() {
                     continue;
                 }
                 if !matches_batfish_pattern_list(&iface_patterns, iface_name) {
@@ -2855,7 +2855,7 @@ fn resolve_start_locations(raw: &str, snapshot: &NetworkSnapshot) -> Vec<StartLo
                 .interfaces
                 .values()
                 .filter(|iface| {
-                    iface.enabled
+                    iface.is_enabled()
                         && (!iface.ipv4_addresses().is_empty()
                             || !iface.ipv6_addresses().is_empty())
                         && !iface.name.to_ascii_lowercase().starts_with("loopback")
@@ -2892,7 +2892,7 @@ fn resolve_ip_specifier(raw: &str, snapshot: &NetworkSnapshot) -> Result<IpAddr,
             return Ok(IpAddr::V4(v4.addr()));
         }
         for iface in dev.neutral.interfaces.values() {
-            if iface.enabled
+            if iface.is_enabled()
                 && let Some(v4) = iface.ipv4_addresses().first()
             {
                 return Ok(IpAddr::V4(v4.addr()));
@@ -2970,7 +2970,7 @@ fn infer_src_ip(start: Option<&StartLocation>, snapshot: &NetworkSnapshot) -> Ip
                     .neutral
                     .interfaces
                     .values()
-                    .find(|i| i.enabled)
+                    .find(|i| i.is_enabled())
                     .and_then(|i| i.ipv4_addresses().first())
             {
                 return IpAddr::V4(v4.addr());

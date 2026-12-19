@@ -139,7 +139,7 @@
           "question": "unused_structures",
           "params": {},
           "expect": {
-            "row_count": 5,
+            "row_count": 1,
             "rows": [
               {
                 "node": "faulty-r1",

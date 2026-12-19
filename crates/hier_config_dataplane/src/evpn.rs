@@ -257,7 +257,7 @@ fn resolve_pe_transport_ip(model: &NeutralConfig) -> Option<IpAddr> {
         }
         if let Some(src_if) = &eff.update_source
             && let Some(iface) = model.interfaces.get(src_if)
-            && iface.enabled
+            && iface.is_enabled()
             && let Some(pfx) = iface.ipv4_addresses().first()
         {
             return Some(IpAddr::V4(pfx.addr()));
@@ -265,7 +265,7 @@ fn resolve_pe_transport_ip(model: &NeutralConfig) -> Option<IpAddr> {
     }
     for cand in ["Loopback0", "lo0.0", "lo0", "system"] {
         if let Some(iface) = model.interfaces.get(cand)
-            && iface.enabled
+            && iface.is_enabled()
             && iface.vrf().unwrap_or(DEFAULT_VRF) == DEFAULT_VRF
             && let Some(pfx) = iface.ipv4_addresses().first()
         {
@@ -1593,7 +1593,7 @@ pub fn elect_evpn_esi_designated_forwarders(
                 IpAddr::V4(p.addr())
             });
         for iface in model.interfaces.values() {
-            if !iface.enabled {
+            if !iface.is_enabled() {
                 continue;
             }
             let Some(esi_cfg) = &iface.evpn_esi() else {

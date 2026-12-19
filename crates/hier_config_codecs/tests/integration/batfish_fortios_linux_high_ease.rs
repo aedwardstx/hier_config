@@ -173,7 +173,7 @@ end
     // Lines AFTER `config ipv6 ... end` must not be dropped
     assert_eq!(port1.description.as_deref(), Some("dual-stack-uplink"));
     assert_eq!(port1.mtu, Some(1500));
-    assert!(port1.enabled);
+    assert!(port1.is_enabled());
 
     // Subsequent interface after `port1` must also be parsed intact
     let port2 = lowered.neutral.interfaces.get("port2").expect("port2");
@@ -184,7 +184,7 @@ end
     // Default unset `::/0` is not added as a configured address
     assert_eq!(port2.ipv6_addresses().len(), 0);
     assert_eq!(port2.description.as_deref(), Some("ipv4-only-lan"));
-    assert!(!port2.enabled);
+    assert!(!port2.is_enabled());
 
     // Roundtrip render preserves IPv6 addresses
     let rendered =

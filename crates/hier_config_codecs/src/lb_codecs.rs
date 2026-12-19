@@ -6,7 +6,7 @@ use hier_config_ir::{
     AclAction, AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpNeighbor, BgpProcess,
     DEFAULT_VRF, IpPrefix, Ipv4Prefix, LbAlgorithm, LoadBalancerPool, NatDirection, NatKind,
     NatPool, NatRule, NeutralConfig, NeutralInterface, PoolMember, SnatMode, StructureId,
-    StructureKind, StructureRef, VirtualServer,
+    StructureKind, VirtualServer,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -149,9 +149,6 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
                             prefix_len: 32,
                         },
                     );
-                    model
-                        .defined_structures_mut()
-                        .insert(StructureId::new(StructureKind::NatPool, &name));
                 }
                 snatpools.insert(name, members);
             }
@@ -166,10 +163,6 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
             let mut parts = header.split_whitespace();
             if let (Some(kind), Some(raw_name)) = (parts.next(), parts.next()) {
                 let mon_name = strip_f5_partition(raw_name).to_string();
-                model.defined_structures_mut().insert(StructureId::new(
-                    StructureKind::ServiceObjectGroup,
-                    format!("f5-monitor:{mon_name}"),
-                ));
                 monitors.insert(mon_name, kind.to_ascii_lowercase());
             }
             let (_block, next_idx) = if trimmed.contains('{') {
@@ -183,12 +176,7 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
             let mut parts = header.split_whitespace();
             if let (Some(_kind), Some(raw_name)) = (parts.next(), parts.next()) {
                 let prof_name = strip_f5_partition(raw_name);
-                if !prof_name.is_empty() {
-                    model.defined_structures_mut().insert(StructureId::new(
-                        StructureKind::ServiceObjectGroup,
-                        format!("f5-profile:{prof_name}"),
-                    ));
-                }
+                if !prof_name.is_empty() {}
             }
             let (_block, next_idx) = if trimmed.contains('{') {
                 collect_brace_block(&lines, idx)
@@ -201,12 +189,7 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
             let mut parts = header.split_whitespace();
             if let (Some(_kind), Some(raw_name)) = (parts.next(), parts.next()) {
                 let pers_name = strip_f5_partition(raw_name);
-                if !pers_name.is_empty() {
-                    model.defined_structures_mut().insert(StructureId::new(
-                        StructureKind::ServiceObjectGroup,
-                        format!("f5-persistence:{pers_name}"),
-                    ));
-                }
+                if !pers_name.is_empty() {}
             }
             let (_block, next_idx) = if trimmed.contains('{') {
                 collect_brace_block(&lines, idx)
@@ -236,22 +219,12 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
             let (block, next_idx) = collect_brace_block(&lines, idx);
             let pool = parse_f5_pool_block(&name, &block, &monitors);
             if let Some(mon) = &pool.health_monitor {
-                let mon_id = StructureId::new(
+                let _mon_id = StructureId::new(
                     StructureKind::ServiceObjectGroup,
                     format!("f5-monitor:{mon}"),
                 );
-                if is_f5_builtin_monitor(mon) {
-                    model.defined_structures_mut().insert(mon_id.clone());
-                }
-                model.structure_references_mut().push(StructureRef {
-                    target: mon_id,
-                    context: format!("lb_pool {name} monitor"),
-                    line_text: None,
-                });
+                if is_f5_builtin_monitor(mon) {}
             }
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::LbPool, &name));
             model.services_mut().lb_pools.insert(name, pool);
             idx = next_idx;
         } else {
@@ -272,14 +245,6 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
                 parse_f5_virtual_block(&name, &block, &snatpools, &irule_pools, pools_ref)
             {
                 model.security_mut().nat_rules.extend(nat_rules);
-                model
-                    .defined_structures_mut()
-                    .insert(StructureId::new(StructureKind::VirtualServer, &name));
-                model.structure_references_mut().push(StructureRef {
-                    target: StructureId::new(StructureKind::LbPool, &vs.pool_name),
-                    context: format!("virtual_server {name} pool"),
-                    line_text: None,
-                });
                 model.services_mut().virtual_servers.insert(name, vs);
             }
             idx = next_idx;
@@ -290,9 +255,9 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
 }
 
 fn record_f5_virtual_profile_and_persist_refs(
-    vs_name: &str,
+    _vs_name: &str,
     block: &[&str],
-    model: &mut NeutralConfig,
+    _model: &mut NeutralConfig,
 ) {
     let mut idx = 0;
     while idx < block.len() {
@@ -316,7 +281,7 @@ fn record_f5_virtual_profile_and_persist_refs(
                 let raw_name = line.split_whitespace().next().unwrap_or("");
                 let name = strip_f5_partition(raw_name.trim_end_matches('{').trim());
                 if !name.is_empty() && name != "{" && name != "}" {
-                    let target = StructureId::new(
+                    let _target = StructureId::new(
                         StructureKind::ServiceObjectGroup,
                         format!("f5-{kind}:{name}"),
                     );
@@ -325,14 +290,7 @@ fn record_f5_virtual_profile_and_persist_refs(
                     } else {
                         is_f5_builtin_persistence(name)
                     };
-                    if is_builtin {
-                        model.defined_structures_mut().insert(target.clone());
-                    }
-                    model.structure_references_mut().push(StructureRef {
-                        target,
-                        context: format!("virtual_server {vs_name} {kind}"),
-                        line_text: None,
-                    });
+                    if is_builtin {}
                 }
                 if line.contains('{') && !line.contains('}') {
                     let (_nested, after_nested) = collect_brace_block(&sub_block, sub_idx);
@@ -672,9 +630,9 @@ fn parse_a10_interface(name: &str, children: &[&str], model: &mut NeutralConfig)
                 iface.mtu = Some(mtu);
             }
         } else if line == "enable" {
-            iface.enabled = true;
+            iface.enabled = Some(true);
         } else if line == "disable" {
-            iface.enabled = false;
+            iface.enabled = Some(false);
         }
     }
 }
@@ -720,9 +678,6 @@ fn parse_a10_as_path_acl(rest: &str, model: &mut NeutralConfig) {
         _ => return,
     };
     let regex = toks[2..].join(" ");
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::AsPathAccessList, &name));
     let acl = model
         .policy_mut()
         .as_path_lists
@@ -808,19 +763,9 @@ fn parse_a10_bgp(asn: u32, children: &[&str], model: &mut NeutralConfig) -> bool
                     }
                     Some(["filter-list", fl, "in"]) => {
                         nbr.filter_list_in = Some((*fl).to_string());
-                        model.structure_references_mut().push(StructureRef {
-                            target: StructureId::new(StructureKind::AsPathAccessList, *fl),
-                            context: format!("bgp neighbor {peer_ip} filter-list in"),
-                            line_text: None,
-                        });
                     }
                     Some(["filter-list", fl, "out"]) => {
                         nbr.filter_list_out = Some((*fl).to_string());
-                        model.structure_references_mut().push(StructureRef {
-                            target: StructureId::new(StructureKind::AsPathAccessList, *fl),
-                            context: format!("bgp neighbor {peer_ip} filter-list out"),
-                            line_text: None,
-                        });
                     }
                     Some(["route-map", rm, "in"]) => {
                         nbr.import_policy = Some((*rm).to_string());
@@ -2443,7 +2388,7 @@ router bgp 1
             vec!["10.0.1.1/24".parse::<Ipv4Prefix>().expect("prefix")]
         );
         assert_eq!(eth1.mtu, Some(1500));
-        assert!(eth1.enabled);
+        assert!(eth1.is_enabled());
 
         let vrid1 = model
             .interfaces

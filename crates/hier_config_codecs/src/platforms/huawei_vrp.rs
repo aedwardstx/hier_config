@@ -199,9 +199,6 @@ fn lower_vrp_root_node(
                 .vlans
                 .entry(vid)
                 .or_insert_with(|| NeutralVlan::new(vid));
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::Vlan, vid.to_string()));
         }
         consumed.mark(child_id);
     } else if let Some(rest) = text.strip_prefix("vlan ") {
@@ -275,9 +272,6 @@ fn lower_vrp_vlan_stanza(
     if vid == 0 || vid > 4094 {
         return;
     }
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Vlan, vid.to_string()));
     let vlan = model
         .switching_mut()
         .vlans
@@ -320,9 +314,6 @@ fn lower_vrp_vrf_stanza(
     if name.is_empty() {
         return;
     }
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Vrf, name));
     let vrf = model
         .vrfs
         .entry(name.to_string())
@@ -457,9 +448,6 @@ fn lower_vrp_interface_stanza(
     if name.is_empty() {
         return;
     }
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Interface, name));
     let iface = model
         .interfaces
         .entry(name.to_string())
@@ -490,7 +478,6 @@ fn lower_vrp_interface_stanza(
     if all_consumed {
         consumed.mark(node_id);
     }
-    model.structure_references_mut().extend(refs);
 }
 
 fn lower_vrp_interface_leaf(
@@ -504,11 +491,11 @@ fn lower_vrp_interface_leaf(
         return true;
     }
     if text == "shutdown" {
-        iface.enabled = false;
+        iface.enabled = Some(false);
         return true;
     }
     if text == "undo shutdown" {
-        iface.enabled = true;
+        iface.enabled = Some(true);
         return true;
     }
     if let Some(mtu_s) = text.strip_prefix("mtu ")
@@ -1000,9 +987,6 @@ fn lower_vrp_acl_stanza(
         ["number" | "name", id, ..] | [id] => (*id).to_string(),
         _ => return,
     };
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv4Acl, &name));
     let acl = model
         .security_mut()
         .ipv4_acls
@@ -1899,7 +1883,7 @@ fn emit_vrp_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
                 false,
             )?;
         }
-        if !iface.enabled {
+        if !iface.is_enabled() {
             tree.add_child(node, "shutdown", false, false)?;
         }
     }

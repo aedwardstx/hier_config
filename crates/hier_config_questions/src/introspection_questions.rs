@@ -701,9 +701,6 @@ fn insert_catalog_key_names<V>(
 
 fn collect_all_defined_structures(model: &NeutralConfig) -> BTreeSet<(String, String)> {
     let mut set = BTreeSet::new();
-    for sid in model.defined_structures.as_deref().into_iter().flatten() {
-        set.insert((structure_kind_str(sid.kind).to_string(), sid.name.clone()));
-    }
     for sid in model.dormant_structures.as_deref().into_iter().flatten() {
         set.insert((structure_kind_str(sid.kind).to_string(), sid.name.clone()));
     }
@@ -2195,7 +2192,7 @@ impl IpsecSessionStatusQuestion {
                     continue;
                 };
                 let (remote_node, remote_iface, status, reason) =
-                    evaluate_ipsec_tunnel(node, iface_name, iface.enabled, tunnel, dataplane);
+                    evaluate_ipsec_tunnel(node, iface_name, iface.is_enabled(), tunnel, dataplane);
                 if !matches_filter(&self.status, status) {
                     continue;
                 }
@@ -2267,7 +2264,7 @@ fn evaluate_ipsec_tunnel(
                 continue;
             };
             if rtunnel.source_ip == Some(dst_ip) && rtunnel.destination_ip == Some(src_ip) {
-                if !riface.enabled {
+                if !riface.is_enabled() {
                     return (
                         Some(rnode.clone()),
                         Some(riface_name.clone()),

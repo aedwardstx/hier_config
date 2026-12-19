@@ -109,11 +109,9 @@ router bgp 65001
     assert_eq!(nbr2.filter_list_out.as_deref(), Some("20"));
 
     assert!(
-        lowered
-            .neutral
-            .structure_references
+        hier_config_ir::StructureGraph::from_model(&lowered.neutral)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
             .any(|r| r.target == StructureId::new(StructureKind::AsPathAccessList, "10")),
         "filter-list 10 must record an AsPathAccessList structure reference"
     );

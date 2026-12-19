@@ -202,18 +202,12 @@ fn build_rich_snapshot() -> NetworkSnapshot {
             statements: vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
         },
     );
-    r1.defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv4Acl, "EDGE_IN"));
-    r1.structure_references_mut().push(StructureRef {
-        target: StructureId::new(StructureKind::Ipv4Acl, "EDGE_IN"),
-        context: "interface GigabitEthernet0/0 ingress_ipv4_acl".to_string(),
-        line_text: Some("ip access-group EDGE_IN in".to_string()),
-    });
-    r1.structure_references_mut().push(StructureRef {
-        target: StructureId::new(StructureKind::Ipv4Acl, "MISSING_ACL"),
-        context: "interface GigabitEthernet0/1 ingress_ipv4_acl".to_string(),
-        line_text: Some("ip access-group MISSING_ACL in".to_string()),
-    });
+    if let Some(gi0) = r1.interfaces.get_mut("GigabitEthernet0/0") {
+        gi0.security_mut().ingress_ipv4_acl = Some("EDGE_IN".to_string());
+    }
+    if let Some(gi1) = r1.interfaces.get_mut("GigabitEthernet0/1") {
+        gi1.security_mut().ingress_ipv4_acl = Some("MISSING_ACL".to_string());
+    }
 
     // BGP on r1
     let mut bgp1 = BgpProcess::new(65001);
@@ -354,7 +348,7 @@ fn build_rich_snapshot() -> NetworkSnapshot {
 
     let mut r2_eth1 = NeutralInterface::new("Ethernet1");
     r2_eth1.mtu = Some(1400);
-    r2_eth1.enabled = false;
+    r2_eth1.enabled = Some(false);
     r2_eth1.l3_mut().ipv4_addresses.push(v4(203, 0, 113, 2, 30));
     r2.interfaces.insert("Ethernet1".to_string(), r2_eth1);
 
@@ -1483,7 +1477,7 @@ fn ipsec_session_status_shutdown_and_non_ipsec_remote() {
     a.interfaces.insert("Tunnel0".to_string(), t_missing);
 
     let mut t_down = NeutralInterface::new("Tunnel1");
-    t_down.enabled = false;
+    t_down.enabled = Some(false);
     t_down.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
         destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11))),
@@ -1515,7 +1509,7 @@ fn ipsec_session_status_shutdown_and_non_ipsec_remote() {
 
     let mut b = NeutralConfig::new();
     let mut b_down = NeutralInterface::new("Tunnel2");
-    b_down.enabled = false;
+    b_down.enabled = Some(false);
     b_down.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 13))),
         destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12))),

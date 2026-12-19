@@ -71,20 +71,6 @@ pub const NEUTRAL_CONFIG_SCHEMA_V1: &str = r##"{
       "items": {
         "$ref": "#/$defs/StructureId"
       }
-    },
-    "defined_structures": {
-      "type": "array",
-      "description": "Optional explicit structure definitions (superseded by derived StructureGraph).",
-      "items": {
-        "$ref": "#/$defs/StructureId"
-      }
-    },
-    "structure_references": {
-      "type": "array",
-      "description": "Optional explicit structure references (superseded by derived StructureGraph).",
-      "items": {
-        "$ref": "#/$defs/StructureRef"
-      }
     }
   },
   "$defs": {

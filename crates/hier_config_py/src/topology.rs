@@ -147,11 +147,8 @@ fn parse_and_lower_single(
         hier_config_ir::lower_tree_with_codec_opts(&tree, codec, lower_opts)
             .map_err(|err| err.to_string())
     } else {
-        let mut device =
-            hier_config_ir::lower_tree_model_only_with_codec_opts(tree, codec, lower_opts)
-                .map_err(|err| err.to_string())?;
-        device.neutral.strip_structure_ref_line_text();
-        Ok(device)
+        hier_config_ir::lower_tree_model_only_with_codec_opts(tree, codec, lower_opts)
+            .map_err(|err| err.to_string())
     }
 }
 

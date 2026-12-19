@@ -173,13 +173,13 @@ fn openconfig_system_interfaces_vlans_and_switchport() {
 
     assert_eq!(model.vlans().map_or(0, BTreeMap::len), 3);
     assert_eq!(model.vlans().unwrap()[&10].name.as_deref(), Some("USERS"));
-    assert!(model.vlans().unwrap()[&10].active);
-    assert!(!model.vlans().unwrap()[&99].active);
+    assert!(model.vlans().unwrap()[&10].is_active());
+    assert!(!model.vlans().unwrap()[&99].is_active());
 
     let eth1 = &model.interfaces["Ethernet1"];
     assert_eq!(eth1.description.as_deref(), Some("Uplink to spine"));
     assert_eq!(eth1.mtu, Some(9216));
-    assert!(eth1.enabled);
+    assert!(eth1.is_enabled());
     assert_eq!(
         eth1.ipv4_addresses(),
         vec!["10.0.0.1/30".parse::<Ipv4Prefix>().expect("v4")]
@@ -217,7 +217,7 @@ fn openconfig_system_interfaces_vlans_and_switchport() {
         vec!["10.10.0.1/24".parse::<Ipv4Prefix>().expect("svi")]
     );
 
-    assert!(!model.interfaces["Ethernet9"].enabled);
+    assert!(!model.interfaces["Ethernet9"].is_enabled());
 }
 
 #[test]
@@ -903,7 +903,7 @@ fn simulate_ipv4_traceroute(
 
         // Check if destination belongs to a directly connected subnet on this device.
         for iface in cfg.interfaces.values() {
-            if !iface.enabled {
+            if !iface.is_enabled() {
                 continue;
             }
             if iface.ipv4_addresses().iter().any(|p| p.contains(dst_ip)) {
@@ -947,8 +947,8 @@ fn simulate_ipv4_traceroute(
         // Locate peer device owning `next_ip` and evaluate its ingress IPv4 ACL.
         let peer = devices.iter().find_map(|(name, dev)| {
             dev.interfaces.values().find_map(|iface| {
-                let owns =
-                    iface.enabled && iface.ipv4_addresses().iter().any(|p| p.addr() == next_ip);
+                let owns = iface.is_enabled()
+                    && iface.ipv4_addresses().iter().any(|p| p.addr() == next_ip);
                 owns.then(|| (name.clone(), iface))
             })
         });
