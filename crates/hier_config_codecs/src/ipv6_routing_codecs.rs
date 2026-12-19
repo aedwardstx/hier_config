@@ -6,6 +6,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::mpls_codecs::ensure_iface;
 use hier_config_core::{NodeId, Tree};
 use hier_config_ir::{
     BgpIpv6Neighbor, BgpIpv6UnicastConfig, BgpProcess, ConsumedNodes, DEFAULT_VRF, Ipv6Prefix,
@@ -148,8 +149,7 @@ fn lower_interface_ospfv3(
     let mut pending_passive: Option<NodeId> = None;
 
     for child_id in tree.arena[iface_id].children.iter() {
-        let text = tree.arena[child_id].text.trim();
-        let toks: Vec<&str> = text.split_whitespace().collect();
+        let toks: Vec<&str> = tree.arena[child_id].text.split_whitespace().collect();
         match toks.as_slice() {
             ["ipv6", "ospf", pid, "area", area_s]
             | ["ipv6", "router", "ospfv3", pid, "area", area_s]
@@ -166,29 +166,11 @@ fn lower_interface_ospfv3(
             }
             ["ipv6", "ospf", "cost", cost_s] | ["ospfv3", "cost", cost_s] => {
                 if let Ok(cost) = cost_s.parse::<u32>() {
-                    if let Some(cfg) = iface
-                        .protocols
-                        .as_deref_mut()
-                        .and_then(|p| p.ospfv3.as_mut())
-                    {
-                        cfg.cost = Some(cost);
-                        consumed.mark(child_id);
-                    } else {
-                        pending_cost = Some((cost, child_id));
-                    }
+                    pending_cost = Some((cost, child_id));
                 }
             }
             ["ospfv3", "passive-interface"] | ["ipv6", "ospf", "passive-interface"] => {
-                if let Some(cfg) = iface
-                    .protocols
-                    .as_deref_mut()
-                    .and_then(|p| p.ospfv3.as_mut())
-                {
-                    cfg.passive = true;
-                    consumed.mark(child_id);
-                } else {
-                    pending_passive = Some(child_id);
-                }
+                pending_passive = Some(child_id);
             }
             _ => {}
         }
@@ -229,39 +211,24 @@ fn lower_ospfv3_process_stanza<F>(
         default_proc.vrf = (*vrf_name).to_string();
     }
     let mut vrf_procs: Vec<Ospfv3Process> = Vec::new();
-    let mut all_consumed = true;
-
-    for child_id in tree.arena[proc_id].children.iter() {
-        let text = tree.arena[child_id].text.trim();
-        let child_ok = if text == "address-family ipv6 unicast" {
-            lower_ospfv3_children(
-                tree,
-                child_id,
-                &mut default_proc,
-                consumed,
-                canonicalize_iface,
-            )
+    let all_consumed = lower_children_all(tree, proc_id, consumed, |child_id, text, c| {
+        if text == "address-family ipv6 unicast" {
+            lower_ospfv3_children(tree, child_id, &mut default_proc, c, canonicalize_iface)
         } else if let Some(vrf_name) = text
             .strip_prefix("address-family ipv6 unicast vrf ")
             .or_else(|| text.strip_prefix("vrf "))
             .map(str::trim)
-            && !vrf_name.is_empty()
+            .filter(|s| !s.is_empty())
         {
             let mut vrf_proc = Ospfv3Process::new(pid);
             vrf_proc.vrf = vrf_name.to_string();
-            let ok =
-                lower_ospfv3_children(tree, child_id, &mut vrf_proc, consumed, canonicalize_iface);
+            let ok = lower_ospfv3_children(tree, child_id, &mut vrf_proc, c, canonicalize_iface);
             vrf_procs.push(vrf_proc);
             ok
         } else {
             lower_ospfv3_leaf(text, &mut default_proc, canonicalize_iface)
-        };
-        if child_ok {
-            consumed.mark(child_id);
-        } else {
-            all_consumed = false;
         }
-    }
+    });
 
     if all_consumed {
         consumed.mark(proc_id);
@@ -283,6 +250,24 @@ fn is_empty_ospfv3_process(proc: &Ospfv3Process) -> bool {
         && proc.summary_not_advertise.is_empty()
 }
 
+fn lower_children_all(
+    tree: &Tree,
+    parent_id: NodeId,
+    consumed: &mut ConsumedNodes,
+    mut f: impl FnMut(NodeId, &str, &mut ConsumedNodes) -> bool,
+) -> bool {
+    let mut all_ok = true;
+    for cid in tree.arena[parent_id].children.iter() {
+        let text = tree.arena[cid].text.trim();
+        if f(cid, text, consumed) {
+            consumed.mark(cid);
+        } else {
+            all_ok = false;
+        }
+    }
+    all_ok
+}
+
 fn lower_ospfv3_children<F>(
     tree: &Tree,
     parent_id: NodeId,
@@ -293,23 +278,12 @@ fn lower_ospfv3_children<F>(
 where
     F: Fn(&str) -> String,
 {
-    let mut all_ok = true;
-    for child_id in tree.arena[parent_id].children.iter() {
-        let text = tree.arena[child_id].text.trim();
-        let ok = if text == "exit-address-family" {
-            true
-        } else if text == "address-family ipv6 unicast" {
-            lower_ospfv3_children(tree, child_id, proc, consumed, canonicalize_iface)
-        } else {
-            lower_ospfv3_leaf(text, proc, canonicalize_iface)
-        };
-        if ok {
-            consumed.mark(child_id);
-        } else {
-            all_ok = false;
-        }
-    }
-    all_ok
+    lower_children_all(tree, parent_id, consumed, |cid, text, c| {
+        text == "exit-address-family"
+            || (text == "address-family ipv6 unicast"
+                && lower_ospfv3_children(tree, cid, proc, c, canonicalize_iface))
+            || lower_ospfv3_leaf(text, proc, canonicalize_iface)
+    })
 }
 
 fn lower_ospfv3_leaf<F>(text: &str, proc: &mut Ospfv3Process, canonicalize_iface: &F) -> bool
@@ -662,20 +636,10 @@ pub fn lower_nxos_bgp_ipv6_af(
     proc: &mut BgpProcess,
     consumed: &mut ConsumedNodes,
 ) -> bool {
-    let mut af_ok = true;
     let mut v6_cfg = proc.ipv6_unicast.take().unwrap_or_default();
-
-    for af_cid in tree.arena[af_id].children.iter() {
-        let Some(af_n) = tree.get(af_cid) else {
-            continue;
-        };
-        if lower_bgp_ipv6_common_line(af_n.text.trim(), &mut v6_cfg) {
-            consumed.mark(af_cid);
-        } else {
-            af_ok = false;
-        }
-    }
-
+    let af_ok = lower_children_all(tree, af_id, consumed, |_, text, _| {
+        lower_bgp_ipv6_common_line(text, &mut v6_cfg)
+    });
     if !v6_cfg.is_empty() {
         proc.ipv6_unicast = Some(v6_cfg);
     }
@@ -691,23 +655,17 @@ pub fn lower_nxos_bgp_neighbor_ipv6_af(
     refs: &mut Vec<StructureRef>,
     consumed: &mut ConsumedNodes,
 ) -> bool {
-    let mut af_ok = true;
-    let v6_cfg = proc
+    let local_as = proc.local_as;
+    let nbr = proc
         .ipv6_unicast
-        .get_or_insert_with(BgpIpv6UnicastConfig::default);
-    let nbr = v6_cfg.ensure_neighbor_mut(peer_ip);
-
-    for child_id in tree.arena[af_id].children.iter() {
-        let Some(child) = tree.get(child_id) else {
-            continue;
-        };
-        let text = child.text.trim();
+        .get_or_insert_with(BgpIpv6UnicastConfig::default)
+        .ensure_neighbor_mut(peer_ip);
+    lower_children_all(tree, af_id, consumed, |_, text, _| {
         let toks: Vec<&str> = text.split_whitespace().collect();
-        let ok = match toks.as_slice() {
+        match toks.as_slice() {
             ["route-map", name, dir @ ("in" | "out")] => {
                 let ctx = format!(
-                    "router bgp {} neighbor {peer_ip} address-family ipv6 unicast {dir}",
-                    proc.local_as
+                    "router bgp {local_as} neighbor {peer_ip} address-family ipv6 unicast {dir}"
                 );
                 set_v6_neighbor_route_map(nbr, dir, name, ctx, text, refs)
             }
@@ -716,14 +674,8 @@ pub fn lower_nxos_bgp_neighbor_ipv6_af(
                 true
             }
             _ => false,
-        };
-        if ok {
-            consumed.mark(child_id);
-        } else {
-            af_ok = false;
         }
-    }
-    af_ok
+    })
 }
 
 /// Emits NX-OS process-level `address-family ipv6 unicast` under `router bgp <asn>`.
@@ -804,11 +756,7 @@ pub fn lower_junos_ospf3_tokens(rest: &[&str], model: &mut NeutralConfig) -> boo
             let Some(area_id) = parse_ospf_area(area_s) else {
                 return false;
             };
-            let iface = model
-                .interfaces
-                .entry((*iface_name).to_string())
-                .or_insert_with(|| NeutralInterface::new(*iface_name));
-            let cfg = iface
+            let cfg = ensure_iface(model, iface_name)
                 .protocols_mut()
                 .ospfv3
                 .get_or_insert_with(|| Ospfv3InterfaceConfig::new("default", area_id));

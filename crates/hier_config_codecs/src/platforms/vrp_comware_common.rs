@@ -262,6 +262,43 @@ fn lower_root_node(
     }
 }
 
+pub(crate) fn lower_children(
+    tree: &Tree,
+    node_id: NodeId,
+    consumed: &mut ConsumedNodes,
+    mut f: impl FnMut(NodeId, &str, bool, &mut ConsumedNodes) -> bool,
+) -> bool {
+    let mut all_ok = true;
+    for cid in tree.arena[node_id].children.iter() {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        if !f(cid, child.text.trim(), child.is_leaf(), consumed) {
+            all_ok = false;
+        }
+    }
+    if all_ok {
+        consumed.mark(node_id);
+    }
+    all_ok
+}
+
+pub(crate) fn lower_leaf_children(
+    tree: &Tree,
+    node_id: NodeId,
+    consumed: &mut ConsumedNodes,
+    mut f: impl FnMut(&str) -> bool,
+) -> bool {
+    lower_children(tree, node_id, consumed, |cid, t, is_leaf, c| {
+        if is_leaf && f(t) {
+            c.mark(cid);
+            true
+        } else {
+            false
+        }
+    })
+}
+
 fn lower_vlan_stanza(
     tree: &Tree,
     node_id: NodeId,
@@ -290,17 +327,7 @@ fn lower_vlan_stanza(
             .defined_structures_mut()
             .insert(StructureId::new(StructureKind::Vlan, vid.to_string()));
     }
-    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
-    if children.is_empty() {
-        consumed.mark(node_id);
-        return;
-    }
-    let mut all_consumed = true;
-    for cid in children {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let t = child.text.trim();
+    lower_children(tree, node_id, consumed, |cid, t, _, c| {
         if let Some(name) = t
             .strip_prefix("name ")
             .or_else(|| t.strip_prefix("description "))
@@ -311,13 +338,23 @@ fn lower_vlan_stanza(
             {
                 v.name = Some(name.to_string());
             }
-            consumed.mark(cid);
+            c.mark(cid);
+            true
         } else {
-            all_consumed = false;
+            false
         }
-    }
-    if all_consumed {
-        consumed.mark(node_id);
+    });
+}
+
+fn lower_vrf_leaf(t: &str, vrf: &mut NeutralVrf) -> bool {
+    if let Some(rd) = t.strip_prefix("route-distinguisher ").map(str::trim) {
+        vrf.route_distinguisher = Some(rd.to_string());
+        true
+    } else if let Some(rest) = t.strip_prefix("vpn-target ") {
+        parse_vpn_target(rest, vrf);
+        true
+    } else {
+        false
     }
 }
 
@@ -342,51 +379,23 @@ fn lower_vrf_stanza(
             name: name.to_string(),
             ..NeutralVrf::default()
         });
-    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
-    if children.is_empty() {
-        consumed.mark(node_id);
-        return;
-    }
-    let mut all_consumed = true;
-    for cid in children {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let t = child.text.trim();
-        if let Some(rd) = t.strip_prefix("route-distinguisher ").map(str::trim) {
-            vrf.route_distinguisher = Some(rd.to_string());
-            consumed.mark(cid);
-        } else if let Some(rest) = t.strip_prefix("vpn-target ") {
-            parse_vpn_target(rest, vrf);
-            consumed.mark(cid);
-        } else if dialect == VrpDialect::HuaweiVrp && t == "ipv4-family" && !child.is_leaf() {
-            let mut sub_all = true;
-            for sub_id in tree.arena[cid].children.iter() {
-                if let Some(sub) = tree.get(sub_id) {
-                    let st = sub.text.trim();
-                    if let Some(rd) = st.strip_prefix("route-distinguisher ").map(str::trim) {
-                        vrf.route_distinguisher = Some(rd.to_string());
-                        consumed.mark(sub_id);
-                    } else if let Some(rest) = st.strip_prefix("vpn-target ") {
-                        parse_vpn_target(rest, vrf);
-                        consumed.mark(sub_id);
-                    } else {
-                        sub_all = false;
-                    }
+    lower_children(tree, node_id, consumed, |cid, t, is_leaf, c| {
+        if lower_vrf_leaf(t, vrf) {
+            c.mark(cid);
+            true
+        } else if dialect == VrpDialect::HuaweiVrp && t == "ipv4-family" && !is_leaf {
+            lower_children(tree, cid, c, |sid, st, _, c| {
+                if lower_vrf_leaf(st, vrf) {
+                    c.mark(sid);
+                    true
+                } else {
+                    false
                 }
-            }
-            if sub_all {
-                consumed.mark(cid);
-            } else {
-                all_consumed = false;
-            }
+            })
         } else {
-            all_consumed = false;
+            false
         }
-    }
-    if all_consumed {
-        consumed.mark(node_id);
-    }
+    });
 }
 
 fn parse_vpn_target(rest: &str, vrf: &mut NeutralVrf) {
@@ -485,32 +494,10 @@ fn lower_interface_stanza(
         .interfaces
         .entry(name.to_string())
         .or_insert_with(|| NeutralInterface::new(name));
-
-    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
-    if children.is_empty() {
-        consumed.mark(node_id);
-        return;
-    }
     let mut refs: Vec<StructureRef> = Vec::new();
-    let mut all_consumed = true;
-    for cid in children {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        if !child.is_leaf() {
-            all_consumed = false;
-            continue;
-        }
-        let t = child.text.trim();
-        if lower_interface_leaf(t, name, dialect, iface, &mut refs) {
-            consumed.mark(cid);
-        } else {
-            all_consumed = false;
-        }
-    }
-    if all_consumed {
-        consumed.mark(node_id);
-    }
+    lower_leaf_children(tree, node_id, consumed, |t| {
+        lower_interface_leaf(t, name, dialect, iface, &mut refs)
+    });
     model.structure_references_mut().extend(refs);
 }
 
@@ -567,7 +554,51 @@ fn lower_interface_leaf(
     lower_interface_l2_stp_acl(text, iface_name, dialect, iface, refs)
 }
 
-#[allow(clippy::too_many_lines)]
+struct VrpSyntax {
+    routed_cmd: &'static str,
+    access_vlan_cmd: &'static str,
+    trunk_vlan_cmd: &'static str,
+    lag_cmd: &'static str,
+    lag_bundle_prefix: &'static str,
+    edged_cmd: &'static str,
+    stp_disable_cmd: &'static str,
+    stp_pvst_mode: &'static str,
+    bgp_af_header: &'static str,
+}
+
+const COMWARE_SYNTAX: VrpSyntax = VrpSyntax {
+    routed_cmd: "port link-mode route",
+    access_vlan_cmd: "port access vlan",
+    trunk_vlan_cmd: "port trunk permit vlan",
+    lag_cmd: "port link-aggregation group",
+    lag_bundle_prefix: "Bridge-Aggregation",
+    edged_cmd: "stp edged-port",
+    stp_disable_cmd: "undo stp global enable",
+    stp_pvst_mode: "pvst",
+    bgp_af_header: "address-family ipv4 unicast",
+};
+
+const HUAWEI_SYNTAX: VrpSyntax = VrpSyntax {
+    routed_cmd: "undo portswitch",
+    access_vlan_cmd: "port default vlan",
+    trunk_vlan_cmd: "port trunk allow-pass vlan",
+    lag_cmd: "eth-trunk",
+    lag_bundle_prefix: "Eth-Trunk",
+    edged_cmd: "stp edged-port enable",
+    stp_disable_cmd: "stp disable",
+    stp_pvst_mode: "stp",
+    bgp_af_header: "ipv4-family unicast",
+};
+
+impl VrpDialect {
+    const fn syntax(self) -> &'static VrpSyntax {
+        match self {
+            Self::Comware5 => &COMWARE_SYNTAX,
+            Self::HuaweiVrp => &HUAWEI_SYNTAX,
+        }
+    }
+}
+
 fn lower_interface_l2_stp_acl(
     text: &str,
     iface_name: &str,
@@ -575,11 +606,8 @@ fn lower_interface_l2_stp_acl(
     iface: &mut NeutralInterface,
     refs: &mut Vec<StructureRef>,
 ) -> bool {
-    let routed_cmd = match dialect {
-        VrpDialect::Comware5 => "port link-mode route",
-        VrpDialect::HuaweiVrp => "undo portswitch",
-    };
-    if text == routed_cmd {
+    let syn = dialect.syntax();
+    if text == syn.routed_cmd {
         iface.l2_mut().mode = Some(SwitchportMode::Routed);
         return true;
     }
@@ -590,61 +618,54 @@ fn lower_interface_l2_stp_acl(
         return true;
     }
     if let Some(mode) = text.strip_prefix("port link-type ").map(str::trim) {
-        match mode {
-            "access" => iface.l2_mut().mode = Some(SwitchportMode::Access),
-            "trunk" | "hybrid" => iface.l2_mut().mode = Some(SwitchportMode::Trunk),
+        iface.l2_mut().mode = Some(match mode {
+            "access" => SwitchportMode::Access,
+            "trunk" | "hybrid" => SwitchportMode::Trunk,
             _ => return false,
-        }
+        });
         return true;
     }
-    let access_vlan_prefix = match dialect {
-        VrpDialect::Comware5 => "port access vlan ",
-        VrpDialect::HuaweiVrp => "port default vlan ",
-    };
-    if let Some(vid_s) = text.strip_prefix(access_vlan_prefix)
-        && let Ok(vid) = vid_s.trim().parse::<u16>()
+    if let Some(rest) = text
+        .strip_prefix(syn.access_vlan_cmd)
+        .and_then(|r| r.strip_prefix(' '))
+        && let Ok(vid) = rest.trim().parse::<u16>()
     {
-        iface.l2_mut().mode = Some(SwitchportMode::Access);
-        iface.l2_mut().access_vlan = Some(vid);
+        let l2 = iface.l2_mut();
+        l2.mode = Some(SwitchportMode::Access);
+        l2.access_vlan = Some(vid);
         return true;
     }
     if let Some(vid_s) = text.strip_prefix("port trunk pvid vlan ")
         && let Ok(vid) = vid_s.trim().parse::<u16>()
     {
-        iface.l2_mut().mode = Some(SwitchportMode::Trunk);
-        iface.l2_mut().native_vlan = Some(vid);
+        let l2 = iface.l2_mut();
+        l2.mode = Some(SwitchportMode::Trunk);
+        l2.native_vlan = Some(vid);
         return true;
     }
-    let trunk_vlan_prefix = match dialect {
-        VrpDialect::Comware5 => "port trunk permit vlan ",
-        VrpDialect::HuaweiVrp => "port trunk allow-pass vlan ",
-    };
-    if let Some(rest) = text.strip_prefix(trunk_vlan_prefix) {
-        iface.l2_mut().mode = Some(SwitchportMode::Trunk);
+    if let Some(rest) = text
+        .strip_prefix(syn.trunk_vlan_cmd)
+        .and_then(|r| r.strip_prefix(' '))
+    {
+        let l2 = iface.l2_mut();
+        l2.mode = Some(SwitchportMode::Trunk);
         if rest.trim().eq_ignore_ascii_case("all") {
-            iface.l2_mut().allowed_vlans.extend(1..=4094);
+            l2.allowed_vlans.extend(1..=4094);
         } else {
-            for vid in parse_vlan_tokens(rest) {
-                iface.l2_mut().allowed_vlans.insert(vid);
-            }
+            l2.allowed_vlans.extend(parse_vlan_tokens(rest));
         }
         return true;
     }
-    let (lag_prefix, lag_bundle_prefix) = match dialect {
-        VrpDialect::Comware5 => ("port link-aggregation group ", "Bridge-Aggregation"),
-        VrpDialect::HuaweiVrp => ("eth-trunk ", "Eth-Trunk"),
-    };
-    if let Some(id_s) = text.strip_prefix(lag_prefix)
+    if let Some(id_s) = text
+        .strip_prefix(syn.lag_cmd)
+        .and_then(|r| r.strip_prefix(' '))
         && let Ok(id) = id_s.trim().parse::<u32>()
     {
-        iface.set_bundle_id(format!("{lag_bundle_prefix}{id}"));
+        iface.set_bundle_id(format!("{}{id}", syn.lag_bundle_prefix));
         return true;
     }
-    let is_edged = match dialect {
-        VrpDialect::Comware5 => text == "stp edged-port" || text == "stp edged-port enable",
-        VrpDialect::HuaweiVrp => text == "stp edged-port enable",
-    };
-    if is_edged {
+    if text == syn.edged_cmd || (dialect == VrpDialect::Comware5 && text == "stp edged-port enable")
+    {
         iface
             .protocols_mut()
             .stp
@@ -703,27 +724,18 @@ fn lower_interface_acl_binding(
     let Some((dir, acl_name)) = parsed else {
         return false;
     };
-    match dir {
-        "inbound" => {
-            iface.security_mut().ingress_ipv4_acl = Some(acl_name.to_string());
-            refs.push(StructureRef {
-                target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
-                context: format!("interface {iface_name} ingress_ipv4_acl"),
-                line_text: Some(text.to_string()),
-            });
-            true
-        }
-        "outbound" => {
-            iface.security_mut().egress_ipv4_acl = Some(acl_name.to_string());
-            refs.push(StructureRef {
-                target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
-                context: format!("interface {iface_name} egress_ipv4_acl"),
-                line_text: Some(text.to_string()),
-            });
-            true
-        }
-        _ => false,
-    }
+    let (slot, ctx_dir) = match dir {
+        "inbound" => (&mut iface.security_mut().ingress_ipv4_acl, "ingress"),
+        "outbound" => (&mut iface.security_mut().egress_ipv4_acl, "egress"),
+        _ => return false,
+    };
+    *slot = Some(acl_name.to_string());
+    refs.push(StructureRef {
+        target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
+        context: format!("interface {iface_name} {ctx_dir}_ipv4_acl"),
+        line_text: Some(text.to_string()),
+    });
+    true
 }
 
 fn lower_static_route(rest: &str, model: &mut NeutralConfig) -> bool {
@@ -853,12 +865,7 @@ fn lower_ospf_stanza(
     proc.vrf = vrf;
     proc.router_id = router_id;
 
-    let mut all_consumed = true;
-    for cid in tree.arena[node_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let t = child.text.trim();
+    lower_children(tree, node_id, consumed, |cid, t, _, c| {
         if let Some(area_s) = t.strip_prefix("area ").map(str::trim)
             && let Some(area_id) = parse_ospf_area(area_s)
         {
@@ -867,58 +874,52 @@ fn lower_ospf_stanza(
                 stub: false,
                 nssa: false,
             });
-            let mut sub_all = true;
-            for sub_id in tree.arena[cid].children.iter() {
-                if let Some(sub) = tree.get(sub_id) {
-                    let st = sub.text.trim();
-                    if let Some(net_rest) = st.strip_prefix("network ")
-                        && let Some(pfx) = parse_ip_wildcard_prefix(net_rest)
-                    {
-                        proc.networks.push(OspfNetwork {
-                            prefix: pfx,
-                            area: area_id,
-                        });
-                        consumed.mark(sub_id);
-                    } else if dialect == VrpDialect::HuaweiVrp && st == "stub" {
-                        if let Some(a) = proc.areas.get_mut(&area_id) {
+            lower_children(tree, cid, c, |sub_id, st, _, c| {
+                let ok = if let Some(net_rest) = st.strip_prefix("network ")
+                    && let Some(pfx) = parse_ip_wildcard_prefix(net_rest)
+                {
+                    proc.networks.push(OspfNetwork {
+                        prefix: pfx,
+                        area: area_id,
+                    });
+                    true
+                } else if dialect == VrpDialect::HuaweiVrp && (st == "stub" || st == "nssa") {
+                    if let Some(a) = proc.areas.get_mut(&area_id) {
+                        if st == "stub" {
                             a.stub = true;
-                        }
-                        consumed.mark(sub_id);
-                    } else if dialect == VrpDialect::HuaweiVrp && st == "nssa" {
-                        if let Some(a) = proc.areas.get_mut(&area_id) {
+                        } else {
                             a.nssa = true;
                         }
-                        consumed.mark(sub_id);
-                    } else {
-                        sub_all = false;
                     }
+                    true
+                } else {
+                    false
+                };
+                if ok {
+                    c.mark(sub_id);
                 }
-            }
-            if sub_all {
-                consumed.mark(cid);
-            } else {
-                all_consumed = false;
-            }
+                ok
+            })
         } else if let Some(iface) = t.strip_prefix("silent-interface ").map(str::trim) {
             if iface == "all" {
                 proc.passive_interface_default = true;
             } else {
                 proc.passive_interfaces.insert(iface.to_string());
             }
-            consumed.mark(cid);
+            c.mark(cid);
+            true
         } else if dialect == VrpDialect::HuaweiVrp && t.starts_with("import-route direct") {
             proc.redistribute_connected = true;
-            consumed.mark(cid);
+            c.mark(cid);
+            true
         } else if dialect == VrpDialect::HuaweiVrp && t.starts_with("import-route static") {
             proc.redistribute_static = true;
-            consumed.mark(cid);
+            c.mark(cid);
+            true
         } else {
-            all_consumed = false;
+            false
         }
-    }
-    if all_consumed {
-        consumed.mark(node_id);
-    }
+    });
     model.routing.ospf_processes.push(proc);
 }
 
@@ -934,111 +935,74 @@ fn lower_bgp_stanza(
         return;
     };
     let mut proc = BgpProcess::new(asn);
-    let mut all_consumed = true;
-
-    for cid in tree.arena[node_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let t = child.text.trim();
+    lower_children(tree, node_id, consumed, |cid, t, is_leaf, c| {
         let is_af = match dialect {
             VrpDialect::Comware5 => {
                 t == "address-family ipv4 unicast" || t == "ipv4-family unicast"
             }
             VrpDialect::HuaweiVrp => t == "ipv4-family unicast",
         };
-        if is_af && !child.is_leaf() {
-            let mut sub_all = true;
-            for sub_id in tree.arena[cid].children.iter() {
-                if let Some(sub) = tree.get(sub_id)
-                    && lower_bgp_leaf(sub.text.trim(), &mut proc)
-                {
-                    consumed.mark(sub_id);
+        if is_af && !is_leaf {
+            lower_children(tree, cid, c, |sid, st, _, c| {
+                if lower_bgp_leaf(st, &mut proc) {
+                    c.mark(sid);
+                    true
                 } else {
-                    sub_all = false;
+                    false
                 }
-            }
-            if sub_all {
-                consumed.mark(cid);
-            } else {
-                all_consumed = false;
-            }
-        } else if child.is_leaf() && lower_bgp_leaf(t, &mut proc) {
-            consumed.mark(cid);
+            })
+        } else if is_leaf && lower_bgp_leaf(t, &mut proc) {
+            c.mark(cid);
+            true
         } else {
-            all_consumed = false;
+            false
         }
-    }
-    if all_consumed {
-        consumed.mark(node_id);
-    }
+    });
     model.routing.bgp_processes.push(proc);
 }
 
 fn lower_bgp_leaf(text: &str, proc: &mut BgpProcess) -> bool {
     let toks: Vec<&str> = text.split_whitespace().collect();
     match toks.as_slice() {
-        ["router-id", rid_s] => {
-            if let Ok(rid) = rid_s.parse::<Ipv4Addr>() {
-                proc.router_id = Some(rid);
-                return true;
-            }
-            false
-        }
-        ["peer", ip_s, "as-number", ras_s] => {
-            if let (Ok(ip), Ok(ras)) = (ip_s.parse::<IpAddr>(), ras_s.parse::<u32>()) {
-                proc.neighbors
-                    .entry(ip)
-                    .or_insert_with(|| BgpNeighbor::new(ip))
-                    .remote_as = Some(ras);
-                return true;
-            }
-            false
-        }
-        ["peer", ip_s, "description", rest @ ..] if !rest.is_empty() => {
-            if let Ok(ip) = ip_s.parse::<IpAddr>() {
-                proc.neighbors
-                    .entry(ip)
-                    .or_insert_with(|| BgpNeighbor::new(ip))
-                    .description = Some(rest.join(" "));
-                return true;
-            }
-            false
-        }
-        ["peer", ip_s, "connect-interface", iface, ..] => {
-            if let Ok(ip) = ip_s.parse::<IpAddr>() {
-                proc.neighbors
-                    .entry(ip)
-                    .or_insert_with(|| BgpNeighbor::new(ip))
-                    .update_source = Some((*iface).to_string());
-                return true;
-            }
-            false
-        }
-        ["peer", ip_s, "enable"] => {
-            if let Ok(ip) = ip_s.parse::<IpAddr>() {
-                proc.neighbors
-                    .entry(ip)
-                    .or_insert_with(|| BgpNeighbor::new(ip))
-                    .activated = Some(true);
-                return true;
-            }
-            false
-        }
-        ["peer", ip_s, "route-policy", rm, dir] => {
-            if let Ok(ip) = ip_s.parse::<IpAddr>() {
-                let nbr = proc
-                    .neighbors
-                    .entry(ip)
-                    .or_insert_with(|| BgpNeighbor::new(ip));
-                match *dir {
-                    "import" => nbr.import_policy = Some((*rm).to_string()),
-                    "export" => nbr.export_policy = Some((*rm).to_string()),
-                    _ => return false,
+        ["router-id", rid_s] => rid_s.parse::<Ipv4Addr>().is_ok_and(|rid| {
+            proc.router_id = Some(rid);
+            true
+        }),
+        ["peer", ip_s, rest @ ..] => {
+            let Ok(ip) = ip_s.parse::<IpAddr>() else {
+                return false;
+            };
+            let nbr = proc
+                .neighbors
+                .entry(ip)
+                .or_insert_with(|| BgpNeighbor::new(ip));
+            match rest {
+                ["as-number", ras_s] => ras_s.parse::<u32>().is_ok_and(|ras| {
+                    nbr.remote_as = Some(ras);
+                    true
+                }),
+                ["description", words @ ..] if !words.is_empty() => {
+                    nbr.description = Some(words.join(" "));
+                    true
                 }
-                return true;
+                ["connect-interface", iface, ..] => {
+                    nbr.update_source = Some((*iface).to_string());
+                    true
+                }
+                ["enable"] => {
+                    nbr.activated = Some(true);
+                    true
+                }
+                ["route-policy", rm, "import"] => {
+                    nbr.import_policy = Some((*rm).to_string());
+                    true
+                }
+                ["route-policy", rm, "export"] => {
+                    nbr.export_policy = Some((*rm).to_string());
+                    true
+                }
+                _ => false,
             }
-            false
         }
         ["network", ip_s, mask_s, ..] => {
             if let (Ok(ip), Some(plen)) = (ip_s.parse::<Ipv4Addr>(), parse_mask_or_plen(mask_s))
@@ -1048,9 +1012,10 @@ fn lower_bgp_leaf(text: &str, proc: &mut BgpProcess) -> bool {
                 if !proc.networks.contains(&ip_pfx) {
                     proc.networks.push(ip_pfx);
                 }
-                return true;
+                true
+            } else {
+                false
             }
-            false
         }
         ["import-route", proto, ..] => match *proto {
             "direct" => {
@@ -1105,23 +1070,12 @@ fn lower_acl_stanza(
             name,
             lines: Vec::new(),
         });
-    let mut all_consumed = true;
-    for cid in tree.arena[node_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        if child.is_leaf()
-            && let Some(line) = parse_acl_rule(child.text.trim())
-        {
+    lower_leaf_children(tree, node_id, consumed, |t| {
+        parse_acl_rule(t).is_some_and(|line| {
             acl.lines.push(line);
-            consumed.mark(cid);
-        } else {
-            all_consumed = false;
-        }
-    }
-    if all_consumed {
-        consumed.mark(node_id);
-    }
+            true
+        })
+    });
 }
 
 fn parse_acl_rule(text: &str) -> Option<AclLine> {
@@ -1141,65 +1095,43 @@ fn parse_acl_rule(text: &str) -> Option<AclLine> {
     };
     idx += 1;
     let mut protocol = IpProtocol::Any;
-    if let Some(&proto_tok) = toks.get(idx) {
-        match proto_tok {
-            "ip" => {
-                protocol = IpProtocol::Any;
-                idx += 1;
-            }
-            "tcp" => {
-                protocol = IpProtocol::Tcp;
-                idx += 1;
-            }
-            "udp" => {
-                protocol = IpProtocol::Udp;
-                idx += 1;
-            }
-            "icmp" => {
-                protocol = IpProtocol::Icmp;
-                idx += 1;
-            }
-            _ => {}
-        }
+    if let Some(p) = toks.get(idx).and_then(|&t| match t {
+        "ip" => Some(IpProtocol::Any),
+        "tcp" => Some(IpProtocol::Tcp),
+        "udp" => Some(IpProtocol::Udp),
+        "icmp" => Some(IpProtocol::Icmp),
+        _ => None,
+    }) {
+        protocol = p;
+        idx += 1;
     }
     let mut src_prefix = None;
     let mut dst_prefix = None;
     let mut dst_ports = Vec::new();
     while idx < toks.len() {
         match toks[idx] {
-            "source" => {
+            kw @ ("source" | "destination") => {
                 if toks.get(idx + 1) == Some(&"any") {
                     idx += 2;
                 } else if let (Some(ip_s), Some(wild_s)) = (toks.get(idx + 1), toks.get(idx + 2))
                     && let Some(pfx) = parse_ip_wildcard_pair(ip_s, wild_s)
                 {
-                    src_prefix = Some(pfx);
+                    if kw == "source" {
+                        src_prefix = Some(pfx);
+                    } else {
+                        dst_prefix = Some(pfx);
+                    }
                     idx += 3;
                 } else {
                     idx += 1;
                 }
             }
-            "destination" => {
-                if toks.get(idx + 1) == Some(&"any") {
-                    idx += 2;
-                } else if let (Some(ip_s), Some(wild_s)) = (toks.get(idx + 1), toks.get(idx + 2))
-                    && let Some(pfx) = parse_ip_wildcard_pair(ip_s, wild_s)
-                {
-                    dst_prefix = Some(pfx);
-                    idx += 3;
-                } else {
-                    idx += 1;
-                }
-            }
-            "destination-port" => {
+            "destination-port"
                 if toks.get(idx + 1) == Some(&"eq")
-                    && let Some(p) = toks.get(idx + 2).and_then(|s| s.parse::<u16>().ok())
-                {
-                    dst_ports.push(PortRange::single(p));
-                    idx += 3;
-                } else {
-                    idx += 1;
-                }
+                    && let Some(p) = toks.get(idx + 2).and_then(|s| s.parse::<u16>().ok()) =>
+            {
+                dst_ports.push(PortRange::single(p));
+                idx += 3;
             }
             _ => idx += 1,
         }
@@ -1245,19 +1177,13 @@ fn emit_vrfs(
         if let Some(rd) = &vrf.route_distinguisher {
             add_line_f(tree, parent, &format!("route-distinguisher {rd}"))?;
         }
-        for rt in &vrf.import_route_targets {
-            add_line_f(
-                tree,
-                parent,
-                &format!("vpn-target {rt} import-extcommunity"),
-            )?;
-        }
-        for rt in &vrf.export_route_targets {
-            add_line_f(
-                tree,
-                parent,
-                &format!("vpn-target {rt} export-extcommunity"),
-            )?;
+        for (dir, rts) in [
+            ("import-extcommunity", &vrf.import_route_targets),
+            ("export-extcommunity", &vrf.export_route_targets),
+        ] {
+            for rt in rts {
+                add_line_f(tree, parent, &format!("vpn-target {rt} {dir}"))?;
+            }
         }
     }
     Ok(())
@@ -1285,19 +1211,13 @@ fn emit_stp_global(
     let Some(stp) = model.stp() else {
         return Ok(());
     };
+    let syn = dialect.syntax();
     if stp.mode == StpMode::Disabled {
-        let cmd = match dialect {
-            VrpDialect::Comware5 => "undo stp global enable",
-            VrpDialect::HuaweiVrp => "stp disable",
-        };
-        add_line_f(tree, tree.root, cmd)?;
+        add_line_f(tree, tree.root, syn.stp_disable_cmd)?;
         return Ok(());
     }
     let mode_s = match stp.mode {
-        StpMode::Pvst => match dialect {
-            VrpDialect::Comware5 => "pvst",
-            VrpDialect::HuaweiVrp => "stp",
-        },
+        StpMode::Pvst => syn.stp_pvst_mode,
         StpMode::RapidPvst => "rstp",
         StpMode::Mstp => "mstp",
         StpMode::Disabled => return Ok(()),
@@ -1390,32 +1310,26 @@ fn emit_interfaces(
         }
         if let Some(stp) = iface.stp() {
             if stp.portfast {
-                let cmd = match dialect {
-                    VrpDialect::Comware5 => "stp edged-port",
-                    VrpDialect::HuaweiVrp => "stp edged-port enable",
-                };
-                add_line_f(tree, node, cmd)?;
+                add_line_f(tree, node, dialect.syntax().edged_cmd)?;
             }
             if stp.root_guard {
-                tree.add_child(node, "stp root-protection", false, false)?;
+                add_line_f(tree, node, "stp root-protection")?;
             }
             if let Some(cost) = stp.cost {
                 add_line_f(tree, node, &format!("stp cost {cost}"))?;
             }
         }
-        if let Some(acl) = iface.ingress_ipv4_acl() {
-            let line = match dialect {
-                VrpDialect::Comware5 => format!("packet-filter {acl} inbound"),
-                VrpDialect::HuaweiVrp => format!("traffic-filter inbound acl {acl}"),
-            };
-            add_line_f(tree, node, &line)?;
-        }
-        if let Some(acl) = iface.egress_ipv4_acl() {
-            let line = match dialect {
-                VrpDialect::Comware5 => format!("packet-filter {acl} outbound"),
-                VrpDialect::HuaweiVrp => format!("traffic-filter outbound acl {acl}"),
-            };
-            add_line_f(tree, node, &line)?;
+        for (dir, acl) in [
+            ("inbound", iface.ingress_ipv4_acl()),
+            ("outbound", iface.egress_ipv4_acl()),
+        ] {
+            if let Some(acl) = acl {
+                let line = match dialect {
+                    VrpDialect::Comware5 => format!("packet-filter {acl} {dir}"),
+                    VrpDialect::HuaweiVrp => format!("traffic-filter {dir} acl {acl}"),
+                };
+                add_line_f(tree, node, &line)?;
+            }
         }
         if !iface.enabled {
             add_line_f(tree, node, "shutdown")?;
@@ -1430,52 +1344,41 @@ fn emit_interface_l2(
     iface: &NeutralInterface,
     dialect: VrpDialect,
 ) -> Result<(), RenderError> {
+    let syn = dialect.syntax();
     match iface.switchport_mode() {
         Some(SwitchportMode::Routed) => {
-            let cmd = match dialect {
-                VrpDialect::Comware5 => "port link-mode route",
-                VrpDialect::HuaweiVrp => "undo portswitch",
-            };
-            add_line_f(tree, node, cmd)?;
+            add_line_f(tree, node, syn.routed_cmd)?;
         }
         Some(SwitchportMode::Access) => {
-            tree.add_child(node, "port link-type access", false, false)?;
+            add_line_f(tree, node, "port link-type access")?;
             if let Some(vid) = iface.access_vlan() {
-                let prefix = match dialect {
-                    VrpDialect::Comware5 => "port access vlan",
-                    VrpDialect::HuaweiVrp => "port default vlan",
-                };
-                add_line_f(tree, node, &format!("{prefix} {vid}"))?;
+                add_line_f(tree, node, &format!("{} {vid}", syn.access_vlan_cmd))?;
             }
         }
         Some(SwitchportMode::Trunk) => {
-            tree.add_child(node, "port link-type trunk", false, false)?;
+            add_line_f(tree, node, "port link-type trunk")?;
             if let Some(vid) = iface.native_vlan() {
                 add_line_f(tree, node, &format!("port trunk pvid vlan {vid}"))?;
             }
             if let Some(allowed) = iface.allowed_vlans() {
-                let prefix = match dialect {
-                    VrpDialect::Comware5 => "port trunk permit vlan",
-                    VrpDialect::HuaweiVrp => "port trunk allow-pass vlan",
-                };
                 let line = if allowed.len() == 4094 {
-                    format!("{prefix} all")
+                    format!("{} all", syn.trunk_vlan_cmd)
                 } else {
-                    format!("{prefix} {}", format_vlans(&allowed.to_btree_set()))
+                    format!(
+                        "{} {}",
+                        syn.trunk_vlan_cmd,
+                        format_vlans(&allowed.to_btree_set())
+                    )
                 };
                 add_line_f(tree, node, &line)?;
             }
         }
         None => {}
     }
-    let (bundle_prefix, lag_cmd) = match dialect {
-        VrpDialect::Comware5 => ("Bridge-Aggregation", "port link-aggregation group"),
-        VrpDialect::HuaweiVrp => ("Eth-Trunk", "eth-trunk"),
-    };
     if let Some(bundle) = &iface.bundle_id
-        && let Some(id) = bundle.strip_prefix(bundle_prefix)
+        && let Some(id) = bundle.strip_prefix(syn.lag_bundle_prefix)
     {
-        add_line_f(tree, node, &format!("{lag_cmd} {id}"))?;
+        add_line_f(tree, node, &format!("{} {id}", syn.lag_cmd))?;
     }
     Ok(())
 }
@@ -1569,42 +1472,36 @@ fn emit_bgp(
                 )?;
             }
         }
-        let af_header = match dialect {
-            VrpDialect::Comware5 => "address-family ipv4 unicast",
-            VrpDialect::HuaweiVrp => "ipv4-family unicast",
-        };
-        let af = add_line_f(tree, node, af_header)?;
+        let af = add_line_f(tree, node, dialect.syntax().bgp_af_header)?;
         for net in &proc.networks {
             if let IpPrefix::V4(v4) = net {
                 add_line_f(tree, af, &format!("network {} {}", v4.addr(), v4.mask()))?;
             }
         }
-        if proc.redistribute_connected {
-            tree.add_child(af, "import-route direct", false, false)?;
-        }
-        if proc.redistribute_static {
-            tree.add_child(af, "import-route static", false, false)?;
-        }
-        if proc.redistribute_ospf {
-            tree.add_child(af, "import-route ospf", false, false)?;
+        for (flag, cmd) in [
+            (proc.redistribute_connected, "import-route direct"),
+            (proc.redistribute_static, "import-route static"),
+            (proc.redistribute_ospf, "import-route ospf"),
+        ] {
+            if flag {
+                add_line_f(tree, af, cmd)?;
+            }
         }
         for nbr in proc.neighbors.values() {
             if nbr.activated == Some(true) {
                 add_line_f(tree, af, &format!("peer {} enable", nbr.peer_ip))?;
             }
-            if let Some(rm) = &nbr.import_policy {
-                add_line_f(
-                    tree,
-                    af,
-                    &format!("peer {} route-policy {rm} import", nbr.peer_ip),
-                )?;
-            }
-            if let Some(rm) = &nbr.export_policy {
-                add_line_f(
-                    tree,
-                    af,
-                    &format!("peer {} route-policy {rm} export", nbr.peer_ip),
-                )?;
+            for (dir, pol) in [
+                ("import", &nbr.import_policy),
+                ("export", &nbr.export_policy),
+            ] {
+                if let Some(rm) = pol {
+                    add_line_f(
+                        tree,
+                        af,
+                        &format!("peer {} route-policy {rm} {dir}", nbr.peer_ip),
+                    )?;
+                }
             }
         }
     }
@@ -1629,43 +1526,31 @@ fn parse_ipv4_cmd(text: &str) -> Option<Ipv4Prefix> {
     }
 }
 
+pub(crate) fn mask_bits_to_plen(bits: u32) -> Option<u8> {
+    let ones = bits.leading_ones();
+    (ones + bits.trailing_zeros() == 32)
+        .then(|| u8::try_from(ones).ok())
+        .flatten()
+}
+
 pub(crate) fn parse_mask_or_plen(tok: &str) -> Option<u8> {
     if let Ok(plen) = tok.parse::<u8>()
         && plen <= 32
     {
         return Some(plen);
     }
-    let mask = tok.parse::<Ipv4Addr>().ok()?;
-    let bits = mask.to_bits();
-    let ones = bits.leading_ones();
-    let zeros = bits.trailing_zeros();
-    if ones + zeros == 32 {
-        u8::try_from(ones).ok()
-    } else {
-        None
-    }
+    mask_bits_to_plen(tok.parse::<Ipv4Addr>().ok()?.to_bits())
 }
 
 fn parse_ip_wildcard_prefix(rest: &str) -> Option<Ipv4Prefix> {
-    let toks: Vec<&str> = rest.split_whitespace().collect();
-    if toks.len() < 2 {
-        return None;
-    }
-    parse_ip_wildcard_pair(toks[0], toks[1])
+    let mut it = rest.split_whitespace();
+    parse_ip_wildcard_pair(it.next()?, it.next()?)
 }
 
 fn parse_ip_wildcard_pair(ip_s: &str, wild_s: &str) -> Option<Ipv4Prefix> {
     let ip = ip_s.parse::<Ipv4Addr>().ok()?;
-    let wild = wild_s.parse::<Ipv4Addr>().ok()?;
-    let mask_bits = !wild.to_bits();
-    let ones = mask_bits.leading_ones();
-    let zeros = mask_bits.trailing_zeros();
-    if ones + zeros == 32 {
-        let plen = u8::try_from(ones).ok()?;
-        Ipv4Prefix::new(ip, plen).ok()
-    } else {
-        None
-    }
+    let plen = mask_bits_to_plen(!wild_s.parse::<Ipv4Addr>().ok()?.to_bits())?;
+    Ipv4Prefix::new(ip, plen).ok()
 }
 
 fn parse_vlan_tokens(spec: &str) -> Vec<u16> {

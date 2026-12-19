@@ -6,6 +6,8 @@
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 
+use crate::mpls_codecs::lower_leaf_block;
+use crate::platforms::vrp_comware_common::{lower_leaf_children, mask_bits_to_plen};
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::vrf_leak::{OspfAreaRange, OspfVirtualLink};
 use hier_config_ir::{
@@ -16,17 +18,19 @@ use hier_config_ir::{
     StructureKind, StructureRef, VendorExtension, VrfLeakConfig, parse_ospf_area,
 };
 
-fn add_node(
-    tree: &mut Tree,
-    parent: NodeId,
-    text: &str,
+struct Emit<'a> {
+    tree: &'a mut Tree,
     idemp: bool,
-) -> Result<NodeId, RenderError> {
-    Ok(tree.add_child(parent, text, idemp, idemp)?)
+}
+
+impl Emit<'_> {
+    fn add(&mut self, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
+        Ok(self.tree.add_child(parent, text, self.idemp, self.idemp)?)
+    }
 }
 
 fn add_raw(tree: &mut Tree, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
-    add_node(tree, parent, text, false)
+    Ok(tree.add_child(parent, text, false, false)?)
 }
 
 fn ensure_ospf_area(proc: &mut OspfProcess, area_id: u32) -> &mut OspfArea {
@@ -49,28 +53,12 @@ fn parse_bfd_triplet(tx_s: &str, rx_s: &str, m_s: &str) -> Option<(u32, u32, u8)
     Some((tx_s.parse().ok()?, rx_s.parse().ok()?, m_s.parse().ok()?))
 }
 
-fn subnet_mask_to_prefix_len(mask: Ipv4Addr) -> Option<u8> {
-    let bits = u32::from(mask);
-    let ones = bits.leading_ones();
-    let expected = if ones == 0 {
-        0u32
-    } else {
-        u32::MAX << (32 - ones)
-    };
-    if bits == expected {
-        u8::try_from(ones).ok()
-    } else {
-        None
-    }
-}
-
 fn prefix_len_to_subnet_mask(prefix_len: u8) -> Ipv4Addr {
-    let bits = if prefix_len == 0 {
-        0u32
-    } else {
-        u32::MAX << (32 - u32::from(prefix_len))
-    };
-    Ipv4Addr::from(bits)
+    Ipv4Addr::from(
+        u32::MAX
+            .checked_shl(32 - u32::from(prefix_len))
+            .unwrap_or(0),
+    )
 }
 
 fn upsert_virtual_link(adv: &mut OspfAdvancedConfig, vl: OspfVirtualLink) {
@@ -124,7 +112,7 @@ fn lower_ios_eos_area_range(area_id: u32, tokens: &[&str], proc: &mut OspfProces
         let (Ok(addr), Ok(mask)) = (addr_s.parse::<Ipv4Addr>(), mask_s.parse::<Ipv4Addr>()) else {
             return false;
         };
-        let Some(plen) = subnet_mask_to_prefix_len(mask) else {
+        let Some(plen) = mask_bits_to_plen(u32::from(mask)) else {
             return false;
         };
         let Ok(pfx) = Ipv4Prefix::new(addr, plen) else {
@@ -658,8 +646,12 @@ pub fn emit_ios_eos_ospf_advanced_children(
     check_idempotency: bool,
 ) -> Result<(), RenderError> {
     let adv = proc.advanced.as_deref();
+    let mut e = Emit {
+        tree,
+        idemp: check_idempotency,
+    };
 
-    emit_ios_eos_ospf_area_lines(tree, ospf_id, proc, adv, check_idempotency)?;
+    emit_ios_eos_ospf_area_lines(&mut e, ospf_id, proc, adv)?;
 
     if let Some(a) = adv {
         if let Some(def) = &a.default_information_originate {
@@ -673,15 +665,10 @@ pub fn emit_ios_eos_ospf_advanced_children(
                 def.metric_type,
                 def.route_map.as_deref(),
             );
-            add_node(tree, ospf_id, &line, check_idempotency)?;
+            e.add(ospf_id, &line)?;
         }
         if let Some(metric) = a.default_metric {
-            add_node(
-                tree,
-                ospf_id,
-                &format!("default-metric {metric}"),
-                check_idempotency,
-            )?;
+            e.add(ospf_id, &format!("default-metric {metric}"))?;
         }
         if a.max_metric_router_lsa {
             let mut line = String::from("max-metric router-lsa");
@@ -691,22 +678,21 @@ pub fn emit_ios_eos_ospf_advanced_children(
             if let Some(cost) = a.max_metric_summary_lsa {
                 let _ = write!(line, " summary-lsa {cost}");
             }
-            add_node(tree, ospf_id, &line, check_idempotency)?;
+            e.add(ospf_id, &line)?;
         }
         if a.bfd_all_interfaces {
-            add_node(tree, ospf_id, "bfd all-interfaces", check_idempotency)?;
+            e.add(ospf_id, "bfd all-interfaces")?;
         }
     }
 
-    emit_ios_eos_ospf_redistribute_lines(tree, ospf_id, proc, adv, check_idempotency)
+    emit_ios_eos_ospf_redistribute_lines(&mut e, ospf_id, proc, adv)
 }
 
 fn emit_ios_eos_ospf_redistribute_lines(
-    tree: &mut Tree,
+    e: &mut Emit<'_>,
     ospf_id: NodeId,
     proc: &OspfProcess,
     adv: Option<&OspfAdvancedConfig>,
-    check_idempotency: bool,
 ) -> Result<(), RenderError> {
     for (name, enabled, source) in [
         (
@@ -722,75 +708,50 @@ fn emit_ios_eos_ospf_redistribute_lines(
         ("bgp", false, OspfRedistributeSource::Bgp),
     ] {
         emit_redistribute_line(
-            tree,
+            e,
             ospf_id,
             name,
             enabled,
             adv.and_then(|a| a.redistribute_policies.get(&source)),
-            check_idempotency,
         )?;
     }
     if let Some(a) = adv {
-        for (&asn, eigrp_pol) in &a.redistribute_eigrp {
-            if eigrp_pol.enabled {
-                emit_redistribute_line(
-                    tree,
-                    ospf_id,
-                    &format!("eigrp {asn}"),
-                    true,
-                    Some(eigrp_pol),
-                    check_idempotency,
-                )?;
+        for (&asn, pol) in &a.redistribute_eigrp {
+            if pol.enabled {
+                emit_redistribute_line(e, ospf_id, &format!("eigrp {asn}"), true, Some(pol))?;
             }
         }
     }
-
     Ok(())
 }
 
 fn emit_ios_eos_ospf_area_lines(
-    tree: &mut Tree,
+    e: &mut Emit<'_>,
     ospf_id: NodeId,
     proc: &OspfProcess,
     adv: Option<&OspfAdvancedConfig>,
-    check_idempotency: bool,
 ) -> Result<(), RenderError> {
     let mut area_ids: std::collections::BTreeSet<u32> = proc.areas.keys().copied().collect();
     if let Some(a) = adv {
         area_ids.extend(a.area_types.keys().copied());
     }
     for area_id in area_ids {
-        let ty = adv.map_or_else(
-            || {
-                proc.areas.get(&area_id).map_or(OspfAreaType::Normal, |a| {
-                    if a.stub {
-                        OspfAreaType::Stub
-                    } else if a.nssa {
-                        OspfAreaType::Nssa
-                    } else {
-                        OspfAreaType::Normal
-                    }
-                })
-            },
-            |a| a.effective_area_type(area_id, proc.areas.get(&area_id)),
-        );
+        let ty = if let Some(a) = adv {
+            a.effective_area_type(area_id, proc.areas.get(&area_id))
+        } else if proc.areas.get(&area_id).is_some_and(|a| a.stub) {
+            OspfAreaType::Stub
+        } else if proc.areas.get(&area_id).is_some_and(|a| a.nssa) {
+            OspfAreaType::Nssa
+        } else {
+            OspfAreaType::Normal
+        };
         match ty {
             OspfAreaType::Normal => {}
             OspfAreaType::Stub => {
-                add_node(
-                    tree,
-                    ospf_id,
-                    &format!("area {area_id} stub"),
-                    check_idempotency,
-                )?;
+                e.add(ospf_id, &format!("area {area_id} stub"))?;
             }
             OspfAreaType::TotallyStubby => {
-                add_node(
-                    tree,
-                    ospf_id,
-                    &format!("area {area_id} stub no-summary"),
-                    check_idempotency,
-                )?;
+                e.add(ospf_id, &format!("area {area_id} stub no-summary"))?;
             }
             OspfAreaType::Nssa | OspfAreaType::TotallyNssa => {
                 let mut line = format!("area {area_id} nssa");
@@ -803,20 +764,18 @@ fn emit_ios_eos_ospf_area_lines(
                 if adv.is_some_and(|a| a.nssa_default_originate.contains(&area_id)) {
                     line.push_str(" default-information-originate");
                 }
-                add_node(tree, ospf_id, &line, check_idempotency)?;
+                e.add(ospf_id, &line)?;
             }
         }
     }
     if let Some(a) = adv {
         for vl in &a.virtual_links {
-            add_node(
-                tree,
+            e.add(
                 ospf_id,
                 &format!(
                     "area {} virtual-link {}",
                     vl.transit_area.id, vl.peer_router_id
                 ),
-                check_idempotency,
             )?;
         }
         for range in &a.area_ranges {
@@ -832,19 +791,18 @@ fn emit_ios_eos_ospf_area_lines(
             if let Some(c) = range.cost {
                 let _ = write!(line, " cost {c}");
             }
-            add_node(tree, ospf_id, &line, check_idempotency)?;
+            e.add(ospf_id, &line)?;
         }
     }
     Ok(())
 }
 
 fn emit_redistribute_line(
-    tree: &mut Tree,
+    e: &mut Emit<'_>,
     ospf_id: NodeId,
     source_name: &str,
     enabled: bool,
     policy: Option<&OspfRedistributePolicy>,
-    check_idempotency: bool,
 ) -> Result<(), RenderError> {
     if !enabled && !policy.is_some_and(|p| p.enabled) {
         return Ok(());
@@ -858,7 +816,7 @@ fn emit_redistribute_line(
             pol.route_map.as_deref(),
         );
     }
-    add_node(tree, ospf_id, &line, check_idempotency)?;
+    e.add(ospf_id, &line)?;
     Ok(())
 }
 
@@ -883,68 +841,44 @@ pub fn emit_ios_eos_interface_ospf_network_type(
             continue;
         };
         let mut emitted_any = false;
+        let mut e = Emit {
+            tree,
+            idemp: check_idempotency,
+        };
+        let mut emit = |line: &str| -> Result<(), RenderError> {
+            e.add(iface_id, line)?;
+            emitted_any = true;
+            Ok(())
+        };
         if let Some(nt) = adv.ospf_network_type.get(iface_name) {
             let suffix = match nt {
                 OspfNetworkType::PointToPoint => "point-to-point",
                 OspfNetworkType::Broadcast => "broadcast",
                 OspfNetworkType::Loopback => "loopback",
             };
-            add_node(
-                tree,
-                iface_id,
-                &format!("ip ospf network {suffix}"),
-                check_idempotency,
-            )?;
-            emitted_any = true;
+            emit(&format!("ip ospf network {suffix}"))?;
         }
         if adv.ospf_non_broadcast_interfaces.contains(iface_name) {
-            add_node(
-                tree,
-                iface_id,
-                "ip ospf network non-broadcast",
-                check_idempotency,
-            )?;
-            emitted_any = true;
+            emit("ip ospf network non-broadcast")?;
         }
         if let Some(&prio) = adv.ospf_priority.get(iface_name) {
-            add_node(
-                tree,
-                iface_id,
-                &format!("ip ospf priority {prio}"),
-                check_idempotency,
-            )?;
-            emitted_any = true;
+            emit(&format!("ip ospf priority {prio}"))?;
         }
         if let Some(&hello) = adv.ospf_hello_interval.get(iface_name) {
-            add_node(
-                tree,
-                iface_id,
-                &format!("ip ospf hello-interval {hello}"),
-                check_idempotency,
-            )?;
-            emitted_any = true;
+            emit(&format!("ip ospf hello-interval {hello}"))?;
         }
         if let Some(&dead) = adv.ospf_dead_interval.get(iface_name) {
-            add_node(
-                tree,
-                iface_id,
-                &format!("ip ospf dead-interval {dead}"),
-                check_idempotency,
-            )?;
-            emitted_any = true;
+            emit(&format!("ip ospf dead-interval {dead}"))?;
         }
         if adv.ospf_mtu_ignore.contains(iface_name) {
-            add_node(tree, iface_id, "ip ospf mtu-ignore", check_idempotency)?;
-            emitted_any = true;
+            emit("ip ospf mtu-ignore")?;
         }
         if let Some(bfd_cfg) = adv.bfd_interfaces.get(iface_name) {
-            let line = if bfd_cfg.enabled {
+            emit(if bfd_cfg.enabled {
                 "ip ospf bfd"
             } else {
                 "ip ospf bfd disable"
-            };
-            add_node(tree, iface_id, line, check_idempotency)?;
-            emitted_any = true;
+            })?;
         }
         if emitted_any {
             break;
@@ -966,19 +900,17 @@ pub fn lower_ios_vrf_leak_children(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let children: Vec<NodeId> = tree.arena[vrf_id].children.iter().collect();
-    for child_id in children {
+    for child_id in tree.arena[vrf_id].children.iter() {
         let child_text = tree.arena[child_id].text.trim();
         if lower_vrf_leak_leaf(child_text, vrf_name, model) {
             consumed.mark(child_id);
-        } else if child_text == "address-family ipv4" || child_text == "address-family ipv4 unicast"
-        {
-            for af_child_id in tree.arena[child_id].children.iter() {
-                let af_text = tree.arena[af_child_id].text.trim();
-                if lower_vrf_leak_leaf(af_text, vrf_name, model) {
-                    consumed.mark(af_child_id);
-                }
-            }
+        } else if matches!(
+            child_text,
+            "address-family ipv4" | "address-family ipv4 unicast"
+        ) {
+            lower_leaf_children(tree, child_id, consumed, |t| {
+                lower_vrf_leak_leaf(t, vrf_name, model)
+            });
         }
     }
 }
@@ -1059,11 +991,12 @@ pub fn emit_ios_vrf_leak_children(
         .get(vrf_name)
         .and_then(|v| v.leak_policy.as_deref())
     {
+        let mut e = Emit { tree, idemp: true };
         if let Some(rm) = &leak.import_route_map {
-            add_node(tree, vrf_id, &format!("import map {rm}"), true)?;
+            e.add(vrf_id, &format!("import map {rm}"))?;
         }
         if let Some(rm) = &leak.export_route_map {
-            add_node(tree, vrf_id, &format!("export map {rm}"), true)?;
+            e.add(vrf_id, &format!("export map {rm}"))?;
         }
     }
     Ok(())
@@ -1077,24 +1010,19 @@ pub fn lower_eos_bgp_vrf_route_targets(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    for cid in tree.arena[vrf_node_id].children.iter() {
-        let tokens: Vec<&str> = tree.arena[cid].text.split_whitespace().collect();
-        let dir_rt = match tokens.as_slice() {
-            ["route-target", dir, rt] | ["route-target", dir, "ipv4" | "evpn", rt] => {
-                Some((*dir, *rt))
-            }
-            _ => None,
-        };
-        if let Some((dir, rt)) = dir_rt {
-            match dir {
-                "import" => insert_vrf_rt(model, vrf_name, rt, true, false, true),
-                "export" => insert_vrf_rt(model, vrf_name, rt, false, true, true),
-                "both" => insert_vrf_rt(model, vrf_name, rt, true, true, true),
-                _ => continue,
-            }
-            consumed.mark(cid);
+    lower_leaf_block(tree, vrf_node_id, consumed, |toks| match toks {
+        ["route-target", dir, rt] | ["route-target", dir, "ipv4" | "evpn", rt] => {
+            let (imp, exp) = match *dir {
+                "import" => (true, false),
+                "export" => (false, true),
+                "both" => (true, true),
+                _ => return false,
+            };
+            insert_vrf_rt(model, vrf_name, rt, imp, exp, true);
+            true
         }
-    }
+        _ => false,
+    });
 }
 
 /// Lowers Cisco IOS-XR `vrf <name> -> address-family ipv4 unicast` route-target and
@@ -1116,39 +1044,35 @@ pub fn lower_xr_vrf_leak_children(
             let af_text = tree.arena[af_id].text.trim();
             if af_text == "import route-target" || af_text == "export route-target" {
                 let is_import = af_text.starts_with("import");
-                for rt_id in tree.arena[af_id].children.iter() {
-                    let rt = tree.arena[rt_id].text.trim();
-                    if !rt.is_empty() {
-                        insert_vrf_rt(model, vrf_name, rt, is_import, !is_import, true);
-                        consumed.mark(rt_id);
+                lower_leaf_children(tree, af_id, consumed, |rt| {
+                    if rt.is_empty() {
+                        return false;
                     }
-                }
+                    insert_vrf_rt(model, vrf_name, rt, is_import, !is_import, true);
+                    true
+                });
                 consumed.mark(af_id);
-            } else if let Some(rt) = af_text.strip_prefix("import route-target ") {
-                insert_vrf_rt(model, vrf_name, rt.trim(), true, false, true);
+            } else if let Some((is_import, rt)) = af_text
+                .strip_prefix("import route-target ")
+                .map(|r| (true, r))
+                .or_else(|| {
+                    af_text
+                        .strip_prefix("export route-target ")
+                        .map(|r| (false, r))
+                })
+            {
+                insert_vrf_rt(model, vrf_name, rt.trim(), is_import, !is_import, true);
                 consumed.mark(af_id);
-            } else if let Some(rt) = af_text.strip_prefix("export route-target ") {
-                insert_vrf_rt(model, vrf_name, rt.trim(), false, true, true);
-                consumed.mark(af_id);
-            } else if let Some(pol) = af_text.strip_prefix("import route-policy ") {
-                set_vrf_route_map(
-                    model,
-                    vrf_name,
-                    pol.trim(),
-                    true,
-                    "import route-policy",
-                    af_text,
-                );
-                consumed.mark(af_id);
-            } else if let Some(pol) = af_text.strip_prefix("export route-policy ") {
-                set_vrf_route_map(
-                    model,
-                    vrf_name,
-                    pol.trim(),
-                    false,
-                    "export route-policy",
-                    af_text,
-                );
+            } else if let Some((is_import, label, pol)) = af_text
+                .strip_prefix("import route-policy ")
+                .map(|p| (true, "import route-policy", p))
+                .or_else(|| {
+                    af_text
+                        .strip_prefix("export route-policy ")
+                        .map(|p| (false, "export route-policy", p))
+                })
+            {
+                set_vrf_route_map(model, vrf_name, pol.trim(), is_import, label, af_text);
                 consumed.mark(af_id);
             } else {
                 all_ok = false;
@@ -1211,41 +1135,37 @@ pub fn lower_junos_ospf_advanced_tokens(
     proc: &mut OspfProcess,
     _model: &mut NeutralConfig,
 ) -> bool {
-    match rest {
-        ["area", area_s, "stub", "no-summaries"] => {
-            let Some(area) = parse_ospf_area(area_s) else {
-                return false;
+    if rest == ["overload"] {
+        proc.advanced_mut().max_metric_router_lsa = true;
+        return true;
+    }
+    let ["area", area_s, tail @ ..] = rest else {
+        return false;
+    };
+    let Some(area) = parse_ospf_area(area_s) else {
+        return false;
+    };
+    match tail {
+        [kind @ ("stub" | "nssa"), "no-summaries"] => {
+            let a = ensure_ospf_area(proc, area);
+            let ty = if *kind == "stub" {
+                a.stub = true;
+                OspfAreaType::TotallyStubby
+            } else {
+                a.nssa = true;
+                OspfAreaType::TotallyNssa
             };
-            ensure_ospf_area(proc, area).stub = true;
-            proc.advanced_mut()
-                .area_types
-                .insert(area, OspfAreaType::TotallyStubby);
+            proc.advanced_mut().area_types.insert(area, ty);
             true
         }
-        ["area", area_s, "nssa", "no-summaries"] => {
-            let Some(area) = parse_ospf_area(area_s) else {
-                return false;
-            };
-            ensure_ospf_area(proc, area).nssa = true;
-            proc.advanced_mut()
-                .area_types
-                .insert(area, OspfAreaType::TotallyNssa);
-            true
-        }
-        ["area", area_s, "nssa", "default-lsa", ..] => {
-            let Some(area) = parse_ospf_area(area_s) else {
-                return false;
-            };
+        ["nssa", "default-lsa", ..] => {
             ensure_ospf_area(proc, area).nssa = true;
             let adv = proc.advanced_mut();
             adv.area_types.entry(area).or_insert(OspfAreaType::Nssa);
             adv.nssa_default_originate.insert(area);
             true
         }
-        ["area", area_s, "interface", iface, "interface-type", ty] => {
-            let Some(area) = parse_ospf_area(area_s) else {
-                return false;
-            };
+        ["interface", iface, "interface-type", ty] => {
             let nt = match *ty {
                 "p2p" | "point-to-point" => OspfNetworkType::PointToPoint,
                 "broadcast" => OspfNetworkType::Broadcast,
@@ -1258,28 +1178,16 @@ pub fn lower_junos_ospf_advanced_tokens(
                 .insert((*iface).to_string(), nt);
             true
         }
-        ["area", area_s, "virtual-link", "neighbor-id", peer_s] => parse_ospf_area(area_s)
-            .is_some_and(|transit_id| record_virtual_link(transit_id, peer_s, proc)),
+        ["virtual-link", "neighbor-id", peer_s] => record_virtual_link(area, peer_s, proc),
         [
-            "area",
-            _backbone_s,
             "virtual-link",
             "neighbor-id",
             peer_s,
             "transit-area",
             transit_s,
-        ] => parse_ospf_area(transit_s)
-            .is_some_and(|transit_id| record_virtual_link(transit_id, peer_s, proc)),
-        ["area", area_s, "area-range", pfx_s] => {
-            record_junos_area_range(area_s, pfx_s, false, proc)
-        }
-        ["area", area_s, "area-range", pfx_s, "restrict"] => {
-            record_junos_area_range(area_s, pfx_s, true, proc)
-        }
-        ["overload"] => {
-            proc.advanced_mut().max_metric_router_lsa = true;
-            true
-        }
+        ] => parse_ospf_area(transit_s).is_some_and(|id| record_virtual_link(id, peer_s, proc)),
+        ["area-range", pfx_s] => record_junos_area_range(area_s, pfx_s, false, proc),
+        ["area-range", pfx_s, "restrict"] => record_junos_area_range(area_s, pfx_s, true, proc),
         _ => false,
     }
 }
@@ -1432,6 +1340,8 @@ pub fn emit_junos_ospf_advanced(
     let Some(adv) = proc.advanced.as_deref() else {
         return Ok(());
     };
+    let root = tree.root;
+    let mut e = Emit { tree, idemp: false };
     for (&area_id, &ty) in &adv.area_types {
         let dotted = hier_config_ir::format_ospf_area_dotted(area_id);
         let suffix = match ty {
@@ -1439,11 +1349,7 @@ pub fn emit_junos_ospf_advanced(
             OspfAreaType::TotallyNssa => "nssa no-summaries",
             _ => continue,
         };
-        add_raw(
-            tree,
-            tree.root,
-            &format!("set protocols ospf area {dotted} {suffix}"),
-        )?;
+        e.add(root, &format!("set protocols ospf area {dotted} {suffix}"))?;
     }
     for (iface, &nt) in &adv.ospf_network_type {
         if let Some(&area_id) = proc.interface_areas.get(iface) {
@@ -1453,9 +1359,8 @@ pub fn emit_junos_ospf_advanced(
                 OspfNetworkType::Broadcast => "broadcast",
                 OspfNetworkType::Loopback => continue,
             };
-            add_raw(
-                tree,
-                tree.root,
+            e.add(
+                root,
                 &format!(
                     "set protocols ospf area {dotted} interface {iface} interface-type {ty_s}"
                 ),
@@ -1464,9 +1369,8 @@ pub fn emit_junos_ospf_advanced(
     }
     for vl in &adv.virtual_links {
         let dotted = hier_config_ir::format_ospf_area_dotted(vl.transit_area.id);
-        add_raw(
-            tree,
-            tree.root,
+        e.add(
+            root,
             &format!(
                 "set protocols ospf area {dotted} virtual-link neighbor-id {}",
                 vl.peer_router_id
@@ -1476,9 +1380,8 @@ pub fn emit_junos_ospf_advanced(
     for range in &adv.area_ranges {
         let dotted = hier_config_ir::format_ospf_area_dotted(range.area_id);
         let restrict = if range.not_advertise { " restrict" } else { "" };
-        add_raw(
-            tree,
-            tree.root,
+        e.add(
+            root,
             &format!(
                 "set protocols ospf area {dotted} area-range {}{restrict}",
                 range.prefix
@@ -1486,7 +1389,7 @@ pub fn emit_junos_ospf_advanced(
         )?;
     }
     if adv.max_metric_router_lsa {
-        add_raw(tree, tree.root, "set protocols ospf overload")?;
+        e.add(root, "set protocols ospf overload")?;
     }
     Ok(())
 }
@@ -1548,77 +1451,63 @@ fn lower_single_bfd_profile_node(
 ) {
     let mut timers = BfdTimers::default();
     let mut auth_key: Option<String> = None;
-    let mut all_ok = true;
 
-    for cid in tree.arena[node_id].children.iter() {
-        let line = tree.arena[cid].text.trim();
-        let toks: Vec<&str> = line.split_whitespace().collect();
-        let ok = match toks.as_slice() {
-            [
-                "interval",
-                "min-tx",
-                tx_s,
-                "min-rx",
-                rx_s,
-                "multiplier",
-                m_s,
-            ]
-            | [
-                "interval",
-                tx_s,
-                "min-rx" | "min_rx",
-                rx_s,
-                "multiplier",
-                m_s,
-            ] => parse_bfd_triplet(tx_s, rx_s, m_s).is_some_and(|(tx, rx, m)| {
-                timers.desired_min_tx_ms = tx;
-                timers.required_min_rx_ms = rx;
-                timers.detect_multiplier = m;
-                true
-            }),
-            [
-                "interval",
-                "microseconds",
-                "min-tx",
-                tx_us_s,
-                "min-rx",
-                rx_us_s,
-                "multiplier",
-                m_s,
-            ] => parse_bfd_triplet(tx_us_s, rx_us_s, m_s).is_some_and(|(tx_us, rx_us, m)| {
-                timers.desired_min_tx_ms = (tx_us / 1000).max(1);
-                timers.required_min_rx_ms = (rx_us / 1000).max(1);
-                timers.detect_multiplier = m;
-                true
-            }),
-            ["echo"] => {
-                timers.echo_mode = true;
-                true
-            }
-            ["no", "echo"] => {
-                timers.echo_mode = false;
-                true
-            }
-            ["authentication", _, "keychain", key_name]
-            | ["authentication", "keychain", key_name] => {
-                auth_key = Some((*key_name).to_string());
-                true
-            }
-            _ => false,
-        };
-        if ok {
-            consumed.mark(cid);
-        } else {
-            all_ok = false;
+    lower_leaf_block(tree, node_id, consumed, |toks| match toks {
+        [
+            "interval",
+            "min-tx",
+            tx_s,
+            "min-rx",
+            rx_s,
+            "multiplier",
+            m_s,
+        ]
+        | [
+            "interval",
+            tx_s,
+            "min-rx" | "min_rx",
+            rx_s,
+            "multiplier",
+            m_s,
+        ] => parse_bfd_triplet(tx_s, rx_s, m_s).is_some_and(|(tx, rx, m)| {
+            timers.desired_min_tx_ms = tx;
+            timers.required_min_rx_ms = rx;
+            timers.detect_multiplier = m;
+            true
+        }),
+        [
+            "interval",
+            "microseconds",
+            "min-tx",
+            tx_us_s,
+            "min-rx",
+            rx_us_s,
+            "multiplier",
+            m_s,
+        ] => parse_bfd_triplet(tx_us_s, rx_us_s, m_s).is_some_and(|(tx_us, rx_us, m)| {
+            timers.desired_min_tx_ms = (tx_us / 1000).max(1);
+            timers.required_min_rx_ms = (rx_us / 1000).max(1);
+            timers.detect_multiplier = m;
+            true
+        }),
+        ["echo"] => {
+            timers.echo_mode = true;
+            true
         }
-    }
+        ["no", "echo"] => {
+            timers.echo_mode = false;
+            true
+        }
+        ["authentication", _, "keychain", key_name] | ["authentication", "keychain", key_name] => {
+            auth_key = Some((*key_name).to_string());
+            true
+        }
+        _ => false,
+    });
 
     let sid = StructureId::new(StructureKind::BfdProfile, name);
     model.defined_structures_mut().insert(sid.clone());
     consumed.record_definition(sid, node_id);
-    if all_ok {
-        consumed.mark(node_id);
-    }
     model.routing.bfd_profiles.insert(
         name.to_string(),
         BfdProfile {
@@ -1643,10 +1532,9 @@ fn lower_interface_bfd_children(
     let mut isis_bfd: Option<bool> = None;
     let mut bfd_refs: Vec<StructureRef> = Vec::new();
 
-    for cid in tree.arena[iface_id].children.iter() {
-        let line = tree.arena[cid].text.trim();
+    lower_leaf_children(tree, iface_id, consumed, |line| {
         let toks: Vec<&str> = line.split_whitespace().collect();
-        let ok = match toks.as_slice() {
+        match toks.as_slice() {
             [
                 "bfd",
                 "interval",
@@ -1697,11 +1585,8 @@ fn lower_interface_bfd_children(
                 true
             }
             _ => false,
-        };
-        if ok {
-            consumed.mark(cid);
         }
-    }
+    });
 
     model.structure_references_mut().extend(bfd_refs);
     if (bfd_cfg.is_some() || isis_bfd.is_some())
@@ -1726,33 +1611,26 @@ pub fn emit_ios_eos_bfd_templates(
     model: &NeutralConfig,
     check_idempotency: bool,
 ) -> Result<(), RenderError> {
+    let root = tree.root;
+    let mut e = Emit {
+        tree,
+        idemp: check_idempotency,
+    };
     for prof in model.routing.bfd_profiles.values() {
-        let header_id = add_node(
-            tree,
-            tree.root,
-            &format!("bfd-template single-hop {}", prof.name),
-            check_idempotency,
-        )?;
+        let header_id = e.add(root, &format!("bfd-template single-hop {}", prof.name))?;
         let t = prof.timers;
-        add_node(
-            tree,
+        e.add(
             header_id,
             &format!(
                 "interval min-tx {} min-rx {} multiplier {}",
                 t.desired_min_tx_ms, t.required_min_rx_ms, t.detect_multiplier
             ),
-            check_idempotency,
         )?;
         if t.echo_mode {
-            add_node(tree, header_id, "echo", check_idempotency)?;
+            e.add(header_id, "echo")?;
         }
         if let Some(key) = &prof.authentication_key {
-            add_node(
-                tree,
-                header_id,
-                &format!("authentication sha-1 keychain {key}"),
-                check_idempotency,
-            )?;
+            e.add(header_id, &format!("authentication sha-1 keychain {key}"))?;
         }
     }
     Ok(())
@@ -1769,41 +1647,40 @@ pub fn emit_ios_eos_interface_bfd(
     iface: &NeutralInterface,
     check_idempotency: bool,
 ) -> Result<(), RenderError> {
+    let mut e = Emit {
+        tree,
+        idemp: check_idempotency,
+    };
     if let Some(bfd) = iface.bfd()
         && bfd.enabled
     {
         if let Some(prof) = &bfd.profile {
-            add_node(
-                tree,
-                iface_id,
-                &format!("bfd template {prof}"),
-                check_idempotency,
-            )?;
+            e.add(iface_id, &format!("bfd template {prof}"))?;
         }
         if let Some(t) = bfd.timers {
-            add_node(
-                tree,
+            e.add(
                 iface_id,
                 &format!(
                     "bfd interval {} min_rx {} multiplier {}",
                     t.desired_min_tx_ms, t.required_min_rx_ms, t.detect_multiplier
                 ),
-                check_idempotency,
             )?;
             if t.echo_mode {
-                add_node(tree, iface_id, "bfd echo", check_idempotency)?;
+                e.add(iface_id, "bfd echo")?;
             }
         }
     }
     if let Some(isis) = iface.isis()
         && let Some(isis_bfd) = &isis.bfd
     {
-        let line = if isis_bfd.enabled {
-            "isis bfd"
-        } else {
-            "isis bfd disable"
-        };
-        add_node(tree, iface_id, line, check_idempotency)?;
+        e.add(
+            iface_id,
+            if isis_bfd.enabled {
+                "isis bfd"
+            } else {
+                "isis bfd disable"
+            },
+        )?;
     }
     Ok(())
 }
