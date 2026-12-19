@@ -20,9 +20,17 @@ use proptest::prelude::*;
 
 use crate::common::{
     bdd_dst_port, bdd_dst_v4, bdd_proto, dataplane_from_models, empty_acl_line,
-    empty_ipv6_acl_line, flow_with, insert_acl, insert_vrf, ip_pfx, ip4, make_iface_dual,
-    model_with_ifaces, static_ip, static_ip_addr, static_route, v4_pfx, v6_addr, v6_pfx,
+    empty_ipv6_acl_line, flow_with, host_v4, insert_acl, insert_vrf, ip4, make_iface_dual,
+    model_with_ifaces, rib_has, static_ip, static_ip_addr, static_route, v4_pfx, v6_addr, v6_pfx,
 };
+
+const fn v4(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+    Ipv4Addr::new(a, b, c, d)
+}
+
+fn s_ip(pfx: &str, a: u8, b: u8, c: u8, d: u8) -> hier_config_ir::StaticRoute {
+    static_ip(DEFAULT_VRF, pfx, v4(a, b, c, d))
+}
 
 const fn make_v4_flow(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, sp: u16, dp: u16) -> Flow {
     flow_with(
@@ -90,15 +98,15 @@ fn build_r1() -> NeutralConfig {
     high_ad_backup.admin_distance = Some(200);
 
     r1.routing.static_routes.extend([
-        static_ip(DEFAULT_VRF, "10.4.4.4/32", Ipv4Addr::new(10, 0, 12, 2)),
-        static_ip(DEFAULT_VRF, "10.4.4.4/32", Ipv4Addr::new(10, 0, 13, 2)),
+        s_ip("10.4.4.4/32", 10, 0, 12, 2),
+        s_ip("10.4.4.4/32", 10, 0, 13, 2),
         high_ad_backup,
         static_ip_addr(
             DEFAULT_VRF,
             "2001:db8:4::4/128",
             IpAddr::V6(v6_addr("2001:db8:12::2")),
         ),
-        static_ip(DEFAULT_VRF, "10.40.0.0/24", Ipv4Addr::new(10, 0, 12, 2)),
+        s_ip("10.40.0.0/24", 10, 0, 12, 2),
         static_route(DEFAULT_VRF, "192.0.2.0/24", StaticRouteNextHop::Discard),
         static_route(
             DEFAULT_VRF,
@@ -122,7 +130,7 @@ fn build_r1() -> NeutralConfig {
                 interface: "Gi0/8".to_string(),
             },
         ),
-        static_ip(DEFAULT_VRF, "172.16.99.0/24", Ipv4Addr::new(10, 0, 12, 2)),
+        s_ip("172.16.99.0/24", 10, 0, 12, 2),
         static_route(
             "red",
             "10.4.4.4/32",
@@ -153,14 +161,14 @@ fn build_r2() -> NeutralConfig {
         ],
     );
     r2.routing.static_routes.extend([
-        static_ip(DEFAULT_VRF, "10.4.4.4/32", Ipv4Addr::new(10, 0, 24, 2)),
+        s_ip("10.4.4.4/32", 10, 0, 24, 2),
         static_ip_addr(
             DEFAULT_VRF,
             "2001:db8:4::4/128",
             IpAddr::V6(v6_addr("2001:db8:24::2")),
         ),
-        static_ip(DEFAULT_VRF, "10.40.0.0/24", Ipv4Addr::new(10, 0, 24, 2)),
-        static_ip(DEFAULT_VRF, "172.16.99.0/24", Ipv4Addr::new(10, 0, 12, 1)),
+        s_ip("10.40.0.0/24", 10, 0, 24, 2),
+        s_ip("172.16.99.0/24", 10, 0, 12, 1),
     ]);
     r2
 }
@@ -210,15 +218,12 @@ fn build_r4() -> NeutralConfig {
 }
 
 fn build_rich_multi_router_snapshot() -> NetworkSnapshot {
-    let h1 = HostEndpoint::new("h1", "eth0")
-        .with_ipv4(v4_pfx("10.40.0.10/24"))
-        .with_gateway_ipv4(Ipv4Addr::new(10, 40, 0, 1));
     NetworkSnapshot::new()
         .with_device("r1", NeutralDeviceConfig::from_model(build_r1()))
         .with_device("r2", NeutralDeviceConfig::from_model(build_r2()))
         .with_device("r3", NeutralDeviceConfig::from_model(build_r3()))
         .with_device("r4", NeutralDeviceConfig::from_model(build_r4()))
-        .with_host(h1)
+        .with_host(host_v4("h1", "10.40.0.10/24", Ipv4Addr::new(10, 40, 0, 1)))
 }
 
 #[test]
@@ -255,22 +260,16 @@ fn concrete_flow_dispositions() {
     let dp = Dataplane::from_snapshot(&build_rich_multi_router_snapshot());
     let start = StartLocation::node_vrf("r1", DEFAULT_VRF);
     let cases = [
-        (Ipv4Addr::new(192, 0, 2, 10), FlowDisposition::NullRouted),
-        (
-            Ipv4Addr::new(198, 51, 100, 5),
-            FlowDisposition::NeighborUnreachable,
-        ),
-        (Ipv4Addr::new(203, 0, 113, 7), FlowDisposition::ExitsNetwork),
-        (Ipv4Addr::new(172, 16, 99, 1), FlowDisposition::Loop),
-        (Ipv4Addr::new(10, 88, 0, 5), FlowDisposition::NoRoute),
-        (
-            Ipv4Addr::new(10, 40, 0, 99),
-            FlowDisposition::DeliveredToSubnet,
-        ),
-        (Ipv4Addr::new(10, 40, 0, 10), FlowDisposition::Accepted),
+        (v4(192, 0, 2, 10), FlowDisposition::NullRouted),
+        (v4(198, 51, 100, 5), FlowDisposition::NeighborUnreachable),
+        (v4(203, 0, 113, 7), FlowDisposition::ExitsNetwork),
+        (v4(172, 16, 99, 1), FlowDisposition::Loop),
+        (v4(10, 88, 0, 5), FlowDisposition::NoRoute),
+        (v4(10, 40, 0, 99), FlowDisposition::DeliveredToSubnet),
+        (v4(10, 40, 0, 10), FlowDisposition::Accepted),
     ];
     for (dst, expected) in cases {
-        let flow = make_v4_flow(Ipv4Addr::new(10, 0, 12, 1), dst, 6, 1234, 80);
+        let flow = make_v4_flow(v4(10, 0, 12, 1), dst, 6, 1234, 80);
         assert_eq!(dp.traceroute(&start, flow)[0].disposition, expected);
     }
 }
@@ -347,26 +346,28 @@ fn vrf_isolation_ipv6_and_insufficient_info() {
 #[test]
 fn recursive_static_routes_and_cycle_guard() {
     let mut cfg = model_with_ifaces("r1", &[("Gi0/0", "10.0.0.1/30")]);
-    let mut floating_primary = static_ip(DEFAULT_VRF, "10.3.0.0/24", Ipv4Addr::new(198, 18, 0, 1));
+    let mut floating_primary = s_ip("10.3.0.0/24", 198, 18, 0, 1);
     floating_primary.admin_distance = Some(1);
-    let mut floating_backup = static_ip(DEFAULT_VRF, "10.3.0.0/24", Ipv4Addr::new(10, 0, 0, 2));
+    let mut floating_backup = s_ip("10.3.0.0/24", 10, 0, 0, 2);
     floating_backup.admin_distance = Some(10);
 
     cfg.routing.static_routes.extend([
-        static_ip(DEFAULT_VRF, "10.1.0.0/24", Ipv4Addr::new(10, 0, 0, 2)),
-        static_ip(DEFAULT_VRF, "10.2.0.0/24", Ipv4Addr::new(10, 1, 0, 1)),
+        s_ip("10.1.0.0/24", 10, 0, 0, 2),
+        s_ip("10.2.0.0/24", 10, 1, 0, 1),
         floating_primary,
         floating_backup,
-        static_ip(DEFAULT_VRF, "192.0.2.0/24", Ipv4Addr::new(198, 51, 100, 1)),
-        static_ip(DEFAULT_VRF, "198.51.100.0/24", Ipv4Addr::new(192, 0, 2, 1)),
+        s_ip("192.0.2.0/24", 198, 51, 100, 1),
+        s_ip("198.51.100.0/24", 192, 0, 2, 1),
     ]);
 
     let dp = dataplane_from_models([("r1", cfg)]);
     let fib = dp.vrf_fib("r1", DEFAULT_VRF).expect("default fib");
-    let rib = dp.vrf_rib("r1", DEFAULT_VRF).expect("default rib");
-
-    assert!(!rib.is_empty());
-    assert!(rib.routes_for_prefix(ip_pfx("10.2.0.0/24")).is_some());
+    assert!(
+        !dp.vrf_rib("r1", DEFAULT_VRF)
+            .expect("default rib")
+            .is_empty()
+    );
+    assert!(rib_has(&dp, "r1", "10.2.0.0/24"));
     let expected_fwd = [FibAction::Forward {
         egress_iface: "Gi0/0".to_string(),
         arp_ip: Some(ip4(10, 0, 0, 2)),
@@ -412,35 +413,17 @@ fn ipv4_acl_evaluation_and_shadowed_lines() {
     assert!(!shadowed[0].independently_unmatchable);
 
     let compiled = compile_acl_to_bdds(&mut arena, &acl).expect("compile");
-    let mut tcp_syn = make_v4_flow(
-        Ipv4Addr::new(10, 1, 2, 3),
-        Ipv4Addr::new(192, 0, 2, 1),
-        6,
-        12345,
-        80,
-    );
+    let mut tcp_syn = make_v4_flow(v4(10, 1, 2, 3), v4(192, 0, 2, 1), 6, 12345, 80);
     tcp_syn.tcp_flags = TcpFlags::from_bits(TcpFlags::SYN);
     assert_eq!(test_filter(&acl, tcp_syn).matched_line, Some(0));
     assert!(HeaderSpace::eval_flow(&arena, compiled.permit_bdd, tcp_syn));
 
-    let mut ping = make_v4_flow(
-        Ipv4Addr::new(192, 168, 1, 1),
-        Ipv4Addr::new(192, 0, 2, 1),
-        1,
-        0,
-        0,
-    );
+    let mut ping = make_v4_flow(v4(192, 168, 1, 1), v4(192, 0, 2, 1), 1, 0, 0);
     ping.icmp_type = 8;
     assert_eq!(test_filter(&acl, ping).matched_line, Some(2));
     assert!(HeaderSpace::eval_flow(&arena, compiled.permit_bdd, ping));
 
-    let unmatched = make_v4_flow(
-        Ipv4Addr::new(192, 168, 1, 1),
-        Ipv4Addr::new(192, 0, 2, 1),
-        17,
-        1000,
-        53,
-    );
+    let unmatched = make_v4_flow(v4(192, 168, 1, 1), v4(192, 0, 2, 1), 17, 1000, 53);
     assert_eq!(test_filter(&acl, unmatched).matched_line, None);
     assert!(HeaderSpace::eval_flow(&arena, compiled.deny_bdd, unmatched));
 }
@@ -630,23 +613,11 @@ fn host_endpoint_acls_and_ipv6_egress() {
     let dst6 = v6_addr("2001:db8:10::2");
     for (flow, expected) in [
         (
-            make_v4_flow(
-                Ipv4Addr::new(10, 10, 0, 1),
-                Ipv4Addr::new(10, 10, 0, 2),
-                6,
-                40000,
-                22,
-            ),
+            make_v4_flow(v4(10, 10, 0, 1), v4(10, 10, 0, 2), 6, 40000, 22),
             FlowDisposition::Accepted,
         ),
         (
-            make_v4_flow(
-                Ipv4Addr::new(10, 10, 0, 1),
-                Ipv4Addr::new(10, 10, 0, 2),
-                6,
-                40000,
-                80,
-            ),
+            make_v4_flow(v4(10, 10, 0, 1), v4(10, 10, 0, 2), 6, 40000, 80),
             FlowDisposition::DeniedIn,
         ),
         (

@@ -8,7 +8,7 @@ use hier_config_core::Platform;
 use hier_config_dataplane::{
     BddArena, Dataplane, EBGP_ADMIN_DISTANCE, Flow, FlowDisposition, HeaderSpace,
     IBGP_ADMIN_DISTANCE, OSPF_ADMIN_DISTANCE, RibNextHop, RouteProtocol, StartLocation,
-    SymbolicReachabilityEngine, TracerouteEngine,
+    SymbolicReachabilityEngine,
 };
 use hier_config_ir::{
     BgpIpv6Neighbor, BgpIpv6UnicastConfig, BgpProcess, DEFAULT_VRF, NeutralConfig,
@@ -18,9 +18,9 @@ use hier_config_ir::{
 use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
 
 use crate::common::{
-    dataplane_from_devices, from_model, hs_v6, insert_policy, insert_prefix_list, ip_pfx,
-    make_bgp_neighbor, model_with_ifaces, parse_device, pl_entry, render_platform, static_route,
-    tcp_flow_ip, v6_addr, v6_pfx,
+    assert_trace_disp, bgp_route, dataplane_from_configs, dataplane_from_devices, from_model,
+    hs_v6, insert_policy, insert_prefix_list, make_bgp_neighbor, model_with_ifaces, parse_device,
+    pl_entry, render_platform, rib_has, rib_routes, static_route, tcp_flow_ip, v6_addr, v6_pfx,
 };
 
 fn make_v6_flow(src: &str, dst: &str) -> Flow {
@@ -30,6 +30,17 @@ fn make_v6_flow(src: &str, dst: &str) -> Flow {
         49_152,
         443,
     )
+}
+
+fn assert_v6_hops(dp: &Dataplane, start_node: &str, src: &str, dst: &str, expected: &[&str]) {
+    let trace = assert_trace_disp(
+        dp,
+        start_node,
+        make_v6_flow(src, dst),
+        FlowDisposition::Accepted,
+    );
+    let hops: Vec<&str> = trace.hops.iter().map(|h| h.node.as_str()).collect();
+    assert_eq!(hops, expected);
 }
 
 fn assert_sym_v6_accepted(dp: &Dataplane, start: &StartLocation, src_cidr: &str, dst_cidr: &str) {
@@ -187,11 +198,7 @@ fn multi_router_ospfv3_convergence_with_link_local_and_symbolic_parity() {
     let dp = Dataplane::from_snapshot(&snap);
     assert!(dp.report().converged, "OSPFv3 should converge");
 
-    let r1_rib = dp.vrf_rib("r1", DEFAULT_VRF).expect("r1 default RIB");
-    let routes = r1_rib
-        .routes()
-        .get(&ip_pfx("2001:db8:30::/64"))
-        .expect("r1 should learn 2001:db8:30::/64 via OSPFv3");
+    let routes = rib_routes(&dp, "r1", "2001:db8:30::/64");
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].protocol, RouteProtocol::OspfInterArea);
     assert_eq!(routes[0].admin_distance, OSPF_ADMIN_DISTANCE);
@@ -203,15 +210,19 @@ fn multi_router_ospfv3_convergence_with_link_local_and_symbolic_parity() {
         }
     );
 
-    let start = StartLocation::node_vrf("r1", DEFAULT_VRF);
-    let traces =
-        TracerouteEngine::new(&dp).trace(&start, make_v6_flow("2001:db8:10::1", "2001:db8:30::1"));
-    assert_eq!(traces.len(), 1);
-    assert_eq!(traces[0].disposition, FlowDisposition::Accepted);
-    let hop_nodes: Vec<&str> = traces[0].hops.iter().map(|h| h.node.as_str()).collect();
-    assert_eq!(hop_nodes, vec!["r1", "r2", "r3"]);
-
-    assert_sym_v6_accepted(&dp, &start, "2001:db8:10::/64", "2001:db8:30::1/128");
+    assert_v6_hops(
+        &dp,
+        "r1",
+        "2001:db8:10::1",
+        "2001:db8:30::1",
+        &["r1", "r2", "r3"],
+    );
+    assert_sym_v6_accepted(
+        &dp,
+        &StartLocation::node_vrf("r1", DEFAULT_VRF),
+        "2001:db8:10::/64",
+        "2001:db8:30::1/128",
+    );
 }
 
 #[test]
@@ -244,11 +255,7 @@ fn ospfv3_redistribute_static_installs_ospf_e2() {
 
     let dp = dataplane_from_devices([("r1", r1), ("r2", r2)]);
     assert!(dp.report().converged);
-    let r2_rib = dp.vrf_rib("r2", DEFAULT_VRF).expect("r2 RIB");
-    let routes = r2_rib
-        .routes()
-        .get(&ip_pfx("2001:db8:99::/48"))
-        .expect("r2 should learn redistributed static IPv6 route");
+    let routes = rib_routes(&dp, "r2", "2001:db8:99::/48");
     assert_eq!(routes[0].protocol, RouteProtocol::OspfE2);
     assert_eq!(routes[0].admin_distance, OSPF_ADMIN_DISTANCE);
 }
@@ -324,10 +331,7 @@ fn multi_as_mp_bgp_ipv6_ebgp_ibgp_policy_and_link_local_next_hop() {
     let dp = Dataplane::from_snapshot(&snap);
     assert!(dp.report().converged, "MP-BGP IPv6 should converge");
 
-    let (p100, p200) = (ip_pfx("2001:db8:100::/48"), ip_pfx("2001:db8:200::/48"));
-
-    let r2_rib = dp.vrf_rib("r2", DEFAULT_VRF).expect("r2 RIB");
-    let r2_route = &r2_rib.routes().get(&p100).expect("r2 has p100")[0];
+    let r2_route = &rib_routes(&dp, "r2", "2001:db8:100::/48")[0];
     assert_eq!(r2_route.protocol, RouteProtocol::Ebgp);
     assert_eq!(r2_route.admin_distance, EBGP_ADMIN_DISTANCE);
     assert_eq!(
@@ -338,31 +342,40 @@ fn multi_as_mp_bgp_ipv6_ebgp_ibgp_policy_and_link_local_next_hop() {
         }
     );
     assert!(
-        !r2_rib.routes().contains_key(&p200),
+        !rib_has(&dp, "r2", "2001:db8:200::/48"),
         "p200 should be filtered by FILTER_IN"
     );
 
-    let r2_bgp_loc = dp.bgp_routes("r2", DEFAULT_VRF).expect("r2 BGP Loc-RIB");
-    assert_eq!(r2_bgp_loc[&p100].local_preference, 250);
-    assert_eq!(r2_bgp_loc[&p100].as_path, vec![65001]);
+    let r2_bgp = bgp_route(&dp, "r2", "2001:db8:100::/48");
+    assert_eq!(
+        (r2_bgp.local_preference, r2_bgp.as_path.as_slice()),
+        (250, &[65001][..])
+    );
 
-    let r3_rib = dp.vrf_rib("r3", DEFAULT_VRF).expect("r3 RIB");
-    let r3_route = &r3_rib.routes().get(&p100).expect("r3 has p100")[0];
-    assert_eq!(r3_route.protocol, RouteProtocol::Ibgp);
-    assert_eq!(r3_route.admin_distance, IBGP_ADMIN_DISTANCE);
-    let r3_bgp_loc = dp.bgp_routes("r3", DEFAULT_VRF).expect("r3 BGP Loc-RIB");
-    assert_eq!(r3_bgp_loc[&p100].local_preference, 250);
-    assert_eq!(r3_bgp_loc[&p100].as_path, vec![65001]);
+    let r3_route = &rib_routes(&dp, "r3", "2001:db8:100::/48")[0];
+    assert_eq!(
+        (r3_route.protocol, r3_route.admin_distance),
+        (RouteProtocol::Ibgp, IBGP_ADMIN_DISTANCE)
+    );
+    let r3_bgp = bgp_route(&dp, "r3", "2001:db8:100::/48");
+    assert_eq!(
+        (r3_bgp.local_preference, r3_bgp.as_path.as_slice()),
+        (250, &[65001][..])
+    );
 
-    let start = StartLocation::node_vrf("r3", DEFAULT_VRF);
-    let traces = TracerouteEngine::new(&dp)
-        .trace(&start, make_v6_flow("2001:db8:300::1", "2001:db8:100::1"));
-    assert_eq!(traces.len(), 1);
-    assert_eq!(traces[0].disposition, FlowDisposition::Accepted);
-    let hop_nodes: Vec<&str> = traces[0].hops.iter().map(|h| h.node.as_str()).collect();
-    assert_eq!(hop_nodes, vec!["r3", "r2", "r1"]);
-
-    assert_sym_v6_accepted(&dp, &start, "2001:db8:300::/64", "2001:db8:100::1/128");
+    assert_v6_hops(
+        &dp,
+        "r3",
+        "2001:db8:300::1",
+        "2001:db8:100::1",
+        &["r3", "r2", "r1"],
+    );
+    assert_sym_v6_accepted(
+        &dp,
+        &StartLocation::node_vrf("r3", DEFAULT_VRF),
+        "2001:db8:300::/64",
+        "2001:db8:100::1/128",
+    );
 }
 
 #[test]
@@ -389,13 +402,10 @@ fn mp_bgp_ipv6_as_path_loop_detection_blocks_own_as() {
 
     let dp = dataplane_from_devices([("r1", from_model(r1)), ("r2", from_model(r2))]);
     assert!(dp.report().converged);
-    let p1 = ip_pfx("2001:db8:1::/64");
-    let r1_bgp_loc = dp.bgp_routes("r1", DEFAULT_VRF).expect("r1 BGP Loc-RIB");
-    assert!(r1_bgp_loc[&p1].locally_originated);
-    assert_eq!(r1_bgp_loc[&p1].as_path, Vec::<u32>::new());
-    let r2_bgp_loc = dp.bgp_routes("r2", DEFAULT_VRF).expect("r2 BGP Loc-RIB");
-    assert!(!r2_bgp_loc[&p1].locally_originated);
-    assert_eq!(r2_bgp_loc[&p1].as_path, vec![65001]);
+    let r1_bgp = bgp_route(&dp, "r1", "2001:db8:1::/64");
+    assert!(r1_bgp.locally_originated && r1_bgp.as_path.is_empty());
+    let r2_bgp = bgp_route(&dp, "r2", "2001:db8:1::/64");
+    assert!(!r2_bgp.locally_originated && r2_bgp.as_path == vec![65001]);
 }
 
 fn assert_lossless_v6_roundtrip(platform: Platform, raw: &str) -> NeutralDeviceConfig {
@@ -419,6 +429,28 @@ fn assert_lossless_v6_roundtrip(platform: Platform, raw: &str) -> NeutralDeviceC
         "expected empty residual after re-lowering {platform:?}"
     );
     lowered
+}
+
+fn assert_v6_bgp_nbr<'a>(
+    dev: &'a NeutralDeviceConfig,
+    net: Option<&str>,
+    nhs: bool,
+    pol_in: Option<&str>,
+    pol_out: Option<&str>,
+) -> &'a BgpIpv6UnicastConfig {
+    let v6_bgp = dev.neutral.routing.bgp_processes[0]
+        .ipv6_unicast
+        .as_ref()
+        .expect("BGP IPv6 unicast");
+    if let Some(n) = net {
+        assert_eq!(v6_bgp.networks, vec![v6_pfx(n)]);
+    }
+    assert_eq!(v6_bgp.activated_neighbors.len(), 1);
+    let nbr = &v6_bgp.activated_neighbors[0];
+    assert_eq!(nbr.next_hop_self, nhs);
+    assert_eq!(nbr.route_policy_in.as_deref(), pol_in);
+    assert_eq!(nbr.route_policy_out.as_deref(), pol_out);
+    v6_bgp
 }
 
 #[test]
@@ -463,20 +495,12 @@ router bgp 65001
     assert_eq!(iface_cfg.area, 0);
     assert_eq!(iface_cfg.cost, Some(10));
 
-    let v6_bgp = lowered.neutral.routing.bgp_processes[0]
-        .ipv6_unicast
-        .as_ref()
-        .expect("IOS BGP IPv6 unicast");
-    assert_eq!(v6_bgp.networks, vec![v6_pfx("2001:db8:1::/64")]);
-    assert_eq!(v6_bgp.activated_neighbors.len(), 1);
-    assert!(v6_bgp.activated_neighbors[0].next_hop_self);
-    assert_eq!(
-        v6_bgp.activated_neighbors[0].route_policy_in.as_deref(),
-        Some("RM_IN")
-    );
-    assert_eq!(
-        v6_bgp.activated_neighbors[0].route_policy_out.as_deref(),
-        Some("RM_OUT")
+    let v6_bgp = assert_v6_bgp_nbr(
+        &lowered,
+        Some("2001:db8:1::/64"),
+        true,
+        Some("RM_IN"),
+        Some("RM_OUT"),
     );
     assert!(v6_bgp.redistribute_connected);
     assert!(v6_bgp.redistribute_static);
@@ -510,14 +534,12 @@ router bgp 65002
             .and_then(|c| c.cost),
         Some(20)
     );
-    let v6_bgp = lowered.neutral.routing.bgp_processes[0]
-        .ipv6_unicast
-        .as_ref()
-        .expect("EOS BGP IPv6 unicast");
-    assert_eq!(v6_bgp.networks, vec![v6_pfx("2001:db8:2::/64")]);
-    assert_eq!(
-        v6_bgp.activated_neighbors[0].route_policy_in.as_deref(),
-        Some("EOS_IN")
+    assert_v6_bgp_nbr(
+        &lowered,
+        Some("2001:db8:2::/64"),
+        false,
+        Some("EOS_IN"),
+        None,
     );
 }
 
@@ -554,22 +576,14 @@ router bgp 65003
             .cost,
         Some(15)
     );
-    let v6_bgp = lowered.neutral.routing.bgp_processes[0]
-        .ipv6_unicast
-        .as_ref()
-        .expect("NX-OS BGP IPv6 unicast");
-    assert_eq!(v6_bgp.networks, vec![v6_pfx("2001:db8:3::/64")]);
+    let v6_bgp = assert_v6_bgp_nbr(
+        &lowered,
+        Some("2001:db8:3::/64"),
+        true,
+        Some("NX_IN"),
+        Some("NX_OUT"),
+    );
     assert!(v6_bgp.redistribute_static);
-    assert_eq!(v6_bgp.activated_neighbors.len(), 1);
-    assert!(v6_bgp.activated_neighbors[0].next_hop_self);
-    assert_eq!(
-        v6_bgp.activated_neighbors[0].route_policy_in.as_deref(),
-        Some("NX_IN")
-    );
-    assert_eq!(
-        v6_bgp.activated_neighbors[0].route_policy_out.as_deref(),
-        Some("NX_OUT")
-    );
 }
 
 #[test]
@@ -605,22 +619,10 @@ set protocols bgp group EBGP_V6 neighbor 2001:db8:12::2 export POL_OUT
             .ospfv3()
             .is_some_and(|c| c.passive)
     );
-    let v6_bgp = lowered.neutral.routing.bgp_processes[0]
-        .ipv6_unicast
-        .as_ref()
-        .expect("Junos BGP IPv6 unicast");
-    assert_eq!(v6_bgp.activated_neighbors.len(), 1);
+    let v6_bgp = assert_v6_bgp_nbr(&lowered, None, false, Some("POL_IN"), Some("POL_OUT"));
     assert_eq!(
         v6_bgp.activated_neighbors[0].peer_ip,
         v6_addr("2001:db8:12::2")
-    );
-    assert_eq!(
-        v6_bgp.activated_neighbors[0].route_policy_in.as_deref(),
-        Some("POL_IN")
-    );
-    assert_eq!(
-        v6_bgp.activated_neighbors[0].route_policy_out.as_deref(),
-        Some("POL_OUT")
     );
 }
 
@@ -643,35 +645,30 @@ ipv6 router ospf 1
 "
         )
     };
-    let r1 = parse_device(
-        Platform::CiscoIos,
-        &make_ios_v6(
-            "ios-r1",
-            "2001:db8:a::1/64",
-            "2001:db8:ab::1/64",
-            "10.0.0.1",
-        ),
+    let r1 = make_ios_v6(
+        "ios-r1",
+        "2001:db8:a::1/64",
+        "2001:db8:ab::1/64",
+        "10.0.0.1",
     );
-    let r2 = parse_device(
-        Platform::CiscoIos,
-        &make_ios_v6(
-            "ios-r2",
-            "2001:db8:b::1/64",
-            "2001:db8:ab::2/64",
-            "10.0.0.2",
-        ),
+    let r2 = make_ios_v6(
+        "ios-r2",
+        "2001:db8:b::1/64",
+        "2001:db8:ab::2/64",
+        "10.0.0.2",
     );
-
-    let dp = dataplane_from_devices([("ios-r1", r1), ("ios-r2", r2)]);
+    let dp = dataplane_from_configs(
+        Platform::CiscoIos,
+        [("ios-r1", r1.as_str()), ("ios-r2", r2.as_str())],
+    );
     assert!(dp.report().converged);
-
-    let start = StartLocation::node_vrf("ios-r1", DEFAULT_VRF);
-    let traces =
-        TracerouteEngine::new(&dp).trace(&start, make_v6_flow("2001:db8:a::1", "2001:db8:b::1"));
-    assert_eq!(traces.len(), 1);
-    assert_eq!(traces[0].disposition, FlowDisposition::Accepted);
-    let hop_nodes: Vec<&str> = traces[0].hops.iter().map(|h| h.node.as_str()).collect();
-    assert_eq!(hop_nodes, vec!["ios-r1", "ios-r2"]);
+    assert_v6_hops(
+        &dp,
+        "ios-r1",
+        "2001:db8:a::1",
+        "2001:db8:b::1",
+        &["ios-r1", "ios-r2"],
+    );
 }
 
 #[test]

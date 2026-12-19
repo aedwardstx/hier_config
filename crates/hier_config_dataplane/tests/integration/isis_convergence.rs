@@ -7,13 +7,15 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_core::Platform;
 use hier_config_dataplane::{
-    Dataplane, FlowDisposition, ISIS_ADMIN_DISTANCE, RibNextHop, RouteProtocol, StartLocation,
-    TracerouteEngine,
+    Dataplane, FlowDisposition, ISIS_ADMIN_DISTANCE, RibNextHop, RouteProtocol,
 };
-use hier_config_ir::{DEFAULT_VRF, IsisLevel};
+use hier_config_ir::IsisLevel;
 use hier_config_topology::{Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface};
 
-use crate::common::{dataplane_from_devices, icmp_flow_v4, ip_pfx, ip4, parse_device};
+use crate::common::{
+    dataplane_from_configs, dataplane_from_devices, icmp_flow_v4, ip4, parse_device, rib_has,
+    rib_routes, trace_default,
+};
 
 #[test]
 fn multi_vendor_ios_eos_junos_l2_backbone_transit_and_l1_to_l2_leaking() {
@@ -84,25 +86,17 @@ set protocols isis interface ge-0/0/0.0 level 2 metric 20
             .any(|a| a.node == "r2" && a.remote_node == "r3" && a.level == IsisLevel::Level2)
     );
 
-    let r3_to_r1 = dp
-        .vrf_rib("r3", DEFAULT_VRF)
-        .expect("r3 rib")
-        .routes_for_prefix(ip_pfx("192.0.2.1/32"))
-        .expect("r3 route to r1");
+    let r3_to_r1 = rib_routes(&dp, "r3", "192.0.2.1/32");
     assert_eq!(r3_to_r1.len(), 1);
     assert_eq!(r3_to_r1[0].protocol, RouteProtocol::IsisL2);
     assert_eq!(r3_to_r1[0].admin_distance, ISIS_ADMIN_DISTANCE);
     assert_eq!(r3_to_r1[0].metric, 30);
 
-    assert!(
-        dp.vrf_rib("r1", DEFAULT_VRF)
-            .expect("r1 rib")
-            .routes_for_prefix(ip_pfx("192.0.2.3/32"))
-            .is_none()
-    );
+    assert!(!rib_has(&dp, "r1", "192.0.2.3/32"));
 
-    let traces = TracerouteEngine::new(&dp).trace(
-        &StartLocation::node_vrf("r3", DEFAULT_VRF),
+    let traces = trace_default(
+        &dp,
+        "r3",
         icmp_flow_v4(Ipv4Addr::new(192, 0, 2, 3), Ipv4Addr::new(192, 0, 2, 1)),
     );
     assert_eq!(traces.len(), 1);
@@ -130,17 +124,13 @@ router isis
 "
         )
     };
-    let dp = dataplane_from_devices([
-        ("r1", parse_device(Platform::CiscoIos, &l1_node(1))),
-        ("r2", parse_device(Platform::CiscoIos, &l1_node(2))),
-    ]);
-    assert_eq!(dp.isis_adjacencies(), []);
-    assert!(
-        dp.vrf_rib("r1", DEFAULT_VRF)
-            .expect("r1 rib")
-            .routes_for_prefix(ip_pfx("192.0.2.2/32"))
-            .is_none()
+    let (r1, r2) = (l1_node(1), l1_node(2));
+    let dp = dataplane_from_configs(
+        Platform::CiscoIos,
+        [("r1", r1.as_str()), ("r2", r2.as_str())],
     );
+    assert_eq!(dp.isis_adjacencies(), []);
+    assert!(!rib_has(&dp, "r1", "192.0.2.2/32"));
 }
 
 #[test]
@@ -166,27 +156,13 @@ router isis
         )
     };
     let lo2 = "interface Loopback0\n ip address 192.0.2.2 255.255.255.255\n ip router isis\n isis passive\n";
-    let dp = dataplane_from_devices([
-        (
-            "r1",
-            parse_device(
-                Platform::CiscoIos,
-                &l12_node(1, "", "198.51.100.1", "198.51.100.5"),
-            ),
-        ),
-        (
-            "r2",
-            parse_device(
-                Platform::CiscoIos,
-                &l12_node(2, lo2, "198.51.100.2", "198.51.100.6"),
-            ),
-        ),
-    ]);
-    let routes = dp
-        .vrf_rib("r1", DEFAULT_VRF)
-        .expect("r1 rib")
-        .routes_for_prefix(ip_pfx("192.0.2.2/32"))
-        .expect("route to r2 loopback");
+    let r1 = l12_node(1, "", "198.51.100.1", "198.51.100.5");
+    let r2 = l12_node(2, lo2, "198.51.100.2", "198.51.100.6");
+    let dp = dataplane_from_configs(
+        Platform::CiscoIos,
+        [("r1", r1.as_str()), ("r2", r2.as_str())],
+    );
+    let routes = rib_routes(&dp, "r1", "192.0.2.2/32");
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].protocol, RouteProtocol::IsisL1);
     assert_eq!(routes[0].metric, 50);
@@ -214,48 +190,27 @@ router isis CORE
 {extra}"
         )
     };
-    let dp = dataplane_from_devices([
-        (
-            "r1",
-            parse_device(
-                Platform::AristaEos,
-                &eos_isis(1, "198.51.100.1", "198.51.100.5", ""),
-            ),
-        ),
-        (
-            "r2",
-            parse_device(
-                Platform::AristaEos,
-                &eos_isis(2, "198.51.100.2", "198.51.100.9", ""),
-            ),
-        ),
-        (
-            "r3",
-            parse_device(
-                Platform::AristaEos,
-                &eos_isis(3, "198.51.100.6", "198.51.100.13", ""),
-            ),
-        ),
-        (
-            "r4",
-            parse_device(
-                Platform::AristaEos,
-                &eos_isis(
-                    4,
-                    "198.51.100.10",
-                    "198.51.100.14",
-                    " redistribute static\nip route 203.0.113.0/24 Null0\n",
-                ),
-            ),
-        ),
-    ]);
+    let r1 = eos_isis(1, "198.51.100.1", "198.51.100.5", "");
+    let r2 = eos_isis(2, "198.51.100.2", "198.51.100.9", "");
+    let r3 = eos_isis(3, "198.51.100.6", "198.51.100.13", "");
+    let r4 = eos_isis(
+        4,
+        "198.51.100.10",
+        "198.51.100.14",
+        " redistribute static\nip route 203.0.113.0/24 Null0\n",
+    );
+    let dp = dataplane_from_configs(
+        Platform::AristaEos,
+        [
+            ("r1", r1.as_str()),
+            ("r2", r2.as_str()),
+            ("r3", r3.as_str()),
+            ("r4", r4.as_str()),
+        ],
+    );
     assert!(dp.report().converged);
 
-    let routes = dp
-        .vrf_rib("r1", DEFAULT_VRF)
-        .expect("r1 rib")
-        .routes_for_prefix(ip_pfx("203.0.113.0/24"))
-        .expect("ecmp routes");
+    let routes = rib_routes(&dp, "r1", "203.0.113.0/24");
     assert_eq!(routes.len(), 2);
     assert!(routes.iter().all(|r| r.protocol == RouteProtocol::IsisL2));
     assert!(routes.iter().all(|r| r.metric == 20));
@@ -342,19 +297,12 @@ router isis
             .all(|a| a.node != "r3" && a.remote_node != "r3")
     );
 
-    let r2_rib = dp.vrf_rib("r2", DEFAULT_VRF).expect("r2 rib");
     assert_eq!(
-        r2_rib
-            .routes_for_prefix(ip_pfx("2001:db8:1::1/128"))
-            .expect("v6")[0]
-            .protocol,
+        rib_routes(&dp, "r2", "2001:db8:1::1/128")[0].protocol,
         RouteProtocol::IsisL1
     );
     assert_eq!(
-        r2_rib
-            .routes_for_prefix(ip_pfx("192.0.2.11/32"))
-            .expect("v4")[0]
-            .protocol,
+        rib_routes(&dp, "r2", "192.0.2.11/32")[0].protocol,
         RouteProtocol::IsisL1
     );
 }

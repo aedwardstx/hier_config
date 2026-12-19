@@ -35,10 +35,39 @@ use hier_config_ir::{
 use hier_config_topology::{HostEndpoint, NetworkSnapshot};
 
 use crate::common::{
-    bdd_dst_v4, empty_acl_line, hs_v6, icmp_flow_v4 as icmp_v4_flow, insert_acl, insert_policy,
-    insert_prefix_list, insert_vrf, ip_pfx, make_bgp_neighbor_comm, make_iface_dual as make_iface,
-    pl_entry, static_route, tcp_flow_ip, v4_addr, v4_pfx as v4, v6_addr, v6_pfx as v6,
+    assert_trace_disp, bdd_dst_v4, bgp_route, empty_acl_line, hs_v6, icmp_flow_v4 as icmp_v4_flow,
+    insert_acl, insert_policy, insert_prefix_list, insert_vrf, ip_pfx, make_bgp_neighbor_comm,
+    make_iface_dual as make_iface, pl_entry, rib_routes, rib_routes_vrf, static_route, tcp_flow_ip,
+    trace_default, trace_vrf, v4_addr, v4_pfx as v4, v6_addr, v6_pfx as v6,
 };
+
+fn set_iface_enabled(snap: &mut NetworkSnapshot, node: &str, iface: &str, enabled: bool) {
+    snap.devices_mut()
+        .get_mut(node)
+        .expect(node)
+        .neutral
+        .interfaces
+        .get_mut(iface)
+        .expect(iface)
+        .enabled = enabled;
+}
+
+fn diff_host1_accepted(
+    arena: &mut BddArena,
+    base: &Dataplane,
+    delta: &Dataplane,
+    constraint: hier_config_dataplane::BddId,
+) -> hier_config_dataplane::DifferentialReachabilityResult {
+    SymbolicReachabilityEngine::differential_reachability(
+        arena,
+        base,
+        delta,
+        &StartLocation::node_vrf("host1", DEFAULT_VRF),
+        constraint,
+        &[FlowDisposition::Accepted],
+    )
+    .expect("differential reachability")
+}
 
 const TENANT_VRF: &str = "TENANT";
 
@@ -108,18 +137,14 @@ fn build_spine(spine_idx: u8) -> NeutralDeviceConfig {
     // - 192.0.2.128/25 advertised via eBGP to leaf1, overridden by Static (AD 1) on leaf1
     // - 198.51.100.129/32 advertised via BOTH OSPF and iBGP from spine1 to spine2 -> OSPF (AD 110) beats iBGP (AD 200)
     if spine_idx == 1 {
-        cfg.interfaces.insert(
-            "Loopback1".to_string(),
-            make_iface("Loopback1", &["192.0.2.1/32"], &[]),
-        );
-        cfg.interfaces.insert(
-            "Loopback2".to_string(),
-            make_iface("Loopback2", &["192.0.2.129/25"], &[]),
-        );
-        cfg.interfaces.insert(
-            "Loopback3".to_string(),
-            make_iface("Loopback3", &["198.51.100.129/32"], &[]),
-        );
+        for (ifn, cidr) in [
+            ("Loopback1", "192.0.2.1/32"),
+            ("Loopback2", "192.0.2.129/25"),
+            ("Loopback3", "198.51.100.129/32"),
+        ] {
+            cfg.interfaces
+                .insert(ifn.to_string(), make_iface(ifn, &[cidr], &[]));
+        }
     }
 
     // OSPF IPv4 process:
@@ -131,18 +156,12 @@ fn build_spine(spine_idx: u8) -> NeutralDeviceConfig {
         area: 0,
     });
     if spine_idx == 1 {
-        ospf.networks.push(OspfNetwork {
-            prefix: v4("10.1.1.0/30"),
-            area: 0,
-        });
-        ospf.networks.push(OspfNetwork {
-            prefix: v4("192.0.2.1/32"),
-            area: 0,
-        });
-        ospf.networks.push(OspfNetwork {
-            prefix: v4("198.51.100.129/32"),
-            area: 0,
-        });
+        for pfx in ["10.1.1.0/30", "192.0.2.1/32", "198.51.100.129/32"] {
+            ospf.networks.push(OspfNetwork {
+                prefix: v4(pfx),
+                area: 0,
+            });
+        }
     }
     cfg.routing.ospf_processes.push(ospf);
 
@@ -434,48 +453,58 @@ fn fabric_rib_precedence_bgp_attributes_static_and_vrf_leak() {
     );
 
     // 1. Multi-protocol RIB admin-distance precedence: Connected < Static < eBGP < OSPF < iBGP.
-    let leaf1_rib = dp.vrf_rib("leaf1", DEFAULT_VRF).expect("leaf1 default RIB");
-
-    // Connected (AD 0) beats Static (AD 1) on leaf1's LAN 10.10.1.0/24.
-    let lan1 = leaf1_rib
-        .routes_for_prefix(ip_pfx("10.10.1.0/24"))
-        .expect("connected LAN");
-    assert_eq!(lan1.len(), 1);
-    assert_eq!(lan1[0].protocol, RouteProtocol::Connected);
-    assert_eq!(lan1[0].admin_distance, CONNECTED_ADMIN_DISTANCE);
-
-    // Static (AD 1) beats eBGP (AD 20) on 192.0.2.128/25.
-    let static_wins = leaf1_rib
-        .routes_for_prefix(ip_pfx("192.0.2.128/25"))
-        .expect("static route beats eBGP");
-    assert_eq!(static_wins.len(), 1);
-    assert_eq!(static_wins[0].protocol, RouteProtocol::Static);
-    assert_eq!(static_wins[0].admin_distance, DEFAULT_STATIC_ADMIN_DISTANCE);
-    assert_eq!(static_wins[0].tag, Some(101));
-
-    // eBGP (AD 20) beats OSPF (AD 110) on 192.0.2.1/32.
-    let ebgp_wins = leaf1_rib
-        .routes_for_prefix(ip_pfx("192.0.2.1/32"))
-        .expect("eBGP route beats OSPF");
-    assert_eq!(ebgp_wins[0].protocol, RouteProtocol::Ebgp);
-    assert_eq!(ebgp_wins[0].admin_distance, EBGP_ADMIN_DISTANCE);
-
-    // OSPF (AD 110) beats iBGP (AD 200) on spine2 for 198.51.100.129/32.
-    let spine2_rib = dp
-        .vrf_rib("spine2", DEFAULT_VRF)
-        .expect("spine2 default RIB");
-    let ospf_wins = spine2_rib
-        .routes_for_prefix(ip_pfx("198.51.100.129/32"))
-        .expect("OSPF beats iBGP on spine2");
-    assert_eq!(ospf_wins[0].protocol, RouteProtocol::Ospf);
-    assert_eq!(ospf_wins[0].admin_distance, OSPF_ADMIN_DISTANCE);
-
-    // iBGP (AD 200) installed on spine2 for 203.0.113.0/24 (learned from spine1 via iBGP).
-    let ibgp_only = spine2_rib
-        .routes_for_prefix(ip_pfx("203.0.113.0/24"))
-        .expect("iBGP route on spine2");
-    assert_eq!(ibgp_only[0].protocol, RouteProtocol::Ibgp);
-    assert_eq!(ibgp_only[0].admin_distance, IBGP_ADMIN_DISTANCE);
+    for (node, pfx, proto, ad, len_one, tag) in [
+        (
+            "leaf1",
+            "10.10.1.0/24",
+            RouteProtocol::Connected,
+            CONNECTED_ADMIN_DISTANCE,
+            true,
+            None,
+        ),
+        (
+            "leaf1",
+            "192.0.2.128/25",
+            RouteProtocol::Static,
+            DEFAULT_STATIC_ADMIN_DISTANCE,
+            true,
+            Some(101),
+        ),
+        (
+            "leaf1",
+            "192.0.2.1/32",
+            RouteProtocol::Ebgp,
+            EBGP_ADMIN_DISTANCE,
+            false,
+            None,
+        ),
+        (
+            "spine2",
+            "198.51.100.129/32",
+            RouteProtocol::Ospf,
+            OSPF_ADMIN_DISTANCE,
+            false,
+            None,
+        ),
+        (
+            "spine2",
+            "203.0.113.0/24",
+            RouteProtocol::Ibgp,
+            IBGP_ADMIN_DISTANCE,
+            false,
+            None,
+        ),
+    ] {
+        let routes = rib_routes(&dp, node, pfx);
+        if len_one {
+            assert_eq!(routes.len(), 1);
+        }
+        assert_eq!(routes[0].protocol, proto);
+        assert_eq!(routes[0].admin_distance, ad);
+        if tag.is_some() {
+            assert_eq!(routes[0].tag, tag);
+        }
+    }
 
     // ECMP multipath: every leaf has 2 equal-cost eBGP paths (IPv4) and 2 OSPFv3 paths (IPv6)
     // to every other leaf's host subnet across both pods.
@@ -515,16 +544,14 @@ fn fabric_rib_precedence_bgp_attributes_static_and_vrf_leak() {
     let wan_pfx = ip_pfx("198.51.100.0/24");
 
     // On wan1: locally originated route.
-    let wan1_bgp = dp.bgp_routes("wan1", DEFAULT_VRF).expect("wan1 BGP");
-    let wan1_entry = wan1_bgp.get(&wan_pfx).expect("wan1 originated prefix");
+    let wan1_entry = bgp_route(&dp, "wan1", "198.51.100.0/24");
     assert!(wan1_entry.locally_originated);
     assert_eq!(wan1_entry.weight, LOCAL_BGP_WEIGHT);
     assert_eq!(wan1_entry.origin_router_id, Ipv4Addr::new(10, 0, 2, 1));
 
     // On spine1: learned from wan1 with weight=300, LP=250, tag=77, MED=10, origin=IGP,
     // standard + extended + large communities, peer_ip=10.3.1.2, locally_originated=false.
-    let spine1_bgp = dp.bgp_routes("spine1", DEFAULT_VRF).expect("spine1 BGP");
-    let s1_wan = spine1_bgp.get(&wan_pfx).expect("spine1 WAN route");
+    let s1_wan = bgp_route(&dp, "spine1", "198.51.100.0/24");
     assert!(!s1_wan.locally_originated);
     assert!(s1_wan.is_ebgp);
     assert_eq!(s1_wan.weight, 300);
@@ -563,15 +590,14 @@ fn fabric_rib_precedence_bgp_attributes_static_and_vrf_leak() {
     assert_eq!(wan2_backup.origin_router_id, Ipv4Addr::new(10, 0, 2, 2));
 
     // 3. Static Null0 discard, recursive next-hop resolution, and cross-VRF NextVrf leak.
-    let null_v4 = leaf1_rib
-        .routes_for_prefix(ip_pfx("192.0.2.240/28"))
-        .expect("Null0 v4 route");
-    assert_eq!(null_v4[0].next_hop, RibNextHop::Discard);
-
-    let null_v6 = leaf1_rib
-        .routes_for_prefix(ip_pfx("2001:db8:dead::/48"))
-        .expect("Null0 v6 route");
-    assert_eq!(null_v6[0].next_hop, RibNextHop::Discard);
+    assert_eq!(
+        rib_routes(&dp, "leaf1", "192.0.2.240/28")[0].next_hop,
+        RibNextHop::Discard
+    );
+    assert_eq!(
+        rib_routes(&dp, "leaf1", "2001:db8:dead::/48")[0].next_hop,
+        RibNextHop::Discard
+    );
 
     // Recursive static 192.0.2.192/28 resolves via leaf4 Loopback0 (10.0.1.4/32) -> 2-way ECMP FIB actions.
     let leaf1_default_fib = dp.vrf_fib("leaf1", DEFAULT_VRF).expect("leaf1 default FIB");
@@ -593,12 +619,8 @@ fn fabric_rib_precedence_bgp_attributes_static_and_vrf_leak() {
     );
 
     // Cross-VRF NextVrf leak on leaf1 TENANT -> default.
-    let leaf1_tenant_rib = dp.vrf_rib("leaf1", TENANT_VRF).expect("leaf1 TENANT RIB");
-    let leaked = leaf1_tenant_rib
-        .routes_for_prefix(ip_pfx("10.10.4.0/24"))
-        .expect("leaked NextVrf route");
     assert_eq!(
-        leaked[0].next_hop,
+        rib_routes_vrf(&dp, "leaf1", TENANT_VRF, "10.10.4.0/24")[0].next_hop,
         RibNextHop::NextVrf {
             vrf: DEFAULT_VRF.to_string(),
         }
@@ -867,23 +889,24 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
     );
 
     // NullRouted for Null0 IPv4 and IPv6 prefixes on leaf1.
-    let null_v4_traces = tracer.trace(
-        &StartLocation::node_vrf("leaf1", DEFAULT_VRF),
+    assert_trace_disp(
+        &dp,
+        "leaf1",
         icmp_v4_flow(v4_addr("10.0.1.1"), v4_addr("192.0.2.245")),
+        FlowDisposition::NullRouted,
     );
-    assert_eq!(null_v4_traces.len(), 1);
-    assert_eq!(null_v4_traces[0].disposition, FlowDisposition::NullRouted);
-
-    let null_v6_traces = tracer.trace(
-        &StartLocation::node_vrf("leaf1", DEFAULT_VRF),
+    assert_trace_disp(
+        &dp,
+        "leaf1",
         tcp_v6_flow(v6_addr("2001:db8:1::1"), v6_addr("2001:db8:dead::1")),
+        FlowDisposition::NullRouted,
     );
-    assert_eq!(null_v6_traces.len(), 1);
-    assert_eq!(null_v6_traces[0].disposition, FlowDisposition::NullRouted);
 
     // Cross-VRF leaked trace from leaf1 TENANT -> host4 succeeds across VRF boundary!
-    let leak_traces = tracer.trace(
-        &StartLocation::node_vrf("leaf1", TENANT_VRF),
+    let leak_traces = trace_vrf(
+        &dp,
+        "leaf1",
+        TENANT_VRF,
         icmp_v4_flow(v4_addr("10.20.1.1"), v4_addr("10.10.4.10")),
     );
     assert_eq!(leak_traces.len(), 2);
@@ -981,45 +1004,18 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
     // 6c. Forked snapshot failover + differential_reachability.
     // Fail 1 uplink: shut down leaf1 Ethernet1 (to spine1) on a forked snapshot.
     let mut fail_one = snap.clone();
-    assert!(
-        snap.device("leaf1")
-            .expect("orig leaf1")
-            .neutral
-            .interfaces
-            .get("Ethernet1")
-            .expect("orig Ethernet1")
-            .enabled
-    );
-    fail_one
-        .devices_mut()
-        .get_mut("leaf1")
-        .expect("leaf1")
-        .neutral
-        .interfaces
-        .get_mut("Ethernet1")
-        .expect("Ethernet1")
-        .enabled = false;
+    assert!(snap.device("leaf1").expect("orig leaf1").neutral.interfaces["Ethernet1"].enabled);
+    set_iface_enabled(&mut fail_one, "leaf1", "Ethernet1", false);
     let dp_fail_one = Dataplane::from_snapshot(&fail_one);
     assert!(dp_fail_one.report().converged);
 
     // Failover preserves end-to-end connectivity while shifting active next-hop to spine2 only.
-    let failover_traces = TracerouteEngine::new(&dp_fail_one)
-        .trace(&StartLocation::node_vrf("host1", DEFAULT_VRF), flow_v4);
-    assert_eq!(failover_traces.len(), 1);
-    assert_eq!(failover_traces[0].disposition, FlowDisposition::Accepted);
-    assert_eq!(failover_traces[0].hops[2].node, "spine2");
+    let failover = assert_trace_disp(&dp_fail_one, "host1", flow_v4, FlowDisposition::Accepted);
+    assert_eq!(failover.hops[2].node, "spine2");
 
     let mut diff_arena = BddArena::new();
     let h4_constraint = bdd_dst_v4(&mut diff_arena, "10.10.4.10/32");
-    let diff_one = SymbolicReachabilityEngine::differential_reachability(
-        &mut diff_arena,
-        &dp,
-        &dp_fail_one,
-        &StartLocation::node_vrf("host1", DEFAULT_VRF),
-        h4_constraint,
-        &[FlowDisposition::Accepted],
-    )
-    .expect("differential single-link failover");
+    let diff_one = diff_host1_accepted(&mut diff_arena, &dp, &dp_fail_one, h4_constraint);
     assert!(
         !diff_one.has_differences(),
         "single-uplink failover must preserve host1 -> host4 reachability"
@@ -1027,27 +1023,11 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
 
     // Fail BOTH uplinks on leaf1: also shut down leaf1 Ethernet2 (to spine2).
     let mut fail_both = fail_one;
-    fail_both
-        .devices_mut()
-        .get_mut("leaf1")
-        .expect("leaf1")
-        .neutral
-        .interfaces
-        .get_mut("Ethernet2")
-        .expect("Ethernet2")
-        .enabled = false;
+    set_iface_enabled(&mut fail_both, "leaf1", "Ethernet2", false);
     let dp_fail_both = Dataplane::from_snapshot(&fail_both);
     assert!(dp_fail_both.report().converged);
 
-    let diff_both = SymbolicReachabilityEngine::differential_reachability(
-        &mut diff_arena,
-        &dp,
-        &dp_fail_both,
-        &StartLocation::node_vrf("host1", DEFAULT_VRF),
-        h4_constraint,
-        &[FlowDisposition::Accepted],
-    )
-    .expect("differential dual-uplink failure");
+    let diff_both = diff_host1_accepted(&mut diff_arena, &dp, &dp_fail_both, h4_constraint);
     assert!(diff_both.has_differences());
     assert!(diff_both.increased_witness(&diff_arena).is_none());
     let lost_witness = diff_both
@@ -1056,10 +1036,12 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
     assert_eq!(lost_witness.dst_ip, IpAddr::V4(v4_addr("10.10.4.10")));
 
     // Confirm the witness reproduces NoRoute in concrete traceroute on dp_fail_both.
-    let broken_traces = TracerouteEngine::new(&dp_fail_both)
-        .trace(&StartLocation::node_vrf("host1", DEFAULT_VRF), lost_witness);
-    assert_eq!(broken_traces.len(), 1);
-    assert_eq!(broken_traces[0].disposition, FlowDisposition::NoRoute);
+    assert_trace_disp(
+        &dp_fail_both,
+        "host1",
+        lost_witness,
+        FlowDisposition::NoRoute,
+    );
 
     // Verify deterministic BTreeMap/memory_stats sanity.
     let stats: BTreeMap<&str, usize> = BTreeMap::from([
@@ -1107,30 +1089,17 @@ fn fork_with_snapshot_reuses_routing_state_on_acl_only_delta() {
 
     // Concrete traceroute sees the new ACL deny on the forked dataplane while base still accepts.
     let flow = icmp_v4_flow(v4_addr("10.10.1.10"), v4_addr("10.10.4.10"));
-    let base_traces =
-        TracerouteEngine::new(&dp).trace(&StartLocation::node_vrf("host1", DEFAULT_VRF), flow);
     assert!(
-        base_traces
+        trace_default(&dp, "host1", flow)
             .iter()
             .all(|t| t.disposition == FlowDisposition::Accepted)
     );
-    let forked_traces =
-        TracerouteEngine::new(&forked).trace(&StartLocation::node_vrf("host1", DEFAULT_VRF), flow);
-    assert_eq!(forked_traces.len(), 1);
-    assert_eq!(forked_traces[0].disposition, FlowDisposition::DeniedIn);
+    assert_trace_disp(&forked, "host1", flow, FlowDisposition::DeniedIn);
 
     // Symbolic differentialReachability detects the newly blocked traffic.
     let mut arena = BddArena::new();
     let dst_h4 = bdd_dst_v4(&mut arena, "10.10.4.10/32");
-    let diff = SymbolicReachabilityEngine::differential_reachability(
-        &mut arena,
-        &dp,
-        &forked,
-        &StartLocation::node_vrf("host1", DEFAULT_VRF),
-        dst_h4,
-        &[FlowDisposition::Accepted],
-    )
-    .expect("differential reachability on ACL-only fork");
+    let diff = diff_host1_accepted(&mut arena, &dp, &forked, dst_h4);
     assert!(diff.has_differences());
     let witness = diff
         .decreased_witness(&arena)
@@ -1146,18 +1115,20 @@ fn fork_with_snapshot_reconverges_on_routing_delta() {
 
     // Mutate routing state on leaf1: shut down Ethernet1 (to spine1) and add a Null0 static route.
     let mut delta = snap;
-    let leaf1 = &mut delta.devices_mut().get_mut("leaf1").expect("leaf1").neutral;
-    leaf1
-        .interfaces
-        .get_mut("Ethernet1")
-        .expect("leaf1 Ethernet1")
-        .enabled = false;
-    leaf1.routing.static_routes.push(make_static(
-        DEFAULT_VRF,
-        "198.18.0.0/24",
-        StaticRouteNextHop::Discard,
-        None,
-    ));
+    set_iface_enabled(&mut delta, "leaf1", "Ethernet1", false);
+    delta
+        .devices_mut()
+        .get_mut("leaf1")
+        .expect("leaf1")
+        .neutral
+        .routing
+        .static_routes
+        .push(make_static(
+            DEFAULT_VRF,
+            "198.18.0.0/24",
+            StaticRouteNextHop::Discard,
+            None,
+        ));
 
     let forked = dp.fork_with_snapshot(&delta);
     assert!(forked.report().converged);
@@ -1169,24 +1140,22 @@ fn fork_with_snapshot_reconverges_on_routing_delta() {
     );
 
     // New Null0 static route is present in forked FIB/RIB and absent in base.
-    let base_fib = dp.vrf_fib("leaf1", DEFAULT_VRF).expect("base leaf1 FIB");
     assert_ne!(
-        base_fib.lookup(IpAddr::V4(v4_addr("198.18.0.1"))),
+        dp.vrf_fib("leaf1", DEFAULT_VRF)
+            .expect("base leaf1 FIB")
+            .lookup(IpAddr::V4(v4_addr("198.18.0.1"))),
         Some(&[FibAction::DropNullRoute][..])
     );
-    let forked_fib = forked
-        .vrf_fib("leaf1", DEFAULT_VRF)
-        .expect("forked leaf1 FIB");
     assert_eq!(
-        forked_fib.lookup(IpAddr::V4(v4_addr("198.18.0.1"))),
+        forked
+            .vrf_fib("leaf1", DEFAULT_VRF)
+            .expect("forked leaf1 FIB")
+            .lookup(IpAddr::V4(v4_addr("198.18.0.1"))),
         Some(&[FibAction::DropNullRoute][..])
     );
 
     // Shutting Ethernet1 shifts host1 -> host4 forwarding to single-path via spine2.
     let flow = icmp_v4_flow(v4_addr("10.10.1.10"), v4_addr("10.10.4.10"));
-    let traces =
-        TracerouteEngine::new(&forked).trace(&StartLocation::node_vrf("host1", DEFAULT_VRF), flow);
-    assert_eq!(traces.len(), 1);
-    assert_eq!(traces[0].disposition, FlowDisposition::Accepted);
-    assert_eq!(traces[0].hops[2].node, "spine2");
+    let trace = assert_trace_disp(&forked, "host1", flow, FlowDisposition::Accepted);
+    assert_eq!(trace.hops[2].node, "spine2");
 }

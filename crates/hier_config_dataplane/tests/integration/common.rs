@@ -7,17 +7,19 @@ use std::path::PathBuf;
 use hier_config_codecs::{lower_tree, render_tree};
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{
-    BddArena, BddId, Dataplane, Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix,
-    Ipv6Prefix as HsIpv6Prefix, PortRange as HsPortRange, TcpFlags,
+    BddArena, BddId, BgpRoute, Dataplane, Flow, FlowDisposition, HeaderSpace,
+    Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix, PortRange as HsPortRange, RibRoute,
+    StartLocation, TcpFlags, Trace, TracerouteEngine,
 };
 use hier_config_ir::{
-    AclAction, AclLine, BgpNeighbor, BgpProcess, CommunityList, CommunityListEntry, EigrpNetwork,
-    EigrpProcess, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6AclLine, Ipv6Prefix,
+    AclAction, AclLine, AsPathAccessList, AsPathAccessListEntry, BgpNeighbor, BgpProcess,
+    CommunityList, CommunityListEntry, DEFAULT_VRF, EigrpNetwork, EigrpProcess, IpAccessList,
+    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6AclLine, Ipv6Prefix, NatDirection, NatKind, NatRule,
     NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVrf, OspfArea, OspfNetwork,
     OspfProcess, PrefixList, PrefixListEntry, RenderMode, ResidualConfig, RoutePolicy,
-    RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
+    RoutePolicyStatement, SecurityZone, StaticRoute, StaticRouteNextHop,
 };
-use hier_config_topology::NetworkSnapshot;
+use hier_config_topology::{HostEndpoint, NetworkSnapshot};
 
 // ---------------------------------------------------------------------------
 // IP & Prefix Parsing
@@ -531,4 +533,150 @@ pub(crate) fn bdd_proto(arena: &mut BddArena, proto: u8) -> BddId {
 
 pub(crate) fn bdd_dst_port(arena: &mut BddArena, port: u16) -> BddId {
     HeaderSpace::encode_dst_port_range(arena, HsPortRange::single(port)).expect("encode dst port")
+}
+
+// ---------------------------------------------------------------------------
+// Dataplane Query & Assertion Helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn dataplane_from_configs<'a>(
+    platform: Platform,
+    cfgs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Dataplane {
+    dataplane_from_devices(
+        cfgs.into_iter()
+            .map(|(n, raw)| (n, parse_device(platform, raw))),
+    )
+}
+
+pub(crate) fn bgp_route_vrf<'a>(
+    dp: &'a Dataplane,
+    node: &str,
+    vrf: &str,
+    prefix: &str,
+) -> &'a BgpRoute {
+    dp.bgp_routes(node, vrf)
+        .unwrap_or_else(|| panic!("{node}/{vrf} bgp rib missing"))
+        .get(&ip_pfx(prefix))
+        .unwrap_or_else(|| panic!("{node}/{vrf} missing bgp route {prefix}"))
+}
+
+pub(crate) fn bgp_route<'a>(dp: &'a Dataplane, node: &str, prefix: &str) -> &'a BgpRoute {
+    bgp_route_vrf(dp, node, DEFAULT_VRF, prefix)
+}
+
+pub(crate) fn bgp_has_vrf(dp: &Dataplane, node: &str, vrf: &str, prefix: &str) -> bool {
+    dp.bgp_routes(node, vrf)
+        .is_some_and(|m| m.contains_key(&ip_pfx(prefix)))
+}
+
+pub(crate) fn bgp_has(dp: &Dataplane, node: &str, prefix: &str) -> bool {
+    bgp_has_vrf(dp, node, DEFAULT_VRF, prefix)
+}
+
+pub(crate) fn rib_routes_vrf<'a>(
+    dp: &'a Dataplane,
+    node: &str,
+    vrf: &str,
+    prefix: &str,
+) -> &'a [RibRoute] {
+    dp.vrf_rib(node, vrf)
+        .unwrap_or_else(|| panic!("{node}/{vrf} rib missing"))
+        .routes_for_prefix(ip_pfx(prefix))
+        .unwrap_or_else(|| panic!("{node}/{vrf} missing rib route {prefix}"))
+}
+
+pub(crate) fn rib_routes<'a>(dp: &'a Dataplane, node: &str, prefix: &str) -> &'a [RibRoute] {
+    rib_routes_vrf(dp, node, DEFAULT_VRF, prefix)
+}
+
+pub(crate) fn rib_has_vrf(dp: &Dataplane, node: &str, vrf: &str, prefix: &str) -> bool {
+    dp.vrf_rib(node, vrf)
+        .is_some_and(|r| r.routes_for_prefix(ip_pfx(prefix)).is_some())
+}
+
+pub(crate) fn rib_has(dp: &Dataplane, node: &str, prefix: &str) -> bool {
+    rib_has_vrf(dp, node, DEFAULT_VRF, prefix)
+}
+
+pub(crate) fn trace_vrf(dp: &Dataplane, node: &str, vrf: &str, flow: Flow) -> Vec<Trace> {
+    TracerouteEngine::new(dp).trace(&StartLocation::node_vrf(node, vrf), flow)
+}
+
+pub(crate) fn trace_default(dp: &Dataplane, node: &str, flow: Flow) -> Vec<Trace> {
+    trace_vrf(dp, node, DEFAULT_VRF, flow)
+}
+
+pub(crate) fn assert_trace_disp(
+    dp: &Dataplane,
+    node: &str,
+    flow: Flow,
+    expected: FlowDisposition,
+) -> Trace {
+    let mut traces = trace_default(dp, node, flow);
+    assert_eq!(traces.len(), 1, "expected 1 trace from {node}");
+    assert_eq!(traces[0].disposition, expected);
+    traces.remove(0)
+}
+
+pub(crate) fn bgp_nbr_mut(dev: &mut NeutralDeviceConfig, peer: IpAddr) -> &mut BgpNeighbor {
+    dev.neutral.routing.bgp_processes[0]
+        .neighbors
+        .get_mut(&peer)
+        .unwrap_or_else(|| panic!("missing bgp neighbor {peer}"))
+}
+
+pub(crate) fn add_as_path_list(cfg: &mut NeutralConfig, name: &str, regex: &str) {
+    cfg.policy_mut().as_path_lists.insert(
+        name.to_string(),
+        AsPathAccessList {
+            name: name.to_string(),
+            entries: vec![AsPathAccessListEntry {
+                action: AclAction::Permit,
+                regex: regex.to_string(),
+            }],
+        },
+    );
+}
+
+pub(crate) fn add_zones(cfg: &mut NeutralConfig, zones: &[(&str, &str)]) {
+    for &(zone, iface) in zones {
+        cfg.security_mut().security_zones.insert(
+            zone.to_string(),
+            SecurityZone::new(zone).with_interface(iface),
+        );
+    }
+}
+
+pub(crate) fn host_v4(name: &str, cidr: &str, gw: Ipv4Addr) -> HostEndpoint {
+    HostEndpoint::new(name, "eth0")
+        .with_ipv4(v4_pfx(cidr))
+        .with_gateway_ipv4(gw)
+}
+
+pub(crate) fn make_nat_rule(
+    name: &str,
+    iface: Option<&str>,
+    direction: NatDirection,
+    kind: NatKind,
+    match_prefix: Option<&str>,
+    translated_prefix: Option<&str>,
+) -> NatRule {
+    NatRule {
+        name: name.to_string(),
+        vrf: None,
+        interface: iface.map(str::to_string),
+        direction,
+        kind,
+        match_prefix: match_prefix.map(ip_pfx),
+        match_acl: None,
+        translated_prefix: translated_prefix.map(ip_pfx),
+        pool_name: None,
+        ip_protocol: None,
+        match_port: None,
+        translated_port: None,
+        overload: false,
+        match_route_map: None,
+        reversible: false,
+    }
 }

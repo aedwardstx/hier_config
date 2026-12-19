@@ -22,17 +22,17 @@ use hier_config_dataplane::traceroute::{
 };
 use hier_config_ir::firewall::{ApplicationGroup, FilterInterfaceMatch, InterfaceFilterContext};
 use hier_config_ir::{
-    AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpProtocol, NatDirection, NatKind, NatRule,
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpProtocol, NatDirection, NatKind,
     NeutralConfig, NeutralDeviceConfig, NeutralInterface, PbrEntry, PbrPolicy, PortRange,
     SecurityZone, ServiceObjectEntry, ServiceObjectGroup, StaticRouteNextHop,
     TcpFlags as IrTcpFlags, TransparentBridgeChain, ZonePolicyRule,
 };
-use hier_config_topology::{HostEndpoint, Layer1Topology, NetworkSnapshot, NodeInterface};
+use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
 
 use crate::common::{
-    bdd_dst_port, bdd_dst_v4, dataplane_from_models, empty_acl_line, insert_acl, ip_pfx, ip4 as v4,
-    make_iface, model_with_ifaces, static_ip, static_route, tcp_flow_ip as tcp_syn, udp_flow_ip,
-    v4_pfx as pfx4,
+    add_zones, bdd_dst_port, bdd_dst_v4, dataplane_from_models, empty_acl_line, host_v4 as host_ep,
+    insert_acl, ip4 as v4, make_iface, make_nat_rule, model_with_ifaces, static_ip, static_route,
+    tcp_flow_ip as tcp_syn, udp_flow_ip,
 };
 
 fn acl_line(
@@ -50,19 +50,28 @@ fn acl_line(
     line
 }
 
-fn add_zones(cfg: &mut NeutralConfig, zones: &[(&str, &str)]) {
-    for &(zone, iface) in zones {
-        cfg.security_mut().security_zones.insert(
-            zone.to_string(),
-            SecurityZone::new(zone).with_interface(iface),
-        );
-    }
+fn fw_two_hosts(
+    dev: &str,
+    cfg: NeutralConfig,
+    c_cidr: &str,
+    c_gw: Ipv4Addr,
+    s_cidr: &str,
+    s_gw: Ipv4Addr,
+) -> Dataplane {
+    Dataplane::from_snapshot(
+        &NetworkSnapshot::new()
+            .with_device(dev, NeutralDeviceConfig::from_model(cfg))
+            .with_host(host_ep("client", c_cidr, c_gw))
+            .with_host(host_ep("server", s_cidr, s_gw)),
+    )
 }
 
-fn host_ep(name: &str, cidr: &str, gw: Ipv4Addr) -> HostEndpoint {
-    HostEndpoint::new(name, "eth0")
-        .with_ipv4(pfx4(cidr))
-        .with_gateway_ipv4(gw)
+fn eval_bdd(
+    arena: &BddArena,
+    bdd: hier_config_dataplane::bdd::BddId,
+    flow: hier_config_dataplane::Flow,
+) -> bool {
+    HeaderSpace::eval_flow(arena, bdd, flow)
 }
 
 fn static_iface(prefix: &str, iface: &str) -> hier_config_ir::StaticRoute {
@@ -95,56 +104,36 @@ fn issue_8859_bidirectional_post_nat_destination_and_reverse_nat() {
             .with_stateful(true),
     ));
 
-    fw.security_mut().nat_rules.extend([
-        NatRule {
-            name: "dnat-vip".to_string(),
-            vrf: None,
-            interface: Some("eth0".to_string()),
-            direction: NatDirection::Destination,
-            kind: NatKind::Static,
-            match_prefix: Some(ip_pfx("203.0.113.10/32")),
-            match_acl: None,
-            translated_prefix: Some(ip_pfx("192.168.10.20/32")),
-            pool_name: None,
-            ip_protocol: Some(6),
-            match_port: Some(443),
-            translated_port: Some(8443),
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
-        NatRule {
-            name: "snat-dmz".to_string(),
-            vrf: None,
-            interface: Some("eth1".to_string()),
-            direction: NatDirection::Source,
-            kind: NatKind::DynamicPool,
-            match_prefix: Some(ip_pfx("10.0.1.0/24")),
-            match_acl: None,
-            translated_prefix: Some(ip_pfx("192.168.10.1/32")),
-            pool_name: None,
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            overload: true,
-            match_route_map: None,
-            reversible: false,
-        },
-    ]);
+    let mut dnat = make_nat_rule(
+        "dnat-vip",
+        Some("eth0"),
+        NatDirection::Destination,
+        NatKind::Static,
+        Some("203.0.113.10/32"),
+        Some("192.168.10.20/32"),
+    );
+    dnat.ip_protocol = Some(6);
+    dnat.match_port = Some(443);
+    dnat.translated_port = Some(8443);
+    let mut snat = make_nat_rule(
+        "snat-dmz",
+        Some("eth1"),
+        NatDirection::Source,
+        NatKind::DynamicPool,
+        Some("10.0.1.0/24"),
+        Some("192.168.10.1/32"),
+    );
+    snat.overload = true;
+    fw.security_mut().nat_rules.extend([dnat, snat]);
 
-    let snapshot = NetworkSnapshot::new()
-        .with_device("fw", NeutralDeviceConfig::from_model(fw))
-        .with_host(host_ep(
-            "client",
-            "10.0.1.10/24",
-            Ipv4Addr::new(10, 0, 1, 1),
-        ))
-        .with_host(host_ep(
-            "server",
-            "192.168.10.20/24",
-            Ipv4Addr::new(192, 168, 10, 1),
-        ));
-    let dp = Dataplane::from_snapshot(&snapshot);
+    let dp = fw_two_hosts(
+        "fw",
+        fw,
+        "10.0.1.10/24",
+        Ipv4Addr::new(10, 0, 1, 1),
+        "192.168.10.20/24",
+        Ipv4Addr::new(192, 168, 10, 1),
+    );
 
     let flow = tcp_syn(v4(10, 0, 1, 10), v4(203, 0, 113, 10), 51000, 443);
     let bidir = TracerouteEngine::new(&dp)
@@ -233,42 +222,31 @@ fn issue_8078_strict_and_loose_urpf_concrete_and_symbolic() {
     let unrouted_f = tcp_syn(v4(198, 51, 100, 50), dst, 40000, 443);
     let null_f = tcp_syn(v4(203, 0, 113, 50), dst, 40000, 443);
 
-    // Strict uRPF on r1:eth0
+    // Strict & Loose uRPF on r1:eth0
     let strict_cfg = UrpfConfig::new().with_interface_mode("r1", "eth0", UrpfMode::Strict);
+    let loose_cfg = UrpfConfig::new().with_interface_mode("r1", "eth0", UrpfMode::Loose);
     let strict_tracer = TracerouteEngine::new(&dp).with_urpf(&strict_cfg);
-    assert_eq!(
-        strict_tracer.trace(&start, sym_f)[0].disposition,
-        FlowDisposition::Accepted
-    );
+    let loose_tracer = TracerouteEngine::new(&dp).with_urpf(&loose_cfg);
+    for (flow, s_exp, l_exp) in [
+        (sym_f, FlowDisposition::Accepted, FlowDisposition::Accepted),
+        (asym_f, FlowDisposition::DeniedIn, FlowDisposition::Accepted),
+        (
+            unrouted_f,
+            FlowDisposition::DeniedIn,
+            FlowDisposition::DeniedIn,
+        ),
+        (null_f, FlowDisposition::DeniedIn, FlowDisposition::DeniedIn),
+    ] {
+        assert_eq!(strict_tracer.trace(&start, flow)[0].disposition, s_exp);
+        assert_eq!(loose_tracer.trace(&start, flow)[0].disposition, l_exp);
+    }
     let asym_strict = strict_tracer.trace(&start, asym_f);
-    assert_eq!(asym_strict[0].disposition, FlowDisposition::DeniedIn);
     assert!(asym_strict[0].hops[0].steps.iter().any(|s| matches!(
         s,
         TraceHopStep::DeniedByUrpf { interface, mode: UrpfMode::Strict, src_ip }
             if interface == "eth0" && *src_ip == v4(172, 16, 1, 50)
     )));
-    assert_eq!(
-        strict_tracer.trace(&start, unrouted_f)[0].disposition,
-        FlowDisposition::DeniedIn
-    );
-    assert_eq!(
-        strict_tracer.trace(&start, null_f)[0].disposition,
-        FlowDisposition::DeniedIn
-    );
-
-    // Loose uRPF on r1:eth0
-    let loose_cfg = UrpfConfig::new().with_interface_mode("r1", "eth0", UrpfMode::Loose);
-    let loose_tracer = TracerouteEngine::new(&dp).with_urpf(&loose_cfg);
-    assert_eq!(
-        loose_tracer.trace(&start, sym_f)[0].disposition,
-        FlowDisposition::Accepted
-    );
-    assert_eq!(
-        loose_tracer.trace(&start, asym_f)[0].disposition,
-        FlowDisposition::Accepted
-    );
     let unrouted_loose = loose_tracer.trace(&start, unrouted_f);
-    assert_eq!(unrouted_loose[0].disposition, FlowDisposition::DeniedIn);
     assert!(unrouted_loose[0].hops[0].steps.iter().any(|s| matches!(
         s,
         TraceHopStep::DeniedByUrpf {
@@ -276,10 +254,6 @@ fn issue_8078_strict_and_loose_urpf_concrete_and_symbolic() {
             ..
         }
     )));
-    assert_eq!(
-        loose_tracer.trace(&start, null_f)[0].disposition,
-        FlowDisposition::DeniedIn
-    );
 
     // Symbolic parity for both strict and loose uRPF
     let mut arena = BddArena::new();
@@ -291,13 +265,13 @@ fn issue_8078_strict_and_loose_urpf_concrete_and_symbolic() {
             .unwrap();
         let acc = res.bdd_for(FlowDisposition::Accepted);
         let den = res.bdd_for(FlowDisposition::DeniedIn);
-        assert!(HeaderSpace::eval_flow(&arena, acc, sym_f));
-        assert_eq!(HeaderSpace::eval_flow(&arena, acc, asym_f), asym_ok);
+        assert!(eval_bdd(&arena, acc, sym_f));
+        assert_eq!(eval_bdd(&arena, acc, asym_f), asym_ok);
         if !asym_ok {
-            assert!(HeaderSpace::eval_flow(&arena, den, asym_f));
+            assert!(eval_bdd(&arena, den, asym_f));
         }
-        assert!(HeaderSpace::eval_flow(&arena, den, unrouted_f));
-        assert!(HeaderSpace::eval_flow(&arena, den, null_f));
+        assert!(eval_bdd(&arena, den, unrouted_f));
+        assert!(eval_bdd(&arena, den, null_f));
     }
 }
 
@@ -380,8 +354,8 @@ fn issue_6186_junos_from_interface_and_interface_group_concrete_and_symbolic() {
     let mut arena = BddArena::new();
     let bdd_ge0 = compile_acl_to_bdds_for_interface(&mut arena, &acl, "ge-0/0/0.0", &ctx).unwrap();
     let bdd_ge1 = compile_acl_to_bdds_for_interface(&mut arena, &acl, "ge-0/0/1.0", &ctx).unwrap();
-    assert!(HeaderSpace::eval_flow(&arena, bdd_ge0.permit_bdd, ssh));
-    assert!(!HeaderSpace::eval_flow(&arena, bdd_ge1.permit_bdd, ssh));
+    assert!(eval_bdd(&arena, bdd_ge0.permit_bdd, ssh));
+    assert!(!eval_bdd(&arena, bdd_ge1.permit_bdd, ssh));
 
     let dp = dataplane_from_models([("r1", r1)]);
     let tracer = TracerouteEngine::new(&dp).with_interface_filter_context(&ctx);
@@ -522,19 +496,14 @@ fn issue_8904_bidirectional_tcp_syn_to_syn_ack_and_established_acl() {
             .with_stateful(true),
     ));
 
-    let snapshot = NetworkSnapshot::new()
-        .with_device("fw", NeutralDeviceConfig::from_model(fw))
-        .with_host(host_ep(
-            "client",
-            "192.0.2.10/24",
-            Ipv4Addr::new(192, 0, 2, 1),
-        ))
-        .with_host(host_ep(
-            "server",
-            "198.51.100.10/24",
-            Ipv4Addr::new(198, 51, 100, 1),
-        ));
-    let dp = Dataplane::from_snapshot(&snapshot);
+    let dp = fw_two_hosts(
+        "fw",
+        fw,
+        "192.0.2.10/24",
+        Ipv4Addr::new(192, 0, 2, 1),
+        "198.51.100.10/24",
+        Ipv4Addr::new(198, 51, 100, 1),
+    );
 
     let syn_flow = tcp_syn(v4(192, 0, 2, 10), v4(198, 51, 100, 10), 50000, 443);
     let bidir = TracerouteEngine::new(&dp)
@@ -700,8 +669,8 @@ fn issue_5233_required_and_forbidden_transit_nodes_in_symbolic_bdd() {
             .reachability(&mut arena, &start, dst_server)
             .unwrap();
         let acc = res.bdd_for(FlowDisposition::Accepted);
-        assert_eq!(HeaderSpace::eval_flow(&arena, acc, https_flow), want_https);
-        assert_eq!(HeaderSpace::eval_flow(&arena, acc, plain_web), want_http);
+        assert_eq!(eval_bdd(&arena, acc, https_flow), want_https);
+        assert_eq!(eval_bdd(&arena, acc, plain_web), want_http);
     }
 }
 
@@ -773,19 +742,14 @@ fn issue_7884_ignore_filters_reports_filter_skipped_distinctly() {
     }
     add_zones(&mut fw, &[("trust", "eth0"), ("untrust", "eth1")]);
 
-    let snapshot = NetworkSnapshot::new()
-        .with_device("fw", NeutralDeviceConfig::from_model(fw))
-        .with_host(host_ep(
-            "client",
-            "10.0.1.10/24",
-            Ipv4Addr::new(10, 0, 1, 1),
-        ))
-        .with_host(host_ep(
-            "server",
-            "10.0.2.10/24",
-            Ipv4Addr::new(10, 0, 2, 1),
-        ));
-    let dp = Dataplane::from_snapshot(&snapshot);
+    let dp = fw_two_hosts(
+        "fw",
+        fw,
+        "10.0.1.10/24",
+        Ipv4Addr::new(10, 0, 1, 1),
+        "10.0.2.10/24",
+        Ipv4Addr::new(10, 0, 2, 1),
+    );
     let flow = tcp_syn(v4(10, 0, 1, 10), v4(10, 0, 2, 10), 40000, 443);
     let start = StartLocation::node_vrf("client", DEFAULT_VRF);
 
@@ -913,41 +877,23 @@ fn issue_2837_junos_custom_application_and_application_set_concrete_and_symbolic
     let dns_53 = udp_flow_ip(v4(10, 0, 0, 10), v4(198, 51, 100, 10), 50001, 53);
     let ssh_22 = tcp_syn(v4(10, 0, 0, 10), v4(198, 51, 100, 10), 50002, 22);
 
-    let d_https = evaluate_zone_transition(
-        "srx1",
-        &fw,
-        Some("ge-0/0/0.0"),
-        "ge-0/0/1.0",
-        https_8443,
-        None,
-    )
-    .expect("decision for CUSTOM_HTTPS");
+    let eval = |flow| {
+        evaluate_zone_transition("srx1", &fw, Some("ge-0/0/0.0"), "ge-0/0/1.0", flow, None)
+            .expect("zone decision")
+    };
+    let d_https = eval(https_8443);
     assert_eq!(d_https.action, AclAction::Permit);
     assert_eq!(d_https.rule_name.as_deref(), Some("ALLOW_CUSTOM_WEB"));
-    assert_eq!(
-        evaluate_zone_transition("srx1", &fw, Some("ge-0/0/0.0"), "ge-0/0/1.0", dns_53, None)
-            .expect("decision for CUSTOM_DNS")
-            .action,
-        AclAction::Permit
-    );
-    assert_eq!(
-        evaluate_zone_transition("srx1", &fw, Some("ge-0/0/0.0"), "ge-0/0/1.0", ssh_22, None)
-            .expect("decision for SSH")
-            .action,
-        AclAction::Deny
-    );
+    assert_eq!(eval(dns_53).action, AclAction::Permit);
+    assert_eq!(eval(ssh_22).action, AclAction::Deny);
 
     let mut arena = BddArena::new();
     let compiled =
         compile_zone_policy_to_bdds(&mut arena, &fw, "trust", "untrust").expect("compile");
-    assert!(HeaderSpace::eval_flow(
-        &arena,
-        compiled.permit_bdd,
-        https_8443
-    ));
-    assert!(HeaderSpace::eval_flow(&arena, compiled.permit_bdd, dns_53));
-    assert!(!HeaderSpace::eval_flow(&arena, compiled.permit_bdd, ssh_22));
-    assert!(HeaderSpace::eval_flow(&arena, compiled.deny_bdd, ssh_22));
+    assert!(eval_bdd(&arena, compiled.permit_bdd, https_8443));
+    assert!(eval_bdd(&arena, compiled.permit_bdd, dns_53));
+    assert!(!eval_bdd(&arena, compiled.permit_bdd, ssh_22));
+    assert!(eval_bdd(&arena, compiled.deny_bdd, ssh_22));
 }
 
 // ============================================================================
@@ -1038,17 +984,17 @@ fn issue_5371_panos_virtual_wire_zone_policy_concrete_and_symbolic() {
     let sym = SymbolicReachabilityEngine::new(&dp)
         .reachability(&mut arena, &start, dst_bdd)
         .unwrap();
-    assert!(HeaderSpace::eval_flow(
+    assert!(eval_bdd(
         &arena,
         sym.bdd_for(FlowDisposition::Accepted),
         https_flow
     ));
-    assert!(!HeaderSpace::eval_flow(
+    assert!(!eval_bdd(
         &arena,
         sym.bdd_for(FlowDisposition::Accepted),
         ssh_flow
     ));
-    assert!(HeaderSpace::eval_flow(
+    assert!(eval_bdd(
         &arena,
         sym.bdd_for(FlowDisposition::DeniedIn),
         ssh_flow

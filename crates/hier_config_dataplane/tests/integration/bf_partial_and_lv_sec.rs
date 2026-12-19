@@ -34,17 +34,15 @@ use hier_config_ir::{
     QosClassMatchMode, StructureId, StructureKind, TtlMatch, UrpfMode,
     effective_interface_bandwidth_kbps, effective_interface_bandwidth_kbps_with_ext,
 };
-use hier_config_topology::{HostEndpoint, Layer1Topology, NetworkSnapshot, NodeInterface};
+use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
 
 use crate::common::{
-    dataplane_from_devices, has_no_residual, ip4 as v4, parse_device as lower_platform,
-    render_platform, tcp_flow_ip as tcp_flow, udp_flow_ip as udp_flow, v4_pfx, v6_addr,
+    dataplane_from_devices, has_no_residual, host_v4, ip4 as v4, parse_device as lower_platform,
+    render_platform, tcp_flow_ip as tcp_flow, trace_default, udp_flow_ip as udp_flow, v6_addr,
 };
 
-fn host_v4(name: &str, cidr: &str, gw: Ipv4Addr) -> HostEndpoint {
-    HostEndpoint::new(name, "eth0")
-        .with_ipv4(v4_pfx(cidr))
-        .with_gateway_ipv4(gw)
+const fn v4a(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+    Ipv4Addr::new(a, b, c, d)
 }
 
 fn single_host_dp(
@@ -65,6 +63,30 @@ fn single_host_dp(
     Dataplane::from_snapshot(&snap)
 }
 
+fn two_host_l1_dp(
+    dev_name: &str,
+    dev: NeutralDeviceConfig,
+    h1: (&str, &str, &str, Ipv4Addr),
+    h2: (&str, &str, &str, Ipv4Addr),
+) -> Dataplane {
+    let snap = NetworkSnapshot::new()
+        .with_device(dev_name, dev)
+        .with_host(host_v4(h1.1, h1.2, h1.3))
+        .with_host(host_v4(h2.1, h2.2, h2.3))
+        .with_layer1(
+            Layer1Topology::new()
+                .with_bidirectional_edge(
+                    NodeInterface::new(dev_name, h1.0),
+                    NodeInterface::new(h1.1, "eth0"),
+                )
+                .with_bidirectional_edge(
+                    NodeInterface::new(dev_name, h2.0),
+                    NodeInterface::new(h2.1, "eth0"),
+                ),
+        );
+    Dataplane::from_snapshot(&snap)
+}
+
 fn assert_sym_has(
     sym: &SymbolicReachabilityEngine<'_>,
     arena: &mut BddArena,
@@ -80,6 +102,21 @@ fn assert_sym_has(
     );
 }
 
+fn assert_conc_and_sym(
+    dp: &Dataplane,
+    arena: &mut BddArena,
+    cases: &[(&StartLocation, Flow, FlowDisposition)],
+) {
+    let (tr, sym) = (
+        TracerouteEngine::new(dp),
+        SymbolicReachabilityEngine::new(dp),
+    );
+    for &(start, flow, expected) in cases {
+        assert_eq!(tr.trace(start, flow)[0].disposition, expected);
+        assert_sym_has(&sym, arena, start, flow, expected);
+    }
+}
+
 // ============================================================================
 // #8232: Arista EOS `dscp`, `ttl` / `hop-limit`, and `tracked` (Concrete + BDD)
 // ============================================================================
@@ -93,35 +130,17 @@ fn assert_eos_ipv4_dscp_ttl_tracked_cases(
     let dns_v4 = udp_flow(v4(10, 0, 1, 10), v4(10, 0, 2, 10), 53000, 53);
     let app_v4 = tcp_flow(v4(10, 0, 1, 10), v4(10, 0, 2, 10), 50001, 8080);
 
+    let pm = PacketMeta::default;
+    let d = PacketMeta::with_dscp;
     for (flow, meta, expected) in [
-        (https_v4, PacketMeta::default(), AclAction::Deny),
-        (
-            https_v4,
-            PacketMeta::default().with_tracked(true),
-            AclAction::Permit,
-        ),
-        (
-            dns_v4,
-            PacketMeta::with_dscp(46).with_ttl(64),
-            AclAction::Permit,
-        ),
-        (
-            dns_v4,
-            PacketMeta::with_dscp(0).with_ttl(64),
-            AclAction::Deny,
-        ),
-        (
-            dns_v4,
-            PacketMeta::with_dscp(46).with_ttl(60),
-            AclAction::Deny,
-        ),
-        (
-            app_v4,
-            PacketMeta::default().with_ttl(45),
-            AclAction::Permit,
-        ),
-        (app_v4, PacketMeta::default().with_ttl(20), AclAction::Deny),
-        (app_v4, PacketMeta::default().with_ttl(64), AclAction::Deny),
+        (https_v4, pm(), AclAction::Deny),
+        (https_v4, pm().with_tracked(true), AclAction::Permit),
+        (dns_v4, d(46).with_ttl(64), AclAction::Permit),
+        (dns_v4, d(0).with_ttl(64), AclAction::Deny),
+        (dns_v4, d(46).with_ttl(60), AclAction::Deny),
+        (app_v4, pm().with_ttl(45), AclAction::Permit),
+        (app_v4, pm().with_ttl(20), AclAction::Deny),
+        (app_v4, pm().with_ttl(64), AclAction::Deny),
     ] {
         let concrete = test_filter_with_meta(acl4, flow, meta);
         assert_eq!(concrete.action, expected, "v4 concrete {meta:?}");
@@ -218,7 +237,7 @@ ipv6 access-list EDGE_V6_IN
         "Ethernet2",
         "h2",
         "10.0.2.10/24",
-        Ipv4Addr::new(10, 0, 2, 1),
+        v4a(10, 0, 2, 1),
     );
     let tr = TracerouteEngine::new(&dp);
     let start = StartLocation::interface("eos-edge", "Ethernet1");
@@ -275,7 +294,7 @@ set firewall family inet filter VOICE_VIDEO_FILTER term DENY_REST then discard
         "ge-0/0/1.0",
         "media-srv",
         "10.10.2.50/24",
-        Ipv4Addr::new(10, 10, 2, 1),
+        v4a(10, 10, 2, 1),
     );
     let tr = TracerouteEngine::new(&dp);
     let start = StartLocation::interface("junos-qos-fw", "ge-0/0/0.0");
@@ -384,20 +403,16 @@ ip route 198.51.100.50 255.255.255.255 198.51.100.1
         let snap = NetworkSnapshot::new()
             .with_device("nat-rtr", make_router(reversible))
             .with_device("wan-gw", gw)
-            .with_host(host_v4(
-                "inside-srv",
-                "10.1.1.10/24",
-                Ipv4Addr::new(10, 1, 1, 1),
-            ))
+            .with_host(host_v4("inside-srv", "10.1.1.10/24", v4a(10, 1, 1, 1)))
             .with_host(host_v4(
                 "partner-host",
                 "203.0.113.20/24",
-                Ipv4Addr::new(203, 0, 113, 1),
+                v4a(203, 0, 113, 1),
             ))
             .with_host(host_v4(
                 "stranger-host",
                 "203.0.113.99/24",
-                Ipv4Addr::new(203, 0, 113, 1),
+                v4a(203, 0, 113, 1),
             ))
             .with_layer1(l1);
         Dataplane::from_snapshot(&snap)
@@ -405,19 +420,14 @@ ip route 198.51.100.50 255.255.255.255 198.51.100.1
 
     // 1. With `reversible`:
     let dp_rev = build_dp(true);
-    let tr_rev = TracerouteEngine::new(&dp_rev);
-
     let outbound = tcp_flow(v4(10, 1, 1, 10), v4(203, 0, 113, 20), 49152, 443);
     assert_eq!(
-        tr_rev.trace(&StartLocation::node_vrf("inside-srv", "default"), outbound)[0].disposition,
+        trace_default(&dp_rev, "inside-srv", outbound)[0].disposition,
         FlowDisposition::Accepted
     );
 
     let inbound_ok = tcp_flow(v4(203, 0, 113, 20), v4(198, 51, 100, 50), 52000, 443);
-    let in_traces = tr_rev.trace(
-        &StartLocation::node_vrf("partner-host", "default"),
-        inbound_ok,
-    );
+    let in_traces = trace_default(&dp_rev, "partner-host", inbound_ok);
     assert_eq!(in_traces[0].disposition, FlowDisposition::Accepted);
     assert_eq!(
         in_traces[0].hops.last().unwrap().node,
@@ -426,12 +436,12 @@ ip route 198.51.100.50 255.255.255.255 198.51.100.1
     );
 
     let inbound_bad = tcp_flow(v4(203, 0, 113, 99), v4(198, 51, 100, 50), 52000, 443);
-    let bad_traces = tr_rev.trace(
-        &StartLocation::node_vrf("stranger-host", "default"),
-        inbound_bad,
-    );
     assert_ne!(
-        bad_traces[0].hops.last().unwrap().node,
+        trace_default(&dp_rev, "stranger-host", inbound_bad)[0]
+            .hops
+            .last()
+            .unwrap()
+            .node,
         "inside-srv",
         "unauthorized peer must NOT reverse-DNAT into inside-srv"
     );
@@ -447,11 +457,14 @@ ip route 198.51.100.50 255.255.255.255 198.51.100.1
 
     // 2. Without `reversible`: inbound partner-host -> 198.51.100.50 is NOT reverse-translated.
     let dp_norev = build_dp(false);
-    let norev_traces = TracerouteEngine::new(&dp_norev).trace(
-        &StartLocation::node_vrf("partner-host", "default"),
-        inbound_ok,
+    assert_ne!(
+        trace_default(&dp_norev, "partner-host", inbound_ok)[0]
+            .hops
+            .last()
+            .unwrap()
+            .node,
+        "inside-srv"
     );
-    assert_ne!(norev_traces[0].hops.last().unwrap().node, "inside-srv");
 }
 
 // ============================================================================
@@ -609,26 +622,25 @@ set firewall family inet filter PROTECT_RE term DENY_ALL then discard
 
     let dp = dataplane_from_devices([("junos-re", dev)]);
     // Notice: NO `.with_interface_filter_context(...)` needed!
-    let tr = TracerouteEngine::new(&dp);
-    let sym = SymbolicReachabilityEngine::new(&dp);
     let mut arena = BddArena::new();
-
-    for (iface, flow, expected) in [
-        (
-            "ge-0/0/0.0",
-            tcp_flow(v4(10, 0, 0, 2), v4(192, 0, 2, 1), 50000, 22),
-            FlowDisposition::DeniedIn,
-        ),
-        (
-            "ge-0/0/1.0",
-            tcp_flow(v4(10, 0, 1, 2), v4(192, 0, 2, 1), 50000, 22),
-            FlowDisposition::Accepted,
-        ),
-    ] {
-        let start = StartLocation::interface("junos-re", iface);
-        assert_eq!(tr.trace(&start, flow)[0].disposition, expected);
-        assert_sym_has(&sym, &mut arena, &start, flow, expected);
-    }
+    let s0 = StartLocation::interface("junos-re", "ge-0/0/0.0");
+    let s1 = StartLocation::interface("junos-re", "ge-0/0/1.0");
+    assert_conc_and_sym(
+        &dp,
+        &mut arena,
+        &[
+            (
+                &s0,
+                tcp_flow(v4(10, 0, 0, 2), v4(192, 0, 2, 1), 50000, 22),
+                FlowDisposition::DeniedIn,
+            ),
+            (
+                &s1,
+                tcp_flow(v4(10, 0, 1, 2), v4(192, 0, 2, 1), 50000, 22),
+                FlowDisposition::Accepted,
+            ),
+        ],
+    );
 }
 
 // ============================================================================
@@ -666,21 +678,26 @@ interface GigabitEthernet0/1
         "GigabitEthernet0/1",
         "web",
         "203.0.113.50/24",
-        Ipv4Addr::new(203, 0, 113, 1),
+        v4a(203, 0, 113, 1),
     );
-    let tr = TracerouteEngine::new(&dp);
-    let sym = SymbolicReachabilityEngine::new(&dp);
     let start = StartLocation::interface("zbfw-rtr", "GigabitEthernet0/0");
     let mut arena = BddArena::new();
-
-    for (src, expected) in [
-        (v4(10, 1, 1, 99), FlowDisposition::DeniedOut),
-        (v4(10, 1, 1, 10), FlowDisposition::Accepted),
-    ] {
-        let flow = tcp_flow(src, v4(203, 0, 113, 50), 50000, 443);
-        assert_eq!(tr.trace(&start, flow)[0].disposition, expected);
-        assert_sym_has(&sym, &mut arena, &start, flow, expected);
-    }
+    assert_conc_and_sym(
+        &dp,
+        &mut arena,
+        &[
+            (
+                &start,
+                tcp_flow(v4(10, 1, 1, 99), v4(203, 0, 113, 50), 50000, 443),
+                FlowDisposition::DeniedOut,
+            ),
+            (
+                &start,
+                tcp_flow(v4(10, 1, 1, 10), v4(203, 0, 113, 50), 50000, 443),
+                FlowDisposition::Accepted,
+            ),
+        ],
+    );
 }
 
 #[test]
@@ -716,57 +733,44 @@ interface GigabitEthernet0/1
         Some("CBAC_WAN")
     );
 
-    let snap = NetworkSnapshot::new()
-        .with_device("cbac-rtr", dev)
-        .with_host(host_v4(
+    let dp = two_host_l1_dp(
+        "cbac-rtr",
+        dev,
+        (
+            "GigabitEthernet0/0",
             "lan-pc",
             "10.1.1.10/24",
-            Ipv4Addr::new(10, 1, 1, 1),
-        ))
-        .with_host(host_v4(
+            v4a(10, 1, 1, 1),
+        ),
+        (
+            "GigabitEthernet0/1",
             "wan-srv",
             "203.0.113.50/24",
-            Ipv4Addr::new(203, 0, 113, 1),
-        ))
-        .with_layer1(
-            Layer1Topology::new()
-                .with_bidirectional_edge(
-                    NodeInterface::new("cbac-rtr", "GigabitEthernet0/0"),
-                    NodeInterface::new("lan-pc", "eth0"),
-                )
-                .with_bidirectional_edge(
-                    NodeInterface::new("cbac-rtr", "GigabitEthernet0/1"),
-                    NodeInterface::new("wan-srv", "eth0"),
-                ),
-        );
-    let dp = Dataplane::from_snapshot(&snap);
+            v4a(203, 0, 113, 1),
+        ),
+    );
     let tr = TracerouteEngine::new(&dp);
-
-    // Inspected TCP session succeeds in BOTH directions (return bypasses WAN_IN_BLOCK!).
-    let tcp_out = tcp_flow(v4(10, 1, 1, 10), v4(203, 0, 113, 50), 51000, 443);
-    let bidir_tcp = tr.trace_bidirectional(&StartLocation::node_vrf("lan-pc", "default"), tcp_out);
-    assert_eq!(
-        bidir_tcp[0].forward_trace.disposition,
-        FlowDisposition::Accepted
-    );
-    assert_eq!(
-        bidir_tcp[0].reverse_traces[0].disposition,
-        FlowDisposition::Accepted,
-        "CBAC-inspected TCP return traffic must bypass WAN_IN_BLOCK"
-    );
-
-    // Uninspected UDP session: forward succeeds, return is blocked by WAN_IN_BLOCK!
-    let udp_out = udp_flow(v4(10, 1, 1, 10), v4(203, 0, 113, 50), 51000, 53);
-    let bidir_udp = tr.trace_bidirectional(&StartLocation::node_vrf("lan-pc", "default"), udp_out);
-    assert_eq!(
-        bidir_udp[0].forward_trace.disposition,
-        FlowDisposition::Accepted
-    );
-    assert_eq!(
-        bidir_udp[0].reverse_traces[0].disposition,
-        FlowDisposition::DeniedIn,
-        "Uninspected UDP return traffic must still be blocked by WAN_IN_BLOCK"
-    );
+    let lan = StartLocation::node_vrf("lan-pc", "default");
+    // Inspected TCP return bypasses WAN_IN_BLOCK; uninspected UDP return is blocked.
+    for (flow, rev_disp, msg) in [
+        (
+            tcp_flow(v4(10, 1, 1, 10), v4(203, 0, 113, 50), 51000, 443),
+            FlowDisposition::Accepted,
+            "CBAC-inspected TCP return traffic must bypass WAN_IN_BLOCK",
+        ),
+        (
+            udp_flow(v4(10, 1, 1, 10), v4(203, 0, 113, 50), 51000, 53),
+            FlowDisposition::DeniedIn,
+            "Uninspected UDP return traffic must still be blocked by WAN_IN_BLOCK",
+        ),
+    ] {
+        let bidir = tr.trace_bidirectional(&lan, flow);
+        assert_eq!(
+            bidir[0].forward_trace.disposition,
+            FlowDisposition::Accepted
+        );
+        assert_eq!(bidir[0].reverse_traces[0].disposition, rev_disp, "{msg}");
+    }
 
     // Unsolicited WAN -> LAN TCP SYN is blocked by WAN_IN_BLOCK!
     let wan_syn = tcp_flow(v4(203, 0, 113, 50), v4(10, 1, 1, 10), 60000, 22);
@@ -925,26 +929,26 @@ set routing-options static route 198.51.100.0/24 next-hop 172.16.0.254
         "xe-0/0/1",
         "srv-l2",
         "10.10.10.50/24",
-        Ipv4Addr::new(10, 10, 10, 1),
+        v4a(10, 10, 10, 1),
     );
-    let tr = TracerouteEngine::new(&dp);
-    let sym = SymbolicReachabilityEngine::new(&dp);
     let start = StartLocation::node_vrf("srx-arp", "default");
     let mut arena = BddArena::new();
-
-    for (flow, expected) in [
-        (
-            tcp_flow(v4(10, 10, 10, 1), v4(10, 10, 10, 50), 40000, 80),
-            FlowDisposition::Accepted,
-        ),
-        (
-            tcp_flow(v4(172, 16, 0, 1), v4(198, 51, 100, 25), 40000, 80),
-            FlowDisposition::DeliveredToSubnet,
-        ),
-    ] {
-        assert_eq!(tr.trace(&start, flow)[0].disposition, expected);
-        assert_sym_has(&sym, &mut arena, &start, flow, expected);
-    }
+    assert_conc_and_sym(
+        &dp,
+        &mut arena,
+        &[
+            (
+                &start,
+                tcp_flow(v4(10, 10, 10, 1), v4(10, 10, 10, 50), 40000, 80),
+                FlowDisposition::Accepted,
+            ),
+            (
+                &start,
+                tcp_flow(v4(172, 16, 0, 1), v4(198, 51, 100, 25), 40000, 80),
+                FlowDisposition::DeliveredToSubnet,
+            ),
+        ],
+    );
 }
 
 #[test]
@@ -965,30 +969,22 @@ interface GigabitEthernet0/1
 ip route 10.0.1.200 255.255.255.255 GigabitEthernet0/2
 "
         );
-        let snap = NetworkSnapshot::new()
-            .with_device("agg-rtr", lower_platform(Platform::CiscoIos, &rtr_cfg))
-            .with_host(host_v4(
+        two_host_l1_dp(
+            "agg-rtr",
+            lower_platform(Platform::CiscoIos, &rtr_cfg),
+            (
+                "GigabitEthernet0/1",
                 "iso-h1",
                 "10.0.1.10/24",
-                Ipv4Addr::new(10, 0, 1, 1),
-            ))
-            .with_host(host_v4(
+                v4a(10, 0, 1, 1),
+            ),
+            (
+                "GigabitEthernet0/2",
                 "iso-h2",
                 "10.0.1.200/25",
-                Ipv4Addr::new(10, 0, 1, 129),
-            ))
-            .with_layer1(
-                Layer1Topology::new()
-                    .with_bidirectional_edge(
-                        NodeInterface::new("agg-rtr", "GigabitEthernet0/1"),
-                        NodeInterface::new("iso-h1", "eth0"),
-                    )
-                    .with_bidirectional_edge(
-                        NodeInterface::new("agg-rtr", "GigabitEthernet0/2"),
-                        NodeInterface::new("iso-h2", "eth0"),
-                    ),
-            );
-        Dataplane::from_snapshot(&snap)
+                v4a(10, 0, 1, 129),
+            ),
+        )
     };
 
     let flow = tcp_flow(v4(10, 0, 1, 10), v4(10, 0, 1, 200), 50000, 443);
@@ -1000,17 +996,7 @@ ip route 10.0.1.200 255.255.255.255 GigabitEthernet0/2
         (true, FlowDisposition::Accepted),
     ] {
         let dp = build_dp(enabled);
-        assert_eq!(
-            TracerouteEngine::new(&dp).trace(&start, flow)[0].disposition,
-            expected
-        );
-        assert_sym_has(
-            &SymbolicReachabilityEngine::new(&dp),
-            &mut arena,
-            &start,
-            flow,
-            expected,
-        );
+        assert_conc_and_sym(&dp, &mut arena, &[(&start, flow, expected)]);
     }
 }
 
@@ -1036,31 +1022,28 @@ set security policies from-zone TRUST to-zone SELF policy ALLOW_TRUST_SSH then p
 
     let dp =
         dataplane_from_devices([("srx-edge", lower_platform(Platform::JuniperJunos, srx_cfg))]);
-    let tr = TracerouteEngine::new(&dp);
-    let sym = SymbolicReachabilityEngine::new(&dp);
     let mut arena = BddArena::new();
-
     let untrust = StartLocation::interface("srx-edge", "ge-0/0/0.0");
     let trust = StartLocation::interface("srx-edge", "ge-0/0/1.0");
-
-    for (start, flow, expected) in [
-        (
-            &untrust,
-            tcp_flow(v4(203, 0, 113, 50), v4(10, 255, 255, 1), 55000, 22),
-            FlowDisposition::DeniedIn,
-        ),
-        (
-            &trust,
-            tcp_flow(v4(10, 0, 0, 50), v4(10, 255, 255, 1), 55000, 22),
-            FlowDisposition::Accepted,
-        ),
-        (
-            &trust,
-            tcp_flow(v4(10, 0, 0, 50), v4(10, 255, 255, 1), 55000, 23),
-            FlowDisposition::DeniedIn,
-        ),
-    ] {
-        assert_eq!(tr.trace(start, flow)[0].disposition, expected);
-        assert_sym_has(&sym, &mut arena, start, flow, expected);
-    }
+    assert_conc_and_sym(
+        &dp,
+        &mut arena,
+        &[
+            (
+                &untrust,
+                tcp_flow(v4(203, 0, 113, 50), v4(10, 255, 255, 1), 55000, 22),
+                FlowDisposition::DeniedIn,
+            ),
+            (
+                &trust,
+                tcp_flow(v4(10, 0, 0, 50), v4(10, 255, 255, 1), 55000, 22),
+                FlowDisposition::Accepted,
+            ),
+            (
+                &trust,
+                tcp_flow(v4(10, 0, 0, 50), v4(10, 255, 255, 1), 55000, 23),
+                FlowDisposition::DeniedIn,
+            ),
+        ],
+    );
 }

@@ -29,7 +29,7 @@ use hier_config_topology::NetworkSnapshot;
 use crate::common::{
     dataplane_from_devices, dataplane_from_models, from_model, insert_policy, insert_prefix_list,
     ip_pfx, make_bgp_neighbor, make_eigrp, make_iface, make_ospf, model_with_ifaces, parse_device,
-    pl_entry, static_route, v4_addr, v4_pfx as v4,
+    pl_entry, rib_has, rib_routes, static_route, v4_addr, v4_pfx as v4,
 };
 
 fn snapshot_from_models<'a>(
@@ -107,15 +107,14 @@ fn bf_8567_eigrp_inter_as_redistribution_advertises_connected_and_learned_routes
         .push(make_eigrp(20, &["198.51.100.0/30"]));
 
     let dp = dataplane_from_models([("r1", r1), ("r2", r2), ("r3", r3)]);
-    let r3_rib = dp.vrf_rib("r3", DEFAULT_VRF).expect("r3 rib");
     for pfx in ["10.1.0.0/24", "10.2.10.0/24"] {
         assert_eq!(
-            r3_rib.routes()[&ip_pfx(pfx)][0].protocol,
+            rib_routes(&dp, "r3", pfx)[0].protocol,
             RouteProtocol::EigrpExternal
         );
     }
     assert!(
-        !r3_rib.routes().contains_key(&ip_pfx("10.2.99.0/24")),
+        !rib_has(&dp, "r3", "10.2.99.0/24"),
         "route-map denied prefix must not be redistributed into AS 20"
     );
 }
@@ -174,12 +173,12 @@ fn bf_8313_bidirectional_eigrp_to_bgp_and_ibgp_to_eigrp_redistribution() {
     };
 
     let dp_enabled = build_dp(true);
-    let r3_from_eigrp =
-        &dp_enabled.vrf_rib("r3", DEFAULT_VRF).expect("r3").routes()[&ip_pfx("10.10.0.0/24")];
-    assert_eq!(r3_from_eigrp[0].protocol, RouteProtocol::Ibgp);
+    assert_eq!(
+        rib_routes(&dp_enabled, "r3", "10.10.0.0/24")[0].protocol,
+        RouteProtocol::Ibgp
+    );
 
-    let r1_from_ibgp =
-        &dp_enabled.vrf_rib("r1", DEFAULT_VRF).expect("r1").routes()[&ip_pfx("10.30.0.0/24")];
+    let r1_from_ibgp = rib_routes(&dp_enabled, "r1", "10.30.0.0/24");
     assert_eq!(r1_from_ibgp[0].protocol, RouteProtocol::EigrpExternal);
     assert_eq!(
         r1_from_ibgp[0].metric,
@@ -187,20 +186,8 @@ fn bf_8313_bidirectional_eigrp_to_bgp_and_ibgp_to_eigrp_redistribution() {
     );
 
     let dp_disabled = build_dp(false);
-    assert!(
-        dp_disabled
-            .vrf_rib("r3", DEFAULT_VRF)
-            .expect("r3")
-            .routes()
-            .contains_key(&ip_pfx("10.10.0.0/24"))
-    );
-    assert!(
-        !dp_disabled
-            .vrf_rib("r1", DEFAULT_VRF)
-            .expect("r1")
-            .routes()
-            .contains_key(&ip_pfx("10.30.0.0/24"))
-    );
+    assert!(rib_has(&dp_disabled, "r3", "10.10.0.0/24"));
+    assert!(!rib_has(&dp_disabled, "r1", "10.30.0.0/24"));
 }
 
 // ===========================================================================
@@ -295,9 +282,8 @@ fn bf_6070_and_6071_ospf_max_metric_stub_vs_transit_and_multi_router_selection()
         ),
     ]);
 
-    let r1_rib = dp.vrf_rib("r1", DEFAULT_VRF).expect("r1 rib");
-    assert!(r1_rib.routes()[&ip_pfx("10.2.2.2/32")][0].metric < OSPF_MAX_METRIC_COST);
-    assert!(r1_rib.routes()[&ip_pfx("10.4.4.4/32")][0].metric >= OSPF_MAX_METRIC_COST * 2);
+    assert!(rib_routes(&dp, "r1", "10.2.2.2/32")[0].metric < OSPF_MAX_METRIC_COST);
+    assert!(rib_routes(&dp, "r1", "10.4.4.4/32")[0].metric >= OSPF_MAX_METRIC_COST * 2);
 }
 
 // ===========================================================================
@@ -506,8 +492,10 @@ fn bf_4090_eigrp_adjacency_and_routes_over_gre_ipsec_tunnel() {
     );
 
     let dp = Dataplane::from_snapshot(&snap);
-    let learned = &dp.vrf_rib("r2", DEFAULT_VRF).expect("r2").routes()[&ip_pfx("10.100.1.0/24")];
-    assert_eq!(learned[0].protocol, RouteProtocol::EigrpInternal);
+    assert_eq!(
+        rib_routes(&dp, "r2", "10.100.1.0/24")[0].protocol,
+        RouteProtocol::EigrpInternal
+    );
 }
 
 // ===========================================================================
@@ -641,11 +629,7 @@ router rip
         ("r1", r1_dev),
         ("r2", parse_device(Platform::CiscoIos, rip_r2)),
     ]);
-    let rip_static = rip_dp
-        .vrf_rib("r2", DEFAULT_VRF)
-        .expect("r2")
-        .routes_for_prefix(ip_pfx("198.51.100.0/24"))
-        .expect("rip");
+    let rip_static = rib_routes(&rip_dp, "r2", "198.51.100.0/24");
     assert_eq!(
         (rip_static[0].protocol, rip_static[0].metric),
         (RouteProtocol::Rip, 5)
@@ -682,13 +666,8 @@ router eigrp 100
     assert!(e1_dev.neutral.routing.eigrp_processes[0].auto_summary);
     assert_eq!(e1_dev.neutral.routing.eigrp_processes[0].k_values.k6, 2);
     let eigrp_dp = dataplane_from_devices([("e1", e1_dev), ("e2", e2_dev)]);
-    let classful = eigrp_dp
-        .vrf_rib("e2", DEFAULT_VRF)
-        .expect("e2")
-        .routes_for_prefix(ip_pfx("10.0.0.0/8"))
-        .expect("classful");
     assert_eq!(
-        classful[0].metric,
+        rib_routes(&eigrp_dp, "e2", "10.0.0.0/8")[0].metric,
         eigrp_composite_metric(1_000_000, 20, EigrpKValues::default()) / 128
     );
 

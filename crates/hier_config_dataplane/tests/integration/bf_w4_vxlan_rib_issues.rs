@@ -13,9 +13,7 @@ use hier_config_dataplane::evpn::{
     VXLAN_IPV4_ENCAP_OVERHEAD_BYTES, VXLAN_IPV6_ENCAP_OVERHEAD_BYTES,
     verify_vxlan_underlay_reachability, verify_vxlan_underlay_reachability_with_inner_mtu,
 };
-use hier_config_dataplane::{
-    Dataplane, Flow, FlowDisposition, RibNextHop, StartLocation, TcpFlags, TracerouteEngine,
-};
+use hier_config_dataplane::{Dataplane, Flow, FlowDisposition, RibNextHop, TcpFlags};
 use hier_config_ir::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpProtocol, NeutralConfig, PortRange,
     StaticRouteNextHop, VxlanVniConfig,
@@ -23,7 +21,8 @@ use hier_config_ir::{
 
 use crate::common::{
     dataplane_from_devices, dataplane_from_models, empty_acl_line, flow_with, ip_pfx, ip4,
-    model_with_ifaces, parse_device, render_platform, static_ip, static_ip_addr, v6_addr,
+    model_with_ifaces, parse_device, render_platform, rib_has_vrf, rib_routes_vrf, static_ip,
+    static_ip_addr, trace_vrf, v6_addr,
 };
 
 fn add_l2_vni(cfg: &mut NeutralConfig, vni: u32, vlan: u16) {
@@ -314,8 +313,6 @@ set routing-instances VRF_A routing-options rib inet.456 static route 10.45.0.0/
 }
 
 fn assert_leaked_and_filtered_traceroute(dp: &Dataplane) {
-    let tracer = TracerouteEngine::new(dp);
-    let start_123 = StartLocation::node_vrf("r1", "VRF_A.inet.123");
     let allowed_flow = flow_with(
         ip4(192, 0, 2, 1),
         ip4(10, 10, 0, 1),
@@ -324,7 +321,7 @@ fn assert_leaked_and_filtered_traceroute(dp: &Dataplane) {
         443,
         TcpFlags::NONE,
     );
-    let traces_allowed = tracer.trace(&start_123, allowed_flow);
+    let traces_allowed = trace_vrf(dp, "r1", "VRF_A.inet.123", allowed_flow);
     assert!(
         traces_allowed
             .iter()
@@ -337,7 +334,7 @@ fn assert_leaked_and_filtered_traceroute(dp: &Dataplane) {
         dst_ip: ip4(10, 99, 0, 1),
         ..allowed_flow
     };
-    let traces_denied = tracer.trace(&start_123, denied_flow);
+    let traces_denied = trace_vrf(dp, "r1", "VRF_A.inet.123", denied_flow);
     assert!(
         traces_denied
             .iter()
@@ -399,36 +396,22 @@ set routing-options rib-groups LEAK_123_TO_INET2 import-rib [ VRF_A.inet.123 ine
     let dp = dataplane_from_devices([("r1", lowered)]);
     assert!(dp.report().converged);
 
-    let (pfx_10_10, pfx_10_99, pfx_10_123) = (
-        ip_pfx("10.10.0.0/24"),
-        ip_pfx("10.99.0.0/24"),
-        ip_pfx("10.123.0.0/24"),
-    );
-
-    let rib_123 = dp
-        .vrf_rib("r1", "VRF_A.inet.123")
-        .expect("VRF_A.inet.123 RIB must exist");
-    let leaked_10_10 = rib_123
-        .routes_for_prefix(pfx_10_10)
-        .expect("10.10.0.0/24 must be leaked into VRF_A.inet.123");
+    let leaked_10_10 = rib_routes_vrf(&dp, "r1", "VRF_A.inet.123", "10.10.0.0/24");
     assert!(
         leaked_10_10
             .iter()
             .any(|r| matches!(&r.next_hop, RibNextHop::NextVrf { vrf } if vrf == DEFAULT_VRF))
     );
     assert!(
-        rib_123.routes_for_prefix(pfx_10_99).is_none(),
+        !rib_has_vrf(&dp, "r1", "VRF_A.inet.123", "10.99.0.0/24"),
         "10.99.0.0/24 must be filtered by import-policy ONLY_TEN_TEN"
     );
     assert!(
-        rib_123.routes_for_prefix(pfx_10_123).is_some(),
+        rib_has_vrf(&dp, "r1", "VRF_A.inet.123", "10.123.0.0/24"),
         "10.123.0.0/24 local static route must exist in VRF_A.inet.123"
     );
 
-    let rib_inet2 = dp.vrf_rib("r1", "inet.2").expect("inet.2 RIB must exist");
-    let leaked_123 = rib_inet2
-        .routes_for_prefix(pfx_10_123)
-        .expect("10.123.0.0/24 must be leaked from VRF_A.inet.123 into inet.2");
+    let leaked_123 = rib_routes_vrf(&dp, "r1", "inet.2", "10.123.0.0/24");
     assert!(leaked_123.iter().any(|r| {
         matches!(&r.next_hop, RibNextHop::NextVrf { vrf } if vrf == "VRF_A.inet.123")
     }));

@@ -92,8 +92,15 @@ fn build_leaf(
     cfg
 }
 
-#[test]
-fn evpn_type2_type3_and_type5_symmetric_irb_converge_across_vteps() {
+fn leaf_pair_dp(
+    l2_rt2: &str,
+    l3_rt2: &str,
+    macs: Option<(&str, IpAddr, &str, IpAddr)>,
+) -> Dataplane {
+    let (m1, m2) = match macs {
+        Some((a, ai, b, bi)) => (Some((a, ai)), Some((b, bi))),
+        None => (None, None),
+    };
     let leaf1 = build_leaf(
         "192.0.2.11/32",
         "198.51.100.1/30",
@@ -102,7 +109,7 @@ fn evpn_type2_type3_and_type5_symmetric_irb_converge_across_vteps() {
         "203.0.113.1/25",
         "65001:10010",
         "65001:50001",
-        Some(("00:50:56:00:00:01", ip4(203, 0, 113, 10))),
+        m1,
     );
     let leaf2 = build_leaf(
         "192.0.2.12/32",
@@ -110,12 +117,25 @@ fn evpn_type2_type3_and_type5_symmetric_irb_converge_across_vteps() {
         "192.0.2.11/32",
         Ipv4Addr::new(198, 51, 100, 1),
         "203.0.113.129/25",
+        l2_rt2,
+        l3_rt2,
+        m2,
+    );
+    dataplane_from_models([("leaf1", leaf1), ("leaf2", leaf2)])
+}
+
+#[test]
+fn evpn_type2_type3_and_type5_symmetric_irb_converge_across_vteps() {
+    let dp = leaf_pair_dp(
         "65001:10010",
         "65001:50001",
-        Some(("00:50:56:00:00:02", ip4(203, 0, 113, 140))),
+        Some((
+            "00:50:56:00:00:01",
+            ip4(203, 0, 113, 10),
+            "00:50:56:00:00:02",
+            ip4(203, 0, 113, 140),
+        )),
     );
-
-    let dp = dataplane_from_models([("leaf1", leaf1), ("leaf2", leaf2)]);
     assert!(dp.report().converged);
 
     // Check EVPN Type-2 MAC/IP convergence on leaf1 (has both local and remote MAC).
@@ -153,28 +173,7 @@ fn evpn_type2_type3_and_type5_symmetric_irb_converge_across_vteps() {
 
 #[test]
 fn evpn_rt_mismatch_blocks_route_import() {
-    let leaf1 = build_leaf(
-        "192.0.2.11/32",
-        "198.51.100.1/30",
-        "192.0.2.12/32",
-        Ipv4Addr::new(198, 51, 100, 2),
-        "203.0.113.1/25",
-        "65001:10010",
-        "65001:50001",
-        None,
-    );
-    let leaf2 = build_leaf(
-        "192.0.2.12/32",
-        "198.51.100.2/30",
-        "192.0.2.11/32",
-        Ipv4Addr::new(198, 51, 100, 1),
-        "203.0.113.129/25",
-        "65001:99999",
-        "65001:88888",
-        None,
-    );
-
-    let dp = dataplane_from_models([("leaf1", leaf1), ("leaf2", leaf2)]);
+    let dp = leaf_pair_dp("65001:99999", "65001:88888", None);
     let leaf1_vrf = dp.vrf_rib("leaf1", "TENANT_A").expect("leaf1 TENANT_A RIB");
     assert!(
         leaf1_vrf

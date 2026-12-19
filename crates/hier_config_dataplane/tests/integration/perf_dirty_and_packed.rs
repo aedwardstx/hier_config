@@ -45,35 +45,25 @@ router bgp {local_as}
 }
 
 fn build_bgp_ospf_pair_snapshot() -> NetworkSnapshot {
+    let r1 = eos_ebgp_node(
+        "r1",
+        "192.0.2.1",
+        "198.51.100.1",
+        65001,
+        "198.51.100.2",
+        65002,
+    );
+    let r2 = eos_ebgp_node(
+        "r2",
+        "192.0.2.2",
+        "198.51.100.2",
+        65002,
+        "198.51.100.1",
+        65001,
+    );
     NetworkSnapshot::new()
-        .with_device(
-            "r1",
-            parse_device(
-                Platform::AristaEos,
-                &eos_ebgp_node(
-                    "r1",
-                    "192.0.2.1",
-                    "198.51.100.1",
-                    65001,
-                    "198.51.100.2",
-                    65002,
-                ),
-            ),
-        )
-        .with_device(
-            "r2",
-            parse_device(
-                Platform::AristaEos,
-                &eos_ebgp_node(
-                    "r2",
-                    "192.0.2.2",
-                    "198.51.100.2",
-                    65002,
-                    "198.51.100.1",
-                    65001,
-                ),
-            ),
-        )
+        .with_device("r1", parse_device(Platform::AristaEos, &r1))
+        .with_device("r2", parse_device(Platform::AristaEos, &r2))
 }
 
 fn assert_dataplanes_equivalent(expected: &Dataplane, actual: &Dataplane) {
@@ -278,55 +268,42 @@ router bgp {}
     let clean_dp = Dataplane::from_snapshot(&add_50_clean_bgp_devices(NetworkSnapshot::new()));
     assert!(clean_dp.report().converged);
 
-    let combined_snap = add_50_clean_bgp_devices(
-        NetworkSnapshot::new()
-            .with_device("osc0", parse_device(Platform::AristaEos, osc0))
-            .with_device(
-                "osc1",
-                parse_device(
-                    Platform::AristaEos,
-                    &osc(
-                        1,
-                        "10.11.12.1/30",
-                        "10.11.31.2/30",
-                        "10.11.12.2",
-                        65002,
-                        "10.11.31.1",
-                        65003,
-                    ),
-                ),
-            )
-            .with_device(
-                "osc2",
-                parse_device(
-                    Platform::AristaEos,
-                    &osc(
-                        2,
-                        "10.11.12.2/30",
-                        "10.11.23.1/30",
-                        "10.11.23.2",
-                        65003,
-                        "10.11.12.1",
-                        65001,
-                    ),
-                ),
-            )
-            .with_device(
-                "osc3",
-                parse_device(
-                    Platform::AristaEos,
-                    &osc(
-                        3,
-                        "10.11.23.2/30",
-                        "10.11.31.1/30",
-                        "10.11.31.2",
-                        65001,
-                        "10.11.23.1",
-                        65002,
-                    ),
-                ),
-            ),
-    );
+    let mut combined_snap =
+        NetworkSnapshot::new().with_device("osc0", parse_device(Platform::AristaEos, osc0));
+    for (idx, e2, e3, hi_p, hi_as, lo_p, lo_as) in [
+        (
+            1,
+            "10.11.12.1/30",
+            "10.11.31.2/30",
+            "10.11.12.2",
+            65002,
+            "10.11.31.1",
+            65003,
+        ),
+        (
+            2,
+            "10.11.12.2/30",
+            "10.11.23.1/30",
+            "10.11.23.2",
+            65003,
+            "10.11.12.1",
+            65001,
+        ),
+        (
+            3,
+            "10.11.23.2/30",
+            "10.11.31.1/30",
+            "10.11.31.2",
+            65001,
+            "10.11.23.1",
+            65002,
+        ),
+    ] {
+        let cfg = osc(idx, e2, e3, hi_p, hi_as, lo_p, lo_as);
+        combined_snap =
+            combined_snap.with_device(format!("osc{idx}"), parse_device(Platform::AristaEos, &cfg));
+    }
+    let combined_snap = add_50_clean_bgp_devices(combined_snap);
 
     let combined_dp = Dataplane::from_snapshot_with_max_iterations(&combined_snap, 24);
     assert!(!combined_dp.report().converged);

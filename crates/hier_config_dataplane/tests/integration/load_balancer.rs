@@ -20,16 +20,16 @@ use hier_config_topology::{HostEndpoint, NetworkSnapshot};
 
 use crate::common::{
     bdd_and_all, bdd_dst_port, bdd_dst_v4, bdd_proto, bdd_src_v4, empty_acl_line, flow_with,
-    from_model, hs_v6, insert_acl, ip4 as v4, model_with_ifaces, v4_pfx, v6_addr, v6_pfx,
+    from_model, host_v4, hs_v6, insert_acl, ip4 as v4, model_with_ifaces, v4_pfx, v6_addr, v6_pfx,
 };
 
-const fn tcp_flow(src: Ipv4Addr, dst: Ipv4Addr, dst_port: u16) -> Flow {
+const fn vip_flow(src_last: u8) -> Flow {
     flow_with(
-        IpAddr::V4(src),
-        IpAddr::V4(dst),
+        v4(192, 0, 2, src_last),
+        v4(203, 0, 113, 10),
         6,
         49152,
-        dst_port,
+        443,
         TcpFlags::NONE,
     )
 }
@@ -49,9 +49,7 @@ fn allow_lb_snat_acl() -> IpAccessList {
 
 fn make_backend_hosts(backend_ingress_acl: Option<IpAccessList>) -> (HostEndpoint, HostEndpoint) {
     let make = |name, cidr, acl| {
-        let mut h = HostEndpoint::new(name, "eth0")
-            .with_ipv4(v4_pfx(cidr))
-            .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1));
+        let mut h = host_v4(name, cidr, Ipv4Addr::new(198, 51, 100, 1));
         h.ingress_ipv4_acl = acl;
         h
     };
@@ -149,11 +147,7 @@ fn assert_all_accepted_with_snat(traces: &[Trace], expected_snat: IpAddr) {
 fn multi_backend_vip_fan_out_and_dnat() {
     let dp = Dataplane::from_snapshot(&build_lb_topology(SnatMode::None, None, None));
     let start = StartLocation::interface("lb1", "Ethernet1");
-    let flow = tcp_flow(
-        Ipv4Addr::new(192, 0, 2, 10),
-        Ipv4Addr::new(203, 0, 113, 10),
-        443,
-    );
+    let flow = vip_flow(10);
 
     let traces = TracerouteEngine::new(&dp).trace(&start, flow);
     assert_eq!(traces.len(), 2, "expected 2 fan-out branches");
@@ -203,11 +197,7 @@ fn multi_backend_vip_fan_out_and_dnat() {
 fn unhealthy_member_pruning_via_track_evaluator() {
     let snapshot = build_lb_topology(SnatMode::None, None, None);
     let start = StartLocation::interface("lb1", "Ethernet1");
-    let flow = tcp_flow(
-        Ipv4Addr::new(192, 0, 2, 10),
-        Ipv4Addr::new(203, 0, 113, 10),
-        443,
-    );
+    let flow = vip_flow(10);
 
     // Mark track 20 (srv2) down -> only srv1 should be reached.
     let dp_one_down = Dataplane::from_snapshot_with_tracks(
@@ -235,11 +225,7 @@ fn unhealthy_member_pruning_via_track_evaluator() {
 fn snat_automap_and_snat_pool_rewrite_source_ip() {
     let backend_acl = allow_lb_snat_acl();
     let start = StartLocation::interface("lb1", "Ethernet1");
-    let flow = tcp_flow(
-        Ipv4Addr::new(192, 0, 2, 42),
-        Ipv4Addr::new(203, 0, 113, 10),
-        443,
-    );
+    let flow = vip_flow(42);
 
     // Without SNAT, backend ACL denies the client IP 192.0.2.42.
     let dp_no_snat = Dataplane::from_snapshot(&build_lb_topology(
@@ -374,14 +360,8 @@ fn assert_vendor_lb_end_to_end(vendor: LbVendor, text: &str) {
         .with_host(srv1)
         .with_host(srv2);
     let dp = Dataplane::from_snapshot(&snap);
-    let traces = TracerouteEngine::new(&dp).trace(
-        &StartLocation::interface("lb1", "Ethernet1"),
-        tcp_flow(
-            Ipv4Addr::new(192, 0, 2, 5),
-            Ipv4Addr::new(203, 0, 113, 10),
-            443,
-        ),
-    );
+    let traces = TracerouteEngine::new(&dp)
+        .trace(&StartLocation::interface("lb1", "Ethernet1"), vip_flow(5));
     assert_eq!(traces.len(), 2, "vendor={vendor:?}");
     assert!(
         traces

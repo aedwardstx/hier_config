@@ -16,19 +16,60 @@ use hier_config_dataplane::{
     partition_symbolic_pbr, search_route_policy, symbolic_preimage_ipv4, symbolic_rewrite_ipv4,
 };
 use hier_config_ir::{
-    AclAction, AclLine, AsPathAccessList, AsPathAccessListEntry, BgpOrigin, BgpPeerGroup,
-    BgpProcess, DEFAULT_VRF, IpProtocol, NatDirection, NatKind, NatRule, NeutralConfig,
-    NeutralDeviceConfig, PbrEntry, PbrPolicy, PortRange as IrPortRange, RoutePolicyAction,
-    RoutePolicyStatement, SecurityZone, StaticRouteNextHop, ZonePolicyRule,
+    AclAction, AclLine, BgpOrigin, BgpPeerGroup, BgpProcess, DEFAULT_VRF, IpProtocol, NatDirection,
+    NatKind, NeutralConfig, NeutralDeviceConfig, PbrEntry, PbrPolicy, PortRange as IrPortRange,
+    RoutePolicyAction, RoutePolicyStatement, StaticRouteNextHop, ZonePolicyRule,
     evaluate_route_policy_full, matches_as_path_regex,
 };
-use hier_config_topology::{HostEndpoint, NetworkSnapshot};
+use hier_config_topology::NetworkSnapshot;
 
 use crate::common::{
-    bdd_and_all, bdd_dst_port, bdd_dst_v4, bdd_proto, bdd_src_v4, dataplane_from_models,
-    empty_acl_line, insert_acl, insert_community_list, insert_policy, insert_prefix_list,
-    insert_vrf, ip_pfx, model_with_ifaces, pl_entry, static_ip, static_route, tcp_flow_v4, v4_pfx,
+    add_as_path_list, add_zones, bdd_and_all, bdd_dst_port, bdd_dst_v4, bdd_proto, bdd_src_v4,
+    dataplane_from_models, empty_acl_line, host_v4, insert_acl, insert_community_list,
+    insert_policy, insert_prefix_list, insert_vrf, ip_pfx, make_nat_rule, model_with_ifaces,
+    pl_entry, static_ip, static_route, tcp_flow_v4, v4_pfx,
 };
+
+fn attach_acl(
+    cfg: &mut NeutralConfig,
+    iface: &str,
+    name: &str,
+    ingress: bool,
+    lines: Vec<AclLine>,
+) {
+    let sec = cfg.interfaces.get_mut(iface).expect(iface).security_mut();
+    if ingress {
+        sec.ingress_ipv4_acl = Some(name.to_string());
+    } else {
+        sec.egress_ipv4_acl = Some(name.to_string());
+    }
+    insert_acl(cfg, name, lines);
+}
+
+fn bdd_and(arena: &mut BddArena, a: BddId, b: BddId) -> BddId {
+    arena.and(a, b).expect("bdd and")
+}
+
+fn permit_rp(
+    cfg: &NeutralConfig,
+    pol: &str,
+    inp: &BgpRouteConstraints,
+    out: Option<&BgpRouteConstraints>,
+) -> Option<hier_config_dataplane::RoutePolicyWitness> {
+    search_route_policy(cfg, pol, inp, RoutePolicyAction::Permit, out)
+}
+
+fn deny_rp(
+    cfg: &NeutralConfig,
+    pol: &str,
+    inp: &BgpRouteConstraints,
+) -> Option<hier_config_dataplane::RoutePolicyWitness> {
+    search_route_policy(cfg, pol, inp, RoutePolicyAction::Deny, None)
+}
+
+fn s_ip(pfx: &str, a: u8, b: u8, c: u8, d: u8) -> hier_config_ir::StaticRoute {
+    static_ip(DEFAULT_VRF, pfx, Ipv4Addr::new(a, b, c, d))
+}
 
 fn verify_symbolic_witness_matches_traceroute(
     dp: &Dataplane,
@@ -105,8 +146,8 @@ fn build_multi_hop_ecmp_dp() -> Dataplane {
             },
         ),
         static_route("tenant", "203.0.113.0/24", StaticRouteNextHop::Discard),
-        static_ip(DEFAULT_VRF, "198.51.100.10/32", Ipv4Addr::new(10, 0, 12, 2)),
-        static_ip(DEFAULT_VRF, "198.51.100.10/32", Ipv4Addr::new(10, 0, 13, 2)),
+        s_ip("198.51.100.10/32", 10, 0, 12, 2),
+        s_ip("198.51.100.10/32", 10, 0, 13, 2),
     ]);
 
     // r2: blocks TCP/23 on ingress, forwards rest to r4
@@ -114,48 +155,26 @@ fn build_multi_hop_ecmp_dp() -> Dataplane {
         "r2",
         &[("Gi0/0", "10.0.12.2/30"), ("Gi0/1", "10.0.24.1/30")],
     );
-    r2.interfaces
-        .get_mut("Gi0/0")
-        .expect("Gi0/0")
-        .security_mut()
-        .ingress_ipv4_acl = Some("DENY_TELNET".to_string());
-    r2.routing.static_routes.push(static_ip(
-        DEFAULT_VRF,
-        "198.51.100.10/32",
-        Ipv4Addr::new(10, 0, 24, 2),
-    ));
-    insert_acl(
-        &mut r2,
-        "DENY_TELNET",
+    r2.routing
+        .static_routes
+        .push(s_ip("198.51.100.10/32", 10, 0, 24, 2));
+    let deny_telnet = || {
         vec![
             tcp_dst_port_acl_line(AclAction::Deny, 23),
             empty_acl_line(AclAction::Permit),
-        ],
-    );
+        ]
+    };
+    attach_acl(&mut r2, "Gi0/0", "DENY_TELNET", true, deny_telnet());
 
     // r3: blocks TCP/23 on egress, forwards rest to r4
     let mut r3 = model_with_ifaces(
         "r3",
         &[("Gi0/0", "10.0.13.2/30"), ("Gi0/1", "10.0.34.1/30")],
     );
-    r3.interfaces
-        .get_mut("Gi0/1")
-        .expect("Gi0/1")
-        .security_mut()
-        .egress_ipv4_acl = Some("DENY_TELNET_OUT".to_string());
-    r3.routing.static_routes.push(static_ip(
-        DEFAULT_VRF,
-        "198.51.100.10/32",
-        Ipv4Addr::new(10, 0, 34, 2),
-    ));
-    insert_acl(
-        &mut r3,
-        "DENY_TELNET_OUT",
-        vec![
-            tcp_dst_port_acl_line(AclAction::Deny, 23),
-            empty_acl_line(AclAction::Permit),
-        ],
-    );
+    r3.routing
+        .static_routes
+        .push(s_ip("198.51.100.10/32", 10, 0, 34, 2));
+    attach_acl(&mut r3, "Gi0/1", "DENY_TELNET_OUT", false, deny_telnet());
 
     // r4: owns loopback 198.51.100.10/32
     let r4 = model_with_ifaces(
@@ -201,24 +220,13 @@ fn bdd_reachability_multi_hop_acl_vrf_ecmp_witness_exactness() {
     let tcp = bdd_proto(&mut arena, 6);
     let port23 = bdd_dst_port(&mut arena, 23);
     let telnet_to_r4 = bdd_and_all(&mut arena, &[query, dst_r4, tcp, port23]);
-    assert_eq!(
-        arena
-            .and(reach.bdd_for(FlowDisposition::Accepted), telnet_to_r4)
-            .expect("and"),
-        BddId::FALSE
-    );
-    assert_eq!(
-        arena
-            .and(reach.bdd_for(FlowDisposition::DeniedIn), telnet_to_r4)
-            .expect("and"),
-        telnet_to_r4
-    );
-    assert_eq!(
-        arena
-            .and(reach.bdd_for(FlowDisposition::DeniedOut), telnet_to_r4)
-            .expect("and"),
-        telnet_to_r4
-    );
+    for (disp, exp) in [
+        (FlowDisposition::Accepted, BddId::FALSE),
+        (FlowDisposition::DeniedIn, telnet_to_r4),
+        (FlowDisposition::DeniedOut, telnet_to_r4),
+    ] {
+        assert_eq!(bdd_and(&mut arena, reach.bdd_for(disp), telnet_to_r4), exp);
+    }
 }
 
 fn assert_single_arp_disposition(
@@ -320,12 +328,7 @@ fn bdd_reachability_stateful_firewall_session_return_traffic() {
         "fw",
         &[("trust0", "192.0.2.1/24"), ("untrust0", "198.51.100.1/24")],
     );
-    for (zone, iface) in [("trust", "trust0"), ("untrust", "untrust0")] {
-        fw.security_mut().security_zones.insert(
-            zone.to_string(),
-            SecurityZone::new(zone).with_interface(iface),
-        );
-    }
+    add_zones(&mut fw, &[("trust", "trust0"), ("untrust", "untrust0")]);
     fw.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("allow-https", AclAction::Permit)
             .with_src_zone("trust")
@@ -337,17 +340,18 @@ fn bdd_reachability_stateful_firewall_session_return_traffic() {
             .with_stateful(true),
     ));
 
-    let client = HostEndpoint::new("client", "eth0")
-        .with_ipv4(v4_pfx("192.0.2.10/24"))
-        .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1));
-    let server = HostEndpoint::new("server", "eth0")
-        .with_ipv4(v4_pfx("198.51.100.10/24"))
-        .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1));
-
     let snapshot = NetworkSnapshot::new()
         .with_device("fw", NeutralDeviceConfig::from_model(fw))
-        .with_host(client)
-        .with_host(server);
+        .with_host(host_v4(
+            "client",
+            "192.0.2.10/24",
+            Ipv4Addr::new(192, 0, 2, 1),
+        ))
+        .with_host(host_v4(
+            "server",
+            "198.51.100.10/24",
+            Ipv4Addr::new(198, 51, 100, 1),
+        ));
     let dp = Dataplane::from_snapshot(&snapshot);
 
     // 1. Symbolic forward reachability: HTTPS Accepted, HTTP DeniedOut
@@ -364,14 +368,16 @@ fn bdd_reachability_stateful_firewall_session_return_traffic() {
 
     let p443 = bdd_dst_port(&mut arena, 443);
     let p80 = bdd_dst_port(&mut arena, 80);
-    let tls_bdd = arena.and(all_tcp, p443).expect("and https");
-    let web_bdd = arena.and(all_tcp, p80).expect("and http");
+    let tls_bdd = bdd_and(&mut arena, all_tcp, p443);
+    let web_bdd = bdd_and(&mut arena, all_tcp, p80);
 
     assert_eq!(reach.bdd_for(FlowDisposition::Accepted), tls_bdd);
     assert_eq!(
-        arena
-            .and(reach.bdd_for(FlowDisposition::DeniedOut), web_bdd)
-            .expect("and"),
+        bdd_and(
+            &mut arena,
+            reach.bdd_for(FlowDisposition::DeniedOut),
+            web_bdd
+        ),
         web_bdd
     );
 
@@ -425,43 +431,34 @@ fn build_asymmetric_return_dp() -> Dataplane {
             ("Loopback0", "192.0.2.1/32"),
         ],
     );
-    r1.routing.static_routes.push(static_ip(
-        DEFAULT_VRF,
-        "198.51.100.4/32",
-        Ipv4Addr::new(10, 0, 12, 2),
-    ));
+    r1.routing
+        .static_routes
+        .push(s_ip("198.51.100.4/32", 10, 0, 12, 2));
 
     let mut r2 = model_with_ifaces(
         "r2",
         &[("Gi0/0", "10.0.12.2/30"), ("Gi0/1", "10.0.24.1/30")],
     );
-    r2.routing.static_routes.push(static_ip(
-        DEFAULT_VRF,
-        "198.51.100.4/32",
-        Ipv4Addr::new(10, 0, 24, 2),
-    ));
+    r2.routing
+        .static_routes
+        .push(s_ip("198.51.100.4/32", 10, 0, 24, 2));
 
     // r3 is on the return path only and denies return traffic with src_port=8080
     let mut r3 = model_with_ifaces(
         "r3",
         &[("Gi0/0", "10.0.13.2/30"), ("Gi0/1", "10.0.34.1/30")],
     );
-    r3.interfaces
-        .get_mut("Gi0/1")
-        .expect("Gi0/1")
-        .security_mut()
-        .ingress_ipv4_acl = Some("RETURN_FILTER".to_string());
-    r3.routing.static_routes.push(static_ip(
-        DEFAULT_VRF,
-        "192.0.2.1/32",
-        Ipv4Addr::new(10, 0, 13, 1),
-    ));
+    r3.routing
+        .static_routes
+        .push(s_ip("192.0.2.1/32", 10, 0, 13, 1));
     let mut deny_8080_src = empty_acl_line(AclAction::Deny);
     deny_8080_src.protocol = IpProtocol::Tcp;
     deny_8080_src.src_ports = vec![IrPortRange::single(8080)];
-    insert_acl(
+    attach_acl(
         &mut r3,
+        "Gi0/1",
         "RETURN_FILTER",
+        true,
         vec![deny_8080_src, empty_acl_line(AclAction::Permit)],
     );
 
@@ -474,11 +471,9 @@ fn build_asymmetric_return_dp() -> Dataplane {
         ],
     );
     // Asymmetric return via r3!
-    r4.routing.static_routes.push(static_ip(
-        DEFAULT_VRF,
-        "192.0.2.1/32",
-        Ipv4Addr::new(10, 0, 34, 1),
-    ));
+    r4.routing
+        .static_routes
+        .push(s_ip("192.0.2.1/32", 10, 0, 34, 1));
 
     dataplane_from_models([("r1", r1), ("r2", r2), ("r3", r3), ("r4", r4)])
 }
@@ -553,37 +548,29 @@ fn build_snat_acl_models() -> (NeutralConfig, NeutralConfig) {
         "198.51.100.10/32",
         Ipv4Addr::new(10, 0, 12, 2),
     ));
-    nat_gw.security_mut().nat_rules.push(NatRule {
-        name: "snat-corp".to_string(),
-        direction: NatDirection::Source,
-        kind: NatKind::Static,
-        match_acl: None,
-        match_prefix: Some(ip_pfx("192.0.2.0/25")),
-        translated_prefix: Some(ip_pfx("203.0.113.10/32")),
-        ip_protocol: None,
-        match_port: None,
-        translated_port: None,
-        pool_name: None,
-        interface: Some("outside".to_string()),
-        vrf: None,
-        overload: false,
-        match_route_map: None,
-        reversible: false,
-    });
+    nat_gw.security_mut().nat_rules.push(make_nat_rule(
+        "snat-corp",
+        Some("outside"),
+        NatDirection::Source,
+        NatKind::Static,
+        Some("192.0.2.0/25"),
+        Some("203.0.113.10/32"),
+    ));
 
     // Downstream router permits ONLY post-SNAT IP 203.0.113.10/32
     let mut dst = model_with_ifaces(
         "dst",
         &[("Gi0/0", "10.0.12.2/30"), ("Loopback0", "198.51.100.10/32")],
     );
-    dst.interfaces
-        .get_mut("Gi0/0")
-        .expect("Gi0/0")
-        .security_mut()
-        .ingress_ipv4_acl = Some("ALLOW_NATTED_ONLY".to_string());
     let mut permit_natted = empty_acl_line(AclAction::Permit);
     permit_natted.src_prefix = Some(v4_pfx("203.0.113.10/32"));
-    insert_acl(&mut dst, "ALLOW_NATTED_ONLY", vec![permit_natted]);
+    attach_acl(
+        &mut dst,
+        "Gi0/0",
+        "ALLOW_NATTED_ONLY",
+        true,
+        vec![permit_natted],
+    );
     (nat_gw, dst)
 }
 
@@ -821,10 +808,9 @@ fn bdd_packet_policy_symbolic_pbr_steering_and_fallthrough() {
 fn bdd_loop_detection_end_to_end_two_link_cycle() {
     let mut src = model_with_ifaces("src", &[("Gi0/0", "10.0.1.1/30"), ("Gi0/1", "10.0.2.1/30")]);
     src.routing.static_routes.extend([
-        static_ip(DEFAULT_VRF, "192.0.2.1/32", Ipv4Addr::new(10, 0, 1, 2)),
-        static_ip(DEFAULT_VRF, "198.51.100.1/32", Ipv4Addr::new(10, 0, 2, 2)),
-        // Non-looping route from src to dest's loopback
-        static_ip(DEFAULT_VRF, "203.0.113.1/32", Ipv4Addr::new(10, 0, 1, 2)),
+        s_ip("192.0.2.1/32", 10, 0, 1, 2),
+        s_ip("198.51.100.1/32", 10, 0, 2, 2),
+        s_ip("203.0.113.1/32", 10, 0, 1, 2),
     ]);
 
     let mut dest = model_with_ifaces(
@@ -836,8 +822,8 @@ fn bdd_loop_detection_end_to_end_two_link_cycle() {
         ],
     );
     dest.routing.static_routes.extend([
-        static_ip(DEFAULT_VRF, "192.0.2.1/32", Ipv4Addr::new(10, 0, 2, 1)),
-        static_ip(DEFAULT_VRF, "198.51.100.1/32", Ipv4Addr::new(10, 0, 1, 1)),
+        s_ip("192.0.2.1/32", 10, 0, 2, 1),
+        s_ip("198.51.100.1/32", 10, 0, 1, 1),
     ]);
 
     let dp = dataplane_from_models([("src", src), ("dest", dest)]);
@@ -876,29 +862,21 @@ fn bdd_loop_detection_end_to_end_two_link_cycle() {
 #[test]
 fn bdd_loop_detection_no_false_positives_disjoint_acl_cycle() {
     let mut r1 = model_with_ifaces("r1", &[("Gi0/0", "10.0.12.1/30")]);
-    r1.routing.static_routes.push(static_ip(
-        DEFAULT_VRF,
-        "192.0.2.0/24",
-        Ipv4Addr::new(10, 0, 12, 2),
-    ));
+    r1.routing
+        .static_routes
+        .push(s_ip("192.0.2.0/24", 10, 0, 12, 2));
 
     let mut r2 = model_with_ifaces("r2", &[("Gi0/0", "10.0.12.2/30")]);
-    r2.interfaces
-        .get_mut("Gi0/0")
-        .expect("Gi0/0")
-        .security_mut()
-        .ingress_ipv4_acl = Some("BLOCK_CYCLE".to_string());
-    // Topological cycle back to r1!
-    r2.routing.static_routes.push(static_ip(
-        DEFAULT_VRF,
-        "192.0.2.0/24",
-        Ipv4Addr::new(10, 0, 12, 1),
-    ));
+    r2.routing
+        .static_routes
+        .push(s_ip("192.0.2.0/24", 10, 0, 12, 1));
     let mut deny_cycle = empty_acl_line(AclAction::Deny);
     deny_cycle.dst_prefix = Some(v4_pfx("192.0.2.0/24"));
-    insert_acl(
+    attach_acl(
         &mut r2,
+        "Gi0/0",
         "BLOCK_CYCLE",
+        true,
         vec![deny_cycle, empty_acl_line(AclAction::Permit)],
     );
 
@@ -927,37 +905,30 @@ fn bdd_loop_detection_no_false_positives_disjoint_acl_cycle() {
 fn bdd_multipath_inconsistency_ecmp_permit_vs_deny() {
     let mut src = model_with_ifaces("src", &[("Gi0/0", "10.0.1.1/30"), ("Gi0/1", "10.0.2.1/30")]);
     src.routing.static_routes.extend([
-        static_ip(DEFAULT_VRF, "198.51.100.10/32", Ipv4Addr::new(10, 0, 1, 2)),
-        static_ip(DEFAULT_VRF, "198.51.100.10/32", Ipv4Addr::new(10, 0, 2, 2)),
+        s_ip("198.51.100.10/32", 10, 0, 1, 2),
+        s_ip("198.51.100.10/32", 10, 0, 2, 2),
     ]);
 
     let mut mid1 = model_with_ifaces(
         "mid1",
         &[("Gi0/0", "10.0.1.2/30"), ("Gi0/1", "10.0.3.1/30")],
     );
-    mid1.routing.static_routes.push(static_ip(
-        DEFAULT_VRF,
-        "198.51.100.10/32",
-        Ipv4Addr::new(10, 0, 3, 2),
-    ));
+    mid1.routing
+        .static_routes
+        .push(s_ip("198.51.100.10/32", 10, 0, 3, 2));
 
     let mut mid2 = model_with_ifaces(
         "mid2",
         &[("Gi0/0", "10.0.2.2/30"), ("Gi0/1", "10.0.4.1/30")],
     );
-    mid2.interfaces
-        .get_mut("Gi0/0")
-        .expect("Gi0/0")
-        .security_mut()
-        .ingress_ipv4_acl = Some("DENY_HTTPS".to_string());
-    mid2.routing.static_routes.push(static_ip(
-        DEFAULT_VRF,
-        "198.51.100.10/32",
-        Ipv4Addr::new(10, 0, 4, 2),
-    ));
-    insert_acl(
+    mid2.routing
+        .static_routes
+        .push(s_ip("198.51.100.10/32", 10, 0, 4, 2));
+    attach_acl(
         &mut mid2,
+        "Gi0/0",
         "DENY_HTTPS",
+        true,
         vec![
             tcp_dst_port_acl_line(AclAction::Deny, 443),
             empty_acl_line(AclAction::Permit),
@@ -1019,14 +990,11 @@ fn bdd_differential_reachability_acl_regression_and_fix() {
             "r2",
             &[("Gi0/0", "10.0.12.2/30"), ("Loopback0", "198.51.100.10/32")],
         );
-        r2.interfaces
-            .get_mut("Gi0/0")
-            .expect("Gi0/0")
-            .security_mut()
-            .ingress_ipv4_acl = Some("WEB_ACL".to_string());
-        insert_acl(
+        attach_acl(
             &mut r2,
+            "Gi0/0",
             "WEB_ACL",
+            true,
             vec![tcp_dst_port_acl_line(AclAction::Permit, allow_port)],
         );
         dataplane_from_models([("r1", r1), ("r2", r2)])
@@ -1051,31 +1019,32 @@ fn bdd_differential_reachability_acl_regression_and_fix() {
     .expect("diff");
 
     assert!(diff.has_differences());
-    let inc_flow = diff
-        .increased_witness(&arena)
-        .expect("increased Accepted witness (TCP/443)");
-    assert_eq!(inc_flow.dst_port, 443);
-    assert_eq!(
-        TracerouteEngine::new(&base_dp).trace(&start, inc_flow)[0].disposition,
-        FlowDisposition::DeniedIn
-    );
-    assert_eq!(
-        TracerouteEngine::new(&delta_dp).trace(&start, inc_flow)[0].disposition,
-        FlowDisposition::Accepted
-    );
-
-    let dec_flow = diff
-        .decreased_witness(&arena)
-        .expect("decreased Accepted witness (TCP/80)");
-    assert_eq!(dec_flow.dst_port, 80);
-    assert_eq!(
-        TracerouteEngine::new(&base_dp).trace(&start, dec_flow)[0].disposition,
-        FlowDisposition::Accepted
-    );
-    assert_eq!(
-        TracerouteEngine::new(&delta_dp).trace(&start, dec_flow)[0].disposition,
-        FlowDisposition::DeniedIn
-    );
+    for (witness, port, base_exp, delta_exp) in [
+        (
+            diff.increased_witness(&arena)
+                .expect("increased Accepted witness (TCP/443)"),
+            443,
+            FlowDisposition::DeniedIn,
+            FlowDisposition::Accepted,
+        ),
+        (
+            diff.decreased_witness(&arena)
+                .expect("decreased Accepted witness (TCP/80)"),
+            80,
+            FlowDisposition::Accepted,
+            FlowDisposition::DeniedIn,
+        ),
+    ] {
+        assert_eq!(witness.dst_port, port);
+        assert_eq!(
+            TracerouteEngine::new(&base_dp).trace(&start, witness)[0].disposition,
+            base_exp
+        );
+        assert_eq!(
+            TracerouteEngine::new(&delta_dp).trace(&start, witness)[0].disposition,
+            delta_exp
+        );
+    }
 }
 
 // ===========================================================================
@@ -1095,32 +1064,23 @@ fn minesweeper_search_permit_all_and_deny_none() {
     let any = BgpRouteConstraints::new();
 
     // 1. PermitAll -> finds witness with zero differences
-    let w = search_route_policy(&cfg, "PERMIT_ALL", &any, RoutePolicyAction::Permit, None)
-        .expect("permit-all witness");
+    let w = permit_rp(&cfg, "PERMIT_ALL", &any, None).expect("permit-all witness");
     assert_eq!(w.action, RoutePolicyAction::Permit);
     assert_eq!(w.differences, Vec::<String>::new());
     assert_eq!(w.output_route.as_ref(), Some(&w.input_route));
 
     // 2. DenyNone -> UNSAT
-    assert!(search_route_policy(&cfg, "PERMIT_ALL", &any, RoutePolicyAction::Deny, None).is_none());
+    assert!(deny_rp(&cfg, "PERMIT_ALL", &any).is_none());
 
     // 3. Input exact prefix constraint 192.0.2.1/32
     let pfx = ip_pfx("192.0.2.1/32");
     let exact = BgpRouteConstraints::new().with_prefix(PrefixSpaceConstraint::exact(pfx));
-    let w_in = search_route_policy(&cfg, "PERMIT_ALL", &exact, RoutePolicyAction::Permit, None)
-        .expect("input prefix witness");
+    let w_in = permit_rp(&cfg, "PERMIT_ALL", &exact, None).expect("input prefix witness");
     assert_eq!(w_in.input_route.prefix, pfx);
     assert_eq!(w_in.output_route.as_ref().expect("out").prefix, pfx);
 
     // 4. Output exact prefix constraint 192.0.2.1/32 with unconstrained input
-    let w_out = search_route_policy(
-        &cfg,
-        "PERMIT_ALL",
-        &any,
-        RoutePolicyAction::Permit,
-        Some(&exact),
-    )
-    .expect("output prefix witness");
+    let w_out = permit_rp(&cfg, "PERMIT_ALL", &any, Some(&exact)).expect("output prefix witness");
     assert_eq!(w_out.input_route.prefix, pfx);
     assert_eq!(w_out.output_route.as_ref().expect("out").prefix, pfx);
 }
@@ -1146,14 +1106,7 @@ fn minesweeper_search_prefix_range_and_mutation_clauses() {
     insert_policy(&mut cfg, "CUST_IN", vec![stmt]);
 
     // 1. Permit witness must be inside 192.0.2.0/24 with len in 25..=28 and carry mutations
-    let permit_w = search_route_policy(
-        &cfg,
-        "CUST_IN",
-        &BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
-        None,
-    )
-    .expect("permit witness");
+    let permit_w = permit_rp(&cfg, "CUST_IN", &BgpRouteConstraints::new(), None).expect("permit");
     let range = PrefixSpaceConstraint::with_range(ip_pfx("192.0.2.0/24"), 25..=28);
     assert!(range.matches(permit_w.input_route.prefix));
     let out = permit_w.output_route.as_ref().expect("output");
@@ -1170,8 +1123,7 @@ fn minesweeper_search_prefix_range_and_mutation_clauses() {
     // 2. Deny witness within 192.0.2.0/24 subtree (e.g. /24 or /29..32)
     let subtree = BgpRouteConstraints::new()
         .with_prefix(PrefixSpaceConstraint::subtree(ip_pfx("192.0.2.0/24")));
-    let deny_w = search_route_policy(&cfg, "CUST_IN", &subtree, RoutePolicyAction::Deny, None)
-        .expect("deny witness");
+    let deny_w = deny_rp(&cfg, "CUST_IN", &subtree).expect("deny witness");
     assert_eq!(deny_w.action, RoutePolicyAction::Deny);
     assert!(!range.matches(deny_w.input_route.prefix));
 
@@ -1204,28 +1156,13 @@ fn minesweeper_search_as_path_regex_patterns() {
         ("MATCH_ORIGIN_65001", "65001$"),
     ] {
         let acl_name = format!("AS_{policy_name}");
-        cfg.policy_mut().as_path_lists.insert(
-            acl_name.clone(),
-            AsPathAccessList {
-                name: acl_name.clone(),
-                entries: vec![AsPathAccessListEntry {
-                    action: AclAction::Permit,
-                    regex: regex.to_string(),
-                }],
-            },
-        );
+        add_as_path_list(&mut cfg, &acl_name, regex);
         let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
         stmt.match_as_path_lists = vec![acl_name];
         insert_policy(&mut cfg, policy_name, vec![stmt]);
 
-        let w = search_route_policy(
-            &cfg,
-            policy_name,
-            &BgpRouteConstraints::new(),
-            RoutePolicyAction::Permit,
-            None,
-        )
-        .unwrap_or_else(|| panic!("expected witness for {policy_name} ({regex})"));
+        let w = permit_rp(&cfg, policy_name, &BgpRouteConstraints::new(), None)
+            .unwrap_or_else(|| panic!("expected witness for {policy_name} ({regex})"));
 
         assert!(
             matches_as_path_regex(regex, &w.input_route.as_path),
@@ -1238,16 +1175,7 @@ fn minesweeper_search_as_path_regex_patterns() {
 
     // Contradiction: requiring empty AS-path (^$) as input cannot satisfy ^65001_
     let empty_only = BgpRouteConstraints::new().with_as_path_regex("^$");
-    assert!(
-        search_route_policy(
-            &cfg,
-            "MATCH_FIRST_65001",
-            &empty_only,
-            RoutePolicyAction::Permit,
-            None
-        )
-        .is_none()
-    );
+    assert!(permit_rp(&cfg, "MATCH_FIRST_65001", &empty_only, None).is_none());
 }
 
 /// Ported from `AsPathRegexAtomicPredicatesTest.java::testPrependAPs` & `TransferBDDTest.java`:
@@ -1263,27 +1191,11 @@ fn minesweeper_search_as_path_prepend_and_length_bounds() {
     // Input length 1..=2 -> output length is always 3..=4, so output length >= 5 is UNSAT
     let input = BgpRouteConstraints::new().with_as_path_length(1..=2);
     let out_too_long = BgpRouteConstraints::new().with_as_path_length(5..=10);
-    assert!(
-        search_route_policy(
-            &cfg,
-            "PREPEND_TWICE",
-            &input,
-            RoutePolicyAction::Permit,
-            Some(&out_too_long)
-        )
-        .is_none()
-    );
+    assert!(permit_rp(&cfg, "PREPEND_TWICE", &input, Some(&out_too_long)).is_none());
 
     // Output length 3..=4 is SAT and output starts with [65000, 65000]
     let out_expected = BgpRouteConstraints::new().with_as_path_length(3..=4);
-    let w = search_route_policy(
-        &cfg,
-        "PREPEND_TWICE",
-        &input,
-        RoutePolicyAction::Permit,
-        Some(&out_expected),
-    )
-    .expect("prepend witness");
+    let w = permit_rp(&cfg, "PREPEND_TWICE", &input, Some(&out_expected)).expect("prepend");
     let out = w.output_route.as_ref().expect("out");
     assert_eq!(&out.as_path[..2], &[65000, 65000]);
     assert_eq!(out.as_path.len(), w.input_route.as_path.len() + 2);
@@ -1306,29 +1218,13 @@ fn minesweeper_community_add_delete_overwrite_and_match() {
     // Even when input requires 65000:100, output NEVER contains 65000:100
     let in_with_internal = BgpRouteConstraints::new().with_required_community("65000:100");
     let out_leaked = BgpRouteConstraints::new().with_required_community("65000:100");
-    assert!(
-        search_route_policy(
-            &cfg,
-            "ADD_AND_STRIP",
-            &in_with_internal,
-            RoutePolicyAction::Permit,
-            Some(&out_leaked)
-        )
-        .is_none()
-    );
+    assert!(permit_rp(&cfg, "ADD_AND_STRIP", &in_with_internal, Some(&out_leaked)).is_none());
 
     // Output ALWAYS contains 65000:200 and NOT 65000:100
     let out_clean = BgpRouteConstraints::new()
         .with_required_community("65000:200")
         .with_forbidden_community("65000:100");
-    let w1 = search_route_policy(
-        &cfg,
-        "ADD_AND_STRIP",
-        &in_with_internal,
-        RoutePolicyAction::Permit,
-        Some(&out_clean),
-    )
-    .expect("clean output witness");
+    let w1 = permit_rp(&cfg, "ADD_AND_STRIP", &in_with_internal, Some(&out_clean)).expect("clean");
     let out1 = w1.output_route.as_ref().expect("out1");
     assert!(out1.communities.contains("65000:200"));
     assert!(!out1.communities.contains("65000:100"));
@@ -1340,24 +1236,8 @@ fn minesweeper_community_add_delete_overwrite_and_match() {
 
     let in_999 = BgpRouteConstraints::new().with_required_community("65000:999");
     let out_999 = BgpRouteConstraints::new().with_required_community("65000:999");
-    assert!(
-        search_route_policy(
-            &cfg,
-            "OVERWRITE_COMM",
-            &in_999,
-            RoutePolicyAction::Permit,
-            Some(&out_999)
-        )
-        .is_none()
-    );
-    let w2 = search_route_policy(
-        &cfg,
-        "OVERWRITE_COMM",
-        &in_999,
-        RoutePolicyAction::Permit,
-        None,
-    )
-    .expect("overwrite witness");
+    assert!(permit_rp(&cfg, "OVERWRITE_COMM", &in_999, Some(&out_999)).is_none());
+    let w2 = permit_rp(&cfg, "OVERWRITE_COMM", &in_999, None).expect("overwrite witness");
     assert_eq!(
         w2.output_route.as_ref().expect("out2").communities,
         BTreeSet::from(["65000:1".to_string()])
@@ -1506,14 +1386,7 @@ fn minesweeper_transfer_bdd_chained_call_and_continue_semantics() {
     insert_policy(&mut cfg, "CHAINED_IN", vec![s10, s20, s30, s40]);
 
     // 1. Permitted witness carries ALL cumulative mutations from seq 10 + SUB_ENRICH
-    let w = search_route_policy(
-        &cfg,
-        "CHAINED_IN",
-        &BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
-        None,
-    )
-    .expect("chained permit witness");
+    let w = permit_rp(&cfg, "CHAINED_IN", &BgpRouteConstraints::new(), None).expect("chained");
     let out = w.output_route.as_ref().expect("out");
     assert_eq!(
         (out.local_preference, out.tag, out.med, out.origin),
@@ -1524,18 +1397,8 @@ fn minesweeper_transfer_bdd_chained_call_and_continue_semantics() {
 
     // 2. Routes carrying 65000:666 are NEVER permitted even though seq 10 & 20 matched first
     let bh_input = BgpRouteConstraints::new().with_required_community("65000:666");
-    assert!(
-        search_route_policy(
-            &cfg,
-            "CHAINED_IN",
-            &bh_input,
-            RoutePolicyAction::Permit,
-            None
-        )
-        .is_none()
-    );
-    let bh_deny = search_route_policy(&cfg, "CHAINED_IN", &bh_input, RoutePolicyAction::Deny, None)
-        .expect("blackhole deny witness");
+    assert!(permit_rp(&cfg, "CHAINED_IN", &bh_input, None).is_none());
+    let bh_deny = deny_rp(&cfg, "CHAINED_IN", &bh_input).expect("blackhole deny witness");
     assert_eq!(bh_deny.action, RoutePolicyAction::Deny);
 }
 
@@ -1561,47 +1424,20 @@ fn minesweeper_transfer_bdd_default_deny_and_negated_match() {
     // 1. PRIVATE prefix -> implicit default deny (Permit is UNSAT)
     let priv_in = BgpRouteConstraints::new()
         .with_prefix(PrefixSpaceConstraint::subtree(ip_pfx("192.0.2.0/24")));
-    assert!(
-        search_route_policy(
-            &cfg,
-            "SAFE_EXPORT",
-            &priv_in,
-            RoutePolicyAction::Permit,
-            None
-        )
-        .is_none()
-    );
-    assert!(
-        search_route_policy(&cfg, "SAFE_EXPORT", &priv_in, RoutePolicyAction::Deny, None).is_some()
-    );
+    assert!(permit_rp(&cfg, "SAFE_EXPORT", &priv_in, None).is_none());
+    assert!(deny_rp(&cfg, "SAFE_EXPORT", &priv_in).is_some());
 
     // 2. Non-PRIVATE prefix WITH NO_EXPORT -> implicit default deny (Permit is UNSAT)
     let no_exp_in = BgpRouteConstraints::new()
         .with_prefix(PrefixSpaceConstraint::exact(ip_pfx("198.51.100.0/24")))
         .with_required_community("65535:65281");
-    assert!(
-        search_route_policy(
-            &cfg,
-            "SAFE_EXPORT",
-            &no_exp_in,
-            RoutePolicyAction::Permit,
-            None
-        )
-        .is_none()
-    );
+    assert!(permit_rp(&cfg, "SAFE_EXPORT", &no_exp_in, None).is_none());
 
     // 3. Non-PRIVATE prefix WITHOUT NO_EXPORT -> Permitted
     let public_in = BgpRouteConstraints::new()
         .with_prefix(PrefixSpaceConstraint::exact(ip_pfx("198.51.100.0/24")))
         .with_forbidden_community("65535:65281");
-    let w = search_route_policy(
-        &cfg,
-        "SAFE_EXPORT",
-        &public_in,
-        RoutePolicyAction::Permit,
-        None,
-    )
-    .expect("public permitted witness");
+    let w = permit_rp(&cfg, "SAFE_EXPORT", &public_in, None).expect("public permitted witness");
     assert_eq!(w.action, RoutePolicyAction::Permit);
 }
 

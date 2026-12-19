@@ -8,10 +8,13 @@
 
 use hier_config_core::Platform;
 use hier_config_dataplane::{RibNextHop, RouteProtocol};
+use hier_config_ir::NeutralDeviceConfig;
 use hier_config_ir::isis::IsisMetricStyle;
-use hier_config_ir::{DEFAULT_VRF, NeutralDeviceConfig};
 
-use crate::common::{dataplane_from_devices, ip_pfx, parse_device, render_platform};
+use crate::common::{
+    dataplane_from_configs, dataplane_from_devices, parse_device, render_platform, rib_has,
+    rib_has_vrf, rib_routes, rib_routes_vrf,
+};
 
 fn parse_ios(raw: &str) -> NeutralDeviceConfig {
     parse_device(Platform::CiscoIos, raw)
@@ -74,21 +77,16 @@ router isis CORE
  is-type level-2-only
 ";
 
-    let dp = dataplane_from_devices([
-        ("r1", parse_ios(r1)),
-        ("r2", parse_ios(r2)),
-        ("r3", parse_ios(r3)),
-    ]);
+    let dp = dataplane_from_configs(Platform::CiscoIos, [("r1", r1), ("r2", r2), ("r3", r3)]);
     assert!(dp.report().converged);
 
-    let r1_rib = dp.vrf_rib("r1", DEFAULT_VRF).expect("r1 rib");
-    let routes = r1_rib
-        .routes_for_prefix(ip_pfx("10.200.1.0/24"))
-        .expect("r1 should learn permitted L2->L1 leaked prefix");
+    let routes = rib_routes(&dp, "r1", "10.200.1.0/24");
     assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0].protocol, RouteProtocol::IsisL1);
-    assert_eq!(routes[0].metric, 25);
-    assert!(r1_rib.routes_for_prefix(ip_pfx("10.200.2.0/24")).is_none());
+    assert_eq!(
+        (routes[0].protocol, routes[0].metric),
+        (RouteProtocol::IsisL1, 25)
+    );
+    assert!(!rib_has(&dp, "r1", "10.200.2.0/24"));
 }
 
 // ============================================================================
@@ -119,21 +117,17 @@ fn issue_1703_l2_to_l1_down_bit_prevents_readvertising_into_l2() {
         parse_ios(&s)
     };
 
-    let dp = dataplane_from_devices([
-        (
-            "r3",
-            isis_node(
+    let dp = dataplane_from_devices(
+        [
+            (
                 "r3",
                 Some("10.99.0.1 255.255.255.0"),
-                &[("GigabitEthernet0/0", "10.0.1.1")],
+                &[("GigabitEthernet0/0", "10.0.1.1")][..],
                 "49.0002.0000.0000.0003.00",
                 "level-2-only",
                 "",
             ),
-        ),
-        (
-            "b1",
-            isis_node(
+            (
                 "b1",
                 None,
                 &[
@@ -144,10 +138,7 @@ fn issue_1703_l2_to_l1_down_bit_prevents_readvertising_into_l2() {
                 "level-1-2",
                 " redistribute isis ip level-2 into level-1\n",
             ),
-        ),
-        (
-            "r1",
-            isis_node(
+            (
                 "r1",
                 Some("192.0.2.1 255.255.255.255"),
                 &[
@@ -158,10 +149,7 @@ fn issue_1703_l2_to_l1_down_bit_prevents_readvertising_into_l2() {
                 "level-1",
                 "",
             ),
-        ),
-        (
-            "b2",
-            isis_node(
+            (
                 "b2",
                 None,
                 &[
@@ -172,10 +160,7 @@ fn issue_1703_l2_to_l1_down_bit_prevents_readvertising_into_l2() {
                 "level-1-2",
                 "",
             ),
-        ),
-        (
-            "r4",
-            isis_node(
+            (
                 "r4",
                 None,
                 &[("GigabitEthernet0/0", "10.0.4.2")],
@@ -183,27 +168,16 @@ fn issue_1703_l2_to_l1_down_bit_prevents_readvertising_into_l2() {
                 "level-2-only",
                 "",
             ),
-        ),
-    ]);
+        ]
+        .into_iter()
+        .map(|(h, lo, ifs, net, ty, ex)| (h, isis_node(h, lo, ifs, net, ty, ex))),
+    );
     assert!(dp.report().converged);
 
-    let (leaked_pfx, native_l1_pfx) = (ip_pfx("10.99.0.0/24"), ip_pfx("192.0.2.1/32"));
-    assert!(
-        dp.vrf_rib("r1", DEFAULT_VRF)
-            .expect("r1")
-            .routes_for_prefix(leaked_pfx)
-            .is_some()
-    );
-    assert!(
-        dp.vrf_rib("b2", DEFAULT_VRF)
-            .expect("b2")
-            .routes_for_prefix(leaked_pfx)
-            .is_some()
-    );
-
-    let r4_rib = dp.vrf_rib("r4", DEFAULT_VRF).expect("r4 rib");
-    assert!(r4_rib.routes_for_prefix(native_l1_pfx).is_some());
-    assert!(r4_rib.routes_for_prefix(leaked_pfx).is_none());
+    assert!(rib_has(&dp, "r1", "10.99.0.0/24"));
+    assert!(rib_has(&dp, "b2", "10.99.0.0/24"));
+    assert!(rib_has(&dp, "r4", "192.0.2.1/32"));
+    assert!(!rib_has(&dp, "r4", "10.99.0.0/24"));
 }
 
 // ============================================================================
@@ -272,25 +246,27 @@ router isis CORE
  is-type level-2-only
 ";
 
-    let dp = dataplane_from_devices([
-        ("ext_bgp", parse_ios(ext_bgp)),
-        ("ext_ospf", parse_ios(ext_ospf)),
-        ("r2", parse_ios(r2)),
-        ("r1", parse_ios(r1)),
-    ]);
+    let dp = dataplane_from_configs(
+        Platform::CiscoIos,
+        [
+            ("ext_bgp", ext_bgp),
+            ("ext_ospf", ext_ospf),
+            ("r2", r2),
+            ("r1", r1),
+        ],
+    );
     assert!(dp.report().converged);
 
-    let r1_rib = dp.vrf_rib("r1", DEFAULT_VRF).expect("r1 rib");
     for (cidr, expected_metric) in [
         ("203.0.113.0/24", 50u32),
         ("198.51.100.128/25", 35),
         ("10.88.0.0/24", 25),
     ] {
-        let routes = r1_rib
-            .routes_for_prefix(ip_pfx(cidr))
-            .expect("redist route");
-        assert_eq!(routes[0].protocol, RouteProtocol::IsisL2);
-        assert_eq!(routes[0].metric, expected_metric);
+        let routes = rib_routes(&dp, "r1", cidr);
+        assert_eq!(
+            (routes[0].protocol, routes[0].metric),
+            (RouteProtocol::IsisL2, expected_metric)
+        );
     }
 }
 
@@ -316,7 +292,6 @@ router isis CORE
 "
         )
     };
-    let target = ip_pfx("192.0.2.2/32");
     let lo2 = "interface Loopback0\n ip address 192.0.2.2 255.255.255.255\n ip router isis CORE\n isis passive\n";
 
     for (style, expected) in [("metric-style narrow", 63u32), ("metric-style wide", 200)] {
@@ -330,12 +305,7 @@ router isis CORE
             .find(|a| a.node == "r1")
             .expect("r1 adj");
         assert_eq!(adj.metric_l2, expected);
-        let route = dp
-            .vrf_rib("r1", DEFAULT_VRF)
-            .expect("r1")
-            .routes_for_prefix(target)
-            .expect("route");
-        assert_eq!(route[0].metric, expected);
+        assert_eq!(rib_routes(&dp, "r1", "192.0.2.2/32")[0].metric, expected);
     }
 
     assert_eq!(IsisMetricStyle::Narrow.add_path_metric(1000, 63), 1023);
@@ -399,30 +369,21 @@ router isis CORE
  is-type level-2-only
 ";
 
-    let dp = dataplane_from_devices([
-        ("r1", parse_ios(r1)),
-        ("r2", parse_ios(r2)),
-        ("r3", parse_ios(r3)),
-    ]);
+    let dp = dataplane_from_configs(Platform::CiscoIos, [("r1", r1), ("r2", r2), ("r3", r3)]);
     assert!(dp.report().converged);
 
-    let (summary_pfx, unbacked_pfx) = (ip_pfx("10.10.0.0/16"), ip_pfx("10.20.0.0/16"));
-    let r2_rib = dp.vrf_rib("r2", DEFAULT_VRF).expect("r2 rib");
-    let r2_sum = r2_rib
-        .routes_for_prefix(summary_pfx)
-        .expect("r2 discard summary");
+    let r2_sum = rib_routes(&dp, "r2", "10.10.0.0/16");
     assert_eq!(r2_sum[0].next_hop, RibNextHop::Discard);
     assert_eq!(r2_sum[0].metric, 15);
-    assert!(r2_rib.routes_for_prefix(unbacked_pfx).is_none());
+    assert!(!rib_has(&dp, "r2", "10.20.0.0/16"));
 
-    let r3_rib = dp.vrf_rib("r3", DEFAULT_VRF).expect("r3 rib");
-    let r3_sum = r3_rib
-        .routes_for_prefix(summary_pfx)
-        .expect("r3 should learn summary");
-    assert_eq!(r3_sum[0].protocol, RouteProtocol::IsisL2);
-    assert_eq!(r3_sum[0].metric, 25);
-    for absent in [ip_pfx("10.10.1.0/24"), ip_pfx("10.10.2.0/24"), unbacked_pfx] {
-        assert!(r3_rib.routes_for_prefix(absent).is_none());
+    let r3_sum = rib_routes(&dp, "r3", "10.10.0.0/16");
+    assert_eq!(
+        (r3_sum[0].protocol, r3_sum[0].metric),
+        (RouteProtocol::IsisL2, 25)
+    );
+    for absent in ["10.10.1.0/24", "10.10.2.0/24", "10.20.0.0/16"] {
+        assert!(!rib_has(&dp, "r3", absent));
     }
 }
 
@@ -489,18 +450,15 @@ router isis GREEN_P vrf GREEN
     let dp = dataplane_from_devices([("r1", r1), ("r2", parse_ios(&make_r(2, "", "")))]);
     assert!(dp.report().converged);
 
-    let (v6_lo, v6_static) = (ip_pfx("2001:db8:10::1/128"), ip_pfx("2001:db8:99::/48"));
-    let r2_blue = dp.vrf_rib("r2", "BLUE").expect("r2 BLUE rib");
-    assert!(r2_blue.routes_for_prefix(v6_lo).is_some());
-    let static_r = r2_blue
-        .routes_for_prefix(v6_static)
-        .expect("r2 BLUE v6 static");
-    assert_eq!(static_r[0].protocol, RouteProtocol::IsisL2);
-    assert_eq!(static_r[0].metric, 40);
+    assert!(rib_has_vrf(&dp, "r2", "BLUE", "2001:db8:10::1/128"));
+    let static_r = rib_routes_vrf(&dp, "r2", "BLUE", "2001:db8:99::/48");
+    assert_eq!(
+        (static_r[0].protocol, static_r[0].metric),
+        (RouteProtocol::IsisL2, 40)
+    );
 
-    let r2_green = dp.vrf_rib("r2", "GREEN").expect("r2 GREEN rib");
-    assert!(r2_green.routes_for_prefix(v6_lo).is_none());
-    assert!(r2_green.routes_for_prefix(v6_static).is_none());
+    assert!(!rib_has_vrf(&dp, "r2", "GREEN", "2001:db8:10::1/128"));
+    assert!(!rib_has_vrf(&dp, "r2", "GREEN", "2001:db8:99::/48"));
 }
 
 #[test]
@@ -555,34 +513,21 @@ router isis PROC_B
 "
         )
     };
-    let target = ip_pfx("192.0.2.1/32");
-
-    let dp_iso = dataplane_from_devices([
-        ("r1", parse_ios(r1)),
-        ("r2", parse_ios(&build_r2(""))),
-        ("r3", parse_ios(r3)),
-    ]);
-    assert!(
-        dp_iso
-            .vrf_rib("r3", DEFAULT_VRF)
-            .expect("r3")
-            .routes_for_prefix(target)
-            .is_none()
+    let r2_iso = build_r2("");
+    let dp_iso = dataplane_from_configs(
+        Platform::CiscoIos,
+        [("r1", r1), ("r2", r2_iso.as_str()), ("r3", r3)],
     );
+    assert!(!rib_has(&dp_iso, "r3", "192.0.2.1/32"));
 
-    let dp_redist = dataplane_from_devices([
-        ("r1", parse_ios(r1)),
-        (
-            "r2",
-            parse_ios(&build_r2("redistribute isis PROC_A level-2 metric 50")),
-        ),
-        ("r3", parse_ios(r3)),
-    ]);
-    let r3_routes = dp_redist
-        .vrf_rib("r3", DEFAULT_VRF)
-        .expect("r3")
-        .routes_for_prefix(target)
-        .expect("r3");
-    assert_eq!(r3_routes[0].protocol, RouteProtocol::IsisL2);
-    assert_eq!(r3_routes[0].metric, 60);
+    let r2_red = build_r2("redistribute isis PROC_A level-2 metric 50");
+    let dp_redist = dataplane_from_configs(
+        Platform::CiscoIos,
+        [("r1", r1), ("r2", r2_red.as_str()), ("r3", r3)],
+    );
+    let r3_routes = rib_routes(&dp_redist, "r3", "192.0.2.1/32");
+    assert_eq!(
+        (r3_routes[0].protocol, r3_routes[0].metric),
+        (RouteProtocol::IsisL2, 60)
+    );
 }

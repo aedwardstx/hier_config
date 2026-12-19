@@ -317,37 +317,15 @@ fn mixed_bmp_prefix(p_idx: u32) -> IpPrefix {
     let lo = u8::try_from((q % 64) * 4).expect("u8");
     let q_hi = u8::try_from((q / 256) % 256).expect("u8");
     let q_lo = u8::try_from(q % 256).expect("u8");
+    let q16 = u16::try_from(q).expect("u16");
+    let (h6, l6) = (0x8000 | u16::from(q_hi), u16::from(q_lo));
     match p_idx % 6 {
         0 => v4_prefix(10, q_hi, q_lo, 0, 24),
         1 => v4_prefix(172, 16 + hi, lo, 0, 22),
         2 => v4_prefix(198, 18 + (q_hi / 64), (q_hi % 64) * 4, q_lo, 32),
         3 => v4_prefix(100, 64 + (q_hi % 64), q_lo, 0, 28),
-        4 => v6_prefix(
-            Ipv6Addr::new(
-                0x2001,
-                0x0db8,
-                u16::try_from(q).expect("u16"),
-                0,
-                0,
-                0,
-                0,
-                0,
-            ),
-            48,
-        ),
-        _ => v6_prefix(
-            Ipv6Addr::new(
-                0x2001,
-                0x0db8,
-                0x8000 | u16::from(q_hi),
-                u16::from(q_lo),
-                0,
-                0,
-                0,
-                0,
-            ),
-            64,
-        ),
+        4 => v6_prefix(Ipv6Addr::new(0x2001, 0x0db8, q16, 0, 0, 0, 0, 0), 48),
+        _ => v6_prefix(Ipv6Addr::new(0x2001, 0x0db8, h6, l6, 0, 0, 0, 0), 64),
     }
 }
 
@@ -432,61 +410,61 @@ fn make_bgp_route(prefix: IpPrefix, peer_octet: u8, lp: u32, as_path: Vec<u32>) 
 
 #[test]
 fn bmp_oracle_diff_classifies_three_discrepancy_buckets() {
-    let p_match = v4_prefix(203, 0, 113, 0, 24);
-    let p_model = v4_prefix(203, 0, 113, 1, 32);
-    let p_missing = v4_prefix(203, 0, 113, 2, 32);
-    let p_failover = v4_prefix(203, 0, 113, 3, 32);
-    let p_as_change = v4_prefix(203, 0, 113, 4, 32);
-    let p_ext_only = v4_prefix(203, 0, 113, 5, 32);
+    let p = |d, l| v4_prefix(203, 0, 113, d, l);
+    let (p_m, p_mod, p_miss, p_fo, p_as, p_ext) =
+        (p(0, 24), p(1, 32), p(2, 32), p(3, 32), p(4, 32), p(5, 32));
+    let tbl = |rows: &[(IpPrefix, u8, u32, &[u32])]| -> BTreeMap<_, _> {
+        rows.iter()
+            .map(|&(px, o, lp, as_p)| (px, make_bgp_route(px, o, lp, as_p.to_vec())))
+            .collect()
+    };
 
-    let modeled = BTreeMap::from([
-        (p_match, make_bgp_route(p_match, 1, 100, vec![65001])),
-        (p_model, make_bgp_route(p_model, 1, 200, vec![65001])),
-        (p_missing, make_bgp_route(p_missing, 1, 100, vec![65001])),
-        (p_failover, make_bgp_route(p_failover, 1, 100, vec![65001])),
-        (
-            p_as_change,
-            make_bgp_route(p_as_change, 1, 100, vec![65001]),
-        ),
+    let modeled = tbl(&[
+        (p_m, 1, 100, &[65001]),
+        (p_mod, 1, 200, &[65001]),
+        (p_miss, 1, 100, &[65001]),
+        (p_fo, 1, 100, &[65001]),
+        (p_as, 1, 100, &[65001]),
     ]);
 
     let clean = BmpOracleDiff::compare(&modeled, &modeled);
     assert!(clean.is_clean());
-    assert_eq!(clean.matched_prefixes, 5);
-    assert_eq!(clean.total_discrepancies(), 0);
+    assert_eq!(
+        (clean.matched_prefixes, clean.total_discrepancies()),
+        (5, 0)
+    );
 
-    let live = BTreeMap::from([
-        (p_match, make_bgp_route(p_match, 1, 100, vec![65001])),
-        (p_model, make_bgp_route(p_model, 1, 150, vec![65001])),
-        (p_failover, make_bgp_route(p_failover, 2, 100, vec![65001])),
-        (
-            p_as_change,
-            make_bgp_route(p_as_change, 1, 100, vec![65001, 65099]),
-        ),
-        (p_ext_only, make_bgp_route(p_ext_only, 3, 100, vec![65003])),
+    let live = tbl(&[
+        (p_m, 1, 100, &[65001]),
+        (p_mod, 1, 150, &[65001]),
+        (p_fo, 2, 100, &[65001]),
+        (p_as, 1, 100, &[65001, 65099]),
+        (p_ext, 3, 100, &[65003]),
     ]);
 
     let diff = BmpOracleDiff::compare(&modeled, &live);
     assert!(!diff.is_clean());
-    assert_eq!(diff.matched_prefixes, 1);
-    assert_eq!(diff.model_discrepancies.len(), 1);
-    assert_eq!(
-        diff.model_discrepancies[0].kind,
-        BmpDiscrepancyKind::ModelDiscrepancy
-    );
-    assert_eq!(diff.operational_drift.len(), 2);
-    assert!(
-        diff.operational_drift
-            .iter()
-            .all(|d| d.kind == BmpDiscrepancyKind::OperationalDrift)
-    );
-    assert_eq!(diff.external_variance.len(), 2);
-    assert!(
-        diff.external_variance
-            .iter()
-            .all(|d| d.kind == BmpDiscrepancyKind::ExternalVariance)
-    );
-    assert_eq!(diff.total_discrepancies(), 5);
+    assert_eq!((diff.matched_prefixes, diff.total_discrepancies()), (1, 5));
+    for (bucket, len, kind) in [
+        (
+            &diff.model_discrepancies,
+            1,
+            BmpDiscrepancyKind::ModelDiscrepancy,
+        ),
+        (
+            &diff.operational_drift,
+            2,
+            BmpDiscrepancyKind::OperationalDrift,
+        ),
+        (
+            &diff.external_variance,
+            2,
+            BmpDiscrepancyKind::ExternalVariance,
+        ),
+    ] {
+        assert_eq!(bucket.len(), len);
+        assert!(bucket.iter().all(|d| d.kind == kind));
+    }
 }
 
 #[test]
