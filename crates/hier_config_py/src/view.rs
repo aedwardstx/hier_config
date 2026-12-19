@@ -29,6 +29,7 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyFrozenSet, PyTuple, PyType};
 
+use crate::neutral::platform_to_py_enum;
 use crate::root::PyHConfig;
 use crate::tree::SharedTree;
 
@@ -139,34 +140,6 @@ fn to_py_nac_host_mode(py: Python<'_>, mode: NacHostMode) -> PyResult<Py<PyAny>>
         NacHostMode::MultiHost => "MULTI_HOST",
     };
     enum_member(py, &NAC_HOST_MODE, name)
-}
-
-/// Resolve the platform hooks for `platform`, or raise for a view-less platform.
-static PLATFORM: CachedType = CachedType::new("hier_config.models", "Platform");
-
-/// The `hier_config.models.Platform` member name for a native platform.
-const fn platform_name(platform: Platform) -> &'static str {
-    match platform {
-        Platform::AristaEos => "ARISTA_EOS",
-        Platform::ArubaAoscx => "ARUBA_AOSCX",
-        Platform::CiscoIos => "CISCO_IOS",
-        Platform::CiscoNxos => "CISCO_NXOS",
-        Platform::CiscoXr => "CISCO_XR",
-        Platform::FortinetFortios => "FORTINET_FORTIOS",
-        Platform::Generic => "GENERIC",
-        Platform::HpComware5 => "HP_COMWARE5",
-        Platform::HpProcurve => "HP_PROCURVE",
-        Platform::HuaweiVrp => "HUAWEI_VRP",
-        Platform::JuniperJunos => "JUNIPER_JUNOS",
-        Platform::NokiaSrl => "NOKIA_SRL",
-        Platform::RuckusFastiron => "RUCKUS_FASTIRON",
-        Platform::Vyos => "VYOS",
-    }
-}
-
-/// Convert a native platform into its `hier_config.models.Platform` member.
-fn to_py_platform(py: Python<'_>, platform: Platform) -> PyResult<Py<PyAny>> {
-    Ok(PLATFORM.get(py)?.getattr(platform_name(platform))?.unbind())
 }
 
 fn ops_for(platform: Platform) -> PyResult<&'static dyn ConfigOps> {
@@ -287,7 +260,7 @@ impl PyHConfigView {
     #[getter]
     #[gen_stub(override_return_type(type_repr="hier_config.models.Platform", imports=("hier_config.models")))]
     fn platform(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        to_py_platform(py, self.platform)
+        platform_to_py_enum(py, self.platform)
     }
 
     /// The configured hostname, if the platform records one.
@@ -474,293 +447,211 @@ impl PyConfigViewInterface {
     }
 }
 
-#[pyo3_stub_gen::derive::gen_stub_pymethods]
-#[pymethods]
-impl PyConfigViewInterface {
-    /// The `HConfigChild` holding this interface's config block.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="HConfigChild", imports=()))]
-    fn config(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let child = SharedTree::get_or_create_child(&self.tree, py, self.node, None)?;
-        child.into_py_any(py)
+macro_rules! impl_interface_view_pymethods {
+    (@acc [ $($out:tt)* ]) => {
+        #[allow(unsafe_op_in_unsafe_fn)]
+        const _: () = {
+            #[pyo3_stub_gen::derive::gen_stub_pymethods]
+            #[pymethods]
+            impl PyConfigViewInterface {
+                $($out)*
+            }
+        };
+    };
+    (@acc [ $($out:tt)* ] $(#[$doc:meta])* get $name:ident : $ret:ty => $py_ty:literal; $($rest:tt)*) => {
+        impl_interface_view_pymethods!(@acc [
+            $($out)*
+            $(#[$doc])*
+            #[getter]
+            #[gen_stub(override_return_type(type_repr = $py_ty, imports = ()))]
+            fn $name(&self) -> PyResult<$ret> {
+                self.with_view(|view| view.$name())
+            }
+        ] $($rest)*);
+    };
+    (@acc [ $($out:tt)* ] $(#[$doc:meta])* get_owned $name:ident; $($rest:tt)*) => {
+        impl_interface_view_pymethods!(@acc [
+            $($out)*
+            $(#[$doc])*
+            #[getter]
+            #[gen_stub(override_return_type(type_repr = "str", imports = ()))]
+            fn $name(&self) -> PyResult<String> {
+                self.with_view(|view| view.$name().to_owned())
+            }
+        ] $($rest)*);
+    };
+    (@acc [ $($out:tt)* ] $(#[$doc:meta])* opt_enum $name:ident ($conv:ident, $py_ty:literal); $($rest:tt)*) => {
+        impl_interface_view_pymethods!(@acc [
+            $($out)*
+            $(#[$doc])*
+            #[getter]
+            #[gen_stub(override_return_type(type_repr = $py_ty, imports = ("hier_config.platforms.models")))]
+            fn $name(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+                self.with_view(|view| view.$name())?
+                    .map(|val| $conv(py, val))
+                    .transpose()
+            }
+        ] $($rest)*);
+    };
+    (@acc [ $($out:tt)* ] raw { $($item:tt)* } $($rest:tt)*) => {
+        impl_interface_view_pymethods!(@acc [ $($out)* $($item)* ] $($rest)*);
+    };
+    ($($body:tt)*) => {
+        impl_interface_view_pymethods!(@acc [] $($body)*);
+    };
+}
+
+impl_interface_view_pymethods! {
+    raw {
+        /// The `HConfigChild` holding this interface's config block.
+        #[getter]
+        #[gen_stub(override_return_type(type_repr="HConfigChild", imports=()))]
+        fn config(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+            let child = SharedTree::get_or_create_child(&self.tree, py, self.node, None)?;
+            child.into_py_any(py)
+        }
     }
 
     /// The interface description, or an empty string when unset.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="str", imports=()))]
-    fn description(&self) -> PyResult<String> {
-        self.with_view(|view| view.description())
-    }
-
+    get description: String => "str";
     /// Whether the interface is administratively enabled.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
-    fn enabled(&self) -> PyResult<bool> {
-        self.with_view(|view| view.enabled())
-    }
+    get enabled: bool => "bool";
 
-    /// The first configured IPv4 interface address, if any.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="ipaddress.IPv4Interface | None", imports=("ipaddress")))]
-    fn ipv4_interface(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let value = self.with_view(|view| view.ipv4_interface())?;
-        value
-            .map(|value| to_py_ipv4_interface(py, value))
-            .transpose()
-    }
+    raw {
+        /// The first configured IPv4 interface address, if any.
+        #[getter]
+        #[gen_stub(override_return_type(type_repr="ipaddress.IPv4Interface | None", imports=("ipaddress")))]
+        fn ipv4_interface(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+            self.with_view(|view| view.ipv4_interface())?
+                .map(|value| to_py_ipv4_interface(py, value))
+                .transpose()
+        }
 
-    /// Every configured IPv4 interface address.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="list[ipaddress.IPv4Interface]", imports=("ipaddress")))]
-    fn ipv4_interfaces(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
-        let values = self.with_view(|view| view.ipv4_interfaces())?;
-        values
-            .into_iter()
-            .map(|value| to_py_ipv4_interface(py, value))
-            .collect()
+        /// Every configured IPv4 interface address.
+        #[getter]
+        #[gen_stub(override_return_type(type_repr="list[ipaddress.IPv4Interface]", imports=("ipaddress")))]
+        fn ipv4_interfaces(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+            self.with_view(|view| view.ipv4_interfaces())?
+                .into_iter()
+                .map(|value| to_py_ipv4_interface(py, value))
+                .collect()
+        }
     }
 
     /// Whether this is a loopback interface.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
-    fn is_loopback(&self) -> PyResult<bool> {
-        self.with_view(|view| view.is_loopback())
-    }
-
+    get is_loopback: bool => "bool";
     /// Whether this is a subinterface of another interface.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
-    fn is_subinterface(&self) -> PyResult<bool> {
-        self.with_view(|view| view.is_subinterface())
-    }
-
+    get is_subinterface: bool => "bool";
     /// Whether this is a switched virtual interface.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
-    fn is_svi(&self) -> PyResult<bool> {
-        self.with_view(|view| view.is_svi())
-    }
-
+    get is_svi: bool => "bool";
     /// The interface name, e.g. `GigabitEthernet1/0/1`.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="str", imports=()))]
-    fn name(&self) -> PyResult<String> {
-        self.with_view(|view| view.name().to_owned())
-    }
-
+    get_owned name;
     /// The numeric portion of the interface name.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="str", imports=()))]
-    fn number(&self) -> PyResult<String> {
-        self.with_view(|view| view.number().to_owned())
-    }
-
+    get_owned number;
     /// The parent interface's name when this is a subinterface.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="str | None", imports=()))]
-    fn parent_name(&self) -> PyResult<Option<String>> {
-        self.with_view(|view| view.parent_name())
-    }
-
+    get parent_name: Option<String> => "str | None";
     /// The port portion of the interface number.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="int | None", imports=()))]
-    fn port_number(&self) -> PyResult<Option<u32>> {
-        self.with_view(|view| view.port_number())
-    }
-
+    get port_number: Option<u32> => "int | None";
     /// The subinterface portion of the interface number.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="int | None", imports=()))]
-    fn subinterface_number(&self) -> PyResult<Option<u32>> {
-        self.with_view(|view| view.subinterface_number())
-    }
-
+    get subinterface_number: Option<u32> => "int | None";
     /// The VRF this interface belongs to, or an empty string.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="str", imports=()))]
-    fn vrf(&self) -> PyResult<String> {
-        self.with_view(|view| view.vrf())
-    }
-
+    get vrf: String => "str";
     /// The bundle this interface is a member of, if any.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="str | None", imports=()))]
-    fn bundle_id(&self) -> PyResult<Option<String>> {
-        self.with_view(|view| view.bundle_id())
-    }
-
+    get bundle_id: Option<String> => "str | None";
     /// The name of the bundle this interface is a member of, if any.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="str | None", imports=()))]
-    fn bundle_name(&self) -> PyResult<Option<String>> {
-        self.with_view(|view| view.bundle_name())
-    }
-
+    get bundle_name: Option<String> => "str | None";
     /// Whether this interface is itself a bundle.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
-    fn is_bundle(&self) -> PyResult<bool> {
-        self.with_view(|view| view.is_bundle())
-    }
-
+    get is_bundle: bool => "bool";
     /// The names of the interfaces bundled into this one.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="list[str]", imports=()))]
-    fn bundle_member_interfaces(&self) -> PyResult<Vec<String>> {
-        self.with_view(|view| view.bundle_member_interfaces())
-    }
-
+    get bundle_member_interfaces: Vec<String> => "list[str]";
     /// The 802.1Q mode of this switchport, if it is one.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="hier_config.platforms.models.InterfaceDot1qMode | None", imports=("hier_config.platforms.models")))]
-    fn dot1q_mode(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let mode = self.with_view(|view| view.dot1q_mode())?;
-        mode.map(|mode| to_py_dot1q_mode(py, mode)).transpose()
-    }
-
+    opt_enum dot1q_mode (to_py_dot1q_mode, "hier_config.platforms.models.InterfaceDot1qMode | None");
     /// The untagged VLAN of this switchport, if it has one.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="int | None", imports=()))]
-    fn native_vlan(&self) -> PyResult<Option<u32>> {
-        self.with_view(|view| view.native_vlan())
-    }
-
+    get native_vlan: Option<u32> => "int | None";
     /// Whether every VLAN is tagged on this switchport.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
-    fn tagged_all(&self) -> PyResult<bool> {
-        self.with_view(|view| view.tagged_all())
-    }
+    get tagged_all: bool => "bool";
 
-    /// The VLANs tagged on this switchport.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="tuple[int, ...]", imports=()))]
-    fn tagged_vlans<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let vlans = self.with_view(|view| view.tagged_vlans())?;
-        PyTuple::new(py, vlans)
+    raw {
+        /// The VLANs tagged on this switchport.
+        #[getter]
+        #[gen_stub(override_return_type(type_repr="tuple[int, ...]", imports=()))]
+        fn tagged_vlans<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+            let vlans = self.with_view(|view| view.tagged_vlans())?;
+            PyTuple::new(py, vlans)
+        }
     }
 
     /// Whether network access control is configured on this interface.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
-    fn has_nac(&self) -> PyResult<bool> {
-        self.with_view(|view| view.has_nac())
-    }
-
+    get has_nac: bool => "bool";
     /// Whether NAC control is applied to inbound traffic only.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
-    fn nac_control_direction_in(&self) -> PyResult<bool> {
-        self.with_view(|view| view.nac_control_direction_in())
-    }
-
+    get nac_control_direction_in: bool => "bool";
     /// The configured NAC host mode, if any.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="hier_config.platforms.models.NACHostMode | None", imports=("hier_config.platforms.models")))]
-    fn nac_host_mode(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let mode = self.with_view(|view| view.nac_host_mode())?;
-        mode.map(|mode| to_py_nac_host_mode(py, mode)).transpose()
-    }
-
+    opt_enum nac_host_mode (to_py_nac_host_mode, "hier_config.platforms.models.NACHostMode | None");
     /// Whether MAC authentication bypass is attempted before 802.1X.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
-    fn nac_mab_first(&self) -> PyResult<bool> {
-        self.with_view(|view| view.nac_mab_first())
-    }
-
+    get nac_mab_first: bool => "bool";
     /// The maximum number of 802.1X clients, when the platform reports one.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="int | None", imports=()))]
-    fn nac_max_dot1x_clients(&self) -> PyResult<Option<u32>> {
-        self.with_view(|view| view.nac_max_dot1x_clients())
-    }
-
+    get nac_max_dot1x_clients: Option<u32> => "int | None";
     /// The maximum number of MAB clients, when the platform reports one.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="int | None", imports=()))]
-    fn nac_max_mab_clients(&self) -> PyResult<Option<u32>> {
-        self.with_view(|view| view.nac_max_mab_clients())
-    }
-
+    get nac_max_mab_clients: Option<u32> => "int | None";
     /// Whether this interface is backed by physical hardware.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
-    fn is_physical(&self) -> PyResult<bool> {
-        self.with_view(|view| view.is_physical())
-    }
-
+    get is_physical: bool => "bool";
     /// The configured duplex setting, if any.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="hier_config.platforms.models.InterfaceDuplex | None", imports=("hier_config.platforms.models")))]
-    fn duplex(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let duplex = self.with_view(|view| view.duplex())?;
-        duplex.map(|duplex| to_py_duplex(py, duplex)).transpose()
-    }
-
+    opt_enum duplex (to_py_duplex, "hier_config.platforms.models.InterfaceDuplex | None");
     /// The hardware module this interface belongs to, if any.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="int | None", imports=()))]
-    fn module_number(&self) -> PyResult<Option<u32>> {
-        self.with_view(|view| view.module_number())
-    }
-
+    get module_number: Option<u32> => "int | None";
     /// Whether power over Ethernet is enabled, when the platform reports it.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="bool | None", imports=()))]
-    fn poe(&self) -> PyResult<Option<bool>> {
-        self.with_view(|view| view.poe())
-    }
+    get poe: Option<bool> => "bool | None";
 
-    /// The configured speeds, if any are pinned.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="tuple[int, ...] | None", imports=()))]
-    fn speed<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        let Some(speeds) = self.with_view(|view| view.speed())? else {
-            return Ok(None);
-        };
-        PyTuple::new(py, speeds).map(Some)
-    }
+    raw {
+        /// The configured speeds, if any are pinned.
+        #[getter]
+        #[gen_stub(override_return_type(type_repr="tuple[int, ...] | None", imports=()))]
+        fn speed<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
+            let Some(speeds) = self.with_view(|view| view.speed())? else {
+                return Ok(None);
+            };
+            PyTuple::new(py, speeds).map(Some)
+        }
 
-    /// The platform this interface view interprets the config as.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="hier_config.models.Platform", imports=("hier_config.models")))]
-    fn platform(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        to_py_platform(py, self.platform)
-    }
+        /// The platform this interface view interprets the config as.
+        #[getter]
+        #[gen_stub(override_return_type(type_repr="hier_config.models.Platform", imports=("hier_config.models")))]
+        fn platform(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+            platform_to_py_enum(py, self.platform)
+        }
 
-    /// The optional capabilities this platform's interface view supports.
-    ///
-    /// Mirrors the mixins the pure-Python views used to inherit, so
-    /// `isinstance(view, InterfaceVlanViewMixin)` still answers correctly.
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="frozenset[str]", imports=()))]
-    fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyFrozenSet>> {
-        let names = self.with_view(|view| {
-            let ops = view.ops();
-            let mut names = Vec::with_capacity(4);
-            if ops.bundle_prefix().is_some() {
-                names.push("bundle");
-            }
-            if ops.supports_vlan() {
-                names.push("vlan");
-            }
-            if ops.supports_nac() {
-                names.push("nac");
-            }
-            if ops.supports_physical() {
-                names.push("physical");
-            }
-            names
-        })?;
-        PyFrozenSet::new(py, names.iter())
-    }
+        /// The optional capabilities this platform's interface view supports.
+        ///
+        /// Mirrors the mixins the pure-Python views used to inherit, so
+        /// `isinstance(view, InterfaceVlanViewMixin)` still answers correctly.
+        #[getter]
+        #[gen_stub(override_return_type(type_repr="frozenset[str]", imports=()))]
+        fn capabilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyFrozenSet>> {
+            let names = self.with_view(|view| {
+                let ops = view.ops();
+                let mut names = Vec::with_capacity(4);
+                if ops.bundle_prefix().is_some() {
+                    names.push("bundle");
+                }
+                if ops.supports_vlan() {
+                    names.push("vlan");
+                }
+                if ops.supports_nac() {
+                    names.push("nac");
+                }
+                if ops.supports_physical() {
+                    names.push("physical");
+                }
+                names
+            })?;
+            PyFrozenSet::new(py, names.iter())
+        }
 
-    /// Describe the view for debugging.
-    fn __repr__(&self) -> PyResult<String> {
-        let name = self.name()?;
-        Ok(format!("ConfigViewInterface(name={name:?})"))
+        /// Describe the view for debugging.
+        fn __repr__(&self) -> PyResult<String> {
+            let name = self.name()?;
+            Ok(format!("ConfigViewInterface(name={name:?})"))
+        }
     }
 }
 
