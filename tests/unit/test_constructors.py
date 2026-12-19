@@ -1,20 +1,10 @@
-"""Tests for hier_config/constructors.py.
-
-Indent-adjustment and banner-delimiter detection are implemented in the Rust
-core, so their unit coverage lives in ``crates/hier_config_core/src/parser.rs``
-(``test_adjust_indent`` and ``test_is_end_of_banner``). The banner behaviour
-tests below still exercise those paths through the public loader.
-"""
+"""Tests for hier_config/constructors.py."""
 
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import pytest
 
-from hier_config import (
-    get_hconfig_driver,
-    get_hconfig_view,
-)
+from hier_config import get_hconfig_driver, get_hconfig_view
 from hier_config.constructors import (
     _load_from_string_lines,  # pyright: ignore[reportPrivateUsage]
 )
@@ -29,27 +19,20 @@ from hier_config.platforms.hp_procurve.view import HConfigViewHPProcurve
 from hier_config.root import HConfig
 
 
-def test_get_hconfig_driver_unsupported_platform() -> None:
-    """Test DriverNotFoundError when platform is not supported (lines 49-50)."""
+def test_driver_and_view_resolution() -> None:
+    """Test driver/view lookup errors, built-in dispatch, inheritance, and overrides."""
     with pytest.raises(
         DriverNotFoundError, match="Unsupported platform: invalid_platform"
     ):
         get_hconfig_driver("invalid_platform")
 
-
-def test_get_hconfig_view_unsupported_platform() -> None:
-    """Test DriverNotFoundError when the driver declares no view."""
-    driver = get_hconfig_driver(Platform.FORTINET_FORTIOS)
-    config = HConfig(driver=driver)
+    forti_cfg = HConfig(driver=get_hconfig_driver(Platform.FORTINET_FORTIOS))
     with pytest.raises(
         DriverNotFoundError,
         match="No view registered for driver: HConfigDriverFortinetFortiOS",
     ):
-        get_hconfig_view(config)
+        get_hconfig_view(forti_cfg)
 
-
-def test_get_hconfig_view_dispatches_on_driver_view_class() -> None:
-    """Each built-in driver with a view resolves it via view_class (#187)."""
     for platform, view_cls in (
         (Platform.ARISTA_EOS, HConfigViewAristaEOS),
         (Platform.CISCO_IOS, HConfigViewCiscoIOS),
@@ -57,25 +40,16 @@ def test_get_hconfig_view_dispatches_on_driver_view_class() -> None:
         (Platform.CISCO_XR, HConfigViewCiscoIOSXR),
         (Platform.HP_PROCURVE, HConfigViewHPProcurve),
     ):
-        config = HConfig(driver=get_hconfig_driver(platform))
-        view = get_hconfig_view(config)
-        assert isinstance(view, view_cls)
-
-
-def test_get_hconfig_view_inherited_by_driver_subclass() -> None:
-    """A driver subclass inherits its parent's view_class (#187)."""
+        assert isinstance(
+            get_hconfig_view(HConfig(driver=get_hconfig_driver(platform))), view_cls
+        )
 
     class ExtendedIOSDriver(HConfigDriverCiscoIOS):
         """Driver subclass without its own view_class."""
 
-    config = HConfig(driver=ExtendedIOSDriver())
-    view = get_hconfig_view(config)
-
-    assert isinstance(view, HConfigViewCiscoIOS)
-
-
-def test_get_hconfig_view_custom_driver_view_class() -> None:
-    """A user-defined driver can supply its own view via view_class (#187, #229)."""
+    assert isinstance(
+        get_hconfig_view(HConfig(driver=ExtendedIOSDriver())), HConfigViewCiscoIOS
+    )
 
     class CustomView(HConfigViewCiscoIOS):  # pylint: disable=too-few-public-methods
         """User-defined view."""
@@ -85,376 +59,183 @@ def test_get_hconfig_view_custom_driver_view_class() -> None:
 
         view_class = CustomView
 
-    config = HConfig(driver=CustomDriver())
-    view = get_hconfig_view(config)
-
-    assert isinstance(view, CustomView)
+    assert isinstance(get_hconfig_view(HConfig(driver=CustomDriver())), CustomView)
 
 
-def test_get_hconfig_from_path() -> None:
-    """Test loading HConfig from a Path object (line 85)."""
-    config_content = "hostname test\ninterface GigabitEthernet0/0\n description test"
-    with NamedTemporaryFile(
-        encoding="utf-8", mode="w", suffix=".conf", delete=False
-    ) as tmpfile:
-        tmpfile.write(config_content)
-        tmpfile.flush()
-        path = Path(tmpfile.name)
-
-    driver = get_hconfig_driver(Platform.CISCO_IOS)
-    result = HConfig.from_text(driver, path)
-    hostname_child = result.get_child(startswith="hostname")
-    try:
-        assert hostname_child is not None
-    finally:
-        path.unlink()
-    assert len(result.children) > 0
-
-
-def test_get_hconfig_from_dump_with_depth_calculation() -> None:
-    """Test depth calculation when loading from dump (lines 110, 116)."""
-    config = """hostname router1
-interface GigabitEthernet0/0
- description test
- ip address 10.0.0.1 255.255.255.0
- no shutdown
-"""
-    driver = get_hconfig_driver(Platform.CISCO_IOS)
-    hconfig = HConfig.from_text(driver, config)
-
-    dump = hconfig.dump()
-
-    restored = HConfig.from_dump(driver, dump)
-    hostname_child = restored.get_child(startswith="hostname")
-    assert hostname_child is not None
-
-    interface = None
-    for child in restored.children:
-        if child.text.startswith("interface"):
-            interface = child
-            break
-
-    assert interface is not None
-    assert len(interface.children) > 0
-    assert interface.depth == 1
-    for subchild in interface.children:
-        assert subchild.depth == 2
-
-
-def test_get_hconfig_fast_generic_load_with_string_conversion() -> None:
-    """Test fast generic load with string conversion (line 129)."""
-    config_lines = [
+def test_loading_from_path_and_lines(tmp_path: Path) -> None:
+    """Test loading HConfig from a Path object and from line sequences."""
+    lines = [
         "hostname router1",
         "interface GigabitEthernet0/0",
         " description test",
     ]
-    result = HConfig.from_lines(Platform.GENERIC, config_lines)
-    hostname_child = result.get_child(startswith="hostname")
-    assert hostname_child is not None
-    assert len(result.children) > 0
+    path = tmp_path / "config.conf"
+    path.write_text("\n".join(lines), encoding="utf-8")
 
-
-def test_get_hconfig_fast_load_with_string_conversion() -> None:
-    """Test fast load with string conversion (line 129)."""
-    config_lines = [
-        "hostname router1",
-        "interface GigabitEthernet0/0",
-        " description test",
-    ]
     driver = get_hconfig_driver(Platform.CISCO_IOS)
-    result = HConfig.from_lines(driver, config_lines)
-    hostname_child = result.get_child(startswith="hostname")
-    assert hostname_child is not None
-    assert len(result.children) > 0
+    for result in (
+        HConfig.from_text(driver, path),
+        HConfig.from_lines(Platform.GENERIC, lines),
+        HConfig.from_lines(driver, lines),
+    ):
+        assert result.get_child(startswith="hostname") is not None
+        assert len(result.children) > 0
 
 
-def test_load_from_string_lines_with_banner_start() -> None:
-    """Test banner start detection and handling (lines 237-253, 258-269)."""
-    driver = get_hconfig_driver(Platform.CISCO_IOS)
-    config = HConfig(driver=driver)
-
-    config_text = """hostname router1
-banner motd ^C
-This is line 1
-This is line 2
-^C
-interface GigabitEthernet0/0
-"""
+@pytest.mark.parametrize(
+    ("platform", "config_text", "prefix", "needle"),
+    (
+        (
+            Platform.CISCO_IOS,
+            (
+                "hostname router1\nbanner motd ^C\nThis is line 1\nThis is line 2\n^C\n"
+                "interface GigabitEthernet0/0\n"
+            ),
+            "banner motd",
+            "^C",
+        ),
+        (
+            Platform.CISCO_IOS,
+            "banner motd ^C\nLine 1\n\nLine 3\n^C\n",
+            "banner motd",
+            None,
+        ),
+        (
+            Platform.CISCO_IOS,
+            (
+                "banner exec %\nWelcome to the router\n"
+                "Unauthorized access is prohibited\nContact: admin@example.com\n%\n"
+            ),
+            "banner exec",
+            "%",
+        ),
+        (
+            Platform.CISCO_IOS,
+            "banner motd ^C\nMessage\n^C\ninterface GigabitEthernet0/0\n",
+            "banner motd",
+            None,
+        ),
+        (
+            Platform.CISCO_IOS,
+            "banner login !\nUnauthorized access prohibited\n!\n",
+            "banner login",
+            "!",
+        ),
+        (
+            Platform.HP_PROCURVE,
+            'banner motd "\nThis is a message\n"\n',
+            "banner motd",
+            None,
+        ),
+    ),
+)
+def test_load_from_string_lines_banners(
+    platform: Platform,
+    config_text: str,
+    prefix: str,
+    needle: str | None,
+) -> None:
+    """Test banner parsing across delimiters and multiline content."""
+    config = HConfig(driver=get_hconfig_driver(platform))
     _load_from_string_lines(config, config_text)
-
-    banner_found = False
-    for child in config.children:
-        if child.text.startswith("banner motd"):
-            banner_found = True
-            assert "^C" in child.text
-            break
-    assert banner_found
-
-
-def test_load_from_string_lines_with_empty_banner_line() -> None:
-    """Test banner with empty lines (lines 237-253, 258-269)."""
-    driver = get_hconfig_driver(Platform.CISCO_IOS)
-    config = HConfig(driver=driver)
-
-    config_text = """banner motd ^C
-Line 1
-
-Line 3
-^C
-"""
-    _load_from_string_lines(config, config_text)
-
-    banner_found = False
-    for child in config.children:
-        if child.text.startswith("banner motd"):
-            banner_found = True
-            break
-    assert banner_found
-
-
-def test_load_from_string_lines_with_banner_multiline_content() -> None:
-    """Test banner with multiple lines of content (lines 237-253, 258-269)."""
-    driver = get_hconfig_driver(Platform.CISCO_IOS)
-    config = HConfig(driver=driver)
-
-    config_text = """banner exec %
-Welcome to the router
-Unauthorized access is prohibited
-Contact: admin@example.com
-%
-"""
-    _load_from_string_lines(config, config_text)
-
-    banner_found = False
-    for child in config.children:
-        if child.text.startswith("banner exec"):
-            banner_found = True
-            assert "%" in child.text
-            break
-    assert banner_found
+    banner = config.get_child(startswith=prefix)
+    assert banner is not None
+    if needle is not None:
+        assert needle in banner.text
 
 
 def test_load_from_string_lines_with_incomplete_banner() -> None:
-    """Test incomplete banner raises error (lines 301-302, 304-305)."""
-    driver = get_hconfig_driver(Platform.CISCO_IOS)
-    config = HConfig(driver=driver)
-
-    config_text = """banner motd ^C
-This is line 1
-This is line 2
-"""
+    """Test incomplete banner raises InvalidConfigError."""
+    config = HConfig(driver=get_hconfig_driver(Platform.CISCO_IOS))
     with pytest.raises(
         InvalidConfigError, match="we are still in a banner for some reason"
     ):
-        _load_from_string_lines(config, config_text)
+        _load_from_string_lines(
+            config, "banner motd ^C\nThis is line 1\nThis is line 2\n"
+        )
 
 
-def test_load_from_string_lines_banner_with_same_line_delimiter() -> None:
-    """Test banner with delimiter on same line (lines 258-269)."""
+def test_from_dump_depths_and_nesting() -> None:
+    """Test depth calculation and parent traversal when restoring from dump."""
     driver = get_hconfig_driver(Platform.CISCO_IOS)
-    config = HConfig(driver=driver)
+    text = (
+        "hostname router1\n"
+        "interface GigabitEthernet0/0\n"
+        " description test\n"
+        " ip address 10.0.0.1 255.255.255.0\n"
+        " no shutdown\n"
+        "router bgp 65000\n"
+        " address-family ipv4\n"
+        "  network 10.0.0.0 mask 255.255.255.0\n"
+        "  neighbor 10.0.0.2 activate\n"
+        " address-family ipv6\n"
+        "  network 2001:db8::/32\n"
+        "interface GigabitEthernet0/1\n"
+        " description another\n"
+    )
+    restored = HConfig.from_dump(driver, HConfig.from_text(driver, text).dump())
+    assert restored.get_child(startswith="hostname") is not None
 
-    config_text = """banner motd ^C
-Message
-^C
-interface GigabitEthernet0/0
-"""
-    _load_from_string_lines(config, config_text)
+    interface = restored.get_child(startswith="interface")
+    assert interface is not None
+    assert interface.depth == 1
+    assert all(sub.depth == 2 for sub in interface.children)
 
-    banner_found = False
-    for child in config.children:
-        if child.text.startswith("banner motd"):
-            banner_found = True
-            break
-    assert banner_found
-
-
-def test_get_hconfig_from_dump_parent_depth_traversal() -> None:
-    """Test parent depth calculation during dump loading (line 116)."""
-    config = """hostname router1
-router bgp 65000
- address-family ipv4
-  network 10.0.0.0 mask 255.255.255.0
-  neighbor 10.0.0.2 activate
-"""
-    driver = get_hconfig_driver(Platform.CISCO_IOS)
-    hconfig = HConfig.from_text(driver, config)
-
-    dump = hconfig.dump()
-    restored = HConfig.from_dump(driver, dump)
-
-    router_bgp = None
-    for child in restored.children:
-        if child.text.startswith("router bgp"):
-            router_bgp = child
-            break
-
+    router_bgp = restored.get_child(startswith="router bgp")
     assert router_bgp is not None
     assert router_bgp.depth == 1
-
-    if router_bgp.children:
-        address_family = None
-        for child in router_bgp.children:
-            if child.text.startswith("address-family"):
-                address_family = child
-                break
-
-        if address_family:
-            assert address_family.depth == 2
-            if address_family.children:
-                for nested_child in address_family.children:
-                    assert nested_child.depth == 3
-
-
-def test_banner_detection_with_various_delimiters() -> None:
-    """Test banner detection with different delimiter types (lines 258-269)."""
-    driver = get_hconfig_driver(Platform.CISCO_IOS)
-    config = HConfig(driver=driver)
-
-    config_text = """banner login !
-Unauthorized access prohibited
-!
-"""
-    _load_from_string_lines(config, config_text)
-
-    banner_found = False
-    for child in config.children:
-        if child.text.startswith("banner login"):
-            banner_found = True
-            assert "!" in child.text
-            break
-    assert banner_found
-
-
-def test_banner_with_aruba_switch_quote_delimiter() -> None:
-    """Test banner with quote delimiter for ArubaOS-Switch (line 265)."""
-    driver = get_hconfig_driver(Platform.HP_PROCURVE)
-    config = HConfig(driver=driver)
-
-    config_text = """banner motd "
-This is a message
-"
-"""
-    _load_from_string_lines(config, config_text)
-
-    banner_found = False
-    for child in config.children:
-        if child.text.startswith("banner motd"):
-            banner_found = True
-            break
-    assert banner_found
-
-
-def test_get_hconfig_from_dump_with_complex_nesting() -> None:
-    """Test get_hconfig_from_dump with complex parent traversal (line 116)."""
-    config = """hostname router1
-interface GigabitEthernet0/0
- description test
-router bgp 65000
- address-family ipv4
-  network 10.0.0.0 mask 255.255.255.0
-  network 192.168.0.0 mask 255.255.255.0
- address-family ipv6
-  network 2001:db8::/32
-interface GigabitEthernet0/1
- description another
-"""
-    driver = get_hconfig_driver(Platform.CISCO_IOS)
-    hconfig = HConfig.from_text(driver, config)
-
-    dump = hconfig.dump()
-
-    restored = HConfig.from_dump(driver, dump)
-
-    assert len(restored.children) > 0
-
-    router_bgp = None
-    for child in restored.children:
-        if child.text.startswith("router bgp"):
-            router_bgp = child
-            break
-
-    assert router_bgp is not None
     assert len(router_bgp.children) >= 2
-
     for af_child in router_bgp.children:
-        if af_child.text.startswith("address-family"):
-            assert len(af_child.children) >= 1
+        assert af_child.depth == 2
+        assert len(af_child.children) >= 1
+        assert all(nested.depth == 3 for nested in af_child.children)
 
 
-def test_xml_config_raises_invalid_config_error() -> None:
-    """XML input is detected and rejected with a clear message (#232)."""
-    xml_text = '<?xml version="1.0"?><config><system><name>r1</name></system></config>'
-    with pytest.raises(InvalidConfigError, match="appears to be XML"):
-        HConfig.from_text(Platform.CISCO_IOS, xml_text)
+@pytest.mark.parametrize(
+    ("raw", "pattern", "via_lines"),
+    (
+        (
+            '<?xml version="1.0"?><config><system><name>r1</name></system></config>',
+            "appears to be XML",
+            False,
+        ),
+        ('{"system": {"config": {"hostname": "r1"}}}', "appears to be JSON", False),
+        ('{"system": {"config": {"hostname": "r1"}}}', "appears to be JSON", True),
+    ),
+)
+def test_structured_format_guards_on_text_and_paths(
+    tmp_path: Path, raw: str, pattern: str, *, via_lines: bool
+) -> None:
+    """XML and JSON input is rejected with a clear message (#232, #302)."""
+    loader = HConfig.from_lines if via_lines else HConfig.from_text
+    with pytest.raises(InvalidConfigError, match=pattern):
+        loader(Platform.CISCO_IOS, raw)
+
+    if not via_lines:
+        path = tmp_path / "config.dat"
+        path.write_text(raw, encoding="utf-8")
+        with pytest.raises(InvalidConfigError, match=pattern):
+            HConfig.from_text(Platform.CISCO_IOS, path)
 
 
-def test_json_config_raises_invalid_config_error() -> None:
-    """JSON input is detected and rejected with a clear message (#232)."""
-    json_text = '{"system": {"config": {"hostname": "r1"}}}'
-    with pytest.raises(InvalidConfigError, match="appears to be JSON"):
-        HConfig.from_text(Platform.CISCO_IOS, json_text)
-
-
-def test_curly_brace_junos_config_still_parses() -> None:
-    """Junos hierarchical (curly-brace) config is not misdetected as JSON (#232)."""
+def test_curly_brace_junos_config_still_parses(tmp_path: Path) -> None:
+    """Junos hierarchical config is not misdetected as JSON (#232, #302)."""
     junos_text = "system {\n    host-name r1;\n}\n"
-    config = HConfig.from_text(Platform.JUNIPER_JUNOS, junos_text)
-    assert config.get_child(equals="set system host-name r1") is not None
-
-
-def test_json_via_from_lines_str_raises() -> None:
-    """The str form of from_lines gets the same format guard as from_text (#232)."""
-    json_text = '{"system": {"config": {"hostname": "r1"}}}'
-    with pytest.raises(InvalidConfigError, match="appears to be JSON"):
-        HConfig.from_lines(Platform.CISCO_IOS, json_text)
-
-
-def test_xml_file_path_raises_invalid_config_error(tmp_path: Path) -> None:
-    """A Path to an XML document gets the same guard as an XML string (#302)."""
-    config_path = tmp_path / "config.xml"
-    config_path.write_text(
-        '<?xml version="1.0"?><config><system><name>r1</name></system></config>',
-        encoding="utf-8",
-    )
-    with pytest.raises(InvalidConfigError, match="appears to be XML"):
-        HConfig.from_text(Platform.CISCO_IOS, config_path)
-
-
-def test_json_file_path_raises_invalid_config_error(tmp_path: Path) -> None:
-    """A Path to a JSON document gets the same guard as a JSON string (#302)."""
-    config_path = tmp_path / "config.json"
-    config_path.write_text(
-        '{"system": {"config": {"hostname": "r1"}}}', encoding="utf-8"
-    )
-    with pytest.raises(InvalidConfigError, match="appears to be JSON"):
-        HConfig.from_text(Platform.CISCO_IOS, config_path)
-
-
-def test_curly_brace_config_file_path_still_parses(tmp_path: Path) -> None:
-    """A curly-brace CLI config file is not misdetected as JSON (#302)."""
-    config_path = tmp_path / "config.conf"
-    config_path.write_text("system {\n    host-name r1;\n}\n", encoding="utf-8")
-    config = HConfig.from_text(Platform.JUNIPER_JUNOS, config_path)
-    assert config.get_child(equals="set system host-name r1") is not None
+    path = tmp_path / "config.conf"
+    path.write_text(junos_text, encoding="utf-8")
+    for source in (junos_text, path):
+        config = HConfig.from_text(Platform.JUNIPER_JUNOS, source)
+        assert config.get_child(equals="set system host-name r1") is not None
 
 
 def test_dump_round_trip_is_idempotent_for_collapsed_vlan_list() -> None:
-    """A dump holds the post-callback tree, so reloading must not re-run them (#302).
-
-    ``split_vlan_id_lists`` is not idempotent in placement: re-running it on an
-    already-split tree (or on one it splits a second time) reorders the VLAN
-    headers to the end of the config, so a dump round-trip that replayed the
-    post-load callbacks would not reproduce the config it serialized.
-    """
+    """A dump holds the post-callback tree, so reloading must not re-run them (#302)."""
     config = HConfig.from_text(
         Platform.CISCO_IOS,
         "vlan 10,20\nhostname router1\ninterface Vlan10\n description users\n",
     )
     original = tuple(child.text for child in config.all_children())
-
     restored = HConfig.from_dump(Platform.CISCO_IOS, config.dump())
     assert tuple(child.text for child in restored.all_children()) == original
-
     again = HConfig.from_dump(Platform.CISCO_IOS, restored.dump())
     assert tuple(child.text for child in again.all_children()) == original
