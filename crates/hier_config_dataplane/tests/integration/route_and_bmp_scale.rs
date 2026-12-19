@@ -127,8 +127,7 @@ fn route_arena_fork_preserves_parent_ids() {
 
     let left_id = left_branch.prefixes.intern(v4_prefix(198, 51, 100, 0, 24));
     let right_id = right_branch.prefixes.intern(v4_prefix(203, 0, 113, 0, 24));
-    assert_eq!(left_id.0, 2);
-    assert_eq!(right_id.0, 2);
+    assert_eq!((left_id.0, right_id.0), (2, 2));
     assert_eq!(
         left_branch.prefixes.get(left_id),
         Some(v4_prefix(198, 51, 100, 0, 24))
@@ -303,7 +302,6 @@ fn lazy_fib_compilation_skips_unqueried_vrfs() {
         .vrf_fib("leaf-00", DEFAULT_VRF)
         .expect("lazy leaf-00");
     assert_eq!(lazy_dp.compiled_fib_count(), 1);
-
     let eager_leaf0 = eager_dp
         .vrf_fib("leaf-00", DEFAULT_VRF)
         .expect("eager leaf-00");
@@ -494,23 +492,21 @@ fn simd_packed_rib_lookup_and_bgp_attr_membership() {
         []
     );
 
-    let mut attrs = sample_attrs(
-        100,
-        0,
-        &[
-            65001, 65002, 65003, 65004, 65005, 65006, 65007, 65008, 65009,
-        ],
-    );
-    let comms: Vec<u64> = [
+    let asns = [
+        65001, 65002, 65003, 65004, 65005, 65006, 65007, 65008, 65009,
+    ];
+    let mut attrs = sample_attrs(100, 0, &asns);
+    let raw = [
         "65000:100",
         "65000:200",
         "no-export",
         "blackhole",
         "4200000001:500",
-    ]
-    .into_iter()
-    .map(|c| pack_community(c).expect("comm"))
-    .collect();
+    ];
+    let comms: Vec<u64> = raw
+        .into_iter()
+        .map(|c| pack_community(c).expect("comm"))
+        .collect();
     let (c1, c5) = (comms[0], comms[4]);
     attrs.communities = comms.into_boxed_slice();
 

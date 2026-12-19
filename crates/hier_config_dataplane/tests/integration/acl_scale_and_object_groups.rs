@@ -18,16 +18,12 @@ use hier_config_ir::{
 use hier_config_topology::NetworkSnapshot;
 
 use crate::common::{
-    empty_acl_line, empty_ipv6_acl_line, tcp_flow_v4 as tcp_flow, udp_flow_v4, v4_pfx as v4,
+    empty_acl_line, empty_ipv6_acl_line, tcp_flow_v4 as tcp_flow, udp_flow_v4, v4_pfx as v4, v4a,
     v6_pfx as v6,
 };
 
 const _: () = assert!(size_of::<PackedIpv4AclLine>() <= 32);
 const _: () = assert!(size_of::<PackedIpv6AclLine>() <= 56);
-
-const fn v4a(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
-    Ipv4Addr::new(a, b, c, d)
-}
 
 const fn udp_flow(src: Ipv4Addr, dst: Ipv4Addr, dst_port: u16) -> hier_config_dataplane::Flow {
     udp_flow_v4(src, dst, 50000, dst_port)

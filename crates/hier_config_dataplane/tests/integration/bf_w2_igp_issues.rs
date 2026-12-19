@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use hier_config_codecs::{lower_tree, render_tree};
 use hier_config_core::Platform;
 use hier_config_dataplane::eigrp_rip::{
     EigrpAdjacency, EigrpExternalRouteMatchRule, EigrpMetricMatch, EigrpRouteEntry,
@@ -21,15 +20,16 @@ use hier_config_dataplane::ospf_advanced::{
 use hier_config_dataplane::{Dataplane, OSPF_MAX_METRIC_COST, RouteProtocol};
 use hier_config_ir::{
     BgpProcess, DEFAULT_VRF, EigrpInterfaceConfig, EigrpKValues, EigrpRedistributeEntry,
-    EigrpSeedMetric, NeutralConfig, OspfAdvancedConfig, RenderMode, RipProcess, RoutePolicyAction,
+    EigrpSeedMetric, NeutralConfig, OspfAdvancedConfig, RipProcess, RoutePolicyAction,
     RoutePolicyStatement, StaticRouteNextHop, TunnelConfig,
 };
 use hier_config_topology::NetworkSnapshot;
 
 use crate::common::{
-    dataplane_from_devices, dataplane_from_models, from_model, insert_policy, insert_prefix_list,
-    ip_pfx, make_bgp_neighbor, make_eigrp, make_iface, make_ospf, model_with_ifaces, parse_device,
-    pl_entry, rib_has, rib_routes, static_route, v4_addr, v4_pfx as v4,
+    assert_rib_proto, assert_rib_proto_metric, dataplane_from_devices, dataplane_from_models,
+    from_model, insert_policy, insert_prefix_list, ip_pfx, make_bgp_neighbor, make_eigrp,
+    make_iface, make_ospf, model_with_ifaces, parse_device, pl_entry, render_platform, rib_has,
+    rib_routes, router_v4, static_route, v4_addr, v4_pfx as v4,
 };
 
 fn snapshot_from_models<'a>(
@@ -40,29 +40,15 @@ fn snapshot_from_models<'a>(
     })
 }
 
-// ===========================================================================
-// #8567: EIGRP inter-AS redistribution (connected + learned routes + policy)
-// ===========================================================================
-
 #[test]
 fn bf_8567_eigrp_inter_as_redistribution_advertises_connected_and_learned_routes() {
-    let mut r1 = model_with_ifaces(
-        "r1",
-        &[("Loopback0", "10.1.0.1/24"), ("Gig0/0", "192.0.2.1/30")],
-    );
+    let mut r1 = router_v4("r1", "Loopback0=10.1.0.1/24; Gig0/0=192.0.2.1/30", &[]);
     r1.routing
         .eigrp_processes
         .push(make_eigrp(10, &["10.1.0.0/24", "192.0.2.0/30"]));
 
-    let mut r2 = model_with_ifaces(
-        "r2",
-        &[
-            ("Gig0/0", "192.0.2.2/30"),
-            ("Gig0/1", "198.51.100.1/30"),
-            ("Loopback10", "10.2.10.1/24"),
-            ("Loopback99", "10.2.99.1/24"),
-        ],
-    );
+    let r2_ifs = "Gig0/0=192.0.2.2/30; Gig0/1=198.51.100.1/30; Loopback10=10.2.10.1/24; Loopback99=10.2.99.1/24";
+    let mut r2 = router_v4("r2", r2_ifs, &[]);
     r2.routing.eigrp_processes.push(make_eigrp(
         10,
         &["192.0.2.0/30", "10.2.10.0/24", "10.2.99.0/24"],
@@ -101,27 +87,19 @@ fn bf_8567_eigrp_inter_as_redistribution_advertises_connected_and_learned_routes
     );
     r2.routing.eigrp_processes.push(e20_r2);
 
-    let mut r3 = model_with_ifaces("r3", &[("Gig0/0", "198.51.100.2/30")]);
+    let mut r3 = router_v4("r3", "Gig0/0=198.51.100.2/30", &[]);
     r3.routing
         .eigrp_processes
         .push(make_eigrp(20, &["198.51.100.0/30"]));
 
     let dp = dataplane_from_models([("r1", r1), ("r2", r2), ("r3", r3)]);
     for pfx in ["10.1.0.0/24", "10.2.10.0/24"] {
-        assert_eq!(
-            rib_routes(&dp, "r3", pfx)[0].protocol,
-            RouteProtocol::EigrpExternal
-        );
+        assert_rib_proto(&dp, "r3", pfx, RouteProtocol::EigrpExternal);
     }
-    assert!(
-        !rib_has(&dp, "r3", "10.2.99.0/24"),
-        "route-map denied prefix must not be redistributed into AS 20"
-    );
+    assert!(!rib_has(&dp, "r3", "10.2.99.0/24"));
 }
 
-// ===========================================================================
 // #8313: Bidirectional EIGRP-to-BGP and iBGP-to-EIGRP redistribution
-// ===========================================================================
 
 #[test]
 fn bf_8313_bidirectional_eigrp_to_bgp_and_ibgp_to_eigrp_redistribution() {
@@ -190,9 +168,7 @@ fn bf_8313_bidirectional_eigrp_to_bgp_and_ibgp_to_eigrp_redistribution() {
     assert!(!rib_has(&dp_disabled, "r1", "10.30.0.0/24"));
 }
 
-// ===========================================================================
 // #6070 & #6071: OSPF max-metric router-lsa (stub vs transit, summary-lsa, multi-router)
-// ===========================================================================
 
 #[test]
 fn bf_6070_and_6071_ospf_max_metric_stub_vs_transit_and_multi_router_selection() {
@@ -230,11 +206,14 @@ fn bf_6070_and_6071_ospf_max_metric_stub_vs_transit_and_multi_router_selection()
         100_000
     );
 
-    let mk_ospf_router = |name: &str, rid: &str, links: &[(&str, &str)], max_metric: bool| {
-        let mut dev = model_with_ifaces(name, links);
-        let nets: Vec<_> = links.iter().map(|&(_, cidr)| (cidr, 0)).collect();
+    let mk = |n: &str, rid: &str, ifs: &str, mm: bool| {
+        let mut dev = router_v4(n, ifs, &[]);
+        let nets: Vec<_> = ifs
+            .split(';')
+            .map(|p| (p.split_once('=').expect("=").1.trim(), 0))
+            .collect();
         let mut ospf = make_ospf(v4_addr(rid), &[0], &nets);
-        if max_metric {
+        if mm {
             ospf.advanced = Some(Box::new(OspfAdvancedConfig {
                 max_metric_router_lsa: true,
                 ..OspfAdvancedConfig::default()
@@ -243,40 +222,25 @@ fn bf_6070_and_6071_ospf_max_metric_stub_vs_transit_and_multi_router_selection()
         dev.routing.ospf_processes.push(ospf);
         dev
     };
-
+    let r2_ifs = "Loopback0=10.2.2.2/32; Gig0/0=192.0.2.2/30; Gig0/1=192.0.2.5/30";
     let dp = dataplane_from_models([
-        (
-            "r1",
-            mk_ospf_router("r1", "10.1.1.1", &[("Gig0/0", "192.0.2.1/30")], false),
-        ),
-        (
-            "r2",
-            mk_ospf_router(
-                "r2",
-                "10.2.2.2",
-                &[
-                    ("Loopback0", "10.2.2.2/32"),
-                    ("Gig0/0", "192.0.2.2/30"),
-                    ("Gig0/1", "192.0.2.5/30"),
-                ],
-                true,
-            ),
-        ),
+        ("r1", mk("r1", "10.1.1.1", "Gig0/0=192.0.2.1/30", false)),
+        ("r2", mk("r2", "10.2.2.2", r2_ifs, true)),
         (
             "r3",
-            mk_ospf_router(
+            mk(
                 "r3",
                 "10.3.3.3",
-                &[("Gig0/0", "192.0.2.6/30"), ("Gig0/1", "192.0.2.9/30")],
+                "Gig0/0=192.0.2.6/30; Gig0/1=192.0.2.9/30",
                 true,
             ),
         ),
         (
             "r4",
-            mk_ospf_router(
+            mk(
                 "r4",
                 "10.4.4.4",
-                &[("Loopback0", "10.4.4.4/32"), ("Gig0/0", "192.0.2.10/30")],
+                "Loopback0=10.4.4.4/32; Gig0/0=192.0.2.10/30",
                 false,
             ),
         ),
@@ -286,9 +250,7 @@ fn bf_6070_and_6071_ospf_max_metric_stub_vs_transit_and_multi_router_selection()
     assert!(rib_routes(&dp, "r1", "10.4.4.4/32")[0].metric >= OSPF_MAX_METRIC_COST * 2);
 }
 
-// ===========================================================================
 // #7280 & #936: RIP network matching & RIP default-metric redistribution
-// ===========================================================================
 
 #[test]
 fn bf_7280_and_936_rip_network_matching_and_default_metric_redistribution() {
@@ -361,9 +323,7 @@ fn bf_7280_and_936_rip_network_matching_and_default_metric_redistribution() {
     assert_eq!(r2_rip[&ip_pfx("198.51.100.0/24")][0].hops, 5);
 }
 
-// ===========================================================================
 // #9736: Vendor-independent BFD timer/profile compatibility helper
-// ===========================================================================
 
 #[test]
 fn bf_9736_bfd_profile_resolution_and_rfc5880_negotiation() {
@@ -433,9 +393,7 @@ fn bf_9736_bfd_profile_resolution_and_rfc5880_negotiation() {
     }
 }
 
-// ===========================================================================
 // #4090: EIGRP neighbor adjacency over GRE/IPsec tunnel interfaces
-// ===========================================================================
 
 #[test]
 fn bf_4090_eigrp_adjacency_and_routes_over_gre_ipsec_tunnel() {
@@ -498,9 +456,7 @@ fn bf_4090_eigrp_adjacency_and_routes_over_gre_ipsec_tunnel() {
     );
 }
 
-// ===========================================================================
 // #2070: EIGRP route-map match metric [external] <val> [+- dev] & source-protocol
-// ===========================================================================
 
 #[test]
 fn bf_2070_eigrp_metric_deviation_and_source_protocol_matching() {
@@ -539,9 +495,7 @@ fn bf_2070_eigrp_metric_deviation_and_source_protocol_matching() {
     assert!(!low_dev.matches(61, false));
 }
 
-// ===========================================================================
 // #1946: EIGRP metric weights K1–K6 composite metric & K-value mismatch
-// ===========================================================================
 
 #[test]
 fn bf_1946_eigrp_k1_to_k6_composite_metric_and_neighbor_mismatch() {
@@ -616,24 +570,19 @@ router rip
         r1_dev.neutral.routing.rip_processes[0].default_metric,
         Some(5)
     );
-    let r1_rt = render_tree(&r1_dev, Platform::CiscoIos, RenderMode::Strict).expect("render");
+    let r1_re = parse_device(
+        Platform::CiscoIos,
+        &render_platform(&r1_dev, Platform::CiscoIos),
+    );
     assert_eq!(
-        lower_tree(&r1_rt.tree)
-            .expect("relower")
-            .neutral
-            .routing
-            .rip_processes,
+        r1_re.neutral.routing.rip_processes,
         r1_dev.neutral.routing.rip_processes
     );
     let rip_dp = dataplane_from_devices([
         ("r1", r1_dev),
         ("r2", parse_device(Platform::CiscoIos, rip_r2)),
     ]);
-    let rip_static = rib_routes(&rip_dp, "r2", "198.51.100.0/24");
-    assert_eq!(
-        (rip_static[0].protocol, rip_static[0].metric),
-        (RouteProtocol::Rip, 5)
-    );
+    assert_rib_proto_metric(&rip_dp, "r2", "198.51.100.0/24", RouteProtocol::Rip, 5);
 
     let eigrp_r1 = "\
 hostname e1
@@ -699,12 +648,12 @@ router ospf 1
     assert!(adv.max_metric_router_lsa);
     assert!(adv.max_metric_include_stub);
     assert_eq!(adv.max_metric_summary_lsa, Some(16_711_680));
-    let o1_rt = render_tree(&o1_dev, Platform::CiscoIos, RenderMode::Strict).expect("render");
+    let o1_re = parse_device(
+        Platform::CiscoIos,
+        &render_platform(&o1_dev, Platform::CiscoIos),
+    );
     assert_eq!(
-        lower_tree(&o1_rt.tree)
-            .expect("relower")
-            .neutral
-            .ospf_advanced_for(DEFAULT_VRF, "1"),
+        o1_re.neutral.ospf_advanced_for(DEFAULT_VRF, "1"),
         o1_dev.neutral.ospf_advanced_for(DEFAULT_VRF, "1")
     );
 }

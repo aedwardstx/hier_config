@@ -61,35 +61,47 @@ fn bdd_arena_mark_and_sweep_gc_reclaims_dead_intermediate_nodes() {
 
 #[test]
 fn fdd_matches_bdd_and_test_filter_on_complex_acl_and_nat_rewrite() {
-    let mut l10 = empty_acl_line(AclAction::Permit);
-    l10.name = Some("10".to_owned());
-    l10.sequence = Some(10);
-    l10.protocol = IpProtocol::Tcp;
-    l10.src_prefix = Some(v4_pfx("10.0.0.0/8"));
-    l10.dst_prefix = Some(v4_pfx("172.24.0.0/16"));
-    l10.dst_ports = vec![
-        PortRange::single(443),
-        PortRange::new(8000, 8099).expect("pr"),
-    ];
-
-    let mut l20 = empty_acl_line(AclAction::Deny);
-    l20.name = Some("20".to_owned());
-    l20.sequence = Some(20);
-    l20.protocol = IpProtocol::Tcp;
-    l20.src_prefix = Some(v4_pfx("10.1.0.0/16"));
-    l20.dst_prefix = Some(v4_pfx("172.24.1.0/24"));
-    l20.dst_ports = vec![PortRange::single(443)];
-
-    let mut l30 = empty_acl_line(AclAction::Permit);
-    l30.name = Some("30".to_owned());
-    l30.sequence = Some(30);
-    l30.protocol = IpProtocol::Udp;
-    l30.src_prefix = Some(v4_pfx("192.168.0.0/16"));
-    l30.dst_ports = vec![PortRange::new(5000, 5050).expect("pr")];
-
+    let make_l = |seq: u32, act, proto, src, dst: Option<&str>, ports: Vec<PortRange>| {
+        let mut l = empty_acl_line(act);
+        l.name = Some(seq.to_string());
+        l.sequence = Some(seq);
+        l.protocol = proto;
+        l.src_prefix = Some(v4_pfx(src));
+        l.dst_prefix = dst.map(v4_pfx);
+        l.dst_ports = ports;
+        l
+    };
     let acl = IpAccessList {
         name: "ENT_EDGE".to_owned(),
-        lines: vec![l10, l20, l30],
+        lines: vec![
+            make_l(
+                10,
+                AclAction::Permit,
+                IpProtocol::Tcp,
+                "10.0.0.0/8",
+                Some("172.24.0.0/16"),
+                vec![
+                    PortRange::single(443),
+                    PortRange::new(8000, 8099).expect("pr"),
+                ],
+            ),
+            make_l(
+                20,
+                AclAction::Deny,
+                IpProtocol::Tcp,
+                "10.1.0.0/16",
+                Some("172.24.1.0/24"),
+                vec![PortRange::single(443)],
+            ),
+            make_l(
+                30,
+                AclAction::Permit,
+                IpProtocol::Udp,
+                "192.168.0.0/16",
+                None,
+                vec![PortRange::new(5000, 5050).expect("pr")],
+            ),
+        ],
     };
 
     let mut fdd = FddArena::new();
@@ -223,7 +235,6 @@ router ospf 1
         .reachability(&mut bdd, &start, bdd_header)
         .expect("sym");
     let trace_engine = TracerouteEngine::new(&dp);
-
     assert_eq!(
         factored.witnesses.keys().copied().collect::<Vec<_>>(),
         sym.dispositions().keys().copied().collect::<Vec<_>>(),
@@ -233,10 +244,10 @@ router ospf 1
             .witnesses
             .contains_key(&FlowDisposition::DeliveredToSubnet)
     );
-    for (&disp, &witness) in &factored.witnesses {
+    for (&disp, &w) in &factored.witnesses {
         assert!(
             trace_engine
-                .trace(&start, witness)
+                .trace(&start, w)
                 .iter()
                 .any(|t| t.disposition == disp)
         );
@@ -554,11 +565,11 @@ fn factored_reachability_v6_matches_bdd_and_traceroute_with_acls_and_routes() {
             "missing {expected_disp:?}"
         );
     }
-    for (&disp, &witness) in &factored.witnesses {
-        assert!(witness.src_ip.is_ipv6() && witness.dst_ip.is_ipv6());
+    for (&disp, &w) in &factored.witnesses {
+        assert!(w.src_ip.is_ipv6() && w.dst_ip.is_ipv6());
         assert!(
             trace_engine
-                .trace(&start, witness)
+                .trace(&start, w)
                 .iter()
                 .any(|t| t.disposition == disp)
         );
