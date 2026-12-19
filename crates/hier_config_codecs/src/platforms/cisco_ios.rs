@@ -387,19 +387,7 @@ fn parse_ipv4_interface_addr(text: &str) -> Option<(Ipv4Prefix, bool)> {
     }
 }
 
-fn parse_dot1q_encap(text: &str) -> Option<u16> {
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    if tokens.len() == 3
-        && tokens[0].eq_ignore_ascii_case("encapsulation")
-        && tokens[1].eq_ignore_ascii_case("dot1q")
-    {
-        let vlan = tokens[2].parse::<u16>().ok()?;
-        if (MIN_VLAN_ID..=MAX_VLAN_ID).contains(&vlan) {
-            return Some(vlan);
-        }
-    }
-    None
-}
+use ios_family::parse_dot1q_encap;
 
 fn parse_channel_group(text: &str) -> Option<u32> {
     let rest = text.strip_prefix("channel-group ")?;
@@ -873,13 +861,7 @@ fn lower_interface(
         }
     }
     if cbac_in.is_some() || cbac_out.is_some() {
-        let ext = vendor_ext
-            .get_or_insert_with(|| {
-                Box::new(hier_config_ir::VendorExtension::for_platform(
-                    Platform::CiscoIos,
-                ))
-            })
-            .data_mut();
+        let ext = crate::codec_util::vendor_ext_data(vendor_ext, Platform::CiscoIos);
         if let Some(grp) = cbac_in {
             ext.interface_cbac_in.insert(name.clone(), grp);
         }
@@ -1163,13 +1145,7 @@ fn lower_ipv4_acl(
         let child_text = tree.arena[child_id].text.trim();
         if is_acl_remark_line(child_text) {
             let pos = acl.lines.len();
-            let ext = vendor_ext
-                .get_or_insert_with(|| {
-                    Box::new(hier_config_ir::VendorExtension::for_platform(
-                        Platform::CiscoIos,
-                    ))
-                })
-                .data_mut();
+            let ext = crate::codec_util::vendor_ext_data(vendor_ext, Platform::CiscoIos);
             ext.extra_attributes.insert(
                 format!("acl_v4_remark:{name}:{pos:06}:{remark_ord:04}"),
                 child_text.to_string(),
@@ -1216,13 +1192,7 @@ fn lower_ipv6_acl(
         let child_text = tree.arena[child_id].text.trim();
         if is_acl_remark_line(child_text) {
             let pos = acl.lines.len();
-            let ext = vendor_ext
-                .get_or_insert_with(|| {
-                    Box::new(hier_config_ir::VendorExtension::for_platform(
-                        Platform::CiscoIos,
-                    ))
-                })
-                .data_mut();
+            let ext = crate::codec_util::vendor_ext_data(vendor_ext, Platform::CiscoIos);
             ext.extra_attributes.insert(
                 format!("acl_v6_remark:{name}:{pos:06}:{remark_ord:04}"),
                 child_text.to_string(),
@@ -1258,13 +1228,7 @@ fn lower_ipv4_static_route(
     if let Some(name) = route_name
         && let Ok(base) = format_static_route(&route)
     {
-        vendor_ext
-            .get_or_insert_with(|| {
-                Box::new(hier_config_ir::VendorExtension::for_platform(
-                    Platform::CiscoIos,
-                ))
-            })
-            .data_mut()
+        crate::codec_util::vendor_ext_data(vendor_ext, Platform::CiscoIos)
             .extra_attributes
             .insert(format!("static_route_name:{base}"), name);
     }
@@ -1292,13 +1256,7 @@ fn lower_ipv6_static_route(
     if let Some(name) = route_name
         && let Ok(base) = format_static_route(&route)
     {
-        vendor_ext
-            .get_or_insert_with(|| {
-                Box::new(hier_config_ir::VendorExtension::for_platform(
-                    Platform::CiscoIos,
-                ))
-            })
-            .data_mut()
+        crate::codec_util::vendor_ext_data(vendor_ext, Platform::CiscoIos)
             .extra_attributes
             .insert(format!("static_route_name:{base}"), name);
     }
@@ -4070,13 +4028,7 @@ fn lower_ios_cbac_inspection(
         if toks.len() >= 2 {
             let group_name = toks[0];
             let proto = toks[1].to_ascii_lowercase();
-            vendor_ext
-                .get_or_insert_with(|| {
-                    Box::new(hier_config_ir::VendorExtension::for_platform(
-                        Platform::CiscoIos,
-                    ))
-                })
-                .data_mut()
+            crate::codec_util::vendor_ext_data(vendor_ext, Platform::CiscoIos)
                 .cbac_groups
                 .entry(group_name.to_string())
                 .or_insert_with(|| CbacInspectGroup::new(group_name))

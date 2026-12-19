@@ -202,37 +202,19 @@ pub(crate) fn emit_qos_policy_maps(
             let cid = e.line(parent, &format!("class {}", cls.class_name))?;
             if let Some(kbps) = cls.priority_kbps {
                 e.line(cid, &format!("priority {kbps}"))?;
-            } else if cls.priority {
-                e.line(cid, "priority")?;
+            } else {
+                e.flag(cid, cls.priority, "priority")?;
             }
-            if let Some(kbps) = cls.bandwidth_kbps {
-                e.line(cid, &format!("bandwidth {kbps}"))?;
-            }
-            if let Some(pct) = cls.bandwidth_percent {
-                e.line(cid, &format!("bandwidth percent {pct}"))?;
-            }
-            if let Some(bps) = cls.shape_average_bps {
-                e.line(cid, &format!("shape average {bps}"))?;
-            }
-            if let Some(cir) = cls.police_cir_bps {
-                e.line(cid, &format!("police cir {cir}"))?;
-            }
-            if let Some(dscp) = cls.set_dscp {
-                e.line(cid, &format!("set dscp {}", format_dscp_value(dscp)))?;
-            }
-            if let Some(cos) = cls.set_cos {
-                e.line(cid, &format!("set cos {cos}"))?;
-            }
-            if let Some(pkts) = cls.queue_limit_packets {
-                e.line(cid, &format!("queue-limit {pkts}"))?;
-            }
-            if let Some(child) = &cls.service_policy {
-                e.line(cid, &format!("service-policy {child}"))?;
-            }
+            e.opt(cid, cls.bandwidth_kbps, "bandwidth")?;
+            e.opt(cid, cls.bandwidth_percent, "bandwidth percent")?;
+            e.opt(cid, cls.shape_average_bps, "shape average")?;
+            e.opt(cid, cls.police_cir_bps, "police cir")?;
+            e.opt(cid, cls.set_dscp.map(format_dscp_value), "set dscp")?;
+            e.opt(cid, cls.set_cos, "set cos")?;
+            e.opt(cid, cls.queue_limit_packets, "queue-limit")?;
+            e.opt_str(cid, cls.service_policy.as_deref(), "service-policy")?;
         }
-        if is_xr {
-            e.line(parent, "end-policy-map")?;
-        }
+        e.flag(parent, is_xr, "end-policy-map")?;
     }
     Ok(())
 }

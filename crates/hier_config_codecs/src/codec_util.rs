@@ -4,11 +4,12 @@
 use std::fmt::Display;
 use std::net::Ipv4Addr;
 
-use hier_config_core::{NodeId, Tree};
+use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, RenderError};
-use hier_config_ir::primitives::Ipv4Prefix;
+use hier_config_ir::primitives::{Ipv4Prefix, PortRange};
 use hier_config_ir::residual::ConsumedNodes;
-use hier_config_ir::schema::{DEFAULT_VRF, NeutralConfig, NeutralInterface};
+use hier_config_ir::schema::{DEFAULT_VRF, NeutralConfig, NeutralInterface, NeutralVrf};
+use hier_config_ir::{PlatformExtensionData, VendorExtension};
 
 /// Thin ergonomic emitter wrapping `&mut Tree` for deduplicated line/stanza
 /// emission across codecs.
@@ -196,6 +197,36 @@ pub(crate) fn ensure_interface<'a>(
         .interfaces
         .entry(name.to_string())
         .or_insert_with(|| NeutralInterface::new(name))
+}
+
+/// Ensures a VRF entry exists in `model.vrfs` and returns a mutable reference.
+pub(crate) fn ensure_vrf<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut NeutralVrf {
+    model
+        .vrfs
+        .entry(name.to_string())
+        .or_insert_with(|| NeutralVrf {
+            name: name.to_string(),
+            ..NeutralVrf::default()
+        })
+}
+
+/// Ensures a [`VendorExtension`] exists for `platform` and returns its mutable data.
+pub(crate) fn vendor_ext_data(
+    vendor_ext: &mut Option<Box<VendorExtension>>,
+    platform: Platform,
+) -> &mut PlatformExtensionData {
+    vendor_ext
+        .get_or_insert_with(|| Box::new(VendorExtension::for_platform(platform)))
+        .data_mut()
+}
+
+/// Formats a [`PortRange`] as `"N"` when single-port or `"start-end"` otherwise.
+pub(crate) fn format_port_range(range: PortRange) -> String {
+    if range.start() == range.end() {
+        range.start().to_string()
+    } else {
+        format!("{}-{}", range.start(), range.end())
+    }
 }
 
 /// Converts a contiguous IPv4 subnet mask to its CIDR prefix length (`0..=32`).

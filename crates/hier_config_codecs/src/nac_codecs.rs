@@ -43,15 +43,7 @@ impl PfxEmit<'_, '_> {
 }
 
 fn unquote(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        trimmed[1..trimmed.len() - 1].to_string()
-    } else {
-        trimmed.to_string()
-    }
+    crate::codec_util::strip_quotes(raw).to_string()
 }
 
 fn looks_like_procurve_port_list(spec: &str) -> bool {

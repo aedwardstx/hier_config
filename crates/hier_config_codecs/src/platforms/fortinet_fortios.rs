@@ -10,7 +10,6 @@ use crate::firewall_codecs::{
     set_bgp_redist_proto, split_quoted_tokens, strip_quotes,
 };
 use crate::frr_cumulus_codecs::{make_static_route, push_unique};
-use crate::platforms::vrp_comware_common::mask_bits_to_plen;
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::evpn::TunnelConfig;
@@ -1451,6 +1450,80 @@ fn set_scoped_opt(val: &str, vdom: Option<&str>, slot: &mut Option<String>) -> b
     true
 }
 
+macro_rules! apply_forti_bgp_peer_common {
+    ($peer:expr, $key:expr, $val:expr, $q:expr, $vdom:expr) => {
+        match $key {
+            "remote-as" => Some(parse_into(&mut $peer.remote_as, $val)),
+            "description" => {
+                $peer.description = Some($q.to_string());
+                Some(true)
+            }
+            "update-source" if !$q.is_empty() => {
+                $peer.update_source = Some($q.to_string());
+                Some(true)
+            }
+            "ebgp-enforce-multihop" if $val == "enable" => {
+                $peer.ebgp_multihop.get_or_insert(255);
+                Some(true)
+            }
+            "ebgp-multihop-ttl" => Some(parse_into(&mut $peer.ebgp_multihop, $val)),
+            "next-hop-self" => Some(set_bool(
+                &mut $peer.next_hop_self,
+                parse_enable_disable($val),
+            )),
+            "route-reflector-client" if $val == "enable" => {
+                $peer.route_reflector_client = true;
+                Some(true)
+            }
+            "send-community" if matches!($val, "both" | "standard" | "extended") => {
+                $peer.send_community = true;
+                Some(true)
+            }
+            "soft-reconfiguration" => Some(set_bool(
+                &mut $peer.soft_reconfiguration_inbound,
+                parse_enable_disable($val),
+            )),
+            "additional-path" => match $val {
+                "send" => {
+                    $peer.add_path_send = true;
+                    Some(true)
+                }
+                "receive" => {
+                    $peer.add_path_receive = true;
+                    Some(true)
+                }
+                "both" => {
+                    $peer.add_path_send = true;
+                    $peer.add_path_receive = true;
+                    Some(true)
+                }
+                "disable" => {
+                    $peer.add_path_send = false;
+                    $peer.add_path_receive = false;
+                    Some(true)
+                }
+                _ => Some(false),
+            },
+            "route-map-in" => Some(set_scoped_opt($val, $vdom, &mut $peer.import_policy)),
+            "route-map-out" => Some(set_scoped_opt($val, $vdom, &mut $peer.export_policy)),
+            "default-originate" if $val == "enable" => {
+                $peer.default_originate = true;
+                Some(true)
+            }
+            "default-originate-routemap" if !$q.is_empty() => {
+                $peer.default_originate = true;
+                $peer.default_originate_route_map = Some($q.to_string());
+                Some(true)
+            }
+            "password" if !$q.is_empty() => {
+                $peer.password = Some(SecretValue::new($q));
+                Some(true)
+            }
+            _ => None,
+        }
+    };
+}
+
 fn lower_bgp_neighbor_groups(
     tree: &Tree,
     section_id: NodeId,
@@ -1467,72 +1540,7 @@ fn lower_bgp_neighbor_groups(
         matched_any = true;
         mark_set_leaves(tree, edit_id, consumed, |key, val| {
             let q = strip_quotes(val);
-            match key {
-                "remote-as" => parse_into(&mut grp.remote_as, val),
-                "description" => {
-                    grp.description = Some(q.to_string());
-                    true
-                }
-                "update-source" if !q.is_empty() => {
-                    grp.update_source = Some(q.to_string());
-                    true
-                }
-                "ebgp-enforce-multihop" if val == "enable" => {
-                    grp.ebgp_multihop.get_or_insert(255);
-                    true
-                }
-                "ebgp-multihop-ttl" => parse_into(&mut grp.ebgp_multihop, val),
-                "next-hop-self" => set_bool(&mut grp.next_hop_self, parse_enable_disable(val)),
-                "route-reflector-client" if val == "enable" => {
-                    grp.route_reflector_client = true;
-                    true
-                }
-                "send-community" if matches!(val, "both" | "standard" | "extended") => {
-                    grp.send_community = true;
-                    true
-                }
-                "soft-reconfiguration" => set_bool(
-                    &mut grp.soft_reconfiguration_inbound,
-                    parse_enable_disable(val),
-                ),
-                "additional-path" => match val {
-                    "send" => {
-                        grp.add_path_send = true;
-                        true
-                    }
-                    "receive" => {
-                        grp.add_path_receive = true;
-                        true
-                    }
-                    "both" => {
-                        grp.add_path_send = true;
-                        grp.add_path_receive = true;
-                        true
-                    }
-                    "disable" => {
-                        grp.add_path_send = false;
-                        grp.add_path_receive = false;
-                        true
-                    }
-                    _ => false,
-                },
-                "route-map-in" => set_scoped_opt(val, vdom, &mut grp.import_policy),
-                "route-map-out" => set_scoped_opt(val, vdom, &mut grp.export_policy),
-                "default-originate" if val == "enable" => {
-                    grp.default_originate = true;
-                    true
-                }
-                "default-originate-routemap" if !q.is_empty() => {
-                    grp.default_originate = true;
-                    grp.default_originate_route_map = Some(q.to_string());
-                    true
-                }
-                "password" if !q.is_empty() => {
-                    grp.password = Some(SecretValue::new(q));
-                    true
-                }
-                _ => false,
-            }
+            apply_forti_bgp_peer_common!(grp, key, val, q, vdom).unwrap_or(false)
         });
     }
     matched_any
@@ -1573,29 +1581,13 @@ fn lower_bgp_neighbor_leaf(text: &str, vdom: Option<&str>, nbr: &mut BgpNeighbor
         return false;
     };
     let q = strip_quotes(val);
+    if let Some(res) = apply_forti_bgp_peer_common!(nbr, key, val, q, vdom) {
+        return res;
+    }
     match key {
-        "remote-as" => return parse_into(&mut nbr.remote_as, val),
-        "description" => nbr.description = Some(q.to_string()),
-        "update-source" if !q.is_empty() => nbr.update_source = Some(q.to_string()),
-        "ebgp-enforce-multihop" if val == "enable" => {
-            nbr.ebgp_multihop.get_or_insert(255);
-        }
-        "ebgp-multihop-ttl" => return parse_into(&mut nbr.ebgp_multihop, val),
-        "next-hop-self" => return set_bool(&mut nbr.next_hop_self, parse_enable_disable(val)),
-        "route-reflector-client" if val == "enable" => nbr.route_reflector_client = true,
-        "send-community" if matches!(val, "both" | "standard" | "extended") => {
-            nbr.send_community = true;
-        }
-        "route-map-in" => return set_scoped_opt(val, vdom, &mut nbr.import_policy),
-        "route-map-out" => return set_scoped_opt(val, vdom, &mut nbr.export_policy),
         "prefix-list-in" => return set_scoped_opt(val, vdom, &mut nbr.distribute_list_in),
         "prefix-list-out" => return set_scoped_opt(val, vdom, &mut nbr.distribute_list_out),
         "neighbor-group" if !q.is_empty() => nbr.peer_group = Some(q.to_string()),
-        "default-originate" if val == "enable" => nbr.default_originate = true,
-        "default-originate-routemap" if !q.is_empty() => {
-            nbr.default_originate = true;
-            nbr.default_originate_route_map = Some(q.to_string());
-        }
         "local-as" => return parse_into(&mut nbr.local_as, val),
         "local-as-no-prepend" if val == "enable" => nbr.local_as_no_prepend = true,
         "local-as-replace-as" if val == "enable" => nbr.local_as_replace_as = true,
@@ -1604,26 +1596,6 @@ fn lower_bgp_neighbor_leaf(text: &str, vdom: Option<&str>, nbr: &mut BgpNeighbor
         "weight" => return parse_into(&mut nbr.weight, val),
         "shutdown" => return set_some(&mut nbr.enabled, parse_enable_disable(val).map(|s| !s)),
         "activate" => return set_some(&mut nbr.activated, parse_enable_disable(val)),
-        "soft-reconfiguration" => {
-            return set_bool(
-                &mut nbr.soft_reconfiguration_inbound,
-                parse_enable_disable(val),
-            );
-        }
-        "additional-path" => match val {
-            "send" => nbr.add_path_send = true,
-            "receive" => nbr.add_path_receive = true,
-            "both" => {
-                nbr.add_path_send = true;
-                nbr.add_path_receive = true;
-            }
-            "disable" => {
-                nbr.add_path_send = false;
-                nbr.add_path_receive = false;
-            }
-            _ => return false,
-        },
-        "password" if !q.is_empty() => nbr.password = Some(SecretValue::new(q)),
         _ => return false,
     }
     true
@@ -2148,6 +2120,59 @@ fn emit_router_bgp(e: &mut FE<'_>, processes: &[BgpProcess]) -> Result<(), Rende
     Ok(())
 }
 
+macro_rules! emit_forti_bgp_peer_common {
+    ($e:expr, $ed:expr, $peer:expr) => {{
+        $e.opt($ed, "remote-as", $peer.remote_as)?;
+        $e.optqs(
+            $ed,
+            &[
+                ("description", $peer.description.as_deref()),
+                ("update-source", $peer.update_source.as_deref()),
+            ],
+        )?;
+        if let Some(ttl) = $peer.ebgp_multihop {
+            if ttl == 255 {
+                $e.ln($ed, "set ebgp-enforce-multihop enable")?;
+            } else {
+                $e.set($ed, "ebgp-multihop-ttl", ttl)?;
+            }
+        }
+        if $peer.send_community {
+            $e.ln($ed, "set send-community both")?;
+        }
+        $e.optqs(
+            $ed,
+            &[
+                ("route-map-in", $peer.import_policy.as_deref()),
+                ("route-map-out", $peer.export_policy.as_deref()),
+                (
+                    "default-originate-routemap",
+                    $peer.default_originate_route_map.as_deref(),
+                ),
+            ],
+        )?;
+        if let Some(ref pwd) = $peer.password {
+            $e.set($ed, "password", pwd.reveal())?;
+        }
+        $e.ens(
+            $ed,
+            &[
+                ("next-hop-self", $peer.next_hop_self),
+                ("route-reflector-client", $peer.route_reflector_client),
+                ("soft-reconfiguration", $peer.soft_reconfiguration_inbound),
+                ("default-originate", $peer.default_originate),
+            ],
+        )?;
+        let add_path = match ($peer.add_path_send, $peer.add_path_receive) {
+            (true, true) => Some("both"),
+            (true, false) => Some("send"),
+            (false, true) => Some("receive"),
+            (false, false) => None,
+        };
+        $e.opt($ed, "additional-path", add_path)?;
+    }};
+}
+
 fn emit_bgp_neighbor_groups(
     e: &mut FE<'_>,
     parent: NodeId,
@@ -2159,59 +2184,7 @@ fn emit_bgp_neighbor_groups(
     let s = e.ln(parent, "config neighbor-group")?;
     for grp in groups.values() {
         let ed = e.ed(s, &grp.name)?;
-        e.opt(ed, "remote-as", grp.remote_as)?;
-        e.optqs(
-            ed,
-            &[
-                ("description", grp.description.as_deref()),
-                ("update-source", grp.update_source.as_deref()),
-            ],
-        )?;
-        if let Some(ttl) = grp.ebgp_multihop {
-            if ttl == 255 {
-                e.ln(ed, "set ebgp-enforce-multihop enable")?;
-            } else {
-                e.set(ed, "ebgp-multihop-ttl", ttl)?;
-            }
-        }
-        if grp.send_community {
-            e.ln(ed, "set send-community both")?;
-        }
-        e.optqs(
-            ed,
-            &[
-                ("route-map-in", grp.import_policy.as_deref()),
-                ("route-map-out", grp.export_policy.as_deref()),
-                (
-                    "default-originate-routemap",
-                    grp.default_originate_route_map.as_deref(),
-                ),
-            ],
-        )?;
-        if let Some(ref pwd) = grp.password {
-            e.set(ed, "password", pwd.reveal())?;
-        }
-        e.ens(
-            ed,
-            &[
-                ("next-hop-self", grp.next_hop_self),
-                ("route-reflector-client", grp.route_reflector_client),
-                ("soft-reconfiguration", grp.soft_reconfiguration_inbound),
-                ("default-originate", grp.default_originate),
-            ],
-        )?;
-        match (grp.add_path_send, grp.add_path_receive) {
-            (true, true) => {
-                e.ln(ed, "set additional-path both")?;
-            }
-            (true, false) => {
-                e.ln(ed, "set additional-path send")?;
-            }
-            (false, true) => {
-                e.ln(ed, "set additional-path receive")?;
-            }
-            (false, false) => {}
-        }
+        emit_forti_bgp_peer_common!(e, ed, grp);
     }
     Ok(())
 }
@@ -2227,63 +2200,16 @@ fn emit_bgp_neighbors(
     let s = e.ln(parent, "config neighbor")?;
     for nbr in neighbors.values() {
         let ed = e.ed(s, &nbr.peer_ip.to_string())?;
-        e.opt(ed, "remote-as", nbr.remote_as)?;
-        e.optqs(
-            ed,
-            &[
-                ("description", nbr.description.as_deref()),
-                ("update-source", nbr.update_source.as_deref()),
-            ],
-        )?;
-        if let Some(ttl) = nbr.ebgp_multihop {
-            if ttl == 255 {
-                e.ln(ed, "set ebgp-enforce-multihop enable")?;
-            } else {
-                e.set(ed, "ebgp-multihop-ttl", ttl)?;
-            }
-        }
-        if nbr.send_community {
-            e.ln(ed, "set send-community both")?;
-        }
-        e.optqs(
-            ed,
-            &[
-                ("route-map-in", nbr.import_policy.as_deref()),
-                ("route-map-out", nbr.export_policy.as_deref()),
-                (
-                    "default-originate-routemap",
-                    nbr.default_originate_route_map.as_deref(),
-                ),
-            ],
-        )?;
-        if let Some(ref pwd) = nbr.password {
-            e.set(ed, "password", pwd.reveal())?;
-        }
+        emit_forti_bgp_peer_common!(e, ed, nbr);
         e.ens(
             ed,
             &[
-                ("next-hop-self", nbr.next_hop_self),
-                ("route-reflector-client", nbr.route_reflector_client),
-                ("soft-reconfiguration", nbr.soft_reconfiguration_inbound),
-                ("default-originate", nbr.default_originate),
                 ("local-as-no-prepend", nbr.local_as_no_prepend),
                 ("local-as-replace-as", nbr.local_as_replace_as),
                 ("remove-private-as", nbr.remove_private_as),
                 ("shutdown", !nbr.is_enabled()),
             ],
         )?;
-        match (nbr.add_path_send, nbr.add_path_receive) {
-            (true, true) => {
-                e.ln(ed, "set additional-path both")?;
-            }
-            (true, false) => {
-                e.ln(ed, "set additional-path send")?;
-            }
-            (false, true) => {
-                e.ln(ed, "set additional-path receive")?;
-            }
-            (false, false) => {}
-        }
         e.opt(ed, "local-as", nbr.local_as)?;
         e.opt(ed, "allowas-in", nbr.allowas_in)?;
         e.opt(ed, "weight", nbr.weight)?;
@@ -3065,13 +2991,7 @@ fn emit_vpn_ipsec_phase1(
     Ok(())
 }
 
-fn format_port_range(p: PortRange) -> String {
-    if p.start() == p.end() {
-        p.start().to_string()
-    } else {
-        format!("{}-{}", p.start(), p.end())
-    }
-}
+use crate::codec_util::format_port_range;
 
 fn emit_firewall_service_custom(
     e: &mut FE<'_>,
@@ -3119,15 +3039,7 @@ fn parse_fortios_ipv4(text: &str, prefix_kw: &str) -> Option<Ipv4Prefix> {
 
 fn parse_fortios_ipv4_val(rest: &str) -> Option<Ipv4Prefix> {
     let tokens: Vec<&str> = rest.split_whitespace().collect();
-    match tokens.as_slice() {
-        [cidr] => cidr.parse::<Ipv4Prefix>().ok(),
-        [ip_s, mask_s] => {
-            let ip = ip_s.parse::<Ipv4Addr>().ok()?;
-            let plen = mask_bits_to_plen(mask_s.parse::<Ipv4Addr>().ok()?.to_bits())?;
-            Ipv4Prefix::new(ip, plen).ok()
-        }
-        _ => None,
-    }
+    crate::codec_util::parse_ipv4_cmd(&tokens)
 }
 
 fn ipv4_range_to_prefixes(start: Ipv4Addr, end: Ipv4Addr) -> Vec<Ipv4Prefix> {

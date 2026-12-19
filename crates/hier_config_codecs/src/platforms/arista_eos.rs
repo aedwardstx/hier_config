@@ -147,14 +147,6 @@ impl PlatformCodec for AristaEosCodec {
                 } else if !routed_vrfs.contains(&vrf_name) {
                     vrf.ipv4_routing = Some(true);
                 }
-                let ctx = format!("{prefix} {vrf_name}");
-                ios_family::push_ref(
-                    &mut Vec::new(),
-                    StructureKind::Vrf,
-                    vrf_name,
-                    ctx.clone(),
-                    &ctx,
-                );
                 consumed.mark(node_id);
             }
         }
@@ -531,24 +523,18 @@ fn lower_eos_root_node(
     } else if let Some(rest) = text.strip_prefix("ip virtual-router mac-address ") {
         let mac = rest.trim();
         if !mac.is_empty() && node.is_leaf() {
-            vendor_ext
-                .get_or_insert_with(|| {
-                    Box::new(hier_config_ir::VendorExtension::for_platform(
-                        Platform::AristaEos,
-                    ))
-                })
-                .data_mut()
+            crate::codec_util::vendor_ext_data(vendor_ext, Platform::AristaEos)
                 .varp_virtual_router_mac = Some(mac.to_string());
             consumed.mark(child_id);
         }
     } else if text == "mlag configuration" {
         lower_eos_mlag_stanza(tree, child_id, model, consumed);
     } else if let Some(rest) = text.strip_prefix("ip route ") {
-        if node.is_leaf() && lower_static_route(false, rest.trim(), text, model, vendor_ext) {
+        if node.is_leaf() && lower_static_route(false, rest.trim(), model, vendor_ext) {
             consumed.mark(child_id);
         }
     } else if let Some(rest) = text.strip_prefix("ipv6 route ") {
-        if node.is_leaf() && lower_static_route(true, rest.trim(), text, model, vendor_ext) {
+        if node.is_leaf() && lower_static_route(true, rest.trim(), model, vendor_ext) {
             consumed.mark(child_id);
         }
     } else if text.starts_with("track ") {
@@ -851,7 +837,6 @@ fn lower_interface_leaf(
 fn lower_static_route(
     is_v6: bool,
     rest: &str,
-    full_line: &str,
     model: &mut NeutralConfig,
     vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
 ) -> bool {
@@ -925,16 +910,6 @@ fn lower_static_route(
         return false;
     };
 
-    if vrf != DEFAULT_VRF {
-        ios_family::push_ref(
-            &mut Vec::new(),
-            StructureKind::Vrf,
-            &vrf,
-            format!("static_route {prefix} vrf"),
-            full_line,
-        );
-    }
-
     let route = StaticRoute {
         vrf,
         prefix,
@@ -960,13 +935,7 @@ fn store_eos_route_name(
     vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
 ) {
     if let Ok(base) = ios_family::format_cidr_static_route(route, IosDialect::AristaEos) {
-        vendor_ext
-            .get_or_insert_with(|| {
-                Box::new(hier_config_ir::VendorExtension::for_platform(
-                    Platform::AristaEos,
-                ))
-            })
-            .data_mut()
+        crate::codec_util::vendor_ext_data(vendor_ext, Platform::AristaEos)
             .extra_attributes
             .insert(format!("static_route_name:{base}"), name);
     }
@@ -1756,16 +1725,7 @@ fn lower_ospf_stanza(
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     let (proc_id, vrf) = match tokens.as_slice() {
         [id] => ((*id).to_string(), DEFAULT_VRF.to_string()),
-        [id, "vrf", vrf_name] => {
-            ios_family::push_ref(
-                &mut Vec::new(),
-                StructureKind::Vrf,
-                *vrf_name,
-                format!("router ospf {id} vrf"),
-                text,
-            );
-            ((*id).to_string(), (*vrf_name).to_string())
-        }
+        [id, "vrf", vrf_name] => ((*id).to_string(), (*vrf_name).to_string()),
         _ => return,
     };
 
@@ -2268,16 +2228,7 @@ fn lower_isis_stanza(
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     let (tag, vrf) = match tokens.as_slice() {
         [tag] => ((*tag).to_string(), DEFAULT_VRF.to_string()),
-        [tag, "vrf", vrf_name] => {
-            ios_family::push_ref(
-                &mut Vec::new(),
-                StructureKind::Vrf,
-                *vrf_name,
-                format!("router isis {tag} vrf"),
-                text,
-            );
-            ((*tag).to_string(), (*vrf_name).to_string())
-        }
+        [tag, "vrf", vrf_name] => ((*tag).to_string(), (*vrf_name).to_string()),
         _ => return,
     };
 

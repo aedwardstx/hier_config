@@ -3550,6 +3550,79 @@ pub(crate) fn attach_pending_iface_ospf(
 // Shared EOS / NX-OS interface L2, L3, ACL emission & EVPN reconciliation
 // ---------------------------------------------------------------------------
 
+/// Parses `encapsulation dot1q <vlan-id>` and returns `<vlan-id>` in `1..=4094`.
+pub(crate) fn parse_dot1q_encap(text: &str) -> Option<u16> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.len() == 3
+        && tokens[0].eq_ignore_ascii_case("encapsulation")
+        && tokens[1].eq_ignore_ascii_case("dot1q")
+    {
+        let vlan = tokens[2].parse::<u16>().ok()?;
+        if (1..=4094).contains(&vlan) {
+            return Some(vlan);
+        }
+    }
+    None
+}
+
+/// Shared block-style BGP neighbor/peer-group AF leaf matcher for NX-OS and IOS-XR.
+macro_rules! lower_block_bgp_peer_af_common {
+    ($peer:expr, $toks:expr) => {
+        match $toks {
+            ["next-hop-self"] => {
+                $peer.next_hop_self = true;
+                Some(true)
+            }
+            ["route-reflector-client"] => {
+                $peer.route_reflector_client = true;
+                Some(true)
+            }
+            ["soft-reconfiguration", "inbound"] => {
+                $peer.soft_reconfiguration_inbound = true;
+                Some(true)
+            }
+            ["soft-reconfiguration", "inbound", "always"] => {
+                $peer.soft_reconfiguration_inbound = true;
+                $peer.soft_reconfiguration_inbound_always = true;
+                Some(true)
+            }
+            ["default-originate"] => {
+                $peer.default_originate = true;
+                Some(true)
+            }
+            ["allowas-in"] => {
+                $peer.allowas_in = Some(3);
+                Some(true)
+            }
+            ["allowas-in", c_s] => Some(c_s.parse::<u8>().is_ok_and(|c| {
+                $peer.allowas_in = Some(c);
+                true
+            })),
+            ["as-override"] => {
+                $peer.as_override = true;
+                Some(true)
+            }
+            ["maximum-prefix", rest @ ..] => Some(
+                $crate::platforms::ios_family::parse_bgp_maximum_prefix(rest).is_some_and(|mp| {
+                    $peer.maximum_prefix = Some(mp);
+                    true
+                }),
+            ),
+            ["extended-nexthop-encoding" | "extended-nexthop"]
+            | ["capability", "extended-nexthop"] => {
+                $peer.extended_nexthop = true;
+                Some(true)
+            }
+            ["weight", w_s] => Some(w_s.parse::<u32>().is_ok_and(|w| {
+                $peer.weight = Some(w);
+                true
+            })),
+            _ => None,
+        }
+    };
+}
+pub(crate) use lower_block_bgp_peer_af_common;
+
 /// Parses `channel-group <id> mode ...` and returns `<id>`.
 pub(crate) fn parse_channel_group(text: &str) -> Option<u32> {
     let rest = text.strip_prefix("channel-group ")?;

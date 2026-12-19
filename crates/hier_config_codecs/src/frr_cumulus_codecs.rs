@@ -23,7 +23,7 @@ use hier_config_ir::routing::{
     OspfNetwork, OspfProcess, parse_ospf_area,
 };
 use hier_config_ir::schema::{
-    AclAction, DEFAULT_VRF, NeutralConfig, NeutralVlan, NeutralVrf, RoutePolicy, RoutePolicyAction,
+    AclAction, DEFAULT_VRF, NeutralConfig, NeutralVlan, RoutePolicy, RoutePolicyAction,
     RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
 };
 use serde_json::Value;
@@ -174,13 +174,7 @@ fn expand_numeric_continuation(base_prefix: &str, part: &str) -> Vec<String> {
 
 fn ensure_vrf(model: &mut NeutralConfig, vrf: &str) {
     if vrf != DEFAULT_VRF {
-        model
-            .vrfs
-            .entry(vrf.to_string())
-            .or_insert_with(|| NeutralVrf {
-                name: vrf.to_string(),
-                ..NeutralVrf::default()
-            });
+        crate::codec_util::ensure_vrf(model, vrf);
     }
 }
 
@@ -436,11 +430,7 @@ pub(crate) fn tok_after<'a>(toks: &[&'a str], key: &str) -> Option<&'a str> {
     toks.windows(2).find(|w| w[0] == key).map(|w| w[1])
 }
 
-pub(crate) fn push_unique<T: PartialEq>(out: &mut Vec<T>, val: T) {
-    if !out.contains(&val) {
-        out.push(val);
-    }
-}
+pub(crate) use crate::codec_util::push_unique;
 
 pub(crate) fn parse_host_or_cidr(raw: &str) -> Option<Ipv4Prefix> {
     let trimmed = raw.trim();

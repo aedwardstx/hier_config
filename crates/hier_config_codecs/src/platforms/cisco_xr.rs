@@ -826,19 +826,7 @@ fn parse_xr_ipv4_address(text: &str) -> Option<(Ipv4Prefix, bool)> {
     }
 }
 
-fn parse_dot1q_encap(text: &str) -> Option<u16> {
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    if tokens.len() == 3
-        && tokens[0].eq_ignore_ascii_case("encapsulation")
-        && tokens[1].eq_ignore_ascii_case("dot1q")
-    {
-        let vlan = tokens[2].parse::<u16>().ok()?;
-        if (1..=4094).contains(&vlan) {
-            return Some(vlan);
-        }
-    }
-    None
-}
+use ios_family::parse_dot1q_encap;
 
 fn parse_bundle_id(text: &str) -> Option<u32> {
     let rest = text.strip_prefix("bundle id ")?;
@@ -2068,6 +2056,11 @@ macro_rules! lower_xr_bgp_peer_line_common {
                     }
                 }
                 let toks: Vec<&str> = af_line.split_whitespace().collect();
+                if let Some(res) =
+                    ios_family::lower_block_bgp_peer_af_common!($peer, toks.as_slice())
+                {
+                    return res;
+                }
                 match toks.as_slice() {
                     ["route-policy", name, "in"] => {
                         $peer.import_policy = Some((*name).to_string());
@@ -2075,14 +2068,6 @@ macro_rules! lower_xr_bgp_peer_line_common {
                     }
                     ["route-policy", name, "out"] => {
                         $peer.export_policy = Some((*name).to_string());
-                        true
-                    }
-                    ["next-hop-self"] => {
-                        $peer.next_hop_self = true;
-                        true
-                    }
-                    ["route-reflector-client"] => {
-                        $peer.route_reflector_client = true;
                         true
                     }
                     ["send-community-ebgp"] => {
@@ -2093,54 +2078,15 @@ macro_rules! lower_xr_bgp_peer_line_common {
                         $peer.send_extended_community = true;
                         true
                     }
-                    ["soft-reconfiguration", "inbound"] => {
-                        $peer.soft_reconfiguration_inbound = true;
-                        true
-                    }
-                    ["soft-reconfiguration", "inbound", "always"] => {
-                        $peer.soft_reconfiguration_inbound = true;
-                        $peer.soft_reconfiguration_inbound_always = true;
-                        true
-                    }
-                    ["default-originate"] => {
-                        $peer.default_originate = true;
-                        true
-                    }
                     ["default-originate", "route-policy", rm] => {
                         $peer.default_originate = true;
                         $peer.default_originate_route_map = Some((*rm).to_string());
                         true
                     }
-                    ["allowas-in"] => {
-                        $peer.allowas_in = Some(3);
-                        true
-                    }
-                    ["allowas-in", c_s] => c_s.parse::<u8>().is_ok_and(|c| {
-                        $peer.allowas_in = Some(c);
-                        true
-                    }),
-                    ["as-override"] => {
-                        $peer.as_override = true;
-                        true
-                    }
-                    ["maximum-prefix", rest @ ..] => ios_family::parse_bgp_maximum_prefix(rest)
-                        .is_some_and(|mp| {
-                            $peer.maximum_prefix = Some(mp);
-                            true
-                        }),
                     ["remove-private-as" | "remove-private-AS"] => {
                         $peer.remove_private_as = true;
                         true
                     }
-                    ["extended-nexthop-encoding" | "extended-nexthop"]
-                    | ["capability", "extended-nexthop"] => {
-                        $peer.extended_nexthop = true;
-                        true
-                    }
-                    ["weight", w_s] => w_s.parse::<u32>().is_ok_and(|w| {
-                        $peer.weight = Some(w);
-                        true
-                    }),
                     _ => false,
                 }
             });

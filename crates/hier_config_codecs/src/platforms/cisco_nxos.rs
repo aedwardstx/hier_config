@@ -1854,72 +1854,28 @@ fn lower_nxos_bgp_neighbor_af(
             continue;
         };
         let toks: Vec<&str> = af_n.text.split_whitespace().collect();
-        let ok = match toks.as_slice() {
-            ["route-map", name, "in"] => {
-                nbr.import_policy = Some((*name).to_string());
-                true
-            }
-            ["route-map", name, "out"] => {
-                nbr.export_policy = Some((*name).to_string());
-                true
-            }
-            ["next-hop-self"] => {
-                nbr.next_hop_self = true;
-                true
-            }
-            ["route-reflector-client"] => {
-                nbr.route_reflector_client = true;
-                true
-            }
-            ["send-community"] | ["send-community", "standard" | "both" | "extended"] => {
-                nbr.send_community = true;
-                true
-            }
-            ["soft-reconfiguration", "inbound"] => {
-                nbr.soft_reconfiguration_inbound = true;
-                true
-            }
-            ["soft-reconfiguration", "inbound", "always"] => {
-                nbr.soft_reconfiguration_inbound = true;
-                nbr.soft_reconfiguration_inbound_always = true;
-                true
-            }
-            ["default-originate"] => {
-                nbr.default_originate = true;
-                true
-            }
-            ["default-originate", "route-map", rm] => {
-                nbr.default_originate = true;
-                nbr.default_originate_route_map = Some((*rm).to_string());
-                true
-            }
-            ["allowas-in"] => {
-                nbr.allowas_in = Some(3);
-                true
-            }
-            ["allowas-in", c_s] => c_s.parse::<u8>().is_ok_and(|c| {
-                nbr.allowas_in = Some(c);
-                true
-            }),
-            ["as-override"] => {
-                nbr.as_override = true;
-                true
-            }
-            ["maximum-prefix", rest @ ..] => ios_family::parse_bgp_maximum_prefix(rest)
-                .is_some_and(|mp| {
-                    nbr.maximum_prefix = Some(mp);
+        let ok = ios_family::lower_block_bgp_peer_af_common!(nbr, toks.as_slice()).unwrap_or_else(
+            || match toks.as_slice() {
+                ["route-map", name, "in"] => {
+                    nbr.import_policy = Some((*name).to_string());
                     true
-                }),
-            ["capability", "extended-nexthop"] | ["extended-nexthop"] => {
-                nbr.extended_nexthop = true;
-                true
-            }
-            ["weight", w_s] => w_s.parse::<u32>().is_ok_and(|w| {
-                nbr.weight = Some(w);
-                true
-            }),
-            _ => false,
-        };
+                }
+                ["route-map", name, "out"] => {
+                    nbr.export_policy = Some((*name).to_string());
+                    true
+                }
+                ["send-community"] | ["send-community", "standard" | "both" | "extended"] => {
+                    nbr.send_community = true;
+                    true
+                }
+                ["default-originate", "route-map", rm] => {
+                    nbr.default_originate = true;
+                    nbr.default_originate_route_map = Some((*rm).to_string());
+                    true
+                }
+                _ => false,
+            },
+        );
         if ok {
             consumed.mark(af_id);
         } else {

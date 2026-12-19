@@ -65,6 +65,22 @@ pub struct PlatformDetection {
     pub reason: &'static str,
 }
 
+const fn high(platform: Platform, reason: &'static str) -> PlatformDetection {
+    PlatformDetection {
+        platform,
+        confidence: DetectionConfidence::High,
+        reason,
+    }
+}
+
+fn any_prefix(s: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|p| s.starts_with(p))
+}
+
+fn any_contains(s: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| s.contains(n))
+}
+
 /// Result of best-fit platform detection (fast pass + optional trial-load).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BestFitDetection {
@@ -86,6 +102,42 @@ pub struct BestFitDetection {
     pub used_trial_load: bool,
 }
 
+impl BestFitDetection {
+    const fn from_score(
+        score: TrialScore,
+        confidence: DetectionConfidence,
+        reason: &'static str,
+        used_trial_load: bool,
+    ) -> Self {
+        Self {
+            platform: score.platform,
+            confidence,
+            reason,
+            residual_lines: score.residual_lines,
+            total_lines: score.total_lines,
+            residual_ratio: score.residual_ratio,
+            affecting_unknowns: score.affecting_unknowns,
+            used_trial_load,
+        }
+    }
+}
+
+#[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
+struct DetectState {
+    in_procurve_vlan: bool,
+    in_procurve_stacking: bool,
+    seen_sysname: bool,
+    seen_huawei_hint: bool,
+    seen_comware_ver: bool,
+    seen_aoscx_3tuple_intf: bool,
+    seen_aoscx_vlan_hint: bool,
+    seen_junos_system_brace: bool,
+    seen_ios_marker: bool,
+    seen_aruba_central: bool,
+    seen_timesync: bool,
+}
+
 /// Fast signature-based platform detection returning only the [`Platform`].
 #[must_use]
 pub fn detect_platform_from_text(text: &str) -> Platform {
@@ -97,19 +149,8 @@ pub fn detect_platform_from_text(text: &str) -> Platform {
 /// Inspects up to the first 120 lines of `text` so 4 KB sniff samples and
 /// multi-thousand-device repositories stay sub-second.
 #[must_use]
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub fn detect_platform_with_confidence(text: &str) -> PlatformDetection {
-    let mut in_procurve_vlan = false;
-    let mut in_procurve_stacking = false;
-    let mut seen_sysname = false;
-    let mut seen_huawei_hint = false;
-    let mut seen_comware_ver = false;
-    let mut seen_aoscx_3tuple_intf = false;
-    let mut seen_aoscx_vlan_hint = false;
-    let mut seen_junos_system_brace = false;
-    let mut seen_ios_marker = false;
-    let mut seen_aruba_central = false;
-    let mut seen_timesync = false;
+    let mut st = DetectState::default();
 
     for line in text.lines().take(120) {
         let trimmed = line.trim();
@@ -119,244 +160,204 @@ pub fn detect_platform_with_confidence(text: &str) -> PlatformDetection {
         let lower = trimmed.to_ascii_lowercase();
         let is_top_level = !line.starts_with(' ') && !line.starts_with('\t');
 
-        // 1. Explicit RANCID headers.
-        if let Some(det) = match_rancid_header(&lower) {
+        if let Some(det) = match_rancid_header(&lower)
+            .or_else(|| match_arista_eos(&lower, is_top_level))
+            .or_else(|| match_hp_procurve(&lower, is_top_level, &mut st))
+            .or_else(|| match_other_platforms(&lower, is_top_level, &mut st))
+        {
             return det;
         }
-
-        // 2. Unambiguous Arista EOS headers & exclusive top-level stanzas.
-        if let Some(det) = match_arista_eos(&lower, is_top_level) {
-            return det;
-        }
-
-        // 3. Unambiguous HP ProCurve / ArubaOS-Switch markers.
-        if let Some(det) = match_hp_procurve(
-            &lower,
-            is_top_level,
-            &mut in_procurve_vlan,
-            &mut in_procurve_stacking,
-            &mut seen_aruba_central,
-            &mut seen_timesync,
-        ) {
-            return det;
-        }
-
-        // 4. Unambiguous Cisco IOS-XR markers.
-        if lower.starts_with("!! ios xr configuration")
-            || lower.starts_with("!! building configuration...")
-            || lower.starts_with("!! last configuration change at")
-            || lower == "end-set"
-            || lower == "end-policy"
-            || (is_top_level
-                && (lower.starts_with("route-policy ") || lower.starts_with("prefix-set ")))
-        {
-            return PlatformDetection {
-                platform: Platform::CiscoXr,
-                confidence: DetectionConfidence::High,
-                reason: "cisco_xr_signature",
-            };
-        }
-
-        // 5. Unambiguous Cisco NX-OS markers.
-        if lower.starts_with("!command: show running-config")
-            || lower.starts_with("!running configuration last done at:")
-            || lower.contains("bios:version")
-            || (is_top_level
-                && (lower.starts_with("feature ")
-                    || lower.starts_with("vpc domain ")
-                    || lower.starts_with("vrf context ")))
-        {
-            return PlatformDetection {
-                platform: Platform::CiscoNxos,
-                confidence: DetectionConfidence::High,
-                reason: "cisco_nxos_signature",
-            };
-        }
-
-        // 6. Fortinet FortiOS markers.
-        if lower == "config system global"
-            || lower.starts_with("#config-version=")
-            || lower == "config firewall policy"
-            || lower == "config router static"
-        {
-            return PlatformDetection {
-                platform: Platform::FortinetFortios,
-                confidence: DetectionConfidence::High,
-                reason: "fortios_signature",
-            };
-        }
-
-        // 7. Nokia SR Linux markers.
-        if lower.starts_with("set / system ")
-            || lower.starts_with("set / interface ")
-            || lower.starts_with("set / network-instance ")
-            || lower == "enter candidate"
-        {
-            return PlatformDetection {
-                platform: Platform::NokiaSrl,
-                confidence: DetectionConfidence::High,
-                reason: "nokia_srl_signature",
-            };
-        }
-
-        // 8. VyOS vs Juniper Junos set-style markers.
-        if lower.starts_with("set interfaces ethernet eth")
-            || lower.starts_with("set system config-management ")
-            || lower.starts_with("set firewall name ")
-            || lower.starts_with("set nat source rule ")
-            || lower.contains("vyatta-config-version")
-        {
-            return PlatformDetection {
-                platform: Platform::Vyos,
-                confidence: DetectionConfidence::High,
-                reason: "vyos_signature",
-            };
-        }
-        if lower.starts_with("set system ")
-            || lower.starts_with("set interfaces ")
-            || lower.starts_with("set routing-options ")
-            || lower.starts_with("set protocols ")
-            || lower.starts_with("set security ")
-        {
-            return PlatformDetection {
-                platform: Platform::JuniperJunos,
-                confidence: DetectionConfidence::High,
-                reason: "junos_set_signature",
-            };
-        }
-        if is_top_level && lower == "system {" {
-            seen_junos_system_brace = true;
-        } else if seen_junos_system_brace && is_top_level && lower == "interfaces {" {
-            return PlatformDetection {
-                platform: Platform::JuniperJunos,
-                confidence: DetectionConfidence::High,
-                reason: "junos_curly_signature",
-            };
-        }
-
-        // 9. Aruba AOS-CX markers.
-        if lower.contains("arubaos-cx")
-            || (is_top_level
-                && (lower.starts_with("ssh server vrf ")
-                    || lower.starts_with("https-server vrf ")
-                    || lower.starts_with("led locator ")
-                    || lower == "vsx"
-                    || lower.starts_with("system interface-group ")))
-        {
-            return PlatformDetection {
-                platform: Platform::ArubaAoscx,
-                confidence: DetectionConfidence::High,
-                reason: "aruba_aoscx_signature",
-            };
-        }
-        if is_top_level && is_aoscx_3tuple_interface(&lower) {
-            seen_aoscx_3tuple_intf = true;
-        }
-        if !is_top_level && (lower.starts_with("vlan access ") || lower.starts_with("vlan trunk "))
-        {
-            seen_aoscx_vlan_hint = true;
-        }
-        if seen_aoscx_3tuple_intf && seen_aoscx_vlan_hint {
-            return PlatformDetection {
-                platform: Platform::ArubaAoscx,
-                confidence: DetectionConfidence::High,
-                reason: "aruba_aoscx_interface_vlan",
-            };
-        }
-
-        // 10. Ruckus FastIron (Brocade / Foundry ICX).
-        if is_top_level
-            && (lower.starts_with("ver 08.")
-                || lower.starts_with("ver 09.")
-                || lower.starts_with("ver 10.")
-                || lower.starts_with("stack unit ")
-                || (lower.starts_with("module ") && lower.contains(" icx"))
-                || lower.starts_with("lag \""))
-        {
-            return PlatformDetection {
-                platform: Platform::RuckusFastiron,
-                confidence: DetectionConfidence::High,
-                reason: "ruckus_fastiron_signature",
-            };
-        }
-        if !is_top_level
-            && (lower.starts_with("tagged ethe ") || lower.starts_with("untagged ethe "))
-        {
-            return PlatformDetection {
-                platform: Platform::RuckusFastiron,
-                confidence: DetectionConfidence::High,
-                reason: "ruckus_fastiron_vlan_ethe",
-            };
-        }
-
-        // 11. Huawei VRP & HP Comware 5.
-        if is_top_level && lower.starts_with("sysname ") {
-            seen_sysname = true;
-        }
-        if lower.starts_with("!software version v") || lower == "display current-configuration" {
-            return PlatformDetection {
-                platform: Platform::HuaweiVrp,
-                confidence: DetectionConfidence::High,
-                reason: "huawei_vrp_header",
-            };
-        }
-        if lower.starts_with("version 5.20") || lower.starts_with("interface bridge-aggregation") {
-            seen_comware_ver = true;
-        }
-        if lower.starts_with("undo ")
-            || lower.starts_with("interface gigabitethernet0/0/")
-            || lower.starts_with("interface eth-trunk")
-        {
-            seen_huawei_hint = true;
-        }
-
-        // 12. Classic Cisco IOS / IOS-XE secondary markers.
-        if is_top_level
-            && (lower.starts_with("service timestamps debug datetime")
-                || lower == "boot-start-marker"
-                || lower.starts_with("version 12.")
-                || lower.starts_with("version 15.")
-                || lower.starts_with("version 16.")
-                || lower.starts_with("version 17."))
-        {
-            seen_ios_marker = true;
-        }
     }
 
-    if seen_sysname && seen_comware_ver {
-        return PlatformDetection {
-            platform: Platform::HpComware5,
-            confidence: DetectionConfidence::High,
-            reason: "hp_comware5_signature",
-        };
+    if st.seen_sysname && st.seen_comware_ver {
+        return high(Platform::HpComware5, "hp_comware5_signature");
     }
-    if seen_sysname && seen_huawei_hint {
-        return PlatformDetection {
-            platform: Platform::HuaweiVrp,
-            confidence: DetectionConfidence::High,
-            reason: "huawei_vrp_signature",
-        };
+    if st.seen_sysname && st.seen_huawei_hint {
+        return high(Platform::HuaweiVrp, "huawei_vrp_signature");
     }
-    if seen_aoscx_3tuple_intf {
-        return PlatformDetection {
-            platform: Platform::ArubaAoscx,
-            confidence: DetectionConfidence::Medium,
-            reason: "aruba_aoscx_3tuple_interface",
-        };
-    }
-    if seen_ios_marker {
-        return PlatformDetection {
-            platform: Platform::CiscoIos,
-            confidence: DetectionConfidence::Medium,
-            reason: "cisco_ios_signature",
-        };
-    }
-
+    let (platform, confidence, reason) = if st.seen_aoscx_3tuple_intf {
+        (
+            Platform::ArubaAoscx,
+            DetectionConfidence::Medium,
+            "aruba_aoscx_3tuple_interface",
+        )
+    } else if st.seen_ios_marker {
+        (
+            Platform::CiscoIos,
+            DetectionConfidence::Medium,
+            "cisco_ios_signature",
+        )
+    } else {
+        (
+            Platform::CiscoIos,
+            DetectionConfidence::Low,
+            "default_fallback",
+        )
+    };
     PlatformDetection {
-        platform: Platform::CiscoIos,
-        confidence: DetectionConfidence::Low,
-        reason: "default_fallback",
+        platform,
+        confidence,
+        reason,
     }
+}
+
+#[allow(clippy::too_many_lines)]
+fn match_other_platforms(
+    lower: &str,
+    is_top_level: bool,
+    st: &mut DetectState,
+) -> Option<PlatformDetection> {
+    // 4-8a: Stateless immediate-return signatures in strict priority order.
+    let stateless: &[(Platform, &'static str, bool)] = &[
+        (
+            Platform::CiscoXr,
+            "cisco_xr_signature",
+            any_prefix(
+                lower,
+                &[
+                    "!! ios xr configuration",
+                    "!! building configuration...",
+                    "!! last configuration change at",
+                ],
+            ) || matches!(lower, "end-set" | "end-policy")
+                || (is_top_level && any_prefix(lower, &["route-policy ", "prefix-set "])),
+        ),
+        (
+            Platform::CiscoNxos,
+            "cisco_nxos_signature",
+            any_prefix(
+                lower,
+                &[
+                    "!command: show running-config",
+                    "!running configuration last done at:",
+                ],
+            ) || lower.contains("bios:version")
+                || (is_top_level
+                    && any_prefix(lower, &["feature ", "vpc domain ", "vrf context "])),
+        ),
+        (
+            Platform::FortinetFortios,
+            "fortios_signature",
+            lower.starts_with("#config-version=")
+                || matches!(
+                    lower,
+                    "config system global" | "config firewall policy" | "config router static"
+                ),
+        ),
+        (
+            Platform::NokiaSrl,
+            "nokia_srl_signature",
+            any_prefix(
+                lower,
+                &[
+                    "set / system ",
+                    "set / interface ",
+                    "set / network-instance ",
+                ],
+            ) || lower == "enter candidate",
+        ),
+        (
+            Platform::Vyos,
+            "vyos_signature",
+            any_prefix(
+                lower,
+                &[
+                    "set interfaces ethernet eth",
+                    "set system config-management ",
+                    "set firewall name ",
+                    "set nat source rule ",
+                ],
+            ) || lower.contains("vyatta-config-version"),
+        ),
+        (
+            Platform::JuniperJunos,
+            "junos_set_signature",
+            any_prefix(
+                lower,
+                &[
+                    "set system ",
+                    "set interfaces ",
+                    "set routing-options ",
+                    "set protocols ",
+                    "set security ",
+                ],
+            ),
+        ),
+    ];
+    if let Some(&(platform, reason, _)) = stateless.iter().find(|&&(_, _, matched)| matched) {
+        return Some(high(platform, reason));
+    }
+
+    if is_top_level && lower == "system {" {
+        st.seen_junos_system_brace = true;
+    } else if st.seen_junos_system_brace && is_top_level && lower == "interfaces {" {
+        return Some(high(Platform::JuniperJunos, "junos_curly_signature"));
+    }
+
+    // 9. Aruba AOS-CX.
+    if lower.contains("arubaos-cx")
+        || (is_top_level
+            && (lower == "vsx"
+                || any_prefix(
+                    lower,
+                    &[
+                        "ssh server vrf ",
+                        "https-server vrf ",
+                        "led locator ",
+                        "system interface-group ",
+                    ],
+                )))
+    {
+        return Some(high(Platform::ArubaAoscx, "aruba_aoscx_signature"));
+    }
+    st.seen_aoscx_3tuple_intf |= is_top_level && is_aoscx_3tuple_interface(lower);
+    st.seen_aoscx_vlan_hint |= !is_top_level && any_prefix(lower, &["vlan access ", "vlan trunk "]);
+    if st.seen_aoscx_3tuple_intf && st.seen_aoscx_vlan_hint {
+        return Some(high(Platform::ArubaAoscx, "aruba_aoscx_interface_vlan"));
+    }
+
+    // 10. Ruckus FastIron (Brocade / Foundry ICX).
+    if is_top_level
+        && (any_prefix(
+            lower,
+            &["ver 08.", "ver 09.", "ver 10.", "stack unit ", "lag \""],
+        ) || (lower.starts_with("module ") && lower.contains(" icx")))
+    {
+        return Some(high(Platform::RuckusFastiron, "ruckus_fastiron_signature"));
+    }
+    if !is_top_level && any_prefix(lower, &["tagged ethe ", "untagged ethe "]) {
+        return Some(high(Platform::RuckusFastiron, "ruckus_fastiron_vlan_ethe"));
+    }
+
+    // 11. Huawei VRP & HP Comware 5.
+    st.seen_sysname |= is_top_level && lower.starts_with("sysname ");
+    if lower.starts_with("!software version v") || lower == "display current-configuration" {
+        return Some(high(Platform::HuaweiVrp, "huawei_vrp_header"));
+    }
+    st.seen_comware_ver |= any_prefix(lower, &["version 5.20", "interface bridge-aggregation"]);
+    st.seen_huawei_hint |= any_prefix(
+        lower,
+        &[
+            "undo ",
+            "interface gigabitethernet0/0/",
+            "interface eth-trunk",
+        ],
+    );
+
+    // 12. Classic Cisco IOS / IOS-XE secondary markers.
+    st.seen_ios_marker |= is_top_level
+        && (lower == "boot-start-marker"
+            || any_prefix(
+                lower,
+                &[
+                    "service timestamps debug datetime",
+                    "version 12.",
+                    "version 15.",
+                    "version 16.",
+                    "version 17.",
+                ],
+            ));
+    None
 }
 
 fn match_rancid_header(lower: &str) -> Option<PlatformDetection> {
@@ -376,133 +377,84 @@ fn match_rancid_header(lower: &str) -> Option<PlatformDetection> {
     if !lower.contains("rancid-content-type:") {
         return None;
     }
-    for &(needle, platform) in RANCID_MAP {
-        if lower.contains(needle) {
-            return Some(PlatformDetection {
-                platform,
-                confidence: DetectionConfidence::High,
-                reason: "rancid_header",
-            });
-        }
-    }
-    None
+    RANCID_MAP
+        .iter()
+        .find(|&&(needle, _)| lower.contains(needle))
+        .map(|&(_, platform)| high(platform, "rancid_header"))
 }
 
 fn match_arista_eos(lower: &str, is_top_level: bool) -> Option<PlatformDetection> {
-    if lower.starts_with("! command: show running-config") {
-        return Some(PlatformDetection {
-            platform: Platform::AristaEos,
-            confidence: DetectionConfidence::High,
-            reason: "arista_eos_command_header",
-        });
-    }
-    if lower.starts_with("! device:")
-        && (lower.contains("eos-")
-            || lower.contains("dcs-")
-            || lower.contains("ccs-")
-            || lower.contains("veos"))
+    let reason = if lower.starts_with("! command: show running-config") {
+        "arista_eos_command_header"
+    } else if lower.starts_with("! device:")
+        && any_contains(lower, &["eos-", "dcs-", "ccs-", "veos"])
     {
-        return Some(PlatformDetection {
-            platform: Platform::AristaEos,
-            confidence: DetectionConfidence::High,
-            reason: "arista_eos_device_header",
-        });
-    }
-    if lower.contains("boot system flash:/eos-") || lower.contains("boot system flash:eos-") {
-        return Some(PlatformDetection {
-            platform: Platform::AristaEos,
-            confidence: DetectionConfidence::High,
-            reason: "arista_eos_boot_image",
-        });
-    }
-    if is_top_level
-        && (lower.starts_with("transceiver qsfp")
-            || lower.starts_with("daemon terminattr")
-            || lower == "mlag configuration"
-            || lower == "service routing protocols model multi-agent"
-            || lower == "management api http-commands"
-            || lower.starts_with("vlan internal order ascending range "))
+        "arista_eos_device_header"
+    } else if any_contains(
+        lower,
+        &["boot system flash:/eos-", "boot system flash:eos-"],
+    ) {
+        "arista_eos_boot_image"
+    } else if is_top_level
+        && (any_prefix(
+            lower,
+            &[
+                "transceiver qsfp",
+                "daemon terminattr",
+                "vlan internal order ascending range ",
+            ],
+        ) || matches!(
+            lower,
+            "mlag configuration"
+                | "service routing protocols model multi-agent"
+                | "management api http-commands"
+        ))
     {
-        return Some(PlatformDetection {
-            platform: Platform::AristaEos,
-            confidence: DetectionConfidence::High,
-            reason: "arista_eos_stanza",
-        });
-    }
-    None
+        "arista_eos_stanza"
+    } else {
+        return None;
+    };
+    Some(high(Platform::AristaEos, reason))
 }
 
 fn match_hp_procurve(
     lower: &str,
     is_top_level: bool,
-    in_procurve_vlan: &mut bool,
-    in_procurve_stacking: &mut bool,
-    seen_aruba_central: &mut bool,
-    seen_timesync: &mut bool,
+    st: &mut DetectState,
 ) -> Option<PlatformDetection> {
     if lower.starts_with(';')
-        && (lower.contains("configuration editor")
-            || lower.contains("created on release #")
+        && (any_contains(lower, &["configuration editor", "created on release #"])
             || lower.starts_with("; hpstack_"))
     {
-        return Some(PlatformDetection {
-            platform: Platform::HpProcurve,
-            confidence: DetectionConfidence::High,
-            reason: "hp_procurve_header",
-        });
+        return Some(high(Platform::HpProcurve, "hp_procurve_header"));
     }
 
     if is_top_level {
         if lower.starts_with("trunk ") && lower.contains(" trk") {
-            return Some(PlatformDetection {
-                platform: Platform::HpProcurve,
-                confidence: DetectionConfidence::High,
-                reason: "hp_procurve_trunk_trk",
-            });
+            return Some(high(Platform::HpProcurve, "hp_procurve_trunk_trk"));
         }
         if lower.starts_with("module ") && lower.contains(" type j") {
-            return Some(PlatformDetection {
-                platform: Platform::HpProcurve,
-                confidence: DetectionConfidence::High,
-                reason: "hp_procurve_module_type",
-            });
+            return Some(high(Platform::HpProcurve, "hp_procurve_module_type"));
         }
-        if lower == "aruba-central disable" || lower == "aruba-central enable" {
-            *seen_aruba_central = true;
+        st.seen_aruba_central |= matches!(lower, "aruba-central disable" | "aruba-central enable");
+        st.seen_timesync |= matches!(lower, "timesync ntp" | "timesync sntp");
+        if st.seen_aruba_central && st.seen_timesync {
+            return Some(high(
+                Platform::HpProcurve,
+                "hp_procurve_aruba_central_timesync",
+            ));
         }
-        if lower == "timesync ntp" || lower == "timesync sntp" {
-            *seen_timesync = true;
-        }
-        if *seen_aruba_central && *seen_timesync {
-            return Some(PlatformDetection {
-                platform: Platform::HpProcurve,
-                confidence: DetectionConfidence::High,
-                reason: "hp_procurve_aruba_central_timesync",
-            });
-        }
-        *in_procurve_stacking = lower == "stacking";
-        *in_procurve_vlan = lower
+        st.in_procurve_stacking = lower == "stacking";
+        st.in_procurve_vlan = lower
             .strip_prefix("vlan ")
             .and_then(|rest| rest.trim().parse::<u16>().ok())
             .is_some_and(|vid| (1..=4094).contains(&vid));
     } else {
-        if *in_procurve_stacking && lower.starts_with("member ") && lower.contains(" type \"") {
-            return Some(PlatformDetection {
-                platform: Platform::HpProcurve,
-                confidence: DetectionConfidence::High,
-                reason: "hp_procurve_stacking_member",
-            });
+        if st.in_procurve_stacking && lower.starts_with("member ") && lower.contains(" type \"") {
+            return Some(high(Platform::HpProcurve, "hp_procurve_stacking_member"));
         }
-        if *in_procurve_vlan
-            && (lower.starts_with("untagged ")
-                || lower.starts_with("no untagged ")
-                || lower.starts_with("tagged "))
-        {
-            return Some(PlatformDetection {
-                platform: Platform::HpProcurve,
-                confidence: DetectionConfidence::High,
-                reason: "hp_procurve_vlan_membership",
-            });
+        if st.in_procurve_vlan && any_prefix(lower, &["untagged ", "no untagged ", "tagged "]) {
+            return Some(high(Platform::HpProcurve, "hp_procurve_vlan_membership"));
         }
     }
     None
@@ -518,12 +470,9 @@ fn is_aoscx_3tuple_interface(lower: &str) -> bool {
     else {
         return false;
     };
-    !a.is_empty()
-        && !b.is_empty()
-        && !c.is_empty()
-        && a.chars().all(|ch| ch.is_ascii_digit())
-        && b.chars().all(|ch| ch.is_ascii_digit())
-        && c.chars().all(|ch| ch.is_ascii_digit())
+    [a, b, c]
+        .into_iter()
+        .all(|p| !p.is_empty() && p.bytes().all(|ch| ch.is_ascii_digit()))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -635,24 +584,12 @@ pub fn detect_platform_best_fit(text: &str, hint: Option<Platform>) -> BestFitDe
     };
 
     if !needs_trial && let Some(score) = initial_score {
-        return BestFitDetection {
-            platform: score.platform,
-            confidence: if hint.is_some() {
-                DetectionConfidence::High
-            } else {
-                fast.confidence
-            },
-            reason: if hint.is_some() {
-                "hint_verified"
-            } else {
-                fast.reason
-            },
-            residual_lines: score.residual_lines,
-            total_lines: score.total_lines,
-            residual_ratio: score.residual_ratio,
-            affecting_unknowns: score.affecting_unknowns,
-            used_trial_load: false,
+        let (confidence, reason) = if hint.is_some() {
+            (DetectionConfidence::High, "hint_verified")
+        } else {
+            (fast.confidence, fast.reason)
         };
+        return BestFitDetection::from_score(score, confidence, reason, false);
     }
 
     let mut best = initial_score;
@@ -669,42 +606,33 @@ pub fn detect_platform_best_fit(text: &str, hint: Option<Platform>) -> BestFitDe
         }
     }
 
-    match best {
-        Some(winner) => {
-            let switched = winner.platform != initial_platform;
-            let confidence = if switched || winner.residual_ratio <= HIGH_RESIDUAL_RATIO_THRESHOLD {
-                DetectionConfidence::High
-            } else {
-                fast.confidence
-            };
-            let reason = if switched {
-                "best_fit_trial_load"
-            } else if hint.is_some() {
-                "hint_verified"
-            } else {
-                fast.reason
-            };
-            BestFitDetection {
-                platform: winner.platform,
-                confidence,
-                reason,
-                residual_lines: winner.residual_lines,
-                total_lines: winner.total_lines,
-                residual_ratio: winner.residual_ratio,
-                affecting_unknowns: winner.affecting_unknowns,
-                used_trial_load: true,
-            }
-        }
-        None => BestFitDetection {
+    if let Some(winner) = best {
+        let switched = winner.platform != initial_platform;
+        let confidence = if switched || winner.residual_ratio <= HIGH_RESIDUAL_RATIO_THRESHOLD {
+            DetectionConfidence::High
+        } else {
+            fast.confidence
+        };
+        let reason = if switched {
+            "best_fit_trial_load"
+        } else if hint.is_some() {
+            "hint_verified"
+        } else {
+            fast.reason
+        };
+        BestFitDetection::from_score(winner, confidence, reason, true)
+    } else {
+        let total_lines = count_effective_lines(text);
+        BestFitDetection {
             platform: initial_platform,
             confidence: DetectionConfidence::Low,
             reason: "trial_load_parse_failed",
-            residual_lines: count_effective_lines(text),
-            total_lines: count_effective_lines(text),
+            residual_lines: total_lines,
+            total_lines,
             residual_ratio: 1.0,
             affecting_unknowns: 0,
             used_trial_load: true,
-        },
+        }
     }
 }
 
