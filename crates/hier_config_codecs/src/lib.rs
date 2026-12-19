@@ -562,4 +562,110 @@ router bgp 65000
             r2.neutral.routing.bgp_processes
         );
     }
+
+    #[test]
+    fn milestone_c_mp_bgp_ipv6_af_peer_symmetry_roundtrip() {
+        let cases: &[(Platform, &str)] = &[
+            (
+                Platform::CiscoIos,
+                "\
+hostname ios-v6
+router bgp 65001
+ neighbor 2001:db8::1 remote-as 65002
+ address-family ipv6 unicast
+  neighbor 2001:db8::1 activate
+  neighbor 2001:db8::1 allowas-in 2
+  neighbor 2001:db8::1 as-override
+  neighbor 2001:db8::1 maximum-prefix 5000 warning-only
+ exit-address-family
+",
+            ),
+            (
+                Platform::AristaEos,
+                "\
+hostname eos-v6
+router bgp 65001
+ neighbor 2001:db8::1 remote-as 65002
+ address-family ipv6
+  neighbor 2001:db8::1 activate
+  neighbor 2001:db8::1 allowas-in 2
+  neighbor 2001:db8::1 as-override
+  neighbor 2001:db8::1 maximum-prefix 5000 warning-only
+",
+            ),
+            (
+                Platform::CiscoNxos,
+                "\
+hostname nxos-v6
+router bgp 65001
+ neighbor 2001:db8::1
+  remote-as 65002
+  address-family ipv6 unicast
+   allowas-in 2
+   as-override
+   maximum-prefix 5000 warning-only
+",
+            ),
+            (
+                Platform::CiscoXr,
+                "\
+hostname xr-v6
+router bgp 65001
+ neighbor 2001:db8::1
+  remote-as 65002
+  address-family ipv6 unicast
+   allowas-in 2
+   as-override
+   maximum-prefix 5000 warning-only
+",
+            ),
+            (
+                Platform::JuniperJunos,
+                "\
+set system host-name junos-v6
+set routing-options autonomous-system 65001
+set protocols bgp group v6-ebgp type external
+set protocols bgp group v6-ebgp family inet6 unicast
+set protocols bgp group v6-ebgp neighbor 2001:db8::1 peer-as 65002
+set protocols bgp group v6-ebgp neighbor 2001:db8::1 loops 3
+set protocols bgp group v6-ebgp neighbor 2001:db8::1 as-override
+set protocols bgp group v6-ebgp neighbor 2001:db8::1 family inet6 unicast prefix-limit maximum 5000
+",
+            ),
+        ];
+
+        for &(platform, text) in cases {
+            let tree = Tree::from_str(platform, text).expect("parse");
+            let dev = lower_tree(&tree).expect("lower");
+            assert!(
+                dev.residual.is_empty(),
+                "{platform:?} should have zero ResidualConfig, got: {:?}",
+                dev.residual.tree.lines(dev.residual.tree.root, false)
+            );
+
+            let bgp = &dev.neutral.routing.bgp_processes[0];
+            let v6_ip: std::net::Ipv6Addr = "2001:db8::1".parse().expect("v6");
+            let af = if let Some(v6_nbr) = bgp.ipv6_unicast.as_ref().and_then(|u| u.neighbor(v6_ip))
+            {
+                v6_nbr.af_settings()
+            } else {
+                bgp.neighbors[&std::net::IpAddr::V6(v6_ip)].af_settings()
+            };
+            assert_eq!(af.allowas_in, Some(2), "{platform:?} allowas_in");
+            assert!(af.as_override, "{platform:?} as_override");
+            assert_eq!(
+                af.maximum_prefix.map(|m| m.limit),
+                Some(5000),
+                "{platform:?} maximum_prefix limit"
+            );
+
+            let rendered = render_tree(&dev, platform, RenderMode::Strict).expect("render");
+            let re = lower_tree(&rendered.tree).expect("re-lower");
+            assert_eq!(re.neutral, dev.neutral, "{platform:?} lower(emit(m)) == m");
+            assert!(
+                re.residual.is_empty(),
+                "{platform:?} re-lower zero residual"
+            );
+        }
+    }
 }

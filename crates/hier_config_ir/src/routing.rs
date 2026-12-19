@@ -549,6 +549,78 @@ pub struct BgpConditionalInjection {
     pub copy_attributes: bool,
 }
 
+/// Unified per-address-family BGP peer attributes shared across [`BgpNeighbor`],
+/// [`BgpPeerGroup`], and [`crate::BgpIpv6Neighbor`].
+///
+/// Projected via `.af_settings()` so codec and dataplane helpers operate on a single
+/// canonical structure without `#[serde(flatten)]` (preserving `#[serde(deny_unknown_fields)]`
+/// and flat JSON wire compatibility).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BgpAfPeerSettings {
+    /// Optional inbound route-policy / route-map name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_policy_in: Option<String>,
+    /// Optional outbound route-policy / route-map name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_policy_out: Option<String>,
+    /// Optional ordered inbound policy chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub import_policy_chain: Vec<String>,
+    /// Optional ordered outbound policy chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub export_policy_chain: Vec<String>,
+    /// Optional inbound distribute-list ACL/prefix-list name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribute_list_in: Option<String>,
+    /// Optional outbound distribute-list ACL/prefix-list name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribute_list_out: Option<String>,
+    /// Optional inbound AS-path filter-list name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_list_in: Option<String>,
+    /// Optional outbound AS-path filter-list name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_list_out: Option<String>,
+    /// Whether `next-hop-self` is enabled for advertisements.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub next_hop_self: bool,
+    /// Whether this peer / group is a route-reflector client.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub route_reflector_client: bool,
+    /// Whether standard BGP communities are sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_community: bool,
+    /// Whether extended BGP communities are sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_extended_community: bool,
+    /// Whether `soft-reconfiguration inbound` is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub soft_reconfiguration_inbound: bool,
+    /// Whether `default-originate` is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_originate: bool,
+    /// Optional route-map conditioning `default-originate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_originate_route_map: Option<String>,
+    /// Optional `allowas-in <count>` loop-detection threshold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowas_in: Option<u8>,
+    /// Whether `as-override` replaces peer ASN occurrences in exported AS-PATH with `local_as`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_override: bool,
+    /// Optional per-peer received-prefix limit (`maximum-prefix` / Junos `prefix-limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_prefix: Option<BgpMaximumPrefix>,
+    /// Whether RFC 7911 BGP Add-Path send capability is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub add_path_send: bool,
+    /// Whether RFC 7911 BGP Add-Path receive capability is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub add_path_receive: bool,
+}
+
 macro_rules! define_bgp_peer_struct {
     (
         $(#[$meta:meta])*
@@ -653,6 +725,9 @@ macro_rules! define_bgp_peer_struct {
             /// Optional `allowas-in <count>` loop-detection threshold.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             pub allowas_in: Option<u8>,
+            /// Whether `as-override` replaces peer ASN occurrences in exported AS-PATH with `local_as`.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub as_override: bool,
             /// Whether `remove-private-as` is enabled on eBGP export.
             #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             pub remove_private_as: bool,
@@ -722,6 +797,7 @@ macro_rules! define_bgp_peer_struct {
                     local_as_no_prepend: false,
                     local_as_replace_as: false,
                     allowas_in: None,
+                    as_override: false,
                     remove_private_as: false,
                     remove_private_as_all: false,
                     remove_private_as_replace_as: false,
@@ -733,6 +809,33 @@ macro_rules! define_bgp_peer_struct {
                     advertise_peer_as: false,
                     conditional_advertisements: Vec::new(),
                     enabled: true,
+                }
+            }
+
+            /// Projects this peer's address-family attributes into a unified [`BgpAfPeerSettings`].
+            #[must_use]
+            pub fn af_settings(&self) -> BgpAfPeerSettings {
+                BgpAfPeerSettings {
+                    route_policy_in: self.import_policy.clone(),
+                    route_policy_out: self.export_policy.clone(),
+                    import_policy_chain: self.import_policy_chain.clone(),
+                    export_policy_chain: self.export_policy_chain.clone(),
+                    distribute_list_in: self.distribute_list_in.clone(),
+                    distribute_list_out: self.distribute_list_out.clone(),
+                    filter_list_in: self.filter_list_in.clone(),
+                    filter_list_out: self.filter_list_out.clone(),
+                    next_hop_self: self.next_hop_self,
+                    route_reflector_client: self.route_reflector_client,
+                    send_community: self.send_community,
+                    send_extended_community: self.send_extended_community,
+                    soft_reconfiguration_inbound: self.soft_reconfiguration_inbound,
+                    default_originate: self.default_originate,
+                    default_originate_route_map: self.default_originate_route_map.clone(),
+                    allowas_in: self.allowas_in,
+                    as_override: self.as_override,
+                    maximum_prefix: self.maximum_prefix,
+                    add_path_send: self.add_path_send,
+                    add_path_receive: self.add_path_receive,
                 }
             }
         }
@@ -925,6 +1028,7 @@ impl BgpNeighbor {
             default_originate,
             add_path_send,
             add_path_receive,
+            as_override,
             remove_private_as,
             remove_private_as_all,
             remove_private_as_replace_as,

@@ -2820,6 +2820,7 @@ impl BgpPrecomputedContext {
                         let no_as_rewrites = !n.remove_private_as
                             && !n.remove_private_as_all
                             && !n.remove_private_as_replace_as
+                            && !n.as_override
                             && n.local_as.is_none();
                         let no_extra_features = !n.extended_nexthop
                             && !n.suppress_peer_as_on_export
@@ -5931,6 +5932,22 @@ impl BgpSessionEval<'_> {
                 } else {
                     as_path
                 };
+                let overridden_base: Vec<u32>;
+                let base: &[u32] = if self.peer_nbr.as_override {
+                    overridden_base = base
+                        .iter()
+                        .map(|&asn| {
+                            if asn == self.local_as_seen {
+                                self.peer_as_seen
+                            } else {
+                                asn
+                            }
+                        })
+                        .collect();
+                    &overridden_base
+                } else {
+                    base
+                };
                 // Issue #10482: evaluate eBGP peer-AS export suppression against post-remove-private AS_PATH.
                 if self.peer_nbr.suppress_peer_as_on_export
                     && !self.peer_nbr.advertise_peer_as
@@ -6636,7 +6653,8 @@ impl BgpSessionEval<'_> {
         if has_import_policy {
             let no_private_strip = !self.peer_nbr.remove_private_as
                 && !self.peer_nbr.remove_private_as_all
-                && !self.peer_nbr.remove_private_as_replace_as;
+                && !self.peer_nbr.remove_private_as_replace_as
+                && !self.peer_nbr.as_override;
             if is_ebgp
                 && !is_intra_confed
                 && no_private_strip

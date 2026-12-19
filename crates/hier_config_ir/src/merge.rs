@@ -489,6 +489,7 @@ fn merge_bgp_peer_group(
         local_as_no_prepend: base.local_as_no_prepend || overlay.local_as_no_prepend,
         local_as_replace_as: base.local_as_replace_as || overlay.local_as_replace_as,
         allowas_in: overlay.allowas_in.or(base.allowas_in),
+        as_override: base.as_override || overlay.as_override,
         remove_private_as: base.remove_private_as || overlay.remove_private_as,
         remove_private_as_all: base.remove_private_as_all || overlay.remove_private_as_all,
         remove_private_as_replace_as: base.remove_private_as_replace_as
@@ -581,6 +582,7 @@ fn merge_bgp_neighbor(
         local_as_no_prepend: base.local_as_no_prepend || overlay.local_as_no_prepend,
         local_as_replace_as: base.local_as_replace_as || overlay.local_as_replace_as,
         allowas_in: overlay.allowas_in.or(base.allowas_in),
+        as_override: base.as_override || overlay.as_override,
         remove_private_as: base.remove_private_as || overlay.remove_private_as,
         remove_private_as_all: base.remove_private_as_all || overlay.remove_private_as_all,
         remove_private_as_replace_as: base.remove_private_as_replace_as
@@ -683,8 +685,11 @@ fn merge_bgp_ipv6_neighbor(
             .clone()
             .or_else(|| base.default_originate_route_map.clone()),
         allowas_in: overlay.allowas_in.or(base.allowas_in),
+        as_override: base.as_override || overlay.as_override,
         weight: overlay.weight.or(base.weight),
         maximum_prefix: overlay.maximum_prefix.or(base.maximum_prefix),
+        add_path_send: base.add_path_send || overlay.add_path_send,
+        add_path_receive: base.add_path_receive || overlay.add_path_receive,
         remove_private_as: base.remove_private_as || overlay.remove_private_as,
     }
 }

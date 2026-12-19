@@ -1847,6 +1847,10 @@ fn lower_nxos_bgp_neighbor_af(
                 nbr.allowas_in = Some(c);
                 true
             }),
+            ["as-override"] => {
+                nbr.as_override = true;
+                true
+            }
             ["maximum-prefix", rest @ ..] => ios_family::parse_bgp_maximum_prefix(rest)
                 .is_some_and(|mp| {
                     nbr.maximum_prefix = Some(mp);
@@ -2037,6 +2041,7 @@ fn emit_nxos_bgp_neighbor_af(
         e.line(af_id, &line)?;
     }
     e.opt(af_id, nbr.allowas_in, "allowas-in")?;
+    e.flag(af_id, nbr.as_override, "as-override")?;
     if let Some(mp) = nbr.maximum_prefix {
         e.line(af_id, &ios_family::format_bgp_maximum_prefix(mp))?;
     }

@@ -643,6 +643,7 @@ struct JunosBgpGroup {
     local_as: Option<u32>,
     loops: Option<u8>,
     remove_private_as: bool,
+    as_override: bool,
     advertise_peer_as: bool,
     add_path_send: bool,
     add_path_receive: bool,
@@ -4298,7 +4299,7 @@ macro_rules! lower_bgp_common_tail {
             }
             [
                 "family",
-                "inet",
+                "inet" | "inet6",
                 "unicast",
                 "prefix-limit",
                 "maximum",
@@ -4318,7 +4319,7 @@ macro_rules! lower_bgp_common_tail {
             ),
             [
                 "family",
-                "inet",
+                "inet" | "inet6",
                 "unicast",
                 "prefix-limit",
                 "teardown",
@@ -4338,7 +4339,7 @@ macro_rules! lower_bgp_common_tail {
             ),
             [
                 "family",
-                "inet",
+                "inet" | "inet6",
                 "unicast",
                 "prefix-limit",
                 "teardown",
@@ -4362,7 +4363,7 @@ macro_rules! lower_bgp_common_tail {
             ),
             [
                 "family",
-                "inet",
+                "inet" | "inet6",
                 "unicast",
                 "prefix-limit",
                 "teardown",
@@ -4381,6 +4382,10 @@ macro_rules! lower_bgp_common_tail {
                         true
                     }),
             ),
+            ["as-override"] => {
+                $target.as_override = true;
+                Some(true)
+            }
             ["remove-private"] => {
                 $target.remove_private_as = true;
                 Some(true)
@@ -4950,14 +4955,13 @@ fn merge_bgp_groups(
         let inet6 = group.family_inet6_unicast;
         for (peer_ip, mut nbr) in std::mem::take(&mut group.neighbors) {
             apply_junos_group_defaults(&mut nbr, &group, &group_name);
-            if inet6 && peer_ip.is_ipv6() {
-                crate::ipv6_routing_codecs::activate_junos_bgp_ipv6_neighbor(
-                    bgp,
-                    peer_ip,
-                    nbr.import_policy.clone(),
-                    nbr.export_policy.clone(),
-                    nbr.next_hop_self,
-                );
+            if inet6 && let Some(v6_nbr) = hier_config_ir::BgpIpv6Neighbor::from_bgp_neighbor(&nbr)
+            {
+                let v6_cfg = bgp
+                    .ipv6_unicast
+                    .get_or_insert_with(hier_config_ir::BgpIpv6UnicastConfig::default);
+                let v6_ip = v6_nbr.peer_ip;
+                *v6_cfg.ensure_neighbor_mut(v6_ip) = v6_nbr;
             }
             bgp.neighbors.insert(peer_ip, nbr);
         }
@@ -4998,6 +5002,7 @@ fn apply_junos_group_defaults(nbr: &mut BgpNeighbor, group: &JunosBgpGroup, grou
     nbr.extended_nexthop |= group.extended_nexthop;
     nbr.maximum_prefix = nbr.maximum_prefix.or(group.maximum_prefix);
     nbr.remove_private_as |= group.remove_private_as;
+    nbr.as_override |= group.as_override;
     nbr.advertise_peer_as |= group.advertise_peer_as;
     nbr.suppress_peer_as_on_export = !nbr.advertise_peer_as;
     nbr.add_path_send |= group.add_path_send;
@@ -5390,29 +5395,35 @@ fn emit_junos_bgp_neighbor(
         &[
             (nbr.extended_nexthop, "family inet unicast extended-nexthop"),
             (nbr.remove_private_as, "remove-private"),
+            (nbr.as_override, "as-override"),
             (nbr.advertise_peer_as, "advertise-peer-as"),
         ],
     )?;
     if let Some(mp) = nbr.maximum_prefix {
+        let fam = if nbr.peer_ip.is_ipv6() {
+            "inet6"
+        } else {
+            "inet"
+        };
         jf!(
             j,
-            "{base} family inet unicast prefix-limit maximum {}",
+            "{base} family {fam} unicast prefix-limit maximum {}",
             mp.limit
         )?;
         match (mp.threshold_pct, mp.restart_minutes) {
             (Some(pct), Some(mins)) => {
                 jf!(
                     j,
-                    "{base} family inet unicast prefix-limit teardown {pct} idle-timeout {mins}"
+                    "{base} family {fam} unicast prefix-limit teardown {pct} idle-timeout {mins}"
                 )?;
             }
             (Some(pct), None) => {
-                jf!(j, "{base} family inet unicast prefix-limit teardown {pct}")?;
+                jf!(j, "{base} family {fam} unicast prefix-limit teardown {pct}")?;
             }
             (None, Some(mins)) => {
                 jf!(
                     j,
-                    "{base} family inet unicast prefix-limit teardown idle-timeout {mins}"
+                    "{base} family {fam} unicast prefix-limit teardown idle-timeout {mins}"
                 )?;
             }
             (None, None) => {}
