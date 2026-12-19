@@ -1364,8 +1364,8 @@ fn lower_cisco_branch_stanza(
     tokens: &[&str],
     ctx: &mut LowerCtx<'_>,
 ) -> bool {
-    // 1. `line vty|con|console|aux <range>`
-    if tokens.len() >= 3 && ieq(tokens[0], "line") {
+    // 1. `line vty|con|console|aux [<range>]`
+    if tokens.len() >= 2 && ieq(tokens[0], "line") {
         let is_vty = ieq(tokens[1], "vty") || ieq(tokens[1], "aux");
         let is_con = ieq(tokens[1], "con") || ieq(tokens[1], "console");
         if is_vty || is_con {
@@ -1387,13 +1387,16 @@ fn lower_cisco_branch_stanza(
                     && let Ok(sb) = ctoks[1].parse()
                 {
                     cfg.stopbits = Some(sb);
-                } else if ctoks.len() >= 3 && ieq(ctoks[0], "access-class") {
+                } else if ctoks.len() >= 3 && ieq(ctoks[0], "access-class") && ieq(ctoks[2], "in") {
                     cfg.acl_in_v4 = Some(ctoks[1].to_string());
                     if has_ci(ctoks, "vrf-also") {
                         cfg.vrf = Some("vrf-also".to_string());
                     }
                     ctx.record_ref(StructureKind::Ipv4Acl, ctoks[1], "line access-class", ctext);
-                } else if ctoks.len() >= 4 && ci(ctoks, &["ipv6", "access-class"]) {
+                } else if ctoks.len() >= 4
+                    && ci(ctoks, &["ipv6", "access-class"])
+                    && ieq(ctoks[3], "in")
+                {
                     cfg.acl_in_v6 = Some(ctoks[2].to_string());
                 } else if ctoks.len() >= 3 && ci(ctoks, &["login", "authentication"]) {
                     cfg.login_authentication = Some(ctoks[2].to_string());
@@ -2360,10 +2363,10 @@ fn emit_cisco_style_management(
         em.r("web-management ssl")?;
     }
     for l in &acc.vty_lines {
-        emit_cisco_line(em, l)?;
+        emit_cisco_line(platform, em, l)?;
     }
     if let Some(ref con) = acc.console {
-        emit_cisco_line(em, con)?;
+        emit_cisco_line(platform, em, con)?;
     }
     for api in acc.apis.iter().filter(|a| a.enabled) {
         match api.kind {
@@ -2640,7 +2643,11 @@ fn emit_cisco_style_management(
     Ok(())
 }
 
-fn emit_cisco_line(em: &mut Em<'_>, l: &LineAccessConfig) -> Result<(), RenderError> {
+fn emit_cisco_line(
+    platform: Platform,
+    em: &mut Em<'_>,
+    l: &LineAccessConfig,
+) -> Result<(), RenderError> {
     let lid = rf!(em, "line {}", l.name);
     em.cl(lid, "transport input", &l.transport_input)?;
     em.cl(lid, "transport output", &l.transport_output)?;
@@ -2665,7 +2672,11 @@ fn emit_cisco_line(em: &mut Em<'_>, l: &LineAccessConfig) -> Result<(), RenderEr
         l.login_authentication.as_deref(),
     )?;
     if let Some(secs) = l.exec_timeout_secs {
-        cf!(em, lid, "exec-timeout {} {}", secs / 60, secs % 60);
+        if platform == Platform::CiscoNxos && secs % 60 == 0 {
+            cf!(em, lid, "exec-timeout {}", secs / 60);
+        } else {
+            cf!(em, lid, "exec-timeout {} {}", secs / 60, secs % 60);
+        }
     }
     Ok(())
 }

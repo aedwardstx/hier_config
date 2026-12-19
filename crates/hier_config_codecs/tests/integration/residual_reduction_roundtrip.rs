@@ -1944,3 +1944,71 @@ router bgp 65001
 ";
     let _aoscx = assert_zero_residual_and_lossless(Platform::ArubaAoscx, aoscx_raw);
 }
+
+#[test]
+fn cisco_nxos_pim_dhcpv6_vrf_ssm_and_vty_access_class_roundtrip_zero_residual() {
+    let raw = "\
+hostname nxos-exadata-syn-01
+ip pim log-neighbor-changes
+ip pim bsr forward listen
+ip pim pre-build-spt
+ipv6 dhcp relay
+vrf context ECORE
+  ip pim ssm range 232.0.0.0/8
+vrf context EDEV
+  ip pim ssm range none
+line vty
+  access-class 98 in
+  access-class 99 out
+  exec-timeout 15
+line console
+  exec-timeout 10
+";
+    let lowered = assert_zero_residual_and_lossless(Platform::CiscoNxos, raw);
+    let m = &lowered.neutral;
+
+    // Ring 1: VRF-scoped PIM SSM ranges lowered into MulticastConfig.
+    let mcast = m.multicast().expect("multicast config");
+    let ecore = mcast.vrfs.get("ECORE").expect("ECORE multicast vrf");
+    assert!(ecore.ssm_enabled);
+    assert_eq!(
+        ecore.ssm_ranges_v4,
+        vec![
+            "232.0.0.0/8"
+                .parse::<hier_config_ir::Ipv4Prefix>()
+                .expect("valid v4 prefix")
+        ]
+    );
+    let edev = mcast.vrfs.get("EDEV").expect("EDEV multicast vrf");
+    assert!(edev.ssm_enabled);
+    assert_eq!(edev.ssm_policy_acl.as_deref(), Some("none"));
+
+    // Ring 1b: NX-OS `line vty` / `line console` lowered into ManagementConfig.access.
+    let acc = &mgmt(m).access;
+    assert_eq!(acc.vty_lines.len(), 1);
+    assert_eq!(acc.vty_lines[0].name, "vty");
+    assert_eq!(acc.vty_lines[0].acl_in_v4.as_deref(), Some("98"));
+    assert_eq!(acc.vty_lines[0].exec_timeout_secs, Some(900));
+    let con = acc.console.as_ref().expect("console line");
+    assert_eq!(con.name, "console");
+    assert_eq!(con.exec_timeout_secs, Some(600));
+
+    // Ring 2: Global PIM knobs, ipv6 dhcp relay, and outbound line access-class.
+    let ext = lowered
+        .vendor_ext
+        .as_deref()
+        .expect("vendor_ext populated")
+        .data();
+    for cmd in [
+        "cmd:ip pim log-neighbor-changes",
+        "cmd:ip pim bsr forward listen",
+        "cmd:ip pim pre-build-spt",
+        "cmd:ipv6 dhcp relay",
+    ] {
+        assert!(
+            ext.features.contains(cmd),
+            "missing vendor_ext feature {cmd:?}"
+        );
+    }
+    assert_has_stanzas(&lowered, &["line vty"]);
+}
