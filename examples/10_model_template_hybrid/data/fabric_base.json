@@ -1,0 +1,67 @@
+{
+  "system": {
+    "hostname": "fabric-base"
+  },
+  "vrfs": {
+    "PROD": {
+      "name": "PROD",
+      "description": "Production workload VRF",
+      "route_distinguisher": "65100:10"
+    }
+  },
+  "policy": {
+    "prefix_lists": {
+      "PL_FABRIC_LOOPBACKS": {
+        "name": "PL_FABRIC_LOOPBACKS",
+        "entries": [
+          {
+            "sequence": 10,
+            "action": "permit",
+            "prefix": "10.255.0.0/16",
+            "min_prefix_len": 32,
+            "max_prefix_len": 32
+          }
+        ]
+      }
+    },
+    "route_policies": {
+      "RM_FABRIC_EXPORT": {
+        "name": "RM_FABRIC_EXPORT",
+        "statements": [
+          {
+            "sequence": 10,
+            "action": "permit",
+            "match_prefix_lists": ["PL_FABRIC_LOOPBACKS"],
+            "set_local_preference": 150
+          }
+        ]
+      }
+    }
+  },
+  "management": {
+    "identity": {
+      "domain_name": "fabric.example.net",
+      "timezone": "UTC"
+    },
+    "time_and_naming": {
+      "ntp_servers": [
+        { "address": "192.0.2.123", "prefer": true }
+      ],
+      "dns_servers": [
+        { "address": "192.0.2.53" }
+      ]
+    },
+    "observability": {
+      "syslog_hosts": [
+        { "host": "192.0.2.51" }
+      ]
+    }
+  },
+  "custom": {
+    "fabric": {
+      "region": "us-east-1",
+      "tcam_profile": "vxlan-routing",
+      "queue_monitor_length_ms": 500
+    }
+  }
+}

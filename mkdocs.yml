@@ -121,6 +121,7 @@ nav:
   - Experimental (Topology & Verification):
       - Overview: experimental/index.md
       - Guides:
+          - Use Cases & Cookbook: experimental/use-cases.md
           - Vendor-Neutral Configs: experimental/vendor-neutral-configs.md
           - Network Analysis: experimental/network-analysis.md
           - Comparison with Batfish: experimental/batfish-comparison.md

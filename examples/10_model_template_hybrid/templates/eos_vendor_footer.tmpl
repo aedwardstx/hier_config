@@ -1,0 +1,14 @@
+! --- Vendor Hardware & Telemetry Boilerplate (string.Template) ---
+hardware tcam
+   system profile ${tcam_profile}
+!
+queue-monitor length
+   log ${queue_monitor_length_ms}
+!
+management api http-commands
+   no shutdown
+!
+event-handler on-boot-telemetry
+   trigger on-boot
+   action bash echo "rack=${rack} sku=${hardware_sku} region=${region}"
+!
