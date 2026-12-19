@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "name": "boost2_questions_diff_structs_mcdc",
+  "description": "Exercises undefined_references, unused_structures, defined_structures across StructureKinds (prefix-list, ipv6-acl, route-policy, vrf, vlan, object-groups, community-list literals & named, as-path, nat-pool, pbr, zone, bfd, qos), plus differential routes/filters/reachability perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "r1-struct",
+      "platform": "CISCO_IOS",
+      "config": "hostname r1-struct\nvrf definition VRF_UNUSED\n  rd 65100:999\nvlan 10,20,99\nobject-group network OG_NET_UNUSED\n  10.99.0.0 255.255.255.0\nobject-group service OG_SVC_UNUSED\n  tcp eq 443\nip prefix-list PL_UNUSED seq 10 permit 10.88.0.0/24\nip community-list standard COMM_NAMED permit 65100:100\nip as-path access-list 10 permit ^65200_\nip nat pool NAT_POOL_UNUSED 198.51.100.1 198.51.100.10 netmask 255.255.255.0\nclass-map match-any QOS_UNUSED\n  match dscp ef\nip access-list extended ACL_EDGE\n  10 permit tcp 10.1.0.0 0.0.0.255 10.2.0.0 0.0.0.255 eq 443\n  20 deny ip any any\nipv6 access-list ACL_V6_UNUSED\n  permit ipv6 2001:db8:1::/64 any\nroute-map RM_COMM permit 10\n  match community COMM_NAMED\n  match community 65100:100\n  match community no-export\n  match community no-advertise\n  match community local-as\n  match community blackhole\n  match ip address prefix-list PL_MISSING\n  set local-preference 200\nroute-map RM_PBR_UNUSED permit 10\n  match ip address ACL_MISSING\n  set ip next-hop 10.1.12.2\ninterface GigabitEthernet0/0\n  ip address 10.1.12.1 255.255.255.252\n  ip access-group ACL_EDGE in\n  no shutdown\ninterface GigabitEthernet0/1\n  ip address 10.1.0.1 255.255.255.0\n  no shutdown\nip route 10.2.0.0 255.255.255.0 10.1.12.2\nip route 10.3.0.0 255.255.255.0 10.1.12.2\nip route 10.4.0.0 255.255.255.0 10.1.12.2 10\n"
+    },
+    {
+      "name": "r2-struct",
+      "platform": "CISCO_IOS",
+      "config": "hostname r2-struct\ninterface GigabitEthernet0/0\n  ip address 10.1.12.2 255.255.255.252\n  no shutdown\ninterface GigabitEthernet0/1\n  ip address 10.2.0.1 255.255.255.0\n  no shutdown\nip route 10.1.0.0 255.255.255.0 10.1.12.1\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "r1-struct",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "r2-struct",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "undefined_references",
+      "params": { "nodes": ["r1-struct"] },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "unused_structures",
+      "params": { "nodes": ["r1-struct"] },
+      "expect": { "min_rows": 3 }
+    },
+    {
+      "question": "defined_structures",
+      "params": { "nodes": ["r1-struct"] },
+      "expect": { "min_rows": 5 }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "r1-struct",
+        "src_ip": "10.1.0.10/32",
+        "dst_ip": "10.2.0.10/32",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": { "min_rows": 1 }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "diff_routes_and_acl_change",
+      "replace_cli": {
+        "device": "r1-struct",
+        "target": "ip route 10.3.0.0 255.255.255.0 10.1.12.2\nip route 10.4.0.0 255.255.255.0 10.1.12.2 10",
+        "replacement": "ip route 10.4.0.0 255.255.255.0 10.1.12.2 20\nip route 10.5.0.0 255.255.255.0 10.1.12.2"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": { "nodes": ["r1-struct"] },
+          "expect": { "min_rows": 4 }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "r1-struct",
+            "src_ip": "10.1.0.10/32",
+            "dst_ip": "10.2.0.10/32",
+            "protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": { "min_rows": 1 }
+        }
+      ]
+    }
+  ]
+}

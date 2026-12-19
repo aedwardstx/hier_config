@@ -1,0 +1,460 @@
+{
+  "schema_version": 1,
+  "name": "boost2_cloud_topo_questions_mcdc",
+  "description": "Multi-account AWS merge deduplication, S3 PrivateLink ACLs, multi-ENI UDP/ICMP/TCP security groups, ALB/NLB/NetworkFirewall guards, GCP default route priority, unnumbered L3 donor IPv4 + BGP interface neighbor link-local IPv6, and site_symmetry management + vendor_ext feature extraction.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "siteA-eos1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname siteA-eos1\nhardware tcam\n  profile vxlan-routing\nsystem jumbomtu 9214\nntp server 10.255.0.10\nip name-server vrf default 10.255.0.53\naaa group server tacacs+ CORP_TAC\n  server 10.255.0.20\nmanagement ssh\n  protocol version 2\nmanagement api http-commands\n  no shutdown\nlogging host 10.255.0.30\nsnmp-server group NETOPS v3 priv\nsflow destination 10.255.0.40\nsflow run\ncontrol-plane\n  ip access-group COPP_V4 in\nip access-list COPP_V4\n  10 permit tcp any any eq bgp\ninterface Loopback0\n  ip address 10.250.1.1/32\ninterface Ethernet1\n  no switchport\n  ip address unnumbered Loopback0\n  ipv6 enable\nrouter bgp 65101\n  router-id 10.250.1.1\n  neighbor 10.250.2.1 remote-as 65102\n  neighbor 10.250.2.1 update-source Loopback0\n  neighbor 10.250.2.1 ebgp-multihop 2\n  network 10.250.1.1/32\n"
+    },
+    {
+      "name": "siteB-eos1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname siteB-eos1\nhardware tcam\n  profile vxlan-routing\nsystem jumbomtu 9214\nntp server 10.255.0.10\nip name-server vrf default 10.255.0.53\naaa group server tacacs+ CORP_TAC\n  server 10.255.0.20\nmanagement ssh\n  protocol version 2\nmanagement api http-commands\n  no shutdown\nlogging host 10.255.0.30\nsnmp-server group NETOPS v3 priv\nsflow destination 10.255.0.40\nsflow run\ncontrol-plane\n  ip access-group COPP_V4 in\nip access-list COPP_V4\n  10 permit tcp any any eq bgp\ninterface Loopback0\n  ip address 10.250.2.1/32\ninterface Ethernet1\n  no switchport\n  ip address unnumbered Loopback0\n  ipv6 enable\nrouter bgp 65102\n  router-id 10.250.2.1\n  neighbor 10.250.1.1 remote-as 65101\n  neighbor 10.250.1.1 update-source Loopback0\n  neighbor 10.250.1.1 ebgp-multihop 2\n  network 10.250.2.1/32\n"
+    },
+    {
+      "name": "siteC-eos1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname siteC-eos1\nntp server 10.255.0.11\ninterface Loopback0\n  ip address 10.250.3.1/32\ninterface Ethernet1\n  no switchport\n  ip address 10.250.13.1/30\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "siteA-eos1",
+      "iface1": "Ethernet1",
+      "node2": "siteB-eos1",
+      "iface2": "Ethernet1"
+    }
+  ],
+  "cloud": {
+    "aws_json": {
+      "Vpcs": [
+        { "VpcId": "vpc-m1", "CidrBlock": "" },
+        { "VpcId": "vpc-m2", "CidrBlock": "10.60.0.0/16" },
+        { "VpcId": "vpc-s3-svc", "CidrBlock": "10.62.0.0/16" }
+      ],
+      "Subnets": [
+        { "SubnetId": "sub-m1-a", "VpcId": "vpc-m1", "CidrBlock": "10.50.1.0/24" },
+        { "SubnetId": "sub-m1-b", "VpcId": "vpc-m1", "CidrBlock": "10.50.2.0/24" },
+        { "SubnetId": "sub-m1-fw", "VpcId": "vpc-m1", "CidrBlock": "10.50.3.0/24" },
+        { "SubnetId": "sub-m2-a", "VpcId": "vpc-m2", "CidrBlock": "10.60.1.0/24" },
+        { "SubnetId": "sub-s3-a", "VpcId": "vpc-s3-svc", "CidrBlock": "10.62.1.0/24" }
+      ],
+      "RouteTables": [
+        {
+          "RouteTableId": "rtb-m1",
+          "VpcId": "vpc-m1",
+          "SubnetIds": ["sub-m1-a"],
+          "Routes": [
+            { "DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-m1" }
+          ]
+        }
+      ],
+      "InternetGateways": [
+        { "InternetGatewayId": "igw-m1", "VpcIds": ["vpc-m1"] }
+      ],
+      "TransitGateways": [
+        {
+          "TransitGatewayId": "tgw-m1",
+          "AttachedVpcIds": ["vpc-m1"]
+        }
+      ],
+      "TransitGatewayRouteTables": [
+        {
+          "TransitGatewayRouteTableId": "tgw-rtb-m1",
+          "TransitGatewayId": "tgw-m1",
+          "AssociatedVpcIds": ["vpc-m1"],
+          "Routes": [
+            { "DestinationCidrBlock": "10.60.0.0/16", "TargetVpcId": "vpc-m2" }
+          ]
+        }
+      ],
+      "DirectConnectGateways": [
+        {
+          "DirectConnectGatewayId": "dxgw-m1",
+          "AmazonSideAsn": 64512,
+          "AttachedVpcIds": ["vpc-m1"]
+        }
+      ],
+      "DirectConnectGatewayAssociations": [
+        {
+          "DirectConnectGatewayId": "dxgw-m1",
+          "AssociatedGatewayId": "tgw-m1",
+          "AllowedPrefixes": ["10.50.0.0/16"]
+        }
+      ],
+      "VpnGateways": [
+        {
+          "VpnGatewayId": "vgw-m1",
+          "AmazonSideAsn": 64514,
+          "AttachedVpcIds": ["vpc-m1"]
+        }
+      ],
+      "VpcEndpoints": [
+        {
+          "VpcEndpointId": "vpce-s3-pl",
+          "VpcId": "vpc-m1",
+          "ServiceName": "com.amazonaws.us-east-1.s3",
+          "VpcEndpointType": "Interface",
+          "TargetVpcId": "vpc-s3-svc",
+          "TargetServiceCidrs": ["10.62.1.0/24"]
+        }
+      ],
+      "NetworkFirewalls": [
+        {
+          "FirewallName": "nfw-missing-sub",
+          "VpcId": "vpc-m1",
+          "SubnetId": "sub-does-not-exist",
+          "EndpointIp": "10.50.3.10"
+        },
+        {
+          "FirewallName": "nfw-wrong-vpc",
+          "VpcId": "vpc-m2",
+          "SubnetId": "sub-m1-fw",
+          "EndpointIp": "10.50.3.11"
+        },
+        {
+          "FirewallName": "nfw-bad-ip",
+          "VpcId": "vpc-m1",
+          "SubnetId": "sub-m1-fw",
+          "EndpointIp": "not-an-ip"
+        },
+        {
+          "FirewallName": "nfw-valid",
+          "VpcId": "vpc-m1",
+          "SubnetId": "sub-m1-fw",
+          "EndpointIp": "10.50.3.10",
+          "StatelessRules": [
+            { "Priority": 10, "Action": "pass", "Protocol": "tcp", "SourceCidr": "10.50.1.0/24", "DestinationCidr": "10.60.1.0/24", "DestinationPort": 443 }
+          ],
+          "StatefulRules": [
+            { "Priority": 20, "Action": "pass", "Protocol": "udp", "SourceCidr": "10.50.1.0/24", "DestinationCidr": "10.60.1.0/24", "DestinationPort": 53 }
+          ]
+        }
+      ],
+      "NetworkAcls": [
+        {
+          "NetworkAclId": "acl-m1",
+          "VpcId": "vpc-m1",
+          "SubnetIds": ["sub-m1-a"],
+          "Entries": [
+            { "RuleNumber": 100, "Protocol": "-1", "RuleAction": "allow", "Egress": false, "CidrBlock": "0.0.0.0/0" },
+            { "RuleNumber": 100, "Protocol": "-1", "RuleAction": "allow", "Egress": true, "CidrBlock": "0.0.0.0/0" }
+          ]
+        }
+      ],
+      "SecurityGroups": [
+        {
+          "GroupId": "sg-udp-multi",
+          "VpcId": "vpc-m1",
+          "Ingress": [
+            { "IpProtocol": "udp", "FromPort": 53, "ToPort": 53, "CidrIp": "10.50.0.0/16" },
+            { "IpProtocol": "icmp", "FromPort": -1, "ToPort": -1, "CidrIp": "10.50.0.0/16" },
+            { "IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "CidrIp": "10.50.0.0/16" }
+          ],
+          "Egress": [
+            { "IpProtocol": "udp", "FromPort": 123, "ToPort": 123, "CidrIp": "10.60.0.0/16" },
+            { "IpProtocol": "icmp", "FromPort": -1, "ToPort": -1, "CidrIp": "10.60.0.0/16" },
+            { "IpProtocol": "tcp", "FromPort": 80, "ToPort": 80, "CidrIp": "10.60.0.0/16" }
+          ]
+        }
+      ],
+      "LoadBalancers": [
+        {
+          "Name": "lb-missing-vpc",
+          "VpcId": "vpc-nonexistent",
+          "Vip": "10.50.1.99",
+          "Port": 80,
+          "TargetIps": ["10.50.1.20"],
+          "TargetPort": 8080
+        },
+        {
+          "Name": "lb-bad-vip",
+          "VpcId": "vpc-m1",
+          "Vip": "invalid-ip",
+          "Port": 80,
+          "TargetIps": ["10.50.1.20"],
+          "TargetPort": 8080
+        },
+        {
+          "Name": "nlb-m1",
+          "VpcId": "vpc-m1",
+          "Vip": "10.50.1.50",
+          "Port": 443,
+          "Protocol": "tcp",
+          "LoadBalancerType": "network",
+          "TargetIps": ["10.50.1.20"],
+          "TargetPort": 8443
+        },
+        {
+          "Name": "alb-m1",
+          "VpcId": "vpc-m1",
+          "Vip": "10.50.1.51",
+          "Port": 80,
+          "Protocol": "tcp",
+          "LoadBalancerType": "application",
+          "PreserveClientIp": false,
+          "TargetIps": ["10.50.1.20"],
+          "TargetPort": 8080
+        }
+      ],
+      "NetworkInterfaces": [
+        {
+          "NetworkInterfaceId": "eni-m1-primary",
+          "SubnetId": "sub-m1-a",
+          "VpcId": "vpc-m1",
+          "PrivateIp": "10.50.1.20",
+          "SecurityGroupIds": ["sg-udp-multi"]
+        },
+        {
+          "NetworkInterfaceId": "eni-m1-dup",
+          "InstanceId": "i-multi-eni",
+          "DeviceIndex": 0,
+          "SubnetId": "sub-m1-a",
+          "VpcId": "vpc-m1",
+          "PrivateIp": "10.50.1.20",
+          "SecurityGroupIds": ["sg-udp-multi"]
+        },
+        {
+          "NetworkInterfaceId": "eni-m1-sec",
+          "InstanceId": "i-multi-eni",
+          "DeviceIndex": 1,
+          "SubnetId": "sub-m1-b",
+          "VpcId": "vpc-m1",
+          "PrivateIp": "10.50.2.20",
+          "SecurityGroupIds": ["sg-udp-multi"]
+        },
+        {
+          "NetworkInterfaceId": "eni-wrong-vpc",
+          "InstanceId": "i-multi-eni",
+          "DeviceIndex": 2,
+          "SubnetId": "sub-m1-b",
+          "VpcId": "vpc-m2",
+          "PrivateIp": "10.50.2.21"
+        }
+      ],
+      "Instances": [
+        {
+          "InstanceId": "i-multi-eni",
+          "SubnetId": "",
+          "PrivateIp": "",
+          "NetworkInterfaces": [
+            {
+              "NetworkInterfaceId": "eni-m1-primary",
+              "SubnetId": "sub-m1-a",
+              "PrivateIp": "10.50.1.20",
+              "DeviceIndex": 0
+            }
+          ]
+        }
+      ],
+      "Accounts": [
+        {
+          "AccountId": "222222222222",
+          "Snapshot": {
+            "Vpcs": [
+              {
+                "VpcId": "vpc-m1",
+                "CidrBlock": "10.50.0.0/16",
+                "SecondaryCidrBlocks": ["10.51.0.0/16"],
+                "CidrBlockAssociationSet": [
+                  { "CidrBlock": "10.52.0.0/16" }
+                ]
+              },
+              {
+                "VpcId": "vpc-m2",
+                "CidrBlock": "10.61.0.0/16",
+                "SecondaryCidrBlocks": ["10.63.0.0/16"],
+                "CidrBlockAssociationSet": [
+                  { "CidrBlock": "10.64.0.0/16" }
+                ]
+              }
+            ],
+            "RouteTables": [
+              {
+                "RouteTableId": "rtb-m1",
+                "VpcId": "vpc-m1",
+                "SubnetIds": ["sub-m1-b"],
+                "Routes": [
+                  { "DestinationCidrBlock": "10.60.0.0/16", "TransitGatewayId": "tgw-m1" }
+                ]
+              }
+            ],
+            "InternetGateways": [
+              { "InternetGatewayId": "igw-m1", "VpcIds": ["vpc-m2"] }
+            ],
+            "TransitGateways": [
+              {
+                "TransitGatewayId": "tgw-m1",
+                "AttachedVpcIds": ["vpc-m2"]
+              }
+            ],
+            "TransitGatewayRouteTables": [
+              {
+                "TransitGatewayRouteTableId": "tgw-rtb-m1",
+                "TransitGatewayId": "tgw-m1",
+                "AssociatedVpcIds": ["vpc-m2"],
+                "Routes": [
+                  { "DestinationCidrBlock": "10.50.0.0/16", "TargetVpcId": "vpc-m1" }
+                ]
+              }
+            ],
+            "DirectConnectGateways": [
+              {
+                "DirectConnectGatewayId": "dxgw-m1",
+                "AmazonSideAsn": 64512,
+                "AttachedVpcIds": ["vpc-m2"]
+              }
+            ],
+            "DirectConnectGatewayAssociations": [
+              {
+                "DirectConnectGatewayId": "dxgw-m1",
+                "AssociatedGatewayId": "tgw-m1",
+                "AllowedPrefixes": ["10.60.0.0/16"]
+              }
+            ],
+            "VpnGateways": [
+              {
+                "VpnGatewayId": "vgw-m1",
+                "AmazonSideAsn": 64514,
+                "AttachedVpcIds": ["vpc-m2"]
+              }
+            ],
+            "NetworkAcls": [
+              {
+                "NetworkAclId": "acl-m1",
+                "VpcId": "vpc-m1",
+                "SubnetIds": ["sub-m1-b"],
+                "Entries": [
+                  { "RuleNumber": 200, "Protocol": "6", "RuleAction": "allow", "Egress": false, "CidrBlock": "10.60.0.0/16" }
+                ]
+              }
+            ],
+            "SecurityGroups": [
+              {
+                "GroupId": "sg-udp-multi",
+                "VpcId": "vpc-m1",
+                "Ingress": [
+                  { "IpProtocol": "udp", "FromPort": 514, "ToPort": 514, "CidrIp": "10.60.0.0/16" }
+                ],
+                "Egress": [
+                  { "IpProtocol": "udp", "FromPort": 514, "ToPort": 514, "CidrIp": "10.60.0.0/16" }
+                ]
+              }
+            ],
+            "NetworkInterfaces": [
+              {
+                "NetworkInterfaceId": "eni-m1-primary",
+                "InstanceId": "i-multi-eni",
+                "DeviceIndex": 0,
+                "SubnetId": "sub-m1-a",
+                "VpcId": "vpc-m1",
+                "PrivateIp": "10.50.1.20",
+                "SecurityGroupIds": ["sg-udp-multi"]
+              }
+            ],
+            "Instances": [
+              {
+                "InstanceId": "i-multi-eni",
+                "SubnetId": "sub-m1-a",
+                "PrivateIp": "10.50.1.20",
+                "NetworkInterfaceId": "eni-m1-primary",
+                "SecurityGroupIds": ["sg-udp-multi"],
+                "NetworkInterfaces": [
+                  {
+                    "NetworkInterfaceId": "eni-m1-sec",
+                    "SubnetId": "sub-m1-b",
+                    "PrivateIp": "10.50.2.20",
+                    "DeviceIndex": 1
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "gcp_json": {
+      "Networks": [
+        { "Name": "gcp-net-a" }
+      ],
+      "Subnetworks": [
+        { "Name": "gcp-sub-a", "Network": "gcp-net-a", "IpCidrRange": "10.70.1.0/24" }
+      ],
+      "Routes": [
+        {
+          "Name": "gcp-default-prio-route",
+          "Network": "gcp-net-a",
+          "DestRange": "10.71.0.0/16",
+          "NextHopIp": "10.70.1.254"
+        }
+      ],
+      "Instances": [
+        {
+          "Name": "gcp-vm-a",
+          "NetworkInterfaces": [
+            { "Network": "gcp-net-a", "Subnetwork": "gcp-sub-a", "NetworkIp": "10.70.1.10" }
+          ]
+        }
+      ]
+    }
+  },
+  "checks": [
+    {
+      "question": "site_symmetry",
+      "params": {
+        "nodes": ["siteA-eos1", "siteB-eos1", "siteC-eos1"],
+        "site_delimiter": "-",
+        "snowflake_max_size": 1
+      },
+      "expect": {
+        "row_count": 3
+      }
+    },
+    {
+      "question": "interface_properties",
+      "params": { "nodes": ["siteA-eos1", "siteB-eos1", "i-multi-eni"] },
+      "expect": { "min_rows": 4 }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["vpc-m1", "siteA-eos1"] },
+      "expect": { "min_rows": 3 }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "i-multi-eni",
+        "src_ip": "10.50.1.20",
+        "dst_ip": "10.62.1.10",
+        "protocol": "tcp",
+        "src_port": 50000,
+        "dst_port": 443
+      },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "i-multi-eni",
+        "src_ip": "10.50.1.20",
+        "dst_ip": "10.60.1.10",
+        "protocol": "udp",
+        "src_port": 50000,
+        "dst_port": 123
+      },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "bgp_session_status",
+      "params": { "nodes": ["siteA-eos1", "siteB-eos1"] },
+      "expect": { "min_rows": 1 }
+    }
+  ]
+}
