@@ -2,7 +2,7 @@
 //! integration tests across all 14 built-in `Platform` variants, plus
 //! `LoweringMode::ForwardingOnly` zero-management-allocation verification.
 
-use crate::common::render_and_relower;
+use crate::common::{assert_secrets_not_leaked, assert_zero_residual, render_and_relower};
 use hier_config_codecs::{lower_tree, lower_tree_with_opts};
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::LoweringOptions;
@@ -363,14 +363,7 @@ fn all_14_platforms_zero_residual_management_and_vendor_ext_roundtrip() {
         let tree = Tree::from_str(platform, raw).expect("parse management config");
         let lowered = lower_tree(&tree).expect("lower management config");
 
-        assert!(
-            lowered.residual.is_empty(),
-            "expected zero residual for {platform:?}, got: {:?}",
-            lowered
-                .residual
-                .tree
-                .lines(lowered.residual.tree.root, false)
-        );
+        assert_zero_residual(&lowered, &format!("{platform:?}"));
         assert!(
             lowered.neutral.management.is_some(),
             "expected Ring 1b ManagementConfig populated for {platform:?}"
@@ -387,11 +380,7 @@ fn all_14_platforms_zero_residual_management_and_vendor_ext_roundtrip() {
         );
 
         // Verify default JSON serialization redacts all synthetic secrets.
-        let json = serde_json::to_string(&lowered.neutral).expect("serialize model");
-        assert!(
-            !json.contains("SYNTHETIC_"),
-            "secret leaked in default JSON for {platform:?}: {json}"
-        );
+        assert_secrets_not_leaked(&lowered, &["SYNTHETIC_"]);
     }
 }
 

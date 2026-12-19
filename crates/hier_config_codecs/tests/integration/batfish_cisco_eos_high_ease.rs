@@ -2,14 +2,14 @@
 //! #5462, #8610, #8232, #6322, #8265, #7137, #8645, #8644, #6007, #9015, #8083, #5984, #5223.
 
 use crate::common::{
-    assert_all, assert_defs, assert_eqs, assert_refs, has_ref, ip4, ipv4_acl, lower_raw,
-    nh_iface_ip, nh_ip, render_and_relower, svc_group,
+    assert_all, assert_defs, assert_eqs, has_ref, ip4, ipv4_acl, lower_raw, nh_iface_ip, nh_ip,
+    render_and_relower, svc_group,
 };
 use hier_config_codecs::parse_cisco_asa_config;
 use hier_config_core::Platform;
 use hier_config_ir::{
     AclAction, IpPrefix, IpProtocol, NatDirection, NatKind, PortRange, StaticRouteNextHop,
-    StructureId, StructureKind,
+    StructureKind,
 };
 
 // Arista EOS (#5462, #8610, #8232)

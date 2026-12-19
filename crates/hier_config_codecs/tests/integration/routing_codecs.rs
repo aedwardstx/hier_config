@@ -217,15 +217,18 @@ set protocols bgp group EBGP neighbor 10.0.23.1 authentication-key JunosAuthKey9
 
 #[test]
 fn routing_matchers_prefix_and_as_path_semantics() {
-    assert_eq!(parse_ospf_area("0"), Some(0));
-    assert_eq!(parse_ospf_area("0.0.0.1"), Some(1));
-    assert_eq!(format_ospf_area_dotted(0), "0.0.0.0");
-    assert_eq!(format_ospf_area_dotted(1), "0.0.0.1");
-    assert_eq!(format_as_path(&[65001, 65002]), "65001 65002");
-
-    assert!(matches_as_path_regex("^$", &[]));
-    assert!(matches_as_path_regex("_65002_", &[65001, 65002, 65003]));
-    assert!(!matches_as_path_regex("^65002_", &[65001, 65002]));
+    assert_eqs!(
+        parse_ospf_area("0") => Some(0),
+        parse_ospf_area("0.0.0.1") => Some(1),
+        format_ospf_area_dotted(0) => "0.0.0.0",
+        format_ospf_area_dotted(1) => "0.0.0.1",
+        format_as_path(&[65001, 65002]) => "65001 65002",
+    );
+    assert_all!(
+        matches_as_path_regex("^$", &[]),
+        matches_as_path_regex("_65002_", &[65001, 65002, 65003]),
+        !matches_as_path_regex("^65002_", &[65001, 65002]),
+    );
 
     let pl = sample_prefix_list();
     for (cidr, expected) in [
@@ -287,26 +290,24 @@ fn route_policy_evaluation_mutates_attributes_on_match() {
         statements: vec![RoutePolicyStatement {
             name: Some("s1".to_string()),
             sequence: Some(10),
-            action: RoutePolicyAction::Permit,
-            match_prefix_lists: vec!["PL".to_string()],
-            match_acls: Vec::new(),
-            match_communities: vec!["CL".to_string()],
-            match_as_path_lists: vec!["AP".to_string()],
+            match_prefix_lists: strs(&["PL"]),
+            match_communities: strs(&["CL"]),
+            match_as_path_lists: strs(&["AP"]),
             match_as_path_regex: Some("_65002_".to_string()),
             set_local_preference: Some(300),
             set_metric: Some(42),
             set_next_hop: Some(ip4(10, 0, 0, 1)),
             set_as_path_prepend: vec![65001],
-            set_communities: vec!["65001:900".to_string()],
-            add_communities: vec!["65001:901".to_string()],
+            set_communities: strs(&["65001:900"]),
+            add_communities: strs(&["65001:901"]),
             ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
         }],
     };
 
     let mut ctx = RoutePolicyContext {
         as_path: vec![65002],
-        communities: BTreeSet::from(["65001:100".to_string()]),
-        ..RoutePolicyContext::new("10.0.5.0/24".parse().expect("p"))
+        communities: str_set(&["65001:100"]),
+        ..RoutePolicyContext::new(ip_pfx("10.0.5.0/24"))
     };
     let ok = evaluate_route_policy(
         &policy,
@@ -315,13 +316,17 @@ fn route_policy_evaluation_mutates_attributes_on_match() {
         &BTreeMap::from([("CL".to_string(), cl)]),
         &BTreeMap::from([("AP".to_string(), ap)]),
     );
-    assert!(ok);
-    assert_eq!(ctx.local_preference, 300);
-    assert_eq!(ctx.metric, 42);
-    assert_eq!(ctx.as_path, vec![65001, 65002]);
-    assert!(ctx.communities.contains("65001:900"));
-    assert!(ctx.communities.contains("65001:901"));
-    assert!(!ctx.communities.contains("65001:100"));
+    assert_all!(
+        ok,
+        ctx.communities.contains("65001:900"),
+        ctx.communities.contains("65001:901"),
+        !ctx.communities.contains("65001:100"),
+    );
+    assert_eqs!(
+        ctx.local_preference => 300,
+        ctx.metric => 42,
+        ctx.as_path => vec![65001, 65002],
+    );
 }
 
 #[test]
@@ -454,16 +459,13 @@ router bgp 65002
  neighbor IBGP send-community
  neighbor 192.0.2.10 peer group IBGP
 ";
-    let eos_lowered = lower_raw(Platform::AristaEos, eos_cfg);
-    let eos_nbr = eos_lowered.neutral.routing.bgp_processes[0]
-        .neighbors
-        .get(&ip4(192, 0, 2, 10))
-        .expect("eos nbr");
-    assert_eq!(eos_nbr.remote_as, Some(65002));
-    assert_eq!(eos_nbr.update_source.as_deref(), Some("Loopback0"));
-    assert!(eos_nbr.route_reflector_client);
-    assert!(eos_nbr.send_community);
-    assert_model_roundtrip(Platform::AristaEos, &eos_lowered);
+    let eos_lowered = lower_and_assert_model_roundtrip(Platform::AristaEos, eos_cfg);
+    let eos_nbr = &bgp0(&eos_lowered.neutral).neighbors[&ip4(192, 0, 2, 10)];
+    assert_all!(eos_nbr.route_reflector_client, eos_nbr.send_community);
+    assert_eqs!(
+        eos_nbr.remote_as => Some(65002),
+        eos_nbr.update_source.as_deref() => Some("Loopback0"),
+    );
 
     let junos_cfg = "\
 set system host-name junos-rr
@@ -475,10 +477,7 @@ set protocols bgp group RR-CLIENTS cluster 198.51.100.3
 set protocols bgp group RR-CLIENTS neighbor 198.51.100.10
 ";
     let junos_lowered = lower_raw(Platform::JuniperJunos, junos_cfg);
-    let junos_nbr = junos_lowered.neutral.routing.bgp_processes[0]
-        .neighbors
-        .get(&ip4(198, 51, 100, 10))
-        .expect("junos nbr");
+    let junos_nbr = &bgp0(&junos_lowered.neutral).neighbors[&ip4(198, 51, 100, 10)];
     assert_eq!(junos_nbr.remote_as, Some(65003));
     assert!(junos_nbr.route_reflector_client);
 }
@@ -597,13 +596,15 @@ router bgp 65001
  neighbor 192.0.2.2 distribute-list 21 out
 ";
     let ios_low = assert_lossless_roundtrip(Platform::CiscoIos, ios_cfg);
-    let ios_bgp = &ios_low.neutral.routing.bgp_processes[0];
-    assert_eq!(ios_bgp.confederation_id, Some(64510));
-    assert_eq!(ios_bgp.confederation_peers, vec![65002, 65003]);
-    assert_eq!(ios_bgp.dynamic_peer_ranges.len(), 1);
+    let ios_bgp = bgp0(&ios_low.neutral);
     assert!(ios_bgp.multipath_relax);
-    assert_eq!(ios_low.neutral.routing.track_objects.len(), 3);
-    assert_eq!(ios_low.neutral.routing.static_routes[0].track_id, Some(1));
+    assert_eqs!(
+        ios_bgp.confederation_id => Some(64510),
+        ios_bgp.confederation_peers => vec![65002, 65003],
+        ios_bgp.dynamic_peer_ranges.len() => 1,
+        ios_low.neutral.routing.track_objects.len() => 3,
+        ios_low.neutral.routing.static_routes[0].track_id => Some(1),
+    );
 
     let eos_cfg = "\
 hostname eos-adv
@@ -650,16 +651,12 @@ router bgp 65001
  neighbor 192.0.2.2 weight 400
 ";
     let eos_low = assert_lossless_roundtrip(Platform::AristaEos, eos_cfg);
-    assert_eq!(
-        eos_low.neutral.routing.bgp_processes[0].confederation_id,
-        Some(64510)
+    assert_eqs!(
+        bgp0(&eos_low.neutral).confederation_id => Some(64510),
+        bgp0(&eos_low.neutral).maximum_paths => Some(4),
+        eos_low.neutral.routing.track_objects.len() => 3,
+        eos_low.neutral.routing.static_routes[0].track_id => Some(1),
     );
-    assert_eq!(
-        eos_low.neutral.routing.bgp_processes[0].maximum_paths,
-        Some(4)
-    );
-    assert_eq!(eos_low.neutral.routing.track_objects.len(), 3);
-    assert_eq!(eos_low.neutral.routing.static_routes[0].track_id, Some(1));
 }
 
 #[test]
@@ -718,13 +715,11 @@ track 10
 track 20
  type route reachability 198.51.100.0/24
 ";
-    let xr_low = lower_raw(Platform::CiscoXr, xr_cfg);
-    assert_eq!(
-        xr_low.neutral.routing.bgp_processes[0].confederation_id,
-        Some(64510)
+    let xr_low = lower_and_assert_model_roundtrip(Platform::CiscoXr, xr_cfg);
+    assert_eqs!(
+        bgp0(&xr_low.neutral).confederation_id => Some(64510),
+        xr_low.neutral.routing.track_objects.len() => 2,
     );
-    assert_eq!(xr_low.neutral.routing.track_objects.len(), 2);
-    assert_model_roundtrip(Platform::CiscoXr, &xr_low);
 
     let nxos_cfg = "\
 hostname nx-edge
@@ -766,14 +761,12 @@ router bgp 65002
    allowas-in 1
    weight 200
 ";
-    let nx_low = lower_raw(Platform::CiscoNxos, nxos_cfg);
-    assert_eq!(
-        nx_low.neutral.routing.bgp_processes[0].confederation_id,
-        Some(64510)
+    let nx_low = lower_and_assert_model_roundtrip(Platform::CiscoNxos, nxos_cfg);
+    assert_eqs!(
+        bgp0(&nx_low.neutral).confederation_id => Some(64510),
+        nx_low.neutral.routing.track_objects.len() => 3,
+        nx_low.neutral.routing.static_routes[0].track_id => Some(1),
     );
-    assert_eq!(nx_low.neutral.routing.track_objects.len(), 3);
-    assert_eq!(nx_low.neutral.routing.static_routes[0].track_id, Some(1));
-    assert_model_roundtrip(Platform::CiscoNxos, &nx_low);
 
     let junos_cfg = "\
 set system host-name junos-adv
