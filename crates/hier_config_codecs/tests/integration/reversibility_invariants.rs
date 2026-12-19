@@ -514,6 +514,8 @@ config firewall policy
   next
 config system ntp
   set ntpsync enable
+config system custom-unmodeled-feature
+  set option enable
 "
         }
         Platform::ArubaAoscx => {

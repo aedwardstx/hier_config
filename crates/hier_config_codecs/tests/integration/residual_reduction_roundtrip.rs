@@ -2012,3 +2012,320 @@ line console
     }
     assert_has_stanzas(&lowered, &["line vty"]);
 }
+
+#[test]
+fn fortios_sdwan_firewall_ipsec_bgp_aaa_and_ring2_zero_residual_roundtrip() {
+    let raw = "\
+config system global
+ set hostname \"fgt-sdwan-synth-01\"
+ set timezone 04
+end
+config system admin
+ edit \"netops\"
+  set accprofile \"super_admin\"
+  set vdom \"root\"
+  set password ENC syntheticAdminHash123
+  config gui-dashboard
+   edit 1
+    set name \"Status\"
+    set vdom \"root\"
+    config widget
+     edit 1
+      set type sysinfo
+      set width 2
+      set height 1
+     next
+    end
+   next
+  end
+ next
+end
+config user local
+ edit \"ops-local\"
+  set type password
+  set passwd ENC syntheticLocalUserHash456
+ next
+end
+config user tacacs+
+ edit \"TACACS-CORP\"
+  set server \"192.0.2.10\"
+  set key ENC syntheticTacacsKey789
+ next
+end
+config user radius
+ edit \"RADIUS-CORP\"
+  set server \"192.0.2.11\"
+  set secret ENC syntheticRadiusSecret012
+ next
+end
+config system npu
+ config np-queues
+  config ip-service
+   edit \"BGP\"
+    set protocol 6
+    set dport 179
+    set queue 9
+   next
+  end
+ end
+end
+config system interface
+ edit \"wan1\"
+  set vdom \"root\"
+  set ip 198.51.100.1 255.255.255.252
+  set type physical
+  set snmp-index 1
+  set allowaccess ping https
+  set mediatype sr
+  set speed 10000full
+ next
+end
+config vpn ipsec phase1-interface
+ edit \"HUB1-VPN\"
+  set interface \"wan1\"
+  set ike-version 2
+  set peertype any
+  set authmethod signature
+  set certificate \"SYNTH-CERT\"
+  set dpd on-idle
+  set dpd-retryinterval 5
+  set auto-discovery-sender enable
+  set remote-gw 203.0.113.1
+ next
+end
+config vpn ipsec phase2-interface
+ edit \"HUB1-VPN\"
+  set phase1name \"HUB1-VPN\"
+  set keepalive enable
+ next
+end
+config firewall internet-service-name
+ edit \"Synth-Cloud-App\"
+  set internet-service-id 65536
+ next
+end
+config firewall address
+ edit \"CORP-LAN\"
+  set subnet 10.100.0.0 255.255.0.0
+  set uuid 00000000-0000-0000-0000-000000000001
+ next
+end
+config firewall wildcard-fqdn custom
+ edit \"*.example.test\"
+  set wildcard-fqdn \"*.example.test\"
+  set uuid 00000000-0000-0000-0000-000000000002
+ next
+end
+config firewall service custom
+ edit \"CORP-APP\"
+  set category \"General\"
+  set protocol TCP/UDP/SCTP
+  set tcp-portrange 8443
+ next
+end
+config webfilter profile
+ edit \"synth-web\"
+  config ftgd-wf
+   config filters
+    edit 1
+     set category 26
+     set action block
+    next
+   end
+  end
+ end
+end
+config firewall ssl-ssh-profile
+ edit \"synth-ssl\"
+  config ssl-exempt
+   edit 1
+    set type wildcard-fqdn
+    set wildcard-fqdn \"*.example.test\"
+   next
+  end
+ end
+end
+config router prefix-list
+ edit \"PL-BRANCH\"
+  config rule
+   edit 1
+    set action permit
+    set prefix 10.100.0.0 255.255.0.0
+    unset ge
+    unset le
+   next
+  end
+ end
+end
+config router community-list
+ edit \"CL-HUB\"
+  config rule
+   edit 1
+    set action permit
+    set match \"65100:100\"
+   next
+  end
+ end
+end
+config router bgp
+ set as 65100
+ set router-id 10.255.100.1
+ config neighbor-group
+  edit \"SDWAN-OVERLAY\"
+   set remote-as 65100
+   set next-hop-self enable
+   set soft-reconfiguration enable
+   set additional-path send
+   set connect-timer 10
+   set holdtime-timer 15
+   set keep-alive-timer 5
+   set password ENC syntheticBgpGroupSecret
+  next
+ end
+ config neighbor-range
+  edit 1
+   set prefix 10.255.0.0 255.255.0.0
+   set neighbor-group \"SDWAN-OVERLAY\"
+  next
+ end
+end
+config system replacemsg http \"url-block\"
+end
+";
+    let lowered = assert_zero_residual_and_lossless(Platform::FortinetFortios, raw);
+
+    // Ring 1a: BGP neighbor-group and prefix-list (unset ge/le canonicalized away).
+    let bgp = bgp0(&lowered.neutral);
+    let grp = bgp
+        .peer_groups
+        .get("SDWAN-OVERLAY")
+        .expect("SDWAN-OVERLAY peer group");
+    assert_all!(
+        grp.remote_as == Some(65100),
+        grp.next_hop_self,
+        grp.soft_reconfiguration_inbound,
+        grp.add_path_send,
+        !grp.add_path_receive,
+        grp.password.is_some(),
+    );
+    let pl = &lowered.neutral.policy.prefix_lists["PL-BRANCH"];
+    assert_eq!(pl.entries.len(), 1);
+    assert_eq!(pl.entries[0].min_prefix_len, None);
+    assert_eq!(pl.entries[0].max_prefix_len, None);
+
+    // Ring 1b: Admin, local user, TACACS+, RADIUS with SecretValue.
+    let aaa = &mgmt(&lowered.neutral).aaa;
+    assert_eq!(
+        aaa.local_users["netops"].role.as_deref(),
+        Some("super_admin")
+    );
+    assert!(aaa.local_users["netops"].secret.is_some());
+    assert_eq!(
+        aaa.local_users["ops-local"].password_kind.as_deref(),
+        Some("user-local")
+    );
+    assert!(aaa.local_users["ops-local"].secret.is_some());
+    let tacacs = &aaa.server_groups["TACACS-CORP"];
+    assert_eq!(tacacs.servers.len(), 1);
+    assert_eq!(tacacs.servers[0].host, "192.0.2.10");
+    assert!(tacacs.servers[0].key.is_some());
+    let radius = &aaa.server_groups["RADIUS-CORP"];
+    assert_eq!(radius.servers.len(), 1);
+    assert_eq!(radius.servers[0].host, "192.0.2.11");
+    assert!(radius.servers[0].key.is_some());
+
+    // Ring 2: ISDB, NPU, UTM profiles, empty replacemsg, and unconsumed vendor metadata;
+    // ZERO secrets in Ring 2.
+    assert_has_stanzas(
+        &lowered,
+        &[
+            "config firewall internet-service-name",
+            "config system npu",
+            "config webfilter profile",
+            "config firewall ssl-ssh-profile",
+            "config system admin",
+            "config system interface",
+            "config router bgp",
+            "config system replacemsg http \"url-block\"",
+        ],
+    );
+    let ext = lowered
+        .vendor_ext
+        .as_deref()
+        .expect("vendor_ext populated")
+        .data();
+    for (hdr, lines) in &ext.stanzas {
+        for line in std::iter::once(hdr).chain(lines.iter()) {
+            assert!(
+                !line.contains(" ENC ")
+                    && !line.contains("syntheticAdminHash")
+                    && !line.contains("syntheticLocalUserHash")
+                    && !line.contains("syntheticTacacsKey")
+                    && !line.contains("syntheticRadiusSecret")
+                    && !line.contains("syntheticBgpGroupSecret"),
+                "secret leaked into Ring 2 stanza {hdr:?}: {line:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fortios_secret_guard_keeps_private_keys_and_passwords_out_of_ring2() {
+    let raw = "\
+config system global
+ set hostname \"fgt-secret-guard\"
+end
+config system ha
+ set mode a-p
+ set password ENC syntheticHaSecret001
+end
+config vpn certificate local
+ edit \"SYNTH-CA\"
+  set password ENC syntheticCertPass002
+  set private-key \"-----BEGIN RSA PRIVATE KEY-----\"
+  set source user
+ next
+end
+config firewall ssh local-key
+ edit \"SYNTH-SSH-KEY\"
+  set password ENC syntheticSshPass003
+  set private-key ENC syntheticSshPrivKey004
+ next
+end
+config vpn ipsec phase1-interface
+ edit \"PSK-TUN\"
+  set interface \"wan1\"
+  set remote-gw 203.0.113.2
+  set psksecret ENC syntheticPsk005
+ next
+end
+";
+    let lowered = lower_raw(Platform::FortinetFortios, raw);
+    assert!(
+        !lowered.residual.is_empty(),
+        "unmodeled secret-bearing FortiOS lines must stay in Ring 3 residual"
+    );
+    if let Some(ext) = lowered.vendor_ext.as_deref() {
+        let data = ext.data();
+        for (hdr, lines) in &data.stanzas {
+            for line in std::iter::once(hdr).chain(lines.iter()) {
+                assert!(
+                    !line.contains(" ENC ")
+                        && !line.contains("PRIVATE KEY")
+                        && !line.contains("syntheticHaSecret")
+                        && !line.contains("syntheticCertPass")
+                        && !line.contains("syntheticSshPass")
+                        && !line.contains("syntheticSshPrivKey")
+                        && !line.contains("syntheticPsk"),
+                    "secret leaked into Ring 2 stanza {hdr:?}: {line:?}"
+                );
+            }
+        }
+    }
+    // Strict render round-trips cleanly even with Ring 3 secret residuals.
+    let (rendered_tree, re) =
+        crate::common::render_and_relower(&lowered, Platform::FortinetFortios);
+    assert_eq!(lowered.neutral, re.neutral);
+    assert_eq!(lowered.vendor_ext, re.vendor_ext);
+    assert!(!rendered_tree.is_empty());
+}

@@ -249,16 +249,26 @@ fn line_has_secret_token(line: &str) -> bool {
         "encrypted-key",
         "key-string",
         "password",
+        "old-password",
+        "passwd",
         "secret",
+        "secret-key",
         "community",
         "passphrase",
+        "key-passphrase",
         "auth-key",
         "priv-key",
+        "private-key",
+        "auth-pwd",
+        "priv-pwd",
         "pre-shared-key",
         "psksecret",
         "shared-secret",
         "authentication-key",
     ];
+    if line.contains(" ENC ") || line.contains("PRIVATE KEY") {
+        return true;
+    }
     line.split_whitespace()
         .any(|tok| SECRET_TOKENS.iter().any(|s| tok.eq_ignore_ascii_case(s)))
 }
@@ -735,6 +745,182 @@ fn is_safe_os_cmd(platform: Platform, line: &str) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_fortios_ring2_stanza(line: &str) -> bool {
+    const EXACT: &[&str] = &[
+        // Firewall / ISDB / UTM / policy non-secret vendor stanzas & unconsumed metadata
+        "config firewall internet-service-name",
+        "config firewall internet-service-custom",
+        "config firewall internet-service-group",
+        "config firewall ssl-ssh-profile",
+        "config firewall profile-protocol-options",
+        "config firewall service category",
+        "config firewall service custom",
+        "config firewall service group",
+        "config firewall multicast-address",
+        "config firewall multicast-address6",
+        "config firewall shaper traffic-shaper",
+        "config firewall shaper per-ip-shaper",
+        "config firewall proxy-address",
+        "config firewall proxy-addrgrp",
+        "config firewall ssh setting",
+        "config firewall schedule recurring",
+        "config firewall schedule onetime",
+        "config firewall schedule group",
+        "config firewall address",
+        "config firewall address6",
+        "config firewall addrgrp",
+        "config firewall addrgrp6",
+        "config firewall wildcard-fqdn custom",
+        "config firewall wildcard-fqdn group",
+        "config firewall policy",
+        "config firewall vip",
+        "config firewall ippool",
+        "config firewall central-snat-map",
+        "config firewall DoS-policy",
+        "config firewall DoS-policy6",
+        "config firewall acl",
+        "config firewall acl6",
+        "config firewall identity-based-route",
+        "config firewall interface-policy",
+        "config firewall interface-policy6",
+        "config firewall internet-service-definition",
+        "config firewall local-in-policy",
+        "config firewall local-in-policy6",
+        "config firewall proxy-policy",
+        "config firewall sniffer",
+        "config firewall ttl-policy",
+        "config application list",
+        "config application custom",
+        "config application group",
+        // System / hardware / NPU / HA / admin UI / interface non-secret vendor stanzas
+        "config system admin",
+        "config system interface",
+        "config system zone",
+        "config system sdwan",
+        "config system virtual-wan-link",
+        "config system npu",
+        "config system session-helper",
+        "config system session-ttl",
+        "config system automation-stitch",
+        "config system automation-action",
+        "config system automation-trigger",
+        "config system custom-language",
+        "config system ha",
+        "config system accprofile",
+        "config system dhcp server",
+        "config system dhcp6 server",
+        "config system replacemsg-image",
+        "config system replacemsg-group",
+        "config system settings",
+        "config system auto-install",
+        "config system console",
+        "config system central-management",
+        "config system fortiguard",
+        "config system sdn-connector",
+        "config system link-monitor",
+        "config system virtual-wire-pair",
+        "config system vdom-exception",
+        "config system probe-response",
+        "config system cluster-sync",
+        "config system csf",
+        "config system dedicated-mgmt",
+        "config system email-server",
+        "config system federated-upgrade",
+        "config system ftm-push",
+        "config system ike",
+        "config system object-tagging",
+        "config system physical-switch",
+        "config system sso-admin",
+        "config system standalone-cluster",
+        "config system dns",
+        "config system ntp",
+        "config system netflow",
+        "config system sflow",
+        // VPN IPSec / SSL non-secret vendor stanzas (psksecret/secret auto-guarded)
+        "config vpn ipsec phase1-interface",
+        "config vpn ipsec phase1",
+        "config vpn ipsec phase2-interface",
+        "config vpn ipsec phase2",
+        "config vpn ssl web host-check-software",
+        "config vpn ssl web portal",
+        "config vpn ssl web user-bookmark",
+        "config vpn ssl settings",
+        "config vpn certificate setting",
+        "config vpn certificate ca",
+        "config vpn certificate crl",
+        "config vpn ocvpn",
+        "config web-proxy global",
+        // Router non-secret vendor stanzas & unconsumed leaves
+        "config router bgp",
+        "config router ospf",
+        "config router ospf6",
+        "config router isis",
+        "config router rip",
+        "config router ripng",
+        "config router static",
+        "config router static6",
+        "config router policy",
+        "config router policy6",
+        "config router prefix-list",
+        "config router prefix-list6",
+        "config router route-map",
+        "config router community-list",
+        "config router aspath-list",
+        "config router access-list",
+        "config router access-list6",
+        "config router bfd",
+        "config router bfd6",
+        "config router multicast",
+        "config router multicast6",
+        "config router setting",
+        // Non-secret user/group metadata (passwords/keys auto-guarded)
+        "config user setting",
+        "config user group",
+        "config user device-group",
+        "config user fortitoken",
+        "config user fsso",
+        "config user ldap",
+        "config user peer",
+    ];
+    const PREFIXES: &[&str] = &[
+        "config webfilter ",
+        "config waf ",
+        "config dlp ",
+        "config dnsfilter ",
+        "config antivirus ",
+        "config ips ",
+        "config voip ",
+        "config emailfilter ",
+        "config icap ",
+        "config file-filter ",
+        "config videofilter ",
+        "config sctp-filter ",
+        "config log ",
+        "config switch-controller ",
+        "config wireless-controller ",
+        "config endpoint-control ",
+        "config ext-controller ",
+        "config extender-controller ",
+        "config report ",
+        "config wanopt ",
+        "config system snmp ",
+        "config system replacemsg ",
+    ];
+    if line_has_secret_token(line) || line_has_malformed_token(line) {
+        return false;
+    }
+    // Never absorb private-key/certificate stores into Ring 2.
+    if matches!(
+        line,
+        "config vpn certificate local"
+            | "config firewall ssh local-key"
+            | "config firewall ssh local-ca"
+    ) {
+        return false;
+    }
+    EXACT.contains(&line) || PREFIXES.iter().any(|p| line.starts_with(p))
 }
 
 fn is_procurve_safe_stanza(line: &str) -> bool {
@@ -1347,11 +1533,11 @@ pub fn lower_platform_vendor_ext(
                         if ctx.consumed.is_consumed(cid) {
                             continue;
                         }
-                        if let Some((k, v)) = tree.arena[cid]
-                            .text
-                            .trim()
-                            .strip_prefix("set ")
-                            .and_then(split_kv)
+                        let ctext = tree.arena[cid].text.trim();
+                        if !tree.arena[cid].is_branch()
+                            && !line_has_secret_token(ctext)
+                            && !line_has_malformed_token(ctext)
+                            && let Some((k, v)) = ctext.strip_prefix("set ").and_then(split_kv)
                             && k != "hostname"
                         {
                             ctx.data().extra_attributes.insert(k, v);
@@ -1361,6 +1547,21 @@ pub fn lower_platform_vendor_ext(
                         all_ok = false;
                     }
                     if all_ok {
+                        ctx.consumed.mark(top_id);
+                    }
+                } else if is_fortios_ring2_stanza(line) {
+                    if node.is_branch() {
+                        lower_unconsumed_nested_stanza(
+                            tree,
+                            top_id,
+                            line,
+                            ctx.vendor_ext,
+                            platform,
+                            ctx.consumed,
+                            |_| true,
+                        );
+                    } else if !ctx.consumed.is_consumed(top_id) {
+                        ctx.data().stanzas.entry(line.to_string()).or_default();
                         ctx.consumed.mark(top_id);
                     }
                 }
@@ -1731,10 +1932,7 @@ pub fn emit_platform_vendor_ext(
             }
         }
     }
-    if !matches!(
-        platform,
-        Platform::JuniperJunos | Platform::NokiaSrl | Platform::FortinetFortios
-    ) {
+    if !matches!(platform, Platform::JuniperJunos | Platform::NokiaSrl) {
         for (hdr, lines) in &data.stanzas {
             emit_stanza_tree(tree, hdr, lines)?;
         }

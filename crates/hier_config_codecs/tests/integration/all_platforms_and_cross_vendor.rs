@@ -246,6 +246,8 @@ config router static
   next
 config system ntp
   set ntpsync enable
+config system custom-unmodeled-feature
+  set option enable
 "
         }
         Platform::NokiaSrl => {

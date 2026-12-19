@@ -3443,14 +3443,36 @@ fn lower_fortios_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
             true
         }
         "config system admin" => {
-            ctx.walk_all(tree, top_id, |ctx, eid, et| {
-                let uname = strip_quotes(et.strip_prefix("edit ").unwrap_or(et));
+            let mut all_top_ok = true;
+            for eid in tree.arena[top_id].children.iter() {
+                let et = tree.arena[eid].text.trim();
+                let Some(raw_name) = et.strip_prefix("edit ") else {
+                    all_top_ok = false;
+                    continue;
+                };
+                let uname = strip_quotes(raw_name);
                 let (mut role, mut secret) = (None, None);
-                ctx.walk_all(tree, eid, |_, _, st| match parse_forti_set(st) {
-                    Some(("accprofile", v)) => role = Some(v),
-                    Some(("password", v)) => secret = Some(SecretValue::new(v)),
-                    _ => {}
-                });
+                let mut all_edit_ok = true;
+                for cid in tree.arena[eid].children.iter() {
+                    let st = tree.arena[cid].text.trim();
+                    let is_branch = tree.arena[cid].is_branch();
+                    if !is_branch {
+                        match parse_forti_set(st) {
+                            Some(("accprofile", v)) => {
+                                role = Some(v);
+                                ctx.mark(cid);
+                                continue;
+                            }
+                            Some(("password", v)) => {
+                                secret = Some(SecretValue::new(v));
+                                ctx.mark(cid);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    all_edit_ok = false;
+                }
                 ctx.m().aaa.local_users.insert(
                     uname.clone(),
                     LocalUser {
@@ -3460,8 +3482,118 @@ fn lower_fortios_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
                         ..LocalUser::default()
                     },
                 );
-            });
-            true
+                if all_edit_ok {
+                    ctx.mark(eid);
+                } else {
+                    all_top_ok = false;
+                }
+            }
+            all_top_ok
+        }
+        "config user local" => {
+            let mut all_top_ok = true;
+            for eid in tree.arena[top_id].children.iter() {
+                let et = tree.arena[eid].text.trim();
+                let Some(raw_name) = et.strip_prefix("edit ") else {
+                    all_top_ok = false;
+                    continue;
+                };
+                let uname = strip_quotes(raw_name);
+                let (mut utype, mut secret) = (None, None);
+                let mut all_edit_ok = true;
+                for cid in tree.arena[eid].children.iter() {
+                    let st = tree.arena[cid].text.trim();
+                    if !tree.arena[cid].is_branch() {
+                        match parse_forti_set(st) {
+                            Some(("type", v)) if v == "password" => {
+                                utype = Some(v);
+                                ctx.mark(cid);
+                                continue;
+                            }
+                            Some(("passwd", v)) => {
+                                secret = Some(SecretValue::new(v));
+                                ctx.mark(cid);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    all_edit_ok = false;
+                }
+                if utype.is_some() || secret.is_some() {
+                    ctx.m().aaa.local_users.insert(
+                        uname.clone(),
+                        LocalUser {
+                            username: uname,
+                            secret,
+                            password_kind: Some("user-local".to_string()),
+                            ..LocalUser::default()
+                        },
+                    );
+                }
+                if all_edit_ok {
+                    ctx.mark(eid);
+                } else {
+                    all_top_ok = false;
+                }
+            }
+            all_top_ok
+        }
+        "config user tacacs+" | "config user radius" => {
+            let is_tacacs = header == "config user tacacs+";
+            let proto = if is_tacacs {
+                AaaGroupProtocol::TacacsPlus
+            } else {
+                AaaGroupProtocol::Radius
+            };
+            let secret_kw = if is_tacacs { "key" } else { "secret" };
+            let mut all_top_ok = true;
+            for eid in tree.arena[top_id].children.iter() {
+                let et = tree.arena[eid].text.trim();
+                let Some(raw_name) = et.strip_prefix("edit ") else {
+                    all_top_ok = false;
+                    continue;
+                };
+                let gname = strip_quotes(raw_name);
+                let (mut host, mut key) = (None, None);
+                let mut all_edit_ok = true;
+                for cid in tree.arena[eid].children.iter() {
+                    let st = tree.arena[cid].text.trim();
+                    if !tree.arena[cid].is_branch() {
+                        match parse_forti_set(st) {
+                            Some(("server", v)) => {
+                                host = Some(v);
+                                ctx.mark(cid);
+                                continue;
+                            }
+                            Some((k, v)) if k == secret_kw => {
+                                key = Some(SecretValue::new(v));
+                                ctx.mark(cid);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    all_edit_ok = false;
+                }
+                if let Some(h) = host {
+                    let grp = ctx.aaa_group(&gname, proto);
+                    push_if_new(
+                        &mut grp.servers,
+                        AaaGroupMember {
+                            host: h,
+                            key,
+                            ..AaaGroupMember::default()
+                        },
+                    );
+                }
+                if all_edit_ok {
+                    ctx.mark(eid);
+                } else {
+                    all_top_ok = false;
+                }
+            }
+            all_top_ok
         }
         "config system netflow" | "config system sflow" => {
             let proto = if header == "config system sflow" {
@@ -3512,9 +3644,15 @@ fn emit_fortios_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(
             cf!(em, eid, "set server \"{}\"", ntp.address);
         }
     }
-    if !mgmt.aaa.local_users.is_empty() {
+    let admins: Vec<_> = mgmt
+        .aaa
+        .local_users
+        .values()
+        .filter(|u| u.password_kind.as_deref() != Some("user-local"))
+        .collect();
+    if !admins.is_empty() {
         let aid = em.r("config system admin")?;
-        for u in mgmt.aaa.local_users.values() {
+        for u in admins {
             let eid = cf!(em, aid, "edit \"{}\"", u.username);
             em.cq(eid, "set accprofile", u.role.as_deref())?;
             em.co(
@@ -3522,6 +3660,56 @@ fn emit_fortios_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(
                 "set password",
                 u.secret.as_ref().map(SecretValue::reveal),
             )?;
+        }
+    }
+    let local_users: Vec<_> = mgmt
+        .aaa
+        .local_users
+        .values()
+        .filter(|u| u.password_kind.as_deref() == Some("user-local"))
+        .collect();
+    if !local_users.is_empty() {
+        let uid = em.r("config user local")?;
+        for u in local_users {
+            let eid = cf!(em, uid, "edit \"{}\"", u.username);
+            em.c(eid, "set type password")?;
+            em.co(
+                eid,
+                "set passwd",
+                u.secret.as_ref().map(SecretValue::reveal),
+            )?;
+        }
+    }
+    let tacacs_groups: Vec<_> = mgmt
+        .aaa
+        .server_groups
+        .values()
+        .filter(|g| g.protocol == AaaGroupProtocol::TacacsPlus && !g.servers.is_empty())
+        .collect();
+    if !tacacs_groups.is_empty() {
+        let tid = em.r("config user tacacs+")?;
+        for g in tacacs_groups {
+            if let Some(srv) = g.servers.first() {
+                let eid = cf!(em, tid, "edit \"{}\"", g.name);
+                cf!(em, eid, "set server \"{}\"", srv.host);
+                em.co(eid, "set key", sec_str(srv.key.as_ref()))?;
+            }
+        }
+    }
+    let radius_groups: Vec<_> = mgmt
+        .aaa
+        .server_groups
+        .values()
+        .filter(|g| g.protocol == AaaGroupProtocol::Radius && !g.servers.is_empty())
+        .collect();
+    if !radius_groups.is_empty() {
+        let rid = em.r("config user radius")?;
+        for g in radius_groups {
+            if let Some(srv) = g.servers.first() {
+                let eid = cf!(em, rid, "edit \"{}\"", g.name);
+                cf!(em, eid, "set server \"{}\"", srv.host);
+                em.co(eid, "set secret", sec_str(srv.key.as_ref()))?;
+            }
         }
     }
     if let Some(h) = mgmt.observability.syslog_hosts.first() {

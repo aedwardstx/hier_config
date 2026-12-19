@@ -82,6 +82,25 @@ impl PlatformCodec for FortinetFortiosCodec {
         if let Some((prefix, _)) = base.split_once(" ENC ") {
             return format!("{prefix} ENC <REDACTED>");
         }
+        let trimmed = base.trim();
+        for kw in [
+            "set password ",
+            "set passwd ",
+            "set psksecret ",
+            "set private-key ",
+            "set auth-pwd ",
+            "set priv-pwd ",
+            "set shared-secret ",
+            "set secret ",
+            "set key ",
+        ] {
+            if let Some(idx) = base.find(kw) {
+                return format!("{}{}<REDACTED>", &base[..idx], kw);
+            }
+        }
+        if trimmed.contains("PRIVATE KEY") {
+            return "<REDACTED PRIVATE KEY>".to_string();
+        }
         base
     }
 
@@ -400,6 +419,9 @@ impl Canon<'_> {
             "config firewall ippool" => self.edits(id, dst_p, false, Self::copy_children),
             "config router bgp" => self.router_bgp(id, dst_p),
             "config router ospf" => self.router_ospf(id, dst_p),
+            "config router prefix-list" | "config router prefix-list6" => {
+                self.edits(id, dst_p, false, Self::prefix_list_edit)
+            }
             "config system zone" => crate::firewall_codecs::canonicalize_fortios_system_zone(
                 self.src, id, self.dst, dst_p,
             ),
@@ -451,7 +473,7 @@ impl Canon<'_> {
         for (id, text, is_branch) in non_delim_children(self.src, src_p) {
             if let Some(proto_rest) = text.strip_prefix("config redistribute ") {
                 self.redist(id, proto_rest, dst_p)?;
-            } else if text == "config neighbor" {
+            } else if text == "config neighbor" || text == "config neighbor-group" {
                 let sub = self.add(dst_p, text)?;
                 self.quoted_edits(id, sub, |t| {
                     canonicalize_quoted_set(
@@ -469,6 +491,22 @@ impl Canon<'_> {
             } else if text == "config network" || text == "config aggregate-address" {
                 let sub = self.add(dst_p, text)?;
                 self.num_pfx(id, sub)?;
+            } else {
+                self.copy_node(id, text, is_branch, dst_p)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn prefix_list_edit(&mut self, src_p: NodeId, dst_p: NodeId) -> Result<(), LowerError> {
+        for (id, text, is_branch) in non_delim_children(self.src, src_p) {
+            if text == "config rule" && is_branch {
+                let sub = self.add(dst_p, text)?;
+                self.edits(id, sub, false, |c, eid, en| {
+                    c.mapped(eid, en, |t| {
+                        (!matches!(t, "unset ge" | "unset le")).then(|| t.to_string())
+                    })
+                })?;
             } else {
                 self.copy_node(id, text, is_branch, dst_p)?;
             }
@@ -1427,12 +1465,74 @@ fn lower_bgp_neighbor_groups(
             .entry(group_name.to_string())
             .or_insert_with(|| BgpPeerGroup::new(group_name));
         matched_any = true;
-        mark_set_leaves(tree, edit_id, consumed, |key, val| match key {
-            "remote-as" => parse_into(&mut grp.remote_as, val),
-            "next-hop-self" => set_bool(&mut grp.next_hop_self, parse_enable_disable(val)),
-            "route-map-in" => set_scoped_opt(val, vdom, &mut grp.import_policy),
-            "route-map-out" => set_scoped_opt(val, vdom, &mut grp.export_policy),
-            _ => false,
+        mark_set_leaves(tree, edit_id, consumed, |key, val| {
+            let q = strip_quotes(val);
+            match key {
+                "remote-as" => parse_into(&mut grp.remote_as, val),
+                "description" => {
+                    grp.description = Some(q.to_string());
+                    true
+                }
+                "update-source" if !q.is_empty() => {
+                    grp.update_source = Some(q.to_string());
+                    true
+                }
+                "ebgp-enforce-multihop" if val == "enable" => {
+                    grp.ebgp_multihop.get_or_insert(255);
+                    true
+                }
+                "ebgp-multihop-ttl" => parse_into(&mut grp.ebgp_multihop, val),
+                "next-hop-self" => set_bool(&mut grp.next_hop_self, parse_enable_disable(val)),
+                "route-reflector-client" if val == "enable" => {
+                    grp.route_reflector_client = true;
+                    true
+                }
+                "send-community" if matches!(val, "both" | "standard" | "extended") => {
+                    grp.send_community = true;
+                    true
+                }
+                "soft-reconfiguration" => set_bool(
+                    &mut grp.soft_reconfiguration_inbound,
+                    parse_enable_disable(val),
+                ),
+                "additional-path" => match val {
+                    "send" => {
+                        grp.add_path_send = true;
+                        true
+                    }
+                    "receive" => {
+                        grp.add_path_receive = true;
+                        true
+                    }
+                    "both" => {
+                        grp.add_path_send = true;
+                        grp.add_path_receive = true;
+                        true
+                    }
+                    "disable" => {
+                        grp.add_path_send = false;
+                        grp.add_path_receive = false;
+                        true
+                    }
+                    _ => false,
+                },
+                "route-map-in" => set_scoped_opt(val, vdom, &mut grp.import_policy),
+                "route-map-out" => set_scoped_opt(val, vdom, &mut grp.export_policy),
+                "default-originate" if val == "enable" => {
+                    grp.default_originate = true;
+                    true
+                }
+                "default-originate-routemap" if !q.is_empty() => {
+                    grp.default_originate = true;
+                    grp.default_originate_route_map = Some(q.to_string());
+                    true
+                }
+                "password" if !q.is_empty() => {
+                    grp.password = Some(SecretValue::new(q));
+                    true
+                }
+                _ => false,
+            }
         });
     }
     matched_any
@@ -1504,6 +1604,25 @@ fn lower_bgp_neighbor_leaf(text: &str, vdom: Option<&str>, nbr: &mut BgpNeighbor
         "weight" => return parse_into(&mut nbr.weight, val),
         "shutdown" => return set_some(&mut nbr.enabled, parse_enable_disable(val).map(|s| !s)),
         "activate" => return set_some(&mut nbr.activated, parse_enable_disable(val)),
+        "soft-reconfiguration" => {
+            return set_bool(
+                &mut nbr.soft_reconfiguration_inbound,
+                parse_enable_disable(val),
+            );
+        }
+        "additional-path" => match val {
+            "send" => nbr.add_path_send = true,
+            "receive" => nbr.add_path_receive = true,
+            "both" => {
+                nbr.add_path_send = true;
+                nbr.add_path_receive = true;
+            }
+            "disable" => {
+                nbr.add_path_send = false;
+                nbr.add_path_receive = false;
+            }
+            _ => return false,
+        },
         "password" if !q.is_empty() => nbr.password = Some(SecretValue::new(q)),
         _ => return false,
     }
@@ -1986,6 +2105,7 @@ fn emit_router_bgp(e: &mut FE<'_>, processes: &[BgpProcess]) -> Result<(), Rende
         let s = e.sec("config router bgp")?;
         e.set(s, "as", bgp.local_as)?;
         e.opt(s, "router-id", bgp.router_id)?;
+        emit_bgp_neighbor_groups(e, s, &bgp.peer_groups)?;
         emit_bgp_neighbors(e, s, &bgp.neighbors)?;
         let (v4, v6): (Vec<_>, Vec<_>) = bgp.networks.iter().copied().partition(|p| !p.is_ipv6());
         e.numbered(s, "config network", &v4, |e, ed, p| match *p {
@@ -2024,6 +2144,74 @@ fn emit_router_bgp(e: &mut FE<'_>, processes: &[BgpProcess]) -> Result<(), Rende
             bgp.redistribute_ospf,
             bgp.redistribute_ospf_policy.as_deref(),
         )?;
+    }
+    Ok(())
+}
+
+fn emit_bgp_neighbor_groups(
+    e: &mut FE<'_>,
+    parent: NodeId,
+    groups: &BTreeMap<String, BgpPeerGroup>,
+) -> Result<(), RenderError> {
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let s = e.ln(parent, "config neighbor-group")?;
+    for grp in groups.values() {
+        let ed = e.ed(s, &grp.name)?;
+        e.opt(ed, "remote-as", grp.remote_as)?;
+        e.optqs(
+            ed,
+            &[
+                ("description", grp.description.as_deref()),
+                ("update-source", grp.update_source.as_deref()),
+            ],
+        )?;
+        if let Some(ttl) = grp.ebgp_multihop {
+            if ttl == 255 {
+                e.ln(ed, "set ebgp-enforce-multihop enable")?;
+            } else {
+                e.set(ed, "ebgp-multihop-ttl", ttl)?;
+            }
+        }
+        if grp.send_community {
+            e.ln(ed, "set send-community both")?;
+        }
+        e.optqs(
+            ed,
+            &[
+                ("route-map-in", grp.import_policy.as_deref()),
+                ("route-map-out", grp.export_policy.as_deref()),
+                (
+                    "default-originate-routemap",
+                    grp.default_originate_route_map.as_deref(),
+                ),
+            ],
+        )?;
+        if let Some(ref pwd) = grp.password {
+            e.set(ed, "password", pwd.reveal())?;
+        }
+        e.ens(
+            ed,
+            &[
+                ("next-hop-self", grp.next_hop_self),
+                ("route-reflector-client", grp.route_reflector_client),
+                ("soft-reconfiguration", grp.soft_reconfiguration_inbound),
+                ("default-originate", grp.default_originate),
+            ],
+        )?;
+        match (grp.add_path_send, grp.add_path_receive) {
+            (true, true) => {
+                e.ln(ed, "set additional-path both")?;
+            }
+            (true, false) => {
+                e.ln(ed, "set additional-path send")?;
+            }
+            (false, true) => {
+                e.ln(ed, "set additional-path receive")?;
+            }
+            (false, false) => {}
+        }
     }
     Ok(())
 }
@@ -2076,6 +2264,7 @@ fn emit_bgp_neighbors(
             &[
                 ("next-hop-self", nbr.next_hop_self),
                 ("route-reflector-client", nbr.route_reflector_client),
+                ("soft-reconfiguration", nbr.soft_reconfiguration_inbound),
                 ("default-originate", nbr.default_originate),
                 ("local-as-no-prepend", nbr.local_as_no_prepend),
                 ("local-as-replace-as", nbr.local_as_replace_as),
@@ -2083,6 +2272,18 @@ fn emit_bgp_neighbors(
                 ("shutdown", !nbr.is_enabled()),
             ],
         )?;
+        match (nbr.add_path_send, nbr.add_path_receive) {
+            (true, true) => {
+                e.ln(ed, "set additional-path both")?;
+            }
+            (true, false) => {
+                e.ln(ed, "set additional-path send")?;
+            }
+            (false, true) => {
+                e.ln(ed, "set additional-path receive")?;
+            }
+            (false, false) => {}
+        }
         e.opt(ed, "local-as", nbr.local_as)?;
         e.opt(ed, "allowas-in", nbr.allowas_in)?;
         e.opt(ed, "weight", nbr.weight)?;
