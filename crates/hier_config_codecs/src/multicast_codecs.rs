@@ -437,8 +437,8 @@ fn ensure_mbgp_nbr(
             remote_as: None,
             activate_v4: !is_v6,
             activate_v6: is_v6,
-            route_policy_in: None,
-            route_policy_out: None,
+            import_policy: None,
+            export_policy: None,
             password: None,
         });
         neighbors.last_mut().expect("just pushed")
@@ -458,8 +458,8 @@ fn ensure_mvpn_nbr(
             activate_v4: !is_v6,
             activate_v6: is_v6,
             route_reflector_client: false,
-            route_policy_in: None,
-            route_policy_out: None,
+            import_policy: None,
+            export_policy: None,
         });
         neighbors.last_mut().expect("just pushed")
     }
@@ -1342,9 +1342,9 @@ fn lower_cisco_bgp_multicast(
                         ["neighbor", ip_s, "route-map", rm, dir @ ("in" | "out")] => {
                             with_mvpn_nbr(model, ip_s, is_v6, |n| {
                                 *(if *dir == "in" {
-                                    &mut n.route_policy_in
+                                    &mut n.import_policy
                                 } else {
-                                    &mut n.route_policy_out
+                                    &mut n.export_policy
                                 }) = Some((*rm).to_string());
                             })
                         }
@@ -1407,9 +1407,9 @@ fn lower_cisco_bgp_multicast(
                         ["neighbor", ip_s, "route-map", rm, dir @ ("in" | "out")] => {
                             with_mbgp_nbr(model, ip_s, is_v6, |n| {
                                 *(if *dir == "in" {
-                                    &mut n.route_policy_in
+                                    &mut n.import_policy
                                 } else {
-                                    &mut n.route_policy_out
+                                    &mut n.export_policy
                                 }) = Some((*rm).to_string());
                             })
                         }
@@ -1968,10 +1968,10 @@ fn emit_cisco_bgp_multicast(
                     nbr.password.as_ref().map(SecretValue::reveal),
                 )?;
                 em.c(af, &format!("neighbor {ip} activate"))?;
-                if let Some(pol) = &nbr.route_policy_in {
+                if let Some(pol) = &nbr.import_policy {
                     em.c(af, &format!("neighbor {ip} route-map {pol} in"))?;
                 }
-                if let Some(pol) = &nbr.route_policy_out {
+                if let Some(pol) = &nbr.export_policy {
                     em.c(af, &format!("neighbor {ip} route-map {pol} out"))?;
                 }
             }
@@ -2004,10 +2004,10 @@ fn emit_cisco_bgp_multicast(
                     nbr.route_reflector_client,
                     &format!("neighbor {ip} route-reflector-client"),
                 )?;
-                if let Some(pol) = &nbr.route_policy_in {
+                if let Some(pol) = &nbr.import_policy {
                     em.c(af, &format!("neighbor {ip} route-map {pol} in"))?;
                 }
-                if let Some(pol) = &nbr.route_policy_out {
+                if let Some(pol) = &nbr.export_policy {
                     em.c(af, &format!("neighbor {ip} route-map {pol} out"))?;
                 }
             }
@@ -4638,8 +4638,8 @@ mod tests {
                 remote_as: Some(65002),
                 activate_v4: true,
                 activate_v6: false,
-                route_policy_in: Some("IN_POL".into()),
-                route_policy_out: Some("OUT_POL".into()),
+                import_policy: Some("IN_POL".into()),
+                export_policy: Some("OUT_POL".into()),
                 password: Some(SecretValue::new("bgp-mcast-pwd")),
             }],
         });
@@ -4649,8 +4649,8 @@ mod tests {
                 activate_v4: true,
                 activate_v6: false,
                 route_reflector_client: true,
-                route_policy_in: Some("MVPN_IN".into()),
-                route_policy_out: None,
+                import_policy: Some("MVPN_IN".into()),
+                export_policy: None,
             }],
             retain_route_target_all: true,
         });

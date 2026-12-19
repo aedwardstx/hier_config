@@ -8,9 +8,9 @@
 use std::sync::Arc;
 
 use hier_config_ir::{
-    BgpProcess, InterfaceConfig, ManagementConfig, NeutralConfig, NeutralVrf, OspfProcess,
-    OverlayTeConfig, PolicyCatalog, SecurityConfig, ServiceConfig, SwitchingConfig, SwitchportMode,
-    serialize_with_secrets,
+    BgpProcess, InterfaceConfig, ManagementConfig, NeutralConfig, NeutralVlan, NeutralVrf,
+    OspfProcess, OverlayTeConfig, PolicyCatalog, PrefixList, QosPolicyMap, RoutePolicy,
+    SecurityConfig, ServiceConfig, SwitchingConfig, SwitchportMode, serialize_with_secrets,
 };
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyValueError};
 use pyo3::prelude::*;
@@ -975,6 +975,22 @@ impl PyPolicyView {
         self.catalog().route_conditions.keys().cloned().collect()
     }
 
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="RoutePoliciesView", imports=()))]
+    fn route_policies(&self) -> PyRoutePoliciesView {
+        PyRoutePoliciesView {
+            neutral: Arc::clone(&self.neutral),
+        }
+    }
+
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="PrefixListsView", imports=()))]
+    fn prefix_lists(&self) -> PyPrefixListsView {
+        PyPrefixListsView {
+            neutral: Arc::clone(&self.neutral),
+        }
+    }
+
     #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
     fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         serialize_to_py(py, self.catalog())
@@ -982,8 +998,14 @@ impl PyPolicyView {
 
     #[gen_stub(override_return_type(type_repr="object", imports=()))]
     fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
-        let d = self.to_dict(py)?;
-        d.bind(py).get_item(key).map(Bound::unbind)
+        match key {
+            "route_policies" => Ok(Py::new(py, self.route_policies())?.into_any()),
+            "prefix_lists" => Ok(Py::new(py, self.prefix_lists())?.into_any()),
+            _ => {
+                let d = self.to_dict(py)?;
+                d.bind(py).get_item(key).map(Bound::unbind)
+            }
+        }
     }
 
     #[pyo3(signature = (key, default = None))]
@@ -1089,6 +1111,15 @@ impl PySwitchingView {
         Ok(self.domain()?.transparent_bridges.len())
     }
 
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="VlansView", imports=()))]
+    fn vlans(&self) -> PyResult<PyVlansView> {
+        let _ = self.domain()?;
+        Ok(PyVlansView {
+            neutral: Arc::clone(&self.neutral),
+        })
+    }
+
     #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
     fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         serialize_to_py(py, self.domain()?)
@@ -1096,6 +1127,9 @@ impl PySwitchingView {
 
     #[gen_stub(override_return_type(type_repr="object", imports=()))]
     fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
+        if key == "vlans" {
+            return Ok(Py::new(py, self.vlans()?)?.into_any());
+        }
         let d = self.to_dict(py)?;
         d.bind(py).get_item(key).map(Bound::unbind)
     }
@@ -1214,6 +1248,26 @@ impl PySecurityView {
         Ok(self.domain()?.zone_policies.len())
     }
 
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="AclsView", imports=()))]
+    fn ipv4_acls(&self) -> PyResult<PyAclsView> {
+        let _ = self.domain()?;
+        Ok(PyAclsView {
+            neutral: Arc::clone(&self.neutral),
+            is_ipv6: false,
+        })
+    }
+
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="AclsView", imports=()))]
+    fn ipv6_acls(&self) -> PyResult<PyAclsView> {
+        let _ = self.domain()?;
+        Ok(PyAclsView {
+            neutral: Arc::clone(&self.neutral),
+            is_ipv6: true,
+        })
+    }
+
     #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
     fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         serialize_to_py(py, self.domain()?)
@@ -1221,8 +1275,14 @@ impl PySecurityView {
 
     #[gen_stub(override_return_type(type_repr="object", imports=()))]
     fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
-        let d = self.to_dict(py)?;
-        d.bind(py).get_item(key).map(Bound::unbind)
+        match key {
+            "ipv4_acls" => Ok(Py::new(py, self.ipv4_acls()?)?.into_any()),
+            "ipv6_acls" => Ok(Py::new(py, self.ipv6_acls()?)?.into_any()),
+            _ => {
+                let d = self.to_dict(py)?;
+                d.bind(py).get_item(key).map(Bound::unbind)
+            }
+        }
     }
 
     #[pyo3(signature = (key, default = None))]
@@ -1459,6 +1519,21 @@ impl PyServicesView {
     }
 
     #[getter]
+    #[gen_stub(override_return_type(type_repr="list[str]", imports=()))]
+    fn qos_policy_map_names(&self) -> PyResult<Vec<String>> {
+        Ok(self.domain()?.qos_policy_maps.keys().cloned().collect())
+    }
+
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="QosPolicyMapsView", imports=()))]
+    fn qos_policy_maps(&self) -> PyResult<PyQosPolicyMapsView> {
+        let _ = self.domain()?;
+        Ok(PyQosPolicyMapsView {
+            neutral: Arc::clone(&self.neutral),
+        })
+    }
+
+    #[getter]
     #[gen_stub(override_return_type(type_repr="bool", imports=()))]
     fn nac_global_enabled(&self) -> PyResult<bool> {
         Ok(self.domain()?.nac_global_enabled)
@@ -1477,6 +1552,9 @@ impl PyServicesView {
 
     #[gen_stub(override_return_type(type_repr="object", imports=()))]
     fn __getitem__(&self, py: Python<'_>, key: &str) -> PyResult<Py<PyAny>> {
+        if key == "qos_policy_maps" {
+            return Ok(Py::new(py, self.qos_policy_maps()?)?.into_any());
+        }
         let d = self.to_dict(py)?;
         d.bind(py).get_item(key).map(Bound::unbind)
     }
@@ -1504,6 +1582,7 @@ impl PyServicesView {
             "lb_pools" => !d.lb_pools.is_empty(),
             "virtual_servers" => !d.virtual_servers.is_empty(),
             "qos_class_maps" => !d.qos_class_maps.is_empty(),
+            "qos_policy_maps" => !d.qos_policy_maps.is_empty(),
             "nac_global_enabled" => d.nac_global_enabled,
             "nac_user_roles" => !d.nac_user_roles.is_empty(),
             _ => false,
@@ -1680,5 +1759,1061 @@ impl PyManagementView {
                 )
             },
         )
+    }
+}
+
+fn parse_vlan_key(key: &Bound<'_, PyAny>) -> PyResult<u16> {
+    if let Ok(id) = key.extract::<u16>() {
+        return Ok(id);
+    }
+    if let Ok(s) = key.extract::<String>()
+        && let Ok(id) = s.parse::<u16>()
+    {
+        return Ok(id);
+    }
+    Err(PyKeyError::new_err(format!("invalid VLAN key: {key}")))
+}
+
+/// Frozen O(1) view over a single `NeutralVlan`.
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
+#[pyclass(frozen, module = "hier_config._hier_config_rust", name = "VlanView")]
+#[derive(Debug, Clone)]
+pub struct PyVlanView {
+    pub(crate) neutral: Arc<NeutralConfig>,
+    pub(crate) vlan_id: u16,
+}
+
+impl PyVlanView {
+    fn vlan(&self) -> PyResult<&NeutralVlan> {
+        self.neutral
+            .switching
+            .as_deref()
+            .and_then(|s| s.vlans.get(&self.vlan_id))
+            .ok_or_else(|| PyKeyError::new_err(format!("VLAN {} not found", self.vlan_id)))
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyVlanView {
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    fn id(&self) -> PyResult<u16> {
+        Ok(self.vlan()?.id)
+    }
+
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="str | None", imports=()))]
+    fn name(&self) -> PyResult<Option<String>> {
+        Ok(self.vlan()?.name.clone())
+    }
+
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="bool | None", imports=()))]
+    fn active(&self) -> PyResult<Option<bool>> {
+        Ok(self.vlan()?.active)
+    }
+
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    fn is_active(&self) -> PyResult<bool> {
+        Ok(self.vlan()?.is_active())
+    }
+
+    #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        serialize_to_py(py, self.vlan()?)
+    }
+
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    fn __eq__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="object", imports=()))] other: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        if let Ok(o) = other.extract::<PyRef<'_, Self>>() {
+            return Ok(self.vlan().ok() == o.vlan().ok());
+        }
+        if other.is_instance_of::<PyDict>() {
+            let as_dict = self.to_dict(py)?;
+            return as_dict.bind(py).eq(other);
+        }
+        Ok(false)
+    }
+
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn __repr__(&self) -> String {
+        self.vlan().map_or_else(
+            |_| format!("VlanView(id={})", self.vlan_id),
+            |v| {
+                format!(
+                    "VlanView(id={}, name={:?}, is_active={})",
+                    v.id,
+                    v.name,
+                    v.is_active()
+                )
+            },
+        )
+    }
+}
+
+/// Frozen O(1) mapping view over `SwitchingConfig.vlans`.
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
+#[pyclass(frozen, module = "hier_config._hier_config_rust", name = "VlansView")]
+#[derive(Debug, Clone)]
+pub struct PyVlansView {
+    pub(crate) neutral: Arc<NeutralConfig>,
+}
+
+impl PyVlansView {
+    fn vlans(&self) -> Option<&std::collections::BTreeMap<u16, NeutralVlan>> {
+        self.neutral.switching.as_deref().map(|s| &s.vlans)
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyVlansView {
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    fn __len__(&self) -> usize {
+        self.vlans().map_or(0, std::collections::BTreeMap::len)
+    }
+
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    fn __contains__(
+        &self,
+        #[gen_stub(override_type(type_repr="int | str", imports=()))] key: &Bound<'_, PyAny>,
+    ) -> bool {
+        parse_vlan_key(key).is_ok_and(|id| self.vlans().is_some_and(|m| m.contains_key(&id)))
+    }
+
+    #[gen_stub(override_return_type(type_repr="VlanView", imports=()))]
+    fn __getitem__(
+        &self,
+        #[gen_stub(override_type(type_repr="int | str", imports=()))] key: &Bound<'_, PyAny>,
+    ) -> PyResult<PyVlanView> {
+        let id = parse_vlan_key(key)?;
+        if self.vlans().is_some_and(|m| m.contains_key(&id)) {
+            Ok(PyVlanView {
+                neutral: Arc::clone(&self.neutral),
+                vlan_id: id,
+            })
+        } else {
+            Err(PyKeyError::new_err(format!("VLAN {id} not found")))
+        }
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    #[gen_stub(override_return_type(type_repr="VlanView | object", imports=()))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="int | str", imports=()))] key: &Bound<'_, PyAny>,
+        #[gen_stub(override_type(type_repr="object", imports=()))] default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        match self.__getitem__(key) {
+            Ok(v) => Ok(Py::new(py, v)?.into_any()),
+            Err(_) => Ok(default.unwrap_or_else(|| py.None())),
+        }
+    }
+
+    #[gen_stub(override_return_type(type_repr="list[int]", imports=()))]
+    fn keys(&self) -> Vec<u16> {
+        self.vlans()
+            .map_or_else(Vec::new, |m| m.keys().copied().collect())
+    }
+
+    #[gen_stub(override_return_type(type_repr="list[VlanView]", imports=()))]
+    fn values(&self) -> Vec<PyVlanView> {
+        self.keys()
+            .into_iter()
+            .map(|vlan_id| PyVlanView {
+                neutral: Arc::clone(&self.neutral),
+                vlan_id,
+            })
+            .collect()
+    }
+
+    #[gen_stub(override_return_type(type_repr="list[tuple[int, VlanView]]", imports=()))]
+    fn items(&self) -> Vec<(u16, PyVlanView)> {
+        self.keys()
+            .into_iter()
+            .map(|vlan_id| {
+                (
+                    vlan_id,
+                    PyVlanView {
+                        neutral: Arc::clone(&self.neutral),
+                        vlan_id,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[gen_stub(override_return_type(type_repr="object", imports=()))]
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let list = PyList::new(py, self.keys())?;
+        Ok(list.try_iter()?.into_any().unbind())
+    }
+
+    #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match self.vlans() {
+            Some(m) => serialize_to_py(py, m),
+            None => Ok(PyDict::new(py).into_any().unbind()),
+        }
+    }
+
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    fn __eq__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="object", imports=()))] other: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        if let Ok(o) = other.extract::<PyRef<'_, Self>>() {
+            return Ok(self.vlans() == o.vlans());
+        }
+        if other.is_instance_of::<PyDict>() {
+            let as_dict = self.to_dict(py)?;
+            return as_dict.bind(py).eq(other);
+        }
+        Ok(false)
+    }
+
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn __repr__(&self) -> String {
+        format!("VlansView(count={})", self.__len__())
+    }
+}
+
+/// Frozen O(1) view over a single IPv4 or IPv6 access list (`IpAccessList` / `Ipv6AccessList`).
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
+#[pyclass(frozen, module = "hier_config._hier_config_rust", name = "AclView")]
+#[derive(Debug, Clone)]
+pub struct PyAclView {
+    pub(crate) neutral: Arc<NeutralConfig>,
+    pub(crate) name: String,
+    pub(crate) is_ipv6: bool,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyAclView {
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    fn line_count(&self) -> PyResult<usize> {
+        let sec = self
+            .neutral
+            .security
+            .as_deref()
+            .ok_or_else(|| PyKeyError::new_err("security domain is not configured"))?;
+        if self.is_ipv6 {
+            sec.ipv6_acls
+                .get(&self.name)
+                .map(|a| a.lines.len())
+                .ok_or_else(|| PyKeyError::new_err(format!("IPv6 ACL '{}' not found", self.name)))
+        } else {
+            sec.ipv4_acls
+                .get(&self.name)
+                .map(|a| a.lines.len())
+                .ok_or_else(|| PyKeyError::new_err(format!("IPv4 ACL '{}' not found", self.name)))
+        }
+    }
+
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    fn __len__(&self) -> PyResult<usize> {
+        self.line_count()
+    }
+
+    #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let sec = self
+            .neutral
+            .security
+            .as_deref()
+            .ok_or_else(|| PyKeyError::new_err("security domain is not configured"))?;
+        if self.is_ipv6 {
+            let acl = sec.ipv6_acls.get(&self.name).ok_or_else(|| {
+                PyKeyError::new_err(format!("IPv6 ACL '{}' not found", self.name))
+            })?;
+            serialize_to_py(py, acl)
+        } else {
+            let acl = sec.ipv4_acls.get(&self.name).ok_or_else(|| {
+                PyKeyError::new_err(format!("IPv4 ACL '{}' not found", self.name))
+            })?;
+            serialize_to_py(py, acl)
+        }
+    }
+
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    fn __eq__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="object", imports=()))] other: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        if let Ok(o) = other.extract::<PyRef<'_, Self>>() {
+            if self.is_ipv6 != o.is_ipv6 {
+                return Ok(false);
+            }
+            let s1 = self.neutral.security.as_deref();
+            let s2 = o.neutral.security.as_deref();
+            return Ok(if self.is_ipv6 {
+                s1.and_then(|s| s.ipv6_acls.get(&self.name))
+                    == s2.and_then(|s| s.ipv6_acls.get(&o.name))
+            } else {
+                s1.and_then(|s| s.ipv4_acls.get(&self.name))
+                    == s2.and_then(|s| s.ipv4_acls.get(&o.name))
+            });
+        }
+        if other.is_instance_of::<PyDict>() {
+            let as_dict = self.to_dict(py)?;
+            return as_dict.bind(py).eq(other);
+        }
+        Ok(false)
+    }
+
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn __repr__(&self) -> String {
+        format!(
+            "AclView(name={:?}, lines={})",
+            self.name,
+            self.line_count().unwrap_or(0)
+        )
+    }
+}
+
+/// Frozen O(1) mapping view over `SecurityConfig.ipv4_acls` / `ipv6_acls`.
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
+#[pyclass(frozen, module = "hier_config._hier_config_rust", name = "AclsView")]
+#[derive(Debug, Clone)]
+pub struct PyAclsView {
+    pub(crate) neutral: Arc<NeutralConfig>,
+    pub(crate) is_ipv6: bool,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyAclsView {
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    fn __len__(&self) -> usize {
+        self.neutral.security.as_deref().map_or(0, |s| {
+            if self.is_ipv6 {
+                s.ipv6_acls.len()
+            } else {
+                s.ipv4_acls.len()
+            }
+        })
+    }
+
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    fn __contains__(&self, name: &str) -> bool {
+        self.neutral.security.as_deref().is_some_and(|s| {
+            if self.is_ipv6 {
+                s.ipv6_acls.contains_key(name)
+            } else {
+                s.ipv4_acls.contains_key(name)
+            }
+        })
+    }
+
+    #[gen_stub(override_return_type(type_repr="AclView", imports=()))]
+    fn __getitem__(&self, name: &str) -> PyResult<PyAclView> {
+        if self.__contains__(name) {
+            Ok(PyAclView {
+                neutral: Arc::clone(&self.neutral),
+                name: name.to_string(),
+                is_ipv6: self.is_ipv6,
+            })
+        } else {
+            Err(PyKeyError::new_err(format!("ACL '{name}' not found")))
+        }
+    }
+
+    #[pyo3(signature = (name, default = None))]
+    #[gen_stub(override_return_type(type_repr="AclView | object", imports=()))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        #[gen_stub(override_type(type_repr="object", imports=()))] default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        match self.__getitem__(name) {
+            Ok(v) => Ok(Py::new(py, v)?.into_any()),
+            Err(_) => Ok(default.unwrap_or_else(|| py.None())),
+        }
+    }
+
+    #[gen_stub(override_return_type(type_repr="list[str]", imports=()))]
+    fn keys(&self) -> Vec<String> {
+        self.neutral.security.as_deref().map_or_else(Vec::new, |s| {
+            if self.is_ipv6 {
+                s.ipv6_acls.keys().cloned().collect()
+            } else {
+                s.ipv4_acls.keys().cloned().collect()
+            }
+        })
+    }
+
+    #[gen_stub(override_return_type(type_repr="list[AclView]", imports=()))]
+    fn values(&self) -> Vec<PyAclView> {
+        self.keys()
+            .into_iter()
+            .map(|name| PyAclView {
+                neutral: Arc::clone(&self.neutral),
+                name,
+                is_ipv6: self.is_ipv6,
+            })
+            .collect()
+    }
+
+    #[gen_stub(override_return_type(type_repr="list[tuple[str, AclView]]", imports=()))]
+    fn items(&self) -> Vec<(String, PyAclView)> {
+        self.keys()
+            .into_iter()
+            .map(|name| {
+                let v = PyAclView {
+                    neutral: Arc::clone(&self.neutral),
+                    name: name.clone(),
+                    is_ipv6: self.is_ipv6,
+                };
+                (name, v)
+            })
+            .collect()
+    }
+
+    #[gen_stub(override_return_type(type_repr="object", imports=()))]
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let list = PyList::new(py, self.keys())?;
+        Ok(list.try_iter()?.into_any().unbind())
+    }
+
+    #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match self.neutral.security.as_deref() {
+            Some(s) if self.is_ipv6 => serialize_to_py(py, &s.ipv6_acls),
+            Some(s) => serialize_to_py(py, &s.ipv4_acls),
+            None => Ok(PyDict::new(py).into_any().unbind()),
+        }
+    }
+
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    fn __eq__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="object", imports=()))] other: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        if let Ok(o) = other.extract::<PyRef<'_, Self>>() {
+            if self.is_ipv6 != o.is_ipv6 {
+                return Ok(false);
+            }
+            let s1 = self.neutral.security.as_deref();
+            let s2 = o.neutral.security.as_deref();
+            return Ok(if self.is_ipv6 {
+                s1.map(|s| &s.ipv6_acls) == s2.map(|s| &s.ipv6_acls)
+            } else {
+                s1.map(|s| &s.ipv4_acls) == s2.map(|s| &s.ipv4_acls)
+            });
+        }
+        if other.is_instance_of::<PyDict>() {
+            let as_dict = self.to_dict(py)?;
+            return as_dict.bind(py).eq(other);
+        }
+        Ok(false)
+    }
+
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn __repr__(&self) -> String {
+        format!("AclsView(count={})", self.__len__())
+    }
+}
+
+/// Frozen O(1) view over a single `RoutePolicy`.
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
+#[pyclass(
+    frozen,
+    module = "hier_config._hier_config_rust",
+    name = "RoutePolicyView"
+)]
+#[derive(Debug, Clone)]
+pub struct PyRoutePolicyView {
+    pub(crate) neutral: Arc<NeutralConfig>,
+    pub(crate) name: String,
+}
+
+impl PyRoutePolicyView {
+    fn policy(&self) -> PyResult<&RoutePolicy> {
+        self.neutral
+            .policy
+            .route_policies
+            .get(&self.name)
+            .ok_or_else(|| PyKeyError::new_err(format!("route_policy '{}' not found", self.name)))
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyRoutePolicyView {
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    fn statement_count(&self) -> PyResult<usize> {
+        Ok(self.policy()?.statements.len())
+    }
+
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    fn __len__(&self) -> PyResult<usize> {
+        self.statement_count()
+    }
+
+    #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        serialize_to_py(py, self.policy()?)
+    }
+
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    fn __eq__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="object", imports=()))] other: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        if let Ok(o) = other.extract::<PyRef<'_, Self>>() {
+            return Ok(self.policy().ok() == o.policy().ok());
+        }
+        if other.is_instance_of::<PyDict>() {
+            let as_dict = self.to_dict(py)?;
+            return as_dict.bind(py).eq(other);
+        }
+        Ok(false)
+    }
+
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn __repr__(&self) -> String {
+        format!(
+            "RoutePolicyView(name={:?}, statements={})",
+            self.name,
+            self.statement_count().unwrap_or(0)
+        )
+    }
+}
+
+/// Frozen O(1) mapping view over `PolicyCatalog.route_policies`.
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
+#[pyclass(
+    frozen,
+    module = "hier_config._hier_config_rust",
+    name = "RoutePoliciesView"
+)]
+#[derive(Debug, Clone)]
+pub struct PyRoutePoliciesView {
+    pub(crate) neutral: Arc<NeutralConfig>,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyRoutePoliciesView {
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    fn __len__(&self) -> usize {
+        self.neutral.policy.route_policies.len()
+    }
+
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    fn __contains__(&self, name: &str) -> bool {
+        self.neutral.policy.route_policies.contains_key(name)
+    }
+
+    #[gen_stub(override_return_type(type_repr="RoutePolicyView", imports=()))]
+    fn __getitem__(&self, name: &str) -> PyResult<PyRoutePolicyView> {
+        if self.__contains__(name) {
+            Ok(PyRoutePolicyView {
+                neutral: Arc::clone(&self.neutral),
+                name: name.to_string(),
+            })
+        } else {
+            Err(PyKeyError::new_err(format!(
+                "route_policy '{name}' not found"
+            )))
+        }
+    }
+
+    #[pyo3(signature = (name, default = None))]
+    #[gen_stub(override_return_type(type_repr="RoutePolicyView | object", imports=()))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        #[gen_stub(override_type(type_repr="object", imports=()))] default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        match self.__getitem__(name) {
+            Ok(v) => Ok(Py::new(py, v)?.into_any()),
+            Err(_) => Ok(default.unwrap_or_else(|| py.None())),
+        }
+    }
+
+    #[gen_stub(override_return_type(type_repr="list[str]", imports=()))]
+    fn keys(&self) -> Vec<String> {
+        self.neutral.policy.route_policies.keys().cloned().collect()
+    }
+
+    #[gen_stub(override_return_type(type_repr="list[RoutePolicyView]", imports=()))]
+    fn values(&self) -> Vec<PyRoutePolicyView> {
+        self.keys()
+            .into_iter()
+            .map(|name| PyRoutePolicyView {
+                neutral: Arc::clone(&self.neutral),
+                name,
+            })
+            .collect()
+    }
+
+    #[gen_stub(override_return_type(type_repr="list[tuple[str, RoutePolicyView]]", imports=()))]
+    fn items(&self) -> Vec<(String, PyRoutePolicyView)> {
+        self.keys()
+            .into_iter()
+            .map(|name| {
+                let v = PyRoutePolicyView {
+                    neutral: Arc::clone(&self.neutral),
+                    name: name.clone(),
+                };
+                (name, v)
+            })
+            .collect()
+    }
+
+    #[gen_stub(override_return_type(type_repr="object", imports=()))]
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let list = PyList::new(py, self.keys())?;
+        Ok(list.try_iter()?.into_any().unbind())
+    }
+
+    #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        serialize_to_py(py, &self.neutral.policy.route_policies)
+    }
+
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    fn __eq__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="object", imports=()))] other: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        if let Ok(o) = other.extract::<PyRef<'_, Self>>() {
+            return Ok(self.neutral.policy.route_policies == o.neutral.policy.route_policies);
+        }
+        if other.is_instance_of::<PyDict>() {
+            let as_dict = self.to_dict(py)?;
+            return as_dict.bind(py).eq(other);
+        }
+        Ok(false)
+    }
+
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn __repr__(&self) -> String {
+        format!("RoutePoliciesView(count={})", self.__len__())
+    }
+}
+
+/// Frozen O(1) view over a single `PrefixList`.
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
+#[pyclass(
+    frozen,
+    module = "hier_config._hier_config_rust",
+    name = "PrefixListView"
+)]
+#[derive(Debug, Clone)]
+pub struct PyPrefixListView {
+    pub(crate) neutral: Arc<NeutralConfig>,
+    pub(crate) name: String,
+}
+
+impl PyPrefixListView {
+    fn prefix_list(&self) -> PyResult<&PrefixList> {
+        self.neutral
+            .policy
+            .prefix_lists
+            .get(&self.name)
+            .ok_or_else(|| PyKeyError::new_err(format!("prefix_list '{}' not found", self.name)))
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyPrefixListView {
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    fn entry_count(&self) -> PyResult<usize> {
+        Ok(self.prefix_list()?.entries.len())
+    }
+
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    fn __len__(&self) -> PyResult<usize> {
+        self.entry_count()
+    }
+
+    #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        serialize_to_py(py, self.prefix_list()?)
+    }
+
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    fn __eq__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="object", imports=()))] other: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        if let Ok(o) = other.extract::<PyRef<'_, Self>>() {
+            return Ok(self.prefix_list().ok() == o.prefix_list().ok());
+        }
+        if other.is_instance_of::<PyDict>() {
+            let as_dict = self.to_dict(py)?;
+            return as_dict.bind(py).eq(other);
+        }
+        Ok(false)
+    }
+
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn __repr__(&self) -> String {
+        format!(
+            "PrefixListView(name={:?}, entries={})",
+            self.name,
+            self.entry_count().unwrap_or(0)
+        )
+    }
+}
+
+/// Frozen O(1) mapping view over `PolicyCatalog.prefix_lists`.
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
+#[pyclass(
+    frozen,
+    module = "hier_config._hier_config_rust",
+    name = "PrefixListsView"
+)]
+#[derive(Debug, Clone)]
+pub struct PyPrefixListsView {
+    pub(crate) neutral: Arc<NeutralConfig>,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyPrefixListsView {
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    fn __len__(&self) -> usize {
+        self.neutral.policy.prefix_lists.len()
+    }
+
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    fn __contains__(&self, name: &str) -> bool {
+        self.neutral.policy.prefix_lists.contains_key(name)
+    }
+
+    #[gen_stub(override_return_type(type_repr="PrefixListView", imports=()))]
+    fn __getitem__(&self, name: &str) -> PyResult<PyPrefixListView> {
+        if self.__contains__(name) {
+            Ok(PyPrefixListView {
+                neutral: Arc::clone(&self.neutral),
+                name: name.to_string(),
+            })
+        } else {
+            Err(PyKeyError::new_err(format!(
+                "prefix_list '{name}' not found"
+            )))
+        }
+    }
+
+    #[pyo3(signature = (name, default = None))]
+    #[gen_stub(override_return_type(type_repr="PrefixListView | object", imports=()))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        #[gen_stub(override_type(type_repr="object", imports=()))] default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        match self.__getitem__(name) {
+            Ok(v) => Ok(Py::new(py, v)?.into_any()),
+            Err(_) => Ok(default.unwrap_or_else(|| py.None())),
+        }
+    }
+
+    #[gen_stub(override_return_type(type_repr="list[str]", imports=()))]
+    fn keys(&self) -> Vec<String> {
+        self.neutral.policy.prefix_lists.keys().cloned().collect()
+    }
+
+    #[gen_stub(override_return_type(type_repr="list[PrefixListView]", imports=()))]
+    fn values(&self) -> Vec<PyPrefixListView> {
+        self.keys()
+            .into_iter()
+            .map(|name| PyPrefixListView {
+                neutral: Arc::clone(&self.neutral),
+                name,
+            })
+            .collect()
+    }
+
+    #[gen_stub(override_return_type(type_repr="list[tuple[str, PrefixListView]]", imports=()))]
+    fn items(&self) -> Vec<(String, PyPrefixListView)> {
+        self.keys()
+            .into_iter()
+            .map(|name| {
+                let v = PyPrefixListView {
+                    neutral: Arc::clone(&self.neutral),
+                    name: name.clone(),
+                };
+                (name, v)
+            })
+            .collect()
+    }
+
+    #[gen_stub(override_return_type(type_repr="object", imports=()))]
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let list = PyList::new(py, self.keys())?;
+        Ok(list.try_iter()?.into_any().unbind())
+    }
+
+    #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        serialize_to_py(py, &self.neutral.policy.prefix_lists)
+    }
+
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    fn __eq__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="object", imports=()))] other: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        if let Ok(o) = other.extract::<PyRef<'_, Self>>() {
+            return Ok(self.neutral.policy.prefix_lists == o.neutral.policy.prefix_lists);
+        }
+        if other.is_instance_of::<PyDict>() {
+            let as_dict = self.to_dict(py)?;
+            return as_dict.bind(py).eq(other);
+        }
+        Ok(false)
+    }
+
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn __repr__(&self) -> String {
+        format!("PrefixListsView(count={})", self.__len__())
+    }
+}
+
+/// Frozen O(1) view over a single `QosPolicyMap`.
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
+#[pyclass(
+    frozen,
+    module = "hier_config._hier_config_rust",
+    name = "QosPolicyMapView"
+)]
+#[derive(Debug, Clone)]
+pub struct PyQosPolicyMapView {
+    pub(crate) neutral: Arc<NeutralConfig>,
+    pub(crate) name: String,
+}
+
+impl PyQosPolicyMapView {
+    fn policy_map(&self) -> PyResult<&QosPolicyMap> {
+        self.neutral
+            .services
+            .as_deref()
+            .and_then(|s| s.qos_policy_maps.get(&self.name))
+            .ok_or_else(|| PyKeyError::new_err(format!("qos_policy_map '{}' not found", self.name)))
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyQosPolicyMapView {
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="list[str]", imports=()))]
+    fn class_names(&self) -> PyResult<Vec<String>> {
+        Ok(self
+            .policy_map()?
+            .classes
+            .iter()
+            .map(|c| c.class_name.clone())
+            .collect())
+    }
+
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    fn __len__(&self) -> PyResult<usize> {
+        Ok(self.policy_map()?.classes.len())
+    }
+
+    #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        serialize_to_py(py, self.policy_map()?)
+    }
+
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    fn __eq__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="object", imports=()))] other: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        if let Ok(o) = other.extract::<PyRef<'_, Self>>() {
+            return Ok(self.policy_map().ok() == o.policy_map().ok());
+        }
+        if other.is_instance_of::<PyDict>() {
+            let as_dict = self.to_dict(py)?;
+            return as_dict.bind(py).eq(other);
+        }
+        Ok(false)
+    }
+
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn __repr__(&self) -> String {
+        format!(
+            "QosPolicyMapView(name={:?}, classes={})",
+            self.name,
+            self.__len__().unwrap_or(0)
+        )
+    }
+}
+
+/// Frozen O(1) mapping view over `ServiceConfig.qos_policy_maps`.
+#[pyo3_stub_gen::derive::gen_stub_pyclass]
+#[pyclass(
+    frozen,
+    module = "hier_config._hier_config_rust",
+    name = "QosPolicyMapsView"
+)]
+#[derive(Debug, Clone)]
+pub struct PyQosPolicyMapsView {
+    pub(crate) neutral: Arc<NeutralConfig>,
+}
+
+impl PyQosPolicyMapsView {
+    fn maps(&self) -> Option<&std::collections::BTreeMap<String, QosPolicyMap>> {
+        self.neutral.services.as_deref().map(|s| &s.qos_policy_maps)
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyQosPolicyMapsView {
+    #[gen_stub(override_return_type(type_repr="int", imports=()))]
+    fn __len__(&self) -> usize {
+        self.maps().map_or(0, std::collections::BTreeMap::len)
+    }
+
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    fn __contains__(&self, name: &str) -> bool {
+        self.maps().is_some_and(|m| m.contains_key(name))
+    }
+
+    #[gen_stub(override_return_type(type_repr="QosPolicyMapView", imports=()))]
+    fn __getitem__(&self, name: &str) -> PyResult<PyQosPolicyMapView> {
+        if self.__contains__(name) {
+            Ok(PyQosPolicyMapView {
+                neutral: Arc::clone(&self.neutral),
+                name: name.to_string(),
+            })
+        } else {
+            Err(PyKeyError::new_err(format!(
+                "qos_policy_map '{name}' not found"
+            )))
+        }
+    }
+
+    #[pyo3(signature = (name, default = None))]
+    #[gen_stub(override_return_type(type_repr="QosPolicyMapView | object", imports=()))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        #[gen_stub(override_type(type_repr="object", imports=()))] default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        match self.__getitem__(name) {
+            Ok(v) => Ok(Py::new(py, v)?.into_any()),
+            Err(_) => Ok(default.unwrap_or_else(|| py.None())),
+        }
+    }
+
+    #[gen_stub(override_return_type(type_repr="list[str]", imports=()))]
+    fn keys(&self) -> Vec<String> {
+        self.maps()
+            .map_or_else(Vec::new, |m| m.keys().cloned().collect())
+    }
+
+    #[gen_stub(override_return_type(type_repr="list[QosPolicyMapView]", imports=()))]
+    fn values(&self) -> Vec<PyQosPolicyMapView> {
+        self.keys()
+            .into_iter()
+            .map(|name| PyQosPolicyMapView {
+                neutral: Arc::clone(&self.neutral),
+                name,
+            })
+            .collect()
+    }
+
+    #[gen_stub(override_return_type(type_repr="list[tuple[str, QosPolicyMapView]]", imports=()))]
+    fn items(&self) -> Vec<(String, PyQosPolicyMapView)> {
+        self.keys()
+            .into_iter()
+            .map(|name| {
+                let v = PyQosPolicyMapView {
+                    neutral: Arc::clone(&self.neutral),
+                    name: name.clone(),
+                };
+                (name, v)
+            })
+            .collect()
+    }
+
+    #[gen_stub(override_return_type(type_repr="object", imports=()))]
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let list = PyList::new(py, self.keys())?;
+        Ok(list.try_iter()?.into_any().unbind())
+    }
+
+    #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match self.maps() {
+            Some(m) => serialize_to_py(py, m),
+            None => Ok(PyDict::new(py).into_any().unbind()),
+        }
+    }
+
+    #[gen_stub(override_return_type(type_repr="bool", imports=()))]
+    fn __eq__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="object", imports=()))] other: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        if let Ok(o) = other.extract::<PyRef<'_, Self>>() {
+            return Ok(self.maps() == o.maps());
+        }
+        if other.is_instance_of::<PyDict>() {
+            let as_dict = self.to_dict(py)?;
+            return as_dict.bind(py).eq(other);
+        }
+        Ok(false)
+    }
+
+    #[gen_stub(override_return_type(type_repr="str", imports=()))]
+    fn __repr__(&self) -> String {
+        format!("QosPolicyMapsView(count={})", self.__len__())
     }
 }

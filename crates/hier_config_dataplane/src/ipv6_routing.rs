@@ -1087,11 +1087,11 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
                 let is_rr_session = peer_nbr.is_some_and(|n| n.route_reflector_client)
                     || local_nbr.is_some_and(|n| n.route_reflector_client);
                 let export_pol_name = peer_v6_nbr
-                    .route_policy_out
+                    .export_policy
                     .as_deref()
                     .or_else(|| peer_nbr.and_then(|n| n.export_policy.as_deref()));
                 let import_pol_name = local_v6_nbr
-                    .route_policy_in
+                    .import_policy
                     .as_deref()
                     .or_else(|| local_nbr.and_then(|n| n.import_policy.as_deref()));
                 let peer_next_hop_self =
@@ -1263,7 +1263,7 @@ fn resolve_bgp_v6_session<S: V6RibSource>(
     peer_ip: Ipv6Addr,
 ) -> Option<BgpV6Session> {
     let nbr = local_proc.neighbors.get(&IpAddr::V6(peer_ip))?;
-    if !nbr.enabled {
+    if !nbr.is_enabled() {
         return None;
     }
     let peer_as = nbr.remote_as?;

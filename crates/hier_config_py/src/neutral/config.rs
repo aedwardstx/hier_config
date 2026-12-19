@@ -216,34 +216,65 @@ impl PyNeutralConfig {
 
     /// Deep-merges `overlay` onto this `NeutralConfig` (`fabric -> pod -> rack -> leaf`).
     ///
-    /// `list_policy` may be `"append_unique"` (default) or `"replace"`.
-    #[pyo3(signature = (overlay, *, list_policy = "append_unique"))]
+    /// Supports list merge policy (`"append_unique"` or `"replace"`), explicit tombstones
+    /// (`remove_interfaces`, `remove_vrfs`, `remove_vlans`, `remove_bgp_neighbors`), and
+    /// `bool_overrides` (e.g. `{"routing.bgp_processes[default:65001].multipath_relax": False}`).
+    #[pyo3(signature = (
+        overlay,
+        *,
+        list_policy = "append_unique",
+        remove_interfaces = None,
+        remove_vrfs = None,
+        remove_vlans = None,
+        remove_bgp_neighbors = None,
+        bool_overrides = None
+    ))]
     #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
+    #[allow(clippy::too_many_arguments)]
     fn merge(
         &self,
         #[gen_stub(override_type(type_repr="NeutralConfig", imports=()))] overlay: &Self,
         #[gen_stub(override_type(type_repr="str", imports=()))] list_policy: &str,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))]
+        remove_interfaces: Option<Vec<String>>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] remove_vrfs: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] remove_vlans: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="list[tuple[str, str]] | None", imports=()))]
+        remove_bgp_neighbors: Option<Vec<(String, String)>>,
+        #[gen_stub(override_type(type_repr="dict[str, bool] | None", imports=()))]
+        bool_overrides: Option<BTreeMap<String, bool>>,
     ) -> PyResult<Self> {
-        let lp = match list_policy {
-            "append_unique" => ListMergePolicy::AppendUnique,
-            "replace" => ListMergePolicy::Replace,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "invalid list_policy '{other}': expected 'append_unique' or 'replace'"
-                )));
-            }
-        };
-        let merged = self
-            .neutral
-            .merge_with_opts(&overlay.neutral, MergeOptions::with_list_policy(lp));
+        let opts = build_merge_options(
+            list_policy,
+            remove_interfaces,
+            remove_vrfs,
+            remove_vlans,
+            remove_bgp_neighbors,
+            bool_overrides,
+        )?;
+        let merged = self.neutral.merge_with_opts(&overlay.neutral, opts);
         Ok(Self::from_neutral_model(merged))
     }
 
     /// Deep-merges a strict Python `dict` patch onto this `NeutralConfig`, returning a new copy.
     ///
     /// Unknown keys raise `ValueError` via Ring 1 `#[serde(deny_unknown_fields)]`.
-    #[pyo3(signature = (patch, *, list_policy = "append_unique"))]
+    #[pyo3(signature = (
+        patch,
+        *,
+        list_policy = "append_unique",
+        remove_interfaces = None,
+        remove_vrfs = None,
+        remove_vlans = None,
+        remove_bgp_neighbors = None,
+        bool_overrides = None
+    ))]
     #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
+    #[allow(clippy::too_many_arguments)]
     fn with_patch(
         &self,
         #[gen_stub(override_type(type_repr="dict[str, object]", imports=()))] patch: &Bound<
@@ -251,22 +282,31 @@ impl PyNeutralConfig {
             PyAny,
         >,
         #[gen_stub(override_type(type_repr="str", imports=()))] list_policy: &str,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))]
+        remove_interfaces: Option<Vec<String>>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] remove_vrfs: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] remove_vlans: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="list[tuple[str, str]] | None", imports=()))]
+        remove_bgp_neighbors: Option<Vec<(String, String)>>,
+        #[gen_stub(override_type(type_repr="dict[str, bool] | None", imports=()))]
+        bool_overrides: Option<BTreeMap<String, bool>>,
     ) -> PyResult<Self> {
-        let lp = match list_policy {
-            "append_unique" => ListMergePolicy::AppendUnique,
-            "replace" => ListMergePolicy::Replace,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "invalid list_policy '{other}': expected 'append_unique' or 'replace'"
-                )));
-            }
-        };
+        let opts = build_merge_options(
+            list_policy,
+            remove_interfaces,
+            remove_vrfs,
+            remove_vlans,
+            remove_bgp_neighbors,
+            bool_overrides,
+        )?;
         let json_val = py_any_to_json(patch, "patch")?;
         let overlay: NeutralConfig = serde_json::from_value(json_val)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
-        let merged = self
-            .neutral
-            .merge_with_opts(&overlay, MergeOptions::with_list_policy(lp));
+        let merged = self.neutral.merge_with_opts(&overlay, opts);
         Ok(Self::from_neutral_model(merged))
     }
 
@@ -274,21 +314,7 @@ impl PyNeutralConfig {
     /// deterministic diagnostic dicts (`severity`, `code`, `path`, `message`).
     #[gen_stub(override_return_type(type_repr="list[dict[str, str]]", imports=()))]
     fn validate(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        let diags = self.neutral.validate();
-        let list = PyList::empty(py);
-        for diag in diags {
-            let entry = PyDict::new(py);
-            let sev = match diag.severity {
-                hier_config_ir::DiagnosticSeverity::Error => "error",
-                hier_config_ir::DiagnosticSeverity::Warning => "warning",
-            };
-            entry.set_item("severity", sev)?;
-            entry.set_item("code", diag.code)?;
-            entry.set_item("path", diag.path)?;
-            entry.set_item("message", diag.message)?;
-            list.append(entry)?;
-        }
-        Ok(list.unbind())
+        validate_neutral_to_py(py, &self.neutral)
     }
 
     /// Computes a deterministic, vendor-independent `SemanticDiff` from `self` to `other`.
@@ -777,4 +803,68 @@ impl PyNeutralConfig {
             self.has_residuals(),
         )
     }
+}
+
+pub(crate) fn build_merge_options(
+    list_policy: &str,
+    remove_interfaces: Option<Vec<String>>,
+    remove_vrfs: Option<Vec<String>>,
+    remove_vlans: Option<Vec<u16>>,
+    remove_bgp_neighbors: Option<Vec<(String, String)>>,
+    bool_overrides: Option<BTreeMap<String, bool>>,
+) -> PyResult<MergeOptions> {
+    let lp = match list_policy {
+        "append_unique" => ListMergePolicy::AppendUnique,
+        "replace" => ListMergePolicy::Replace,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "invalid list_policy '{other}': expected 'append_unique' or 'replace'"
+            )));
+        }
+    };
+    let mut opts = MergeOptions::with_list_policy(lp);
+    if let Some(ifaces) = remove_interfaces {
+        opts.remove_interfaces.extend(ifaces);
+    }
+    if let Some(vrfs) = remove_vrfs {
+        opts.remove_vrfs.extend(vrfs);
+    }
+    if let Some(vlans) = remove_vlans {
+        opts.remove_vlans.extend(vlans);
+    }
+    if let Some(nbrs) = remove_bgp_neighbors {
+        for (vrf, ip_str) in nbrs {
+            let ip: std::net::IpAddr = ip_str.parse().map_err(|err| {
+                PyValueError::new_err(format!(
+                    "invalid BGP neighbor IP '{ip_str}' in remove_bgp_neighbors: {err}"
+                ))
+            })?;
+            opts.remove_bgp_neighbors.insert((vrf, ip));
+        }
+    }
+    if let Some(overrides) = bool_overrides {
+        opts.bool_overrides = overrides;
+    }
+    Ok(opts)
+}
+
+pub(crate) fn validate_neutral_to_py(
+    py: Python<'_>,
+    neutral: &NeutralConfig,
+) -> PyResult<Py<PyList>> {
+    let diags = neutral.validate();
+    let list = PyList::empty(py);
+    for diag in diags {
+        let entry = PyDict::new(py);
+        let sev = match diag.severity {
+            hier_config_ir::DiagnosticSeverity::Error => "error",
+            hier_config_ir::DiagnosticSeverity::Warning => "warning",
+        };
+        entry.set_item("severity", sev)?;
+        entry.set_item("code", diag.code)?;
+        entry.set_item("path", diag.path)?;
+        entry.set_item("message", diag.message)?;
+        list.append(entry)?;
+    }
+    Ok(list.unbind())
 }

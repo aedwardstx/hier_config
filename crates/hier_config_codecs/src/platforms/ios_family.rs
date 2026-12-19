@@ -2192,7 +2192,7 @@ macro_rules! apply_bgp_peer_common {
                 true
             }
             ["shutdown"] => {
-                $peer.enabled = false;
+                $peer.enabled = Some(false);
                 true
             }
             _ => false,
@@ -2675,7 +2675,7 @@ pub(crate) fn emit_bgp_peer_group(
     let name = &pg.name;
     add_line(tree, parent_id, &format!("neighbor {name} {kw}"), dedup)?;
     emit_bgp_peer_body!(tree, parent_id, name, pg, None, dialect, dedup, false);
-    if !pg.enabled {
+    if !pg.is_enabled() {
         add_line(tree, parent_id, &format!("neighbor {name} shutdown"), dedup)?;
     }
     Ok(())
@@ -2709,7 +2709,7 @@ pub(crate) fn emit_bgp_neighbor(
     if nbr.activated == Some(true) {
         add_line(tree, parent_id, &format!("neighbor {ip} activate"), dedup)?;
     }
-    if !nbr.enabled && pg.is_none_or(|g| g.enabled) {
+    if !nbr.is_enabled() && pg.is_none_or(BgpPeerGroup::is_enabled) {
         add_line(tree, parent_id, &format!("neighbor {ip} shutdown"), dedup)?;
     }
     Ok(())

@@ -125,6 +125,12 @@ impl PlatformCodec for CiscoXrCodec {
         }
         finalize_xr_param_rpl_templates(canonical_tree, &rpl, &mut model, consumed);
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
+        crate::qos_codecs::lower_qos_policy_maps(
+            canonical_tree,
+            &mut model,
+            consumed,
+            &mut Vec::new(),
+        );
 
         Ok(model)
     }
@@ -152,6 +158,7 @@ impl PlatformCodec for CiscoXrCodec {
         emit_xr_community_sets(&mut tree, &model.policy.community_lists)?;
         emit_xr_route_policies(&mut tree, &model.policy.route_policies)?;
         ios_family::emit_qos_class_maps(&mut tree, model, IosDialect::CiscoXr)?;
+        crate::qos_codecs::emit_qos_policy_maps(&mut tree, model, false, true)?;
         emit_interfaces(&mut tree, &model.interfaces)?;
         emit_xr_ospf_processes(&mut tree, model)?;
         emit_xr_isis_processes(&mut tree, &model.routing.isis_processes, &model.interfaces)?;
@@ -2025,7 +2032,7 @@ macro_rules! lower_xr_bgp_peer_line_common {
             return true;
         }
         if $nline == "shutdown" {
-            $peer.enabled = false;
+            $peer.enabled = Some(false);
             return true;
         }
         if matches!(
@@ -2298,7 +2305,7 @@ macro_rules! emit_xr_bgp_peer_common {
             }
             e.line($peer_id, &line)?;
         }
-        e.flag($peer_id, !$peer.enabled, "shutdown")?;
+        e.flag($peer_id, !$peer.is_enabled(), "shutdown")?;
         let has_af = $extra_has_af
             || $peer.import_policy.is_some()
             || $peer.export_policy.is_some()

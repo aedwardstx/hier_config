@@ -1047,10 +1047,10 @@ fn handle_sros_bgp_neighbor_line(
         }
         "next-hop-self" => nbr.next_hop_self = true,
         "admin-state" if toks.len() >= 2 => {
-            nbr.enabled = unquote(toks[1]).eq_ignore_ascii_case("enable");
+            nbr.enabled = Some(unquote(toks[1]).eq_ignore_ascii_case("enable"));
         }
-        "shutdown" if line == "shutdown" => nbr.enabled = false,
-        "no" if line == "no shutdown" => nbr.enabled = true,
+        "shutdown" if line == "shutdown" => nbr.enabled = Some(false),
+        "no" if line == "no shutdown" => nbr.enabled = Some(true),
         _ => {}
     }
 }

@@ -4514,7 +4514,7 @@ fn lower_bgp_neighbor_tokens(
             true
         }
         ["shutdown"] => {
-            nbr.enabled = false;
+            nbr.enabled = Some(false);
             true
         }
         _ => false,
@@ -5437,7 +5437,7 @@ fn emit_junos_bgp_neighbor(
             .as_ref()
             .map(|p| format_junos_token(p.reveal())),
     )?;
-    j.flag(!nbr.enabled, base, "shutdown")
+    j.flag(!nbr.is_enabled(), base, "shutdown")
 }
 
 // ---------------------------------------------------------------------------

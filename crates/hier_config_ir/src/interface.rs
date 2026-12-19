@@ -262,6 +262,7 @@ impl InterfaceProtocols {
 #[serde(deny_unknown_fields)]
 pub struct InterfaceConfig {
     /// Canonical interface name (e.g. `GigabitEthernet0/1`, `Ethernet1`, `ge-0/0/0.0`).
+    #[serde(default)]
     pub name: String,
     /// Optional interface description.
     #[serde(default, skip_serializing_if = "Option::is_none")]

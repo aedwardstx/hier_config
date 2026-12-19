@@ -28,6 +28,7 @@ pub mod palo_alto_codecs;
 pub mod platforms;
 pub mod policy_fwd;
 pub mod preprocess;
+pub mod qos_codecs;
 pub mod registry;
 pub mod sros_and_legacy_codecs;
 pub mod srv6_codecs;

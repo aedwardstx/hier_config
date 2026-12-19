@@ -393,10 +393,7 @@
             "type": "string"
           }
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "AsPathAccessList": {
       "type": "object",
@@ -411,10 +408,7 @@
             "$ref": "#/$defs/AsPathAccessListEntry"
           }
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "AsPathAccessListEntry": {
       "type": "object",
@@ -445,10 +439,7 @@
         "authentication_key": {
           "type": "string"
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "BfdTimers": {
       "type": "object",
@@ -592,6 +583,9 @@
         },
         "extended_nexthop": {
           "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -605,10 +599,10 @@
         "peer_ip": {
           "type": "string"
         },
-        "route_policy_in": {
+        "import_policy": {
           "type": "string"
         },
-        "route_policy_out": {
+        "export_policy": {
           "type": "string"
         },
         "import_policy_chain": {
@@ -1392,10 +1386,7 @@
             "$ref": "#/$defs/CommunityListEntry"
           }
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "CommunityListEntry": {
       "type": "object",
@@ -2078,10 +2069,7 @@
         "services": {
           "$ref": "#/$defs/InterfaceServicesConfig"
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "InterfaceMulticastConfig": {
       "type": "object",
@@ -2308,10 +2296,7 @@
             "$ref": "#/$defs/AclLine"
           }
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "IpProtocol": {
       "oneOf": [
@@ -2374,10 +2359,7 @@
             "$ref": "#/$defs/Ipv6AclLine"
           }
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "Ipv6AclLine": {
       "type": "object",
@@ -3032,10 +3014,7 @@
         "health_monitor": {
           "type": "string"
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "LocalUser": {
       "type": "object",
@@ -3177,10 +3156,10 @@
         "activate_v6": {
           "type": "boolean"
         },
-        "route_policy_in": {
+        "import_policy": {
           "type": "string"
         },
-        "route_policy_out": {
+        "export_policy": {
           "type": "string"
         },
         "password": {
@@ -3608,10 +3587,10 @@
         "route_reflector_client": {
           "type": "boolean"
         },
-        "route_policy_in": {
+        "import_policy": {
           "type": "string"
         },
-        "route_policy_out": {
+        "export_policy": {
           "type": "string"
         }
       },
@@ -3690,10 +3669,7 @@
           "minimum": 0,
           "maximum": 4294967295
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "NatDirection": {
       "type": "string",
@@ -3729,7 +3705,6 @@
         }
       },
       "required": [
-        "name",
         "start_ip",
         "end_ip",
         "prefix_len"
@@ -3828,10 +3803,7 @@
             "type": "string"
           }
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "NeutralVlan": {
       "type": "object",
@@ -3851,10 +3823,7 @@
         "extensions": {
           "$ref": "#/$defs/VlanExtensions"
         }
-      },
-      "required": [
-        "id"
-      ]
+      }
     },
     "NeutralVrf": {
       "type": "object",
@@ -3895,10 +3864,7 @@
         "ipv6_routing": {
           "type": "boolean"
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "NtpServerEntry": {
       "type": "object",
@@ -4158,6 +4124,11 @@
         },
         "not_advertise": {
           "type": "boolean"
+        },
+        "cost": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
         }
       },
       "required": [
@@ -4509,10 +4480,7 @@
             "$ref": "#/$defs/PbrEntry"
           }
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "PimMode": {
       "type": "string",
@@ -4852,10 +4820,7 @@
             "$ref": "#/$defs/PrefixListEntry"
           }
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "PrefixListEntry": {
       "type": "object",
@@ -4910,10 +4875,7 @@
             "$ref": "#/$defs/QosClassMatchClause"
           }
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "QosClassMatchClause": {
       "type": "object",
@@ -5073,6 +5035,75 @@
         }
       ]
     },
+    "QosPolicyClass": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "class_name": {
+          "type": "string"
+        },
+        "priority": {
+          "type": "boolean"
+        },
+        "priority_kbps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bandwidth_kbps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bandwidth_percent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "shape_average_bps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "police_cir_bps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "set_dscp": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "set_cos": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "queue_limit_packets": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "service_policy": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "class_name"
+      ]
+    },
+    "QosPolicyMap": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "classes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QosPolicyClass"
+          }
+        }
+      }
+    },
     "RipProcess": {
       "type": "object",
       "additionalProperties": false,
@@ -5139,7 +5170,6 @@
         }
       },
       "required": [
-        "name",
         "prefix"
       ]
     },
@@ -5178,10 +5208,7 @@
             "$ref": "#/$defs/RoutePolicyStatement"
           }
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "RoutePolicyAction": {
       "type": "string",
@@ -5981,10 +6008,7 @@
         "intra_zone_action": {
           "$ref": "#/$defs/AclAction"
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "ServiceConfig": {
       "type": "object",
@@ -6006,6 +6030,12 @@
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/QosClassMap"
+          }
+        },
+        "qos_policy_maps": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/QosPolicyMap"
           }
         },
         "nac_global_enabled": {
@@ -6069,10 +6099,7 @@
             "type": "string"
           }
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "SnatMode": {
       "oneOf": [
@@ -7503,6 +7530,7 @@
         "nac_user_role",
         "route_condition",
         "qos_class_map",
+        "qos_policy_map",
         "bfd_profile"
       ]
     },
@@ -8087,7 +8115,6 @@
         }
       },
       "required": [
-        "id",
         "kind"
       ]
     },
@@ -8253,7 +8280,6 @@
         }
       },
       "required": [
-        "name",
         "vip",
         "pool_name"
       ]
@@ -8467,10 +8493,7 @@
             "type": "string"
           }
         }
-      },
-      "required": [
-        "vni"
-      ]
+      }
     },
     "WebfilterProfile": {
       "type": "object",
@@ -8490,10 +8513,7 @@
             "$ref": "#/$defs/WebfilterUrlEntry"
           }
         }
-      },
-      "required": [
-        "name"
-      ]
+      }
     },
     "WebfilterUrlAction": {
       "type": "string",

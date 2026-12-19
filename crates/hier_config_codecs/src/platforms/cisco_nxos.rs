@@ -98,6 +98,12 @@ impl PlatformCodec for CiscoNxosCodec {
         );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
         lower_nxos_isis(canonical_tree, &mut model);
+        crate::qos_codecs::lower_qos_policy_maps(
+            canonical_tree,
+            &mut model,
+            consumed,
+            &mut Vec::new(),
+        );
 
         Ok(model)
     }
@@ -155,6 +161,7 @@ impl PlatformCodec for CiscoNxosCodec {
         )?;
         emit_global_static_routes(&mut tree, &model.routing.static_routes)?;
         emit_policy_fwd(&mut tree, model)?;
+        crate::qos_codecs::emit_qos_policy_maps(&mut tree, model, false, false)?;
         crate::emit_platform_management_and_ext(self.platform(), model, vendor_ext, &mut tree)?;
 
         Ok(tree)
@@ -1737,7 +1744,7 @@ fn lower_nxos_bgp_neighbor_line(
             return true;
         }
         "shutdown" => {
-            nbr.enabled = false;
+            nbr.enabled = Some(false);
             return true;
         }
         "address-family ipv4 unicast" | "address-family ipv6 unicast" => {
@@ -1793,7 +1800,7 @@ fn lower_nxos_bgp_template_peer(tree: &Tree, cid: NodeId, tmpl_name: &str, proc:
     pg.maximum_prefix = dummy.maximum_prefix.or(pg.maximum_prefix);
     pg.remove_private_as |= dummy.remove_private_as;
     pg.weight = dummy.weight.or(pg.weight);
-    pg.enabled &= dummy.enabled;
+    pg.enabled = dummy.enabled.or(pg.enabled);
 }
 
 fn lower_nxos_bgp_neighbor_af(
@@ -1999,7 +2006,7 @@ fn emit_nxos_bgp_neighbor(
         &[
             (nbr.extended_nexthop, "capability extended-nexthop"),
             (nbr.remove_private_as, "remove-private-as"),
-            (!nbr.enabled, "shutdown"),
+            (!nbr.is_enabled(), "shutdown"),
         ],
     )?;
     if let Some(v6) = v6_nbr {
