@@ -6,6 +6,7 @@
 //! - #234: Linux iptables `-m state --state` and `-m conntrack --ctstate`
 //! - #232: Simultaneous `iptables-save` (IPv4) + `ip6tables-save` (IPv6) loading
 
+use crate::common::{assert_contains_all, lower_raw, render_and_relower};
 use hier_config_codecs::linux_codecs::{
     parse_ip6tables_save_into, parse_linux_dual_stack_iptables,
     parse_linux_dual_stack_iptables_into, parse_linux_network_config,
@@ -14,9 +15,7 @@ use hier_config_codecs::{lower_tree, render_tree};
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{AclAction, IpPrefix, IpProtocol, RenderMode, TcpFlags, ZonePolicyRule};
 
-// ---------------------------------------------------------------------------
 // [P0] #10569: FortiOS srcaddr-negate / dstaddr-negate / service-negate
-// ---------------------------------------------------------------------------
 
 #[test]
 fn fortios_policy_negate_flags_lower_and_render_losslessly() {
@@ -95,9 +94,14 @@ end
     let rendered =
         render_tree(&lowered, Platform::FortinetFortios, RenderMode::Strict).expect("render");
     let rendered_text = rendered.tree.dump_simple(false).join("\n");
-    assert!(rendered_text.contains("set srcaddr-negate enable"));
-    assert!(rendered_text.contains("set dstaddr-negate enable"));
-    assert!(rendered_text.contains("set service-negate enable"));
+    assert_contains_all(
+        &rendered_text,
+        &[
+            "set srcaddr-negate enable",
+            "set dstaddr-negate enable",
+            "set service-negate enable",
+        ],
+    );
 
     let re_lowered = lower_tree(&rendered.tree).expect("re-lower");
     assert_eq!(
@@ -116,9 +120,7 @@ fn zone_policy_rule_serde_default_negate_flags_backwards_compatible() {
     assert!(!legacy_rule.negate_services);
 }
 
-// ---------------------------------------------------------------------------
 // [P1] #6984: FortiOS `config ipv6` nested sub-blocks inside `config system interface`
-// ---------------------------------------------------------------------------
 
 #[test]
 fn fortios_interface_nested_config_ipv6_preserves_subsequent_lines_and_interfaces() {
@@ -187,9 +189,7 @@ end
     assert!(!port2.enabled);
 
     // Roundtrip render preserves IPv6 addresses
-    let rendered =
-        render_tree(&lowered, Platform::FortinetFortios, RenderMode::Strict).expect("render");
-    let re_lowered = lower_tree(&rendered.tree).expect("re-lower");
+    let (_, re_lowered) = render_and_relower(&lowered, Platform::FortinetFortios);
     assert_eq!(
         re_lowered.neutral.interfaces["port1"].ipv6_addresses(),
         port1.ipv6_addresses()
@@ -200,9 +200,7 @@ end
     );
 }
 
-// ---------------------------------------------------------------------------
 // [P1] #6977: FortiOS VDOM-scoped address and address-group objects
-// ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_lines)]
 #[test]
@@ -257,8 +255,7 @@ fn fortios_vdom_scoped_addresses_and_addrgrps_do_not_collide_indented() {
 end
 "#;
 
-    let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse indented vdom");
-    let lowered = lower_tree(&tree).expect("lower indented vdom");
+    let lowered = lower_raw(Platform::FortinetFortios, raw);
 
     let addr_a = lowered
         .neutral
@@ -366,8 +363,7 @@ end
 end
 "#;
 
-    let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse flat vdom");
-    let lowered = lower_tree(&tree).expect("lower flat vdom");
+    let lowered = lower_raw(Platform::FortinetFortios, raw);
 
     assert_eq!(
         lowered.neutral.system.hostname.as_deref(),
@@ -417,9 +413,7 @@ end
     );
 }
 
-// ---------------------------------------------------------------------------
 // [P1] #234: Linux iptables `-m state --state` and `-m conntrack --ctstate`
-// ---------------------------------------------------------------------------
 
 #[test]
 fn linux_iptables_state_and_conntrack_modules_map_to_stateful_acl_semantics() {
@@ -481,9 +475,7 @@ fn linux_iptables_invalid_conntrack_state_returns_error() {
     assert!(parse_linux_network_config(bad).is_err());
 }
 
-// ---------------------------------------------------------------------------
 // [P1] #232: Simultaneous iptables-save (IPv4) + ip6tables-save (IPv6) loading
-// ---------------------------------------------------------------------------
 
 #[test]
 fn linux_dual_stack_iptables_and_ip6tables_load_simultaneously() {
@@ -539,7 +531,7 @@ COMMIT
     assert_eq!(v6_acl.lines[2].protocol, IpProtocol::Icmpv6);
 
     // Same interface binds both ingress_ipv4_acl and ingress_ipv6_acl simultaneously
-    let eth0 = model.interfaces.get("eth0").expect("eth0");
+    let eth0 = &model.interfaces["eth0"];
     assert_eq!(eth0.ingress_ipv4_acl(), Some("iptables_input"));
     assert_eq!(eth0.ingress_ipv6_acl(), Some("ip6tables_input"));
 

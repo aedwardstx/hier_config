@@ -1,30 +1,12 @@
 //! Unit and lossless round-trip tests for IS-IS IR modeling and Tier-1
 //! vendor codecs (`CISCO_IOS`, `ARISTA_EOS`, `JUNIPER_JUNOS`).
 
-use hier_config_codecs::{codec_for_platform, lower_tree, render_tree};
-use hier_config_core::{Platform, Tree};
+use crate::common::{assert_lossless_roundtrip, lower_raw, render_and_relower};
+use hier_config_core::Platform;
 use hier_config_ir::{
     DEFAULT_ISIS_METRIC, IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType,
-    IsisProcess, REDACTION_PLACEHOLDER, RenderMode,
+    IsisProcess, REDACTION_PLACEHOLDER,
 };
-
-fn assert_lossless_roundtrip(platform: Platform, raw: &str) -> hier_config_ir::NeutralDeviceConfig {
-    let source = Tree::from_str(platform, raw).expect("parse source");
-    let codec = codec_for_platform(platform).expect("codec registered");
-    let canonical = codec.canonicalize_tree(&source).expect("canonicalize");
-    let lowered = lower_tree(&source).expect("lower");
-    let rendered = render_tree(&lowered, platform, RenderMode::Strict).expect("render");
-    let diff = canonical
-        .config_to_get_to(&rendered.tree)
-        .expect("remediation diff");
-    let diff_lines = diff.lines(diff.root, false);
-    assert!(
-        diff_lines.is_empty(),
-        "expected empty remediation diff on {platform:?}, got:\n{}",
-        diff_lines.join("\n")
-    );
-    lowered
-}
 
 #[test]
 fn isis_net_address_parsing() {
@@ -322,17 +304,14 @@ router isis CORE vrf GREEN
  address-family ipv4 unicast
   redistribute connected
 ";
-    let eos_tree = Tree::from_str(Platform::AristaEos, eos_raw).expect("parse eos");
-    let eos = lower_tree(&eos_tree).expect("lower eos");
+    let eos = lower_raw(Platform::AristaEos, eos_raw);
     assert_eq!(eos.neutral.routing.isis_processes[0].vrf, "GREEN");
     assert_eq!(
         eos.neutral.routing.isis_processes[0].level,
         IsisLevel::Level1
     );
     assert!(eos.neutral.routing.isis_processes[0].redistribute_connected);
-    let rendered_eos =
-        render_tree(&eos, Platform::AristaEos, RenderMode::Strict).expect("render eos");
-    let relowered_eos = lower_tree(&rendered_eos.tree).expect("relower eos");
+    let (_, relowered_eos) = render_and_relower(&eos, Platform::AristaEos);
     assert_eq!(eos.neutral, relowered_eos.neutral);
 
     // Junos level 2 disable (L1-only) + per-interface level disable + bare interface

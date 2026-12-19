@@ -18,7 +18,8 @@
 //! - P2 Medium: `#7698` (Panorama application & application-group across shared and device-group)
 //! - P2 Medium: `#5910` (Per-vsys Panorama device-group assignments on the same firewall)
 
-use std::net::{IpAddr, Ipv4Addr};
+use crate::common::{ip4, lower_raw, render_and_relower};
+use std::net::IpAddr;
 
 use hier_config_codecs::firewall_manager::{
     flatten_panorama_device, flatten_panorama_device_vsys, flatten_panorama_ha_pair,
@@ -31,9 +32,7 @@ use hier_config_ir::{
     SwitchportMode,
 };
 
-// ---------------------------------------------------------------------------
 // [P0] #10558: FortiOS prefix-list + route-map match-ip-address + BGP
-// ---------------------------------------------------------------------------
 
 #[test]
 #[allow(clippy::cognitive_complexity)]
@@ -95,24 +94,14 @@ end
     let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse fortios");
     let lowered = lower_tree(&tree).expect("lower fortios");
 
-    let pl = lowered
-        .neutral
-        .policy
-        .prefix_lists
-        .get("PL_CORP")
-        .expect("PL_CORP prefix-list");
+    let pl = &lowered.neutral.policy.prefix_lists["PL_CORP"];
     assert_eq!(pl.entries.len(), 2);
     assert_eq!(pl.entries[0].action, AclAction::Permit);
     assert_eq!(pl.entries[0].min_prefix_len, Some(16));
     assert_eq!(pl.entries[0].max_prefix_len, Some(24));
     assert_eq!(pl.entries[1].action, AclAction::Deny);
 
-    let rm_in = lowered
-        .neutral
-        .policy
-        .route_policies
-        .get("RM_IN")
-        .expect("RM_IN route-map");
+    let rm_in = &lowered.neutral.policy.route_policies["RM_IN"];
     assert_eq!(rm_in.statements.len(), 2);
     assert_eq!(rm_in.statements[0].action, RoutePolicyAction::Permit);
     assert_eq!(
@@ -131,9 +120,7 @@ end
     assert_eq!(nbr.export_policy.as_deref(), Some("RM_OUT"));
 
     // Lossless round-trip
-    let rendered =
-        render_tree(&lowered, Platform::FortinetFortios, RenderMode::Strict).expect("render");
-    let re_lowered = lower_tree(&rendered.tree).expect("re-lower");
+    let (_, re_lowered) = render_and_relower(&lowered, Platform::FortinetFortios);
     assert_eq!(
         re_lowered.neutral.policy.prefix_lists,
         lowered.neutral.policy.prefix_lists
@@ -144,9 +131,7 @@ end
     );
 }
 
-// ---------------------------------------------------------------------------
 // [P1] #8817: FortiOS IPsec VPN phase1/phase2 clauses
-// ---------------------------------------------------------------------------
 
 #[test]
 fn issue_8817_fortios_ipsec_phase1_and_phase2_modeling() {
@@ -184,21 +169,11 @@ end
     let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse fortios vpn");
     let lowered = lower_tree(&tree).expect("lower fortios vpn");
 
-    let vpn_if = lowered
-        .neutral
-        .interfaces
-        .get("vpn-branch")
-        .expect("vpn-branch tunnel interface");
+    let vpn_if = &lowered.neutral.interfaces["vpn-branch"];
     assert_eq!(vpn_if.bundle_id(), Some("port1"));
     let tunnel = vpn_if.tunnel.as_deref().expect("tunnel config");
-    assert_eq!(
-        tunnel.source_ip,
-        Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)))
-    );
-    assert_eq!(
-        tunnel.destination_ip,
-        Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)))
-    );
+    assert_eq!(tunnel.source_ip, Some(ip4(198, 51, 100, 1)));
+    assert_eq!(tunnel.destination_ip, Some(ip4(203, 0, 113, 2)));
     assert_eq!(tunnel.ipsec_profile.as_deref(), Some("aes256-sha256"));
     assert!(tunnel.is_ipsec());
 
@@ -209,9 +184,7 @@ end
     assert!(text.contains("set dst-subnet 10.2.0.0 255.255.0.0"));
 }
 
-// ---------------------------------------------------------------------------
 // [P1] #7874: FortiOS full multi-VDOM scoping (policies, routing, objects)
-// ---------------------------------------------------------------------------
 
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -303,8 +276,7 @@ fn issue_7874_fortios_full_multi_vdom_scoping() {
 end
 "#;
 
-    let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse multi-vdom");
-    let lowered = lower_tree(&tree).expect("lower multi-vdom");
+    let lowered = lower_raw(Platform::FortinetFortios, raw);
 
     assert!(lowered.neutral.vrfs.contains_key("vdom-red"));
     assert!(lowered.neutral.vrfs.contains_key("vdom-blue"));
@@ -386,9 +358,7 @@ end
     );
 }
 
-// ---------------------------------------------------------------------------
 // [P2 High] #10592 & #10591: PAN-OS BGP import/export enable no + top-to-bottom order
-// ---------------------------------------------------------------------------
 
 #[test]
 fn issue_10592_and_10591_panos_bgp_rules_enable_no_and_top_to_bottom_order() {
@@ -416,11 +386,7 @@ fn issue_10592_and_10591_panos_bgp_rules_enable_no_and_top_to_bottom_order() {
     let bgp = &model.routing.bgp_processes[0];
     assert_eq!(bgp.local_as, 65001);
 
-    let policy = model
-        .policy
-        .route_policies
-        .get("default-bgp-import")
-        .expect("default-bgp-import policy");
+    let policy = &model.policy.route_policies["default-bgp-import"];
     // Disabled rule excluded (#10592) -> only 2 statements
     assert_eq!(policy.statements.len(), 2);
     // Exact top-to-bottom order preserved (#10591): z-first-deny BEFORE a-second-allow
@@ -431,9 +397,7 @@ fn issue_10592_and_10591_panos_bgp_rules_enable_no_and_top_to_bottom_order() {
     assert_eq!(policy.statements[1].set_local_preference, Some(200));
 }
 
-// ---------------------------------------------------------------------------
 // [P2 High] #10219: PAN-OS 9+ UUID tokens on security & NAT rule headers
-// ---------------------------------------------------------------------------
 
 #[test]
 fn issue_10219_panos_9_uuid_tokens_in_braces_format() {
@@ -495,9 +459,7 @@ fn issue_10219_panos_9_uuid_tokens_in_braces_format() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // [P2 High] #9670: PAN-OS set-style static-route nexthop ip-address
-// ---------------------------------------------------------------------------
 
 #[test]
 fn issue_9670_panos_set_static_route_nexthop_ip_address() {
@@ -517,7 +479,7 @@ fn issue_9670_panos_set_static_route_nexthop_ip_address() {
         model.routing.static_routes[0].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "ethernet1/1".to_string(),
-            address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 254)),
+            address: ip4(198, 51, 100, 254),
         }
     );
     assert_eq!(model.routing.static_routes[0].admin_distance, Some(10));
@@ -532,9 +494,7 @@ fn issue_9670_panos_set_static_route_nexthop_ip_address() {
     assert_eq!(reparsed.routing.static_routes, model.routing.static_routes);
 }
 
-// ---------------------------------------------------------------------------
 // [P2 High] #8326: PAN-OS adjacent `[ ... ]` list tokenization
-// ---------------------------------------------------------------------------
 
 #[test]
 fn issue_8326_panos_adjacent_bracket_list_tokenization() {
@@ -551,9 +511,7 @@ fn issue_8326_panos_adjacent_bracket_list_tokenization() {
     assert_eq!(rule.action, AclAction::Permit);
 }
 
-// ---------------------------------------------------------------------------
 // [P2 Medium] #9021: FortiOS 7.4+ syntax blocks
-// ---------------------------------------------------------------------------
 
 #[test]
 fn issue_9021_fortios_74_custom_services_sdwan_pbr_and_central_snat() {
@@ -610,8 +568,7 @@ config router policy
 end
 "#;
 
-    let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse fortios 7.4");
-    let lowered = lower_tree(&tree).expect("lower fortios 7.4");
+    let lowered = lower_raw(Platform::FortinetFortios, raw);
 
     let sdwan_zone = lowered
         .neutral
@@ -649,9 +606,7 @@ end
     );
 }
 
-// ---------------------------------------------------------------------------
 // [P2 Medium] #7062: FortiOS show full-configuration & PAN-OS merged policy
-// ---------------------------------------------------------------------------
 
 #[test]
 fn issue_7062_fortios_show_full_configuration_and_panos_merged_policy() {
@@ -681,8 +636,7 @@ config router static
 end
 "#;
 
-    let tree = Tree::from_str(Platform::FortinetFortios, fortios_full).expect("parse full cfg");
-    let lowered = lower_tree(&tree).expect("lower full cfg");
+    let lowered = lower_raw(Platform::FortinetFortios, fortios_full);
     assert_eq!(
         lowered.neutral.system.hostname.as_deref(),
         Some("fgt-full-cfg")
@@ -760,9 +714,7 @@ end
     );
 }
 
-// ---------------------------------------------------------------------------
 // [P2 Medium] #8943: FortiOS secondary IP & subnet modeling (no false NEIGHBOR_UNREACHABLE)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn issue_8943_fortios_interface_secondary_ip_and_subnet_modeling() {
@@ -796,18 +748,14 @@ end
     assert_eq!(lowered.neutral.interfaces["mgmt"].ipv4_addresses().len(), 0);
 
     // Round-trip preserves secondary IP
-    let rendered =
-        render_tree(&lowered, Platform::FortinetFortios, RenderMode::Strict).expect("render");
-    let re_lowered = lower_tree(&rendered.tree).expect("re-lower");
+    let (_, re_lowered) = render_and_relower(&lowered, Platform::FortinetFortios);
     assert_eq!(
         re_lowered.neutral.interfaces["port1"].ipv4_addresses(),
         port1.ipv4_addresses()
     );
 }
 
-// ---------------------------------------------------------------------------
 // [P2 Medium] #5371: PAN-OS virtual-wire L1/L2 transparent firewall
-// ---------------------------------------------------------------------------
 
 #[test]
 fn issue_5371_panos_virtual_wire_transparent_firewall() {
@@ -858,9 +806,7 @@ fn issue_5371_panos_virtual_wire_transparent_firewall() {
     assert!(emitted.contains("set network virtual-wire vw-inline interface1 ethernet1/1"));
 }
 
-// ---------------------------------------------------------------------------
 // [P2 Medium] #4921: PAN-OS hybrid address-group (vsys-local + shared)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn issue_4921_panos_hybrid_address_group_vsys_local_and_shared() {
@@ -884,38 +830,16 @@ fn issue_4921_panos_hybrid_address_group_vsys_local_and_shared() {
     assert!(src_pfxs.contains(&IpPrefix::V4("10.20.0.99/32".parse().expect("override"))));
 }
 
-// ---------------------------------------------------------------------------
 // [P2 Medium] #8620: Panorama active/passive HA config pairs
-// ---------------------------------------------------------------------------
 
 #[test]
 fn issue_8620_panorama_ha_active_passive_pair_merges_without_duplicate_error() {
-    let passive_json = r#"{
-        "ha_role": "passive",
-        "ha_peer": "192.0.2.10",
-        "device_groups": {
-            "Shared": {
-                "addresses": [{ "name": "CORP", "ip_netmask": "10.0.0.0/8" }],
-                "pre_rules": [{ "name": "stale-passive-rule", "from": ["trust"], "to": ["untrust"], "action": "deny" }]
-            }
-        },
-        "devices": {
-            "fw-edge-1": { "device_group": "Shared" }
-        }
-    }"#;
-    let active_json = r#"{
-        "ha_role": "active",
-        "ha_peer": "192.0.2.11",
-        "device_groups": {
-            "Shared": {
-                "addresses": [{ "name": "CORP", "ip_netmask": "10.0.0.0/8" }],
-                "pre_rules": [{ "name": "authoritative-active-rule", "from": ["trust"], "to": ["untrust"], "action": "allow" }]
-            }
-        },
-        "devices": {
-            "fw-edge-1": { "device_group": "Shared" }
-        }
-    }"#;
+    let passive_json = r#"{"ha_role":"passive","ha_peer":"192.0.2.10","device_groups":{"Shared":{"addresses":[{"name":"CORP",
+        "ip_netmask":"10.0.0.0/8"}],"pre_rules":[{"name":"stale-passive-rule","from":["trust"],"to":[
+        "untrust"],"action":"deny"}]}},"devices":{"fw-edge-1":{"device_group":"Shared"}}}"#;
+    let active_json = r#"{"ha_role":"active","ha_peer":"192.0.2.11","device_groups":{"Shared":{"addresses":[{"name":"CORP",
+        "ip_netmask":"10.0.0.0/8"}],"pre_rules":[{"name":"authoritative-active-rule","from":["trust"],
+        "to":["untrust"],"action":"allow"}]}},"devices":{"fw-edge-1":{"device_group":"Shared"}}}"#;
 
     let passive = parse_panorama_export_json(passive_json).expect("parse passive");
     let active = parse_panorama_export_json(active_json).expect("parse active");
@@ -934,41 +858,15 @@ fn issue_8620_panorama_ha_active_passive_pair_merges_without_duplicate_error() {
     assert_eq!(fw1.neutral.zone_policies()[0].action, AclAction::Permit);
 }
 
-// ---------------------------------------------------------------------------
 // [P2 Medium] #7698: Panorama application & application-group across shared + DG
-// ---------------------------------------------------------------------------
 
 #[test]
 fn issue_7698_panorama_app_groups_across_shared_and_device_group() {
-    let json = r#"{
-        "device_groups": {
-            "Shared": {
-                "applications": ["custom-erp"],
-                "application_groups": {
-                    "SHARED_WEB": ["web-browsing", "ssl"],
-                    "CORP_APPS": ["SHARED_WEB", "custom-erp"]
-                }
-            },
-            "Branch-DG": {
-                "parent": "Shared",
-                "application_groups": {
-                    "BRANCH_APPS": ["SHARED_WEB", "ssh"]
-                },
-                "pre_rules": [
-                    {
-                        "name": "allow-branch-apps",
-                        "from": ["trust"],
-                        "to": ["untrust"],
-                        "applications": ["BRANCH_APPS"],
-                        "action": "allow"
-                    }
-                ]
-            }
-        },
-        "devices": {
-            "fw-branch-1": { "device_group": "Branch-DG" }
-        }
-    }"#;
+    let json = r#"{"device_groups":{"Shared":{"applications":["custom-erp"],"application_groups":{"SHARED_WEB":[
+        "web-browsing","ssl"],"CORP_APPS":["SHARED_WEB","custom-erp"]}},"Branch-DG":{"parent":"Shared",
+        "application_groups":{"BRANCH_APPS":["SHARED_WEB","ssh"]},"pre_rules":[{"name":"allow-branch-apps",
+        "from":["trust"],"to":["untrust"],"applications":["BRANCH_APPS"],"action":"allow"}]}},"devices":{
+        "fw-branch-1":{"device_group":"Branch-DG"}}}"#;
 
     let export = parse_panorama_export_json(json).expect("parse panorama");
     let lowered = flatten_panorama_device(&export, "fw-branch-1").expect("flatten");
@@ -993,41 +891,15 @@ fn issue_7698_panorama_app_groups_across_shared_and_device_group() {
     assert!(corp_apps.members.contains(&"ssl".to_string()));
 }
 
-// ---------------------------------------------------------------------------
 // [P2 Medium] #5910: Per-vsys Panorama device-group assignments
-// ---------------------------------------------------------------------------
 
 #[test]
 fn issue_5910_panorama_per_vsys_device_group_assignments() {
-    let json = r#"{
-        "device_groups": {
-            "Shared": {
-                "pre_rules": [
-                    { "name": "global-pre", "from": ["any"], "to": ["any"], "action": "allow" }
-                ]
-            },
-            "DG-Corp": {
-                "parent": "Shared",
-                "pre_rules": [
-                    { "name": "corp-allow", "from": ["corp-in"], "to": ["corp-out"], "action": "allow" }
-                ]
-            },
-            "DG-DMZ": {
-                "parent": "Shared",
-                "pre_rules": [
-                    { "name": "dmz-deny", "from": ["dmz-in"], "to": ["dmz-out"], "action": "deny" }
-                ]
-            }
-        },
-        "devices": {
-            "fw-multi-vsys": {
-                "vsys_device_groups": {
-                    "vsys1": "DG-Corp",
-                    "vsys2": "DG-DMZ"
-                }
-            }
-        }
-    }"#;
+    let json = r#"{"device_groups":{"Shared":{"pre_rules":[{"name":"global-pre","from":["any"],"to":["any"],"action":"allow"}]},
+        "DG-Corp":{"parent":"Shared","pre_rules":[{"name":"corp-allow","from":["corp-in"],"to":["corp-out"],
+        "action":"allow"}]},"DG-DMZ":{"parent":"Shared","pre_rules":[{"name":"dmz-deny","from":["dmz-in"],
+        "to":["dmz-out"],"action":"deny"}]}},"devices":{"fw-multi-vsys":{"vsys_device_groups":{"vsys1":"DG-Corp",
+        "vsys2":"DG-DMZ"}}}}"#;
 
     let export = parse_panorama_export_json(json).expect("parse per-vsys panorama");
 

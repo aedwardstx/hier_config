@@ -1,11 +1,12 @@
 //! Deep parity tests for F5 BIG-IP TMSH/iRule and A10 ACOS SLB/NAT lowering.
 
-use std::net::{IpAddr, Ipv4Addr};
+use crate::common::{ip4, v4_pfx};
+use std::net::Ipv4Addr;
 
 use hier_config_codecs::{LbVendor, parse_f5_tmsh_config, parse_lb_config};
 use hier_config_ir::{
-    IpPrefix, Ipv4Prefix, LbAlgorithm, NatDirection, NatKind, NeutralConfig, SnatMode,
-    StaticRouteNextHop, SwitchportMode,
+    IpPrefix, LbAlgorithm, NatDirection, NatKind, NeutralConfig, SnatMode, StaticRouteNextHop,
+    SwitchportMode,
 };
 
 #[test]
@@ -42,11 +43,8 @@ net route /Common/corp_net {
         Some("VLAN_EXT")
     );
 
-    let self_ext = model.interfaces.get("self_ext").expect("self_ext iface");
-    assert_eq!(
-        self_ext.ipv4_addresses(),
-        vec!["192.0.2.1/24".parse::<Ipv4Prefix>().expect("self pfx")]
-    );
+    let self_ext = &model.interfaces["self_ext"];
+    assert_eq!(self_ext.ipv4_addresses(), vec![v4_pfx("192.0.2.1/24")]);
     assert_eq!(self_ext.access_vlan(), Some(100));
     assert_eq!(self_ext.switchport_mode(), Some(SwitchportMode::Access));
 
@@ -55,14 +53,14 @@ net route /Common/corp_net {
         r.prefix == "0.0.0.0/0".parse::<IpPrefix>().expect("default")
             && r.next_hop
                 == StaticRouteNextHop::Ip {
-                    address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 254)),
+                    address: ip4(192, 0, 2, 254),
                 }
     }));
     assert!(model.routing.static_routes.iter().any(|r| {
         r.prefix == "10.20.0.0/16".parse::<IpPrefix>().expect("corp")
             && r.next_hop
                 == StaticRouteNextHop::Ip {
-                    address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 253)),
+                    address: ip4(192, 0, 2, 253),
                 }
     }));
 }
@@ -173,10 +171,7 @@ ltm virtual /Common/vs_explicit_pool {
         .and_then(|m| m.get("vs_web_irule"))
         .expect("vs_web_irule");
     assert_eq!(vs_web.pool_name, "web_pool");
-    assert_eq!(
-        vs_web.snat,
-        SnatMode::Pool(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50)))
-    );
+    assert_eq!(vs_web.snat, SnatMode::Pool(ip4(198, 51, 100, 50)));
 
     let snat_rule = model
         .nat_rules()
@@ -226,16 +221,10 @@ slb service-group sg-dns udp
     assert_eq!(sg_web.algorithm, LbAlgorithm::WeightedRoundRobin);
     assert_eq!(sg_web.health_monitor.as_deref(), Some("hc-http"));
     assert_eq!(sg_web.members.len(), 2);
-    assert_eq!(
-        sg_web.members[0].address,
-        IpAddr::V4(Ipv4Addr::new(10, 1, 1, 11))
-    );
+    assert_eq!(sg_web.members[0].address, ip4(10, 1, 1, 11));
     assert_eq!(sg_web.members[0].port, 8080);
     assert_eq!(sg_web.members[0].weight, 5);
-    assert_eq!(
-        sg_web.members[1].address,
-        IpAddr::V4(Ipv4Addr::new(10, 1, 1, 12))
-    );
+    assert_eq!(sg_web.members[1].address, ip4(10, 1, 1, 12));
     assert_eq!(sg_web.members[1].weight, 3);
 
     let sg_dns = model
@@ -281,10 +270,7 @@ slb virtual-server vs-app 203.0.113.100
     assert_eq!(vs80.vip_port, Some(80));
     assert_eq!(vs80.protocol, Some(6));
     assert!(vs80.enabled);
-    assert_eq!(
-        vs80.snat,
-        SnatMode::Pool(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)))
-    );
+    assert_eq!(vs80.snat, SnatMode::Pool(ip4(198, 51, 100, 10)));
 
     let vs443 = model
         .virtual_servers()
@@ -293,10 +279,7 @@ slb virtual-server vs-app 203.0.113.100
     assert_eq!(vs443.vip_port, Some(443));
     assert_eq!(vs443.protocol, Some(6));
     assert!(!vs443.enabled);
-    assert_eq!(
-        vs443.snat,
-        SnatMode::Pool(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)))
-    );
+    assert_eq!(vs443.snat, SnatMode::Pool(ip4(203, 0, 113, 10)));
 
     assert_eq!(model.nat_rules().len(), 2);
     assert!(model.nat_rules().iter().all(|r| {

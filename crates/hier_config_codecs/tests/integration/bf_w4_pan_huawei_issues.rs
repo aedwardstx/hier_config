@@ -11,6 +11,7 @@
 //!   `security-policy`, `nat-policy`, `nat address-group`, and `nat server`
 //!   with lossless round-tripping)
 
+use crate::common::{assert_contains_all, ip4};
 use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_codecs::{emit_palo_alto_set, lower_tree, parse_palo_alto_config, render_tree};
@@ -20,9 +21,7 @@ use hier_config_ir::{
     StaticRouteNextHop,
 };
 
-// ---------------------------------------------------------------------------
 // [P2 Partial] #10441: PAN-OS 10.2+ logical-router (set + braces formats)
-// ---------------------------------------------------------------------------
 
 #[test]
 #[allow(clippy::cognitive_complexity)]
@@ -65,7 +64,7 @@ fn issue_10441_panos_logical_router_set_format() {
         model.routing.static_routes[0].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "ethernet1/2".to_string(),
-            address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 254)),
+            address: ip4(198, 51, 100, 254),
         }
     );
 
@@ -198,9 +197,7 @@ fn issue_10441_panos_logical_router_braces_format() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // [P2 Partial] #8347: PAN-OS set-syntax BGP redist, NAT, IPsec, and LAG
-// ---------------------------------------------------------------------------
 
 #[test]
 fn issue_8347_panos_bgp_redistribution_profiles_and_routing_options() {
@@ -279,7 +276,7 @@ fn issue_8347_panos_set_nat_rules_ipsec_and_lag_interfaces() {
     let model = parse_palo_alto_config(cfg);
 
     // LAG assertions
-    let ae1 = model.interfaces.get("ae1").expect("ae1 LAG interface");
+    let ae1 = &model.interfaces["ae1"];
     assert_eq!(ae1.description.as_deref(), Some("Core-LAG"));
     assert_eq!(
         ae1.ipv4_addresses(),
@@ -293,22 +290,13 @@ fn issue_8347_panos_set_nat_rules_ipsec_and_lag_interfaces() {
     assert_eq!(model.interfaces["ethernet1/2"].bundle_id(), Some("ae1"));
 
     // IPsec tunnel assertions
-    let tun_if = model
-        .interfaces
-        .get("tunnel.1")
-        .expect("tunnel.1 interface");
+    let tun_if = &model.interfaces["tunnel.1"];
     assert_eq!(tun_if.mtu, Some(1420));
     assert_eq!(tun_if.bundle_id(), Some("ethernet1/3"));
     let tunnel = tun_if.tunnel.as_deref().expect("tunnel config");
     assert!(tunnel.is_ipsec());
-    assert_eq!(
-        tunnel.source_ip,
-        Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)))
-    );
-    assert_eq!(
-        tunnel.destination_ip,
-        Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)))
-    );
+    assert_eq!(tunnel.source_ip, Some(ip4(198, 51, 100, 1)));
+    assert_eq!(tunnel.destination_ip, Some(ip4(203, 0, 113, 2)));
     assert_eq!(tunnel.ipsec_profile.as_deref(), Some("IPSEC-AES256"));
 
     // NAT rules assertions (disabled rule excluded)
@@ -339,9 +327,7 @@ fn issue_8347_panos_set_nat_rules_ipsec_and_lag_interfaces() {
     assert!(emitted.contains("set network interface tunnel units tunnel.1 ip 169.254.1.1/30"));
 }
 
-// ---------------------------------------------------------------------------
 // [P2 Direct] #9676: Huawei USG/VRP firewall zones, security-policy, NAT
-// ---------------------------------------------------------------------------
 
 #[test]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
@@ -487,9 +473,14 @@ nat server mail_static global 203.0.113.60 inside 10.1.0.60
     let rendered =
         render_tree(&lowered, Platform::HuaweiVrp, RenderMode::Strict).expect("render huawei usg");
     let rendered_text = rendered.tree.dump_simple(false).join("\n");
-    assert!(rendered_text.contains("set priority 85"));
-    assert!(rendered_text.contains("description Permit outbound HTTPS"));
-    assert!(rendered_text.contains("action no-nat"));
+    assert_contains_all(
+        &rendered_text,
+        &[
+            "set priority 85",
+            "description Permit outbound HTTPS",
+            "action no-nat",
+        ],
+    );
 
     let re_lowered = lower_tree(&rendered.tree).expect("re-lower huawei usg");
     assert_eq!(

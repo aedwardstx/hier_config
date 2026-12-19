@@ -2,85 +2,22 @@
 //! cross-vendor translation matrix (`IOS <-> EOS <-> Junos`), and `ConfigView`
 //! differential parity for Cisco NX-OS and Cisco IOS-XR.
 
+use crate::common::{
+    ALL_PLATFORMS, assert_config_view_base_parity, assert_default_gw_parity,
+    assert_lossless_roundtrip as assert_lossless_same_vendor_roundtrip,
+    assert_next_vrf_static_route_unsupported, lower_raw, repo_root, v4_pfx,
+};
 use hier_config_codecs::platforms::cisco_nxos::canonicalize_nxos_interface_name;
 use hier_config_codecs::platforms::cisco_xr::canonicalize_xr_interface_name;
 use hier_config_codecs::{codec_for_platform, lower_tree, render_tree};
 use hier_config_core::{Platform, Tree, config_view};
 use hier_config_ir::{
-    AclAction, DEFAULT_VRF, IpPrefix, IpProtocol, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig,
-    RenderError, RenderMode, StaticRoute, StaticRouteNextHop, SwitchportMode,
+    AclAction, IpProtocol, NeutralConfig, RenderMode, StaticRouteNextHop, SwitchportMode,
 };
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
 
-const ALL_PLATFORMS: [Platform; 14] = [
-    Platform::AristaEos,
-    Platform::ArubaAoscx,
-    Platform::CiscoIos,
-    Platform::CiscoNxos,
-    Platform::CiscoXr,
-    Platform::FortinetFortios,
-    Platform::Generic,
-    Platform::HpComware5,
-    Platform::HpProcurve,
-    Platform::HuaweiVrp,
-    Platform::JuniperJunos,
-    Platform::NokiaSrl,
-    Platform::RuckusFastiron,
-    Platform::Vyos,
-];
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates dir")
-        .parent()
-        .expect("repo root")
-        .to_path_buf()
-}
-
-fn assert_lossless_same_vendor_roundtrip(platform: Platform, raw: &str) -> NeutralDeviceConfig {
-    let source = Tree::from_str(platform, raw).expect("parse source config");
-    let codec = codec_for_platform(platform).expect("registered codec");
-    assert_eq!(codec.platform(), platform);
-
-    let canonical = codec.canonicalize_tree(&source).expect("canonicalize tree");
-    let lowered = lower_tree(&source).expect("lower tree");
-    let rendered =
-        render_tree(&lowered, platform, RenderMode::Strict).expect("same-vendor strict render");
-    assert!(rendered.dropped_residual.is_none());
-
-    let forward_diff = canonical
-        .config_to_get_to(&rendered.tree)
-        .expect("forward remediation diff");
-    assert!(
-        forward_diff.is_empty(),
-        "expected empty canonical -> rendered diff for {platform:?}, got:\n{:?}\n--- canonical ---\n{:?}\n--- rendered ---\n{:?}",
-        forward_diff.lines(forward_diff.root, false),
-        canonical.lines(canonical.root, false),
-        rendered.tree.lines(rendered.tree.root, false),
-    );
-
-    let reverse_diff = rendered
-        .tree
-        .config_to_get_to(&canonical)
-        .expect("reverse remediation diff");
-    assert!(
-        reverse_diff.is_empty(),
-        "expected empty rendered -> canonical diff for {platform:?}, got:\n{:?}",
-        reverse_diff.lines(reverse_diff.root, false),
-    );
-
-    let relowered = lower_tree(&rendered.tree).expect("re-lower rendered tree");
-    assert_eq!(relowered.neutral, lowered.neutral);
-
-    lowered
-}
-
-// ---------------------------------------------------------------------------
 // 1. All 6 ordered Tier-1 cross-vendor translation pairs (IOS <-> EOS <-> Junos)
-// ---------------------------------------------------------------------------
 
 fn sample_tier1_config(platform: Platform) -> &'static str {
     match platform {
@@ -177,8 +114,7 @@ fn tier1_all_six_ordered_cross_vendor_translation_pairs() {
 
 fn assert_tier1_translation_pair(src_platform: Platform, dst_platform: Platform) {
     let raw = sample_tier1_config(src_platform);
-    let src_tree = Tree::from_str(src_platform, raw).expect("parse source");
-    let lowered = lower_tree(&src_tree).expect("lower source");
+    let lowered = lower_raw(src_platform, raw);
     assert!(
         lowered.residual.is_empty(),
         "expected residual-free Tier-1 config for {src_platform:?}, got: {:?}",
@@ -248,7 +184,7 @@ fn assert_tier1_interfaces_preserved(actual: &NeutralConfig) {
         actual
             .interfaces
             .values()
-            .any(|i| i.ipv4_addresses() == ["192.0.2.1/30".parse::<Ipv4Prefix>().unwrap()])
+            .any(|i| i.ipv4_addresses() == [v4_pfx("192.0.2.1/30")])
     );
     assert!(
         actual
@@ -259,9 +195,7 @@ fn assert_tier1_interfaces_preserved(actual: &NeutralConfig) {
     assert!(actual.interfaces.values().any(|i| !i.enabled));
 }
 
-// ---------------------------------------------------------------------------
 // 2. Exhaustive 14-platform codec registration & lossless round-trip matrix
-// ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_lines)]
 const fn sample_mixed_config_for_platform(platform: Platform) -> &'static str {
@@ -508,9 +442,7 @@ fn integration_fixtures_lossless_roundtrip_across_platforms() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 3. Detailed feature tests for NX-OS, IOS-XR, VyOS, and FortiOS
-// ---------------------------------------------------------------------------
 
 #[test]
 fn cisco_nxos_interface_name_canonicalization() {
@@ -852,43 +784,16 @@ end
 
 #[test]
 fn unsupported_next_vrf_static_route_rejected_on_new_codecs() {
-    let mut model = NeutralConfig::new();
-    model.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.to_string(),
-        prefix: IpPrefix::V4("10.0.0.0/8".parse::<Ipv4Prefix>().expect("v4")),
-        next_hop: StaticRouteNextHop::NextVrf {
-            vrf: "OTHER".to_string(),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-    let dev = NeutralDeviceConfig::from_model(model);
-
-    for target in [
+    assert_next_vrf_static_route_unsupported(&[
         Platform::CiscoNxos,
         Platform::CiscoXr,
         Platform::Vyos,
         Platform::FortinetFortios,
-    ] {
-        let err = render_tree(&dev, target, RenderMode::Strict)
-            .expect_err("NextVrf static route must return UnsupportedFeature");
-        assert!(matches!(
-            err,
-            RenderError::UnsupportedFeature { platform, .. } if platform == target
-        ));
-    }
+    ]);
 }
 
-// ---------------------------------------------------------------------------
 // 4. ConfigView differential parity tests for Cisco NX-OS and Cisco IOS-XR
-// ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_lines)]
 #[test]
 fn cisco_nxos_differential_parity_with_config_view() {
     let raw = "\
@@ -930,70 +835,8 @@ ip route 0.0.0.0/0 172.16.1.254
     let lowered = lower_tree(&tree).expect("lower nxos");
     let view = config_view(&tree).expect("Cisco NX-OS ConfigView must exist");
 
-    // 1. Hostname parity (CiscoNxosConfigOps lowercases hostname).
-    assert_eq!(
-        lowered
-            .neutral
-            .system
-            .hostname
-            .as_deref()
-            .map(str::to_lowercase),
-        view.hostname()
-    );
-
-    // 2. Default gateway parity.
-    let model_default_gw = lowered.neutral.routing.static_routes.iter().find_map(|r| {
-        if r.vrf == DEFAULT_VRF
-            && r.prefix.to_string() == "0.0.0.0/0"
-            && let StaticRouteNextHop::Ip {
-                address: std::net::IpAddr::V4(v4),
-            } = r.next_hop
-        {
-            return Some(v4);
-        }
-        None
-    });
-    assert_eq!(model_default_gw, view.ipv4_default_gw());
-    assert_eq!(model_default_gw, Some(Ipv4Addr::new(172, 16, 1, 254)));
-
-    // 3. Per-interface parity.
-    for iv in view.interface_views() {
-        let name = iv.name();
-        let iface = lowered
-            .neutral
-            .interfaces
-            .get(name)
-            .unwrap_or_else(|| panic!("interface {name} missing from NeutralConfig"));
-
-        assert_eq!(
-            iface.description.as_deref().unwrap_or(""),
-            iv.description(),
-            "description mismatch on {name}"
-        );
-        assert_eq!(iface.enabled, iv.enabled(), "enabled mismatch on {name}");
-        assert_eq!(
-            iface.vrf().unwrap_or(""),
-            iv.vrf(),
-            "vrf mismatch on {name}"
-        );
-        assert_eq!(
-            iface.bundle_id(),
-            iv.bundle_name().as_deref(),
-            "bundle_name mismatch on {name}"
-        );
-
-        let view_v4: Vec<Ipv4Prefix> = iv
-            .ipv4_interfaces()
-            .into_iter()
-            .map(|ip| Ipv4Prefix::new(ip.address, ip.prefix_len).expect("valid v4"))
-            .collect();
-        assert_eq!(
-            iface.ipv4_addresses(),
-            view_v4,
-            "ipv4_addresses mismatch on {name}"
-        );
-    }
-
+    assert_config_view_base_parity(&lowered.neutral, &view);
+    assert_default_gw_parity(&lowered.neutral, &view, Ipv4Addr::new(172, 16, 1, 254));
     assert_eq!(
         lowered.neutral.interfaces["Ethernet1/1"].switchport_mode(),
         Some(SwitchportMode::Routed)
@@ -1041,72 +884,15 @@ router static
     let lowered = lower_tree(&tree).expect("lower iosxr");
     let view = config_view(&tree).expect("Cisco IOS-XR ConfigView must exist");
 
-    // 1. Hostname parity (CiscoXrConfigOps lowercases hostname).
-    assert_eq!(
-        lowered
-            .neutral
-            .system
-            .hostname
-            .as_deref()
-            .map(str::to_lowercase),
-        view.hostname()
-    );
-
-    // 2. Default gateway parity.
-    let model_default_gw = lowered.neutral.routing.static_routes.iter().find_map(|r| {
-        if r.vrf == DEFAULT_VRF
-            && r.prefix.to_string() == "0.0.0.0/0"
-            && let StaticRouteNextHop::Ip {
-                address: std::net::IpAddr::V4(v4),
-            } = r.next_hop
-        {
-            return Some(v4);
-        }
-        None
-    });
-    assert_eq!(model_default_gw, view.ipv4_default_gw());
-    assert_eq!(model_default_gw, Some(Ipv4Addr::new(203, 0, 113, 2)));
-
-    // 3. Per-interface parity.
+    assert_config_view_base_parity(&lowered.neutral, &view);
+    assert_default_gw_parity(&lowered.neutral, &view, Ipv4Addr::new(203, 0, 113, 2));
     for iv in view.interface_views() {
-        let name = iv.name();
-        let iface = lowered
-            .neutral
-            .interfaces
-            .get(name)
-            .unwrap_or_else(|| panic!("interface {name} missing from NeutralConfig"));
-
-        assert_eq!(
-            iface.description.as_deref().unwrap_or(""),
-            iv.description(),
-            "description mismatch on {name}"
-        );
-        assert_eq!(iface.enabled, iv.enabled(), "enabled mismatch on {name}");
-        assert_eq!(
-            iface.vrf().unwrap_or(""),
-            iv.vrf(),
-            "vrf mismatch on {name}"
-        );
-        assert_eq!(
-            iface.bundle_id(),
-            iv.bundle_name().as_deref(),
-            "bundle_name mismatch on {name}"
-        );
+        let iface = &lowered.neutral.interfaces[iv.name()];
         assert_eq!(
             iface.native_vlan().map(u32::from),
             iv.native_vlan(),
-            "native_vlan mismatch on {name}"
-        );
-
-        let view_v4: Vec<Ipv4Prefix> = iv
-            .ipv4_interfaces()
-            .into_iter()
-            .map(|ip| Ipv4Prefix::new(ip.address, ip.prefix_len).expect("valid v4"))
-            .collect();
-        assert_eq!(
-            iface.ipv4_addresses(),
-            view_v4,
-            "ipv4_addresses mismatch on {name}"
+            "native_vlan mismatch on {}",
+            iv.name()
         );
     }
 }

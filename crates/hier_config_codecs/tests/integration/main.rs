@@ -16,6 +16,7 @@ mod bf_w4_openconfig_issues;
 mod bf_w4_pan_huawei_issues;
 mod bf_w4_sros_cp_cum_issues;
 mod cli_ir_wiring_and_guardrail;
+mod common;
 mod eigrp_rip_codecs;
 mod evpn_topo_roundtrip;
 mod f5_a10_deep_parity;
