@@ -70,6 +70,20 @@ _OK_DISPOSITIONS = frozenset(
     },
 )
 _PROTO_LABELS = {6: "TCP", 17: "UDP", 1: "ICMP"}
+_PLATFORM_RANCID_BANNERS: dict[Platform, str] = {
+    Platform.ARISTA_EOS: "!RANCID-CONTENT-TYPE: arista",
+    Platform.CISCO_NXOS: "!RANCID-CONTENT-TYPE: cisco-nx",
+    Platform.CISCO_XR: "!RANCID-CONTENT-TYPE: cisco-xr",
+    Platform.FORTINET_FORTIOS: "#RANCID-CONTENT-TYPE: fortios",
+    Platform.JUNIPER_JUNOS: "#RANCID-CONTENT-TYPE: juniper",
+}
+
+
+def _with_platform_banner(platform: Platform | None, text: str) -> str:
+    if platform is None or "rancid-content-type:" in text[:256].lower():
+        return text
+    banner = _PLATFORM_RANCID_BANNERS.get(platform)
+    return f"{banner}\n{text}" if banner is not None else text
 
 
 def _format_flow_cell(row: Mapping[str, object]) -> str:
@@ -444,9 +458,10 @@ class Network:
         for name, cfg in configs.items():
             if isinstance(cfg, HConfig):
                 joined = "\n".join(cfg.to_lines())
-                text_map[name] = f"{joined}\n"
-                if cfg.driver.platform is not None:
-                    platforms[name] = cfg.driver.platform
+                plat = cfg.driver.platform
+                text_map[name] = _with_platform_banner(plat, f"{joined}\n")
+                if plat is not None:
+                    platforms[name] = plat
             else:
                 text_map[name] = cfg
         lazy = LazySnapshot.from_configs(text_map)
@@ -611,7 +626,7 @@ class Network:
 
             baseline_texts[name] = (base_platform, base_text)
             staged_texts[name] = (platform, target_text)
-            override_texts[name] = target_text
+            override_texts[name] = _with_platform_banner(platform, target_text)
             candidate_platforms[name] = platform
 
         candidate_lazy = self._lazy.fork_with_overrides(override_texts)

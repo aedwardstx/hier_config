@@ -1514,9 +1514,14 @@ impl LazySnapshot {
         Ok(q.execute(&dp))
     }
 
-    /// Pre-scans raw device configs for multicast/MVPN/mLDP/BIER tokens so
-    /// multicast queries hydrate only multicast-participating devices when possible.
-    fn multicast_scoped_snapshot(&mut self) -> Result<NetworkSnapshot, QuestionError> {
+    /// Pre-scans raw device configs for multicast/MVPN/mLDP/BIER tokens and expands
+    /// to the connected L1/L3/BGP component closure so multi-hop core transit routers
+    /// are hydrated (`lazy == eager` parity) while disconnected unicast enclaves and
+    /// unicast-only snapshots incur zero unnecessary hydration.
+    fn multicast_scoped_snapshot(
+        &mut self,
+        seed_node: Option<&str>,
+    ) -> Result<NetworkSnapshot, QuestionError> {
         let mut mc_nodes = Vec::new();
         for (name, source) in &self.sources {
             let matches = match source {
@@ -1529,11 +1534,49 @@ impl LazySnapshot {
                 mc_nodes.push(name.clone());
             }
         }
-        if mc_nodes.is_empty() || mc_nodes.len() == self.sources.len() {
-            self.materialize()
-        } else {
-            self.prepare_neighborhood(&mc_nodes)
+        if mc_nodes.is_empty() {
+            if let Some(s) = seed_node
+                && self.sources.contains_key(s)
+            {
+                let only = vec![s.to_string()];
+                self.hydrate_devices(&only, self.default_lowering_mode)?;
+                return Ok(self.build_scoped_snapshot(&only));
+            }
+            return Ok(self.build_scoped_snapshot(&[]));
         }
+        if mc_nodes.len() == self.sources.len() {
+            return self.materialize();
+        }
+        self.ensure_aux_files_loaded()?;
+        self.ensure_ip_index()?;
+
+        let mut scope: BTreeSet<String> = mc_nodes.into_iter().collect();
+        if let Some(s) = seed_node
+            && self.sources.contains_key(s)
+        {
+            scope.insert(s.to_string());
+        }
+        let mut worklist: VecDeque<String> = scope.iter().cloned().collect();
+        while let Some(cur) = worklist.pop_front() {
+            if let Some(l1) = &self.layer1_topology {
+                for peer in l1_neighbors_of(l1, &cur) {
+                    if self.sources.contains_key(&peer) && scope.insert(peer.clone()) {
+                        worklist.push_back(peer);
+                    }
+                }
+            }
+            if let Some(idx) = &self.ip_index {
+                for peer in idx.direct_neighbors_of(&cur) {
+                    if self.sources.contains_key(&peer) && scope.insert(peer.clone()) {
+                        worklist.push_back(peer);
+                    }
+                }
+            }
+        }
+
+        let ordered: Vec<String> = scope.into_iter().collect();
+        self.hydrate_devices(&ordered, self.default_lowering_mode)?;
+        Ok(self.build_scoped_snapshot(&ordered))
     }
 
     /// Traces a `1-to-N` multicast replication tree (`ReplicationDag`) for `(source, group)`.
@@ -1561,7 +1604,7 @@ impl LazySnapshot {
             _ => hier_config_dataplane::MulticastPhase::ShortestPathTree,
         };
         self.stats.tier3_queries += 1;
-        let scoped = self.multicast_scoped_snapshot()?;
+        let scoped = self.multicast_scoped_snapshot(Some(start_node))?;
         let dp = self.build_dataplane(&scoped);
         let mut q =
             crate::MulticastTreeQuestion::new(start_node, src_ip, grp_ip).with_phase(mphase);
@@ -1578,7 +1621,7 @@ impl LazySnapshot {
     /// Returns [`QuestionError`] if hydration fails.
     pub fn multicast_rpf_audit(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
         self.stats.tier3_queries += 1;
-        let scoped = self.multicast_scoped_snapshot()?;
+        let scoped = self.multicast_scoped_snapshot(None)?;
         let dp = self.build_dataplane(&scoped);
         let mut q = crate::MulticastRpfAuditQuestion::new();
         if !nodes.is_empty() {
@@ -1594,7 +1637,7 @@ impl LazySnapshot {
     /// Returns [`QuestionError`] if hydration fails.
     pub fn multicast_rp_status(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
         self.stats.tier3_queries += 1;
-        let scoped = self.multicast_scoped_snapshot()?;
+        let scoped = self.multicast_scoped_snapshot(None)?;
         let dp = self.build_dataplane(&scoped);
         let mut q = crate::MulticastRpStatusQuestion::new();
         if !nodes.is_empty() {
@@ -1610,7 +1653,7 @@ impl LazySnapshot {
     /// Returns [`QuestionError`] if hydration fails.
     pub fn mvpn_pmsi_status(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
         self.stats.tier3_queries += 1;
-        let scoped = self.multicast_scoped_snapshot()?;
+        let scoped = self.multicast_scoped_snapshot(None)?;
         let dp = self.build_dataplane(&scoped);
         let mut q = crate::MvpnPmsiStatusQuestion::new();
         if !nodes.is_empty() {
@@ -1626,7 +1669,7 @@ impl LazySnapshot {
     /// Returns [`QuestionError`] if hydration fails.
     pub fn evpn_multicast_smet(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
         self.stats.tier3_queries += 1;
-        let scoped = self.multicast_scoped_snapshot()?;
+        let scoped = self.multicast_scoped_snapshot(None)?;
         let dp = self.build_dataplane(&scoped);
         let mut q = crate::EvpnMulticastSmetQuestion::new();
         if !nodes.is_empty() {
@@ -2339,8 +2382,14 @@ fn text_has_multicast_tokens(text: &str) -> bool {
         || lower.contains("mldp")
         || lower.contains("bier")
         || lower.contains("msdp")
-        || lower.contains("multicast-routing")
+        || lower.contains("multicast")
         || lower.contains("igmp")
         || lower.contains("mld")
         || lower.contains("smet")
+        || lower.contains("oism")
+        || lower.contains("mdt ")
+        || lower.contains("mroute")
+        || lower.contains("p2mp")
+        || lower.contains("tree-sid")
+        || lower.contains("provider-tunnel")
 }
