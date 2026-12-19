@@ -1794,6 +1794,7 @@ fn finalize_panos_model(mut state: PanosParseState) -> NeutralConfig {
         iface.tunnel = Some(Box::new(TunnelConfig {
             source_ip,
             destination_ip: gw.and_then(|g| g.peer_ip),
+            mode: None,
             tunnel_key: None,
             ipsec_profile: tun
                 .ipsec_profile

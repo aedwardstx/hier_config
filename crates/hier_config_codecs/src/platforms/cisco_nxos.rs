@@ -292,7 +292,10 @@ fn canonicalize_interface_children_in_place(tree: &mut Tree, parent_id: NodeId) 
     let children: Vec<NodeId> = tree.arena[parent_id].children.iter().collect();
     let has_explicit_switchport_mode = children.iter().any(|&id| {
         let t = tree.arena[id].text.trim();
-        t == "switchport mode access" || t == "switchport mode trunk"
+        matches!(
+            t,
+            "switchport mode access" | "switchport mode trunk" | "switchport mode dot1q-tunnel"
+        )
     });
 
     let mut allowed_vlans = BTreeSet::new();
@@ -1779,6 +1782,7 @@ fn lower_nxos_bgp_template_peer(tree: &Tree, cid: NodeId, tmpl_name: &str, proc:
         .default_originate_route_map
         .or_else(|| pg.default_originate_route_map.take());
     pg.allowas_in = dummy.allowas_in.or(pg.allowas_in);
+    pg.maximum_prefix = dummy.maximum_prefix.or(pg.maximum_prefix);
     pg.remove_private_as |= dummy.remove_private_as;
     pg.weight = dummy.weight.or(pg.weight);
     pg.enabled &= dummy.enabled;
@@ -1843,6 +1847,11 @@ fn lower_nxos_bgp_neighbor_af(
                 nbr.allowas_in = Some(c);
                 true
             }),
+            ["maximum-prefix", rest @ ..] => ios_family::parse_bgp_maximum_prefix(rest)
+                .is_some_and(|mp| {
+                    nbr.maximum_prefix = Some(mp);
+                    true
+                }),
             ["capability", "extended-nexthop"] | ["extended-nexthop"] => {
                 nbr.extended_nexthop = true;
                 true
@@ -2028,6 +2037,9 @@ fn emit_nxos_bgp_neighbor_af(
         e.line(af_id, &line)?;
     }
     e.opt(af_id, nbr.allowas_in, "allowas-in")?;
+    if let Some(mp) = nbr.maximum_prefix {
+        e.line(af_id, &ios_family::format_bgp_maximum_prefix(mp))?;
+    }
     e.opt(af_id, nbr.weight, "weight")
 }
 

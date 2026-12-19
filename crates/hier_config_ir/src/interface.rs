@@ -43,6 +43,8 @@ pub enum SwitchportMode {
     Trunk,
     /// Routed Layer 3 interface (`no switchport`).
     Routed,
+    /// IEEE 802.1ad / `QinQ` customer-edge tunnel port (`switchport mode dot1q-tunnel`).
+    Dot1qTunnel,
 }
 
 /// EVPN Ethernet Segment Identifier (ESI) configuration on an aggregated interface.

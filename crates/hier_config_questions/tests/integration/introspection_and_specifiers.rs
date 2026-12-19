@@ -115,6 +115,7 @@ fn tunnel_iface(
     iface.tunnel = Some(Box::new(TunnelConfig {
         source_ip: src.map(|s| s.parse().expect("valid src")),
         destination_ip: dst.map(|s| s.parse().expect("valid dst")),
+        mode: None,
         tunnel_key: None,
         ipsec_profile: profile.map(str::to_string),
         pre_shared_key: psk.map(SecretValue::new),

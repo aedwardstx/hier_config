@@ -77,7 +77,8 @@ pub use eigrp_rip::{
 };
 pub use evpn::{
     DEFAULT_FHRP_PRIORITY, DEFAULT_VXLAN_UDP_PORT, EvpnType2Route, EvpnType3Route, EvpnType5Route,
-    FhrpProtocol, FirstHopRedundancyGroup, MlagDomain, TunnelConfig, VlanRewrite, VxlanVniConfig,
+    FhrpProtocol, FirstHopRedundancyGroup, MlagDomain, TunnelConfig, TunnelMode, VlanRewrite,
+    VxlanVniConfig,
 };
 pub use firewall::{
     CbacInspectGroup, FilterInterfaceMatch, FirewallSessionConfig, InterfaceFilterContext,
@@ -154,8 +155,8 @@ pub use qos::{QosClassMap, QosClassMatchClause, QosClassMatchMode, QosMatchCrite
 pub use residual::{ConsumedNodes, DefinitionProvenance, ResidualConfig};
 pub use routing::{
     AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpAggregator, BgpDynamicPeerRange,
-    BgpInterfaceNeighbor, BgpNeighbor, BgpOrigin, BgpPeerGroup, BgpProcess, CommunityList,
-    CommunityListEntry, MetricOp, OspfArea, OspfNetwork, OspfProcess, PolicyCatalog,
+    BgpInterfaceNeighbor, BgpMaximumPrefix, BgpNeighbor, BgpOrigin, BgpPeerGroup, BgpProcess,
+    CommunityList, CommunityListEntry, MetricOp, OspfArea, OspfNetwork, OspfProcess, PolicyCatalog,
     RouteExistenceCondition, RouteMetricMatch, RoutePolicyContext, RouteSourceProtocol,
     RouterIdSelectionOrder, RoutingConfig, TrackKind, TrackObject, acl_matches_route_prefix,
     empty_satisfied_conditions, evaluate_policy_chain, evaluate_policy_chain_with_default,

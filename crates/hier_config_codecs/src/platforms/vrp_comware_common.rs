@@ -1333,7 +1333,7 @@ fn emit_interface_l2(
         Some(SwitchportMode::Routed) => {
             add_line_f(tree, node, syn.routed_cmd)?;
         }
-        Some(SwitchportMode::Access) => {
+        Some(SwitchportMode::Access | SwitchportMode::Dot1qTunnel) => {
             add_line_f(tree, node, "port link-type access")?;
             if let Some(vid) = iface.access_vlan() {
                 add_line_f(tree, node, &format!("{} {vid}", syn.access_vlan_cmd))?;

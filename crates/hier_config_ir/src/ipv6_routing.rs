@@ -184,6 +184,9 @@ pub struct BgpIpv6Neighbor {
     /// Optional default BGP weight override for IPv6 unicast routes from this peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight: Option<u32>,
+    /// Optional per-peer received-prefix limit for IPv6 unicast (`maximum-prefix` / `prefix-limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_prefix: Option<crate::routing::BgpMaximumPrefix>,
     /// Whether `remove-private-as` is enabled for IPv6 unicast.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remove_private_as: bool,
@@ -212,6 +215,7 @@ impl BgpIpv6Neighbor {
             default_originate_route_map: None,
             allowas_in: None,
             weight: None,
+            maximum_prefix: None,
             remove_private_as: false,
         }
     }
@@ -242,6 +246,7 @@ impl BgpIpv6Neighbor {
             default_originate_route_map: nbr.default_originate_route_map.clone(),
             allowas_in: nbr.allowas_in,
             weight: nbr.weight,
+            maximum_prefix: nbr.maximum_prefix,
             remove_private_as: nbr.remove_private_as,
         })
     }

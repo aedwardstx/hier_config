@@ -968,7 +968,8 @@ impl ControlPlaneSecurityQuestion {
             });
         };
 
-        if (is_ebgp || self.require_max_prefix_on_ibgp) && !has_bgp_max_prefix(residual_lines, nbr)
+        if (is_ebgp || self.require_max_prefix_on_ibgp)
+            && !has_bgp_max_prefix(residual_lines, bgp, nbr)
         {
             push_finding(
                 ControlPlaneSecurityKind::MissingBgpMaxPrefix,
@@ -2122,7 +2123,16 @@ fn check_reciprocal_bgp_auth(
     }
 }
 
-fn has_bgp_max_prefix(lineages: &[Vec<String>], nbr: &BgpNeighbor) -> bool {
+fn has_bgp_max_prefix(lineages: &[Vec<String>], bgp: &BgpProcess, nbr: &BgpNeighbor) -> bool {
+    if nbr.maximum_prefix.is_some()
+        || nbr
+            .peer_group
+            .as_deref()
+            .and_then(|pg| bgp.peer_groups.get(pg))
+            .is_some_and(|g| g.maximum_prefix.is_some())
+    {
+        return true;
+    }
     let peer_str = nbr.peer_ip.to_string();
     let pg_lower = nbr.peer_group.as_deref().map(str::to_ascii_lowercase);
     lineages.iter().any(|lineage| {

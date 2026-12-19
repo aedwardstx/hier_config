@@ -187,7 +187,7 @@ impl EndpointInterner {
 pub(crate) fn is_switchport_l2(iface: &NeutralInterface) -> bool {
     matches!(
         iface.switchport_mode(),
-        Some(SwitchportMode::Access | SwitchportMode::Trunk)
+        Some(SwitchportMode::Access | SwitchportMode::Trunk | SwitchportMode::Dot1qTunnel)
     )
 }
 
@@ -1120,7 +1120,7 @@ fn interface_framing_with_device(
             }
             Some(PortFraming::Untagged)
         }
-        Some(SwitchportMode::Access) => {
+        Some(SwitchportMode::Access | SwitchportMode::Dot1qTunnel) => {
             let vlan = iface.access_vlan().unwrap_or(1);
             let active = device.is_none_or(|d| device_vlan_is_active(d, explicit_vlans, vlan));
             active.then_some(PortFraming::Access { vlan })

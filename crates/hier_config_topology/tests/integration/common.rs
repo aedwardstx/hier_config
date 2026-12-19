@@ -111,6 +111,7 @@ pub(crate) fn tunnel_iface(
     iface.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some(source_ip),
         destination_ip: Some(destination_ip),
+        mode: None,
         tunnel_key: None,
         ipsec_profile: ipsec.map(|(p, _)| p.to_string()),
         pre_shared_key: ipsec.map(|(_, k)| SecretValue::new(k)),

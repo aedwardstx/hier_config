@@ -82,7 +82,9 @@ fn wire_to_local_vlans(
         }
         Some(&VlanRewrite::Pop) => {
             let local_target = match iface.switchport_mode() {
-                Some(SwitchportMode::Access) => Some(iface.access_vlan().unwrap_or(1)),
+                Some(SwitchportMode::Access | SwitchportMode::Dot1qTunnel) => {
+                    Some(iface.access_vlan().unwrap_or(1))
+                }
                 _ => iface.native_vlan(),
             };
             for (wire, locals) in base_vlans {
@@ -137,7 +139,7 @@ fn collect_base_wire_vlans(
         None | Some(SwitchportMode::Routed) => {
             map.entry(None).or_default().insert(None);
         }
-        Some(SwitchportMode::Access) => {
+        Some(SwitchportMode::Access | SwitchportMode::Dot1qTunnel) => {
             let vlan = iface.access_vlan().unwrap_or(1);
             if snapshot.is_vlan_active(device_name, vlan) {
                 map.entry(None).or_default().insert(Some(vlan));
@@ -307,7 +309,7 @@ fn interface_local_vlans(
 ) -> BTreeSet<u16> {
     let mut vlans = BTreeSet::new();
     match iface.switchport_mode() {
-        Some(SwitchportMode::Access) => {
+        Some(SwitchportMode::Access | SwitchportMode::Dot1qTunnel) => {
             let v = iface.access_vlan().unwrap_or(1);
             if snapshot.is_vlan_active(device_name, v) {
                 vlans.insert(v);

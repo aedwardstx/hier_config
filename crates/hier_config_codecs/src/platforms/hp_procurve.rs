@@ -563,6 +563,13 @@ fn lower_interface_section(
                 });
                 true
             })
+        } else if line.eq_ignore_ascii_case("qinq port-type customer-network")
+            || line.eq_ignore_ascii_case("switchport mode dot1q-tunnel")
+        {
+            for_each_port(model, ports, |i| {
+                i.l2_mut().mode = Some(SwitchportMode::Dot1qTunnel);
+            });
+            true
         } else if let Some(rest) = line.strip_prefix("untagged vlan ") {
             rest.trim().parse::<u16>().is_ok_and(|vid| {
                 for port in ports {
@@ -617,7 +624,9 @@ fn assign_untagged_vlan(model: &mut NeutralConfig, port: &str, vlan_id: u16) {
         l2.native_vlan = Some(vlan_id);
         l2.allowed_vlans.insert(vlan_id);
     } else {
-        l2.mode = Some(SwitchportMode::Access);
+        if l2.mode != Some(SwitchportMode::Dot1qTunnel) {
+            l2.mode = Some(SwitchportMode::Access);
+        }
         l2.access_vlan = Some(vlan_id);
     }
 }
@@ -1600,6 +1609,9 @@ fn emit_interfaces(
         for pfx in iface.ipv4_addresses() {
             let (ip, mask) = format_ipv4_mask(*pfx);
             ios_family::add_line_f(tree, ih, &format!("ip address {ip} {mask}"))?;
+        }
+        if iface.switchport_mode() == Some(SwitchportMode::Dot1qTunnel) {
+            ios_family::add_line_f(tree, ih, "qinq port-type customer-network")?;
         }
         if let Some(vid) = iface.access_vlan().or_else(|| iface.native_vlan()) {
             ios_family::add_line_f(tree, ih, &format!("untagged vlan {vid}"))?;

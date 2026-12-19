@@ -6,7 +6,7 @@ use hier_config_core::{NodeId, Tree};
 use hier_config_ir::codec::RenderError;
 use hier_config_ir::evpn::{
     DEFAULT_FHRP_PRIORITY, DEFAULT_VXLAN_UDP_PORT, FhrpProtocol, FirstHopRedundancyGroup,
-    MlagDomain, TunnelConfig, VlanRewrite, VxlanVniConfig,
+    MlagDomain, TunnelConfig, TunnelMode, VlanRewrite, VxlanVniConfig,
 };
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::schema::{NeutralConfig, NeutralInterface};
@@ -193,6 +193,20 @@ pub fn lower_tunnel_line(text: &str, iface: &mut NeutralInterface) -> bool {
             true
         });
     }
+    if let Some(rest) = text.strip_prefix("tunnel mode ") {
+        let mode = match rest.trim() {
+            "gre ip" | "gre" => TunnelMode::GreIp,
+            "gre multipoint" => TunnelMode::GreMultipoint,
+            "gre ipv6" => TunnelMode::GreIpv6,
+            "gre multipoint ipv6" => TunnelMode::GreMultipointIpv6,
+            "ipip" => TunnelMode::Ipip,
+            "ipsec ipv4" => TunnelMode::IpsecIpv4,
+            "ipsec ipv6" => TunnelMode::IpsecIpv6,
+            _ => return false,
+        };
+        tunnel_mut(iface).mode = Some(mode);
+        return true;
+    }
     if let Some(rest) = text.strip_prefix("tunnel key ") {
         return rest.trim().parse::<u32>().is_ok_and(|key| {
             tunnel_mut(iface).tunnel_key = Some(key);
@@ -238,6 +252,18 @@ pub fn emit_tunnel_lines(
     }
     if let Some(dst) = tun.destination_ip {
         add_line(tree, parent, &format!("tunnel destination {dst}"))?;
+    }
+    if let Some(mode) = tun.mode {
+        let mode_str = match mode {
+            TunnelMode::GreIp => "gre ip",
+            TunnelMode::GreMultipoint => "gre multipoint",
+            TunnelMode::GreIpv6 => "gre ipv6",
+            TunnelMode::GreMultipointIpv6 => "gre multipoint ipv6",
+            TunnelMode::Ipip => "ipip",
+            TunnelMode::IpsecIpv4 => "ipsec ipv4",
+            TunnelMode::IpsecIpv6 => "ipsec ipv6",
+        };
+        add_line(tree, parent, &format!("tunnel mode {mode_str}"))?;
     }
     if let Some(key) = tun.tunnel_key {
         add_line(tree, parent, &format!("tunnel key {key}"))?;

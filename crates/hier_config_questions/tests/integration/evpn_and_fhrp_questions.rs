@@ -54,6 +54,7 @@ fn build_fabric_snapshot() -> NetworkSnapshot {
         tun.tunnel = Some(Box::new(TunnelConfig {
             source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, lo_oct))),
             destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, peer_lo))),
+            mode: None,
             tunnel_key: Some(7),
             ipsec_profile: Some("FABRIC-IPSEC".to_string()),
             pre_shared_key: Some(SecretValue::new("top-secret-psk")),
