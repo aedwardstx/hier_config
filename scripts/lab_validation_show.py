@@ -6,18 +6,18 @@ import ipaddress
 import json
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeAlias
+from typing import TYPE_CHECKING
 
 import yaml
+
+from scripts._common import JsonObject, JsonScalar, JsonValue
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-MAX_EMBEDDED_CLI_BYTES = 20_000
+__all__ = ["JsonObject", "JsonScalar", "JsonValue"]
 
-JsonScalar: TypeAlias = bool | int | float | str | None
-JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
-JsonObject: TypeAlias = dict[str, JsonValue]
+MAX_EMBEDDED_CLI_BYTES = 20_000
 
 MGMT_IFACE_PREFIXES: tuple[str, ...] = (
     "management",
@@ -484,22 +484,50 @@ def _junos_down_pif_entries(pif: JsonValue) -> list[JsonValue]:
     return entries
 
 
-def parse_oper_down_interfaces(platform: str, show_dir: Path) -> list[JsonValue]:
-    """Extract operationally down data-plane interfaces from Junos show captures."""
-    if platform != "JUNIPER_JUNOS" or not show_dir.is_dir():
-        return []
-    cand = show_dir / "show_interfaces_|_display_json.txt"
+def _route_row(
+    host: str, vrf: str, network: str, protocol: str | None = None
+) -> JsonObject:
+    row: JsonObject = {"node": host, "vrf": vrf, "network": network}
+    if protocol is not None:
+        row["protocol"] = protocol
+    return row
+
+
+def _read_show_lines(show_dir: Path, fname: str) -> list[str]:
+    cand = show_dir / fname
+    return (
+        cand.read_text(encoding="utf-8", errors="replace").splitlines()
+        if cand.is_file()
+        else []
+    )
+
+
+def _junos_section_list(
+    show_dir: Path, fname: str, top_key: str, list_key: str
+) -> list[JsonValue]:
+    cand = show_dir / fname
     if not cand.is_file():
         return []
     data = try_load_json(cand.read_text(encoding="utf-8", errors="replace"))
     if not isinstance(data, dict):
         return []
-    info = data.get("interface-information")
+    info = data.get(top_key)
     if not (isinstance(info, list) and info and isinstance(info[0], dict)):
         return []
-    pifs = info[0].get("physical-interface")
-    if not isinstance(pifs, list):
+    items = info[0].get(list_key)
+    return items if isinstance(items, list) else []
+
+
+def parse_oper_down_interfaces(platform: str, show_dir: Path) -> list[JsonValue]:
+    """Extract operationally down data-plane interfaces from Junos show captures."""
+    if platform != "JUNIPER_JUNOS" or not show_dir.is_dir():
         return []
+    pifs = _junos_section_list(
+        show_dir,
+        "show_interfaces_|_display_json.txt",
+        "interface-information",
+        "physical-interface",
+    )
     out: list[JsonValue] = []
     for pif in pifs:
         out.extend(_junos_down_pif_entries(pif))
@@ -533,29 +561,17 @@ def _parse_junos_rt(host: str, vrf: str, rt: JsonValue) -> JsonObject | None:
             )
         ):
             continue
-        row: JsonObject = {"node": host, "vrf": vrf, "network": canon}
-        if proto == "Direct":
-            row["protocol"] = "connected"
-        elif proto == "Static":
-            row["protocol"] = "static"
-        return row
+        return _route_row(
+            host, vrf, canon, {"Direct": "connected", "Static": "static"}.get(proto)
+        )
     return None
 
 
 def parse_junos_routes(host: str, show_dir: Path) -> list[JsonObject]:
     """Parse Junos `show route | display json` into canonical route assertions."""
-    cand = show_dir / "show_route_|_display_json.txt"
-    if not cand.is_file():
-        return []
-    data = try_load_json(cand.read_text(encoding="utf-8", errors="replace"))
-    if not isinstance(data, dict):
-        return []
-    rinfo = data.get("route-information")
-    if not (isinstance(rinfo, list) and rinfo and isinstance(rinfo[0], dict)):
-        return []
-    tables = rinfo[0].get("route-table")
-    if not isinstance(tables, list):
-        return []
+    tables = _junos_section_list(
+        show_dir, "show_route_|_display_json.txt", "route-information", "route-table"
+    )
     rows: list[JsonObject] = []
     for tbl in tables:
         tname = _junos_val(tbl, "table-name")
@@ -669,11 +685,7 @@ def _parse_ios_route_line(
     )
     if skip_tail:
         return None
-    row: JsonObject = {"node": host, "vrf": vrf, "network": canon}
-    proto = _ios_protocol_name(code, subcode, ad_s)
-    if proto is not None:
-        row["protocol"] = proto
-    return row
+    return _route_row(host, vrf, canon, _ios_protocol_name(code, subcode, ad_s))
 
 
 def parse_ios_routes(
@@ -682,17 +694,13 @@ def parse_ios_routes(
     dhcp_ifaces: set[str],
 ) -> list[JsonObject]:
     """Parse Cisco IOS / IOS-XE `show_ip_route.txt`."""
-    cand = show_dir / "show_ip_route.txt"
-    if not cand.is_file():
-        return []
     rows: list[JsonObject] = []
     default_plen: int | None = None
     vrf = "default"
-    for raw in cand.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in _read_show_lines(show_dir, "show_ip_route.txt"):
         vrf_m = re.match(r"^\s*Routing Table:\s*(\S+)", raw)
         if vrf_m:
-            vrf = vrf_m.group(1)
-            default_plen = None
+            vrf, default_plen = vrf_m.group(1), None
         elif not is_mgmt_vrf(vrf):
             sub_m = _IOS_SUBNETTED_RE.match(raw)
             if sub_m:
@@ -706,14 +714,9 @@ def parse_ios_routes(
 
 def parse_nxos_routes(host: str, show_dir: Path) -> list[JsonObject]:
     """Parse Cisco NX-OS `show_ip_route_vrf_all.txt`."""
-    cand = show_dir / "show_ip_route_vrf_all.txt"
-    if not cand.is_file():
-        return []
     rows: list[JsonObject] = []
-    vrf = "default"
-    cur_pfx: str | None = None
-    recorded_cur = False
-    for raw in cand.read_text(encoding="utf-8", errors="replace").splitlines():
+    vrf, cur_pfx, recorded_cur = "default", None, False
+    for raw in _read_show_lines(show_dir, "show_ip_route_vrf_all.txt"):
         stripped = raw.strip()
         vm = re.match(r'^IP Route Table for VRF "([^"]+)"', stripped)
         if vm:
@@ -730,12 +733,12 @@ def parse_nxos_routes(host: str, show_dir: Path) -> list[JsonObject]:
                 k in stripped for k in (", local", ", hsrp", ", vrrp", ", hmm", "mgmt0")
             ):
                 continue
-            row: JsonObject = {"node": host, "vrf": vrf, "network": cur_pfx}
-            if stripped.endswith(", direct"):
-                row["protocol"] = "connected"
-            elif stripped.endswith(", static"):
-                row["protocol"] = "static"
-            rows.append(row)
+            proto = (
+                "connected"
+                if stripped.endswith(", direct")
+                else ("static" if stripped.endswith(", static") else None)
+            )
+            rows.append(_route_row(host, vrf, cur_pfx, proto))
     return rows
 
 
@@ -749,28 +752,19 @@ def _parse_iosxr_line(host: str, vrf: str, raw: str) -> JsonObject | None:
     canon = canonical_ipv4_prefix(pfx_tok)
     if canon is None:
         return None
-    row: JsonObject = {"node": host, "vrf": vrf, "network": canon}
-    if code == "C":
-        row["protocol"] = "connected"
-    elif code == "S":
-        row["protocol"] = "static"
-    elif code == "B" and ad_s in {"20", "200"}:
+    proto = {"C": "connected", "S": "static"}.get(code)
+    if proto is None and code == "B" and ad_s in {"20", "200"}:
         is_evpn = ad_s == "200" and "nexthop in vrf " in tail
-        row["protocol"] = (
-            "evpn_type5" if is_evpn else ("ebgp" if ad_s == "20" else "ibgp")
-        )
-    return row
+        proto = "evpn_type5" if is_evpn else ("ebgp" if ad_s == "20" else "ibgp")
+    return _route_row(host, vrf, canon, proto)
 
 
 def parse_iosxr_routes(host: str, show_dir: Path) -> list[JsonObject]:
     """Parse Cisco IOS-XR `show_route_vrf_all.txt` or `show_route.txt`."""
     rows: list[JsonObject] = []
     for fname in ("show_route.txt", "show_route_vrf_all.txt"):
-        cand = show_dir / fname
-        if not cand.is_file():
-            continue
         vrf = "default"
-        for raw in cand.read_text(encoding="utf-8", errors="replace").splitlines():
+        for raw in _read_show_lines(show_dir, fname):
             vm = re.match(r"^\s*VRF:\s*(\S+)", raw)
             if vm:
                 vrf = vm.group(1)
@@ -788,15 +782,12 @@ def parse_fortios_routes(
     dhcp_ifaces: set[str],
 ) -> list[JsonObject]:
     """Parse FortiOS `get_router_info_routing-table_all.txt`."""
-    cand = show_dir / "get_router_info_routing-table_all.txt"
-    if not cand.is_file():
-        return []
     rows: list[JsonObject] = []
     vrf = "root"
     route_re = re.compile(
         r"^([CSOBK])(?:\*|\s)\s*(IA|E1|E2|N1|N2)?\s+(\d+\.\d+\.\d+\.\d+/\d+)\s+(.*)$"
     )
-    for raw in cand.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in _read_show_lines(show_dir, "get_router_info_routing-table_all.txt"):
         vm = re.match(r"^\s*Routing table for VRF=(\S+?)(?:\(\d+\))?\s*$", raw)
         if vm:
             vrf = "root" if vm.group(1) in {"0", "default", "root"} else vm.group(1)
@@ -811,35 +802,32 @@ def parse_fortios_routes(
             or any(f", {dif}" in tail or tail.endswith(dif) for dif in dhcp_ifaces)
         )
         canon = None if is_dhcp_or_mgmt else canonical_ipv4_prefix(pfx_tok)
-        if canon is None:
-            continue
-        row: JsonObject = {"node": host, "vrf": vrf, "network": canon}
-        if code in {"C", "S"}:
-            row["protocol"] = "connected" if code == "C" else "static"
-        rows.append(row)
+        if canon is not None:
+            rows.append(
+                _route_row(
+                    host, vrf, canon, {"C": "connected", "S": "static"}.get(code)
+                )
+            )
     return rows
 
 
 def parse_sros_routes(host: str, show_dir: Path) -> list[JsonObject]:
     """Parse Nokia SR-OS `show_router_route-table.txt`."""
-    cand = show_dir / "show_router_route-table.txt"
-    if not cand.is_file():
-        return []
     rows: list[JsonObject] = []
     sros_re = re.compile(
         r"^(\d+\.\d+\.\d+\.\d+/\d+)\s+(?:Local|Remote)\s+(Local|Static|BGP|OSPF|ISIS)\s+"
     )
-    for raw in cand.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in _read_show_lines(show_dir, "show_router_route-table.txt"):
         match = sros_re.match(raw.strip())
-        if not match:
-            continue
-        canon = canonical_ipv4_prefix(match.group(1))
-        if canon is None:
-            continue
-        row: JsonObject = {"node": host, "vrf": "default", "network": canon}
-        if match.group(2) in {"Local", "Static"}:
-            row["protocol"] = "connected" if match.group(2) == "Local" else "static"
-        rows.append(row)
+        if match and (canon := canonical_ipv4_prefix(match.group(1))) is not None:
+            rows.append(
+                _route_row(
+                    host,
+                    "default",
+                    canon,
+                    {"Local": "connected", "Static": "static"}.get(match.group(2)),
+                )
+            )
     return rows
 
 

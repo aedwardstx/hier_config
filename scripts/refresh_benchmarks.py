@@ -14,7 +14,6 @@ import argparse
 import datetime
 import json
 import pathlib
-import re
 import shutil
 import subprocess  # ruff:ignore[suspicious-subprocess-import]
 import sys
@@ -22,6 +21,7 @@ import tempfile
 from dataclasses import dataclass
 from typing import TypeVar, cast
 
+from scripts._common import parse_time_l_metrics
 from scripts.batfish_runner import run_batfish_isolated_raw
 from scripts.benchmark_schema import (
     KIB_MIB,
@@ -41,13 +41,6 @@ BENCH_BIN = REPO_ROOT / "target" / "release" / "examples" / "bench_diverse_scale
 BENCH_PY = REPO_ROOT / "scripts" / "bench_diverse_scale.py"
 BENCHMARKS_MD = REPO_ROOT / "docs" / "experimental" / "benchmarks.md"
 BATFISH_BASELINES_JSON = REPO_ROOT / "scripts" / "batfish_baselines.json"
-
-_MAX_RSS_RE = re.compile(r"^\s*(\d+)\s+maximum resident set size\s*$", re.MULTILINE)
-_PEAK_FOOTPRINT_RE = re.compile(
-    r"^\s*(\d+)\s+peak memory footprint\s*$",
-    re.MULTILINE,
-)
-_INSTRUCTIONS_RE = re.compile(r"^\s*(\d+)\s+instructions retired\s*$", re.MULTILINE)
 
 BenchModelT = TypeVar(
     "BenchModelT",
@@ -87,11 +80,6 @@ class BenchmarkSuite:
     archetypes: ArchetypeRuns
     extreme: tuple[BmpBenchRun, AclBenchRun]
     extra_scales: dict[int, ScaleBenchRun]
-
-
-def _extract_int(pattern: re.Pattern[str], text: str) -> int:
-    match = pattern.search(text)
-    return int(match.group(1)) if match else 0
 
 
 def _parse_json_object(stdout: str) -> dict[str, object]:
@@ -160,10 +148,11 @@ def _run_timed_bench(
         raise RuntimeError(msg)
 
     payload = _parse_json_object(proc.stdout)
+    rss, peak, insns = parse_time_l_metrics(proc.stderr)
     resources = ResourceMetrics(
-        max_rss_bytes=_extract_int(_MAX_RSS_RE, proc.stderr),
-        peak_footprint_bytes=_extract_int(_PEAK_FOOTPRINT_RE, proc.stderr),
-        instructions_retired=_extract_int(_INSTRUCTIONS_RE, proc.stderr),
+        max_rss_bytes=rss,
+        peak_footprint_bytes=peak,
+        instructions_retired=insns,
     )
     return parse_bench_payload(payload, resources, model_cls)
 
@@ -223,16 +212,15 @@ def _build_release_binary() -> None:
 
 def _refresh_batfish_baselines(tmp_root: pathlib.Path) -> BatfishBaselines:
     """Run all Batfish JVM baselines on the exact current fixtures and save JSON."""
-    s50_dir = tmp_root / "scale_50"
-    s200_dir = tmp_root / "scale_200"
-    s500_dir = tmp_root / "scale_500"
-    heavy_dir = tmp_root / "heavy_policy"
-    ent100_dir = tmp_root / "archetype_enterprise_100"
-    _ensure_fixture(s50_dir, "generate", devices=50)
-    _ensure_fixture(s200_dir, "generate", devices=200)
-    _ensure_fixture(s500_dir, "generate", devices=500)
-    _ensure_fixture(heavy_dir, "generate-heavy")
-    _ensure_fixture(ent100_dir, "generate-enterprise", devices=100)
+    fixtures = (
+        ("scale_50", "generate", 50),
+        ("scale_200", "generate", 200),
+        ("scale_500", "generate", 500),
+        ("heavy_policy", "generate-heavy", None),
+        ("archetype_enterprise_100", "generate-enterprise", 100),
+    )
+    for name, mode, devices in fixtures:
+        _ensure_fixture(tmp_root / name, mode, devices=devices)
 
     sys.stdout.write(
         "Running live Batfish JVM baselines (50, 200, 500, heavy, ent100)...\n",
@@ -242,31 +230,22 @@ def _refresh_batfish_baselines(tmp_root: pathlib.Path) -> BatfishBaselines:
         batfish_version="v2026.08.27",
         recorded_date=datetime.datetime.now(tz=datetime.UTC).date().isoformat(),
         scale_50=_run_batfish_validated(
-            s50_dir,
-            ScaleBenchRun,
-            iterations=3,
-            extra_args=[],
+            tmp_root / "scale_50", ScaleBenchRun, iterations=3, extra_args=[]
         ),
         scale_200=_run_batfish_validated(
-            s200_dir,
-            ScaleBenchRun,
-            iterations=2,
-            extra_args=[],
+            tmp_root / "scale_200", ScaleBenchRun, iterations=2, extra_args=[]
         ),
         scale_500=_run_batfish_validated(
-            s500_dir,
-            ScaleBenchRun,
-            iterations=2,
-            extra_args=[],
+            tmp_root / "scale_500", ScaleBenchRun, iterations=2, extra_args=[]
         ),
         heavy_policy=_run_batfish_validated(
-            heavy_dir,
+            tmp_root / "heavy_policy",
             HeavyBenchRun,
             iterations=6,
             extra_args=["--heavy"],
         ),
         enterprise_100=_run_batfish_validated(
-            ent100_dir,
+            tmp_root / "archetype_enterprise_100",
             ArchetypeBenchRun,
             iterations=2,
             extra_args=["--enterprise"],
@@ -528,74 +507,29 @@ def _render_heavy_section(suite: BenchmarkSuite) -> str:
     hp_warm, sp = hp.require_warm()
     hb_warm, sb = hb.require_warm()
 
-    stage_rows = [
-        (
-            "`load` / `init_snapshot` *(warm)*",
-            sr.load_and_lower,
-            sp.load_and_lower,
-            sb.load_and_lower,
-        ),
-        (
-            "`dataplane_converge` *(warm)*",
-            sr.dataplane_converge,
-            sp.dataplane_converge,
-            sb.dataplane_converge,
-        ),
-        ("`routes` *(warm)*", sr.routes, sp.routes, sb.routes),
+    stage_specs = (
+        ("`load` / `init_snapshot` *(warm)*", "load_and_lower"),
+        ("`dataplane_converge` *(warm)*", "dataplane_converge"),
+        ("`routes` *(warm)*", "routes"),
         (
             "`filterLineReachability` *(32k ACL lines, warm)*",
-            sr.filter_line_reachability,
-            sp.filter_line_reachability,
-            sb.filter_line_reachability,
+            "filter_line_reachability",
         ),
-        (
-            "`testFilters` *(32k ACL lines, warm)*",
-            sr.test_filters,
-            sp.test_filters,
-            sb.test_filters,
-        ),
-        (
-            "`searchFilters` *(symbolic BDD, warm)*",
-            sr.search_filters,
-            sp.search_filters,
-            sb.search_filters,
-        ),
-        ("`reachability` *(warm)*", sr.reachability, sp.reachability, sb.reachability),
-        (
-            "`searchRoutePolicies` *(Minesweeper, warm)*",
-            sr.search_route_policies,
-            sp.search_route_policies,
-            sb.search_route_policies,
-        ),
-        (
-            "`compareRoutePolicies` *(Minesweeper, warm)*",
-            sr.compare_route_policies,
-            sp.compare_route_policies,
-            sb.compare_route_policies,
-        ),
-        (
-            "`multipathConsistency` *(warm)*",
-            sr.multipath_consistency,
-            sp.multipath_consistency,
-            sb.multipath_consistency,
-        ),
-        (
-            "`unusedStructures` *(warm)*",
-            sr.unused_structures,
-            sp.unused_structures,
-            sb.unused_structures,
-        ),
-        (
-            "`undefinedReferences` *(warm)*",
-            sr.undefined_references,
-            sp.undefined_references,
-            sb.undefined_references,
-        ),
-    ]
+        ("`testFilters` *(32k ACL lines, warm)*", "test_filters"),
+        ("`searchFilters` *(symbolic BDD, warm)*", "search_filters"),
+        ("`reachability` *(warm)*", "reachability"),
+        ("`searchRoutePolicies` *(Minesweeper, warm)*", "search_route_policies"),
+        ("`compareRoutePolicies` *(Minesweeper, warm)*", "compare_route_policies"),
+        ("`multipathConsistency` *(warm)*", "multipath_consistency"),
+        ("`unusedStructures` *(warm)*", "unused_structures"),
+        ("`undefinedReferences` *(warm)*", "undefined_references"),
+    )
     rendered_stages = "\n".join(
-        f"| {label} | **`{format_duration(r_v)}`** | **`{format_duration(p_v)}`** "
-        f"| `{format_duration(b_v)}` | **`{_fmt_ratio(b_v, r_v)}` faster** |"
-        for label, r_v, p_v, b_v in stage_rows
+        f"| {label} | **`{format_duration(getattr(sr, attr))}`** "
+        f"| **`{format_duration(getattr(sp, attr))}`** "
+        f"| `{format_duration(getattr(sb, attr))}` "
+        f"| **`{_fmt_ratio(getattr(sb, attr), getattr(sr, attr))}` faster** |"
+        for label, attr in stage_specs
     )
 
     return f"""### 4.2 Heavy Enterprise Policy Workload (20 Devices, 32,000 ACL Lines, 8 Unique ACL Templates, Nested Object-Groups, 17-Clause BGP Route-Maps, 6 Iterations)

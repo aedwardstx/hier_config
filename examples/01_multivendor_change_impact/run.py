@@ -132,7 +132,14 @@ def main() -> None:
         if str(r.get("status", "")).lower() == "unique_match"
     ]
     ui.table(
-        ["Local Device", "Interface", "Remote Device", "Remote Iface", "Area", "Status"],
+        [
+            "Local Device",
+            "Interface",
+            "Remote Device",
+            "Remote Iface",
+            "Area",
+            "Status",
+        ],
         ospf_rows,
         title="OSPF Session Compatibility (Tier 1 Scoped)",
     )
@@ -187,8 +194,12 @@ def main() -> None:
     # Formal audit suite directly on the staged candidate
     audit_report = staged_acl.audit(
         NetworkAuditSuite()
-        .assert_ospf_adjacency("ospf_leaf_core", "leaf-a", "core-spine", expected_area=0)
-        .assert_ospf_adjacency("ospf_core_edge", "core-spine", "edge-z", expected_area=0)
+        .assert_ospf_adjacency(
+            "ospf_leaf_core", "leaf-a", "core-spine", expected_area=0
+        )
+        .assert_ospf_adjacency(
+            "ospf_core_edge", "core-spine", "edge-z", expected_area=0
+        )
         .assert_no_forwarding_loops("loop_free_fabric"),
     )
     audit_report.raise_for_failure()

@@ -94,62 +94,38 @@ JUNOS_SWAP_ERROR_SUFFIX = "did not start with delete  or set ."
 # It mirrors ``WITHDRAWN_NATIVE_CASES`` in
 # ``crates/hier_config_core/tests/formats_corpus.rs``.
 WITHDRAWN_NATIVE_CASES: frozenset[tuple[str, str]] = frozenset(
-    (
-        ("netconf", "attrs|JUNIPER_JUNOS|('id',)"),
-        ("netconf", "attrs|JUNIPER_JUNOS|('name', 'id')"),
-        ("netconf", "attrs|JUNIPER_JUNOS|('name', 'id', 'key')"),
-        ("netconf", "attrs|JUNIPER_JUNOS|None"),
-        ("netconf", "escapes|JUNIPER_JUNOS|('id',)"),
-        ("netconf", "escapes|JUNIPER_JUNOS|('name', 'id')"),
-        ("netconf", "escapes|JUNIPER_JUNOS|('name', 'id', 'key')"),
-        ("netconf", "escapes|JUNIPER_JUNOS|None"),
-        ("netconf", "mixed-text|JUNIPER_JUNOS|('id',)"),
-        ("netconf", "mixed-text|JUNIPER_JUNOS|('name', 'id')"),
-        ("netconf", "mixed-text|JUNIPER_JUNOS|('name', 'id', 'key')"),
-        ("netconf", "mixed-text|JUNIPER_JUNOS|None"),
-        ("netconf", "nested|JUNIPER_JUNOS|('id',)"),
-        ("netconf", "nested|JUNIPER_JUNOS|('name', 'id')"),
-        ("netconf", "nested|JUNIPER_JUNOS|('name', 'id', 'key')"),
-        ("netconf", "nested|JUNIPER_JUNOS|None"),
-        ("netconf", "repeated|JUNIPER_JUNOS|('name', 'id')"),
-        ("netconf", "repeated|JUNIPER_JUNOS|('name', 'id', 'key')"),
-        ("netconf", "repeated|JUNIPER_JUNOS|None"),
-        ("netconf", "simple|JUNIPER_JUNOS|('id',)"),
-        ("netconf", "simple|JUNIPER_JUNOS|('name', 'id')"),
-        ("netconf", "simple|JUNIPER_JUNOS|('name', 'id', 'key')"),
-        ("netconf", "simple|JUNIPER_JUNOS|None"),
-        ("netconf", "single-keyed|JUNIPER_JUNOS|('id',)"),
-        ("netconf", "single-keyed|JUNIPER_JUNOS|('name', 'id')"),
-        ("netconf", "single-keyed|JUNIPER_JUNOS|('name', 'id', 'key')"),
-        ("netconf", "single-keyed|JUNIPER_JUNOS|None"),
-        ("gnmi", "id-keyed|JUNIPER_JUNOS|('id',)"),
-        ("gnmi", "id-keyed|JUNIPER_JUNOS|('name', 'id')"),
-        ("gnmi", "id-keyed|JUNIPER_JUNOS|('name', 'id', 'key')"),
-        ("gnmi", "id-keyed|JUNIPER_JUNOS|None"),
-        ("gnmi", "keyed-list|JUNIPER_JUNOS|('name', 'id')"),
-        ("gnmi", "keyed-list|JUNIPER_JUNOS|('name', 'id', 'key')"),
-        ("gnmi", "keyed-list|JUNIPER_JUNOS|None"),
-        ("gnmi", "nested|JUNIPER_JUNOS|('id',)"),
-        ("gnmi", "nested|JUNIPER_JUNOS|('name', 'id')"),
-        ("gnmi", "nested|JUNIPER_JUNOS|('name', 'id', 'key')"),
-        ("gnmi", "nested|JUNIPER_JUNOS|None"),
-        ("gnmi", "scalar-list|JUNIPER_JUNOS|('id',)"),
-        ("gnmi", "scalar-list|JUNIPER_JUNOS|('name', 'id')"),
-        ("gnmi", "scalar-list|JUNIPER_JUNOS|('name', 'id', 'key')"),
-        ("gnmi", "scalar-list|JUNIPER_JUNOS|None"),
-        ("gnmi", "scalars|JUNIPER_JUNOS|('id',)"),
-        ("gnmi", "scalars|JUNIPER_JUNOS|('name', 'id')"),
-        ("gnmi", "scalars|JUNIPER_JUNOS|('name', 'id', 'key')"),
-        ("gnmi", "scalars|JUNIPER_JUNOS|None"),
-        ("gnmi", "special-chars|JUNIPER_JUNOS|('id',)"),
-        ("gnmi", "special-chars|JUNIPER_JUNOS|('name', 'id')"),
-        ("gnmi", "special-chars|JUNIPER_JUNOS|('name', 'id', 'key')"),
-        ("gnmi", "special-chars|JUNIPER_JUNOS|None"),
-        ("gnmi", "unicode|JUNIPER_JUNOS|('id',)"),
-        ("gnmi", "unicode|JUNIPER_JUNOS|('name', 'id')"),
-        ("gnmi", "unicode|JUNIPER_JUNOS|('name', 'id', 'key')"),
-        ("gnmi", "unicode|JUNIPER_JUNOS|None"),
+    (section, f"{name}|JUNIPER_JUNOS|{keys!r}")
+    for section, names, excluded in (
+        (
+            "netconf",
+            (
+                "attrs",
+                "escapes",
+                "mixed-text",
+                "nested",
+                "repeated",
+                "simple",
+                "single-keyed",
+            ),
+            {("repeated", ("id",))},
+        ),
+        (
+            "gnmi",
+            (
+                "id-keyed",
+                "keyed-list",
+                "nested",
+                "scalar-list",
+                "scalars",
+                "special-chars",
+                "unicode",
+            ),
+            {("keyed-list", ("id",))},
+        ),
     )
+    for name in names
+    for keys in (None, ("name", "id"), ("id",), ("name", "id", "key"))
+    if (name, keys) not in excluded
 )
 KEY_SETS: tuple[tuple[str, ...] | None, ...] = (
     None,
@@ -271,27 +247,22 @@ def _remediate(running: HConfig, target: HConfig, platform: Platform) -> HConfig
         return None
 
 
-def _json_case(
-    platform: Platform,
-    keys: tuple[str, ...] | None,
-    source: str,
-    target_source: str,
+def _format_case(
+    spec: tuple[Platform, tuple[str, ...] | None, str, str],
+    *,
+    parse_fn: Callable[[Platform, str, tuple[str, ...] | None], HConfig],
+    render_parsed: Callable[[Callable[[], HConfig]], dict[str, object]],
+    render_derived: Callable[[HConfig, HConfig | None], object],
 ) -> tuple[dict[str, object], dict[str, object] | None]:
-    """Captures one JSON case: the parse result and, if parsable, its gNMI form."""
+    platform, keys, source, target_source = spec
 
     def parse() -> HConfig:
-        return hconfig_from_json(platform, source, list_keys=keys)
+        return parse_fn(platform, source, keys)
 
-    parsed = cap(
-        lambda: {
-            "simple": list(parse().dump_simple()),
-            "to_json": cap(lambda: hconfig_to_json(parse())),
-            "to_json_flat": cap(lambda: hconfig_to_json(parse(), indent=None)),
-        }
-    )
+    parsed = cap(lambda: render_parsed(parse))
     try:  # pylint: disable=too-many-try-statements
         running = parse()
-        target = hconfig_from_json(platform, target_source, list_keys=keys)
+        target = parse_fn(platform, target_source, keys)
     except HierConfigError:
         return parsed, None
     remediation = _remediate(running, target, platform)
@@ -299,9 +270,27 @@ def _json_case(
         return parsed, None
     return parsed, {
         "remediation": list(remediation.dump_simple()),
-        "no_running": cap(lambda: _gnmi(remediation, None, keys)),
-        "with_running": cap(lambda: _gnmi(remediation, running, keys)),
+        "no_running": cap(lambda: render_derived(remediation, None)),
+        "with_running": cap(lambda: render_derived(remediation, running)),
     }
+
+
+def _json_case(
+    platform: Platform,
+    keys: tuple[str, ...] | None,
+    source: str,
+    target_source: str,
+) -> tuple[dict[str, object], dict[str, object] | None]:
+    return _format_case(
+        (platform, keys, source, target_source),
+        parse_fn=lambda p, s, k: hconfig_from_json(p, s, list_keys=k),
+        render_parsed=lambda parse: {
+            "simple": list(parse().dump_simple()),
+            "to_json": cap(lambda: hconfig_to_json(parse())),
+            "to_json_flat": cap(lambda: hconfig_to_json(parse(), indent=None)),
+        },
+        render_derived=lambda rem, run: _gnmi(rem, run, keys),
+    )
 
 
 def _xml_case(
@@ -310,32 +299,17 @@ def _xml_case(
     source: str,
     target_source: str,
 ) -> tuple[dict[str, object], dict[str, object] | None]:
-    """Captures one XML case: the parse result and, if parsable, its NETCONF form."""
-
-    def parse() -> HConfig:
-        return hconfig_from_xml(platform, source, list_keys=keys)
-
-    parsed = cap(
-        lambda: {
+    return _format_case(
+        (platform, keys, source, target_source),
+        parse_fn=lambda p, s, k: hconfig_from_xml(p, s, list_keys=k),
+        render_parsed=lambda parse: {
             "simple": list(parse().dump_simple()),
             "to_xml": cap(lambda: hconfig_to_xml(parse())),
-        }
-    )
-    try:  # pylint: disable=too-many-try-statements
-        running = parse()
-        target = hconfig_from_xml(platform, target_source, list_keys=keys)
-    except HierConfigError:
-        return parsed, None
-    remediation = _remediate(running, target, platform)
-    if remediation is None:
-        return parsed, None
-    return parsed, {
-        "remediation": list(remediation.dump_simple()),
-        "no_running": cap(lambda: hconfig_to_netconf_xml(remediation, list_keys=keys)),
-        "with_running": cap(
-            lambda: hconfig_to_netconf_xml(remediation, running=running, list_keys=keys)
+        },
+        render_derived=lambda rem, run: hconfig_to_netconf_xml(
+            rem, running=run, list_keys=keys
         ),
-    }
+    )
 
 
 def build(

@@ -42,14 +42,16 @@ def _str_list_field(obj: JsonObject, key: str) -> list[JsonValue]:
     return [item for item in raw if isinstance(item, str)]
 
 
-def _group_ids_field(obj: JsonObject, key: str) -> list[JsonValue]:
-    raw = obj.get(key)
+def _extract_dict_str_field(
+    obj: JsonObject, list_key: str, item_key: str
+) -> list[JsonValue]:
+    raw = obj.get(list_key)
     if not isinstance(raw, list):
         return []
     return [
-        item["GroupId"]
+        item[item_key]
         for item in raw
-        if isinstance(item, dict) and isinstance(item.get("GroupId"), str)
+        if isinstance(item, dict) and isinstance(item.get(item_key), str)
     ]
 
 
@@ -100,21 +102,15 @@ def _parse_aws_subnets(region_dir: Path) -> tuple[list[JsonValue], list[JsonObje
 def _parse_aws_igws_and_ngws(
     region_dir: Path,
 ) -> tuple[list[JsonValue], list[JsonValue]]:
-    igws: list[JsonValue] = []
-    for igw in load_json_dict_list(
-        region_dir / "InternetGateways.json", "InternetGateways"
-    ):
-        atts = igw.get("Attachments")
-        vpc_ids: list[JsonValue] = [
-            att["VpcId"]
-            for att in (atts if isinstance(atts, list) else [])
-            if isinstance(att, dict) and isinstance(att.get("VpcId"), str)
-        ]
-        igw_obj: JsonObject = {
+    igws: list[JsonValue] = [
+        {
             "InternetGatewayId": json_str(igw.get("InternetGatewayId")),
-            "VpcIds": vpc_ids,
+            "VpcIds": _extract_dict_str_field(igw, "Attachments", "VpcId"),
         }
-        igws.append(igw_obj)
+        for igw in load_json_dict_list(
+            region_dir / "InternetGateways.json", "InternetGateways"
+        )
+    ]
 
     ngws: list[JsonValue] = []
     for ngw in load_json_dict_list(region_dir / "NatGateways.json", "NatGateways"):
@@ -280,25 +276,19 @@ def _parse_nacl_entry(entry: JsonValue) -> JsonObject | None:
 def _parse_aws_nacls(region_dir: Path) -> list[JsonValue]:
     nacls: list[JsonValue] = []
     for nacl in load_json_dict_list(region_dir / "NetworkAcls.json", "NetworkAcls"):
-        assocs = nacl.get("Associations")
-        sub_ids: list[JsonValue] = [
-            assoc["SubnetId"]
-            for assoc in (assocs if isinstance(assocs, list) else [])
-            if isinstance(assoc, dict) and isinstance(assoc.get("SubnetId"), str)
-        ]
         ents = nacl.get("Entries")
-        entries_out: list[JsonValue] = [
-            eo
-            for item in (ents if isinstance(ents, list) else [])
-            if (eo := _parse_nacl_entry(item)) is not None
-        ]
-        nacl_obj: JsonObject = {
-            "NetworkAclId": json_str(nacl.get("NetworkAclId")),
-            "VpcId": json_str(nacl.get("VpcId")),
-            "SubnetIds": sub_ids,
-            "Entries": entries_out,
-        }
-        nacls.append(nacl_obj)
+        nacls.append(
+            {
+                "NetworkAclId": json_str(nacl.get("NetworkAclId")),
+                "VpcId": json_str(nacl.get("VpcId")),
+                "SubnetIds": _extract_dict_str_field(nacl, "Associations", "SubnetId"),
+                "Entries": [
+                    eo
+                    for item in (ents if isinstance(ents, list) else [])
+                    if (eo := _parse_nacl_entry(item)) is not None
+                ],
+            }
+        )
     return nacls
 
 
@@ -415,7 +405,7 @@ def _parse_aws_enis(
             "NetworkInterfaceId": ni_id,
             "SubnetId": ni_sub,
             "PrivateIp": ni_priv,
-            "SecurityGroupIds": _group_ids_field(ni, "Groups"),
+            "SecurityGroupIds": _extract_dict_str_field(ni, "Groups", "GroupId"),
         }
         if isinstance(ni.get("VpcId"), str):
             eni_entry["VpcId"] = ni["VpcId"]
@@ -458,7 +448,7 @@ def _parse_instance_nis(
                 "SubnetId": ni_sub,
                 "PrivateIp": ni_priv,
                 "DeviceIndex": idx_ni if dev_idx_opt is None else dev_idx_opt,
-                "SecurityGroupIds": _group_ids_field(ni, "Groups"),
+                "SecurityGroupIds": _extract_dict_str_field(ni, "Groups", "GroupId"),
             }
         )
     return nis_out, found_pub
@@ -491,7 +481,7 @@ def _convert_single_instance(
         "InstanceId": iid,
         "SubnetId": sub_id,
         "PrivateIp": priv_ip,
-        "SecurityGroupIds": _group_ids_field(inst, "SecurityGroups"),
+        "SecurityGroupIds": _extract_dict_str_field(inst, "SecurityGroups", "GroupId"),
     }
     if pub_ip:
         inst_obj["PublicIp"] = pub_ip
@@ -567,7 +557,7 @@ def _parse_aws_endpoints(
                 ep_obj["PrivateIp"] = ep_ip
                 ip_owner_map.setdefault(ep_ip, (ep_id, ""))
                 break
-        ep_sgs = _group_ids_field(ep, "Groups")
+        ep_sgs = _extract_dict_str_field(ep, "Groups", "GroupId")
         if ep_sgs:
             ep_obj["SecurityGroupIds"] = ep_sgs
         vpces.append(ep_obj)
@@ -735,16 +725,15 @@ def _build_aws_snapshot(
 
 def serialize_sickbay(sickbay: list[SickbayRule]) -> list[JsonValue]:
     """Serialize `SickbayRule` entries into JSON-compatible dicts."""
-    out: list[JsonValue] = []
-    for rule in sickbay:
-        entry: JsonObject = {
+    return [
+        {
             "hostname": rule.hostname_pattern,
             "test_name": rule.test_name,
             "skip_type": rule.skip_type,
             "reason": rule.reason,
         }
-        out.append(entry)
-    return out
+        for rule in sickbay
+    ]
 
 
 def convert_aws_lab(lab_dir: Path, sickbay: list[SickbayRule]) -> JsonObject | None:

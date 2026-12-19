@@ -53,25 +53,16 @@ def _load_snapshot(
 ) -> NetworkSnapshot:
     configs = SCENARIO_DIR / "configs"
     snap = NetworkSnapshot()
-    sw1 = sw1_override or HConfig.from_text(
-        Platform.CISCO_IOS,
-        (configs / "sw1.cfg").read_text(encoding="utf-8"),
-    )
-    snap.add_hconfig("sw1", sw1)
-    snap.add_hconfig(
-        "sw2",
-        HConfig.from_text(
-            Platform.CISCO_IOS,
-            (configs / "sw2.cfg").read_text(encoding="utf-8"),
-        ),
-    )
-    snap.add_hconfig(
-        "sw3",
-        HConfig.from_text(
-            Platform.CISCO_IOS,
-            (configs / "sw3.cfg").read_text(encoding="utf-8"),
-        ),
-    )
+    for sw_name in ("sw1", "sw2", "sw3"):
+        hcfg = (
+            sw1_override
+            if sw_name == "sw1" and sw1_override is not None
+            else HConfig.from_text(
+                Platform.CISCO_IOS,
+                (configs / f"{sw_name}.cfg").read_text(encoding="utf-8"),
+            )
+        )
+        snap.add_hconfig(sw_name, hcfg)
 
     fw_model = cast(
         "dict[str, object]",
@@ -94,32 +85,13 @@ def _load_snapshot(
             tracker["default_up"] = False
     snap.add_device("lb1", NeutralConfig.from_json(json.dumps(lb_model)))
 
-    l1_doc = cast(
-        "dict[str, list[dict[str, dict[str, str]]]]",
-        json.loads((SCENARIO_DIR / "layer1_topology.json").read_text(encoding="utf-8")),
-    )
-    for edge in l1_doc["edges"]:
-        n1, n2 = edge["node1"], edge["node2"]
-        snap.add_layer1_edge(n1["node"], n1["interface"], n2["node"], n2["interface"])
-
-    snap.add_host(
-        "host-a",
-        interface="eth0",
-        ipv4_addresses=["192.0.2.20/25"],
-        gateway_ipv4="192.0.2.1",
-    )
-    snap.add_host(
-        "host-z1",
-        interface="eth0",
-        ipv4_addresses=["203.0.113.11/24"],
-        gateway_ipv4="203.0.113.1",
-    )
-    snap.add_host(
-        "host-z2",
-        interface="eth0",
-        ipv4_addresses=["203.0.113.12/24"],
-        gateway_ipv4="203.0.113.1",
-    )
+    ui.load_layer1(snap, SCENARIO_DIR)
+    for host, cidr, gw in (
+        ("host-a", "192.0.2.20/25", "192.0.2.1"),
+        ("host-z1", "203.0.113.11/24", "203.0.113.1"),
+        ("host-z2", "203.0.113.12/24", "203.0.113.1"),
+    ):
+        snap.add_host(host, interface="eth0", ipv4_addresses=[cidr], gateway_ipv4=gw)
     return snap
 
 

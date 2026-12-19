@@ -6,7 +6,6 @@ import contextlib
 import importlib
 import os
 import pathlib
-import re
 import shutil
 import signal
 import socket
@@ -16,8 +15,10 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from scripts._common import parse_time_l_metrics
+
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
 
 @dataclass(frozen=True)
@@ -30,16 +31,116 @@ class _BatfishCtx:
     stages: dict[str, float]
     counts: dict[str, object]
 
+    def record(self, stage: str, count_key: str, fn: Callable[[], int]) -> None:
+        self.stages[stage], self.counts[count_key] = _time_stage(fn)
+
+    def record_q(
+        self,
+        stage: str,
+        count_key: str,
+        q_name: str,
+        *,
+        answer_kwargs: Mapping[str, object] | None = None,
+        **q_kwargs: object,
+    ) -> None:
+        def _run() -> int:
+            query = getattr(self.bf.q, q_name)(**q_kwargs)  # type: ignore[attr-defined]  # pylint: disable=no-member
+            ans = query.answer(**(answer_kwargs or {}))
+            return len(ans.frame())
+
+        self.record(stage, count_key, _run)
+
+    def tcp_headers(
+        self,
+        *,
+        src: str,
+        dst: str | None = None,
+        src_port: str | None = None,
+    ) -> object:
+        kwargs: dict[str, object] = {
+            "srcIps": src,
+            "ipProtocols": ["TCP"],
+            "dstPorts": "443",
+        }
+        if dst is not None:
+            kwargs["dstIps"] = dst
+        if src_port is not None:
+            kwargs["srcPorts"] = src_port
+        return self.header_cls(**kwargs)  # type: ignore[operator]  # pylint: disable=not-callable
+
+    def converge(self) -> None:
+        t_dp0 = time.perf_counter()
+        self.bf.generate_dataplane()  # type: ignore[attr-defined]  # pylint: disable=no-member
+        self.stages["dataplane_converge"] = round(time.perf_counter() - t_dp0, 6)
+
+    def record_filter_and_structure_stages(
+        self,
+        *,
+        src_ip: str,
+        dst_ip: str,
+        src_prefix: str,
+    ) -> None:
+        self.record_q(
+            "filterLineReachability",
+            "shadowed_acl_lines",
+            "filterLineReachability",
+        )
+        self.record_q(
+            "testFilters",
+            "test_filters_rows",
+            "testFilters",
+            headers=self.tcp_headers(src=src_ip, dst=dst_ip, src_port="50000"),
+        )
+        self.record_q(
+            "searchFilters",
+            "search_filters_rows",
+            "searchFilters",
+            action="permit",
+            headers=self.tcp_headers(src=src_prefix),
+        )
+        self.record_q("unusedStructures", "unused_structures_rows", "unusedStructures")
+        self.record_q(
+            "undefinedReferences",
+            "undefined_references_rows",
+            "undefinedReferences",
+        )
+
+    def record_route_policy_stages(
+        self,
+        *,
+        nodes: str,
+        policy: str,
+        alt_policy: str,
+        prefix: str,
+    ) -> None:
+        self.record_q(
+            "searchRoutePolicies",
+            "search_rp_rows",
+            "searchRoutePolicies",
+            nodes=nodes,
+            policies=policy,
+            action="permit",
+            inputConstraints=self.bgp_cls(prefix=[prefix]),  # type: ignore[operator]  # pylint: disable=not-callable
+        )
+        self.record_q(
+            "compareRoutePolicies",
+            "compare_rp_rows",
+            "compareRoutePolicies",
+            nodes=nodes,
+            policy=policy,
+            referencePolicy=alt_policy,
+            answer_kwargs={
+                "snapshot": self.snap_name,
+                "reference_snapshot": self.snap_name,
+            },
+        )
+
+    def finish(self) -> tuple[float, dict[str, float], dict[str, object]]:
+        return round(time.perf_counter() - self.t0, 6), self.stages, self.counts
+
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 BATFISH_CACHE_DIR = REPO_ROOT / ".cache" / "batfish-jvm"
-
-_MAX_RSS_RE = re.compile(r"^\s*(\d+)\s+maximum resident set size\s*$", re.MULTILINE)
-_PEAK_FOOTPRINT_RE = re.compile(
-    r"^\s*(\d+)\s+peak memory footprint\s*$",
-    re.MULTILINE,
-)
-_INSTRUCTIONS_RE = re.compile(r"^\s*(\d+)\s+instructions retired\s*$", re.MULTILINE)
 
 
 def _time_stage(fn: Callable[[], int]) -> tuple[float, int]:
@@ -51,404 +152,172 @@ def _time_stage(fn: Callable[[], int]) -> tuple[float, int]:
 def _run_batfish_heavy(
     ctx: _BatfishCtx,
 ) -> tuple[float, dict[str, float], dict[str, object]]:
-    bf, header_constraints_cls, bgp_constraints_cls = (
-        ctx.bf,
-        ctx.header_cls,
-        ctx.bgp_cls,
+    ctx.converge()
+    ctx.record_q("routes", "routes", "routes")
+    ctx.record_filter_and_structure_stages(
+        src_ip="10.1.1.10",
+        dst_ip="172.30.16.10",
+        src_prefix="10.1.0.0/16",
     )
-    snap_name, t0, stages, counts = ctx.snap_name, ctx.t0, ctx.stages, ctx.counts
-    t_dp0 = time.perf_counter()
-    bf.generate_dataplane()  # type: ignore[attr-defined]
-    stages["dataplane_converge"] = round(time.perf_counter() - t_dp0, 6)
-    stages["routes"], counts["routes"] = _time_stage(
-        lambda: len(bf.q.routes().answer().frame()),  # type: ignore[attr-defined]
+    ctx.record_q(
+        "reachability",
+        "reachability_rows",
+        "reachability",
+        pathConstraints={"startLocation": "heavy-edge-01"},
+        headers=ctx.tcp_headers(src="10.1.0.0/16", dst="172.30.16.0/24"),
+        actions="SUCCESS",
     )
-    stages["filterLineReachability"], counts["shadowed_acl_lines"] = _time_stage(
-        lambda: len(bf.q.filterLineReachability().answer().frame()),  # type: ignore[attr-defined]
+    ctx.record_route_policy_stages(
+        nodes="heavy-spine-01",
+        policy="RM_ENT_POLICY",
+        alt_policy="RM_ENT_POLICY_ALT",
+        prefix="10.2.0.0/16",
     )
-    stages["testFilters"], counts["test_filters_rows"] = _time_stage(
-        lambda: len(
-            bf.q.testFilters(  # type: ignore[attr-defined]
-                headers=header_constraints_cls(  # type: ignore[operator]
-                    srcIps="10.1.1.10",
-                    dstIps="172.30.16.10",
-                    ipProtocols=["TCP"],
-                    srcPorts="50000",
-                    dstPorts="443",
-                ),
-            )
-            .answer()
-            .frame(),
-        ),
-    )
-    stages["searchFilters"], counts["search_filters_rows"] = _time_stage(
-        lambda: len(
-            bf.q.searchFilters(  # type: ignore[attr-defined]
-                action="permit",
-                headers=header_constraints_cls(  # type: ignore[operator]
-                    srcIps="10.1.0.0/16",
-                    ipProtocols=["TCP"],
-                    dstPorts="443",
-                ),
-            )
-            .answer()
-            .frame(),
-        ),
-    )
-    stages["reachability"], counts["reachability_rows"] = _time_stage(
-        lambda: len(
-            bf.q.reachability(  # type: ignore[attr-defined]
-                pathConstraints={"startLocation": "heavy-edge-01"},
-                headers=header_constraints_cls(  # type: ignore[operator]
-                    srcIps="10.1.0.0/16",
-                    dstIps="172.30.16.0/24",
-                    ipProtocols=["TCP"],
-                    dstPorts="443",
-                ),
-                actions="SUCCESS",
-            )
-            .answer()
-            .frame(),
-        ),
-    )
-    stages["searchRoutePolicies"], counts["search_rp_rows"] = _time_stage(
-        lambda: len(
-            bf.q.searchRoutePolicies(  # type: ignore[attr-defined]
-                nodes="heavy-spine-01",
-                policies="RM_ENT_POLICY",
-                action="permit",
-                inputConstraints=bgp_constraints_cls(prefix=["10.2.0.0/16"]),  # type: ignore[operator]
-            )
-            .answer()
-            .frame(),
-        ),
-    )
-    stages["compareRoutePolicies"], counts["compare_rp_rows"] = _time_stage(
-        lambda: len(
-            bf.q.compareRoutePolicies(  # type: ignore[attr-defined]
-                nodes="heavy-spine-01",
-                policy="RM_ENT_POLICY",
-                referencePolicy="RM_ENT_POLICY_ALT",
-            )
-            .answer(snapshot=snap_name, reference_snapshot=snap_name)
-            .frame(),
-        ),
-    )
-    stages["multipathConsistency"], counts["multipath_rows"] = _time_stage(
-        lambda: len(bf.q.multipathConsistency().answer().frame()),  # type: ignore[attr-defined]
-    )
-    stages["unusedStructures"], counts["unused_structures_rows"] = _time_stage(
-        lambda: len(bf.q.unusedStructures().answer().frame()),  # type: ignore[attr-defined]
-    )
-    stages["undefinedReferences"], counts["undefined_references_rows"] = _time_stage(
-        lambda: len(bf.q.undefinedReferences().answer().frame()),  # type: ignore[attr-defined]
-    )
-    return round(time.perf_counter() - t0, 6), stages, counts
+    ctx.record_q("multipathConsistency", "multipath_rows", "multipathConsistency")
+    return ctx.finish()
 
 
 def _run_batfish_enterprise(
     ctx: _BatfishCtx,
     meta: dict[str, str],
 ) -> tuple[float, dict[str, float], dict[str, object]]:
-    bf, header_constraints_cls = ctx.bf, ctx.header_cls
-    t0, stages, counts = ctx.t0, ctx.stages, ctx.counts
-    t_dp0 = time.perf_counter()
-    bf.generate_dataplane()  # type: ignore[attr-defined]
-    stages["dataplane_converge"] = round(time.perf_counter() - t_dp0, 6)
-    stages["routes"], counts["routes"] = _time_stage(
-        lambda: len(bf.q.routes().answer().frame()),  # type: ignore[attr-defined]
+    ctx.converge()
+    ctx.record_q("routes", "routes", "routes")
+    ctx.record_q("bgpSessionCompatibility", "bgp_compat", "bgpSessionCompatibility")
+    ctx.record_filter_and_structure_stages(
+        src_ip=meta["start_src_ip"],
+        dst_ip=meta["target_dst_ip"],
+        src_prefix=meta["start_src_prefix"],
     )
-    stages["bgpSessionCompatibility"], counts["bgp_compat"] = _time_stage(
-        lambda: len(bf.q.bgpSessionCompatibility().answer().frame()),  # type: ignore[attr-defined]
+    ctx.record_q(
+        "reachability",
+        "reachability_rows",
+        "reachability",
+        pathConstraints={"startLocation": meta["start_edge"]},
+        headers=ctx.tcp_headers(
+            src=meta["start_src_prefix"],
+            dst=meta["target_dst_prefix"],
+        ),
+        actions="SUCCESS",
     )
-    stages["filterLineReachability"], counts["shadowed_acl_lines"] = _time_stage(
-        lambda: len(bf.q.filterLineReachability().answer().frame()),  # type: ignore[attr-defined]
-    )
-    stages["testFilters"], counts["test_filters_rows"] = _time_stage(
-        lambda: len(
-            bf.q.testFilters(  # type: ignore[attr-defined]
-                headers=header_constraints_cls(  # type: ignore[operator]
-                    srcIps=meta["start_src_ip"],
-                    dstIps=meta["target_dst_ip"],
-                    ipProtocols=["TCP"],
-                    srcPorts="50000",
-                    dstPorts="443",
-                ),
-            )
-            .answer()
-            .frame(),
+    ctx.record_q(
+        "bidirectionalTraceroute",
+        "bidir_traceroute_rows",
+        "bidirectionalTraceroute",
+        startLocation=meta["start_edge"],
+        headers=ctx.tcp_headers(
+            src=meta["start_src_ip"],
+            dst=meta["target_dst_ip"],
+            src_port="50000",
         ),
     )
-    stages["searchFilters"], counts["search_filters_rows"] = _time_stage(
-        lambda: len(
-            bf.q.searchFilters(  # type: ignore[attr-defined]
-                action="permit",
-                headers=header_constraints_cls(  # type: ignore[operator]
-                    srcIps=meta["start_src_prefix"],
-                    ipProtocols=["TCP"],
-                    dstPorts="443",
-                ),
-            )
-            .answer()
-            .frame(),
-        ),
-    )
-    stages["unusedStructures"], counts["unused_structures_rows"] = _time_stage(
-        lambda: len(bf.q.unusedStructures().answer().frame()),  # type: ignore[attr-defined]
-    )
-    stages["undefinedReferences"], counts["undefined_references_rows"] = _time_stage(
-        lambda: len(bf.q.undefinedReferences().answer().frame()),  # type: ignore[attr-defined]
-    )
-    stages["reachability"], counts["reachability_rows"] = _time_stage(
-        lambda: len(
-            bf.q.reachability(  # type: ignore[attr-defined]
-                pathConstraints={"startLocation": meta["start_edge"]},
-                headers=header_constraints_cls(  # type: ignore[operator]
-                    srcIps=meta["start_src_prefix"],
-                    dstIps=meta["target_dst_prefix"],
-                    ipProtocols=["TCP"],
-                    dstPorts="443",
-                ),
-                actions="SUCCESS",
-            )
-            .answer()
-            .frame(),
-        ),
-    )
-    stages["bidirectionalTraceroute"], counts["bidir_traceroute_rows"] = _time_stage(
-        lambda: len(
-            bf.q.bidirectionalTraceroute(  # type: ignore[attr-defined]
-                startLocation=meta["start_edge"],
-                headers=header_constraints_cls(  # type: ignore[operator]
-                    srcIps=meta["start_src_ip"],
-                    dstIps=meta["target_dst_ip"],
-                    ipProtocols=["TCP"],
-                    srcPorts="50000",
-                    dstPorts="443",
-                ),
-            )
-            .answer()
-            .frame(),
-        ),
-    )
-    stages["multipathConsistency"], counts["multipath_rows"] = _time_stage(
-        lambda: len(bf.q.multipathConsistency().answer().frame()),  # type: ignore[attr-defined]
-    )
-    stages["detectLoops"], counts["loops"] = _time_stage(
-        lambda: len(bf.q.detectLoops().answer().frame()),  # type: ignore[attr-defined]
-    )
-    return round(time.perf_counter() - t0, 6), stages, counts
+    ctx.record_q("multipathConsistency", "multipath_rows", "multipathConsistency")
+    ctx.record_q("detectLoops", "loops", "detectLoops")
+    return ctx.finish()
 
 
 def _run_batfish_scale(
     ctx: _BatfishCtx,
     meta: dict[str, str],
 ) -> tuple[float, dict[str, float], dict[str, object]]:
-    bf, header_constraints_cls, bgp_constraints_cls = (
-        ctx.bf,
-        ctx.header_cls,
-        ctx.bgp_cls,
+    ctx.record_q("layer3Edges", "l3_edges", "layer3Edges")
+    ctx.converge()
+    ctx.record_q("routes_spine01", "routes_spine01", "routes", nodes="spine-01")
+    ctx.record_q("routes_all", "routes", "routes")
+    ctx.record_q("bgpSessionCompatibility", "bgp_compat", "bgpSessionCompatibility")
+    ctx.record_q("ospfSessionCompatibility", "ospf_compat", "ospfSessionCompatibility")
+    ctx.record_filter_and_structure_stages(
+        src_ip=meta["start_src_ip"],
+        dst_ip=meta["target_dst_ip"],
+        src_prefix=meta["start_src_prefix"],
     )
-    snap_name, t0, stages, counts = ctx.snap_name, ctx.t0, ctx.stages, ctx.counts
-    stages["layer3Edges"], counts["l3_edges"] = _time_stage(
-        lambda: len(bf.q.layer3Edges().answer().frame()),  # type: ignore[attr-defined]
+    flow_hdrs = ctx.tcp_headers(
+        src=meta["start_src_ip"],
+        dst=meta["target_dst_ip"],
+        src_port="50000",
     )
-    t_dp0 = time.perf_counter()
-    bf.generate_dataplane()  # type: ignore[attr-defined]
-    stages["dataplane_converge"] = round(time.perf_counter() - t_dp0, 6)
-    stages["routes_spine01"], counts["routes_spine01"] = _time_stage(
-        lambda: len(bf.q.routes(nodes="spine-01").answer().frame()),  # type: ignore[attr-defined]
+    ctx.record_q(
+        "traceroute",
+        "traceroute_rows",
+        "traceroute",
+        startLocation=meta["start_edge"],
+        headers=flow_hdrs,
     )
-    stages["routes_all"], counts["routes"] = _time_stage(
-        lambda: len(bf.q.routes().answer().frame()),  # type: ignore[attr-defined]
+    ctx.record_q(
+        "bidirectionalTraceroute",
+        "bidir_traceroute_rows",
+        "bidirectionalTraceroute",
+        startLocation=meta["start_edge"],
+        headers=flow_hdrs,
     )
-    stages["bgpSessionCompatibility"], counts["bgp_compat"] = _time_stage(
-        lambda: len(bf.q.bgpSessionCompatibility().answer().frame()),  # type: ignore[attr-defined]
+    single_hdrs = ctx.tcp_headers(
+        src=meta["start_src_prefix"],
+        dst=meta["target_dst_prefix"],
     )
-    stages["ospfSessionCompatibility"], counts["ospf_compat"] = _time_stage(
-        lambda: len(bf.q.ospfSessionCompatibility().answer().frame()),  # type: ignore[attr-defined]
+    ctx.record_q(
+        "reachability_single_src",
+        "reachability_single_rows",
+        "reachability",
+        pathConstraints={"startLocation": meta["start_edge"]},
+        headers=single_hdrs,
+        actions="SUCCESS",
     )
-    stages["filterLineReachability"], counts["shadowed_acl_lines"] = _time_stage(
-        lambda: len(bf.q.filterLineReachability().answer().frame()),  # type: ignore[attr-defined]
+    ctx.record_q(
+        "reachability_all_sources",
+        "reachability_all_rows",
+        "reachability",
+        headers=ctx.tcp_headers(src="10.0.0.0/8", dst=meta["target_dst_prefix"]),
+        actions="SUCCESS",
     )
-    stages["testFilters"], counts["test_filters_rows"] = _time_stage(
-        lambda: len(
-            bf.q.testFilters(  # type: ignore[attr-defined]
-                headers=header_constraints_cls(  # type: ignore[operator]
-                    srcIps=meta["start_src_ip"],
-                    dstIps=meta["target_dst_ip"],
-                    ipProtocols=["TCP"],
-                    srcPorts="50000",
-                    dstPorts="443",
-                ),
-            )
-            .answer()
-            .frame(),
-        ),
+    ctx.record_q(
+        "reachability_any_dst",
+        "reachability_any_dst_rows",
+        "reachability",
+        pathConstraints={"startLocation": meta["start_edge"]},
+        headers=ctx.tcp_headers(src=meta["start_src_ip"]),
+        actions="SUCCESS",
     )
-    stages["searchFilters"], counts["search_filters_rows"] = _time_stage(
-        lambda: len(
-            bf.q.searchFilters(  # type: ignore[attr-defined]
-                action="permit",
-                headers=header_constraints_cls(  # type: ignore[operator]
-                    srcIps=meta["start_src_prefix"],
-                    ipProtocols=["TCP"],
-                    dstPorts="443",
-                ),
-            )
-            .answer()
-            .frame(),
-        ),
+    ctx.record_q("multipathConsistency", "multipath_rows", "multipathConsistency")
+    ctx.record_route_policy_stages(
+        nodes="spine-01",
+        policy="RM_TO_LEAF",
+        alt_policy="RM_TO_LEAF_ALT",
+        prefix="10.1.0.0/16",
     )
-    stages["unusedStructures"], counts["unused_structures_rows"] = _time_stage(
-        lambda: len(bf.q.unusedStructures().answer().frame()),  # type: ignore[attr-defined]
-    )
-    stages["undefinedReferences"], counts["undefined_references_rows"] = _time_stage(
-        lambda: len(bf.q.undefinedReferences().answer().frame()),  # type: ignore[attr-defined]
-    )
-    stages["traceroute"], counts["traceroute_rows"] = _time_stage(
-        lambda: len(
-            bf.q.traceroute(  # type: ignore[attr-defined]
-                startLocation=meta["start_edge"],
-                headers=header_constraints_cls(  # type: ignore[operator]
-                    srcIps=meta["start_src_ip"],
-                    dstIps=meta["target_dst_ip"],
-                    ipProtocols=["TCP"],
-                    srcPorts="50000",
-                    dstPorts="443",
-                ),
-            )
-            .answer()
-            .frame(),
-        ),
-    )
-    stages["bidirectionalTraceroute"], counts["bidir_traceroute_rows"] = _time_stage(
-        lambda: len(
-            bf.q.bidirectionalTraceroute(  # type: ignore[attr-defined]
-                startLocation=meta["start_edge"],
-                headers=header_constraints_cls(  # type: ignore[operator]
-                    srcIps=meta["start_src_ip"],
-                    dstIps=meta["target_dst_ip"],
-                    ipProtocols=["TCP"],
-                    srcPorts="50000",
-                    dstPorts="443",
-                ),
-            )
-            .answer()
-            .frame(),
-        ),
-    )
-    stages["reachability_single_src"], counts["reachability_single_rows"] = _time_stage(
-        lambda: len(
-            bf.q.reachability(  # type: ignore[attr-defined]
-                pathConstraints={"startLocation": meta["start_edge"]},
-                headers=header_constraints_cls(  # type: ignore[operator]
-                    srcIps=meta["start_src_prefix"],
-                    dstIps=meta["target_dst_prefix"],
-                    ipProtocols=["TCP"],
-                    dstPorts="443",
-                ),
-                actions="SUCCESS",
-            )
-            .answer()
-            .frame(),
-        ),
-    )
-    stages["reachability_all_sources"], counts["reachability_all_rows"] = _time_stage(
-        lambda: len(
-            bf.q.reachability(  # type: ignore[attr-defined]
-                headers=header_constraints_cls(  # type: ignore[operator]
-                    srcIps="10.0.0.0/8",
-                    dstIps=meta["target_dst_prefix"],
-                    ipProtocols=["TCP"],
-                    dstPorts="443",
-                ),
-                actions="SUCCESS",
-            )
-            .answer()
-            .frame(),
-        ),
-    )
-    stages["reachability_any_dst"], counts["reachability_any_dst_rows"] = _time_stage(
-        lambda: len(
-            bf.q.reachability(  # type: ignore[attr-defined]
-                pathConstraints={"startLocation": meta["start_edge"]},
-                headers=header_constraints_cls(  # type: ignore[operator]
-                    srcIps=meta["start_src_ip"],
-                    ipProtocols=["TCP"],
-                    dstPorts="443",
-                ),
-                actions="SUCCESS",
-            )
-            .answer()
-            .frame(),
-        ),
-    )
-    stages["multipathConsistency"], counts["multipath_rows"] = _time_stage(
-        lambda: len(bf.q.multipathConsistency().answer().frame()),  # type: ignore[attr-defined]
-    )
-    stages["searchRoutePolicies"], counts["search_rp_rows"] = _time_stage(
-        lambda: len(
-            bf.q.searchRoutePolicies(  # type: ignore[attr-defined]
-                nodes="spine-01",
-                policies="RM_TO_LEAF",
-                action="permit",
-                inputConstraints=bgp_constraints_cls(prefix=["10.1.0.0/16"]),  # type: ignore[operator]
-            )
-            .answer()
-            .frame(),
-        ),
-    )
-    stages["compareRoutePolicies"], counts["compare_rp_rows"] = _time_stage(
-        lambda: len(
-            bf.q.compareRoutePolicies(  # type: ignore[attr-defined]
-                nodes="spine-01",
-                policy="RM_TO_LEAF",
-                referencePolicy="RM_TO_LEAF_ALT",
-            )
-            .answer(snapshot=snap_name, reference_snapshot=snap_name)
-            .frame(),
-        ),
-    )
-    stages["detectLoops"], counts["loops"] = _time_stage(
-        lambda: len(bf.q.detectLoops().answer().frame()),  # type: ignore[attr-defined]
-    )
+    ctx.record_q("detectLoops", "loops", "detectLoops")
     delta_dir = pathlib.Path(meta["delta_dir"])
     if delta_dir.exists():
-        fork_name = f"{snap_name}_fork"
-        stages["differentialReachability_fork"], counts["diff_reachability_rows"] = (
-            _time_stage(
-                lambda: (
-                    bf.fork_snapshot(  # type: ignore[attr-defined]
-                        base_name=snap_name,
-                        name=fork_name,
-                        add_files=str(delta_dir),
-                        overwrite=True,
-                    ),
-                    len(
-                        bf.q.differentialReachability(  # type: ignore[attr-defined]
-                            pathConstraints={"startLocation": meta["start_edge"]},
-                            headers=header_constraints_cls(  # type: ignore[operator]
-                                srcIps=meta["start_src_prefix"],
-                                dstIps=meta["target_dst_prefix"],
-                                ipProtocols=["TCP"],
-                                dstPorts="443",
-                            ),
-                        )
-                        .answer(snapshot=fork_name, reference_snapshot=snap_name)
-                        .frame(),
-                    ),
-                )[1],
+        fork_name = f"{ctx.snap_name}_fork"
+        fork_ans = {"snapshot": fork_name, "reference_snapshot": ctx.snap_name}
+
+        def _fork_and_diff() -> int:
+            ctx.bf.fork_snapshot(  # type: ignore[attr-defined]
+                base_name=ctx.snap_name,
+                name=fork_name,
+                add_files=str(delta_dir),
+                overwrite=True,
             )
-        )
-        stages["compareFilters_fork"], counts["compare_filters_rows"] = _time_stage(
-            lambda: len(
-                bf.q.compareFilters()  # type: ignore[attr-defined]
-                .answer(snapshot=fork_name, reference_snapshot=snap_name)
+            return len(
+                ctx.bf.q.differentialReachability(  # type: ignore[attr-defined]
+                    pathConstraints={"startLocation": meta["start_edge"]},
+                    headers=single_hdrs,
+                )
+                .answer(**fork_ans)
                 .frame(),
-            ),
+            )
+
+        ctx.record(
+            "differentialReachability_fork",
+            "diff_reachability_rows",
+            _fork_and_diff,
         )
-    return round(time.perf_counter() - t0, 6), stages, counts
+        ctx.record_q(
+            "compareFilters_fork",
+            "compare_filters_rows",
+            "compareFilters",
+            answer_kwargs=fork_ans,
+        )
+    return ctx.finish()
 
 
 def run_batfish_workload(
@@ -504,10 +373,7 @@ def _wait_for_port(host: str, port: int, timeout_s: float = 60.0) -> None:
     while time.monotonic() < deadline:
         with (
             contextlib.suppress(OSError),
-            socket.create_connection(
-                (host, port),
-                timeout=1.0,
-            ),
+            socket.create_connection((host, port), timeout=1.0),
         ):
             return
         time.sleep(0.5)
@@ -542,11 +408,6 @@ def _stop_jvm(jvm_proc: subprocess.Popen[bytes]) -> None:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(jvm_proc.pid, signal.SIGKILL)
         jvm_proc.wait(timeout=10)
-
-
-def _extract_int(pattern: re.Pattern[str], text: str) -> int:
-    match = pattern.search(text)
-    return int(match.group(1)) if match else 0
 
 
 def run_batfish_isolated_raw(
@@ -606,8 +467,4 @@ def run_batfish_isolated_raw(
             _stop_jvm(jvm_proc)
     jvm_stderr = jvm_stderr_path.read_text(encoding="utf-8", errors="replace")
     shutil.rmtree(storage_dir, ignore_errors=True)
-    return stdout, (
-        _extract_int(_MAX_RSS_RE, jvm_stderr),
-        _extract_int(_PEAK_FOOTPRINT_RE, jvm_stderr),
-        _extract_int(_INSTRUCTIONS_RE, jvm_stderr),
-    )
+    return stdout, parse_time_l_metrics(jvm_stderr)

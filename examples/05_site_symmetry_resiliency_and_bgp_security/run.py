@@ -92,7 +92,9 @@ def main() -> None:
                 str(r.get("cohort_size", "")),
                 str(r.get("device_count", "")),
                 f"{float(r.get('similarity', 1.0)) * 100:.0f}%",
-                ui.red("SNOWFLAKE") if r.get("is_snowflake") else ui.green("ISOMORPHIC TWIN"),
+                ui.red("SNOWFLAKE")
+                if r.get("is_snowflake")
+                else ui.green("ISOMORPHIC TWIN"),
             ]
             for r in sym_rows
         ],
@@ -136,9 +138,7 @@ def main() -> None:
     snap = net.preload()
     sec = snap.control_plane_security(check_copp=False)
     sec_rows = sec.rows()
-    sitec_findings = [
-        r for r in sec_rows if str(r.get("node", "")) == "sitec-rtr1"
-    ]
+    sitec_findings = [r for r in sec_rows if str(r.get("node", "")) == "sitec-rtr1"]
     assert len(sitec_findings) > 0
 
     ui.table(
@@ -194,7 +194,9 @@ def main() -> None:
         ms=ui.ms_since(t4),
     )
 
-    ui.footer("Scenario 05 (Site Symmetry, SPOF & BGP Route-Leak)", ui.ms_since(t_total))
+    ui.footer(
+        "Scenario 05 (Site Symmetry, SPOF & BGP Route-Leak)", ui.ms_since(t_total)
+    )
 
 
 if __name__ == "__main__":

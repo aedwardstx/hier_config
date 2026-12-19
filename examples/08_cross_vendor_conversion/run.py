@@ -152,19 +152,11 @@ def main() -> None:
     )
     assert not eos_device.neutral.undefined_references()
     diff = ios_device.neutral.semantic_diff(eos_device.neutral)
-
-    def _short(val: object) -> str:
-        s = "-" if val is None else str(val)
-        return s if len(s) <= 44 else f"{s[:41]}..."
-
-    diff_rows = [
-        [e.path, e.change_kind, ui.dim(_short(e.before)), ui.cyan(_short(e.after))]
-        for e in diff.entries[:8]
-    ]
-    ui.table(
+    ui.semantic_diff_table(
+        diff,
         ["IR Path", "Change", "Cisco IOS (Before)", "Arista EOS (After)"],
-        diff_rows,
         title=f"semantic_diff() Summary ({len(diff)} total entries; showing interface/platform deltas)",
+        limit=8,
     )
     ui.ok(
         f"Re-ingested Arista EOS config with 0 undefined references ({len(diff)} semantic diff entries audited)",

@@ -118,30 +118,33 @@ CURATED_LABS: tuple[str, ...] = (
 )
 
 
-def _empty_json_list() -> list[JsonValue]:
-    return []
-
-
-def _empty_str_map() -> dict[str, str]:
-    return {}
-
-
-def _empty_obj_list() -> list[JsonObject]:
-    return []
-
-
-def _empty_json_map() -> dict[str, JsonValue]:
-    return {}
-
-
 @dataclass
 class _LabCollector:
     sickbay: list[SickbayRule]
-    devices: list[JsonValue] = field(default_factory=_empty_json_list)
-    device_ips: dict[str, str] = field(default_factory=_empty_str_map)
-    route_rows: list[JsonObject] = field(default_factory=_empty_obj_list)
-    bgp_rows: list[JsonObject] = field(default_factory=_empty_obj_list)
-    oper_facts_devices: dict[str, JsonValue] = field(default_factory=_empty_json_map)
+    devices: list[JsonValue] = field(default_factory=list[JsonValue])
+    device_ips: dict[str, str] = field(default_factory=dict[str, str])
+    route_rows: list[JsonObject] = field(default_factory=list[JsonObject])
+    bgp_rows: list[JsonObject] = field(default_factory=list[JsonObject])
+    oper_facts_devices: dict[str, JsonValue] = field(
+        default_factory=dict[str, JsonValue]
+    )
+
+    def add_device(
+        self,
+        dev_name: str,
+        platform: str,
+        cfg_text: str,
+        show_host_dir: Path,
+    ) -> None:
+        cli_outputs = collect_device_cli_outputs(show_host_dir)
+        dev_obj: JsonObject = {
+            "name": dev_name,
+            "platform": platform,
+            "config": cfg_text,
+        }
+        if cli_outputs:
+            dev_obj["cli_outputs"] = cli_outputs
+        self.devices.append(dev_obj)
 
     def collect_platform_routes(
         self,
@@ -244,20 +247,11 @@ def _collect_standard_configs(
             collector.device_ips[dev_name] = first_ip
 
         show_host_dir = lab_dir / "show" / dev_name
-        cli_outputs = collect_device_cli_outputs(show_host_dir)
-        dev_obj: JsonObject = {
-            "name": dev_name,
-            "platform": platform,
-            "config": cfg_text,
-        }
-        if cli_outputs:
-            dev_obj["cli_outputs"] = cli_outputs
-        collector.devices.append(dev_obj)
+        collector.add_device(dev_name, platform, cfg_text, show_host_dir)
 
         down_ifs = parse_oper_down_interfaces(platform, show_host_dir)
         if down_ifs:
-            status_obj: JsonObject = {"interface_status": down_ifs}
-            collector.oper_facts_devices[dev_name] = status_obj
+            collector.oper_facts_devices[dev_name] = {"interface_status": down_ifs}
 
         collector.collect_platform_routes(dev_name, platform, show_host_dir, cfg_text)
 
@@ -289,15 +283,7 @@ def _collect_sonic_configs(
             continue
 
         show_host_dir = lab_dir / "show" / dev_name
-        cli_outputs = collect_device_cli_outputs(show_host_dir)
-        dev_obj: JsonObject = {
-            "name": dev_name,
-            "platform": "SONIC",
-            "config": cfg_text,
-        }
-        if cli_outputs:
-            dev_obj["cli_outputs"] = cli_outputs
-        collector.devices.append(dev_obj)
+        collector.add_device(dev_name, "SONIC", cfg_text, show_host_dir)
         if not is_dont_run(dev_name, "test_main_rib_routes", sickbay):
             collector.route_rows.extend(parse_frr_routes(dev_name, show_host_dir))
 
@@ -390,41 +376,34 @@ def _load_isp_config(lab_dir: Path) -> JsonValue:
     return None
 
 
+def _make_check(question: str, params: JsonObject, expect: JsonObject) -> JsonObject:
+    return {"question": question, "params": params, "expect": expect}
+
+
 def _build_checks(
     collector: _LabCollector,
     *,
     has_probes: bool,
 ) -> list[JsonValue]:
     checks: list[JsonValue] = []
-    dedup_routes = deduplicate_rows(collector.route_rows)
-    if dedup_routes:
-        r_params: JsonObject = {}
-        r_expect: JsonObject = {"mode": "subset", "rows": dedup_routes}
-        r_check: JsonObject = {
-            "question": "routes",
-            "params": r_params,
-            "expect": r_expect,
-        }
-        checks.append(r_check)
-    dedup_bgp = deduplicate_rows(collector.bgp_rows)
-    if dedup_bgp:
-        b_params: JsonObject = {"best_only": True}
-        b_expect: JsonObject = {"mode": "subset", "rows": dedup_bgp}
-        b_check: JsonObject = {
-            "question": "bgp_rib",
-            "params": b_params,
-            "expect": b_expect,
-        }
-        checks.append(b_check)
+    if dedup_routes := deduplicate_rows(collector.route_rows):
+        checks.append(
+            _make_check("routes", {}, {"mode": "subset", "rows": dedup_routes})
+        )
+    if dedup_bgp := deduplicate_rows(collector.bgp_rows):
+        checks.append(
+            _make_check(
+                "bgp_rib", {"best_only": True}, {"mode": "subset", "rows": dedup_bgp}
+            )
+        )
     if not checks and not has_probes:
-        s_params: JsonObject = {}
-        s_expect: JsonObject = {"mode": "subset", "min_rows": len(collector.devices)}
-        s_check: JsonObject = {
-            "question": "node_properties",
-            "params": s_params,
-            "expect": s_expect,
-        }
-        checks.append(s_check)
+        checks.append(
+            _make_check(
+                "node_properties",
+                {},
+                {"mode": "subset", "min_rows": len(collector.devices)},
+            )
+        )
     return checks
 
 

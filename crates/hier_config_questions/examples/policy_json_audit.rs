@@ -65,134 +65,19 @@ router bgp 65001
 end
 ";
 
-const LEAF_A_IOS_CANDIDATE: &str = "\
-hostname leaf-a
-!
-ip ssh version 2
-ntp server 192.0.2.123
-ntp server 192.0.2.124
-logging host 192.0.2.51
-!
-ip access-list extended CORP_IN
- 10 deny tcp any any eq 23
- 15 deny tcp any any eq 21
- 20 permit ip any any
-!
-interface Loopback0
- ip address 10.255.0.1 255.255.255.255
-!
-interface GigabitEthernet0/0
- ip address 10.0.1.1 255.255.255.252
- no shutdown
-!
-interface GigabitEthernet0/1
- ip address 10.0.2.1 255.255.255.252
- no shutdown
-!
-interface GigabitEthernet0/2
- ip address 10.10.1.1 255.255.255.0
- ip access-group CORP_IN in
- no shutdown
-!
-router ospf 1
- router-id 10.255.0.1
- network 10.0.1.0 0.0.0.3 area 0
- network 10.0.2.0 0.0.0.3 area 0
- network 10.10.1.0 0.0.0.255 area 0
- network 10.255.0.1 0.0.0.0 area 0
-!
-router bgp 65001
- bgp router-id 10.255.0.1
- neighbor 10.0.1.2 remote-as 65000
- neighbor 10.0.2.2 remote-as 65000
-!
-end
-";
-
-const SPINE_1_EOS: &str = "\
-hostname spine-1
-!
-ntp server 192.0.2.123
-logging host 192.0.2.51
-!
-interface Loopback0
-   ip address 10.255.0.11/32
-!
-interface Ethernet1
-   no switchport
-   ip address 10.0.1.2/30
-!
-interface Ethernet2
-   no switchport
-   ip address 10.0.3.2/30
-!
-interface Ethernet3
-   no switchport
-   ip address 10.0.99.1/30
-   isis enable CORE
-   isis circuit-type level-2
-!
-interface Ethernet4
-   no switchport
-   ip address 10.0.50.1/30
-!
-router isis CORE
-   net 49.0001.0102.5500.0011.00
-   is-type level-2
-!
-router ospf 1
-   router-id 10.255.0.11
-   network 10.0.1.0/30 area 0.0.0.0
-   network 10.0.3.0/30 area 0.0.0.0
-   network 10.0.50.0/30 area 0.0.0.0
-   network 10.255.0.11/32 area 0.0.0.0
-!
-router bgp 65000
-   router-id 10.255.0.11
-   neighbor 10.0.1.1 remote-as 65001
-   neighbor 10.0.3.1 remote-as 65002
-!
-";
-
-const SPINE_2_EOS: &str = "\
-hostname spine-2
-!
-ntp server 192.0.2.123
-logging host 192.0.2.51
-!
-interface Loopback0
-   ip address 10.255.0.12/32
-!
-interface Ethernet1
-   no switchport
-   ip address 10.0.2.2/30
-!
-interface Ethernet2
-   no switchport
-   ip address 10.0.4.2/30
-!
-interface Ethernet3
-   no switchport
-   ip address 10.0.99.2/30
-   isis enable CORE
-   isis circuit-type level-2
-!
-router isis CORE
-   net 49.0001.0102.5500.0012.00
-   is-type level-2
-!
-router ospf 1
-   router-id 10.255.0.12
-   network 10.0.2.0/30 area 0.0.0.0
-   network 10.0.4.0/30 area 0.0.0.0
-   network 10.255.0.12/32 area 0.0.0.0
-!
-router bgp 65000
-   router-id 10.255.0.12
-   neighbor 10.0.2.1 remote-as 65001
-   neighbor 10.0.4.1 remote-as 65002
-!
-";
+fn spine_eos_config(idx: u8, eth1_sub: u8, eth2_sub: u8, wan_block: &str, wan_net: &str) -> String {
+    format!(
+        "hostname spine-{idx}\n!\nntp server 192.0.2.123\nlogging host 192.0.2.51\n!\n\
+         interface Loopback0\n   ip address 10.255.0.1{idx}/32\n!\n\
+         interface Ethernet1\n   no switchport\n   ip address 10.0.{eth1_sub}.2/30\n!\n\
+         interface Ethernet2\n   no switchport\n   ip address 10.0.{eth2_sub}.2/30\n!\n\
+         interface Ethernet3\n   no switchport\n   ip address 10.0.99.{idx}/30\n   isis enable CORE\n   isis circuit-type level-2\n!\n\
+         {wan_block}\
+         router isis CORE\n   net 49.0001.0102.5500.001{idx}.00\n   is-type level-2\n!\n\
+         router ospf 1\n   router-id 10.255.0.1{idx}\n   network 10.0.{eth1_sub}.0/30 area 0.0.0.0\n   network 10.0.{eth2_sub}.0/30 area 0.0.0.0\n{wan_net}   network 10.255.0.1{idx}/32 area 0.0.0.0\n!\n\
+         router bgp 65000\n   router-id 10.255.0.1{idx}\n   neighbor 10.0.{eth1_sub}.1 remote-as 65001\n   neighbor 10.0.{eth2_sub}.1 remote-as 65002\n!\n"
+    )
+}
 
 const LEAF_B_JUNOS: &str = "\
 set system host-name leaf-b
@@ -304,25 +189,26 @@ struct CombinedAuditOutput {
 
 fn build_snapshot(leaf_a_cfg: &str) -> Result<NetworkSnapshot, Box<dyn std::error::Error>> {
     let opts = LoweringOptions::default();
-    let snap = NetworkSnapshot::new()
-        .with_device("leaf-a", device_from_text("cisco_ios", leaf_a_cfg, opts)?)
-        .with_device(
-            "spine-1",
-            device_from_text("arista_eos", SPINE_1_EOS, opts)?,
-        )
-        .with_device(
-            "spine-2",
-            device_from_text("arista_eos", SPINE_2_EOS, opts)?,
-        )
-        .with_device(
-            "leaf-b",
-            device_from_text("juniper_junos", LEAF_B_JUNOS, opts)?,
-        )
-        .with_device("wan-gw", device_from_text("arista_eos", WAN_GW_EOS, opts)?)
-        .with_device(
-            "dmz-edge",
-            device_from_text("cisco_ios", DMZ_EDGE_IOS, opts)?,
-        );
+    let spine1 = spine_eos_config(
+        1,
+        1,
+        3,
+        "interface Ethernet4\n   no switchport\n   ip address 10.0.50.1/30\n!\n",
+        "   network 10.0.50.0/30 area 0.0.0.0\n",
+    );
+    let spine2 = spine_eos_config(2, 2, 4, "", "");
+    let devices = [
+        ("leaf-a", "cisco_ios", leaf_a_cfg),
+        ("spine-1", "arista_eos", spine1.as_str()),
+        ("spine-2", "arista_eos", spine2.as_str()),
+        ("leaf-b", "juniper_junos", LEAF_B_JUNOS),
+        ("wan-gw", "arista_eos", WAN_GW_EOS),
+        ("dmz-edge", "cisco_ios", DMZ_EDGE_IOS),
+    ];
+    let mut snap = NetworkSnapshot::new();
+    for (name, platform, cfg) in devices {
+        snap = snap.with_device(name, device_from_text(platform, cfg, opts)?);
+    }
     Ok(snap)
 }
 
@@ -335,9 +221,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}\n", policy.description);
 
     // 1. Build baseline & candidate snapshots + converged dataplanes
+    let leaf_a_candidate = LEAF_A_IOS
+        .replace(
+            "ntp server 192.0.2.123\n",
+            "ntp server 192.0.2.123\nntp server 192.0.2.124\n",
+        )
+        .replace(
+            " 10 deny tcp any any eq 23\n",
+            " 10 deny tcp any any eq 23\n 15 deny tcp any any eq 21\n",
+        );
     let baseline_snap = build_snapshot(LEAF_A_IOS)?;
     let baseline_dp = Dataplane::from_snapshot(&baseline_snap);
-    let candidate_snap = build_snapshot(LEAF_A_IOS_CANDIDATE)?;
+    let candidate_snap = build_snapshot(&leaf_a_candidate)?;
     let candidate_dp = Dataplane::from_snapshot(&candidate_snap);
 
     // 2. Evaluate baseline NetworkAuditSuite (23 rules)

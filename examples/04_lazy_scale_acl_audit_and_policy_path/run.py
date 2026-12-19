@@ -57,7 +57,9 @@ def main() -> None:
         f"Discovered {len(net)} devices across 4 sites with zero upfront parsing",
         ms=ui.ms_since(t0),
     )
-    ui.hydration_gauge(s0.hydrated_devices, s0.total_devices, "all 6 files untouched on disk")
+    ui.hydration_gauge(
+        s0.hydrated_devices, s0.total_devices, "all 6 files untouched on disk"
+    )
 
     # ── Step 2: Tier 0 positional glob security & hygiene audit ──────────────
     ui.step(2, "Tier 0 Security & Hygiene Audit Using Positional Glob ('fw-*')")
@@ -128,7 +130,9 @@ def main() -> None:
             ["Reverse Paths Analyzed", ui.cyan(str(path_report.reverse_path_count))],
             [
                 "Asymmetric Return Risk",
-                ui.yellow("YES") if path_report.asymmetric_return_risk else ui.green("NO"),
+                ui.yellow("YES")
+                if path_report.asymmetric_return_risk
+                else ui.green("NO"),
             ],
             [
                 "Minimal Cut-Set Edges",
@@ -143,7 +147,10 @@ def main() -> None:
         s2.total_devices,
         "dc-west-01, branch-nyc-01, branch-tok-01 STILL 100% unread!",
     )
-    ui.ok("Policy-path & cut-set computed over scoped Cone of Influence", ms=ui.ms_since(t2))
+    ui.ok(
+        "Policy-path & cut-set computed over scoped Cone of Influence",
+        ms=ui.ms_since(t2),
+    )
 
     # ── Step 4: Copy-on-Write ACL Cleanup & Zero-Regression Proof ────────────
     ui.step(4, "Copy-on-Write ACL Cleanup & Zero-Regression Proof")
@@ -184,7 +191,9 @@ def main() -> None:
         "end-to-end audit + CoW diff finished with 3 remote sites never read!",
     )
 
-    ui.footer("Scenario 04 (Lazy Scale, ACL Hygiene & Policy-Path)", ui.ms_since(t_total))
+    ui.footer(
+        "Scenario 04 (Lazy Scale, ACL Hygiene & Policy-Path)", ui.ms_since(t_total)
+    )
 
 
 if __name__ == "__main__":

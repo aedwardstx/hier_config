@@ -27,17 +27,14 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeAlias, cast
+from typing import TYPE_CHECKING, cast
 
 from hier_config import HConfig, Platform
 from hier_config.experimental import NetworkSnapshot, NeutralConfig
+from scripts._common import JsonObject, emit_json, parse_time_l_metrics
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-JsonScalar: TypeAlias = str | int | float | bool | None
-JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
-JsonObject: TypeAlias = dict[str, JsonValue]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SMOKE_ROOT = REPO_ROOT / "testdata" / "batfish"
@@ -48,49 +45,72 @@ BENCH_BINARY_REL = Path("target/release/examples/bench_common_suite")
 BATFISH_JVM_BASELINE_MS = 15_000.0
 BATFISH_JVM_BASELINE_MEMORY_BYTES = 1_610_612_736
 
+_BF_RES = "projects/batfish/src/test/resources/org/batfish"
+_AIO_RES = "projects/allinone/src/test/resources/org/batfish"
+
 UPSTREAM_SUITE_SNAPSHOTS: tuple[str, ...] = (
     "networks/example/live",
     "networks/example/candidate",
     "tests/basic/networks/dc-as-reuse",
     "networks/iptables-firewall",
     "networks/example/live-with-bgp-announcements",
-    "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/ospf-edge",
-    "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/ospf-loopback-routes",
-    "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/bgp-local-pref-ebgp",
-    "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/testrigs/ibgp-reject-own-as",
-    "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/testrigs/ibgp-reject-routerid-match",
-    "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/testrigs/ebgp-accept-routerid-match",
-    "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/access-group-acl",
-    "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/ios-ospf-passive",
-    "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/ibgp-no-update-source",
-    "projects/batfish/src/test/resources/org/batfish/vendor/arista/grammar/snapshots/bgp-local-preference",
-    "projects/batfish/src/test/resources/org/batfish/vendor/cisco_nxos/grammar/bgp/snapshots/nxos-bgp-route-map-undefined",
-    "projects/batfish/src/test/resources/org/batfish/grammar/juniper/testrigs/topology",
-    "projects/batfish/src/test/resources/org/batfish/grammar/juniper/testrigs/l2-topology",
-    "projects/allinone/src/test/resources/org/batfish/allinone/testrigs/bgpv4-routes",
-    "projects/allinone/src/test/resources/org/batfish/allinone/testrigs/specifiers-reachability",
-    "projects/allinone/src/test/resources/org/batfish/e2e/layer2ntc",
-    "projects/allinone/src/test/resources/org/batfish/e2e/l1/asymmetric",
-    "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/route-reflection/rrrc",
-    "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/bgp-confederation-arista-nxos",
-    "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/bgp-confederation-external-member-as",
-    "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/add-path/duplicate",
-    "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/add-path/non-ecmp-best",
-    "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/add-path/unique-next-hop",
-    "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/bgp-agg-learned-contributors",
-    "projects/batfish/src/test/resources/org/batfish/vendor/arista/grammar/snapshots/bgp-agg-learned-contributors",
-    "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/bgp-routemap-with-continue",
-    "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/ios-default-originate",
-    "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/ospf-default-originate",
-    "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/ospf-no-redistribution",
-    "projects/batfish/src/test/resources/org/batfish/vendor/arista/grammar/snapshots/arista-bgp-default-originate",
-    "projects/batfish/src/test/resources/org/batfish/vendor/arista/grammar/snapshots/arista-bgp-local-as",
-    "projects/batfish/src/test/resources/org/batfish/vendor/arista/grammar/snapshots/arista-bgp-multipath-relax",
-    "projects/batfish/src/test/resources/org/batfish/vendor/arista/grammar/snapshots/arista-bgp-remove-private-as",
-    "projects/batfish/src/test/resources/org/batfish/grammar/juniper/testrigs/isis-redist",
-    "projects/batfish/src/test/resources/org/batfish/grammar/juniper/testrigs/conditional-export",
-    "projects/batfish/src/test/resources/org/batfish/grammar/juniper/testrigs/multipath-multiple-as",
-    "projects/batfish/src/test/resources/org/batfish/grammar/juniper/testrigs/static-route-communities",
+    *(
+        f"{_BF_RES}/dataplane/ibdp/{name}"
+        for name in (
+            "ospf-edge",
+            "ospf-loopback-routes",
+            "bgp-local-pref-ebgp",
+            "testrigs/ibgp-reject-own-as",
+            "testrigs/ibgp-reject-routerid-match",
+            "testrigs/ebgp-accept-routerid-match",
+            "route-reflection/rrrc",
+            "bgp-confederation-arista-nxos",
+            "bgp-confederation-external-member-as",
+            "add-path/duplicate",
+            "add-path/non-ecmp-best",
+            "add-path/unique-next-hop",
+        )
+    ),
+    *(
+        f"{_BF_RES}/grammar/cisco/testrigs/{name}"
+        for name in (
+            "access-group-acl",
+            "ios-ospf-passive",
+            "ibgp-no-update-source",
+            "bgp-agg-learned-contributors",
+            "bgp-routemap-with-continue",
+            "ios-default-originate",
+            "ospf-default-originate",
+            "ospf-no-redistribution",
+        )
+    ),
+    *(
+        f"{_BF_RES}/vendor/arista/grammar/snapshots/{name}"
+        for name in (
+            "bgp-local-preference",
+            "bgp-agg-learned-contributors",
+            "arista-bgp-default-originate",
+            "arista-bgp-local-as",
+            "arista-bgp-multipath-relax",
+            "arista-bgp-remove-private-as",
+        )
+    ),
+    f"{_BF_RES}/vendor/cisco_nxos/grammar/bgp/snapshots/nxos-bgp-route-map-undefined",
+    *(
+        f"{_BF_RES}/grammar/juniper/testrigs/{name}"
+        for name in (
+            "topology",
+            "l2-topology",
+            "isis-redist",
+            "conditional-export",
+            "multipath-multiple-as",
+            "static-route-communities",
+        )
+    ),
+    f"{_AIO_RES}/allinone/testrigs/bgpv4-routes",
+    f"{_AIO_RES}/allinone/testrigs/specifiers-reachability",
+    f"{_AIO_RES}/e2e/layer2ntc",
+    f"{_AIO_RES}/e2e/l1/asymmetric",
 )
 
 
@@ -435,51 +455,31 @@ def measure_rust_cold_os_memory(binary: Path, corpus_dir: Path) -> OsMemoryMetri
     """Run ``bench_common_suite --cold-only`` under ``/usr/bin/time`` to read kernel RSS."""
     env = {**os.environ, "BATFISH_CORPUS_DIR": str(corpus_dir)}
     time_bin = Path("/usr/bin/time")
-    if time_bin.is_file() and sys.platform == "darwin":
-        completed = subprocess.run(  # ruff:ignore[subprocess-without-shell-equals-true]
-            [str(time_bin), "-l", str(binary), "--cold-only"],
-            cwd=REPO_ROOT,
-            env=env,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        return _parse_macos_time_stderr(completed.stderr)
-
-    if time_bin.is_file():
-        completed = subprocess.run(  # ruff:ignore[subprocess-without-shell-equals-true]
-            [str(time_bin), "-v", str(binary), "--cold-only"],
-            cwd=REPO_ROOT,
-            env=env,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        return _parse_linux_time_stderr(completed.stderr)
-
-    subprocess.run(  # ruff:ignore[subprocess-without-shell-equals-true]
-        [str(binary), "--cold-only"],
+    is_darwin = sys.platform == "darwin"
+    prefix = [str(time_bin), "-l" if is_darwin else "-v"] if time_bin.is_file() else []
+    completed = subprocess.run(  # ruff:ignore[subprocess-without-shell-equals-true]
+        [*prefix, str(binary), "--cold-only"],
         cwd=REPO_ROOT,
         env=env,
         check=True,
         capture_output=True,
         text=True,
     )
-    return OsMemoryMetrics(max_rss_bytes=0, peak_footprint_bytes=None)
-
-
-def _parse_macos_time_stderr(stderr_text: str) -> OsMemoryMetrics:
-    rss_match = re.search(r"(\d+)\s+maximum resident set size", stderr_text)
-    peak_match = re.search(r"(\d+)\s+peak memory footprint", stderr_text)
-    max_rss = int(rss_match.group(1)) if rss_match else 0
-    peak_fp = int(peak_match.group(1)) if peak_match else None
-    return OsMemoryMetrics(max_rss_bytes=max_rss, peak_footprint_bytes=peak_fp)
-
-
-def _parse_linux_time_stderr(stderr_text: str) -> OsMemoryMetrics:
-    rss_match = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", stderr_text)
-    max_rss = int(rss_match.group(1)) * 1024 if rss_match else 0
-    return OsMemoryMetrics(max_rss_bytes=max_rss, peak_footprint_bytes=None)
+    if not prefix:
+        return OsMemoryMetrics(max_rss_bytes=0, peak_footprint_bytes=None)
+    if is_darwin:
+        rss, peak, _ = parse_time_l_metrics(completed.stderr)
+        return OsMemoryMetrics(
+            max_rss_bytes=rss,
+            peak_footprint_bytes=peak or None,
+        )
+    rss_match = re.search(
+        r"Maximum resident set size \(kbytes\):\s*(\d+)", completed.stderr
+    )
+    return OsMemoryMetrics(
+        max_rss_bytes=int(rss_match.group(1)) * 1024 if rss_match else 0,
+        peak_footprint_bytes=None,
+    )
 
 
 def run_rust_bench_json(binary: Path, corpus_dir: Path, iterations: int) -> JsonObject:
@@ -688,57 +688,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
             "common capability suite."
         ),
     )
-    parser.add_argument(
-        "--corpus-dir",
-        type=Path,
-        default=None,
-        help="Path to upstream Batfish corpus (defaults to BATFISH_CORPUS_DIR or smoke testrigs).",
-    )
-    parser.add_argument(
-        "--rust-iterations",
-        type=int,
-        default=20,
-        help="Warm iterations for Rust bench_common_suite (default: 20).",
-    )
-    parser.add_argument(
-        "--python-iterations",
-        type=int,
-        default=5,
-        help="Warm iterations for Python PyO3 suite (default: 5).",
-    )
-    parser.add_argument(
-        "--skip-rust",
-        action="store_true",
-        help="Skip running the standalone Rust release benchmark.",
-    )
-    parser.add_argument(
-        "--skip-rust-build",
-        action="store_true",
-        help="Reuse an existing target/release/examples/bench_common_suite binary.",
-    )
-    parser.add_argument(
-        "--batfish-host",
-        type=str,
-        default=None,
-        help="Optional live Batfish service host (e.g. localhost) to compare via pybatfish.",
-    )
-    parser.add_argument(
-        "--batfish-container",
-        type=str,
-        default=None,
-        help="Optional running Batfish Docker container name/ID for docker stats RSS.",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Print full JSON benchmark report to stdout.",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=None,
-        help="Optional file path to write the JSON benchmark report.",
-    )
+    parser.add_argument("--corpus-dir", type=Path, default=None)
+    parser.add_argument("--rust-iterations", type=int, default=20)
+    parser.add_argument("--python-iterations", type=int, default=5)
+    parser.add_argument("--skip-rust", action="store_true")
+    parser.add_argument("--skip-rust-build", action="store_true")
+    parser.add_argument("--batfish-host", type=str, default=None)
+    parser.add_argument("--batfish-container", type=str, default=None)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--output", type=Path, default=None)
     return parser
 
 
@@ -778,13 +736,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         pyo3_res=pyo3_res,
         batfish_info=batfish_info,
     )
-    rendered_json = f"{json.dumps(summary, indent=2, sort_keys=True)}\n"
     if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(rendered_json, encoding="utf-8")
-
+        emit_json(summary, args.output)
     if args.json:
-        sys.stdout.write(rendered_json)
+        emit_json(summary)
     else:
         sys.stdout.write(_format_human_summary(summary))
     return 0
