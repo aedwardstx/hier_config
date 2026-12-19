@@ -16,19 +16,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
+use crate::firewall_codecs::{
+    OrderedMap, ensure_app_group, ensure_vrf as ensure_named_vrf, ensure_zone, new_nat_rule,
+    set_bgp_redist_proto,
+};
 use crate::frr_cumulus_codecs::{make_static_route, parse_host_or_cidr, push_unique};
+use crate::mpls_codecs::ensure_iface;
 use hier_config_ir::evpn::TunnelConfig;
-use hier_config_ir::firewall::{ApplicationGroup, SecurityZone, ZonePolicyRule};
+use hier_config_ir::firewall::ZonePolicyRule;
 use hier_config_ir::nfv_sdwan::TransparentBridgeChain;
-use hier_config_ir::policy_fwd::{NatDirection, NatKind, NatRule, NetworkObjectGroup};
+use hier_config_ir::policy_fwd::{NatDirection, NatKind, NetworkObjectGroup};
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, PortRange};
 use hier_config_ir::routing::{
     BgpNeighbor, BgpPeerGroup, BgpProcess, OspfArea, OspfNetwork, OspfProcess, parse_ospf_area,
 };
 use hier_config_ir::schema::{
-    AclAction, DEFAULT_VRF, NeutralConfig, NeutralInterface, NeutralVrf, PrefixList,
-    PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRouteNextHop,
-    SwitchportMode,
+    AclAction, DEFAULT_VRF, NeutralConfig, NeutralInterface, PrefixList, PrefixListEntry,
+    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRouteNextHop, SwitchportMode,
 };
 use hier_config_ir::secret::SecretValue;
 
@@ -68,13 +72,6 @@ pub fn emit_palo_alto_set(model: &NeutralConfig) -> String {
     emit_panos_routes_and_apps(model, &mut lines);
     emit_panos_policies(model, &mut lines);
     lines.join("\n")
-}
-
-fn ensure_panos_iface(model: &mut NeutralConfig, name: String) -> &mut NeutralInterface {
-    model
-        .interfaces
-        .entry(name.clone())
-        .or_insert_with(|| NeutralInterface::new(name))
 }
 
 const fn effective_vrf(vrf: &str) -> &str {
@@ -502,31 +499,6 @@ struct PendingRule {
 }
 
 #[derive(Default)]
-struct OrderedMap<V> {
-    order: Vec<String>,
-    map: BTreeMap<String, V>,
-}
-
-impl<V: Default> OrderedMap<V> {
-    fn entry_mut(&mut self, key: String) -> &mut V {
-        if !self.map.contains_key(&key) {
-            self.order.push(key.clone());
-        }
-        self.map.entry(key).or_default()
-    }
-
-    fn into_ordered_vec(mut self) -> Vec<(String, V)> {
-        let mut out = Vec::with_capacity(self.order.len());
-        for key in self.order {
-            if let Some(val) = self.map.remove(&key) {
-                out.push((key, val));
-            }
-        }
-        out
-    }
-}
-
-#[derive(Default)]
 struct PendingStaticRoute {
     vrf: String,
     destination: Option<Ipv4Prefix>,
@@ -568,17 +540,18 @@ struct PendingBgpRedistRule {
     disabled: bool,
 }
 
-#[derive(Default)]
 struct PendingOspfVr {
     disabled: bool,
-    router_id: Option<Ipv4Addr>,
-    areas: BTreeMap<u32, OspfArea>,
-    interface_areas: BTreeMap<String, u32>,
-    passive_interfaces: BTreeSet<String>,
-    interface_costs: BTreeMap<String, u32>,
-    networks: Vec<OspfNetwork>,
-    redistribute_connected: bool,
-    redistribute_static: bool,
+    proc: OspfProcess,
+}
+
+impl Default for PendingOspfVr {
+    fn default() -> Self {
+        Self {
+            disabled: false,
+            proc: OspfProcess::new(DEFAULT_VRF),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -604,18 +577,24 @@ struct PendingVirtualWire {
     tag_allowed: BTreeSet<u16>,
 }
 
-#[derive(Default)]
 struct PendingBgpRule {
     disabled: bool,
     action: Option<RoutePolicyAction>,
     used_by: Vec<String>,
     match_prefixes: Vec<(Ipv4Prefix, bool)>,
-    set_local_pref: Option<u32>,
-    set_med: Option<u32>,
-    set_next_hop: Option<IpAddr>,
-    set_as_path_prepend: Vec<u32>,
-    set_communities: Vec<String>,
-    add_communities: Vec<String>,
+    stmt: RoutePolicyStatement,
+}
+
+impl Default for PendingBgpRule {
+    fn default() -> Self {
+        Self {
+            disabled: false,
+            action: None,
+            used_by: Vec::new(),
+            match_prefixes: Vec::new(),
+            stmt: RoutePolicyStatement::new(RoutePolicyAction::Permit),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -636,9 +615,9 @@ struct PendingBgpVr {
     peer_groups: BTreeSet<String>,
     peer_group_remove_private_as: BTreeMap<String, bool>,
     peers: BTreeMap<String, PendingBgpPeer>,
-    import_rules: OrderedMap<PendingBgpRule>,
-    export_rules: OrderedMap<PendingBgpRule>,
-    redist_rules: OrderedMap<PendingBgpRedistRule>,
+    import_rules: OrderedMap<String, PendingBgpRule>,
+    export_rules: OrderedMap<String, PendingBgpRule>,
+    redist_rules: OrderedMap<String, PendingBgpRedistRule>,
     are_redist_profiles: BTreeMap<String, String>,
 }
 
@@ -746,13 +725,12 @@ impl ScopedAddressBook {
     }
 
     fn populate_model_groups(&self, model: &mut NeutralConfig) {
-        for (name, &pfx) in &self.shared_addrs {
+        for (name, &pfx) in self
+            .shared_addrs
+            .iter()
+            .chain(self.vsys_addrs.values().flatten())
+        {
             insert_model_net_group(model, name, &[pfx]);
-        }
-        for local_map in self.vsys_addrs.values() {
-            for (name, &pfx) in local_map {
-                insert_model_net_group(model, name, &[pfx]);
-            }
         }
         for name in self.shared_groups.keys() {
             let prefixes = self.resolve_ip_refs(None, std::slice::from_ref(name));
@@ -814,13 +792,7 @@ fn extract_router_vrf(tokens: &[String]) -> String {
 
 fn ensure_vrf(model: &mut NeutralConfig, vr: &str) {
     if vr != DEFAULT_VRF {
-        model
-            .vrfs
-            .entry(vr.to_string())
-            .or_insert_with(|| NeutralVrf {
-                name: vr.to_string(),
-                ..NeutralVrf::default()
-            });
+        ensure_named_vrf(model, vr);
     }
 }
 
@@ -859,17 +831,17 @@ fn detect_rulebase_tier(tokens: &[String]) -> RulebaseTier {
 struct PanosParseState {
     neutral: NeutralConfig,
     addr_book: ScopedAddressBook,
-    pre_rules: OrderedMap<PendingRule>,
-    local_rules: OrderedMap<PendingRule>,
-    post_rules: OrderedMap<PendingRule>,
-    static_routes: OrderedMap<PendingStaticRoute>,
-    nat_rules: OrderedMap<PendingNatRule>,
-    virtual_wires: OrderedMap<PendingVirtualWire>,
+    pre_rules: OrderedMap<String, PendingRule>,
+    local_rules: OrderedMap<String, PendingRule>,
+    post_rules: OrderedMap<String, PendingRule>,
+    static_routes: OrderedMap<String, PendingStaticRoute>,
+    nat_rules: OrderedMap<String, PendingNatRule>,
+    virtual_wires: OrderedMap<String, PendingVirtualWire>,
     bgp_vrs: BTreeMap<String, PendingBgpVr>,
     ospf_vrs: BTreeMap<String, PendingOspfVr>,
     redist_profiles: BTreeMap<(String, String), PendingRedistProfile>,
     ike_gateways: BTreeMap<String, PendingIkeGateway>,
-    ipsec_tunnels: OrderedMap<PendingIpsecTunnel>,
+    ipsec_tunnels: OrderedMap<String, PendingIpsecTunnel>,
 }
 
 fn parse_flat_set_lines(lines: &[String]) -> NeutralConfig {
@@ -901,14 +873,8 @@ fn process_panos_tokens(tokens: &[String], state: &mut PanosParseState) {
         && pos + 3 < tokens.len()
         && tokens[pos + 2] == "members"
     {
-        let gname = tokens[pos + 1].clone();
         let (members, _) = parse_bracket_list_slice(&tokens[pos + 3..]);
-        let grp = state
-            .neutral
-            .security_mut()
-            .application_groups
-            .entry(gname.clone())
-            .or_insert_with(|| ApplicationGroup::new(gname));
+        let grp = ensure_app_group(&mut state.neutral, &tokens[pos + 1]);
         for member in members {
             push_unique(&mut grp.members, member);
         }
@@ -1036,7 +1002,7 @@ fn handle_router_vrf_interface(tokens: &[String], state: &mut PanosParseState) -
     ensure_vrf(model, &vr);
     let (ifaces, _) = parse_bracket_list_slice(&tokens[iface_kw_pos + 1..]);
     for ifname in ifaces {
-        let iface = ensure_panos_iface(model, ifname);
+        let iface = ensure_iface(model, &ifname);
         if vr != DEFAULT_VRF {
             iface.l3_mut().vrf = Some(vr.clone());
         }
@@ -1152,11 +1118,11 @@ fn handle_interface(tokens: &[String], state: &mut PanosParseState) -> bool {
     let mut aggregate_target: Option<String> = None;
     apply_panos_interface_attrs(
         attr_slice,
-        ensure_panos_iface(model, iface_name),
+        ensure_iface(model, &iface_name),
         &mut aggregate_target,
     );
     if let Some(lag) = aggregate_target {
-        ensure_panos_iface(model, lag);
+        ensure_iface(model, &lag);
     }
     true
 }
@@ -1212,13 +1178,7 @@ fn handle_zone(tokens: &[String], state: &mut PanosParseState) -> bool {
         && pos + 3 < tokens.len()
         && tokens[pos + 2] == "network"
     {
-        let zname = tokens[pos + 1].clone();
-        let zone = state
-            .neutral
-            .security_mut()
-            .security_zones
-            .entry(zname.clone())
-            .or_insert_with(|| SecurityZone::new(zname));
+        let zone = ensure_zone(&mut state.neutral, &tokens[pos + 1]);
         if pos + 4 < tokens.len() {
             let (iface_list, _) = parse_bracket_list_slice(&tokens[pos + 4..]);
             zone.interfaces.extend(iface_list);
@@ -1318,11 +1278,7 @@ fn handle_redist_profile(tokens: &[String], state: &mut PanosParseState) -> bool
                 i += 1 + c.max(1);
             }
             "interface" if i + 1 < attrs.len() => {
-                let (vals, c) = parse_bracket_list_slice(&attrs[i + 1..]);
-                for v in vals {
-                    push_unique(&mut prof.interfaces, v);
-                }
-                i += 1 + c.max(1);
+                i += extend_bracket_unique(&attrs[i + 1..], &mut prof.interfaces);
             }
             _ => i += 1,
         }
@@ -1346,18 +1302,18 @@ fn handle_ospf(tokens: &[String], state: &mut PanosParseState) -> bool {
             ospf.disabled = rest[1].eq_ignore_ascii_case("no");
         }
         "router-id" if rest.len() >= 2 => {
-            ospf.router_id = rest[1].parse::<Ipv4Addr>().ok();
+            ospf.proc.router_id = rest[1].parse::<Ipv4Addr>().ok();
         }
         "area" if rest.len() >= 2 => {
-            handle_ospf_area(&rest[1..], ospf);
+            handle_ospf_area(&rest[1..], &mut ospf.proc);
         }
         "export-rules" if rest.len() >= 2 => {
             let r = rest[1].to_ascii_lowercase();
             if r.contains("static") {
-                ospf.redistribute_static = true;
+                ospf.proc.redistribute_static = true;
             }
             if r.contains("connect") {
-                ospf.redistribute_connected = true;
+                ospf.proc.redistribute_connected = true;
             }
         }
         _ => {}
@@ -1365,7 +1321,7 @@ fn handle_ospf(tokens: &[String], state: &mut PanosParseState) -> bool {
     true
 }
 
-fn handle_ospf_area(rest: &[String], ospf: &mut PendingOspfVr) {
+fn handle_ospf_area(rest: &[String], ospf: &mut OspfProcess) {
     let Some(area_id) = parse_ospf_area(&rest[0]) else {
         return;
     };
@@ -1411,13 +1367,13 @@ fn handle_ospf_area(rest: &[String], ospf: &mut PendingOspfVr) {
         && r_pos + 1 < attrs.len()
         && let Some(pfx) = parse_host_or_cidr(&attrs[r_pos + 1])
     {
-        let net = OspfNetwork {
-            prefix: pfx,
-            area: area_id,
-        };
-        if !ospf.networks.contains(&net) {
-            ospf.networks.push(net);
-        }
+        push_unique(
+            &mut ospf.networks,
+            OspfNetwork {
+                prefix: pfx,
+                area: area_id,
+            },
+        );
     }
 }
 
@@ -1516,13 +1472,7 @@ fn parse_bgp_rule_attrs(attrs: &[String], rule: &mut PendingBgpRule) {
                 rule.disabled = rest[0].eq_ignore_ascii_case("no");
                 2
             }
-            "used-by" => {
-                let (vals, c) = parse_bracket_list_slice(rest);
-                for v in vals {
-                    push_unique(&mut rule.used_by, v);
-                }
-                1 + c.max(1)
-            }
+            "used-by" => extend_bracket_unique(rest, &mut rule.used_by),
             "match" if rest.len() >= 2 && rest[0] == "address-prefix" => {
                 let (step, exact) = if rest.len() >= 4 && rest[2] == "exact" {
                     (5, rest[3].eq_ignore_ascii_case("yes"))
@@ -1545,25 +1495,26 @@ fn parse_bgp_rule_attrs(attrs: &[String], rule: &mut PendingBgpRule) {
                 2
             }
             "local-preference" => {
-                rule.set_local_pref = rest[0].parse().ok();
+                rule.stmt.set_local_preference = rest[0].parse().ok();
                 2
             }
             "med" => {
-                rule.set_med = rest[0].parse().ok();
+                rule.stmt.set_metric = rest[0].parse().ok();
                 2
             }
             "nexthop" => {
-                rule.set_next_hop = rest[0].parse().ok();
+                rule.stmt.set_next_hop = rest[0].parse().ok();
                 2
             }
             "prepend" => {
                 let (vals, c) = parse_bracket_list_slice(rest);
-                rule.set_as_path_prepend
+                rule.stmt
+                    .set_as_path_prepend
                     .extend(vals.iter().filter_map(|v| v.parse::<u32>().ok()));
                 1 + c.max(1)
             }
-            "append" => extend_bracket_list(rest, &mut rule.add_communities),
-            "overwrite" => extend_bracket_list(rest, &mut rule.set_communities),
+            "append" => extend_bracket_list(rest, &mut rule.stmt.add_communities),
+            "overwrite" => extend_bracket_list(rest, &mut rule.stmt.set_communities),
             _ => 1,
         };
     }
@@ -1587,6 +1538,14 @@ fn find_rule_header<'a>(tokens: &'a [String], kind: &str) -> Option<(&'a str, us
 fn extend_bracket_list(rest: &[String], target: &mut Vec<String>) -> usize {
     let (vals, c) = parse_bracket_list_slice(rest);
     target.extend(vals);
+    1 + c.max(1)
+}
+
+fn extend_bracket_unique(rest: &[String], target: &mut Vec<String>) -> usize {
+    let (vals, c) = parse_bracket_list_slice(rest);
+    for v in vals {
+        push_unique(target, v);
+    }
     1 + c.max(1)
 }
 
@@ -1785,7 +1744,7 @@ fn finalize_panos_model(mut state: PanosParseState) -> NeutralConfig {
                 .and_then(|i| i.ipv4_addresses().first())
                 .map(|p| IpAddr::V4(p.addr()))
         });
-        let iface = ensure_panos_iface(&mut state.neutral, iface_name);
+        let iface = ensure_iface(&mut state.neutral, &iface_name);
         if iface.bundle_id.is_none()
             && let Some(li) = local_iface
         {
@@ -1830,21 +1789,14 @@ fn finalize_panos_model(mut state: PanosParseState) -> NeutralConfig {
             pending.metric,
         ));
     }
-    for (vr, pending) in state.ospf_vrs {
+    for (vr, mut pending) in state.ospf_vrs {
         if pending.disabled {
             continue;
         }
         ensure_vrf(&mut state.neutral, &vr);
-        let mut proc = OspfProcess::new(&vr);
-        proc.vrf = vr;
-        proc.router_id = pending.router_id;
-        proc.areas = pending.areas;
-        proc.interface_areas = pending.interface_areas;
-        proc.passive_interfaces = pending.passive_interfaces;
-        proc.interface_costs = pending.interface_costs;
-        proc.networks = pending.networks;
-        proc.redistribute_connected = pending.redistribute_connected;
-        proc.redistribute_static = pending.redistribute_static;
+        pending.proc.process_id.clone_from(&vr);
+        pending.proc.vrf = vr;
+        let proc = pending.proc;
         if proc.router_id.is_some()
             || !proc.areas.is_empty()
             || !proc.interface_areas.is_empty()
@@ -1909,28 +1861,8 @@ fn first_non_any_zone(zones: &[String]) -> Option<String> {
         .cloned()
 }
 
-const fn new_panos_nat_rule(name: String, direction: NatDirection, kind: NatKind) -> NatRule {
-    NatRule {
-        name,
-        direction,
-        kind,
-        match_acl: None,
-        match_prefix: None,
-        translated_prefix: None,
-        ip_protocol: None,
-        match_port: None,
-        translated_port: None,
-        pool_name: None,
-        interface: None,
-        vrf: None,
-        overload: false,
-        match_route_map: None,
-        reversible: false,
-    }
-}
-
 fn finalize_panos_nat_rules(
-    nat_rules: OrderedMap<PendingNatRule>,
+    nat_rules: OrderedMap<String, PendingNatRule>,
     addr_book: &ScopedAddressBook,
     model: &mut NeutralConfig,
 ) {
@@ -1957,10 +1889,11 @@ fn finalize_panos_nat_rules(
             || pending.src_nat_interface.is_some()
             || pending.src_nat_kind.is_some()
         {
-            let mut rule = new_panos_nat_rule(
+            let mut rule = new_nat_rule(
                 name.clone(),
                 NatDirection::Source,
                 pending.src_nat_kind.unwrap_or(NatKind::DynamicPool),
+                None,
             );
             rule.match_prefix = src_prefix.map(IpPrefix::V4);
             rule.translated_prefix = resolved_t_src.map(IpPrefix::V4);
@@ -1977,7 +1910,7 @@ fn finalize_panos_nat_rules(
             vsys_ref,
             addr_book,
         ) {
-            let mut rule = new_panos_nat_rule(name, NatDirection::Destination, NatKind::Static);
+            let mut rule = new_nat_rule(name, NatDirection::Destination, NatKind::Static, None);
             rule.match_prefix = dst_prefix.map(IpPrefix::V4);
             rule.translated_prefix = Some(IpPrefix::V4(t_pfx));
             rule.translated_port = pending.translated_dst_port;
@@ -2139,13 +2072,13 @@ fn apply_panos_redist_profile(
         );
     }
     for ft in &profile.filter_types {
-        set_bgp_redist_proto(bgp_proc, ft, Some(rule_name));
+        set_bgp_redist_proto(bgp_proc, ft, Some(rule_name.to_string()));
     }
 }
 
 fn apply_panos_bgp_redistribution(
     vr: &str,
-    redist_rules: OrderedMap<PendingBgpRedistRule>,
+    redist_rules: OrderedMap<String, PendingBgpRedistRule>,
     are_redist_profiles: &BTreeMap<String, String>,
     redist_profiles: &BTreeMap<(String, String), PendingRedistProfile>,
     model: &mut NeutralConfig,
@@ -2171,40 +2104,14 @@ fn apply_panos_bgp_redistribution(
         }
     }
     for (proto, prof_name) in are_redist_profiles {
-        set_bgp_redist_proto(proc, proto, Some(prof_name));
-    }
-}
-
-fn set_bgp_redist_proto(proc: &mut BgpProcess, proto: &str, policy: Option<&str>) {
-    let (flag, slot) = match proto {
-        "static" => (
-            &mut proc.redistribute_static,
-            &mut proc.redistribute_static_policy,
-        ),
-        "connect" | "connected" => (
-            &mut proc.redistribute_connected,
-            &mut proc.redistribute_connected_policy,
-        ),
-        "ospf" => (
-            &mut proc.redistribute_ospf,
-            &mut proc.redistribute_ospf_policy,
-        ),
-        "rip" => (
-            &mut proc.redistribute_rip,
-            &mut proc.redistribute_rip_policy,
-        ),
-        _ => return,
-    };
-    *flag = true;
-    if let Some(p) = policy {
-        *slot = Some(p.to_string());
+        set_bgp_redist_proto(proc, proto, Some(prof_name.clone()));
     }
 }
 
 fn build_panos_bgp_policy(
     vr: &str,
     direction: &str,
-    rules: OrderedMap<PendingBgpRule>,
+    rules: OrderedMap<String, PendingBgpRule>,
     model: &mut NeutralConfig,
 ) -> Option<String> {
     let ordered = rules.into_ordered_vec();
@@ -2224,7 +2131,8 @@ fn build_panos_bgp_policy(
             continue;
         }
         // #10591: preserve exact top-to-bottom first-match order via sequential numbering.
-        let mut stmt = RoutePolicyStatement::new(rule.action.unwrap_or(RoutePolicyAction::Permit));
+        let mut stmt = rule.stmt;
+        stmt.action = rule.action.unwrap_or(RoutePolicyAction::Permit);
         stmt.name = Some(rule_name.clone());
         stmt.sequence = Some(seq);
         seq = seq.saturating_add(10);
@@ -2250,12 +2158,6 @@ fn build_panos_bgp_policy(
             stmt.match_prefix_lists.push(pl_name);
         }
 
-        stmt.set_local_preference = rule.set_local_pref;
-        stmt.set_metric = rule.set_med;
-        stmt.set_next_hop = rule.set_next_hop;
-        stmt.set_as_path_prepend = rule.set_as_path_prepend;
-        stmt.set_communities = rule.set_communities;
-        stmt.add_communities = rule.add_communities;
         policy.statements.push(stmt);
     }
 
