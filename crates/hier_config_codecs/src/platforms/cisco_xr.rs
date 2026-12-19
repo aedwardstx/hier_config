@@ -636,7 +636,7 @@ fn lower_interface_leaf(
         return true;
     }
     if text == "no shutdown" {
-        iface.enabled = Some(true);
+        iface.enabled = None;
         return true;
     }
     if let Some(rest) = text.strip_prefix("vrf ") {

@@ -128,15 +128,18 @@ impl PlatformCodec for AristaEosCodec {
         );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
 
+        let routed_vrfs = ipv4_routed_vrfs(&model);
         for (node_id, vrf_name) in ip_routing_vrf_nodes {
-            model
+            let vrf = model
                 .vrfs
                 .entry(vrf_name.clone())
                 .or_insert_with(|| NeutralVrf {
                     name: vrf_name.clone(),
                     ..NeutralVrf::default()
-                })
-                .ipv4_routing = Some(true);
+                });
+            if !routed_vrfs.contains(&vrf_name) {
+                vrf.ipv4_routing = Some(true);
+            }
             consumed.mark(node_id);
         }
         for (node_id, vrf_name) in no_ip_routing_vrf_nodes {
@@ -962,7 +965,7 @@ fn lower_vlan_stanza(
             vlan.active = Some(false);
             consumed.mark(child_id);
         } else if text == "state active" {
-            vlan.active = Some(true);
+            vlan.active = None;
             consumed.mark(child_id);
         } else if let Some(tg) = text.strip_prefix("trunk group ") {
             let tg_name = tg.trim().to_string();
@@ -1202,7 +1205,7 @@ fn lower_interface_l3_leaf(
         return true;
     }
     if text == "no shutdown" {
-        iface.enabled = Some(true);
+        iface.enabled = None;
         return true;
     }
     if let Some(rest) = text

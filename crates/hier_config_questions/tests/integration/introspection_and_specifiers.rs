@@ -16,8 +16,8 @@ use hier_config_ir::{
     Ipv6Prefix, LbAlgorithm, LoadBalancerPool, NeutralConfig, NeutralDeviceConfig,
     NeutralInterface, NeutralVlan, NeutralVrf, OspfArea, OspfNetwork, OspfProcess, PoolMember,
     PrefixList, PrefixListEntry, ResidualConfig, RoutePolicy, RoutePolicyAction,
-    RoutePolicyStatement, SecretValue, SnatMode, SnmpCommunity, StpConfig, StpMode, StructureId,
-    StructureKind, StructureRef, SwitchportMode, TunnelConfig, VirtualServer, VxlanVniConfig,
+    RoutePolicyStatement, SecretValue, SnatMode, SnmpCommunity, StpConfig, StpMode, SwitchportMode,
+    TunnelConfig, VirtualServer, VxlanVniConfig,
 };
 use hier_config_questions::{
     A10VirtualServerConfigurationQuestion, AaaAuthenticationLoginQuestion, AnswerValue,

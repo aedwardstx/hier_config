@@ -3,7 +3,7 @@
 //! Covers issues #9348, #1237, #7289, #7061, #6306, #6304, #6303,
 //! #5869, #6399, #6398, #6579, and #7001.
 
-use hier_config_codecs::{lower_tree, render_tree};
+use hier_config_codecs::render_tree;
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{
     AclAction, DEFAULT_VRF, IpPrefix, Ipv4Prefix, NeutralDeviceConfig, RenderMode,

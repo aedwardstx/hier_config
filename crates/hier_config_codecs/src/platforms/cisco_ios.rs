@@ -1021,7 +1021,7 @@ fn lower_interface_child(
         return true;
     }
     if trimmed == "no shutdown" {
-        iface.enabled = Some(true);
+        iface.enabled = None;
         return true;
     }
     if trimmed == "ip local-proxy-arp" {

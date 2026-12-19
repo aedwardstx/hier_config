@@ -23,8 +23,8 @@ use hier_config_ir::{
     CommunityList, CommunityListEntry, DEFAULT_VRF, IpAccessList, IpPrefix as IrIpPrefix,
     IpProtocol, Ipv4Prefix as IrIpv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
     PortRange as IrPortRange, PrefixList, PrefixListEntry, ResidualConfig, RoutePolicy,
-    RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureId,
-    StructureKind, StructureRef, TcpFlags as IrTcpFlags, TunnelConfig,
+    RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
+    TcpFlags as IrTcpFlags, TunnelConfig,
 };
 use hier_config_questions::{
     AnswerValue, BgpPeerConfigurationQuestion, BgpRibQuestion, BidirectionalTracerouteQuestion,
