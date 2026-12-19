@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::net::Ipv4Addr;
 
+use crate::platforms::vrp_comware_common::{lower_leaf_children, mask_bits_to_plen};
 use hier_config_core::{NodeId, Tree};
 use hier_config_ir::{
     ConsumedNodes, DEFAULT_EIGRP_EXTERNAL_AD, DEFAULT_EIGRP_INTERNAL_AD,
@@ -156,41 +157,38 @@ fn lower_interface_eigrp_metrics(
     let Some(iface) = model.interfaces.get_mut(canonical_name) else {
         return;
     };
-    for child_id in tree.arena[iface_id].children.iter() {
-        let text = tree.arena[child_id].text.trim();
-        let handled = if let Some(rest) = text.strip_prefix("bandwidth ") {
-            rest.trim()
-                .parse::<u32>()
-                .ok()
-                .filter(|&kbps| kbps > 0)
-                .map(|kbps| ensure_iface_eigrp(iface).bandwidth_kbps = Some(kbps))
-                .is_some()
-        } else if let Some(rest) = text.strip_prefix("delay ") {
-            rest.trim()
-                .parse::<u32>()
-                .map(|delay| ensure_iface_eigrp(iface).delay_tens_usec = Some(delay))
-                .is_ok()
-        } else if let Some(rest) = text.strip_prefix("ip router eigrp ") {
-            rest.trim()
-                .parse::<u32>()
-                .map(|asn| ensure_iface_eigrp(iface).asn = Some(asn))
-                .is_ok()
-        } else if let Some(rest) = text.strip_prefix("ip passive-interface eigrp ") {
-            rest.trim()
-                .parse::<u32>()
-                .map(|asn| {
-                    let cfg = ensure_iface_eigrp(iface);
-                    cfg.asn = Some(asn);
-                    cfg.passive = true;
-                })
-                .is_ok()
+    lower_leaf_children(tree, iface_id, consumed, |text| {
+        if let Some(val) = text
+            .strip_prefix("bandwidth ")
+            .and_then(|r| r.trim().parse::<u32>().ok())
+            .filter(|&k| k > 0)
+        {
+            ensure_iface_eigrp(iface).bandwidth_kbps = Some(val);
+            true
+        } else if let Some(val) = text
+            .strip_prefix("delay ")
+            .and_then(|r| r.trim().parse::<u32>().ok())
+        {
+            ensure_iface_eigrp(iface).delay_tens_usec = Some(val);
+            true
+        } else if let Some(asn) = text
+            .strip_prefix("ip router eigrp ")
+            .and_then(|r| r.trim().parse::<u32>().ok())
+        {
+            ensure_iface_eigrp(iface).asn = Some(asn);
+            true
+        } else if let Some(asn) = text
+            .strip_prefix("ip passive-interface eigrp ")
+            .and_then(|r| r.trim().parse::<u32>().ok())
+        {
+            let cfg = ensure_iface_eigrp(iface);
+            cfg.asn = Some(asn);
+            cfg.passive = true;
+            true
         } else {
             false
-        };
-        if handled {
-            consumed.mark(child_id);
         }
-    }
+    });
 }
 
 fn lower_eigrp_process<F>(
@@ -235,17 +233,9 @@ fn lower_eigrp_process<F>(
             consumed.mark(child_id);
             let mut vrf_proc = EigrpProcess::new(asn);
             vrf_proc.vrf = vrf_name.to_string();
-            for sub_id in tree.arena[child_id].children.iter() {
-                let sub_text = tree.arena[sub_id].text.trim();
-                if lower_eigrp_child(
-                    sub_text,
-                    &mut vrf_proc,
-                    &mut policy_refs,
-                    canonicalize_iface,
-                ) {
-                    consumed.mark(sub_id);
-                }
-            }
+            lower_leaf_children(tree, child_id, consumed, |t| {
+                lower_eigrp_child(t, &mut vrf_proc, &mut policy_refs, canonicalize_iface)
+            });
             vrf_procs.push(vrf_proc);
         } else if lower_eigrp_child(
             child_text,
@@ -294,40 +284,29 @@ fn lower_named_eigrp_process<F>(
                 consumed.mark(child_id);
             } else if child_text == "topology base" {
                 consumed.mark(child_id);
-                for topo_id in tree.arena[child_id].children.iter() {
-                    let topo_text = tree.arena[topo_id].text.trim();
-                    if topo_text == "exit-af-topology"
-                        || lower_eigrp_child(
-                            topo_text,
-                            &mut proc,
-                            &mut policy_refs,
-                            canonicalize_iface,
-                        )
-                    {
-                        consumed.mark(topo_id);
-                    }
-                }
+                lower_leaf_children(tree, child_id, consumed, |t| {
+                    t == "exit-af-topology"
+                        || lower_eigrp_child(t, &mut proc, &mut policy_refs, canonicalize_iface)
+                });
             } else if let Some(af_iface) = child_text.strip_prefix("af-interface ") {
                 let target = af_iface.trim();
                 consumed.mark(child_id);
-                for sub_id in tree.arena[child_id].children.iter() {
-                    match tree.arena[sub_id].text.trim() {
-                        "exit-af-interface" => consumed.mark(sub_id),
-                        "passive-interface" => {
-                            if target == "default" {
-                                proc.passive_interface_default = true;
-                            } else {
-                                proc.passive_interfaces.insert(canonicalize_iface(target));
-                            }
-                            consumed.mark(sub_id);
+                lower_leaf_children(tree, child_id, consumed, |t| match t {
+                    "exit-af-interface" => true,
+                    "passive-interface" => {
+                        if target == "default" {
+                            proc.passive_interface_default = true;
+                        } else {
+                            proc.passive_interfaces.insert(canonicalize_iface(target));
                         }
-                        "no passive-interface" if target != "default" => {
-                            proc.active_interfaces.insert(canonicalize_iface(target));
-                            consumed.mark(sub_id);
-                        }
-                        _ => {}
+                        true
                     }
-                }
+                    "no passive-interface" if target != "default" => {
+                        proc.active_interfaces.insert(canonicalize_iface(target));
+                        true
+                    }
+                    _ => false,
+                });
             } else if lower_eigrp_child(child_text, &mut proc, &mut policy_refs, canonicalize_iface)
             {
                 consumed.mark(child_id);
@@ -344,28 +323,17 @@ fn lower_named_eigrp_process<F>(
 }
 
 fn parse_named_eigrp_af_header(line: &str) -> Option<(String, u32)> {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let tokens: Vec<&str> = line
+        .split_whitespace()
+        .filter(|&t| t != "unicast")
+        .collect();
     match tokens.as_slice() {
-        ["address-family", "ipv4", "autonomous-system", asn_s]
-        | [
-            "address-family",
-            "ipv4",
-            "unicast",
-            "autonomous-system",
-            asn_s,
-        ] => Some((DEFAULT_VRF.to_string(), asn_s.parse::<u32>().ok()?)),
+        ["address-family", "ipv4", "autonomous-system", asn_s] => {
+            Some((DEFAULT_VRF.to_string(), asn_s.parse::<u32>().ok()?))
+        }
         [
             "address-family",
             "ipv4",
-            "vrf",
-            vrf,
-            "autonomous-system",
-            asn_s,
-        ]
-        | [
-            "address-family",
-            "ipv4",
-            "unicast",
             "vrf",
             vrf,
             "autonomous-system",
@@ -376,11 +344,12 @@ fn parse_named_eigrp_af_header(line: &str) -> Option<(String, u32)> {
 }
 
 fn parse_eigrp_vrf_header(line: &str) -> Option<&str> {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let tokens: Vec<&str> = line
+        .split_whitespace()
+        .filter(|&t| t != "unicast")
+        .collect();
     match tokens.as_slice() {
-        ["address-family", "ipv4", "vrf", vrf]
-        | ["address-family", "ipv4", "unicast", "vrf", vrf]
-        | ["vrf", vrf] => Some(*vrf),
+        ["address-family", "ipv4", "vrf", vrf] | ["vrf", vrf] => Some(*vrf),
         _ => None,
     }
 }
@@ -478,14 +447,9 @@ fn lower_rip_process<F>(
     consumed.mark(top_id);
     let mut proc = RipProcess::new();
     proc.vrf = vrf;
-
-    for child_id in tree.arena[top_id].children.iter() {
-        let child_text = tree.arena[child_id].text.trim();
-        if lower_rip_child(child_text, &mut proc, canonicalize_iface) {
-            consumed.mark(child_id);
-        }
-    }
-
+    lower_leaf_children(tree, top_id, consumed, |t| {
+        lower_rip_child(t, &mut proc, canonicalize_iface)
+    });
     model.routing.rip_processes.push(proc);
 }
 
@@ -698,47 +662,45 @@ fn emit_eigrp_redistribute_children(
     proc: &EigrpProcess,
     model: &NeutralConfig,
 ) -> Result<(), RenderError> {
-    if proc.redistribute_connected {
-        emit.redistribute(
-            parent_id,
+    let bgp = model.routing.bgp_processes.iter();
+    let bgp_as = bgp
+        .clone()
+        .find(|b| b.vrf == proc.vrf)
+        .or_else(|| bgp.into_iter().next())
+        .map_or(proc.asn, |b| b.local_as);
+    let ospf = model.routing.ospf_processes.iter();
+    let ospf_id = ospf
+        .clone()
+        .find(|o| o.vrf == proc.vrf)
+        .or_else(|| ospf.into_iter().next())
+        .map_or("1", |o| o.process_id.as_str());
+    let bgp_src = format!("bgp {bgp_as}");
+    let ospf_src = format!("ospf {ospf_id}");
+    for (enabled, src, policy) in [
+        (
+            proc.redistribute_connected,
             "connected",
-            proc.redistribute_connected_policy.as_deref(),
-        )?;
-    }
-    if proc.redistribute_static {
-        emit.redistribute(
-            parent_id,
+            &proc.redistribute_connected_policy,
+        ),
+        (
+            proc.redistribute_static,
             "static",
-            proc.redistribute_static_policy.as_deref(),
-        )?;
-    }
-    if proc.redistribute_bgp {
-        let bgp_asn = model
-            .routing
-            .bgp_processes
-            .iter()
-            .find(|b| b.vrf == proc.vrf)
-            .or_else(|| model.routing.bgp_processes.first())
-            .map_or(proc.asn, |b| b.local_as);
-        emit.redistribute(
-            parent_id,
-            &format!("bgp {bgp_asn}"),
-            proc.redistribute_bgp_policy.as_deref(),
-        )?;
-    }
-    if proc.redistribute_ospf {
-        let ospf_pid = model
-            .routing
-            .ospf_processes
-            .iter()
-            .find(|o| o.vrf == proc.vrf)
-            .or_else(|| model.routing.ospf_processes.first())
-            .map_or("1", |o| o.process_id.as_str());
-        emit.redistribute(
-            parent_id,
-            &format!("ospf {ospf_pid}"),
-            proc.redistribute_ospf_policy.as_deref(),
-        )?;
+            &proc.redistribute_static_policy,
+        ),
+        (
+            proc.redistribute_bgp,
+            bgp_src.as_str(),
+            &proc.redistribute_bgp_policy,
+        ),
+        (
+            proc.redistribute_ospf,
+            ospf_src.as_str(),
+            &proc.redistribute_ospf_policy,
+        ),
+    ] {
+        if enabled {
+            emit.redistribute(parent_id, src, policy.as_deref())?;
+        }
     }
     Ok(())
 }
@@ -1021,8 +983,8 @@ fn parse_network_prefix(tokens: &[&str]) -> Option<Ipv4Prefix> {
         }
         [ip_str, mask_or_wildcard] => {
             let ip = ip_str.parse::<Ipv4Addr>().ok()?;
-            let mask_ip = mask_or_wildcard.parse::<Ipv4Addr>().ok()?;
-            let len = wildcard_to_prefix_len(mask_ip).or_else(|| mask_to_prefix_len(mask_ip))?;
+            let bits = mask_or_wildcard.parse::<Ipv4Addr>().ok()?.to_bits();
+            let len = mask_bits_to_plen(!bits).or_else(|| mask_bits_to_plen(bits))?;
             Ipv4Prefix::new(ip, len).ok().map(canonical_ipv4_prefix)
         }
         _ => None,
@@ -1051,22 +1013,6 @@ const fn classful_prefix_len(ip: Ipv4Addr) -> u8 {
     } else {
         24
     }
-}
-
-const fn mask_to_prefix_len(mask: Ipv4Addr) -> Option<u8> {
-    let bits = mask.to_bits();
-    let ones = bits.leading_ones();
-    let zeros = bits.trailing_zeros();
-    if ones + zeros == 32 {
-        #[allow(clippy::cast_possible_truncation)]
-        Some(ones as u8)
-    } else {
-        None
-    }
-}
-
-const fn wildcard_to_prefix_len(wildcard: Ipv4Addr) -> Option<u8> {
-    mask_to_prefix_len(Ipv4Addr::from_bits(!wildcard.to_bits()))
 }
 
 const fn prefix_len_to_wildcard(len: u8) -> Ipv4Addr {

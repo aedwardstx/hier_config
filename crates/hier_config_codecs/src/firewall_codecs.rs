@@ -2,6 +2,7 @@
 //! Fortinet `FortiOS`, Cisco IOS Zone-Based Firewall (ZBFW), and Juniper Junos SRX.
 
 use crate::platforms::cisco_ios::canonicalize_interface_name;
+use crate::platforms::vrp_comware_common::mask_bits_to_plen;
 use hier_config_core::{NodeId, Tree};
 use hier_config_ir::catalog::SharedStrSet;
 use hier_config_ir::codec::{LowerError, RenderError};
@@ -21,12 +22,26 @@ use std::net::Ipv4Addr;
 // Shared parsing / quoting helpers
 // ============================================================================
 
+struct Emit<'a> {
+    tree: &'a mut Tree,
+    dedup: bool,
+}
+
+impl Emit<'_> {
+    fn line(&mut self, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
+        Ok(self.tree.add_child(parent, text, self.dedup, self.dedup)?)
+    }
+}
+
 fn add_raw(tree: &mut Tree, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
     Ok(tree.add_child(parent, text, false, false)?)
 }
 
-fn add_dedup(tree: &mut Tree, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
-    Ok(tree.add_child(parent, text, true, true)?)
+fn security_zones(model: &NeutralConfig) -> impl Iterator<Item = &SecurityZone> {
+    model
+        .security_zones()
+        .into_iter()
+        .flat_map(BTreeMap::values)
 }
 
 fn child_texts(tree: &Tree, parent: NodeId) -> impl Iterator<Item = (NodeId, &str)> + '_ {
@@ -143,17 +158,8 @@ fn parse_fortios_subnet(rest: &str) -> Option<IpPrefix> {
         [cidr] => parse_ip_prefix_token(strip_quotes(cidr)),
         [ip_s, mask_s] => {
             let ip = ip_s.parse::<Ipv4Addr>().ok()?;
-            let mask = mask_s.parse::<Ipv4Addr>().ok()?;
-            let bits = mask.to_bits();
-            let ones = bits.leading_ones();
-            let zeros = bits.trailing_zeros();
-            if ones + zeros == 32 {
-                #[allow(clippy::cast_possible_truncation)]
-                let len = ones as u8;
-                Ipv4Prefix::new(ip, len).ok().map(IpPrefix::V4)
-            } else {
-                None
-            }
+            let plen = mask_bits_to_plen(mask_s.parse::<Ipv4Addr>().ok()?.to_bits())?;
+            Ipv4Prefix::new(ip, plen).ok().map(IpPrefix::V4)
         }
         _ => None,
     }
@@ -387,15 +393,15 @@ pub fn lower_fortios_firewall(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let sections = collect_fortios_vdom_sections(tree);
+    let sections: Vec<(NodeId, Option<String>, &str)> = collect_fortios_vdom_sections(tree)
+        .into_iter()
+        .filter_map(|(id, vdom)| Some((id, vdom, tree.get(id)?.text.trim())))
+        .collect();
     let mut address_book: BTreeMap<String, IpPrefix> = BTreeMap::new();
     let mut urlfilter_tables: BTreeMap<u32, Vec<WebfilterUrlEntry>> = BTreeMap::new();
 
-    for &(child_id, ref vdom) in &sections {
-        let Some(node) = tree.get(child_id) else {
-            continue;
-        };
-        match node.text.trim() {
+    for &(child_id, ref vdom, text) in &sections {
+        match text {
             "config system zone" => {
                 lower_fortios_zones(tree, child_id, vdom.as_deref(), model, consumed);
             }
@@ -408,21 +414,13 @@ pub fn lower_fortios_firewall(
             _ => {}
         }
     }
-
-    for &(child_id, _) in &sections {
-        let Some(node) = tree.get(child_id) else {
-            continue;
-        };
-        if node.text.trim() == "config webfilter profile" {
+    for &(child_id, _, text) in &sections {
+        if text == "config webfilter profile" {
             lower_fortios_webfilter_profiles(tree, child_id, &urlfilter_tables, model, consumed);
         }
     }
-
-    for &(child_id, ref vdom) in &sections {
-        let Some(node) = tree.get(child_id) else {
-            continue;
-        };
-        if node.text.trim() == "config firewall policy" {
+    for &(child_id, ref vdom, text) in &sections {
+        if text == "config firewall policy" {
             lower_fortios_policies(
                 tree,
                 child_id,
@@ -471,34 +469,42 @@ fn lower_fortios_urlfilter_entries(
         let mut matched_ids = Vec::new();
 
         for (leaf_id, text) in leaf_texts(tree, entry_edit_id) {
-            let matched = if let Some(rest) = text.strip_prefix("set url ") {
-                url = strip_quotes(rest).to_string();
-                true
-            } else if let Some(rest) = text.strip_prefix("set type ") {
-                match rest.trim() {
-                    "simple" => match_type = WebfilterUrlMatchType::Simple,
-                    "wildcard" => match_type = WebfilterUrlMatchType::Wildcard,
-                    "regex" => match_type = WebfilterUrlMatchType::Regex,
-                    _ => continue,
+            let Some((key, rest)) = text.strip_prefix("set ").and_then(|s| s.split_once(' '))
+            else {
+                continue;
+            };
+            let val = rest.trim();
+            let matched = match key {
+                "url" => {
+                    url = strip_quotes(val).to_string();
+                    true
                 }
-                true
-            } else if let Some(rest) = text.strip_prefix("set action ") {
-                match rest.trim() {
-                    "allow" => action = WebfilterUrlAction::Allow,
-                    "block" => action = WebfilterUrlAction::Block,
-                    "exempt" => action = WebfilterUrlAction::Exempt,
-                    "monitor" => action = WebfilterUrlAction::Monitor,
-                    _ => continue,
+                "type" => match val {
+                    "simple" => Some(WebfilterUrlMatchType::Simple),
+                    "wildcard" => Some(WebfilterUrlMatchType::Wildcard),
+                    "regex" => Some(WebfilterUrlMatchType::Regex),
+                    _ => None,
                 }
-                true
-            } else if let Some(rest) = text.strip_prefix("set status ") {
-                let Some(val) = parse_enable_disable(rest) else {
-                    continue;
-                };
-                enabled = val;
-                true
-            } else {
-                false
+                .is_some_and(|t| {
+                    match_type = t;
+                    true
+                }),
+                "action" => match val {
+                    "allow" => Some(WebfilterUrlAction::Allow),
+                    "block" => Some(WebfilterUrlAction::Block),
+                    "exempt" => Some(WebfilterUrlAction::Exempt),
+                    "monitor" => Some(WebfilterUrlAction::Monitor),
+                    _ => None,
+                }
+                .is_some_and(|a| {
+                    action = a;
+                    true
+                }),
+                "status" => parse_enable_disable(val).is_some_and(|v| {
+                    enabled = v;
+                    true
+                }),
+                _ => false,
             };
             if matched {
                 matched_ids.push(leaf_id);
@@ -645,68 +651,56 @@ fn lower_fortios_policy_leaf(
     model: &mut NeutralConfig,
     rule: &mut ZonePolicyRule,
 ) -> bool {
-    if let Some(rest) = text.strip_prefix("set name ") {
-        let name = strip_quotes(rest);
-        if !name.is_empty() {
-            rule.name = name.to_string();
+    let Some((key, rest)) = text.strip_prefix("set ").and_then(|s| s.split_once(' ')) else {
+        return false;
+    };
+    match key {
+        "name" => {
+            let name = strip_quotes(rest);
+            if !name.is_empty() {
+                rule.name = name.to_string();
+            }
         }
-        return true;
-    }
-    if let Some(rest) = text.strip_prefix("set srcintf ") {
-        collect_fortios_policy_zones(rest, vdom, model, &mut rule.src_zones);
-        return true;
-    }
-    if let Some(rest) = text.strip_prefix("set dstintf ") {
-        collect_fortios_policy_zones(rest, vdom, model, &mut rule.dst_zones);
-        return true;
-    }
-    if let Some(rest) = text.strip_prefix("set srcaddr ") {
-        collect_fortios_policy_addrs(
+        "srcintf" => collect_fortios_policy_zones(rest, vdom, model, &mut rule.src_zones),
+        "dstintf" => collect_fortios_policy_zones(rest, vdom, model, &mut rule.dst_zones),
+        "srcaddr" => collect_fortios_policy_addrs(
             rest,
             vdom,
             address_book,
             &mut rule.src_prefixes,
             &mut rule.src_object_groups,
-        );
-        return true;
-    }
-    if let Some(rest) = text.strip_prefix("set dstaddr ") {
-        collect_fortios_policy_addrs(
+        ),
+        "dstaddr" => collect_fortios_policy_addrs(
             rest,
             vdom,
             address_book,
             &mut rule.dst_prefixes,
             &mut rule.dst_object_groups,
-        );
-        return true;
-    }
-    if let Some(rest) = text.strip_prefix("set service ") {
-        for svc in split_quoted_tokens(rest) {
-            if !svc.eq_ignore_ascii_case("ALL") {
-                rule.applications.insert(svc);
+        ),
+        "service" => {
+            for svc in split_quoted_tokens(rest) {
+                if !svc.eq_ignore_ascii_case("ALL") {
+                    rule.applications.insert(svc);
+                }
             }
         }
-        return true;
-    }
-    if let Some(rest) = text.strip_prefix("set internet-service ") {
-        return matches!(rest.trim(), "enable" | "disable");
-    }
-    if let Some(rest) = text.strip_prefix("set internet-service-name ") {
-        for svc in split_quoted_tokens(rest) {
-            if !svc.is_empty() {
-                rule.internet_services.insert(svc);
+        "internet-service" => return matches!(rest.trim(), "enable" | "disable"),
+        "internet-service-name" => {
+            rule.internet_services.extend(
+                split_quoted_tokens(rest)
+                    .into_iter()
+                    .filter(|s| !s.is_empty()),
+            );
+        }
+        "webfilter-profile" => {
+            let profile = strip_quotes(rest);
+            if !profile.is_empty() {
+                rule.webfilter_profile = Some(profile.to_string());
             }
         }
-        return true;
+        _ => return lower_fortios_policy_flags(key, rest.trim(), rule),
     }
-    if let Some(rest) = text.strip_prefix("set webfilter-profile ") {
-        let profile = strip_quotes(rest);
-        if !profile.is_empty() {
-            rule.webfilter_profile = Some(profile.to_string());
-        }
-        return true;
-    }
-    lower_fortios_policy_flags(text, rule)
+    true
 }
 
 fn collect_fortios_policy_zones(
@@ -732,28 +726,19 @@ fn collect_fortios_policy_zones(
     }
 }
 
-fn lower_fortios_policy_flags(text: &str, rule: &mut ZonePolicyRule) -> bool {
-    let Some((key, val)) = text.strip_prefix("set ").and_then(|s| s.split_once(' ')) else {
-        return false;
-    };
-    let val = val.trim();
+fn lower_fortios_policy_flags(key: &str, val: &str, rule: &mut ZonePolicyRule) -> bool {
     match key {
-        "status" => parse_enable_disable(val).is_some_and(|v| {
-            rule.enabled = v;
-            true
-        }),
-        "srcaddr-negate" => parse_enable_disable(val).is_some_and(|v| {
-            rule.negate_src_addresses = v;
-            true
-        }),
-        "dstaddr-negate" => parse_enable_disable(val).is_some_and(|v| {
-            rule.negate_dst_addresses = v;
-            true
-        }),
-        "service-negate" => parse_enable_disable(val).is_some_and(|v| {
-            rule.negate_services = v;
-            true
-        }),
+        "status" | "srcaddr-negate" | "dstaddr-negate" | "service-negate" => {
+            parse_enable_disable(val).is_some_and(|v| {
+                match key {
+                    "status" => rule.enabled = v,
+                    "srcaddr-negate" => rule.negate_src_addresses = v,
+                    "dstaddr-negate" => rule.negate_dst_addresses = v,
+                    _ => rule.negate_services = v,
+                }
+                true
+            })
+        }
         "action" => match val {
             "accept" => {
                 rule.action = AclAction::Permit;
@@ -844,10 +829,7 @@ fn is_implicit_single_interface_zone(zone: &SecurityZone) -> bool {
 /// # Errors
 /// Returns [`RenderError`] if tree mutation fails.
 pub fn emit_fortios_firewall(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    let explicit_zones: Vec<&SecurityZone> = model
-        .security_zones()
-        .into_iter()
-        .flat_map(BTreeMap::values)
+    let explicit_zones: Vec<&SecurityZone> = security_zones(model)
         .filter(|z| !is_implicit_single_interface_zone(z))
         .collect();
 
@@ -922,52 +904,32 @@ fn emit_fortios_policy_rule(
             rule.negate_dst_addresses,
         ),
     ] {
-        add_raw(
-            tree,
-            edit,
-            &format!(
-                "set {key} {}",
-                format_fortios_policy_addrs(groups, prefixes)
-            ),
-        )?;
+        let addrs = format_fortios_policy_addrs(groups, prefixes);
+        add_raw(tree, edit, &format!("set {key} {addrs}"))?;
         if negate {
             add_raw(tree, edit, &format!("set {key}-negate enable"))?;
         }
     }
 
     let services = format_zone_policy_services(rule);
-    let svc_refs: Vec<&str> = services.iter().map(String::as_str).collect();
-    add_raw(
-        tree,
-        edit,
-        &format!("set service {}", format_quoted_list(svc_refs)),
-    )?;
+    let svc_list = format_quoted_list(services.iter().map(String::as_str));
+    add_raw(tree, edit, &format!("set service {svc_list}"))?;
     if rule.negate_services {
         add_raw(tree, edit, "set service-negate enable")?;
     }
-
     if !rule.internet_services.is_empty() {
         add_raw(tree, edit, "set internet-service enable")?;
-        add_raw(
-            tree,
-            edit,
-            &format!(
-                "set internet-service-name {}",
-                format_quoted_list(rule.internet_services.iter())
-            ),
-        )?;
+        let isvc = format_quoted_list(rule.internet_services.iter());
+        add_raw(tree, edit, &format!("set internet-service-name {isvc}"))?;
     }
-
     if let Some(profile) = &rule.webfilter_profile {
         add_raw(tree, edit, &format!("set webfilter-profile \"{profile}\""))?;
     }
-
-    let action_str = match rule.action {
+    let act = match rule.action {
         AclAction::Permit => "accept",
         AclAction::Deny => "deny",
     };
-    add_raw(tree, edit, &format!("set action {action_str}"))?;
-
+    add_raw(tree, edit, &format!("set action {act}"))?;
     if !rule.enabled {
         add_raw(tree, edit, "set status disable")?;
     }
@@ -1402,17 +1364,10 @@ pub fn emit_ios_interface_zone_member(
     iface_name: &str,
     model: &NeutralConfig,
 ) -> Result<(), RenderError> {
-    for zone in model
-        .security_zones()
-        .into_iter()
-        .flat_map(BTreeMap::values)
-    {
+    let mut e = Emit { tree, dedup: true };
+    for zone in security_zones(model) {
         if zone.interfaces.contains(iface_name) {
-            add_dedup(
-                tree,
-                iface_id,
-                &format!("zone-member security {}", zone.name),
-            )?;
+            e.line(iface_id, &format!("zone-member security {}", zone.name))?;
             break;
         }
     }
@@ -1425,18 +1380,15 @@ pub fn emit_ios_interface_zone_member(
 /// # Errors
 /// Returns [`RenderError`] if tree mutation fails.
 pub fn emit_ios_zbfw(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for zone in model
-        .security_zones()
-        .into_iter()
-        .flat_map(BTreeMap::values)
-    {
-        add_dedup(tree, tree.root, &format!("zone security {}", zone.name))?;
+    let root = tree.root;
+    let mut e = Emit { tree, dedup: true };
+    for zone in security_zones(model) {
+        e.line(root, &format!("zone security {}", zone.name))?;
     }
 
     for rule in model.zone_policies() {
         let class_name = format!("{}-class", rule.name);
         let pmap_name = format!("{}-pmap", rule.name);
-
         let has_class_selectors = !rule.applications.is_empty()
             || !rule.match_ipv4_acls.is_empty()
             || !rule.match_ipv6_acls.is_empty();
@@ -1446,58 +1398,43 @@ pub fn emit_ios_zbfw(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
             } else {
                 "match-any"
             };
-            let cmap_id = add_dedup(
-                tree,
-                tree.root,
-                &format!("class-map type inspect {mode} {class_name}"),
-            )?;
+            let cmap_id = e.line(root, &format!("class-map type inspect {mode} {class_name}"))?;
             for acl in &rule.match_ipv4_acls {
-                add_dedup(tree, cmap_id, &format!("match access-group name {acl}"))?;
+                e.line(cmap_id, &format!("match access-group name {acl}"))?;
             }
             for acl in &rule.match_ipv6_acls {
-                add_dedup(tree, cmap_id, &format!("match ipv6 access-group {acl}"))?;
+                e.line(cmap_id, &format!("match ipv6 access-group {acl}"))?;
             }
             for app in &rule.applications {
-                add_dedup(tree, cmap_id, &format!("match protocol {app}"))?;
+                e.line(cmap_id, &format!("match protocol {app}"))?;
             }
         }
 
-        let pmap_id = add_dedup(
-            tree,
-            tree.root,
-            &format!("policy-map type inspect {pmap_name}"),
-        )?;
+        let pmap_id = e.line(root, &format!("policy-map type inspect {pmap_name}"))?;
         let class_hdr = if has_class_selectors {
             format!("class type inspect {class_name}")
         } else {
             "class class-default".to_string()
         };
-        let cls_id = add_dedup(tree, pmap_id, &class_hdr)?;
+        let cls_id = e.line(pmap_id, &class_hdr)?;
         let action_line = match (rule.action, rule.stateful, rule.log) {
             (AclAction::Permit, true, _) => "inspect",
             (AclAction::Permit, false, _) => "pass",
             (AclAction::Deny, _, true) => "drop log",
             (AclAction::Deny, _, false) => "drop",
         };
-        add_dedup(tree, cls_id, action_line)?;
+        e.line(cls_id, action_line)?;
 
-        let src_zones = zones_or_any(&rule.src_zones);
-        let dst_zones = zones_or_any(&rule.dst_zones);
-        for src in &src_zones {
-            for dst in &dst_zones {
-                let zp_id = add_dedup(
-                    tree,
-                    tree.root,
+        for src in zones_or_any(&rule.src_zones) {
+            for dst in zones_or_any(&rule.dst_zones) {
+                let zp_id = e.line(
+                    root,
                     &format!(
                         "zone-pair security {} source {src} destination {dst}",
                         rule.name
                     ),
                 )?;
-                add_dedup(
-                    tree,
-                    zp_id,
-                    &format!("service-policy type inspect {pmap_name}"),
-                )?;
+                e.line(zp_id, &format!("service-policy type inspect {pmap_name}"))?;
             }
         }
     }
@@ -1683,27 +1620,18 @@ pub fn finalize_junos_firewall(state: JunosFirewallLowerState, model: &mut Neutr
 /// # Errors
 /// Returns [`RenderError`] if tree mutation fails.
 pub fn emit_junos_srx_firewall(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for zone in model
-        .security_zones()
-        .into_iter()
-        .flat_map(BTreeMap::values)
-    {
+    for zone in security_zones(model) {
         for iface in &zone.interfaces {
-            add_raw(
-                tree,
-                tree.root,
-                &format!(
-                    "set security zones security-zone {} interfaces {iface}",
-                    zone.name
-                ),
-            )?;
+            let line = format!(
+                "set security zones security-zone {} interfaces {iface}",
+                zone.name
+            );
+            add_raw(tree, tree.root, &line)?;
         }
     }
-
     for rule in model.zone_policies() {
         emit_junos_srx_policy_rule(tree, rule)?;
     }
-
     Ok(())
 }
 
