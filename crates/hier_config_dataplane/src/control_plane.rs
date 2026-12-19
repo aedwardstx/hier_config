@@ -2675,25 +2675,15 @@ fn evaluate_single_peer_export_policy(
             route_arena.path_attrs.reconstruct_communities(route_attrs)
         };
     let orig_community_suppression = community_set_suppression_mask(&orig_communities);
-    let mut ctx = RoutePolicyContext {
+    let mut ctx = path_attrs_to_policy_ctx(
         prefix,
-        local_preference: route_attrs.local_pref,
-        metric: route_attrs.med,
-        as_path: route_attrs.as_path.to_vec(),
-        communities: orig_communities,
-        next_hop: None,
-        origin: Some(route_attrs.origin),
-        tag: route_attrs.tag,
-        color: route_attrs.color,
-        color2: route_attrs.color2,
-        satisfied_conditions: Arc::clone(peer_conditions),
-        source_vrf: Some(key.vrf.clone()),
-        next_hop_self: false,
-        protocol: Some(bgp_route_export_protocol(prefix, route_attrs, peer_bgp)),
-        weight: None,
-        source_protocol: Some(hier_config_ir::RouteSourceProtocol::Bgp),
-        is_external_route: route_attrs.is_ebgp,
-    };
+        route_attrs,
+        orig_communities,
+        None,
+        &key.vrf,
+        peer_conditions,
+        bgp_route_export_protocol(prefix, route_attrs, peer_bgp),
+    );
     if !apply_neighbor_policy(
         peer_model,
         key.export_policy.as_deref(),
@@ -5701,6 +5691,48 @@ fn distribute_list_permits(config: &NeutralConfig, list_name: &str, prefix: IpPr
     false
 }
 
+#[allow(clippy::too_many_arguments)]
+fn path_attrs_to_policy_ctx(
+    prefix: IpPrefix,
+    route_attrs: &BgpPathAttrs,
+    communities: BTreeSet<String>,
+    next_hop: Option<IpAddr>,
+    vrf: &str,
+    conditions: &Arc<BTreeSet<String>>,
+    protocol: &'static str,
+) -> RoutePolicyContext {
+    RoutePolicyContext {
+        prefix,
+        local_preference: route_attrs.local_pref,
+        metric: route_attrs.med,
+        as_path: route_attrs.as_path.to_vec(),
+        communities,
+        next_hop,
+        origin: Some(route_attrs.origin),
+        tag: route_attrs.tag,
+        color: route_attrs.color,
+        color2: route_attrs.color2,
+        satisfied_conditions: Arc::clone(conditions),
+        source_vrf: Some(vrf.to_string()),
+        next_hop_self: false,
+        protocol: Some(protocol),
+        weight: None,
+        source_protocol: Some(hier_config_ir::RouteSourceProtocol::Bgp),
+        is_external_route: route_attrs.is_ebgp,
+    }
+}
+
+fn reconstruct_attrs_communities(
+    route_attrs: &BgpPathAttrs,
+    route_arena: &RouteArena,
+) -> BTreeSet<String> {
+    if route_attrs.communities.is_empty() && route_attrs.ext_communities.is_empty() {
+        BTreeSet::new()
+    } else {
+        route_arena.path_attrs.reconstruct_communities(route_attrs)
+    }
+}
+
 fn eval_model_policy(
     model: &NeutralConfig,
     pol: &RoutePolicy,
@@ -5852,29 +5884,15 @@ fn default_originate_condition_met(
             let Some(next_hop) = bgp_table.next_hop_for(entry) else {
                 continue;
             };
-            let mut probe = RoutePolicyContext {
+            let mut probe = path_attrs_to_policy_ctx(
                 prefix,
-                local_preference: attrs.local_pref,
-                metric: attrs.med,
-                as_path: attrs.as_path.to_vec(),
-                communities: if attrs.communities.is_empty() && attrs.ext_communities.is_empty() {
-                    BTreeSet::new()
-                } else {
-                    route_arena.path_attrs.reconstruct_communities(attrs)
-                },
-                next_hop: Some(next_hop),
-                origin: Some(attrs.origin),
-                tag: attrs.tag,
-                color: attrs.color,
-                color2: attrs.color2,
-                satisfied_conditions: Arc::clone(peer_conditions),
-                source_vrf: Some(peer_vrf.to_string()),
-                next_hop_self: false,
-                protocol: Some("bgp"),
-                weight: None,
-                source_protocol: Some(hier_config_ir::RouteSourceProtocol::Bgp),
-                is_external_route: attrs.is_ebgp,
-            };
+                attrs,
+                reconstruct_attrs_communities(attrs, route_arena),
+                Some(next_hop),
+                peer_vrf,
+                peer_conditions,
+                "bgp",
+            );
             if eval_model_policy(peer_model, pol, &mut probe) {
                 apply_default_originate_mutations(pol, out_ctx, &peer_model.policy.community_lists);
                 return true;
@@ -6554,30 +6572,15 @@ fn bgp_entry_matches_policy(
     route_attrs: &BgpPathAttrs,
     route_arena: &RouteArena,
 ) -> bool {
-    let mut probe = RoutePolicyContext {
+    let mut probe = path_attrs_to_policy_ctx(
         prefix,
-        local_preference: route_attrs.local_pref,
-        metric: route_attrs.med,
-        as_path: route_attrs.as_path.to_vec(),
-        communities: if route_attrs.communities.is_empty() && route_attrs.ext_communities.is_empty()
-        {
-            BTreeSet::new()
-        } else {
-            route_arena.path_attrs.reconstruct_communities(route_attrs)
-        },
-        next_hop: None,
-        origin: Some(route_attrs.origin),
-        tag: route_attrs.tag,
-        color: route_attrs.color,
-        color2: route_attrs.color2,
-        satisfied_conditions: Arc::clone(peer_conditions),
-        source_vrf: Some(peer_vrf.to_string()),
-        next_hop_self: false,
-        protocol: Some("bgp"),
-        weight: None,
-        source_protocol: Some(hier_config_ir::RouteSourceProtocol::Bgp),
-        is_external_route: route_attrs.is_ebgp,
-    };
+        route_attrs,
+        reconstruct_attrs_communities(route_attrs, route_arena),
+        None,
+        peer_vrf,
+        peer_conditions,
+        "bgp",
+    );
     eval_model_policy(peer_model, policy, &mut probe)
 }
 
@@ -6720,37 +6723,15 @@ impl BgpSessionEval<'_> {
             );
         }
 
-        let mut ctx = RoutePolicyContext {
+        let mut ctx = path_attrs_to_policy_ctx(
             prefix,
-            local_preference: route_attrs.local_pref,
-            metric: route_attrs.med,
-            as_path: route_attrs.as_path.to_vec(),
-            communities: if route_attrs.communities.is_empty()
-                && route_attrs.ext_communities.is_empty()
-            {
-                BTreeSet::new()
-            } else {
-                self.route_arena
-                    .path_attrs
-                    .reconstruct_communities(route_attrs)
-            },
-            next_hop: None,
-            origin: Some(route_attrs.origin),
-            tag: route_attrs.tag,
-            color: route_attrs.color,
-            color2: route_attrs.color2,
-            satisfied_conditions: Arc::clone(self.peer_conditions),
-            source_vrf: Some(self.peer_bgp.vrf.clone()),
-            next_hop_self: false,
-            protocol: Some(bgp_route_export_protocol(
-                prefix,
-                route_attrs,
-                Some(self.peer_bgp),
-            )),
-            weight: None,
-            source_protocol: Some(hier_config_ir::RouteSourceProtocol::Bgp),
-            is_external_route: route_attrs.is_ebgp,
-        };
+            route_attrs,
+            reconstruct_attrs_communities(route_attrs, self.route_arena),
+            None,
+            &self.peer_bgp.vrf,
+            self.peer_conditions,
+            bgp_route_export_protocol(prefix, route_attrs, Some(self.peer_bgp)),
+        );
 
         if !apply_neighbor_policy(
             self.peer_model,
@@ -8575,22 +8556,7 @@ fn finalize_compact_bucket(
     }
 }
 
-fn collect_base_device_vrf_names(config: &NeutralConfig) -> BTreeSet<String> {
-    let mut vrf_names: BTreeSet<String> = BTreeSet::new();
-    vrf_names.insert(DEFAULT_VRF.to_string());
-    vrf_names.extend(config.vrfs.keys().cloned());
-    vrf_names.extend(
-        config
-            .interfaces
-            .values()
-            .filter_map(|i| i.vrf().map(str::to_string)),
-    );
-    vrf_names.extend(config.routing.static_routes.iter().map(|r| r.vrf.clone()));
-    vrf_names.extend(config.routing.ospf_processes.iter().map(|p| p.vrf.clone()));
-    vrf_names.extend(config.routing.isis_processes.iter().map(|p| p.vrf.clone()));
-    vrf_names.extend(config.routing.bgp_processes.iter().map(|p| p.vrf.clone()));
-    vrf_names
-}
+use crate::rib::collect_base_device_vrf_names;
 
 fn extend_vrf_names_from_node_vrf_map<V>(
     device_name: &str,
