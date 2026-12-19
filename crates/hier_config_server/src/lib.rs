@@ -42,5 +42,5 @@ pub use service::{
     DeviceRemediationDto, FleetHealthResponse, FlowChangeDto, LazySnapshotStatsDto,
     QuestionRequest, QuestionResponse, SnapshotSummary, StageCreatedResponse, StageDiffResponse,
     StageRemediationResponse, TraceReportDto, TraceRequest, TranslateDeviceRequest,
-    TranslateDeviceResponse, parse_lens_param,
+    TranslateDeviceResponse, parse_group_by_param, parse_lens_param,
 };

@@ -34,6 +34,10 @@ pub struct GraphCacheKey {
     pub revision: u64,
     /// Semantic lens slug.
     pub lens: String,
+    /// Swimlane grouping mode slug.
+    pub group_by: String,
+    /// Whether Management/OOB plane links are included.
+    pub include_mgmt: bool,
     /// Symmetry folding flag.
     pub fold: bool,
     /// Optional expanded cohort identifier.

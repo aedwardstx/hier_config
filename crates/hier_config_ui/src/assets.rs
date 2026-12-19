@@ -146,8 +146,12 @@ button:active, .btn:active { transform: translateY(1px); }
 .viz-node, .viz-edge { cursor: pointer; transition: opacity 160ms ease; }
 .viz-node:hover .viz-node-card { filter: drop-shadow(0 0 10px rgba(56, 189, 248, 0.45)); }
 .viz-edge:hover .viz-edge-path { stroke-width: 3.4; }
-.viz-svg.is-spotlight .viz-node, .viz-svg.is-spotlight .viz-edge { opacity: 0.16; }
-.viz-svg.is-spotlight .viz-node.is-lit, .viz-svg.is-spotlight .viz-edge.is-lit { opacity: 1; }
+.viz-svg.is-spotlight .viz-node { opacity: 0.16; }
+.viz-svg.is-spotlight .viz-edge .viz-edge-path { opacity: 0.06; }
+.viz-svg.is-spotlight .viz-edge .viz-edge-pill, .viz-svg.is-spotlight .viz-edge .viz-edge-label, .viz-svg.is-spotlight .viz-edge .viz-iface-badge { opacity: 0; pointer-events: none; }
+.viz-svg.is-spotlight .viz-node.is-lit, .viz-svg.is-spotlight .viz-edge.is-lit .viz-edge-path, .viz-svg.is-spotlight .viz-edge.is-lit .viz-edge-pill, .viz-svg.is-spotlight .viz-edge.is-lit .viz-edge-label, .viz-svg.is-spotlight .viz-edge.is-lit .viz-iface-badge { opacity: 1; pointer-events: auto; }
+.viz-svg.is-zoom-declutter .viz-edge-detail-label { opacity: 0; pointer-events: none; transition: opacity 150ms ease; }
+.viz-svg.is-zoom-declutter .viz-edge:hover .viz-edge-detail-label, .viz-svg.is-zoom-declutter .viz-edge.is-lit .viz-edge-detail-label { opacity: 1; pointer-events: auto; }
 .viz-node.is-selected .viz-node-card { stroke: #38bdf8; stroke-width: 3; filter: drop-shadow(0 0 12px rgba(56, 189, 248, 0.65)); }
 .viz-edge.is-selected .viz-edge-path { stroke-width: 3.6; filter: drop-shadow(0 0 6px rgba(56, 189, 248, 0.6)); }
 @keyframes flowDash { from { stroke-dashoffset: 32; } to { stroke-dashoffset: 0; } }
@@ -566,14 +570,35 @@ pub const STUDIO_JS: &str = r##"
   const drawerSub = $('inspector-sub');
   const drawerBody = $('inspector-body');
 
-  let tx = 0, ty = 0, scale = 1, selectedNodeId = null, selectedEdgeId = null, playTimer = null;
+  let tx = 0, ty = 0, scale = 1, selectedNodeId = null, selectedEdgeId = null, playTimer = null, labelsAll = false;
 
+  const updateZoomDeclutter = () => {
+    if (!svg) return;
+    const edgeCount = graph?.edges?.length || 0;
+    svg.classList.toggle('is-zoom-declutter', !labelsAll && edgeCount > 24 && scale < 1.15);
+  };
   const updateTransform = () => {
     if (viewport) viewport.setAttribute('transform', `translate(${tx.toFixed(1)},${ty.toFixed(1)}) scale(${scale.toFixed(3)})`);
     const zLabel = $('viz-zoom-pct');
     if (zLabel) zLabel.textContent = `${Math.round(scale * 100)}%`;
+    updateZoomDeclutter();
   };
-  const fitCanvas = () => { tx = 0; ty = 0; scale = 1; updateTransform(); };
+  const fitCanvas = () => {
+    if (!svg || !stage) { tx = 0; ty = 0; scale = 1; updateTransform(); return; }
+    const vb = svg.viewBox?.baseVal;
+    const rect = stage.getBoundingClientRect();
+    if (!vb || vb.width <= 0 || vb.height <= 0 || rect.width <= 0 || rect.height <= 0) {
+      tx = 0; ty = 0; scale = 1; updateTransform(); return;
+    }
+    const pad = 24;
+    const fitX = (rect.width - pad * 2) / vb.width;
+    const fitY = (rect.height - pad * 2) / vb.height;
+    const fitRatio = Math.min(fitX, fitY);
+    scale = Math.max(0.35, Math.min(1.15, fitRatio > 0 ? fitRatio : 1));
+    tx = (vb.width * (1 - scale)) / 2;
+    ty = Math.max(0, (vb.height * (1 - scale)) / 2);
+    updateTransform();
+  };
   const zoomAt = (factor, cx, cy) => {
     const next = Math.min(3.5, Math.max(0.32, scale * factor));
     const ratio = next / scale;
@@ -698,6 +723,8 @@ pub const STUDIO_JS: &str = r##"
 
     html += section('Device Overview',
       kvGrid([
+        ['Layer Placement', node.tier_label ? `${node.tier_label}${node.tier_reason ? ` — ${node.tier_reason}` : ''}` : (node.tier_reason || '')],
+        ['Site / Pod', node.site_pod || ''],
         ['Interfaces', m.interfaces || '0'], ['VRFs', m.vrfs || '0'],
         ['BGP Local AS', m.bgp_as ? `AS ${m.bgp_as}` : ''], ['Router ID', m.router_id || ''],
         ['Unknowns', node.unknown_count],
@@ -807,6 +834,23 @@ pub const STUDIO_JS: &str = r##"
         `</div>`
       );
 
+      if ((edge.bundle_count || 1) > 1 && Array.isArray(edge.bundled_items) && edge.bundled_items.length) {
+        const rowsHtml = edge.bundled_items.map((item) => {
+          const st = String(item.status || 'up').toLowerCase();
+          const stCls = st === 'down' ? 'pill-err' : (st === 'degraded' || st === 'blocked') ? 'pill-warn' : 'pill-ok';
+          const pairStr = `${item.source_iface || '—'} ↔ ${item.target_iface || '—'}`;
+          return `<tr>` +
+            `<td class="mono">${escapeHtml(pairStr)}</td>` +
+            `<td class="mono">${escapeHtml(item.subnet_or_vlan || item.label || '—')}</td>` +
+            `<td><span class="pill ${stCls}">${escapeHtml(st)}</span></td>` +
+            `</tr>`;
+        }).join('');
+        html += section(`Bundled Links (×${edge.bundle_count})`,
+          `<div class="table-wrap" style="max-height:240px;" data-testid="bundled-links-table">` +
+          `<table data-sortable="true"><thead><tr><th>Interfaces</th><th>Subnet / VLAN</th><th>Status</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`
+        );
+      }
+
       const protoRows = [
         ['Shared Subnet', richRel?.subnet], ['VRF', m.vrf],
         ['BGP ASNs', (m.local_as || m.remote_as) ? `AS ${m.local_as || '?'} ↔ AS ${m.remote_as || '?'}` : ''],
@@ -894,6 +938,27 @@ pub const STUDIO_JS: &str = r##"
       const btn = $('viz-density-toggle');
       if (btn) btn.textContent = compact ? 'Compact' : 'Detailed';
     });
+    // Semantic-Zoom Auto / All edge label toggle
+    bindPrefToggle('hc-studio-labels', 'all', 'auto', 'viz-labels-toggle', (all) => {
+      labelsAll = all;
+      const btn = $('viz-labels-toggle');
+      if (btn) btn.textContent = all ? 'Labels: All' : 'Labels: Auto';
+      updateZoomDeclutter();
+    });
+    // Swimlane ⓘ info badge click -> explain lane classification rule in inspector
+    $$('.viz-tier-info', svg).forEach((infoEl) => {
+      infoEl.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const label = infoEl.getAttribute('data-tier-label') || 'Layer';
+        const desc = infoEl.getAttribute('data-tier-info') || '';
+        if (drawerTitle) drawerTitle.textContent = `Layer: ${label}`;
+        if (drawerSub) drawerSub.innerHTML = pill('Classification Rule', 'pill-accent');
+        if (drawerBody) drawerBody.innerHTML = section('How devices are placed in this lane', `<p style="margin:0;font-size:13px;line-height:1.5;">${escapeHtml(desc)}</p>`);
+        drawer?.classList.add('is-open');
+      });
+    });
+    // Auto-fit wide graphs cleanly on initial mount
+    fitCanvas();
 
     stage.addEventListener('pointerdown', (ev) => {
       if (ev.target.closest('.viz-node, .viz-edge, .canvas-toolbar')) return;

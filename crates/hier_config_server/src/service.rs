@@ -12,8 +12,8 @@ use hier_config_questions::{
     ResiliencyScannerQuestion, SiteSymmetryQuestion, UnknownsLedger, UnknownsLedgerQuestion,
 };
 use hier_config_viz::{
-    GraphOptions, LARGE_FLEET_FOLD_THRESHOLD, Lens, VisualGraph, build_lazy_overview_graph,
-    build_visual_graph_from_snapshot,
+    GraphOptions, GroupBy, LARGE_FLEET_FOLD_THRESHOLD, Lens, VisualGraph,
+    build_lazy_overview_graph, build_visual_graph_from_snapshot,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -772,6 +772,8 @@ impl ApplicationService {
             snapshot_id: snapshot_id.to_string(),
             revision: rev,
             lens: opts.lens.as_str().to_string(),
+            group_by: opts.group_by.as_str().to_string(),
+            include_mgmt: opts.include_mgmt,
             fold: opts.fold_symmetry,
             expand_cohort: opts.expand_cohort.clone(),
             coi_nodes: opts.coi_nodes.clone(),
@@ -1106,6 +1108,20 @@ pub fn parse_lens_param(raw: Option<&str>) -> Result<Lens, ServerError> {
         None | Some("") => Ok(Lens::L3Routing),
         Some(s) => s
             .parse::<Lens>()
+            .map_err(|err| ServerError::BadRequest(err.to_string())),
+    }
+}
+
+/// Parses a `GroupBy` from an optional query string parameter (defaulting to `GroupBy::ArchitecturalLayer`).
+///
+/// # Errors
+///
+/// Returns [`ServerError::BadRequest`] if the `group_by` string is unknown.
+pub fn parse_group_by_param(raw: Option<&str>) -> Result<GroupBy, ServerError> {
+    match raw {
+        None | Some("") => Ok(GroupBy::ArchitecturalLayer),
+        Some(s) => s
+            .parse::<GroupBy>()
             .map_err(|err| ServerError::BadRequest(err.to_string())),
     }
 }

@@ -29,6 +29,12 @@ pub struct StudioQuery {
     /// Selected `VisualGraph` semantic lens slug.
     #[serde(default)]
     pub lens: Option<String>,
+    /// Swimlane grouping strategy (`architectural_layer`, `site_pod`, `bgp_as_vrf`, `connected_component`).
+    #[serde(default)]
+    pub group_by: Option<String>,
+    /// Include Management / OOB plane links and pure-OOB devices (default `false`).
+    #[serde(default)]
+    pub include_mgmt: Option<bool>,
     /// Whether symmetry folding (`×N` + snowflake pop-out) is active.
     #[serde(default)]
     pub fold: Option<bool>,
@@ -85,9 +91,17 @@ impl StudioQuery {
         self.lens.as_deref().unwrap_or("l3_routing")
     }
 
+    /// Returns the active swimlane grouping slug, defaulting to `"architectural_layer"`.
+    pub fn active_group_by(&self) -> &str {
+        self.group_by
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("architectural_layer")
+    }
+
     /// Encodes this query state into a deterministic URL query string (without leading `?`).
     pub fn to_query_string(&self) -> String {
-        let fields: [(&str, Option<String>); 14] = [
+        let fields: [(&str, Option<String>); 16] = [
             ("snapshot", self.snapshot.clone()),
             ("tab", self.tab.clone()),
             ("device", self.device.clone()),
@@ -96,6 +110,8 @@ impl StudioQuery {
             ("question", self.question.clone()),
             ("node_filter", self.node_filter.clone()),
             ("lens", self.lens.clone()),
+            ("group_by", self.group_by.clone()),
+            ("include_mgmt", self.include_mgmt.map(|v| v.to_string())),
             ("fold", self.fold.map(|v| v.to_string())),
             ("expand_cohort", self.expand_cohort.clone()),
             ("coi", self.coi.clone()),

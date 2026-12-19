@@ -7,7 +7,7 @@ use hier_config_server::{
     Principal, QuestionResponse, SUPPORTED_QUESTIONS, SnapshotSummary, StageDiffResponse,
     StageRemediationResponse, TranslateDeviceResponse,
 };
-use hier_config_viz::{Lens, VisualGraph};
+use hier_config_viz::{GroupBy, Lens, VisualGraph};
 use leptos::prelude::*;
 
 use crate::assets::{STUDIO_CSS, STUDIO_JS};
@@ -553,12 +553,24 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
 
     let snap_id = snap.id.clone();
     let active_lens = data.query.active_lens().to_string();
+    let active_group_by = data.query.active_group_by().to_string();
+    let include_mgmt = data.query.include_mgmt.unwrap_or(false);
     let fold = data.query.fold.unwrap_or(false);
     let coi = data.query.coi.clone().unwrap_or_default();
     let coi_hops = data.query.coi_hops.unwrap_or(2);
     let graph = data.graph.as_ref();
     let svg_markup = graph.map_or_else(String::new, VisualGraph::to_svg);
     let edges = graph.map_or_else(Vec::new, |g| g.edges.clone());
+    let hidden_mgmt_edges = graph.map_or(0, |g| g.stats.hidden_mgmt_edges);
+    let visible_mgmt_edges = edges
+        .iter()
+        .filter(|e| e.metadata.get("plane").map(String::as_str) == Some("mgmt"))
+        .count();
+    let mgmt_count = if include_mgmt {
+        visible_mgmt_edges
+    } else {
+        hidden_mgmt_edges
+    };
     let mut proto_counts: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
     for edge in &edges {
@@ -584,10 +596,16 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
     let edge_pages = total_edges.div_ceil(UI_PAGE_SIZE).max(1);
     let edge_start = (current_page.min(edge_pages) - 1) * UI_PAGE_SIZE;
     let stage_result = data.stage_result.clone();
-    let base_topo_href =
-        format!("/?snapshot={snap_id}&tab=topology&lens={active_lens}&fold={fold}");
-    let api_graph_prefix =
-        format!("/api/v1/snapshots/{snap_id}/graph?lens={active_lens}&fold={fold}&format=");
+    let base_topo_href = format!(
+        "/?snapshot={snap_id}&tab=topology&lens={active_lens}&group_by={active_group_by}&include_mgmt={include_mgmt}&fold={fold}"
+    );
+    let mgmt_toggle_href = format!(
+        "/?snapshot={snap_id}&tab=topology&lens={active_lens}&group_by={active_group_by}&include_mgmt={}&fold={fold}",
+        !include_mgmt
+    );
+    let api_graph_prefix = format!(
+        "/api/v1/snapshots/{snap_id}/graph?lens={active_lens}&group_by={active_group_by}&include_mgmt={include_mgmt}&fold={fold}&format="
+    );
 
     view! {
         <div class="topology-shell">
@@ -595,7 +613,10 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                 <div class="card-header" style="margin-bottom:10px;">
                     <div class="lens-bar">
                         {Lens::ALL.iter().map(|lens| {
-                            let href = format!("/?snapshot={snap_id}&tab=topology&lens={}&fold={fold}", lens.as_str());
+                            let href = format!(
+                                "/?snapshot={snap_id}&tab=topology&lens={}&group_by={active_group_by}&include_mgmt={include_mgmt}&fold={fold}",
+                                lens.as_str()
+                            );
                             let cls = if lens.as_str() == active_lens { "lens-pill active" } else { "lens-pill" };
                             view! { <a href=href class=cls>{lens.label()}</a> }
                         }).collect_view()}
@@ -612,6 +633,14 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                     <input type="hidden" name="snapshot" value=snap_id.clone()/>
                     <input type="hidden" name="tab" value="topology"/>
                     <input type="hidden" name="lens" value=active_lens.clone()/>
+                    <input type="hidden" name="include_mgmt" value=include_mgmt.to_string()/>
+                    <select name="group_by" aria-label="Group By" data-testid="group-by-select" title="Group swimlanes by">
+                        {GroupBy::ALL.iter().map(|gb| {
+                            let slug = gb.as_str();
+                            let lbl = format!("Group: {}", gb.label());
+                            view! { <option value=slug selected=slug == active_group_by>{lbl}</option> }
+                        }).collect_view()}
+                    </select>
                     <label class="pill" style="cursor:pointer;">
                         <input type="checkbox" name="fold" value="true" checked=fold style="margin:0;"/>
                         "Symmetry Folding (×N)"
@@ -634,7 +663,7 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                     }}
                 </form>
 
-                {if proto_counts.is_empty() {
+                {if proto_counts.is_empty() && mgmt_count == 0 {
                     if edges_empty {
                         Some(view! {
                             <div class="proto-filter-bar">
@@ -645,6 +674,8 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                         None
                     }
                 } else {
+                    let mgmt_cls = if include_mgmt { "proto-chip" } else { "proto-chip is-off" };
+                    let mgmt_lbl = format!("Mgmt / OOB ({mgmt_count})");
                     Some(view! {
                         <div class="proto-filter-bar" data-testid="protocol-filter-bar">
                             <span class="muted" style="font-size:11px;font-weight:600;">"Layers:"</span>
@@ -654,6 +685,7 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                                     <button type="button" class="proto-chip" data-proto-toggle=proto>{label}</button>
                                 }
                             }).collect_view()}
+                            <a href=mgmt_toggle_href class=mgmt_cls data-testid="mgmt-filter-chip" title="Toggle Management / Out-of-Band plane links & pure-OOB devices">{mgmt_lbl}</a>
                         </div>
                     }.into_any())
                 }}
@@ -719,6 +751,7 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                 <div class="canvas-stage" id="viz-stage">
                     <div class="canvas-toolbar" data-testid="canvas-toolbar">
                         <button type="button" id="viz-density-toggle" class="btn-ghost btn-sm" data-testid="density-toggle" title="Toggle Compact / Detailed Node & Interface Labels">"Detailed"</button>
+                        <button type="button" id="viz-labels-toggle" class="btn-ghost btn-sm" data-testid="labels-toggle" title="Toggle Semantic-Zoom Auto / All Edge Labels">"Labels: Auto"</button>
                         <button type="button" id="viz-zoom-out" class="btn-ghost btn-sm" title="Zoom Out (-)">"−"</button>
                         <span id="viz-zoom-pct" class="mono muted" style="font-size:11.5px;min-width:40px;text-align:center;">"100%"</span>
                         <button type="button" id="viz-zoom-in" class="btn-ghost btn-sm" title="Zoom In (+)">"+"</button>

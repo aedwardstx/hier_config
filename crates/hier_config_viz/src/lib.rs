@@ -12,9 +12,9 @@ pub use builder::{
     build_lazy_overview_graph, build_visual_graph, build_visual_graph_from_snapshot,
 };
 pub use model::{
-    EdgeStatus, GraphOptions, LARGE_FLEET_FOLD_THRESHOLD, LazyDeviceSummary, Lens,
-    MAX_AUTO_FOLD_EDGES, MAX_AUTO_FOLD_NODES, NodeKind, VisualEdge, VisualGraph, VisualGraphStats,
-    VisualGroup, VisualNode, VizError,
+    BundledLinkSummary, EdgeStatus, GraphOptions, GroupBy, LARGE_FLEET_FOLD_THRESHOLD,
+    LazyDeviceSummary, Lens, MAX_AUTO_FOLD_EDGES, MAX_AUTO_FOLD_NODES, NodeKind, VisualEdge,
+    VisualGraph, VisualGraphStats, VisualGroup, VisualNode, VizError,
 };
 
 #[cfg(test)]
@@ -246,6 +246,8 @@ mod tests {
     fn empty_graph_svg_renders_clean_empty_state() {
         let empty = VisualGraph {
             lens: Lens::L3Routing,
+            group_by: GroupBy::ArchitecturalLayer,
+            include_mgmt: false,
             folded: false,
             auto_folded: false,
             coi_roots: Vec::new(),
