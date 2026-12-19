@@ -30,9 +30,9 @@ use hier_config_ir::{
 use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
 
 use crate::common::{
-    add_zones, bdd_dst_port, bdd_dst_v4, dataplane_from_models, empty_acl_line, host_v4 as host_ep,
-    insert_acl, ip4 as v4, make_iface, make_nat_rule, model_with_ifaces, static_ip, static_route,
-    tcp_flow_ip as tcp_syn, udp_flow_ip,
+    add_zones, assert_trace_disp, bdd_dst_port, bdd_dst_v4, dataplane_from_models, empty_acl_line,
+    host_v4 as host_ep, insert_acl, ip4 as v4, make_iface, make_nat_rule, model_with_ifaces,
+    router_v4, static_route, tcp_flow_ip as tcp_syn, udp_flow_ip, v4a,
 };
 
 fn acl_line(
@@ -54,15 +54,15 @@ fn fw_two_hosts(
     dev: &str,
     cfg: NeutralConfig,
     c_cidr: &str,
-    c_gw: Ipv4Addr,
+    c_gw: &str,
     s_cidr: &str,
-    s_gw: Ipv4Addr,
+    s_gw: &str,
 ) -> Dataplane {
     Dataplane::from_snapshot(
         &NetworkSnapshot::new()
             .with_device(dev, NeutralDeviceConfig::from_model(cfg))
-            .with_host(host_ep("client", c_cidr, c_gw))
-            .with_host(host_ep("server", s_cidr, s_gw)),
+            .with_host(host_ep("client", c_cidr, c_gw.parse().expect("c_gw")))
+            .with_host(host_ep("server", s_cidr, s_gw.parse().expect("s_gw"))),
     )
 }
 
@@ -84,9 +84,7 @@ fn static_iface(prefix: &str, iface: &str) -> hier_config_ir::StaticRoute {
     )
 }
 
-// ============================================================================
 // #8859: Bidirectional reachability with post-NAT dst IP & reverse NAT
-// ============================================================================
 
 #[test]
 fn issue_8859_bidirectional_post_nat_destination_and_reverse_nat() {
@@ -130,9 +128,9 @@ fn issue_8859_bidirectional_post_nat_destination_and_reverse_nat() {
         "fw",
         fw,
         "10.0.1.10/24",
-        Ipv4Addr::new(10, 0, 1, 1),
+        "10.0.1.1",
         "192.168.10.20/24",
-        Ipv4Addr::new(192, 168, 10, 1),
+        "192.168.10.1",
     );
 
     let flow = tcp_syn(v4(10, 0, 1, 10), v4(203, 0, 113, 10), 51000, 443);
@@ -145,6 +143,7 @@ fn issue_8859_bidirectional_post_nat_destination_and_reverse_nat() {
     );
 
     let rev = bidir[0].reverse_flow.expect("reverse flow present");
+    let expected_flags = TcpFlags::from_bits(TcpFlags::SYN | TcpFlags::ACK);
     assert_eq!(
         (
             rev.src_ip,
@@ -158,7 +157,7 @@ fn issue_8859_bidirectional_post_nat_destination_and_reverse_nat() {
             8443,
             v4(192, 168, 10, 1),
             51000,
-            TcpFlags::from_bits(TcpFlags::SYN | TcpFlags::ACK)
+            expected_flags
         )
     );
     assert_eq!(bidir[0].reverse_traces.len(), 1);
@@ -194,9 +193,7 @@ fn issue_8859_bidirectional_post_nat_destination_and_reverse_nat() {
     }
 }
 
-// ============================================================================
 // #8078: Strict & Loose uRPF in TracerouteEngine and SymbolicReachabilityEngine
-// ============================================================================
 
 #[test]
 fn issue_8078_strict_and_loose_urpf_concrete_and_symbolic() {
@@ -275,9 +272,7 @@ fn issue_8078_strict_and_loose_urpf_concrete_and_symbolic() {
     }
 }
 
-// ============================================================================
 // #6186: Junos stateless firewall filter `from interface` & `from interface-group`
-// ============================================================================
 
 #[test]
 fn issue_6186_junos_from_interface_and_interface_group_concrete_and_symbolic() {
@@ -372,28 +367,16 @@ fn issue_6186_junos_from_interface_and_interface_group_concrete_and_symbolic() {
 
     let sym = SymbolicReachabilityEngine::new(&dp).with_interface_filter_context(&ctx);
     let ssh_bdd = HeaderSpace::encode_flow(&mut arena, ssh).unwrap();
-    let res_ge0 = sym
-        .reachability(
-            &mut arena,
-            &StartLocation::interface("r1", "ge-0/0/0.0"),
-            ssh_bdd,
-        )
-        .unwrap();
-    let res_ge1 = sym
-        .reachability(
-            &mut arena,
-            &StartLocation::interface("r1", "ge-0/0/1.0"),
-            ssh_bdd,
-        )
-        .unwrap();
+    let s0 = StartLocation::interface("r1", "ge-0/0/0.0");
+    let s1 = StartLocation::interface("r1", "ge-0/0/1.0");
+    let res_ge0 = sym.reachability(&mut arena, &s0, ssh_bdd).unwrap();
+    let res_ge1 = sym.reachability(&mut arena, &s1, ssh_bdd).unwrap();
     assert!(!res_ge0.bdd_for(FlowDisposition::Accepted).is_false());
     assert!(res_ge1.bdd_for(FlowDisposition::Accepted).is_false());
     assert!(!res_ge1.bdd_for(FlowDisposition::DeniedIn).is_false());
 }
 
-// ============================================================================
 // #8764: Linear zone-pair scaling (`ZonePolicyIndex` & `ZonePolicyBddCache`)
-// ============================================================================
 
 #[test]
 fn issue_8764_large_zone_count_scales_linearly_without_quadratic_bdd_explosion() {
@@ -442,15 +425,9 @@ fn issue_8764_large_zone_count_scales_linearly_without_quadratic_bdd_explosion()
         }
     }
     for i in 0..10 {
+        let (s, d) = (format!("zone_{i}"), format!("zone_{}", i + 1));
         let p = index
-            .compile_zone_policy_cached(
-                &mut arena,
-                &cfg,
-                &format!("zone_{i}"),
-                &format!("zone_{}", i + 1),
-                None,
-                &mut cache,
-            )
+            .compile_zone_policy_cached(&mut arena, &cfg, &s, &d, None, &mut cache)
             .unwrap();
         assert!(!p.permit_bdd.is_false());
     }
@@ -461,9 +438,7 @@ fn issue_8764_large_zone_count_scales_linearly_without_quadratic_bdd_explosion()
     );
 }
 
-// ============================================================================
 // #8904: Bidirectional TCP SYN -> SYN-ACK / ACK return flow transform
-// ============================================================================
 
 #[test]
 fn issue_8904_bidirectional_tcp_syn_to_syn_ack_and_established_acl() {
@@ -500,9 +475,9 @@ fn issue_8904_bidirectional_tcp_syn_to_syn_ack_and_established_acl() {
         "fw",
         fw,
         "192.0.2.10/24",
-        Ipv4Addr::new(192, 0, 2, 1),
+        "192.0.2.1",
         "198.51.100.10/24",
-        Ipv4Addr::new(198, 51, 100, 1),
+        "198.51.100.1",
     );
 
     let syn_flow = tcp_syn(v4(192, 0, 2, 10), v4(198, 51, 100, 10), 50000, 443);
@@ -522,17 +497,11 @@ fn issue_8904_bidirectional_tcp_syn_to_syn_ack_and_established_acl() {
         FlowDisposition::Accepted
     );
 
-    assert_eq!(
-        build_return_flow(rev).tcp_flags,
-        TcpFlags::from_bits(TcpFlags::ACK)
-    );
-
+    let ack = TcpFlags::from_bits(TcpFlags::ACK);
+    assert_eq!(build_return_flow(rev).tcp_flags, ack);
     let mut unflagged = syn_flow;
     unflagged.tcp_flags = TcpFlags::NONE;
-    assert_eq!(
-        build_return_flow(unflagged).tcp_flags,
-        TcpFlags::from_bits(TcpFlags::ACK)
-    );
+    assert_eq!(build_return_flow(unflagged).tcp_flags, ack);
 
     let mut sessions = FirewallSessionTable::new();
     sessions.insert_forward_session("fw", syn_flow, "trust", "untrust", "allow-https");
@@ -549,19 +518,14 @@ fn issue_8904_bidirectional_tcp_syn_to_syn_ack_and_established_acl() {
     );
 }
 
-// ============================================================================
 // #5233: `required_transit_nodes` path constraints in SymbolicReachabilityEngine
-// ============================================================================
 
 #[test]
 fn issue_5233_required_and_forbidden_transit_nodes_in_symbolic_bdd() {
-    let mut r1 = model_with_ifaces(
+    let mut r1 = router_v4(
         "r1",
-        &[
-            ("eth0", "10.0.0.1/24"),
-            ("eth1", "10.0.1.1/30"),
-            ("eth2", "10.0.2.1/30"),
-        ],
+        "eth0=10.0.0.1/24;eth1=10.0.1.1/30;eth2=10.0.2.1/30",
+        &[("10.0.4.0/24", "10.0.2.2")],
     );
     r1.interfaces
         .get_mut("eth0")
@@ -592,53 +556,28 @@ fn issue_5233_required_and_forbidden_transit_nodes_in_symbolic_bdd() {
             }],
         },
     );
-    r1.routing.static_routes.push(static_ip(
-        DEFAULT_VRF,
-        "10.0.4.0/24",
-        Ipv4Addr::new(10, 0, 2, 2),
-    ));
-
-    let mut fw1 = model_with_ifaces("fw1", &[("eth0", "10.0.1.2/30"), ("eth1", "10.0.3.1/30")]);
-    fw1.routing.static_routes.push(static_ip(
-        DEFAULT_VRF,
-        "10.0.4.0/24",
-        Ipv4Addr::new(10, 0, 3, 2),
-    ));
-
-    let mut bypass = model_with_ifaces(
+    let fw1 = router_v4(
+        "fw1",
+        "eth0=10.0.1.2/30;eth1=10.0.3.1/30",
+        &[("10.0.4.0/24", "10.0.3.2")],
+    );
+    let bypass = router_v4(
         "bypass",
-        &[("eth0", "10.0.2.2/30"), ("eth1", "10.0.5.1/30")],
+        "eth0=10.0.2.2/30;eth1=10.0.5.1/30",
+        &[("10.0.4.0/24", "10.0.5.2")],
     );
-    bypass.routing.static_routes.push(static_ip(
-        DEFAULT_VRF,
-        "10.0.4.0/24",
-        Ipv4Addr::new(10, 0, 5, 2),
-    ));
-
-    let r2 = model_with_ifaces(
+    let r2 = router_v4(
         "r2",
-        &[
-            ("eth0", "10.0.3.2/30"),
-            ("eth1", "10.0.5.2/30"),
-            ("eth2", "10.0.4.1/24"),
-        ],
+        "eth0=10.0.3.2/30;eth1=10.0.5.2/30;eth2=10.0.4.1/24",
+        &[],
     );
-
     let snapshot = NetworkSnapshot::new()
         .with_device("r1", NeutralDeviceConfig::from_model(r1))
         .with_device("fw1", NeutralDeviceConfig::from_model(fw1))
         .with_device("bypass", NeutralDeviceConfig::from_model(bypass))
         .with_device("r2", NeutralDeviceConfig::from_model(r2))
-        .with_host(host_ep(
-            "client",
-            "10.0.0.10/24",
-            Ipv4Addr::new(10, 0, 0, 1),
-        ))
-        .with_host(host_ep(
-            "server",
-            "10.0.4.10/24",
-            Ipv4Addr::new(10, 0, 4, 1),
-        ));
+        .with_host(host_ep("client", "10.0.0.10/24", v4a(10, 0, 0, 1)))
+        .with_host(host_ep("server", "10.0.4.10/24", v4a(10, 0, 4, 1)));
     let dp = Dataplane::from_snapshot(&snapshot);
 
     let mut arena = BddArena::new();
@@ -674,9 +613,7 @@ fn issue_5233_required_and_forbidden_transit_nodes_in_symbolic_bdd() {
     }
 }
 
-// ============================================================================
 // #7511: Early short-circuiting on ordered preference BDD representative selection
-// ============================================================================
 
 #[test]
 fn issue_7511_early_short_circuit_ordered_preferences() {
@@ -710,9 +647,7 @@ fn issue_7511_early_short_circuit_ordered_preferences() {
     assert_eq!(flow_evaluated, 2);
 }
 
-// ============================================================================
 // #7884: Distinct `FilterSkipped` step when `ignore_filters` is enabled
-// ============================================================================
 
 #[test]
 fn issue_7884_ignore_filters_reports_filter_skipped_distinctly() {
@@ -746,9 +681,9 @@ fn issue_7884_ignore_filters_reports_filter_skipped_distinctly() {
         "fw",
         fw,
         "10.0.1.10/24",
-        Ipv4Addr::new(10, 0, 1, 1),
+        "10.0.1.1",
         "10.0.2.10/24",
-        Ipv4Addr::new(10, 0, 2, 1),
+        "10.0.2.1",
     );
     let flow = tcp_syn(v4(10, 0, 1, 10), v4(10, 0, 2, 10), 40000, 443);
     let start = StartLocation::node_vrf("client", DEFAULT_VRF);
@@ -787,9 +722,7 @@ fn issue_7884_ignore_filters_reports_filter_skipped_distinctly() {
     )));
 }
 
-// ============================================================================
 // #2292: Omitted `src_ip` selects egress interface IP of matching route (or loopback)
-// ============================================================================
 
 #[test]
 fn issue_2292_omitted_src_ip_selects_egress_interface_or_loopback() {
@@ -830,9 +763,7 @@ fn issue_2292_omitted_src_ip_selects_egress_interface_or_loopback() {
     assert_eq!(traces[0].disposition, FlowDisposition::ExitsNetwork);
 }
 
-// ============================================================================
 // #2837: Custom service-object applications & application-sets concrete+symbolic
-// ============================================================================
 
 #[test]
 fn issue_2837_junos_custom_application_and_application_set_concrete_and_symbolic_parity() {
@@ -896,9 +827,7 @@ fn issue_2837_junos_custom_application_and_application_set_concrete_and_symbolic
     assert!(eval_bdd(&arena, compiled.deny_bdd, ssh_22));
 }
 
-// ============================================================================
 // #5371: PAN-OS virtual-wire transparent firewall zone policy enforcement
-// ============================================================================
 
 #[test]
 fn issue_5371_panos_virtual_wire_zone_policy_concrete_and_symbolic() {
@@ -984,26 +913,16 @@ fn issue_5371_panos_virtual_wire_zone_policy_concrete_and_symbolic() {
     let sym = SymbolicReachabilityEngine::new(&dp)
         .reachability(&mut arena, &start, dst_bdd)
         .unwrap();
-    assert!(eval_bdd(
-        &arena,
+    let (acc, den) = (
         sym.bdd_for(FlowDisposition::Accepted),
-        https_flow
-    ));
-    assert!(!eval_bdd(
-        &arena,
-        sym.bdd_for(FlowDisposition::Accepted),
-        ssh_flow
-    ));
-    assert!(eval_bdd(
-        &arena,
         sym.bdd_for(FlowDisposition::DeniedIn),
-        ssh_flow
-    ));
+    );
+    assert!(eval_bdd(&arena, acc, https_flow));
+    assert!(!eval_bdd(&arena, acc, ssh_flow));
+    assert!(eval_bdd(&arena, den, ssh_flow));
 }
 
-// ============================================================================
 // #8943: FortiOS secondary IP & unset 0.0.0.0/0 subnet traceroute reachability
-// ============================================================================
 
 #[test]
 fn issue_8943_fortios_secondary_ip_subnet_traceroute_no_false_neighbor_unreachable() {
@@ -1020,15 +939,10 @@ fn issue_8943_fortios_secondary_ip_subnet_traceroute_no_false_neighbor_unreachab
         .with_host(host_ep("host1", "10.1.0.10/24", Ipv4Addr::new(10, 1, 0, 1)))
         .with_host(host_ep("host2", "10.2.0.20/24", Ipv4Addr::new(10, 2, 0, 1)));
     let dp = Dataplane::from_snapshot(&snap);
-
-    let traces = TracerouteEngine::new(&dp).trace(
-        &StartLocation::node_vrf("host1", DEFAULT_VRF),
+    assert_trace_disp(
+        &dp,
+        "host1",
         tcp_syn(v4(10, 1, 0, 10), v4(10, 2, 0, 20), 50000, 443),
-    );
-    assert_eq!(traces.len(), 1);
-    assert_eq!(
-        traces[0].disposition,
         FlowDisposition::Accepted,
-        "secondary-IP subnet on FortiGate port1 must not yield false NEIGHBOR_UNREACHABLE"
     );
 }

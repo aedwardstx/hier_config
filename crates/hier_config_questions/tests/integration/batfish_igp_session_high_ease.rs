@@ -352,21 +352,16 @@ fn ospf_default_information_originate_always_blocks_peer_default_route() {
 fn ospf_automatic_router_id_inference_highest_loopback_else_highest_non_loopback() {
     // Device 1: multiple loopbacks (one shutdown) + higher physical IP -> highest active loopback wins.
     let mut d1 = NeutralConfig::new();
-    d1.interfaces.insert(
-        "Loopback0".to_string(),
-        iface_v4("Loopback0", "10.0.0.1/32"),
-    );
-    d1.interfaces.insert(
-        "Loopback1".to_string(),
-        iface_v4("Loopback1", "10.0.0.9/32"),
-    );
+    for (n, c) in [
+        ("Loopback0", "10.0.0.1/32"),
+        ("Loopback1", "10.0.0.9/32"),
+        ("GigabitEthernet0/0/0/0", "192.168.100.1/24"),
+    ] {
+        add_v4(&mut d1, n, c);
+    }
     let mut shut_lo = iface_v4("Loopback2", "10.0.0.99/32");
     shut_lo.enabled = false;
     d1.interfaces.insert(shut_lo.name.clone(), shut_lo);
-    d1.interfaces.insert(
-        "GigabitEthernet0/0/0/0".to_string(),
-        iface_v4("GigabitEthernet0/0/0/0", "192.168.100.1/24"),
-    );
     let ospf1 = OspfProcess::new("CORE");
     assert_eq!(
         infer_ospf_router_id(&d1, &ospf1),
@@ -376,14 +371,8 @@ fn ospf_automatic_router_id_inference_highest_loopback_else_highest_non_loopback
 
     // Device 2: no active loopbacks -> highest active L3 non-loopback IPv4 wins (ignoring switchports).
     let mut d2 = NeutralConfig::new();
-    d2.interfaces.insert(
-        "GigabitEthernet0/0/0/0".to_string(),
-        iface_v4("GigabitEthernet0/0/0/0", "172.16.1.1/24"),
-    );
-    d2.interfaces.insert(
-        "GigabitEthernet0/0/0/1".to_string(),
-        iface_v4("GigabitEthernet0/0/0/1", "172.16.9.1/24"),
-    );
+    add_v4(&mut d2, "GigabitEthernet0/0/0/0", "172.16.1.1/24");
+    add_v4(&mut d2, "GigabitEthernet0/0/0/1", "172.16.9.1/24");
     let mut sw = iface_v4("GigabitEthernet0/0/0/2", "192.168.250.1/24");
     sw.l2_mut().mode = Some(SwitchportMode::Access);
     d2.interfaces.insert(sw.name.clone(), sw);
@@ -394,23 +383,16 @@ fn ospf_automatic_router_id_inference_highest_loopback_else_highest_non_loopback
     );
     d2.routing.ospf_processes.push(ospf2);
 
-    let snap = NetworkSnapshot::new()
-        .with_device("xr1", NeutralDeviceConfig::from_model(d1))
-        .with_device("xr2", NeutralDeviceConfig::from_model(d2));
-
+    let snap = snap_from_models([("xr1", d1), ("xr2", d2)]);
     let table = OspfProcessConfigurationQuestion::new().execute(&snap);
-    let r1_row = table
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "node") == Some("xr1"))
-        .expect("xr1 row");
-    assert_eq!(row_str(r1_row, "router_id"), Some("10.0.0.9"));
-    let r2_row = table
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "node") == Some("xr2"))
-        .expect("xr2 row");
-    assert_eq!(row_str(r2_row, "router_id"), Some("172.16.9.1"));
+    assert_eq!(
+        row_str(find_row(&table, "node", "xr1"), "router_id"),
+        Some("10.0.0.9")
+    );
+    assert_eq!(
+        row_str(find_row(&table, "node", "xr2"), "router_id"),
+        Some("172.16.9.1")
+    );
 }
 
 #[test]
@@ -451,31 +433,18 @@ fn eigrp_redistribute_without_explicit_metric_and_multiple_distinct_asns() {
     r1.routing.eigrp_processes.push(eigrp1);
 
     let mut r2 = NeutralConfig::new();
-    r2.interfaces.insert(
-        "GigabitEthernet0/0".to_string(),
-        iface_v4("GigabitEthernet0/0", "10.0.12.2/30"),
-    );
+    add_v4(&mut r2, "GigabitEthernet0/0", "10.0.12.2/30");
     let mut eigrp2 = EigrpProcess::new(100);
     eigrp2.networks.push(EigrpNetwork::new(v4("10.0.12.0/30")));
     r2.routing.eigrp_processes.push(eigrp2);
 
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2));
-
-    let dp = Dataplane::from_snapshot(&snap);
+    let (_, dp) = dp_from_models([("r1", r1), ("r2", r2)]);
     let r2_rib = dp.vrf_rib("r2", DEFAULT_VRF).expect("r2 rib");
-    let conn_ext = &r2_rib
-        .routes_for_prefix(IpPrefix::V4(v4("192.0.2.0/24")))
-        .expect("redistributed connected EIGRP route")[0];
-    assert_eq!(conn_ext.protocol, RouteProtocol::EigrpExternal);
-    assert_eq!(conn_ext.admin_distance, 170);
-
-    let static_ext = &r2_rib
-        .routes_for_prefix(IpPrefix::V4(v4("203.0.113.0/24")))
-        .expect("redistributed static EIGRP route")[0];
-    assert_eq!(static_ext.protocol, RouteProtocol::EigrpExternal);
-    assert_eq!(static_ext.admin_distance, 170);
+    for pfx in ["192.0.2.0/24", "203.0.113.0/24"] {
+        let route = &r2_rib.routes_for_prefix(IpPrefix::V4(v4(pfx))).expect(pfx)[0];
+        assert_eq!(route.protocol, RouteProtocol::EigrpExternal);
+        assert_eq!(route.admin_distance, 170);
+    }
 
     // 2. OspfAdvancedConfig::redistribute_eigrp also preserves multiple distinct ASes simultaneously.
     let mut ospf_adv = OspfAdvancedConfig::default();
@@ -663,52 +632,31 @@ fn bgp_peer_configuration_reports_enabled_address_families() {
 
     let table = BgpPeerConfigurationQuestion::new().execute(&snap);
     assert_eq!(table.len(), 2);
-
-    let v4_row = table
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "remote_ip") == Some("10.0.12.2"))
-        .expect("v4 peer row");
-    assert_eq!(
-        v4_row.get("address_families"),
-        Some(&AnswerValue::List(vec![
-            AnswerValue::String("IPv4".to_string()),
-            AnswerValue::String("EVPN".to_string()),
-            AnswerValue::String("VPNv4".to_string()),
-        ]))
-    );
-
-    let v6_row = table
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "remote_ip") == Some("2001:db8:12::2"))
-        .expect("v6 peer row");
-    assert_eq!(
-        v6_row.get("address_families"),
-        Some(&AnswerValue::List(vec![
-            AnswerValue::String("IPv6".to_string()),
-            AnswerValue::String("EVPN".to_string()),
-            AnswerValue::String("VPNv4".to_string()),
-        ]))
-    );
+    for (remote, afis) in [
+        ("10.0.12.2", &["IPv4", "EVPN", "VPNv4"][..]),
+        ("2001:db8:12::2", &["IPv6", "EVPN", "VPNv4"][..]),
+    ] {
+        let expected: Vec<AnswerValue> = afis.iter().map(|s| AnswerValue::from(*s)).collect();
+        assert_eq!(
+            find_row(&table, "remote_ip", remote).get("address_families"),
+            Some(&AnswerValue::List(expected))
+        );
+    }
 }
 
 #[test]
 fn bgp_session_compatibility_checks_md5_password_direct_and_peer_group() {
     let build_bgp_snap = |pw1: Option<&str>, pw2: Option<&str>, use_peer_group: bool| {
         let mut r1 = NeutralConfig::new();
-        r1.interfaces.insert(
-            "Ethernet1".to_string(),
-            iface_v4("Ethernet1", "10.0.12.1/30"),
-        );
+        add_v4(&mut r1, "Ethernet1", "10.0.12.1/30");
         let mut bgp1 = BgpProcess::new(65001);
         let mut n1 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)));
         n1.remote_as = Some(65002);
         if use_peer_group {
             let mut pg = BgpPeerGroup::new("EBGP");
             pg.password = pw1.map(SecretValue::from);
-            bgp1.peer_groups.insert("EBGP".to_string(), pg);
-            n1.peer_group = Some("EBGP".to_string());
+            bgp1.peer_groups.insert("EBGP".into(), pg);
+            n1.peer_group = Some("EBGP".into());
         } else {
             n1.password = pw1.map(SecretValue::from);
         }
@@ -716,10 +664,7 @@ fn bgp_session_compatibility_checks_md5_password_direct_and_peer_group() {
         r1.routing.bgp_processes.push(bgp1);
 
         let mut r2 = NeutralConfig::new();
-        r2.interfaces.insert(
-            "Ethernet1".to_string(),
-            iface_v4("Ethernet1", "10.0.12.2/30"),
-        );
+        add_v4(&mut r2, "Ethernet1", "10.0.12.2/30");
         let mut bgp2 = BgpProcess::new(65002);
         let mut n2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 1)));
         n2.remote_as = Some(65001);
@@ -727,9 +672,7 @@ fn bgp_session_compatibility_checks_md5_password_direct_and_peer_group() {
         bgp2.neighbors.insert(n2.peer_ip, n2);
         r2.routing.bgp_processes.push(bgp2);
 
-        NetworkSnapshot::new()
-            .with_device("r1", NeutralDeviceConfig::from_model(r1))
-            .with_device("r2", NeutralDeviceConfig::from_model(r2))
+        snap_from_models([("r1", r1), ("r2", r2)])
     };
 
     let eval_r1 = |snap: &NetworkSnapshot| -> (String, String) {

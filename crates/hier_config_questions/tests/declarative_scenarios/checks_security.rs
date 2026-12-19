@@ -2,40 +2,6 @@ use super::checks_routing::{parse_flow_from_params, parse_start_location};
 use super::schema::*;
 use super::*;
 
-macro_rules! opt_set {
-    ($q:ident, $val:expr, $setter:ident) => {
-        if let Some(v) = $val {
-            $q = $q.$setter(v);
-        }
-    };
-}
-
-macro_rules! exec_nodes {
-    ($q:expr, $nodes:expr, $target:expr) => {{
-        let mut q = $q;
-        opt_list!(q, $nodes, with_nodes);
-        q.execute($target)
-    }};
-}
-
-macro_rules! opt_list {
-    ($q:ident, $list:expr, $setter:ident) => {{
-        let vals = $list;
-        if !vals.is_empty() {
-            $q = $q.$setter(vals);
-        }
-    }};
-}
-
-macro_rules! exec_nodes_list {
-    ($q:expr, $nodes:expr, $list:expr, $setter:ident, $target:expr) => {{
-        let mut q = $q;
-        opt_list!(q, $nodes, with_nodes);
-        opt_list!(q, $list, $setter);
-        q.execute($target)
-    }};
-}
-
 macro_rules! exec_struct_q {
     ($q:expr, $nodes:expr, $types:expr, $names:expr, $snap:expr) => {{
         let mut q = $q;

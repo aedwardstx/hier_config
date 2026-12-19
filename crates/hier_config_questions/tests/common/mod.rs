@@ -382,6 +382,12 @@ impl RowLookup for AnswerRow {
     }
 }
 
+impl RowLookup for std::borrow::Cow<'_, AnswerRow> {
+    fn lookup(&self, col: &str) -> Option<&AnswerValue> {
+        self.as_ref().get(col)
+    }
+}
+
 impl RowLookup for std::collections::BTreeMap<String, AnswerValue> {
     fn lookup(&self, col: &str) -> Option<&AnswerValue> {
         self.get(col)
@@ -474,4 +480,8 @@ pub(crate) fn find_row<'a>(table: &'a AnswerTable, col: &str, val: &str) -> &'a 
 pub(crate) fn add_v4(cfg: &mut NeutralConfig, name: &str, cidr: &str) {
     cfg.interfaces
         .insert(name.to_string(), iface_v4(name, cidr));
+}
+
+pub(crate) fn svec(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
 }

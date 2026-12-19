@@ -7,7 +7,6 @@ use std::net::{IpAddr, Ipv4Addr};
 use hier_config_dataplane::{
     BgpRouteConstraints, PrefixSpaceConstraint, RoutePolicyDirection, SearchRoutePolicyQuery,
     compare_peer_group_policies, compare_peer_group_policies_with_input, compare_route_policies,
-    search_route_policy,
 };
 use hier_config_ir::{
     AclAction, BgpOrigin, BgpPeerGroup, BgpProcess, CommunityList, CommunityListEntry,
@@ -15,18 +14,9 @@ use hier_config_ir::{
 };
 
 use crate::common::{
-    add_as_path_list, empty_acl_line, insert_acl, insert_community_list, insert_policy,
-    insert_prefix_list, ip_pfx as p4, ip_pfx as p6, pl_entry, v4_pfx as v4,
+    add_as_path_list, add_pl, deny_rp, empty_acl_line, insert_acl, insert_community_list,
+    insert_policy, ip_pfx as p4, ip_pfx as p6, permit_rp, rp_stmt, v4_pfx as v4,
 };
-
-fn permit_rp(
-    cfg: &NeutralConfig,
-    pol: &str,
-    inp: &BgpRouteConstraints,
-    out: Option<&BgpRouteConstraints>,
-) -> Option<hier_config_dataplane::RoutePolicyWitness> {
-    search_route_policy(cfg, pol, inp, RoutePolicyAction::Permit, out)
-}
 
 fn violated_out(
     cfg: &NeutralConfig,
@@ -41,34 +31,27 @@ fn violated_out(
 #[test]
 fn finds_witness_prefix_slipping_through_overly_broad_permit() {
     let mut cfg = NeutralConfig::default();
-    insert_prefix_list(
-        &mut cfg,
-        "DENY_LOWER_HALF",
-        vec![pl_entry(10, "192.0.2.0/25", Some((25, 32)))],
-    );
-    insert_prefix_list(
+    add_pl(&mut cfg, "DENY_LOWER_HALF", "192.0.2.0/25", Some((25, 32)));
+    add_pl(
         &mut cfg,
         "ALLOW_WHOLE_BLOCK",
-        vec![pl_entry(10, "192.0.2.0/24", Some((24, 32)))],
+        "192.0.2.0/24",
+        Some((24, 32)),
     );
-
-    let mut deny_stmt = RoutePolicyStatement::new(RoutePolicyAction::Deny);
-    deny_stmt.sequence = Some(10);
-    deny_stmt.match_prefix_lists = vec!["DENY_LOWER_HALF".to_string()];
-
-    let mut permit_stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    permit_stmt.sequence = Some(20);
-    permit_stmt.match_prefix_lists = vec!["ALLOW_WHOLE_BLOCK".to_string()];
-    permit_stmt.set_local_preference = Some(150);
+    let deny_stmt = rp_stmt(RoutePolicyAction::Deny, |s| {
+        s.sequence = Some(10);
+        s.match_prefix_lists = vec!["DENY_LOWER_HALF".into()];
+    });
+    let permit_stmt = rp_stmt(RoutePolicyAction::Permit, |s| {
+        s.sequence = Some(20);
+        s.match_prefix_lists = vec!["ALLOW_WHOLE_BLOCK".into()];
+        s.set_local_preference = Some(150);
+    });
     insert_policy(&mut cfg, "EDGE_IN", vec![deny_stmt, permit_stmt]);
 
-    let input = BgpRouteConstraints::new().with_prefix(PrefixSpaceConstraint::with_range(
-        p4("192.0.2.0/24"),
-        25..=32,
-    ));
-    let witness = search_route_policy(&cfg, "EDGE_IN", &input, RoutePolicyAction::Permit, None)
-        .expect("upper half 192.0.2.128/25..32 slips through");
-
+    let psc = PrefixSpaceConstraint::with_range(p4("192.0.2.0/24"), 25..=32);
+    let input = BgpRouteConstraints::new().with_prefix(psc);
+    let witness = permit_rp(&cfg, "EDGE_IN", &input, None).expect("upper half slips through");
     assert_eq!(witness.action, RoutePolicyAction::Permit);
     assert!(input.matches(&witness.input_route));
     assert_eq!(
@@ -92,17 +75,15 @@ fn finds_witness_prefix_slipping_through_overly_broad_permit() {
 #[test]
 fn proves_unsat_when_deny_blocks_all_target_prefixes_and_communities() {
     let mut cfg = NeutralConfig::default();
-    insert_prefix_list(
-        &mut cfg,
-        "BOGONS",
-        vec![pl_entry(10, "198.51.100.0/24", Some((24, 32)))],
-    );
+    add_pl(&mut cfg, "BOGONS", "198.51.100.0/24", Some((24, 32)));
     insert_community_list(&mut cfg, "BLACKHOLE", &["65000:666"]);
 
-    let mut deny_bogon = RoutePolicyStatement::new(RoutePolicyAction::Deny);
-    deny_bogon.match_prefix_lists = vec!["BOGONS".to_string()];
-    let mut deny_bh = RoutePolicyStatement::new(RoutePolicyAction::Deny);
-    deny_bh.match_communities = vec!["BLACKHOLE".to_string()];
+    let deny_bogon = rp_stmt(RoutePolicyAction::Deny, |s| {
+        s.match_prefix_lists = vec!["BOGONS".into()];
+    });
+    let deny_bh = rp_stmt(RoutePolicyAction::Deny, |s| {
+        s.match_communities = vec!["BLACKHOLE".into()];
+    });
     insert_policy(
         &mut cfg,
         "STRICT_IN",
@@ -116,18 +97,10 @@ fn proves_unsat_when_deny_blocks_all_target_prefixes_and_communities() {
     let bogon_input = BgpRouteConstraints::new()
         .with_prefix(PrefixSpaceConstraint::subtree(p4("198.51.100.0/24")));
     assert!(permit_rp(&cfg, "STRICT_IN", &bogon_input, None).is_none());
-
     let bh_input = BgpRouteConstraints::new().with_required_community("65000:666");
     assert!(permit_rp(&cfg, "STRICT_IN", &bh_input, None).is_none());
 
-    let deny_w = search_route_policy(
-        &cfg,
-        "STRICT_IN",
-        &bogon_input,
-        RoutePolicyAction::Deny,
-        None,
-    )
-    .expect("bogon should be denied");
+    let deny_w = deny_rp(&cfg, "STRICT_IN", &bogon_input).expect("bogon should be denied");
     assert_eq!(deny_w.action, RoutePolicyAction::Deny);
     assert!(deny_w.output_route.is_none());
 }
@@ -135,22 +108,21 @@ fn proves_unsat_when_deny_blocks_all_target_prefixes_and_communities() {
 #[test]
 fn output_constraint_checking_finds_violation_and_proves_fix() {
     let mut cfg = NeutralConfig::default();
-    insert_prefix_list(&mut cfg, "CUST_A", vec![pl_entry(10, "192.0.2.0/24", None)]);
-
-    let mut s1 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    s1.match_prefix_lists = vec!["CUST_A".to_string()];
-    s1.set_local_preference = Some(200);
-    s1.delete_communities = vec!["65000:666".to_string()];
-
-    let mut s2 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    s2.set_local_preference = Some(200);
+    add_pl(&mut cfg, "CUST_A", "192.0.2.0/24", None);
+    let s1 = rp_stmt(RoutePolicyAction::Permit, |s| {
+        s.match_prefix_lists = vec!["CUST_A".into()];
+        s.set_local_preference = Some(200);
+        s.delete_communities = vec!["65000:666".into()];
+    });
+    let s2 = rp_stmt(RoutePolicyAction::Permit, |s| {
+        s.set_local_preference = Some(200);
+    });
     insert_policy(&mut cfg, "BUGGY_LP_STRIP", vec![s1.clone(), s2]);
 
     let desired = BgpRouteConstraints::new()
         .with_local_preference(200..=200)
         .with_forbidden_community("65000:666");
-    let leak = violated_out(&cfg, "BUGGY_LP_STRIP", desired.clone())
-        .expect("should find route that still carries 65000:666");
+    let leak = violated_out(&cfg, "BUGGY_LP_STRIP", desired.clone()).expect("must find leak");
     assert!(
         leak.output_route
             .as_ref()
@@ -159,11 +131,11 @@ fn output_constraint_checking_finds_violation_and_proves_fix() {
             .contains("65000:666")
     );
 
-    let mut s2_fixed = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    s2_fixed.set_local_preference = Some(200);
-    s2_fixed.delete_communities = vec!["65000:666".to_string()];
+    let s2_fixed = rp_stmt(RoutePolicyAction::Permit, |s| {
+        s.set_local_preference = Some(200);
+        s.delete_communities = vec!["65000:666".into()];
+    });
     insert_policy(&mut cfg, "FIXED_LP_STRIP", vec![s1, s2_fixed]);
-
     assert!(violated_out(&cfg, "FIXED_LP_STRIP", desired).is_none());
 }
 
@@ -221,7 +193,7 @@ fn compare_route_policies_proves_equivalence_of_differently_structured_policies(
         ("PL_B", "192.0.2.128/25"),
         ("PL_COMBINED", "192.0.2.0/24"),
     ] {
-        insert_prefix_list(&mut cfg, name, vec![pl_entry(10, pfx, Some((25, 26)))]);
+        add_pl(&mut cfg, name, pfx, Some((25, 26)));
     }
 
     let split_stmts = ["PL_A", "PL_B"]
@@ -367,21 +339,15 @@ fn supports_acls_as_path_lists_negated_predicates_and_ipv6() {
 #[test]
 fn supports_ipv6_prefix_space_and_match_not_prefix_lists() {
     let mut cfg = NeutralConfig::default();
-    insert_prefix_list(
-        &mut cfg,
-        "V6_DENY",
-        vec![pl_entry(10, "2001:db8:1::/48", Some((48, 64)))],
-    );
-    let mut v6_stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    v6_stmt.match_not_prefix_lists = vec!["V6_DENY".to_string()];
+    add_pl(&mut cfg, "V6_DENY", "2001:db8:1::/48", Some((48, 64)));
+    let v6_stmt = rp_stmt(RoutePolicyAction::Permit, |s| {
+        s.match_not_prefix_lists = vec!["V6_DENY".into()];
+    });
     insert_policy(&mut cfg, "V6_POL", vec![v6_stmt]);
 
-    let v6_input = BgpRouteConstraints::new().with_prefix(PrefixSpaceConstraint::with_range(
-        p6("2001:db8::/32"),
-        48..=48,
-    ));
-    let v6_w = search_route_policy(&cfg, "V6_POL", &v6_input, RoutePolicyAction::Permit, None)
-        .expect("IPv6 prefix outside 2001:db8:1::/48 should be permitted");
+    let psc = PrefixSpaceConstraint::with_range(p6("2001:db8::/32"), 48..=48);
+    let v6_input = BgpRouteConstraints::new().with_prefix(psc);
+    let v6_w = permit_rp(&cfg, "V6_POL", &v6_input, None).expect("v6 outside /48 permitted");
     assert_ne!(v6_w.input_route.prefix, p6("2001:db8:1::/48"));
 }
 

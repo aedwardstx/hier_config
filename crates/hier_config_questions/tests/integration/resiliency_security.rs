@@ -22,12 +22,30 @@ use hier_config_questions::{
 use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
 
 use crate::common::{
-    add_v4, host_v4, iface_v4, named_config, parse_device, static_route_v4_ad,
+    add_v4, host_v4, iface_v4, named_config, parse_device, static_route_v4_ad, svec,
     tcp_syn_flow as tcp_flow, v4 as ipv4,
 };
 
 fn make_dev(hostname: &str) -> NeutralDeviceConfig {
     NeutralDeviceConfig::from_model(named_config(hostname))
+}
+
+fn eos(cfg: &str) -> NeutralDeviceConfig {
+    parse_device(Platform::AristaEos, cfg)
+}
+
+fn ios(cfg: &str) -> NeutralDeviceConfig {
+    parse_device(Platform::CiscoIos, cfg)
+}
+
+fn with_ab_hosts(snap: NetworkSnapshot) -> NetworkSnapshot {
+    snap.with_host(host_v4("host-a", "eth0", "192.0.2.10/24", "192.0.2.1"))
+        .with_host(host_v4(
+            "host-b",
+            "eth0",
+            "198.51.100.10/24",
+            "198.51.100.1",
+        ))
 }
 
 fn issues_of(
@@ -57,49 +75,33 @@ fn tracked_route(prefix: Ipv4Prefix, nh: Ipv4Addr, ad: u8, track_id: u32) -> Sta
 
 #[test]
 fn spof_bridge_detection_and_table_rendering() {
-    let r1 = parse_device(
-        Platform::AristaEos,
-        "\
-hostname r1
-interface Ethernet1
- no switchport
- ip address 192.0.2.1/30
-",
-    );
-    let r2 = parse_device(
-        Platform::AristaEos,
-        "\
-hostname r2
-interface Ethernet1
- no switchport
- ip address 192.0.2.2/30
-interface Ethernet2
- no switchport
- ip address 192.0.2.5/30
-",
-    );
-    let r3 = parse_device(
-        Platform::AristaEos,
-        "\
-hostname r3
-interface Ethernet1
- no switchport
- ip address 192.0.2.6/30
-",
-    );
-
+    let mk_r = |h: &str, ifs: &[(&str, &str)]| {
+        let mut s = format!("hostname {h}\n");
+        for (i, ip) in ifs {
+            s.push_str(&format!(
+                "interface {i}\n no switchport\n ip address {ip}\n"
+            ));
+        }
+        eos(&s)
+    };
     let snap = NetworkSnapshot::new()
-        .with_device("r1", r1)
-        .with_device("r2", r2)
-        .with_device("r3", r3);
+        .with_device("r1", mk_r("r1", &[("Ethernet1", "192.0.2.1/30")]))
+        .with_device(
+            "r2",
+            mk_r(
+                "r2",
+                &[("Ethernet1", "192.0.2.2/30"), ("Ethernet2", "192.0.2.5/30")],
+            ),
+        )
+        .with_device("r3", mk_r("r3", &[("Ethernet1", "192.0.2.6/30")]));
     let dp = Dataplane::from_snapshot(&snap);
 
     let issues = find_resiliency_issues(&dp);
-    let spofs: Vec<_> = issues
-        .iter()
-        .filter(|i| i.kind == ResiliencyIssueKind::SinglePointOfFailure)
-        .collect();
-    assert_eq!(spofs.len(), 2, "chain of 3 routers has 2 bridge links");
+    assert_eq!(
+        issues_of(&dp, ResiliencyIssueKind::SinglePointOfFailure).len(),
+        2,
+        "chain of 3 routers has 2 bridge links"
+    );
 
     let table = ResiliencyScannerQuestion::new().execute_table(&dp);
     assert_eq!(table.question(), "resiliency_issues");
@@ -336,18 +338,13 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         tracked_route(ipv4(192, 0, 2, 0, 24), Ipv4Addr::new(10, 2, 2, 1), 20, 2),
     ]);
 
-    let snap = NetworkSnapshot::new()
-        .with_device("r-left", r_left)
-        .with_device("fw-a", fw_a)
-        .with_device("fw-b", fw_b)
-        .with_device("r-right", r_right)
-        .with_host(host_v4("host-a", "eth0", "192.0.2.10/24", "192.0.2.1"))
-        .with_host(host_v4(
-            "host-b",
-            "eth0",
-            "198.51.100.10/24",
-            "198.51.100.1",
-        ));
+    let snap = with_ab_hosts(
+        NetworkSnapshot::new()
+            .with_device("r-left", r_left)
+            .with_device("fw-a", fw_a)
+            .with_device("fw-b", fw_b)
+            .with_device("r-right", r_right),
+    );
     let dp = Dataplane::from_snapshot(&snap);
 
     let flow = tcp_flow(
@@ -374,53 +371,30 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
 
 #[test]
 fn recovery_slo_policy_checks_ospf_and_bgp_timers_and_passes_with_bfd() {
-    let slow_router = parse_device(
-        Platform::CiscoIos,
-        "\
-hostname r-slow
-interface GigabitEthernet0/1
- ip address 192.0.2.1 255.255.255.252
-router ospf 1
- network 192.0.2.0 0.0.0.3 area 0
-router bgp 65001
- neighbor 192.0.2.2 remote-as 65002
-",
-    );
-    let snap_slow = NetworkSnapshot::new().with_device("r-slow", slow_router);
-    let dp_slow = Dataplane::from_snapshot(&snap_slow);
     let slo = RecoverySloPolicy::new("voice-failover", 1_000, 2_000);
-    let slow_violations: Vec<_> = ResiliencyScannerQuestion::new()
-        .with_recovery_policy(slo.clone())
-        .execute(&dp_slow)
-        .into_iter()
-        .filter(|i| i.kind == ResiliencyIssueKind::RecoveryTimerViolation)
-        .collect();
-    assert_eq!(slow_violations.len(), 2);
-
+    let run_slo = |name: &str, bfd: bool| {
+        let (if_extra, bgp_extra) = if bfd {
+            (
+                " bfd interval 250 min_rx 250 multiplier 3\n ip ospf bfd\n",
+                " neighbor 192.0.2.2 fall-over bfd\n",
+            )
+        } else {
+            ("", "")
+        };
+        let cfg = format!(
+            "hostname {name}\ninterface GigabitEthernet0/1\n ip address 192.0.2.1 255.255.255.252\n{if_extra}router ospf 1\n network 192.0.2.0 0.0.0.3 area 0\nrouter bgp 65001\n neighbor 192.0.2.2 remote-as 65002\n{bgp_extra}"
+        );
+        let dp = Dataplane::from_snapshot(&NetworkSnapshot::new().with_device(name, ios(&cfg)));
+        ResiliencyScannerQuestion::new()
+            .with_recovery_policy(slo.clone())
+            .execute(&dp)
+            .into_iter()
+            .filter(|i| i.kind == ResiliencyIssueKind::RecoveryTimerViolation)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run_slo("r-slow", false).len(), 2);
     // Enable BFD (250ms x 3 = 750ms <= 1000ms, + 500ms = 1250ms <= 2000ms).
-    let fast_router = parse_device(
-        Platform::CiscoIos,
-        "\
-hostname r-fast
-interface GigabitEthernet0/1
- ip address 192.0.2.1 255.255.255.252
- bfd interval 250 min_rx 250 multiplier 3
- ip ospf bfd
-router ospf 1
- network 192.0.2.0 0.0.0.3 area 0
-router bgp 65001
- neighbor 192.0.2.2 remote-as 65002
- neighbor 192.0.2.2 fall-over bfd
-",
-    );
-    let snap_fast = NetworkSnapshot::new().with_device("r-fast", fast_router);
-    let dp_fast = Dataplane::from_snapshot(&snap_fast);
-    let fast_violations: Vec<_> = ResiliencyScannerQuestion::new()
-        .with_recovery_policy(slo)
-        .execute(&dp_fast)
-        .into_iter()
-        .filter(|i| i.kind == ResiliencyIssueKind::RecoveryTimerViolation)
-        .collect();
+    let fast_violations = run_slo("r-fast", true);
     assert!(
         fast_violations.is_empty(),
         "BFD-enabled router should satisfy SLO: {fast_violations:?}"
@@ -461,16 +435,11 @@ fn post_failover_capacity_violation_detects_10g_to_100m_backup_failover() {
         add_v4(&mut r2.neutral, n, c);
     }
 
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", r1)
-        .with_device("r2", r2)
-        .with_host(host_v4("host-a", "eth0", "192.0.2.10/24", "192.0.2.1"))
-        .with_host(host_v4(
-            "host-b",
-            "eth0",
-            "198.51.100.10/24",
-            "198.51.100.1",
-        ));
+    let snap = with_ab_hosts(
+        NetworkSnapshot::new()
+            .with_device("r1", r1)
+            .with_device("r2", r2),
+    );
     let dp = Dataplane::from_snapshot(&snap);
 
     let flow = tcp_flow(
@@ -499,91 +468,96 @@ fn post_failover_capacity_violation_detects_10g_to_100m_backup_failover() {
 
 #[test]
 fn control_plane_security_audits_unhardened_and_passes_hardened_ebgp() {
-    let r1_weak = parse_device(
-        Platform::CiscoIos,
-        "\
-hostname r1
-interface GigabitEthernet0/1
- ip address 192.0.2.1 255.255.255.252
-router bgp 65001
- neighbor 192.0.2.2 remote-as 65002
-",
-    );
-    let r2_weak = parse_device(
-        Platform::CiscoIos,
-        "\
-hostname r2
-interface GigabitEthernet0/1
- ip address 192.0.2.2 255.255.255.252
-router bgp 65002
- neighbor 192.0.2.1 remote-as 65001
- neighbor 192.0.2.1 password $HC_HMAC$0123456789abcdef
-",
-    );
+    let mk_r = |h: &str,
+                ip: &str,
+                asn: u32,
+                peer: &str,
+                peer_as: u32,
+                extra_top: &str,
+                extra_bgp: &str,
+                copp: bool| {
+        let cp = if copp {
+            "control-plane\n service-policy input COPP_POLICY\n"
+        } else {
+            ""
+        };
+        ios(&format!(
+            "hostname {h}\n{extra_top}interface GigabitEthernet0/1\n ip address {ip} 255.255.255.252\nrouter bgp {asn}\n neighbor {peer} remote-as {peer_as}\n{extra_bgp}{cp}"
+        ))
+    };
+    let pwd = "$HC_HMAC$0123456789abcdef";
     let snap_weak = NetworkSnapshot::new()
-        .with_device("r1", r1_weak)
-        .with_device("r2", r2_weak);
+        .with_device(
+            "r1",
+            mk_r("r1", "192.0.2.1", 65001, "192.0.2.2", 65002, "", "", false),
+        )
+        .with_device(
+            "r2",
+            mk_r(
+                "r2",
+                "192.0.2.2",
+                65002,
+                "192.0.2.1",
+                65001,
+                "",
+                &format!(" neighbor 192.0.2.1 password {pwd}\n"),
+                false,
+            ),
+        );
     let q = ControlPlaneSecurityQuestion::new();
     let weak_findings = q.execute(&snap_weak);
-    let weak_kinds: BTreeSet<ControlPlaneSecurityKind> =
-        weak_findings.iter().map(|f| f.kind).collect();
-    assert!(weak_kinds.contains(&ControlPlaneSecurityKind::MissingBgpMaxPrefix));
-    assert!(weak_kinds.contains(&ControlPlaneSecurityKind::MissingBgpAuth));
-    assert!(weak_kinds.contains(&ControlPlaneSecurityKind::MismatchedBgpAuth));
-    assert!(weak_kinds.contains(&ControlPlaneSecurityKind::MissingEbgpImportPolicy));
-    assert!(weak_kinds.contains(&ControlPlaneSecurityKind::MissingEbgpExportPolicy));
-    assert!(weak_kinds.contains(&ControlPlaneSecurityKind::MissingControlPlanePolicy));
-
+    let weak_kinds: BTreeSet<_> = weak_findings.iter().map(|f| f.kind).collect();
+    for k in [
+        ControlPlaneSecurityKind::MissingBgpMaxPrefix,
+        ControlPlaneSecurityKind::MissingBgpAuth,
+        ControlPlaneSecurityKind::MismatchedBgpAuth,
+        ControlPlaneSecurityKind::MissingEbgpImportPolicy,
+        ControlPlaneSecurityKind::MissingEbgpExportPolicy,
+        ControlPlaneSecurityKind::MissingControlPlanePolicy,
+    ] {
+        assert!(weak_kinds.contains(&k));
+    }
     let table = q.execute_table(&snap_weak);
     assert_eq!(table.question(), "control_plane_security");
     assert_eq!(table.len(), weak_findings.len());
 
     // Hardened configs on both sides -> zero findings!
-    let r1_hardened = parse_device(
-        Platform::CiscoIos,
-        "\
-hostname r1
-interface Loopback0
- ip address 10.255.0.1 255.255.255.255
- ip access-group PROTECT_RE in
-interface GigabitEthernet0/1
- ip address 192.0.2.1 255.255.255.252
-ip access-list extended PROTECT_RE
- permit tcp any any eq 179
- deny ip any any
-route-map EBGP_IN permit 10
-route-map EBGP_OUT permit 10
-router bgp 65001
- neighbor 192.0.2.2 remote-as 65002
- neighbor 192.0.2.2 password $HC_HMAC$0123456789abcdef
- neighbor 192.0.2.2 maximum-prefix 1000
- neighbor 192.0.2.2 route-map EBGP_IN in
- neighbor 192.0.2.2 route-map EBGP_OUT out
-control-plane
- service-policy input COPP_POLICY
-",
-    );
-    let r2_hardened = parse_device(
-        Platform::CiscoIos,
-        "\
-hostname r2
-interface GigabitEthernet0/1
- ip address 192.0.2.2 255.255.255.252
-route-map EBGP_IN permit 10
-route-map EBGP_OUT permit 10
-router bgp 65002
- neighbor 192.0.2.1 remote-as 65001
- neighbor 192.0.2.1 password $HC_HMAC$0123456789abcdef
- neighbor 192.0.2.1 maximum-prefix 1000
- neighbor 192.0.2.1 route-map EBGP_IN in
- neighbor 192.0.2.1 route-map EBGP_OUT out
-control-plane
- service-policy input COPP_POLICY
-",
+    let hard_bgp = |peer: &str| {
+        format!(
+            " neighbor {peer} password {pwd}\n neighbor {peer} maximum-prefix 1000\n neighbor {peer} route-map EBGP_IN in\n neighbor {peer} route-map EBGP_OUT out\n"
+        )
+    };
+    let rm = "route-map EBGP_IN permit 10\nroute-map EBGP_OUT permit 10\n";
+    let r1_top = format!(
+        "interface Loopback0\n ip address 10.255.0.1 255.255.255.255\n ip access-group PROTECT_RE in\nip access-list extended PROTECT_RE\n permit tcp any any eq 179\n deny ip any any\n{rm}"
     );
     let snap_hardened = NetworkSnapshot::new()
-        .with_device("r1", r1_hardened)
-        .with_device("r2", r2_hardened);
+        .with_device(
+            "r1",
+            mk_r(
+                "r1",
+                "192.0.2.1",
+                65001,
+                "192.0.2.2",
+                65002,
+                &r1_top,
+                &hard_bgp("192.0.2.2"),
+                true,
+            ),
+        )
+        .with_device(
+            "r2",
+            mk_r(
+                "r2",
+                "192.0.2.2",
+                65002,
+                "192.0.2.1",
+                65001,
+                rm,
+                &hard_bgp("192.0.2.1"),
+                true,
+            ),
+        );
     let hardened_findings = q.execute(&snap_hardened);
     assert!(
         hardened_findings.is_empty(),
@@ -593,130 +567,57 @@ control-plane
 
 #[test]
 fn route_leak_simulation_propagates_across_as_when_unfiltered_and_is_contained_when_filtered() {
-    let core_raw = "\
-hostname core
-interface Ethernet1
- no switchport
- ip address 192.0.2.2/30
-router bgp 65001
- router-id 10.255.0.2
- neighbor 192.0.2.1 remote-as 65001
-";
-    let edge_open_raw = "\
-hostname edge
-interface Ethernet1
- no switchport
- ip address 192.0.2.1/30
-interface Ethernet2
- no switchport
- ip address 198.51.100.1/30
-router bgp 65001
- router-id 10.255.0.1
- neighbor 192.0.2.2 remote-as 65001
- neighbor 192.0.2.2 next-hop-self
- neighbor 198.51.100.2 remote-as 65500
-";
-    let snap_open = NetworkSnapshot::new()
-        .with_device("edge", parse_device(Platform::AristaEos, edge_open_raw))
-        .with_device("core", parse_device(Platform::AristaEos, core_raw));
-    let dp_open = Dataplane::from_snapshot(&snap_open);
+    let core_raw = "hostname core\ninterface Ethernet1\n no switchport\n ip address 192.0.2.2/30\nrouter bgp 65001\n router-id 10.255.0.2\n neighbor 192.0.2.1 remote-as 65001\n";
+    let dp_with_edge = |extra_top: &str, extra_bgp: &str| {
+        let edge_raw = format!(
+            "hostname edge\ninterface Ethernet1\n no switchport\n ip address 192.0.2.1/30\ninterface Ethernet2\n no switchport\n ip address 198.51.100.1/30\n{extra_top}router bgp 65001\n router-id 10.255.0.1\n neighbor 192.0.2.2 remote-as 65001\n neighbor 198.51.100.2 remote-as 65500\n{extra_bgp}"
+        );
+        let snap = NetworkSnapshot::new()
+            .with_device("edge", eos(&edge_raw))
+            .with_device("core", eos(core_raw));
+        Dataplane::from_snapshot(&snap)
+    };
+    let peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+    let sim =
+        |sc: RouteLeakScenario| RouteLeakSimulationQuestion::new("edge", sc).with_peer_ip(peer);
 
     // 1. Unfiltered RFC 1918 leak propagates from edge to core!
-    let sim_rfc1918 =
-        RouteLeakSimulationQuestion::new("edge", RouteLeakScenario::rfc1918_default())
-            .with_peer_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)));
+    let dp_open = dp_with_edge("", " neighbor 192.0.2.2 next-hop-self\n");
+    let sim_rfc1918 = sim(RouteLeakScenario::rfc1918_default());
     let radius_open = sim_rfc1918.execute(&dp_open);
     assert!(!radius_open.contained);
-    assert_eq!(
-        radius_open.affected_devices,
-        vec!["core".to_string(), "edge".to_string()]
-    );
+    assert_eq!(radius_open.affected_devices, svec(&["core", "edge"]));
     let table_open = sim_rfc1918.execute_table(&dp_open);
     assert_eq!(table_open.question(), "route_leak_simulation");
     assert_eq!(table_open.len(), 2);
 
     // 2. Unfiltered more-specific /24 hijack also propagates!
-    let hijack_prefix = IpPrefix::V4(ipv4(203, 0, 113, 0, 24));
-    let sim_hijack = RouteLeakSimulationQuestion::new(
-        "edge",
-        RouteLeakScenario::MoreSpecificHijack {
-            prefix: hijack_prefix,
-        },
-    )
-    .with_peer_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)));
+    let sim_hijack = sim(RouteLeakScenario::MoreSpecificHijack {
+        prefix: IpPrefix::V4(ipv4(203, 0, 113, 0, 24)),
+    });
     let radius_hijack = sim_hijack.execute(&dp_open);
     assert!(!radius_hijack.contained);
     assert!(radius_hijack.affected_devices.contains(&"core".to_string()));
 
     // 3. Filtered edge blocks RFC 1918, default, and hijacked /24 on ingress -> contained!
-    let edge_filtered_raw = "\
-hostname edge
-interface Ethernet1
- no switchport
- ip address 192.0.2.1/30
-interface Ethernet2
- no switchport
- ip address 198.51.100.1/30
-ip prefix-list EDGE_GUARD seq 10 deny 0.0.0.0/0
-ip prefix-list EDGE_GUARD seq 20 deny 10.0.0.0/8 le 32
-ip prefix-list EDGE_GUARD seq 30 deny 203.0.113.0/24
-ip prefix-list EDGE_GUARD seq 40 permit 0.0.0.0/0 le 32
-route-map EBGP_IN permit 10
- match ip address prefix-list EDGE_GUARD
-router bgp 65001
- router-id 10.255.0.1
- neighbor 192.0.2.2 remote-as 65001
- neighbor 192.0.2.2 next-hop-self
- neighbor 198.51.100.2 remote-as 65500
- neighbor 198.51.100.2 route-map EBGP_IN in
-";
-    let snap_filtered = NetworkSnapshot::new()
-        .with_device("edge", parse_device(Platform::AristaEos, edge_filtered_raw))
-        .with_device("core", parse_device(Platform::AristaEos, core_raw));
-    let dp_filtered = Dataplane::from_snapshot(&snap_filtered);
-
-    let radius_rfc1918_ok = sim_rfc1918.execute(&dp_filtered);
-    assert!(radius_rfc1918_ok.contained);
-    assert!(radius_rfc1918_ok.affected_devices.is_empty());
-
-    let radius_hijack_ok = sim_hijack.execute(&dp_filtered);
-    assert!(radius_hijack_ok.contained);
-    assert!(radius_hijack_ok.affected_devices.is_empty());
-
-    let sim_default = RouteLeakSimulationQuestion::new("edge", RouteLeakScenario::DefaultRouteLeak)
-        .with_peer_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)));
-    let radius_default_ok = sim_default.execute(&dp_filtered);
-    assert!(radius_default_ok.contained);
-    assert!(radius_default_ok.affected_devices.is_empty());
+    let dp_filtered = dp_with_edge(
+        "ip prefix-list EDGE_GUARD seq 10 deny 0.0.0.0/0\nip prefix-list EDGE_GUARD seq 20 deny 10.0.0.0/8 le 32\nip prefix-list EDGE_GUARD seq 30 deny 203.0.113.0/24\nip prefix-list EDGE_GUARD seq 40 permit 0.0.0.0/0 le 32\nroute-map EBGP_IN permit 10\n match ip address prefix-list EDGE_GUARD\n",
+        " neighbor 192.0.2.2 next-hop-self\n neighbor 198.51.100.2 route-map EBGP_IN in\n",
+    );
+    let sim_default = sim(RouteLeakScenario::DefaultRouteLeak);
+    for q in [&sim_rfc1918, &sim_hijack, &sim_default] {
+        let r = q.execute(&dp_filtered);
+        assert!(r.contained && r.affected_devices.is_empty());
+    }
 
     // 4. Quarantine boundary: edge accepts route locally, blocks export to core -> contained in {"edge"}!
-    let edge_quarantine_raw = "\
-hostname edge
-interface Ethernet1
- no switchport
- ip address 192.0.2.1/30
-interface Ethernet2
- no switchport
- ip address 198.51.100.1/30
-route-map DENY_ALL deny 10
-router bgp 65001
- router-id 10.255.0.1
- neighbor 192.0.2.2 remote-as 65001
- neighbor 192.0.2.2 route-map DENY_ALL out
- neighbor 198.51.100.2 remote-as 65500
-";
-    let snap_quarantine = NetworkSnapshot::new()
-        .with_device(
-            "edge",
-            parse_device(Platform::AristaEos, edge_quarantine_raw),
-        )
-        .with_device("core", parse_device(Platform::AristaEos, core_raw));
-    let dp_quarantine = Dataplane::from_snapshot(&snap_quarantine);
-    let sim_quarantine =
-        RouteLeakSimulationQuestion::new("edge", RouteLeakScenario::DefaultRouteLeak)
-            .with_peer_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)))
-            .with_quarantine_nodes(["edge".to_string()].into_iter().collect());
-    let radius_quarantine = sim_quarantine.execute(&dp_quarantine);
+    let dp_quarantine = dp_with_edge(
+        "route-map DENY_ALL deny 10\n",
+        " neighbor 192.0.2.2 route-map DENY_ALL out\n",
+    );
+    let radius_quarantine = sim_default
+        .with_quarantine_nodes(svec(&["edge"]).into_iter().collect())
+        .execute(&dp_quarantine);
     assert!(radius_quarantine.contained);
-    assert_eq!(radius_quarantine.affected_devices, vec!["edge".to_string()]);
+    assert_eq!(radius_quarantine.affected_devices, svec(&["edge"]));
 }

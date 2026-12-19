@@ -17,15 +17,14 @@ use std::net::IpAddr;
 
 use crate::common::{
     assert_bidir_accepted, assert_flow_cases, aws_dataplane, icmp_echo, ip_proto_flow, ip4,
-    tcp_syn, tcp_with_flags, udp_flow,
+    sym_tcp_reachability, tcp_syn, tcp_with_flags, udp_flow,
 };
 use hier_config_cloud::{
     load_aws_json_into_snapshot, lower_aws_into_snapshot, parse_aws_snapshot_json,
 };
 use hier_config_dataplane::{
-    BddArena, Dataplane, FibAction, Flow, FlowDisposition, HeaderSpace, Ipv4Prefix as HsIpv4Prefix,
-    PortRange as HsPortRange, StartLocation, SymbolicReachabilityEngine, TcpFlags, TcpFlagsMatch,
-    TraceHopStep, TracerouteEngine,
+    BddArena, Dataplane, FibAction, Flow, FlowDisposition, StartLocation, TcpFlags, TraceHopStep,
+    TracerouteEngine,
 };
 use hier_config_ir::{DEFAULT_VRF, NatDirection, SnatMode};
 use hier_config_topology::NetworkSnapshot;
@@ -43,22 +42,8 @@ fn lv30_aws_nat_gateway_stateful_outbound_snat_and_return_reachability() {
         "InternetGateways": [{ "InternetGatewayId": "igw-prod", "VpcIds": ["vpc-prod"] }],
         "NatGateways": [{ "NatGatewayId": "nat-prod", "SubnetId": "sub-public", "PublicIp": "198.51.100.10", "PrivateIp": "10.0.1.5" }],
         "RouteTables": [
-            {
-                "RouteTableId": "rtb-public", "VpcId": "vpc-prod", "SubnetIds": ["sub-public"],
-                "Routes": [
-                    { "DestinationCidrBlock": "10.0.0.0/16",   "GatewayId": "local" },
-                    { "DestinationCidrBlock": "100.64.0.0/16", "GatewayId": "local" },
-                    { "DestinationCidrBlock": "0.0.0.0/0",     "GatewayId": "igw-prod" }
-                ]
-            },
-            {
-                "RouteTableId": "rtb-private", "VpcId": "vpc-prod", "SubnetIds": ["sub-priv-1", "sub-priv-2"],
-                "Routes": [
-                    { "DestinationCidrBlock": "10.0.0.0/16",   "GatewayId": "local" },
-                    { "DestinationCidrBlock": "100.64.0.0/16", "GatewayId": "local" },
-                    { "DestinationCidrBlock": "0.0.0.0/0",     "NatGatewayId": "nat-prod" }
-                ]
-            }
+            { "RouteTableId": "rtb-public", "VpcId": "vpc-prod", "SubnetIds": ["sub-public"], "Routes": [{ "DestinationCidrBlock": "10.0.0.0/16", "GatewayId": "local" }, { "DestinationCidrBlock": "100.64.0.0/16", "GatewayId": "local" }, { "DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-prod" }] },
+            { "RouteTableId": "rtb-private", "VpcId": "vpc-prod", "SubnetIds": ["sub-priv-1", "sub-priv-2"], "Routes": [{ "DestinationCidrBlock": "10.0.0.0/16", "GatewayId": "local" }, { "DestinationCidrBlock": "100.64.0.0/16", "GatewayId": "local" }, { "DestinationCidrBlock": "0.0.0.0/0", "NatGatewayId": "nat-prod" }] }
         ],
         "Instances": [
             { "InstanceId": "i-pub",    "SubnetId": "sub-public", "PrivateIp": "10.0.1.10" },
@@ -152,33 +137,20 @@ fn lv30_aws_nat_gateway_stateful_outbound_snat_and_return_reachability() {
 
     // 5. Symbolic reachability confirms outbound ExitsNetwork via nat-prod.
     let mut arena = BddArena::new();
-    let sym = SymbolicReachabilityEngine::new(&dp);
-    let dst_bdd = HeaderSpace::encode_dst_ipv4_prefix(
+    let disps = sym_tcp_reachability(
+        &dp,
         &mut arena,
-        HsIpv4Prefix::new(ip4(8, 8, 8, 8), 32).expect("prefix"),
-    )
-    .expect("bdd");
-    let syn_bdd = HeaderSpace::encode_tcp_flags(
-        &mut arena,
-        TcpFlagsMatch::new(TcpFlags::SYN | TcpFlags::ACK, TcpFlags::SYN),
-    )
-    .expect("bdd");
-    let proto_bdd = HeaderSpace::encode_ip_protocol(&mut arena, 6).expect("bdd");
-    let query = arena.and(dst_bdd, proto_bdd).expect("and");
-    let query = arena.and(query, syn_bdd).expect("and");
-    let res = sym
-        .reachability(
-            &mut arena,
-            &StartLocation::node_vrf("i-priv-1", DEFAULT_VRF),
-            query,
-        )
-        .expect("symbolic reachability");
+        "i-priv-1",
+        None,
+        ip4(8, 8, 8, 8),
+        None,
+        true,
+    );
     assert!(
-        res.dispositions()
+        disps
             .get(&FlowDisposition::ExitsNetwork)
             .is_some_and(|b| !b.is_false()),
-        "symbolic outbound SYN from i-priv-1 must reach ExitsNetwork: {:?}",
-        res.dispositions()
+        "symbolic outbound SYN from i-priv-1 must reach ExitsNetwork: {disps:?}"
     );
 }
 
@@ -336,39 +308,42 @@ fn lv35_aws_nlb_client_ip_preservation_and_self_hairpin_blocking() {
             .any(|s| matches!(s, TraceHopStep::LoadBalanced { snat_ip: None, .. }))
     }));
 
+    let (c_blk, t1, vip0, vip2, vip3) = (
+        ip4(10, 10, 3, 50),
+        ip4(10, 10, 2, 10),
+        ip4(10, 10, 2, 100),
+        ip4(10, 10, 2, 102),
+        ip4(10, 10, 2, 103),
+    );
     assert_flow_cases(
         &engine,
         &[
             (
                 "i-client-blocked",
-                tcp_syn(ip4(10, 10, 3, 50), ip4(10, 10, 2, 100), 54_001, 80),
+                tcp_syn(c_blk, vip0, 54_001, 80),
                 FlowDisposition::DeniedIn,
-                "NLB unauthorized client",
             ),
             (
                 "i-client-blocked",
-                tcp_syn(ip4(10, 10, 3, 50), ip4(10, 10, 2, 102), 54_001, 80),
+                tcp_syn(c_blk, vip2, 54_001, 80),
                 FlowDisposition::Accepted,
-                "ALB automap SNAT",
             ),
             (
                 "i-target-1",
-                tcp_syn(ip4(10, 10, 2, 10), ip4(10, 10, 2, 100), 54_002, 80),
+                tcp_syn(t1, vip0, 54_002, 80),
                 FlowDisposition::DeniedIn,
-                "NLB self-hairpin",
             ),
             (
                 "i-target-1",
-                tcp_syn(ip4(10, 10, 2, 10), ip4(10, 10, 2, 103), 54_004, 80),
+                tcp_syn(t1, vip3, 54_004, 80),
                 FlowDisposition::Accepted,
-                "NLB snat hairpin",
             ),
         ],
     );
 
     let multi_hairpin = engine.trace(
         &StartLocation::node_vrf("i-target-1", DEFAULT_VRF),
-        tcp_syn(ip4(10, 10, 2, 10), ip4(10, 10, 2, 101), 54_003, 80),
+        tcp_syn(t1, ip4(10, 10, 2, 101), 54_003, 80),
     );
     assert_eq!(multi_hairpin.len(), 1);
     assert_eq!(multi_hairpin[0].disposition, FlowDisposition::Accepted);
@@ -379,39 +354,22 @@ fn lv35_aws_nlb_client_ip_preservation_and_self_hairpin_blocking() {
 
     // Symbolic BDD reachability parity for NLB self-hairpin blocking.
     let mut arena = BddArena::new();
-    let sym = SymbolicReachabilityEngine::new(&dp);
-    let self_src = HeaderSpace::encode_src_ipv4_prefix(
+    let disps = sym_tcp_reachability(
+        &dp,
         &mut arena,
-        HsIpv4Prefix::new(ip4(10, 10, 2, 10), 32).expect("prefix"),
-    )
-    .expect("bdd");
-    let vip_dst = HeaderSpace::encode_dst_ipv4_prefix(
-        &mut arena,
-        HsIpv4Prefix::new(ip4(10, 10, 2, 100), 32).expect("prefix"),
-    )
-    .expect("bdd");
-    let proto_tcp = HeaderSpace::encode_ip_protocol(&mut arena, 6).expect("bdd");
-    let port_80 =
-        HeaderSpace::encode_dst_port_range(&mut arena, HsPortRange::single(80)).expect("bdd");
-    let q = arena.and(self_src, vip_dst).expect("and");
-    let q = arena.and(q, proto_tcp).expect("and");
-    let q = arena.and(q, port_80).expect("and");
-    let sym_res = sym
-        .reachability(
-            &mut arena,
-            &StartLocation::node_vrf("i-target-1", DEFAULT_VRF),
-            q,
-        )
-        .expect("symbolic NLB reachability");
+        "i-target-1",
+        Some(t1),
+        vip0,
+        Some(80),
+        false,
+    );
     assert!(
-        sym_res
-            .dispositions()
+        disps
             .get(&FlowDisposition::Accepted)
             .is_none_or(|b| b.is_false())
     );
     assert!(
-        sym_res
-            .dispositions()
+        disps
             .get(&FlowDisposition::DeniedIn)
             .is_some_and(|b| !b.is_false())
     );
@@ -479,7 +437,6 @@ fn lv33_aws_s3_endpoint_allows_only_http_https_and_icmp() {
             "i-app",
             tcp_syn(ip4(10, 20, 1, 10), ip4(10, 20, 1, 61), 55_020, 8080),
             FlowDisposition::Accepted,
-            "SQS unrestricted",
         )],
     );
 }
@@ -490,108 +447,43 @@ fn lv32_aws_vpn_gateway_endpoint_ip_tcp_filtering_and_transit() {
     let aws_json = r#"{
         "Vpcs": [{ "VpcId": "vpc-vpn", "CidrBlock": "10.30.0.0/16" }],
         "Subnets": [{ "SubnetId": "sub-app", "VpcId": "vpc-vpn", "CidrBlock": "10.30.1.0/24" }],
-        "VpnGateways": [{
-            "VpnGatewayId": "vgw-sec", "AmazonSideAsn": 64512, "AttachedVpcIds": ["vpc-vpn"],
-            "BgpPeers": [{ "LocalIp": "169.254.44.1", "PeerIp": "169.254.44.2", "PeerAsn": 65001, "PrefixLen": 30, "RemoteDevice": "cgw-1", "RemoteInterface": "GigabitEthernet0/0" }]
-        }],
-        "RouteTables": [{
-            "RouteTableId": "rt-vpn", "VpcId": "vpc-vpn", "SubnetIds": ["sub-app"],
-            "Routes": [
-                { "DestinationCidrBlock": "10.30.0.0/16",    "GatewayId": "local" },
-                { "DestinationCidrBlock": "169.254.44.0/30", "GatewayId": "vgw-sec" }
-            ]
-        }],
+        "VpnGateways": [{ "VpnGatewayId": "vgw-sec", "AmazonSideAsn": 64512, "AttachedVpcIds": ["vpc-vpn"], "BgpPeers": [{ "LocalIp": "169.254.44.1", "PeerIp": "169.254.44.2", "PeerAsn": 65001, "PrefixLen": 30, "RemoteDevice": "cgw-1", "RemoteInterface": "GigabitEthernet0/0" }] }],
+        "RouteTables": [{ "RouteTableId": "rt-vpn", "VpcId": "vpc-vpn", "SubnetIds": ["sub-app"], "Routes": [{ "DestinationCidrBlock": "10.30.0.0/16", "GatewayId": "local" }, { "DestinationCidrBlock": "169.254.44.0/30", "GatewayId": "vgw-sec" }] }],
         "Instances": [{ "InstanceId": "i-app", "SubnetId": "sub-app", "PrivateIp": "10.30.1.10" }]
     }"#;
 
     let mut snap = crate::common::onprem_bgp_host_snapshot(
-        "cgw-1",
-        65_001,
+        ("cgw-1", 65_001),
         "169.254.44.2/30",
-        ip4(169, 254, 44, 2),
-        ip4(169, 254, 44, 1),
-        64_512,
+        ("169.254.44.1", 64_512),
         "172.16.10.1/24",
-        "172.16.10.0/24",
-        "onprem-host",
-        "172.16.10.10/24",
-        ip4(172, 16, 10, 1),
+        ("onprem-host", "172.16.10.10/24"),
     );
     load_aws_json_into_snapshot(&mut snap, aws_json).expect("load aws");
 
     let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
-    let (vgw_ip, cgw_ip) = (ip4(169, 254, 44, 1), ip4(169, 254, 44, 2));
-
+    let (vgw, cgw, app, onprem) = (
+        ip4(169, 254, 44, 1),
+        ip4(169, 254, 44, 2),
+        ip4(10, 30, 1, 10),
+        ip4(172, 16, 10, 10),
+    );
+    let (acc, din) = (FlowDisposition::Accepted, FlowDisposition::DeniedIn);
     assert_flow_cases(
         &engine,
         &[
-            (
-                "cgw-1",
-                tcp_syn(cgw_ip, vgw_ip, 56_000, 179),
-                FlowDisposition::Accepted,
-                "BGP from peer",
-            ),
-            (
-                "cgw-1",
-                icmp_echo(cgw_ip, vgw_ip),
-                FlowDisposition::Accepted,
-                "ICMP",
-            ),
-            (
-                "cgw-1",
-                udp_flow(cgw_ip, vgw_ip, 500, 500),
-                FlowDisposition::Accepted,
-                "UDP 500",
-            ),
-            (
-                "cgw-1",
-                udp_flow(cgw_ip, vgw_ip, 4500, 4500),
-                FlowDisposition::Accepted,
-                "UDP 4500",
-            ),
-            (
-                "cgw-1",
-                ip_proto_flow(cgw_ip, vgw_ip, 50),
-                FlowDisposition::Accepted,
-                "ESP 50",
-            ),
-            (
-                "cgw-1",
-                tcp_syn(cgw_ip, vgw_ip, 56_001, 22),
-                FlowDisposition::DeniedIn,
-                "SSH denied",
-            ),
-            (
-                "cgw-1",
-                tcp_syn(cgw_ip, vgw_ip, 56_002, 443),
-                FlowDisposition::DeniedIn,
-                "HTTPS denied",
-            ),
-            (
-                "cgw-1",
-                udp_flow(cgw_ip, vgw_ip, 56_003, 9999),
-                FlowDisposition::DeniedIn,
-                "UDP 9999 denied",
-            ),
-            (
-                "i-app",
-                tcp_syn(ip4(10, 30, 1, 10), vgw_ip, 56_004, 179),
-                FlowDisposition::DeniedIn,
-                "spoofed BGP denied",
-            ),
-            (
-                "i-app",
-                tcp_syn(ip4(10, 30, 1, 10), ip4(172, 16, 10, 10), 56_010, 5432),
-                FlowDisposition::Accepted,
-                "VPC -> onprem transit",
-            ),
-            (
-                "onprem-host",
-                tcp_syn(ip4(172, 16, 10, 10), ip4(10, 30, 1, 10), 56_011, 22),
-                FlowDisposition::Accepted,
-                "onprem -> VPC transit",
-            ),
+            ("cgw-1", tcp_syn(cgw, vgw, 56_000, 179), acc),
+            ("cgw-1", icmp_echo(cgw, vgw), acc),
+            ("cgw-1", udp_flow(cgw, vgw, 500, 500), acc),
+            ("cgw-1", udp_flow(cgw, vgw, 4500, 4500), acc),
+            ("cgw-1", ip_proto_flow(cgw, vgw, 50), acc),
+            ("cgw-1", tcp_syn(cgw, vgw, 56_001, 22), din),
+            ("cgw-1", tcp_syn(cgw, vgw, 56_002, 443), din),
+            ("cgw-1", udp_flow(cgw, vgw, 56_003, 9999), din),
+            ("i-app", tcp_syn(app, vgw, 56_004, 179), din),
+            ("i-app", tcp_syn(app, onprem, 56_010, 5432), acc),
+            ("onprem-host", tcp_syn(onprem, app, 56_011, 22), acc),
         ],
     );
 }
@@ -661,38 +553,40 @@ fn lv31_aws_multi_eni_instance_per_interface_security_group_enforcement() {
         "8443 to eth1",
     );
 
+    let (e0, e1, db, adm, lck) = (
+        ip4(10, 40, 1, 10),
+        ip4(10, 40, 2, 10),
+        ip4(10, 40, 3, 10),
+        ip4(10, 40, 99, 10),
+        ip4(10, 40, 3, 20),
+    );
     assert_flow_cases(
         &engine,
         &[
             (
                 "i-dual",
-                tcp_syn(ip4(10, 40, 1, 10), ip4(10, 40, 3, 10), 57_001, 5432),
+                tcp_syn(e0, db, 57_001, 5432),
                 FlowDisposition::DeniedOut,
-                "eth0 denies 5432",
             ),
             (
                 "i-dual",
-                tcp_syn(ip4(10, 40, 2, 10), ip4(10, 40, 3, 10), 57_003, 443),
+                tcp_syn(e1, db, 57_003, 443),
                 FlowDisposition::DeniedOut,
-                "eth1 denies 443",
             ),
             (
                 "i-admin",
-                tcp_syn(ip4(10, 40, 99, 10), ip4(10, 40, 2, 10), 57_011, 22),
+                tcp_syn(adm, e1, 57_011, 22),
                 FlowDisposition::DeniedIn,
-                "SSH to eth1 denied",
             ),
             (
                 "i-db",
-                tcp_syn(ip4(10, 40, 3, 10), ip4(10, 40, 1, 10), 57_013, 8443),
+                tcp_syn(db, e0, 57_013, 8443),
                 FlowDisposition::DeniedIn,
-                "8443 to eth0 denied",
             ),
             (
                 "i-locked",
-                tcp_syn(ip4(10, 40, 3, 20), ip4(10, 40, 1, 10), 57_020, 80),
+                tcp_syn(lck, e0, 57_020, 80),
                 FlowDisposition::DeniedOut,
-                "explicit empty egress",
             ),
         ],
     );
@@ -765,7 +659,6 @@ fn lv28_aws_multi_account_shared_vpc_merging_and_reachability() {
             "i-untrusted",
             tcp_syn(ip4(10, 80, 1, 99), ip4(100, 80, 1, 20), 58_001, 9000),
             FlowDisposition::DeniedIn,
-            "untrusted denied",
         )],
     );
     let participant_egress = assert_bidir_accepted(

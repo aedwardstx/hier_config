@@ -18,8 +18,8 @@ use hier_config_dataplane::{
 };
 use hier_config_ir::{
     AclAction, AclLine, BgpNeighbor, BgpOrigin, BgpProcess, DEFAULT_VRF, IpAccessList, IpProtocol,
-    NeutralConfig, NeutralDeviceConfig, NeutralVrf, OspfNetwork, OspfProcess, PrefixList,
-    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
+    NeutralVrf, OspfNetwork, OspfProcess, PrefixList, RoutePolicy, RoutePolicyAction,
+    RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
 };
 use hier_config_questions::{
     AnswerTable, AnswerValue, BgpRibQuestion, BgpSessionCompatibilityQuestion, BgpSessionStatus,
@@ -45,8 +45,9 @@ const EXPECTED_ROUTE_COLUMNS: &[&str] = &[
 ];
 
 use crate::common::{
-    add_v4, iface_v4 as make_iface, ip_pfx, ipv4_line, named_config, permit_pl as common_permit_pl,
-    row_list, row_str, row_u64, v4_str as v4,
+    add_v4, dp_from_models, iface_v4 as make_iface, ip_pfx, ipv4_line, named_config,
+    permit_pl as common_permit_pl, row_list, row_str, row_u64, snap_from_models, svec,
+    v4_str as v4,
 };
 
 fn ospf_proc(rid: Ipv4Addr, nets: &[&str]) -> OspfProcess {
@@ -108,30 +109,24 @@ fn permit_pl(name: &str, prefix: &str) -> PrefixList {
 #[allow(clippy::too_many_lines)]
 fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
     // --- r1 (AS 65001) ---
-    let mut r1 = NeutralConfig::new();
-    r1.system.hostname = Some("r1".to_string());
+    let mut r1 = named_config("r1");
     r1.vrfs.insert(
-        BLUE_VRF.to_string(),
+        BLUE_VRF.into(),
         NeutralVrf {
-            name: BLUE_VRF.to_string(),
+            name: BLUE_VRF.into(),
             ..NeutralVrf::default()
         },
     );
-    r1.interfaces.insert(
-        "Loopback0".to_string(),
-        make_iface("Loopback0", "192.0.2.1/32"),
-    );
-    r1.interfaces.insert(
-        "Ethernet1".to_string(),
-        make_iface("Ethernet1", "10.0.12.1/30"),
-    );
-    r1.interfaces.insert(
-        "Ethernet2".to_string(),
-        make_iface("Ethernet2", "10.0.13.1/30"),
-    );
+    for (n, cidr) in [
+        ("Loopback0", "192.0.2.1/32"),
+        ("Ethernet1", "10.0.12.1/30"),
+        ("Ethernet2", "10.0.13.1/30"),
+    ] {
+        add_v4(&mut r1, n, cidr);
+    }
     let mut r1_blue = make_iface("Ethernet3", "10.50.0.1/24");
-    r1_blue.l3_mut().vrf = Some(BLUE_VRF.to_string());
-    r1.interfaces.insert("Ethernet3".to_string(), r1_blue);
+    r1_blue.l3_mut().vrf = Some(BLUE_VRF.into());
+    r1.interfaces.insert("Ethernet3".into(), r1_blue);
 
     r1.routing.static_routes.push(make_static(
         DEFAULT_VRF,
@@ -304,11 +299,7 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
     add_bgp_peer(&mut bgp4, "10.0.34.1", 65_002, Some("TO_R3"));
     r4.routing.bgp_processes.push(bgp4);
 
-    NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2))
-        .with_device("r3", NeutralDeviceConfig::from_model(r3))
-        .with_device("r4", NeutralDeviceConfig::from_model(r4))
+    snap_from_models([("r1", r1), ("r2", r2), ("r3", r3), ("r4", r4)])
 }
 
 fn assert_canonically_sorted(table: &AnswerTable) {
@@ -379,70 +370,68 @@ fn routes_question_filters_sorting_all_11_columns_and_answer_table_accessors() {
     assert!(!r1_blue.is_empty());
     assert_canonically_sorted(&r1_blue);
 
-    // Verify all 11 columns on row 0 (connected 10.50.0.0/24).
-    let row0 = &r1_blue.rows()[0];
-    assert_eq!(row0.get("node"), Some(&AnswerValue::from("r1")));
-    assert_eq!(row0.get("vrf"), Some(&AnswerValue::from(BLUE_VRF)));
-    assert_eq!(
-        row0.get("network"),
-        Some(&AnswerValue::from("10.50.0.0/24"))
+    // Verify all 11 columns on row 0 (connected) and row 1 (static NextVrf, tag 42).
+    let (row0, row1) = (&r1_blue.rows()[0], &r1_blue.rows()[1]);
+    let check_row = |row: &hier_config_questions::AnswerRow, expected: &[(&str, AnswerValue)]| {
+        for (col, val) in expected {
+            assert_eq!(row.get(col), Some(val), "col {col}");
+        }
+    };
+    check_row(
+        row0,
+        &[
+            ("node", "r1".into()),
+            ("vrf", BLUE_VRF.into()),
+            ("network", "10.50.0.0/24".into()),
+            ("protocol", "connected".into()),
+            ("admin_distance", u64::from(CONNECTED_ADMIN_DISTANCE).into()),
+            ("metric", 0u64.into()),
+            ("next_hop_type", "connected".into()),
+            ("next_hop_ip", AnswerValue::Null),
+            ("next_hop_interface", "Ethernet3".into()),
+            ("next_vrf", AnswerValue::Null),
+            ("tag", AnswerValue::Null),
+        ],
     );
-    assert_eq!(row0.get("protocol"), Some(&AnswerValue::from("connected")));
-    assert_eq!(
-        row_u64(row0, "admin_distance"),
-        Some(u64::from(CONNECTED_ADMIN_DISTANCE))
+    check_row(
+        row1,
+        &[
+            ("node", "r1".into()),
+            ("vrf", BLUE_VRF.into()),
+            ("network", "203.0.113.0/24".into()),
+            ("protocol", "static".into()),
+            (
+                "admin_distance",
+                u64::from(DEFAULT_STATIC_ADMIN_DISTANCE).into(),
+            ),
+            ("metric", 0u64.into()),
+            ("next_hop_type", "next_vrf".into()),
+            ("next_hop_ip", AnswerValue::Null),
+            ("next_hop_interface", AnswerValue::Null),
+            ("next_vrf", DEFAULT_VRF.into()),
+            ("tag", 42u64.into()),
+        ],
     );
-    assert_eq!(row_u64(row0, "metric"), Some(0));
-    assert_eq!(
-        row0.get("next_hop_type"),
-        Some(&AnswerValue::from("connected"))
-    );
-    assert_eq!(row0.get("next_hop_ip"), Some(&AnswerValue::Null));
-    assert_eq!(
-        row0.get("next_hop_interface"),
-        Some(&AnswerValue::from("Ethernet3"))
-    );
-    assert_eq!(row0.get("next_vrf"), Some(&AnswerValue::Null));
-    assert_eq!(row0.get("tag"), Some(&AnswerValue::Null));
-
-    // Verify all 11 columns on row 1 (static NextVrf 203.0.113.0/24, tag 42).
-    let row1 = &r1_blue.rows()[1];
-    assert_eq!(row1.get("node"), Some(&AnswerValue::from("r1")));
-    assert_eq!(row1.get("vrf"), Some(&AnswerValue::from(BLUE_VRF)));
-    assert_eq!(
-        row1.get("network"),
-        Some(&AnswerValue::from("203.0.113.0/24"))
-    );
-    assert_eq!(row1.get("protocol"), Some(&AnswerValue::from("static")));
-    assert_eq!(
-        row_u64(row1, "admin_distance"),
-        Some(u64::from(DEFAULT_STATIC_ADMIN_DISTANCE))
-    );
-    assert_eq!(row_u64(row1, "metric"), Some(0));
-    assert_eq!(
-        row1.get("next_hop_type"),
-        Some(&AnswerValue::from("next_vrf"))
-    );
-    assert_eq!(row1.get("next_hop_ip"), Some(&AnswerValue::Null));
-    assert_eq!(row1.get("next_hop_interface"), Some(&AnswerValue::Null));
-    assert_eq!(row1.get("next_vrf"), Some(&AnswerValue::from(DEFAULT_VRF)));
-    assert_eq!(row_u64(row1, "tag"), Some(42));
 
     // 1c. Filter by `.with_prefix` + `.with_protocols`:
     // Null0 static route on r1 default VRF (198.51.100.0/25, tag 666).
     let null_route = RoutesQuestion::new()
-        .with_nodes(vec!["r1".to_string()])
-        .with_vrfs(vec![DEFAULT_VRF.to_string()])
+        .with_nodes(svec(&["r1"]))
+        .with_vrfs(svec(&[DEFAULT_VRF]))
         .with_prefix(ip_pfx("198.51.100.0/25"))
         .with_protocols(vec![RouteProtocol::Static])
         .execute(&dp);
     assert_eq!(null_route.len(), 1);
-    let nr = &null_route.rows()[0];
-    assert_eq!(nr.get("next_hop_type"), Some(&AnswerValue::from("discard")));
-    assert_eq!(nr.get("next_hop_ip"), Some(&AnswerValue::Null));
-    assert_eq!(nr.get("next_hop_interface"), Some(&AnswerValue::Null));
-    assert_eq!(nr.get("next_vrf"), Some(&AnswerValue::Null));
-    assert_eq!(row_u64(nr, "tag"), Some(666));
+    check_row(
+        &null_route.rows()[0],
+        &[
+            ("next_hop_type", "discard".into()),
+            ("next_hop_ip", AnswerValue::Null),
+            ("next_hop_interface", AnswerValue::Null),
+            ("next_vrf", AnswerValue::Null),
+            ("tag", 666u64.into()),
+        ],
+    );
 
     // eBGP ECMP routes on r1 default VRF for 203.0.113.0/24 -> exactly 2 rows (via r2 and r3).
     let ebgp_ecmp = RoutesQuestion::new()
@@ -644,19 +633,48 @@ fn lpm_bgp_rib_multipath_consistency_and_prefix_tracer_questions() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn bgp_session_compatibility_does_not_unpack_vrf_ribs() {
     // r1 (AS 65001) --[direct eBGP]-- r2 (AS 65002) --[OSPF + multihop iBGP]-- r3 (AS 65002)
     // Plus r1 <-> r3 multihop eBGP where r1 has only a Discard route to r3's Loopback0 (INCOMPATIBLE).
-    let mut r1 = NeutralConfig::new();
-    r1.system.hostname = Some("r1".to_string());
-    r1.interfaces.insert(
-        "Loopback0".to_string(),
-        make_iface("Loopback0", "192.0.2.1/32"),
-    );
-    r1.interfaces.insert(
-        "Ethernet1".to_string(),
-        make_iface("Ethernet1", "10.10.12.1/30"),
+    let mk_node = |name: &str,
+                   ifaces: &[(&str, &str)],
+                   ospf_nets: &[&str],
+                   asn: u32,
+                   rid: Ipv4Addr,
+                   peers: &[(&str, u32, Option<&str>, Option<u8>)]| {
+        let mut cfg = named_config(name);
+        for &(ifn, cidr) in ifaces {
+            add_v4(&mut cfg, ifn, cidr);
+        }
+        if !ospf_nets.is_empty() {
+            cfg.routing.ospf_processes.push(ospf_proc(rid, ospf_nets));
+        }
+        let mut bgp = BgpProcess::new(asn);
+        bgp.router_id = Some(rid);
+        for &(peer_ip, ras, src, mhop) in peers {
+            let mut n = BgpNeighbor::new(peer_ip.parse().expect("peer"));
+            n.remote_as = Some(ras);
+            n.update_source = src.map(str::to_string);
+            n.ebgp_multihop = mhop;
+            bgp.neighbors.insert(n.peer_ip, n);
+        }
+        cfg.routing.bgp_processes.push(bgp);
+        cfg
+    };
+
+    let mut r1 = mk_node(
+        "r1",
+        &[
+            ("Loopback0", "192.0.2.1/32"),
+            ("Ethernet1", "10.10.12.1/30"),
+        ],
+        &[],
+        65_001,
+        Ipv4Addr::new(192, 0, 2, 1),
+        &[
+            ("10.10.12.2", 65_002, None, None),
+            ("192.0.2.3", 65_002, Some("Loopback0"), Some(2)),
+        ],
     );
     r1.routing.static_routes.push(make_static(
         DEFAULT_VRF,
@@ -664,93 +682,37 @@ fn bgp_session_compatibility_does_not_unpack_vrf_ribs() {
         StaticRouteNextHop::Discard,
         None,
     ));
-    let mut bgp1 = BgpProcess::new(65_001);
-    bgp1.router_id = Some(Ipv4Addr::new(192, 0, 2, 1));
-    let mut n12 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 10, 12, 2)));
-    n12.remote_as = Some(65_002);
-    bgp1.neighbors.insert(n12.peer_ip, n12);
-    let mut n13 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3)));
-    n13.remote_as = Some(65_002);
-    n13.update_source = Some("Loopback0".to_string());
-    n13.ebgp_multihop = Some(2);
-    bgp1.neighbors.insert(n13.peer_ip, n13);
-    r1.routing.bgp_processes.push(bgp1);
+    let r2 = mk_node(
+        "r2",
+        &[
+            ("Loopback0", "192.0.2.2/32"),
+            ("Ethernet1", "10.10.12.2/30"),
+            ("Ethernet2", "10.10.23.1/30"),
+        ],
+        &["192.0.2.2/32", "10.10.23.0/30"],
+        65_002,
+        Ipv4Addr::new(192, 0, 2, 2),
+        &[
+            ("10.10.12.1", 65_001, None, None),
+            ("192.0.2.3", 65_002, Some("Loopback0"), None),
+        ],
+    );
+    let r3 = mk_node(
+        "r3",
+        &[
+            ("Loopback0", "192.0.2.3/32"),
+            ("Ethernet1", "10.10.23.2/30"),
+        ],
+        &["192.0.2.3/32", "10.10.23.0/30"],
+        65_002,
+        Ipv4Addr::new(192, 0, 2, 3),
+        &[
+            ("192.0.2.2", 65_002, Some("Loopback0"), None),
+            ("192.0.2.1", 65_001, Some("Loopback0"), Some(2)),
+        ],
+    );
 
-    let mut r2 = NeutralConfig::new();
-    r2.system.hostname = Some("r2".to_string());
-    r2.interfaces.insert(
-        "Loopback0".to_string(),
-        make_iface("Loopback0", "192.0.2.2/32"),
-    );
-    r2.interfaces.insert(
-        "Ethernet1".to_string(),
-        make_iface("Ethernet1", "10.10.12.2/30"),
-    );
-    r2.interfaces.insert(
-        "Ethernet2".to_string(),
-        make_iface("Ethernet2", "10.10.23.1/30"),
-    );
-    let mut ospf2 = OspfProcess::new("1");
-    ospf2.router_id = Some(Ipv4Addr::new(192, 0, 2, 2));
-    ospf2.networks.push(OspfNetwork {
-        prefix: v4("192.0.2.2/32"),
-        area: 0,
-    });
-    ospf2.networks.push(OspfNetwork {
-        prefix: v4("10.10.23.0/30"),
-        area: 0,
-    });
-    r2.routing.ospf_processes.push(ospf2);
-    let mut bgp2 = BgpProcess::new(65_002);
-    bgp2.router_id = Some(Ipv4Addr::new(192, 0, 2, 2));
-    let mut n21 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 10, 12, 1)));
-    n21.remote_as = Some(65_001);
-    bgp2.neighbors.insert(n21.peer_ip, n21);
-    let mut n23 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3)));
-    n23.remote_as = Some(65_002);
-    n23.update_source = Some("Loopback0".to_string());
-    bgp2.neighbors.insert(n23.peer_ip, n23);
-    r2.routing.bgp_processes.push(bgp2);
-
-    let mut r3 = NeutralConfig::new();
-    r3.system.hostname = Some("r3".to_string());
-    r3.interfaces.insert(
-        "Loopback0".to_string(),
-        make_iface("Loopback0", "192.0.2.3/32"),
-    );
-    r3.interfaces.insert(
-        "Ethernet1".to_string(),
-        make_iface("Ethernet1", "10.10.23.2/30"),
-    );
-    let mut ospf3 = OspfProcess::new("1");
-    ospf3.router_id = Some(Ipv4Addr::new(192, 0, 2, 3));
-    ospf3.networks.push(OspfNetwork {
-        prefix: v4("192.0.2.3/32"),
-        area: 0,
-    });
-    ospf3.networks.push(OspfNetwork {
-        prefix: v4("10.10.23.0/30"),
-        area: 0,
-    });
-    r3.routing.ospf_processes.push(ospf3);
-    let mut bgp3 = BgpProcess::new(65_002);
-    bgp3.router_id = Some(Ipv4Addr::new(192, 0, 2, 3));
-    let mut n32 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)));
-    n32.remote_as = Some(65_002);
-    n32.update_source = Some("Loopback0".to_string());
-    bgp3.neighbors.insert(n32.peer_ip, n32);
-    let mut n31 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
-    n31.remote_as = Some(65_001);
-    n31.update_source = Some("Loopback0".to_string());
-    n31.ebgp_multihop = Some(2);
-    bgp3.neighbors.insert(n31.peer_ip, n31);
-    r3.routing.bgp_processes.push(bgp3);
-
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2))
-        .with_device("r3", NeutralDeviceConfig::from_model(r3));
-    let dp = Dataplane::from_snapshot(&snap);
+    let (_, dp) = dp_from_models([("r1", r1), ("r2", r2), ("r3", r3)]);
     assert!(dp.report().converged);
     assert!(!dp.has_unpacked_ribs());
 
@@ -761,44 +723,27 @@ fn bgp_session_compatibility_does_not_unpack_vrf_ribs() {
     );
     assert_eq!(table.len(), 6);
 
-    let status_of = |node: &str, remote_ip: &str| -> Option<&str> {
+    let status_of = |node: &str, remote_ip: &str| {
         table
             .rows()
             .iter()
             .find(|r| {
                 row_str(r, "node") == Some(node) && row_str(r, "remote_ip") == Some(remote_ip)
             })
-            .and_then(|r| r.get("status"))
-            .and_then(AnswerValue::as_str)
+            .and_then(|r| row_str(r, "status"))
     };
-
-    // Direct eBGP: r1 <-> r2
-    assert_eq!(
-        status_of("r1", "10.10.12.2"),
-        Some(BgpSessionStatus::UniqueMatch.as_str())
+    let (ok, bad) = (
+        Some(BgpSessionStatus::UniqueMatch.as_str()),
+        Some(BgpSessionStatus::Incompatible.as_str()),
     );
-    assert_eq!(
-        status_of("r2", "10.10.12.1"),
-        Some(BgpSessionStatus::UniqueMatch.as_str())
-    );
-
-    // Multihop iBGP over OSPF: r2 <-> r3
-    assert_eq!(
-        status_of("r2", "192.0.2.3"),
-        Some(BgpSessionStatus::UniqueMatch.as_str())
-    );
-    assert_eq!(
-        status_of("r3", "192.0.2.2"),
-        Some(BgpSessionStatus::UniqueMatch.as_str())
-    );
-
-    // Multihop eBGP with Discard route: r1 <-> r3
-    assert_eq!(
-        status_of("r1", "192.0.2.3"),
-        Some(BgpSessionStatus::Incompatible.as_str())
-    );
-    assert_eq!(
-        status_of("r3", "192.0.2.1"),
-        Some(BgpSessionStatus::Incompatible.as_str())
-    );
+    for (node, peer, expected) in [
+        ("r1", "10.10.12.2", ok),
+        ("r2", "10.10.12.1", ok),
+        ("r2", "192.0.2.3", ok),
+        ("r3", "192.0.2.2", ok),
+        ("r1", "192.0.2.3", bad),
+        ("r3", "192.0.2.1", bad),
+    ] {
+        assert_eq!(status_of(node, peer), expected, "{node} -> {peer}");
+    }
 }

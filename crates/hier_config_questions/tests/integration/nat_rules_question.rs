@@ -13,7 +13,7 @@ use hier_config_ir::{
 use hier_config_questions::NatRulesQuestion;
 use hier_config_topology::NetworkSnapshot;
 
-use crate::common::{nat_rule, tcp_flow};
+use crate::common::{nat_rule, row_str, row_u64, tcp_flow};
 
 #[test]
 fn concrete_nat_supports_port_forwarding_nat66_and_nat64() {
@@ -81,10 +81,10 @@ fn concrete_nat_supports_port_forwarding_nat66_and_nat64() {
         .is_none()
     );
 
-    // 2. NAT66 prefix translation preserves interface-ID bits.
-    let v6_flow = Flow {
+    // 2. NAT66 prefix translation preserves interface-ID bits & 3. NAT64 extracts embedded IPv4
+    let v6_tcp = |dst: &str| Flow {
         src_ip: IpAddr::V6("2001:db8:1::1".parse::<Ipv6Addr>().expect("v6")),
-        dst_ip: IpAddr::V6("2001:db8:e000::abcd".parse::<Ipv6Addr>().expect("v6")),
+        dst_ip: IpAddr::V6(dst.parse::<Ipv6Addr>().expect("v6")),
         ip_protocol: 6,
         src_port: 55000,
         dst_port: 443,
@@ -92,30 +92,25 @@ fn concrete_nat_supports_port_forwarding_nat66_and_nat64() {
         icmp_code: 0,
         tcp_flags: TcpFlags::NONE,
     };
-    let nat66 = apply_concrete_nat(&cfg, DEFAULT_VRF, None, NatDirection::Destination, v6_flow)
-        .expect("nat66 match");
+    let nat66 = apply_concrete_nat(
+        &cfg,
+        DEFAULT_VRF,
+        None,
+        NatDirection::Destination,
+        v6_tcp("2001:db8:e000::abcd"),
+    )
+    .expect("nat66 match");
     assert_eq!(
         nat66.translated_ip,
         IpAddr::V6("fd00:10::abcd".parse::<Ipv6Addr>().expect("v6"))
     );
 
-    // 3. NAT64 extracts embedded IPv4 address from 64:ff9b::c633:640a (198.51.100.10).
-    let nat64_flow = Flow {
-        src_ip: IpAddr::V6("2001:db8:1::1".parse::<Ipv6Addr>().expect("v6")),
-        dst_ip: IpAddr::V6("64:ff9b::c633:640a".parse::<Ipv6Addr>().expect("v6")),
-        ip_protocol: 6,
-        src_port: 55000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
     let nat64 = apply_concrete_nat(
         &cfg,
         DEFAULT_VRF,
         None,
         NatDirection::Destination,
-        nat64_flow,
+        v6_tcp("64:ff9b::c633:640a"),
     )
     .expect("nat64 match");
     assert_eq!(
@@ -207,47 +202,27 @@ fn nat_rules_question_queries_all_dnats_and_deduplicates_virtual_servers() {
     // FortiOS WEB_VIP should appear once (from nat_rule, with ports 443 -> 8443)
     let web_vip_rows: Vec<_> = dnats
         .iter()
-        .filter(|r| r.get("name").and_then(|v| v.as_str()) == Some("WEB_VIP"))
+        .filter(|r| row_str(r, "name") == Some("WEB_VIP"))
         .collect();
     assert_eq!(web_vip_rows.len(), 1);
-    assert_eq!(
-        web_vip_rows[0].get("source").and_then(|v| v.as_str()),
-        Some("nat_rule")
-    );
-    assert_eq!(
-        web_vip_rows[0].get("match_port").and_then(|v| v.as_u64()),
-        Some(443)
-    );
-    assert_eq!(
-        web_vip_rows[0]
-            .get("translated_port")
-            .and_then(|v| v.as_u64()),
-        Some(8443)
-    );
+    assert_eq!(row_str(&web_vip_rows[0], "source"), Some("nat_rule"));
+    assert_eq!(row_u64(&web_vip_rows[0], "match_port"), Some(443));
+    assert_eq!(row_u64(&web_vip_rows[0], "translated_port"), Some(8443));
 
     // LB APP_VIP appears as source="virtual_server"
     let app_vip = dnats
         .iter()
-        .find(|r| r.get("name").and_then(|v| v.as_str()) == Some("APP_VIP"))
-        .expect("APP_VIP row");
-    assert_eq!(
-        app_vip.get("source").and_then(|v| v.as_str()),
-        Some("virtual_server")
-    );
-    assert_eq!(
-        app_vip.get("translated_port").and_then(|v| v.as_u64()),
-        Some(8443)
-    );
+        .find(|r| row_str(r, "name") == Some("APP_VIP"))
+        .expect("APP_VIP");
+    assert_eq!(row_str(&app_vip, "source"), Some("virtual_server"));
+    assert_eq!(row_u64(&app_vip, "translated_port"), Some(8443));
 
     // NAT64 row classified as address_family="nat64"
     let nat64 = dnats
         .iter()
-        .find(|r| r.get("name").and_then(|v| v.as_str()) == Some("nat64-gw"))
-        .expect("nat64-gw row");
-    assert_eq!(
-        nat64.get("address_family").and_then(|v| v.as_str()),
-        Some("nat64")
-    );
+        .find(|r| row_str(r, "name") == Some("nat64-gw"))
+        .expect("nat64-gw");
+    assert_eq!(row_str(&nat64, "address_family"), Some("nat64"));
 
     // Excluding virtual servers drops only APP_VIP (3 rows remain)
     let dnats_no_vs = NatRulesQuestion::new()

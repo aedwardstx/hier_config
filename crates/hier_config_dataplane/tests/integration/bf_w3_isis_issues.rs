@@ -12,177 +12,84 @@ use hier_config_ir::NeutralDeviceConfig;
 use hier_config_ir::isis::IsisMetricStyle;
 
 use crate::common::{
-    dataplane_from_configs, dataplane_from_devices, parse_device, render_platform, rib_has,
-    rib_has_vrf, rib_routes, rib_routes_vrf,
+    assert_rib_proto_metric, dataplane_from_configs, dataplane_from_devices, ios_isis,
+    parse_device, render_platform, rib_has, rib_has_vrf, rib_routes, rib_routes_vrf,
 };
 
 fn parse_ios(raw: &str) -> NeutralDeviceConfig {
     parse_device(Platform::CiscoIos, raw)
 }
 
-// ============================================================================
-// #1703 — L2-to-L1 route leaking with route-map filter
-// ============================================================================
+fn core(host: &str, area: u8, id: u8, lvl: &str, spec: &str, extra: &str) -> NeutralDeviceConfig {
+    let net = format!("49.000{area}.0000.0000.00{id:02}.00");
+    let ty = match lvl {
+        "1" => "level-1",
+        "2" => "level-2-only",
+        _ => "level-1-2",
+    };
+    parse_ios(&ios_isis(host, "CORE", &net, ty, spec, extra))
+}
 
 #[test]
 fn issue_1703_l2_to_l1_leaking_respects_route_map_filter() {
-    let r1 = "\
-hostname r1
-interface GigabitEthernet0/0
- ip address 10.0.12.1 255.255.255.252
- ip router isis CORE
- isis network point-to-point
- isis metric 10
-router isis CORE
- net 49.0001.0000.0000.0001.00
- is-type level-1
-";
-    let r2 = "\
-hostname r2
-ip prefix-list ALLOW_LEAK seq 10 permit 10.200.1.0/24
-route-map LEAK_L2_TO_L1 permit 10
- match ip address prefix-list ALLOW_LEAK
-interface GigabitEthernet0/0
- ip address 10.0.12.2 255.255.255.252
- ip router isis CORE
- isis network point-to-point
- isis metric 10
-interface GigabitEthernet0/1
- ip address 10.0.23.1 255.255.255.252
- ip router isis CORE
- isis network point-to-point
- isis metric 15
-router isis CORE
- net 49.0001.0000.0000.0002.00
- is-type level-1-2
- redistribute isis ip level-2 into level-1 route-map LEAK_L2_TO_L1
-";
-    let r3 = "\
-hostname r3
-interface Loopback1
- ip address 10.200.1.1 255.255.255.0
- ip router isis CORE
- isis passive
-interface Loopback2
- ip address 10.200.2.1 255.255.255.0
- ip router isis CORE
- isis passive
-interface GigabitEthernet0/0
- ip address 10.0.23.2 255.255.255.252
- ip router isis CORE
- isis network point-to-point
- isis metric 15
-router isis CORE
- net 49.0002.0000.0000.0003.00
- is-type level-2-only
-";
-
-    let dp = dataplane_from_configs(Platform::CiscoIos, [("r1", r1), ("r2", r2), ("r3", r3)]);
+    let r2_ex = " redistribute isis ip level-2 into level-1 route-map LEAK_L2_TO_L1\n\
+        ip prefix-list ALLOW_LEAK seq 10 permit 10.200.1.0/24\n\
+        route-map LEAK_L2_TO_L1 permit 10\n match ip address prefix-list ALLOW_LEAK\n";
+    let r2_ifs = "Gi0/0 10.0.12.2/30@10; Gi0/1 10.0.23.1/30@15";
+    let r3_ifs = "Lo1 10.200.1.1/24!; Lo2 10.200.2.1/24!; Gi0/0 10.0.23.2/30@15";
+    let dp = dataplane_from_devices([
+        ("r1", core("r1", 1, 1, "1", "Gi0/0 10.0.12.1/30@10", "")),
+        ("r2", core("r2", 1, 2, "12", r2_ifs, r2_ex)),
+        ("r3", core("r3", 2, 3, "2", r3_ifs, "")),
+    ]);
     assert!(dp.report().converged);
-
-    let routes = rib_routes(&dp, "r1", "10.200.1.0/24");
-    assert_eq!(routes.len(), 1);
-    assert_eq!(
-        (routes[0].protocol, routes[0].metric),
-        (RouteProtocol::IsisL1, 25)
-    );
+    assert_eq!(rib_routes(&dp, "r1", "10.200.1.0/24").len(), 1);
+    assert_rib_proto_metric(&dp, "r1", "10.200.1.0/24", RouteProtocol::IsisL1, 25);
     assert!(!rib_has(&dp, "r1", "10.200.2.0/24"));
 }
 
-// ============================================================================
-// #1703 — L2-to-L1 RFC 5302 UP/DOWN bit loop prevention
-// ============================================================================
-
 #[test]
 fn issue_1703_l2_to_l1_down_bit_prevents_readvertising_into_l2() {
-    let isis_node = |host, lo_opt: Option<&str>, ifaces: &[(&str, &str)], net, is_type, extra| {
-        use std::fmt::Write as _;
-        let mut s = format!("hostname {host}\n");
-        if let Some(lo) = lo_opt {
-            let _ = writeln!(
-                s,
-                "interface Loopback0\n ip address {lo}\n ip router isis CORE\n isis passive"
-            );
-        }
-        for &(ifn, ip) in ifaces {
-            let _ = writeln!(
-                s,
-                "interface {ifn}\n ip address {ip} 255.255.255.252\n ip router isis CORE\n isis network point-to-point"
-            );
-        }
-        let _ = write!(
-            s,
-            "router isis CORE\n net {net}\n is-type {is_type}\n{extra}"
-        );
-        parse_ios(&s)
-    };
-
-    let dp = dataplane_from_devices(
-        [
-            (
-                "r3",
-                Some("10.99.0.1 255.255.255.0"),
-                &[("GigabitEthernet0/0", "10.0.1.1")][..],
-                "49.0002.0000.0000.0003.00",
-                "level-2-only",
-                "",
-            ),
-            (
+    let leak = " redistribute isis ip level-2 into level-1\n";
+    let r1_ifs = "Lo0 192.0.2.1/32!; Gi0/0 10.0.2.2/30; Gi0/1 10.0.3.1/30";
+    let dp = dataplane_from_devices([
+        (
+            "r3",
+            core("r3", 2, 3, "2", "Lo0 10.99.0.1/24!; Gi0/0 10.0.1.1/30", ""),
+        ),
+        (
+            "b1",
+            core(
                 "b1",
-                None,
-                &[
-                    ("GigabitEthernet0/0", "10.0.1.2"),
-                    ("GigabitEthernet0/1", "10.0.2.1"),
-                ],
-                "49.0001.0000.0000.0011.00",
-                "level-1-2",
-                " redistribute isis ip level-2 into level-1\n",
+                1,
+                11,
+                "12",
+                "Gi0/0 10.0.1.2/30; Gi0/1 10.0.2.1/30",
+                leak,
             ),
-            (
-                "r1",
-                Some("192.0.2.1 255.255.255.255"),
-                &[
-                    ("GigabitEthernet0/0", "10.0.2.2"),
-                    ("GigabitEthernet0/1", "10.0.3.1"),
-                ],
-                "49.0001.0000.0000.0001.00",
-                "level-1",
-                "",
-            ),
-            (
+        ),
+        ("r1", core("r1", 1, 1, "1", r1_ifs, "")),
+        (
+            "b2",
+            core(
                 "b2",
-                None,
-                &[
-                    ("GigabitEthernet0/0", "10.0.3.2"),
-                    ("GigabitEthernet0/1", "10.0.4.1"),
-                ],
-                "49.0001.0000.0000.0012.00",
-                "level-1-2",
+                1,
+                12,
+                "12",
+                "Gi0/0 10.0.3.2/30; Gi0/1 10.0.4.1/30",
                 "",
             ),
-            (
-                "r4",
-                None,
-                &[("GigabitEthernet0/0", "10.0.4.2")],
-                "49.0003.0000.0000.0004.00",
-                "level-2-only",
-                "",
-            ),
-        ]
-        .into_iter()
-        .map(|(h, lo, ifs, net, ty, ex)| (h, isis_node(h, lo, ifs, net, ty, ex))),
-    );
+        ),
+        ("r4", core("r4", 3, 4, "2", "Gi0/0 10.0.4.2/30", "")),
+    ]);
     assert!(dp.report().converged);
-
     assert!(rib_has(&dp, "r1", "10.99.0.0/24"));
     assert!(rib_has(&dp, "b2", "10.99.0.0/24"));
     assert!(rib_has(&dp, "r4", "192.0.2.1/32"));
     assert!(!rib_has(&dp, "r4", "10.99.0.0/24"));
 }
 
-// ============================================================================
 // #1703 — External route redistribution (BGP, OSPF, static) with metrics/policy
-// ============================================================================
 
 #[test]
 fn issue_1703_external_redistribution_bgp_ospf_and_static() {
@@ -234,70 +141,43 @@ router isis CORE
  redistribute ospf 1 level-2 metric 25
  redistribute static level-2 metric 15
 ";
-    let r1 = "\
-hostname r1
-interface GigabitEthernet0/0
- ip address 10.3.0.2 255.255.255.252
- ip router isis CORE
- isis network point-to-point
- isis metric 10
-router isis CORE
- net 49.0001.0000.0000.0001.00
- is-type level-2-only
-";
-
+    let r1 = ios_isis(
+        "r1",
+        "CORE",
+        "49.0001.0000.0000.0001.00",
+        "level-2-only",
+        "Gi0/0 10.3.0.2/30@10",
+        "",
+    );
     let dp = dataplane_from_configs(
         Platform::CiscoIos,
         [
             ("ext_bgp", ext_bgp),
             ("ext_ospf", ext_ospf),
             ("r2", r2),
-            ("r1", r1),
+            ("r1", r1.as_str()),
         ],
     );
     assert!(dp.report().converged);
-
-    for (cidr, expected_metric) in [
-        ("203.0.113.0/24", 50u32),
+    for (cidr, metric) in [
+        ("203.0.113.0/24", 50),
         ("198.51.100.128/25", 35),
         ("10.88.0.0/24", 25),
     ] {
-        let routes = rib_routes(&dp, "r1", cidr);
-        assert_eq!(
-            (routes[0].protocol, routes[0].metric),
-            (RouteProtocol::IsisL2, expected_metric)
-        );
+        assert_rib_proto_metric(&dp, "r1", cidr, RouteProtocol::IsisL2, metric);
     }
 }
 
-// ============================================================================
-// #1703 — Wide vs Narrow metric semantics (63 interface cap / 1023 path cap)
-// ============================================================================
-
 #[test]
 fn issue_1703_narrow_metric_caps_interface_at_63_while_wide_preserves_200() {
-    let make_node = |idx, lo, style_line| {
-        format!(
-            "\
-hostname r{idx}
-{lo}interface GigabitEthernet0/0
- ip address 10.0.12.{idx} 255.255.255.252
- ip router isis CORE
- isis network point-to-point
- isis metric 200
-router isis CORE
- net 49.0001.0000.0000.000{idx}.00
- is-type level-2-only
- {style_line}
-"
-        )
-    };
-    let lo2 = "interface Loopback0\n ip address 192.0.2.2 255.255.255.255\n ip router isis CORE\n isis passive\n";
-
-    for (style, expected) in [("metric-style narrow", 63u32), ("metric-style wide", 200)] {
+    let r2_ifs = "Lo0 192.0.2.2/32!; Gi0/0 10.0.12.2/30@200";
+    for (style, expected) in [
+        (" metric-style narrow\n", 63u32),
+        (" metric-style wide\n", 200),
+    ] {
         let dp = dataplane_from_devices([
-            ("r1", parse_ios(&make_node(1, "", style))),
-            ("r2", parse_ios(&make_node(2, lo2, style))),
+            ("r1", core("r1", 1, 1, "2", "Gi0/0 10.0.12.1/30@200", style)),
+            ("r2", core("r2", 1, 2, "2", r2_ifs, style)),
         ]);
         let adj = dp
             .isis_adjacencies()
@@ -307,89 +187,32 @@ router isis CORE
         assert_eq!(adj.metric_l2, expected);
         assert_eq!(rib_routes(&dp, "r1", "192.0.2.2/32")[0].metric, expected);
     }
-
     assert_eq!(IsisMetricStyle::Narrow.add_path_metric(1000, 63), 1023);
     assert_eq!(IsisMetricStyle::Wide.add_path_metric(1000, 200), 1200);
 }
 
-// ============================================================================
-// #1703 — Route summarization (`summary-address`)
-// ============================================================================
-
 #[test]
 fn issue_1703_summary_address_aggregates_suppresses_specifics_and_installs_discard() {
-    let r1 = "\
-hostname r1
-interface Loopback1
- ip address 10.10.1.1 255.255.255.0
- ip router isis CORE
- isis passive
- isis metric 5
-interface Loopback2
- ip address 10.10.2.1 255.255.255.0
- ip router isis CORE
- isis passive
- isis metric 20
-interface GigabitEthernet0/0
- ip address 10.0.12.1 255.255.255.252
- ip router isis CORE
- isis network point-to-point
- isis metric 10
-router isis CORE
- net 49.0001.0000.0000.0001.00
- is-type level-1
-";
-    let r2 = "\
-hostname r2
-interface GigabitEthernet0/0
- ip address 10.0.12.2 255.255.255.252
- ip router isis CORE
- isis network point-to-point
- isis metric 10
-interface GigabitEthernet0/1
- ip address 10.0.23.1 255.255.255.252
- ip router isis CORE
- isis network point-to-point
- isis metric 10
-router isis CORE
- net 49.0001.0000.0000.0002.00
- is-type level-1-2
- summary-address 10.10.0.0 255.255.0.0 level-2
- summary-address 10.20.0.0 255.255.0.0 level-2
-";
-    let r3 = "\
-hostname r3
-interface GigabitEthernet0/0
- ip address 10.0.23.2 255.255.255.252
- ip router isis CORE
- isis network point-to-point
- isis metric 10
-router isis CORE
- net 49.0002.0000.0000.0003.00
- is-type level-2-only
-";
-
-    let dp = dataplane_from_configs(Platform::CiscoIos, [("r1", r1), ("r2", r2), ("r3", r3)]);
+    let sum = " summary-address 10.10.0.0 255.255.0.0 level-2\n summary-address 10.20.0.0 255.255.0.0 level-2\n";
+    let r1_ifs = "Lo1 10.10.1.1/24@5!; Lo2 10.10.2.1/24@20!; Gi0/0 10.0.12.1/30@10";
+    let r2_ifs = "Gi0/0 10.0.12.2/30@10; Gi0/1 10.0.23.1/30@10";
+    let dp = dataplane_from_devices([
+        ("r1", core("r1", 1, 1, "1", r1_ifs, "")),
+        ("r2", core("r2", 1, 2, "12", r2_ifs, sum)),
+        ("r3", core("r3", 2, 3, "2", "Gi0/0 10.0.23.2/30@10", "")),
+    ]);
     assert!(dp.report().converged);
-
     let r2_sum = rib_routes(&dp, "r2", "10.10.0.0/16");
     assert_eq!(r2_sum[0].next_hop, RibNextHop::Discard);
     assert_eq!(r2_sum[0].metric, 15);
     assert!(!rib_has(&dp, "r2", "10.20.0.0/16"));
-
-    let r3_sum = rib_routes(&dp, "r3", "10.10.0.0/16");
-    assert_eq!(
-        (r3_sum[0].protocol, r3_sum[0].metric),
-        (RouteProtocol::IsisL2, 25)
-    );
+    assert_rib_proto_metric(&dp, "r3", "10.10.0.0/16", RouteProtocol::IsisL2, 25);
     for absent in ["10.10.1.0/24", "10.10.2.0/24", "10.20.0.0/16"] {
         assert!(!rib_has(&dp, "r3", absent));
     }
 }
 
-// ============================================================================
 // #8759 — Cisco IOS multi-process IS-IS (`router isis <tag> vrf <vrf>`) + IPv6 AF
-// ============================================================================
 
 #[test]
 fn issue_8759_ios_multi_process_vrf_inline_and_ipv6_address_family() {
@@ -463,32 +286,22 @@ router isis GREEN_P vrf GREEN
 
 #[test]
 fn issue_8759_same_vrf_multi_process_isolation_and_inter_process_redistribution() {
-    let r1 = "\
-hostname r1
-interface Loopback0
- ip address 192.0.2.1 255.255.255.255
- ip router isis PROC_A
- isis passive
-interface GigabitEthernet0/0
- ip address 10.0.12.1 255.255.255.252
- ip router isis PROC_A
- isis network point-to-point
- isis metric 10
-router isis PROC_A
- net 49.0001.0000.0000.0001.00
- is-type level-2-only
-";
-    let r3 = "\
-hostname r3
-interface GigabitEthernet0/0
- ip address 10.0.23.2 255.255.255.252
- ip router isis PROC_B
- isis network point-to-point
- isis metric 10
-router isis PROC_B
- net 49.0002.0000.0000.0003.00
- is-type level-2-only
-";
+    let r1 = ios_isis(
+        "r1",
+        "PROC_A",
+        "49.0001.0000.0000.0001.00",
+        "level-2-only",
+        "Lo0 192.0.2.1/32!; Gi0/0 10.0.12.1/30@10",
+        "",
+    );
+    let r3 = ios_isis(
+        "r3",
+        "PROC_B",
+        "49.0002.0000.0000.0003.00",
+        "level-2-only",
+        "Gi0/0 10.0.23.2/30@10",
+        "",
+    );
     let build_r2 = |redist_line: &str| {
         format!(
             "\
@@ -516,18 +329,22 @@ router isis PROC_B
     let r2_iso = build_r2("");
     let dp_iso = dataplane_from_configs(
         Platform::CiscoIos,
-        [("r1", r1), ("r2", r2_iso.as_str()), ("r3", r3)],
+        [
+            ("r1", r1.as_str()),
+            ("r2", r2_iso.as_str()),
+            ("r3", r3.as_str()),
+        ],
     );
     assert!(!rib_has(&dp_iso, "r3", "192.0.2.1/32"));
 
     let r2_red = build_r2("redistribute isis PROC_A level-2 metric 50");
     let dp_redist = dataplane_from_configs(
         Platform::CiscoIos,
-        [("r1", r1), ("r2", r2_red.as_str()), ("r3", r3)],
+        [
+            ("r1", r1.as_str()),
+            ("r2", r2_red.as_str()),
+            ("r3", r3.as_str()),
+        ],
     );
-    let r3_routes = rib_routes(&dp_redist, "r3", "192.0.2.1/32");
-    assert_eq!(
-        (r3_routes[0].protocol, r3_routes[0].metric),
-        (RouteProtocol::IsisL2, 60)
-    );
+    assert_rib_proto_metric(&dp_redist, "r3", "192.0.2.1/32", RouteProtocol::IsisL2, 60);
 }

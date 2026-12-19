@@ -6,7 +6,9 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
-use crate::common::{row_bool, row_str, row_u64};
+use crate::common::{
+    ipv6_line, parse_ios, row_bool, row_str, row_u64, snap_from_models, tcp_syn_flow as tcp_v4_flow,
+};
 use hier_config_codecs::lower_tree;
 use hier_config_core::{Platform, config_from_text};
 use hier_config_dataplane::{
@@ -84,18 +86,20 @@ struct BatfishHostIface {
     gateway: Option<Ipv4Addr>,
 }
 
+fn sorted_dir_paths(dir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .expect("read dir")
+        .map(|e| e.expect("entry").path())
+        .collect();
+    paths.sort();
+    paths
+}
+
 fn load_batfish_testrig(name: &str) -> NetworkSnapshot {
     let dir = testdata_root().join(name);
     let mut snapshot = NetworkSnapshot::new();
 
-    let configs_dir = dir.join("configs");
-    let mut cfg_paths: Vec<PathBuf> = fs::read_dir(&configs_dir)
-        .expect("read configs dir")
-        .map(|e| e.expect("entry").path())
-        .collect();
-    cfg_paths.sort();
-
-    for path in cfg_paths {
+    for path in sorted_dir_paths(&dir.join("configs")) {
         let raw = fs::read_to_string(&path).expect("read config");
         let platform = detect_platform(&raw);
         let cleaned = strip_rancid_header(&raw);
@@ -112,13 +116,7 @@ fn load_batfish_testrig(name: &str) -> NetworkSnapshot {
 
     let hosts_dir = dir.join("hosts");
     if hosts_dir.is_dir() {
-        let mut host_paths: Vec<PathBuf> = fs::read_dir(&hosts_dir)
-            .expect("read hosts dir")
-            .map(|e| e.expect("entry").path())
-            .collect();
-        host_paths.sort();
-
-        for path in host_paths {
+        for path in sorted_dir_paths(&hosts_dir) {
             let raw = fs::read_to_string(&path).expect("read host json");
             let parsed: BatfishHostFile = serde_json::from_str(&raw).expect("parse host json");
             for iface in parsed.host_interfaces.values() {
@@ -147,19 +145,6 @@ fn load_batfish_testrig(name: &str) -> NetworkSnapshot {
     }
 
     snapshot
-}
-
-const fn tcp_v4_flow(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: 6,
-        src_port,
-        dst_port,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
-    }
 }
 
 const fn tcp_v6_flow(src: Ipv6Addr, dst: Ipv6Addr, src_port: u16, dst_port: u16) -> Flow {
@@ -678,10 +663,8 @@ interface GigabitEthernet0/1
  no shutdown
 ";
 
-    let r1_dev = lower_tree(&config_from_text(Platform::CiscoIos, r1_cfg).expect("parse r1"))
-        .expect("lower r1");
-    let mut r2_dev = lower_tree(&config_from_text(Platform::CiscoIos, r2_cfg).expect("parse r2"))
-        .expect("lower r2");
+    let r1_dev = parse_ios(r1_cfg);
+    let mut r2_dev = parse_ios(r2_cfg);
     r2_dev.neutral.security_mut().ipv6_acls.insert(
         "V6_IN".to_owned(),
         hier_config_ir::Ipv6AccessList {
@@ -689,23 +672,8 @@ interface GigabitEthernet0/1
             lines: vec![hier_config_ir::Ipv6AclLine {
                 name: Some("10".to_owned()),
                 sequence: Some(10),
-                action: AclAction::Permit,
-                protocol: hier_config_ir::IpProtocol::Tcp,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: vec![hier_config_ir::PortRange::new(443, 443).expect("pr")],
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
+                dst_ports: vec![hier_config_ir::PortRange::single(443)],
+                ..ipv6_line(AclAction::Permit, hier_config_ir::IpProtocol::Tcp)
             }],
         },
     );
@@ -837,41 +805,28 @@ fn edges_execute_with_topology_matches_execute_and_respects_limit() {
 
 #[test]
 fn edges_layer2_summary_mode_returns_compact_broadcast_domains() {
-    use hier_config_ir::{NeutralConfig, NeutralDeviceConfig, NeutralInterface, SwitchportMode};
+    use hier_config_ir::{NeutralConfig, NeutralInterface, SwitchportMode};
     use hier_config_topology::{Layer1Topology, NodeInterface};
 
-    let mut sw1 = NeutralConfig::new();
-    let mut sw1_g1 = NeutralInterface::new("GigabitEthernet0/1");
-    sw1_g1.l2_mut().mode = Some(SwitchportMode::Trunk);
-    sw1_g1.l2_mut().allowed_vlans = hier_config_ir::VlanSet::from([10, 20]);
-    sw1.interfaces.insert(sw1_g1.name.clone(), sw1_g1);
-
-    let mut sw1_g2 = NeutralInterface::new("GigabitEthernet0/2");
-    sw1_g2.l2_mut().mode = Some(SwitchportMode::Access);
-    sw1_g2.l2_mut().access_vlan = Some(10);
-    sw1.interfaces.insert(sw1_g2.name.clone(), sw1_g2);
-
-    let mut sw2 = NeutralConfig::new();
-    let mut sw2_g1 = NeutralInterface::new("GigabitEthernet0/1");
-    sw2_g1.l2_mut().mode = Some(SwitchportMode::Trunk);
-    sw2_g1.l2_mut().allowed_vlans = hier_config_ir::VlanSet::from([10, 20]);
-    sw2.interfaces.insert(sw2_g1.name.clone(), sw2_g1);
-
-    let mut sw2_g2 = NeutralInterface::new("GigabitEthernet0/2");
-    sw2_g2.l2_mut().mode = Some(SwitchportMode::Access);
-    sw2_g2.l2_mut().access_vlan = Some(20);
-    sw2.interfaces.insert(sw2_g2.name.clone(), sw2_g2);
-
+    let mk_sw = |access_vlan: u16| {
+        let mut sw = NeutralConfig::new();
+        let mut g1 = NeutralInterface::new("GigabitEthernet0/1");
+        g1.l2_mut().mode = Some(SwitchportMode::Trunk);
+        g1.l2_mut().allowed_vlans = hier_config_ir::VlanSet::from([10, 20]);
+        let mut g2 = NeutralInterface::new("GigabitEthernet0/2");
+        g2.l2_mut().mode = Some(SwitchportMode::Access);
+        g2.l2_mut().access_vlan = Some(access_vlan);
+        sw.interfaces.insert(g1.name.clone(), g1);
+        sw.interfaces.insert(g2.name.clone(), g2);
+        sw
+    };
     let mut l1 = Layer1Topology::new();
     l1.add_bidirectional_edge(
         NodeInterface::new("sw1", "GigabitEthernet0/1"),
         NodeInterface::new("sw2", "GigabitEthernet0/1"),
     );
 
-    let snapshot = NetworkSnapshot::new()
-        .with_device("sw1", NeutralDeviceConfig::from_model(sw1))
-        .with_device("sw2", NeutralDeviceConfig::from_model(sw2))
-        .with_layer1(l1);
+    let snapshot = snap_from_models([("sw1", mk_sw(10)), ("sw2", mk_sw(20))]).with_layer1(l1);
     let topology = snapshot.synthesize();
 
     let summary = EdgesQuestion::new(EdgeType::Layer2)

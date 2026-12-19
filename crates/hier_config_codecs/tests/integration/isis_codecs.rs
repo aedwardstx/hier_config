@@ -2,7 +2,8 @@
 //! vendor codecs (`CISCO_IOS`, `ARISTA_EOS`, `JUNIPER_JUNOS`).
 
 use crate::common::{
-    assert_lossless_roundtrip, assert_password_redacted, lower_and_assert_model_roundtrip,
+    assert_all, assert_eqs, assert_lossless_roundtrip, assert_password_redacted, isis0,
+    lower_and_assert_model_roundtrip,
 };
 use hier_config_core::Platform;
 use hier_config_ir::{
@@ -13,60 +14,45 @@ use hier_config_ir::{
 #[test]
 fn isis_net_address_parsing() {
     let net = IsisNetAddress::parse("49.0001.1921.6800.1001.00").expect("valid 10-byte NET");
-    assert_eq!(net.area_id, "49.0001");
-    assert_eq!(net.system_id, "1921.6800.1001");
-    assert_eq!(net.nsel, "00");
-    assert_eq!(net.to_string(), "49.0001.1921.6800.1001.00");
-
-    // 8-byte NET (1-byte area ID) and uppercase normalization
-    let short_net = IsisNetAddress::parse("49.ABCD.EF01.2345.00").expect("valid 8-byte NET");
-    assert_eq!(short_net.area_id, "49");
-    assert_eq!(short_net.system_id, "abcd.ef01.2345");
-    assert_eq!(short_net.nsel, "00");
-
-    // Longer area ID (5 bytes)
-    let long_net =
-        IsisNetAddress::parse("49.0001.0002.1921.6800.1001.00").expect("valid 12-byte NET");
-    assert_eq!(long_net.area_id, "49.0001.0002");
-    assert_eq!(long_net.system_id, "1921.6800.1001");
-
-    // Invalid NETs rejected
-    assert!(IsisNetAddress::parse("").is_none());
-    assert!(IsisNetAddress::parse("49.0001").is_none());
-    assert!(IsisNetAddress::parse("49.0001.1921.6800.1001.000").is_none());
-    assert!(IsisNetAddress::parse("49.0001.ZZZZ.6800.1001.00").is_none());
+    let short = IsisNetAddress::parse("49.ABCD.EF01.2345.00").expect("valid 8-byte NET");
+    let long = IsisNetAddress::parse("49.0001.0002.1921.6800.1001.00").expect("valid 12-byte NET");
+    assert_eqs!(
+        net.area_id => "49.0001"; net.system_id => "1921.6800.1001"; net.nsel => "00";
+        net.to_string() => "49.0001.1921.6800.1001.00";
+        short.area_id => "49"; short.system_id => "abcd.ef01.2345"; short.nsel => "00";
+        long.area_id => "49.0001.0002"; long.system_id => "1921.6800.1001";
+    );
+    for bad in [
+        "",
+        "49.0001",
+        "49.0001.1921.6800.1001.000",
+        "49.0001.ZZZZ.6800.1001.00",
+    ] {
+        assert!(IsisNetAddress::parse(bad).is_none(), "{bad}");
+    }
 }
 
 #[test]
 fn isis_level_network_type_and_process_helpers() {
-    assert_eq!(
-        IsisLevel::Level1.intersect(IsisLevel::Level1_2),
-        Some(IsisLevel::Level1)
-    );
-    assert_eq!(
-        IsisLevel::Level2.intersect(IsisLevel::Level1_2),
-        Some(IsisLevel::Level2)
-    );
-    assert_eq!(IsisLevel::Level1.intersect(IsisLevel::Level2), None);
-    assert_eq!(IsisLevel::Level1.as_str(), "level_1");
-    assert_eq!(IsisLevel::Level2.as_str(), "level_2");
-    assert_eq!(IsisLevel::Level1_2.as_str(), "level_1_2");
-    assert_eq!(IsisNetworkType::Broadcast.as_str(), "broadcast");
-    assert_eq!(IsisNetworkType::PointToPoint.as_str(), "point_to_point");
-    assert_eq!(DEFAULT_ISIS_METRIC, 10);
-
     let mut proc = IsisProcess::new("CORE");
     proc.passive_interface_default = true;
     proc.active_interfaces.insert("Ethernet1".to_string());
-    assert!(proc.is_interface_passive("Loopback0", None));
-    assert!(!proc.is_interface_passive("Ethernet1", None));
-
     let mut cfg = IsisInterfaceConfig::new(Some("CORE".to_string()));
-    cfg.metric_l1 = Some(15);
-    cfg.metric_l2 = Some(25);
-    assert_eq!(cfg.metric_for_level(IsisLevel::Level1), Some(15));
-    assert_eq!(cfg.metric_for_level(IsisLevel::Level2), Some(25));
-    assert_eq!(cfg.metric_for_level(IsisLevel::Level1_2), Some(15));
+    (cfg.metric_l1, cfg.metric_l2) = (Some(15), Some(25));
+    assert_all!(proc.is_interface_passive("Loopback0", None); !proc.is_interface_passive("Ethernet1", None));
+    assert_eqs!(
+        IsisLevel::Level1.intersect(IsisLevel::Level1_2) => Some(IsisLevel::Level1);
+        IsisLevel::Level2.intersect(IsisLevel::Level1_2) => Some(IsisLevel::Level2);
+        IsisLevel::Level1.intersect(IsisLevel::Level2) => None;
+        IsisLevel::Level1.as_str() => "level_1"; IsisLevel::Level2.as_str() => "level_2";
+        IsisLevel::Level1_2.as_str() => "level_1_2";
+        IsisNetworkType::Broadcast.as_str() => "broadcast";
+        IsisNetworkType::PointToPoint.as_str() => "point_to_point";
+        DEFAULT_ISIS_METRIC => 10;
+        cfg.metric_for_level(IsisLevel::Level1) => Some(15);
+        cfg.metric_for_level(IsisLevel::Level2) => Some(25);
+        cfg.metric_for_level(IsisLevel::Level1_2) => Some(15);
+    );
 }
 
 #[test]
@@ -99,37 +85,24 @@ router isis CORE
 ";
 
     let lowered = assert_lossless_roundtrip(Platform::CiscoIos, raw);
-    assert_eq!(lowered.neutral.routing.isis_processes.len(), 1);
-    let isis = &lowered.neutral.routing.isis_processes[0];
-    assert_eq!(isis.tag, "CORE");
-    assert_eq!(isis.area_id(), Some("49.0001"));
-    assert_eq!(isis.system_id(), Some("1921.6800.1001"));
-    assert_eq!(isis.level, IsisLevel::Level1_2);
-    assert!(isis.passive_interfaces.contains("Loopback0"));
-    assert!(isis.redistribute_connected);
-    assert!(isis.redistribute_static);
-
+    let isis = isis0(&lowered.neutral);
     let gi1 = lowered.neutral.interfaces["GigabitEthernet0/1"]
         .isis()
-        .expect("Gi0/1 isis");
-    assert_eq!(gi1.process_tag.as_deref(), Some("CORE"));
-    assert_eq!(gi1.level, Some(IsisLevel::Level1));
-    assert_eq!(gi1.metric_l1, Some(20));
-    assert_eq!(gi1.metric_l2, Some(20));
-    assert_eq!(gi1.network_type, Some(IsisNetworkType::PointToPoint));
-    assert_eq!(
-        gi1.authentication_key
-            .as_ref()
-            .map(hier_config_ir::SecretValue::reveal),
-        Some("SuperSecretIsisKey")
-    );
-
+        .expect("Gi0/1");
     let gi2 = lowered.neutral.interfaces["GigabitEthernet0/2"]
         .isis()
-        .expect("Gi0/2 isis");
-    assert_eq!(gi2.metric_l1, Some(15));
-    assert_eq!(gi2.metric_l2, Some(30));
-
+        .expect("Gi0/2");
+    assert_all!(isis.passive_interfaces.contains("Loopback0"); isis.redistribute_connected; isis.redistribute_static);
+    assert_eqs!(
+        lowered.neutral.routing.isis_processes.len() => 1; isis.tag => "CORE";
+        isis.area_id() => Some("49.0001"); isis.system_id() => Some("1921.6800.1001");
+        isis.level => IsisLevel::Level1_2;
+        gi1.process_tag.as_deref() => Some("CORE"); gi1.level => Some(IsisLevel::Level1);
+        gi1.metric_l1 => Some(20); gi1.metric_l2 => Some(20);
+        gi1.network_type => Some(IsisNetworkType::PointToPoint);
+        gi1.authentication_key.as_ref().map(hier_config_ir::SecretValue::reveal) => Some("SuperSecretIsisKey");
+        gi2.metric_l1 => Some(15); gi2.metric_l2 => Some(30);
+    );
     assert_password_redacted(&lowered, "SuperSecretIsisKey");
 }
 
@@ -157,23 +130,19 @@ router isis UNDERLAY
 ";
 
     let lowered = assert_lossless_roundtrip(Platform::AristaEos, raw);
-    assert_eq!(lowered.neutral.routing.isis_processes.len(), 1);
-    let isis = &lowered.neutral.routing.isis_processes[0];
-    assert_eq!(isis.tag, "UNDERLAY");
-    assert_eq!(isis.area_id(), Some("49.0002"));
-    assert_eq!(isis.system_id(), Some("1921.6800.1002"));
-    assert_eq!(isis.level, IsisLevel::Level2);
-    assert!(isis.redistribute_static);
-
+    let isis = isis0(&lowered.neutral);
     let eth1 = lowered.neutral.interfaces["Ethernet1"]
         .isis()
         .expect("Ethernet1 isis");
-    assert_eq!(eth1.process_tag.as_deref(), Some("UNDERLAY"));
-    assert_eq!(eth1.level, Some(IsisLevel::Level2));
-    assert_eq!(eth1.metric_l1, Some(25));
-    assert_eq!(eth1.metric_l2, Some(25));
-    assert_eq!(eth1.network_type, Some(IsisNetworkType::PointToPoint));
-
+    assert!(isis.redistribute_static);
+    assert_eqs!(
+        lowered.neutral.routing.isis_processes.len() => 1; isis.tag => "UNDERLAY";
+        isis.area_id() => Some("49.0002"); isis.system_id() => Some("1921.6800.1002");
+        isis.level => IsisLevel::Level2;
+        eth1.process_tag.as_deref() => Some("UNDERLAY"); eth1.level => Some(IsisLevel::Level2);
+        eth1.metric_l1 => Some(25); eth1.metric_l2 => Some(25);
+        eth1.network_type => Some(IsisNetworkType::PointToPoint);
+    );
     assert_password_redacted(&lowered, "EosIsisSecret99");
 }
 

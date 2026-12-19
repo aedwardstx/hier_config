@@ -3,37 +3,28 @@
 //! isolation, L2 backbone transit, L1-over-L2 preference, cumulative metric,
 //! and ECMP tie-breaking.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
 use hier_config_core::Platform;
-use hier_config_dataplane::{
-    Dataplane, FlowDisposition, ISIS_ADMIN_DISTANCE, RibNextHop, RouteProtocol,
-};
+use hier_config_dataplane::{Dataplane, ISIS_ADMIN_DISTANCE, RibNextHop, RouteProtocol};
 use hier_config_ir::IsisLevel;
 use hier_config_topology::{Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface};
 
 use crate::common::{
-    dataplane_from_configs, dataplane_from_devices, icmp_flow_v4, ip4, parse_device, rib_has,
-    rib_routes, trace_default,
+    assert_rib_proto, assert_rib_proto_metric, assert_trace_hops, dataplane_from_configs,
+    dataplane_from_devices, icmp_flow_v4, ios_isis, ip4, parse_device, rib_has, rib_routes, v4a,
 };
 
 #[test]
 fn multi_vendor_ios_eos_junos_l2_backbone_transit_and_l1_to_l2_leaking() {
-    let r1 = "\
-hostname r1
-interface Loopback0
- ip address 192.0.2.1 255.255.255.255
- ip router isis CORE
- isis passive
-interface GigabitEthernet0/0
- ip address 198.51.100.1 255.255.255.252
- ip router isis CORE
- isis network point-to-point
- isis metric 10
-router isis CORE
- net 49.0001.0000.0000.0001.00
- is-type level-1
-";
+    let r1 = ios_isis(
+        "r1",
+        "CORE",
+        "49.0001.0000.0000.0001.00",
+        "level-1",
+        "Lo0 192.0.2.1/32!; Gi0/0 198.51.100.1/30@10",
+        "",
+    );
     let r2 = "\
 hostname r2
 interface Loopback0
@@ -69,7 +60,7 @@ set protocols isis interface ge-0/0/0.0 level 2 metric 20
 ";
 
     let dp = dataplane_from_devices([
-        ("r1", parse_device(Platform::CiscoIos, r1)),
+        ("r1", parse_device(Platform::CiscoIos, &r1)),
         ("r2", parse_device(Platform::AristaEos, r2)),
         ("r3", parse_device(Platform::JuniperJunos, r3)),
     ]);
@@ -88,43 +79,35 @@ set protocols isis interface ge-0/0/0.0 level 2 metric 20
 
     let r3_to_r1 = rib_routes(&dp, "r3", "192.0.2.1/32");
     assert_eq!(r3_to_r1.len(), 1);
-    assert_eq!(r3_to_r1[0].protocol, RouteProtocol::IsisL2);
+    assert_rib_proto_metric(&dp, "r3", "192.0.2.1/32", RouteProtocol::IsisL2, 30);
     assert_eq!(r3_to_r1[0].admin_distance, ISIS_ADMIN_DISTANCE);
-    assert_eq!(r3_to_r1[0].metric, 30);
-
     assert!(!rib_has(&dp, "r1", "192.0.2.3/32"));
-
-    let traces = trace_default(
+    assert_trace_hops(
         &dp,
         "r3",
-        icmp_flow_v4(Ipv4Addr::new(192, 0, 2, 3), Ipv4Addr::new(192, 0, 2, 1)),
+        icmp_flow_v4(v4a(192, 0, 2, 3), v4a(192, 0, 2, 1)),
+        &["r3", "r2", "r1"],
     );
-    assert_eq!(traces.len(), 1);
-    assert_eq!(traces[0].disposition, FlowDisposition::Accepted);
-    let hops: Vec<&str> = traces[0].hops.iter().map(|h| h.node.as_str()).collect();
-    assert_eq!(hops, vec!["r3", "r2", "r1"]);
 }
 
 #[test]
 fn isis_l1_area_isolation_blocks_different_areas() {
-    let l1_node = |idx| {
-        format!(
-            "\
-hostname r{idx}
-interface Loopback0
- ip address 192.0.2.{idx} 255.255.255.255
- ip router isis
- isis passive
-interface GigabitEthernet0/0
- ip address 198.51.100.{idx} 255.255.255.252
- ip router isis
-router isis
- net 49.000{idx}.0000.0000.000{idx}.00
- is-type level-1
-"
-        )
-    };
-    let (r1, r2) = (l1_node(1), l1_node(2));
+    let r1 = ios_isis(
+        "r1",
+        "",
+        "49.0001.0000.0000.0001.00",
+        "level-1",
+        "Lo0 192.0.2.1/32!; Gi0/0 198.51.100.1/30~",
+        "",
+    );
+    let r2 = ios_isis(
+        "r2",
+        "",
+        "49.0002.0000.0000.0002.00",
+        "level-1",
+        "Lo0 192.0.2.2/32!; Gi0/0 198.51.100.2/30~",
+        "",
+    );
     let dp = dataplane_from_configs(
         Platform::CiscoIos,
         [("r1", r1.as_str()), ("r2", r2.as_str())],
@@ -233,59 +216,42 @@ router isis CORE
 
 #[test]
 fn isis_l1_topology_ipv6_redistribution_and_duplicate_system_id_guard() {
-    let r1 = "\
-hostname r1
-interface Loopback0
- ipv6 address 2001:db8:1::1/128
- ip router isis
- isis passive
-interface Loopback1
- ip address 192.0.2.11 255.255.255.255
-interface GigabitEthernet0/0
- ip router isis
- isis network point-to-point
-interface GigabitEthernet0/1
- ip address 198.51.100.17 255.255.255.252
- ip router isis
-router isis
- net 49.0001.0000.0000.0001.00
- redistribute connected
-";
-    let r2 = "\
-hostname r2
-interface Loopback0
- ipv6 address 2001:db8:2::2/128
- ip router isis
- isis passive
-interface GigabitEthernet0/0
- ip router isis
- isis network point-to-point
-router isis
- net 49.0001.0000.0000.0002.00
-";
-    let r3 = "\
-hostname r3
-interface GigabitEthernet0/1
- ip address 198.51.100.18 255.255.255.252
- ip router isis
-router isis
- net 49.0001.0000.0000.0001.00
-";
+    let r1 = ios_isis(
+        "r1",
+        "",
+        "49.0001.0000.0000.0001.00",
+        "",
+        "Lo0 2001:db8:1::1/128!; Gi0/0 -; Gi0/1 198.51.100.17/30~",
+        " redistribute connected\ninterface Loopback1\n ip address 192.0.2.11 255.255.255.255\n",
+    );
+    let r2 = ios_isis(
+        "r2",
+        "",
+        "49.0001.0000.0000.0002.00",
+        "",
+        "Lo0 2001:db8:2::2/128!; Gi0/0 -",
+        "",
+    );
+    let r3 = ios_isis(
+        "r3",
+        "",
+        "49.0001.0000.0000.0001.00",
+        "",
+        "Gi0/1 198.51.100.18/30~",
+        "",
+    );
 
     let mut l1 = Layer1Topology::new();
-    l1.add_edge(Layer1Edge::new(
-        NodeInterface::new("r1", "GigabitEthernet0/0"),
-        NodeInterface::new("r2", "GigabitEthernet0/0"),
-    ));
-    l1.add_edge(Layer1Edge::new(
-        NodeInterface::new("r1", "GigabitEthernet0/1"),
-        NodeInterface::new("r3", "GigabitEthernet0/1"),
-    ));
-
+    for (ifn, peer) in [("GigabitEthernet0/0", "r2"), ("GigabitEthernet0/1", "r3")] {
+        l1.add_edge(Layer1Edge::new(
+            NodeInterface::new("r1", ifn),
+            NodeInterface::new(peer, ifn),
+        ));
+    }
     let snapshot = NetworkSnapshot::new()
-        .with_device("r1", parse_device(Platform::CiscoIos, r1))
-        .with_device("r2", parse_device(Platform::CiscoIos, r2))
-        .with_device("r3", parse_device(Platform::CiscoIos, r3))
+        .with_device("r1", parse_device(Platform::CiscoIos, &r1))
+        .with_device("r2", parse_device(Platform::CiscoIos, &r2))
+        .with_device("r3", parse_device(Platform::CiscoIos, &r3))
         .with_layer1(l1);
 
     let dp = Dataplane::from_snapshot(&snapshot);
@@ -296,13 +262,6 @@ router isis
             .iter()
             .all(|a| a.node != "r3" && a.remote_node != "r3")
     );
-
-    assert_eq!(
-        rib_routes(&dp, "r2", "2001:db8:1::1/128")[0].protocol,
-        RouteProtocol::IsisL1
-    );
-    assert_eq!(
-        rib_routes(&dp, "r2", "192.0.2.11/32")[0].protocol,
-        RouteProtocol::IsisL1
-    );
+    assert_rib_proto(&dp, "r2", "2001:db8:1::1/128", RouteProtocol::IsisL1);
+    assert_rib_proto(&dp, "r2", "192.0.2.11/32", RouteProtocol::IsisL1);
 }

@@ -13,13 +13,12 @@
 use std::path::{Path, PathBuf};
 
 use hier_config_batfish_compat::{
-    BATFISH_QUESTION_CATALOG, BatfishSnapshotLoader, FileExerciseStatus, GrammarHarness,
-    OFFLINE_GRAMMAR_FIXTURES, TemplateRegistry, TemplateTier, lookup_catalog_entry,
-    parse_template_json, validate_template_schema, verify_offline_linux_and_lb_grammars,
+    BATFISH_QUESTION_CATALOG, FileExerciseStatus, GrammarHarness, OFFLINE_GRAMMAR_FIXTURES,
+    TemplateRegistry, TemplateTier, lookup_catalog_entry, parse_template_json,
+    validate_template_schema, verify_offline_linux_and_lb_grammars,
 };
-use hier_config_dataplane::Dataplane;
 
-use crate::common::find_corpus_with_subdir;
+use crate::common::{find_corpus_with_subdir, load_and_converge};
 
 fn find_upstream_batfish_corpus() -> Option<PathBuf> {
     find_corpus_with_subdir(None)
@@ -275,31 +274,11 @@ fn corpus_tier3_upstream_grammar_and_control_plane_testrigs() {
         return;
     };
 
-    let snapshot_loader = BatfishSnapshotLoader::new();
-    let mut converged = 0usize;
-
     for rel_dir in TIER3_TESTRIGS {
-        let dir = corpus.join(rel_dir);
-        assert!(dir.is_dir(), "expected Tier-3 testrig at {}", dir.display());
-        let snap = snapshot_loader
-            .load(&dir)
-            .unwrap_or_else(|err| panic!("failed to load Tier-3 testrig '{rel_dir}': {err}"));
-        assert!(
-            !snap.snapshot.devices().is_empty(),
-            "Tier-3 testrig '{rel_dir}' loaded 0 devices"
-        );
-        let dp = Dataplane::from_snapshot(&snap.snapshot);
-        assert!(
-            dp.report().converged,
-            "Tier-3 testrig '{rel_dir}' did not converge: {:?}",
-            dp.report()
-        );
-        converged += 1;
+        let _ = load_and_converge(&corpus, rel_dir);
     }
-
     eprintln!(
-        "Tier 3 upstream grammar & control-plane testrigs verified: {converged}/{}",
+        "Tier 3 upstream grammar & control-plane testrigs verified: {0}/{0}",
         TIER3_TESTRIGS.len()
     );
-    assert_eq!(converged, TIER3_TESTRIGS.len());
 }

@@ -3,7 +3,7 @@
 //!
 //! All test addresses use RFC 5737 / RFC 3849 documentation prefixes.
 
-use crate::common::assert_contains_all;
+use crate::common::{assert_all, assert_contains_all, assert_eqs};
 use hier_config_codecs::{
     emit_linux_network_config, format_tc_rate, parse_dscp_value, parse_linux_network_config,
     parse_tc_rate_bps,
@@ -44,20 +44,18 @@ tc qdisc add dev eth0 parent 1:3 handle 30: netem delay 2s loss 5%
 tc qdisc add dev eth1 ingress
 ";
     let model = parse_linux_network_config(cfg).expect("valid config");
-    assert_eq!(model.neutral.routing.static_routes.len(), 4);
     let tc = &model
         .vendor_ext
         .as_deref()
         .expect("vendor_ext")
         .data()
         .linux_tc;
-    assert_eq!(tc.qdiscs.len(), 5);
-    assert_eq!(tc.qdiscs[3].delay_ms, Some(2000));
-    assert_eq!(tc.qdiscs[3].loss_pct_x100, Some(500));
-
-    let emitted = emit_linux_network_config(&model);
+    assert_eqs!(
+        model.neutral.routing.static_routes.len() => 4; tc.qdiscs.len() => 5;
+        tc.qdiscs[3].delay_ms => Some(2000); tc.qdiscs[3].loss_pct_x100 => Some(500);
+    );
     assert_contains_all(
-        &emitted,
+        &emit_linux_network_config(&model),
         &[
             "2001:db8::1/64",
             "ip route add blackhole 203.0.113.128/25",
@@ -99,25 +97,13 @@ table inet mangle_tbl {
         .expect("vendor_ext")
         .data()
         .linux_mangle_rules;
-    assert_eq!(mangle.len(), 3);
-    assert_eq!(mangle[0].set_dscp, Some(46));
-    assert_eq!(model.neutral.nat_rules().len(), 3);
-    assert!(
-        model
-            .neutral
-            .ipv4_acls()
-            .is_some_and(|m| m.contains_key("iptables_input"))
+    assert_all!(
+        model.neutral.ipv4_acls().is_some_and(|m| m.contains_key("iptables_input"));
+        model.neutral.ipv4_acls().is_some_and(|m| m.contains_key("nft_prerouting"));
     );
-    assert!(
-        model
-            .neutral
-            .ipv4_acls()
-            .is_some_and(|m| m.contains_key("nft_prerouting"))
-    );
-
-    let emitted = emit_linux_network_config(&model);
+    assert_eqs!(mangle.len() => 3; mangle[0].set_dscp => Some(46); model.neutral.nat_rules().len() => 3);
     assert_contains_all(
-        &emitted,
+        &emit_linux_network_config(&model),
         &[
             "-j DSCP --set-dscp 46",
             "--sport 1000-2000",
@@ -142,16 +128,13 @@ tc filter add dev eth0 ingress protocol ip pref 20 flower ip_proto igmp action g
         .expect("vendor_ext")
         .data()
         .linux_tc;
-    assert_eq!(tc.filters.len(), 4);
-    assert_eq!(tc.filters[0].matcher.dscp, Some(46));
-    assert_eq!(tc.filters[1].matcher.fwmark, Some(7));
-    assert_eq!(tc.filters[2].matcher.protocol, Some(IpProtocol::Tcp));
-    assert_eq!(tc.filters[2].matcher.dscp, Some(46));
-    assert_eq!(tc.filters[3].matcher.protocol, Some(IpProtocol::Igmp));
-
-    let emitted = emit_linux_network_config(&model);
+    assert_eqs!(
+        tc.filters.len() => 4; tc.filters[0].matcher.dscp => Some(46);
+        tc.filters[1].matcher.fwmark => Some(7); tc.filters[2].matcher.protocol => Some(IpProtocol::Tcp);
+        tc.filters[2].matcher.dscp => Some(46); tc.filters[3].matcher.protocol => Some(IpProtocol::Igmp);
+    );
     assert_contains_all(
-        &emitted,
+        &emit_linux_network_config(&model),
         &[
             "action set_dscp 34",
             "action nat egress 0.0.0.0/0 203.0.113.5",

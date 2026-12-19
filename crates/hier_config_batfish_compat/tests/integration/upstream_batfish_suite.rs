@@ -36,9 +36,10 @@ enum RigCheck {
     Custom(fn(&LoadedSnapshot, &Dataplane)),
 }
 
-fn verify_rigs<S: AsRef<str>>(corpus: &Path, rigs: &[(&str, S, RigCheck)]) -> usize {
-    for (label, rel, check) in rigs {
-        let (loaded, dp) = load_and_converge(corpus, rel.as_ref());
+fn verify_rigs(corpus: &Path, rigs: &[(&str, &str, &str, RigCheck)]) -> usize {
+    for &(label, base, suffix, ref check) in rigs {
+        let rel = format!("{base}/{suffix}");
+        let (loaded, dp) = load_and_converge(corpus, &rel);
         match check {
             RigCheck::Converged => assert!(dp.report().converged, "{label}: not converged"),
             RigCheck::BgpRib => {
@@ -130,135 +131,128 @@ fn test_1_basic_commands_end_to_end() {
     );
 }
 
+macro_rules! bf {
+    ($l:expr, $p:expr, $c:expr) => {
+        ($l, BF_RES, $p, $c)
+    };
+}
+macro_rules! aio {
+    ($l:expr, $p:expr, $c:expr) => {
+        ($l, ALLINONE_RES, $p, $c)
+    };
+}
+
 #[test]
 #[ignore = "requires upstream Batfish corpus in .cache/batfish-corpus/"]
 #[allow(clippy::too_many_lines)]
 fn test_2_all_tier1_upstream_testrigs() {
+    use EdgeType as E;
+    use RigCheck as R;
+    const OSPF2: &[RouteProtocol] = &[RouteProtocol::Ospf, RouteProtocol::OspfInterArea];
     let Some(corpus) = find_corpus_with_subdir(None) else {
         eprintln!("skipping test_2_all_tier1_upstream_testrigs: .cache/batfish-corpus not found");
         return;
     };
-
-    let rigs: [(&str, String, RigCheck); 17] = [
-        (
-            "ospf-edge",
-            format!("{BF_RES}/dataplane/ibdp/ospf-edge"),
-            RigCheck::OspfSessions,
-        ),
-        (
-            "ospf-loopback-routes",
-            format!("{BF_RES}/dataplane/ibdp/ospf-loopback-routes"),
-            RigCheck::OspfRoutes(&[RouteProtocol::Ospf, RouteProtocol::OspfInterArea]),
-        ),
-        (
-            "bgp-local-pref-ebgp",
-            format!("{BF_RES}/dataplane/ibdp/bgp-local-pref-ebgp"),
-            RigCheck::BgpRib,
-        ),
-        (
-            "ibgp-reject-own-as",
-            format!("{BF_RES}/dataplane/ibdp/testrigs/ibgp-reject-own-as"),
-            RigCheck::BgpSessions,
-        ),
-        (
-            "ibgp-reject-routerid-match",
-            format!("{BF_RES}/dataplane/ibdp/testrigs/ibgp-reject-routerid-match"),
-            RigCheck::Converged,
-        ),
-        (
-            "ebgp-accept-routerid-match",
-            format!("{BF_RES}/dataplane/ibdp/testrigs/ebgp-accept-routerid-match"),
-            RigCheck::BgpRib,
-        ),
-        (
-            "access-group-acl",
-            format!("{BF_RES}/grammar/cisco/testrigs/access-group-acl"),
-            RigCheck::Custom(|loaded, dp| {
-                assert!(
-                    loaded
-                        .snapshot
-                        .devices()
-                        .values()
-                        .any(|d| !d.neutral.ipv4_acls_or_empty().is_empty()),
-                    "access-group-acl: expected lowered IPv4 ACLs"
-                );
-                assert!(dp.report().converged);
-            }),
-        ),
-        (
-            "ios-ospf-passive",
-            format!("{BF_RES}/grammar/cisco/testrigs/ios-ospf-passive"),
-            RigCheck::Custom(|loaded, dp| {
-                let has_passive =
-                    loaded.snapshot.devices().values().any(|d| {
+    let rigs =
+        [
+            bf!("ospf-edge", "dataplane/ibdp/ospf-edge", R::OspfSessions),
+            bf!(
+                "ospf-loopback-routes",
+                "dataplane/ibdp/ospf-loopback-routes",
+                R::OspfRoutes(OSPF2)
+            ),
+            bf!(
+                "bgp-local-pref-ebgp",
+                "dataplane/ibdp/bgp-local-pref-ebgp",
+                R::BgpRib
+            ),
+            bf!(
+                "ibgp-reject-own-as",
+                "dataplane/ibdp/testrigs/ibgp-reject-own-as",
+                R::BgpSessions
+            ),
+            bf!(
+                "ibgp-reject-rid",
+                "dataplane/ibdp/testrigs/ibgp-reject-routerid-match",
+                R::Converged
+            ),
+            bf!(
+                "ebgp-accept-rid",
+                "dataplane/ibdp/testrigs/ebgp-accept-routerid-match",
+                R::BgpRib
+            ),
+            bf!(
+                "access-group-acl",
+                "grammar/cisco/testrigs/access-group-acl",
+                R::Custom(|l, dp| {
+                    assert!(
+                        l.snapshot
+                            .devices()
+                            .values()
+                            .any(|d| !d.neutral.ipv4_acls_or_empty().is_empty())
+                    );
+                    assert!(dp.report().converged);
+                })
+            ),
+            bf!(
+                "ios-ospf-passive",
+                "grammar/cisco/testrigs/ios-ospf-passive",
+                R::Custom(|l, dp| {
+                    assert!(l.snapshot.devices().values().any(|d| {
                         d.neutral.routing.ospf_processes.iter().any(|p| {
                             !p.passive_interfaces.is_empty() || p.passive_interface_default
                         })
-                    });
-                assert!(
-                    has_passive,
-                    "ios-ospf-passive: expected passive OSPF config"
-                );
-                assert!(dp.report().converged);
-            }),
-        ),
-        (
-            "ibgp-no-update-source",
-            format!("{BF_RES}/grammar/cisco/testrigs/ibgp-no-update-source"),
-            RigCheck::BgpSessions,
-        ),
-        (
-            "bgp-local-preference",
-            format!("{BF_RES}/vendor/arista/grammar/snapshots/bgp-local-preference"),
-            RigCheck::BgpRib,
-        ),
-        (
-            "nxos-bgp-route-map-undefined",
-            format!(
-                "{BF_RES}/vendor/cisco_nxos/grammar/bgp/snapshots/nxos-bgp-route-map-undefined"
+                    }));
+                    assert!(dp.report().converged);
+                })
             ),
-            RigCheck::Custom(|_, dp| {
-                assert!(
-                    !has_rib_route(dp, "nxos-bgp-receiver-1", DEFAULT_VRF, "1.1.1.1/32"),
-                    "nxos-bgp-route-map-undefined: receiver-1 must NOT learn 1.1.1.1/32 through UNDEFINED route-map"
-                );
-                assert!(
-                    has_rib_route(dp, "nxos-bgp-receiver-2", DEFAULT_VRF, "1.1.1.1/32"),
-                    "nxos-bgp-route-map-undefined: receiver-2 should learn 1.1.1.1/32 through DEFINED route-map"
-                );
-            }),
-        ),
-        (
-            "juniper/topology",
-            format!("{BF_RES}/grammar/juniper/testrigs/topology"),
-            RigCheck::Edges(EdgeType::Layer3),
-        ),
-        (
-            "juniper/l2-topology",
-            format!("{BF_RES}/grammar/juniper/testrigs/l2-topology"),
-            RigCheck::Edges(EdgeType::Layer2),
-        ),
-        (
-            "bgpv4-routes",
-            format!("{ALLINONE_RES}/allinone/testrigs/bgpv4-routes"),
-            RigCheck::BgpRib,
-        ),
-        (
-            "specifiers-reachability",
-            format!("{ALLINONE_RES}/allinone/testrigs/specifiers-reachability"),
-            RigCheck::Edges(EdgeType::Layer3),
-        ),
-        (
-            "layer2ntc",
-            format!("{ALLINONE_RES}/e2e/layer2ntc"),
-            RigCheck::Edges(EdgeType::Layer2),
-        ),
-        (
-            "l1/asymmetric",
-            format!("{ALLINONE_RES}/e2e/l1/asymmetric"),
-            RigCheck::HasLayer1,
-        ),
-    ];
+            bf!(
+                "ibgp-no-update-src",
+                "grammar/cisco/testrigs/ibgp-no-update-source",
+                R::BgpSessions
+            ),
+            bf!(
+                "bgp-local-pref",
+                "vendor/arista/grammar/snapshots/bgp-local-preference",
+                R::BgpRib
+            ),
+            bf!(
+                "nxos-bgp-rm-undef",
+                "vendor/cisco_nxos/grammar/bgp/snapshots/nxos-bgp-route-map-undefined",
+                R::Custom(|_, dp| {
+                    assert!(!has_rib_route(
+                        dp,
+                        "nxos-bgp-receiver-1",
+                        DEFAULT_VRF,
+                        "1.1.1.1/32"
+                    ));
+                    assert!(has_rib_route(
+                        dp,
+                        "nxos-bgp-receiver-2",
+                        DEFAULT_VRF,
+                        "1.1.1.1/32"
+                    ));
+                })
+            ),
+            bf!(
+                "juniper/topology",
+                "grammar/juniper/testrigs/topology",
+                R::Edges(E::Layer3)
+            ),
+            bf!(
+                "juniper/l2-topology",
+                "grammar/juniper/testrigs/l2-topology",
+                R::Edges(E::Layer2)
+            ),
+            aio!("bgpv4-routes", "allinone/testrigs/bgpv4-routes", R::BgpRib),
+            aio!(
+                "specifiers-reach",
+                "allinone/testrigs/specifiers-reachability",
+                R::Edges(E::Layer3)
+            ),
+            aio!("layer2ntc", "e2e/layer2ntc", R::Edges(E::Layer2)),
+            aio!("l1/asymmetric", "e2e/l1/asymmetric", R::HasLayer1),
+        ];
     let verified = verify_rigs(&corpus, &rigs);
     eprintln!("Tier 1 upstream testrigs verified: {verified}/17");
     assert_eq!(verified, 17);
@@ -268,118 +262,92 @@ fn test_2_all_tier1_upstream_testrigs() {
 #[ignore = "requires upstream Batfish corpus in .cache/batfish-corpus/"]
 #[allow(clippy::too_many_lines)]
 fn test_3_all_tier2_upstream_testrigs() {
+    use RigCheck as R;
+    const ALL_OSPF: &[RouteProtocol] = &[
+        RouteProtocol::Ospf,
+        RouteProtocol::OspfInterArea,
+        RouteProtocol::OspfE1,
+        RouteProtocol::OspfE2,
+    ];
     let Some(corpus) = find_corpus_with_subdir(None) else {
         eprintln!("skipping test_3_all_tier2_upstream_testrigs: .cache/batfish-corpus not found");
         return;
     };
-
     let mut verified = verify_rigs(
         &corpus,
         &[
-            (
-                "route-reflection/rrrc",
-                "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/route-reflection/rrrc",
-                RigCheck::BgpRib,
-            ),
-            (
-                "bgp-confederation-arista-nxos",
-                "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/bgp-confederation-arista-nxos",
-                RigCheck::Custom(|loaded, dp| {
-                    for node in ["a1", "n2"] {
-                        let dev = loaded.snapshot.device(node).expect(node);
-                        assert_eq!(
-                            dev.neutral.routing.bgp_processes[0].confederation_id,
-                            Some(64510)
-                        );
+            bf!("rr/rrrc", "dataplane/ibdp/route-reflection/rrrc", R::BgpRib),
+            bf!(
+                "bgp-confed-arista-nxos",
+                "dataplane/ibdp/bgp-confederation-arista-nxos",
+                R::Custom(|l, dp| {
+                    for n in ["a1", "n2"] {
+                        let bgp = &l.snapshot.device(n).expect(n).neutral.routing.bgp_processes[0];
+                        assert_eq!(bgp.confederation_id, Some(64510));
                     }
                     assert!(
                         !BgpSessionCompatibilityQuestion::new()
                             .execute(dp)
-                            .is_empty(),
-                        "bgp-confederation-arista-nxos: expected confederation BGP sessions"
+                            .is_empty()
                     );
-                }),
+                })
             ),
-            (
-                "bgp-confederation-external-member-as",
-                "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/bgp-confederation-external-member-as",
-                RigCheck::BgpRib,
+            bf!(
+                "bgp-confed-ext",
+                "dataplane/ibdp/bgp-confederation-external-member-as",
+                R::BgpRib
             ),
-            (
-                "bgp-routemap-with-continue",
-                "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/bgp-routemap-with-continue",
-                RigCheck::Custom(|_, dp| {
-                    let imp_bgp = dp
+            bf!(
+                "bgp-rm-continue",
+                "grammar/cisco/testrigs/bgp-routemap-with-continue",
+                R::Custom(|_, dp| {
+                    let imp = dp
                         .bgp_routes("importer", DEFAULT_VRF)
                         .expect("importer bgp");
-                    assert!(
-                        imp_bgp.contains_key(&"1.1.1.1/32".parse::<IpPrefix>().expect("p32")),
-                        "bgp-routemap-with-continue: importer should learn 1.1.1.1/32 via BGP"
-                    );
-                    assert!(
-                        !imp_bgp.contains_key(&"1.1.1.2/31".parse::<IpPrefix>().expect("p31")),
-                        "bgp-routemap-with-continue: importer should reject 1.1.1.2/31 via BGP"
-                    );
-                }),
+                    assert!(imp.contains_key(&"1.1.1.1/32".parse::<IpPrefix>().expect("p32")));
+                    assert!(!imp.contains_key(&"1.1.1.2/31".parse::<IpPrefix>().expect("p31")));
+                })
             ),
-            (
-                "ios-default-originate",
-                "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/ios-default-originate",
-                RigCheck::BgpRib,
+            bf!(
+                "ios-def-orig",
+                "grammar/cisco/testrigs/ios-default-originate",
+                R::BgpRib
             ),
-            (
-                "ospf-default-originate",
-                "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/ospf-default-originate",
-                RigCheck::OspfRoutes(&[
-                    RouteProtocol::Ospf,
-                    RouteProtocol::OspfInterArea,
-                    RouteProtocol::OspfE1,
-                    RouteProtocol::OspfE2,
-                ]),
+            bf!(
+                "ospf-def-orig",
+                "grammar/cisco/testrigs/ospf-default-originate",
+                R::OspfRoutes(ALL_OSPF)
             ),
-            (
-                "ospf-no-redistribution",
-                "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/ospf-no-redistribution",
-                RigCheck::Converged,
+            bf!(
+                "ospf-no-redist",
+                "grammar/cisco/testrigs/ospf-no-redistribution",
+                R::Converged
             ),
-            (
-                "arista-bgp-default-originate",
-                "projects/batfish/src/test/resources/org/batfish/vendor/arista/grammar/snapshots/arista-bgp-default-originate",
-                RigCheck::Custom(|_, dp| {
-                    assert!(
-                        has_rib_route(dp, "ios-listener", "VRF1", "0.0.0.0/0"),
-                        "arista-bgp-default-originate: VRF1 should receive default route"
-                    );
-                }),
+            bf!(
+                "arista-bgp-def-orig",
+                "vendor/arista/grammar/snapshots/arista-bgp-default-originate",
+                R::Custom(|_, dp| assert!(has_rib_route(dp, "ios-listener", "VRF1", "0.0.0.0/0")))
             ),
-            (
+            bf!(
                 "arista-bgp-local-as",
-                "projects/batfish/src/test/resources/org/batfish/vendor/arista/grammar/snapshots/arista-bgp-local-as",
-                RigCheck::BgpSessions,
+                "vendor/arista/grammar/snapshots/arista-bgp-local-as",
+                R::BgpSessions
             ),
-            (
-                "arista-bgp-multipath-relax",
-                "projects/batfish/src/test/resources/org/batfish/vendor/arista/grammar/snapshots/arista-bgp-multipath-relax",
-                RigCheck::Converged,
+            bf!(
+                "arista-bgp-mp-relax",
+                "vendor/arista/grammar/snapshots/arista-bgp-multipath-relax",
+                R::Converged
             ),
-            (
-                "arista-bgp-remove-private-as",
-                "projects/batfish/src/test/resources/org/batfish/vendor/arista/grammar/snapshots/arista-bgp-remove-private-as",
-                RigCheck::Custom(|_, dp| {
-                    assert!(
-                        has_rib_route(dp, "r3", DEFAULT_VRF, "1.1.1.1/32"),
-                        "arista-bgp-remove-private-as: r3 should learn 1.1.1.1/32"
-                    );
-                }),
+            bf!(
+                "arista-bgp-rem-priv",
+                "vendor/arista/grammar/snapshots/arista-bgp-remove-private-as",
+                R::Custom(|_, dp| assert!(has_rib_route(dp, "r3", DEFAULT_VRF, "1.1.1.1/32")))
             ),
-            (
+            bf!(
                 "juniper/isis-redist",
-                "projects/batfish/src/test/resources/org/batfish/grammar/juniper/testrigs/isis-redist",
-                RigCheck::Custom(|_, dp| {
-                    assert!(
-                        !IsisEdgesQuestion::new().execute(dp).is_empty(),
-                        "juniper/isis-redist: expected IS-IS adjacencies between r1 and r2"
-                    );
+                "grammar/juniper/testrigs/isis-redist",
+                R::Custom(|_, dp| {
+                    assert!(!IsisEdgesQuestion::new().execute(dp).is_empty());
                     assert!(
                         has_rib_route_with_protocol(
                             dp,
@@ -393,25 +361,24 @@ fn test_3_all_tier2_upstream_testrigs() {
                             DEFAULT_VRF,
                             "172.16.9.7/32",
                             RouteProtocol::IsisL2
-                        ),
-                        "juniper/isis-redist: r1 should learn r2 loopback 172.16.9.7/32 via IS-IS"
+                        )
                     );
-                }),
+                })
             ),
-            (
-                "juniper/conditional-export",
-                "projects/batfish/src/test/resources/org/batfish/grammar/juniper/testrigs/conditional-export",
-                RigCheck::Converged,
+            bf!(
+                "juniper/cond-export",
+                "grammar/juniper/testrigs/conditional-export",
+                R::Converged
             ),
-            (
-                "juniper/multipath-multiple-as",
-                "projects/batfish/src/test/resources/org/batfish/grammar/juniper/testrigs/multipath-multiple-as",
-                RigCheck::Converged,
+            bf!(
+                "juniper/mp-multi-as",
+                "grammar/juniper/testrigs/multipath-multiple-as",
+                R::Converged
             ),
-            (
-                "juniper/static-route-communities",
-                "projects/batfish/src/test/resources/org/batfish/grammar/juniper/testrigs/static-route-communities",
-                RigCheck::Converged,
+            bf!(
+                "juniper/static-comm",
+                "grammar/juniper/testrigs/static-route-communities",
+                R::Converged
             ),
         ],
     );

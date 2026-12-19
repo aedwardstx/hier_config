@@ -2,12 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use hier_config_codecs::lower_tree;
 use hier_config_core::{Platform, Tree};
-use hier_config_dataplane::{Dataplane, Flow, StartLocation, TcpFlags};
+use hier_config_dataplane::{Dataplane, StartLocation};
 use hier_config_ir::{DEFAULT_VRF, LoweringMode};
 use hier_config_questions::{
     BgpSessionCompatibilityQuestion, DefinedStructuresQuestion, DetectLoopsQuestion,
@@ -18,7 +17,70 @@ use hier_config_questions::{
 };
 use hier_config_topology::NetworkSnapshot;
 
-use crate::common::{TempDirGuard, parse_ios, tcp_flow_str};
+use crate::common::{TempDirGuard, parse_ios, svec, tcp_flow_str};
+
+fn site_a_flow(src_port: u16) -> hier_config_dataplane::Flow {
+    tcp_flow_str("10.10.1.1", "10.10.2.10", src_port, 443)
+}
+
+fn load_scenario_pair(
+    scenario_path: &std::path::Path,
+    decoy: Option<(&str, &str)>,
+) -> Option<(serde_json::Value, NetworkSnapshot, LazySnapshot)> {
+    let raw = fs::read_to_string(scenario_path).expect("read declarative scenario");
+    let json: serde_json::Value = serde_json::from_str(&raw).expect("parse scenario json");
+    let devices_arr = json.get("devices").and_then(|v| v.as_array())?;
+    if devices_arr.is_empty() {
+        return None;
+    }
+    let mut lazy_map: BTreeMap<String, (Option<Platform>, String)> = BTreeMap::new();
+    let mut eager_devs = Vec::new();
+    for dev_val in devices_arr {
+        let name = dev_val.get("name").and_then(|n| n.as_str())?;
+        let cfg_text = dev_val.get("config").and_then(|c| c.as_str())?;
+        let platform = dev_val
+            .get("platform")
+            .and_then(|p| p.as_str())
+            .and_then(parse_builtin_platform)?;
+        let tree = Tree::from_str(platform, cfg_text).ok()?;
+        let lowered = lower_tree(&tree).ok()?;
+        lazy_map.insert(name.to_string(), (Some(platform), cfg_text.to_string()));
+        eager_devs.push((name.to_string(), lowered));
+    }
+    let l1_edges: Vec<_> = json
+        .get("layer1_edges")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            Some(hier_config_topology::Layer1Edge::new(
+                hier_config_topology::NodeInterface::new(
+                    e.get("node1")?.as_str()?,
+                    e.get("iface1")?.as_str()?,
+                ),
+                hier_config_topology::NodeInterface::new(
+                    e.get("node2")?.as_str()?,
+                    e.get("iface2")?.as_str()?,
+                ),
+            ))
+        })
+        .collect();
+    let mut eager_snap = NetworkSnapshot::new();
+    eager_snap.insert_devices(eager_devs);
+    if let Some((dname, dcfg)) = decoy {
+        lazy_map.insert(
+            dname.to_string(),
+            (Some(Platform::CiscoIos), dcfg.to_string()),
+        );
+    }
+    let mut lazy = LazySnapshot::from_map(lazy_map);
+    if !l1_edges.is_empty() {
+        let l1 = hier_config_topology::Layer1Topology::from_edges(l1_edges);
+        eager_snap = eager_snap.with_layer1(l1.clone());
+        lazy = lazy.with_layer1_topology(l1);
+    }
+    Some((json, eager_snap, lazy))
+}
 
 fn two_site_configs() -> BTreeMap<String, String> {
     let mut cfgs = BTreeMap::new();
@@ -189,36 +251,15 @@ fn from_dir_hydrates_lazily_across_all_four_tiers_with_eager_parity() {
     assert_eq!(s3.tier1_queries, 1);
 
     // Tier 2: traceroute + policy_path within Site A keeps Site B completely unread.
-    let flow = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 1, 1)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 2, 10)),
-        ip_protocol: 6,
-        src_port: 50_000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
+    let flow = site_a_flow(50_000);
     let lazy_trace = lazy.traceroute("r1-a", flow).expect("lazy traceroute");
-    let eager_trace = TracerouteQuestion::new(
-        StartLocation::NodeVrf {
-            node: "r1-a".to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-        },
-        flow,
-    )
-    .execute(&eager_dp);
+    let eager_trace = TracerouteQuestion::new(StartLocation::node_vrf("r1-a", DEFAULT_VRF), flow)
+        .execute(&eager_dp);
     assert_eq!(lazy_trace.rows(), eager_trace.rows());
 
     let lazy_pp = lazy.policy_path("r1-a", flow).expect("lazy policy_path");
-    let eager_pp = PolicyPathQuestion::new(
-        StartLocation::NodeVrf {
-            node: "r1-a".to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-        },
-        flow,
-    )
-    .execute(&eager_dp);
+    let eager_pp = PolicyPathQuestion::new(StartLocation::node_vrf("r1-a", DEFAULT_VRF), flow)
+        .execute(&eager_dp);
     assert_eq!(lazy_pp.forward_paths.len(), eager_pp.forward_paths.len());
     let s4 = lazy.stats();
     assert_eq!(s4.hydrated_devices, 3, "Site B must still remain unread");
@@ -309,82 +350,13 @@ fn parse_builtin_platform(raw: &str) -> Option<Platform> {
 }
 
 fn verify_one_scenario_eager_vs_lazy(scenario_path: &std::path::Path) -> bool {
-    let raw = fs::read_to_string(scenario_path).expect("read declarative scenario");
-    let json: serde_json::Value = serde_json::from_str(&raw).expect("parse scenario json");
-    let Some(devices_arr) = json.get("devices").and_then(|v| v.as_array()) else {
+    const DECOY_NAME: &str = "__lazy_decoy_unrelated__";
+    const DECOY_CFG: &str = "hostname __lazy_decoy_unrelated__\ninterface GigabitEthernet0/0\n ip address 198.18.250.1 255.255.255.252\n no shutdown\n";
+    let Some((_, eager_snap, mut lazy)) =
+        load_scenario_pair(scenario_path, Some((DECOY_NAME, DECOY_CFG)))
+    else {
         return false;
     };
-    if devices_arr.is_empty() {
-        return false;
-    }
-
-    let mut lazy_map: BTreeMap<String, (Option<Platform>, String)> = BTreeMap::new();
-    let mut eager_devs = Vec::new();
-
-    for dev_val in devices_arr {
-        let Some(name) = dev_val.get("name").and_then(|n| n.as_str()) else {
-            return false;
-        };
-        let Some(cfg_text) = dev_val.get("config").and_then(|c| c.as_str()) else {
-            return false;
-        };
-        let Some(platform) = dev_val
-            .get("platform")
-            .and_then(|p| p.as_str())
-            .and_then(parse_builtin_platform)
-        else {
-            return false;
-        };
-        let Ok(tree) = Tree::from_str(platform, cfg_text) else {
-            return false;
-        };
-        let Ok(lowered) = lower_tree(&tree) else {
-            return false;
-        };
-        lazy_map.insert(name.to_string(), (Some(platform), cfg_text.to_string()));
-        eager_devs.push((name.to_string(), lowered));
-    }
-
-    // Build optional Layer1Topology from scenario `layer1_edges` so both modes match.
-    let mut l1_edges = Vec::new();
-    if let Some(edges_arr) = json.get("layer1_edges").and_then(|v| v.as_array()) {
-        for edge in edges_arr {
-            if let (Some(n1), Some(i1), Some(n2), Some(i2)) = (
-                edge.get("node1").and_then(|v| v.as_str()),
-                edge.get("iface1").and_then(|v| v.as_str()),
-                edge.get("node2").and_then(|v| v.as_str()),
-                edge.get("iface2").and_then(|v| v.as_str()),
-            ) {
-                l1_edges.push(hier_config_topology::Layer1Edge::new(
-                    hier_config_topology::NodeInterface::new(n1, i1),
-                    hier_config_topology::NodeInterface::new(n2, i2),
-                ));
-            }
-        }
-    }
-
-    const DECOY_NAME: &str = "__lazy_decoy_unrelated__";
-    const DECOY_CFG: &str = "\
-hostname __lazy_decoy_unrelated__
-interface GigabitEthernet0/0
- ip address 198.18.250.1 255.255.255.252
- no shutdown
-";
-
-    let mut eager_snap = NetworkSnapshot::new();
-    eager_snap.insert_devices(eager_devs);
-    // Automatically inject an isolated decoy device into LazySnapshot on every
-    // scenario so Tier 0 and Tier 1 checks prove unrelated devices stay unread!
-    lazy_map.insert(
-        DECOY_NAME.to_string(),
-        (Some(Platform::CiscoIos), DECOY_CFG.to_string()),
-    );
-    let mut lazy = LazySnapshot::from_map(lazy_map);
-    if !l1_edges.is_empty() {
-        let l1 = hier_config_topology::Layer1Topology::from_edges(l1_edges);
-        eager_snap = eager_snap.with_layer1(l1.clone());
-        lazy = lazy.with_layer1_topology(l1);
-    }
     let eager_dp = Dataplane::from_snapshot(&eager_snap);
 
     assert_eq!(lazy.stats().blobs_read, 0);
@@ -528,28 +500,21 @@ interface GigabitEthernet0/0
     assert_eq!(lazy.device_names().len(), 4);
 
     // Tier 0, Tier 1, and Tier 2 on Site A MUST succeed without ever parsing canary-poison.cfg.
+    let fw_a = svec(&["fw-a"]);
+    let r1_a = svec(&["r1-a"]);
     let _ = lazy
-        .filter_line_reachability(&["fw-a".to_string()])
+        .filter_line_reachability(&fw_a)
         .expect("tier 0 must ignore poison canary");
     let _ = lazy
-        .unused_structures(&["fw-a".to_string()])
+        .unused_structures(&fw_a)
         .expect("tier 0 unused must ignore poison canary");
     let _ = lazy
-        .bgp_session_compatibility(&["r1-a".to_string()])
+        .bgp_session_compatibility(&r1_a)
         .expect("tier 1 bgp must ignore poison canary");
     let _ = lazy
-        .layer3_edges(&["r1-a".to_string()])
+        .layer3_edges(&r1_a)
         .expect("tier 1 l3 must ignore poison canary");
-    let flow = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 1, 1)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 2, 10)),
-        ip_protocol: 6,
-        src_port: 49_152,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
+    let flow = site_a_flow(49_152);
     let _ = lazy
         .traceroute("r1-a", flow)
         .expect("tier 2 traceroute must ignore poison canary");
@@ -587,30 +552,14 @@ enum PermQuery {
 }
 
 fn run_perm_query(lazy: &mut LazySnapshot, q: PermQuery) -> Vec<hier_config_questions::AnswerRow> {
-    let flow = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 1, 1)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 2, 10)),
-        ip_protocol: 6,
-        src_port: 50_000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
+    let flow = site_a_flow(50_000);
+    let (fw_a, r1_a) = (svec(&["fw-a"]), svec(&["r1-a"]));
     let tbl = match q {
-        PermQuery::Flr => lazy
-            .filter_line_reachability(&["fw-a".to_string()])
-            .expect("flr"),
-        PermQuery::Unused => lazy
-            .unused_structures(&["fw-a".to_string()])
-            .expect("unused"),
-        PermQuery::Defined => lazy
-            .defined_structures(&["fw-a".to_string()])
-            .expect("defined"),
-        PermQuery::BgpCompat => lazy
-            .bgp_session_compatibility(&["r1-a".to_string()])
-            .expect("bgp"),
-        PermQuery::L3Edges => lazy.layer3_edges(&["r1-a".to_string()]).expect("l3"),
+        PermQuery::Flr => lazy.filter_line_reachability(&fw_a).expect("flr"),
+        PermQuery::Unused => lazy.unused_structures(&fw_a).expect("unused"),
+        PermQuery::Defined => lazy.defined_structures(&fw_a).expect("defined"),
+        PermQuery::BgpCompat => lazy.bgp_session_compatibility(&r1_a).expect("bgp"),
+        PermQuery::L3Edges => lazy.layer3_edges(&r1_a).expect("l3"),
         PermQuery::Traceroute => lazy.traceroute("r1-a", flow).expect("trace"),
         PermQuery::Routes => lazy.routes(&[]).expect("routes"),
     };
@@ -622,22 +571,14 @@ fn query_order_permutations_and_lowering_modes_match_eager() {
     let cfgs = two_site_configs();
     let eager = build_eager_snapshot(&cfgs);
     let eager_dp = Dataplane::from_snapshot(&eager);
-    let flow = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 1, 1)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 2, 10)),
-        ip_protocol: 6,
-        src_port: 50_000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
+    let flow = site_a_flow(50_000);
+    let (fw_a, r1_a) = (svec(&["fw-a"]), svec(&["r1-a"]));
 
     let eager_answers: Vec<(PermQuery, Vec<hier_config_questions::AnswerRow>)> = vec![
         (
             PermQuery::Flr,
             FilterLineReachabilityQuestion::new()
-                .with_nodes(vec!["fw-a".to_string()])
+                .with_nodes(fw_a.clone())
                 .execute(&eager)
                 .expect("eager flr")
                 .rows()
@@ -646,7 +587,7 @@ fn query_order_permutations_and_lowering_modes_match_eager() {
         (
             PermQuery::Unused,
             UnusedStructuresQuestion::new()
-                .with_nodes(vec!["fw-a".to_string()])
+                .with_nodes(fw_a.clone())
                 .execute(&eager)
                 .rows()
                 .to_vec(),
@@ -654,7 +595,7 @@ fn query_order_permutations_and_lowering_modes_match_eager() {
         (
             PermQuery::Defined,
             DefinedStructuresQuestion::new()
-                .with_nodes(vec!["fw-a".to_string()])
+                .with_nodes(fw_a)
                 .execute(&eager)
                 .rows()
                 .to_vec(),
@@ -662,7 +603,7 @@ fn query_order_permutations_and_lowering_modes_match_eager() {
         (
             PermQuery::BgpCompat,
             BgpSessionCompatibilityQuestion::new()
-                .with_nodes(vec!["r1-a".to_string()])
+                .with_nodes(r1_a.clone())
                 .execute(&eager_dp)
                 .rows()
                 .to_vec(),
@@ -670,23 +611,17 @@ fn query_order_permutations_and_lowering_modes_match_eager() {
         (
             PermQuery::L3Edges,
             Layer3EdgesQuestion::new()
-                .with_nodes(vec!["r1-a".to_string()])
+                .with_nodes(r1_a)
                 .execute(&eager)
                 .rows()
                 .to_vec(),
         ),
         (
             PermQuery::Traceroute,
-            TracerouteQuestion::new(
-                StartLocation::NodeVrf {
-                    node: "r1-a".to_string(),
-                    vrf: DEFAULT_VRF.to_string(),
-                },
-                flow,
-            )
-            .execute(&eager_dp)
-            .rows()
-            .to_vec(),
+            TracerouteQuestion::new(StartLocation::node_vrf("r1-a", DEFAULT_VRF), flow)
+                .execute(&eager_dp)
+                .rows()
+                .to_vec(),
         ),
         (
             PermQuery::Routes,
@@ -856,68 +791,14 @@ fn extract_str_list(params: &serde_json::Value, key: &str) -> Vec<String> {
 }
 
 fn replay_scenario_checks_eager_vs_lazy(scenario_path: &std::path::Path) -> usize {
-    let raw = fs::read_to_string(scenario_path).expect("read scenario");
-    let json: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
-    let Some(devices_arr) = json.get("devices").and_then(|v| v.as_array()) else {
+    let Some((json, eager_snap, mut lazy)) = load_scenario_pair(scenario_path, None) else {
         return 0;
     };
     let Some(checks_arr) = json.get("checks").and_then(|v| v.as_array()) else {
         return 0;
     };
-    if devices_arr.is_empty() || checks_arr.is_empty() {
+    if checks_arr.is_empty() {
         return 0;
-    }
-
-    let mut lazy_map: BTreeMap<String, (Option<Platform>, String)> = BTreeMap::new();
-    let mut eager_devs = Vec::new();
-    for dev_val in devices_arr {
-        let Some(name) = dev_val.get("name").and_then(|n| n.as_str()) else {
-            return 0;
-        };
-        let Some(cfg_text) = dev_val.get("config").and_then(|c| c.as_str()) else {
-            return 0;
-        };
-        let Some(platform) = dev_val
-            .get("platform")
-            .and_then(|p| p.as_str())
-            .and_then(parse_builtin_platform)
-        else {
-            return 0;
-        };
-        let Ok(tree) = Tree::from_str(platform, cfg_text) else {
-            return 0;
-        };
-        let Ok(lowered) = lower_tree(&tree) else {
-            return 0;
-        };
-        lazy_map.insert(name.to_string(), (Some(platform), cfg_text.to_string()));
-        eager_devs.push((name.to_string(), lowered));
-    }
-
-    let mut l1_edges = Vec::new();
-    if let Some(edges_arr) = json.get("layer1_edges").and_then(|v| v.as_array()) {
-        for edge in edges_arr {
-            if let (Some(n1), Some(i1), Some(n2), Some(i2)) = (
-                edge.get("node1").and_then(|v| v.as_str()),
-                edge.get("iface1").and_then(|v| v.as_str()),
-                edge.get("node2").and_then(|v| v.as_str()),
-                edge.get("iface2").and_then(|v| v.as_str()),
-            ) {
-                l1_edges.push(hier_config_topology::Layer1Edge::new(
-                    hier_config_topology::NodeInterface::new(n1, i1),
-                    hier_config_topology::NodeInterface::new(n2, i2),
-                ));
-            }
-        }
-    }
-
-    let mut eager_snap = NetworkSnapshot::new();
-    eager_snap.insert_devices(eager_devs);
-    let mut lazy = LazySnapshot::from_map(lazy_map);
-    if !l1_edges.is_empty() {
-        let l1 = hier_config_topology::Layer1Topology::from_edges(l1_edges);
-        eager_snap = eager_snap.with_layer1(l1.clone());
-        lazy = lazy.with_layer1_topology(l1);
     }
     let eager_dp = Dataplane::from_snapshot(&eager_snap);
 
@@ -1045,66 +926,35 @@ fn multi_site_decoy_scenario_keeps_unrelated_ipv4_and_ipv6_sites_unhydrated() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let path = manifest_dir
         .join("../../testdata/scenarios/native/lazy_isolation_and_decoy_sites_mcdc.json");
-    let raw = fs::read_to_string(&path).expect("read decoy scenario");
-    let json: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
-
-    let mut lazy_map: BTreeMap<String, (Option<Platform>, String)> = BTreeMap::new();
-    let mut eager_devs = Vec::new();
-    for dev in json["devices"].as_array().expect("devices array") {
-        let name = dev["name"].as_str().expect("name").to_string();
-        let cfg = dev["config"].as_str().expect("config").to_string();
-        let tree = Tree::from_str(Platform::CiscoIos, &cfg).expect("parse ios");
-        let lowered = lower_tree(&tree).expect("lower ios");
-        lazy_map.insert(name.clone(), (Some(Platform::CiscoIos), cfg));
-        eager_devs.push((name, lowered));
-    }
-
-    let mut eager = NetworkSnapshot::new();
-    eager.insert_devices(eager_devs);
+    let (_, eager, mut lazy) = load_scenario_pair(&path, None).expect("load decoy scenario");
     let eager_dp = Dataplane::from_snapshot(&eager);
-    let mut lazy = LazySnapshot::from_map(lazy_map);
 
     // Tier 0 on alpha-fw
     let _ = lazy
-        .filter_line_reachability(&["alpha-fw".to_string()])
+        .filter_line_reachability(&svec(&["alpha-fw"]))
         .expect("tier 0");
     assert!(lazy.is_hydrated("alpha-fw"));
-    assert!(!lazy.is_hydrated("alpha-r1"));
-    assert!(!lazy.is_hydrated("beta-r1"));
-    assert!(!lazy.is_hydrated("beta-sw1"));
-    assert!(!lazy.is_hydrated("gamma-r1"));
+    for n in ["alpha-r1", "beta-r1", "beta-sw1", "gamma-r1"] {
+        assert!(!lazy.is_hydrated(n));
+    }
 
     // Tier 1 + Tier 2 on site-alpha
     let _ = lazy
-        .bgp_session_compatibility(&["alpha-r1".to_string()])
+        .bgp_session_compatibility(&svec(&["alpha-r1"]))
         .expect("tier 1");
-    let flow = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(10, 110, 1, 1)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 110, 2, 10)),
-        ip_protocol: 6,
-        src_port: 50_000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
+    let flow = tcp_flow_str("10.110.1.1", "10.110.2.10", 50_000, 443);
     let lazy_trace = lazy.traceroute("alpha-r1", flow).expect("tier 2");
-    let eager_trace = TracerouteQuestion::new(
-        StartLocation::NodeVrf {
-            node: "alpha-r1".to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-        },
-        flow,
-    )
-    .execute(&eager_dp);
+    let eager_trace =
+        TracerouteQuestion::new(StartLocation::node_vrf("alpha-r1", DEFAULT_VRF), flow)
+            .execute(&eager_dp);
     assert_eq!(lazy_trace.rows(), eager_trace.rows());
 
     // Site-beta (IPv4) and site-gamma (IPv6) must NEVER have been hydrated!
-    assert!(lazy.is_hydrated("alpha-r1"));
-    assert!(lazy.is_hydrated("alpha-r2"));
-    assert!(lazy.is_hydrated("alpha-fw"));
-    assert!(!lazy.is_hydrated("beta-r1"));
-    assert!(!lazy.is_hydrated("beta-sw1"));
-    assert!(!lazy.is_hydrated("gamma-r1"));
+    for n in ["alpha-r1", "alpha-r2", "alpha-fw"] {
+        assert!(lazy.is_hydrated(n));
+    }
+    for n in ["beta-r1", "beta-sw1", "gamma-r1"] {
+        assert!(!lazy.is_hydrated(n));
+    }
     assert_eq!(lazy.stats().hydrated_devices, 3);
 }

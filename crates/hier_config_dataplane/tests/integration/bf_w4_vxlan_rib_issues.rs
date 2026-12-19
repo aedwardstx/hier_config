@@ -5,7 +5,7 @@
 //!   `rib-groups` cross-table route leaking with `import-policy`.
 
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
 use hier_config_codecs::platforms::juniper_junos::is_junos_non_default_rib_name;
 use hier_config_core::Platform;
@@ -21,7 +21,7 @@ use hier_config_ir::{
 
 use crate::common::{
     dataplane_from_devices, dataplane_from_models, empty_acl_line, flow_with, ip_pfx, ip4,
-    model_with_ifaces, parse_device, render_platform, rib_has_vrf, rib_routes_vrf, static_ip,
+    model_with_ifaces, parse_device, render_platform, rib_has_vrf, rib_routes_vrf, router_v4,
     static_ip_addr, trace_vrf, v6_addr,
 };
 
@@ -36,24 +36,24 @@ fn build_ipv4_leaf_spine_vxlan_dp(
     spine_link_mtu: Option<u32>,
     include_remote_vtep_route_on_leaf1: bool,
 ) -> Dataplane {
-    // leaf1 (VTEP 10.0.0.1/32) -- 10.1.0.0/30 -- spine -- 10.2.0.0/30 -- leaf2 (VTEP 10.0.0.2/32)
-    let mut leaf1 = model_with_ifaces(
+    let l1_sr: &[(&str, &str)] = if include_remote_vtep_route_on_leaf1 {
+        &[("10.0.0.2/32", "10.1.0.2")]
+    } else {
+        &[]
+    };
+    let mut leaf1 = router_v4(
         "leaf1",
-        &[("Loopback0", "10.0.0.1/32"), ("Ethernet1", "10.1.0.1/30")],
+        "Loopback0=10.0.0.1/32; Ethernet1=10.1.0.1/30",
+        l1_sr,
     );
     leaf1.interfaces.get_mut("Ethernet1").expect("eth1").mtu = Some(9000);
-    if include_remote_vtep_route_on_leaf1 {
-        leaf1.routing.static_routes.push(static_ip(
-            DEFAULT_VRF,
-            "10.0.0.2/32",
-            Ipv4Addr::new(10, 1, 0, 2),
-        ));
-    }
     add_l2_vni(&mut leaf1, 10_010, 10);
 
-    let mut spine = model_with_ifaces(
+    let sp_sr = [("10.0.0.1/32", "10.1.0.1"), ("10.0.0.2/32", "10.2.0.2")];
+    let mut spine = router_v4(
         "spine",
-        &[("Ethernet1", "10.1.0.2/30"), ("Ethernet2", "10.2.0.1/30")],
+        "Ethernet1=10.1.0.2/30; Ethernet2=10.2.0.1/30",
+        &sp_sr,
     );
     for if_name in ["Ethernet1", "Ethernet2"] {
         spine.interfaces.get_mut(if_name).expect("if").mtu = spine_link_mtu;
@@ -67,21 +67,13 @@ fn build_ipv4_leaf_spine_vxlan_dp(
             .ingress_ipv4_acl = Some(acl.name.clone());
         spine.security_mut().ipv4_acls.insert(acl.name.clone(), acl);
     }
-    spine.routing.static_routes.extend([
-        static_ip(DEFAULT_VRF, "10.0.0.1/32", Ipv4Addr::new(10, 1, 0, 1)),
-        static_ip(DEFAULT_VRF, "10.0.0.2/32", Ipv4Addr::new(10, 2, 0, 2)),
-    ]);
 
-    let mut leaf2 = model_with_ifaces(
+    let mut leaf2 = router_v4(
         "leaf2",
-        &[("Loopback0", "10.0.0.2/32"), ("Ethernet1", "10.2.0.2/30")],
+        "Loopback0=10.0.0.2/32; Ethernet1=10.2.0.2/30",
+        &[("10.0.0.1/32", "10.2.0.1")],
     );
     leaf2.interfaces.get_mut("Ethernet1").expect("eth1").mtu = Some(9000);
-    leaf2.routing.static_routes.push(static_ip(
-        DEFAULT_VRF,
-        "10.0.0.1/32",
-        Ipv4Addr::new(10, 2, 0, 1),
-    ));
     add_l2_vni(&mut leaf2, 10_010, 10);
 
     dataplane_from_models([("leaf1", leaf1), ("spine", spine), ("leaf2", leaf2)])
