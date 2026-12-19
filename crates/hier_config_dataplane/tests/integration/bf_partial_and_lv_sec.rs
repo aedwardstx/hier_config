@@ -38,27 +38,10 @@ use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
 
 use crate::common::{
     assert_conc_and_sym, assert_sym_has, dataplane_from_devices, has_no_residual, host_v4,
-    ip4 as v4, junos_set, parse_device as lower_platform, render_platform, tcp_flow_ip as tcp_flow,
-    trace_default, two_host_l1_dp, udp_flow_ip as udp_flow, v4a, v6_addr,
+    host1_l1_dp as host1_dp, ip4 as v4, junos_set, parse_device as lower_platform, render_platform,
+    sym_reach, tcp_flow_ip as tcp_flow, trace_default, two_host_l1_dp, udp_flow_ip as udp_flow,
+    v4a, v6_addr,
 };
-
-fn host1_dp(
-    dev_name: &str,
-    dev: NeutralDeviceConfig,
-    dev_if: &str,
-    host_name: &str,
-    host_cidr: &str,
-    gw: &str,
-) -> Dataplane {
-    let snap = NetworkSnapshot::new()
-        .with_device(dev_name, dev)
-        .with_host(host_v4(host_name, host_cidr, gw.parse().expect("gw")))
-        .with_layer1(Layer1Topology::new().with_bidirectional_edge(
-            NodeInterface::new(dev_name, dev_if),
-            NodeInterface::new(host_name, "eth0"),
-        ));
-    Dataplane::from_snapshot(&snap)
-}
 
 fn chk(
     dp: &Dataplane,
@@ -168,9 +151,7 @@ fn issue_8232_eos_acl_dscp_ttl_tracked_concrete_and_bdd() {
         "eos-edge",
         dev,
         "Ethernet2",
-        "h2",
-        "10.0.2.10/24",
-        "10.0.2.1",
+        ("h2", "10.0.2.10/24", "10.0.2.1"),
     );
     let tr = TracerouteEngine::new(&dp);
     let start = StartLocation::interface("eos-edge", "Ethernet1");
@@ -185,13 +166,12 @@ fn issue_8232_eos_acl_dscp_ttl_tracked_concrete_and_bdd() {
         FlowDisposition::DeniedIn
     );
 
-    let sym = SymbolicReachabilityEngine::new(&dp);
     let flow_bdd = HeaderSpace::encode_flow(&mut arena, dns_v4).unwrap();
     let dscp_ef = HeaderSpace::encode_dscp(&mut arena, 46).unwrap();
     let ttl_64 = HeaderSpace::encode_ttl_match(&mut arena, TtlMatch::eq(64)).unwrap();
     let meta_bdd = arena.and(dscp_ef, ttl_64).unwrap();
     let q_ok = arena.and(flow_bdd, meta_bdd).unwrap();
-    let res_ok = sym.reachability(&mut arena, &start, q_ok).unwrap();
+    let res_ok = sym_reach(&dp, &mut arena, &start, q_ok);
     assert!(!res_ok.bdd_for(FlowDisposition::Accepted).is_false());
 }
 
@@ -225,9 +205,7 @@ fn issue_7950_junos_firewall_filter_from_dscp_concrete_and_bdd() {
         "junos-qos-fw",
         dev,
         "ge-0/0/1.0",
-        "media-srv",
-        "10.10.2.50/24",
-        "10.10.2.1",
+        ("media-srv", "10.10.2.50/24", "10.10.2.1"),
     );
     let tr = TracerouteEngine::new(&dp);
     let start = StartLocation::interface("junos-qos-fw", "ge-0/0/0.0");
@@ -454,9 +432,7 @@ fn issue_8078_urpf_cli_lowering_and_auto_enforcement_across_vendors() {
         "r-ios",
         ios,
         "GigabitEthernet0/2",
-        "isp",
-        "198.51.100.254/24",
-        "198.51.100.1",
+        ("isp", "198.51.100.254/24", "198.51.100.1"),
     );
     let tr = TracerouteEngine::new(&dp);
     let sym = SymbolicReachabilityEngine::new(&dp);
@@ -549,9 +525,7 @@ fn issue_1260_ios_zbfw_class_map_deny_ace_honored_in_concrete_and_bdd() {
         "zbfw-rtr",
         dev,
         "GigabitEthernet0/1",
-        "web",
-        "203.0.113.50/24",
-        "203.0.113.1",
+        ("web", "203.0.113.50/24", "203.0.113.1"),
     );
     let s = StartLocation::interface("zbfw-rtr", "GigabitEthernet0/0");
     let mut a = BddArena::new();
@@ -769,9 +743,7 @@ set routing-options static route 198.51.100.0/24 next-hop 172.16.0.254
         "srx-arp",
         dev,
         "xe-0/0/1",
-        "srv-l2",
-        "10.10.10.50/24",
-        "10.10.10.1",
+        ("srv-l2", "10.10.10.50/24", "10.10.10.1"),
     );
     let s = StartLocation::node_vrf("srx-arp", "default");
     let mut a = BddArena::new();

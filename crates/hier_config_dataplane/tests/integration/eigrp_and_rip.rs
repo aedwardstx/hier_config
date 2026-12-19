@@ -13,14 +13,13 @@ use hier_config_dataplane::{
 };
 use hier_config_ir::{
     BgpProcess, DEFAULT_VRF, EigrpInterfaceConfig, EigrpKValues, IsisInterfaceConfig, IsisLevel,
-    IsisNetAddress, IsisProcess, NeutralConfig, NeutralInterface, RipProcess, StaticRouteNextHop,
-    SwitchportMode,
+    IsisNetAddress, IsisProcess, NeutralConfig, NeutralInterface, RipProcess, SwitchportMode,
 };
 use hier_config_topology::{Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface};
 
 use crate::common::{
-    from_model, ip_pfx, ip4, make_bgp_neighbor, make_eigrp, make_ospf, rib_has, rib_routes,
-    static_route, v4_pfx,
+    assert_rib_proto_ad, from_model, ip_pfx, ip4, l1_dp, make_bgp_neighbor, make_eigrp, make_ospf,
+    rib_has, rib_routes, static_discard, v4_pfx,
 };
 
 fn routed_iface(
@@ -47,19 +46,13 @@ fn build_l1_dp(
     devices: impl IntoIterator<Item = (&'static str, NeutralConfig)>,
     links: &[(&str, &str, &str, &str)],
 ) -> Dataplane {
-    let mut l1 = Layer1Topology::new();
-    for &(a_node, a_if, b_node, b_if) in links {
-        l1.add_edge(Layer1Edge::new(
-            NodeInterface::new(a_node, a_if),
-            NodeInterface::new(b_node, b_if),
-        ));
-    }
-    let mut snap = NetworkSnapshot::new().with_layer1(l1);
-    for (name, mut model) in devices {
-        model.system.hostname = Some(name.to_string());
-        snap = snap.with_device(name, from_model(model));
-    }
-    Dataplane::from_snapshot(&snap)
+    l1_dp(
+        devices.into_iter().map(|(n, mut m)| {
+            m.system.hostname = Some(n.to_string());
+            (n, from_model(m))
+        }),
+        links,
+    )
 }
 
 fn eigrp_basic(spec: &str, asn: u32, nets: &[&str]) -> NeutralConfig {
@@ -108,11 +101,13 @@ fn eigrp_adjacency_mismatch_as_kvalues_and_passive() {
     assert!(dp.eigrp_adjacencies().iter().all(|a| {
         (a.node == "r1" && a.remote_node == "r5") || (a.node == "r5" && a.remote_node == "r1")
     }));
-    let routes = rib_routes(&dp, "r1", "203.0.113.5/32");
-    assert_eq!(routes.len(), 1);
-    assert_eq!(
-        (routes[0].protocol, routes[0].admin_distance),
-        (RouteProtocol::EigrpInternal, EIGRP_INTERNAL_AD)
+    assert_eq!(rib_routes(&dp, "r1", "203.0.113.5/32").len(), 1);
+    assert_rib_proto_ad(
+        &dp,
+        "r1",
+        "203.0.113.5/32",
+        RouteProtocol::EigrpInternal,
+        EIGRP_INTERNAL_AD,
     );
 }
 
@@ -130,37 +125,29 @@ fn eigrp_router(ifaces: &[(&str, &str, u32, u32)], extra_nets: &[&str]) -> Neutr
     cfg
 }
 
-fn build_eigrp_diamond(lower_bw: u32, lower_delay: u32) -> Dataplane {
+fn build_eigrp_diamond(lb: u32, ld: u32) -> Dataplane {
     const HI: u32 = 1_000_000;
+    let (g1, g2) = ("GigabitEthernet0/1", "GigabitEthernet0/2");
     build_l1_dp(
         [
             (
                 "r1",
                 eigrp_router(
-                    &[
-                        ("GigabitEthernet0/1", "192.0.2.1/30", HI, 10),
-                        ("GigabitEthernet0/2", "192.0.2.5/30", lower_bw, lower_delay),
-                    ],
+                    &[(g1, "192.0.2.1/30", HI, 10), (g2, "192.0.2.5/30", lb, ld)],
                     &[],
                 ),
             ),
             (
                 "r2",
                 eigrp_router(
-                    &[
-                        ("GigabitEthernet0/1", "192.0.2.2/30", HI, 10),
-                        ("GigabitEthernet0/2", "192.0.2.9/30", HI, 10),
-                    ],
+                    &[(g1, "192.0.2.2/30", HI, 10), (g2, "192.0.2.9/30", HI, 10)],
                     &[],
                 ),
             ),
             (
                 "r3",
                 eigrp_router(
-                    &[
-                        ("GigabitEthernet0/1", "192.0.2.6/30", lower_bw, lower_delay),
-                        ("GigabitEthernet0/2", "192.0.2.13/30", lower_bw, lower_delay),
-                    ],
+                    &[(g1, "192.0.2.6/30", lb, ld), (g2, "192.0.2.13/30", lb, ld)],
                     &[],
                 ),
             ),
@@ -168,8 +155,8 @@ fn build_eigrp_diamond(lower_bw: u32, lower_delay: u32) -> Dataplane {
                 "r4",
                 eigrp_router(
                     &[
-                        ("GigabitEthernet0/1", "192.0.2.10/30", HI, 10),
-                        ("GigabitEthernet0/2", "192.0.2.14/30", lower_bw, lower_delay),
+                        (g1, "192.0.2.10/30", HI, 10),
+                        (g2, "192.0.2.14/30", lb, ld),
                         ("Loopback0", "203.0.113.4/32", HI, 1),
                     ],
                     &["203.0.113.4/32"],
@@ -177,10 +164,10 @@ fn build_eigrp_diamond(lower_bw: u32, lower_delay: u32) -> Dataplane {
             ),
         ],
         &[
-            ("r1", "GigabitEthernet0/1", "r2", "GigabitEthernet0/1"),
-            ("r1", "GigabitEthernet0/2", "r3", "GigabitEthernet0/1"),
-            ("r2", "GigabitEthernet0/2", "r4", "GigabitEthernet0/1"),
-            ("r3", "GigabitEthernet0/2", "r4", "GigabitEthernet0/2"),
+            ("r1", g1, "r2", g1),
+            ("r1", g2, "r3", g1),
+            ("r2", g2, "r4", g1),
+            ("r3", g2, "r4", g2),
         ],
     )
 }
@@ -218,7 +205,7 @@ fn eigrp_internal_vs_external_admin_distance() {
     for pfx in ["198.51.100.0/24", "203.0.113.0/24"] {
         r2.routing
             .static_routes
-            .push(static_route(DEFAULT_VRF, pfx, StaticRouteNextHop::Discard));
+            .push(static_discard(DEFAULT_VRF, pfx));
     }
     r2.routing.eigrp_processes[0].redistribute_static = true;
     let r3 = eigrp_basic(
@@ -231,15 +218,19 @@ fn eigrp_internal_vs_external_admin_distance() {
         [("r1", r1), ("r2", r2), ("r3", r3)],
         &[("r1", g1, "r2", g1), ("r1", "GigabitEthernet0/2", "r3", g1)],
     );
-    let ext = &rib_routes(&dp, "r1", "198.51.100.0/24")[0];
-    assert_eq!(
-        (ext.protocol, ext.admin_distance),
-        (RouteProtocol::EigrpExternal, EIGRP_EXTERNAL_AD)
+    assert_rib_proto_ad(
+        &dp,
+        "r1",
+        "198.51.100.0/24",
+        RouteProtocol::EigrpExternal,
+        EIGRP_EXTERNAL_AD,
     );
-    let int = &rib_routes(&dp, "r1", "203.0.113.0/24")[0];
-    assert_eq!(
-        (int.protocol, int.admin_distance),
-        (RouteProtocol::EigrpInternal, EIGRP_INTERNAL_AD)
+    assert_rib_proto_ad(
+        &dp,
+        "r1",
+        "203.0.113.0/24",
+        RouteProtocol::EigrpInternal,
+        EIGRP_INTERNAL_AD,
     );
 }
 

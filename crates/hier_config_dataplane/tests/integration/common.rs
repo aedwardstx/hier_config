@@ -10,16 +10,18 @@ use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{
     BddArena, BddId, BgpRoute, BgpRouteConstraints, Dataplane, Flow, FlowDisposition, HeaderSpace,
     Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix, PortRange as HsPortRange,
-    ReachabilityResult, RibRoute, RoutePolicyWitness, RouteProtocol, StartLocation,
-    SymbolicReachabilityEngine, TcpFlags, Trace, TracerouteEngine, search_route_policy,
+    ReachabilityResult, RibRoute, RoutePolicyWitness, RouteProtocol, SearchRoutePolicyQuery,
+    StartLocation, SymbolicReachabilityEngine, TcpFlags, Trace, TracerouteEngine,
+    search_route_policy,
 };
 use hier_config_ir::{
     AclAction, AclLine, AsPathAccessList, AsPathAccessListEntry, BgpNeighbor, BgpProcess,
     CommunityList, CommunityListEntry, DEFAULT_VRF, EigrpNetwork, EigrpProcess, IpAccessList,
-    IpPrefix, Ipv4Prefix, Ipv6AclLine, Ipv6Prefix, NatDirection, NatKind, NatRule, NeutralConfig,
-    NeutralDeviceConfig, NeutralInterface, NeutralVrf, OspfArea, OspfNetwork, OspfProcess,
-    PrefixList, PrefixListEntry, RenderMode, ResidualConfig, RoutePolicy, RoutePolicyAction,
-    RoutePolicyStatement, SecurityZone, StaticRoute, StaticRouteNextHop,
+    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6AclLine, Ipv6Prefix, NatDirection, NatKind, NatRule,
+    NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVrf, OspfArea, OspfNetwork,
+    OspfProcess, PbrEntry, PortRange as IrPortRange, PrefixList, PrefixListEntry, RenderMode,
+    ResidualConfig, RoutePolicy, RoutePolicyAction, RoutePolicyContext, RoutePolicyStatement,
+    SecurityZone, StaticRoute, StaticRouteNextHop, evaluate_route_policy_full,
 };
 use hier_config_topology::{HostEndpoint, Layer1Topology, NetworkSnapshot, NodeInterface};
 
@@ -156,14 +158,9 @@ pub(crate) fn make_iface(name: &str, v4_addrs: &[&str]) -> NeutralInterface {
 
 pub(crate) fn make_iface_dual(name: &str, v4: &[&str], v6: &[&str]) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface
-        .l3_mut()
-        .ipv4_addresses
-        .extend(v4.iter().map(|s| v4_pfx(s)));
-    iface
-        .l3_mut()
-        .ipv6_addresses
-        .extend(v6.iter().map(|s| v6_pfx(s)));
+    let l3 = iface.l3_mut();
+    l3.ipv4_addresses.extend(v4.iter().map(|s| v4_pfx(s)));
+    l3.ipv6_addresses.extend(v6.iter().map(|s| v6_pfx(s)));
     iface
 }
 
@@ -177,13 +174,11 @@ pub(crate) fn add_iface(dev: &mut NeutralDeviceConfig, name: &str, cidr: &str) {
 }
 
 pub(crate) fn insert_vrf(cfg: &mut NeutralConfig, name: &str) {
-    cfg.vrfs.insert(
-        name.to_string(),
-        NeutralVrf {
-            name: name.to_string(),
-            ..NeutralVrf::default()
-        },
-    );
+    let vrf = NeutralVrf {
+        name: name.to_string(),
+        ..NeutralVrf::default()
+    };
+    cfg.vrfs.insert(name.to_string(), vrf);
 }
 
 pub(crate) fn add_vrf(dev: &mut NeutralDeviceConfig, name: &str) {
@@ -798,17 +793,87 @@ pub(crate) fn bgp_node(
     )
 }
 
-/// Compact Cisco IOS BGP peer from `"host asn rid g0_ip->peer_ip@peer_as"`.
-pub(crate) fn ios_bgp(spec: &str, extra: &str) -> NeutralDeviceConfig {
+pub(crate) fn vpn_vrf(name: &str, rd: &str, rt: &str) -> NeutralVrf {
+    NeutralVrf {
+        name: name.to_string(),
+        route_distinguisher: Some(rd.to_string()),
+        import_route_targets: BTreeSet::from([rt.to_string()]),
+        export_route_targets: BTreeSet::from([rt.to_string()]),
+        ..NeutralVrf::default()
+    }
+}
+
+pub(crate) fn proto_port_line(
+    action: AclAction,
+    protocol: IpProtocol,
+    dst_port: Option<u16>,
+) -> AclLine {
+    let mut l = empty_acl_line(action);
+    l.protocol = protocol;
+    if let Some(p) = dst_port {
+        l.dst_ports = vec![IrPortRange::single(p)];
+    }
+    l
+}
+
+pub(crate) fn tcp_port_line(action: AclAction, port: u16) -> AclLine {
+    proto_port_line(action, IpProtocol::Tcp, Some(port))
+}
+
+pub(crate) fn l1_dp<'a>(
+    devices: impl IntoIterator<Item = (&'a str, NeutralDeviceConfig)>,
+    edges: &[(&str, &str, &str, &str)],
+) -> Dataplane {
+    let l1 = edges
+        .iter()
+        .fold(Layer1Topology::new(), |t, &(a, ai, b, bi)| {
+            t.with_bidirectional_edge(NodeInterface::new(a, ai), NodeInterface::new(b, bi))
+        });
+    let snap = devices
+        .into_iter()
+        .fold(NetworkSnapshot::new(), |s, (n, d)| s.with_device(n, d))
+        .with_layer1(l1);
+    Dataplane::from_snapshot(&snap)
+}
+
+pub(crate) fn eval_bdd(arena: &BddArena, bdd: BddId, flow: Flow) -> bool {
+    HeaderSpace::eval_flow(arena, bdd, flow)
+}
+
+pub(crate) fn hop_nodes(trace: &Trace) -> Vec<&str> {
+    trace.hops.iter().map(|h| h.node.as_str()).collect()
+}
+
+pub(crate) fn assert_rib_proto_ad(
+    dp: &Dataplane,
+    node: &str,
+    prefix: &str,
+    proto: RouteProtocol,
+    ad: u8,
+) {
+    let r = &rib_routes(dp, node, prefix)[0];
+    assert_eq!((r.protocol, r.admin_distance), (proto, ad));
+}
+
+/// Compact Cisco IOS BGP config text from `"host asn rid g0_ip->peer_ip@peer_as"`.
+pub(crate) fn ios_bgp_raw(spec: &str, extra: &str) -> String {
     let p: Vec<&str> = spec.split_whitespace().collect();
     let (g0, rest) = p[3].split_once("->").expect("g0->peer@as");
     let (peer, pas) = rest.split_once('@').expect("peer@as");
-    let raw = format!(
+    format!(
         "hostname {}\ninterface GigabitEthernet0/0\n ip address {g0} 255.255.255.252\n\
          router bgp {}\n bgp router-id {}\n neighbor {peer} remote-as {pas}\n{extra}",
         p[0], p[1], p[2]
-    );
-    parse_device(Platform::CiscoIos, &raw)
+    )
+}
+
+/// Compact Cisco IOS BGP peer from `"host asn rid g0_ip->peer_ip@peer_as"`.
+pub(crate) fn ios_bgp(spec: &str, extra: &str) -> NeutralDeviceConfig {
+    parse_device(Platform::CiscoIos, &ios_bgp_raw(spec, extra))
+}
+
+pub(crate) fn ios_bgp_rt(spec: &str, extra: &str) -> NeutralDeviceConfig {
+    lower_and_roundtrip(Platform::CiscoIos, &ios_bgp_raw(spec, extra))
 }
 
 /// Expands semicolon-separated Junos `set <prefix> <item>` lines.
@@ -836,28 +901,43 @@ pub(crate) fn router_v4(name: &str, ifaces: &str, statics: &[(&str, &str)]) -> N
     cfg
 }
 
+pub(crate) fn src_acl_line(action: AclAction, prefix: &str) -> AclLine {
+    let mut l = empty_acl_line(action);
+    l.src_prefix = Some(v4_pfx(prefix));
+    l
+}
+
+pub(crate) fn assert_traces_disp(traces: &[Trace], len: usize, expected: FlowDisposition) {
+    assert_eq!(traces.len(), len);
+    assert!(traces.iter().all(|t| t.disposition == expected));
+}
+
+pub(crate) fn brc() -> BgpRouteConstraints {
+    BgpRouteConstraints::new()
+}
+
 pub(crate) fn two_host_l1_dp(
     dev_name: &str,
     dev: NeutralDeviceConfig,
     h1: (&str, &str, &str, Ipv4Addr),
     h2: (&str, &str, &str, Ipv4Addr),
 ) -> Dataplane {
-    let snap = NetworkSnapshot::new()
-        .with_device(dev_name, dev)
-        .with_host(host_v4(h1.1, h1.2, h1.3))
-        .with_host(host_v4(h2.1, h2.2, h2.3))
-        .with_layer1(
-            Layer1Topology::new()
-                .with_bidirectional_edge(
-                    NodeInterface::new(dev_name, h1.0),
-                    NodeInterface::new(h1.1, "eth0"),
-                )
-                .with_bidirectional_edge(
-                    NodeInterface::new(dev_name, h2.0),
-                    NodeInterface::new(h2.1, "eth0"),
-                ),
+    let l1 = Layer1Topology::new()
+        .with_bidirectional_edge(
+            NodeInterface::new(dev_name, h1.0),
+            NodeInterface::new(h1.1, "eth0"),
+        )
+        .with_bidirectional_edge(
+            NodeInterface::new(dev_name, h2.0),
+            NodeInterface::new(h2.1, "eth0"),
         );
-    Dataplane::from_snapshot(&snap)
+    Dataplane::from_snapshot(
+        &NetworkSnapshot::new()
+            .with_device(dev_name, dev)
+            .with_host(host_v4(h1.1, h1.2, h1.3))
+            .with_host(host_v4(h2.1, h2.2, h2.3))
+            .with_layer1(l1),
+    )
 }
 
 pub(crate) fn assert_sym_has(
@@ -907,8 +987,7 @@ pub(crate) fn assert_rib_proto_metric(
 
 pub(crate) fn assert_trace_hops(dp: &Dataplane, node: &str, flow: Flow, expected_hops: &[&str]) {
     let trace = assert_trace_disp(dp, node, flow, FlowDisposition::Accepted);
-    let hops: Vec<&str> = trace.hops.iter().map(|h| h.node.as_str()).collect();
-    assert_eq!(hops, expected_hops);
+    assert_eq!(hop_nodes(&trace), expected_hops);
 }
 
 pub(crate) fn assert_empty_residual(dev: &NeutralDeviceConfig, label: &str) {
@@ -1049,6 +1128,73 @@ pub(crate) fn assert_witnesses_reproduce(
             "witness {witness:?} did not reproduce {disp:?}; traces={traces:?}"
         );
     }
+}
+
+pub(crate) fn sym_reach(
+    dp: &Dataplane,
+    arena: &mut BddArena,
+    start: &StartLocation,
+    query: BddId,
+) -> ReachabilityResult {
+    SymbolicReachabilityEngine::new(dp)
+        .reachability(arena, start, query)
+        .expect("reach")
+}
+
+pub(crate) fn pbr_entry(
+    seq: u32,
+    acl: &str,
+    nh: Option<IpAddr>,
+    vrf: Option<&str>,
+    drop: bool,
+) -> PbrEntry {
+    PbrEntry {
+        sequence: Some(seq),
+        match_acl: Some(acl.to_string()),
+        set_next_hop: nh,
+        set_next_vrf: vrf.map(str::to_string),
+        drop,
+    }
+}
+
+pub(crate) fn host1_l1_dp(
+    dev_name: &str,
+    dev: NeutralDeviceConfig,
+    dev_if: &str,
+    host: (&str, &str, &str),
+) -> Dataplane {
+    Dataplane::from_snapshot(
+        &NetworkSnapshot::new()
+            .with_device(dev_name, dev)
+            .with_host(host_v4(host.0, host.1, v4_addr(host.2)))
+            .with_layer1(Layer1Topology::new().with_bidirectional_edge(
+                NodeInterface::new(dev_name, dev_if),
+                NodeInterface::new(host.0, "eth0"),
+            )),
+    )
+}
+
+pub(crate) fn eval_rp(cfg: &NeutralConfig, name: &str, ctx: &mut RoutePolicyContext) -> bool {
+    evaluate_route_policy_full(
+        &cfg.policy.route_policies[name],
+        ctx,
+        &cfg.policy.prefix_lists,
+        &cfg.policy.community_lists,
+        &cfg.policy.as_path_lists,
+        cfg.ipv4_acls_or_empty(),
+        &cfg.policy.route_policies,
+    )
+}
+
+pub(crate) fn violated_rp(
+    cfg: &NeutralConfig,
+    pol: &str,
+    input: BgpRouteConstraints,
+    desired: BgpRouteConstraints,
+) -> Option<RoutePolicyWitness> {
+    SearchRoutePolicyQuery::new(pol, input, RoutePolicyAction::Permit)
+        .with_violated_output(desired)
+        .execute(cfg)
 }
 
 pub(crate) fn fw_two_hosts(

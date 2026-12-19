@@ -6,7 +6,7 @@ use std::net::Ipv4Addr;
 use hier_config_core::Platform;
 use hier_config_dataplane::{FlowDisposition, StartLocation, TraceHopStep, TracerouteEngine};
 
-use crate::common::{dataplane_from_devices, icmp_flow_v4, parse_device};
+use crate::common::{dataplane_from_devices, hop_nodes, icmp_flow_v4, parse_device};
 
 #[allow(clippy::too_many_arguments)]
 fn sr_mpls_xr_node(
@@ -95,15 +95,13 @@ fn ios_xr_sr_mpls_heterogeneous_srgb_and_tilfa_cutover_traceroute() {
     let primary = engine.trace_mpls(&start, flow, None, &[], false);
     assert_eq!(primary.len(), 1);
     assert_eq!(primary[0].disposition, FlowDisposition::Accepted);
-    let nodes: Vec<&str> = primary[0].hops.iter().map(|h| h.node.as_str()).collect();
-    assert_eq!(nodes, vec!["PE1", "P1", "PE2"]);
+    assert_eq!(hop_nodes(&primary[0]), vec!["PE1", "P1", "PE2"]);
 
     let failed = vec![("PE1".to_string(), "GigabitEthernet0/0/0/0".to_string())];
     let frr = engine.trace_mpls(&start, flow, None, &failed, true);
     assert_eq!(frr.len(), 1);
     assert_eq!(frr[0].disposition, FlowDisposition::Accepted);
-    let frr_nodes: Vec<&str> = frr[0].hops.iter().map(|h| h.node.as_str()).collect();
-    assert_eq!(frr_nodes, vec!["PE1", "N1", "N2", "PE2"]);
+    assert_eq!(hop_nodes(&frr[0]), vec!["PE1", "N1", "N2", "PE2"]);
     assert!(frr[0].hops[0].steps.iter().any(|s| matches!(
         s,
         TraceHopStep::MplsFastRerouted {

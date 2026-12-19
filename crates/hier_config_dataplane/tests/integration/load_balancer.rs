@@ -19,9 +19,9 @@ use hier_config_ir::{
 use hier_config_topology::{HostEndpoint, NetworkSnapshot};
 
 use crate::common::{
-    assert_witnesses_reproduce, bdd_and_all, bdd_dst_port, bdd_dst_v4, bdd_proto, bdd_src_v4,
-    empty_acl_line, flow_with, from_model, host_v4, hs_v6, insert_acl, ip4 as v4,
-    model_with_ifaces, v4_pfx, v6_addr, v6_pfx,
+    assert_traces_disp, assert_witnesses_reproduce, bdd_and_all, bdd_dst_port, bdd_dst_v4,
+    bdd_proto, bdd_src_v4, empty_acl_line, flow_with, from_model, host_v4, hs_v6, insert_acl,
+    ip4 as v4, model_with_ifaces, sym_reach, v4_pfx, v6_addr, v6_pfx,
 };
 
 const fn vip_flow(src_last: u8) -> Flow {
@@ -151,12 +151,7 @@ fn multi_backend_vip_fan_out_and_dnat() {
     let flow = vip_flow(10);
 
     let traces = TracerouteEngine::new(&dp).trace(&start, flow);
-    assert_eq!(traces.len(), 2, "expected 2 fan-out branches");
-    assert!(
-        traces
-            .iter()
-            .all(|t| t.disposition == FlowDisposition::Accepted)
-    );
+    assert_traces_disp(&traces, 2, FlowDisposition::Accepted);
 
     let mut reached_members = BTreeSet::new();
     let mut final_nodes = BTreeSet::new();
@@ -235,12 +230,7 @@ fn snat_automap_and_snat_pool_rewrite_source_ip() {
         Some(backend_acl.clone()),
     ));
     let traces_no_snat = TracerouteEngine::new(&dp_no_snat).trace(&start, flow);
-    assert_eq!(traces_no_snat.len(), 2);
-    assert!(
-        traces_no_snat
-            .iter()
-            .all(|t| t.disposition == FlowDisposition::DeniedIn)
-    );
+    assert_traces_disp(&traces_no_snat, 2, FlowDisposition::DeniedIn);
 
     let dp_automap = Dataplane::from_snapshot(&build_lb_topology(
         SnatMode::Automap,
@@ -280,9 +270,7 @@ fn symbolic_bdd_equivalence_and_differential_failover() {
     ];
     let constraint = bdd_and_all(&mut arena, &parts);
 
-    let sym_res = SymbolicReachabilityEngine::new(&dp_healthy)
-        .reachability(&mut arena, &start, constraint)
-        .expect("reachability");
+    let sym_res = sym_reach(&dp_healthy, &mut arena, &start, constraint);
 
     // 192.0.2.0/25 should be Accepted; 192.0.2.128/25 should be DeniedIn by source_filter_acl.
     assert!(!sym_res.bdd_for(FlowDisposition::Accepted).is_false());
@@ -353,13 +341,7 @@ fn assert_vendor_lb_end_to_end(vendor: LbVendor, text: &str) {
     let dp = Dataplane::from_snapshot(&snap);
     let traces = TracerouteEngine::new(&dp)
         .trace(&StartLocation::interface("lb1", "Ethernet1"), vip_flow(5));
-    assert_eq!(traces.len(), 2, "vendor={vendor:?}");
-    assert!(
-        traces
-            .iter()
-            .all(|t| t.disposition == FlowDisposition::Accepted),
-        "vendor={vendor:?}"
-    );
+    assert_traces_disp(&traces, 2, FlowDisposition::Accepted);
 }
 
 #[test]
@@ -439,9 +421,7 @@ fn ipv6_vip_automap_and_unroutable_member_edge_cases() {
     let mut arena = BddArena::new();
     let dst_bdd =
         HeaderSpace::encode_dst_ipv6_prefix(&mut arena, hs_v6("2001:db8:1::10/128")).expect("dst");
-    let sym = SymbolicReachabilityEngine::new(&dp)
-        .reachability(&mut arena, &start, dst_bdd)
-        .expect("sym");
+    let sym = sym_reach(&dp, &mut arena, &start, dst_bdd);
     assert!(!sym.bdd_for(FlowDisposition::Accepted).is_false());
     assert!(!sym.bdd_for(FlowDisposition::NoRoute).is_false());
 }

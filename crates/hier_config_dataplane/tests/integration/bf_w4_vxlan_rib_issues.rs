@@ -15,14 +15,14 @@ use hier_config_dataplane::evpn::{
 };
 use hier_config_dataplane::{Dataplane, Flow, FlowDisposition, RibNextHop, TcpFlags};
 use hier_config_ir::{
-    AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpProtocol, NeutralConfig, PortRange,
-    StaticRouteNextHop, VxlanVniConfig,
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpProtocol, NeutralConfig, StaticRouteNextHop,
+    VxlanVniConfig,
 };
 
 use crate::common::{
     dataplane_from_devices, dataplane_from_models, empty_acl_line, flow_with, ip_pfx, ip4,
-    model_with_ifaces, parse_device, render_platform, rib_has_vrf, rib_routes_vrf, router_v4,
-    static_ip_addr, trace_vrf, v6_addr,
+    model_with_ifaces, parse_device, proto_port_line, render_platform, rib_has_vrf, rib_routes_vrf,
+    router_v4, static_ip_addr, trace_vrf, v6_addr,
 };
 
 fn add_l2_vni(cfg: &mut NeutralConfig, vni: u32, vlan: u16) {
@@ -118,9 +118,7 @@ fn test_vxlan_9190_underlay_blocked_by_udp_4789_acl() {
         lines: vec![
             AclLine {
                 sequence: Some(10),
-                protocol: IpProtocol::Udp,
-                dst_ports: vec![PortRange::single(4789)],
-                ..empty_acl_line(AclAction::Deny)
+                ..proto_port_line(AclAction::Deny, IpProtocol::Udp, Some(4789))
             },
             AclLine {
                 sequence: Some(20),
