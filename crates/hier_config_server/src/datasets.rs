@@ -737,20 +737,26 @@ fn hydrate_lazy_file_entry(
             }
         };
         if should_try_best_fit {
-            let best = detect_platform_best_fit(&text, Some(entry.platform));
-            if best.platform != entry.platform {
-                tracing::info!(
-                    device = %dev_name,
-                    from = ?entry.platform,
-                    to = ?best.platform,
-                    residual_ratio = best.residual_ratio,
-                    "best-fit trial-load rescued misdetected device platform during hydration"
-                );
-                let best_pre = preprocess_config_text(best.platform, &text);
-                if let Ok(tree) = Tree::from_str(best.platform, &best_pre)
-                    && let Ok(dev) = lower_tree_with_opts(&tree, LoweringOptions::default())
-                {
-                    return Ok(dev);
+            let high_conf_match = initial.is_some() && {
+                let det = detect_platform_with_confidence(&text);
+                det.confidence == DetectionConfidence::High && det.platform == entry.platform
+            };
+            if !high_conf_match {
+                let best = detect_platform_best_fit(&text, Some(entry.platform));
+                if best.platform != entry.platform {
+                    tracing::info!(
+                        device = %dev_name,
+                        from = ?entry.platform,
+                        to = ?best.platform,
+                        residual_ratio = best.residual_ratio,
+                        "best-fit trial-load rescued misdetected device platform during hydration"
+                    );
+                    let best_pre = preprocess_config_text(best.platform, &text);
+                    if let Ok(tree) = Tree::from_str(best.platform, &best_pre)
+                        && let Ok(dev) = lower_tree_with_opts(&tree, LoweringOptions::default())
+                    {
+                        return Ok(dev);
+                    }
                 }
             }
         }

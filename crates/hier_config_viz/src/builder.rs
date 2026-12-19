@@ -1,14 +1,12 @@
 //! `VisualGraph` builder implementing all 6 semantic lenses, symmetry folding,
 //! Cone-of-Influence extraction, and deterministic coordinates.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::net::IpAddr;
 
-use hier_config_dataplane::Dataplane;
-use hier_config_ir::NeutralDeviceConfig;
+use hier_config_ir::{DEFAULT_VRF, NeutralDeviceConfig};
 use hier_config_questions::{
-    AnswerTable, AnswerValue, BgpSessionCompatibilityQuestion, EpistemicVerdict,
-    IsisSessionCompatibilityQuestion, Network, OspfSessionCompatibilityQuestion,
-    SiteSymmetryQuestion, SiteSymmetryReport, UnknownsLedger,
+    EpistemicVerdict, Network, SiteSymmetryQuestion, SiteSymmetryReport, UnknownsLedger,
 };
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 
@@ -308,12 +306,41 @@ pub fn build_visual_graph(network: &Network, opts: &GraphOptions) -> Result<Visu
 }
 
 /// Projects an already-hydrated [`NetworkSnapshot`] into a deterministic [`VisualGraph`].
-#[allow(clippy::too_many_lines)]
 pub fn build_visual_graph_from_snapshot(
     snapshot: &NetworkSnapshot,
     opts: &GraphOptions,
 ) -> VisualGraph {
     let topology = snapshot.synthesize();
+    build_visual_graph_from_topology(snapshot, &topology, opts)
+}
+
+/// Builds the ungrouped base device and host [`VisualNode`] list for `snapshot`
+/// (without site symmetry annotations), suitable for caching across `Group By`,
+/// `Lens`, and `include_mgmt` switches on large expanded cohorts.
+#[must_use]
+pub fn build_base_device_nodes(snapshot: &NetworkSnapshot) -> Vec<VisualNode> {
+    build_base_nodes(snapshot, None)
+}
+
+/// Projects an already-hydrated [`NetworkSnapshot`] and pre-synthesized [`SynthesizedTopology`]
+/// into a deterministic [`VisualGraph`] without re-running topology synthesis.
+pub fn build_visual_graph_from_topology(
+    snapshot: &NetworkSnapshot,
+    topology: &SynthesizedTopology,
+    opts: &GraphOptions,
+) -> VisualGraph {
+    build_visual_graph_from_cached(snapshot, topology, None, opts)
+}
+
+/// Projects an already-hydrated [`NetworkSnapshot`], pre-synthesized [`SynthesizedTopology`],
+/// and optional precomputed base [`VisualNode`]s into a deterministic [`VisualGraph`].
+#[allow(clippy::too_many_lines)]
+pub fn build_visual_graph_from_cached(
+    snapshot: &NetworkSnapshot,
+    topology: &SynthesizedTopology,
+    cached_base_nodes: Option<&[VisualNode]>,
+    opts: &GraphOptions,
+) -> VisualGraph {
     let total_devices = snapshot.devices().len();
     let node_regex = opts
         .node_regex
@@ -338,9 +365,15 @@ pub fn build_visual_graph_from_snapshot(
         Some(SiteSymmetryQuestion::new().execute(snapshot))
     };
 
-    let mut nodes = build_base_nodes(snapshot, symmetry.as_ref());
+    let mut nodes = if symmetry.is_none()
+        && let Some(cached) = cached_base_nodes
+    {
+        cached.to_vec()
+    } else {
+        build_base_nodes(snapshot, symmetry.as_ref())
+    };
     let (mut edges, mut groups) =
-        build_lens_edges_and_groups(snapshot, &topology, opts.lens, &mut nodes);
+        build_lens_edges_and_groups(snapshot, topology, opts.lens, &mut nodes);
 
     // Phase 2.1: Tag and optionally filter Management / OOB plane links & pure-OOB devices.
     let (hidden_mgmt_edges, hidden_mgmt_nodes) =
@@ -394,7 +427,7 @@ pub fn build_visual_graph_from_snapshot(
         opts.group_by,
         &mut nodes,
         &edges,
-        Some((snapshot, &topology)),
+        Some((snapshot, topology)),
     );
 
     nodes.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1093,6 +1126,42 @@ fn build_device_metadata(
     metadata
 }
 
+fn build_device_visual_node(
+    snapshot: &NetworkSnapshot,
+    name: &str,
+    dev: &NeutralDeviceConfig,
+    snowflake_by_site: &BTreeMap<&str, Vec<String>>,
+) -> VisualNode {
+    let (epistemic_verdict, unknown_count) = UnknownsLedger::summarize_device(snapshot, name);
+    let verdict = verdict_str(epistemic_verdict).to_string();
+    let role = infer_device_role(dev).to_string();
+    let (tier, tier_reason) = classify_device_tier(name, &role, dev);
+    let site_pod = extract_site_pod(name);
+    let metadata = build_device_metadata(dev, unknown_count);
+    let snowflake_diffs = find_snowflake_diffs(name, snowflake_by_site);
+    let is_snowflake = !snowflake_diffs.is_empty();
+
+    let mut node = make_node(
+        name.to_string(),
+        name.to_string(),
+        NodeKind::Device,
+        role,
+        tier,
+        tier_reason,
+        site_pod,
+        verdict,
+        metadata,
+    );
+    node.platform = dev
+        .vendor_ext
+        .as_deref()
+        .map(|ext| ext.platform_name().to_string());
+    node.unknown_count = unknown_count;
+    node.is_snowflake = is_snowflake;
+    node.snowflake_diffs = snowflake_diffs;
+    node
+}
+
 fn build_base_nodes(
     snapshot: &NetworkSnapshot,
     symmetry: Option<&SiteSymmetryReport>,
@@ -1111,38 +1180,44 @@ fn build_base_nodes(
         }
     }
 
-    let mut nodes = Vec::new();
-    for (name, dev) in snapshot.devices() {
-        let ledger = UnknownsLedger::from_device(snapshot, name);
-        let verdict = verdict_str(ledger.verdict).to_string();
-        let unknown_count = ledger.entries.len();
-        let role = infer_device_role(dev).to_string();
-        let (tier, tier_reason) = classify_device_tier(name, &role, dev);
-        let site_pod = extract_site_pod(name);
-        let metadata = build_device_metadata(dev, unknown_count);
-        let snowflake_diffs = find_snowflake_diffs(name, &snowflake_by_site);
-        let is_snowflake = !snowflake_diffs.is_empty();
+    let device_refs: Vec<(&str, &NeutralDeviceConfig)> = snapshot
+        .devices()
+        .iter()
+        .map(|(n, d)| (n.as_str(), d))
+        .collect();
 
-        let mut node = make_node(
-            name.clone(),
-            name.clone(),
-            NodeKind::Device,
-            role,
-            tier,
-            tier_reason,
-            site_pod,
-            verdict,
-            metadata,
-        );
-        node.platform = dev
-            .vendor_ext
-            .as_deref()
-            .map(|ext| ext.platform_name().to_string());
-        node.unknown_count = unknown_count;
-        node.is_snowflake = is_snowflake;
-        node.snowflake_diffs = snowflake_diffs;
-        nodes.push(node);
-    }
+    let mut nodes: Vec<VisualNode> = if device_refs.len() > 32 {
+        let workers = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .clamp(1, 16)
+            .min(device_refs.len());
+        let chunk_size = device_refs.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            #[allow(clippy::needless_collect)]
+            let handles: Vec<_> = device_refs
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let sbs = &snowflake_by_site;
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|&(name, dev)| build_device_visual_node(snapshot, name, dev, sbs))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .flatten()
+                .collect()
+        })
+    } else {
+        device_refs
+            .into_iter()
+            .map(|(name, dev)| build_device_visual_node(snapshot, name, dev, &snowflake_by_site))
+            .collect()
+    };
 
     for (host_name, host) in snapshot.hosts() {
         let mut metadata = kv_map([("interface", host.interface.clone())]);
@@ -1520,90 +1595,371 @@ fn build_l2_stp_lens(
     (edges, groups)
 }
 
-fn cell_str(row: &hier_config_questions::AnswerRow, key: &str) -> String {
-    row.get(key).map_or_default(|v| match v {
-        AnswerValue::String(s) => s.clone(),
-        AnswerValue::Bool(b) => b.to_string(),
-        other => format!("{other:?}"),
-    })
+fn evaluate_bgp_peer_status(
+    snapshot: &NetworkSnapshot,
+    bgp: &hier_config_ir::BgpProcess,
+    nbr: &hier_config_ir::BgpNeighbor,
+    session_vrf: &str,
+    remote_name: &str,
+    local_ips: &[IpAddr],
+) -> (EdgeStatus, &'static str, &'static str) {
+    if !nbr.is_enabled() {
+        return (
+            EdgeStatus::Down,
+            "INCOMPATIBLE",
+            "local neighbor is administratively shutdown",
+        );
+    }
+    let Some(remote_as) = nbr.remote_as else {
+        return (
+            EdgeStatus::Down,
+            "NO_REMOTE_AS",
+            "neighbor missing remote-as",
+        );
+    };
+    let Some(remote_dev) = snapshot.device(remote_name) else {
+        return (
+            EdgeStatus::Degraded,
+            "HALF_OPEN",
+            "remote peer not in snapshot",
+        );
+    };
+    let Some(rbgp) = remote_dev
+        .neutral
+        .routing
+        .bgp_processes
+        .iter()
+        .find(|p| p.vrf == session_vrf)
+    else {
+        return (
+            EdgeStatus::Degraded,
+            "HALF_OPEN",
+            "remote peer has no BGP process in VRF",
+        );
+    };
+    if let Some(rnbr) = local_ips.iter().find_map(|ip| rbgp.neighbors.get(ip)) {
+        if !rnbr.is_enabled() {
+            (
+                EdgeStatus::Down,
+                "INCOMPATIBLE",
+                "remote neighbor is administratively shutdown",
+            )
+        } else if rbgp.local_as != remote_as || rnbr.remote_as != Some(bgp.local_as) {
+            (
+                EdgeStatus::Down,
+                "INCOMPATIBLE",
+                "BGP ASN mismatch between local and remote peers",
+            )
+        } else {
+            (EdgeStatus::Up, "UNIQUE_MATCH", "")
+        }
+    } else if !rbgp.dynamic_peer_ranges.is_empty() && rbgp.local_as == remote_as {
+        (
+            EdgeStatus::Degraded,
+            "DYNAMIC_MATCH",
+            "remote peer uses dynamic BGP listen range",
+        )
+    } else {
+        (
+            EdgeStatus::Degraded,
+            "HALF_OPEN",
+            "remote peer missing reciprocal BGP neighbor",
+        )
+    }
 }
 
-fn append_session_edges(
-    table: &AnswerTable,
-    protocol: &str,
+type BgpIpIndex<'a> = (
+    HashMap<(&'a str, IpAddr), &'a str>,
+    HashMap<(&'a str, &'a str), Vec<IpAddr>>,
+);
+
+fn collect_bgp_ip_owners(snapshot: &NetworkSnapshot) -> BgpIpIndex<'_> {
+    let mut ip_owners: HashMap<(&str, IpAddr), &str> = HashMap::new();
+    let mut device_ips: HashMap<(&str, &str), Vec<IpAddr>> = HashMap::new();
+
+    for (dev_name, dev) in snapshot.devices() {
+        for iface in dev.neutral.interfaces.values() {
+            if !iface.is_enabled() {
+                continue;
+            }
+            let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
+            let entry = device_ips.entry((dev_name.as_str(), vrf)).or_default();
+            for p in iface.ipv4_addresses() {
+                let ip = IpAddr::V4(p.addr());
+                ip_owners.entry((vrf, ip)).or_insert(dev_name.as_str());
+                entry.push(ip);
+            }
+            for p in iface.ipv6_addresses() {
+                let ip = IpAddr::V6(p.addr());
+                ip_owners.entry((vrf, ip)).or_insert(dev_name.as_str());
+                entry.push(ip);
+            }
+        }
+    }
+    (ip_owners, device_ips)
+}
+
+fn append_bgp_session_edges(
+    snapshot: &NetworkSnapshot,
     edges: &mut Vec<VisualEdge>,
     seen: &mut BTreeSet<(String, String, String)>,
 ) {
-    for row in table.rows() {
-        let src = cell_str(row, "node");
-        let dst = cell_str(row, "remote_node");
-        if src.is_empty() || dst.is_empty() || src == dst {
+    let (ip_owners, device_ips) = collect_bgp_ip_owners(snapshot);
+
+    for (dev_name, dev) in snapshot.devices() {
+        for bgp in &dev.neutral.routing.bgp_processes {
+            for nbr in bgp.neighbors.values() {
+                let session_vrf = nbr.session_vrf.as_deref().unwrap_or(&bgp.vrf);
+                let Some(&remote_name) = ip_owners.get(&(session_vrf, nbr.peer_ip)) else {
+                    continue;
+                };
+                if remote_name == dev_name.as_str() {
+                    continue;
+                }
+                let (a, b) = if dev_name.as_str() <= remote_name {
+                    (dev_name.clone(), remote_name.to_string())
+                } else {
+                    (remote_name.to_string(), dev_name.clone())
+                };
+                if !seen.insert(("bgp".to_string(), a.clone(), b.clone())) {
+                    continue;
+                }
+
+                let local_ips = device_ips
+                    .get(&(dev_name.as_str(), session_vrf))
+                    .map_or_default(Vec::as_slice);
+                let (status, status_raw, reason) = evaluate_bgp_peer_status(
+                    snapshot,
+                    bgp,
+                    nbr,
+                    session_vrf,
+                    remote_name,
+                    local_ips,
+                );
+
+                let mut metadata = kv_map([
+                    ("status", status_raw.to_string()),
+                    ("link_origin", "protocol".to_string()),
+                    ("vrf", session_vrf.to_string()),
+                    ("local_as", bgp.local_as.to_string()),
+                    ("remote_ip", nbr.peer_ip.to_string()),
+                ]);
+                if let Some(ras) = nbr.remote_as {
+                    metadata.insert("remote_as".to_string(), ras.to_string());
+                }
+                if !reason.is_empty() {
+                    metadata.insert("reason".to_string(), reason.to_string());
+                    if status.is_problem() {
+                        metadata.insert("problem_reason".to_string(), reason.to_string());
+                    }
+                }
+                if is_mgmt_vrf(session_vrf) {
+                    metadata.insert("plane".to_string(), "mgmt".to_string());
+                }
+                edges.push(make_edge(
+                    format!("bgp:{a}-{b}"),
+                    a,
+                    b,
+                    None,
+                    None,
+                    format!("BGP ({status_raw})"),
+                    "bgp",
+                    status,
+                    true,
+                    metadata,
+                ));
+            }
+        }
+    }
+}
+
+fn find_ospf_participation(
+    dev: &NeutralDeviceConfig,
+    vrf: &str,
+    iface_name: &str,
+) -> Option<(u32, bool)> {
+    let iface = dev.neutral.interfaces.get(iface_name)?;
+    if !iface.is_enabled() || iface.bundle_id().is_some() {
+        return None;
+    }
+    if iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
+        return None;
+    }
+    for ospf in &dev.neutral.routing.ospf_processes {
+        if ospf.vrf != vrf {
             continue;
         }
-        let status_raw = cell_str(row, "status");
-        let status_upper = status_raw.to_ascii_uppercase();
-        let status = if status_upper.contains("UNIQUE_MATCH") || status_upper == "COMPATIBLE" {
-            EdgeStatus::Up
-        } else if status_upper.contains("DYNAMIC") || status_upper.contains("HALF") {
-            EdgeStatus::Degraded
-        } else {
-            EdgeStatus::Down
+        if let Some(area) = ospf.area_for_interface(iface_name, iface.ipv4_addresses()) {
+            return Some((area, ospf.is_interface_passive(iface_name)));
+        }
+    }
+    None
+}
+
+fn append_ospf_session_edges(
+    snapshot: &NetworkSnapshot,
+    topology: &SynthesizedTopology,
+    edges: &mut Vec<VisualEdge>,
+    seen: &mut BTreeSet<(String, String, String)>,
+) {
+    if !snapshot
+        .devices()
+        .values()
+        .any(|d| !d.neutral.routing.ospf_processes.is_empty())
+    {
+        return;
+    }
+
+    for l3 in topology.layer3.edges() {
+        let n1 = &l3.node1.node;
+        let n2 = &l3.node2.node;
+        if n1 == n2 {
+            continue;
+        }
+        let (Some(d1), Some(d2)) = (snapshot.device(n1), snapshot.device(n2)) else {
+            continue;
         };
-        let (a, b) = if src <= dst { (src, dst) } else { (dst, src) };
-        let key = (protocol.to_string(), a.clone(), b.clone());
-        if !seen.insert(key) {
+        let p1 = find_ospf_participation(d1, &l3.vrf, &l3.node1.interface);
+        let p2 = find_ospf_participation(d2, &l3.vrf, &l3.node2.interface);
+        let (status, status_raw, reason, area) = match (p1, p2) {
+            (None | Some((_, true)), None | Some((_, true))) => continue,
+            (Some((a1, false)), Some((a2, false))) if a1 == a2 => {
+                (EdgeStatus::Up, "COMPATIBLE", "", a1)
+            }
+            (Some((a1, _)), Some((a2, _))) if a1 != a2 => {
+                (EdgeStatus::Down, "INCOMPATIBLE", "OSPF area mismatch", a1)
+            }
+            (Some((a1, _)), Some((_, _))) => {
+                (EdgeStatus::Degraded, "HALF_OPEN", "one side is passive", a1)
+            }
+            (Some((a1, false)), None) => (
+                EdgeStatus::Down,
+                "INCOMPATIBLE",
+                "remote interface does not participate in OSPF",
+                a1,
+            ),
+            (None, Some((a2, false))) => (
+                EdgeStatus::Down,
+                "INCOMPATIBLE",
+                "remote interface does not participate in OSPF",
+                a2,
+            ),
+        };
+
+        let (a, b) = if n1 <= n2 {
+            (n1.clone(), n2.clone())
+        } else {
+            (n2.clone(), n1.clone())
+        };
+        if !seen.insert(("ospf".to_string(), a.clone(), b.clone())) {
             continue;
         }
         let mut metadata = kv_map([
-            ("status", status_raw.clone()),
+            ("status", status_raw.to_string()),
             ("link_origin", "protocol".to_string()),
+            ("vrf", l3.vrf.clone()),
+            ("area", area.to_string()),
+            ("interface", l3.node1.interface.clone()),
+            ("remote_interface", l3.node2.interface.clone()),
         ]);
-        for extra_key in [
-            "reason",
-            "vrf",
-            "local_as",
-            "remote_as",
-            "local_ip",
-            "remote_ip",
-            "area",
-            "network_type",
-            "cost",
-            "level",
-            "metric",
-            "interface",
-            "remote_interface",
-        ] {
-            insert_nonempty(&mut metadata, extra_key, cell_str(row, extra_key));
+        if !reason.is_empty() {
+            metadata.insert("reason".to_string(), reason.to_string());
+            if status.is_problem() {
+                metadata.insert("problem_reason".to_string(), reason.to_string());
+            }
         }
-        if status.is_problem() {
-            let reason = metadata
-                .get("reason")
-                .cloned()
-                .filter(|r| !r.is_empty())
-                .unwrap_or_else(|| {
-                    format!(
-                        "{} session status: {status_raw}",
-                        protocol.to_ascii_uppercase()
-                    )
-                });
-            metadata.insert("problem_reason".to_string(), reason);
-        }
-        let src_iface = metadata.get("interface").cloned();
-        let dst_iface = metadata.get("remote_interface").cloned();
-        if metadata.get("vrf").is_some_and(|v| is_mgmt_vrf(v))
-            || src_iface.as_deref().is_some_and(is_mgmt_interface)
-            || dst_iface.as_deref().is_some_and(is_mgmt_interface)
+        if is_mgmt_vrf(&l3.vrf)
+            || is_mgmt_interface(&l3.node1.interface)
+            || is_mgmt_interface(&l3.node2.interface)
         {
             metadata.insert("plane".to_string(), "mgmt".to_string());
         }
         edges.push(make_edge(
-            format!("{protocol}:{a}-{b}"),
+            format!("ospf:{a}-{b}"),
             a,
             b,
-            src_iface,
-            dst_iface,
-            format!("{} ({status_raw})", protocol.to_ascii_uppercase()),
-            protocol,
+            Some(l3.node1.interface.clone()),
+            Some(l3.node2.interface.clone()),
+            format!("OSPF ({status_raw})"),
+            "ospf",
+            status,
+            true,
+            metadata,
+        ));
+    }
+}
+
+fn has_isis_interface(dev: &NeutralDeviceConfig, iface_name: &str) -> bool {
+    dev.neutral
+        .interfaces
+        .get(iface_name)
+        .is_some_and(|i| i.is_enabled() && i.isis().is_some())
+}
+
+fn append_isis_session_edges(
+    snapshot: &NetworkSnapshot,
+    topology: &SynthesizedTopology,
+    edges: &mut Vec<VisualEdge>,
+    seen: &mut BTreeSet<(String, String, String)>,
+) {
+    if !snapshot
+        .devices()
+        .values()
+        .any(|d| !d.neutral.routing.isis_processes.is_empty())
+    {
+        return;
+    }
+
+    for l3 in topology.layer3.edges() {
+        let n1 = &l3.node1.node;
+        let n2 = &l3.node2.node;
+        if n1 == n2 {
+            continue;
+        }
+        let (Some(d1), Some(d2)) = (snapshot.device(n1), snapshot.device(n2)) else {
+            continue;
+        };
+        let i1 = has_isis_interface(d1, &l3.node1.interface);
+        let i2 = has_isis_interface(d2, &l3.node2.interface);
+        if !i1 && !i2 {
+            continue;
+        }
+        let (a, b) = if n1 <= n2 {
+            (n1.clone(), n2.clone())
+        } else {
+            (n2.clone(), n1.clone())
+        };
+        if !seen.insert(("isis".to_string(), a.clone(), b.clone())) {
+            continue;
+        }
+        let (status, status_raw, reason) = if i1 && i2 {
+            (EdgeStatus::Up, "COMPATIBLE", "")
+        } else {
+            (
+                EdgeStatus::Down,
+                "INCOMPATIBLE",
+                "remote interface does not participate in IS-IS",
+            )
+        };
+        let mut metadata = kv_map([
+            ("status", status_raw.to_string()),
+            ("link_origin", "protocol".to_string()),
+            ("vrf", l3.vrf.clone()),
+            ("interface", l3.node1.interface.clone()),
+            ("remote_interface", l3.node2.interface.clone()),
+        ]);
+        if !reason.is_empty() {
+            metadata.insert("reason".to_string(), reason.to_string());
+            metadata.insert("problem_reason".to_string(), reason.to_string());
+        }
+        edges.push(make_edge(
+            format!("isis:{a}-{b}"),
+            a,
+            b,
+            Some(l3.node1.interface.clone()),
+            Some(l3.node2.interface.clone()),
+            format!("ISIS ({status_raw})"),
+            "isis",
             status,
             true,
             metadata,
@@ -1628,25 +1984,9 @@ fn build_l3_routing_lens(
     );
 
     let mut seen_proto = BTreeSet::new();
-    let dp = Dataplane::from_snapshot(snapshot);
-    append_session_edges(
-        &BgpSessionCompatibilityQuestion::new().execute(&dp),
-        "bgp",
-        &mut edges,
-        &mut seen_proto,
-    );
-    append_session_edges(
-        &OspfSessionCompatibilityQuestion::new().execute(&dp),
-        "ospf",
-        &mut edges,
-        &mut seen_proto,
-    );
-    append_session_edges(
-        &IsisSessionCompatibilityQuestion::new().execute(&dp),
-        "isis",
-        &mut edges,
-        &mut seen_proto,
-    );
+    append_bgp_session_edges(snapshot, &mut edges, &mut seen_proto);
+    append_ospf_session_edges(snapshot, topology, &mut edges, &mut seen_proto);
+    append_isis_session_edges(snapshot, topology, &mut edges, &mut seen_proto);
 
     (edges, Vec::new())
 }
@@ -2775,12 +3115,18 @@ fn populate_l2_snapshot_signals(
             node_vlans[idx].extend(collect_device_non_default_vlans(dev));
         }
     }
-    for edge in topology.layer2.edges() {
-        if let (Some(&u), Some(&v)) = (
-            id_to_idx.get(edge.node1.node.as_str()),
-            id_to_idx.get(edge.node2.node.as_str()),
-        ) {
-            link_l2_pair(has_l2, adj, u, v);
+    for domain in topology.layer2.broadcast_domains() {
+        let mut members: Vec<usize> = domain
+            .iter()
+            .filter_map(|ep| id_to_idx.get(ep.node.as_str()).copied())
+            .collect();
+        members.sort_unstable();
+        members.dedup();
+        if members.len() >= 2 {
+            for &m in &members {
+                has_l2[m] = true;
+            }
+            connect_chain(adj, &members);
         }
     }
     for pair in &topology.mlag_pairs {
