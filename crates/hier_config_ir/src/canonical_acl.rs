@@ -37,6 +37,7 @@ const PREFIX_NONE: u8 = u8::MAX;
 
 /// Compact hot-path representation of a single IPv4 [`AclLine`] (`<= 32 B`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PackedIpv4AclLine {
     src_ip: u32,
     dst_ip: u32,
@@ -358,6 +359,7 @@ impl PackedIpv4AclLine {
 
 /// Compact hot-path representation of a single IPv6 [`Ipv6AclLine`] (`<= 56 B`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PackedIpv6AclLine {
     sequence: u32,
     src_port_start: u16,
@@ -428,6 +430,7 @@ const fn is_empty_u8_slice(s: &[u8]) -> bool {
 /// Cold per-line ACL metadata stored alongside packed hot lines inside a
 /// [`CanonicalIpv4Acl`] or [`CanonicalIpv6Acl`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AclLineMeta {
     /// Optional term/line name (e.g. Junos firewall filter term name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -529,6 +532,7 @@ impl AclLineMeta {
 /// Keeps packed hot lines and cold line metadata together inside one `Arc`
 /// allocation so standalone configs round-trip losslessly.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CanonicalIpv4Acl {
     /// ACL or filter name.
     pub name: Box<str>,
@@ -912,6 +916,7 @@ impl SoaIpv4AclMatcher {
 
 /// Self-contained, content-addressed canonical IPv6 access control list.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CanonicalIpv6Acl {
     /// ACL or filter name.
     pub name: Box<str>,

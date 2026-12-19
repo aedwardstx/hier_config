@@ -37,6 +37,7 @@ const fn is_default_ospfv3_af(af: &Ospfv3AddressFamily) -> bool {
 
 /// Vendor-neutral `OSPFv3` (RFC 5340 / RFC 5838) routing process configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Ospfv3Process {
     /// Process identifier (e.g. `"1"` on IOS/EOS/NX-OS, `"default"` on Junos).
     pub process_id: String,
@@ -99,6 +100,7 @@ impl Ospfv3Process {
 
 /// Per-interface `OSPFv3` configuration attached to [`crate::NeutralInterface`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Ospfv3InterfaceConfig {
     /// `OSPFv3` process identifier (e.g. `"1"` or `"default"`).
     pub process_id: String,
@@ -130,6 +132,7 @@ impl Ospfv3InterfaceConfig {
 /// IPv6 unicast address families remain symmetric across vendors and dataplane evaluation.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpIpv6Neighbor {
     /// Peer IPv6 address (global unicast or `fe80::` link-local).
     pub peer_ip: Ipv6Addr,
@@ -181,12 +184,21 @@ pub struct BgpIpv6Neighbor {
     /// Optional `allowas-in <count>` override for IPv6 unicast.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowas_in: Option<u8>,
+    /// Whether `as-override` replaces peer ASN occurrences in exported IPv6 AS-PATH with `local_as`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_override: bool,
     /// Optional default BGP weight override for IPv6 unicast routes from this peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight: Option<u32>,
     /// Optional per-peer received-prefix limit for IPv6 unicast (`maximum-prefix` / `prefix-limit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maximum_prefix: Option<crate::routing::BgpMaximumPrefix>,
+    /// Whether RFC 7911 BGP Add-Path send capability is enabled for IPv6 unicast.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub add_path_send: bool,
+    /// Whether RFC 7911 BGP Add-Path receive capability is enabled for IPv6 unicast.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub add_path_receive: bool,
     /// Whether `remove-private-as` is enabled for IPv6 unicast.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remove_private_as: bool,
@@ -214,9 +226,39 @@ impl BgpIpv6Neighbor {
             default_originate: false,
             default_originate_route_map: None,
             allowas_in: None,
+            as_override: false,
             weight: None,
             maximum_prefix: None,
+            add_path_send: false,
+            add_path_receive: false,
             remove_private_as: false,
+        }
+    }
+
+    /// Projects this IPv6 unicast neighbor's attributes into a unified [`crate::BgpAfPeerSettings`].
+    #[must_use]
+    pub fn af_settings(&self) -> crate::routing::BgpAfPeerSettings {
+        crate::routing::BgpAfPeerSettings {
+            route_policy_in: self.route_policy_in.clone(),
+            route_policy_out: self.route_policy_out.clone(),
+            import_policy_chain: self.import_policy_chain.clone(),
+            export_policy_chain: self.export_policy_chain.clone(),
+            distribute_list_in: self.distribute_list_in.clone(),
+            distribute_list_out: self.distribute_list_out.clone(),
+            filter_list_in: self.filter_list_in.clone(),
+            filter_list_out: self.filter_list_out.clone(),
+            next_hop_self: self.next_hop_self,
+            route_reflector_client: self.route_reflector_client,
+            send_community: self.send_community,
+            send_extended_community: self.send_extended_community,
+            soft_reconfiguration_inbound: self.soft_reconfiguration_inbound,
+            default_originate: self.default_originate,
+            default_originate_route_map: self.default_originate_route_map.clone(),
+            allowas_in: self.allowas_in,
+            as_override: self.as_override,
+            maximum_prefix: self.maximum_prefix,
+            add_path_send: self.add_path_send,
+            add_path_receive: self.add_path_receive,
         }
     }
 
@@ -245,8 +287,11 @@ impl BgpIpv6Neighbor {
             default_originate: nbr.default_originate,
             default_originate_route_map: nbr.default_originate_route_map.clone(),
             allowas_in: nbr.allowas_in,
+            as_override: nbr.as_override,
             weight: nbr.weight,
             maximum_prefix: nbr.maximum_prefix,
+            add_path_send: nbr.add_path_send,
+            add_path_receive: nbr.add_path_receive,
             remove_private_as: nbr.remove_private_as,
         })
     }
@@ -254,6 +299,7 @@ impl BgpIpv6Neighbor {
 
 /// MP-BGP `address-family ipv6 unicast` configuration attached to [`crate::BgpProcess`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpIpv6UnicastConfig {
     /// Explicitly advertised IPv6 `network` prefixes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

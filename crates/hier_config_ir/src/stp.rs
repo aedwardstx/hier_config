@@ -97,6 +97,7 @@ impl fmt::Display for StpMode {
 
 /// Device-level Spanning Tree Protocol configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StpConfig {
     /// Operating STP mode (`pvst`, `rapid_pvst`, `mstp`, or `disabled`).
     #[serde(default)]
@@ -168,6 +169,7 @@ impl StpConfig {
 /// Per-interface Spanning Tree Protocol configuration.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StpInterfaceConfig {
     /// Optional STP port priority (`0..=240`, typically multiples of 16; default `128`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

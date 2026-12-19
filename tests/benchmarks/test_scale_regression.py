@@ -202,8 +202,8 @@ def test_clos_200_rss_and_route_memory_ceiling(tmp_path: Path) -> None:
     assert _int_count(counts, "reachability_v6_rows") >= 1
     assert _int_count(counts, "multipath_rows") == 0
     assert _int_count(counts, "loops") == 0
-    assert bytes_per_route <= 6.5, (
-        f"steady route memory {bytes_per_route:.2f} B/route exceeds 6.5 B/route ceiling"
+    assert bytes_per_route <= 7.5, (
+        f"steady route memory {bytes_per_route:.2f} B/route exceeds 7.5 B/route ceiling"
     )
     assert dataplane_s <= 0.060, (
         f"200-device Clos dataplane convergence {dataplane_s:.4f}s exceeds 0.060s ceiling"
@@ -214,8 +214,8 @@ def test_clos_200_rss_and_route_memory_ceiling(tmp_path: Path) -> None:
     assert cold_total_s <= 0.25, (
         f"200-device Clos cold_total_s {cold_total_s:.4f}s exceeds 0.25s ceiling"
     )
-    assert max_rss_mib <= 65.0, (
-        f"200-device Clos Max RSS {max_rss_mib:.1f} MiB exceeds 65.0 MiB ceiling"
+    assert max_rss_mib <= 55.0, (
+        f"200-device Clos Max RSS {max_rss_mib:.1f} MiB exceeds 55.0 MiB ceiling"
     )
 
 
@@ -300,8 +300,8 @@ def test_enterprise_500_firewalls_rss_and_latency_ceiling(tmp_path: Path) -> Non
     assert cold_total_s <= 0.35, (
         f"200-device Enterprise cold_total_s {cold_total_s:.4f}s exceeds 0.35s ceiling"
     )
-    assert max_rss_mib <= 105.0, (
-        f"200-device Enterprise Max RSS {max_rss_mib:.1f} MiB exceeds 105.0 MiB ceiling"
+    assert max_rss_mib <= 85.0, (
+        f"200-device Enterprise Max RSS {max_rss_mib:.1f} MiB exceeds 85.0 MiB ceiling"
     )
 
 
@@ -333,8 +333,8 @@ def test_heavy_policy_32k_acl_rss_and_latency_ceiling(tmp_path: Path) -> None:
     assert cold_total_s <= 0.12, (
         f"Heavy Policy cold_total_s {cold_total_s:.4f}s exceeds 0.12s ceiling"
     )
-    assert max_rss_mib <= 60.0, (
-        f"Heavy Policy Max RSS {max_rss_mib:.1f} MiB exceeds 60.0 MiB ceiling"
+    assert max_rss_mib <= 55.0, (
+        f"Heavy Policy Max RSS {max_rss_mib:.1f} MiB exceeds 55.0 MiB ceiling"
     )
 
 

@@ -2104,6 +2104,10 @@ macro_rules! lower_xr_bgp_peer_line_common {
                         $peer.allowas_in = Some(c);
                         true
                     }),
+                    ["as-override"] => {
+                        $peer.as_override = true;
+                        true
+                    }
                     ["maximum-prefix", rest @ ..] => ios_family::parse_bgp_maximum_prefix(rest)
                         .is_some_and(|mp| {
                             $peer.maximum_prefix = Some(mp);
@@ -2302,6 +2306,7 @@ macro_rules! emit_xr_bgp_peer_common {
             || $peer.route_reflector_client
             || $peer.default_originate
             || $peer.allowas_in.is_some()
+            || $peer.as_override
             || $peer.maximum_prefix.is_some()
             || $peer.remove_private_as
             || $peer.extended_nexthop
@@ -2343,6 +2348,7 @@ macro_rules! emit_xr_bgp_peer_common {
                 e.line(af_id, &line)?;
             }
             e.opt(af_id, $peer.allowas_in, "allowas-in")?;
+            e.flag(af_id, $peer.as_override, "as-override")?;
             if let Some(mp) = $peer.maximum_prefix {
                 e.line(af_id, &ios_family::format_bgp_maximum_prefix(mp))?;
             }

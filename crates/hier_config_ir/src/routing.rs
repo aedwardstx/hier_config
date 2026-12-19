@@ -22,6 +22,7 @@ use std::sync::{Arc, OnceLock};
 
 /// Cohesive device-level routing protocol domain (`routing: Box<RoutingConfig>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoutingConfig {
     /// Configured static routes across VRFs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -121,6 +122,7 @@ impl RoutingConfig {
 /// Shared across identical spines/leaves via `FleetPolicyStore` so fleet-wide
 /// policy definitions are allocated once in memory.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyCatalog {
     /// Configured prefix lists keyed by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -214,6 +216,7 @@ pub fn format_ospf_area_dotted(area: u32) -> String {
 
 /// Single `network <prefix> area <area>` statement in an [`OspfProcess`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OspfNetwork {
     /// IPv4 network prefix matched against interface addresses.
     pub prefix: Ipv4Prefix,
@@ -223,6 +226,7 @@ pub struct OspfNetwork {
 
 /// Vendor-neutral OSPF area metadata.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OspfArea {
     /// OSPF area identifier (`0` = backbone `0.0.0.0`).
     pub id: u32,
@@ -276,6 +280,7 @@ pub enum RouteSourceProtocol {
 
 /// Route-map `match metric [external] <target> [+- <deviation>]` predicate (#2070).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouteMetricMatch {
     /// Target metric value (`<val>`).
     pub target: u32,
@@ -323,6 +328,7 @@ impl RouteMetricMatch {
 /// Vendor-neutral OSPF routing process configuration.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OspfProcess {
     /// Process identifier (e.g. `"1"` on IOS/EOS, `"default"` on Junos).
     pub process_id: String,
@@ -455,6 +461,7 @@ pub const fn is_private_as(asn: u32) -> bool {
 
 /// Dynamic BGP peer listen range (`bgp listen range <prefix> peer-group <name>`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpDynamicPeerRange {
     /// Prefix of remote peer IPs allowed to establish dynamic sessions.
     pub listen_range: IpPrefix,
@@ -491,6 +498,7 @@ pub enum TrackKind {
 
 /// Track object used to gate tracked static routes or conditional features.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrackObject {
     /// Numeric track identifier (`track <id> ...`).
     pub id: u32,
@@ -516,6 +524,7 @@ impl TrackObject {
 /// Cisco IOS conditional BGP advertisement
 /// (`neighbor <ip> advertise-map <AM> exist-map|non-exist-map <EM>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpConditionalAdvertisement {
     /// Route-map selecting prefixes subject to conditional advertisement.
     pub advertise_map: String,
@@ -529,6 +538,7 @@ pub struct BgpConditionalAdvertisement {
 /// Cisco IOS BGP conditional route injection
 /// (`bgp inject-map <IM> exist-map <EM> [copy-attributes]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpConditionalInjection {
     /// Route-map selecting more-specific prefixes to originate.
     pub inject_map: String,
@@ -537,6 +547,78 @@ pub struct BgpConditionalInjection {
     /// Whether to copy BGP path attributes from the matched aggregate (`copy-attributes`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub copy_attributes: bool,
+}
+
+/// Unified per-address-family BGP peer attributes shared across [`BgpNeighbor`],
+/// [`BgpPeerGroup`], and [`crate::BgpIpv6Neighbor`].
+///
+/// Projected via `.af_settings()` so codec and dataplane helpers operate on a single
+/// canonical structure without `#[serde(flatten)]` (preserving `#[serde(deny_unknown_fields)]`
+/// and flat JSON wire compatibility).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BgpAfPeerSettings {
+    /// Optional inbound route-policy / route-map name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_policy_in: Option<String>,
+    /// Optional outbound route-policy / route-map name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_policy_out: Option<String>,
+    /// Optional ordered inbound policy chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub import_policy_chain: Vec<String>,
+    /// Optional ordered outbound policy chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub export_policy_chain: Vec<String>,
+    /// Optional inbound distribute-list ACL/prefix-list name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribute_list_in: Option<String>,
+    /// Optional outbound distribute-list ACL/prefix-list name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribute_list_out: Option<String>,
+    /// Optional inbound AS-path filter-list name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_list_in: Option<String>,
+    /// Optional outbound AS-path filter-list name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_list_out: Option<String>,
+    /// Whether `next-hop-self` is enabled for advertisements.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub next_hop_self: bool,
+    /// Whether this peer / group is a route-reflector client.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub route_reflector_client: bool,
+    /// Whether standard BGP communities are sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_community: bool,
+    /// Whether extended BGP communities are sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_extended_community: bool,
+    /// Whether `soft-reconfiguration inbound` is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub soft_reconfiguration_inbound: bool,
+    /// Whether `default-originate` is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_originate: bool,
+    /// Optional route-map conditioning `default-originate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_originate_route_map: Option<String>,
+    /// Optional `allowas-in <count>` loop-detection threshold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowas_in: Option<u8>,
+    /// Whether `as-override` replaces peer ASN occurrences in exported AS-PATH with `local_as`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_override: bool,
+    /// Optional per-peer received-prefix limit (`maximum-prefix` / Junos `prefix-limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_prefix: Option<BgpMaximumPrefix>,
+    /// Whether RFC 7911 BGP Add-Path send capability is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub add_path_send: bool,
+    /// Whether RFC 7911 BGP Add-Path receive capability is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub add_path_receive: bool,
 }
 
 macro_rules! define_bgp_peer_struct {
@@ -555,6 +637,7 @@ macro_rules! define_bgp_peer_struct {
         $(#[$meta])*
         #[allow(clippy::struct_excessive_bools)]
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
         pub struct $name {
             $(#[$id_meta])*
             pub $id_field: $id_ty,
@@ -642,6 +725,9 @@ macro_rules! define_bgp_peer_struct {
             /// Optional `allowas-in <count>` loop-detection threshold.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             pub allowas_in: Option<u8>,
+            /// Whether `as-override` replaces peer ASN occurrences in exported AS-PATH with `local_as`.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub as_override: bool,
             /// Whether `remove-private-as` is enabled on eBGP export.
             #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             pub remove_private_as: bool,
@@ -711,6 +797,7 @@ macro_rules! define_bgp_peer_struct {
                     local_as_no_prepend: false,
                     local_as_replace_as: false,
                     allowas_in: None,
+                    as_override: false,
                     remove_private_as: false,
                     remove_private_as_all: false,
                     remove_private_as_replace_as: false,
@@ -722,6 +809,33 @@ macro_rules! define_bgp_peer_struct {
                     advertise_peer_as: false,
                     conditional_advertisements: Vec::new(),
                     enabled: true,
+                }
+            }
+
+            /// Projects this peer's address-family attributes into a unified [`BgpAfPeerSettings`].
+            #[must_use]
+            pub fn af_settings(&self) -> BgpAfPeerSettings {
+                BgpAfPeerSettings {
+                    route_policy_in: self.import_policy.clone(),
+                    route_policy_out: self.export_policy.clone(),
+                    import_policy_chain: self.import_policy_chain.clone(),
+                    export_policy_chain: self.export_policy_chain.clone(),
+                    distribute_list_in: self.distribute_list_in.clone(),
+                    distribute_list_out: self.distribute_list_out.clone(),
+                    filter_list_in: self.filter_list_in.clone(),
+                    filter_list_out: self.filter_list_out.clone(),
+                    next_hop_self: self.next_hop_self,
+                    route_reflector_client: self.route_reflector_client,
+                    send_community: self.send_community,
+                    send_extended_community: self.send_extended_community,
+                    soft_reconfiguration_inbound: self.soft_reconfiguration_inbound,
+                    default_originate: self.default_originate,
+                    default_originate_route_map: self.default_originate_route_map.clone(),
+                    allowas_in: self.allowas_in,
+                    as_override: self.as_override,
+                    maximum_prefix: self.maximum_prefix,
+                    add_path_send: self.add_path_send,
+                    add_path_receive: self.add_path_receive,
                 }
             }
         }
@@ -739,6 +853,7 @@ define_bgp_peer_struct!(
 
 /// BGP per-peer received-prefix limit (`maximum-prefix` / Junos `prefix-limit`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpMaximumPrefix {
     /// Maximum number of prefixes accepted from the peer.
     pub limit: u32,
@@ -768,6 +883,7 @@ impl BgpMaximumPrefix {
 
 /// BGP `AGGREGATOR` path attribute (`as-path aggregator <asn> <router_id>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpAggregator {
     /// Autonomous system number that formed the aggregate.
     pub asn: u32,
@@ -789,6 +905,7 @@ pub enum MetricOp {
 
 /// Named route-existence condition (`policy-options condition <name> if-route-exists ...`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouteExistenceCondition {
     /// Condition name.
     pub name: String,
@@ -801,6 +918,7 @@ pub struct RouteExistenceCondition {
 
 /// BGP aggregate route entry (`aggregate-address <prefix> [summary-only]`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpAggregate {
     /// Canonical aggregate prefix.
     pub prefix: IpPrefix,
@@ -910,6 +1028,7 @@ impl BgpNeighbor {
             default_originate,
             add_path_send,
             add_path_receive,
+            as_override,
             remove_private_as,
             remove_private_as_all,
             remove_private_as_replace_as,
@@ -930,6 +1049,7 @@ impl BgpNeighbor {
 
 /// Unnumbered / RFC 5549 interface-scoped BGP neighbor (`neighbor interface <if> peer-group <pg>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpInterfaceNeighbor {
     /// Local routed interface name on which BGP unnumbered peering runs.
     pub interface: String,
@@ -950,6 +1070,7 @@ pub struct BgpInterfaceNeighbor {
 /// Vendor-neutral BGP routing process configuration.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpProcess {
     /// Local autonomous system number.
     pub local_as: u32,
@@ -1179,6 +1300,7 @@ impl BgpProcess {
 
 /// Single entry inside a [`CommunityList`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommunityListEntry {
     /// Permit or deny action.
     pub action: AclAction,
@@ -1189,6 +1311,7 @@ pub struct CommunityListEntry {
 
 /// Named BGP community list used by [`RoutePolicy`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommunityList {
     /// Community-list name.
     pub name: String,
@@ -1412,6 +1535,7 @@ fn split_expanded_community_terms(raw_terms: &[String]) -> Vec<String> {
 
 /// Single entry inside an [`AsPathAccessList`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AsPathAccessListEntry {
     /// Permit or deny action.
     pub action: AclAction,
@@ -1421,6 +1545,7 @@ pub struct AsPathAccessListEntry {
 
 /// Named BGP AS-path access list used by [`RoutePolicy`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AsPathAccessList {
     /// AS-path access-list name.
     pub name: String,

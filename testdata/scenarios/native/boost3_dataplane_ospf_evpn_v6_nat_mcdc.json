@@ -54,14 +54,14 @@
         "path_policies": [
           {
             "name": "v4-prefix-policy",
-            "match_dst_prefixes": ["10.90.1.0/24"],
+            "match_dst_prefix": "10.90.1.0/24",
             "sla_class": "ultra-strict",
             "preferred_colors": ["lte"],
             "backup_colors": ["biz-internet"]
           },
           {
             "name": "v6-prefix-policy",
-            "match_dst_prefixes": ["2001:db8:90::/64"],
+            "match_dst_prefix": "2001:db8:90::/64",
             "sla_class": "ultra-strict",
             "preferred_colors": ["satellite"],
             "backup_colors": ["mpls"]

@@ -27,6 +27,7 @@ pub enum LinuxRuleAction {
 /// Evaluated in ascending `priority` order before falling back to the main
 /// routing table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LinuxPolicyRule {
     /// Rule preference / priority (lower numbers are evaluated first).
     pub priority: u32,
@@ -51,6 +52,7 @@ pub struct LinuxPolicyRule {
 /// Evaluated on ingress before `ip rule` lookup so marked packets can select
 /// alternate routing tables or `QoS` classes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LinuxMangleRule {
     /// Optional ingress interface scope (`-i <iface>`). `None` matches any interface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,6 +109,7 @@ impl TcQdiscKind {
 
 /// Linux `tc qdisc` attachment on an interface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TcQdisc {
     /// Network interface name (e.g. `"eth0"`).
     pub interface: String,
@@ -130,6 +133,7 @@ pub struct TcQdisc {
 
 /// Linux `tc class` definition (e.g. HTB class with guaranteed rate and ceiling).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TcClass {
     /// Network interface name.
     pub interface: String,
@@ -159,6 +163,7 @@ pub enum TcDirection {
 
 /// Packet-header and metadata match predicate for a [`TcFilter`] or [`LinuxMangleRule`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TcMatch {
     /// Optional source IP CIDR prefix (`src_ip`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,6 +224,7 @@ pub enum TcAction {
 /// Linux `tc filter` rule attached to an interface in either [`TcDirection::Ingress`]
 /// or [`TcDirection::Egress`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TcFilter {
     /// Network interface name.
     pub interface: String,
@@ -236,6 +242,7 @@ pub struct TcFilter {
 
 /// Container for all Linux Traffic Control (`tc`) configuration on a device.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LinuxTrafficControl {
     /// Configured `tc qdisc` entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

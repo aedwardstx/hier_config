@@ -38,6 +38,7 @@ pub enum QosMatchCriterion {
 
 /// Single positive or negated match statement (`match [not] ...`) inside a [`QosClassMap`] (#1835).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QosClassMatchClause {
     /// When `true`, inverts the criterion (`match not ...`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -100,6 +101,7 @@ impl QosClassMatchClause {
 
 /// Vendor-neutral `QoS` `class-map` definition (#1835).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QosClassMap {
     /// Canonical `class-map` name.
     pub name: String,

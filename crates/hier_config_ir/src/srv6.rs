@@ -154,6 +154,7 @@ impl Srv6Behavior {
 
 /// Configured SRv6 Locator (`segment-routing srv6 locators locator <NAME>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Srv6Locator {
     /// Locator name (e.g., `"MAIN"`, `"LOW-LATENCY"`).
     pub name: String,
@@ -179,6 +180,7 @@ const fn default_true() -> bool {
 
 /// Statically configured SRv6 Local SID entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Srv6StaticSid {
     /// Local SID prefix (typically `/128` or `/64`).
     pub sid: Ipv6Prefix,
@@ -246,6 +248,7 @@ const fn default_weight() -> u32 {
 
 /// Candidate path inside an [`Srv6TePolicy`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Srv6CandidatePath {
     /// RFC 9256 preference (higher wins).
     pub preference: u32,
@@ -255,6 +258,7 @@ pub struct Srv6CandidatePath {
 
 /// SRv6 Traffic Engineering Policy (`segment-routing traffic-eng policy <NAME> srv6 ...`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Srv6TePolicy {
     /// Policy name.
     pub name: String,
@@ -278,6 +282,7 @@ pub struct Srv6TePolicy {
 
 /// SRv6 On-Demand Next-Hop (ODN) color template.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Srv6OdnTemplate {
     /// BGP Color community (`on-demand color <C>`).
     pub color: u32,
@@ -303,6 +308,7 @@ pub struct Srv6OdnTemplate {
 
 /// Device-level SRv6 configuration (RFC 8986 / RFC 9800 / RFC 9252 / RFC 9352).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Srv6Config {
     /// Whether SRv6 is globally enabled on this device.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

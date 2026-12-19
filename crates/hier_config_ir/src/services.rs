@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 /// Device-level network services: load balancing, `QoS` classification, and NAC.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     /// Configured load-balancer backend pools keyed by pool name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

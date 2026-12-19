@@ -2154,6 +2154,7 @@ fn json_schema_v1_artifact_matches_rust_definition_byte_for_byte() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn wave_a_tristate_merge_and_identity_keyed_protocols_and_keyed_semantic_diff() {
     use hier_config_ir::{
         BgpNeighbor, BgpProcess, FhrpProtocol, FirstHopRedundancyGroup, InterfaceServicesConfig,
@@ -2379,6 +2380,7 @@ fn wave_b_cohesion_fhrp_auth_redaction_and_ipv4_ipv6_symmetry() {
 }
 
 #[test]
+#[allow(clippy::items_after_statements)]
 fn wave_c_fluent_builders_and_deep_json_schema_refs() {
     use hier_config_ir::{BgpNeighbor, BgpProcess, DeviceRole, InterfaceConfig};
 
@@ -2449,4 +2451,371 @@ fn wave_c_fluent_builders_and_deep_json_schema_refs() {
         }
     }
     check_refs(&schema, defs);
+}
+
+#[test]
+fn milestone_a_deny_unknown_fields_rejects_typos_and_preserves_custom() {
+    let bad_json = r#"{"interfaces": {"Ethernet1": {"name": "Ethernet1", "mtuu": 9000}}}"#;
+    let err = serde_json::from_str::<NeutralConfig>(bad_json)
+        .expect_err("unknown field 'mtuu' must be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("mtuu"),
+        "error message should name unknown field 'mtuu', got: {msg}"
+    );
+
+    // Top-level unknown field also rejected.
+    let bad_top = r#"{"unknown_domain": {}}"#;
+    assert!(serde_json::from_str::<NeutralConfig>(bad_top).is_err());
+
+    // Arbitrary user keys inside `custom` remain open.
+    let ok_custom = r#"{"custom": {"site_code": "iad1", "nested": {"tier": 1}}}"#;
+    let parsed: NeutralConfig =
+        serde_json::from_str(ok_custom).expect("custom map must allow arbitrary keys");
+    assert_eq!(
+        parsed.custom.as_ref().expect("custom")["site_code"],
+        serde_json::json!("iad1")
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn milestone_a_semantic_validate_detects_invariants() {
+    use hier_config_ir::{
+        AclAction, AclLine, BgpNeighbor, BgpProcess, DiagnosticSeverity, InterfaceConfig,
+        IpAccessList, NeutralVlan, OspfArea, OspfProcess, QosClassMap, QosClassMatchClause,
+        QosMatchCriterion, SwitchportMode,
+    };
+
+    // Valid baseline produces zero diagnostics.
+    let valid = NeutralConfig::new()
+        .with_hostname("leaf-valid")
+        .with_vlan(NeutralVlan::new(100))
+        .with_interface(
+            InterfaceConfig::new("Ethernet1").with_ipv4_address("10.0.0.1/31".parse().expect("v4")),
+        );
+    assert!(
+        valid.validate().is_empty(),
+        "valid config should have no diagnostics: {:?}",
+        valid.validate()
+    );
+
+    // Construct a config violating every Milestone A invariant.
+    let mut cfg = NeutralConfig::new();
+
+    // 1. Out-of-range VLANs (0 and 4095)
+    cfg.switching_mut().vlans.insert(0, NeutralVlan::new(0));
+    cfg.switching_mut()
+        .vlans
+        .insert(4095, NeutralVlan::new(4095));
+
+    // 2. Out-of-range DSCP (64) in ACL & QoS class-map
+    let mut acl = IpAccessList {
+        name: "BAD_ACL".to_string(),
+        lines: Vec::new(),
+    };
+    let mut line = AclLine::new(AclAction::Permit);
+    line.dscps.push(64);
+    acl.lines.push(line);
+    cfg.security_mut()
+        .ipv4_acls
+        .insert("BAD_ACL".to_string(), acl);
+
+    let mut qmap = QosClassMap::new("BAD_QOS", hier_config_ir::QosClassMatchMode::MatchAll);
+    qmap.clauses
+        .push(QosClassMatchClause::positive(QosMatchCriterion::Dscp(
+            vec![64],
+        )));
+    cfg.services_mut()
+        .qos_class_maps
+        .insert("BAD_QOS".to_string(), qmap);
+
+    // 3. SwitchportMode::Access + l3.ipv4_addresses on same interface + self bundle_id
+    let mut eth1 = InterfaceConfig::new("Ethernet1");
+    eth1.l2_mut().mode = Some(SwitchportMode::Access);
+    eth1.l2_mut().access_vlan = Some(0);
+    eth1.l3_mut()
+        .ipv4_addresses
+        .push("10.1.0.1/24".parse().expect("v4"));
+    eth1.bundle_id = Some(Box::new("Ethernet1".to_string()));
+    cfg.interfaces.insert("Ethernet1".to_string(), eth1);
+
+    // 4. Overlapping subnet in default VRF + missing bundle_id
+    let mut eth2 = InterfaceConfig::new("Ethernet2");
+    eth2.l3_mut()
+        .ipv4_addresses
+        .push("10.1.0.2/24".parse().expect("v4"));
+    eth2.bundle_id = Some(Box::new("Port-Channel99".to_string()));
+    cfg.interfaces.insert("Ethernet2".to_string(), eth2);
+
+    // 5. Circular unnumbered_donor (Ethernet3 <-> Ethernet4)
+    let mut eth3 = InterfaceConfig::new("Ethernet3");
+    eth3.l3_mut().unnumbered_donor = Some("Ethernet4".to_string());
+    cfg.interfaces.insert("Ethernet3".to_string(), eth3);
+    let mut eth4 = InterfaceConfig::new("Ethernet4");
+    eth4.l3_mut().unnumbered_donor = Some("Ethernet3".to_string());
+    cfg.interfaces.insert("Ethernet4".to_string(), eth4);
+
+    // 6. BgpNeighbor with remote_as == 0 / None and no peer_group supplying remote_as
+    let mut bgp = BgpProcess::new(65001);
+    let mut nbr = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1)));
+    nbr.remote_as = Some(0);
+    bgp.neighbors.insert(nbr.peer_ip, nbr);
+    cfg.routing.bgp_processes.push(bgp);
+
+    // 7. OspfArea conflicting stub + nssa
+    let mut ospf = OspfProcess::new("1");
+    let area = OspfArea {
+        id: 10,
+        stub: true,
+        nssa: true,
+    };
+    ospf.areas.insert(10, area);
+    cfg.routing.ospf_processes.push(ospf);
+
+    // 8. Undefined structure reference
+    let mut eth5 = InterfaceConfig::new("Ethernet5");
+    eth5.security_mut().ingress_ipv4_acl = Some("MISSING_ACL".to_string());
+    cfg.interfaces.insert("Ethernet5".to_string(), eth5);
+
+    let diags = cfg.validate();
+    let codes: Vec<&str> = diags.iter().map(|d| d.code).collect();
+    for expected in [
+        "invalid_vlan_id",
+        "invalid_dscp",
+        "l2_l3_conflict",
+        "self_bundle_id",
+        "missing_bundle_id",
+        "overlapping_subnet",
+        "circular_unnumbered_donor",
+        "bgp_neighbor_missing_remote_as",
+        "ospf_area_stub_nssa_conflict",
+        "undefined_reference",
+    ] {
+        assert!(
+            codes.contains(&expected),
+            "expected diagnostic code '{expected}', got: {codes:?}"
+        );
+    }
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Warning)
+    );
+    // Deterministic ordering across repeated calls.
+    assert_eq!(diags, cfg.validate());
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn milestone_b_deep_sub_entity_merge_and_tombstones_and_bool_overrides() {
+    use hier_config_ir::{
+        BgpInterfaceNeighbor, BgpIpv6Neighbor, BgpIpv6UnicastConfig, BgpNeighbor, BgpPeerGroup,
+        BgpProcess, FhrpProtocol, FirstHopRedundancyGroup, InterfaceConfig, MergeOptions,
+        NeutralVlan, NeutralVrf, OspfArea, OspfProcess,
+    };
+
+    // Pod layer defines BGP neighbor, peer-group, interface-neighbor, IPv6 unicast neighbor, OSPF area, FHRP preempt.
+    let mut pod = NeutralConfig::new()
+        .with_vrf(NeutralVrf::new("CORP"))
+        .with_vlan(NeutralVlan::new(100))
+        .with_vlan(NeutralVlan::new(200));
+
+    let mut eth1_pod = InterfaceConfig::new("Ethernet1");
+    eth1_pod.l3_mut().local_proxy_arp = true;
+    eth1_pod.services_mut().loop_protect = true;
+    eth1_pod
+        .protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol: FhrpProtocol::Hsrp,
+            group_id: 1,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 254)),
+            priority: 110,
+            preempt: true,
+            virtual_mac: None,
+            auth: None,
+        });
+    pod.interfaces.insert("Ethernet1".to_string(), eth1_pod);
+    pod.interfaces
+        .insert("Ethernet9".to_string(), InterfaceConfig::new("Ethernet9"));
+
+    let mut bgp_pod = BgpProcess::new(65001);
+    bgp_pod.multipath_relax = true;
+    let mut pg_pod = BgpPeerGroup::new("SPINE");
+    pg_pod.remote_as = Some(65000);
+    pg_pod.send_community = true;
+    bgp_pod.peer_groups.insert("SPINE".to_string(), pg_pod);
+
+    let peer_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let mut nbr_pod = BgpNeighbor::new(peer_ip);
+    nbr_pod.remote_as = Some(65000);
+    nbr_pod.peer_group = Some("SPINE".to_string());
+    nbr_pod.ebgp_multihop = Some(2);
+    bgp_pod.neighbors.insert(peer_ip, nbr_pod);
+
+    let peer_ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let mut second_nbr = BgpNeighbor::new(peer_ip2);
+    second_nbr.remote_as = Some(65000);
+    bgp_pod.neighbors.insert(peer_ip2, second_nbr);
+
+    bgp_pod.interface_neighbors.insert(
+        "Ethernet1".to_string(),
+        BgpInterfaceNeighbor {
+            interface: "Ethernet1".to_string(),
+            peer_group: Some("SPINE".to_string()),
+            remote_as: Some(65000),
+            remote_as_external: false,
+            extended_nexthop: false,
+        },
+    );
+
+    let v6_peer: Ipv6Addr = "2001:db8::1".parse().expect("v6");
+    let mut v6_af_pod = BgpIpv6UnicastConfig::default();
+    let mut v6_nbr_pod = BgpIpv6Neighbor::new(v6_peer);
+    v6_nbr_pod.send_community = true;
+    v6_af_pod.activated_neighbors.push(v6_nbr_pod);
+    bgp_pod.ipv6_unicast = Some(v6_af_pod);
+    pod.routing.bgp_processes.push(bgp_pod);
+
+    let mut ospf_pod = OspfProcess::new("1");
+    ospf_pod.areas.insert(
+        10,
+        OspfArea {
+            id: 10,
+            stub: true,
+            nssa: false,
+        },
+    );
+    pod.routing.ospf_processes.push(ospf_pod);
+
+    // Leaf overlay adds description & policy to neighbor 10.0.0.1 with unset remote_as: Some(0).
+    let mut leaf = NeutralConfig::new();
+    let mut bgp_leaf = BgpProcess::new(65001);
+    let mut pg_leaf = BgpPeerGroup::new("SPINE");
+    pg_leaf.description = Some("spine-group".to_string());
+    bgp_leaf.peer_groups.insert("SPINE".to_string(), pg_leaf);
+
+    let mut nbr_leaf = BgpNeighbor::new(peer_ip);
+    nbr_leaf.remote_as = Some(0);
+    nbr_leaf.description = Some("spine-01".to_string());
+    nbr_leaf.import_policy = Some("LEAF_IN".to_string());
+    bgp_leaf.neighbors.insert(peer_ip, nbr_leaf);
+
+    bgp_leaf.interface_neighbors.insert(
+        "Ethernet1".to_string(),
+        BgpInterfaceNeighbor {
+            interface: "Ethernet1".to_string(),
+            peer_group: None,
+            remote_as: None,
+            remote_as_external: false,
+            extended_nexthop: true,
+        },
+    );
+
+    let mut v6_af_leaf = BgpIpv6UnicastConfig::default();
+    let mut v6_nbr_leaf = BgpIpv6Neighbor::new(v6_peer);
+    v6_nbr_leaf.route_policy_in = Some("V6_IN".to_string());
+    v6_af_leaf.activated_neighbors.push(v6_nbr_leaf);
+    bgp_leaf.ipv6_unicast = Some(v6_af_leaf);
+    leaf.routing.bgp_processes.push(bgp_leaf);
+
+    let mut ospf_leaf = OspfProcess::new("1");
+    ospf_leaf.areas.insert(
+        10,
+        OspfArea {
+            id: 10,
+            stub: false,
+            nssa: false,
+        },
+    );
+    leaf.routing.ospf_processes.push(ospf_leaf);
+
+    // 1. Deep sub-entity merge preserves pod fields while applying leaf additions.
+    let merged = pod.merge(&leaf);
+    let m_bgp = &merged.routing.bgp_processes[0];
+    let m_nbr = &m_bgp.neighbors[&peer_ip];
+    assert_eq!(m_nbr.remote_as, Some(65000));
+    assert_eq!(m_nbr.peer_group.as_deref(), Some("SPINE"));
+    assert_eq!(m_nbr.ebgp_multihop, Some(2));
+    assert_eq!(m_nbr.description.as_deref(), Some("spine-01"));
+    assert_eq!(m_nbr.import_policy.as_deref(), Some("LEAF_IN"));
+
+    let m_pg = &m_bgp.peer_groups["SPINE"];
+    assert_eq!(m_pg.remote_as, Some(65000));
+    assert!(m_pg.send_community);
+    assert_eq!(m_pg.description.as_deref(), Some("spine-group"));
+
+    let m_if_nbr = &m_bgp.interface_neighbors["Ethernet1"];
+    assert_eq!(m_if_nbr.peer_group.as_deref(), Some("SPINE"));
+    assert_eq!(m_if_nbr.remote_as, Some(65000));
+    assert!(m_if_nbr.extended_nexthop);
+
+    let m_v6 = m_bgp
+        .ipv6_unicast
+        .as_ref()
+        .expect("ipv6_unicast")
+        .neighbor(v6_peer)
+        .expect("v6 peer");
+    assert!(m_v6.send_community);
+    assert_eq!(m_v6.route_policy_in.as_deref(), Some("V6_IN"));
+
+    assert!(merged.routing.ospf_processes[0].areas[&10].stub);
+
+    // 2. Identity & associativity laws.
+    assert_eq!(pod.merge(&NeutralConfig::default()), pod);
+    assert_eq!(NeutralConfig::default().merge(&pod), pod);
+    let mut rack = NeutralConfig::new();
+    let mut bgp_rack = BgpProcess::new(65001);
+    let mut nbr_rack = BgpNeighbor::new(peer_ip);
+    nbr_rack.export_policy = Some("RACK_OUT".to_string());
+    bgp_rack.neighbors.insert(peer_ip, nbr_rack);
+    rack.routing.bgp_processes.push(bgp_rack);
+    assert_eq!(pod.merge(&leaf).merge(&rack), pod.merge(&leaf.merge(&rack)));
+
+    // 3. Subtractive tombstones & explicit true -> false boolean overrides.
+    let opts = MergeOptions::default()
+        .without_interface("Ethernet9")
+        .without_vrf("CORP")
+        .without_vlan(200)
+        .without_bgp_neighbor("default", peer_ip2)
+        .with_bool_override("routing.bgp.default.65001.multipath_relax", false)
+        .with_bool_override("interfaces.Ethernet1.l3.local_proxy_arp", false)
+        .with_bool_override("interfaces.Ethernet1.services.loop_protect", false)
+        .with_bool_override("interfaces.Ethernet1.fhrp.hsrp.1.preempt", false);
+
+    let pruned = pod.merge_with_opts(&leaf, opts);
+    assert!(!pruned.interfaces.contains_key("Ethernet9"));
+    assert!(!pruned.vrfs.contains_key("CORP"));
+    assert!(
+        pruned
+            .vlans()
+            .is_some_and(|v| !v.contains_key(&200) && v.contains_key(&100))
+    );
+    assert!(
+        !pruned.routing.bgp_processes[0]
+            .neighbors
+            .contains_key(&peer_ip2)
+    );
+    assert!(!pruned.routing.bgp_processes[0].multipath_relax);
+    assert!(
+        !pruned.interfaces["Ethernet1"]
+            .l3
+            .as_deref()
+            .expect("l3")
+            .local_proxy_arp
+    );
+    assert!(
+        !pruned.interfaces["Ethernet1"]
+            .services
+            .as_deref()
+            .expect("svc")
+            .loop_protect
+    );
+    assert!(!pruned.interfaces["Ethernet1"].fhrp_groups()[0].preempt);
 }

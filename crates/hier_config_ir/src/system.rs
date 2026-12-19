@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// Core device identity and global forwarding flags.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SystemIdentity {
     /// Device hostname, if configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]

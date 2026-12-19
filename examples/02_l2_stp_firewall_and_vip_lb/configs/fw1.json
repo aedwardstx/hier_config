@@ -38,7 +38,7 @@
         "dst_zones": ["DMZ"],
         "src_prefixes": ["192.0.2.0/25"],
         "dst_prefixes": ["198.51.100.0/24"],
-        "protocols": ["tcp"],
+        "ip_protocols": ["tcp"],
         "dst_ports": [{"start": 443, "end": 443}],
         "applications": ["HTTPS"],
         "action": "permit",

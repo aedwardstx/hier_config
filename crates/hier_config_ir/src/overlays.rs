@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 /// Device-level overlay, MPLS/SRv6 traffic engineering, SD-WAN, and PBR configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OverlayTeConfig {
     /// VXLAN L2/L3 VNI mappings keyed by VNI ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 /// Device-level packet filtering, object groups, NAT, and stateful zone-firewall configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SecurityConfig {
     /// Configured IPv4 ACLs keyed by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

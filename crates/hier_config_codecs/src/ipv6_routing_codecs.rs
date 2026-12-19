@@ -566,6 +566,20 @@ fn lower_bgp_ipv6_af_line(
                     return true;
                 }
             }
+            Some(["allowas-in"]) => {
+                v6_cfg.ensure_neighbor_mut(peer_ip).allowas_in = Some(3);
+                return true;
+            }
+            Some(["allowas-in", count_s]) => {
+                if let Ok(c) = count_s.parse::<u8>() {
+                    v6_cfg.ensure_neighbor_mut(peer_ip).allowas_in = Some(c);
+                    return true;
+                }
+            }
+            Some(["as-override"]) => {
+                v6_cfg.ensure_neighbor_mut(peer_ip).as_override = true;
+                return true;
+            }
             Some(["route-map", rm_name, dir @ ("in" | "out")]) => {
                 let ctx = format!(
                     "router bgp {local_as} address-family ipv6 unicast neighbor {peer_ip} {dir}"
@@ -621,6 +635,12 @@ pub fn emit_ios_eos_bgp_ipv6_af(
                 af_id,
                 &format!("neighbor {} route-map {rm} out", nbr.peer_ip),
             )?;
+        }
+        if let Some(n) = nbr.allowas_in {
+            emit.line(af_id, &format!("neighbor {} allowas-in {n}", nbr.peer_ip))?;
+        }
+        if nbr.as_override {
+            emit.line(af_id, &format!("neighbor {} as-override", nbr.peer_ip))?;
         }
         if let Some(mp) = nbr.maximum_prefix {
             emit.line(
@@ -695,6 +715,18 @@ pub fn lower_nxos_bgp_neighbor_ipv6_af(
                     true
                 })
             }
+            ["allowas-in"] => {
+                nbr.allowas_in = Some(3);
+                true
+            }
+            ["allowas-in", count_s] => count_s.parse::<u8>().is_ok_and(|c| {
+                nbr.allowas_in = Some(c);
+                true
+            }),
+            ["as-override"] => {
+                nbr.as_override = true;
+                true
+            }
             _ => false,
         }
     })
@@ -756,6 +788,12 @@ pub fn emit_nxos_bgp_neighbor_ipv6_af(
     }
     if v6_nbr.next_hop_self {
         emit.line(af_id, "next-hop-self")?;
+    }
+    if let Some(n) = v6_nbr.allowas_in {
+        emit.line(af_id, &format!("allowas-in {n}"))?;
+    }
+    if v6_nbr.as_override {
+        emit.line(af_id, "as-override")?;
     }
     if let Some(mp) = v6_nbr.maximum_prefix {
         emit.line(

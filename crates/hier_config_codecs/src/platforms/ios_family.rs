@@ -2095,6 +2095,10 @@ macro_rules! apply_bgp_peer_common {
                 $peer.allowas_in = Some(c);
                 true
             }),
+            ["as-override"] => {
+                $peer.as_override = true;
+                true
+            }
             ["maximum-prefix", rest @ ..] => {
                 crate::platforms::ios_family::parse_bgp_maximum_prefix(rest).is_some_and(|mp| {
                     $peer.maximum_prefix = Some(mp);
@@ -2300,6 +2304,9 @@ macro_rules! emit_bgp_peer_body {
             emit_n(&s)?;
         }
         opt_copy!(allowas_in, "allowas-in {}");
+        if $peer.as_override && !pg_opt.is_some_and(|g| g.as_override) {
+            emit_n("as-override")?;
+        }
         if let Some(mp) = $peer.maximum_prefix
             && pg_opt.and_then(|g| g.maximum_prefix) != Some(mp)
         {
