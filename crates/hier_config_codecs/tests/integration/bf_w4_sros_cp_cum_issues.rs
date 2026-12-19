@@ -9,15 +9,24 @@
 
 #![allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 
-use crate::common::{ip4, v4_pfx};
+use crate::common::{ip_pfx, ip4, v4_pfx};
 use std::net::Ipv4Addr;
 
 use hier_config_codecs::checkpoint_codecs::parse_checkpoint_config;
 use hier_config_codecs::frr_cumulus_codecs::parse_frr_cumulus_sonic_config;
 use hier_config_codecs::sros_and_legacy_codecs::parse_nokia_sros_config;
 use hier_config_ir::{
-    AclAction, IpPrefix, RoutePolicyAction, StaticRouteNextHop, StructureId, StructureKind,
+    AclAction, NeutralConfig, RoutePolicyAction, StaticRouteNextHop, StructureId, StructureKind,
 };
+
+fn has_iface_ref_ctx(model: &NeutralConfig, iface: &str, ctx: &str) -> bool {
+    let target = StructureId::new(StructureKind::Interface, iface);
+    model
+        .structure_references
+        .iter()
+        .flat_map(|v| v.iter())
+        .any(|r| r.target == target && r.context == ctx)
+}
 
 #[test]
 fn bf_9996_sros_ies_routed_vpls_and_tunnel_static_routes() {
@@ -444,10 +453,7 @@ set inbound-route-filter bgp-policy 65300 restrict-all-ipv4
     assert_eq!(irf.statements[1].action, RoutePolicyAction::Deny);
     let irf_pl = &model.policy.prefix_lists["cp_inbound_bgp_65300_pfx"];
     assert_eq!(irf_pl.entries[0].action, AclAction::Permit);
-    assert_eq!(
-        irf_pl.entries[0].prefix,
-        "172.16.0.0/12".parse::<IpPrefix>().expect("pfx")
-    );
+    assert_eq!(irf_pl.entries[0].prefix, ip_pfx("172.16.0.0/12"));
 }
 
 #[test]
@@ -488,42 +494,14 @@ interface vlan100
     assert_eq!(mlag.peer_link.as_deref(), Some("swp1"));
     assert_eq!(mlag.member_lags.get(&10).map(String::as_str), Some("bond1"));
 
-    assert!(
-        m1.structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| {
-                r.target == StructureId::new(StructureKind::Interface, "bond1")
-                    && r.context == "evpn mh es-df-pref 50000"
-            })
-    );
-    assert!(
-        m1.structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| {
-                r.target == StructureId::new(StructureKind::Interface, "bond1")
-                    && r.context == "bond-lacp-bypass-allow"
-            })
-    );
-    assert!(
-        m1.structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| {
-                r.target == StructureId::new(StructureKind::Interface, "vlan100")
-                    && r.context == "ip pim"
-            })
-    );
-    assert!(
-        m1.structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| {
-                r.target == StructureId::new(StructureKind::Interface, "vlan100")
-                    && r.context == "ip igmp"
-            })
-    );
+    for (iface, ctx) in [
+        ("bond1", "evpn mh es-df-pref 50000"),
+        ("bond1", "bond-lacp-bypass-allow"),
+        ("vlan100", "ip pim"),
+        ("vlan100", "ip igmp"),
+    ] {
+        assert!(has_iface_ref_ctx(&m1, iface, ctx), "{iface}: {ctx}");
+    }
     assert!(
         m1.structure_references
             .iter()
@@ -555,31 +533,11 @@ net add vlan 100 igmp
         mlag2.member_lags.get(&20).map(String::as_str),
         Some("bond1")
     );
-    assert!(
-        m2.structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| {
-                r.target == StructureId::new(StructureKind::Interface, "swp2")
-                    && r.context == "ip pim"
-            })
-    );
-    assert!(
-        m2.structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| {
-                r.target == StructureId::new(StructureKind::Interface, "vlan100")
-                    && r.context == "ip igmp"
-            })
-    );
-    assert!(
-        m2.structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| {
-                r.target == StructureId::new(StructureKind::Interface, "bond1")
-                    && r.context == "bond-lacp-bypass-allow"
-            })
-    );
+    for (iface, ctx) in [
+        ("swp2", "ip pim"),
+        ("vlan100", "ip igmp"),
+        ("bond1", "bond-lacp-bypass-allow"),
+    ] {
+        assert!(has_iface_ref_ctx(&m2, iface, ctx), "{iface}: {ctx}");
+    }
 }

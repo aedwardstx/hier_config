@@ -3,12 +3,22 @@
 //!
 //! All IPv4/IPv6 addresses use RFC 5737 / RFC 3849 documentation ranges.
 
-use crate::common::{assert_contains_all, assert_lossless_roundtrip, ip4, tree_lines, v4_pfx};
+use crate::common::{
+    assert_contains_all, assert_lossless_roundtrip, assert_zero_residual, ip_pfx, ip4, tree_lines,
+    v4_pfx,
+};
 use hier_config_codecs::{detect_platform_override, preprocess_config_text};
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{
-    AclAction, DEFAULT_VRF, FhrpProtocol, IpPrefix, StaticRouteNextHop, StpMode, SwitchportMode,
+    AclAction, DEFAULT_VRF, FhrpProtocol, StaticRouteNextHop, StpMode, SwitchportMode,
 };
+
+fn preprocess_and_lines(platform: Platform, raw: &str) -> (String, Vec<String>) {
+    let cleaned = preprocess_config_text(platform, raw);
+    let tree = Tree::from_str(platform, &cleaned)
+        .unwrap_or_else(|e| panic!("preprocessed {platform:?} config must parse: {e}"));
+    (cleaned, tree_lines(&tree))
+}
 
 // Rec #4: Tolerant Preprocessor + IOS-XR Platform Detection
 
@@ -27,10 +37,7 @@ vsan database
   vsan 30
 ";
 
-    let cleaned = preprocess_config_text(Platform::CiscoNxos, raw);
-    let tree = Tree::from_str(Platform::CiscoNxos, &cleaned)
-        .expect("preprocessed NX-OS config must parse without DuplicateChild");
-    let lines = tree_lines(&tree);
+    let (_, lines) = preprocess_and_lines(Platform::CiscoNxos, raw);
 
     assert_eq!(
         lines
@@ -39,9 +46,9 @@ vsan database
             .count(),
         1
     );
-    assert!(lines.iter().any(|l| l.trim() == "vsan 10"));
-    assert!(lines.iter().any(|l| l.trim() == "vsan 20"));
-    assert!(lines.iter().any(|l| l.trim() == "vsan 30"));
+    for v in ["vsan 10", "vsan 20", "vsan 30"] {
+        assert!(lines.iter().any(|l| l.trim() == v), "{v}");
+    }
     assert_eq!(
         lines
             .iter()
@@ -65,7 +72,7 @@ interface GigabitEthernet0/1
  <REDACTED>
 ";
 
-    let cleaned = preprocess_config_text(Platform::CiscoIos, raw);
+    let (cleaned, lines) = preprocess_and_lines(Platform::CiscoIos, raw);
     assert_contains_all(
         &cleaned,
         &[
@@ -75,10 +82,6 @@ interface GigabitEthernet0/1
             "<REDACTED> #2",
         ],
     );
-
-    let tree = Tree::from_str(Platform::CiscoIos, &cleaned)
-        .expect("preprocessed IOS config must parse without DuplicateChild");
-    let lines = tree_lines(&tree);
     assert_eq!(
         lines
             .iter()
@@ -96,55 +99,28 @@ banner motd ^C
 Authorized access only.
 Disconnect immediately if unauthorized.";
 
-    let cleaned = preprocess_config_text(Platform::CiscoIos, raw);
+    let (cleaned, lines) = preprocess_and_lines(Platform::CiscoIos, raw);
     assert!(cleaned.ends_with("^C"));
-
-    let tree = Tree::from_str(Platform::CiscoIos, &cleaned)
-        .expect("preprocessed config with closed banner must parse");
-    let lines = tree_lines(&tree);
     assert!(lines.iter().any(|l| l.starts_with("banner motd")));
 }
 
 #[test]
 fn detect_platform_override_upgrades_ios_to_xr_on_rpl_markers() {
-    let rpl_set = "\
-prefix-set RFC5737_NETS
-  192.0.2.0/24
-end-set
-";
-    assert_eq!(
-        detect_platform_override(Platform::CiscoIos, rpl_set),
-        Platform::CiscoXr
-    );
-
-    let rpl_policy = "\
-route-policy PASS_ALL
-  pass
-end-policy
-";
-    assert_eq!(
-        detect_platform_override(Platform::CiscoIos, rpl_policy),
-        Platform::CiscoXr
-    );
-
+    let rpl_set = "prefix-set RFC5737_NETS\n  192.0.2.0/24\nend-set\n";
+    let rpl_policy = "route-policy PASS_ALL\n  pass\nend-policy\n";
     let xr_header = "!! IOS XR Configuration 7.5.2\nhostname xr-core-01\n";
-    assert_eq!(
-        detect_platform_override(Platform::CiscoIos, xr_header),
-        Platform::CiscoXr
-    );
-
     let classic_ios =
         "hostname ios-sw-01\ninterface GigabitEthernet0/1\n ip address 192.0.2.1 255.255.255.0\n";
-    assert_eq!(
-        detect_platform_override(Platform::CiscoIos, classic_ios),
-        Platform::CiscoIos
-    );
 
-    // Non-IOS platforms are never overridden.
-    assert_eq!(
-        detect_platform_override(Platform::AristaEos, rpl_set),
-        Platform::AristaEos
-    );
+    for (platform, cfg, expected) in [
+        (Platform::CiscoIos, rpl_set, Platform::CiscoXr),
+        (Platform::CiscoIos, rpl_policy, Platform::CiscoXr),
+        (Platform::CiscoIos, xr_header, Platform::CiscoXr),
+        (Platform::CiscoIos, classic_ios, Platform::CiscoIos),
+        (Platform::AristaEos, rpl_set, Platform::AristaEos),
+    ] {
+        assert_eq!(detect_platform_override(platform, cfg), expected);
+    }
 }
 
 #[test]
@@ -163,11 +139,7 @@ interface fc1/1
   no shutdown
 ";
 
-    let cleaned = preprocess_config_text(Platform::CiscoNxos, raw);
-    let tree = Tree::from_str(Platform::CiscoNxos, &cleaned)
-        .expect("preprocessed NX-OS config with duplicate interface fc1/1 must parse");
-    let lines = tree_lines(&tree);
-
+    let (_, lines) = preprocess_and_lines(Platform::CiscoNxos, raw);
     assert_eq!(
         lines
             .iter()
@@ -175,13 +147,6 @@ interface fc1/1
             .count(),
         1
     );
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.trim() == "description Storage-Port-A")
-    );
-    assert!(lines.iter().any(|l| l.trim() == "switchport mode E"));
-    assert!(lines.iter().any(|l| l.trim() == "switchport speed 16000"));
     assert_eq!(
         lines
             .iter()
@@ -189,6 +154,13 @@ interface fc1/1
             .count(),
         1
     );
+    for expected in [
+        "description Storage-Port-A",
+        "switchport mode E",
+        "switchport speed 16000",
+    ] {
+        assert!(lines.iter().any(|l| l.trim() == expected), "{expected}");
+    }
 }
 
 #[test]
@@ -203,7 +175,7 @@ crypto pki certificate chain LAB-TP
   scrub:redacted quit
 ";
 
-    let cleaned = preprocess_config_text(Platform::CiscoIos, raw);
+    let (cleaned, _) = preprocess_and_lines(Platform::CiscoIos, raw);
     assert_contains_all(
         &cleaned,
         &[
@@ -213,9 +185,6 @@ crypto pki certificate chain LAB-TP
             "  scrub:redacted quit #2",
         ],
     );
-
-    Tree::from_str(Platform::CiscoIos, &cleaned)
-        .expect("preprocessed config with indented redaction placeholders must parse");
 }
 
 #[test]
@@ -230,11 +199,7 @@ prefix-set RFC5737_NETS
 end-set
 ";
 
-    let cleaned = preprocess_config_text(Platform::CiscoXr, raw);
-    let tree = Tree::from_str(Platform::CiscoXr, &cleaned)
-        .expect("preprocessed IOS-XR config with duplicate prefix-set entries must parse");
-    let lines = tree_lines(&tree);
-
+    let (cleaned, lines) = preprocess_and_lines(Platform::CiscoXr, raw);
     assert_eq!(
         lines.iter().filter(|l| l.trim() == "192.0.2.0/24,").count(),
         1
@@ -355,12 +320,7 @@ ip route vrf TENANT_A 203.0.113.0/24 192.0.2.254
 
     let lowered = assert_lossless_roundtrip(Platform::AristaEos, raw);
     let model = &lowered.neutral;
-
-    assert!(
-        lowered.residual.is_empty(),
-        "expected empty residual for EOS EVPN config, got: {:?}",
-        lowered.residual
-    );
+    assert_zero_residual(&lowered, "EOS EVPN");
 
     // EVPN MAC-VRF vlan stanza lowered into vxlan_vnis
     let vni = model
@@ -382,7 +342,7 @@ ip route vrf TENANT_A 203.0.113.0/24 192.0.2.254
     assert_eq!(model.routing.static_routes[0].vrf, "TENANT_A");
     assert_eq!(
         model.routing.static_routes[0].prefix,
-        "203.0.113.0/24".parse::<IpPrefix>().expect("prefix")
+        ip_pfx("203.0.113.0/24")
     );
 
     // Community lists

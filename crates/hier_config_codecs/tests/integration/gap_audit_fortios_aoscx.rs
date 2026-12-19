@@ -2,11 +2,14 @@
 //! `Platform::FortinetFortios`, `Platform::ArubaAoscx`, and ProCurve/AOS-CX
 //! platform disambiguation (`detect_platform_override`).
 
-use crate::common::{assert_full_reversibility, v4_pfx};
-use hier_config_codecs::{detect_platform_override, lower_tree};
-use hier_config_core::{Platform, Tree};
-use hier_config_ir::{IpPrefix, StaticRouteNextHop, SwitchportMode};
-use std::net::{IpAddr, Ipv4Addr};
+use crate::common::{
+    assert_full_reversibility, assert_zero_residual, assert_zero_residual_and_lossless, ip_pfx,
+    ip4, net_group, residual_lines, v4_pfx,
+};
+use hier_config_codecs::detect_platform_override;
+use hier_config_core::Platform;
+use hier_config_ir::{StaticRouteNextHop, SwitchportMode};
+use std::net::Ipv4Addr;
 
 // 1. FortiOS: interfaces (aggregate, tunnel, vlanid, interface, status, vdom)
 
@@ -45,8 +48,7 @@ config system ntp
 end
 ";
 
-    let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse fortios");
-    let lowered = lower_tree(&tree).expect("lower fortios");
+    let lowered = assert_full_reversibility(Platform::FortinetFortios, raw);
     let model = &lowered.neutral;
 
     assert_eq!(model.interfaces["lag1"].vrf(), Some("root"));
@@ -63,19 +65,14 @@ end
 
     assert!(!model.interfaces["port4"].enabled);
 
-    let residual_lines = lowered
-        .residual
-        .tree
-        .lines(lowered.residual.tree.root, false);
+    let res = residual_lines(&lowered);
     assert!(
-        !residual_lines.iter().any(|l| l.contains("set type")
+        !res.iter().any(|l| l.contains("set type")
             || l.contains("set vlanid")
             || l.contains("set interface")
             || l.contains("set member")),
-        "modeled interface commands leaked into residual: {residual_lines:?}"
+        "modeled interface commands leaked into residual: {res:?}"
     );
-
-    assert_full_reversibility(Platform::FortinetFortios, raw);
 }
 
 // 2. FortiOS: firewall address & addrgrp -> network_object_groups
@@ -111,44 +108,28 @@ config system ntp
 end
 ";
 
-    let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse fortios");
-    let lowered = lower_tree(&tree).expect("lower fortios");
-    let groups = &lowered
-        .neutral
-        .security
-        .as_deref()
-        .expect("security")
-        .network_object_groups;
-
-    assert!(groups.contains_key("CORP_LAN"));
-    assert_eq!(groups["CORP_LAN"].prefixes, vec![v4_pfx("10.10.0.0/24")]);
-
-    assert!(groups.contains_key("DMZ_RANGE"));
+    let lowered = assert_full_reversibility(Platform::FortinetFortios, raw);
+    let m = &lowered.neutral;
     assert_eq!(
-        groups["DMZ_RANGE"].prefixes,
-        vec![v4_pfx("192.0.2.10/31"), v4_pfx("192.0.2.12/31"),]
+        net_group(m, "CORP_LAN").prefixes,
+        vec![v4_pfx("10.10.0.0/24")]
     );
-
-    assert!(groups.contains_key("PARTNER_FQDN"));
-
-    assert!(groups.contains_key("INTERNAL_GROUPS"));
     assert_eq!(
-        groups["INTERNAL_GROUPS"].nested_groups,
+        net_group(m, "DMZ_RANGE").prefixes,
+        vec![v4_pfx("192.0.2.10/31"), v4_pfx("192.0.2.12/31")]
+    );
+    let _ = net_group(m, "PARTNER_FQDN");
+    assert_eq!(
+        net_group(m, "INTERNAL_GROUPS").nested_groups,
         vec!["CORP_LAN".to_string(), "DMZ_RANGE".to_string()]
     );
 
-    let residual_lines = lowered
-        .residual
-        .tree
-        .lines(lowered.residual.tree.root, false);
+    let res = residual_lines(&lowered);
     assert!(
-        !residual_lines
-            .iter()
+        !res.iter()
             .any(|l| l.contains("firewall address") || l.contains("firewall addrgrp")),
-        "modeled firewall address/addrgrp leaked into residual: {residual_lines:?}"
+        "modeled firewall address/addrgrp leaked into residual: {res:?}"
     );
-
-    assert_full_reversibility(Platform::FortinetFortios, raw);
 }
 
 // 3. FortiOS: router bgp & router ospf
@@ -224,16 +205,14 @@ config system ntp
 end
 ";
 
-    let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse fortios");
-    let lowered = lower_tree(&tree).expect("lower fortios");
+    let lowered = assert_full_reversibility(Platform::FortinetFortios, raw);
     let model = &lowered.neutral;
 
     assert_eq!(model.routing.bgp_processes.len(), 1);
     let bgp = &model.routing.bgp_processes[0];
     assert_eq!(bgp.local_as, 65001);
     assert_eq!(bgp.router_id, Some(Ipv4Addr::new(10, 255, 0, 1)));
-    let peer: IpAddr = "10.0.12.2".parse().unwrap();
-    let nbr = &bgp.neighbors[&peer];
+    let nbr = &bgp.neighbors[&ip4(10, 0, 12, 2)];
     assert_eq!(nbr.remote_as, Some(65002));
     assert_eq!(nbr.description.as_deref(), Some("Upstream ISP"));
     assert_eq!(nbr.update_source.as_deref(), Some("loopback0"));
@@ -241,10 +220,7 @@ end
     assert!(nbr.next_hop_self);
     assert_eq!(nbr.import_policy.as_deref(), Some("IN_POLICY"));
     assert_eq!(nbr.export_policy.as_deref(), Some("OUT_POLICY"));
-    assert_eq!(
-        bgp.networks,
-        vec![IpPrefix::V4("10.255.0.1/32".parse().unwrap())]
-    );
+    assert_eq!(bgp.networks, vec![ip_pfx("10.255.0.1/32")]);
     assert!(bgp.redistribute_connected);
     assert_eq!(
         bgp.redistribute_connected_policy.as_deref(),
@@ -265,18 +241,12 @@ end
     assert!(ospf.redistribute_connected);
     assert!(ospf.redistribute_static);
 
-    let residual_lines = lowered
-        .residual
-        .tree
-        .lines(lowered.residual.tree.root, false);
+    let res = residual_lines(&lowered);
     assert!(
-        !residual_lines
-            .iter()
+        !res.iter()
             .any(|l| l.contains("router bgp") || l.contains("router ospf")),
-        "modeled BGP/OSPF commands leaked into residual: {residual_lines:?}"
+        "modeled BGP/OSPF commands leaked into residual: {res:?}"
     );
-
-    assert_full_reversibility(Platform::FortinetFortios, raw);
 }
 
 // 4. Platform disambiguation: ArubaAoscx -> HpProcurve
@@ -376,8 +346,7 @@ router bgp 65001
 ntp server 10.0.0.1
 ";
 
-    let tree = Tree::from_str(Platform::ArubaAoscx, raw).expect("parse aoscx");
-    let lowered = lower_tree(&tree).expect("lower aoscx");
+    let lowered = assert_zero_residual_and_lossless(Platform::ArubaAoscx, raw);
     let model = &lowered.neutral;
 
     assert!(model.vrfs.contains_key("TENANT"));
@@ -402,12 +371,10 @@ ntp server 10.0.0.1
         Some(SwitchportMode::Access)
     );
     assert_eq!(model.interfaces["lag 20"].access_vlan(), Some(10));
-
     assert_eq!(
         model.interfaces["loopback 0"].ipv4_addresses(),
         vec![v4_pfx("10.255.0.1/32")]
     );
-
     assert_eq!(model.interfaces["vlan 10"].vrf(), Some("TENANT"));
     assert_eq!(
         model.interfaces["vlan 10"].ipv4_addresses(),
@@ -419,7 +386,7 @@ ntp server 10.0.0.1
     assert_eq!(
         model.routing.static_routes[0].next_hop,
         StaticRouteNextHop::Ip {
-            address: "192.0.2.254".parse().unwrap(),
+            address: ip4(192, 0, 2, 254),
         }
     );
     assert_eq!(model.routing.static_routes[1].vrf, "TENANT");
@@ -429,40 +396,27 @@ ntp server 10.0.0.1
     assert_eq!(default_bgp.local_as, 65001);
     assert_eq!(default_bgp.vrf, "default");
     assert_eq!(default_bgp.router_id, Some(Ipv4Addr::new(10, 255, 0, 1)));
-    let peer1: IpAddr = "10.0.12.2".parse().unwrap();
-    assert_eq!(default_bgp.neighbors[&peer1].remote_as, Some(65002));
-    assert_eq!(default_bgp.neighbors[&peer1].activated, Some(true));
-    assert!(default_bgp.neighbors[&peer1].next_hop_self);
-    assert_eq!(
-        default_bgp.neighbors[&peer1].update_source.as_deref(),
-        Some("loopback 0")
-    );
+    let p1 = &default_bgp.neighbors[&ip4(10, 0, 12, 2)];
+    assert_eq!(p1.remote_as, Some(65002));
+    assert_eq!(p1.activated, Some(true));
+    assert!(p1.next_hop_self);
+    assert_eq!(p1.update_source.as_deref(), Some("loopback 0"));
     assert!(default_bgp.redistribute_connected);
 
     let tenant_bgp = &model.routing.bgp_processes[1];
     assert_eq!(tenant_bgp.local_as, 65001);
     assert_eq!(tenant_bgp.vrf, "TENANT");
-    let peer2: IpAddr = "10.10.0.254".parse().unwrap();
-    assert_eq!(tenant_bgp.neighbors[&peer2].remote_as, Some(65100));
-    assert_eq!(tenant_bgp.neighbors[&peer2].activated, Some(true));
+    let p2 = &tenant_bgp.neighbors[&ip4(10, 10, 0, 254)];
+    assert_eq!(p2.remote_as, Some(65100));
+    assert_eq!(p2.activated, Some(true));
 
-    let residual_lines = lowered
-        .residual
-        .tree
-        .lines(lowered.residual.tree.root, false);
-    assert!(
-        residual_lines.is_empty(),
-        "expected zero residual lines now that ntp server is modeled in Ring 1b, got: {residual_lines:?}"
-    );
+    assert_zero_residual(&lowered, "aoscx ntp");
     assert_eq!(
-        lowered
-            .neutral
+        model
             .effective_management()
             .time_and_naming
             .ntp_servers
             .len(),
         1
     );
-
-    assert_full_reversibility(Platform::ArubaAoscx, raw);
 }

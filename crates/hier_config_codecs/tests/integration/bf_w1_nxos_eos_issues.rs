@@ -5,11 +5,11 @@
 use std::net::Ipv4Addr;
 
 use crate::common::{
-    assert_contains_all, assert_zero_residual, has_def, ip4, lower_raw, render_and_relower,
-    render_dump_text, v4_pfx,
+    assert_contains_all, assert_render_dump_contains, assert_zero_residual, has_def, ip4,
+    lower_raw, render_and_relower, v4_pfx, v6_pfx,
 };
 use hier_config_core::Platform;
-use hier_config_ir::{EigrpKValues, Ipv6Prefix, NatDirection, NatKind, StructureId, StructureKind};
+use hier_config_ir::{EigrpKValues, NatDirection, NatKind, StructureId, StructureKind};
 
 // P1 #7863: Arista EOS VARP (ip virtual-router mac-address + ip address virtual)
 
@@ -32,10 +32,7 @@ interface Vlan20
     let v10 = &ir.neutral.interfaces["Vlan10"];
     assert!(v10.ipv4_addresses().contains(&v4_pfx("10.10.10.1/24")));
     assert!(v10.ipv4_addresses().contains(&v4_pfx("10.10.20.1/24")));
-    assert!(
-        v10.ipv6_addresses()
-            .contains(&"2001:db8:10::1/64".parse::<Ipv6Prefix>().expect("v6"))
-    );
+    assert!(v10.ipv6_addresses().contains(&v6_pfx("2001:db8:10::1/64")));
     assert!(
         ir.neutral.interfaces["Vlan20"]
             .ipv4_addresses()
@@ -327,8 +324,10 @@ mlag configuration
     assert_eq!(mlag.domain_id, "MLAG1");
     assert_eq!(mlag.local_interface.as_deref(), Some("Vlan4094"));
     assert_eq!(mlag.peer_link.as_deref(), Some("Port-Channel1000"));
-    assert!(
-        render_dump_text(&eos_ir, Platform::AristaEos).contains("reload-delay mode lacp standby")
+    assert_render_dump_contains(
+        &eos_ir,
+        Platform::AristaEos,
+        &["reload-delay mode lacp standby"],
     );
 
     let nxos_cfg = "\
@@ -344,9 +343,10 @@ router ospfv3 1
     let ospfv3 = &nxos_ir.neutral.routing.ospfv3_processes[0];
     assert_eq!(ospfv3.router_id, Some(Ipv4Addr::new(10, 0, 0, 1)));
     assert!(ospfv3.redistribute_static);
-    assert!(
-        render_dump_text(&nxos_ir, Platform::CiscoNxos)
-            .contains("summary-address 2001:db8::/32 not-advertise")
+    assert_render_dump_contains(
+        &nxos_ir,
+        Platform::CiscoNxos,
+        &["summary-address 2001:db8::/32 not-advertise"],
     );
 }
 
@@ -401,8 +401,9 @@ interface Ethernet1/4
     assert!(e4.network_port, "port type network must set network_port");
     assert!(e4.loop_guard, "guard loop must set loop_guard");
 
-    assert_contains_all(
-        &render_dump_text(&ir, Platform::CiscoNxos),
+    assert_render_dump_contains(
+        &ir,
+        Platform::CiscoNxos,
         &[
             "spanning-tree bpdufilter enable",
             "spanning-tree guard loop",
@@ -454,8 +455,9 @@ router eigrp CORE
     assert_eq!(p200.router_id, Some(Ipv4Addr::new(10, 0, 0, 2)));
     assert_eq!(p200.k_values, EigrpKValues::new(1, 1, 1, 0, 0));
 
-    assert_contains_all(
-        &render_dump_text(&ir, Platform::CiscoNxos),
+    assert_render_dump_contains(
+        &ir,
+        Platform::CiscoNxos,
         &[
             "metric weights 0 1 0 2 0 0 3",
             "metric rib-scale 128",
@@ -490,8 +492,9 @@ tacacs-server host 10.0.0.10 vrf MGMT key 7 01100F175804
         "All three TACACS+ VRF references must be tracked"
     );
 
-    assert_contains_all(
-        &render_dump_text(&ir, Platform::AristaEos),
+    assert_render_dump_contains(
+        &ir,
+        Platform::AristaEos,
         &[
             "aaa group server tacacs+ TACACS_CORP",
             "server 10.0.0.10 vrf MGMT",

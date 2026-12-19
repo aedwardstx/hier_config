@@ -1,9 +1,11 @@
 //! Integration tests for first-class NAC (`SwitchportNacPolicy`, `NacUserRole`,
 //! `NacPortControl`) IR modeling and bidirectional HP `ProCurve` + Cisco IOS codecs.
 
-use crate::common::render_and_relower;
-use hier_config_codecs::{expand_procurve_port_list, lower_tree};
-use hier_config_core::{Platform, Tree};
+use crate::common::{
+    assert_zero_residual, assert_zero_residual_roundtrip, lower_raw, render_and_relower,
+};
+use hier_config_codecs::expand_procurve_port_list;
+use hier_config_core::Platform;
 use hier_config_ir::{NacPortControl, NeutralConfig, SwitchportNacPolicy};
 
 #[test]
@@ -105,58 +107,21 @@ fn procurve_nac_lowers_out_of_residual_and_round_trips() {
         "aaa port-access mac-based A1-A2 unauth-vid 200\n",
     );
 
-    let tree = Tree::from_str(Platform::HpProcurve, cfg).expect("parse procurve NAC config");
-    let lowered = lower_tree(&tree).expect("lower procurve NAC config");
-
-    // All NAC lines must move out of ResidualConfig into NeutralConfig.
-    assert!(
-        lowered.residual.is_empty(),
-        "expected empty residual after lowering NAC lines, got: {:?}",
-        lowered.residual.leaf_lineages()
-    );
-    assert!(
-        lowered
-            .neutral
-            .services
-            .as_deref()
-            .is_some_and(|s| s.nac_global_enabled)
-    );
+    let lowered = lower_raw(Platform::HpProcurve, cfg);
+    assert_zero_residual(&lowered, "procurve NAC");
+    let s1 = lowered.neutral.services.as_deref().expect("services");
+    assert!(s1.nac_global_enabled);
     assert_procurve_user_roles(&lowered.neutral);
     for port in ["1/1", "1/2", "1/3", "1/4"] {
-        let nac = lowered.neutral.interfaces[port]
-            .nac_policy()
-            .expect("nac policy on stacked port");
-        assert_expected_stacked_nac(nac);
+        assert_expected_stacked_nac(lowered.neutral.interfaces[port].nac_policy().expect("nac"));
     }
     assert_procurve_alpha_ports(&lowered.neutral);
 
-    // Strict same-vendor round-trip must preserve the entire NAC model losslessly.
     let (_, reparsed) = render_and_relower(&lowered, Platform::HpProcurve);
-    assert!(reparsed.residual.is_empty());
-    assert_eq!(
-        reparsed
-            .neutral
-            .services
-            .as_deref()
-            .is_some_and(|s| s.nac_global_enabled),
-        lowered
-            .neutral
-            .services
-            .as_deref()
-            .is_some_and(|s| s.nac_global_enabled)
-    );
-    assert_eq!(
-        reparsed
-            .neutral
-            .services
-            .as_deref()
-            .map(|s| &s.nac_user_roles),
-        lowered
-            .neutral
-            .services
-            .as_deref()
-            .map(|s| &s.nac_user_roles)
-    );
+    assert_zero_residual(&reparsed, "procurve NAC round-trip");
+    let s2 = reparsed.neutral.services.as_deref().expect("services");
+    assert_eq!(s2.nac_global_enabled, s1.nac_global_enabled);
+    assert_eq!(s2.nac_user_roles, s1.nac_user_roles);
     for port in ["1/1", "1/2", "1/3", "1/4", "A1", "A2"] {
         assert_eq!(
             reparsed.neutral.interfaces[port].nac_policy(),
@@ -194,14 +159,7 @@ fn cisco_ios_ibns_dot1x_mab_lowers_and_round_trips_losslessly() {
         " authentication port-control force-unauthorized\n",
     );
 
-    let tree = Tree::from_str(Platform::CiscoIos, cfg).expect("parse ios NAC config");
-    let lowered = lower_tree(&tree).expect("lower ios NAC config");
-
-    assert!(
-        lowered.residual.is_empty(),
-        "expected empty residual after lowering IOS NAC lines, got: {:?}",
-        lowered.residual.leaf_lineages()
-    );
+    let lowered = assert_zero_residual_roundtrip(Platform::CiscoIos, cfg);
     assert!(
         lowered
             .neutral
@@ -247,11 +205,6 @@ fn cisco_ios_ibns_dot1x_mab_lowers_and_round_trips_losslessly() {
             .and_then(|p| p.port_control),
         Some(NacPortControl::ForceUnauthorized)
     );
-
-    // Strict same-vendor round-trip must produce identical NeutralConfig and empty residual.
-    let (_, reparsed) = render_and_relower(&lowered, Platform::CiscoIos);
-    assert!(reparsed.residual.is_empty());
-    assert_eq!(reparsed.neutral, lowered.neutral);
 }
 
 #[test]
@@ -269,9 +222,8 @@ fn nac_cross_vendor_translation_and_serde_round_trip() {
         "aaa port-access 1-2 reauth-period 7200\n",
     );
 
-    let tree = Tree::from_str(Platform::HpProcurve, procurve_cfg).expect("parse procurve");
-    let lowered = lower_tree(&tree).expect("lower procurve");
-    assert!(lowered.residual.is_empty());
+    let lowered = lower_raw(Platform::HpProcurve, procurve_cfg);
+    assert_zero_residual(&lowered, "procurve nac");
 
     // JSON serde round-trip on NeutralConfig.
     let json = lowered.neutral.to_json(false).expect("serialize model");

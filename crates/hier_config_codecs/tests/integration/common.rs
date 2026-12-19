@@ -6,10 +6,12 @@ use std::path::PathBuf;
 use hier_config_codecs::{codec_for_platform, lower_tree, lower_tree_model_only_ref, render_tree};
 use hier_config_core::remediation::config_to_get_to;
 use hier_config_core::{ConfigView, Platform, Tree};
+use hier_config_ir::firewall::ApplicationGroup;
 use hier_config_ir::{
-    DEFAULT_VRF, IpPrefix, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig, REDACTION_PLACEHOLDER,
-    RenderError, RenderMode, RenderOutput, ResidualConfig, StaticRoute, StaticRouteNextHop,
-    StructureId, StructureKind,
+    DEFAULT_VRF, IpAccessList, IpPrefix, Ipv4Prefix, Ipv6AccessList, Ipv6Prefix,
+    NetworkObjectGroup, NeutralConfig, NeutralDeviceConfig, REDACTION_PLACEHOLDER, RenderError,
+    RenderMode, RenderOutput, ResidualConfig, SecurityZone, ServiceObjectGroup, StaticRoute,
+    StaticRouteNextHop, StructureId, StructureKind,
 };
 
 pub(crate) const ALL_PLATFORMS: [Platform; 14] = [
@@ -370,9 +372,68 @@ pub(crate) const fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(a, b, c, d))
 }
 
+pub(crate) fn ip_pfx(s: &str) -> IpPrefix {
+    s.parse()
+        .unwrap_or_else(|e| panic!("valid IP prefix {s}: {e}"))
+}
+
 pub(crate) fn v4_pfx(s: &str) -> Ipv4Prefix {
     s.parse()
         .unwrap_or_else(|e| panic!("valid IPv4 prefix {s}: {e}"))
+}
+
+pub(crate) fn v6_pfx(s: &str) -> Ipv6Prefix {
+    s.parse()
+        .unwrap_or_else(|e| panic!("valid IPv6 prefix {s}: {e}"))
+}
+
+pub(crate) fn residual_lines(ir: &NeutralDeviceConfig) -> Vec<String> {
+    tree_lines(&ir.residual.tree)
+}
+
+pub(crate) fn ipv4_acl<'a>(model: &'a NeutralConfig, name: &str) -> &'a IpAccessList {
+    model
+        .ipv4_acls()
+        .and_then(|m| m.get(name))
+        .unwrap_or_else(|| panic!("expected IPv4 ACL {name}"))
+}
+
+pub(crate) fn ipv6_acl<'a>(model: &'a NeutralConfig, name: &str) -> &'a Ipv6AccessList {
+    model
+        .ipv6_acls()
+        .and_then(|m| m.get(name))
+        .unwrap_or_else(|| panic!("expected IPv6 ACL {name}"))
+}
+
+pub(crate) fn net_group<'a>(model: &'a NeutralConfig, name: &str) -> &'a NetworkObjectGroup {
+    model
+        .security
+        .as_deref()
+        .and_then(|s| s.network_object_groups.get(name))
+        .unwrap_or_else(|| panic!("expected network object-group {name}"))
+}
+
+pub(crate) fn svc_group<'a>(model: &'a NeutralConfig, name: &str) -> &'a ServiceObjectGroup {
+    model
+        .security
+        .as_deref()
+        .and_then(|s| s.service_object_groups.get(name))
+        .unwrap_or_else(|| panic!("expected service object-group {name}"))
+}
+
+pub(crate) fn app_group<'a>(model: &'a NeutralConfig, name: &str) -> &'a ApplicationGroup {
+    model
+        .security
+        .as_deref()
+        .and_then(|s| s.application_groups.get(name))
+        .unwrap_or_else(|| panic!("expected application group {name}"))
+}
+
+pub(crate) fn sec_zone<'a>(model: &'a NeutralConfig, name: &str) -> &'a SecurityZone {
+    model
+        .security_zones()
+        .and_then(|m| m.get(name))
+        .unwrap_or_else(|| panic!("expected security zone {name}"))
 }
 
 pub(crate) fn has_ref(model: &NeutralConfig, kind: StructureKind, name: &str) -> bool {
@@ -418,4 +479,36 @@ pub(crate) fn assert_lines_contain_exact(lines: &[String], expected: &[&str]) {
             lines.join("\n")
         );
     }
+}
+
+pub(crate) fn assert_render_contains(
+    cfg: &NeutralDeviceConfig,
+    platform: Platform,
+    needles: &[&str],
+) {
+    assert_contains_all(&render_text(cfg, platform), needles);
+}
+
+pub(crate) fn assert_render_dump_contains(
+    cfg: &NeutralDeviceConfig,
+    platform: Platform,
+    needles: &[&str],
+) {
+    assert_contains_all(&render_dump_text(cfg, platform), needles);
+}
+
+pub(crate) fn assert_render_lines_contain(
+    cfg: &NeutralDeviceConfig,
+    platform: Platform,
+    needles: &[&str],
+) {
+    assert_lines_contain_all(&render_lines(cfg, platform), needles);
+}
+
+pub(crate) fn assert_render_lines_exact(
+    cfg: &NeutralDeviceConfig,
+    platform: Platform,
+    expected: &[&str],
+) {
+    assert_lines_contain_exact(&render_lines(cfg, platform), expected);
 }
