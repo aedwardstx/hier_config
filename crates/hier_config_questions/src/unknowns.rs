@@ -23,7 +23,7 @@ use hier_config_ir::redact_lineage;
 use hier_config_topology::NetworkSnapshot;
 use serde::{Deserialize, Serialize};
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
 
 /// Epistemic confidence level attached to a verification answer.
 #[derive(
@@ -367,15 +367,10 @@ impl UnknownsLedger {
     pub fn to_answer_table(&self) -> AnswerTable {
         let mut table = AnswerTable::new(
             "unknownsLedger",
-            vec![
-                AnswerColumn::new("Verdict", AnswerColumnType::String),
-                AnswerColumn::new("Device", AnswerColumnType::String),
-                AnswerColumn::new("Platform", AnswerColumnType::String),
-                AnswerColumn::new("Category", AnswerColumnType::String),
-                AnswerColumn::new("Impact", AnswerColumnType::String),
-                AnswerColumn::new("Interface", AnswerColumnType::String),
-                AnswerColumn::new("Lineage", AnswerColumnType::String),
-            ],
+            answer_columns! {
+                "Verdict": Str, "Device": Str, "Platform": Str, "Category": Str,
+                "Impact": Str, "Interface": Str, "Lineage": Str,
+            },
         );
 
         for entry in &self.entries {
@@ -586,15 +581,10 @@ impl FleetUnknownsSummaryQuestion {
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
         let mut table = AnswerTable::new(
             "fleetUnknownsSummary",
-            vec![
-                AnswerColumn::new("Platform", AnswerColumnType::String),
-                AnswerColumn::new("Category", AnswerColumnType::String),
-                AnswerColumn::new("Impact", AnswerColumnType::String),
-                AnswerColumn::new("DeviceCount", AnswerColumnType::Integer),
-                AnswerColumn::new("OccurrenceCount", AnswerColumnType::Integer),
-                AnswerColumn::new("AffectedDevices", AnswerColumnType::List),
-                AnswerColumn::new("Pattern", AnswerColumnType::String),
-            ],
+            answer_columns! {
+                "Platform": Str, "Category": Str, "Impact": Str, "DeviceCount": Int,
+                "OccurrenceCount": Int, "AffectedDevices": List, "Pattern": Str,
+            },
         );
 
         for item in self.rank(snapshot) {

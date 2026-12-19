@@ -8,101 +8,28 @@
 //! - [`OspfEdgesQuestion`] (`ospfEdges`)
 //! - [`Layer3EdgesQuestion`] (`layer3Edges`)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 
-use hier_config_core::Platform;
 use hier_config_dataplane::{
     BgpRouteConstraints, Dataplane, SearchRoutePolicyQuery, SymbolicBgpRoute,
     compare_route_policies,
 };
 use hier_config_ir::{
-    BgpOrigin, DEFAULT_VRF, FhrpProtocol, RoutePolicyAction, evaluate_route_policy_full,
+    DEFAULT_VRF, FhrpProtocol, RoutePolicyAction, evaluate_route_policy_full,
     format_ospf_area_dotted,
 };
 use hier_config_topology::NetworkSnapshot;
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
+use crate::dsl::{
+    format_platform, matches_filter, policy_action_name, symbolic_route_to_answer_value,
+};
 use crate::questions::{EdgeType, EdgesQuestion};
 use crate::routing_sessions::{
     BgpSessionCompatibilityQuestion, BgpSessionStatus, OspfSessionCompatibilityQuestion,
     OspfSessionStatus,
 };
-
-fn matches_filter(filter: &[String], candidate: &str) -> bool {
-    filter.is_empty() || filter.iter().any(|item| item == candidate)
-}
-
-fn format_platform(platform: Option<Platform>) -> String {
-    let Some(p) = platform else {
-        return "neutral".to_string();
-    };
-    serde_json::to_value(p)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_else(|| format!("{p:?}").to_ascii_lowercase())
-}
-
-const fn policy_action_name(action: RoutePolicyAction) -> &'static str {
-    match action {
-        RoutePolicyAction::Permit => "PERMIT",
-        RoutePolicyAction::Deny => "DENY",
-    }
-}
-
-const fn bgp_origin_name(origin: BgpOrigin) -> &'static str {
-    match origin {
-        BgpOrigin::Igp => "igp",
-        BgpOrigin::Egp => "egp",
-        BgpOrigin::Incomplete => "incomplete",
-    }
-}
-
-fn symbolic_route_to_answer_value(route: &SymbolicBgpRoute) -> AnswerValue {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "prefix".to_string(),
-        AnswerValue::String(route.prefix.to_string()),
-    );
-    map.insert(
-        "local_preference".to_string(),
-        AnswerValue::Int(i64::from(route.local_preference)),
-    );
-    map.insert("med".to_string(), AnswerValue::Int(i64::from(route.med)));
-    map.insert("tag".to_string(), AnswerValue::Int(i64::from(route.tag)));
-    map.insert(
-        "origin".to_string(),
-        AnswerValue::String(bgp_origin_name(route.origin).to_string()),
-    );
-    map.insert(
-        "communities".to_string(),
-        AnswerValue::List(
-            route
-                .communities
-                .iter()
-                .cloned()
-                .map(AnswerValue::String)
-                .collect(),
-        ),
-    );
-    map.insert(
-        "as_path".to_string(),
-        AnswerValue::List(
-            route
-                .as_path
-                .iter()
-                .map(|&asn| AnswerValue::Int(i64::from(asn)))
-                .collect(),
-        ),
-    );
-    map.insert(
-        "next_hop".to_string(),
-        route
-            .next_hop
-            .map_or(AnswerValue::Null, |ip| AnswerValue::String(ip.to_string())),
-    );
-    AnswerValue::Map(map)
-}
 
 // ---------------------------------------------------------------------------
 // VrrpPropertiesQuestion
@@ -122,62 +49,28 @@ pub struct VrrpPropertiesQuestion {
     pub exclude_shut_interfaces: bool,
 }
 
+impl_question_builders!(VrrpPropertiesQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+    set interfaces: Vec<String> => with_interfaces,
+    set virtual_addresses: Vec<IpAddr> => with_virtual_addresses,
+    const_set exclude_shut_interfaces: bool => with_exclude_shut_interfaces,
+});
+
 impl VrrpPropertiesQuestion {
-    /// Creates a new [`VrrpPropertiesQuestion`] covering all devices and interfaces.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned rows to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts returned rows to the specified interface names.
-    #[must_use]
-    pub fn with_interfaces(mut self, interfaces: Vec<String>) -> Self {
-        self.interfaces = interfaces;
-        self
-    }
-
-    /// Restricts returned rows to VRRP groups owning at least one matching virtual address.
-    #[must_use]
-    pub fn with_virtual_addresses(mut self, virtual_addresses: Vec<IpAddr>) -> Self {
-        self.virtual_addresses = virtual_addresses;
-        self
-    }
-
-    /// Configures whether administratively shutdown interfaces are excluded.
-    #[must_use]
-    pub const fn with_exclude_shut_interfaces(mut self, exclude_shut_interfaces: bool) -> Self {
-        self.exclude_shut_interfaces = exclude_shut_interfaces;
-        self
-    }
-
     /// Executes `vrrpProperties` over `snapshot` and returns a deterministic [`AnswerTable`].
     #[must_use]
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("interface", AnswerColumnType::String),
-            AnswerColumn::new("group_id", AnswerColumnType::Integer),
-            AnswerColumn::new("virtual_addresses", AnswerColumnType::List),
-            AnswerColumn::new("priority", AnswerColumnType::Integer),
-            AnswerColumn::new("preempt", AnswerColumnType::Boolean),
-            AnswerColumn::new("active", AnswerColumnType::Boolean),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "interface": Str, "group_id": Int, "virtual_addresses": List,
+            "priority": Int, "preempt": Bool, "active": Bool,
+        };
 
         let topology = snapshot.synthesize();
         let fhrp_active = &topology.ip_owners.fhrp_active;
         let mut rows = Vec::new();
 
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for iface in device.neutral.interfaces.values() {
                 if !matches_filter(&self.interfaces, &iface.name) {
                     continue;
@@ -205,19 +98,14 @@ impl VrrpPropertiesQuestion {
                                 && owner.active_interface == iface.name
                         });
                     rows.push(
-                        AnswerRow::new()
-                            .with_value("node", node.as_str())
-                            .with_value("interface", iface.name.as_str())
-                            .with_value("group_id", i64::from(group.group_id))
-                            .with_value(
-                                "virtual_addresses",
-                                AnswerValue::List(vec![AnswerValue::String(
-                                    group.virtual_ip.to_string(),
-                                )]),
-                            )
-                            .with_value("priority", i64::from(group.priority))
-                            .with_value("preempt", group.preempt)
-                            .with_value("active", is_active),
+                        answer_row! {
+                            "node" => node.as_str(),
+                            "interface" => iface.name.as_str(),
+                            "group_id" => i64::from(group.group_id),
+                            "virtual_addresses" => AnswerValue::List(vec![AnswerValue::String( group.virtual_ip.to_string(), )]),
+                            "priority" => i64::from(group.priority),
+                            "preempt" => group.preempt, "active" => is_active,
+                        },
                     );
                 }
             }
@@ -239,40 +127,23 @@ pub struct ViModelQuestion {
     pub nodes: Vec<String>,
 }
 
+impl_question_builders!(ViModelQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+});
+
 impl ViModelQuestion {
-    /// Creates a new [`ViModelQuestion`] covering all devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned rows to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Executes `viModel` over `snapshot` and returns a deterministic [`AnswerTable`].
     #[must_use]
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("platform", AnswerColumnType::String),
-            AnswerColumn::new("vrfs", AnswerColumnType::List),
-            AnswerColumn::new("interface_count", AnswerColumnType::Integer),
-            AnswerColumn::new("acl_count", AnswerColumnType::Integer),
-            AnswerColumn::new("bgp_asns", AnswerColumnType::List),
-            AnswerColumn::new("ospf_areas", AnswerColumnType::List),
-            AnswerColumn::new("static_route_count", AnswerColumnType::Integer),
-            AnswerColumn::new("model_json", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "platform": Str, "vrfs": List, "interface_count": Int,
+            "acl_count": Int, "bgp_asns": List, "ospf_areas": List,
+            "static_route_count": Int, "model_json": Str,
+        };
 
         let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             let model = &device.neutral;
 
             let mut vrf_names: BTreeSet<String> = model.vrfs.keys().cloned().collect();
@@ -309,18 +180,15 @@ impl ViModelQuestion {
 
             let model_json = serde_json::to_string(model).unwrap_or_else(|_| "{}".to_string());
 
-            rows.push(
-                AnswerRow::new()
-                    .with_value("node", node.as_str())
-                    .with_value("platform", format_platform(device.residual.source_platform))
-                    .with_value("vrfs", vrfs)
-                    .with_value("interface_count", model.interfaces.len())
-                    .with_value("acl_count", acl_count)
-                    .with_value("bgp_asns", bgp_asns)
-                    .with_value("ospf_areas", ospf_areas)
-                    .with_value("static_route_count", model.routing.static_routes.len())
-                    .with_value("model_json", model_json),
-            );
+            rows.push(answer_row! {
+                "node" => node.as_str(),
+                "platform" => format_platform(device.residual.source_platform),
+                "vrfs" => vrfs, "interface_count" => model.interfaces.len(),
+                "acl_count" => acl_count, "bgp_asns" => bgp_asns,
+                "ospf_areas" => ospf_areas,
+                "static_route_count" => model.routing.static_routes.len(),
+                "model_json" => model_json,
+            });
         }
 
         AnswerTable::new("vi_model", columns).with_rows(rows)
@@ -350,63 +218,28 @@ pub struct TransferBddValidationQuestion {
     pub seed: Option<u64>,
 }
 
+impl_question_builders!(TransferBddValidationQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+    set policies: Vec<String> => with_policies,
+    const_set retain_all_paths: bool => with_retain_all_paths,
+    const_some seed: u64 => with_seed,
+});
+
 impl TransferBddValidationQuestion {
-    /// Creates a new [`TransferBddValidationQuestion`] covering all devices and policies.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts validation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts validation to the specified route-policy names.
-    #[must_use]
-    pub fn with_policies(mut self, policies: Vec<String>) -> Self {
-        self.policies = policies;
-        self
-    }
-
-    /// Enables or disables exhaustive path-level self-equivalence validation.
-    #[must_use]
-    pub const fn with_retain_all_paths(mut self, retain_all_paths: bool) -> Self {
-        self.retain_all_paths = retain_all_paths;
-        self
-    }
-
-    /// Sets the optional seed parameter for Batfish API compatibility.
-    #[must_use]
-    pub const fn with_seed(mut self, seed: u64) -> Self {
-        self.seed = Some(seed);
-        self
-    }
-
-    /// Executes `transferBDDValidation` across `snapshot` and returns any
     /// discrepancy rows (empty table = all policies validated cleanly).
     #[must_use]
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("policy_name", AnswerColumnType::String),
-            AnswerColumn::new("input_route", AnswerColumnType::Object),
-            AnswerColumn::new("symbolic_action", AnswerColumnType::String),
-            AnswerColumn::new("concrete_action", AnswerColumnType::String),
-            AnswerColumn::new("symbolic_output", AnswerColumnType::Object),
-            AnswerColumn::new("concrete_output", AnswerColumnType::Object),
-            AnswerColumn::new("reason", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "policy_name": Str, "input_route": Obj,
+            "symbolic_action": Str, "concrete_action": Str, "symbolic_output": Obj,
+            "concrete_output": Obj, "reason": Str,
+        };
 
         let mut rows = Vec::new();
         let unconstrained = BgpRouteConstraints::default();
 
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             let model = &device.neutral;
             for (policy_name, policy) in &model.policy.route_policies {
                 if !matches_filter(&self.policies, policy_name) {
@@ -518,21 +351,15 @@ fn make_validation_row(
     concrete_output: Option<&SymbolicBgpRoute>,
     reason: &str,
 ) -> AnswerRow {
-    AnswerRow::new()
-        .with_value("node", node)
-        .with_value("policy_name", policy_name)
-        .with_value("input_route", symbolic_route_to_answer_value(input_route))
-        .with_value("symbolic_action", policy_action_name(symbolic_action))
-        .with_value("concrete_action", policy_action_name(concrete_action))
-        .with_value(
-            "symbolic_output",
-            symbolic_output.map_or(AnswerValue::Null, symbolic_route_to_answer_value),
-        )
-        .with_value(
-            "concrete_output",
-            concrete_output.map_or(AnswerValue::Null, symbolic_route_to_answer_value),
-        )
-        .with_value("reason", reason)
+    answer_row! {
+        "node" => node, "policy_name" => policy_name,
+        "input_route" => symbolic_route_to_answer_value(input_route),
+        "symbolic_action" => policy_action_name(symbolic_action),
+        "concrete_action" => policy_action_name(concrete_action),
+        "symbolic_output" => symbolic_output.map_or(AnswerValue::Null, symbolic_route_to_answer_value),
+        "concrete_output" => concrete_output.map_or(AnswerValue::Null, symbolic_route_to_answer_value),
+        "reason" => reason,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -549,40 +376,21 @@ pub struct BgpEdgesQuestion {
     pub remote_nodes: Vec<String>,
 }
 
+impl_question_builders!(BgpEdgesQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+    set remote_nodes: Vec<String> => with_remote_nodes,
+});
+
 impl BgpEdgesQuestion {
-    /// Creates a new [`BgpEdgesQuestion`] covering all devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned edges to those originating from `nodes`.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts returned edges to those terminating at `remote_nodes`.
-    #[must_use]
-    pub fn with_remote_nodes(mut self, remote_nodes: Vec<String>) -> Self {
-        self.remote_nodes = remote_nodes;
-        self
-    }
-
     /// Executes `bgpEdges` over an already-compiled [`Dataplane`].
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("local_as", AnswerColumnType::Integer),
-            AnswerColumn::new("local_ip", AnswerColumnType::String),
-            AnswerColumn::new("remote_node", AnswerColumnType::String),
-            AnswerColumn::new("remote_as", AnswerColumnType::Integer),
-            AnswerColumn::new("remote_ip", AnswerColumnType::String),
-            AnswerColumn::new("session_type", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "vrf": Str, "local_as": Int, "local_ip": Str,
+            "remote_node": Str, "remote_as": Int, "remote_ip": Str,
+            "session_type": Str,
+        };
 
         let compat = BgpSessionCompatibilityQuestion::new()
             .with_nodes(self.nodes.clone())
@@ -601,37 +409,16 @@ impl BgpEdgesQuestion {
             if !matches_filter(&self.remote_nodes, remote_node) {
                 continue;
             }
-            rows.push(
-                AnswerRow::new()
-                    .with_value(
-                        "node",
-                        row.get("node").cloned().unwrap_or(AnswerValue::Null),
-                    )
-                    .with_value("vrf", row.get("vrf").cloned().unwrap_or(AnswerValue::Null))
-                    .with_value(
-                        "local_as",
-                        row.get("local_as").cloned().unwrap_or(AnswerValue::Null),
-                    )
-                    .with_value(
-                        "local_ip",
-                        row.get("local_ip").cloned().unwrap_or(AnswerValue::Null),
-                    )
-                    .with_value("remote_node", remote_node)
-                    .with_value(
-                        "remote_as",
-                        row.get("remote_as").cloned().unwrap_or(AnswerValue::Null),
-                    )
-                    .with_value(
-                        "remote_ip",
-                        row.get("remote_ip").cloned().unwrap_or(AnswerValue::Null),
-                    )
-                    .with_value(
-                        "session_type",
-                        row.get("session_type")
-                            .cloned()
-                            .unwrap_or(AnswerValue::Null),
-                    ),
-            );
+            rows.push(answer_row! {
+                "node" => row.get("node").cloned().unwrap_or(AnswerValue::Null),
+                "vrf" => row.get("vrf").cloned().unwrap_or(AnswerValue::Null),
+                "local_as" => row.get("local_as").cloned().unwrap_or(AnswerValue::Null),
+                "local_ip" => row.get("local_ip").cloned().unwrap_or(AnswerValue::Null),
+                "remote_node" => remote_node,
+                "remote_as" => row.get("remote_as").cloned().unwrap_or(AnswerValue::Null),
+                "remote_ip" => row.get("remote_ip").cloned().unwrap_or(AnswerValue::Null),
+                "session_type" => row.get("session_type") .cloned() .unwrap_or(AnswerValue::Null),
+            });
         }
 
         AnswerTable::new("bgp_edges", columns).with_rows(rows)
@@ -659,41 +446,21 @@ pub struct OspfEdgesQuestion {
     pub remote_nodes: Vec<String>,
 }
 
+impl_question_builders!(OspfEdgesQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+    set remote_nodes: Vec<String> => with_remote_nodes,
+});
+
 impl OspfEdgesQuestion {
-    /// Creates a new [`OspfEdgesQuestion`] covering all devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned edges to those originating from `nodes`.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts returned edges to those terminating at `remote_nodes`.
-    #[must_use]
-    pub fn with_remote_nodes(mut self, remote_nodes: Vec<String>) -> Self {
-        self.remote_nodes = remote_nodes;
-        self
-    }
-
     /// Executes `ospfEdges` over an already-compiled [`Dataplane`].
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("interface", AnswerColumnType::String),
-            AnswerColumn::new("ip", AnswerColumnType::String),
-            AnswerColumn::new("area", AnswerColumnType::Integer),
-            AnswerColumn::new("remote_node", AnswerColumnType::String),
-            AnswerColumn::new("remote_interface", AnswerColumnType::String),
-            AnswerColumn::new("remote_ip", AnswerColumnType::String),
-            AnswerColumn::new("remote_area", AnswerColumnType::Integer),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "vrf": Str, "interface": Str, "ip": Str, "area": Int,
+            "remote_node": Str, "remote_interface": Str, "remote_ip": Str,
+            "remote_area": Int,
+        };
 
         let compat = OspfSessionCompatibilityQuestion::new()
             .with_nodes(self.nodes.clone())
@@ -713,36 +480,17 @@ impl OspfEdgesQuestion {
                 continue;
             }
             rows.push(
-                AnswerRow::new()
-                    .with_value(
-                        "node",
-                        row.get("node").cloned().unwrap_or(AnswerValue::Null),
-                    )
-                    .with_value("vrf", row.get("vrf").cloned().unwrap_or(AnswerValue::Null))
-                    .with_value(
-                        "interface",
-                        row.get("interface").cloned().unwrap_or(AnswerValue::Null),
-                    )
-                    .with_value("ip", row.get("ip").cloned().unwrap_or(AnswerValue::Null))
-                    .with_value(
-                        "area",
-                        row.get("area").cloned().unwrap_or(AnswerValue::Null),
-                    )
-                    .with_value("remote_node", remote_node)
-                    .with_value(
-                        "remote_interface",
-                        row.get("remote_interface")
-                            .cloned()
-                            .unwrap_or(AnswerValue::Null),
-                    )
-                    .with_value(
-                        "remote_ip",
-                        row.get("remote_ip").cloned().unwrap_or(AnswerValue::Null),
-                    )
-                    .with_value(
-                        "remote_area",
-                        row.get("remote_area").cloned().unwrap_or(AnswerValue::Null),
-                    ),
+                answer_row! {
+                    "node" => row.get("node").cloned().unwrap_or(AnswerValue::Null),
+                    "vrf" => row.get("vrf").cloned().unwrap_or(AnswerValue::Null),
+                    "interface" => row.get("interface").cloned().unwrap_or(AnswerValue::Null),
+                    "ip" => row.get("ip").cloned().unwrap_or(AnswerValue::Null),
+                    "area" => row.get("area").cloned().unwrap_or(AnswerValue::Null),
+                    "remote_node" => remote_node,
+                    "remote_interface" => row.get("remote_interface") .cloned() .unwrap_or(AnswerValue::Null),
+                    "remote_ip" => row.get("remote_ip").cloned().unwrap_or(AnswerValue::Null),
+                    "remote_area" => row.get("remote_area").cloned().unwrap_or(AnswerValue::Null),
+                },
             );
         }
 
@@ -774,34 +522,14 @@ pub struct Layer3EdgesQuestion {
     pub limit: Option<usize>,
 }
 
+impl_question_builders!(Layer3EdgesQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+    set remote_nodes: Vec<String> => with_remote_nodes,
+    const_some limit: usize => with_limit,
+});
+
 impl Layer3EdgesQuestion {
-    /// Creates a new [`Layer3EdgesQuestion`] covering all devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned edges to those whose first endpoint (`node1`) is in `nodes`.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts returned edges to those whose second endpoint (`node2`) is in `remote_nodes`.
-    #[must_use]
-    pub fn with_remote_nodes(mut self, remote_nodes: Vec<String>) -> Self {
-        self.remote_nodes = remote_nodes;
-        self
-    }
-
-    /// Limits the returned [`AnswerTable`] to at most `limit` rows.
-    #[must_use]
-    pub const fn with_limit(mut self, limit: usize) -> Self {
-        self.limit = Some(limit);
-        self
-    }
-
     /// Synthesizes topology from `snapshot` and returns matching Layer 3 edges.
     #[must_use]
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {

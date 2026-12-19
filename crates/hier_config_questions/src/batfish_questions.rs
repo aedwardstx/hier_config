@@ -20,13 +20,12 @@ use hier_config_dataplane::{
     BgpRoute, CompactNextHop, Dataplane, PackedVrfRib, RibNextHop, RibRoute, RouteArena,
     RouteProtocol,
 };
-use hier_config_ir::{
-    BgpOrigin, FhrpProtocol, IpPrefix, RoutePolicyContext, evaluate_route_policy_full,
-};
+use hier_config_ir::{FhrpProtocol, IpPrefix, RoutePolicyContext, evaluate_route_policy_full};
 use hier_config_topology::{NetworkSnapshot, NodeInterface, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
+use crate::dsl::{bgp_origin_name, sort_rows_by_str_cols};
 
 const fn route_protocol_name(protocol: RouteProtocol) -> &'static str {
     match protocol {
@@ -44,14 +43,6 @@ const fn route_protocol_name(protocol: RouteProtocol) -> &'static str {
         RouteProtocol::Ebgp => "ebgp",
         RouteProtocol::Ibgp => "ibgp",
         RouteProtocol::EvpnType5 => "evpn_type5",
-    }
-}
-
-const fn bgp_origin_name(origin: BgpOrigin) -> &'static str {
-    match origin {
-        BgpOrigin::Igp => "igp",
-        BgpOrigin::Egp => "egp",
-        BgpOrigin::Incomplete => "incomplete",
     }
 }
 
@@ -128,34 +119,14 @@ pub struct IpOwnersQuestion {
     pub duplicates_only: bool,
 }
 
+impl_question_builders!(IpOwnersQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+    set vrfs: Vec<String> => with_vrfs,
+    const_set duplicates_only: bool => with_duplicates_only,
+});
+
 impl IpOwnersQuestion {
-    /// Creates a new [`IpOwnersQuestion`] inspecting all nodes and VRFs.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts results to the specified node names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts results to the specified VRF names.
-    #[must_use]
-    pub fn with_vrfs(mut self, vrfs: Vec<String>) -> Self {
-        self.vrfs = vrfs;
-        self
-    }
-
-    /// Restricts results to IP addresses owned by more than one active endpoint.
-    #[must_use]
-    pub const fn with_duplicates_only(mut self, duplicates_only: bool) -> Self {
-        self.duplicates_only = duplicates_only;
-        self
-    }
-
     /// Executes the `ipOwners` query over `dataplane`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
@@ -169,15 +140,10 @@ impl IpOwnersQuestion {
         snapshot: &NetworkSnapshot,
         topology: &SynthesizedTopology,
     ) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("interface", AnswerColumnType::String),
-            AnswerColumn::new("ip", AnswerColumnType::String),
-            AnswerColumn::new("mask", AnswerColumnType::Integer),
-            AnswerColumn::new("active", AnswerColumnType::Boolean),
-            AnswerColumn::new("fhrp_protocol", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "vrf": Str, "interface": Str, "ip": Str, "mask": Int,
+            "active": Bool, "fhrp_protocol": Str,
+        };
 
         let mut fhrp_lookup: BTreeMap<(String, IpAddr, String, String), FhrpProtocol> =
             BTreeMap::new();
@@ -210,41 +176,20 @@ impl IpOwnersQuestion {
                     let fhrp = fhrp_lookup
                         .get(&(vrf.clone(), ip, ep.node.clone(), ep.interface.clone()))
                         .map(|p| fhrp_protocol_name(*p));
-                    rows.push(
-                        AnswerRow::new()
-                            .with_value("node", ep.node.as_str())
-                            .with_value("vrf", vrf.as_str())
-                            .with_value("interface", ep.interface.as_str())
-                            .with_value("ip", ip.to_string())
-                            .with_value("mask", i64::from(mask))
-                            .with_value("active", true)
-                            .with_value("fhrp_protocol", fhrp),
-                    );
+                    rows.push(answer_row! {
+                        "node" => ep.node.as_str(), "vrf" => vrf.as_str(),
+                        "interface" => ep.interface.as_str(),
+                        "ip" => ip.to_string(), "mask" => i64::from(mask),
+                        "active" => true, "fhrp_protocol" => fhrp,
+                    });
                 }
             }
         }
 
-        rows.sort_by(|a, b| ip_owner_sort_key(a).cmp(&ip_owner_sort_key(b)));
+        sort_rows_by_str_cols(&mut rows, &["node", "vrf", "interface", "ip"]);
 
         AnswerTable::new("ip_owners", columns).with_rows(rows)
     }
-}
-
-fn ip_owner_sort_key(r: &AnswerRow) -> (&str, &str, &str, &str) {
-    (
-        r.get("node")
-            .and_then(AnswerValue::as_str)
-            .unwrap_or_default(),
-        r.get("vrf")
-            .and_then(AnswerValue::as_str)
-            .unwrap_or_default(),
-        r.get("interface")
-            .and_then(AnswerValue::as_str)
-            .unwrap_or_default(),
-        r.get("ip")
-            .and_then(AnswerValue::as_str)
-            .unwrap_or_default(),
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -261,27 +206,13 @@ pub struct UniqueIpAssignmentsQuestion {
     pub ips: Vec<IpAddr>,
 }
 
+impl_question_builders!(UniqueIpAssignmentsQuestion {
+    new_default,
+    set vrfs: Vec<String> => with_vrfs,
+    set ips: Vec<IpAddr> => with_ips,
+});
+
 impl UniqueIpAssignmentsQuestion {
-    /// Creates a new [`UniqueIpAssignmentsQuestion`] inspecting all VRFs and IPs.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts inspection to the specified VRFs.
-    #[must_use]
-    pub fn with_vrfs(mut self, vrfs: Vec<String>) -> Self {
-        self.vrfs = vrfs;
-        self
-    }
-
-    /// Restricts inspection to the specified IP addresses.
-    #[must_use]
-    pub fn with_ips(mut self, ips: Vec<IpAddr>) -> Self {
-        self.ips = ips;
-        self
-    }
-
     /// Executes the `uniqueIpAssignments` query over `dataplane`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
@@ -291,12 +222,9 @@ impl UniqueIpAssignmentsQuestion {
     /// Executes the `uniqueIpAssignments` query directly against `topology`.
     #[must_use]
     pub fn execute_topology(&self, topology: &SynthesizedTopology) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("ip", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("owners", AnswerColumnType::List),
-            AnswerColumn::new("owner_count", AnswerColumnType::Integer),
-        ];
+        let columns = answer_columns! {
+            "ip": Str, "vrf": Str, "owners": List, "owner_count": Int,
+        };
 
         // Aggregate owners per IP across matching VRFs so duplicate assignments
         // are reported cleanly in Batfish `duplicateIps` order.
@@ -324,13 +252,10 @@ impl UniqueIpAssignmentsQuestion {
             let count = i64::try_from(owners.len()).unwrap_or(i64::MAX);
             let owner_vals: Vec<AnswerValue> =
                 owners.into_iter().map(AnswerValue::String).collect();
-            rows.push(
-                AnswerRow::new()
-                    .with_value("ip", ip.to_string())
-                    .with_value("vrf", vrf)
-                    .with_value("owners", AnswerValue::List(owner_vals))
-                    .with_value("owner_count", count),
-            );
+            rows.push(answer_row! {
+                "ip" => ip.to_string(), "vrf" => vrf,
+                "owners" => AnswerValue::List(owner_vals), "owner_count" => count,
+            });
         }
 
         AnswerTable::new("unique_ip_assignments", columns).with_rows(rows)
@@ -353,6 +278,11 @@ pub struct LpmRoutesQuestion {
     pub vrfs: Vec<String>,
 }
 
+impl_question_builders!(LpmRoutesQuestion {
+    set nodes: Vec<String> => with_nodes,
+    set vrfs: Vec<String> => with_vrfs,
+});
+
 impl LpmRoutesQuestion {
     /// Creates a new [`LpmRoutesQuestion`] for target `ip`.
     #[must_use]
@@ -364,35 +294,15 @@ impl LpmRoutesQuestion {
         }
     }
 
-    /// Restricts lookup to the specified node names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Restricts lookup to the specified VRF names.
-    #[must_use]
-    pub fn with_vrfs(mut self, vrfs: Vec<String>) -> Self {
-        self.vrfs = vrfs;
-        self
-    }
-
     /// Executes the longest-prefix-match lookup over `dataplane`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("ip", AnswerColumnType::String),
-            AnswerColumn::new("network", AnswerColumnType::String),
-            AnswerColumn::new("protocol", AnswerColumnType::String),
-            AnswerColumn::new("next_hop_type", AnswerColumnType::String),
-            AnswerColumn::new("next_hop_ip", AnswerColumnType::String),
-            AnswerColumn::new("next_hop_interface", AnswerColumnType::String),
-            AnswerColumn::new("admin_distance", AnswerColumnType::Integer),
-            AnswerColumn::new("metric", AnswerColumnType::Integer),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "vrf": Str, "ip": Str, "network": Str, "protocol": Str,
+            "next_hop_type": Str, "next_hop_ip": Str, "next_hop_interface": Str,
+            "admin_distance": Int, "metric": Int,
+        };
 
         let arena = dataplane.route_arena();
         let mut rows = Vec::new();
@@ -410,19 +320,16 @@ impl LpmRoutesQuestion {
                 };
                 for route in matched_routes {
                     let (nh_type, nh_ip, nh_iface) = next_hop_parts(&route.next_hop);
-                    rows.push(
-                        AnswerRow::new()
-                            .with_value("node", node.as_str())
-                            .with_value("vrf", vrf.as_str())
-                            .with_value("ip", self.ip.to_string())
-                            .with_value("network", prefix.to_string())
-                            .with_value("protocol", route_protocol_name(route.protocol))
-                            .with_value("next_hop_type", nh_type)
-                            .with_value("next_hop_ip", nh_ip)
-                            .with_value("next_hop_interface", nh_iface)
-                            .with_value("admin_distance", i64::from(route.admin_distance))
-                            .with_value("metric", i64::from(route.metric)),
-                    );
+                    rows.push(answer_row! {
+                        "node" => node.as_str(), "vrf" => vrf.as_str(),
+                        "ip" => self.ip.to_string(),
+                        "network" => prefix.to_string(),
+                        "protocol" => route_protocol_name(route.protocol),
+                        "next_hop_type" => nh_type, "next_hop_ip" => nh_ip,
+                        "next_hop_interface" => nh_iface,
+                        "admin_distance" => i64::from(route.admin_distance),
+                        "metric" => i64::from(route.metric),
+                    });
                 }
             }
         }
@@ -460,62 +367,24 @@ impl Default for BgpRibQuestion {
     }
 }
 
+impl_question_builders!(BgpRibQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+    set vrfs: Vec<String> => with_vrfs,
+    const_some prefix: IpPrefix => with_prefix,
+    const_set include_backup: bool => with_include_backup,
+});
+
 impl BgpRibQuestion {
-    /// Creates a new [`BgpRibQuestion`] returning both best and backup BGP routes.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts results to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts results to the specified VRF names.
-    #[must_use]
-    pub fn with_vrfs(mut self, vrfs: Vec<String>) -> Self {
-        self.vrfs = vrfs;
-        self
-    }
-
-    /// Restricts results to a single canonical prefix.
-    #[must_use]
-    pub const fn with_prefix(mut self, prefix: IpPrefix) -> Self {
-        self.prefix = Some(prefix);
-        self
-    }
-
-    /// Controls whether non-best backup BGP routes are included in the output.
-    #[must_use]
-    pub const fn with_include_backup(mut self, include_backup: bool) -> Self {
-        self.include_backup = include_backup;
-        self
-    }
-
     /// Executes the `bgpRib` query over `dataplane`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("network", AnswerColumnType::String),
-            AnswerColumn::new("status", AnswerColumnType::String),
-            AnswerColumn::new("best_path", AnswerColumnType::Boolean),
-            AnswerColumn::new("protocol", AnswerColumnType::String),
-            AnswerColumn::new("next_hop_ip", AnswerColumnType::String),
-            AnswerColumn::new("weight", AnswerColumnType::Integer),
-            AnswerColumn::new("local_preference", AnswerColumnType::Integer),
-            AnswerColumn::new("as_path", AnswerColumnType::List),
-            AnswerColumn::new("origin_type", AnswerColumnType::String),
-            AnswerColumn::new("med", AnswerColumnType::Integer),
-            AnswerColumn::new("communities", AnswerColumnType::List),
-            AnswerColumn::new("tag", AnswerColumnType::Integer),
-            AnswerColumn::new("originator_id", AnswerColumnType::String),
-            AnswerColumn::new("peer_ip", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "vrf": Str, "network": Str, "status": Str, "best_path": Bool,
+            "protocol": Str, "next_hop_ip": Str, "weight": Int,
+            "local_preference": Int, "as_path": List, "origin_type": Str, "med": Int,
+            "communities": List, "tag": Int, "originator_id": Str, "peer_ip": Str,
+        };
 
         let mut rows = Vec::new();
         for (node, vrf_tables) in dataplane.packed_bgp_loc_ribs() {
@@ -736,26 +605,19 @@ fn bgp_route_row(
         .map(AnswerValue::String)
         .collect();
 
-    AnswerRow::new()
-        .with_value("node", node)
-        .with_value("vrf", vrf)
-        .with_value("network", network)
-        .with_value("status", status)
-        .with_value("best_path", best_path)
-        .with_value("protocol", proto)
-        .with_value("next_hop_ip", cached_ip_str(ip_cache, route.next_hop))
-        .with_value("weight", i64::from(route.weight))
-        .with_value("local_preference", i64::from(route.local_preference))
-        .with_value("as_path", AnswerValue::List(as_path_vals))
-        .with_value("origin_type", bgp_origin_name(route.origin))
-        .with_value("med", i64::from(route.med))
-        .with_value("communities", AnswerValue::List(communities))
-        .with_value("tag", route.tag.map(i64::from))
-        .with_value(
-            "originator_id",
-            cached_rid_str(rid_cache, route.origin_router_id),
-        )
-        .with_value("peer_ip", cached_ip_str(ip_cache, route.peer_ip))
+    answer_row! {
+        "node" => node, "vrf" => vrf, "network" => network, "status" => status,
+        "best_path" => best_path, "protocol" => proto,
+        "next_hop_ip" => cached_ip_str(ip_cache, route.next_hop),
+        "weight" => i64::from(route.weight),
+        "local_preference" => i64::from(route.local_preference),
+        "as_path" => AnswerValue::List(as_path_vals),
+        "origin_type" => bgp_origin_name(route.origin), "med" => i64::from(route.med),
+        "communities" => AnswerValue::List(communities),
+        "tag" => route.tag.map(i64::from),
+        "originator_id" => cached_rid_str(rid_cache, route.origin_router_id),
+        "peer_ip" => cached_ip_str(ip_cache, route.peer_ip),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -798,6 +660,12 @@ pub struct TestRoutePoliciesQuestion {
     pub input_route: RoutePolicyContext,
 }
 
+impl_question_builders!(TestRoutePoliciesQuestion {
+    set nodes: Vec<String> => with_nodes,
+    set policies: Vec<String> => with_policies,
+    const_set direction: RoutePolicyDirection => with_direction,
+});
+
 impl TestRoutePoliciesQuestion {
     /// Creates a new [`TestRoutePoliciesQuestion`] with synthetic `input_route`.
     #[must_use]
@@ -810,50 +678,20 @@ impl TestRoutePoliciesQuestion {
         }
     }
 
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Restricts evaluation to the specified route-policy names.
-    #[must_use]
-    pub fn with_policies(mut self, policies: Vec<String>) -> Self {
-        self.policies = policies;
-        self
-    }
-
     /// Sets the evaluation direction (`IN` or `OUT`).
-    #[must_use]
-    pub const fn with_direction(mut self, direction: RoutePolicyDirection) -> Self {
-        self.direction = direction;
-        self
-    }
-
     /// Evaluates matching route policies across `snapshot` and returns an [`AnswerTable`].
     #[must_use]
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("policy_name", AnswerColumnType::String),
-            AnswerColumn::new("direction", AnswerColumnType::String),
-            AnswerColumn::new("input_prefix", AnswerColumnType::String),
-            AnswerColumn::new("action", AnswerColumnType::String),
-            AnswerColumn::new("output_local_preference", AnswerColumnType::Integer),
-            AnswerColumn::new("output_metric", AnswerColumnType::Integer),
-            AnswerColumn::new("output_as_path", AnswerColumnType::List),
-            AnswerColumn::new("output_communities", AnswerColumnType::List),
-            AnswerColumn::new("output_next_hop", AnswerColumnType::String),
-            AnswerColumn::new("output_origin", AnswerColumnType::String),
-            AnswerColumn::new("output_tag", AnswerColumnType::Integer),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "policy_name": Str, "direction": Str, "input_prefix": Str,
+            "action": Str, "output_local_preference": Int, "output_metric": Int,
+            "output_as_path": List, "output_communities": List,
+            "output_next_hop": Str, "output_origin": Str, "output_tag": Int,
+        };
 
         let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
-                continue;
-            }
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             let model = &device.neutral;
             for (policy_name, policy) in &model.policy.route_policies {
                 if !self.policies.is_empty() && !self.policies.iter().any(|p| p == policy_name) {
@@ -877,55 +715,20 @@ impl TestRoutePoliciesQuestion {
                     .collect();
 
                 rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("policy_name", policy_name.as_str())
-                        .with_value("direction", self.direction.as_str())
-                        .with_value("input_prefix", self.input_route.prefix.to_string())
-                        .with_value("action", action)
-                        .with_value(
-                            "output_local_preference",
-                            permitted.then_some(i64::from(ctx.local_preference)),
-                        )
-                        .with_value("output_metric", permitted.then_some(i64::from(ctx.metric)))
-                        .with_value(
-                            "output_as_path",
-                            if permitted {
-                                AnswerValue::List(as_path_vals)
-                            } else {
-                                AnswerValue::Null
-                            },
-                        )
-                        .with_value(
-                            "output_communities",
-                            if permitted {
-                                AnswerValue::List(
-                                    ctx.communities
-                                        .iter()
-                                        .cloned()
-                                        .map(AnswerValue::String)
-                                        .collect(),
-                                )
-                            } else {
-                                AnswerValue::Null
-                            },
-                        )
-                        .with_value(
-                            "output_next_hop",
-                            permitted
-                                .then(|| ctx.next_hop.map(|ip| ip.to_string()))
-                                .flatten(),
-                        )
-                        .with_value(
-                            "output_origin",
-                            permitted
-                                .then(|| ctx.origin.map(|o| bgp_origin_name(o).to_string()))
-                                .flatten(),
-                        )
-                        .with_value(
-                            "output_tag",
-                            permitted.then(|| ctx.tag.map(i64::from)).flatten(),
-                        ),
+                    answer_row! {
+                        "node" => node.as_str(),
+                        "policy_name" => policy_name.as_str(),
+                        "direction" => self.direction.as_str(),
+                        "input_prefix" => self.input_route.prefix.to_string(),
+                        "action" => action,
+                        "output_local_preference" => permitted.then_some(i64::from(ctx.local_preference)),
+                        "output_metric" => permitted.then_some(i64::from(ctx.metric)),
+                        "output_as_path" => if permitted { AnswerValue::List(as_path_vals) } else { AnswerValue::Null },
+                        "output_communities" => if permitted { AnswerValue::List( ctx.communities .iter() .cloned() .map(AnswerValue::String) .collect(), ) } else { AnswerValue::Null },
+                        "output_next_hop" => permitted .then(|| ctx.next_hop.map(|ip| ip.to_string())) .flatten(),
+                        "output_origin" => permitted .then(|| ctx.origin.map(|o| bgp_origin_name(o).to_string())) .flatten(),
+                        "output_tag" => permitted.then(|| ctx.tag.map(i64::from)).flatten(),
+                    },
                 );
             }
         }
@@ -952,66 +755,29 @@ pub struct DifferentialRoutesQuestion {
     pub prefix: Option<IpPrefix>,
 }
 
+impl_question_builders!(DifferentialRoutesQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+    set vrfs: Vec<String> => with_vrfs,
+    set protocols: Vec<RouteProtocol> => with_protocols,
+    const_some prefix: IpPrefix => with_prefix,
+});
+
 impl DifferentialRoutesQuestion {
-    /// Creates a new [`DifferentialRoutesQuestion`] comparing all nodes, VRFs, and protocols.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts comparison to the specified node names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts comparison to the specified VRF names.
-    #[must_use]
-    pub fn with_vrfs(mut self, vrfs: Vec<String>) -> Self {
-        self.vrfs = vrfs;
-        self
-    }
-
-    /// Restricts comparison to the specified route protocols.
-    #[must_use]
-    pub fn with_protocols(mut self, protocols: Vec<RouteProtocol>) -> Self {
-        self.protocols = protocols;
-        self
-    }
-
-    /// Restricts comparison to a single canonical prefix.
-    #[must_use]
-    pub const fn with_prefix(mut self, prefix: IpPrefix) -> Self {
-        self.prefix = Some(prefix);
-        self
-    }
-
-    /// Compares `snapshot_dp` (candidate/current) against `reference_dp` (baseline)
     /// and returns a deterministic [`AnswerTable`] containing only added, removed,
     /// or changed routes.
     #[must_use]
     pub fn execute(&self, snapshot_dp: &Dataplane, reference_dp: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("network", AnswerColumnType::String),
-            AnswerColumn::new("entry_presence", AnswerColumnType::String),
-            AnswerColumn::new("snapshot_protocol", AnswerColumnType::String),
-            AnswerColumn::new("reference_protocol", AnswerColumnType::String),
-            AnswerColumn::new("snapshot_next_hop_type", AnswerColumnType::String),
-            AnswerColumn::new("snapshot_next_hop_ip", AnswerColumnType::String),
-            AnswerColumn::new("snapshot_next_hop_interface", AnswerColumnType::String),
-            AnswerColumn::new("reference_next_hop_type", AnswerColumnType::String),
-            AnswerColumn::new("reference_next_hop_ip", AnswerColumnType::String),
-            AnswerColumn::new("reference_next_hop_interface", AnswerColumnType::String),
-            AnswerColumn::new("snapshot_metric", AnswerColumnType::Integer),
-            AnswerColumn::new("reference_metric", AnswerColumnType::Integer),
-            AnswerColumn::new("snapshot_admin_distance", AnswerColumnType::Integer),
-            AnswerColumn::new("reference_admin_distance", AnswerColumnType::Integer),
-            AnswerColumn::new("snapshot_tag", AnswerColumnType::Integer),
-            AnswerColumn::new("reference_tag", AnswerColumnType::Integer),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "vrf": Str, "network": Str, "entry_presence": Str,
+            "snapshot_protocol": Str, "reference_protocol": Str,
+            "snapshot_next_hop_type": Str, "snapshot_next_hop_ip": Str,
+            "snapshot_next_hop_interface": Str, "reference_next_hop_type": Str,
+            "reference_next_hop_ip": Str, "reference_next_hop_interface": Str,
+            "snapshot_metric": Int, "reference_metric": Int,
+            "snapshot_admin_distance": Int, "reference_admin_distance": Int,
+            "snapshot_tag": Int, "reference_tag": Int,
+        };
 
         let snap_arena = snapshot_dp.route_arena().as_ref();
         let ref_arena = reference_dp.route_arena().as_ref();
@@ -1541,40 +1307,22 @@ fn diff_route_row(
         (Some(t), ip, iface)
     });
 
-    AnswerRow::new()
-        .with_value("node", node)
-        .with_value("vrf", vrf)
-        .with_value("network", prefix.to_string())
-        .with_value("entry_presence", presence)
-        .with_value(
-            "snapshot_protocol",
-            snap.map(|r| route_protocol_name(r.protocol)),
-        )
-        .with_value(
-            "reference_protocol",
-            reference.map(|r| route_protocol_name(r.protocol)),
-        )
-        .with_value("snapshot_next_hop_type", s_nh_type)
-        .with_value("snapshot_next_hop_ip", s_nh_ip)
-        .with_value("snapshot_next_hop_interface", s_nh_iface)
-        .with_value("reference_next_hop_type", r_nh_type)
-        .with_value("reference_next_hop_ip", r_nh_ip)
-        .with_value("reference_next_hop_interface", r_nh_iface)
-        .with_value("snapshot_metric", snap.map(|r| i64::from(r.metric)))
-        .with_value("reference_metric", reference.map(|r| i64::from(r.metric)))
-        .with_value(
-            "snapshot_admin_distance",
-            snap.map(|r| i64::from(r.admin_distance)),
-        )
-        .with_value(
-            "reference_admin_distance",
-            reference.map(|r| i64::from(r.admin_distance)),
-        )
-        .with_value("snapshot_tag", snap.and_then(|r| r.tag).map(i64::from))
-        .with_value(
-            "reference_tag",
-            reference.and_then(|r| r.tag).map(i64::from),
-        )
+    answer_row! {
+        "node" => node, "vrf" => vrf, "network" => prefix.to_string(),
+        "entry_presence" => presence,
+        "snapshot_protocol" => snap.map(|r| route_protocol_name(r.protocol)),
+        "reference_protocol" => reference.map(|r| route_protocol_name(r.protocol)),
+        "snapshot_next_hop_type" => s_nh_type, "snapshot_next_hop_ip" => s_nh_ip,
+        "snapshot_next_hop_interface" => s_nh_iface,
+        "reference_next_hop_type" => r_nh_type, "reference_next_hop_ip" => r_nh_ip,
+        "reference_next_hop_interface" => r_nh_iface,
+        "snapshot_metric" => snap.map(|r| i64::from(r.metric)),
+        "reference_metric" => reference.map(|r| i64::from(r.metric)),
+        "snapshot_admin_distance" => snap.map(|r| i64::from(r.admin_distance)),
+        "reference_admin_distance" => reference.map(|r| i64::from(r.admin_distance)),
+        "snapshot_tag" => snap.and_then(|r| r.tag).map(i64::from),
+        "reference_tag" => reference.and_then(|r| r.tag).map(i64::from),
+    }
 }
 
 #[cfg(test)]

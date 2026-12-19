@@ -10,7 +10,7 @@
 use hier_config_dataplane::Dataplane;
 use hier_config_topology::{NetworkSnapshot, StpPortRole, StpTopology};
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
 use crate::assertions::AssertionResult;
 
 /// Batfish-analogous STP topology question reporting per-VLAN root bridge
@@ -23,27 +23,13 @@ pub struct StpTopologyQuestion {
     pub nodes: Vec<String>,
 }
 
+impl_question_builders!(StpTopologyQuestion {
+    new_default,
+    set vlans: Vec<u16> => with_vlans,
+    set nodes: Vec<String> => with_nodes,
+});
+
 impl StpTopologyQuestion {
-    /// Creates a new [`StpTopologyQuestion`] covering all VLANs and switches.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned rows to the specified VLAN IDs.
-    #[must_use]
-    pub fn with_vlans(mut self, vlans: Vec<u16>) -> Self {
-        self.vlans = vlans;
-        self
-    }
-
-    /// Restricts returned rows to the specified switch node names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Executes the STP topology query directly against `snapshot`.
     #[must_use]
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
@@ -58,20 +44,12 @@ impl StpTopologyQuestion {
     }
 
     fn build_table(&self, stp: &StpTopology) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("vlan", AnswerColumnType::Integer),
-            AnswerColumn::new("root_bridge", AnswerColumnType::String),
-            AnswerColumn::new("root_bridge_priority", AnswerColumnType::Integer),
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("interface", AnswerColumnType::String),
-            AnswerColumn::new("role", AnswerColumnType::String),
-            AnswerColumn::new("forwarding", AnswerColumnType::Boolean),
-            AnswerColumn::new("path_cost", AnswerColumnType::Integer),
-            AnswerColumn::new("port_cost", AnswerColumnType::Integer),
-            AnswerColumn::new("port_priority", AnswerColumnType::Integer),
-            AnswerColumn::new("peer_node", AnswerColumnType::String),
-            AnswerColumn::new("peer_interface", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "vlan": Int, "root_bridge": Str, "root_bridge_priority": Int, "node": Str,
+            "interface": Str, "role": Str, "forwarding": Bool, "path_cost": Int,
+            "port_cost": Int, "port_priority": Int, "peer_node": Str,
+            "peer_interface": Str,
+        };
 
         let mut rows = Vec::new();
         for (&vlan_id, vlan_topo) in stp.vlans() {
@@ -82,24 +60,20 @@ impl StpTopologyQuestion {
                 if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == &port.node) {
                     continue;
                 }
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("vlan", i64::from(vlan_id))
-                        .with_value("root_bridge", vlan_topo.root_bridge.as_str())
-                        .with_value(
-                            "root_bridge_priority",
-                            i64::from(vlan_topo.root_bridge_priority),
-                        )
-                        .with_value("node", port.node.as_str())
-                        .with_value("interface", port.interface.as_str())
-                        .with_value("role", port.role.as_str())
-                        .with_value("forwarding", port.role.is_forwarding())
-                        .with_value("path_cost", i64::from(port.path_cost))
-                        .with_value("port_cost", i64::from(port.port_cost))
-                        .with_value("port_priority", i64::from(port.port_priority))
-                        .with_value("peer_node", port.peer_node.clone())
-                        .with_value("peer_interface", port.peer_interface.clone()),
-                );
+                rows.push(answer_row! {
+                    "vlan" => i64::from(vlan_id),
+                    "root_bridge" => vlan_topo.root_bridge.as_str(),
+                    "root_bridge_priority" => i64::from(vlan_topo.root_bridge_priority),
+                    "node" => port.node.as_str(),
+                    "interface" => port.interface.as_str(),
+                    "role" => port.role.as_str(),
+                    "forwarding" => port.role.is_forwarding(),
+                    "path_cost" => i64::from(port.path_cost),
+                    "port_cost" => i64::from(port.port_cost),
+                    "port_priority" => i64::from(port.port_priority),
+                    "peer_node" => port.peer_node.clone(),
+                    "peer_interface" => port.peer_interface.clone(),
+                });
             }
         }
 

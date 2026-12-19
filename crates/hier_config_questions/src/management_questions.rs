@@ -11,7 +11,7 @@
 use hier_config_ir::{ManagementApiKind, SnmpV3SecurityLevel};
 use hier_config_topology::NetworkSnapshot;
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable};
+use crate::answer::AnswerTable;
 
 /// Evaluates Ring 1b management-plane security & operational posture across all devices.
 #[derive(Debug, Clone, Default)]
@@ -38,14 +38,10 @@ impl ManagementPostureQuestion {
     pub fn evaluate(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
         let mut table = AnswerTable::new(
             "managementPosture",
-            vec![
-                AnswerColumn::new("node", AnswerColumnType::String),
-                AnswerColumn::new("domain", AnswerColumnType::String),
-                AnswerColumn::new("check", AnswerColumnType::String),
-                AnswerColumn::new("status", AnswerColumnType::String),
-                AnswerColumn::new("severity", AnswerColumnType::String),
-                AnswerColumn::new("detail", AnswerColumnType::String),
-            ],
+            answer_columns! {
+                "node": Str, "domain": Str, "check": Str, "status": Str,
+                "severity": Str, "detail": Str,
+            },
         );
 
         let mut push_row = |node: &str,
@@ -58,21 +54,13 @@ impl ManagementPostureQuestion {
                 return;
             }
             let status = if passed { "pass" } else { "fail" };
-            table.push_row(
-                AnswerRow::new()
-                    .with_value("node", node)
-                    .with_value("domain", domain)
-                    .with_value("check", check)
-                    .with_value("status", status)
-                    .with_value("severity", severity)
-                    .with_value("detail", detail),
-            );
+            table.push_row(answer_row! {
+                "node" => node, "domain" => domain, "check" => check,
+                "status" => status, "severity" => severity, "detail" => detail,
+            });
         };
 
-        for (node, dev) in snapshot.devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
-                continue;
-            }
+        for (node, dev) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             let mgmt = dev.neutral.effective_management();
 
             let weak_ssh_ver = mgmt
@@ -271,37 +259,26 @@ impl TelemetryAndFlowQuestion {
     pub fn evaluate(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
         let mut table = AnswerTable::new(
             "telemetryAndFlow",
-            vec![
-                AnswerColumn::new("node", AnswerColumnType::String),
-                AnswerColumn::new("kind", AnswerColumnType::String),
-                AnswerColumn::new("name", AnswerColumnType::String),
-                AnswerColumn::new("protocol", AnswerColumnType::String),
-                AnswerColumn::new("endpoint", AnswerColumnType::String),
-                AnswerColumn::new("vrf", AnswerColumnType::String),
-                AnswerColumn::new("enabled", AnswerColumnType::Boolean),
-            ],
+            answer_columns! {
+                "node": Str, "kind": Str, "name": Str, "protocol": Str,
+                "endpoint": Str, "vrf": Str, "enabled": Bool,
+            },
         );
 
-        for (node, dev) in snapshot.devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
-                continue;
-            }
+        for (node, dev) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             let mgmt = dev.neutral.effective_management();
 
             for api in &mgmt.access.apis {
                 let endpoint = api
                     .port
                     .map_or_else(|| "default".to_string(), |p| format!("port:{p}"));
-                table.push_row(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("kind", "api")
-                        .with_value("name", api.kind.as_str())
-                        .with_value("protocol", api.kind.as_str())
-                        .with_value("endpoint", endpoint)
-                        .with_value("vrf", api.vrf.as_deref().unwrap_or("default"))
-                        .with_value("enabled", api.enabled),
-                );
+                table.push_row(answer_row! {
+                    "node" => node.as_str(), "kind" => "api",
+                    "name" => api.kind.as_str(), "protocol" => api.kind.as_str(),
+                    "endpoint" => endpoint,
+                    "vrf" => api.vrf.as_deref().unwrap_or("default"),
+                    "enabled" => api.enabled,
+                });
             }
 
             for exp in &mgmt.observability.flow_exporters {
@@ -309,43 +286,35 @@ impl TelemetryAndFlowQuestion {
                     Some(p) => format!("{}:{p}", exp.destination),
                     None => exp.destination.clone(),
                 };
-                table.push_row(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("kind", "flow_exporter")
-                        .with_value("name", exp.name.as_str())
-                        .with_value("protocol", exp.protocol.as_str())
-                        .with_value("endpoint", endpoint)
-                        .with_value("vrf", exp.vrf.as_deref().unwrap_or("default"))
-                        .with_value("enabled", true),
-                );
+                table.push_row(answer_row! {
+                    "node" => node.as_str(), "kind" => "flow_exporter",
+                    "name" => exp.name.as_str(),
+                    "protocol" => exp.protocol.as_str(), "endpoint" => endpoint,
+                    "vrf" => exp.vrf.as_deref().unwrap_or("default"),
+                    "enabled" => true,
+                });
             }
 
             for sub in &mgmt.observability.telemetry_subscriptions {
-                table.push_row(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("kind", "telemetry_subscription")
-                        .with_value("name", sub.name.as_str())
-                        .with_value("protocol", sub.encoding.as_deref().unwrap_or("gnmi"))
-                        .with_value("endpoint", sub.destination.as_deref().unwrap_or("dial-in"))
-                        .with_value("vrf", sub.vrf.as_deref().unwrap_or("default"))
-                        .with_value("enabled", true),
-                );
+                table.push_row(answer_row! {
+                    "node" => node.as_str(), "kind" => "telemetry_subscription",
+                    "name" => sub.name.as_str(),
+                    "protocol" => sub.encoding.as_deref().unwrap_or("gnmi"),
+                    "endpoint" => sub.destination.as_deref().unwrap_or("dial-in"),
+                    "vrf" => sub.vrf.as_deref().unwrap_or("default"),
+                    "enabled" => true,
+                });
             }
 
             if let Some(ext) = dev.vendor_ext.as_deref() {
                 for agent in ext.telemetry_agent_postures() {
-                    table.push_row(
-                        AnswerRow::new()
-                            .with_value("node", node.as_str())
-                            .with_value("kind", "telemetry_agent")
-                            .with_value("name", agent.agent_name)
-                            .with_value("protocol", ext.platform_name())
-                            .with_value("endpoint", agent.endpoints.join(", "))
-                            .with_value("vrf", "default")
-                            .with_value("enabled", agent.enabled),
-                    );
+                    table.push_row(answer_row! {
+                        "node" => node.as_str(), "kind" => "telemetry_agent",
+                        "name" => agent.agent_name,
+                        "protocol" => ext.platform_name(),
+                        "endpoint" => agent.endpoints.join(", "),
+                        "vrf" => "default", "enabled" => agent.enabled,
+                    });
                 }
             }
         }
@@ -374,31 +343,21 @@ impl VendorExtensionsQuestion {
     pub fn evaluate(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
         let mut table = AnswerTable::new(
             "vendorExtensions",
-            vec![
-                AnswerColumn::new("node", AnswerColumnType::String),
-                AnswerColumn::new("platform", AnswerColumnType::String),
-                AnswerColumn::new("category", AnswerColumnType::String),
-                AnswerColumn::new("key", AnswerColumnType::String),
-                AnswerColumn::new("value", AnswerColumnType::String),
-                AnswerColumn::new("portability", AnswerColumnType::String),
-            ],
+            answer_columns! {
+                "node": Str, "platform": Str, "category": Str, "key": Str,
+                "value": Str, "portability": Str,
+            },
         );
 
-        for (node, dev) in snapshot.devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
-                continue;
-            }
+        for (node, dev) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             if let Some(ext) = dev.vendor_ext.as_deref() {
                 for row in ext.flatten_entries() {
-                    table.push_row(
-                        AnswerRow::new()
-                            .with_value("node", node.as_str())
-                            .with_value("platform", row.platform)
-                            .with_value("category", row.category)
-                            .with_value("key", row.key)
-                            .with_value("value", row.value)
-                            .with_value("portability", row.portability.as_str()),
-                    );
+                    table.push_row(answer_row! {
+                        "node" => node.as_str(), "platform" => row.platform,
+                        "category" => row.category, "key" => row.key,
+                        "value" => row.value,
+                        "portability" => row.portability.as_str(),
+                    });
                 }
             }
         }

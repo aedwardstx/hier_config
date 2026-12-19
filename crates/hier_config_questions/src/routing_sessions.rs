@@ -20,7 +20,7 @@ use hier_config_ir::{
 use hier_config_topology::NodeInterface;
 use serde::{Deserialize, Serialize};
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
 
 /// Canonical compatibility status for a configured BGP peer session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -85,35 +85,20 @@ pub struct BgpSessionCompatibilityQuestion {
     pub nodes: Vec<String>,
 }
 
+impl_question_builders!(BgpSessionCompatibilityQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+});
+
 impl BgpSessionCompatibilityQuestion {
-    /// Creates a new [`BgpSessionCompatibilityQuestion`] covering all devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Evaluates BGP session compatibility across `dataplane` and returns a sorted [`AnswerTable`].
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("local_as", AnswerColumnType::Integer),
-            AnswerColumn::new("local_ip", AnswerColumnType::String),
-            AnswerColumn::new("remote_node", AnswerColumnType::String),
-            AnswerColumn::new("remote_as", AnswerColumnType::Integer),
-            AnswerColumn::new("remote_ip", AnswerColumnType::String),
-            AnswerColumn::new("session_type", AnswerColumnType::String),
-            AnswerColumn::new("status", AnswerColumnType::String),
-            AnswerColumn::new("reason", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "vrf": Str, "local_as": Int, "local_ip": Str,
+            "remote_node": Str, "remote_as": Int, "remote_ip": Str,
+            "session_type": Str, "status": Str, "reason": Str,
+        };
 
         let snapshot = dataplane.snapshot();
         let route_arena = dataplane.route_arena();
@@ -121,10 +106,7 @@ impl BgpSessionCompatibilityQuestion {
         let direct_l3 = build_direct_l3_set(dataplane);
         let mut rows = Vec::new();
 
-        for (device_name, device) in snapshot.devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == device_name) {
-                continue;
-            }
+        for (device_name, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for bgp in &device.neutral.routing.bgp_processes {
                 let local_rib = dataplane.packed_vrf_rib(device_name, &bgp.vrf);
                 for nbr in bgp.neighbors.values() {
@@ -432,17 +414,13 @@ fn make_bgp_row(
     status: BgpSessionStatus,
     reason: &str,
 ) -> AnswerRow {
-    AnswerRow::new()
-        .with_value("node", node)
-        .with_value("vrf", vrf)
-        .with_value("local_as", u64::from(local_as))
-        .with_value("local_ip", local_ip.map(|ip| ip.to_string()))
-        .with_value("remote_node", remote_node)
-        .with_value("remote_as", remote_as.map(u64::from))
-        .with_value("remote_ip", remote_ip.to_string())
-        .with_value("session_type", session_type)
-        .with_value("status", status.as_str())
-        .with_value("reason", reason)
+    answer_row! {
+        "node" => node, "vrf" => vrf, "local_as" => u64::from(local_as),
+        "local_ip" => local_ip.map(|ip| ip.to_string()), "remote_node" => remote_node,
+        "remote_as" => remote_as.map(u64::from), "remote_ip" => remote_ip.to_string(),
+        "session_type" => session_type, "status" => status.as_str(),
+        "reason" => reason,
+    }
 }
 
 /// Batfish-analogous `ospfSessionCompatibility` question.
@@ -452,46 +430,27 @@ pub struct OspfSessionCompatibilityQuestion {
     pub nodes: Vec<String>,
 }
 
+impl_question_builders!(OspfSessionCompatibilityQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+});
+
 impl OspfSessionCompatibilityQuestion {
-    /// Creates a new [`OspfSessionCompatibilityQuestion`] covering all devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Evaluates OSPF interface adjacencies across `dataplane` and returns a sorted [`AnswerTable`].
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("interface", AnswerColumnType::String),
-            AnswerColumn::new("ip", AnswerColumnType::String),
-            AnswerColumn::new("area", AnswerColumnType::Integer),
-            AnswerColumn::new("remote_node", AnswerColumnType::String),
-            AnswerColumn::new("remote_interface", AnswerColumnType::String),
-            AnswerColumn::new("remote_ip", AnswerColumnType::String),
-            AnswerColumn::new("remote_area", AnswerColumnType::Integer),
-            AnswerColumn::new("status", AnswerColumnType::String),
-            AnswerColumn::new("reason", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "vrf": Str, "interface": Str, "ip": Str, "area": Int,
+            "remote_node": Str, "remote_interface": Str, "remote_ip": Str,
+            "remote_area": Int, "status": Str, "reason": Str,
+        };
 
         let snapshot = dataplane.snapshot();
         let topology = dataplane.topology();
         let mut rows = Vec::new();
 
-        for (device_name, device) in snapshot.devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == device_name) {
-                continue;
-            }
+        for (device_name, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for ospf in &device.neutral.routing.ospf_processes {
                 for iface in device.neutral.interfaces.values() {
                     if !iface.enabled || iface.bundle_id().is_some() {
@@ -537,20 +496,17 @@ impl OspfSessionCompatibilityQuestion {
                                 "no Layer 3 adjacency on interface",
                             )
                         };
-                        rows.push(
-                            AnswerRow::new()
-                                .with_value("node", device_name.as_str())
-                                .with_value("vrf", ospf.vrf.as_str())
-                                .with_value("interface", iface.name.as_str())
-                                .with_value("ip", local_ip)
-                                .with_value("area", u64::from(local_area))
-                                .with_value("remote_node", AnswerValue::Null)
-                                .with_value("remote_interface", AnswerValue::Null)
-                                .with_value("remote_ip", AnswerValue::Null)
-                                .with_value("remote_area", AnswerValue::Null)
-                                .with_value("status", status.as_str())
-                                .with_value("reason", reason),
-                        );
+                        rows.push(answer_row! {
+                            "node" => device_name.as_str(),
+                            "vrf" => ospf.vrf.as_str(),
+                            "interface" => iface.name.as_str(), "ip" => local_ip,
+                            "area" => u64::from(local_area),
+                            "remote_node" => AnswerValue::Null,
+                            "remote_interface" => AnswerValue::Null,
+                            "remote_ip" => AnswerValue::Null,
+                            "remote_area" => AnswerValue::Null,
+                            "status" => status.as_str(), "reason" => reason,
+                        });
                         continue;
                     }
 
@@ -591,20 +547,18 @@ impl OspfSessionCompatibilityQuestion {
                             }
                         };
 
-                        rows.push(
-                            AnswerRow::new()
-                                .with_value("node", device_name.as_str())
-                                .with_value("vrf", ospf.vrf.as_str())
-                                .with_value("interface", iface.name.as_str())
-                                .with_value("ip", edge.ip1.to_string())
-                                .with_value("area", u64::from(local_area))
-                                .with_value("remote_node", edge.node2.node.as_str())
-                                .with_value("remote_interface", edge.node2.interface.as_str())
-                                .with_value("remote_ip", edge.ip2.to_string())
-                                .with_value("remote_area", remote_area_val)
-                                .with_value("status", status.as_str())
-                                .with_value("reason", reason),
-                        );
+                        rows.push(answer_row! {
+                            "node" => device_name.as_str(),
+                            "vrf" => ospf.vrf.as_str(),
+                            "interface" => iface.name.as_str(),
+                            "ip" => edge.ip1.to_string(),
+                            "area" => u64::from(local_area),
+                            "remote_node" => edge.node2.node.as_str(),
+                            "remote_interface" => edge.node2.interface.as_str(),
+                            "remote_ip" => edge.ip2.to_string(),
+                            "remote_area" => remote_area_val,
+                            "status" => status.as_str(), "reason" => reason,
+                        });
                     }
                 }
             }
@@ -829,20 +783,18 @@ fn check_l1_subnet_mask_mismatch(
                 if p1.prefix_len() != p2.prefix_len()
                     && (p1.canonical().contains(p2.addr()) || p2.canonical().contains(p1.addr()))
                 {
-                    return Some(
-                        AnswerRow::new()
-                            .with_value("node", device_name)
-                            .with_value("vrf", vrf)
-                            .with_value("interface", local_iface.name.as_str())
-                            .with_value("ip", p1.addr().to_string())
-                            .with_value("area", u64::from(local_area))
-                            .with_value("remote_node", remote_ep.node.as_str())
-                            .with_value("remote_interface", remote_ep.interface.as_str())
-                            .with_value("remote_ip", p2.addr().to_string())
-                            .with_value("remote_area", u64::from(remote_info.area))
-                            .with_value("status", OspfSessionStatus::Incompatible.as_str())
-                            .with_value("reason", "OSPF subnet mask mismatch"),
-                    );
+                    return Some(answer_row! {
+                        "node" => device_name, "vrf" => vrf,
+                        "interface" => local_iface.name.as_str(),
+                        "ip" => p1.addr().to_string(),
+                        "area" => u64::from(local_area),
+                        "remote_node" => remote_ep.node.as_str(),
+                        "remote_interface" => remote_ep.interface.as_str(),
+                        "remote_ip" => p2.addr().to_string(),
+                        "remote_area" => u64::from(remote_info.area),
+                        "status" => OspfSessionStatus::Incompatible.as_str(),
+                        "reason" => "OSPF subnet mask mismatch",
+                    });
                 }
             }
         }

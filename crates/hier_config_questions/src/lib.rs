@@ -4,6 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+#[macro_use]
+mod dsl;
+
 pub mod analysis_questions;
 pub mod answer;
 pub mod assertions;
