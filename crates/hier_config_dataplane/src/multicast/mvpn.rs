@@ -21,12 +21,11 @@ use hier_config_topology::NetworkSnapshot;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    acl_eval_sg, bsr_slice, collect_ip_to_node, find_iface_for_ip_in_vrf, fnv1a_ips,
-    iface_owns_subnet, ip_in_prefix, parse_svi_vlan_id, prefix_len,
+    acl_eval_sg, bsr_slice, collect_ip_to_node, fnv1a_ips, iface_owns_subnet, ip_in_prefix,
+    parse_svi_vlan_id,
 };
 use crate::multicast::mfib::{IncomingSource, MfibEntry, MulticastPhase, OutgoingTarget};
 use crate::multicast::rp_msdp::resolve_rp_for_group;
-use crate::rib::VrfRib;
 use crate::route_arena::{PackedVrfRib, RouteArena};
 
 /// RFC 6514 BGP `SAFI 5` (`MCAST-VPN`) NLRI Route Type (`1..=7`).
@@ -296,30 +295,6 @@ fn select_umh(
             candidates.get(idx).map(|(n, ip, _)| (n.clone(), *ip))
         }
     }
-}
-
-fn pe_originates_vrf_subnet(
-    snapshot: &NetworkSnapshot,
-    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
-    route_arena: &RouteArena,
-    pe: &str,
-    vrf: &str,
-    target_ip: IpAddr,
-) -> Option<(u8, u32)> {
-    let dev_cfg = snapshot.devices().get(pe)?;
-    if find_iface_for_ip_in_vrf(dev_cfg, vrf, target_ip).is_some() {
-        return Some((0, 0));
-    }
-    let rib: VrfRib = packed_ribs.get(pe)?.get(vrf)?.to_vrf_rib(route_arena);
-    let best = rib
-        .routes()
-        .iter()
-        .filter(|(pfx, routes)| {
-            ip_in_prefix(target_ip, **pfx) && routes.iter().any(|r| r.admin_distance < 200)
-        })
-        .max_by_key(|(pfx, _)| prefix_len(**pfx))?;
-    let r = best.1.first()?;
-    Some((r.admin_distance, r.metric))
 }
 
 /// Checks whether `SAFI 5` (`mvpn_bgp`) Route-Reflector `retain route-target all`
@@ -613,13 +588,14 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
                     .active_sources
                     .iter()
                     .any(|s| s.group == join.group && join.source.is_none_or(|js| js == s.source));
-                let vrf_rib_rank = pe_originates_vrf_subnet(
+                let vrf_rib_rank = super::best_unicast_ad_metric_to_ip(
                     snapshot,
                     packed_ribs,
                     route_arena,
                     &cand.pe,
                     &cand.vrf,
                     target_ip,
+                    Some(200),
                 );
                 if has_source || vrf_rib_rank.is_some() || !cand.active_sources.is_empty() {
                     candidates.push((cand, vrf_rib_rank.unwrap_or((20, 0))));

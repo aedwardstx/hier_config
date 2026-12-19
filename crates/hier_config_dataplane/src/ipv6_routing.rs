@@ -18,7 +18,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use hier_config_ir::{
     BgpIpv6Neighbor, BgpNeighbor, BgpOrigin, BgpProcess, DEFAULT_VRF, IpPrefix, NeutralConfig,
     Ospfv3AddressFamily, Ospfv3InterfaceConfig, Ospfv3Process, RoutePolicyContext,
-    RouteSourceProtocol, evaluate_route_policy_full,
+    RouteSourceProtocol,
 };
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use rustc_hash::FxHashSet;
@@ -1229,15 +1229,7 @@ fn eval_bgp_v6_policy(
     let Some(policy) = model.policy.route_policies.get(name) else {
         return true;
     };
-    evaluate_route_policy_full(
-        policy,
-        ctx,
-        &model.policy.prefix_lists,
-        &model.policy.community_lists,
-        &model.policy.as_path_lists,
-        model.ipv4_acls_or_empty(),
-        &model.policy.route_policies,
-    )
+    crate::control_plane::eval_model_policy(model, policy, ctx)
 }
 
 fn apply_v6_nh_override(

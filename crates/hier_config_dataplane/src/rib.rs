@@ -13,7 +13,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use hier_config_ir::{
     DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, NeutralConfig, RoutePolicy, RoutePolicyContext,
     RouteSourceProtocol, StaticRoute, StaticRouteNextHop, SwitchportMode, TrackKind, TrackObject,
-    evaluate_route_policy_full,
 };
 use hier_config_topology::HostEndpoint;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -738,15 +737,7 @@ fn can_resolve_with_policy(
         ctx.tag = r.tag;
         ctx.source_protocol = source_protocol;
         ctx.is_external_route = is_external_route;
-        evaluate_route_policy_full(
-            pol,
-            &mut ctx,
-            &config.policy.prefix_lists,
-            &config.policy.community_lists,
-            &config.policy.as_path_lists,
-            config.ipv4_acls_or_empty(),
-            &config.policy.route_policies,
-        )
+        crate::control_plane::eval_model_policy(config, pol, &mut ctx)
     })
 }
 

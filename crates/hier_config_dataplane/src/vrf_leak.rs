@@ -72,9 +72,9 @@ pub(crate) fn compute_device_vrf_leaks(
     provenance.into_iter().collect()
 }
 
-fn compute_vrf_rib_conditions(
+pub(crate) fn compute_satisfied_conditions_with(
     config: &NeutralConfig,
-    device_ribs: &BTreeMap<String, VrfRib>,
+    mut has_prefix: impl FnMut(&str, hier_config_ir::IpPrefix) -> bool,
 ) -> Arc<BTreeSet<String>> {
     if config.policy.route_conditions.is_empty() {
         return hier_config_ir::empty_satisfied_conditions();
@@ -86,10 +86,7 @@ fn compute_vrf_rib_conditions(
         } else {
             cond.vrf.as_str()
         };
-        if device_ribs.get(eff_vrf).is_some_and(|rib| {
-            rib.routes_for_prefix(canonical_prefix(cond.prefix))
-                .is_some_and(|s| !s.is_empty())
-        }) {
+        if has_prefix(eff_vrf, canonical_prefix(cond.prefix)) {
             satisfied.insert(name.clone());
         }
     }
@@ -98,6 +95,17 @@ fn compute_vrf_rib_conditions(
     } else {
         Arc::new(satisfied)
     }
+}
+
+fn compute_vrf_rib_conditions(
+    config: &NeutralConfig,
+    device_ribs: &BTreeMap<String, VrfRib>,
+) -> Arc<BTreeSet<String>> {
+    compute_satisfied_conditions_with(config, |eff_vrf, canon| {
+        device_ribs
+            .get(eff_vrf)
+            .is_some_and(|rib| rib.routes_for_prefix(canon).is_some_and(|s| !s.is_empty()))
+    })
 }
 
 fn effective_vrf_rts(

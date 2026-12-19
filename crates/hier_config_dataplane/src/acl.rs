@@ -1309,29 +1309,45 @@ fn ipv4_line_matches_with_config(
     )
 }
 
+fn visit_object_group<'a, G: 'a>(
+    name: &'a str,
+    visited: &mut FxHashSet<&'a str>,
+    lookup: &impl Fn(&'a str) -> Option<&'a G>,
+    nested_of: &impl Fn(&'a G) -> &'a [String],
+    visit: &mut impl FnMut(&'a G) -> bool,
+) -> bool {
+    if !visited.insert(name) {
+        return false;
+    }
+    let Some(group) = lookup(name) else {
+        return false;
+    };
+    if visit(group) {
+        return true;
+    }
+    nested_of(group)
+        .iter()
+        .any(|nested| visit_object_group(nested, visited, lookup, nested_of, visit))
+}
+
 fn network_og_contains<'a>(
     config: &'a NeutralConfig,
     name: &'a str,
     ip: Ipv4Addr,
     visited: &mut FxHashSet<&'a str>,
 ) -> bool {
-    if !visited.insert(name) {
-        return false;
-    }
-    let Some(group) = config
-        .security
-        .as_deref()
-        .and_then(|s| s.network_object_groups.get(name))
-    else {
-        return false;
-    };
-    if group.prefixes.iter().any(|p| p.contains(ip)) {
-        return true;
-    }
-    group
-        .nested_groups
-        .iter()
-        .any(|nested| network_og_contains(config, nested, ip, visited))
+    visit_object_group(
+        name,
+        visited,
+        &|n| {
+            config
+                .security
+                .as_deref()
+                .and_then(|s| s.network_object_groups.get(n))
+        },
+        &|g| &g.nested_groups,
+        &mut |g| g.prefixes.iter().any(|p| p.contains(ip)),
+    )
 }
 
 fn service_og_matches<'a>(
@@ -1340,33 +1356,30 @@ fn service_og_matches<'a>(
     flow: Flow,
     visited: &mut FxHashSet<&'a str>,
 ) -> bool {
-    if !visited.insert(name) {
-        return false;
-    }
-    let Some(group) = config
-        .security
-        .as_deref()
-        .and_then(|s| s.service_object_groups.get(name))
-    else {
-        return false;
-    };
-    if group.entries.iter().any(|entry| {
-        common_l4_matches(
-            entry.protocol,
-            &entry.src_ports,
-            &entry.dst_ports,
-            None,
-            entry.icmp_type,
-            entry.icmp_code,
-            flow,
-        )
-    }) {
-        return true;
-    }
-    group
-        .nested_groups
-        .iter()
-        .any(|nested| service_og_matches(config, nested, flow, visited))
+    visit_object_group(
+        name,
+        visited,
+        &|n| {
+            config
+                .security
+                .as_deref()
+                .and_then(|s| s.service_object_groups.get(n))
+        },
+        &|g| &g.nested_groups,
+        &mut |g| {
+            g.entries.iter().any(|entry| {
+                common_l4_matches(
+                    entry.protocol,
+                    &entry.src_ports,
+                    &entry.dst_ports,
+                    None,
+                    entry.icmp_type,
+                    entry.icmp_code,
+                    flow,
+                )
+            })
+        },
+    )
 }
 
 fn encode_ipv4_line_with_config<'a>(
@@ -1508,19 +1521,21 @@ pub(crate) fn collect_network_og_prefixes<'a>(
     visited: &mut FxHashSet<&'a str>,
     out: &mut Vec<IrIpv4Prefix>,
 ) {
-    if !visited.insert(name) {
-        return;
-    }
-    if let Some(group) = config
-        .security
-        .as_deref()
-        .and_then(|s| s.network_object_groups.get(name))
-    {
-        out.extend_from_slice(&group.prefixes);
-        for nested in &group.nested_groups {
-            collect_network_og_prefixes(config, nested, visited, out);
-        }
-    }
+    visit_object_group(
+        name,
+        visited,
+        &|n| {
+            config
+                .security
+                .as_deref()
+                .and_then(|s| s.network_object_groups.get(n))
+        },
+        &|g| &g.nested_groups,
+        &mut |g| {
+            out.extend_from_slice(&g.prefixes);
+            false
+        },
+    );
 }
 
 pub(crate) fn collect_service_og_entries<'a>(
@@ -1529,17 +1544,19 @@ pub(crate) fn collect_service_og_entries<'a>(
     visited: &mut FxHashSet<&'a str>,
     out: &mut Vec<&'a ServiceObjectEntry>,
 ) {
-    if !visited.insert(name) {
-        return;
-    }
-    if let Some(group) = config
-        .security
-        .as_deref()
-        .and_then(|s| s.service_object_groups.get(name))
-    {
-        out.extend(group.entries.iter());
-        for nested in &group.nested_groups {
-            collect_service_og_entries(config, nested, visited, out);
-        }
-    }
+    visit_object_group(
+        name,
+        visited,
+        &|n| {
+            config
+                .security
+                .as_deref()
+                .and_then(|s| s.service_object_groups.get(n))
+        },
+        &|g| &g.nested_groups,
+        &mut |g| {
+            out.extend(g.entries.iter());
+            false
+        },
+    );
 }

@@ -14,7 +14,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use hier_config_ir::{
     DEFAULT_VRF, IpPrefix, MulticastEcmpMode, PimMode, RoutePolicyContext, RouteSourceProtocol,
-    RpfLookupMode, evaluate_route_policy_full,
+    RpfLookupMode,
 };
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
@@ -210,15 +210,7 @@ fn eval_mbgp_policy(
         source_protocol: Some(RouteSourceProtocol::Bgp),
         is_external_route: is_ebgp,
     };
-    let allowed = evaluate_route_policy_full(
-        pol,
-        &mut ctx,
-        &dev_cfg.neutral.policy.prefix_lists,
-        &dev_cfg.neutral.policy.community_lists,
-        &dev_cfg.neutral.policy.as_path_lists,
-        dev_cfg.neutral.ipv4_acls_or_empty(),
-        &dev_cfg.neutral.policy.route_policies,
-    );
+    let allowed = crate::control_plane::eval_model_policy(&dev_cfg.neutral, pol, &mut ctx);
     if allowed {
         *local_pref = ctx.local_preference;
         *as_path_len = ctx.as_path.len();

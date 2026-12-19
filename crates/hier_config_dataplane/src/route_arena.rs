@@ -445,6 +445,30 @@ impl<T: Eq + std::hash::Hash + Clone, Id: Copy> LayeredArena<T, Id> {
     }
 }
 
+macro_rules! impl_layered_arena_basics {
+    ($ty:ty, $doc_new:literal, $doc_len:literal, $doc_empty:literal) => {
+        impl $ty {
+            #[doc = $doc_new]
+            #[must_use]
+            pub fn new() -> Self {
+                Self::default()
+            }
+
+            #[doc = $doc_len]
+            #[must_use]
+            pub const fn len(&self) -> usize {
+                self.inner.len()
+            }
+
+            #[doc = $doc_empty]
+            #[must_use]
+            pub const fn is_empty(&self) -> bool {
+                self.len() == 0
+            }
+        }
+    };
+}
+
 /// Bidirectional `IpPrefix <-> PrefixId(u32)` interner supporting `Arc` parent inheritance.
 #[derive(Debug, Clone, Default)]
 pub struct PrefixArena {
@@ -453,13 +477,14 @@ pub struct PrefixArena {
     v6_len_mask: [u64; 3],
 }
 
-impl PrefixArena {
-    /// Creates an empty [`PrefixArena`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
+impl_layered_arena_basics!(
+    PrefixArena,
+    "Creates an empty [`PrefixArena`].",
+    "Returns the total number of interned prefixes (parent + local).",
+    "Returns `true` if no prefixes have been interned."
+);
 
+impl PrefixArena {
     /// Freezes local entries (if any) into a shared parent [`Arc`] and returns a forked child.
     #[must_use]
     pub fn fork(&mut self) -> Self {
@@ -468,18 +493,6 @@ impl PrefixArena {
             v4_len_mask: self.v4_len_mask,
             v6_len_mask: self.v6_len_mask,
         }
-    }
-
-    /// Returns the total number of interned prefixes (parent + local).
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    /// Returns `true` if no prefixes have been interned.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// Looks up an already-canonicalized [`IpPrefix`] without re-masking.
@@ -564,13 +577,14 @@ pub struct BgpPathAttrArena {
     ext_communities: LayeredArena<Box<str>, ExtCommunityId>,
 }
 
-impl BgpPathAttrArena {
-    /// Creates an empty [`BgpPathAttrArena`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
+impl_layered_arena_basics!(
+    BgpPathAttrArena,
+    "Creates an empty [`BgpPathAttrArena`].",
+    "Returns the total number of unique interned [`BgpPathAttrs`] entries.",
+    "Returns `true` if no path attributes have been interned."
+);
 
+impl BgpPathAttrArena {
     /// Freezes local entries into a shared [`Arc`] parent and returns a forked child.
     #[must_use]
     pub fn fork(&mut self) -> Self {
@@ -578,18 +592,6 @@ impl BgpPathAttrArena {
             inner: self.inner.fork(),
             ext_communities: self.ext_communities.fork(),
         }
-    }
-
-    /// Returns the total number of unique interned [`BgpPathAttrs`] entries.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    /// Returns `true` if no path attributes have been interned.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// Returns the number of unique interned rare/extended string communities.
@@ -733,31 +735,20 @@ pub struct NextHopGroupArena {
     inner: LayeredArena<Box<[CompactNextHop]>, NextHopGroupId>,
 }
 
-impl NextHopGroupArena {
-    /// Creates an empty [`NextHopGroupArena`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
+impl_layered_arena_basics!(
+    NextHopGroupArena,
+    "Creates an empty [`NextHopGroupArena`].",
+    "Returns the total number of unique interned next-hop groups.",
+    "Returns `true` if no next-hop groups have been interned."
+);
 
+impl NextHopGroupArena {
     /// Freezes local entries into a shared [`Arc`] parent and returns a forked child.
     #[must_use]
     pub fn fork(&mut self) -> Self {
         Self {
             inner: self.inner.fork(),
         }
-    }
-
-    /// Returns the total number of unique interned next-hop groups.
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    /// Returns `true` if no next-hop groups have been interned.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// Looks up an existing [`NextHopGroupId`] for a canonicalized slice without inserting.

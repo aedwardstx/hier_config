@@ -253,6 +253,32 @@ pub(crate) fn find_iface_for_ip_in_vrf(
         })
 }
 
+pub(crate) fn best_unicast_ad_metric_to_ip(
+    snapshot: &NetworkSnapshot,
+    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    route_arena: &RouteArena,
+    node: &str,
+    vrf: &str,
+    target_ip: IpAddr,
+    max_ad: Option<u8>,
+) -> Option<(u8, u32)> {
+    let dev_cfg = snapshot.devices().get(node)?;
+    if find_iface_for_ip_in_vrf(dev_cfg, vrf, target_ip).is_some() {
+        return Some((0, 0));
+    }
+    let rib = packed_ribs.get(node)?.get(vrf)?.to_vrf_rib(route_arena);
+    let (_, routes) = rib
+        .routes()
+        .iter()
+        .filter(|(pfx, routes)| {
+            ip_in_prefix(target_ip, **pfx)
+                && max_ad.is_none_or(|cap| routes.iter().any(|r| r.admin_distance < cap))
+        })
+        .max_by_key(|(pfx, _)| prefix_len(**pfx))?;
+    let r = routes.first()?;
+    Some((r.admin_distance, r.metric))
+}
+
 pub(crate) fn device_owns_ip(dev_cfg: &NeutralDeviceConfig, target: IpAddr) -> bool {
     dev_cfg.neutral.interfaces.values().any(|iface| {
         iface.is_enabled()
