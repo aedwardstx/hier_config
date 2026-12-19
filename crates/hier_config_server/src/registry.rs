@@ -17,22 +17,121 @@ use utoipa::ToSchema;
 use crate::assertions::AssertionsResponse;
 use crate::auth::AuthConfig;
 use crate::datasets::{
-    DatasetCatalogEntry, LoadedDataset, discover_examples, discover_repo_dirs_with_files,
-    discover_scenarios, load_config_dir_with_inventory, load_example_dir,
-    load_repo_subdir_with_cache, load_scenario_by_stem,
+    DatasetCatalogEntry, LoadedDataset, MAX_HYDRATED_DEVICES_CACHE_ENTRIES, discover_examples,
+    discover_repo_dirs_with_files, discover_scenarios, load_config_dir_with_inventory,
+    load_example_dir, load_repo_subdir_with_cache, load_scenario_by_stem,
 };
-use crate::diagnostics::DiagnosticsSink;
+use crate::diagnostics::{
+    CacheCounts, CacheLimits, DiagnosticsSink, MemoryDiagnosticsResponse, TrimCachesResponse,
+    bytes_to_mib, read_process_rss_bytes,
+};
 use crate::error::ServerError;
 use crate::inventory::DeviceInventory;
 use crate::relationships::RelationshipsResponse;
 use crate::sandbox::resolve_allowed_directory;
 use crate::service::{DeviceModelResponse, FleetHealthResponse};
 
-const MAX_GRAPH_CACHE_ENTRIES: usize = 128;
-const MAX_SCOPED_TOPOLOGY_CACHE_ENTRIES: usize = 32;
-const MAX_RELATIONSHIPS_CACHE_ENTRIES: usize = 128;
-const MAX_DEVICE_MODEL_CACHE_ENTRIES: usize = 64;
+/// Hard LRU upper bound for cached [`VisualGraph`] projections.
+pub const MAX_GRAPH_CACHE_ENTRIES: usize = 12;
+/// Hard LRU upper bound for cached scoped `(NetworkSnapshot, SynthesizedTopology, base_nodes)` entries.
+pub const MAX_SCOPED_TOPOLOGY_CACHE_ENTRIES: usize = 4;
+/// Hard LRU upper bound for cached [`RelationshipsResponse`] payloads.
+pub const MAX_RELATIONSHIPS_CACHE_ENTRIES: usize = 16;
+/// Hard LRU upper bound for cached [`DeviceModelResponse`] JSON DOM payloads.
+pub const MAX_DEVICE_MODEL_CACHE_ENTRIES: usize = 16;
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Zero-dependency, `#![forbid(unsafe_code)]` bounded LRU cache backed by two `BTreeMap`s
+/// (`O(log N)` lookup, touch, and eviction).
+#[derive(Debug)]
+pub(crate) struct BoundedLru<K, V> {
+    max_entries: usize,
+    next_tick: u64,
+    entries: BTreeMap<K, (u64, V)>,
+    order: BTreeMap<u64, K>,
+}
+
+impl<K: Ord + Clone, V> BoundedLru<K, V> {
+    pub(crate) const fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            next_tick: 0,
+            entries: BTreeMap::new(),
+            order: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
+        self.entries.keys()
+    }
+
+    const fn alloc_tick(&mut self) -> u64 {
+        self.next_tick = self.next_tick.wrapping_add(1);
+        self.next_tick
+    }
+
+    /// Looks up `key`, promoting it to most-recently-used on hit.
+    pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
+        let new_tick = self.alloc_tick();
+        if let Some((old_tick, _)) = self.entries.get_mut(key) {
+            let prev = *old_tick;
+            *old_tick = new_tick;
+            self.order.remove(&prev);
+            self.order.insert(new_tick, key.clone());
+            self.entries.get(key).map(|(_, v)| v)
+        } else {
+            None
+        }
+    }
+
+    /// Inserts or updates `key`, evicting the least-recently-used entry when at capacity.
+    pub(crate) fn insert(&mut self, key: K, value: V) {
+        if self.max_entries == 0 {
+            return;
+        }
+        let new_tick = self.alloc_tick();
+        if let Some((old_tick, old_val)) = self.entries.get_mut(&key) {
+            let prev = *old_tick;
+            *old_tick = new_tick;
+            *old_val = value;
+            self.order.remove(&prev);
+            self.order.insert(new_tick, key);
+            return;
+        }
+        while self.entries.len() >= self.max_entries {
+            let Some((_, oldest_key)) = self.order.pop_first() else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+        self.order.insert(new_tick, key.clone());
+        self.entries.insert(key, (new_tick, value));
+    }
+
+    /// Retains only entries matching `pred`, keeping the LRU order index synchronized.
+    pub(crate) fn retain(&mut self, mut pred: impl FnMut(&K, &V) -> bool) {
+        let order = &mut self.order;
+        self.entries.retain(|k, (tick, v)| {
+            let keep = pred(k, v);
+            if !keep {
+                order.remove(tick);
+            }
+            keep
+        });
+    }
+
+    /// Drops all entries from the cache and returns the number of removed items.
+    pub(crate) fn clear(&mut self) -> usize {
+        let n = self.entries.len();
+        self.entries.clear();
+        self.order.clear();
+        n
+    }
+}
 
 /// Cached `(NetworkSnapshot, SynthesizedTopology, base_nodes)` tuple for a scoped projection
 /// (e.g. expanded cohort, regex filter, or `CoI`) so `Group By` / lens / mgmt switches
@@ -43,7 +142,7 @@ pub type ScopedTopologyEntry = (
     Arc<Vec<VisualNode>>,
 );
 
-type ScopedRevCache<T> = RwLock<BTreeMap<(String, u64, String), Arc<T>>>;
+type ScopedRevCache<T> = RwLock<BoundedLru<(String, u64, String), Arc<T>>>;
 type RepoFilesMap = BTreeMap<PathBuf, Vec<PathBuf>>;
 
 /// Cache key uniquely identifying a [`VisualGraph`] projection at a specific server revision.
@@ -132,7 +231,7 @@ pub struct StageSession {
 pub struct SnapshotRegistry {
     snapshots: RwLock<BTreeMap<String, Arc<LoadedDataset>>>,
     stages: RwLock<BTreeMap<String, StageSession>>,
-    graph_cache: RwLock<BTreeMap<GraphCacheKey, Arc<VisualGraph>>>,
+    graph_cache: RwLock<BoundedLru<GraphCacheKey, Arc<VisualGraph>>>,
     scoped_topology_cache: ScopedRevCache<ScopedTopologyEntry>,
     relationships_cache: ScopedRevCache<RelationshipsResponse>,
     device_model_cache: ScopedRevCache<DeviceModelResponse>,
@@ -168,10 +267,10 @@ impl SnapshotRegistry {
         Self {
             snapshots: RwLock::new(BTreeMap::new()),
             stages: RwLock::new(BTreeMap::new()),
-            graph_cache: RwLock::new(BTreeMap::new()),
-            scoped_topology_cache: RwLock::new(BTreeMap::new()),
-            relationships_cache: RwLock::new(BTreeMap::new()),
-            device_model_cache: RwLock::new(BTreeMap::new()),
+            graph_cache: RwLock::new(BoundedLru::new(MAX_GRAPH_CACHE_ENTRIES)),
+            scoped_topology_cache: RwLock::new(BoundedLru::new(MAX_SCOPED_TOPOLOGY_CACHE_ENTRIES)),
+            relationships_cache: RwLock::new(BoundedLru::new(MAX_RELATIONSHIPS_CACHE_ENTRIES)),
+            device_model_cache: RwLock::new(BoundedLru::new(MAX_DEVICE_MODEL_CACHE_ENTRIES)),
             assertions_cache: RwLock::new(BTreeMap::new()),
             fleet_health_cache: RwLock::new(BTreeMap::new()),
             catalog_cache: RwLock::new(None),
@@ -287,24 +386,21 @@ impl SnapshotRegistry {
         }
     }
 
-    /// Looks up a cached [`VisualGraph`] projection by [`GraphCacheKey`].
+    /// Looks up a cached [`VisualGraph`] projection by [`GraphCacheKey`] (updating LRU recency).
     #[must_use]
     pub fn get_cached_graph(&self, key: &GraphCacheKey) -> Option<Arc<VisualGraph>> {
-        self.graph_cache.read().ok()?.get(key).cloned()
+        self.graph_cache.write().ok()?.get(key).cloned()
     }
 
-    /// Stores a [`VisualGraph`] projection in the bounded in-memory cache.
+    /// Stores a [`VisualGraph`] projection in the bounded LRU in-memory cache.
     pub fn put_cached_graph(&self, key: GraphCacheKey, graph: Arc<VisualGraph>) {
         if let Ok(mut guard) = self.graph_cache.write() {
-            if guard.len() >= MAX_GRAPH_CACHE_ENTRIES {
-                guard.clear();
-            }
             guard.insert(key, graph);
         }
     }
 
-    /// Looks up a cached scoped `(NetworkSnapshot, SynthesizedTopology)` pair for
-    /// `(snapshot_id, revision, scope_key)`.
+    /// Looks up a cached scoped `(NetworkSnapshot, SynthesizedTopology, base_nodes)` tuple for
+    /// `(snapshot_id, revision, scope_key)` (updating LRU recency).
     #[must_use]
     pub fn get_cached_scoped_topology(
         &self,
@@ -313,15 +409,14 @@ impl SnapshotRegistry {
         scope_key: &str,
     ) -> Option<Arc<ScopedTopologyEntry>> {
         self.scoped_topology_cache
-            .read()
+            .write()
             .ok()?
             .get(&(snapshot_id.to_string(), revision, scope_key.to_string()))
             .cloned()
     }
 
-    /// Stores a scoped `(NetworkSnapshot, SynthesizedTopology)` pair in the bounded
-    /// in-memory cache so switching `Group By`, `Lens`, or `include_mgmt` inside an
-    /// already-expanded cohort avoids re-cloning configs and re-synthesizing topology.
+    /// Stores a scoped `(NetworkSnapshot, SynthesizedTopology, base_nodes)` tuple in the
+    /// bounded LRU in-memory cache (`MAX_SCOPED_TOPOLOGY_CACHE_ENTRIES = 4`).
     pub fn put_cached_scoped_topology(
         &self,
         snapshot_id: String,
@@ -330,9 +425,6 @@ impl SnapshotRegistry {
         entry: Arc<ScopedTopologyEntry>,
     ) {
         if let Ok(mut guard) = self.scoped_topology_cache.write() {
-            if guard.len() >= MAX_SCOPED_TOPOLOGY_CACHE_ENTRIES {
-                guard.clear();
-            }
             guard.insert((snapshot_id, revision, scope_key), entry);
         }
     }
@@ -381,7 +473,8 @@ impl SnapshotRegistry {
         self.put_cached_relationships_scoped(snapshot_id, revision, String::new(), resp);
     }
 
-    /// Looks up a cached [`RelationshipsResponse`] for `(snapshot_id, revision, scope_key)`.
+    /// Looks up a cached [`RelationshipsResponse`] for `(snapshot_id, revision, scope_key)`
+    /// (updating LRU recency).
     #[must_use]
     pub fn get_cached_relationships_scoped(
         &self,
@@ -390,14 +483,14 @@ impl SnapshotRegistry {
         scope_key: &str,
     ) -> Option<Arc<RelationshipsResponse>> {
         self.relationships_cache
-            .read()
+            .write()
             .ok()?
             .get(&(snapshot_id.to_string(), revision, scope_key.to_string()))
             .cloned()
     }
 
     /// Stores a [`RelationshipsResponse`] for `(snapshot_id, revision, scope_key)` in the
-    /// bounded in-memory cache.
+    /// bounded LRU in-memory cache (`MAX_RELATIONSHIPS_CACHE_ENTRIES = 16`).
     pub fn put_cached_relationships_scoped(
         &self,
         snapshot_id: String,
@@ -406,14 +499,12 @@ impl SnapshotRegistry {
         resp: Arc<RelationshipsResponse>,
     ) {
         if let Ok(mut guard) = self.relationships_cache.write() {
-            if guard.len() >= MAX_RELATIONSHIPS_CACHE_ENTRIES {
-                guard.clear();
-            }
             guard.insert((snapshot_id, revision, scope_key), resp);
         }
     }
 
-    /// Looks up a cached [`DeviceModelResponse`] for `(snapshot_id, revision, device_name)`.
+    /// Looks up a cached [`DeviceModelResponse`] for `(snapshot_id, revision, device_name)`
+    /// (updating LRU recency).
     #[must_use]
     pub fn get_cached_device_model(
         &self,
@@ -422,13 +513,14 @@ impl SnapshotRegistry {
         device_name: &str,
     ) -> Option<Arc<DeviceModelResponse>> {
         self.device_model_cache
-            .read()
+            .write()
             .ok()?
             .get(&(snapshot_id.to_string(), revision, device_name.to_string()))
             .cloned()
     }
 
-    /// Stores a [`DeviceModelResponse`] in the bounded in-memory cache.
+    /// Stores a [`DeviceModelResponse`] in the bounded LRU in-memory cache
+    /// (`MAX_DEVICE_MODEL_CACHE_ENTRIES = 16`).
     pub fn put_cached_device_model(
         &self,
         snapshot_id: String,
@@ -437,9 +529,6 @@ impl SnapshotRegistry {
         resp: Arc<DeviceModelResponse>,
     ) {
         if let Ok(mut guard) = self.device_model_cache.write() {
-            if guard.len() >= MAX_DEVICE_MODEL_CACHE_ENTRIES {
-                guard.clear();
-            }
             guard.insert((snapshot_id, revision, device_name), resp);
         }
     }
@@ -482,6 +571,97 @@ impl SnapshotRegistry {
         resp: Arc<FleetHealthResponse>,
     ) {
         Self::put_rev_cache(&self.fleet_health_cache, snapshot_id, revision, resp);
+    }
+
+    /// Returns exact entry counts across all registry and per-dataset caches.
+    #[must_use]
+    pub fn cache_counts(&self) -> CacheCounts {
+        let datasets = self.list_loaded();
+        let mut hydrated_devices = 0usize;
+        let mut device_graph_summaries = 0usize;
+        let mut cached_snapshots = 0usize;
+        let mut live_dataplanes = 0usize;
+        for ds in &datasets {
+            hydrated_devices += ds.hydrated_device_cache_len();
+            device_graph_summaries += ds.cached_summary_count();
+            if ds.has_cached_snapshot() {
+                cached_snapshots += 1;
+            }
+            if ds.has_live_dataplane() {
+                live_dataplanes += 1;
+            }
+        }
+        CacheCounts {
+            snapshots: datasets.len(),
+            hydrated_devices,
+            device_graph_summaries,
+            graph_cache: self.graph_cache.read().map_or(0, |g| g.len()),
+            scoped_topology_cache: self.scoped_topology_cache.read().map_or(0, |g| g.len()),
+            device_model_cache: self.device_model_cache.read().map_or(0, |g| g.len()),
+            relationships_cache: self.relationships_cache.read().map_or(0, |g| g.len()),
+            assertions_cache: self.assertions_cache.read().map_or(0, |g| g.len()),
+            fleet_health_cache: self.fleet_health_cache.read().map_or(0, |g| g.len()),
+            cached_snapshots,
+            live_dataplanes,
+        }
+    }
+
+    /// Returns live process RSS and cache telemetry for `GET /api/v1/diagnostics/memory`.
+    #[must_use]
+    pub fn memory_diagnostics(&self) -> MemoryDiagnosticsResponse {
+        let rss_bytes = read_process_rss_bytes();
+        MemoryDiagnosticsResponse {
+            pid: std::process::id(),
+            rss_bytes,
+            rss_mib: bytes_to_mib(rss_bytes),
+            caches: self.cache_counts(),
+            limits: CacheLimits {
+                hydrated_devices_per_dataset: MAX_HYDRATED_DEVICES_CACHE_ENTRIES,
+                graph_cache: MAX_GRAPH_CACHE_ENTRIES,
+                scoped_topology_cache: MAX_SCOPED_TOPOLOGY_CACHE_ENTRIES,
+                device_model_cache: MAX_DEVICE_MODEL_CACHE_ENTRIES,
+                relationships_cache: MAX_RELATIONSHIPS_CACHE_ENTRIES,
+            },
+        }
+    }
+
+    /// Drops all derived server and per-dataset caches on demand while preserving
+    /// registered snapshots and lightweight lazy device catalogs.
+    pub fn trim_caches(&self) -> TrimCachesResponse {
+        let before = self.cache_counts();
+        let mut dropped = 0usize;
+
+        if let Ok(mut g) = self.graph_cache.write() {
+            dropped += g.clear();
+        }
+        if let Ok(mut g) = self.scoped_topology_cache.write() {
+            dropped += g.clear();
+        }
+        if let Ok(mut g) = self.relationships_cache.write() {
+            dropped += g.clear();
+        }
+        if let Ok(mut g) = self.device_model_cache.write() {
+            dropped += g.clear();
+        }
+        if let Ok(mut g) = self.assertions_cache.write() {
+            dropped += g.len();
+            g.clear();
+        }
+        if let Ok(mut g) = self.fleet_health_cache.write() {
+            dropped += g.len();
+            g.clear();
+        }
+        for ds in self.list_loaded() {
+            dropped += ds.trim_caches();
+        }
+
+        let after = self.cache_counts();
+        TrimCachesResponse {
+            dropped_entries: dropped,
+            before,
+            after,
+            rss_bytes_after: read_process_rss_bytes(),
+        }
     }
 
     /// Looks up a loaded snapshot by ID.

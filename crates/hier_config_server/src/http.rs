@@ -25,9 +25,9 @@ use crate::assertions::{AssertionItem, AssertionsResponse, RunAssertionsRequest}
 use crate::auth::{Capability, Principal, auth_and_audit_middleware, extract_snapshot_from_path};
 use crate::datasets::{DatasetCatalogEntry, DatasetKind, PresetQuery};
 use crate::diagnostics::{
-    AgentDiagnosticsBundle, ClearDiagnosticsResponse, ClientDiagnosticRequest,
-    ClientDiagnosticResponse, DiagnosticCategory, DiagnosticGroup, DiagnosticLevel,
-    DiagnosticsSink,
+    AgentDiagnosticsBundle, CacheCounts, CacheLimits, ClearDiagnosticsResponse,
+    ClientDiagnosticRequest, ClientDiagnosticResponse, DiagnosticCategory, DiagnosticGroup,
+    DiagnosticLevel, DiagnosticsSink, MemoryDiagnosticsResponse, TrimCachesResponse,
 };
 use crate::error::{ErrorBody, ServerError};
 use crate::inventory::{
@@ -186,6 +186,8 @@ pub struct AuditQuery {
         record_client_diagnostic,
         get_diagnostics_bundle,
         clear_diagnostics,
+        get_diagnostics_memory,
+        trim_diagnostics_caches,
     ),
     components(schemas(
         ErrorBody,
@@ -229,6 +231,10 @@ pub struct AuditQuery {
         ClearDiagnosticsResponse,
         DiagnosticGroup,
         AgentDiagnosticsBundle,
+        CacheCounts,
+        CacheLimits,
+        MemoryDiagnosticsResponse,
+        TrimCachesResponse,
     ))
 )]
 pub struct ApiDoc;
@@ -300,7 +306,12 @@ pub fn build_router_with_ui(state: Arc<AppState>, ui_router: Router) -> Router {
         )
         .route("/api/v1/diagnostics/client", post(record_client_diagnostic))
         .route("/api/v1/diagnostics/bundle", get(get_diagnostics_bundle))
-        .route("/api/v1/diagnostics/clear", post(clear_diagnostics));
+        .route("/api/v1/diagnostics/clear", post(clear_diagnostics))
+        .route("/api/v1/diagnostics/memory", get(get_diagnostics_memory))
+        .route(
+            "/api/v1/diagnostics/trim-caches",
+            post(trim_diagnostics_caches),
+        );
 
     if state.enable_mcp {
         api = api.route("/mcp", post(mcp_http_handler));
@@ -1213,4 +1224,30 @@ async fn clear_diagnostics(
 ) -> Result<Json<ClearDiagnosticsResponse>, ServerError> {
     principal.require(Capability::ReadOnly)?;
     Ok(Json(state.diagnostics.clear()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/diagnostics/memory",
+    responses((status = 200, description = "Live process RSS and bounded server cache telemetry", body = MemoryDiagnosticsResponse))
+)]
+async fn get_diagnostics_memory(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<MemoryDiagnosticsResponse>, ServerError> {
+    principal.require(Capability::ReadOnly)?;
+    Ok(Json(state.registry.memory_diagnostics()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/diagnostics/trim-caches",
+    responses((status = 200, description = "Derived server and per-dataset caches dropped on demand", body = TrimCachesResponse))
+)]
+async fn trim_diagnostics_caches(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<TrimCachesResponse>, ServerError> {
+    principal.require(Capability::ReadOnly)?;
+    Ok(Json(state.registry.trim_caches()))
 }

@@ -1121,3 +1121,130 @@ fn now_epoch_ms() -> u64 {
         .map_or(0, |d| d.as_millis());
     u64::try_from(millis).unwrap_or(u64::MAX)
 }
+
+/// Exact entry counts across all [`crate::registry::SnapshotRegistry`] and per-dataset caches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CacheCounts {
+    /// Number of loaded snapshots in the registry.
+    pub snapshots: usize,
+    /// Total full `DeviceConfig` entries cached across all loaded datasets' `hydrated_lazy` LRU caches.
+    pub hydrated_devices: usize,
+    /// Total lightweight `DeviceGraphSummary` entries cached across all loaded datasets.
+    pub device_graph_summaries: usize,
+    /// Number of cached `VisualGraph` projections.
+    pub graph_cache: usize,
+    /// Number of cached scoped topology entries.
+    pub scoped_topology_cache: usize,
+    /// Number of cached `DeviceModelResponse` JSON DOM trees.
+    pub device_model_cache: usize,
+    /// Number of cached `RelationshipsResponse` entries.
+    pub relationships_cache: usize,
+    /// Number of cached `AssertionsResponse` entries.
+    pub assertions_cache: usize,
+    /// Number of cached `FleetHealthResponse` entries.
+    pub fleet_health_cache: usize,
+    /// Number of loaded datasets holding a materialized `NetworkSnapshot` in `snapshot_cache`.
+    pub cached_snapshots: usize,
+    /// Number of loaded datasets with a live `Weak<Dataplane>` reference.
+    pub live_dataplanes: usize,
+}
+
+/// Configured hard upper bounds for bounded LRU server caches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CacheLimits {
+    /// Per-dataset LRU cap on full hydrated `DeviceConfig` ASTs.
+    pub hydrated_devices_per_dataset: usize,
+    /// Registry LRU cap on `VisualGraph` projections.
+    pub graph_cache: usize,
+    /// Registry LRU cap on scoped topology snapshots.
+    pub scoped_topology_cache: usize,
+    /// Registry LRU cap on `DeviceModelResponse` JSON DOMs.
+    pub device_model_cache: usize,
+    /// Registry LRU cap on `RelationshipsResponse` entries.
+    pub relationships_cache: usize,
+}
+
+/// Live process RSS and cache telemetry returned by `GET /api/v1/diagnostics/memory`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct MemoryDiagnosticsResponse {
+    /// Current server process ID.
+    pub pid: u32,
+    /// Current process Resident Set Size (RSS) in bytes, if readable from the OS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_bytes: Option<u64>,
+    /// Current process RSS in MiB (rounded to 2 decimal places), if readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_mib: Option<f64>,
+    /// Exact entry counts across every server and per-dataset cache.
+    pub caches: CacheCounts,
+    /// Configured hard upper bounds for bounded LRU caches.
+    pub limits: CacheLimits,
+}
+
+/// Result returned by `POST /api/v1/diagnostics/trim-caches`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TrimCachesResponse {
+    /// Total derived cache entries dropped across the registry and loaded datasets.
+    pub dropped_entries: usize,
+    /// Cache entry counts immediately before trimming.
+    pub before: CacheCounts,
+    /// Cache entry counts immediately after trimming.
+    pub after: CacheCounts,
+    /// Process RSS in bytes immediately after trimming, if readable from the OS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_bytes_after: Option<u64>,
+}
+
+/// Reads the current process Resident Set Size (RSS) in bytes using purely safe Rust
+/// (`#![forbid(unsafe_code)]`, zero external dependencies).
+///
+/// Checks Linux `/proc/self/status` (`VmRSS:`) and `/proc/self/statm` first, falling back
+/// to `ps -o rss= -p <pid>` on macOS and other Unix platforms.
+#[must_use]
+pub fn read_process_rss_bytes() -> Option<u64> {
+    if let Some(bytes) = read_proc_self_rss_bytes() {
+        return Some(bytes);
+    }
+    read_ps_rss_bytes()
+}
+
+/// Converts an optional byte count into MiB rounded to 2 decimal places.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn bytes_to_mib(bytes: Option<u64>) -> Option<f64> {
+    bytes.map(|b| ((b as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0)
+}
+
+fn read_proc_self_rss_bytes() -> Option<u64> {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:")
+                && let Some(kib_str) = rest.split_whitespace().next()
+                && let Ok(kib) = kib_str.parse::<u64>()
+            {
+                return kib.checked_mul(1024);
+            }
+        }
+    }
+    if let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
+        && let Some(pages_str) = statm.split_whitespace().nth(1)
+        && let Ok(pages) = pages_str.parse::<u64>()
+    {
+        return pages.checked_mul(4096);
+    }
+    None
+}
+
+fn read_ps_rss_bytes() -> Option<u64> {
+    let pid = std::process::id().to_string();
+    let output = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    let kib = stdout.trim().parse::<u64>().ok()?;
+    kib.checked_mul(1024)
+}
