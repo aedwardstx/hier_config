@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "name": "boost2_sros_legacy_codecs_mcdc",
+  "description": "Nokia SR OS MD-CLI and flat CLI coverage (VPRN interface name collision rekeying with OSPF/routed-vpls, LAG members, static-routes/aggregates blocks, prefix-length-range and start/end-length, policy-statement entry actions/local-pref/metric, flat vprn auto-bind-tunnel and policy-options) plus Fastpath and MRV legacy codecs and cross-vendor render_targets.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "sros-md1",
+      "platform": "NOKIA_SROS",
+      "render_targets": ["CISCO_IOS", "JUNIPER_JUNOS"],
+      "config": "configure {\n  system {\n    name \"sros-md1\"\n  }\n  lag 1 {\n    port 1/1/1\n    port 1/1/2\n  }\n  policy-options {\n    prefix-list \"PL_RANGE\" {\n      prefix 10.10.0.0/16 prefix-length-range 24-28\n      prefix 10.20.0.0/16 range start-length 20 end-length 26\n      prefix 10.30.0.0/16 through 24\n      prefix 10.40.0.0/16 orlonger\n    }\n    community \"COMM_GOLD\" members \"65100:100\"\n    policy-statement \"POL_EXPORT\" {\n      entry 10 {\n        from {\n          prefix-list \"PL_RANGE\"\n          community \"COMM_GOLD\"\n        }\n        action {\n          action-type accept\n          local-preference 250\n          metric set 50\n        }\n      }\n      entry 20 {\n        action reject\n      }\n    }\n  }\n  router \"Base\" {\n    autonomous-system 65100\n    interface \"system\" {\n      ipv4 {\n        primary {\n          address 10.255.1.1\n          prefix-length 32\n        }\n      }\n    }\n    interface \"to-core\" {\n      ipv4 {\n        primary {\n          address 10.1.0.1\n          prefix-length 30\n        }\n      }\n    }\n    static-routes {\n      route 10.99.0.0/24 {\n        next-hop 10.1.0.2\n      }\n    }\n    aggregates {\n      aggregate 10.88.0.0/16 {\n        summary-only true\n      }\n    }\n    bgp {\n      group \"EBGP_CORE\" {\n        import \"POL_EXPORT\"\n        export \"POL_EXPORT\"\n        peer-as 65200\n        neighbor 10.1.0.2 {\n          peer-as 65200\n        }\n      }\n    }\n  }\n  service {\n    vpls 100 {\n      service-name \"VPLS_100\"\n      allow-ip-int-bind true\n    }\n    vprn 100 {\n      route-distinguisher 65100:100\n      vrf-target target:65100:100\n      interface \"to-ce\" {\n        vpls \"VPLS_100\"\n        ipv4 {\n          primary {\n            address 10.100.1.1\n            prefix-length 30\n          }\n        }\n      }\n      ospf 0 {\n        area 0.0.0.0 {\n          interface \"to-ce\" {\n            metric 25\n            passive true\n          }\n        }\n      }\n    }\n    vprn 200 {\n      route-distinguisher 65100:200\n      vrf-target target:65100:200\n      interface \"to-ce\" {\n        ipv4 {\n          primary {\n            address 10.200.1.1\n            prefix-length 30\n          }\n        }\n      }\n      ospf 0 {\n        area 0.0.0.1 {\n          nssa {\n          }\n          interface \"to-ce\" {\n            metric 15\n          }\n        }\n      }\n    }\n  }\n  filter {\n    ip-filter 10 {\n      entry 10 {\n        match protocol tcp\n        action forward\n      }\n      entry 20 {\n        action drop\n      }\n    }\n  }\n}\n"
+    },
+    {
+      "name": "sros-flat1",
+      "platform": "NOKIA_SROS",
+      "config": "configure system name \"sros-flat1\"\nconfigure router autonomous-system 65200\nconfigure router interface \"to-md1\" address 10.1.0.2/30\nconfigure router policy-options prefix-list \"PL_FLAT\" prefix 10.50.0.0/16 prefix-length-range 24-28\nconfigure router static-route-entry 10.77.0.0/24 next-hop 10.1.0.1\nconfigure router bgp neighbor 10.1.0.1 peer-as 65100\nconfigure service vprn 300 route-distinguisher 65200:300\nconfigure service vprn 300 auto-bind-tunnel resolution disabled\nconfigure service vprn 300 interface \"cust-a\" address 10.203.1.1/30\nconfigure service vprn 300 static-route-entry 10.203.2.0/24 next-hop 10.203.1.2\n"
+    },
+    {
+      "name": "fp-sw1",
+      "platform": "FASTPATH",
+      "render_targets": ["CISCO_IOS"],
+      "config": "hostname \"fp-sw1\"\nip routing\nvlan database\nvlan 10,20,30\nexit\ninterface 0/1\n  description Uplink\n  routing\n  ip address 10.10.1.1 255.255.255.252\n  no shutdown\nexit\ninterface 0/2\n  switchport mode access\n  switchport access vlan 10\n  no shutdown\nexit\ninterface vlan 10\n  routing\n  ip address 10.10.10.1 255.255.255.0\nexit\nip route 10.10.20.0 255.255.255.0 10.10.1.2\n"
+    },
+    {
+      "name": "mrv-sw1",
+      "platform": "MRV",
+      "render_targets": ["CISCO_IOS"],
+      "config": "hostname \"mrv-sw1\"\nip routing\nvlan 10,20\ninterface 0/1\n  ip address 10.10.1.2 255.255.255.252\n  no shutdown\nexit\ninterface 0/2\n  ip address 10.10.20.1 255.255.255.0\n  no shutdown\nexit\nip route 10.10.10.0 255.255.255.0 10.10.1.1\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "sros-md1",
+      "iface1": "to-core",
+      "node2": "sros-flat1",
+      "iface2": "to-md1"
+    },
+    {
+      "node1": "fp-sw1",
+      "iface1": "0/1",
+      "node2": "mrv-sw1",
+      "iface2": "0/1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "interface_properties",
+      "params": { "nodes": ["sros-md1", "sros-flat1", "fp-sw1", "mrv-sw1"] },
+      "expect": { "min_rows": 8 }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["sros-md1", "sros-flat1", "fp-sw1", "mrv-sw1"] },
+      "expect": { "min_rows": 6 }
+    },
+    {
+      "question": "bgp_session_status",
+      "params": { "nodes": ["sros-md1", "sros-flat1"] },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "fp-sw1",
+        "src_ip": "10.10.10.1",
+        "dst_ip": "10.10.20.1",
+        "protocol": "icmp"
+      },
+      "expect": { "disposition": "accepted" }
+    }
+  ]
+}

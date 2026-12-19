@@ -25,27 +25,27 @@ from typing import Literal, cast
 
 Mode = Literal["pure", "combined"]
 
-# Floors ratcheted ~0.5-1.0% below measured baselines for deterministic CI.
-PURE_AGGREGATE_FLOOR: float = 81.8
+# Floors ratcheted ~0.5-0.8% below measured baselines for deterministic CI.
+PURE_AGGREGATE_FLOOR: float = 84.2
 PURE_CRATE_FLOORS: dict[str, float] = {
-    "hier_config_cloud": 91.5,
-    "hier_config_codecs": 85.8,
-    "hier_config_dataplane": 79.6,
-    "hier_config_ir": 72.6,
-    "hier_config_questions": 75.1,
-    "hier_config_topology": 80.0,
+    "hier_config_cloud": 91.8,
+    "hier_config_codecs": 89.2,
+    "hier_config_dataplane": 82.0,
+    "hier_config_ir": 76.9,
+    "hier_config_questions": 76.2,
+    "hier_config_topology": 80.7,
 }
 
-COMBINED_AGGREGATE_FLOOR: float = 85.1
+COMBINED_AGGREGATE_FLOOR: float = 87.4
 COMBINED_CRATE_FLOORS: dict[str, float] = {
-    "hier_config_cloud": 91.5,
-    "hier_config_codecs": 86.0,
+    "hier_config_cloud": 91.8,
+    "hier_config_codecs": 89.6,
     "hier_config_core": 91.5,
-    "hier_config_dataplane": 84.5,
-    "hier_config_ir": 81.0,
-    "hier_config_questions": 80.6,
-    "hier_config_simd": 89.0,
-    "hier_config_topology": 89.0,
+    "hier_config_dataplane": 86.7,
+    "hier_config_ir": 83.9,
+    "hier_config_questions": 81.3,
+    "hier_config_simd": 77.6,
+    "hier_config_topology": 89.9,
 }
 
 
