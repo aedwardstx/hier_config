@@ -4330,6 +4330,10 @@ fn is_defined_in_model_tables(model: &hier_config_ir::NeutralConfig, target: &St
             .services
             .as_deref()
             .is_some_and(|s| s.qos_class_maps.contains_key(name)),
+        StructureKind::QosPolicyMap => model
+            .services
+            .as_deref()
+            .is_some_and(|s| s.qos_policy_maps.contains_key(name)),
         StructureKind::BfdProfile => model.routing.bfd_profiles.contains_key(name),
     }
 }

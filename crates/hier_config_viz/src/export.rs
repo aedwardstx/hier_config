@@ -3,7 +3,26 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::model::{EdgeStatus, Lens, NodeKind, VisualEdge, VisualGraph, VisualNode};
+use crate::builder::tier_explanation_for;
+use crate::model::{
+    EdgeStatus, GroupBy, Lens, NodeKind, VisualEdge, VisualGraph, VisualGroup, VisualNode,
+};
+
+/// Standard device/cohort/host/VIP card half-width (`188 / 2`).
+pub const NODE_HALF_W: f64 = 94.0;
+/// Standard device/cohort/host/VIP card half-height (`74 / 2`).
+pub const NODE_HALF_H: f64 = 37.0;
+/// Compact shared broadcast segment bus pill half-width (`136 / 2`).
+pub const SEGMENT_HALF_W: f64 = 68.0;
+/// Compact shared broadcast segment bus pill half-height (`32 / 2`).
+pub const SEGMENT_HALF_H: f64 = 16.0;
+
+const fn node_half_size(kind: NodeKind) -> (f64, f64) {
+    match kind {
+        NodeKind::SharedSegment => (SEGMENT_HALF_W, SEGMENT_HALF_H),
+        _ => (NODE_HALF_W, NODE_HALF_H),
+    }
+}
 
 fn sanitize_id(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
@@ -58,6 +77,7 @@ fn node_fill(node: &VisualNode) -> &'static str {
             NodeKind::FoldedCohort => "#dbeafe",
             NodeKind::Host => "#f1f5f9",
             NodeKind::VirtualServer => "#ede9fe",
+            NodeKind::SharedSegment => "#cffafe",
             NodeKind::Device => "#dcfce7",
         },
     }
@@ -71,6 +91,7 @@ const fn node_stroke(node: &VisualNode) -> &'static str {
         NodeKind::FoldedCohort => "#2563eb",
         NodeKind::Host => "#64748b",
         NodeKind::VirtualServer => "#7c3aed",
+        NodeKind::SharedSegment => "#0891b2",
         NodeKind::Device => "#15803d",
     }
 }
@@ -127,6 +148,7 @@ fn role_accent_color(node: &VisualNode) -> &'static str {
         NodeKind::FoldedCohort => "#38bdf8",
         NodeKind::Host => "#94a3b8",
         NodeKind::VirtualServer => "#a78bfa",
+        NodeKind::SharedSegment => "#22d3ee",
         NodeKind::Device => match node.role.as_str() {
             "firewall" => "#fb7185",
             "load_balancer" => "#c084fc",
@@ -142,6 +164,7 @@ fn role_glyph(node: &VisualNode) -> &'static str {
         NodeKind::FoldedCohort => "⊞",
         NodeKind::Host => "▭",
         NodeKind::VirtualServer => "◈",
+        NodeKind::SharedSegment => "⇌",
         NodeKind::Device => match node.role.as_str() {
             "firewall" => "⛨",
             "load_balancer" => "⇄",
@@ -181,7 +204,7 @@ impl VisualGraph {
             }
             let (open, close) = match node.kind {
                 NodeKind::FoldedCohort => ("[[", "]]"),
-                NodeKind::Host => ("([", "])"),
+                NodeKind::Host | NodeKind::SharedSegment => ("([", "])"),
                 NodeKind::VirtualServer => ("{", "}"),
                 NodeKind::Device => ("[", "]"),
             };
@@ -218,6 +241,7 @@ impl VisualGraph {
                 NodeKind::FoldedCohort => "box3d",
                 NodeKind::Host => "ellipse",
                 NodeKind::VirtualServer => "diamond",
+                NodeKind::SharedSegment => "octagon",
                 NodeKind::Device => "box",
             };
             let _ = writeln!(
@@ -256,7 +280,7 @@ impl VisualGraph {
     /// with architectural tier lanes, obstacle-aware curved edges, and parallel multi-edge
     /// offset bundling.
     pub fn to_svg(&self) -> String {
-        let (max_x, max_y, coords, tier_ys) = compute_svg_bounds(&self.nodes);
+        let (max_x, max_y, tier_ys) = compute_svg_bounds(&self.nodes);
 
         let mut out = String::new();
         let _ = writeln!(
@@ -300,8 +324,9 @@ impl VisualGraph {
                 max_y / 2.0
             );
         } else {
-            write_svg_tier_lanes(&mut out, &tier_ys, max_x);
-            write_svg_edges(&mut out, &self.edges, &coords, self.lens);
+            write_svg_tier_lanes(&mut out, &tier_ys, max_x, self.group_by);
+            write_svg_pod_groups(&mut out, &self.groups, &self.nodes);
+            write_svg_edges(&mut out, &self.edges, &self.nodes, self.lens);
             let _ = writeln!(
                 out,
                 "    <g class=\"viz-flow-layer\" id=\"viz-flow-layer\"></g>"
@@ -318,41 +343,51 @@ impl VisualGraph {
     }
 }
 
-type TierBoundsMap = BTreeMap<u8, (f64, f64, String)>;
+/// A single routed edge polyline for SVG rendering and geometric verification.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoutedEdge {
+    /// Edge identifier.
+    pub id: String,
+    /// Source node ID.
+    pub source: String,
+    /// Target node ID.
+    pub target: String,
+    /// Ordered polyline vertices from source card port to target card port.
+    pub points: Vec<(f64, f64)>,
+}
 
-fn compute_svg_bounds(
-    nodes: &[VisualNode],
-) -> (f64, f64, BTreeMap<&str, (f64, f64)>, TierBoundsMap) {
+type TierBoundsMap = BTreeMap<u8, (f64, f64, String, usize)>;
+
+fn compute_svg_bounds(nodes: &[VisualNode]) -> (f64, f64, TierBoundsMap) {
     let mut max_x = 860.0_f64;
     let mut max_y = 420.0_f64;
-    let mut coords: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
     let mut tier_ys: TierBoundsMap = BTreeMap::new();
 
     for node in nodes {
-        coords.insert(node.id.as_str(), (node.x, node.y));
-        if node.x + 190.0 > max_x {
-            max_x = node.x + 190.0;
+        if node.x + 210.0 > max_x {
+            max_x = node.x + 210.0;
         }
-        if node.y + 110.0 > max_y {
-            max_y = node.y + 110.0;
+        if node.y + 130.0 > max_y {
+            max_y = node.y + 130.0;
         }
         let entry = tier_ys
             .entry(node.tier)
-            .or_insert_with(|| (node.y, node.y, node.tier_label.clone()));
+            .or_insert_with(|| (node.y, node.y, node.tier_label.clone(), 0));
         if node.y < entry.0 {
             entry.0 = node.y;
         }
         if node.y > entry.1 {
             entry.1 = node.y;
         }
+        entry.3 += 1;
     }
-    (max_x, max_y, coords, tier_ys)
+    (max_x, max_y, tier_ys)
 }
 
-fn write_svg_tier_lanes(out: &mut String, tier_ys: &TierBoundsMap, max_x: f64) {
-    for (tier_idx, (min_y, max_ty, label)) in tier_ys {
-        let band_y = min_y - 54.0;
-        let band_h = (max_ty - min_y) + 108.0;
+fn write_svg_tier_lanes(out: &mut String, tier_ys: &TierBoundsMap, max_x: f64, group_by: GroupBy) {
+    for (tier_idx, (min_y, max_ty, label, count)) in tier_ys {
+        let band_y = min_y - 62.0;
+        let band_h = (max_ty - min_y) + 124.0;
         let band_fill = if tier_idx % 2 == 0 {
             "rgba(30,41,59,0.22)"
         } else {
@@ -368,29 +403,453 @@ fn write_svg_tier_lanes(out: &mut String, tier_ys: &TierBoundsMap, max_x: f64) {
             max_x - 24.0
         );
         if !label.is_empty() {
+            let dev_word = if *count == 1 { "device" } else { "devices" };
+            let header_text = format!("{} · {count} {dev_word}", label.to_ascii_uppercase());
+            let explain = if group_by == GroupBy::ArchitecturalLayer {
+                tier_explanation_for(*tier_idx).to_string()
+            } else {
+                format!(
+                    "Grouped by {}: {label} ({count} {dev_word})",
+                    group_by.label()
+                )
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let info_x = 22.0 + (header_text.chars().count() as f64) * 6.3 + 12.0;
+            let text_y = band_y + 17.0;
             let _ = writeln!(
                 out,
-                "      <text class=\"viz-tier-label\" x=\"22\" y=\"{:.1}\" fill=\"rgba(148,163,184,0.68)\" font-family=\"ui-sans-serif,system-ui,sans-serif\" font-size=\"10\" font-weight=\"600\" letter-spacing=\"0.06em\">{}</text>",
-                band_y + 16.0,
-                escape_xml(&label.to_ascii_uppercase())
+                "      <text class=\"viz-tier-label\" x=\"22\" y=\"{text_y:.1}\" fill=\"rgba(148,163,184,0.78)\" font-family=\"ui-sans-serif,system-ui,sans-serif\" font-size=\"10\" font-weight=\"600\" letter-spacing=\"0.06em\">{}</text>",
+                escape_xml(&header_text)
+            );
+            let _ = writeln!(
+                out,
+                "      <g class=\"viz-tier-info\" data-tier-label=\"{}\" data-tier-info=\"{}\" tabindex=\"0\" style=\"cursor:pointer;\"><title>{}</title><circle cx=\"{info_x:.1}\" cy=\"{:.1}\" r=\"7\" fill=\"rgba(56,189,248,0.14)\" stroke=\"rgba(56,189,248,0.55)\" stroke-width=\"0.9\"/><text x=\"{info_x:.1}\" y=\"{:.1}\" fill=\"#7dd3fc\" font-family=\"ui-sans-serif,system-ui,sans-serif\" font-size=\"9\" font-weight=\"700\" text-anchor=\"middle\">ⓘ</text></g>",
+                escape_xml(label),
+                escape_xml(&explain),
+                escape_xml(&explain),
+                text_y - 3.5,
+                text_y - 0.5
             );
         }
         let _ = writeln!(out, "    </g>");
     }
 }
 
-fn write_svg_iface_badge(
-    out: &mut String,
-    iface: &str,
-    p1: (f64, f64),
-    ctrl: (f64, f64),
-    p2: (f64, f64),
-    t: f64,
-    stroke: &str,
-) {
-    let omt = 1.0 - t;
-    let bx = omt * omt * p1.0 + 2.0 * omt * t * ctrl.0 + t * t * p2.0;
-    let by = omt * omt * p1.1 + 2.0 * omt * t * ctrl.1 + t * t * p2.1;
+fn write_svg_pod_groups(out: &mut String, groups: &[VisualGroup], nodes: &[VisualNode]) {
+    let by_id: BTreeMap<&str, &VisualNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let pod_groups: Vec<&VisualGroup> = groups.iter().filter(|g| g.kind == "pod").collect();
+    if pod_groups.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "    <g class=\"viz-pod-groups\" id=\"viz-pod-groups-layer\">"
+    );
+    for group in pod_groups {
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut found = 0_usize;
+        for mid in &group.member_ids {
+            if let Some(n) = by_id.get(mid.as_str()) {
+                let (hw, hh) = node_half_size(n.kind);
+                min_x = min_x.min(n.x - hw);
+                max_x = max_x.max(n.x + hw);
+                min_y = min_y.min(n.y - hh);
+                max_y = max_y.max(n.y + hh);
+                found += 1;
+            }
+        }
+        if found < 2 {
+            continue;
+        }
+        let fx = min_x - 16.0;
+        let fy = min_y - 22.0;
+        let fw = (max_x - min_x) + 32.0;
+        let fh = (max_y - min_y) + 36.0;
+        let _ = writeln!(
+            out,
+            "      <g class=\"viz-pod-frame\" data-pod-id=\"{}\">",
+            escape_xml(&group.id)
+        );
+        let _ = writeln!(
+            out,
+            "        <rect x=\"{fx:.1}\" y=\"{fy:.1}\" width=\"{fw:.1}\" height=\"{fh:.1}\" rx=\"12\" fill=\"rgba(56,189,248,0.035)\" stroke=\"rgba(56,189,248,0.28)\" stroke-width=\"1.1\" stroke-dasharray=\"5,4\"/>"
+        );
+        let _ = writeln!(
+            out,
+            "        <text x=\"{:.1}\" y=\"{:.1}\" fill=\"rgba(125,211,252,0.78)\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"9\" font-weight=\"600\">{}</text>",
+            fx + 10.0,
+            fy + 13.0,
+            escape_xml(&group.label)
+        );
+        let _ = writeln!(out, "      </g>");
+    }
+    let _ = writeln!(out, "    </g>");
+}
+
+/// Tests whether line segment `a..b` intersects axis-aligned bounding box `[min_x, max_x] × [min_y, max_y]`.
+pub fn segment_intersects_box(
+    a: (f64, f64),
+    b: (f64, f64),
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+) -> bool {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    let checks = [
+        (-dx, a.0 - min_x),
+        (dx, max_x - a.0),
+        (-dy, a.1 - min_y),
+        (dy, max_y - a.1),
+    ];
+    for (p, q) in checks {
+        if p.abs() <= 1e-9 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    t0 <= t1
+}
+
+fn polyline_clear_of_obstacles(
+    points: &[(f64, f64)],
+    nodes: &[VisualNode],
+    source: &str,
+    target: &str,
+    pad: f64,
+) -> bool {
+    for win in points.windows(2) {
+        let a = win[0];
+        let b = win[1];
+        for node in nodes {
+            if node.id == source || node.id == target {
+                continue;
+            }
+            let (hw, hh) = node_half_size(node.kind);
+            if segment_intersects_box(
+                a,
+                b,
+                node.x - hw - pad,
+                node.y - hh - pad,
+                node.x + hw + pad,
+                node.y + hh + pad,
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PortSide {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+/// Computes deterministic port-anchored, obstacle-avoiding polylines for all edges in `graph`.
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+pub fn compute_edge_routes(nodes: &[VisualNode], edges: &[VisualEdge]) -> Vec<RoutedEdge> {
+    let by_id: BTreeMap<&str, &VisualNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut min_node_x = f64::INFINITY;
+    let mut max_node_x = f64::NEG_INFINITY;
+    let mut x_coords: Vec<f64> = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        let (hw, _) = node_half_size(n.kind);
+        min_node_x = min_node_x.min(n.x - hw);
+        max_node_x = max_node_x.max(n.x + hw);
+        x_coords.push(n.x);
+    }
+    x_coords.sort_by(f64::total_cmp);
+    x_coords.dedup_by(|a, b| (*a - *b).abs() < 8.0);
+
+    // Build candidate vertical gutter X positions (midpoints between adjacent columns + outer margins).
+    let mut gutters: Vec<f64> = Vec::new();
+    for win in x_coords.windows(2) {
+        if win[1] - win[0] > 196.0 {
+            gutters.push(f64::midpoint(win[0], win[1]));
+        }
+    }
+    if min_node_x.is_finite() {
+        gutters.push(min_node_x - 36.0);
+        gutters.push(max_node_x + 36.0);
+    }
+
+    // Step 1: Determine which card side each edge attaches to at source and target.
+    let mut edge_sides: Vec<(PortSide, PortSide, bool)> = Vec::with_capacity(edges.len());
+    let mut port_lists: BTreeMap<(&str, PortSide), Vec<(usize, f64)>> = BTreeMap::new();
+
+    for (e_idx, edge) in edges.iter().enumerate() {
+        let (Some(&u), Some(&v)) = (
+            by_id.get(edge.source.as_str()),
+            by_id.get(edge.target.as_str()),
+        ) else {
+            edge_sides.push((PortSide::Bottom, PortSide::Top, false));
+            continue;
+        };
+        let same_row = (u.y - v.y).abs() <= 24.0;
+        let (src_side, dst_side, is_same_row_hop) = if same_row {
+            let (lo_x, hi_x) = if u.x <= v.x { (u.x, v.x) } else { (v.x, u.x) };
+            let has_blocker = nodes.iter().any(|n| {
+                n.id != u.id
+                    && n.id != v.id
+                    && (n.y - u.y).abs() <= 40.0
+                    && n.x > lo_x + 10.0
+                    && n.x < hi_x - 10.0
+            });
+            if has_blocker {
+                (PortSide::Top, PortSide::Top, true)
+            } else if u.x <= v.x {
+                (PortSide::Right, PortSide::Left, false)
+            } else {
+                (PortSide::Left, PortSide::Right, false)
+            }
+        } else if u.y < v.y {
+            (PortSide::Bottom, PortSide::Top, false)
+        } else {
+            (PortSide::Top, PortSide::Bottom, false)
+        };
+        edge_sides.push((src_side, dst_side, is_same_row_hop));
+
+        let src_sort_key = match src_side {
+            PortSide::Top | PortSide::Bottom => v.x,
+            PortSide::Left | PortSide::Right => v.y,
+        };
+        let dst_sort_key = match dst_side {
+            PortSide::Top | PortSide::Bottom => u.x,
+            PortSide::Left | PortSide::Right => u.y,
+        };
+        port_lists
+            .entry((u.id.as_str(), src_side))
+            .or_default()
+            .push((e_idx, src_sort_key));
+        port_lists
+            .entry((v.id.as_str(), dst_side))
+            .or_default()
+            .push((e_idx, dst_sort_key));
+    }
+
+    // Step 2: Sort incident edges along each card border by peer coordinate and assign evenly spaced slots.
+    let mut port_coords: BTreeMap<(usize, bool), (f64, f64)> = BTreeMap::new();
+    for ((node_id, side), mut list) in port_lists {
+        let Some(&node) = by_id.get(node_id) else {
+            continue;
+        };
+        list.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let (hw, hh) = node_half_size(node.kind);
+        let n_ports = list.len();
+        for (slot, (e_idx, _)) in list.into_iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let frac = if n_ports <= 1 {
+                0.0
+            } else {
+                ((slot as f64) / ((n_ports - 1) as f64)) * 2.0 - 1.0
+            };
+            let pt = match side {
+                PortSide::Top => (node.x + frac * hw * 0.68, node.y - hh),
+                PortSide::Bottom => (node.x + frac * hw * 0.68, node.y + hh),
+                PortSide::Left => (node.x - hw, node.y + frac * hh * 0.55),
+                PortSide::Right => (node.x + hw, node.y + frac * hh * 0.55),
+            };
+            let is_source = edges[e_idx].source == node_id;
+            port_coords.insert((e_idx, is_source), pt);
+        }
+    }
+
+    // Step 3: Route each edge using obstacle-free channels when needed.
+    let mut same_row_lane_counter: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut routes = Vec::with_capacity(edges.len());
+
+    for (e_idx, edge) in edges.iter().enumerate() {
+        let (Some(&u), Some(&v)) = (
+            by_id.get(edge.source.as_str()),
+            by_id.get(edge.target.as_str()),
+        ) else {
+            continue;
+        };
+        let p1 = port_coords
+            .get(&(e_idx, true))
+            .copied()
+            .unwrap_or((u.x, u.y));
+        let p2 = port_coords
+            .get(&(e_idx, false))
+            .copied()
+            .unwrap_or((v.x, v.y));
+        let (_, _, is_same_row_hop) = edge_sides[e_idx];
+
+        let points = if is_same_row_hop {
+            #[allow(clippy::cast_possible_truncation)]
+            let row_key = (u.y.round() as i64) / 20;
+            let lane = same_row_lane_counter.entry(row_key).or_insert(0);
+            let lane_idx = *lane;
+            *lane += 1;
+            #[allow(clippy::cast_precision_loss)]
+            let ch_y = p1.1.min(p2.1) - 34.0 - ((lane_idx % 4) as f64) * 14.0;
+            vec![p1, (p1.0, ch_y), (p2.0, ch_y), p2]
+        } else if polyline_clear_of_obstacles(&[p1, p2], nodes, &u.id, &v.id, 3.0) {
+            vec![p1, p2]
+        } else {
+            // Obstacle detected on direct path (e.g. multi-rank edge): route through inter-row channels + clear vertical gutter.
+            let (top_p, bot_p, swapped) = if p1.1 <= p2.1 {
+                (p1, p2, false)
+            } else {
+                (p2, p1, true)
+            };
+            let top_ch_y = top_p.1 + 32.0;
+            let bot_ch_y = bot_p.1 - 32.0;
+            let mid_x = f64::midpoint(top_p.0, bot_p.0);
+
+            let mut candidates = gutters.clone();
+            candidates.push(top_p.0);
+            candidates.push(bot_p.0);
+            candidates.sort_by(|a, b| (a - mid_x).abs().total_cmp(&(b - mid_x).abs()));
+
+            let mut chosen = vec![top_p, (top_p.0, top_ch_y), (bot_p.0, bot_ch_y), bot_p];
+            for gx in candidates {
+                let poly = vec![
+                    top_p,
+                    (top_p.0, top_ch_y),
+                    (gx, top_ch_y),
+                    (gx, bot_ch_y),
+                    (bot_p.0, bot_ch_y),
+                    bot_p,
+                ];
+                if polyline_clear_of_obstacles(&poly, nodes, &u.id, &v.id, 3.0) {
+                    chosen = poly;
+                    break;
+                }
+            }
+            if swapped {
+                chosen.reverse();
+            }
+            chosen
+        };
+
+        routes.push(RoutedEdge {
+            id: edge.id.clone(),
+            source: edge.source.clone(),
+            target: edge.target.clone(),
+            points,
+        });
+    }
+
+    routes
+}
+
+fn sample_polyline(points: &[(f64, f64)], t: f64) -> (f64, f64) {
+    if points.is_empty() {
+        return (0.0, 0.0);
+    }
+    if points.len() == 1 {
+        return points[0];
+    }
+    let mut seg_lens = Vec::with_capacity(points.len() - 1);
+    let mut total = 0.0_f64;
+    for win in points.windows(2) {
+        let len = (win[1].0 - win[0].0).hypot(win[1].1 - win[0].1);
+        seg_lens.push(len);
+        total += len;
+    }
+    if total <= 1e-6 {
+        return points[0];
+    }
+    let target = total * t.clamp(0.0, 1.0);
+    let mut acc = 0.0_f64;
+    for (idx, &len) in seg_lens.iter().enumerate() {
+        if acc + len >= target || idx + 1 == seg_lens.len() {
+            let local_t = if len <= 1e-6 {
+                0.0
+            } else {
+                (target - acc) / len
+            };
+            let a = points[idx];
+            let b = points[idx + 1];
+            return (a.0 + (b.0 - a.0) * local_t, a.1 + (b.1 - a.1) * local_t);
+        }
+        acc += len;
+    }
+    *points.last().unwrap_or(&points[0])
+}
+
+fn polyline_to_svg_path(points: &[(f64, f64)], parallel_offset: f64) -> String {
+    if points.len() < 2 {
+        return String::new();
+    }
+    if points.len() == 2 {
+        let (x1, y1) = points[0];
+        let (x2, y2) = points[1];
+        if parallel_offset.abs() < 0.5 {
+            return format!("M {x1:.1} {y1:.1} L {x2:.1} {y2:.1}");
+        }
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let dist = dx.hypot(dy).max(1.0);
+        let nx = -dy / dist;
+        let ny = dx / dist;
+        let cx = f64::midpoint(x1, x2) + nx * parallel_offset;
+        let cy = f64::midpoint(y1, y2) + ny * parallel_offset;
+        return format!("M {x1:.1} {y1:.1} Q {cx:.1} {cy:.1} {x2:.1} {y2:.1}");
+    }
+
+    // Rounded orthogonal / channel polyline with 10px corner fillets.
+    let mut d = format!("M {:.1} {:.1}", points[0].0, points[0].1);
+    let corner_r = 10.0_f64;
+    for i in 1..(points.len() - 1) {
+        let prev = points[i - 1];
+        let curr = points[i];
+        let next = points[i + 1];
+        let v1x = prev.0 - curr.0;
+        let v1y = prev.1 - curr.1;
+        let l1 = v1x.hypot(v1y);
+        let v2x = next.0 - curr.0;
+        let v2y = next.1 - curr.1;
+        let l2 = v2x.hypot(v2y);
+        let r = corner_r.min(l1 * 0.4).min(l2 * 0.4);
+        if r < 1.0 {
+            let _ = write!(d, " L {:.1} {:.1}", curr.0, curr.1);
+        } else {
+            let p_in = (curr.0 + v1x / l1 * r, curr.1 + v1y / l1 * r);
+            let p_out = (curr.0 + v2x / l2 * r, curr.1 + v2y / l2 * r);
+            let _ = write!(
+                d,
+                " L {:.1} {:.1} Q {:.1} {:.1} {:.1} {:.1}",
+                p_in.0, p_in.1, curr.0, curr.1, p_out.0, p_out.1
+            );
+        }
+    }
+    let last = points[points.len() - 1];
+    let _ = write!(d, " L {:.1} {:.1}", last.0, last.1);
+    d
+}
+
+fn write_svg_iface_badge_at(out: &mut String, iface: &str, pt: (f64, f64), stroke: &str) {
+    let (bx, by) = pt;
     let lbl = truncate_label(iface, 12);
     #[allow(clippy::cast_precision_loss)]
     let w = ((lbl.chars().count() as f64) * 5.2 + 10.0).clamp(32.0, 84.0);
@@ -404,13 +863,18 @@ fn write_svg_iface_badge(
     );
 }
 
+fn boxes_overlap(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> bool {
+    a.0 < b.2 && a.2 > b.0 && a.1 < b.3 && a.3 > b.1
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_svg_edge_pill(
     out: &mut String,
     edge: &VisualEdge,
-    lx: f64,
-    ly: f64,
+    points: &[(f64, f64)],
     stroke: &str,
     is_problem: bool,
+    placed_pills: &mut Vec<(f64, f64, f64, f64)>,
 ) {
     if edge.label.is_empty() {
         return;
@@ -423,55 +887,80 @@ fn write_svg_edge_pill(
     let short_lbl = truncate_label(&format!("{prefix}{}", edge.label), 30);
     #[allow(clippy::cast_precision_loss)]
     let pill_w = ((short_lbl.chars().count() as f64) * 5.8 + 16.0).clamp(48.0, 198.0);
-    let pill_fill = if is_problem { "#2a1219" } else { "#0f172a" };
-    let pill_stroke_op = if is_problem { "0.95" } else { "0.55" };
+    let pill_h = 18.0_f64;
+
+    // Greedy pill overlap staggering: try t=0.50, 0.38, 0.62, then vertical nudge ±20px.
+    let mut chosen = sample_polyline(points, 0.50);
+    let candidate_positions = [
+        sample_polyline(points, 0.50),
+        sample_polyline(points, 0.38),
+        sample_polyline(points, 0.62),
+        (chosen.0, chosen.1 - 20.0),
+        (chosen.0, chosen.1 + 20.0),
+    ];
+    for pos in candidate_positions {
+        let bbox = (
+            pos.0 - pill_w / 2.0 - 2.0,
+            pos.1 - pill_h / 2.0 - 2.0,
+            pos.0 + pill_w / 2.0 + 2.0,
+            pos.1 + pill_h / 2.0 + 2.0,
+        );
+        if !placed_pills.iter().any(|&p| boxes_overlap(bbox, p)) {
+            chosen = pos;
+            placed_pills.push(bbox);
+            break;
+        }
+    }
+    let (lx, ly) = chosen;
+    let is_priority = is_problem || edge.bundle_count > 1;
+    let pill_tier_cls = if is_priority {
+        "viz-edge-pill-group viz-edge-priority-label"
+    } else {
+        "viz-edge-pill-group viz-edge-detail-label"
+    };
+    let pill_fill = if is_problem {
+        "#2a1219"
+    } else if edge.bundle_count > 1 {
+        "#0c233a"
+    } else {
+        "#0f172a"
+    };
+    let pill_stroke_op = if is_priority { "0.95" } else { "0.55" };
+    let _ = writeln!(out, "        <g class=\"{pill_tier_cls}\">");
     let _ = writeln!(
         out,
-        "        <rect class=\"viz-edge-pill\" x=\"{:.1}\" y=\"{:.1}\" width=\"{pill_w:.1}\" height=\"18\" rx=\"9\" fill=\"{pill_fill}\" fill-opacity=\"0.94\" stroke=\"{stroke}\" stroke-opacity=\"{pill_stroke_op}\" stroke-width=\"1.1\"/>",
+        "          <rect class=\"viz-edge-pill\" x=\"{:.1}\" y=\"{:.1}\" width=\"{pill_w:.1}\" height=\"18\" rx=\"9\" fill=\"{pill_fill}\" fill-opacity=\"0.94\" stroke=\"{stroke}\" stroke-opacity=\"{pill_stroke_op}\" stroke-width=\"1.1\"/>",
         lx - pill_w / 2.0,
         ly - 9.5
     );
     let _ = writeln!(
         out,
-        "        <text class=\"viz-edge-label\" x=\"{lx:.1}\" y=\"{:.1}\" fill=\"{}\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"9.5\" font-weight=\"600\" text-anchor=\"middle\">{}</text>",
+        "          <text class=\"viz-edge-label\" x=\"{lx:.1}\" y=\"{:.1}\" fill=\"{}\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"9.5\" font-weight=\"600\" text-anchor=\"middle\">{}</text>",
         ly + 3.0,
         if is_problem { "#fecaca" } else { "#e2e8f0" },
         escape_xml(&short_lbl)
     );
+    let _ = writeln!(out, "        </g>");
 }
 
+#[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
 fn write_svg_single_edge(
     out: &mut String,
     edge: &VisualEdge,
-    p1: (f64, f64),
-    p2: (f64, f64),
+    points: &[(f64, f64)],
     idx: usize,
     total: usize,
     lens: Lens,
+    placed_pills: &mut Vec<(f64, f64, f64, f64)>,
 ) {
-    let (x1, y1) = p1;
-    let (x2, y2) = p2;
-    let dx = x2 - x1;
-    let dy = y2 - y1;
-    let dist = dx.hypot(dy).max(1.0);
-    let nx = -dy / dist;
-    let ny = dx / dist;
-
-    let same_tier_horizontal = dy.abs() < 12.0 && dx.abs() > 260.0;
+    if points.len() < 2 {
+        return;
+    }
     #[allow(clippy::cast_precision_loss)]
     let centered = (idx as f64) - ((total.saturating_sub(1) as f64) / 2.0);
-    let base_offset = if total > 1 {
-        centered * 36.0
-    } else if same_tier_horizontal {
-        -46.0
-    } else {
-        0.0
-    };
-
-    let cx = f64::midpoint(x1, x2) + nx * base_offset;
-    let cy = f64::midpoint(y1, y2) + ny * base_offset;
-    let lx = 0.25 * x1 + 0.5 * cx + 0.25 * x2;
-    let ly = 0.25 * y1 + 0.5 * cy + 0.25 * y2;
+    // Tight 18px parallel curve offset for distinct protocols on the same device pair.
+    let parallel_offset = if total > 1 { centered * 18.0 } else { 0.0 };
+    let path_d = polyline_to_svg_path(points, parallel_offset);
 
     let is_problem = edge.status.is_problem();
     let origin = edge
@@ -502,47 +991,65 @@ fn write_svg_single_edge(
     } else {
         " marker-end=\"url(#viz-arrow)\""
     };
-    let stroke_w = if is_problem { "2.9" } else { "2.2" };
+    let stroke_w = if edge.bundle_count > 1 && is_problem {
+        "3.8"
+    } else if edge.bundle_count > 1 {
+        "3.2"
+    } else if is_problem {
+        "2.9"
+    } else {
+        "2.1"
+    };
     let problem_cls = if is_problem { " viz-edge-problem" } else { "" };
+    let bundle_cls = if edge.bundle_count > 1 {
+        " viz-edge-bundle"
+    } else {
+        ""
+    };
 
     let _ = writeln!(
         out,
-        "      <g class=\"viz-edge{problem_cls}\" data-edge-id=\"{}\" data-source=\"{}\" data-target=\"{}\" data-protocol=\"{}\" data-status=\"{:?}\" data-origin=\"{}\" data-problem=\"{}\">",
+        "      <g class=\"viz-edge{problem_cls}{bundle_cls}\" data-edge-id=\"{}\" data-source=\"{}\" data-target=\"{}\" data-protocol=\"{}\" data-status=\"{:?}\" data-origin=\"{}\" data-problem=\"{}\" data-bundle-count=\"{}\">",
         escape_xml(&edge.id),
         escape_xml(&edge.source),
         escape_xml(&edge.target),
         escape_xml(&edge.protocol),
         edge.status,
         escape_xml(origin),
-        is_problem
+        is_problem,
+        edge.bundle_count
     );
     let _ = writeln!(
         out,
-        "        <path class=\"viz-edge-hit\" d=\"M {x1:.1} {y1:.1} Q {cx:.1} {cy:.1} {x2:.1} {y2:.1}\" fill=\"none\" stroke=\"transparent\" stroke-width=\"16\"/>"
+        "        <path class=\"viz-edge-hit\" d=\"{path_d}\" fill=\"none\" stroke=\"transparent\" stroke-width=\"16\"/>"
     );
     let _ = writeln!(
         out,
-        "        <path class=\"viz-edge-path\" d=\"M {x1:.1} {y1:.1} Q {cx:.1} {cy:.1} {x2:.1} {y2:.1}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{stroke_w}\" stroke-linecap=\"round\"{dash_attr}{marker_attr}/>"
+        "        <path class=\"viz-edge-path\" d=\"{path_d}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{stroke_w}\" stroke-linecap=\"round\"{dash_attr}{marker_attr}/>"
     );
 
-    if dist > 170.0 {
+    let first = points[0];
+    let last = points[points.len() - 1];
+    let dist = (last.0 - first.0).hypot(last.1 - first.1);
+    if dist > 150.0 {
         if let Some(si) = &edge.source_iface {
-            write_svg_iface_badge(out, si, p1, (cx, cy), p2, 0.23, stroke);
+            write_svg_iface_badge_at(out, si, sample_polyline(points, 0.22), stroke);
         }
         if let Some(ti) = &edge.target_iface {
-            write_svg_iface_badge(out, ti, p1, (cx, cy), p2, 0.77, stroke);
+            write_svg_iface_badge_at(out, ti, sample_polyline(points, 0.78), stroke);
         }
     }
-    write_svg_edge_pill(out, edge, lx, ly, stroke, is_problem);
+    write_svg_edge_pill(out, edge, points, stroke, is_problem, placed_pills);
     let _ = writeln!(out, "      </g>");
 }
 
-fn write_svg_edges(
-    out: &mut String,
-    edges: &[VisualEdge],
-    coords: &BTreeMap<&str, (f64, f64)>,
-    lens: Lens,
-) {
+fn write_svg_edges(out: &mut String, edges: &[VisualEdge], nodes: &[VisualNode], lens: Lens) {
+    let routes = compute_edge_routes(nodes, edges);
+    let route_map: BTreeMap<&str, &[(f64, f64)]> = routes
+        .iter()
+        .map(|r| (r.id.as_str(), r.points.as_slice()))
+        .collect();
+
     let mut pair_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
     for edge in edges {
         *pair_counts
@@ -561,12 +1068,10 @@ fn write_svg_edges(
             .then_with(|| a.id.cmp(&b.id))
     });
 
+    let mut placed_pills: Vec<(f64, f64, f64, f64)> = Vec::new();
     let _ = writeln!(out, "    <g class=\"viz-edges\" id=\"viz-edges-layer\">");
     for edge in ordered_edges {
-        let Some(&p1) = coords.get(edge.source.as_str()) else {
-            continue;
-        };
-        let Some(&p2) = coords.get(edge.target.as_str()) else {
+        let Some(&points) = route_map.get(edge.id.as_str()) else {
             continue;
         };
         let pair = canonical_pair(&edge.source, &edge.target);
@@ -574,7 +1079,7 @@ fn write_svg_edges(
         let slot = pair_seen.entry(pair).or_insert(0);
         let idx = *slot;
         *slot += 1;
-        write_svg_single_edge(out, edge, p1, p2, idx, total, lens);
+        write_svg_single_edge(out, edge, points, idx, total, lens, &mut placed_pills);
     }
     let _ = writeln!(out, "    </g>");
 }
@@ -652,11 +1157,40 @@ fn write_svg_epistemic_pill(
     );
 }
 
+fn write_svg_shared_segment_node(out: &mut String, node: &VisualNode) {
+    let seg_w = SEGMENT_HALF_W * 2.0;
+    let seg_h = SEGMENT_HALF_H * 2.0;
+    let rx = node.x - SEGMENT_HALF_W;
+    let ry = node.y - SEGMENT_HALF_H;
+    let _ = writeln!(
+        out,
+        "      <g class=\"viz-node viz-node-segment\" data-node-id=\"{}\" data-role=\"shared_segment\" data-verdict=\"{}\" data-kind=\"SharedSegment\" tabindex=\"0\">",
+        escape_xml(&node.id),
+        escape_xml(&node.epistemic_verdict),
+    );
+    let _ = writeln!(
+        out,
+        "        <rect class=\"viz-node-card\" x=\"{rx:.1}\" y=\"{ry:.1}\" width=\"{seg_w:.0}\" height=\"{seg_h:.0}\" rx=\"16\" fill=\"#0c2233\" stroke=\"#22d3ee\" stroke-width=\"1.6\" filter=\"url(#viz-shadow)\"/>"
+    );
+    let _ = writeln!(
+        out,
+        "        <text class=\"viz-node-title\" x=\"{:.1}\" y=\"{:.1}\" fill=\"#cffafe\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"9.5\" font-weight=\"650\" text-anchor=\"middle\">⇌ {}</text>",
+        node.x,
+        node.y + 3.5,
+        escape_xml(&truncate_label(&node.label, 20))
+    );
+    let _ = writeln!(out, "      </g>");
+}
+
 fn write_svg_nodes(out: &mut String, nodes: &[VisualNode], lens: Lens) {
     let _ = writeln!(out, "    <g class=\"viz-nodes\" id=\"viz-nodes-layer\">");
     for node in nodes {
-        let card_w = 188.0_f64;
-        let card_h = 74.0_f64;
+        if node.kind == NodeKind::SharedSegment {
+            write_svg_shared_segment_node(out, node);
+            continue;
+        }
+        let card_w = NODE_HALF_W * 2.0;
+        let card_h = NODE_HALF_H * 2.0;
         let rx = node.x - card_w / 2.0;
         let ry = node.y - card_h / 2.0;
         let dot = epistemic_dot_color(&node.epistemic_verdict);

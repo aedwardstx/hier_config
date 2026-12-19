@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::auth::{AuthConfig, AuthMode, Capability, hash_bearer_token};
 use crate::datasets::{load_config_dir, load_scenario_file, load_snapshot_dir};
+use crate::diagnostics::{DEFAULT_SLOW_REQUEST_MS, DiagnosticsConfig, DiagnosticsSink};
 use crate::error::ServerError;
 use crate::registry::{AppState, SnapshotRegistry};
 
@@ -114,6 +115,18 @@ pub struct ServerCli {
     /// Optional CORS `Access-Control-Allow-Origin` header value (CORS disabled by default).
     #[arg(long)]
     pub cors_allow_origin: Option<String>,
+
+    /// Enable structured diagnostics & warning capture mode (auto-creates `/tmp/hier_config_ui_diag_<pid>.jsonl`).
+    #[arg(long, default_value_t = false, env = "HIER_CONFIG_DIAG_MODE")]
+    pub diag_mode: bool,
+
+    /// Custom append-only JSONL file path for diagnostics capture (implies `--diag-mode`).
+    #[arg(long, env = "HIER_CONFIG_DIAG_LOG")]
+    pub diag_log: Option<PathBuf>,
+
+    /// Latency threshold in milliseconds above which HTTP requests emit `slow_request` warnings.
+    #[arg(long, default_value_t = DEFAULT_SLOW_REQUEST_MS, env = "HIER_CONFIG_DIAG_SLOW_MS")]
+    pub diag_slow_ms: u64,
 }
 
 impl ServerCli {
@@ -198,6 +211,12 @@ impl ServerCli {
             registry.insert(ds);
         }
 
-        Ok(Arc::new(AppState::new(registry, auth, self.enable_mcp)))
+        let diag_config =
+            DiagnosticsConfig::from_cli(self.diag_mode, self.diag_log.clone(), self.diag_slow_ms);
+        let diagnostics = Arc::new(DiagnosticsSink::new(diag_config));
+
+        Ok(Arc::new(
+            AppState::new(registry, auth, self.enable_mcp).with_diagnostics(diagnostics),
+        ))
     }
 }

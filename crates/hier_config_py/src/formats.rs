@@ -5,7 +5,7 @@
 //! the same JSON/XML/NETCONF/gNMI rendering the Python package does.
 
 use hier_config_core::formats::{self, FormatError, GnmiRemediation};
-use hier_config_core::{Driver, Platform, Tree};
+use hier_config_core::{Driver, Tree};
 use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -30,15 +30,42 @@ fn keys_arg(list_keys: Option<Vec<String>>) -> Option<Vec<String>> {
     list_keys.filter(|keys| !keys.is_empty())
 }
 
-/// Publishes a freshly built tree as an `HConfig` owned by `driver_obj`.
-fn publish(
+type FormatParser = fn(Driver, &str, Option<&[String]>) -> Result<Tree, FormatError>;
+type RemediationRenderer<T> = fn(&Tree, Option<&Tree>, Option<&[String]>) -> Result<T, FormatError>;
+
+/// Parses a structured document and publishes it as an `HConfig` owned by `driver_obj`.
+fn parse_format_config(
     py: Python<'_>,
-    tree: Result<Tree, FormatError>,
-    platform: Platform,
     driver_obj: Py<PyAny>,
+    source: &str,
+    list_keys: Option<Vec<String>>,
+    parser: FormatParser,
 ) -> PyResult<Py<PyHConfig>> {
-    let tree = tree.map_err(|error| format_err(&error))?;
+    let platform = PyHConfig::parse_platform(py, &driver_obj)?;
+    let keys = keys_arg(list_keys);
+    let tree = parser(Driver::for_platform(platform), source, keys.as_deref())
+        .map_err(|error| format_err(&error))?;
     create_py_hconfig(py, tree, platform, driver_obj)
+}
+
+/// Runs a remediation format renderer with optional `running` tree lock held.
+fn render_remediation<T>(
+    remediation: &Bound<'_, PyHConfig>,
+    running: Option<&Bound<'_, PyHConfig>>,
+    list_keys: Option<Vec<String>>,
+    renderer: RemediationRenderer<T>,
+) -> PyResult<T> {
+    let keys = keys_arg(list_keys);
+    let run = |running_tree: Option<&Tree>| -> PyResult<T> {
+        with_tree(remediation, |tree| {
+            renderer(tree, running_tree, keys.as_deref())
+        })?
+        .map_err(|error| format_err(&error))
+    };
+    match running {
+        Some(running) => with_tree(running, |running_tree| run(Some(running_tree)))?,
+        None => run(None),
+    }
 }
 
 /// Converts a `serde_json` value into the equivalent Python object.
@@ -100,10 +127,7 @@ pub(crate) fn formats_from_json(
         Vec<String>,
     >,
 ) -> PyResult<Py<PyHConfig>> {
-    let platform = PyHConfig::parse_platform(py, &driver_obj)?;
-    let keys = keys_arg(list_keys);
-    let tree = formats::from_json(Driver::for_platform(platform), data, keys.as_deref());
-    publish(py, tree, platform, driver_obj)
+    parse_format_config(py, driver_obj, data, list_keys, formats::from_json)
 }
 
 /// Renders an `HConfig` built by `formats_from_json` back to JSON text.
@@ -133,10 +157,7 @@ pub(crate) fn formats_from_xml(
         Vec<String>,
     >,
 ) -> PyResult<Py<PyHConfig>> {
-    let platform = PyHConfig::parse_platform(py, &driver_obj)?;
-    let keys = keys_arg(list_keys);
-    let tree = formats::from_xml(Driver::for_platform(platform), source, keys.as_deref());
-    publish(py, tree, platform, driver_obj)
+    parse_format_config(py, driver_obj, source, list_keys, formats::from_xml)
 }
 
 /// Renders an `HConfig` built by `formats_from_xml` back to XML text.
@@ -163,17 +184,7 @@ pub(crate) fn formats_to_netconf_xml(
         Vec<String>,
     >,
 ) -> PyResult<String> {
-    let keys = keys_arg(list_keys);
-    let render = |running_tree: Option<&Tree>| -> PyResult<String> {
-        with_tree(remediation, |tree| {
-            formats::to_netconf_xml(tree, running_tree, keys.as_deref())
-        })?
-        .map_err(|error| format_err(&error))
-    };
-    match running {
-        Some(running) => with_tree(running, |running_tree| render(Some(running_tree)))?,
-        None => render(None),
-    }
+    render_remediation(remediation, running, list_keys, formats::to_netconf_xml)
 }
 
 /// Renders a remediation as a gNMI-`SetRequest`-style dict.
@@ -191,16 +202,6 @@ pub(crate) fn formats_to_gnmi_json(
         Vec<String>,
     >,
 ) -> PyResult<Py<PyAny>> {
-    let keys = keys_arg(list_keys);
-    let render = |running_tree: Option<&Tree>| -> PyResult<GnmiRemediation> {
-        with_tree(remediation, |tree| {
-            formats::to_gnmi_json(tree, running_tree, keys.as_deref())
-        })?
-        .map_err(|error| format_err(&error))
-    };
-    let result = match running {
-        Some(running) => with_tree(running, |running_tree| render(Some(running_tree)))?,
-        None => render(None),
-    }?;
+    let result = render_remediation(remediation, running, list_keys, formats::to_gnmi_json)?;
     gnmi_to_py(py, &result)
 }

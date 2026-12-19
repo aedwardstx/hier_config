@@ -9,16 +9,20 @@ use hier_config_ir::{
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyType};
+use pyo3::types::{PyDict, PyList, PyType};
 
 use crate::base::PyHConfigBase;
 use crate::errors::{lower_err_to_py, render_err_to_py};
 use crate::root::{PyHConfig, create_py_hconfig};
 use crate::tree::PyRwLockExt;
 
-use super::config::PyNeutralConfig;
+use super::config::{PyNeutralConfig, build_merge_options, validate_neutral_to_py};
+use super::views::{
+    PyInterfacesView, PyManagementView, PyOverlaysView, PyPolicyView, PyRoutingView,
+    PySecurityView, PyServicesView, PySwitchingView, PySystemView, PyVrfsView,
+};
 use super::{
-    json_to_py_any, parse_platform_arg, parse_platform_id_arg, platform_to_py_enum,
+    json_to_py_any, parse_platform_arg, parse_platform_id_arg, platform_to_py_enum, py_any_to_json,
     translate_device_to_py_dict,
 };
 
@@ -172,6 +176,174 @@ impl PyDeviceConfig {
         Self {
             inner: Arc::new(updated),
         }
+    }
+
+    /// Deep-merges a strict Python `dict` patch onto this `DeviceConfig`'s Ring 1 `neutral`
+    /// while preserving Ring 2 `vendor_ext` and Ring 3 `residual_config`.
+    #[pyo3(signature = (
+        patch,
+        *,
+        list_policy = "append_unique",
+        remove_interfaces = None,
+        remove_vrfs = None,
+        remove_vlans = None,
+        remove_bgp_neighbors = None,
+        bool_overrides = None
+    ))]
+    #[gen_stub(override_return_type(type_repr="DeviceConfig", imports=()))]
+    #[allow(clippy::too_many_arguments)]
+    fn with_patch(
+        &self,
+        #[gen_stub(override_type(type_repr="dict[str, object]", imports=()))] patch: &Bound<
+            '_,
+            PyAny,
+        >,
+        #[gen_stub(override_type(type_repr="str", imports=()))] list_policy: &str,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))]
+        remove_interfaces: Option<Vec<String>>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] remove_vrfs: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] remove_vlans: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="list[tuple[str, str]] | None", imports=()))]
+        remove_bgp_neighbors: Option<Vec<(String, String)>>,
+        #[gen_stub(override_type(type_repr="dict[str, bool] | None", imports=()))]
+        bool_overrides: Option<BTreeMap<String, bool>>,
+    ) -> PyResult<Self> {
+        let opts = build_merge_options(
+            list_policy,
+            remove_interfaces,
+            remove_vrfs,
+            remove_vlans,
+            remove_bgp_neighbors,
+            bool_overrides,
+        )?;
+        let json_val = py_any_to_json(patch, "patch")?;
+        let overlay: NeutralConfig = serde_json::from_value(json_val)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let mut updated = (*self.inner).clone();
+        updated.neutral = self.inner.neutral.merge_with_opts(&overlay, opts);
+        Ok(Self {
+            inner: Arc::new(updated),
+        })
+    }
+
+    /// Runs cross-field semantic validation across all 10 Ring 1 domains of `self.neutral`.
+    #[gen_stub(override_return_type(type_repr="list[dict[str, str]]", imports=()))]
+    fn validate(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        validate_neutral_to_py(py, &self.inner.neutral)
+    }
+
+    /// Frozen lazy view over `neutral.system` (`SystemView`).
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="SystemView", imports=()))]
+    fn system(&self) -> PySystemView {
+        PySystemView {
+            neutral: Arc::new(self.inner.neutral.clone()),
+        }
+    }
+
+    /// Frozen lazy view over `neutral.vrfs` (`VrfsView`).
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="VrfsView", imports=()))]
+    fn vrfs(&self) -> PyVrfsView {
+        PyVrfsView {
+            neutral: Arc::new(self.inner.neutral.clone()),
+        }
+    }
+
+    /// Frozen lazy view over `neutral.interfaces` (`InterfacesView`).
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="InterfacesView", imports=()))]
+    fn interfaces(&self) -> PyInterfacesView {
+        PyInterfacesView {
+            neutral: Arc::new(self.inner.neutral.clone()),
+        }
+    }
+
+    /// Frozen lazy view over `neutral.routing` (`RoutingView`).
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="RoutingView", imports=()))]
+    fn routing(&self) -> PyRoutingView {
+        PyRoutingView {
+            neutral: Arc::new(self.inner.neutral.clone()),
+        }
+    }
+
+    /// Frozen lazy view over `neutral.policy` (`PolicyView`).
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="PolicyView", imports=()))]
+    fn policy(&self) -> PyPolicyView {
+        PyPolicyView {
+            neutral: Arc::new(self.inner.neutral.clone()),
+        }
+    }
+
+    /// Optional frozen lazy view over `neutral.switching` (`SwitchingView | None`).
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="SwitchingView | None", imports=()))]
+    fn switching(&self) -> Option<PySwitchingView> {
+        self.inner
+            .neutral
+            .switching
+            .as_ref()
+            .map(|_| PySwitchingView {
+                neutral: Arc::new(self.inner.neutral.clone()),
+            })
+    }
+
+    /// Optional frozen lazy view over `neutral.security` (`SecurityView | None`).
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="SecurityView | None", imports=()))]
+    fn security(&self) -> Option<PySecurityView> {
+        self.inner
+            .neutral
+            .security
+            .as_ref()
+            .map(|_| PySecurityView {
+                neutral: Arc::new(self.inner.neutral.clone()),
+            })
+    }
+
+    /// Optional frozen lazy view over `neutral.overlays` (`OverlaysView | None`).
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="OverlaysView | None", imports=()))]
+    fn overlays(&self) -> Option<PyOverlaysView> {
+        self.inner
+            .neutral
+            .overlays
+            .as_ref()
+            .map(|_| PyOverlaysView {
+                neutral: Arc::new(self.inner.neutral.clone()),
+            })
+    }
+
+    /// Optional frozen lazy view over `neutral.services` (`ServicesView | None`).
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="ServicesView | None", imports=()))]
+    fn services(&self) -> Option<PyServicesView> {
+        self.inner
+            .neutral
+            .services
+            .as_ref()
+            .map(|_| PyServicesView {
+                neutral: Arc::new(self.inner.neutral.clone()),
+            })
+    }
+
+    /// Optional frozen lazy view over `neutral.management` (`ManagementView | None`).
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="ManagementView | None", imports=()))]
+    fn management(&self) -> Option<PyManagementView> {
+        self.inner
+            .neutral
+            .management
+            .as_ref()
+            .map(|_| PyManagementView {
+                neutral: Arc::new(self.inner.neutral.clone()),
+            })
     }
 
     /// Typed Ring 2 vendor extensions serialized as a `dict`, or `None` when absent.

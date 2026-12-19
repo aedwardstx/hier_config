@@ -285,6 +285,12 @@ impl PlatformCodec for CiscoIosCodec {
         lower_ios_cbac_inspection(canonical_tree, &mut model, vendor_ext, consumed);
         lower_ios_crypto_keyring_and_isakmp(canonical_tree, &mut model, consumed);
         lower_ios_qos_class_maps(canonical_tree, &mut model, consumed);
+        crate::qos_codecs::lower_qos_policy_maps(
+            canonical_tree,
+            &mut model,
+            consumed,
+            &mut Vec::new(),
+        );
 
         Ok(model)
     }
@@ -342,6 +348,7 @@ impl PlatformCodec for CiscoIosCodec {
         emit_policy_fwd(&mut tree, model)?;
         emit_ios_cbac_groups(&mut tree, vendor_ext)?;
         ios_family::emit_qos_class_maps(&mut tree, model, IosDialect::CiscoIos)?;
+        crate::qos_codecs::emit_qos_policy_maps(&mut tree, model, true, false)?;
         crate::firewall_codecs::emit_ios_zbfw(&mut tree, model)?;
         crate::emit_platform_management_and_ext(self.platform(), model, vendor_ext, &mut tree)?;
 

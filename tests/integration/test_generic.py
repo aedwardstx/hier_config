@@ -5,40 +5,79 @@ from hier_config.models import Platform
 from hier_config.root import HConfig
 from hier_config.utils import load_driver_rules
 
+_AAA_RUNNING = (
+    "aaa group server tacacs TACACS_GROUP1",
+    "  server 192.2.0.3",
+    "  server 192.2.0.7",
+    "aaa group server radius RADIUS_GROUP1",
+    "  server 192.2.0.121",
+)
+_AAA_GENERATED = (
+    "aaa group server tacacs TACACS_GROUP2",
+    "  server 192.2.0.3",
+    "  server 192.2.0.7",
+    "aaa group server radius RADIUS_GROUP2",
+    "  server 192.2.0.121",
+)
 
-def test_generic_snmp_scenario_1() -> None:
-    platform = Platform.GENERIC
-    running_config = HConfig.from_lines(platform, ("snmp-server community public",))
-    generated_config = HConfig.from_lines(
-        platform,
+
+@pytest.mark.parametrize(
+    ("running", "generated", "expected"),
+    (
         (
-            "snmp-server community examplekey1",
-            "snmp-server community examplekey2",
-            "snmp-server host 192.2.0.1 trap version v2c community examplekey1",
-            "snmp-server host 192.2.0.2 trap version v2c community examplekey2",
-            "snmp-server host 192.2.0.3 trap version v2c community examplekey3",
+            ("snmp-server community public",),
+            (
+                "snmp-server community examplekey1",
+                "snmp-server community examplekey2",
+                "snmp-server host 192.2.0.1 trap version v2c community examplekey1",
+                "snmp-server host 192.2.0.2 trap version v2c community examplekey2",
+                "snmp-server host 192.2.0.3 trap version v2c community examplekey3",
+            ),
+            (
+                "no snmp-server community public",
+                "snmp-server community examplekey1",
+                "snmp-server community examplekey2",
+                "snmp-server host 192.2.0.1 trap version v2c community examplekey1",
+                "snmp-server host 192.2.0.2 trap version v2c community examplekey2",
+                "snmp-server host 192.2.0.3 trap version v2c community examplekey3",
+            ),
         ),
-    )
-    remediation_config = running_config.remediation(generated_config)
-    assert remediation_config.to_lines() == (
-        "no snmp-server community public",
-        "snmp-server community examplekey1",
-        "snmp-server community examplekey2",
-        "snmp-server host 192.2.0.1 trap version v2c community examplekey1",
-        "snmp-server host 192.2.0.2 trap version v2c community examplekey2",
-        "snmp-server host 192.2.0.3 trap version v2c community examplekey3",
+        (
+            _AAA_RUNNING,
+            _AAA_GENERATED,
+            (
+                "no aaa group server tacacs TACACS_GROUP1",
+                "no aaa group server radius RADIUS_GROUP1",
+                "aaa group server tacacs TACACS_GROUP2",
+                "  server 192.2.0.3",
+                "  server 192.2.0.7",
+                "aaa group server radius RADIUS_GROUP2",
+                "  server 192.2.0.121",
+            ),
+        ),
+    ),
+)
+def test_generic_remediation(
+    running: tuple[str, ...],
+    generated: tuple[str, ...],
+    expected: tuple[str, ...],
+) -> None:
+    assert (
+        HConfig.from_lines(Platform.GENERIC, running)
+        .remediation(HConfig.from_lines(Platform.GENERIC, generated))
+        .to_lines()
+        == expected
     )
 
 
 def test_generic_snmp_scenario_2() -> None:
-    platform = Platform.GENERIC
     driver = load_driver_rules(
         {
             "parent_allows_duplicate_child": [
                 {"lineage": [{"startswith": ["snmp-server community"]}]},
             ],
         },
-        platform,
+        Platform.GENERIC,
     )
     with pytest.raises(DuplicateChildError):
         HConfig.from_lines(
@@ -53,63 +92,9 @@ def test_generic_snmp_scenario_2() -> None:
         )
 
 
-def test_generic_aaa_scenario_1() -> None:
-    platform = Platform.GENERIC
-    running_config = HConfig.from_lines(
-        platform,
-        (
-            "aaa group server tacacs TACACS_GROUP1",
-            "  server 192.2.0.3",
-            "  server 192.2.0.7",
-            "aaa group server radius RADIUS_GROUP1",
-            "  server 192.2.0.121",
-        ),
-    )
-    generated_config = HConfig.from_lines(
-        platform,
-        (
-            "aaa group server tacacs TACACS_GROUP2",
-            "  server 192.2.0.3",
-            "  server 192.2.0.7",
-            "aaa group server radius RADIUS_GROUP2",
-            "  server 192.2.0.121",
-        ),
-    )
-    remediation_config = running_config.remediation(generated_config)
-    assert remediation_config.to_lines() == (
-        "no aaa group server tacacs TACACS_GROUP1",
-        "no aaa group server radius RADIUS_GROUP1",
-        "aaa group server tacacs TACACS_GROUP2",
-        "  server 192.2.0.3",
-        "  server 192.2.0.7",
-        "aaa group server radius RADIUS_GROUP2",
-        "  server 192.2.0.121",
-    )
-
-
 def test_generic_aaa_scenario_2() -> None:
-    platform = Platform.GENERIC
-    running_config = HConfig.from_lines(
-        platform,
-        (
-            "aaa group server tacacs TACACS_GROUP1",
-            "  server 192.2.0.3",
-            "  server 192.2.0.7",
-            "aaa group server radius RADIUS_GROUP1",
-            "  server 192.2.0.121",
-        ),
-    )
-    generated_config = HConfig.from_lines(
-        platform,
-        (
-            "aaa group server tacacs TACACS_GROUP2",
-            "  server 192.2.0.3",
-            "  server 192.2.0.7",
-            "aaa group server radius RADIUS_GROUP2",
-            "  server 192.2.0.121",
-        ),
-    )
-    # Create a driver with ordering rules for aaa group server management
+    running_config = HConfig.from_lines(Platform.GENERIC, _AAA_RUNNING)
+    generated_config = HConfig.from_lines(Platform.GENERIC, _AAA_GENERATED)
     driver = load_driver_rules(
         {
             "ordering": [
@@ -126,15 +111,12 @@ def test_generic_aaa_scenario_2() -> None:
         },
         Platform.GENERIC,
     )
-
     base_remediation = running_config.remediation(generated_config)
     remediation_config = HConfig(driver)
-
     for child in base_remediation.children:
         if child.text.startswith("no aaa group server "):
             original_text = child.text.removeprefix("no ")
-            running_section = running_config.children.get(original_text)
-            if running_section:
+            if running_section := running_config.children.get(original_text):
                 parent = remediation_config.add_child(original_text)
                 for running_child in running_section.children:
                     parent.add_child(f"no {running_child.text}")
@@ -145,9 +127,7 @@ def test_generic_aaa_scenario_2() -> None:
                     ) and not new_child.text.startswith("no "):
                         remediation_config.add_deep_copy_of(new_child)
                 remediation_config.add_child(f"no {original_text}")
-
     remediation_config.set_order_weight()
-
     assert remediation_config.to_lines() == (
         "aaa group server tacacs TACACS_GROUP1",
         "  no server 192.2.0.3",

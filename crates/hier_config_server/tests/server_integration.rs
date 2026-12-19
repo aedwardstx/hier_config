@@ -941,3 +941,182 @@ async fn scale_1000_device_repo_loads_graphs_caches_and_coi_drills_down_sub_seco
     assert!(!model_text.contains("super-secret-md5-1"));
     assert!(model_text.contains("<REDACTED>"));
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn scale_1500_device_repo_health_assertions_relationships_and_questions_stay_sub_second_and_lazy()
+ {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = tmp.path().join("ntb_1500");
+    std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+    for i in 0..1_500_usize {
+        let site = if i == 1_499 {
+            "snowflake99".to_string()
+        } else {
+            format!("site{:02}", i % 50)
+        };
+        let role = if i % 3 == 0 { "rtr" } else { "sw" };
+        let name = format!("{site}-{role}-{i:04}");
+        let ddir = repo_dir.join(&name);
+        std::fs::create_dir_all(&ddir).expect("mkdir dev");
+        std::fs::write(
+            ddir.join("running-config"),
+            format!(
+                "hostname {name}\n!\ninterface Loopback0\n ip address 10.1.{}.{}/32\n!\ninterface Ethernet1\n ip address 10.2.{}.{}/31\n!\n",
+                (i / 250) + 1,
+                i % 250,
+                (i / 120) + 1,
+                (i % 120) * 2
+            ),
+        )
+        .expect("write cfg");
+    }
+
+    let registry =
+        Arc::new(SnapshotRegistry::new(None, None).with_repos_dirs(vec![repo_dir.clone()]));
+    let app = build_router(Arc::new(AppState::new(
+        registry,
+        AuthConfig::default(),
+        false,
+    )));
+
+    let loaded = post_ok_json(
+        &app,
+        "/api/v1/datasets/load",
+        &json!({ "id": "repo:ntb_1500" }),
+    )
+    .await;
+    assert_eq!(loaded["stats"]["total_devices"], 1_500);
+    assert_eq!(loaded["stats"]["hydrated_devices"], 0);
+
+    // 1. /health stays sub-second with 0 devices hydrated + caches subsequent calls
+    let t_health = std::time::Instant::now();
+    let health = get_ok_json(&app, "/api/v1/snapshots/repo:ntb_1500/health").await;
+    let health_elapsed = t_health.elapsed();
+    assert!(
+        health_elapsed < std::time::Duration::from_secs(1),
+        "/health on 1,500-device repo took too long: {health_elapsed:?}"
+    );
+    assert_eq!(health["symmetry"]["mode"], "lazy_overview");
+    assert_eq!(health["symmetry"]["total_devices"], 1_500);
+    assert_eq!(health["symmetry"]["hydrated_devices"], 0);
+    assert!(
+        health["symmetry"]["cohorts"]
+            .as_array()
+            .expect("cohorts")
+            .len()
+            >= 50
+    );
+    assert!(
+        !health["symmetry"]["snowflakes"]
+            .as_array()
+            .expect("snowflakes")
+            .is_empty(),
+        "expected singleton snowflake99 outlier"
+    );
+
+    let t_health_cached = std::time::Instant::now();
+    let _ = get_ok_json(&app, "/api/v1/snapshots/repo:ntb_1500/health").await;
+    assert!(
+        t_health_cached.elapsed() < std::time::Duration::from_millis(100),
+        "cached /health should return in < 100 ms"
+    );
+
+    // 2. /assertions stays sub-second with 0 devices hydrated + caches subsequent calls
+    let t_assert = std::time::Instant::now();
+    let assertions = get_ok_json(&app, "/api/v1/snapshots/repo:ntb_1500/assertions").await;
+    let assert_elapsed = t_assert.elapsed();
+    assert!(
+        assert_elapsed < std::time::Duration::from_secs(1),
+        "/assertions on 1,500-device repo took too long: {assert_elapsed:?}"
+    );
+    assert!(assertions["total"].as_u64().unwrap_or(0) >= 8);
+
+    // 3. Unscoped /relationships returns fast with 0 devices hydrated
+    let t_rel = std::time::Instant::now();
+    let rels = get_ok_json(&app, "/api/v1/snapshots/repo:ntb_1500/relationships").await;
+    let rel_elapsed = t_rel.elapsed();
+    assert!(
+        rel_elapsed < std::time::Duration::from_secs(1),
+        "unscoped /relationships took too long: {rel_elapsed:?}"
+    );
+    assert_eq!(rels["total"], 0);
+
+    // 4. Unscoped inventory question answers lazily (0 hydrated); unscoped dataplane question returns fast 400 guidance
+    let t_inv = std::time::Instant::now();
+    let inv = post_ok_json(
+        &app,
+        "/api/v1/snapshots/repo:ntb_1500/questions",
+        &json!({ "question": "node_properties", "nodes": [] }),
+    )
+    .await;
+    assert!(
+        t_inv.elapsed() < std::time::Duration::from_secs(1),
+        "lazy node_properties took too long"
+    );
+    assert_eq!(inv["row_count"], 1_500);
+    assert_eq!(inv["stats"]["hydrated_devices"], 0);
+
+    let t_unscoped_dp = std::time::Instant::now();
+    let unscoped_resp = post_json_resp(
+        &app,
+        "/api/v1/snapshots/repo:ntb_1500/questions",
+        &json!({ "question": "routes", "nodes": [] }),
+    )
+    .await;
+    assert_eq!(unscoped_resp.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        t_unscoped_dp.elapsed() < std::time::Duration::from_secs(1),
+        "unscoped dataplane question guard should fail fast"
+    );
+
+    let stats_before_scope = get_ok_json(&app, "/api/v1/snapshots/repo:ntb_1500/stats").await;
+    assert_eq!(stats_before_scope["hydrated_devices"], 0);
+
+    // 5. Scoped question hydrates ONLY the single targeted device
+    let t_scoped_q = std::time::Instant::now();
+    let scoped_q = post_ok_json(
+        &app,
+        "/api/v1/snapshots/repo:ntb_1500/questions",
+        &json!({ "question": "interface_properties", "nodes": ["site00-rtr-0000"] }),
+    )
+    .await;
+    assert!(
+        t_scoped_q.elapsed() < std::time::Duration::from_secs(2),
+        "scoped interface_properties took too long"
+    );
+    assert!(scoped_q["row_count"].as_u64().unwrap_or(0) >= 2);
+    assert_eq!(scoped_q["stats"]["hydrated_devices"], 1);
+
+    // 6. Scoped assertions run hydrates ONLY the targeted device
+    let t_scoped_assert = std::time::Instant::now();
+    let scoped_assert = post_ok_json(
+        &app,
+        "/api/v1/snapshots/repo:ntb_1500/assertions/run",
+        &json!({ "nodes": ["site00-rtr-0000"] }),
+    )
+    .await;
+    assert!(
+        t_scoped_assert.elapsed() < std::time::Duration::from_secs(2),
+        "scoped assertions/run took too long"
+    );
+    assert!(scoped_assert["total"].as_u64().unwrap_or(0) >= 8);
+
+    // 7. Scoped /relationships?q=... hydrates ONLY bounded neighborhood (<= 60 devices)
+    let t_scoped_rel = std::time::Instant::now();
+    let _ = get_ok_json(
+        &app,
+        "/api/v1/snapshots/repo:ntb_1500/relationships?q=site00-rtr-0000&limit=50",
+    )
+    .await;
+    assert!(
+        t_scoped_rel.elapsed() < std::time::Duration::from_secs(2),
+        "scoped /relationships took too long"
+    );
+    let stats_after = get_ok_json(&app, "/api/v1/snapshots/repo:ntb_1500/stats").await;
+    assert!(
+        stats_after["hydrated_devices"].as_u64().unwrap_or(9999) <= 60,
+        "scoped calls must never hydrate the full 1,500-device fleet: {stats_after}"
+    );
+}

@@ -156,6 +156,7 @@ StructureKindLiteral: TypeAlias = Literal[
     "nac_user_role",
     "route_condition",
     "qos_class_map",
+    "qos_policy_map",
     "bfd_profile",
 ]
 SwitchportModeLiteral: TypeAlias = Literal["access", "trunk", "routed", "dot1q_tunnel"]
@@ -364,14 +365,15 @@ class BgpInterfaceNeighborDict(TypedDict, total=False):
     remote_as: int
     remote_as_external: bool
     extended_nexthop: bool
+    enabled: bool
 
 
 class BgpIpv6NeighborDict(TypedDict, total=False):
     """Typed dictionary schema for Rust IR ``BgpIpv6Neighbor``."""
 
     peer_ip: str
-    route_policy_in: str
-    route_policy_out: str
+    import_policy: str
+    export_policy: str
     import_policy_chain: list[str]
     export_policy_chain: list[str]
     distribute_list_in: str
@@ -1148,8 +1150,8 @@ class MbgpNeighborDict(TypedDict, total=False):
     remote_as: int
     activate_v4: bool
     activate_v6: bool
-    route_policy_in: str
-    route_policy_out: str
+    import_policy: str
+    export_policy: str
     password: str
 
 
@@ -1272,8 +1274,8 @@ class MvpnBgpNeighborDict(TypedDict, total=False):
     activate_v4: bool
     activate_v6: bool
     route_reflector_client: bool
-    route_policy_in: str
-    route_policy_out: str
+    import_policy: str
+    export_policy: str
 
 
 class MvpnVrfConfigDict(TypedDict, total=False):
@@ -1443,6 +1445,7 @@ class OspfAreaRangeDict(TypedDict, total=False):
     area_id: int
     prefix: str
     not_advertise: bool
+    cost: int
 
 
 class OspfDefaultOriginateDict(TypedDict, total=False):
@@ -1634,6 +1637,29 @@ class QosClassMatchClauseDict(TypedDict, total=False):
 
     negated: bool
     criterion: dict[str, object]
+
+
+class QosPolicyClassDict(TypedDict, total=False):
+    """Typed dictionary schema for Rust IR ``QosPolicyClass``."""
+
+    class_name: str
+    priority: bool
+    priority_kbps: int
+    bandwidth_kbps: int
+    bandwidth_percent: int
+    shape_average_bps: int
+    police_cir_bps: int
+    set_dscp: int
+    set_cos: int
+    queue_limit_packets: int
+    service_policy: str
+
+
+class QosPolicyMapDict(TypedDict, total=False):
+    """Typed dictionary schema for Rust IR ``QosPolicyMap``."""
+
+    name: str
+    classes: list[QosPolicyClassDict]
 
 
 class RipProcessDict(TypedDict, total=False):
@@ -1878,6 +1904,7 @@ class ServiceConfigDict(TypedDict, total=False):
     lb_pools: dict[str, LoadBalancerPoolDict]
     virtual_servers: dict[str, VirtualServerDict]
     qos_class_maps: dict[str, QosClassMapDict]
+    qos_policy_maps: dict[str, QosPolicyMapDict]
     nac_global_enabled: bool
     nac_user_roles: dict[str, NacUserRoleDict]
 
@@ -2674,6 +2701,8 @@ __all__ = (
     "QosClassMapDict",
     "QosClassMatchClauseDict",
     "QosClassMatchModeLiteral",
+    "QosPolicyClassDict",
+    "QosPolicyMapDict",
     "RipProcessDict",
     "RouteExistenceConditionDict",
     "RouteMetricMatchDict",

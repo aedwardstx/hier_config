@@ -3220,7 +3220,7 @@ fn trace_bgp_policies_for_node(
             .and_then(|map| map.get(&target));
 
         for neighbor in bgp.neighbors.values() {
-            if !neighbor.enabled {
+            if !neighbor.is_enabled() {
                 continue;
             }
             if let Some(route) = local_route {

@@ -193,6 +193,15 @@ fn generic_new<'py>(ty: &Bound<'py, PyType>) -> PyResult<Bound<'py, PyAny>> {
     unsafe { Bound::from_owned_ptr_or_err(py, obj) }
 }
 
+fn parse_and_post_load(tree: &mut Tree, content: &str, run_post_load: bool) -> PyResult<()> {
+    hier_config_core::parser::parse_into_tree(tree, content).map_err(to_py_err)?;
+    hier_config_core::post_load::delete_sectional_exit_recursive(tree);
+    if run_post_load {
+        hier_config_core::post_load::run_post_load_callbacks(tree);
+    }
+    Ok(())
+}
+
 pub(crate) fn create_py_hconfig(
     py: Python<'_>,
     tree: Tree,
@@ -418,12 +427,7 @@ impl PyHConfig {
 
         py.detach(move || {
             let mut tree = shared.tree.write_py()?;
-            hier_config_core::parser::parse_into_tree(&mut tree, &owned).map_err(to_py_err)?;
-            hier_config_core::post_load::delete_sectional_exit_recursive(&mut tree);
-            if run_post_load {
-                hier_config_core::post_load::run_post_load_callbacks(&mut tree);
-            }
-            Ok::<(), PyErr>(())
+            parse_and_post_load(&mut tree, &owned, run_post_load)
         })
     }
 
@@ -517,12 +521,7 @@ impl PyHConfig {
         py.detach(move || {
             let content = std::fs::read_to_string(&path_buf)?;
             let mut tree = shared.tree.write_py()?;
-            hier_config_core::parser::parse_into_tree(&mut tree, &content).map_err(to_py_err)?;
-            hier_config_core::post_load::delete_sectional_exit_recursive(&mut tree);
-            if run_post_load {
-                hier_config_core::post_load::run_post_load_callbacks(&mut tree);
-            }
-            Ok::<(), PyErr>(())
+            parse_and_post_load(&mut tree, &content, run_post_load)
         })
     }
 
@@ -555,43 +554,30 @@ impl PyHConfig {
         let k_new_in_config = PyString::intern(py, "new_in_config");
 
         let mut dump_lines = Vec::new();
+        let parse_item = |item: &Bound<'_, PyAny>| {
+            parse_dump_line(
+                item,
+                &n_dict,
+                &k_depth,
+                &k_text,
+                &k_tags,
+                &k_comments,
+                &k_new_in_config,
+            )
+        };
         if let Ok(tuple) = lines_attr.cast::<PyTuple>() {
             dump_lines.reserve(tuple.len());
             for item in tuple.iter() {
-                dump_lines.push(parse_dump_line(
-                    &item,
-                    &n_dict,
-                    &k_depth,
-                    &k_text,
-                    &k_tags,
-                    &k_comments,
-                    &k_new_in_config,
-                )?);
+                dump_lines.push(parse_item(&item)?);
             }
         } else if let Ok(list) = lines_attr.cast::<PyList>() {
             dump_lines.reserve(list.len());
             for item in list.iter() {
-                dump_lines.push(parse_dump_line(
-                    &item,
-                    &n_dict,
-                    &k_depth,
-                    &k_text,
-                    &k_tags,
-                    &k_comments,
-                    &k_new_in_config,
-                )?);
+                dump_lines.push(parse_item(&item)?);
             }
         } else {
             for item in lines_attr.try_iter()? {
-                dump_lines.push(parse_dump_line(
-                    &item?,
-                    &n_dict,
-                    &k_depth,
-                    &k_text,
-                    &k_tags,
-                    &k_comments,
-                    &k_new_in_config,
-                )?);
+                dump_lines.push(parse_item(&item?)?);
             }
         }
 
@@ -816,23 +802,13 @@ impl PyHConfig {
         drop(my_tree);
         drop(cfg_tree);
 
-        let fut_root = fut_tree.root;
-        let shared_tree = Arc::new(SharedTree::new(fut_tree, base.tree.platform));
-        shared_tree.set_driver(slf.driver_obj.clone_ref(py))?;
-        shared_tree.sync_rules(py)?;
-        let hconfig = Py::new(
+        let hconfig = create_py_hconfig(
             py,
-            (
-                Self {
-                    driver_obj: slf.driver_obj.clone_ref(py),
-                },
-                PyHConfigBase {
-                    tree: Arc::clone(&shared_tree),
-                    node_id: fut_root,
-                },
-            ),
+            fut_tree,
+            base.tree.platform,
+            slf.driver_obj.clone_ref(py),
         )?;
-        shared_tree.set_root_handle(hconfig.bind(py).as_any())?;
+        let shared_tree = Arc::clone(&hconfig.borrow(py).as_ref().tree);
 
         let wrap = |ids: &[hier_config_core::NodeId]| -> PyResult<Vec<Py<PyAny>>> {
             ids.iter()
@@ -859,28 +835,14 @@ impl PyHConfig {
     pub fn deep_copy(slf: PyRef<'_, Self>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
         let base = slf.as_ref();
-        let cloned_tree = {
-            let tree = base.read_tree()?;
-            tree.clone()
-        };
-        let cloned_root = cloned_tree.root;
-        let shared_tree = Arc::new(SharedTree::new(cloned_tree, base.tree.platform));
-        shared_tree.set_driver(slf.driver_obj.clone_ref(py))?;
-        shared_tree.sync_rules(py)?;
-        let hconfig = Py::new(
+        let cloned_tree = base.read_tree()?.clone();
+        Ok(create_py_hconfig(
             py,
-            (
-                Self {
-                    driver_obj: slf.driver_obj.clone_ref(py),
-                },
-                PyHConfigBase {
-                    tree: Arc::clone(&shared_tree),
-                    node_id: cloned_root,
-                },
-            ),
-        )?;
-        shared_tree.set_root_handle(hconfig.bind(py).as_any())?;
-        Ok(hconfig.into_any())
+            cloned_tree,
+            base.tree.platform,
+            slf.driver_obj.clone_ref(py),
+        )?
+        .into_any())
     }
 
     #[gen_stub(override_return_type(type_repr="HConfig", imports=()))]

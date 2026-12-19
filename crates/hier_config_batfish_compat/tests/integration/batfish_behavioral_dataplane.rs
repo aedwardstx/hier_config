@@ -674,7 +674,7 @@ fn test_06_ebgp_session_auth_mismatch_and_shutdown() {
             add_bgp_neighbor(bgp, "10.1.0.2", 65002, |n| {
                 n.password = Some(SecretValue::new("secret-alpha"));
             });
-            add_bgp_neighbor(bgp, "10.2.0.2", 65003, |n| n.enabled = false);
+            add_bgp_neighbor(bgp, "10.2.0.2", 65003, |n| n.enabled = Some(false));
         },
     );
     add_static_discard(&mut r1, "203.0.113.0/24");

@@ -12,19 +12,20 @@ use hier_config_questions::{
     ResiliencyScannerQuestion, SiteSymmetryQuestion, UnknownsLedger, UnknownsLedgerQuestion,
 };
 use hier_config_viz::{
-    GraphOptions, LARGE_FLEET_FOLD_THRESHOLD, Lens, VisualGraph, build_lazy_overview_graph,
-    build_visual_graph_from_snapshot,
+    GraphOptions, GroupBy, LARGE_FLEET_FOLD_THRESHOLD, Lens, VisualGraph,
+    build_lazy_overview_graph, build_visual_graph_from_snapshot,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::assertions::{AssertionsResponse, evaluate_assertions};
+use crate::assertions::{AssertionsResponse, evaluate_assertions_scoped};
 use crate::auth::{Capability, Principal};
 use crate::datasets::{DatasetCatalogEntry, DatasetKind, PresetQuery};
+use crate::diagnostics::DiagnosticsSink;
 use crate::error::ServerError;
 use crate::questions::{dispatch_question, expand_node_patterns};
 use crate::registry::{GraphCacheKey, SnapshotRegistry};
-use crate::relationships::{RelationshipsResponse, build_relationships};
+use crate::relationships::{RelationshipsResponse, build_relationships_scoped};
 use crate::sarif::audit_report_to_sarif;
 
 /// Summary of a loaded snapshot returned by `list_snapshots` and `snapshot_summary`.
@@ -318,12 +319,32 @@ pub struct StageRemediationResponse {
 #[derive(Debug, Clone)]
 pub struct ApplicationService {
     registry: Arc<SnapshotRegistry>,
+    diagnostics: Arc<DiagnosticsSink>,
 }
 
 impl ApplicationService {
-    /// Creates a new [`ApplicationService`] backed by `registry`.
-    pub const fn new(registry: Arc<SnapshotRegistry>) -> Self {
-        Self { registry }
+    /// Creates a new [`ApplicationService`] backed by `registry` with diagnostics disabled.
+    pub fn new(registry: Arc<SnapshotRegistry>) -> Self {
+        Self {
+            registry,
+            diagnostics: Arc::new(DiagnosticsSink::disabled()),
+        }
+    }
+
+    /// Creates a new [`ApplicationService`] backed by `registry` and a live [`DiagnosticsSink`].
+    pub const fn with_diagnostics(
+        registry: Arc<SnapshotRegistry>,
+        diagnostics: Arc<DiagnosticsSink>,
+    ) -> Self {
+        Self {
+            registry,
+            diagnostics,
+        }
+    }
+
+    /// Returns the attached [`DiagnosticsSink`].
+    pub fn diagnostics(&self) -> &DiagnosticsSink {
+        &self.diagnostics
     }
 
     /// Lists all discoverable `examples/` and `testdata/scenarios/native/*.json` datasets.
@@ -584,20 +605,22 @@ impl ApplicationService {
         let net = &*ds.network;
         let table = dispatch_question(&ds, &req.question, &req.nodes, &req.params)?;
         let row_count = table.rows().len();
-        let table_json =
-            serde_json::to_value(&table).map_err(|err| ServerError::Internal(err.to_string()))?;
-        let expanded_nodes = if req.nodes.is_empty() {
-            Vec::new()
+        let table_json = to_json_val(&table)?;
+        let verdict = if ds.is_large_lazy_fleet() {
+            EpistemicVerdict::Conditional
         } else {
-            ds.snapshot().map_or_else(
-                |_| req.nodes.clone(),
-                |snap| expand_node_patterns(&snap, &req.nodes),
-            )
+            let expanded_nodes = if req.nodes.is_empty() {
+                Vec::new()
+            } else {
+                ds.snapshot().map_or_else(
+                    |_| req.nodes.clone(),
+                    |snap| expand_node_patterns(&snap, &req.nodes),
+                )
+            };
+            net.hygiene()
+                .unknowns_verdict(expanded_nodes)
+                .unwrap_or(EpistemicVerdict::Proven)
         };
-        let verdict = net
-            .hygiene()
-            .unknowns_verdict(expanded_nodes)
-            .unwrap_or(EpistemicVerdict::Proven);
 
         Ok(QuestionResponse {
             question: req.question.clone(),
@@ -622,16 +645,30 @@ impl ApplicationService {
         snapshot_id: &str,
         custom_suite: Option<&serde_json::Value>,
     ) -> Result<AssertionsResponse, ServerError> {
+        self.evaluate_assertions_scoped(principal, snapshot_id, custom_suite, &[])
+    }
+
+    /// Evaluates structured pass/fail assertions optionally scoped to `scope_nodes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] if snapshot is missing, scope matches nothing, or suite JSON is invalid.
+    pub fn evaluate_assertions_scoped(
+        &self,
+        principal: &Principal,
+        snapshot_id: &str,
+        custom_suite: Option<&serde_json::Value>,
+        scope_nodes: &[String],
+    ) -> Result<AssertionsResponse, ServerError> {
         principal.require(Capability::ReadOnly)?;
         let ds = self.registry.get(snapshot_id)?;
         let rev = self.registry.revision();
-        if custom_suite.is_none()
-            && let Some(cached) = self.registry.get_cached_assertions(snapshot_id, rev)
-        {
+        let cacheable = custom_suite.is_none() && scope_nodes.is_empty();
+        if cacheable && let Some(cached) = self.registry.get_cached_assertions(snapshot_id, rev) {
             return Ok((*cached).clone());
         }
-        let resp = evaluate_assertions(&ds, custom_suite, rev)?;
-        if custom_suite.is_none() {
+        let resp = evaluate_assertions_scoped(&ds, custom_suite, scope_nodes, rev)?;
+        if cacheable {
             self.registry.put_cached_assertions(
                 snapshot_id.to_string(),
                 rev,
@@ -653,18 +690,37 @@ impl ApplicationService {
         principal: &Principal,
         snapshot_id: &str,
     ) -> Result<RelationshipsResponse, ServerError> {
+        self.get_relationships_scoped(principal, snapshot_id, None)
+    }
+
+    /// Returns rich relationship details optionally scoped by a device/substring filter `query`
+    /// so large lazy fleets hydrate only the matched neighborhood.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] if snapshot is missing or hydration fails.
+    pub fn get_relationships_scoped(
+        &self,
+        principal: &Principal,
+        snapshot_id: &str,
+        query: Option<&str>,
+    ) -> Result<RelationshipsResponse, ServerError> {
         principal.require(Capability::ReadOnly)?;
         let ds = self.registry.get(snapshot_id)?;
         let rev = self.registry.revision();
-        if let Some(cached) = self.registry.get_cached_relationships(snapshot_id, rev) {
+        let cacheable = query.is_none_or(|q| q.trim().is_empty());
+        if cacheable && let Some(cached) = self.registry.get_cached_relationships(snapshot_id, rev)
+        {
             return Ok((*cached).clone());
         }
-        let resp = build_relationships(&ds, rev)?;
-        self.registry.put_cached_relationships(
-            snapshot_id.to_string(),
-            rev,
-            Arc::new(resp.clone()),
-        );
+        let resp = build_relationships_scoped(&ds, query, rev)?;
+        if cacheable {
+            self.registry.put_cached_relationships(
+                snapshot_id.to_string(),
+                rev,
+                Arc::new(resp.clone()),
+            );
+        }
         Ok(resp)
     }
 
@@ -772,6 +828,8 @@ impl ApplicationService {
             snapshot_id: snapshot_id.to_string(),
             revision: rev,
             lens: opts.lens.as_str().to_string(),
+            group_by: opts.group_by.as_str().to_string(),
+            include_mgmt: opts.include_mgmt,
             fold: opts.fold_symmetry,
             expand_cohort: opts.expand_cohort.clone(),
             coi_nodes: opts.coi_nodes.clone(),
@@ -831,45 +889,58 @@ impl ApplicationService {
     ) -> Result<FleetHealthResponse, ServerError> {
         principal.require(Capability::ReadOnly)?;
         let ds = self.registry.get(snapshot_id)?;
-        let snap = ds.snapshot()?;
-        let dp = ds.dataplane()?;
-        let symmetry = SiteSymmetryQuestion::new().execute(&snap);
-        let resiliency = ResiliencyScannerQuestion::new().execute(&dp);
-        let cp_sec = ControlPlaneSecurityQuestion::new().execute(&snap);
-        let unknowns = UnknownsLedgerQuestion::new().execute(&snap);
+        let rev = self.registry.revision();
+        if let Some(cached) = self.registry.get_cached_fleet_health(snapshot_id, rev) {
+            return Ok((*cached).clone());
+        }
 
-        let symmetry_json = serde_json::json!({
-            "total_devices": symmetry.total_devices,
-            "total_sites": symmetry.total_sites,
-            "compression_ratio": symmetry.compression_ratio,
-            "cohorts": symmetry.cohorts.iter().map(|c| serde_json::json!({
-                "cohort_id": c.cohort_id,
-                "fingerprint_hex": c.fingerprint_hex,
-                "canonical_site": c.canonical_site,
-                "members": c.members,
-                "device_count_per_site": c.device_count_per_site,
-                "is_snowflake": c.is_snowflake,
-            })).collect::<Vec<_>>(),
-            "snowflakes": symmetry.snowflakes.iter().map(|sf| serde_json::json!({
-                "site": sf.site,
-                "cohort_id": sf.cohort_id,
-                "fingerprint_hex": format!("{:032x}", sf.fingerprint),
-                "nearest_cohort": sf.nearest_cohort,
-                "nearest_canonical_site": sf.nearest_canonical_site,
-                "similarity": sf.similarity,
-                "missing_features": sf.missing_features,
-                "extra_features": sf.extra_features,
-            })).collect::<Vec<_>>(),
-        });
+        let resp = if ds.is_large_lazy_fleet() {
+            build_lazy_fleet_health(snapshot_id, &ds, rev)
+        } else {
+            let snap = ds.snapshot()?;
+            let dp = ds.dataplane()?;
+            let symmetry = SiteSymmetryQuestion::new().execute(&snap);
+            let resiliency = ResiliencyScannerQuestion::new().execute(&dp);
+            let cp_sec = ControlPlaneSecurityQuestion::new().execute(&snap);
+            let unknowns = UnknownsLedgerQuestion::new().execute(&snap);
 
-        Ok(FleetHealthResponse {
-            snapshot_id: snapshot_id.to_string(),
-            symmetry: symmetry_json,
-            resiliency_issues: to_json_val(&resiliency)?,
-            control_plane_findings: to_json_val(&cp_sec)?,
-            unknowns_summary: to_json_val(&unknowns)?,
-            revision: self.registry.revision(),
-        })
+            let symmetry_json = serde_json::json!({
+                "total_devices": symmetry.total_devices,
+                "total_sites": symmetry.total_sites,
+                "compression_ratio": symmetry.compression_ratio,
+                "cohorts": symmetry.cohorts.iter().map(|c| serde_json::json!({
+                    "cohort_id": c.cohort_id,
+                    "fingerprint_hex": c.fingerprint_hex,
+                    "canonical_site": c.canonical_site,
+                    "members": c.members,
+                    "device_count_per_site": c.device_count_per_site,
+                    "is_snowflake": c.is_snowflake,
+                })).collect::<Vec<_>>(),
+                "snowflakes": symmetry.snowflakes.iter().map(|sf| serde_json::json!({
+                    "site": sf.site,
+                    "cohort_id": sf.cohort_id,
+                    "fingerprint_hex": format!("{:032x}", sf.fingerprint),
+                    "nearest_cohort": sf.nearest_cohort,
+                    "nearest_canonical_site": sf.nearest_canonical_site,
+                    "similarity": sf.similarity,
+                    "missing_features": sf.missing_features,
+                    "extra_features": sf.extra_features,
+                })).collect::<Vec<_>>(),
+            });
+
+            FleetHealthResponse {
+                snapshot_id: snapshot_id.to_string(),
+                symmetry: symmetry_json,
+                resiliency_issues: to_json_val(&resiliency)?,
+                control_plane_findings: to_json_val(&cp_sec)?,
+                unknowns_summary: to_json_val(&unknowns)?,
+                revision: rev,
+            }
+        };
+
+        self.registry
+            .put_cached_fleet_health(snapshot_id.to_string(), rev, Arc::new(resp.clone()));
+        Ok(resp)
     }
 
     /// Creates an ephemeral in-memory `StagedNetwork` what-if session (requires [`Capability::Mutate`]).
@@ -1107,5 +1178,127 @@ pub fn parse_lens_param(raw: Option<&str>) -> Result<Lens, ServerError> {
         Some(s) => s
             .parse::<Lens>()
             .map_err(|err| ServerError::BadRequest(err.to_string())),
+    }
+}
+
+/// Parses a `GroupBy` from an optional query string parameter (defaulting to `GroupBy::ArchitecturalLayer`).
+///
+/// # Errors
+///
+/// Returns [`ServerError::BadRequest`] if the `group_by` string is unknown.
+pub fn parse_group_by_param(raw: Option<&str>) -> Result<GroupBy, ServerError> {
+    match raw {
+        None | Some("") => Ok(GroupBy::ArchitecturalLayer),
+        Some(s) => s
+            .parse::<GroupBy>()
+            .map_err(|err| ServerError::BadRequest(err.to_string())),
+    }
+}
+
+fn build_lazy_fleet_health(
+    snapshot_id: &str,
+    ds: &crate::datasets::LoadedDataset,
+    revision: u64,
+) -> FleetHealthResponse {
+    const MAX_OVERVIEW_COHORTS: usize = 60;
+    const MAX_OVERVIEW_MEMBERS: usize = 25;
+    const MAX_OVERVIEW_SNOWFLAKES: usize = 50;
+
+    let summaries = ds.lazy_device_summaries();
+    let total_devices = summaries.len();
+    let stats = ds.lazy_stats();
+
+    let mut sites: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut grouped: BTreeMap<(String, String, String), Vec<String>> = BTreeMap::new();
+    for s in summaries {
+        sites.insert(s.site.clone());
+        let plat = s
+            .platform
+            .as_deref()
+            .unwrap_or("generic")
+            .to_ascii_lowercase();
+        grouped
+            .entry((s.site, s.role, plat))
+            .or_default()
+            .push(s.id);
+    }
+
+    let mut ranked: Vec<((String, String, String), Vec<String>)> = grouped.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+
+    let has_multi_member_cohort = ranked.iter().any(|(_, m)| m.len() > 1);
+    let total_cohorts = ranked.len();
+    let total_sites = sites.len();
+    #[allow(clippy::cast_precision_loss)]
+    let compression_ratio = if total_cohorts == 0 {
+        1.0
+    } else {
+        total_devices as f64 / total_cohorts as f64
+    };
+
+    let cohorts: Vec<serde_json::Value> = ranked
+        .iter()
+        .take(MAX_OVERVIEW_COHORTS)
+        .map(|((site, role, plat), members)| {
+            let cid = format!("{site}:{role}:{plat}");
+            let is_sf = has_multi_member_cohort && members.len() == 1;
+            let sample: Vec<&String> = members.iter().take(MAX_OVERVIEW_MEMBERS).collect();
+            serde_json::json!({
+                "cohort_id": cid,
+                "canonical_site": site,
+                "role": role,
+                "platform": plat,
+                "member_count": members.len(),
+                "members": sample,
+                "device_count_per_site": members.len(),
+                "is_snowflake": is_sf,
+            })
+        })
+        .collect();
+
+    let snowflakes: Vec<serde_json::Value> = if has_multi_member_cohort {
+        ranked
+            .iter()
+            .filter(|(_, m)| m.len() == 1)
+            .take(MAX_OVERVIEW_SNOWFLAKES)
+            .map(|((site, role, plat), members)| {
+                serde_json::json!({
+                    "site": site,
+                    "cohort_id": format!("{site}:{role}:{plat}"),
+                    "device": members.first(),
+                    "missing_features": Vec::<String>::new(),
+                    "extra_features": vec![format!("singleton {role} ({plat})")],
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let symmetry_json = serde_json::json!({
+        "mode": "lazy_overview",
+        "total_devices": total_devices,
+        "hydrated_devices": stats.hydrated_devices,
+        "total_sites": total_sites,
+        "total_cohorts": total_cohorts,
+        "compression_ratio": compression_ratio,
+        "cohorts": cohorts,
+        "snowflakes": snowflakes,
+    });
+
+    let unknowns_summary = serde_json::json!({
+        "mode": "lazy_overview",
+        "total_devices": total_devices,
+        "hydrated_devices": stats.hydrated_devices,
+        "note": "Large lazy fleet overview (0 full-fleet convergence). Expand a cohort or run a node-scoped query to inspect per-device resiliency and control-plane findings.",
+    });
+
+    FleetHealthResponse {
+        snapshot_id: snapshot_id.to_string(),
+        symmetry: symmetry_json,
+        resiliency_issues: serde_json::json!([]),
+        control_plane_findings: serde_json::json!([]),
+        unknowns_summary,
+        revision,
     }
 }

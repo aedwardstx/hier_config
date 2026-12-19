@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import shutil
-import subprocess  # ruff: ignore[suspicious-subprocess-import] - invokes local Cargo on fixture manifests
+import subprocess  # ruff: ignore[suspicious-subprocess-import]
 from typing import TYPE_CHECKING
 
 import pytest
@@ -17,12 +17,10 @@ if TYPE_CHECKING:
 def test_bump_updates_workspace_lock_versions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, dry_run: bool
 ) -> None:
-    manifest = tmp_path / "Cargo.toml"
-    lock = tmp_path / "Cargo.lock"
+    manifest, lock = tmp_path / "Cargo.toml", tmp_path / "Cargo.lock"
     original = '[workspace.package]\nversion = "4.0.0-beta.4"\n'
     locked = (
-        'version = 4\n\n[[package]]\nname = "hier_config"\n'
-        'version = "4.0.0-beta.4"\n\n'
+        'version = 4\n\n[[package]]\nname = "hier_config"\nversion = "4.0.0-beta.4"\n\n'
         '[[package]]\nname = "hier_config_core"\nversion = "4.0.0-beta.4"\n\n'
         '[[package]]\nname = "external"\nversion = "4.0.0-beta.4"\n'
         'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
@@ -30,11 +28,10 @@ def test_bump_updates_workspace_lock_versions(
     manifest.write_text(original, encoding="utf-8")
     lock.write_text(locked, encoding="utf-8")
     monkeypatch.setattr(bump_version, "CARGO_TOML", manifest)
-    arguments = ["bump_version.py", "prerelease"]
-    if dry_run:
-        arguments.append("--dry-run")
-    monkeypatch.setattr("sys.argv", arguments)
-
+    monkeypatch.setattr(
+        "sys.argv",
+        ["bump_version.py", "prerelease", *(["--dry-run"] if dry_run else [])],
+    )
     assert bump_version.main() == 0
     expected = "4.0.0-beta.4" if dry_run else "4.0.0-beta.5"
     assert manifest.read_text(encoding="utf-8") == original.replace(
@@ -56,8 +53,7 @@ def test_bump_updates_workspace_lock_versions(
 )
 def test_workflow_prerelease_choices(current: str, kind: str, expected: str) -> None:
     match = re.fullmatch(
-        r"(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)"
-        r"(?:-(?P<pre_label>[A-Za-z]+)\.(?P<pre_num>\d+))?",
+        r"(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)(?:-(?P<pre_label>[A-Za-z]+)\.(?P<pre_num>\d+))?",
         current,
     )
     assert match is not None
@@ -78,26 +74,20 @@ def test_bumped_workspace_accepts_cargo_locked(
         encoding="utf-8",
     )
     for member in ("core", "bindings"):
-        directory = tmp_path / member
-        (directory / "src").mkdir(parents=True)
-        (directory / "src" / "lib.rs").write_text("", encoding="utf-8")
-        (directory / "Cargo.toml").write_text(
-            f'[package]\nname = "release_fixture_{member}"\n'
-            'version.workspace = true\nedition = "2021"\n',
+        (tmp_path / member / "src").mkdir(parents=True)
+        (tmp_path / member / "src" / "lib.rs").write_text("", encoding="utf-8")
+        (tmp_path / member / "Cargo.toml").write_text(
+            f'[package]\nname = "release_fixture_{member}"\nversion.workspace = true\nedition = "2021"\n',
             encoding="utf-8",
         )
-    lock = tmp_path / "Cargo.lock"
-    lock.write_text(
-        'version = 4\n\n[[package]]\nname = "release_fixture_bindings"\n'
-        'version = "4.0.0-beta.4"\n\n[[package]]\n'
-        'name = "release_fixture_core"\nversion = "4.0.0-beta.4"\n',
+    (tmp_path / "Cargo.lock").write_text(
+        'version = 4\n\n[[package]]\nname = "release_fixture_bindings"\nversion = "4.0.0-beta.4"\n\n'
+        '[[package]]\nname = "release_fixture_core"\nversion = "4.0.0-beta.4"\n',
         encoding="utf-8",
     )
     monkeypatch.setattr(bump_version, "CARGO_TOML", manifest)
     monkeypatch.setattr("sys.argv", ["bump_version.py", "prerelease"])
-
     assert bump_version.main() == 0
-    # Literal arguments; offline metadata resolution never builds the extension.
     result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
         [cargo, "metadata", "--locked", "--offline", "--format-version=1"],
         cwd=tmp_path,

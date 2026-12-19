@@ -38,6 +38,25 @@ async fn main() {
                 tracing::error!("{err}");
                 std::process::exit(1);
             }
+            if state.diagnostics.is_enabled() {
+                if let Some(path) = state.diagnostics.log_path() {
+                    tracing::info!(
+                        diag_log = %path.display(),
+                        slow_request_ms = state.diagnostics.slow_request_ms(),
+                        "diagnostics capture enabled — sanitized JSONL log: {}",
+                        path.display()
+                    );
+                    eprintln!(
+                        "[diag-mode] Capturing sanitized diagnostics JSONL -> {}",
+                        path.display()
+                    );
+                } else {
+                    tracing::info!(
+                        slow_request_ms = state.diagnostics.slow_request_ms(),
+                        "diagnostics capture enabled (in-memory ring buffer)"
+                    );
+                }
+            }
             let app = build_router(state);
             let listener = match tokio::net::TcpListener::bind(cli.bind).await {
                 Ok(l) => l,

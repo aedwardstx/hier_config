@@ -2,125 +2,67 @@
 
 from hier_config.experimental import Network
 
-_PE1 = """\
-!RANCID-CONTENT-TYPE: cisco-xr
-hostname PE1
-interface Loopback0
- ipv4 address 10.0.0.1 255.255.255.255
-interface GigabitEthernet0/0/0/0
- ipv4 address 10.1.12.1 255.255.255.252
-interface GigabitEthernet0/0/0/1
- ipv4 address 10.1.14.1 255.255.255.252
-segment-routing
- global-block 16000 23999
- traffic-eng
-  policy POL-100
-   color 100 end-point ipv4 10.0.0.3
-   binding-sid mpls 25100
-   candidate-paths
-    preference 100
-     dynamic
-      metric type igp
-router isis CORE
- net 49.0001.0010.0000.0001.00
- address-family ipv4 unicast
-  metric-style wide
-  segment-routing mpls
- interface Loopback0
-  passive
-  address-family ipv4 unicast
-   prefix-sid index 1
- interface GigabitEthernet0/0/0/0
-  point-to-point
-  address-family ipv4 unicast
-   metric 10
-   fast-reroute per-prefix
-   fast-reroute per-prefix ti-lfa
- interface GigabitEthernet0/0/0/1
-  point-to-point
-  address-family ipv4 unicast
-   metric 10
-"""
 
-_P1 = """\
-!RANCID-CONTENT-TYPE: cisco-xr
-hostname P1
-interface Loopback0
- ipv4 address 10.0.0.2 255.255.255.255
-interface GigabitEthernet0/0/0/0
- ipv4 address 10.1.12.2 255.255.255.252
-interface GigabitEthernet0/0/0/1
- ipv4 address 10.1.23.1 255.255.255.252
-segment-routing
- global-block 16000 23999
-router isis CORE
- net 49.0001.0010.0000.0002.00
- address-family ipv4 unicast
-  metric-style wide
-  segment-routing mpls
- interface Loopback0
-  passive
-  address-family ipv4 unicast
-   prefix-sid index 2
- interface GigabitEthernet0/0/0/0
-  point-to-point
-  address-family ipv4 unicast
-   metric 10
- interface GigabitEthernet0/0/0/1
-  point-to-point
-  address-family ipv4 unicast
-   metric 10
-"""
-
-_PE2 = """\
-!RANCID-CONTENT-TYPE: cisco-xr
-hostname PE2
-interface Loopback0
- ipv4 address 10.0.0.3 255.255.255.255
-interface GigabitEthernet0/0/0/0
- ipv4 address 10.1.23.2 255.255.255.252
-interface GigabitEthernet0/0/0/1
- ipv4 address 10.1.14.2 255.255.255.252
-segment-routing
- global-block 20000 27999
-router isis CORE
- net 49.0001.0010.0000.0003.00
- address-family ipv4 unicast
-  metric-style wide
-  segment-routing mpls
- interface Loopback0
-  passive
-  address-family ipv4 unicast
-   prefix-sid index 3
- interface GigabitEthernet0/0/0/0
-  point-to-point
-  address-family ipv4 unicast
-   metric 10
- interface GigabitEthernet0/0/0/1
-  point-to-point
-  address-family ipv4 unicast
-   metric 50
-"""
+def _sr_router(
+    name: str,
+    idx: int,
+    links: tuple[str, str, int],
+    srgb: str = "16000 23999",
+    *,
+    extras: tuple[str, bool] = ("", False),
+) -> str:
+    g0, g1, g1_metric = links
+    te_policy, tilfa = extras
+    frr = (
+        "   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\n"
+        if tilfa
+        else ""
+    )
+    return (
+        f"!RANCID-CONTENT-TYPE: cisco-xr\nhostname {name}\n"
+        f"interface Loopback0\n ipv4 address 10.0.0.{idx} 255.255.255.255\n"
+        f"interface GigabitEthernet0/0/0/0\n ipv4 address {g0} 255.255.255.252\n"
+        f"interface GigabitEthernet0/0/0/1\n ipv4 address {g1} 255.255.255.252\n"
+        f"segment-routing\n global-block {srgb}\n{te_policy}"
+        f"router isis CORE\n net 49.0001.0010.0000.000{idx}.00\n"
+        " address-family ipv4 unicast\n  metric-style wide\n  segment-routing mpls\n"
+        f" interface Loopback0\n  passive\n  address-family ipv4 unicast\n   prefix-sid index {idx}\n"
+        f" interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv4 unicast\n   metric 10\n{frr}"
+        f" interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv4 unicast\n   metric {g1_metric}\n"
+    )
 
 
 def test_experimental_mpls_lfib_tilfa_te_and_isis_process_config() -> None:
-    """Verify MPLS LFIB, TI-LFA, SR-TE, and IS-IS process config through Network.routing."""
-    net = Network.from_configs({"PE1": _PE1, "P1": _P1, "PE2": _PE2})
-
+    te_policy = (
+        " traffic-eng\n  policy POL-100\n   color 100 end-point ipv4 10.0.0.3\n"
+        "   binding-sid mpls 25100\n   candidate-paths\n    preference 100\n"
+        "     dynamic\n      metric type igp\n"
+    )
+    net = Network.from_configs(
+        {
+            "PE1": _sr_router(
+                "PE1", 1, ("10.1.12.1", "10.1.14.1", 10), extras=(te_policy, True)
+            ),
+            "P1": _sr_router("P1", 2, ("10.1.12.2", "10.1.23.1", 10)),
+            "PE2": _sr_router(
+                "PE2", 3, ("10.1.23.2", "10.1.14.2", 50), srgb="20000 27999"
+            ),
+        }
+    )
     isis_cfg = net.routing.isis_process_config("PE1").rows()
-    assert len(isis_cfg) == 1
-    assert isis_cfg[0]["sr_mpls_enabled"] is True
-    assert isis_cfg[0]["ti_lfa_enabled"] is True
-
+    assert (
+        len(isis_cfg),
+        isis_cfg[0]["sr_mpls_enabled"],
+        isis_cfg[0]["ti_lfa_enabled"],
+    ) == (1, True, True)
     tunnels = net.routing.mpls_te_tunnels("PE1").rows()
-    assert len(tunnels) == 1
-    assert tunnels[0]["name"] == "POL-100"
-    assert tunnels[0]["status"] == "up"
-    assert tunnels[0]["binding_sid"] == 25100
-
-    lfib = net.routing.mpls_lfib("PE1").rows()
-    assert any(row["in_label"] == 25100 for row in lfib)
-
+    assert (
+        len(tunnels),
+        tunnels[0]["name"],
+        tunnels[0]["status"],
+        tunnels[0]["binding_sid"],
+    ) == (1, "POL-100", "up", 25100)
+    assert any(row["in_label"] == 25100 for row in net.routing.mpls_lfib("PE1").rows())
     backups = net.routing.ti_lfa_backups("PE1").rows()
     assert len(backups) >= 1
     assert all(row["verified_loop_free"] is True for row in backups)

@@ -1192,7 +1192,7 @@ fn lower_aoscx_bgp_leaf(text: &str, bgp: &mut BgpProcess, refs: &mut Vec<Structu
                     return true;
                 }
                 "shutdown" => {
-                    nbr.enabled = true;
+                    nbr.enabled = Some(true);
                     return true;
                 }
                 _ => {}
@@ -1311,7 +1311,7 @@ fn lower_aoscx_bgp_neighbor_leaf(
             true
         }
         ["shutdown"] => {
-            nbr.enabled = false;
+            nbr.enabled = Some(false);
             true
         }
         ["remove-private-as"] => {
@@ -1693,7 +1693,7 @@ fn emit_aoscx_bgp_scope(
             }
             ios_family::add_line_f(tree, parent, &line)?;
         }
-        if !nbr.enabled {
+        if !nbr.is_enabled() {
             ios_family::add_line_f(tree, parent, &format!("neighbor {ip} shutdown"))?;
         }
     }

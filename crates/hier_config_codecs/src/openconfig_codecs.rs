@@ -1183,7 +1183,7 @@ macro_rules! apply_bgp_peer_common {
         $dst.local_as = $c.local_as;
         $dst.description = $c.description;
         if let Some(en) = $c.enabled {
-            $dst.enabled = en;
+            $dst.enabled = if en { None } else { Some(false) };
         }
         $dst.send_community = $c.send_community;
         (
@@ -1292,8 +1292,8 @@ fn parse_bgp_neighbor(
                 .ensure_neighbor_mut(v6);
             if let Some(ap) = get_obj(afi_obj, "apply-policy") {
                 for (key, dir, slot) in [
-                    ("import-policy", "import", &mut v6_nbr.route_policy_in),
-                    ("export-policy", "export", &mut v6_nbr.route_policy_out),
+                    ("import-policy", "import", &mut v6_nbr.import_policy),
+                    ("export-policy", "export", &mut v6_nbr.export_policy),
                 ] {
                     if let Some(p) = get_cfg_string_list(ap, key).into_iter().next() {
                         record_ref(
@@ -1685,7 +1685,7 @@ macro_rules! bgp_peer_emit {
             local_as: $p.local_as,
             description: $p.description.as_deref(),
             peer_group: $pg,
-            enabled: $p.enabled,
+            enabled: $p.is_enabled(),
             send_community: $p.send_community,
             remove_private_as: format_remove_private_as(
                 $p.remove_private_as,
@@ -1745,10 +1745,10 @@ fn emit_bgp_neighbor(nbr: &BgpNeighbor, v6_cfg: Option<&BgpIpv6UnicastConfig>) -
     {
         let mut v6_afi = emit_bgp_afi_safi("openconfig-bgp-types:IPV6_UNICAST", true);
         let mut ap_cfg = Obj::new();
-        if let Some(pin) = &v6_nbr.route_policy_in {
+        if let Some(pin) = &v6_nbr.import_policy {
             ap_cfg.set("import-policy", json!([pin]));
         }
-        if let Some(pout) = &v6_nbr.route_policy_out {
+        if let Some(pout) = &v6_nbr.export_policy {
             ap_cfg.set("export-policy", json!([pout]));
         }
         v6_afi.cfg("apply-policy", ap_cfg);

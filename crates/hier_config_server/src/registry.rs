@@ -19,11 +19,14 @@ use crate::datasets::{
     DatasetCatalogEntry, LoadedDataset, discover_examples, discover_repo_dirs, discover_scenarios,
     load_config_dir, load_example_dir, load_repo_subdir, load_scenario_by_stem,
 };
+use crate::diagnostics::DiagnosticsSink;
 use crate::error::ServerError;
 use crate::relationships::RelationshipsResponse;
 use crate::sandbox::resolve_allowed_directory;
+use crate::service::FleetHealthResponse;
 
 const MAX_GRAPH_CACHE_ENTRIES: usize = 128;
+const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// Cache key uniquely identifying a [`VisualGraph`] projection at a specific server revision.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -34,6 +37,10 @@ pub struct GraphCacheKey {
     pub revision: u64,
     /// Semantic lens slug.
     pub lens: String,
+    /// Swimlane grouping mode slug.
+    pub group_by: String,
+    /// Whether Management/OOB plane links are included.
+    pub include_mgmt: bool,
     /// Symmetry folding flag.
     pub fold: bool,
     /// Optional expanded cohort identifier.
@@ -102,6 +109,8 @@ pub struct SnapshotRegistry {
     graph_cache: RwLock<BTreeMap<GraphCacheKey, Arc<VisualGraph>>>,
     relationships_cache: RwLock<BTreeMap<(String, u64), Arc<RelationshipsResponse>>>,
     assertions_cache: RwLock<BTreeMap<(String, u64), Arc<AssertionsResponse>>>,
+    fleet_health_cache: RwLock<BTreeMap<(String, u64), Arc<FleetHealthResponse>>>,
+    catalog_cache: RwLock<Option<(Instant, Vec<DatasetCatalogEntry>)>>,
     examples_dir: Option<PathBuf>,
     scenarios_dir: Option<PathBuf>,
     repos_dirs: Vec<PathBuf>,
@@ -132,6 +141,8 @@ impl SnapshotRegistry {
             graph_cache: RwLock::new(BTreeMap::new()),
             relationships_cache: RwLock::new(BTreeMap::new()),
             assertions_cache: RwLock::new(BTreeMap::new()),
+            fleet_health_cache: RwLock::new(BTreeMap::new()),
+            catalog_cache: RwLock::new(None),
             examples_dir,
             scenarios_dir,
             repos_dirs: Vec::new(),
@@ -215,6 +226,9 @@ impl SnapshotRegistry {
         if let Ok(mut a) = self.assertions_cache.write() {
             a.retain(|(id, _), _| id != snapshot_id);
         }
+        if let Ok(mut h) = self.fleet_health_cache.write() {
+            h.retain(|(id, _), _| id != snapshot_id);
+        }
     }
 
     /// Looks up a cached [`VisualGraph`] projection by [`GraphCacheKey`].
@@ -297,6 +311,26 @@ impl SnapshotRegistry {
         Self::put_rev_cache(&self.assertions_cache, snapshot_id, revision, resp);
     }
 
+    /// Looks up a cached [`FleetHealthResponse`] for `(snapshot_id, revision)`.
+    #[must_use]
+    pub fn get_cached_fleet_health(
+        &self,
+        snapshot_id: &str,
+        revision: u64,
+    ) -> Option<Arc<FleetHealthResponse>> {
+        Self::get_rev_cache(&self.fleet_health_cache, snapshot_id, revision)
+    }
+
+    /// Stores a [`FleetHealthResponse`] in the in-memory cache.
+    pub fn put_cached_fleet_health(
+        &self,
+        snapshot_id: String,
+        revision: u64,
+        resp: Arc<FleetHealthResponse>,
+    ) {
+        Self::put_rev_cache(&self.fleet_health_cache, snapshot_id, revision, resp);
+    }
+
     /// Looks up a loaded snapshot by ID.
     ///
     /// # Errors
@@ -321,27 +355,39 @@ impl SnapshotRegistry {
     }
 
     /// Lists all discoverable `examples/` and `scenarios/` datasets on disk,
-    /// annotated with whether each is already loaded.
+    /// annotated with whether each is already loaded (cached with a short TTL to avoid
+    /// re-walking multi-thousand-file repository trees on every UI request).
     pub fn list_catalog(&self) -> Vec<DatasetCatalogEntry> {
         let loaded_ids: std::collections::BTreeSet<String> = self
             .snapshots
             .read()
             .map_or_default(|g| g.keys().cloned().collect());
 
-        let mut out = Vec::new();
-        if let Some(ex_dir) = &self.examples_dir
-            && let Ok(entries) = discover_examples(ex_dir)
+        let mut out = if let Ok(guard) = self.catalog_cache.read()
+            && let Some((fetched_at, entries)) = guard.as_ref()
+            && fetched_at.elapsed() < CATALOG_CACHE_TTL
         {
-            out.extend(entries);
-        }
-        if let Some(sc_dir) = &self.scenarios_dir
-            && let Ok(entries) = discover_scenarios(sc_dir)
-        {
-            out.extend(entries);
-        }
-        if !self.repos_dirs.is_empty() {
-            out.extend(discover_repo_dirs(&self.repos_dirs));
-        }
+            entries.clone()
+        } else {
+            let mut discovered = Vec::new();
+            if let Some(ex_dir) = &self.examples_dir
+                && let Ok(entries) = discover_examples(ex_dir)
+            {
+                discovered.extend(entries);
+            }
+            if let Some(sc_dir) = &self.scenarios_dir
+                && let Ok(entries) = discover_scenarios(sc_dir)
+            {
+                discovered.extend(entries);
+            }
+            if !self.repos_dirs.is_empty() {
+                discovered.extend(discover_repo_dirs(&self.repos_dirs));
+            }
+            if let Ok(mut guard) = self.catalog_cache.write() {
+                *guard = Some((Instant::now(), discovered.clone()));
+            }
+            discovered
+        };
         for entry in &mut out {
             entry.loaded = loaded_ids.contains(&entry.id);
         }
@@ -523,16 +569,26 @@ pub struct AppState {
     pub enable_mcp: bool,
     /// Maximum HTTP request body size in bytes (default 4 MiB).
     pub max_body_bytes: usize,
+    /// Structured diagnostics & warning capture sink (`--diag-mode` / `--diag-log`).
+    pub diagnostics: Arc<DiagnosticsSink>,
 }
 
 impl AppState {
-    /// Creates a new [`AppState`] with sensible defaults (`4 MiB` body limit).
-    pub const fn new(registry: Arc<SnapshotRegistry>, auth: AuthConfig, enable_mcp: bool) -> Self {
+    /// Creates a new [`AppState`] with sensible defaults (`4 MiB` body limit, diagnostics disabled).
+    pub fn new(registry: Arc<SnapshotRegistry>, auth: AuthConfig, enable_mcp: bool) -> Self {
         Self {
             registry,
             auth,
             enable_mcp,
             max_body_bytes: 4 * 1024 * 1024,
+            diagnostics: Arc::new(DiagnosticsSink::disabled()),
         }
+    }
+
+    /// Attaches a configured [`DiagnosticsSink`] to this [`AppState`].
+    #[must_use]
+    pub fn with_diagnostics(mut self, diagnostics: Arc<DiagnosticsSink>) -> Self {
+        self.diagnostics = diagnostics;
+        self
     }
 }

@@ -282,13 +282,12 @@ def _parse_fields(body: str) -> tuple[FieldDef, ...]:
         item = raw_item.strip()
         if not item:
             continue
-        # Strip doc comments and attributes before matching `pub field: Type`.
-        code_lines = [
-            line
-            for line in item.splitlines()
-            if not line.lstrip().startswith(("///", "#["))
-        ]
-        code = " ".join(" ".join(code_lines).split())
+        # Strip doc comments and single/multi-line `#[...]` attributes before matching `pub field: Type`.
+        no_docs = "\n".join(
+            line for line in item.splitlines() if not line.lstrip().startswith("///")
+        )
+        no_attrs = re.sub(r"#\[[^\]]*\]", "", no_docs, flags=re.DOTALL)
+        code = " ".join(no_attrs.split())
         match = re.match(
             r"^(?:pub\s+)?(\w+)\s*:\s*([^=]+?)(?:\s*=\s*.+)?$",
             code,

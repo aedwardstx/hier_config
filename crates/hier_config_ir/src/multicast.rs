@@ -827,11 +827,19 @@ pub struct MbgpNeighbor {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub activate_v6: bool,
     /// Optional inbound route-policy / route-map name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_policy_in: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "route_policy_in"
+    )]
+    pub import_policy: Option<String>,
     /// Optional outbound route-policy / route-map name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_policy_out: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "route_policy_out"
+    )]
+    pub export_policy: Option<String>,
     /// Optional BGP authentication password (redacted via [`SecretValue`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<SecretValue>,
@@ -876,11 +884,19 @@ pub struct MvpnBgpNeighbor {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub route_reflector_client: bool,
     /// Optional inbound route-policy name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_policy_in: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "route_policy_in"
+    )]
+    pub import_policy: Option<String>,
     /// Optional outbound route-policy name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_policy_out: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "route_policy_out"
+    )]
+    pub export_policy: Option<String>,
 }
 
 /// Device-level BGP `SAFI 5` (`MVPN`) address-family configuration.
@@ -1318,22 +1334,12 @@ impl MulticastConfig {
             };
         if let Some(mbgp) = &self.mbgp {
             for nbr in &mbgp.neighbors {
-                push_bgp_nbr(
-                    "mbgp",
-                    nbr.peer_ip,
-                    &nbr.route_policy_in,
-                    &nbr.route_policy_out,
-                );
+                push_bgp_nbr("mbgp", nbr.peer_ip, &nbr.import_policy, &nbr.export_policy);
             }
         }
         if let Some(mvpn_bgp) = &self.mvpn_bgp {
             for nbr in &mvpn_bgp.neighbors {
-                push_bgp_nbr(
-                    "mvpn",
-                    nbr.peer_ip,
-                    &nbr.route_policy_in,
-                    &nbr.route_policy_out,
-                );
+                push_bgp_nbr("mvpn", nbr.peer_ip, &nbr.import_policy, &nbr.export_policy);
             }
         }
         refs
@@ -1466,8 +1472,8 @@ mod tests {
             remote_as: Some(65002),
             activate_v4: true,
             activate_v6: false,
-            route_policy_in: Some("MBGP_IN".to_string()),
-            route_policy_out: None,
+            import_policy: Some("MBGP_IN".to_string()),
+            export_policy: None,
             password: None,
         });
 

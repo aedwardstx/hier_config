@@ -1914,7 +1914,8 @@ fn record_active_rib_exports_in_bgp_loc(
                 .values()
                 .map(|n| bgp.effective_neighbor(n))
                 .filter(|n| {
-                    n.enabled && (n.export_policy.is_some() || !n.export_policy_chain.is_empty())
+                    n.is_enabled()
+                        && (n.export_policy.is_some() || !n.export_policy_chain.is_empty())
                 })
                 .collect();
             let mut export_chains: Vec<(Option<&str>, &[String])> = eff_nbrs
@@ -2745,7 +2746,7 @@ impl BgpPrecomputedContext {
                         .push(idx);
                 }
                 for nbr in &effective_neighbors {
-                    if !nbr.enabled || nbr.remote_as.is_none() {
+                    if !nbr.is_enabled() || nbr.remote_as.is_none() {
                         continue;
                     }
                     enabled_nbr_count += 1;
@@ -2942,7 +2943,7 @@ impl BgpPrecomputedContext {
             }
             for pn in &proc.effective_neighbors {
                 let nbr = &pn.nbr;
-                if !nbr.enabled || nbr.remote_as.is_none() {
+                if !nbr.is_enabled() || nbr.remote_as.is_none() {
                     continue;
                 }
                 if nbr.default_originate_route_map.is_some()
@@ -2991,7 +2992,7 @@ fn collect_shared_export_specs(
         let bgp = &device.neutral.routing.bgp_processes[p.proc_idx];
         for pn in &p.effective_neighbors {
             let nbr = &pn.nbr;
-            if !nbr.enabled || nbr.remote_as.is_none() {
+            if !nbr.is_enabled() || nbr.remote_as.is_none() {
                 continue;
             }
             if nbr.export_policy.is_none() && nbr.export_policy_chain.is_empty() {
@@ -4314,7 +4315,7 @@ fn collect_external_bgp_announcements(
             .src_ip
             .and_then(|src| effective_neighbors.iter().find(|n| n.peer_ip == src));
         if let Some(nbr) = matching_nbr
-            && !nbr.enabled
+            && !nbr.is_enabled()
         {
             continue;
         }
@@ -4806,7 +4807,7 @@ fn precompute_static_peer_resolution(
     snapshot: &NetworkSnapshot,
     ip_owner_index: &IpOwnerIndex,
 ) -> StaticPeerResolution {
-    if !nbr.enabled || nbr.remote_as.is_none() {
+    if !nbr.is_enabled() || nbr.remote_as.is_none() {
         return StaticPeerResolution::NoPeer;
     }
     let local_session_vrf = nbr.session_vrf.as_deref().unwrap_or(bgp.vrf.as_str());
@@ -4897,7 +4898,7 @@ fn find_matching_bgp_peer<'a>(
                 if peer_session_vrf != candidate_vrf {
                     continue;
                 }
-                if !resolved_p_nbr.enabled || nbr.password != resolved_p_nbr.password {
+                if !resolved_p_nbr.is_enabled() || nbr.password != resolved_p_nbr.password {
                     continue;
                 }
                 if let Some((session_kind, local_as_seen, peer_as_seen)) =
@@ -4947,7 +4948,7 @@ fn collect_peer_bgp_routes<'a>(
     attr_cache: &mut BgpAttrCache,
     candidates: &mut FxHashMap<IpPrefix, Vec<ConvBgpRoute>>,
 ) {
-    if !nbr.enabled || nbr.remote_as.is_none() {
+    if !nbr.is_enabled() || nbr.remote_as.is_none() {
         return;
     }
     let vrf = &bgp.vrf;

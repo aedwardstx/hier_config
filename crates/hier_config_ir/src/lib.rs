@@ -149,10 +149,14 @@ pub use policy_fwd::{
     ServiceObjectEntry, ServiceObjectGroup,
 };
 pub use primitives::{
-    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, PortRangeError, PrefixError, TcpFlags,
-    TtlMatch, format_dscp_value, format_junos_dscp_value, parse_dscp_value,
+    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, KeyedEntity, PortRange, PortRangeError,
+    PrefixError, TcpFlags, TtlMatch, deserialize_keyed_btree_map, deserialize_keyed_catalog_map,
+    format_dscp_value, format_junos_dscp_value, parse_dscp_value,
 };
-pub use qos::{QosClassMap, QosClassMatchClause, QosClassMatchMode, QosMatchCriterion};
+pub use qos::{
+    QosClassMap, QosClassMatchClause, QosClassMatchMode, QosMatchCriterion, QosPolicyClass,
+    QosPolicyMap,
+};
 pub use residual::{ConsumedNodes, DefinitionProvenance, ResidualConfig};
 pub use routing::{
     AsPathAccessList, AsPathAccessListEntry, BgpAfPeerSettings, BgpAggregate, BgpAggregator,

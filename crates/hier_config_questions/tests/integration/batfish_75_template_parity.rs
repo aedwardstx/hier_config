@@ -142,7 +142,7 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
             let mut n = BgpNeighbor::new(peer.parse().expect("peer"));
             n.remote_as = Some(ras);
             n.import_policy = imp.map(str::to_string);
-            n.enabled = enabled;
+            n.enabled = (!enabled).then_some(false);
             bgp.neighbors.insert(n.peer_ip, n);
         }
         cfg.routing.bgp_processes.push(bgp);
