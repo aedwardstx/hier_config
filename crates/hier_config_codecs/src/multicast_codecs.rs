@@ -527,14 +527,14 @@ pub fn emit_platform_multicast(
         Platform::AristaEos => emit_eos_multicast(mcast, model, &mut em),
         Platform::CiscoNxos => emit_nxos_multicast(mcast, model, &mut em),
         Platform::NokiaSrl => emit_srl_multicast(mcast, &mut em),
-        Platform::ArubaAoscx => emit_cisco_ios_multicast_inner(mcast, model, &mut em, true),
+        Platform::ArubaAoscx => emit_cisco_ios_multicast_inner(mcast, model, &mut em, true, false),
         Platform::HuaweiVrp | Platform::HpComware5 => emit_vrp_multicast(mcast, model, &mut em),
         Platform::Vyos => emit_vyos_multicast(mcast, &mut em),
         Platform::CiscoIos
         | Platform::RuckusFastiron
         | Platform::HpProcurve
         | Platform::FortinetFortios
-        | Platform::Generic => emit_cisco_ios_multicast_inner(mcast, model, &mut em, false),
+        | Platform::Generic => emit_cisco_ios_multicast_inner(mcast, model, &mut em, false, false),
     }
 }
 
@@ -1370,6 +1370,7 @@ fn emit_cisco_ios_multicast_inner(
     model: &NeutralConfig,
     em: &mut Em<'_>,
     skip_model_vlan_snoop: bool,
+    nxos_vrf_context: bool,
 ) -> Result<(), RenderError> {
     for (vrf_name, vrf) in &mcast.vrfs {
         let vt = vrf_tok(vrf_name);
@@ -1388,7 +1389,7 @@ fn emit_cisco_ios_multicast_inner(
             };
             em.r(&format!("ip multicast{vt} multipath{suffix}"))?;
         }
-        emit_cisco_vrf_pim_and_msdp(vrf_name, vrf, em)?;
+        emit_cisco_vrf_pim_and_msdp(vrf_name, vrf, em, nxos_vrf_context)?;
         emit_cisco_vrf_mdt_if_named(vrf_name, vrf, em)?;
     }
     emit_cisco_interfaces_multicast(&mcast.interfaces, em)?;
@@ -1668,19 +1669,35 @@ fn emit_cisco_vrf_pim_and_msdp(
     vrf_name: &str,
     vrf: &VrfMulticastConfig,
     em: &mut Em<'_>,
+    nxos_vrf_context: bool,
 ) -> Result<(), RenderError> {
     let vt = vrf_tok(vrf_name);
     if vrf.ssm_enabled {
-        if let Some(acl) = &vrf.ssm_policy_acl {
-            em.r(&format!("ip pim{vt} ssm range {acl}"))?;
-        } else if vrf.ssm_ranges_v4.is_empty() && vrf.ssm_ranges_v6.is_empty() {
-            em.r(&format!("ip pim{vt} ssm default"))?;
-        }
-        for p4 in &vrf.ssm_ranges_v4 {
-            em.r(&format!("ip pim{vt} ssm range-prefix {p4}"))?;
-        }
-        for p6 in &vrf.ssm_ranges_v6 {
-            em.r(&format!("ipv6 pim{vt} ssm range-prefix {p6}"))?;
+        if nxos_vrf_context && vrf_name != DEFAULT_VRF {
+            let vrf_node = em.r(&format!("vrf context {vrf_name}"))?;
+            if let Some(acl) = &vrf.ssm_policy_acl {
+                em.c(vrf_node, &format!("ip pim ssm range {acl}"))?;
+            } else if vrf.ssm_ranges_v4.is_empty() && vrf.ssm_ranges_v6.is_empty() {
+                em.c(vrf_node, "ip pim ssm default")?;
+            }
+            for p4 in &vrf.ssm_ranges_v4 {
+                em.c(vrf_node, &format!("ip pim ssm range {p4}"))?;
+            }
+            for p6 in &vrf.ssm_ranges_v6 {
+                em.c(vrf_node, &format!("ipv6 pim ssm range {p6}"))?;
+            }
+        } else {
+            if let Some(acl) = &vrf.ssm_policy_acl {
+                em.r(&format!("ip pim{vt} ssm range {acl}"))?;
+            } else if vrf.ssm_ranges_v4.is_empty() && vrf.ssm_ranges_v6.is_empty() {
+                em.r(&format!("ip pim{vt} ssm default"))?;
+            }
+            for p4 in &vrf.ssm_ranges_v4 {
+                em.r(&format!("ip pim{vt} ssm range-prefix {p4}"))?;
+            }
+            for p6 in &vrf.ssm_ranges_v6 {
+                em.r(&format!("ipv6 pim{vt} ssm range-prefix {p6}"))?;
+            }
         }
     }
     match &vrf.spt_switchover {
@@ -2632,6 +2649,53 @@ fn emit_xr_igmp_or_mld(
 fn lower_nxos_multicast(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
     lower_cisco_ios_multicast(tree, model, consumed);
     walk_children(tree, tree.root, |nid, toks| {
+        if let ["vrf", "context", vrf_name] = toks {
+            walk_children(tree, nid, |cid, ctoks| {
+                let ok = match ctoks {
+                    ["ip", "pim", "ssm", "range", arg] => {
+                        let vrf = model.multicast_mut().vrf_mut(vrf_name);
+                        vrf.ssm_enabled = true;
+                        if let Ok(p4) = arg.parse::<Ipv4Prefix>() {
+                            if !vrf.ssm_ranges_v4.contains(&p4) {
+                                vrf.ssm_ranges_v4.push(p4);
+                            }
+                        } else {
+                            vrf.ssm_policy_acl = Some((*arg).to_string());
+                        }
+                        true
+                    }
+                    ["ip", "pim", "ssm", "range", "route-map", rm] => {
+                        let vrf = model.multicast_mut().vrf_mut(vrf_name);
+                        vrf.ssm_enabled = true;
+                        vrf.ssm_policy_acl = Some(format!("route-map {rm}"));
+                        true
+                    }
+                    ["ipv6", "pim", "ssm", "range", arg] => {
+                        let vrf = model.multicast_mut().vrf_mut(vrf_name);
+                        vrf.ssm_enabled = true;
+                        if let Ok(p6) = arg.parse::<Ipv6Prefix>() {
+                            if !vrf.ssm_ranges_v6.contains(&p6) {
+                                vrf.ssm_ranges_v6.push(p6);
+                            }
+                        } else {
+                            vrf.ssm_policy_acl = Some((*arg).to_string());
+                        }
+                        true
+                    }
+                    ["ipv6", "pim", "ssm", "range", "route-map", rm] => {
+                        let vrf = model.multicast_mut().vrf_mut(vrf_name);
+                        vrf.ssm_enabled = true;
+                        vrf.ssm_policy_acl = Some(format!("route-map {rm}"));
+                        true
+                    }
+                    _ => false,
+                };
+                if ok {
+                    consumed.mark(cid);
+                }
+            });
+            return;
+        }
         let ok = match toks {
             ["feature", "pim"] => {
                 model.multicast_mut().default_vrf_mut().enabled = true;
@@ -2670,7 +2734,7 @@ fn emit_nxos_multicast(
         mcast.vrfs.values().any(|v| v.mvpn.is_some()),
         "feature ngmvpn",
     )?;
-    emit_cisco_ios_multicast_inner(mcast, model, em, false)
+    emit_cisco_ios_multicast_inner(mcast, model, em, false, true)
 }
 
 fn lower_eos_multicast(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
@@ -2868,7 +2932,7 @@ fn emit_eos_multicast(
             rem_vrf.ssm_enabled = false;
             rem_vrf.ssm_policy_acl = None;
         }
-        emit_cisco_vrf_pim_and_msdp(vrf_name, &rem_vrf, em)?;
+        emit_cisco_vrf_pim_and_msdp(vrf_name, &rem_vrf, em, false)?;
         emit_cisco_vrf_mdt_if_named(vrf_name, vrf, em)?;
     }
     for (iface_name, icfg) in &mcast.interfaces {

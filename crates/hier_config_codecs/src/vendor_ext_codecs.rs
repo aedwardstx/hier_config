@@ -614,7 +614,11 @@ const NXOS_EXACT: &[&str] = &[
     "cfs ipv4 distribute",
     "configure terminal",
     "ip dhcp relay",
+    "ipv6 dhcp relay",
     "no ipv6 dhcp relay",
+    "ip pim log-neighbor-changes",
+    "ip pim bsr forward listen",
+    "ip pim pre-build-spt",
     "service dhcp",
     "ip domain-lookup",
     "no feature telnet",
@@ -1137,7 +1141,12 @@ pub fn lower_platform_vendor_ext(
                             || (t.starts_with("ip eigrp ") && t.ends_with(" bfd"))
                     });
                 } else if node.is_branch() && (line == "line vty" || line == "line console") {
-                    ctx.lower_unconsumed(top_id, line, |t| t.starts_with("exec-timeout "));
+                    ctx.lower_unconsumed(top_id, line, |t| {
+                        t.starts_with("exec-timeout ")
+                            || (t.starts_with("access-class ") && t.ends_with(" out"))
+                            || (t.starts_with("ipv6 access-class ") && t.ends_with(" out"))
+                            || t.starts_with("session-limit ")
+                    });
                 } else if node.is_branch() && line.starts_with("vpc domain ") {
                     ctx.lower_unconsumed(top_id, line, |t| {
                         t.starts_with("delay restore ")
