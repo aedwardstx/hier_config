@@ -1,0 +1,45 @@
+[package]
+name = "hier_config_server"
+description = "Pure-Rust Axum REST/OpenAPI 3.1, SSE, SARIF v2.1.0, and MCP server for hier_config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+hier_config_cloud.workspace = true
+hier_config_codecs.workspace = true
+hier_config_core.workspace = true
+hier_config_dataplane.workspace = true
+hier_config_ir.workspace = true
+hier_config_questions.workspace = true
+hier_config_topology.workspace = true
+hier_config_viz.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-std", "signal", "net"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "limit", "trace", "compression-gzip"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+utoipa = { version = "5", features = ["axum_extras"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "hier-config-server"
+path = "src/main.rs"
