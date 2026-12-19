@@ -2000,6 +2000,7 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
 
     let mut model = state.finalize();
     crate::srv6_codecs::lower_sros_srv6_lines(&lines, &mut model);
+    crate::multicast_codecs::lower_sros_multicast_lines(input, &mut model);
     model
 }
 

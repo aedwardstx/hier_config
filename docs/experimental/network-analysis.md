@@ -447,25 +447,30 @@ Common options:
 - `--output PATH` — write the deterministic JSON parity report to a file instead of stdout.
 - `--skip-cargo-test` — inventory testrigs and extract specs without invoking `cargo test`.
 
-## IP, BGP & MPLS Multicast Verification (`PIM`, `NG-MVPN`, `mLDP`, `P2MP-TE`, `Tree-SID`, `BIER`, `EVPN SMET`)
+## IP, BGP & MPLS Multicast Verification (`PIM`, `NG-MVPN`, `mLDP`, `P2MP-TE`, `Tree-SID`, `BIER`, `EVPN SMET`/`OISM`)
 
-`Network.multicast` exposes five multicast verification questions backed by the native Rust `MulticastDataplane` (zero overhead on unicast-only snapshots):
+`Network.multicast` exposes five multicast verification questions backed by the native Rust `MulticastDataplane` (zero overhead on unicast-only snapshots and demand-driven connected-component `LazySnapshot` hydration):
 
 ```python
-# 1. Deterministic 1-to-N multicast replication DAG (RPT or SPT phase)
+# 1. Deterministic 1-to-N multicast replication DAG (`phase="rpt" | "spt" | "both"`),
+#    including PIM-Register encap/decap, hop-by-hop MPLS MLFIB (`mLDP`/`MoFRR`,
+#    `RSVP-TE P2MP`, `SR Tree-SID`), stateless `BIER` BIFT F-BM bitmask clearing,
+#    and EVPN SMET / OISM SBD VXLAN stitching
 tree = net.multicast.tree(
-    "R1", "192.168.1.10", "232.1.1.1", vrf="default", phase="spt"
+    "R1", "192.168.1.10", "239.1.1.1", vrf="default", phase="both"
 )
 
-# 2. Audit RPF failures, unicast-vs-PIM blackholes, and BIER BFR-ID/BSL anomalies
+# 2. Audit RPF failures, passive/missing PIM on RPF interfaces, missing/conflicting RPs,
+#    MSDP Peer-RPF rejections, MVPN RR `retain route-target all` drops, RSVP-TE P2MP CSPF
+#    failures, BIER BFR-ID/BSL anomalies, and multicast interface ACL drops
 rpf_audit = net.multicast.rpf_audit()
 
-# 3. Audit RP election winners (Static / BSR / Auto-RP / Embedded-RP) & MSDP SA caches
+# 3. Audit RP election winners (Static / BSR / Auto-RP / IPv6 Embedded-RP) & MSDP SA caches
 rp_status = net.multicast.rp_status()
 
-# 4. Audit BGP NG-MVPN (RFC 6513/6514 Types 1-7) I-PMSI / S-PMSI bindings & leaf PEs
+# 4. Audit BGP NG-MVPN (RFC 6513/6514 Types 1-7) UMH, I-PMSI / S-PMSI bindings & leaf PEs
 mvpn_status = net.multicast.mvpn_pmsi_status()
 
-# 5. Compare EVPN Type-3 IMET BUM flood VTEPs against Type-6 SMET selective VTEPs
+# 5. Compare EVPN Type-3 IMET BUM flood VTEPs against Type-6 SMET & OISM SBD selective VTEPs
 smet_status = net.multicast.evpn_smet()
 ```

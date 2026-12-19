@@ -1,0 +1,394 @@
+{
+  "schema_version": 1,
+  "name": "multicast_audit_complete_protocols_mcdc",
+  "description": "End-to-end multi-vendor verification of asymmetric PIM-SM RPT/Register vs SPT, BSR, Anycast-RP + MSDP, IGMP SSM-Map, IPv6 Embedded-RP, NG-MVPN over BIER transit BFRs, and EVPN Type-6 SMET + OISM SBD with MC/DC perturbations",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "devices": [
+    {
+      "name": "FHR1",
+      "platform": "CISCO_IOS",
+      "render_targets": ["CISCO_XR", "ARISTA_EOS", "JUNIPER_JUNOS"],
+      "config": "hostname FHR1\nip multicast-routing\nipv6 multicast-routing\nip pim ssm default\nipv6 pim embedded-rp\ninterface Loopback0\n ip address 10.10.0.1 255.255.255.255\n ip ospf 1 area 0\ninterface GigabitEthernet0/0\n ip address 192.168.10.1 255.255.255.0\n ipv6 address 2001:db8:10::1/64\n ip pim sparse-mode\n ipv6 pim sparse-mode\n ip ospf 1 area 0\ninterface GigabitEthernet0/1\n ip address 10.10.12.1 255.255.255.252\n ipv6 address 2001:db8:12::1/64\n ip pim sparse-mode\n ipv6 pim sparse-mode\n ip ospf 1 area 0\n ip ospf cost 10\ninterface GigabitEthernet0/2\n ip address 10.10.13.1 255.255.255.252\n ipv6 address 2001:db8:13::1/64\n ip pim sparse-mode\n ipv6 pim sparse-mode\n ip ospf 1 area 0\n ip ospf cost 5\nrouter ospf 1\n router-id 10.10.0.1\nipv6 route 2001:db8:beef:feed::1/128 2001:db8:12::2\n"
+    },
+    {
+      "name": "RP1",
+      "platform": "CISCO_IOS",
+      "config": "hostname RP1\nip multicast-routing\nipv6 multicast-routing\nip pim ssm default\nipv6 pim embedded-rp\nip pim bsr-candidate Loopback0 30 200\nip pim rp-candidate Loopback0 priority 10\nip msdp originator-id Loopback0\nip msdp peer 10.255.2.2 connect-source Loopback0\ninterface Loopback0\n ip address 10.255.1.1 255.255.255.255\n ipv6 address 2001:db8:beef:feed::1/128\n ip pim sparse-mode\n ipv6 pim sparse-mode\n ip ospf 1 area 0\ninterface GigabitEthernet0/1\n ip address 10.10.12.2 255.255.255.252\n ipv6 address 2001:db8:12::2/64\n ip pim sparse-mode\n ipv6 pim sparse-mode\n ip ospf 1 area 0\n ip ospf cost 10\ninterface GigabitEthernet0/2\n ip address 10.10.23.1 255.255.255.252\n ipv6 address 2001:db8:23::1/64\n ip pim sparse-mode\n ipv6 pim sparse-mode\n ip ospf 1 area 0\n ip ospf cost 10\ninterface GigabitEthernet0/3\n ip address 10.10.24.1 255.255.255.252\n ip pim sparse-mode\n ip ospf 1 area 0\n ip ospf cost 10\nrouter ospf 1\n router-id 10.255.1.1\nipv6 route 2001:db8:10::/64 2001:db8:12::1\nipv6 route 2001:db8:30::/64 2001:db8:23::2\n"
+    },
+    {
+      "name": "RP2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname RP2\nrouter multicast\n  ipv4\n    routing\nip pim bsr-candidate Loopback0 30 100\nip pim rp-candidate Loopback0 priority 50\nip msdp originator-id Loopback0\nip msdp peer 10.255.1.1 connect-source Loopback0\ninterface Loopback0\n  ip address 10.255.2.2/32\n  pim ipv4 sparse-mode\n  ip ospf area 0.0.0.0\ninterface Ethernet1\n  no switchport\n  ip address 10.10.24.2/30\n  pim ipv4 sparse-mode\n  ip ospf area 0.0.0.0\n  ip ospf cost 10\nrouter ospf 1\n  router-id 10.255.2.2\n"
+    },
+    {
+      "name": "LHR1",
+      "platform": "CISCO_IOS",
+      "config": "hostname LHR1\nip multicast-routing\nipv6 multicast-routing\nip pim ssm default\nipv6 pim embedded-rp\nip access-list standard SSM_LEGACY\n permit 232.50.1.0 0.0.0.255\nip access-list extended MCAST_DENY_OUT\n deny ip any host 239.10.10.10\n permit ip any any\ninterface Loopback0\n ip address 10.10.0.3 255.255.255.255\n ip ospf 1 area 0\ninterface GigabitEthernet0/1\n ip address 10.10.23.2 255.255.255.252\n ipv6 address 2001:db8:23::2/64\n ip pim sparse-mode\n ipv6 pim sparse-mode\n ip ospf 1 area 0\n ip ospf cost 10\ninterface GigabitEthernet0/2\n ip address 10.10.13.2 255.255.255.252\n ipv6 address 2001:db8:13::2/64\n ip pim sparse-mode\n ipv6 pim sparse-mode\n ip ospf 1 area 0\n ip ospf cost 5\ninterface GigabitEthernet0/0\n ip address 192.168.30.1 255.255.255.0\n ipv6 address 2001:db8:30::1/64\n ip pim sparse-mode\n ipv6 pim sparse-mode\n ip igmp version 3\n ipv6 mld version 2\n ip igmp static-group 239.10.10.10\n ip igmp static-group 232.50.1.1\n ip igmp ssm-map static SSM_LEGACY 192.168.10.50\n ipv6 mld static-group ff7e:0140:2001:db8:beef:feed::1\n ip ospf 1 area 0\nrouter ospf 1\n router-id 10.10.0.3\nipv6 route 2001:db8:beef:feed::1/128 2001:db8:23::1\nipv6 route 2001:db8:10::/64 2001:db8:13::1\n"
+    },
+    {
+      "name": "MVPN_PE1",
+      "platform": "CISCO_XR",
+      "config": "hostname MVPN_PE1\nvrf CUST_BIER\n address-family ipv4 unicast\n  import route-target\n   65000:500\n  !\n  export route-target\n   65000:500\n  !\n !\n!\ninterface Loopback0\n ipv4 address 10.200.0.1 255.255.255.255\n!\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.200.12.1 255.255.255.252\n!\ninterface GigabitEthernet0/0/0/1\n vrf CUST_BIER\n ipv4 address 172.16.1.1 255.255.255.0\n!\nrouter ospf 1\n router-id 10.200.0.1\n area 0\n  interface Loopback0\n  !\n  interface GigabitEthernet0/0/0/0\n   cost 10\n  !\n !\n!\nrouter bgp 65000\n bgp router-id 10.200.0.1\n address-family vpnv4 unicast\n !\n address-family ipv4 mvpn\n  neighbor 10.200.0.2 activate\n  neighbor 10.200.0.3 activate\n !\n neighbor 10.200.0.2\n  remote-as 65000\n  update-source Loopback0\n  address-family vpnv4 unicast\n  !\n !\n neighbor 10.200.0.3\n  remote-as 65000\n  update-source Loopback0\n  address-family vpnv4 unicast\n  !\n !\n vrf CUST_BIER\n  rd 10.200.0.1:500\n  address-family ipv4 unicast\n   redistribute connected\n  !\n !\n!\nmulticast-routing\n address-family ipv4\n !\n vrf CUST_BIER\n  address-family ipv4\n   mdt default bier sub-domain 0 bsl 256\n   mdt overlay use-bgp\n   mdt data bier sub-domain 0 bsl 256 group-prefix 239.200.1.0/24 threshold 0\n  !\n !\n!\nrouter pim\n vrf CUST_BIER\n  address-family ipv4\n   interface GigabitEthernet0/0/0/1\n    enable\n   !\n  !\n !\n!\nbier\n sub-domain 0\n  bfr-id 1\n  bfr-prefix 10.200.0.1/32\n  bit-string-length 256\n  encapsulation mpls 16100 16115\n  underlay ospf\n !\n!\n"
+    },
+    {
+      "name": "CORE_P1",
+      "platform": "CISCO_XR",
+      "config": "hostname CORE_P1\ninterface Loopback0\n ipv4 address 10.200.0.100 255.255.255.255\n!\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.200.12.2 255.255.255.252\n!\ninterface GigabitEthernet0/0/0/1\n ipv4 address 10.200.23.1 255.255.255.252\n!\ninterface GigabitEthernet0/0/0/2\n ipv4 address 10.200.24.1 255.255.255.252\n!\nrouter ospf 1\n router-id 10.200.0.100\n area 0\n  interface Loopback0\n  !\n  interface GigabitEthernet0/0/0/0\n   cost 10\n  !\n  interface GigabitEthernet0/0/0/1\n   cost 10\n  !\n  interface GigabitEthernet0/0/0/2\n   cost 10\n  !\n !\n!\nbier\n sub-domain 0\n  bfr-id 100\n  bfr-prefix 10.200.0.100/32\n  bit-string-length 256\n  encapsulation mpls 16200 16215\n  underlay ospf\n !\n!\n"
+    },
+    {
+      "name": "MVPN_PE2",
+      "platform": "CISCO_XR",
+      "config": "hostname MVPN_PE2\nvrf CUST_BIER\n address-family ipv4 unicast\n  import route-target\n   65000:500\n  !\n  export route-target\n   65000:500\n  !\n !\n!\ninterface Loopback0\n ipv4 address 10.200.0.2 255.255.255.255\n!\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.200.23.2 255.255.255.252\n!\ninterface GigabitEthernet0/0/0/1\n vrf CUST_BIER\n ipv4 address 172.16.2.1 255.255.255.0\n!\nrouter ospf 1\n router-id 10.200.0.2\n area 0\n  interface Loopback0\n  !\n  interface GigabitEthernet0/0/0/0\n   cost 10\n  !\n !\n!\nrouter bgp 65000\n bgp router-id 10.200.0.2\n address-family vpnv4 unicast\n !\n address-family ipv4 mvpn\n  neighbor 10.200.0.1 activate\n  neighbor 10.200.0.3 activate\n !\n neighbor 10.200.0.1\n  remote-as 65000\n  update-source Loopback0\n  address-family vpnv4 unicast\n  !\n !\n neighbor 10.200.0.3\n  remote-as 65000\n  update-source Loopback0\n  address-family vpnv4 unicast\n  !\n !\n vrf CUST_BIER\n  rd 10.200.0.2:500\n  address-family ipv4 unicast\n   redistribute connected\n  !\n !\n!\nmulticast-routing\n address-family ipv4\n !\n vrf CUST_BIER\n  address-family ipv4\n   mdt default bier sub-domain 0 bsl 256\n   mdt overlay use-bgp\n  !\n !\n!\nrouter pim\n vrf CUST_BIER\n  address-family ipv4\n   interface GigabitEthernet0/0/0/1\n    enable\n   !\n  !\n !\n!\nrouter igmp\n interface GigabitEthernet0/0/0/1\n  version 3\n  static-group 239.200.1.1 source 172.16.1.10\n !\n!\nbier\n sub-domain 0\n  bfr-id 2\n  bfr-prefix 10.200.0.2/32\n  bit-string-length 256\n  encapsulation mpls 16300 16315\n  underlay ospf\n !\n!\n"
+    },
+    {
+      "name": "MVPN_PE3",
+      "platform": "CISCO_XR",
+      "config": "hostname MVPN_PE3\nvrf CUST_BIER\n address-family ipv4 unicast\n  import route-target\n   65000:500\n  !\n  export route-target\n   65000:500\n  !\n !\n!\ninterface Loopback0\n ipv4 address 10.200.0.3 255.255.255.255\n!\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.200.24.2 255.255.255.252\n!\ninterface GigabitEthernet0/0/0/1\n vrf CUST_BIER\n ipv4 address 172.16.3.1 255.255.255.0\n!\nrouter ospf 1\n router-id 10.200.0.3\n area 0\n  interface Loopback0\n  !\n  interface GigabitEthernet0/0/0/0\n   cost 10\n  !\n !\n!\nrouter bgp 65000\n bgp router-id 10.200.0.3\n address-family vpnv4 unicast\n !\n address-family ipv4 mvpn\n  neighbor 10.200.0.1 activate\n  neighbor 10.200.0.2 activate\n !\n neighbor 10.200.0.1\n  remote-as 65000\n  update-source Loopback0\n  address-family vpnv4 unicast\n  !\n !\n neighbor 10.200.0.2\n  remote-as 65000\n  update-source Loopback0\n  address-family vpnv4 unicast\n  !\n !\n vrf CUST_BIER\n  rd 10.200.0.3:500\n  address-family ipv4 unicast\n   redistribute connected\n  !\n !\n!\nmulticast-routing\n address-family ipv4\n !\n vrf CUST_BIER\n  address-family ipv4\n   mdt default bier sub-domain 0 bsl 256\n   mdt overlay use-bgp\n  !\n !\n!\nrouter pim\n vrf CUST_BIER\n  address-family ipv4\n   interface GigabitEthernet0/0/0/1\n    enable\n   !\n  !\n !\n!\nrouter igmp\n interface GigabitEthernet0/0/0/1\n  version 3\n  static-group 239.200.1.1 source 172.16.1.10\n !\n!\nbier\n sub-domain 0\n  bfr-id 3\n  bfr-prefix 10.200.0.3/32\n  bit-string-length 256\n  encapsulation mpls 16400 16415\n  underlay ospf\n !\n!\n"
+    },
+    {
+      "name": "VTEP1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname VTEP1\nvlan 10\n  name APP_SRC\nvlan 20\n  name APP_RCV\nvrf instance TENANT_DC\n  rd 10.50.0.1:50999\n  route-target import 65500:50999\n  route-target export 65500:50999\nip routing vrf TENANT_DC\nrouter multicast\n  vrf TENANT_DC\n    ipv4\n      routing\nevpn\n  igmp-snooping proxy smet\n  oism sbd-vni 50999\ninterface Loopback0\n  ip address 10.50.0.1/32\n  ip ospf area 0.0.0.0\ninterface Ethernet1\n  no switchport\n  ip address 10.50.12.1/30\n  ip ospf area 0.0.0.0\ninterface Ethernet2\n  no switchport\n  ip address 10.50.13.1/30\n  ip ospf area 0.0.0.0\ninterface Vlan10\n  vrf TENANT_DC\n  ip address 10.100.10.1/24\n  pim ipv4 sparse-mode\ninterface Vlan20\n  vrf TENANT_DC\n  ip address 10.100.20.1/24\n  pim ipv4 sparse-mode\ninterface Vxlan1\n  vxlan source-interface Loopback0\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n  vxlan vlan 20 vni 10020\n  vxlan vrf TENANT_DC vni 50999\nrouter ospf 1\n  router-id 10.50.0.1\nrouter bgp 65500\n  router-id 10.50.0.1\n  neighbor 10.50.0.2 remote-as 65500\n  neighbor 10.50.0.2 update-source Loopback0\n  neighbor 10.50.0.3 remote-as 65500\n  neighbor 10.50.0.3 update-source Loopback0\n  vlan 10\n    rd 10.50.0.1:10010\n    route-target both 65500:10010\n  vlan 20\n    rd 10.50.0.1:10020\n    route-target both 65500:10020\n  vrf TENANT_DC\n    rd 10.50.0.1:50999\n    route-target export evpn 65500:50999\n    network 10.100.10.0/24\n"
+    },
+    {
+      "name": "VTEP2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname VTEP2\nvlan 10\n  name APP_SRC\nvlan 20\n  name APP_RCV\nvrf instance TENANT_DC\n  rd 10.50.0.2:50999\n  route-target import 65500:50999\n  route-target export 65500:50999\nip routing vrf TENANT_DC\nrouter multicast\n  vrf TENANT_DC\n    ipv4\n      routing\nevpn\n  igmp-snooping proxy smet\n  oism sbd-vni 50999\ninterface Loopback0\n  ip address 10.50.0.2/32\n  ip ospf area 0.0.0.0\ninterface Ethernet1\n  no switchport\n  ip address 10.50.12.2/30\n  ip ospf area 0.0.0.0\ninterface Vlan10\n  vrf TENANT_DC\n  ip address 10.100.10.2/24\n  pim ipv4 sparse-mode\ninterface Vlan20\n  vrf TENANT_DC\n  ip address 10.100.20.2/24\n  pim ipv4 sparse-mode\n  ip igmp version 3\n  ip igmp static-group 239.50.50.1 source 10.100.10.99\ninterface Vxlan1\n  vxlan source-interface Loopback0\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n  vxlan vlan 20 vni 10020\n  vxlan vrf TENANT_DC vni 50999\nrouter ospf 1\n  router-id 10.50.0.2\nrouter bgp 65500\n  router-id 10.50.0.2\n  neighbor 10.50.0.1 remote-as 65500\n  neighbor 10.50.0.1 update-source Loopback0\n  neighbor 10.50.0.3 remote-as 65500\n  neighbor 10.50.0.3 update-source Loopback0\n  vlan 10\n    rd 10.50.0.2:10010\n    route-target both 65500:10010\n  vlan 20\n    rd 10.50.0.2:10020\n    route-target both 65500:10020\n  vrf TENANT_DC\n    rd 10.50.0.2:50999\n    route-target export evpn 65500:50999\n    network 10.100.20.0/24\n"
+    },
+    {
+      "name": "VTEP3",
+      "platform": "ARISTA_EOS",
+      "config": "hostname VTEP3\nvlan 10\n  name APP_SRC\nvlan 20\n  name APP_RCV\nvrf instance TENANT_DC\n  rd 10.50.0.3:50999\n  route-target import 65500:50999\n  route-target export 65500:50999\nip routing vrf TENANT_DC\nrouter multicast\n  vrf TENANT_DC\n    ipv4\n      routing\nevpn\n  igmp-snooping proxy smet\n  oism sbd-vni 50999\ninterface Loopback0\n  ip address 10.50.0.3/32\n  ip ospf area 0.0.0.0\ninterface Ethernet1\n  no switchport\n  ip address 10.50.13.2/30\n  ip ospf area 0.0.0.0\ninterface Vlan10\n  vrf TENANT_DC\n  ip address 10.100.10.3/24\n  pim ipv4 sparse-mode\ninterface Vlan20\n  vrf TENANT_DC\n  ip address 10.100.20.3/24\n  pim ipv4 sparse-mode\ninterface Vxlan1\n  vxlan source-interface Loopback0\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n  vxlan vlan 20 vni 10020\n  vxlan vrf TENANT_DC vni 50999\nrouter ospf 1\n  router-id 10.50.0.3\nrouter bgp 65500\n  router-id 10.50.0.3\n  neighbor 10.50.0.1 remote-as 65500\n  neighbor 10.50.0.1 update-source Loopback0\n  neighbor 10.50.0.2 remote-as 65500\n  neighbor 10.50.0.2 update-source Loopback0\n  vlan 10\n    rd 10.50.0.3:10010\n    route-target both 65500:10010\n  vlan 20\n    rd 10.50.0.3:10020\n    route-target both 65500:10020\n"
+    }
+  ],
+  "checks": [
+    {
+      "question": "multicast_rp_status",
+      "params": {
+        "nodes": ["FHR1", "RP1", "RP2", "LHR1"]
+      },
+      "expect": {
+        "min_rows": 4,
+        "contains_rows": [
+          {
+            "node": "FHR1",
+            "vrf": "default",
+            "rp_addr": "10.255.1.1",
+            "origin": "bsr",
+            "has_conflict": false
+          },
+          {
+            "node": "RP2",
+            "vrf": "default",
+            "rp_addr": "10.255.1.1",
+            "origin": "bsr",
+            "has_conflict": false
+          }
+        ]
+      }
+    },
+    {
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "FHR1",
+        "source": "192.168.10.50",
+        "group": "239.10.10.10",
+        "vrf": "default",
+        "phase": "both"
+      },
+      "expect": {
+        "min_rows": 5,
+        "contains_rows": [
+          {
+            "phase": "rpt",
+            "node": "RP1",
+            "rpf_status": "ok"
+          },
+          {
+            "phase": "rpt",
+            "node": "LHR1",
+            "leaf_disposition": "delivered_to_receiver"
+          },
+          {
+            "phase": "spt",
+            "node": "LHR1",
+            "in_iface": "GigabitEthernet0/2",
+            "leaf_disposition": "delivered_to_receiver"
+          }
+        ]
+      }
+    },
+    {
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "FHR1",
+        "source": "192.168.10.50",
+        "group": "232.50.1.1",
+        "vrf": "default",
+        "phase": "spt"
+      },
+      "expect": {
+        "min_rows": 2,
+        "contains_rows": [
+          {
+            "node": "LHR1",
+            "rpf_status": "ok",
+            "leaf_disposition": "delivered_to_receiver"
+          }
+        ]
+      }
+    },
+    {
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "FHR1",
+        "source": "2001:db8:10::50",
+        "group": "ff7e:0140:2001:db8:beef:feed::1",
+        "vrf": "default",
+        "phase": "rpt"
+      },
+      "expect": {
+        "min_rows": 3,
+        "contains_rows": [
+          {
+            "node": "RP1",
+            "rpf_status": "ok"
+          },
+          {
+            "node": "LHR1",
+            "leaf_disposition": "delivered_to_receiver"
+          }
+        ]
+      }
+    },
+    {
+      "question": "mvpn_pmsi_status",
+      "params": {
+        "nodes": ["MVPN_PE1"]
+      },
+      "expect": {
+        "min_rows": 2,
+        "contains_rows": [
+          {
+            "ingress_pe": "MVPN_PE1",
+            "vrf": "CUST_BIER",
+            "binding_kind": "i_pmsi",
+            "tunnel_kind": "bier"
+          },
+          {
+            "ingress_pe": "MVPN_PE1",
+            "vrf": "CUST_BIER",
+            "binding_kind": "s_pmsi",
+            "tunnel_kind": "bier"
+          }
+        ]
+      }
+    },
+    {
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "MVPN_PE1",
+        "source": "172.16.1.10",
+        "group": "239.200.1.1",
+        "vrf": "CUST_BIER",
+        "phase": "spt"
+      },
+      "expect": {
+        "min_rows": 4,
+        "contains_rows": [
+          {
+            "node": "CORE_P1",
+            "rpf_status": "ok"
+          },
+          {
+            "node": "MVPN_PE2",
+            "leaf_disposition": "delivered_to_receiver"
+          },
+          {
+            "node": "MVPN_PE3",
+            "leaf_disposition": "delivered_to_receiver"
+          }
+        ]
+      }
+    },
+    {
+      "question": "evpn_multicast_smet",
+      "params": {
+        "nodes": ["VTEP1"]
+      },
+      "expect": {
+        "min_rows": 1,
+        "contains_rows": [
+          {
+            "node": "VTEP1",
+            "vni": 10020,
+            "group": "239.50.50.1",
+            "smet_pruned_vteps": "VTEP2",
+            "pruned_count": 1,
+            "oism_sbd_vni": 50999
+          }
+        ]
+      }
+    },
+    {
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "VTEP1",
+        "source": "10.100.10.99",
+        "group": "239.50.50.1",
+        "vrf": "TENANT_DC",
+        "phase": "spt"
+      },
+      "expect": {
+        "min_rows": 2,
+        "contains_rows": [
+          {
+            "node": "VTEP2",
+            "leaf_disposition": "delivered_to_receiver"
+          }
+        ]
+      }
+    },
+    {
+      "question": "multicast_rpf_audit",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "mcdc_passive_pim_on_rpf_iface",
+      "condition": "MC/DC: setting LHR1 GigabitEthernet0/2 to ip pim passive prevents upstream RPF adjacency and triggers no_pim_on_rpf_interface",
+      "replace_cli": {
+        "device": "LHR1",
+        "target": "interface GigabitEthernet0/2\n ip address 10.10.13.2 255.255.255.252\n ipv6 address 2001:db8:13::2/64\n ip pim sparse-mode",
+        "replacement": "interface GigabitEthernet0/2\n ip address 10.10.13.2 255.255.255.252\n ipv6 address 2001:db8:13::2/64\n ip pim passive"
+      },
+      "checks": [
+        {
+          "question": "multicast_rpf_audit",
+          "params": {
+            "nodes": ["LHR1"]
+          },
+          "expect": {
+            "min_rows": 1,
+            "contains_rows": [
+              {
+                "node": "LHR1",
+                "issue_kind": "no_pim_on_rpf_interface"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "mcdc_bier_bsl_mismatch",
+      "condition": "MC/DC: changing MVPN_PE2 BIER bit-string-length from 256 to 128 triggers bier_bsl_mismatch",
+      "replace_cli": {
+        "device": "MVPN_PE2",
+        "target": "  bit-string-length 256",
+        "replacement": "  bit-string-length 128"
+      },
+      "checks": [
+        {
+          "question": "multicast_rpf_audit",
+          "params": {
+            "nodes": ["MVPN_PE2"]
+          },
+          "expect": {
+            "min_rows": 1,
+            "contains_rows": [
+              {
+                "node": "MVPN_PE2",
+                "issue_kind": "bier_bsl_mismatch"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "mcdc_egress_acl_blocks_multicast",
+      "condition": "MC/DC: attaching outbound deny ACL MCAST_DENY_OUT on LHR1 receiver interface triggers multicast_acl_blocked and denied_by_acl",
+      "replace_cli": {
+        "device": "LHR1",
+        "target": " ip igmp static-group 239.10.10.10",
+        "replacement": " ip access-group MCAST_DENY_OUT out\n ip igmp static-group 239.10.10.10"
+      },
+      "checks": [
+        {
+          "question": "multicast_rpf_audit",
+          "params": {
+            "nodes": ["LHR1"]
+          },
+          "expect": {
+            "min_rows": 1,
+            "contains_rows": [
+              {
+                "node": "LHR1",
+                "issue_kind": "multicast_acl_blocked"
+              }
+            ]
+          }
+        },
+        {
+          "question": "multicast_tree",
+          "params": {
+            "start_node": "FHR1",
+            "source": "192.168.10.50",
+            "group": "239.10.10.10",
+            "vrf": "default",
+            "phase": "spt"
+          },
+          "expect": {
+            "min_rows": 2,
+            "contains_rows": [
+              {
+                "node": "LHR1",
+                "leaf_disposition": "denied_by_acl"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "mcdc_static_rp_conflict",
+      "condition": "MC/DC: configuring conflicting override static RPs across FHR1 and LHR1 triggers rp_mapping_conflict",
+      "replace_clis": [
+        {
+          "device": "FHR1",
+          "target": "ip pim ssm default",
+          "replacement": "ip pim ssm default\nip pim rp-address 10.255.1.1 override"
+        },
+        {
+          "device": "LHR1",
+          "target": "ip pim ssm default",
+          "replacement": "ip pim ssm default\nip pim rp-address 10.255.2.2 override"
+        }
+      ],
+      "checks": [
+        {
+          "question": "multicast_rpf_audit",
+          "params": {
+            "nodes": ["FHR1", "LHR1"]
+          },
+          "expect": {
+            "min_rows": 1,
+            "contains_rows": [
+              {
+                "issue_kind": "rp_mapping_conflict"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
