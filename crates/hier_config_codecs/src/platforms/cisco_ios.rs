@@ -28,16 +28,14 @@ use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::eigrp_rip::{EigrpRedistributeEntry, EigrpSeedMetric};
 use hier_config_ir::firewall::CbacInspectGroup;
 use hier_config_ir::isis::{
-    IsisAddressFamily, IsisL2ToL1LeakPolicy, IsisLevel, IsisMetricStyle, IsisNetAddress,
-    IsisProcess, IsisRedistributeProtocol, IsisRedistributeRule, IsisSummaryAddress,
+    IsisAddressFamily, IsisL2ToL1LeakPolicy, IsisLevel, IsisMetricStyle, IsisProcess,
+    IsisRedistributeProtocol, IsisRedistributeRule, IsisSummaryAddress,
 };
 use hier_config_ir::primitives::{
     IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags,
 };
 use hier_config_ir::residual::ConsumedNodes;
-use hier_config_ir::routing::{
-    BgpNeighbor, BgpPeerGroup, BgpProcess, OspfProcess, parse_ospf_area,
-};
+use hier_config_ir::routing::{BgpProcess, OspfProcess, parse_ospf_area};
 use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
     NeutralInterface, NeutralVlan, NeutralVrf, RoutePolicy, RoutePolicyAction,
@@ -634,22 +632,23 @@ fn canonicalize_numbered_acls(tree: &mut Tree) -> Result<(), LowerError> {
 // ---------------------------------------------------------------------------
 
 fn lower_ios_route_target_line(line: &str, vrf: &mut NeutralVrf) -> bool {
-    if let Some(rt) = line.strip_prefix("route-target import ") {
-        if let Some(clean_rt) = parse_ios_route_target_value(rt) {
-            vrf.import_route_targets.insert(clean_rt);
+    for (pfx, imp, exp) in [
+        ("route-target import ", true, false),
+        ("route-target export ", false, true),
+        ("route-target both ", true, true),
+    ] {
+        if let Some(clean_rt) = line
+            .strip_prefix(pfx)
+            .and_then(parse_ios_route_target_value)
+        {
+            if imp {
+                vrf.import_route_targets.insert(clean_rt.clone());
+            }
+            if exp {
+                vrf.export_route_targets.insert(clean_rt);
+            }
             return true;
         }
-    } else if let Some(rt) = line.strip_prefix("route-target export ") {
-        if let Some(clean_rt) = parse_ios_route_target_value(rt) {
-            vrf.export_route_targets.insert(clean_rt);
-            return true;
-        }
-    } else if let Some(rt) = line.strip_prefix("route-target both ")
-        && let Some(clean_rt) = parse_ios_route_target_value(rt)
-    {
-        vrf.import_route_targets.insert(clean_rt.clone());
-        vrf.export_route_targets.insert(clean_rt);
-        return true;
     }
     false
 }
@@ -663,12 +662,10 @@ fn lower_vrf(tree: &Tree, vrf_id: NodeId, model: &mut NeutralConfig, consumed: &
     if name.is_empty() || name.contains(char::is_whitespace) {
         return;
     }
-
     consumed.mark(vrf_id);
     model
         .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Vrf, name));
-
     let vrf = model
         .vrfs
         .entry(name.to_string())
@@ -676,10 +673,8 @@ fn lower_vrf(tree: &Tree, vrf_id: NodeId, model: &mut NeutralConfig, consumed: &
             name: name.to_string(),
             ..NeutralVrf::default()
         });
-
     let mut all_af_refs = Vec::new();
-    for child_id in tree.arena[vrf_id].children.iter() {
-        let child = tree.arena[child_id].text.as_ref();
+    for (child_id, child, is_leaf) in ios_family::child_nodes(tree, vrf_id) {
         if let Some(desc) = child.strip_prefix("description ") {
             vrf.description = Some(desc.trim().to_string());
             consumed.mark(child_id);
@@ -687,13 +682,11 @@ fn lower_vrf(tree: &Tree, vrf_id: NodeId, model: &mut NeutralConfig, consumed: &
             vrf.route_distinguisher = Some(rd.trim().to_string());
             consumed.mark(child_id);
         } else if lower_ios_route_target_line(child, vrf)
-            || (child.trim() == "exit-address-family" && tree.arena[child_id].is_leaf())
+            || (child == "exit-address-family" && is_leaf)
         {
             consumed.mark(child_id);
         } else if is_vrf_address_family_header(child) {
-            let mut af_refs = Vec::new();
-            lower_vrf_address_family(tree, child_id, name, vrf, &mut af_refs, consumed);
-            all_af_refs.extend(af_refs);
+            lower_vrf_address_family(tree, child_id, name, vrf, &mut all_af_refs, consumed);
         }
     }
     model.structure_references_mut().extend(all_af_refs);
@@ -708,27 +701,18 @@ fn lower_vrf_address_family(
     refs: &mut Vec<StructureRef>,
     consumed: &mut ConsumedNodes,
 ) {
-    let af_header = tree.arena[af_id].text.trim();
-    let canonical_af = if af_header.starts_with("address-family ipv6") {
+    let canonical_af = if tree.arena[af_id]
+        .text
+        .trim()
+        .starts_with("address-family ipv6")
+    {
         "address-family ipv6"
     } else {
         "address-family ipv4"
     };
-    if tree.arena[af_id].is_leaf() {
-        consumed.mark(af_id);
-        ios_family::push_ref(
-            refs,
-            StructureKind::Vrf,
-            vrf_name,
-            format!("vrf {vrf_name} {canonical_af}"),
-            canonical_af,
-        );
-        return;
-    }
-    let mut any_consumed = false;
+    let mut any_consumed = tree.arena[af_id].is_leaf();
     let mut had_route_target = false;
-    for gc_id in tree.arena[af_id].children.iter() {
-        let gc = tree.arena[gc_id].text.trim();
+    for (gc_id, gc, _) in ios_family::child_nodes(tree, af_id) {
         if lower_ios_route_target_line(gc, vrf) {
             consumed.mark(gc_id);
             any_consumed = true;
@@ -758,38 +742,26 @@ fn lower_vlan(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let text = tree.arena[vlan_id_node].text.as_ref();
-    let Some(id_str) = text.strip_prefix("vlan ").map(str::trim) else {
+    let Some(id) = ios_family::strip_parse::<u16>(tree.arena[vlan_id_node].text.as_ref(), "vlan ")
+        .filter(|id| (MIN_VLAN_ID..=MAX_VLAN_ID).contains(id))
+    else {
         return;
     };
-    let Ok(id) = id_str.parse::<u16>() else {
-        return;
-    };
-    if !(MIN_VLAN_ID..=MAX_VLAN_ID).contains(&id) {
-        return;
-    }
-
     consumed.mark(vlan_id_node);
     model
         .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Vlan, id.to_string()));
-
     let vlan = model
         .switching_mut()
         .vlans
         .entry(id)
         .or_insert_with(|| NeutralVlan::new(id));
-
-    for child_id in tree.arena[vlan_id_node].children.iter() {
-        let child = tree.arena[child_id].text.as_ref();
+    for (child_id, child, _) in ios_family::child_nodes(tree, vlan_id_node) {
         if let Some(name) = child.strip_prefix("name ") {
             vlan.name = Some(name.trim().to_string());
             consumed.mark(child_id);
-        } else if child.trim() == "shutdown" {
-            vlan.active = false;
-            consumed.mark(child_id);
-        } else if child.trim() == "no shutdown" {
-            vlan.active = true;
+        } else if matches!(child, "shutdown" | "no shutdown") {
+            vlan.active = child == "no shutdown";
             consumed.mark(child_id);
         }
     }
@@ -807,34 +779,29 @@ fn lower_interface(
     pending_ospf_costs: &mut Vec<(String, u32, NodeId)>,
     pending_ospf_areas: &mut Vec<(String, String, u32, NodeId)>,
 ) {
-    let text = tree.arena[iface_id].text.as_ref();
-    let Some(raw_name) = text.strip_prefix("interface ") else {
+    let Some(raw_name) = tree.arena[iface_id]
+        .text
+        .as_ref()
+        .strip_prefix("interface ")
+    else {
         return;
     };
     let name = canonicalize_interface_name(raw_name);
     if name.is_empty() {
         return;
     }
-
     consumed.mark(iface_id);
     model
         .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Interface, &name));
-
     let mut iface = model
         .interfaces
         .remove(&name)
         .unwrap_or_else(|| NeutralInterface::new(&name));
-    let mut refs = Vec::new();
+    let (mut refs, mut tpl_refs) = (Vec::new(), Vec::new());
+    let (mut cbac_in, mut cbac_out) = (None, None);
 
-    let mut cbac_in: Option<String> = None;
-    let mut cbac_out: Option<String> = None;
-
-    // First apply any inherited IOS-XE `source template <name>` lines (#5858)
-    // so explicit interface-local commands below override template defaults.
-    let mut tpl_refs = Vec::new();
-    for child_id in tree.arena[iface_id].children.iter() {
-        let child = tree.arena[child_id].text.trim();
+    for (child_id, child, _) in ios_family::child_nodes(tree, iface_id) {
         if let Some(tpl_name) = child.strip_prefix("source template ").map(str::trim)
             && let Some((_, tpl_lines)) = iface_templates.get(tpl_name)
         {
@@ -851,7 +818,6 @@ fn lower_interface(
             consumed.mark(child_id);
         }
     }
-
     for child_id in tree.arena[iface_id].children.iter() {
         let child = tree.arena[child_id].text.as_ref();
         if child.trim().starts_with("source template ") {
@@ -859,48 +825,36 @@ fn lower_interface(
         }
         if lower_interface_child(child, &mut iface, &mut refs, &mut cbac_in, &mut cbac_out) {
             consumed.mark(child_id);
-        } else if let Some(cost_s) = child.strip_prefix("ip ospf cost ")
-            && let Ok(cost) = cost_s.trim().parse::<u32>()
-        {
+        } else if let Some(cost) = ios_family::strip_parse::<u32>(child, "ip ospf cost ") {
             pending_ospf_costs.push((name.clone(), cost, child_id));
         } else if let Some(rest) = child.strip_prefix("ip ospf ") {
             let tokens: Vec<&str> = rest.split_whitespace().collect();
-            if tokens.len() == 3
-                && tokens[1] == "area"
-                && let Some(area) = parse_ospf_area(tokens[2])
+            if let [pid, "area", area_s] = tokens.as_slice()
+                && let Some(area) = parse_ospf_area(area_s)
             {
-                pending_ospf_areas.push((name.clone(), tokens[0].to_string(), area, child_id));
+                pending_ospf_areas.push((name.clone(), (*pid).to_string(), area, child_id));
             }
         }
     }
-
-    // Keep template structure refs only for contexts not overridden by interface-local lines.
     for tref in tpl_refs {
         if !refs.iter().any(|r| r.context == tref.context) {
             refs.push(tref);
         }
     }
-    if let Some(grp) = cbac_in {
-        vendor_ext
+    if cbac_in.is_some() || cbac_out.is_some() {
+        let ext = vendor_ext
             .get_or_insert_with(|| {
                 Box::new(hier_config_ir::VendorExtension::for_platform(
                     Platform::CiscoIos,
                 ))
             })
-            .data_mut()
-            .interface_cbac_in
-            .insert(name.clone(), grp);
-    }
-    if let Some(grp) = cbac_out {
-        vendor_ext
-            .get_or_insert_with(|| {
-                Box::new(hier_config_ir::VendorExtension::for_platform(
-                    Platform::CiscoIos,
-                ))
-            })
-            .data_mut()
-            .interface_cbac_out
-            .insert(name.clone(), grp);
+            .data_mut();
+        if let Some(grp) = cbac_in {
+            ext.interface_cbac_in.insert(name.clone(), grp);
+        }
+        if let Some(grp) = cbac_out {
+            ext.interface_cbac_out.insert(name.clone(), grp);
+        }
     }
     model.structure_references_mut().extend(refs);
     model.interfaces.insert(name, iface);
@@ -919,31 +873,41 @@ fn lower_interface_child(
         iface.set_description(desc.trim().to_string());
         return true;
     }
-    if trimmed == "shutdown" {
-        iface.enabled = false;
-        return true;
+    match trimmed {
+        "shutdown" => {
+            iface.enabled = false;
+            return true;
+        }
+        "no shutdown" => {
+            iface.enabled = true;
+            return true;
+        }
+        "ip local-proxy-arp" => {
+            iface.l3_mut().local_proxy_arp = true;
+            return true;
+        }
+        "no ip local-proxy-arp" => {
+            iface.l3_mut().local_proxy_arp = false;
+            return true;
+        }
+        "no snmp trap link-status" => {
+            iface.protocols_mut().snmp_trap_link_status = Some(false);
+            return true;
+        }
+        "snmp trap link-status" => {
+            iface.protocols_mut().snmp_trap_link_status = Some(true);
+            return true;
+        }
+        "ip proxy-arp" | "no ip proxy-arp" => return false,
+        _ => {}
     }
-    if trimmed == "no shutdown" {
-        iface.enabled = true;
-        return true;
-    }
-    if trimmed == "ip local-proxy-arp" {
-        iface.l3_mut().local_proxy_arp = true;
-        return true;
-    }
-    if trimmed == "no ip local-proxy-arp" {
-        iface.l3_mut().local_proxy_arp = false;
-        return true;
-    }
-    if trimmed == "no snmp trap link-status" {
-        iface.protocols_mut().snmp_trap_link_status = Some(false);
-        return true;
-    }
-    if trimmed == "snmp trap link-status" {
-        iface.protocols_mut().snmp_trap_link_status = Some(true);
-        return true;
-    }
-    if lower_ios_urpf_line(trimmed, iface) {
+    if lower_ios_urpf_line(trimmed, iface)
+        || lower_fhrp_line(trimmed, iface)
+        || lower_tunnel_line(trimmed, iface)
+        || lower_vlan_rewrite_line(trimmed, iface)
+        || lower_stp_interface_line(trimmed, iface)
+        || lower_ios_nac_interface_line(trimmed, iface)
+    {
         return true;
     }
     if let Some(rest) = trimmed.strip_prefix("ip inspect ") {
@@ -959,18 +923,6 @@ fn lower_interface_child(
             }
             _ => {}
         }
-    }
-    if matches!(trimmed, "ip proxy-arp" | "no ip proxy-arp") {
-        // Not stored on `NeutralInterface`; preserve in residual for lossless round-trip.
-        return false;
-    }
-    if lower_fhrp_line(trimmed, iface)
-        || lower_tunnel_line(trimmed, iface)
-        || lower_vlan_rewrite_line(trimmed, iface)
-        || lower_stp_interface_line(trimmed, iface)
-        || lower_ios_nac_interface_line(trimmed, iface)
-    {
-        return true;
     }
     if let Some(vrf) = child
         .strip_prefix("vrf forwarding ")
@@ -994,36 +946,18 @@ fn lower_interface_child(
             return true;
         }
     }
-    if let Some(mtu_s) = child.strip_prefix("mtu ")
-        && let Ok(mtu) = mtu_s.trim().parse::<u32>()
-    {
+    if let Some(mtu) = ios_family::strip_parse::<u32>(child, "mtu ") {
         iface.mtu = Some(mtu);
         return true;
     }
-    if let Some((prefix, _secondary)) = parse_ipv4_interface_addr(child) {
+    if let Some((prefix, _)) = parse_ipv4_interface_addr(child) {
         iface.l3_mut().ipv4_addresses.push(prefix);
         return true;
     }
-    if let Some(rest) = child.strip_prefix("ipv6 address ") {
-        let tokens: Vec<&str> = rest.split_whitespace().collect();
-        if tokens.len() == 1
-            && let Ok(prefix) = tokens[0].parse::<Ipv6Prefix>()
-        {
-            iface.l3_mut().ipv6_addresses.push(prefix);
-            return true;
-        }
+    if let Some(prefix) = ios_family::strip_parse::<Ipv6Prefix>(child, "ipv6 address ") {
+        iface.l3_mut().ipv6_addresses.push(prefix);
+        return true;
     }
-    ios_family::lower_interface_isis(trimmed, iface, IosDialect::CiscoIos)
-        || crate::mpls_codecs::lower_ios_eos_mpls_interface_leaf(trimmed, iface)
-        || lower_interface_l2_and_acl(child, trimmed, iface, refs)
-}
-
-fn lower_interface_l2_and_acl(
-    child: &str,
-    trimmed: &str,
-    iface: &mut NeutralInterface,
-    refs: &mut Vec<StructureRef>,
-) -> bool {
     if let Some(vlan) = parse_dot1q_encap(child) {
         iface.l2_mut().native_vlan = Some(vlan);
         ios_family::push_ref(
@@ -1036,81 +970,16 @@ fn lower_interface_l2_and_acl(
         return true;
     }
     let iface_name = iface.name.clone();
-    if ios_family::lower_interface_l2_and_acl_leaf(
-        trimmed,
-        &iface_name,
-        iface,
-        refs,
-        IosDialect::CiscoIos,
-    ) {
-        return true;
-    }
-    lower_interface_services_leaf(trimmed, iface)
-}
-
-fn lower_interface_services_leaf(trimmed: &str, iface: &mut NeutralInterface) -> bool {
-    if let Some(vlan_s) = trimmed.strip_prefix("switchport voice vlan ")
-        && let Ok(vlan) = vlan_s.trim().parse::<u16>()
-        && (MIN_VLAN_ID..=MAX_VLAN_ID).contains(&vlan)
-    {
-        iface.services_mut().voice_vlan = Some(vlan);
-        return true;
-    }
-    if let Some(ip_s) = trimmed.strip_prefix("ip helper-address ")
-        && let Ok(ip) = ip_s.trim().parse::<IpAddr>()
-    {
-        let helper = hier_config_ir::DhcpHelperAddress {
-            address: ip,
-            source_interface: None,
-            vrf: None,
-        };
-        let helpers = &mut iface.services_mut().dhcp_helpers;
-        if !helpers.contains(&helper) {
-            helpers.push(helper);
-        }
-        return true;
-    }
-    if let Some(mode) = trimmed.strip_prefix("udld port ") {
-        let m = mode.trim();
-        if !m.is_empty() {
-            iface.services_mut().udld_mode = Some(m.to_string());
-            return true;
-        }
-    }
-    if trimmed == "no ip redirects" {
-        iface.services_mut().ip_redirects = Some(false);
-        return true;
-    }
-    if trimmed == "no ipv6 redirects" {
-        iface.services_mut().ipv6_redirects = Some(false);
-        return true;
-    }
-    if let Some(pol) = trimmed.strip_prefix("service-policy input ") {
-        let name = pol.trim();
-        if !name.is_empty() {
-            iface.services_mut().service_policy_in = Some(name.to_string());
-            return true;
-        }
-    }
-    if let Some(pol) = trimmed.strip_prefix("service-policy output ") {
-        let name = pol.trim();
-        if !name.is_empty() {
-            iface.services_mut().service_policy_out = Some(name.to_string());
-            return true;
-        }
-    }
-    if matches!(
-        trimmed,
-        "switchport"
-            | "nmsp attachment suppress"
-            | "negotiation auto"
-            | "trust device cisco-phone"
-            | "auto qos voip cisco-phone"
-    ) {
-        iface.services_mut().extra_flags.insert(trimmed.to_string());
-        return true;
-    }
-    false
+    ios_family::lower_interface_isis(trimmed, iface, IosDialect::CiscoIos)
+        || crate::mpls_codecs::lower_ios_eos_mpls_interface_leaf(trimmed, iface)
+        || ios_family::lower_interface_l2_and_acl_leaf(
+            trimmed,
+            &iface_name,
+            iface,
+            refs,
+            IosDialect::CiscoIos,
+        )
+        || ios_family::lower_interface_services_leaf(trimmed, iface, IosDialect::CiscoIos)
 }
 
 fn lower_ios_qos_class_maps(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
@@ -1218,13 +1087,8 @@ fn lower_ipv4_acl(
     if name.is_empty() {
         return;
     }
-
     consumed.mark(acl_id);
-    consumed.record_definition(StructureId::new(StructureKind::Ipv4Acl, name), acl_id);
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv4Acl, name));
-
+    ios_family::define_structure(model, consumed, StructureKind::Ipv4Acl, name, acl_id);
     let acl = model
         .security_mut()
         .ipv4_acls
@@ -1233,11 +1097,13 @@ fn lower_ipv4_acl(
             name: name.to_string(),
             lines: Vec::new(),
         });
-
     let mut tokens: Vec<&str> = Vec::with_capacity(16);
     for child_id in tree.arena[acl_id].children.iter() {
-        let child = tree.arena[child_id].text.as_ref();
-        if let Some(line) = parse_ipv4_acl_line_with_buf(child, is_standard, &mut tokens) {
+        if let Some(line) = parse_ipv4_acl_line_with_buf(
+            tree.arena[child_id].text.as_ref(),
+            is_standard,
+            &mut tokens,
+        ) {
             acl.lines.push(line);
             consumed.mark(child_id);
         }
@@ -1250,20 +1116,17 @@ fn lower_ipv6_acl(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let text = tree.arena[acl_id].text.as_ref();
-    let Some(name) = text.strip_prefix("ipv6 access-list ").map(str::trim) else {
+    let Some(name) = tree.arena[acl_id]
+        .text
+        .as_ref()
+        .strip_prefix("ipv6 access-list ")
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    else {
         return;
     };
-    if name.is_empty() {
-        return;
-    }
-
     consumed.mark(acl_id);
-    consumed.record_definition(StructureId::new(StructureKind::Ipv6Acl, name), acl_id);
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv6Acl, name));
-
+    ios_family::define_structure(model, consumed, StructureKind::Ipv6Acl, name, acl_id);
     let acl = model
         .security_mut()
         .ipv6_acls
@@ -1272,10 +1135,8 @@ fn lower_ipv6_acl(
             name: name.to_string(),
             lines: Vec::new(),
         });
-
     for child_id in tree.arena[acl_id].children.iter() {
-        let child = tree.arena[child_id].text.as_ref();
-        if let Some(line) = parse_ipv6_acl_line(child) {
+        if let Some(line) = parse_ipv6_acl_line(tree.arena[child_id].text.as_ref()) {
             acl.lines.push(line);
             consumed.mark(child_id);
         }
@@ -1424,35 +1285,23 @@ fn parse_static_route(text: &str, is_v6: bool) -> Option<StaticRoute> {
 }
 
 fn parse_route_options(tokens: &[&str]) -> Option<(Option<u8>, Option<u32>, Option<u32>)> {
-    let mut admin_distance = None;
-    let mut tag = None;
-    let mut track_id = None;
-    let mut idx = 0;
+    let (mut admin_distance, mut tag, mut track_id, mut idx) = (None, None, None, 0);
     while idx < tokens.len() {
-        if tokens[idx] == "tag" {
-            let val = tokens.get(idx + 1)?.parse::<u32>().ok()?;
-            if tag.is_some() {
-                return None;
+        match tokens[idx] {
+            "tag" if tag.is_none() => {
+                tag = Some(tokens.get(idx + 1)?.parse::<u32>().ok()?);
+                idx += 2;
             }
-            tag = Some(val);
-            idx += 2;
-        } else if tokens[idx] == "track" {
-            let val = tokens.get(idx + 1)?.parse::<u32>().ok()?;
-            if track_id.is_some() {
-                return None;
+            "track" if track_id.is_none() => {
+                track_id = Some(tokens.get(idx + 1)?.parse::<u32>().ok()?);
+                idx += 2;
             }
-            track_id = Some(val);
-            idx += 2;
-        } else if tokens[idx].eq_ignore_ascii_case("permanent") {
-            idx += 1;
-        } else if let Ok(dist) = tokens[idx].parse::<u8>() {
-            if admin_distance.is_some() {
-                return None;
+            t if t.eq_ignore_ascii_case("permanent") => idx += 1,
+            t if admin_distance.is_none() => {
+                admin_distance = Some(t.parse::<u8>().ok()?);
+                idx += 1;
             }
-            admin_distance = Some(dist);
-            idx += 1;
-        } else {
-            return None;
+            _ => return None,
         }
     }
     Some((admin_distance, tag, track_id))
@@ -1521,158 +1370,80 @@ fn append_static_next_hop(line: &mut String, nh: &StaticRouteNextHop) -> Result<
 // ACL parsing & formatting
 // ---------------------------------------------------------------------------
 
-fn parse_action(token: &str) -> Option<AclAction> {
-    match token {
-        "permit" => Some(AclAction::Permit),
-        "deny" => Some(AclAction::Deny),
-        _ => None,
-    }
-}
-
-const fn format_action(action: AclAction) -> &'static str {
-    match action {
-        AclAction::Permit => "permit",
-        AclAction::Deny => "deny",
-    }
-}
-
-enum ParsedPrefix<T> {
-    Any,
-    Prefix(T),
-}
-
-impl<T> ParsedPrefix<T> {
-    fn into_option(self) -> Option<T> {
-        match self {
-            Self::Any => None,
-            Self::Prefix(p) => Some(p),
-        }
-    }
-}
-
-struct ParsedAclTail {
-    tcp_flags: Option<TcpFlags>,
-    icmp_type: Option<u8>,
-    icmp_code: Option<u8>,
-    log: bool,
-}
-
+#[allow(clippy::option_option)]
 fn parse_ipv4_acl_prefix(
     tokens: &[&str],
     idx: &mut usize,
     allow_bare_ip: bool,
-) -> Option<ParsedPrefix<Ipv4Prefix>> {
-    let tok = *tokens.get(*idx)?;
-    if tok == "any" {
-        *idx += 1;
-        return Some(ParsedPrefix::Any);
+) -> Option<Option<Ipv4Prefix>> {
+    if let Ok(ep) = ios_family::parse_v4_endpoint(tokens, idx) {
+        return Some(
+            ep.filter(|p| p.prefix_len() != 0)
+                .map(Ipv4Prefix::canonical),
+        );
     }
-    if tok == "host" {
-        let ip = tokens.get(*idx + 1)?.parse::<Ipv4Addr>().ok()?;
-        *idx += 2;
-        return Some(ParsedPrefix::Prefix(Ipv4Prefix::new(ip, 32).ok()?));
-    }
-    if tok.contains('/')
-        && let Ok(prefix) = tok.parse::<Ipv4Prefix>()
-    {
-        *idx += 1;
-        return if prefix.prefix_len() == 0 {
-            Some(ParsedPrefix::Any)
-        } else {
-            Some(ParsedPrefix::Prefix(prefix.canonical()))
-        };
-    }
-    let ip = tok.parse::<Ipv4Addr>().ok()?;
+    let ip = tokens.get(*idx)?.parse::<Ipv4Addr>().ok()?;
     if let Some(next_tok) = tokens.get(*idx + 1)
         && let Ok(wildcard) = next_tok.parse::<Ipv4Addr>()
     {
         let prefix_len = wildcard_to_prefix_len(wildcard)?;
         *idx += 2;
-        if prefix_len == 0 {
-            return Some(ParsedPrefix::Any);
-        }
-        return Some(ParsedPrefix::Prefix(
-            Ipv4Prefix::new(ip, prefix_len).ok()?.canonical(),
-        ));
+        return if prefix_len == 0 {
+            Some(None)
+        } else {
+            Some(Some(Ipv4Prefix::new(ip, prefix_len).ok()?.canonical()))
+        };
     }
     if allow_bare_ip {
         *idx += 1;
-        return Some(ParsedPrefix::Prefix(Ipv4Prefix::new(ip, 32).ok()?));
+        return Some(Some(Ipv4Prefix::new(ip, 32).ok()?));
     }
     None
 }
 
-fn parse_ipv6_acl_prefix(tokens: &[&str], idx: &mut usize) -> Option<ParsedPrefix<Ipv6Prefix>> {
-    let tok = *tokens.get(*idx)?;
-    if tok == "any" {
-        *idx += 1;
-        return Some(ParsedPrefix::Any);
-    }
-    if tok == "host" {
-        let ip = tokens.get(*idx + 1)?.parse::<Ipv6Addr>().ok()?;
-        *idx += 2;
-        return Some(ParsedPrefix::Prefix(Ipv6Prefix::new(ip, 128).ok()?));
-    }
-    let prefix = tok.parse::<Ipv6Prefix>().ok()?;
-    *idx += 1;
-    if prefix.prefix_len() == 0 {
-        Some(ParsedPrefix::Any)
-    } else {
-        Some(ParsedPrefix::Prefix(prefix.canonical()))
-    }
+#[allow(clippy::option_option)]
+fn parse_ipv6_acl_prefix(tokens: &[&str], idx: &mut usize) -> Option<Option<Ipv6Prefix>> {
+    let ep = ios_family::parse_v6_endpoint(tokens, idx).ok()?;
+    Some(
+        ep.filter(|p| p.prefix_len() != 0)
+            .map(Ipv6Prefix::canonical),
+    )
 }
 
 fn format_ipv6_acl_prefix(prefix: Option<Ipv6Prefix>) -> String {
     match prefix {
-        None => "any".to_string(),
-        Some(p) if p.prefix_len() == 0 => "any".to_string(),
-        Some(p) => p.canonical().to_string(),
+        Some(p) if p.prefix_len() != 0 => p.canonical().to_string(),
+        _ => "any".to_string(),
     }
-}
-
-fn parse_eq_ports(tokens: &[&str], idx: &mut usize) -> Option<Vec<PortRange>> {
-    let first = canonicalize_l4_port(tokens.get(*idx + 1)?)?;
-    *idx += 2;
-    let mut ranges = vec![PortRange::single(first)];
-    while let Some(next_tok) = tokens.get(*idx) {
-        if let Some(port) = canonicalize_l4_port(next_tok) {
-            ranges.push(PortRange::single(port));
-            *idx += 1;
-        } else {
-            break;
-        }
-    }
-    Some(ranges)
 }
 
 fn parse_port_clause(tokens: &[&str], idx: &mut usize) -> Option<Vec<PortRange>> {
     let op = *tokens.get(*idx)?;
+    let port = canonicalize_l4_port(tokens.get(*idx + 1)?)?;
     match op {
-        "eq" => parse_eq_ports(tokens, idx),
-        "gt" => {
-            let port = canonicalize_l4_port(tokens.get(*idx + 1)?)?;
-            if port == u16::MAX {
-                return None;
+        "eq" => {
+            *idx += 2;
+            let mut ranges = vec![PortRange::single(port)];
+            while let Some(p) = tokens.get(*idx).and_then(|t| canonicalize_l4_port(t)) {
+                ranges.push(PortRange::single(p));
+                *idx += 1;
             }
+            Some(ranges)
+        }
+        "gt" if port < u16::MAX => {
             *idx += 2;
             Some(vec![PortRange::new(port + 1, u16::MAX).ok()?])
         }
-        "lt" => {
-            let port = canonicalize_l4_port(tokens.get(*idx + 1)?)?;
-            if port == 0 {
-                return None;
-            }
+        "lt" if port > 0 => {
             *idx += 2;
             Some(vec![PortRange::new(0, port - 1).ok()?])
         }
         "range" => {
-            let lo = canonicalize_l4_port(tokens.get(*idx + 1)?)?;
             let hi = canonicalize_l4_port(tokens.get(*idx + 2)?)?;
             *idx += 3;
-            Some(vec![PortRange::new(lo, hi).ok()?])
+            Some(vec![PortRange::new(port, hi).ok()?])
         }
         "neq" => {
-            let port = canonicalize_l4_port(tokens.get(*idx + 1)?)?;
             *idx += 2;
             let mut ranges = Vec::new();
             if port > 0 {
@@ -1689,13 +1460,8 @@ fn parse_port_clause(tokens: &[&str], idx: &mut usize) -> Option<Vec<PortRange>>
 
 fn format_port_clause(ports: &[PortRange]) -> Option<String> {
     match ports {
-        [single] => {
-            if single.start() == single.end() {
-                Some(format!("eq {}", single.start()))
-            } else {
-                Some(format!("range {} {}", single.start(), single.end()))
-            }
-        }
+        [single] if single.start() == single.end() => Some(format!("eq {}", single.start())),
+        [single] => Some(format!("range {} {}", single.start(), single.end())),
         [lo, hi]
             if lo.start() == 0
                 && hi.end() == u16::MAX
@@ -1714,7 +1480,9 @@ fn format_port_clause(ports: &[PortRange]) -> Option<String> {
     }
 }
 
-fn parse_acl_tail(tokens: &[&str], idx: &mut usize, protocol: IpProtocol) -> Option<ParsedAclTail> {
+type IosAclTail = (Option<TcpFlags>, Option<u8>, Option<u8>, bool);
+
+fn parse_acl_tail(tokens: &[&str], idx: &mut usize, protocol: IpProtocol) -> Option<IosAclTail> {
     let mut tcp_bits: u8 = 0;
     let mut icmp_type: Option<u8> = None;
     let mut icmp_code: Option<u8> = None;
@@ -1729,7 +1497,7 @@ fn parse_acl_tail(tokens: &[&str], idx: &mut usize, protocol: IpProtocol) -> Opt
             tcp_bits |= TcpFlags::ACK;
             *idx += 1;
         } else if protocol == IpProtocol::Tcp
-            && let Some(bit) = tcp_flag_bit(tok)
+            && let Some(bit) = ios_family::tcp_flag_token_bit(tok)
         {
             tcp_bits |= bit;
             *idx += 1;
@@ -1741,8 +1509,7 @@ fn parse_acl_tail(tokens: &[&str], idx: &mut usize, protocol: IpProtocol) -> Opt
             icmp_code = c;
             *idx += 1;
             if icmp_code.is_none()
-                && let Some(code_tok) = tokens.get(*idx)
-                && let Ok(code) = code_tok.parse::<u8>()
+                && let Some(code) = tokens.get(*idx).and_then(|s| s.parse::<u8>().ok())
             {
                 icmp_code = Some(code);
                 *idx += 1;
@@ -1753,12 +1520,7 @@ fn parse_acl_tail(tokens: &[&str], idx: &mut usize, protocol: IpProtocol) -> Opt
     }
 
     let tcp_flags = (tcp_bits != 0).then(|| TcpFlags::require_all(tcp_bits));
-    Some(ParsedAclTail {
-        tcp_flags,
-        icmp_type,
-        icmp_code,
-        log,
-    })
+    Some((tcp_flags, icmp_type, icmp_code, log))
 }
 
 fn parse_icmp_type_token(token: &str) -> Option<(u8, Option<u8>)> {
@@ -1778,18 +1540,6 @@ fn parse_icmp_type_token(token: &str) -> Option<(u8, Option<u8>)> {
     }
 }
 
-fn tcp_flag_bit(token: &str) -> Option<u8> {
-    match token {
-        "fin" => Some(TcpFlags::FIN),
-        "syn" => Some(TcpFlags::SYN),
-        "rst" => Some(TcpFlags::RST),
-        "psh" => Some(TcpFlags::PSH),
-        "ack" => Some(TcpFlags::ACK),
-        "urg" => Some(TcpFlags::URG),
-        _ => None,
-    }
-}
-
 fn append_acl_tail(
     out: &mut String,
     tcp_flags: Option<TcpFlags>,
@@ -1798,18 +1548,10 @@ fn append_acl_tail(
     log: bool,
 ) {
     if let Some(flags) = tcp_flags {
-        let required = flags.mask & flags.value;
-        for (bit, name) in [
-            (TcpFlags::SYN, "syn"),
-            (TcpFlags::ACK, "ack"),
-            (TcpFlags::FIN, "fin"),
-            (TcpFlags::RST, "rst"),
-            (TcpFlags::PSH, "psh"),
-            (TcpFlags::URG, "urg"),
-        ] {
-            if (required & bit) != 0 {
-                let _ = write!(out, " {name}");
-            }
+        let mut names = Vec::new();
+        ios_family::append_tcp_flag_tokens(&mut names, flags, true);
+        for name in names {
+            let _ = write!(out, " {name}");
         }
     }
     if let Some(t) = icmp_type {
@@ -1834,7 +1576,7 @@ fn parse_standard_ipv4_acl_line(
     tokens: &[&str],
     idx: &mut usize,
 ) -> Option<AclLine> {
-    let src_prefix = parse_ipv4_acl_prefix(tokens, idx, true)?.into_option();
+    let src_prefix = parse_ipv4_acl_prefix(tokens, idx, true)?;
     let log = match tokens.get(*idx..) {
         Some([]) => false,
         Some(["log" | "log-input"]) => true,
@@ -1863,6 +1605,17 @@ fn parse_standard_ipv4_acl_line(
     })
 }
 
+fn parse_ios_v4_endpoint_or_group(
+    tokens: &[&str],
+    idx: &mut usize,
+) -> Option<(Option<Ipv4Prefix>, Option<String>)> {
+    if let Some(grp) = parse_acl_network_object_group(tokens, idx) {
+        Some((None, Some(grp)))
+    } else {
+        Some((parse_ipv4_acl_prefix(tokens, idx, false)?, None))
+    }
+}
+
 fn parse_ipv4_acl_line_with_buf<'a>(
     text: &'a str,
     is_standard: bool,
@@ -1870,18 +1623,8 @@ fn parse_ipv4_acl_line_with_buf<'a>(
 ) -> Option<AclLine> {
     tokens.clear();
     tokens.extend(text.split_whitespace());
-    if tokens.is_empty() {
-        return None;
-    }
-    let mut idx = 0;
-    let sequence = if let Ok(seq) = tokens[0].parse::<u32>() {
-        idx = 1;
-        Some(seq)
-    } else {
-        None
-    };
-
-    let action = parse_action(tokens.get(idx)?)?;
+    let (sequence, mut idx) = ios_family::parse_acl_sequence(tokens);
+    let action = ios_family::parse_acl_action(tokens.get(idx)?)?;
     idx += 1;
 
     if is_standard {
@@ -1897,37 +1640,21 @@ fn parse_ipv4_acl_line_with_buf<'a>(
             (p, None)
         };
 
-    let (src_prefix, src_object_group) =
-        if let Some(grp) = parse_acl_network_object_group(tokens, &mut idx) {
-            (None, Some(grp))
-        } else {
-            (
-                parse_ipv4_acl_prefix(tokens, &mut idx, false)?.into_option(),
-                None,
-            )
-        };
-    let src_ports = if matches!(protocol, IpProtocol::Tcp | IpProtocol::Udp) {
+    let (src_prefix, src_object_group) = parse_ios_v4_endpoint_or_group(tokens, &mut idx)?;
+    let has_ports = matches!(protocol, IpProtocol::Tcp | IpProtocol::Udp);
+    let src_ports = if has_ports {
+        parse_port_clause(tokens, &mut idx).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let (dst_prefix, dst_object_group) = parse_ios_v4_endpoint_or_group(tokens, &mut idx)?;
+    let dst_ports = if has_ports {
         parse_port_clause(tokens, &mut idx).unwrap_or_default()
     } else {
         Vec::new()
     };
 
-    let (dst_prefix, dst_object_group) =
-        if let Some(grp) = parse_acl_network_object_group(tokens, &mut idx) {
-            (None, Some(grp))
-        } else {
-            (
-                parse_ipv4_acl_prefix(tokens, &mut idx, false)?.into_option(),
-                None,
-            )
-        };
-    let dst_ports = if matches!(protocol, IpProtocol::Tcp | IpProtocol::Udp) {
-        parse_port_clause(tokens, &mut idx).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    let tail = parse_acl_tail(tokens, &mut idx, protocol)?;
+    let (tcp_flags, icmp_type, icmp_code, log) = parse_acl_tail(tokens, &mut idx, protocol)?;
 
     Some(AclLine {
         name: None,
@@ -1938,10 +1665,10 @@ fn parse_ipv4_acl_line_with_buf<'a>(
         dst_prefix,
         src_ports,
         dst_ports,
-        tcp_flags: tail.tcp_flags,
-        icmp_type: tail.icmp_type,
-        icmp_code: tail.icmp_code,
-        log: tail.log,
+        tcp_flags,
+        icmp_type,
+        icmp_code,
+        log,
         src_object_group,
         dst_object_group,
         service_object_group,
@@ -1968,42 +1695,30 @@ fn append_ipv4_acl_prefix(out: &mut String, prefix: Option<Ipv4Prefix>) {
 fn format_ipv4_acl_line(line: &AclLine, default_seq: u32) -> String {
     let seq = line.sequence.unwrap_or(default_seq);
     let mut out = String::with_capacity(64);
-    let _ = write!(out, "{seq} {} ", format_action(line.action));
+    let _ = write!(out, "{seq} {} ", ios_family::format_acl_action(line.action));
     if let Some(grp) = &line.service_object_group {
-        out.push_str("object-group ");
-        out.push_str(grp);
+        let _ = write!(out, "object-group {grp}");
     } else {
         match line.protocol {
             IpProtocol::Any => out.push_str("ip"),
-            IpProtocol::Tcp => out.push_str("tcp"),
-            IpProtocol::Udp => out.push_str("udp"),
-            IpProtocol::Icmp => out.push_str("icmp"),
             other => {
                 let _ = write!(out, "{other}");
             }
         }
     }
-    out.push(' ');
-    if let Some(grp) = &line.src_object_group {
-        out.push_str("object-group ");
-        out.push_str(grp);
-    } else {
-        append_ipv4_acl_prefix(&mut out, line.src_prefix);
-    }
-    if let Some(src_p) = format_port_clause(&line.src_ports) {
+    for (grp, pfx, ports) in [
+        (&line.src_object_group, line.src_prefix, &line.src_ports),
+        (&line.dst_object_group, line.dst_prefix, &line.dst_ports),
+    ] {
         out.push(' ');
-        out.push_str(&src_p);
-    }
-    out.push(' ');
-    if let Some(grp) = &line.dst_object_group {
-        out.push_str("object-group ");
-        out.push_str(grp);
-    } else {
-        append_ipv4_acl_prefix(&mut out, line.dst_prefix);
-    }
-    if let Some(dst_p) = format_port_clause(&line.dst_ports) {
-        out.push(' ');
-        out.push_str(&dst_p);
+        if let Some(g) = grp {
+            let _ = write!(out, "object-group {g}");
+        } else {
+            append_ipv4_acl_prefix(&mut out, pfx);
+        }
+        if let Some(p) = format_port_clause(ports) {
+            let _ = write!(out, " {p}");
+        }
     }
     append_acl_tail(
         &mut out,
@@ -2020,14 +1735,15 @@ fn parse_ipv6_acl_line(text: &str) -> Option<Ipv6AclLine> {
     if tokens.is_empty() {
         return None;
     }
-    let mut idx = 0;
-    if tokens.first() == Some(&"sequence")
+    let mut idx = if tokens.first() == Some(&"sequence")
         && tokens.get(1).and_then(|s| s.parse::<u32>().ok()).is_some()
     {
-        idx = 2;
-    }
+        2
+    } else {
+        0
+    };
 
-    let action = parse_action(tokens.get(idx)?)?;
+    let action = ios_family::parse_acl_action(tokens.get(idx)?)?;
     idx += 1;
 
     let proto_tok = *tokens.get(idx)?;
@@ -2038,21 +1754,21 @@ fn parse_ipv6_acl_line(text: &str) -> Option<Ipv6AclLine> {
     };
     idx += 1;
 
-    let src_prefix = parse_ipv6_acl_prefix(&tokens, &mut idx)?.into_option();
-    let src_ports = if matches!(protocol, IpProtocol::Tcp | IpProtocol::Udp) {
+    let has_ports = matches!(protocol, IpProtocol::Tcp | IpProtocol::Udp);
+    let src_prefix = parse_ipv6_acl_prefix(&tokens, &mut idx)?;
+    let src_ports = if has_ports {
+        parse_port_clause(&tokens, &mut idx).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let dst_prefix = parse_ipv6_acl_prefix(&tokens, &mut idx)?;
+    let dst_ports = if has_ports {
         parse_port_clause(&tokens, &mut idx).unwrap_or_default()
     } else {
         Vec::new()
     };
 
-    let dst_prefix = parse_ipv6_acl_prefix(&tokens, &mut idx)?.into_option();
-    let dst_ports = if matches!(protocol, IpProtocol::Tcp | IpProtocol::Udp) {
-        parse_port_clause(&tokens, &mut idx).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    let tail = parse_acl_tail(&tokens, &mut idx, protocol)?;
+    let (tcp_flags, icmp_type, icmp_code, log) = parse_acl_tail(&tokens, &mut idx, protocol)?;
 
     Some(Ipv6AclLine {
         name: None,
@@ -2063,10 +1779,10 @@ fn parse_ipv6_acl_line(text: &str) -> Option<Ipv6AclLine> {
         dst_prefix,
         src_ports,
         dst_ports,
-        tcp_flags: tail.tcp_flags,
-        icmp_type: tail.icmp_type,
-        icmp_code: tail.icmp_code,
-        log: tail.log,
+        tcp_flags,
+        icmp_type,
+        icmp_code,
+        log,
         src_object_group: None,
         dst_object_group: None,
         service_object_group: None,
@@ -2088,7 +1804,7 @@ fn format_ipv6_protocol(protocol: IpProtocol) -> String {
 fn format_ipv6_acl_line(line: &Ipv6AclLine) -> String {
     let mut out = format!(
         "{} {} {}",
-        format_action(line.action),
+        ios_family::format_acl_action(line.action),
         format_ipv6_protocol(line.protocol),
         format_ipv6_acl_prefix(line.src_prefix),
     );
@@ -2141,35 +1857,28 @@ fn emit_secrets(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderErro
 }
 
 fn emit_ipv4_acls(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    let mut e = ios_family::Emitter::new(tree, true);
     for acl in model.ipv4_acls().into_iter().flat_map(BTreeMap::values) {
-        let acl_id = tree.add_child(
-            tree.root,
+        let acl_id = e.line(
+            e.tree.root,
             &format!("ip access-list extended {}", acl.name),
-            true,
-            true,
         )?;
         for (idx, line) in acl.lines.iter().enumerate() {
             let default_seq = u32::try_from(idx + 1)
                 .unwrap_or(u32::MAX / ACL_SEQ_STEP)
                 .saturating_mul(ACL_SEQ_STEP);
-            let rendered = format_ipv4_acl_line(line, default_seq);
-            ios_family::add_line_t(tree, acl_id, &rendered)?;
+            e.line(acl_id, &format_ipv4_acl_line(line, default_seq))?;
         }
     }
     Ok(())
 }
 
 fn emit_ipv6_acls(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    let mut e = ios_family::Emitter::new(tree, true);
     for acl in model.ipv6_acls().into_iter().flat_map(BTreeMap::values) {
-        let acl_id = tree.add_child(
-            tree.root,
-            &format!("ipv6 access-list {}", acl.name),
-            true,
-            true,
-        )?;
+        let acl_id = e.line(e.tree.root, &format!("ipv6 access-list {}", acl.name))?;
         for line in &acl.lines {
-            let rendered = format_ipv6_acl_line(line);
-            ios_family::add_line_t(tree, acl_id, &rendered)?;
+            e.line(acl_id, &format_ipv6_acl_line(line))?;
         }
     }
     Ok(())
@@ -2182,79 +1891,68 @@ fn emit_interfaces(
 ) -> Result<(), RenderError> {
     for iface in model.interfaces.values() {
         let canonical_name = canonicalize_interface_name(&iface.name);
-        let iface_id = tree.add_child(
-            tree.root,
-            &format!("interface {canonical_name}"),
-            true,
-            true,
-        )?;
-
-        if let Some(desc) = &iface.description {
-            ios_family::add_line_t(tree, iface_id, &format!("description {desc}"))?;
-        }
-        if let Some(mtu) = iface.mtu {
-            ios_family::add_line_t(tree, iface_id, &format!("mtu {mtu}"))?;
-        }
-
         let is_subinterface = canonical_name.contains('.');
-        if is_subinterface && let Some(vlan) = iface.native_vlan() {
-            ios_family::add_line_t(tree, iface_id, &format!("encapsulation dot1Q {vlan}"))?;
+        let mut e = ios_family::Emitter::new(tree, true);
+        let iface_id = e.line(e.tree.root, &format!("interface {canonical_name}"))?;
+        e.opt_str(iface_id, iface.description.as_deref(), "description")?;
+        e.opt(iface_id, iface.mtu, "mtu")?;
+        if is_subinterface {
+            e.opt(iface_id, iface.native_vlan(), "encapsulation dot1Q")?;
         }
-
-        if let Some(vrf) = iface.vrf() {
-            ios_family::add_line_t(tree, iface_id, &format!("vrf forwarding {vrf}"))?;
-        }
-
+        e.opt_str(iface_id, iface.vrf(), "vrf forwarding")?;
         for (idx, prefix) in iface.ipv4_addresses().iter().enumerate() {
             let suffix = if idx == 0 { "" } else { " secondary" };
-            let line = format!("ip address {} {}{suffix}", prefix.addr(), prefix.mask());
-            ios_family::add_line_t(tree, iface_id, &line)?;
+            e.line(
+                iface_id,
+                &format!("ip address {} {}{suffix}", prefix.addr(), prefix.mask()),
+            )?;
         }
-
         for prefix in iface.ipv6_addresses() {
-            ios_family::add_line_t(tree, iface_id, &format!("ipv6 address {prefix}"))?;
+            e.line(iface_id, &format!("ipv6 address {prefix}"))?;
         }
-
-        emit_interface_l2_and_acl(tree, iface_id, iface, is_subinterface)?;
+        emit_interface_l2_and_acl(e.tree, iface_id, iface, is_subinterface)?;
         crate::firewall_codecs::emit_ios_interface_zone_member(
-            tree,
+            e.tree,
             iface_id,
             &canonical_name,
             model,
         )?;
-
         for ospf in &model.routing.ospf_processes {
             if let Some(&area) = ospf.interface_areas.get(&canonical_name) {
                 ios_family::add_line_t(
-                    tree,
+                    e.tree,
                     iface_id,
                     &format!("ip ospf {} area {area}", ospf.process_id),
                 )?;
             }
             if let Some(&cost) = ospf.interface_costs.get(&canonical_name) {
-                ios_family::add_line_t(tree, iface_id, &format!("ip ospf cost {cost}"))?;
+                ios_family::add_line_t(e.tree, iface_id, &format!("ip ospf cost {cost}"))?;
             }
         }
         crate::ospf_vrf_codecs::emit_ios_eos_interface_ospf_network_type(
-            tree,
+            e.tree,
             iface_id,
             &canonical_name,
             iface.vrf().unwrap_or(DEFAULT_VRF),
             model,
             true,
         )?;
-
-        ios_family::emit_interface_isis(tree, iface_id, iface, IosDialect::CiscoIos)?;
-        crate::ospf_vrf_codecs::emit_ios_eos_interface_bfd(tree, iface_id, iface, true)?;
-        crate::eigrp_rip_codecs::emit_interface_eigrp_metrics(tree, iface_id, iface, true)?;
-        crate::ipv6_routing_codecs::emit_ios_eos_interface_ospfv3(tree, iface_id, iface, true)?;
-        emit_vlan_rewrite_line(tree, iface_id, iface, true)?;
-        emit_fhrp_lines(tree, iface_id, iface, false)?;
-        emit_tunnel_lines(tree, iface_id, iface)?;
-        emit_stp_interface_lines(tree, iface_id, iface)?;
-        emit_ios_nac_interface_lines(tree, iface_id, iface)?;
-
-        emit_ios_interface_security_and_state(tree, iface_id, &canonical_name, iface, vendor_ext)?;
+        ios_family::emit_interface_isis(e.tree, iface_id, iface, IosDialect::CiscoIos)?;
+        crate::ospf_vrf_codecs::emit_ios_eos_interface_bfd(e.tree, iface_id, iface, true)?;
+        crate::eigrp_rip_codecs::emit_interface_eigrp_metrics(e.tree, iface_id, iface, true)?;
+        crate::ipv6_routing_codecs::emit_ios_eos_interface_ospfv3(e.tree, iface_id, iface, true)?;
+        emit_vlan_rewrite_line(e.tree, iface_id, iface, true)?;
+        emit_fhrp_lines(e.tree, iface_id, iface, false)?;
+        emit_tunnel_lines(e.tree, iface_id, iface)?;
+        emit_stp_interface_lines(e.tree, iface_id, iface)?;
+        emit_ios_nac_interface_lines(e.tree, iface_id, iface)?;
+        emit_ios_interface_security_and_state(
+            e.tree,
+            iface_id,
+            &canonical_name,
+            iface,
+            vendor_ext,
+        )?;
     }
     Ok(())
 }
@@ -2266,29 +1964,30 @@ fn emit_ios_interface_security_and_state(
     iface: &NeutralInterface,
     vendor_ext: Option<&hier_config_ir::VendorExtension>,
 ) -> Result<(), RenderError> {
-    if iface.local_proxy_arp() {
-        tree.add_child(iface_id, "ip local-proxy-arp", true, true)?;
+    let mut e = ios_family::Emitter::new(tree, true);
+    e.flag(iface_id, iface.local_proxy_arp(), "ip local-proxy-arp")?;
+    emit_ios_urpf_line(e.tree, iface_id, iface, true)?;
+    e.opt_fmt(
+        iface_id,
+        vendor_ext.and_then(|ve| ve.data().interface_cbac_in.get(canonical_name)),
+        |c| format!("ip inspect {c} in"),
+    )?;
+    e.opt_fmt(
+        iface_id,
+        vendor_ext.and_then(|ve| ve.data().interface_cbac_out.get(canonical_name)),
+        |c| format!("ip inspect {c} out"),
+    )?;
+    if let Some(enabled) = iface.snmp_trap_link_status() {
+        e.line(
+            iface_id,
+            if enabled {
+                "snmp trap link-status"
+            } else {
+                "no snmp trap link-status"
+            },
+        )?;
     }
-    emit_ios_urpf_line(tree, iface_id, iface, true)?;
-    if let Some(cbac) = vendor_ext.and_then(|ve| ve.data().interface_cbac_in.get(canonical_name)) {
-        ios_family::add_line_t(tree, iface_id, &format!("ip inspect {cbac} in"))?;
-    }
-    if let Some(cbac) = vendor_ext.and_then(|ve| ve.data().interface_cbac_out.get(canonical_name)) {
-        ios_family::add_line_t(tree, iface_id, &format!("ip inspect {cbac} out"))?;
-    }
-    match iface.snmp_trap_link_status() {
-        Some(false) => {
-            tree.add_child(iface_id, "no snmp trap link-status", true, true)?;
-        }
-        Some(true) => {
-            tree.add_child(iface_id, "snmp trap link-status", true, true)?;
-        }
-        None => {}
-    }
-    if !iface.enabled {
-        ios_family::add_line_t(tree, iface_id, "shutdown")?;
-    }
-    Ok(())
+    e.flag(iface_id, !iface.enabled, "shutdown")
 }
 
 fn emit_interface_l2_and_acl(
@@ -2304,52 +2003,47 @@ fn emit_interface_l2_and_acl(
         is_subinterface,
         IosDialect::CiscoIos,
     )?;
-    if let Some(acl) = iface.ingress_ipv4_acl() {
-        ios_family::add_line_t(tree, iface_id, &format!("ip access-group {acl} in"))?;
-    }
-    if let Some(acl) = iface.egress_ipv4_acl() {
-        ios_family::add_line_t(tree, iface_id, &format!("ip access-group {acl} out"))?;
-    }
-    if let Some(acl) = iface.ingress_ipv6_acl() {
-        ios_family::add_line_t(tree, iface_id, &format!("ipv6 traffic-filter {acl} in"))?;
-    }
-    if let Some(acl) = iface.egress_ipv6_acl() {
-        ios_family::add_line_t(tree, iface_id, &format!("ipv6 traffic-filter {acl} out"))?;
-    }
+    let mut e = ios_family::Emitter::new(tree, true);
+    e.opt_fmt(iface_id, iface.ingress_ipv4_acl(), |a| {
+        format!("ip access-group {a} in")
+    })?;
+    e.opt_fmt(iface_id, iface.egress_ipv4_acl(), |a| {
+        format!("ip access-group {a} out")
+    })?;
+    e.opt_fmt(iface_id, iface.ingress_ipv6_acl(), |a| {
+        format!("ipv6 traffic-filter {a} in")
+    })?;
+    e.opt_fmt(iface_id, iface.egress_ipv6_acl(), |a| {
+        format!("ipv6 traffic-filter {a} out")
+    })?;
     if let Some(svc) = iface.services() {
-        if let Some(vid) = svc.voice_vlan {
-            ios_family::add_line_t(tree, iface_id, &format!("switchport voice vlan {vid}"))?;
-        }
+        e.opt(iface_id, svc.voice_vlan, "switchport voice vlan")?;
         for helper in &svc.dhcp_helpers {
-            ios_family::add_line_t(
-                tree,
-                iface_id,
-                &format!("ip helper-address {}", helper.address),
-            )?;
+            e.line(iface_id, &format!("ip helper-address {}", helper.address))?;
         }
-        if let Some(mode) = &svc.udld_mode {
-            ios_family::add_line_t(tree, iface_id, &format!("udld port {mode}"))?;
-        }
-        if svc.ip_redirects == Some(false) {
-            tree.add_child(iface_id, "no ip redirects", true, true)?;
-        }
-        if svc.ipv6_redirects == Some(false) {
-            tree.add_child(iface_id, "no ipv6 redirects", true, true)?;
-        }
-        if let Some(pol) = &svc.service_policy_in {
-            ios_family::add_line_t(tree, iface_id, &format!("service-policy input {pol}"))?;
-        }
-        if let Some(pol) = &svc.service_policy_out {
-            ios_family::add_line_t(tree, iface_id, &format!("service-policy output {pol}"))?;
-        }
+        e.opt_str(iface_id, svc.udld_mode.as_deref(), "udld port")?;
+        e.flags(
+            iface_id,
+            &[
+                (svc.ip_redirects == Some(false), "no ip redirects"),
+                (svc.ipv6_redirects == Some(false), "no ipv6 redirects"),
+            ],
+        )?;
+        e.opt_str(
+            iface_id,
+            svc.service_policy_in.as_deref(),
+            "service-policy input",
+        )?;
+        e.opt_str(
+            iface_id,
+            svc.service_policy_out.as_deref(),
+            "service-policy output",
+        )?;
         for flag in &svc.extra_flags {
-            ios_family::add_line_t(tree, iface_id, flag)?;
+            e.line(iface_id, flag)?;
         }
     }
-    if let Some(pbr) = iface.pbr_policy() {
-        ios_family::add_line_t(tree, iface_id, &format!("ip policy route-map {pbr}"))?;
-    }
-    Ok(())
+    e.opt_str(iface_id, iface.pbr_policy(), "ip policy route-map")
 }
 
 fn emit_static_routes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
@@ -2426,6 +2120,12 @@ fn canonicalize_bgp_stanza(tree: &mut Tree, bgp_id: NodeId) {
 }
 
 fn canonicalize_bgp_child_line(text: &str) -> Option<String> {
+    let parse_masked = |ip_s: &str, mask_s: &str| -> Option<Ipv4Prefix> {
+        let len = mask_to_prefix_len(mask_s.parse::<Ipv4Addr>().ok()?)?;
+        Ipv4Prefix::new(ip_s.parse::<Ipv4Addr>().ok()?, len)
+            .ok()
+            .map(Ipv4Prefix::canonical)
+    };
     let tokens: Vec<&str> = text.split_whitespace().collect();
     match tokens.as_slice() {
         ["neighbor", peer_s, "update-source", iface] => Some(format!(
@@ -2439,36 +2139,23 @@ fn canonicalize_bgp_child_line(text: &str) -> Option<String> {
             Some(format!("neighbor {peer_s} password {pw}"))
         }
         ["network", cidr] if cidr.contains('/') => {
-            let prefix = cidr.parse::<Ipv4Prefix>().ok()?.canonical();
-            Some(format!("network {} mask {}", prefix.addr(), prefix.mask()))
+            let p = cidr.parse::<Ipv4Prefix>().ok()?.canonical();
+            Some(format!("network {} mask {}", p.addr(), p.mask()))
         }
         ["network", ip_s, "mask", mask_s] => {
-            let ip = ip_s.parse::<Ipv4Addr>().ok()?;
-            let mask = mask_s.parse::<Ipv4Addr>().ok()?;
-            let len = mask_to_prefix_len(mask)?;
-            let prefix = Ipv4Prefix::new(ip, len).ok()?.canonical();
-            Some(format!("network {} mask {}", prefix.addr(), prefix.mask()))
+            let p = parse_masked(ip_s, mask_s)?;
+            Some(format!("network {} mask {}", p.addr(), p.mask()))
         }
         ["aggregate-address", ip_s, mask_s] => {
-            let ip = ip_s.parse::<Ipv4Addr>().ok()?;
-            let mask = mask_s.parse::<Ipv4Addr>().ok()?;
-            let len = mask_to_prefix_len(mask)?;
-            let prefix = Ipv4Prefix::new(ip, len).ok()?.canonical();
-            Some(format!(
-                "aggregate-address {} {}",
-                prefix.addr(),
-                prefix.mask()
-            ))
+            let p = parse_masked(ip_s, mask_s)?;
+            Some(format!("aggregate-address {} {}", p.addr(), p.mask()))
         }
         ["aggregate-address", ip_s, mask_s, "summary-only"] => {
-            let ip = ip_s.parse::<Ipv4Addr>().ok()?;
-            let mask = mask_s.parse::<Ipv4Addr>().ok()?;
-            let len = mask_to_prefix_len(mask)?;
-            let prefix = Ipv4Prefix::new(ip, len).ok()?.canonical();
+            let p = parse_masked(ip_s, mask_s)?;
             Some(format!(
                 "aggregate-address {} {} summary-only",
-                prefix.addr(),
-                prefix.mask()
+                p.addr(),
+                p.mask()
             ))
         }
         _ => None,
@@ -2696,7 +2383,9 @@ fn lower_bgp_child(child: &str, proc: &mut BgpProcess, refs: &mut Vec<StructureR
         IosDialect::CiscoIos,
         proc,
         refs,
-        lower_bgp_neighbor_line,
+        |rest, full, p, r| {
+            ios_family::lower_bgp_neighbor_line(rest, full, IosDialect::CiscoIos, p, r)
+        },
         Some(|rest, _full, p, r| lower_bgp_redistribute(rest, p, r)),
     )
 }
@@ -3056,55 +2745,6 @@ fn emit_ios_eigrp_extras(tree: &mut Tree, model: &NeutralConfig) -> Result<(), R
     Ok(())
 }
 
-fn lower_bgp_neighbor_line(
-    rest: &str,
-    full_line: &str,
-    proc: &mut BgpProcess,
-    refs: &mut Vec<StructureRef>,
-) -> bool {
-    let Some((peer_s, tail)) = rest.split_once(char::is_whitespace) else {
-        return false;
-    };
-    let tail = tail.trim();
-
-    if let Ok(peer_ip) = peer_s.parse::<IpAddr>() {
-        if let Some(desc) = tail.strip_prefix("description ") {
-            proc.neighbors
-                .entry(peer_ip)
-                .or_insert_with(|| BgpNeighbor::new(peer_ip))
-                .description = Some(desc.trim().to_string());
-            return true;
-        }
-        let tokens: Vec<&str> = tail.split_whitespace().collect();
-        return ios_family::apply_bgp_neighbor_tokens(
-            peer_ip,
-            &tokens,
-            full_line,
-            IosDialect::CiscoIos,
-            proc,
-            refs,
-        );
-    }
-
-    // Peer-group definition or attribute line: `neighbor <pg> ...`
-    if let Some(desc) = tail.strip_prefix("description ") {
-        proc.peer_groups
-            .entry(peer_s.to_string())
-            .or_insert_with(|| BgpPeerGroup::new(peer_s))
-            .description = Some(desc.trim().to_string());
-        return true;
-    }
-    let tokens: Vec<&str> = tail.split_whitespace().collect();
-    ios_family::apply_bgp_peer_group_tokens(
-        peer_s,
-        &tokens,
-        full_line,
-        IosDialect::CiscoIos,
-        proc,
-        refs,
-    )
-}
-
 fn canonicalize_top_node(cloned: &mut Tree, id: NodeId) -> Result<(), LowerError> {
     let text = cloned.arena[id].text.as_ref();
     if let Some(rest) = text.strip_prefix("hostname ") {
@@ -3300,54 +2940,16 @@ fn lower_top_routing_and_secrets(
                 }
             }
         }
-    } else if text.starts_with("ip extcommunity-list ") {
-        if let Some(name) =
-            ios_family::lower_extcommunity_list_line(text, IosDialect::CiscoIos, model)
-        {
-            consumed.mark(top_id);
-            consumed
-                .record_definition(StructureId::new(StructureKind::CommunityList, name), top_id);
-        }
-    } else if text.starts_with("ip community-list ") {
-        if ios_family::lower_community_list_line(text, IosDialect::CiscoIos, model) {
-            consumed.mark(top_id);
-            let tokens: Vec<&str> = text
-                .trim_start_matches("ip community-list ")
-                .split_whitespace()
-                .collect();
-            let cl_name = match tokens.as_slice() {
-                ["standard" | "expanded", name, ..] | [name, ..] => Some(*name),
-                _ => None,
-            };
-            if let Some(name) = cl_name {
-                consumed.record_definition(
-                    StructureId::new(StructureKind::CommunityList, name),
-                    top_id,
-                );
-            }
-        }
-    } else if text.starts_with("ip as-path access-list ") {
-        if ios_family::lower_as_path_list_line(text, model) {
-            consumed.mark(top_id);
-            if let Some(ap_name) = text
-                .strip_prefix("ip as-path access-list ")
-                .and_then(|r| r.split_whitespace().next())
-            {
-                consumed.record_definition(
-                    StructureId::new(StructureKind::AsPathAccessList, ap_name),
-                    top_id,
-                );
-            }
-        }
-    } else if text.starts_with("route-map ") {
-        ios_family::lower_route_map_stanza(
-            tree,
-            top_id,
-            tree.arena[top_id].text.as_ref(),
-            IosDialect::CiscoIos,
-            model,
-            consumed,
-        );
+    } else if ios_family::lower_policy_list_root(
+        tree,
+        top_id,
+        true,
+        text,
+        IosDialect::CiscoIos,
+        model,
+        consumed,
+    ) {
+        // Handled by shared policy-list root lowering.
     } else if text.starts_with("track ") {
         if ios_family::lower_track_line(text, IosDialect::CiscoIos, model) {
             consumed.mark(top_id);
@@ -3573,52 +3175,27 @@ fn parse_ios_isis_summary(line: &str, ipv6: bool) -> Option<IsisSummaryAddress> 
         .strip_prefix("summary-address ")
         .or_else(|| line.strip_prefix("summary-prefix "))?;
     let tokens: Vec<&str> = rest.split_whitespace().collect();
-    if ipv6 {
-        let pfx: Ipv6Prefix = tokens.first()?.parse().ok()?;
-        let level = tokens
-            .get(1)
-            .and_then(|t| ios_family::parse_isis_level(t))
-            .unwrap_or(IsisLevel::Level2);
-        return Some(IsisSummaryAddress {
-            prefix: IpPrefix::V6(pfx.canonical()),
-            level,
-        });
-    }
-    if let Some(first) = tokens.first()
-        && let Ok(pfx) = first.parse::<Ipv4Prefix>()
-    {
-        let level = tokens
-            .get(1)
-            .and_then(|t| ios_family::parse_isis_level(t))
-            .unwrap_or(IsisLevel::Level2);
-        return Some(IsisSummaryAddress {
-            prefix: IpPrefix::V4(pfx.canonical()),
-            level,
-        });
-    }
-    if tokens.len() >= 2
-        && let Ok(ip) = tokens[0].parse::<Ipv4Addr>()
-        && let Ok(mask) = tokens[1].parse::<Ipv4Addr>()
-        && let Some(pfx_len) = ipv4_mask_to_prefix_len(mask)
+    let (prefix, lvl_idx) = if ipv6 {
+        (
+            IpPrefix::V6(tokens.first()?.parse::<Ipv6Prefix>().ok()?.canonical()),
+            1,
+        )
+    } else if let Ok(pfx) = tokens.first()?.parse::<Ipv4Prefix>() {
+        (IpPrefix::V4(pfx.canonical()), 1)
+    } else if tokens.len() >= 2
+        && let (Ok(ip), Ok(mask)) = (tokens[0].parse::<Ipv4Addr>(), tokens[1].parse::<Ipv4Addr>())
+        && let Some(pfx_len) = mask_to_prefix_len(mask)
         && let Ok(pfx) = Ipv4Prefix::new(ip, pfx_len)
     {
-        let level = tokens
-            .get(2)
-            .and_then(|t| ios_family::parse_isis_level(t))
-            .unwrap_or(IsisLevel::Level2);
-        return Some(IsisSummaryAddress {
-            prefix: IpPrefix::V4(pfx.canonical()),
-            level,
-        });
-    }
-    None
-}
-
-fn ipv4_mask_to_prefix_len(mask: Ipv4Addr) -> Option<u8> {
-    let bits = u32::from(mask);
-    let len = bits.leading_ones();
-    let expected = if len == 0 { 0 } else { !0u32 << (32 - len) };
-    (bits == expected).then(|| u8::try_from(len).ok()).flatten()
+        (IpPrefix::V4(pfx.canonical()), 2)
+    } else {
+        return None;
+    };
+    let level = tokens
+        .get(lvl_idx)
+        .and_then(|t| ios_family::parse_isis_level(t))
+        .unwrap_or(IsisLevel::Level2);
+    Some(IsisSummaryAddress { prefix, level })
 }
 
 fn parse_ios_isis_l2_to_l1_leak(
@@ -3791,16 +3368,7 @@ fn lower_isis_redistribute(
 }
 
 fn lower_isis_child(child: &str, proc: &mut IsisProcess, model: &mut NeutralConfig) -> bool {
-    if let Some(net_s) = child.strip_prefix("net ")
-        && let Some(net) = IsisNetAddress::parse(net_s.trim())
-    {
-        proc.net_address = Some(net);
-        return true;
-    }
-    if let Some(lvl_s) = child.strip_prefix("is-type ")
-        && let Some(level) = ios_family::parse_isis_level(lvl_s.trim())
-    {
-        proc.level = level;
+    if ios_family::lower_isis_child_common(child, IosDialect::CiscoIos, proc, model) {
         return true;
     }
     if let Some(style) = parse_ios_isis_metric_style(child) {
@@ -3811,44 +3379,11 @@ fn lower_isis_child(child: &str, proc: &mut IsisProcess, model: &mut NeutralConf
         proc.summary_addresses.push(summary);
         return true;
     }
-    if let Some(vrf_s) = child.strip_prefix("vrf ") {
-        let vrf_name = vrf_s.trim();
-        if !vrf_name.is_empty() && !vrf_name.contains(char::is_whitespace) {
-            ios_family::push_ref(
-                model.structure_references_mut(),
-                StructureKind::Vrf,
-                vrf_name,
-                format!("router isis {} vrf", proc.tag),
-                child,
-            );
-            proc.vrf = vrf_name.to_string();
-            return true;
-        }
-    }
-    if child == "passive-interface default" {
-        proc.passive_interface_default = true;
-        return true;
-    }
-    if let Some(iface) = child.strip_prefix("passive-interface ") {
-        let name = canonicalize_interface_name(iface.trim());
-        if !name.is_empty() {
-            proc.passive_interfaces.insert(name);
-            return true;
-        }
-    }
-    if let Some(iface) = child.strip_prefix("no passive-interface ") {
-        let name = canonicalize_interface_name(iface.trim());
-        if !name.is_empty() {
-            proc.active_interfaces.insert(name);
-            return true;
-        }
-    }
     if child.starts_with("redistribute ") {
         return lower_isis_redistribute(child, IsisAddressFamily::Ipv4, proc, model);
     }
     if child.starts_with("fast-reroute per-prefix ") {
         record_isis_route_map_refs(child, &proc.tag, "fast-reroute", model);
-        return false;
     }
     false
 }
@@ -3869,185 +3404,118 @@ fn record_isis_route_map_refs(line: &str, proc_tag: &str, ctx: &str, model: &mut
 }
 
 fn format_ios_isis_redist_rule(rule: &IsisRedistributeRule) -> String {
-    let mut parts = vec!["redistribute".to_string()];
-    match rule.protocol {
-        IsisRedistributeProtocol::Connected => parts.push("connected".to_string()),
-        IsisRedistributeProtocol::Static => parts.push("static".to_string()),
-        IsisRedistributeProtocol::Bgp => {
-            parts.push("bgp".to_string());
-            if let Some(src) = &rule.source_process {
-                parts.push(src.clone());
-            }
-        }
-        IsisRedistributeProtocol::Ospf => {
-            parts.push("ospf".to_string());
-            if let Some(src) = &rule.source_process {
-                parts.push(src.clone());
-            }
-        }
-        IsisRedistributeProtocol::Isis => {
-            parts.push("isis".to_string());
-            if let Some(src) = &rule.source_process {
-                parts.push(src.clone());
-            }
-        }
+    let proto = match rule.protocol {
+        IsisRedistributeProtocol::Connected => "connected",
+        IsisRedistributeProtocol::Static => "static",
+        IsisRedistributeProtocol::Bgp => "bgp",
+        IsisRedistributeProtocol::Ospf => "ospf",
+        IsisRedistributeProtocol::Isis => "isis",
+    };
+    let mut out = format!("redistribute {proto}");
+    if !matches!(
+        rule.protocol,
+        IsisRedistributeProtocol::Connected | IsisRedistributeProtocol::Static
+    ) && let Some(src) = &rule.source_process
+    {
+        let _ = write!(out, " {src}");
     }
     if rule.level != IsisLevel::Level2 {
-        parts.push(ios_family::format_isis_level(rule.level, true).to_string());
+        let _ = write!(out, " {}", ios_family::format_isis_level(rule.level, true));
     }
     if let Some(m) = rule.metric {
-        parts.push("metric".to_string());
-        parts.push(m.to_string());
+        let _ = write!(out, " metric {m}");
     }
     if let Some(rm) = &rule.route_map {
-        parts.push("route-map".to_string());
-        parts.push(rm.clone());
+        let _ = write!(out, " route-map {rm}");
     }
-    parts.join(" ")
+    out
 }
 
 fn format_ios_isis_leak(leak: &IsisL2ToL1LeakPolicy, ipv6_af: bool) -> String {
-    let mut parts = vec![
-        "redistribute".to_string(),
-        "isis".to_string(),
-        if ipv6_af {
-            "ipv6".to_string()
-        } else {
-            "ip".to_string()
-        },
-        "level-2".to_string(),
-        "into".to_string(),
-        "level-1".to_string(),
-    ];
+    let af = if ipv6_af { "ipv6" } else { "ip" };
+    let mut out = format!("redistribute isis {af} level-2 into level-1");
     if let Some(rm) = &leak.route_map {
-        parts.push("route-map".to_string());
-        parts.push(rm.clone());
+        let _ = write!(out, " route-map {rm}");
     }
     if let Some(pl) = &leak.prefix_list {
-        parts.push("distribute-list".to_string());
-        parts.push("prefix-list".to_string());
-        parts.push(pl.clone());
+        let _ = write!(out, " distribute-list prefix-list {pl}");
     }
     if let Some(acl) = &leak.acl {
-        parts.push("distribute-list".to_string());
-        parts.push(acl.clone());
+        let _ = write!(out, " distribute-list {acl}");
     }
-    parts.join(" ")
+    out
 }
 
-fn emit_isis_ipv4_body(
-    tree: &mut Tree,
-    isis_id: NodeId,
+fn emit_isis_af_items(
+    e: &mut ios_family::Emitter<'_>,
+    parent_id: NodeId,
     proc: &IsisProcess,
+    ipv6: bool,
 ) -> Result<(), RenderError> {
     for summary in &proc.summary_addresses {
-        if let IpPrefix::V4(v4) = summary.prefix {
-            let mut line = format!("summary-address {} {}", v4.addr(), v4.mask());
-            if summary.level != IsisLevel::Level2 {
-                line.push(' ');
-                line.push_str(ios_family::format_isis_level(summary.level, true));
-            }
-            ios_family::add_line_t(tree, isis_id, &line)?;
-        }
+        let base = match (ipv6, summary.prefix) {
+            (false, IpPrefix::V4(v4)) => format!("summary-address {} {}", v4.addr(), v4.mask()),
+            (true, IpPrefix::V6(v6)) => format!("summary-prefix {v6}"),
+            _ => continue,
+        };
+        let line = if summary.level == IsisLevel::Level2 {
+            base
+        } else {
+            format!(
+                "{base} {}",
+                ios_family::format_isis_level(summary.level, true)
+            )
+        };
+        e.line(parent_id, &line)?;
     }
-    let has_v4_conn_rule = proc.redistributions.iter().any(|r| {
-        r.address_family != IsisAddressFamily::Ipv6
-            && r.protocol == IsisRedistributeProtocol::Connected
-    });
-    let has_v4_static_rule = proc.redistributions.iter().any(|r| {
-        r.address_family != IsisAddressFamily::Ipv6
-            && r.protocol == IsisRedistributeProtocol::Static
-    });
-    if proc.redistribute_connected && !has_v4_conn_rule {
-        tree.add_child(isis_id, "redistribute connected", true, true)?;
-    }
-    if proc.redistribute_static && !has_v4_static_rule {
-        tree.add_child(isis_id, "redistribute static", true, true)?;
+    if !ipv6 {
+        let has_rule = |proto| {
+            proc.redistributions
+                .iter()
+                .any(|r| r.address_family != IsisAddressFamily::Ipv6 && r.protocol == proto)
+        };
+        e.flags(
+            parent_id,
+            &[
+                (
+                    proc.redistribute_connected && !has_rule(IsisRedistributeProtocol::Connected),
+                    "redistribute connected",
+                ),
+                (
+                    proc.redistribute_static && !has_rule(IsisRedistributeProtocol::Static),
+                    "redistribute static",
+                ),
+            ],
+        )?;
     }
     for rule in &proc.redistributions {
-        if rule.address_family != IsisAddressFamily::Ipv6 {
-            let line = format_ios_isis_redist_rule(rule);
-            ios_family::add_line_t(tree, isis_id, &line)?;
+        if (rule.address_family == IsisAddressFamily::Ipv6) == ipv6 {
+            e.line(parent_id, &format_ios_isis_redist_rule(rule))?;
         }
     }
     for leak in &proc.l2_to_l1_leaks {
-        if leak.address_family != IsisAddressFamily::Ipv6 {
-            let line = format_ios_isis_leak(leak, false);
-            ios_family::add_line_t(tree, isis_id, &line)?;
+        if (leak.address_family == IsisAddressFamily::Ipv6) == ipv6 {
+            e.line(parent_id, &format_ios_isis_leak(leak, ipv6))?;
         }
     }
-    Ok(())
-}
-
-fn emit_isis_ipv6_af(
-    tree: &mut Tree,
-    isis_id: NodeId,
-    proc: &IsisProcess,
-) -> Result<(), RenderError> {
-    let has_v6_content = proc.ipv6_enabled
-        || proc.ipv6_multi_topology
-        || proc
-            .summary_addresses
-            .iter()
-            .any(|s| matches!(s.prefix, IpPrefix::V6(_)))
-        || proc
-            .redistributions
-            .iter()
-            .any(|r| r.address_family == IsisAddressFamily::Ipv6)
-        || proc
-            .l2_to_l1_leaks
-            .iter()
-            .any(|l| l.address_family == IsisAddressFamily::Ipv6);
-    if !has_v6_content {
-        return Ok(());
-    }
-    let af_id = tree.add_child(isis_id, "address-family ipv6", true, true)?;
-    if proc.ipv6_multi_topology {
-        tree.add_child(af_id, "multi-topology", true, true)?;
-    }
-    for summary in &proc.summary_addresses {
-        if let IpPrefix::V6(v6) = summary.prefix {
-            let mut line = format!("summary-prefix {v6}");
-            if summary.level != IsisLevel::Level2 {
-                line.push(' ');
-                line.push_str(ios_family::format_isis_level(summary.level, true));
-            }
-            ios_family::add_line_t(tree, af_id, &line)?;
-        }
-    }
-    for rule in &proc.redistributions {
-        if rule.address_family == IsisAddressFamily::Ipv6 {
-            let line = format_ios_isis_redist_rule(rule);
-            ios_family::add_line_t(tree, af_id, &line)?;
-        }
-    }
-    for leak in &proc.l2_to_l1_leaks {
-        if leak.address_family == IsisAddressFamily::Ipv6 {
-            let line = format_ios_isis_leak(leak, true);
-            ios_family::add_line_t(tree, af_id, &line)?;
-        }
-    }
-    tree.add_child(af_id, "exit-address-family", true, true)?;
     Ok(())
 }
 
 fn emit_isis_processes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    let mut e = ios_family::Emitter::new(tree, true);
     for proc in &model.routing.isis_processes {
         let header = if proc.tag.is_empty() || proc.tag == DEFAULT_VRF {
             "router isis".to_string()
         } else {
             format!("router isis {}", proc.tag)
         };
-        let isis_id = tree.add_child(tree.root, &header, true, true)?;
+        let isis_id = e.line(e.tree.root, &header)?;
         if proc.vrf != DEFAULT_VRF {
-            ios_family::add_line_t(tree, isis_id, &format!("vrf {}", proc.vrf))?;
+            e.line(isis_id, &format!("vrf {}", proc.vrf))?;
         }
-        if let Some(net) = &proc.net_address {
-            ios_family::add_line_t(tree, isis_id, &format!("net {net}"))?;
-        }
+        e.opt(isis_id, proc.net_address.as_ref(), "net")?;
         if proc.level != IsisLevel::Level1_2 {
-            ios_family::add_line_t(
-                tree,
+            e.line(
                 isis_id,
                 &format!(
                     "is-type {}",
@@ -4056,23 +3524,43 @@ fn emit_isis_processes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
             )?;
         }
         if proc.metric_style != IsisMetricStyle::Wide {
-            ios_family::add_line_t(
-                tree,
+            e.line(
                 isis_id,
                 &format!("metric-style {}", proc.metric_style.as_str()),
             )?;
         }
-        if proc.passive_interface_default {
-            tree.add_child(isis_id, "passive-interface default", true, true)?;
-        }
+        e.flag(
+            isis_id,
+            proc.passive_interface_default,
+            "passive-interface default",
+        )?;
         for iface in &proc.passive_interfaces {
-            ios_family::add_line_t(tree, isis_id, &format!("passive-interface {iface}"))?;
+            e.line(isis_id, &format!("passive-interface {iface}"))?;
         }
         for iface in &proc.active_interfaces {
-            ios_family::add_line_t(tree, isis_id, &format!("no passive-interface {iface}"))?;
+            e.line(isis_id, &format!("no passive-interface {iface}"))?;
         }
-        emit_isis_ipv4_body(tree, isis_id, proc)?;
-        emit_isis_ipv6_af(tree, isis_id, proc)?;
+        emit_isis_af_items(&mut e, isis_id, proc, false)?;
+        let has_v6 = proc.ipv6_enabled
+            || proc.ipv6_multi_topology
+            || proc
+                .summary_addresses
+                .iter()
+                .any(|s| matches!(s.prefix, IpPrefix::V6(_)))
+            || proc
+                .redistributions
+                .iter()
+                .any(|r| r.address_family == IsisAddressFamily::Ipv6)
+            || proc
+                .l2_to_l1_leaks
+                .iter()
+                .any(|l| l.address_family == IsisAddressFamily::Ipv6);
+        if has_v6 {
+            let af_id = e.line(isis_id, "address-family ipv6")?;
+            e.flag(af_id, proc.ipv6_multi_topology, "multi-topology")?;
+            emit_isis_af_items(&mut e, af_id, proc, true)?;
+            e.line(af_id, "exit-address-family")?;
+        }
     }
     Ok(())
 }
@@ -4158,33 +3646,24 @@ fn lower_ios_policy_list(
     let mut stmt = RoutePolicyStatement::new(action);
     stmt.sequence = Some(10);
     let mut refs = Vec::new();
-    let mut all_ok = true;
-    for cid in tree.arena[top_id].children.iter() {
-        let line = tree.arena[cid].text.trim();
-        if ios_family::lower_route_map_child(line, name, IosDialect::CiscoIos, &mut stmt, &mut refs)
-        {
-            consumed.mark(cid);
-        } else {
-            all_ok = false;
-        }
-    }
+    let all_ok = ios_family::lower_children_with(tree, top_id, consumed, |_, line, _, _| {
+        ios_family::lower_route_map_child(line, name, IosDialect::CiscoIos, &mut stmt, &mut refs)
+    });
     if all_ok {
         consumed.mark(top_id);
     }
     model.structure_references_mut().extend(refs);
+    ios_family::define_structure(model, consumed, StructureKind::RoutePolicy, name, top_id);
     model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::RoutePolicy, name));
-    consumed.record_definition(StructureId::new(StructureKind::RoutePolicy, name), top_id);
-    let pol = model
         .policy_mut()
         .route_policies
         .entry(name.to_string())
         .or_insert_with(|| RoutePolicy {
             name: name.to_string(),
             statements: Vec::new(),
-        });
-    pol.statements.push(stmt);
+        })
+        .statements
+        .push(stmt);
 }
 
 /// Resolves VRF-scoped `crypto keyring <name> [vrf <vrf>]` definitions,

@@ -29,11 +29,11 @@ impl Emit<'_> {
     }
 }
 
-fn add_raw(tree: &mut Tree, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
+pub(crate) fn add_raw(tree: &mut Tree, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
     Ok(tree.add_child(parent, text, false, false)?)
 }
 
-fn ensure_ospf_area(proc: &mut OspfProcess, area_id: u32) -> &mut OspfArea {
+pub(crate) fn ensure_ospf_area(proc: &mut OspfProcess, area_id: u32) -> &mut OspfArea {
     proc.areas.entry(area_id).or_insert(OspfArea {
         id: area_id,
         stub: false,
@@ -1490,12 +1490,8 @@ fn lower_single_bfd_profile_node(
             timers.detect_multiplier = m;
             true
         }),
-        ["echo"] => {
-            timers.echo_mode = true;
-            true
-        }
-        ["no", "echo"] => {
-            timers.echo_mode = false;
+        ["echo"] | ["no", "echo"] => {
+            timers.echo_mode = toks[0] == "echo";
             true
         }
         ["authentication", _, "keychain", key_name] | ["authentication", "keychain", key_name] => {
@@ -1576,12 +1572,8 @@ fn lower_interface_bfd_children(
                 }
                 true
             }
-            ["isis", "bfd"] => {
-                isis_bfd = Some(true);
-                true
-            }
-            ["isis", "bfd", "disable"] | ["no", "isis", "bfd"] => {
-                isis_bfd = Some(false);
+            ["isis", "bfd"] | ["isis", "bfd", "disable"] | ["no", "isis", "bfd"] => {
+                isis_bfd = Some(toks.len() == 2);
                 true
             }
             _ => false,

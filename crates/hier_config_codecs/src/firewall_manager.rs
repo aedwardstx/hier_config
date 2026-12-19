@@ -28,10 +28,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::sync::Arc;
 
-use crate::frr_cumulus_codecs::make_static_route;
+use crate::frr_cumulus_codecs::{make_static_route, parse_host_or_cidr, push_unique};
 use crate::mpls_codecs::ensure_iface;
 use hier_config_ir::firewall::{ApplicationGroup, SecurityZone, ZonePolicyRule};
 use hier_config_ir::policy_fwd::{NetworkObjectGroup, ServiceObjectEntry, ServiceObjectGroup};
@@ -308,6 +308,25 @@ pub struct FortiManagerDevice {
 // ---------------------------------------------------------------------------
 // Public JSON parsers
 // ---------------------------------------------------------------------------
+
+fn insert_net_group(model: &mut NeutralConfig, name: String, grp: NetworkObjectGroup) {
+    model
+        .security_mut()
+        .network_object_groups
+        .insert(name, Arc::new(grp));
+}
+
+fn ensure_managed_device<'a>(
+    devices: &'a mut BTreeMap<String, PanoramaManagedDevice>,
+    dev_name: &str,
+) -> &'a mut PanoramaManagedDevice {
+    devices
+        .entry(dev_name.to_string())
+        .or_insert_with(|| PanoramaManagedDevice {
+            name: dev_name.to_string(),
+            ..PanoramaManagedDevice::default()
+        })
+}
 
 fn parse_named_map<T>(
     val: Option<&Value>,
@@ -717,10 +736,7 @@ pub fn flatten_fortimanager_device_with_base(
     for (name, prefixes) in &resolved_addrs {
         let mut grp = NetworkObjectGroup::new(name.clone());
         grp.prefixes.clone_from(prefixes);
-        model
-            .security_mut()
-            .network_object_groups
-            .insert(name.clone(), Arc::new(grp));
+        insert_net_group(&mut model, name.clone(), grp);
     }
 
     // Exact FortiManager ADOM evaluation order:
@@ -821,31 +837,40 @@ type ResolvedPanoramaObjects = (
     BTreeMap<String, PanoramaServiceObject>,
 );
 
+fn collect_shadowed<'a, T: Clone + 'a>(
+    chain_items: impl Iterator<Item = &'a T>,
+    local_items: &'a [T],
+    name_of: fn(&T) -> &str,
+) -> BTreeMap<String, T> {
+    chain_items
+        .chain(local_items)
+        .map(|item| (name_of(item).to_string(), item.clone()))
+        .collect()
+}
+
 /// Resolves Panorama address objects, address groups, and service objects with
 /// child shadowing parent (`Shared < Parent < Child < Local`).
 fn resolve_panorama_objects(
     chain: &[&PanoramaDeviceGroup],
     device: &PanoramaManagedDevice,
 ) -> ResolvedPanoramaObjects {
-    let addrs = chain
-        .iter()
-        .flat_map(|dg| &dg.addresses)
-        .chain(&device.local_addresses)
-        .map(|a| (a.name.clone(), a.clone()))
-        .collect();
-    let groups = chain
-        .iter()
-        .flat_map(|dg| &dg.address_groups)
-        .chain(&device.local_address_groups)
-        .map(|g| (g.name.clone(), g.clone()))
-        .collect();
-    let svcs = chain
-        .iter()
-        .flat_map(|dg| &dg.services)
-        .chain(&device.local_services)
-        .map(|s| (s.name.clone(), s.clone()))
-        .collect();
-    (addrs, groups, svcs)
+    (
+        collect_shadowed(
+            chain.iter().flat_map(|dg| &dg.addresses),
+            &device.local_addresses,
+            |a| &a.name,
+        ),
+        collect_shadowed(
+            chain.iter().flat_map(|dg| &dg.address_groups),
+            &device.local_address_groups,
+            |g| &g.name,
+        ),
+        collect_shadowed(
+            chain.iter().flat_map(|dg| &dg.services),
+            &device.local_services,
+            |s| &s.name,
+        ),
+    )
 }
 
 /// Resolves Panorama application-groups across the `Shared -> ParentDG -> ChildDG -> Local`
@@ -919,26 +944,19 @@ fn populate_panorama_object_groups(
         if let Some(pfx) = parse_host_or_cidr(&addr.ip_netmask) {
             grp.prefixes.push(pfx);
         }
-        model
-            .security_mut()
-            .network_object_groups
-            .insert(name.clone(), Arc::new(grp));
+        insert_net_group(model, name.clone(), grp);
     }
 
     for (name, group) in groups {
         let mut grp = NetworkObjectGroup::new(name.clone());
-        let mut visited = BTreeSet::new();
-        visited.insert(name.as_str());
+        let mut visited = BTreeSet::from([name.as_str()]);
         for member in &group.members {
             if groups.contains_key(member) {
                 grp.nested_groups.push(member.clone());
             }
             expand_panorama_addr_member(member, addrs, groups, &mut visited, &mut grp.prefixes);
         }
-        model
-            .security_mut()
-            .network_object_groups
-            .insert(name.clone(), Arc::new(grp));
+        insert_net_group(model, name.clone(), grp);
     }
 
     for (name, svc) in svcs {
@@ -968,26 +986,21 @@ fn expand_panorama_addr_member<'a>(
         return;
     }
     if let Some(addr) = addrs.get(member) {
-        if let Some(pfx) = parse_host_or_cidr(&addr.ip_netmask)
-            && !out.contains(&pfx)
-        {
-            out.push(pfx);
+        if let Some(pfx) = parse_host_or_cidr(&addr.ip_netmask) {
+            push_unique(out, pfx);
         }
         return;
     }
     if let Some(grp) = groups.get(member) {
-        if !visited.insert(member) {
-            return;
-        }
-        for child in &grp.members {
-            expand_panorama_addr_member(child, addrs, groups, visited, out);
+        if visited.insert(member) {
+            for child in &grp.members {
+                expand_panorama_addr_member(child, addrs, groups, visited, out);
+            }
         }
         return;
     }
-    if let Some(pfx) = parse_host_or_cidr(member)
-        && !out.contains(&pfx)
-    {
-        out.push(pfx);
+    if let Some(pfx) = parse_host_or_cidr(member) {
+        push_unique(out, pfx);
     }
 }
 
@@ -1302,16 +1315,6 @@ fn lower_static_route(route: &ManagerStaticRoute) -> Option<StaticRoute> {
         next_hop,
         route.admin_distance,
     ))
-}
-
-fn parse_host_or_cidr(raw: &str) -> Option<Ipv4Prefix> {
-    let trimmed = raw.trim();
-    if trimmed.contains('/') {
-        trimmed.parse::<Ipv4Prefix>().ok()
-    } else {
-        let ip = trimmed.parse::<Ipv4Addr>().ok()?;
-        Ipv4Prefix::new(ip, 32).ok()
-    }
 }
 
 fn parse_acl_action(raw: &str) -> AclAction {
@@ -1824,24 +1827,22 @@ impl XmlElem {
             .filter(|s| !s.is_empty())
     }
 
+    fn entries<'a>(&'a self, container: &str) -> impl Iterator<Item = &'a Self> {
+        self.child(container)
+            .into_iter()
+            .flat_map(|node| node.children_named("entry"))
+    }
+
     fn entry_names(&self, container: &str) -> Vec<String> {
-        self.child(container).map_or_else(Vec::new, |node| {
-            node.children_named("entry")
-                .filter_map(|e| e.entry_name().map(ToString::to_string))
-                .collect()
-        })
+        self.entries(container)
+            .filter_map(|e| e.entry_name().map(ToString::to_string))
+            .collect()
     }
 
     fn entry_member_map(&self, container: &str, member_tag: &str) -> BTreeMap<String, Vec<String>> {
-        let mut out = BTreeMap::new();
-        if let Some(node) = self.child(container) {
-            for entry in node.children_named("entry") {
-                if let Some(name) = entry.entry_name() {
-                    out.insert(name.to_string(), entry.member_list(member_tag));
-                }
-            }
-        }
-        out
+        self.entries(container)
+            .filter_map(|e| Some((e.entry_name()?.to_string(), e.member_list(member_tag))))
+            .collect()
     }
 
     fn member_list(&self, container: &str) -> Vec<String> {
@@ -2008,13 +2009,8 @@ fn parse_xml_dg_services(elem: &XmlElem) -> Vec<PanoramaServiceObject> {
         })
     };
     let mut services = Vec::new();
-    let Some(svc_node) = elem.child("service") else {
-        return services;
-    };
-    for entry in svc_node.children_named("entry") {
-        if let Some(ename) = entry.entry_name()
-            && let Some(proto_node) = entry.child("protocol")
-        {
+    for entry in elem.entries("service") {
+        if let (Some(ename), Some(proto_node)) = (entry.entry_name(), entry.child("protocol")) {
             for proto_elem in &proto_node.children {
                 services.push(PanoramaServiceObject {
                     name: ename.to_string(),
@@ -2031,33 +2027,26 @@ fn parse_xml_dg_services(elem: &XmlElem) -> Vec<PanoramaServiceObject> {
 fn parse_xml_dg_addresses(
     elem: &XmlElem,
 ) -> (Vec<PanoramaAddressObject>, Vec<PanoramaAddressGroup>) {
-    let mut addresses = Vec::new();
-    if let Some(addr_node) = elem.child("address") {
-        for entry in addr_node.children_named("entry") {
-            if let (Some(ename), Some(netmask)) =
-                (entry.entry_name(), entry.child_text("ip-netmask"))
-            {
-                addresses.push(PanoramaAddressObject {
-                    name: ename.to_string(),
-                    ip_netmask: netmask.to_string(),
-                    description: entry.child_text("description").map(ToString::to_string),
-                });
-            }
-        }
-    }
-    let mut address_groups = Vec::new();
-    if let Some(ag_node) = elem.child("address-group") {
-        for entry in ag_node.children_named("entry") {
-            if let Some(ename) = entry.entry_name() {
-                let members = entry.member_list("static");
-                address_groups.push(PanoramaAddressGroup {
-                    name: ename.to_string(),
-                    members,
-                    description: entry.child_text("description").map(ToString::to_string),
-                });
-            }
-        }
-    }
+    let addresses = elem
+        .entries("address")
+        .filter_map(|entry| {
+            Some(PanoramaAddressObject {
+                name: entry.entry_name()?.to_string(),
+                ip_netmask: entry.child_text("ip-netmask")?.to_string(),
+                description: entry.child_text("description").map(ToString::to_string),
+            })
+        })
+        .collect();
+    let address_groups = elem
+        .entries("address-group")
+        .filter_map(|entry| {
+            Some(PanoramaAddressGroup {
+                name: entry.entry_name()?.to_string(),
+                members: entry.member_list("static"),
+                description: entry.child_text("description").map(ToString::to_string),
+            })
+        })
+        .collect();
     (addresses, address_groups)
 }
 
@@ -2085,41 +2074,34 @@ fn parse_xml_panorama_dg_node(
 }
 
 fn parse_xml_rulebase_rules(rulebase: Option<&XmlElem>) -> Vec<PanoramaSecurityRule> {
-    let Some(rb) = rulebase else {
+    let Some(rules_node) = rulebase
+        .and_then(|rb| rb.child("security"))
+        .and_then(|sec| sec.child("rules"))
+    else {
         return Vec::new();
     };
-    let Some(sec) = rb.child("security") else {
-        return Vec::new();
-    };
-    let Some(rules_node) = sec.child("rules") else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in rules_node.children_named("entry") {
-        let Some(name) = entry.entry_name() else {
-            continue;
-        };
-        let disabled = entry
-            .child_text("disabled")
-            .is_some_and(|v| v.eq_ignore_ascii_case("yes") || v == "true");
-        let log = entry
-            .child_text("log-end")
-            .or_else(|| entry.child_text("log-start"))
-            .is_some_and(|v| v.eq_ignore_ascii_case("yes") || v == "true");
-        out.push(PanoramaSecurityRule {
-            name: name.to_string(),
-            src_zones: entry.member_list("from"),
-            dst_zones: entry.member_list("to"),
-            src_addresses: entry.member_list("source"),
-            dst_addresses: entry.member_list("destination"),
-            services: entry.member_list("service"),
-            applications: entry.member_list("application"),
-            action: entry.child_text("action").unwrap_or("deny").to_string(),
-            disabled,
-            log,
-        });
-    }
-    out
+    let is_yes = |v: &str| v.eq_ignore_ascii_case("yes") || v == "true";
+    rules_node
+        .children_named("entry")
+        .filter_map(|entry| {
+            let name = entry.entry_name()?.to_string();
+            Some(PanoramaSecurityRule {
+                name,
+                src_zones: entry.member_list("from"),
+                dst_zones: entry.member_list("to"),
+                src_addresses: entry.member_list("source"),
+                dst_addresses: entry.member_list("destination"),
+                services: entry.member_list("service"),
+                applications: entry.member_list("application"),
+                action: entry.child_text("action").unwrap_or("deny").to_string(),
+                disabled: entry.child_text("disabled").is_some_and(is_yes),
+                log: entry
+                    .child_text("log-end")
+                    .or_else(|| entry.child_text("log-start"))
+                    .is_some_and(is_yes),
+            })
+        })
+        .collect()
 }
 
 fn extract_xml_ha_metadata(root: &XmlElem) -> (Option<String>, Option<String>) {
@@ -2165,19 +2147,11 @@ fn apply_xml_managed_devices(
     root: &XmlElem,
     devices: &mut BTreeMap<String, PanoramaManagedDevice>,
 ) {
-    let Some(mdevs) = root.child("managed-devices") else {
-        return;
-    };
-    for entry in mdevs.children_named("entry") {
+    for entry in root.entries("managed-devices") {
         let Some(dev_name) = entry.entry_name() else {
             continue;
         };
-        let dev = devices
-            .entry(dev_name.to_string())
-            .or_insert_with(|| PanoramaManagedDevice {
-                name: dev_name.to_string(),
-                ..PanoramaManagedDevice::default()
-            });
+        let dev = ensure_managed_device(devices, dev_name);
         if let Some(dg) = entry.child_text("device-group") {
             dev.device_group = dg.to_string();
         }
@@ -2260,19 +2234,11 @@ fn bind_xml_dg_devices(
     dg_name: &str,
     devices: &mut BTreeMap<String, PanoramaManagedDevice>,
 ) {
-    let Some(dg_devs) = dg_entry.child("devices") else {
-        return;
-    };
-    for dev_entry in dg_devs.children_named("entry") {
+    for dev_entry in dg_entry.entries("devices") {
         let Some(dev_name) = dev_entry.entry_name() else {
             continue;
         };
-        let dev = devices
-            .entry(dev_name.to_string())
-            .or_insert_with(|| PanoramaManagedDevice {
-                name: dev_name.to_string(),
-                ..PanoramaManagedDevice::default()
-            });
+        let dev = ensure_managed_device(devices, dev_name);
         let vsys_names = dev_entry.entry_names("vsys");
         if vsys_names.is_empty() {
             dev.device_group = dg_name.to_string();
