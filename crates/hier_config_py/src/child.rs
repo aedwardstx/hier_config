@@ -814,17 +814,7 @@ impl PyHConfigChild {
         slf: PyRef<'_, Self>,
         #[gen_stub(override_type(type_repr="object", imports=()))] other: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        slf.as_ref().ensure_live()?;
-        let py = slf.py();
-        if let Ok(other_child) = other.extract::<PyRef<'_, Self>>() {
-            let base = slf.as_ref();
-            let other_base = other_child.as_ref();
-            let my_tree = base.read_tree()?;
-            let other_tree = other_base.read_tree()?;
-            let eq = my_tree.node_equals(base.node_id, &other_tree, other_base.node_id);
-            return eq.into_py_any(py);
-        }
-        Ok(py.NotImplemented())
+        Self::eq_child(&slf, other, false)
     }
 
     #[gen_stub(override_return_type(type_repr="bool", imports=()))]
@@ -832,17 +822,7 @@ impl PyHConfigChild {
         slf: PyRef<'_, Self>,
         #[gen_stub(override_type(type_repr="object", imports=()))] other: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
-        slf.as_ref().ensure_live()?;
-        let py = slf.py();
-        if let Ok(other_child) = other.extract::<PyRef<'_, Self>>() {
-            let base = slf.as_ref();
-            let other_base = other_child.as_ref();
-            let my_tree = base.read_tree()?;
-            let other_tree = other_base.read_tree()?;
-            let eq = my_tree.node_equals(base.node_id, &other_tree, other_base.node_id);
-            return (!eq).into_py_any(py);
-        }
-        Ok(py.NotImplemented())
+        Self::eq_child(&slf, other, true)
     }
 
     #[gen_stub(override_return_type(type_repr="int", imports=()))]
@@ -940,6 +920,24 @@ impl PyHConfigChild {
 }
 
 impl PyHConfigChild {
+    fn eq_child(
+        slf: &PyRef<'_, Self>,
+        other: &Bound<'_, PyAny>,
+        negate: bool,
+    ) -> PyResult<Py<PyAny>> {
+        slf.as_ref().ensure_live()?;
+        let py = slf.py();
+        if let Ok(other_child) = other.extract::<PyRef<'_, Self>>() {
+            let base = slf.as_ref();
+            let other_base = other_child.as_ref();
+            let my_tree = base.read_tree()?;
+            let other_tree = other_base.read_tree()?;
+            let eq = my_tree.node_equals(base.node_id, &other_tree, other_base.node_id);
+            return (eq ^ negate).into_py_any(py);
+        }
+        Ok(py.NotImplemented())
+    }
+
     /// Compares two children by `order_weight`.
     ///
     /// Returns `NotImplemented` (not a `TypeError`) for a non-child operand, so

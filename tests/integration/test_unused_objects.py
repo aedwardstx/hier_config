@@ -1,3 +1,5 @@
+import pytest
+
 from hier_config import HConfig
 from hier_config.models import (
     MatchRule,
@@ -9,124 +11,100 @@ from hier_config.platforms.driver_base import HConfigDriverRules
 from hier_config.platforms.generic.driver import HConfigDriverGeneric
 from hier_config.utils import load_driver_rules
 
+_ACL_REF = ReferenceLocation(
+    match_rules=(MatchRule(startswith="interface "),),
+    reference_re=r"\bipv4 access-group {name}\b",
+)
 
-def _make_driver(
-    rules: list[UnusedObjectRule],
-) -> HConfigDriverGeneric:
-    """Create a generic driver with custom unused object rules."""
+
+def _acl_rule(name_re: str = r"^ipv4 access-list (?P<name>\S+)") -> UnusedObjectRule:
+    return UnusedObjectRule(
+        match_rules=(MatchRule(startswith="ipv4 access-list "),),
+        name_re=name_re,
+        reference_locations=(_ACL_REF,),
+    )
+
+
+def _make_driver(rules: list[UnusedObjectRule]) -> HConfigDriverGeneric:
     driver = HConfigDriverGeneric()
     driver.rules = HConfigDriverRules(unused_objects=rules)
     return driver
 
 
-def test_unused_acl_detected() -> None:
-    """An ACL defined but not referenced is yielded as unused."""
-    driver = _make_driver(
-        [
-            UnusedObjectRule(
-                match_rules=(MatchRule(startswith="ipv4 access-list "),),
-                name_re=r"^ipv4 access-list (?P<name>\S+)",
-                reference_locations=(
-                    ReferenceLocation(
-                        match_rules=(MatchRule(startswith="interface "),),
-                        reference_re=r"\bipv4 access-group {name}\b",
+@pytest.mark.parametrize(
+    ("rules", "lines", "expected"),
+    (
+        (
+            [_acl_rule()],
+            (
+                "ipv4 access-list USED_ACL",
+                " 10 permit tcp any any",
+                "ipv4 access-list UNUSED_ACL",
+                " 10 deny ipv4 any any",
+                "interface GigabitEthernet0/0/0/0",
+                " ipv4 access-group USED_ACL ingress",
+            ),
+            ["ipv4 access-list UNUSED_ACL"],
+        ),
+        (
+            [_acl_rule()],
+            (
+                "ipv4 access-list MY_ACL",
+                " 10 permit tcp any any",
+                "interface GigabitEthernet0/0/0/0",
+                " ipv4 access-group MY_ACL ingress",
+            ),
+            [],
+        ),
+        ([], ("hostname router1",), []),
+        (
+            [
+                UnusedObjectRule(
+                    match_rules=(MatchRule(startswith="route-policy "),),
+                    name_re=r"^route-policy (?P<name>\S+)",
+                    reference_locations=(
+                        ReferenceLocation(
+                            match_rules=(MatchRule(startswith="interface "),),
+                            reference_re=r"\broute-policy {name}\b",
+                        ),
+                        ReferenceLocation(
+                            match_rules=(MatchRule(startswith="router bgp"),),
+                            reference_re=r"\broute-policy {name}\b",
+                        ),
                     ),
                 ),
+            ],
+            (
+                "route-policy USED_IN_BGP",
+                " pass",
+                "route-policy UNUSED_POLICY",
+                " drop",
+                "router bgp 65000",
+                " neighbor 10.0.0.1",
+                "  route-policy USED_IN_BGP in",
             ),
-        ],
-    )
-    config = HConfig.from_lines(
-        driver,
-        (
-            "ipv4 access-list USED_ACL",
-            " 10 permit tcp any any",
-            "ipv4 access-list UNUSED_ACL",
-            " 10 deny ipv4 any any",
-            "interface GigabitEthernet0/0/0/0",
-            " ipv4 access-group USED_ACL ingress",
+            ["route-policy UNUSED_POLICY"],
         ),
-    )
-    unused = [child.text for child in config.unused_objects()]
-    assert unused == ["ipv4 access-list UNUSED_ACL"]
-
-
-def test_used_acl_not_detected() -> None:
-    """An ACL that is referenced should not be yielded."""
-    driver = _make_driver(
-        [
-            UnusedObjectRule(
-                match_rules=(MatchRule(startswith="ipv4 access-list "),),
-                name_re=r"^ipv4 access-list (?P<name>\S+)",
-                reference_locations=(
-                    ReferenceLocation(
-                        match_rules=(MatchRule(startswith="interface "),),
-                        reference_re=r"\bipv4 access-group {name}\b",
-                    ),
-                ),
-            ),
-        ],
-    )
-    config = HConfig.from_lines(
-        driver,
         (
-            "ipv4 access-list MY_ACL",
-            " 10 permit tcp any any",
-            "interface GigabitEthernet0/0/0/0",
-            " ipv4 access-group MY_ACL ingress",
+            [_acl_rule(r"^WILL_NOT_MATCH (?P<name>\S+)")],
+            ("ipv4 access-list MY_ACL", " 10 permit tcp any any"),
+            [],
         ),
+    ),
+)
+def test_unused_objects(
+    rules: list[UnusedObjectRule],
+    lines: tuple[str, ...],
+    expected: list[str],
+) -> None:
+    driver: HConfigDriverGeneric | Platform = (
+        _make_driver(rules) if rules else Platform.GENERIC
     )
-    unused = list(config.unused_objects())
-    assert not unused
-
-
-def test_no_unused_object_rules_yields_nothing() -> None:
-    """A driver with no unused_objects rules yields nothing."""
-    config = HConfig.from_lines(
-        Platform.GENERIC,
-        ("hostname router1",),
-    )
-    unused = list(config.unused_objects())
-    assert not unused
-
-
-def test_multiple_reference_locations() -> None:
-    """An object referenced via the second reference location is not unused."""
-    driver = _make_driver(
-        [
-            UnusedObjectRule(
-                match_rules=(MatchRule(startswith="route-policy "),),
-                name_re=r"^route-policy (?P<name>\S+)",
-                reference_locations=(
-                    ReferenceLocation(
-                        match_rules=(MatchRule(startswith="interface "),),
-                        reference_re=r"\broute-policy {name}\b",
-                    ),
-                    ReferenceLocation(
-                        match_rules=(MatchRule(startswith="router bgp"),),
-                        reference_re=r"\broute-policy {name}\b",
-                    ),
-                ),
-            ),
-        ],
-    )
-    config = HConfig.from_lines(
-        driver,
-        (
-            "route-policy USED_IN_BGP",
-            " pass",
-            "route-policy UNUSED_POLICY",
-            " drop",
-            "router bgp 65000",
-            " neighbor 10.0.0.1",
-            "  route-policy USED_IN_BGP in",
-        ),
-    )
-    unused = [child.text for child in config.unused_objects()]
-    assert unused == ["route-policy UNUSED_POLICY"]
+    config = HConfig.from_lines(driver, lines)
+    assert [child.text for child in config.unused_objects()] == expected
 
 
 def test_unused_objects_via_load_driver_rules() -> None:
-    """Test unused object detection loaded via load_driver_rules."""
     options: dict[str, object] = {
         "unused_objects": [
             {
@@ -156,30 +134,3 @@ def test_unused_objects_via_load_driver_rules() -> None:
     unused = [child.text for child in config.unused_objects()]
     assert "ipv4 access-list ORPHAN_ACL" in unused
     assert "ipv4 access-list APPLIED_ACL" not in unused
-
-
-def test_name_re_without_match_skips_definition() -> None:
-    """A name_re that doesn't match the definition text is safely skipped."""
-    driver = _make_driver(
-        [
-            UnusedObjectRule(
-                match_rules=(MatchRule(startswith="ipv4 access-list "),),
-                name_re=r"^WILL_NOT_MATCH (?P<name>\S+)",
-                reference_locations=(
-                    ReferenceLocation(
-                        match_rules=(MatchRule(startswith="interface "),),
-                        reference_re=r"\bipv4 access-group {name}\b",
-                    ),
-                ),
-            ),
-        ],
-    )
-    config = HConfig.from_lines(
-        driver,
-        (
-            "ipv4 access-list MY_ACL",
-            " 10 permit tcp any any",
-        ),
-    )
-    unused = list(config.unused_objects())
-    assert not unused
