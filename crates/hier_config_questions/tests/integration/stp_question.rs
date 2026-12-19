@@ -1,7 +1,7 @@
 //! Integration tests for [`StpTopologyQuestion`], [`assert_stp_root_bridge`],
 //! and [`assert_stp_port_state`].
 
-use hier_config_dataplane::{Dataplane, Flow, FlowDisposition, StartLocation, TcpFlags};
+use hier_config_dataplane::{Dataplane, Flow, FlowDisposition, StartLocation};
 use hier_config_ir::{
     DEFAULT_VRF, DeviceRole, NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVlan,
     StpConfig, StpMode, SwitchportMode,
@@ -58,16 +58,7 @@ fn build_ring_snapshot() -> NetworkSnapshot {
 }
 
 fn tcp_flow(src: &str, dst: &str) -> Flow {
-    Flow {
-        src_ip: src.parse().expect("src"),
-        dst_ip: dst.parse().expect("dst"),
-        ip_protocol: 6,
-        src_port: 12345,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::default(),
-    }
+    crate::common::tcp_flow_str(src, dst, 12345, 443)
 }
 
 #[test]

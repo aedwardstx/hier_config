@@ -5,8 +5,8 @@
 
 use hier_config_dataplane::{Dataplane, RouteProtocol};
 use hier_config_ir::{
-    DEFAULT_VRF, EigrpNetwork, EigrpProcess, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig,
-    NeutralInterface, RipProcess, SwitchportMode,
+    DEFAULT_VRF, EigrpNetwork, EigrpProcess, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
+    RipProcess,
 };
 use hier_config_questions::{
     AnswerValue, EdgeType, EdgesQuestion, EigrpEdgesQuestion, RoutesQuestion,
@@ -14,13 +14,7 @@ use hier_config_questions::{
 use hier_config_topology::{Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface};
 
 fn routed_iface(name: &str, cidr: &str) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Routed);
-    iface
-        .l3_mut()
-        .ipv4_addresses
-        .push(cidr.parse::<Ipv4Prefix>().expect("valid ipv4 prefix"));
-    iface
+    crate::common::routed_iface(name, cidr, None)
 }
 
 fn device_config(hostname: &str, mut model: NeutralConfig) -> NeutralDeviceConfig {

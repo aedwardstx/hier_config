@@ -7,13 +7,12 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, Tree};
-use hier_config_dataplane::{Dataplane, Flow, StartLocation, TcpFlags};
+use hier_config_core::Platform;
+use hier_config_dataplane::{Dataplane, StartLocation};
 use hier_config_ir::{
     AclAction, DeviceRole, EigrpInterfaceConfig, FhrpProtocol, FirstHopRedundancyGroup, IpPrefix,
     Ipv4Prefix, MlagDomain, NeutralConfig, NeutralDeviceConfig, NeutralInterface, SecurityZone,
-    StaticRoute, StaticRouteNextHop, StpConfig, SwitchportMode, ZonePolicyRule,
+    StaticRoute, StpConfig, SwitchportMode, ZonePolicyRule,
 };
 use hier_config_questions::{
     ControlPlaneSecurityKind, ControlPlaneSecurityQuestion, RecoverySloPolicy, ResiliencyIssueKind,
@@ -22,14 +21,7 @@ use hier_config_questions::{
 };
 use hier_config_topology::{HostEndpoint, Layer1Topology, NetworkSnapshot, NodeInterface};
 
-fn parse_device(platform: Platform, raw: &str) -> NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, raw).expect("parse config");
-    lower_tree(&tree).expect("lower config")
-}
-
-fn ipv4(a: u8, b: u8, c: u8, d: u8, len: u8) -> Ipv4Prefix {
-    Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), len).expect("valid ipv4 prefix")
-}
+use crate::common::{parse_device, static_route_v4_ad, tcp_syn_flow as tcp_flow, v4 as ipv4};
 
 fn make_dev(hostname: &str) -> NeutralDeviceConfig {
     let mut dev = NeutralDeviceConfig::from_model(NeutralConfig::new());
@@ -37,16 +29,10 @@ fn make_dev(hostname: &str) -> NeutralDeviceConfig {
     dev
 }
 
-fn tcp_flow(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src_ip),
-        dst_ip: IpAddr::V4(dst_ip),
-        ip_protocol: 6,
-        src_port,
-        dst_port,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::from_bits(0x02),
+fn tracked_route(prefix: Ipv4Prefix, nh: Ipv4Addr, ad: u8, track_id: u32) -> StaticRoute {
+    StaticRoute {
+        track_id: Some(track_id),
+        ..static_route_v4_ad(prefix, nh, Some(ad))
     }
 }
 
@@ -293,34 +279,10 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         .neutral
         .interfaces
         .insert("Ethernet2".to_string(), rl_fwb);
-    r_left.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 1, 1, 2)),
-        },
-        admin_distance: Some(10),
-        tag: None,
-        track_id: Some(1),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-    r_left.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 1, 2, 2)),
-        },
-        admin_distance: Some(20),
-        tag: None,
-        track_id: Some(2),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    r_left.neutral.routing.static_routes.extend([
+        tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 1, 1, 2), 10, 1),
+        tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 1, 2, 2), 20, 2),
+    ]);
 
     let allow_trust_to_untrust = Arc::new(
         ZonePolicyRule::new("allow-outbound", AclAction::Permit)
@@ -367,34 +329,10 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         .security_mut()
         .zone_policies
         .push(Arc::clone(&allow_trust_to_untrust));
-    fw_a.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 2, 1, 2)),
-        },
-        admin_distance: Some(10),
-        tag: None,
-        track_id: Some(1),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-    fw_a.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(192, 0, 2, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1)),
-        },
-        admin_distance: Some(10),
-        tag: None,
-        track_id: Some(1),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    fw_a.neutral.routing.static_routes.extend([
+        tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 2, 1, 2), 10, 1),
+        tracked_route(ipv4(192, 0, 2, 0, 24), Ipv4Addr::new(10, 1, 1, 1), 10, 1),
+    ]);
 
     let mut fw_b = make_dev("fw-b");
     fw_b.neutral.system.device_role = Some(DeviceRole::Firewall);
@@ -428,34 +366,10 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         .security_mut()
         .zone_policies
         .push(allow_trust_to_untrust);
-    fw_b.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 2, 2, 2)),
-        },
-        admin_distance: Some(10),
-        tag: None,
-        track_id: Some(1),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-    fw_b.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(192, 0, 2, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 1, 2, 1)),
-        },
-        admin_distance: Some(10),
-        tag: None,
-        track_id: Some(1),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    fw_b.neutral.routing.static_routes.extend([
+        tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 2, 2, 2), 10, 1),
+        tracked_route(ipv4(192, 0, 2, 0, 24), Ipv4Addr::new(10, 1, 2, 1), 10, 1),
+    ]);
 
     let mut r_right = make_dev("r-right");
     let mut rr_lan = NeutralInterface::new("Ethernet0");
@@ -488,34 +402,10 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         .neutral
         .interfaces
         .insert("Ethernet3".to_string(), rr_fwa_ret);
-    r_right.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(192, 0, 2, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 2, 3, 1)),
-        },
-        admin_distance: Some(10),
-        tag: None,
-        track_id: Some(1),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-    r_right.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(192, 0, 2, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 2, 2, 1)),
-        },
-        admin_distance: Some(20),
-        tag: None,
-        track_id: Some(2),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    r_right.neutral.routing.static_routes.extend([
+        tracked_route(ipv4(192, 0, 2, 0, 24), Ipv4Addr::new(10, 2, 3, 1), 10, 1),
+        tracked_route(ipv4(192, 0, 2, 0, 24), Ipv4Addr::new(10, 2, 2, 1), 20, 2),
+    ]);
 
     let host_a = HostEndpoint::new("host-a", "eth0")
         .with_ipv4(ipv4(192, 0, 2, 10, 24))
@@ -636,34 +526,10 @@ fn post_failover_capacity_violation_detects_10g_to_100m_backup_failover() {
     r1.neutral
         .interfaces
         .insert("Ethernet0".to_string(), r1_lan);
-    r1.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)),
-        },
-        admin_distance: Some(10),
-        tag: None,
-        track_id: Some(1),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-    r1.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)),
-        },
-        admin_distance: Some(20),
-        tag: None,
-        track_id: Some(2),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    r1.neutral.routing.static_routes.extend([
+        tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 0, 1, 2), 10, 1),
+        tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 0, 2, 2), 20, 2),
+    ]);
 
     let mut r2 = make_dev("r2");
     let mut r2_pri = NeutralInterface::new("TenGigabitEthernet0/1");

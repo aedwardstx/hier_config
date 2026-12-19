@@ -4,54 +4,21 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use hier_config_core::{Platform, Tree};
-use hier_config_dataplane::{Dataplane, Flow, FlowDisposition, StartLocation, TcpFlags};
-use hier_config_ir::{
-    AclAction, ConsumedNodes, DEFAULT_VRF, IpPrefix, IpProtocol, Ipv4Prefix, NatDirection, NatKind,
-    NatRule, NeutralConfig, NeutralDeviceConfig, NeutralInterface, PortRange, ResidualConfig,
-    SecurityZone, StaticRoute, StaticRouteNextHop, ZonePolicyRule,
+use crate::common::{
+    iface_v4_octets as iface_v4, nat_rule, row_str, static_route_v4_ad, tcp_syn_flow as tcp_syn, v4,
 };
-use hier_config_questions::{AnswerValue, EpistemicVerdict, PolicyHopAction, PolicyPathQuestion};
+use hier_config_core::{Platform, Tree};
+use hier_config_dataplane::{Dataplane, FlowDisposition, StartLocation};
+use hier_config_ir::{
+    AclAction, ConsumedNodes, IpPrefix, IpProtocol, Ipv4Prefix, NatDirection, NatKind, NatRule,
+    NeutralConfig, NeutralDeviceConfig, PortRange, ResidualConfig, SecurityZone, StaticRoute,
+    StaticRouteNextHop, ZonePolicyRule,
+};
+use hier_config_questions::{EpistemicVerdict, PolicyHopAction, PolicyPathQuestion};
 use hier_config_topology::{HostEndpoint, NetworkSnapshot};
 
-fn v4(a: u8, b: u8, c: u8, d: u8, len: u8) -> Ipv4Prefix {
-    Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), len).expect("valid IPv4 prefix")
-}
-
-fn tcp_syn(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: 6,
-        src_port,
-        dst_port,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
-    }
-}
-
-fn iface_v4(name: &str, a: u8, b: u8, c: u8, d: u8, len: u8) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l3_mut().ipv4_addresses.push(v4(a, b, c, d, len));
-    iface
-}
-
 fn static_route_v4(prefix: Ipv4Prefix, next_hop: Ipv4Addr) -> StaticRoute {
-    StaticRoute {
-        prefix: IpPrefix::V4(prefix),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(next_hop),
-        },
-        admin_distance: Some(1),
-        vrf: DEFAULT_VRF.to_string(),
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    }
+    static_route_v4_ad(prefix, next_hop, Some(1))
 }
 
 /// Multi-hop topology:
@@ -80,21 +47,17 @@ fn multihop_zone_firewall_and_nat_boundary_tracks_pre_and_post_nat_tuples() {
         Ipv4Addr::new(10, 10, 0, 2),
     ));
     fw_edge.security_mut().nat_rules.push(NatRule {
-        name: "dnat-vip-https".into(),
-        direction: NatDirection::Destination,
-        kind: NatKind::Static,
-        match_acl: None,
-        match_prefix: Some(IpPrefix::V4(v4(203, 0, 113, 44, 32))),
-        translated_prefix: Some(IpPrefix::V4(v4(198, 51, 100, 10, 32))),
         ip_protocol: Some(6),
         match_port: Some(443),
         translated_port: Some(8443),
-        pool_name: None,
         interface: Some("eth0".into()),
-        vrf: None,
-        overload: false,
-        match_route_map: None,
-        reversible: false,
+        ..nat_rule(
+            "dnat-vip-https",
+            NatDirection::Destination,
+            NatKind::Static,
+            Some("203.0.113.44/32"),
+            Some("198.51.100.10/32"),
+        )
     });
     fw_edge.security_mut().nat_rules.push(NatRule {
         name: "snat-dmz-egress".into(),
@@ -529,26 +492,12 @@ fn denied_and_blackholed_paths_render_answer_table_and_epistemic_verdict() {
     let fw_row = table
         .rows()
         .iter()
-        .find(|r| r.get("device").and_then(AnswerValue::as_str) == Some("fw1"))
+        .find(|r| row_str(r, "device") == Some("fw1"))
         .expect("fw1 row in AnswerTable");
-    assert_eq!(
-        fw_row.get("disposition").and_then(AnswerValue::as_str),
-        Some("denied_out")
-    );
-    assert_eq!(
-        fw_row.get("matched_policy").and_then(AnswerValue::as_str),
-        Some("deny-ssh")
-    );
-    assert_eq!(
-        fw_row.get("policy_action").and_then(AnswerValue::as_str),
-        Some("deny")
-    );
-    assert_eq!(
-        fw_row
-            .get("epistemic_verdict")
-            .and_then(AnswerValue::as_str),
-        Some("conditional")
-    );
+    assert_eq!(row_str(fw_row, "disposition"), Some("denied_out"));
+    assert_eq!(row_str(fw_row, "matched_policy"), Some("deny-ssh"));
+    assert_eq!(row_str(fw_row, "policy_action"), Some("deny"));
+    assert_eq!(row_str(fw_row, "epistemic_verdict"), Some("conditional"));
 
     // 2. Blackholed / NoRoute to unrouted destination.
     let blackhole_flow = tcp_syn(
