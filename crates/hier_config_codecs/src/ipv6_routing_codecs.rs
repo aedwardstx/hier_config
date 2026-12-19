@@ -88,8 +88,8 @@ fn set_v6_neighbor_route_map(
     refs: &mut Vec<StructureRef>,
 ) -> bool {
     match dir {
-        "in" => nbr.route_policy_in = Some(rm_name.to_string()),
-        "out" => nbr.route_policy_out = Some(rm_name.to_string()),
+        "in" => nbr.import_policy = Some(rm_name.to_string()),
+        "out" => nbr.export_policy = Some(rm_name.to_string()),
         _ => return false,
     }
     refs.push(StructureRef {
@@ -624,13 +624,13 @@ pub fn emit_ios_eos_bgp_ipv6_af(
         if nbr.next_hop_self {
             emit.line(af_id, &format!("neighbor {} next-hop-self", nbr.peer_ip))?;
         }
-        if let Some(rm) = &nbr.route_policy_in {
+        if let Some(rm) = &nbr.import_policy {
             emit.line(
                 af_id,
                 &format!("neighbor {} route-map {rm} in", nbr.peer_ip),
             )?;
         }
-        if let Some(rm) = &nbr.route_policy_out {
+        if let Some(rm) = &nbr.export_policy {
             emit.line(
                 af_id,
                 &format!("neighbor {} route-map {rm} out", nbr.peer_ip),
@@ -780,10 +780,10 @@ pub fn emit_nxos_bgp_neighbor_ipv6_af(
         use_ordered: false,
     };
     let af_id = emit.line(nbr_id, "address-family ipv6 unicast")?;
-    if let Some(rm) = &v6_nbr.route_policy_in {
+    if let Some(rm) = &v6_nbr.import_policy {
         emit.line(af_id, &format!("route-map {rm} in"))?;
     }
-    if let Some(rm) = &v6_nbr.route_policy_out {
+    if let Some(rm) = &v6_nbr.export_policy {
         emit.line(af_id, &format!("route-map {rm} out"))?;
     }
     if v6_nbr.next_hop_self {
@@ -955,11 +955,11 @@ pub fn activate_junos_bgp_ipv6_neighbor(
         .ipv6_unicast
         .get_or_insert_with(BgpIpv6UnicastConfig::default);
     let entry = v6_cfg.ensure_neighbor_mut(v6_peer);
-    if entry.route_policy_in.is_none() {
-        entry.route_policy_in = import_policy;
+    if entry.import_policy.is_none() {
+        entry.import_policy = import_policy;
     }
-    if entry.route_policy_out.is_none() {
-        entry.route_policy_out = export_policy;
+    if entry.export_policy.is_none() {
+        entry.export_policy = export_policy;
     }
     entry.next_hop_self |= next_hop_self;
 }

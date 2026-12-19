@@ -1332,6 +1332,7 @@ fn parse_frr_bgp_neighbor(bgp_idx: usize, rest: &[&str], model: &mut NeutralConf
                     remote_as: None,
                     remote_as_external: false,
                     extended_nexthop: true,
+                    enabled: None,
                 });
             if let Some(pg_name) = pg_opt {
                 entry.peer_group = Some(pg_name.to_string());
@@ -1413,7 +1414,7 @@ macro_rules! apply_frr_common_bgp_peer_attrs {
             ["next-hop-self", ..] => $target.next_hop_self = true,
             ["route-reflector-client", ..] => $target.route_reflector_client = true,
             ["send-community", ..] => $target.send_community = true,
-            ["shutdown", ..] => $target.enabled = false,
+            ["shutdown", ..] => $target.enabled = Some(false),
             ["default-originate", "route-map", rm, ..] => {
                 $target.default_originate = true;
                 $target.default_originate_route_map = Some((*rm).to_string());

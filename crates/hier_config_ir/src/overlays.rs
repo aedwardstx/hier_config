@@ -13,7 +13,11 @@ use std::collections::BTreeMap;
 #[serde(deny_unknown_fields)]
 pub struct OverlayTeConfig {
     /// VXLAN L2/L3 VNI mappings keyed by VNI ID.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_btree_map"
+    )]
     pub vxlan_vnis: BTreeMap<u32, VxlanVniConfig>,
     /// Locally originated EVPN Type-2 (MAC/IP) advertisements.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -28,7 +32,11 @@ pub struct OverlayTeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdwan_overlay: Option<SdWanOverlayConfig>,
     /// Configured Policy-Based Routing (PBR) policies keyed by name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_btree_map"
+    )]
     pub pbr_policies: BTreeMap<String, PbrPolicy>,
 }
 

@@ -33,10 +33,12 @@ use children::{PyHConfigChildren, PyHConfigChildrenIter};
 use errors::{DuplicateChildError, HierConfigError, InvalidConfigError, UnmodeledResidualError};
 use lazy_snapshot::PyLazySnapshot;
 use neutral::{
-    PyBgpProcessView, PyDeviceConfig, PyInterfaceView, PyInterfacesView, PyManagementView,
-    PyNeutralConfig, PyOspfProcessView, PyOverlaysView, PyPolicyView, PyRoutingView,
-    PySecurityView, PySemanticDiff, PySemanticDiffEntry, PyServicesView, PySwitchingView,
-    PySystemView, PyVrfView, PyVrfsView,
+    PyAclView, PyAclsView, PyBgpProcessView, PyDeviceConfig, PyInterfaceView, PyInterfacesView,
+    PyManagementView, PyNeutralConfig, PyOspfProcessView, PyOverlaysView, PyPolicyView,
+    PyPrefixListView, PyPrefixListsView, PyQosPolicyMapView, PyQosPolicyMapsView,
+    PyRoutePoliciesView, PyRoutePolicyView, PyRoutingView, PySecurityView, PySemanticDiff,
+    PySemanticDiffEntry, PyServicesView, PySwitchingView, PySystemView, PyVlanView, PyVlansView,
+    PyVrfView, PyVrfsView,
 };
 use questions::{
     PyAnswerTable, PyAssertionResult, PyAuditFinding, PyAuditReport, PyFlow, PyNetworkAuditSuite,
@@ -242,6 +244,16 @@ fn _hier_config_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyOverlaysView>()?;
     m.add_class::<PyServicesView>()?;
     m.add_class::<PyManagementView>()?;
+    m.add_class::<PyVlanView>()?;
+    m.add_class::<PyVlansView>()?;
+    m.add_class::<PyAclView>()?;
+    m.add_class::<PyAclsView>()?;
+    m.add_class::<PyRoutePolicyView>()?;
+    m.add_class::<PyRoutePoliciesView>()?;
+    m.add_class::<PyPrefixListView>()?;
+    m.add_class::<PyPrefixListsView>()?;
+    m.add_class::<PyQosPolicyMapView>()?;
+    m.add_class::<PyQosPolicyMapsView>()?;
     m.add_class::<PySemanticDiff>()?;
     m.add_class::<PySemanticDiffEntry>()?;
     m.add_class::<PyLazySnapshot>()?;

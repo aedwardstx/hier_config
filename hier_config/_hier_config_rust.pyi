@@ -16,6 +16,8 @@ import hier_config.platforms.models
 import hier_config.tree_algorithms
 
 __all__ = [
+    "AclView",
+    "AclsView",
     "AnswerTable",
     "AssertionResult",
     "AuditFinding",
@@ -44,6 +46,12 @@ __all__ = [
     "OspfProcessView",
     "OverlaysView",
     "PolicyView",
+    "PrefixListView",
+    "PrefixListsView",
+    "QosPolicyMapView",
+    "QosPolicyMapsView",
+    "RoutePoliciesView",
+    "RoutePolicyView",
     "RoutingView",
     "SecurityView",
     "SemanticDiff",
@@ -53,6 +61,8 @@ __all__ = [
     "SystemView",
     "Trace",
     "UnmodeledResidualError",
+    "VlanView",
+    "VlansView",
     "VrfView",
     "VrfsView",
     "WorkflowRemediation",
@@ -74,6 +84,35 @@ __all__ = [
 ]
 
 __version__: builtins.str
+
+@typing.final
+class AclView:
+    r"""
+    Frozen O(1) view over a single IPv4 or IPv6 access list (`IpAccessList` / `Ipv6AccessList`).
+    """
+    @property
+    def name(self) -> str: ...
+    @property
+    def line_count(self) -> int: ...
+    def __len__(self) -> int: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class AclsView:
+    r"""
+    Frozen O(1) mapping view over `SecurityConfig.ipv4_acls` / `ipv6_acls`.
+    """
+    def __len__(self) -> int: ...
+    def __contains__(self, name: builtins.str, /) -> bool: ...
+    def __getitem__(self, name: builtins.str, /) -> AclView: ...
+    def get(self, name: builtins.str, default: object = None) -> AclView | object: ...
+    def keys(self) -> list[str]: ...
+    def values(self) -> list[AclView]: ...
+    def items(self) -> list[tuple[str, AclView]]: ...
+    def __iter__(self) -> object: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
 
 @typing.final
 class AnswerTable:
@@ -433,6 +472,56 @@ class DeviceConfig:
         Pure Ring 1 vendor-neutral intent (`NeutralConfig`) without residuals or vendor extensions.
         """
     @property
+    def system(self) -> SystemView:
+        r"""
+        Frozen lazy view over `neutral.system` (`SystemView`).
+        """
+    @property
+    def vrfs(self) -> VrfsView:
+        r"""
+        Frozen lazy view over `neutral.vrfs` (`VrfsView`).
+        """
+    @property
+    def interfaces(self) -> InterfacesView:
+        r"""
+        Frozen lazy view over `neutral.interfaces` (`InterfacesView`).
+        """
+    @property
+    def routing(self) -> RoutingView:
+        r"""
+        Frozen lazy view over `neutral.routing` (`RoutingView`).
+        """
+    @property
+    def policy(self) -> PolicyView:
+        r"""
+        Frozen lazy view over `neutral.policy` (`PolicyView`).
+        """
+    @property
+    def switching(self) -> SwitchingView | None:
+        r"""
+        Optional frozen lazy view over `neutral.switching` (`SwitchingView | None`).
+        """
+    @property
+    def security(self) -> SecurityView | None:
+        r"""
+        Optional frozen lazy view over `neutral.security` (`SecurityView | None`).
+        """
+    @property
+    def overlays(self) -> OverlaysView | None:
+        r"""
+        Optional frozen lazy view over `neutral.overlays` (`OverlaysView | None`).
+        """
+    @property
+    def services(self) -> ServicesView | None:
+        r"""
+        Optional frozen lazy view over `neutral.services` (`ServicesView | None`).
+        """
+    @property
+    def management(self) -> ManagementView | None:
+        r"""
+        Optional frozen lazy view over `neutral.management` (`ManagementView | None`).
+        """
+    @property
     def vendor_ext(self) -> dict[str, object] | None:
         r"""
         Typed Ring 2 vendor extensions serialized as a `dict`, or `None` when absent.
@@ -499,6 +588,25 @@ class DeviceConfig:
         r"""
         Returns a new `DeviceConfig` with Ring 1 `neutral` replaced while preserving
         Ring 2 `vendor_ext` and Ring 3 `residual_config` for lossless `Load -> Modify -> Render`.
+        """
+    def with_patch(
+        self,
+        patch: dict[str, object],
+        *,
+        list_policy: str = "append_unique",
+        remove_interfaces: list[str] | None = None,
+        remove_vrfs: list[str] | None = None,
+        remove_vlans: list[int] | None = None,
+        remove_bgp_neighbors: list[tuple[str, str]] | None = None,
+        bool_overrides: dict[str, bool] | None = None,
+    ) -> DeviceConfig:
+        r"""
+        Deep-merges a strict Python `dict` patch onto this `DeviceConfig`'s Ring 1 `neutral`
+        while preserving Ring 2 `vendor_ext` and Ring 3 `residual_config`.
+        """
+    def validate(self) -> list[dict[str, str]]:
+        r"""
+        Runs cross-field semantic validation across all 10 Ring 1 domains of `self.neutral`.
         """
     def to_hconfig(
         self, platform: hier_config.models.Platform | str, *, strict: bool = True
@@ -2408,15 +2516,33 @@ class NeutralConfig:
         Returns all platform identifiers registered in the global `CodecRegistry`.
         """
     def merge(
-        self, overlay: NeutralConfig, *, list_policy: str = "append_unique"
+        self,
+        overlay: NeutralConfig,
+        *,
+        list_policy: str = "append_unique",
+        remove_interfaces: list[str] | None = None,
+        remove_vrfs: list[str] | None = None,
+        remove_vlans: list[int] | None = None,
+        remove_bgp_neighbors: list[tuple[str, str]] | None = None,
+        bool_overrides: dict[str, bool] | None = None,
     ) -> NeutralConfig:
         r"""
         Deep-merges `overlay` onto this `NeutralConfig` (`fabric -> pod -> rack -> leaf`).
 
-        `list_policy` may be `"append_unique"` (default) or `"replace"`.
+        Supports list merge policy (`"append_unique"` or `"replace"`), explicit tombstones
+        (`remove_interfaces`, `remove_vrfs`, `remove_vlans`, `remove_bgp_neighbors`), and
+        `bool_overrides` (e.g. `{"routing.bgp_processes[default:65001].multipath_relax": False}`).
         """
     def with_patch(
-        self, patch: dict[str, object], *, list_policy: str = "append_unique"
+        self,
+        patch: dict[str, object],
+        *,
+        list_policy: str = "append_unique",
+        remove_interfaces: list[str] | None = None,
+        remove_vrfs: list[str] | None = None,
+        remove_vlans: list[int] | None = None,
+        remove_bgp_neighbors: list[tuple[str, str]] | None = None,
+        bool_overrides: dict[str, bool] | None = None,
     ) -> NeutralConfig:
         r"""
         Deep-merges a strict Python `dict` patch onto this `NeutralConfig`, returning a new copy.
@@ -2686,10 +2812,107 @@ class PolicyView:
     def route_policy_names(self) -> list[str]: ...
     @property
     def route_condition_names(self) -> list[str]: ...
+    @property
+    def route_policies(self) -> RoutePoliciesView: ...
+    @property
+    def prefix_lists(self) -> PrefixListsView: ...
     def to_dict(self) -> dict[str, object]: ...
     def __getitem__(self, key: builtins.str, /) -> object: ...
     def get(self, key: builtins.str, default: object = None) -> object: ...
     def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class PrefixListView:
+    r"""
+    Frozen O(1) view over a single `PrefixList`.
+    """
+    @property
+    def name(self) -> str: ...
+    @property
+    def entry_count(self) -> int: ...
+    def __len__(self) -> int: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class PrefixListsView:
+    r"""
+    Frozen O(1) mapping view over `PolicyCatalog.prefix_lists`.
+    """
+    def __len__(self) -> int: ...
+    def __contains__(self, name: builtins.str, /) -> bool: ...
+    def __getitem__(self, name: builtins.str, /) -> PrefixListView: ...
+    def get(
+        self, name: builtins.str, default: object = None
+    ) -> PrefixListView | object: ...
+    def keys(self) -> list[str]: ...
+    def values(self) -> list[PrefixListView]: ...
+    def items(self) -> list[tuple[str, PrefixListView]]: ...
+    def __iter__(self) -> object: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class QosPolicyMapView:
+    r"""
+    Frozen O(1) view over a single `QosPolicyMap`.
+    """
+    @property
+    def name(self) -> str: ...
+    @property
+    def class_names(self) -> list[str]: ...
+    def __len__(self) -> int: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class QosPolicyMapsView:
+    r"""
+    Frozen O(1) mapping view over `ServiceConfig.qos_policy_maps`.
+    """
+    def __len__(self) -> int: ...
+    def __contains__(self, name: builtins.str, /) -> bool: ...
+    def __getitem__(self, name: builtins.str, /) -> QosPolicyMapView: ...
+    def get(
+        self, name: builtins.str, default: object = None
+    ) -> QosPolicyMapView | object: ...
+    def keys(self) -> list[str]: ...
+    def values(self) -> list[QosPolicyMapView]: ...
+    def items(self) -> list[tuple[str, QosPolicyMapView]]: ...
+    def __iter__(self) -> object: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class RoutePoliciesView:
+    r"""
+    Frozen O(1) mapping view over `PolicyCatalog.route_policies`.
+    """
+    def __len__(self) -> int: ...
+    def __contains__(self, name: builtins.str, /) -> bool: ...
+    def __getitem__(self, name: builtins.str, /) -> RoutePolicyView: ...
+    def get(
+        self, name: builtins.str, default: object = None
+    ) -> RoutePolicyView | object: ...
+    def keys(self) -> list[str]: ...
+    def values(self) -> list[RoutePolicyView]: ...
+    def items(self) -> list[tuple[str, RoutePolicyView]]: ...
+    def __iter__(self) -> object: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class RoutePolicyView:
+    r"""
+    Frozen O(1) view over a single `RoutePolicy`.
+    """
+    @property
+    def name(self) -> str: ...
+    @property
+    def statement_count(self) -> int: ...
+    def __len__(self) -> int: ...
+    def to_dict(self) -> dict[str, object]: ...
     def __eq__(self, other: object, /) -> bool: ...
 
 @typing.final
@@ -2727,6 +2950,10 @@ class SecurityView:
     def nat_rule_count(self) -> int: ...
     @property
     def zone_policy_count(self) -> int: ...
+    @property
+    def ipv4_acls(self) -> AclsView: ...
+    @property
+    def ipv6_acls(self) -> AclsView: ...
     def to_dict(self) -> dict[str, object]: ...
     def __getitem__(self, key: builtins.str, /) -> object: ...
     def get(self, key: builtins.str, default: object = None) -> object: ...
@@ -2806,6 +3033,10 @@ class ServicesView:
     @property
     def qos_class_map_names(self) -> list[str]: ...
     @property
+    def qos_policy_map_names(self) -> list[str]: ...
+    @property
+    def qos_policy_maps(self) -> QosPolicyMapsView: ...
+    @property
     def nac_global_enabled(self) -> bool: ...
     @property
     def nac_user_role_names(self) -> list[str]: ...
@@ -2828,6 +3059,8 @@ class SwitchingView:
     def has_mlag(self) -> bool: ...
     @property
     def transparent_bridge_count(self) -> int: ...
+    @property
+    def vlans(self) -> VlansView: ...
     def to_dict(self) -> dict[str, object]: ...
     def __getitem__(self, key: builtins.str, /) -> object: ...
     def get(self, key: builtins.str, default: object = None) -> object: ...
@@ -2888,6 +3121,38 @@ class Trace:
         r"""
         Serializes this trace (including detailed hop steps) to JSON.
         """
+
+@typing.final
+class VlanView:
+    r"""
+    Frozen O(1) view over a single `NeutralVlan`.
+    """
+    @property
+    def id(self) -> int: ...
+    @property
+    def name(self) -> str | None: ...
+    @property
+    def active(self) -> bool | None: ...
+    @property
+    def is_active(self) -> bool: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class VlansView:
+    r"""
+    Frozen O(1) mapping view over `SwitchingConfig.vlans`.
+    """
+    def __len__(self) -> int: ...
+    def __contains__(self, key: int | str, /) -> bool: ...
+    def __getitem__(self, key: int | str, /) -> VlanView: ...
+    def get(self, key: int | str, default: object = None) -> VlanView | object: ...
+    def keys(self) -> list[int]: ...
+    def values(self) -> list[VlanView]: ...
+    def items(self) -> list[tuple[int, VlanView]]: ...
+    def __iter__(self) -> object: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
 
 @typing.final
 class VrfView:

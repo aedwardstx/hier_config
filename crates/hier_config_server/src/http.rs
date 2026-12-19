@@ -408,6 +408,16 @@ async fn diagnostics_capture_middleware(
     response
 }
 
+async fn run_blocking<T, F>(f: F) -> Result<T, ServerError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ServerError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|err| ServerError::Internal(format!("blocking task failed: {err}")))?
+}
+
 fn to_json_val<T: Serialize>(val: &T) -> Result<Json<serde_json::Value>, ServerError> {
     serde_json::to_value(val)
         .map(Json)
@@ -437,7 +447,9 @@ async fn load_dataset(
     Extension(principal): Extension<Principal>,
     Json(req): Json<LoadDatasetRequest>,
 ) -> Result<Json<SnapshotSummary>, ServerError> {
-    match app_svc(&state).load_dataset(&principal, &req.id) {
+    let svc = app_svc(&state);
+    let dataset_id = req.id.clone();
+    match run_blocking(move || svc.load_dataset(&principal, &req.id)).await {
         Ok(summary) => {
             if summary.devices.is_empty() {
                 state.diagnostics.record(
@@ -446,7 +458,7 @@ async fn load_dataset(
                     Some("/api/v1/datasets/load"),
                     Some(&summary.id),
                     &format!("Dataset '{}' loaded with 0 devices", summary.id),
-                    &serde_json::json!({ "dataset_id": req.id }),
+                    &serde_json::json!({ "dataset_id": dataset_id }),
                 );
             }
             Ok(Json(summary))
@@ -456,9 +468,9 @@ async fn load_dataset(
                 DiagnosticLevel::Warn,
                 DiagnosticCategory::ParseWarning,
                 Some("/api/v1/datasets/load"),
-                Some(&req.id),
-                &format!("Failed to load dataset '{}': {err}", req.id),
-                &serde_json::json!({ "dataset_id": req.id, "code": err.code() }),
+                Some(&dataset_id),
+                &format!("Failed to load dataset '{dataset_id}': {err}"),
+                &serde_json::json!({ "dataset_id": dataset_id, "code": err.code() }),
             );
             Err(err)
         }
@@ -476,7 +488,9 @@ async fn load_directory(
     Extension(principal): Extension<Principal>,
     Json(req): Json<LoadDirectoryRequest>,
 ) -> Result<Json<SnapshotSummary>, ServerError> {
-    match app_svc(&state).load_directory(&principal, &req.path, req.id, req.name) {
+    let svc = app_svc(&state);
+    let req_path = req.path.clone();
+    match run_blocking(move || svc.load_directory(&principal, &req.path, req.id, req.name)).await {
         Ok(summary) => {
             if summary.devices.is_empty() {
                 state.diagnostics.record(
@@ -484,8 +498,8 @@ async fn load_directory(
                     DiagnosticCategory::ParseWarning,
                     Some("/api/v1/datasets/load-directory"),
                     Some(&summary.id),
-                    &format!("Directory '{}' loaded with 0 devices", req.path),
-                    &serde_json::json!({ "path": req.path }),
+                    &format!("Directory '{req_path}' loaded with 0 devices"),
+                    &serde_json::json!({ "path": req_path }),
                 );
             }
             Ok(Json(summary))
@@ -496,8 +510,8 @@ async fn load_directory(
                 DiagnosticCategory::ParseWarning,
                 Some("/api/v1/datasets/load-directory"),
                 None,
-                &format!("Failed to load directory '{}': {err}", req.path),
-                &serde_json::json!({ "path": req.path, "code": err.code() }),
+                &format!("Failed to load directory '{req_path}': {err}"),
+                &serde_json::json!({ "path": req_path, "code": err.code() }),
             );
             Err(err)
         }
@@ -610,7 +624,10 @@ async fn get_device_model(
     Extension(principal): Extension<Principal>,
     Path((id, node)): Path<(String, String)>,
 ) -> Result<Json<DeviceModelResponse>, ServerError> {
-    let model = app_svc(&state).get_device_model(&principal, &id, &node)?;
+    let svc = app_svc(&state);
+    let diag_id = id.clone();
+    let diag_node = node.clone();
+    let model = run_blocking(move || svc.get_device_model(&principal, &id, &node)).await?;
     if !model.residual_lines.is_empty() || model.epistemic_verdict != "proven" {
         let sample_lines: Vec<&str> = model
             .residual_lines
@@ -621,15 +638,15 @@ async fn get_device_model(
         state.diagnostics.record(
             DiagnosticLevel::Warn,
             DiagnosticCategory::ResidualHotspot,
-            Some(&format!("/api/v1/snapshots/{id}/devices/{node}")),
-            Some(&id),
+            Some(&format!("/api/v1/snapshots/{diag_id}/devices/{diag_node}")),
+            Some(&diag_id),
             &format!(
-                "Device '{node}' has {} residual line(s) (epistemic verdict: {})",
+                "Device '{diag_node}' has {} residual line(s) (epistemic verdict: {})",
                 model.residual_lines.len(),
                 model.epistemic_verdict
             ),
             &serde_json::json!({
-                "device": node,
+                "device": diag_node,
                 "residual_line_count": model.residual_lines.len(),
                 "epistemic_verdict": model.epistemic_verdict,
                 "sample_residual_lines": sample_lines,
@@ -655,21 +672,24 @@ async fn translate_device(
     Path((id, node)): Path<(String, String)>,
     Json(req): Json<TranslateDeviceRequest>,
 ) -> Result<Json<TranslateDeviceResponse>, ServerError> {
-    match app_svc(&state).translate_device(&principal, &id, &node, &req) {
+    let svc = app_svc(&state);
+    let diag_id = id.clone();
+    let diag_node = node.clone();
+    let target_platform = req.target_platform.clone();
+    match run_blocking(move || svc.translate_device(&principal, &id, &node, &req)).await {
         Ok(resp) => Ok(Json(resp)),
         Err(err) => {
             state.diagnostics.record(
                 DiagnosticLevel::Warn,
                 DiagnosticCategory::ParseWarning,
-                Some(&format!("/api/v1/snapshots/{id}/devices/{node}/translate")),
-                Some(&id),
-                &format!(
-                    "Translation failed for '{node}' -> '{}': {err}",
-                    req.target_platform
-                ),
+                Some(&format!(
+                    "/api/v1/snapshots/{diag_id}/devices/{diag_node}/translate"
+                )),
+                Some(&diag_id),
+                &format!("Translation failed for '{diag_node}' -> '{target_platform}': {err}"),
                 &serde_json::json!({
-                    "device": node,
-                    "target_platform": req.target_platform,
+                    "device": diag_node,
+                    "target_platform": target_platform,
                     "code": err.code(),
                 }),
             );
@@ -691,18 +711,22 @@ async fn run_question(
     Path(id): Path<String>,
     Json(req): Json<QuestionRequest>,
 ) -> Result<Json<QuestionResponse>, ServerError> {
-    match app_svc(&state).run_question(&principal, &id, &req) {
+    let svc = app_svc(&state);
+    let diag_id = id.clone();
+    let q_name = req.question.clone();
+    let q_nodes = req.nodes.clone();
+    match run_blocking(move || svc.run_question(&principal, &id, &req)).await {
         Ok(resp) => Ok(Json(resp)),
         Err(err) => {
             state.diagnostics.record(
                 DiagnosticLevel::Error,
                 DiagnosticCategory::QuestionError,
-                Some(&format!("/api/v1/snapshots/{id}/questions")),
-                Some(&id),
-                &format!("Question '{}' failed: {err}", req.question),
+                Some(&format!("/api/v1/snapshots/{diag_id}/questions")),
+                Some(&diag_id),
+                &format!("Question '{q_name}' failed: {err}"),
                 &serde_json::json!({
-                    "question": req.question,
-                    "nodes": req.nodes,
+                    "question": q_name,
+                    "nodes": q_nodes,
                     "code": err.code(),
                 }),
             );
@@ -724,7 +748,9 @@ async fn trace_flow(
     Path(id): Path<String>,
     Json(req): Json<TraceRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    to_json_val(&app_svc(&state).trace_flow(&principal, &id, &req)?)
+    let svc = app_svc(&state);
+    let report = run_blocking(move || svc.trace_flow(&principal, &id, &req)).await?;
+    to_json_val(&report)
 }
 
 #[utoipa::path(
@@ -740,7 +766,9 @@ async fn policy_path(
     Path(id): Path<String>,
     Json(req): Json<TraceRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    to_json_val(&app_svc(&state).policy_path(&principal, &id, &req)?)
+    let svc = app_svc(&state);
+    let report = run_blocking(move || svc.policy_path(&principal, &id, &req)).await?;
+    to_json_val(&report)
 }
 
 #[utoipa::path(
@@ -757,8 +785,8 @@ async fn run_audit_suite(
     headers: HeaderMap,
     body: String,
 ) -> Result<Response, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    let resp = svc.run_audit_suite(&principal, &id, &body)?;
+    let svc = app_svc(&state);
+    let resp = run_blocking(move || svc.run_audit_suite(&principal, &id, &body)).await?;
     let wants_sarif = query.format.as_deref() == Some("sarif")
         || headers
             .get(header::ACCEPT)
@@ -786,7 +814,8 @@ async fn get_assertions(
     Path(id): Path<String>,
     Query(page): Query<PaginationQuery>,
 ) -> Result<Json<AssertionsResponse>, ServerError> {
-    let mut resp = app_svc(&state).evaluate_assertions(&principal, &id, None)?;
+    let svc = app_svc(&state);
+    let mut resp = run_blocking(move || svc.evaluate_assertions(&principal, &id, None)).await?;
     resp.assertions = page.apply(resp.assertions, |item, n| {
         item.name.to_ascii_lowercase().contains(n)
             || item.category.to_ascii_lowercase().contains(n)
@@ -808,15 +837,24 @@ async fn run_assertions(
     Path(id): Path<String>,
     body: String,
 ) -> Result<Json<AssertionsResponse>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
+    let svc = app_svc(&state);
     let trimmed = body.trim();
-    let custom_suite = if trimmed.is_empty() || trimmed == "{}" {
-        None
+    let (custom_suite, scope_nodes) = if trimmed.is_empty() || trimmed == "{}" {
+        (None, Vec::new())
     } else {
         let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
             ServerError::BadRequest(format!("invalid assertions request JSON: {err}"))
         })?;
-        if let Some(inner) = val.get("suite") {
+        let nodes: Vec<String> = val
+            .get("nodes")
+            .and_then(serde_json::Value::as_array)
+            .map_or_default(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            });
+        let suite = if let Some(inner) = val.get("suite") {
             if inner.is_null() {
                 None
             } else {
@@ -826,13 +864,15 @@ async fn run_assertions(
             Some(val)
         } else {
             None
-        }
+        };
+        (suite, nodes)
     };
-    Ok(Json(svc.evaluate_assertions(
-        &principal,
-        &id,
-        custom_suite.as_ref(),
-    )?))
+    Ok(Json(
+        run_blocking(move || {
+            svc.evaluate_assertions_scoped(&principal, &id, custom_suite.as_ref(), &scope_nodes)
+        })
+        .await?,
+    ))
 }
 
 #[utoipa::path(
@@ -847,7 +887,11 @@ async fn get_relationships(
     Path(id): Path<String>,
     Query(page): Query<PaginationQuery>,
 ) -> Result<Json<RelationshipsResponse>, ServerError> {
-    let mut resp = app_svc(&state).get_relationships(&principal, &id)?;
+    let svc = app_svc(&state);
+    let scope_q = page.q.clone();
+    let mut resp =
+        run_blocking(move || svc.get_relationships_scoped(&principal, &id, scope_q.as_deref()))
+            .await?;
     resp.relationships = page.apply(resp.relationships, |rel, n| {
         rel.source.to_ascii_lowercase().contains(n)
             || rel.target.to_ascii_lowercase().contains(n)
@@ -885,8 +929,8 @@ async fn get_graph(
         coi_hops: query.coi_hops.unwrap_or(2),
         max_elements: 300,
     };
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    let graph = svc.get_graph(&principal, &id, &opts)?;
+    let svc = app_svc(&state);
+    let graph = run_blocking(move || svc.get_graph(&principal, &id, &opts)).await?;
     let etag = format!(
         "\"rev-{}-{}-{}\"",
         state.registry.revision(),
@@ -929,7 +973,10 @@ async fn fleet_health(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<FleetHealthResponse>, ServerError> {
-    Ok(Json(app_svc(&state).fleet_health(&principal, &id)?))
+    let svc = app_svc(&state);
+    Ok(Json(
+        run_blocking(move || svc.fleet_health(&principal, &id)).await?,
+    ))
 }
 
 #[utoipa::path(
@@ -945,10 +992,9 @@ async fn create_stage(
     Path(id): Path<String>,
     Json(req): Json<CreateStageRequest>,
 ) -> Result<(StatusCode, Json<StageCreatedResponse>), ServerError> {
-    Ok((
-        StatusCode::CREATED,
-        Json(app_svc(&state).create_stage(&principal, &id, &req)?),
-    ))
+    let svc = app_svc(&state);
+    let created = run_blocking(move || svc.create_stage(&principal, &id, &req)).await?;
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 #[utoipa::path(
@@ -965,8 +1011,9 @@ async fn stage_diff(
     Extension(principal): Extension<Principal>,
     Path((id, stage_id)): Path<(String, String)>,
 ) -> Result<Json<StageDiffResponse>, ServerError> {
+    let svc = app_svc(&state);
     Ok(Json(
-        app_svc(&state).stage_diff_reachability(&principal, &id, &stage_id)?,
+        run_blocking(move || svc.stage_diff_reachability(&principal, &id, &stage_id)).await?,
     ))
 }
 
@@ -984,8 +1031,9 @@ async fn stage_remediation(
     Extension(principal): Extension<Principal>,
     Path((id, stage_id)): Path<(String, String)>,
 ) -> Result<Json<StageRemediationResponse>, ServerError> {
+    let svc = app_svc(&state);
     Ok(Json(
-        app_svc(&state).stage_remediation(&principal, &id, &stage_id)?,
+        run_blocking(move || svc.stage_remediation(&principal, &id, &stage_id)).await?,
     ))
 }
 

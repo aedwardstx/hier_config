@@ -1721,7 +1721,7 @@ fn lower_bgp_neighbor_leaf(
         "allowas-in" => return parse_into(&mut nbr.allowas_in, val),
         "remove-private-as" if val == "enable" => nbr.remove_private_as = true,
         "weight" => return parse_into(&mut nbr.weight, val),
-        "shutdown" => return set_bool(&mut nbr.enabled, parse_enable_disable(val).map(|s| !s)),
+        "shutdown" => return set_some(&mut nbr.enabled, parse_enable_disable(val).map(|s| !s)),
         "activate" => return set_some(&mut nbr.activated, parse_enable_disable(val)),
         "password" if !q.is_empty() => nbr.password = Some(SecretValue::new(q)),
         _ => return false,
@@ -2323,7 +2323,7 @@ fn emit_bgp_neighbors(
                 ("local-as-no-prepend", nbr.local_as_no_prepend),
                 ("local-as-replace-as", nbr.local_as_replace_as),
                 ("remove-private-as", nbr.remove_private_as),
-                ("shutdown", !nbr.enabled),
+                ("shutdown", !nbr.is_enabled()),
             ],
         )?;
         e.opt(ed, "local-as", nbr.local_as)?;

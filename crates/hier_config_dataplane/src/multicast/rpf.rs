@@ -394,7 +394,7 @@ pub fn converge_mbgp_safi2(
                             .iter()
                             .find(|pn| local_ips.is_some_and(|ips| ips.contains(&pn.peer_ip)))
                     })
-                    .and_then(|pn| pn.route_policy_out.as_deref());
+                    .and_then(|pn| pn.export_policy.as_deref());
 
                 for (pfx, r) in peer_routes {
                     if matches!(pfx, IpPrefix::V4(_)) && !nbr.activate_v4 {
@@ -419,7 +419,7 @@ pub fn converge_mbgp_safi2(
                         is_ebgp,
                     ) || !eval_mbgp_policy(
                         dev_cfg,
-                        nbr.route_policy_in.as_deref(),
+                        nbr.import_policy.as_deref(),
                         *pfx,
                         nbr.peer_ip,
                         &mut lp,
@@ -1030,8 +1030,8 @@ mod tests {
             remote_as: Some(65002),
             activate_v4: true,
             activate_v6: false,
-            route_policy_in: Some("MBGP_FILTER".into()),
-            route_policy_out: None,
+            import_policy: Some("MBGP_FILTER".into()),
+            export_policy: None,
             password: None,
         });
 

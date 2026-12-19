@@ -11,10 +11,15 @@ use hier_config_viz::{Lens, VisualGraph};
 use leptos::prelude::*;
 
 use crate::assets::{STUDIO_CSS, STUDIO_JS};
-use crate::state::{AssertionItem, NEUTRAL_DOMAINS, StudioQuery};
+use crate::state::{AssertionItem, NEUTRAL_DOMAINS, StudioQuery, url_encode};
 
 const UI_PAGE_SIZE: usize = 100;
 const LARGE_FLEET_UI_THRESHOLD: usize = 200;
+const MAX_SSR_CLI_LINES: usize = 2_000;
+const MAX_SSR_HEALTH_COHORTS: usize = 50;
+const MAX_SSR_HEALTH_MEMBERS_PER_COHORT: usize = 20;
+const MAX_SSR_HEALTH_SNOWFLAKES: usize = 50;
+const MAX_SSR_JSON_PREVIEW_BYTES: usize = 16 * 1024;
 
 fn format_count(n: usize) -> String {
     let raw = n.to_string();
@@ -100,6 +105,14 @@ pub struct StudioPageData {
 }
 
 pub(crate) fn extract_table_cells(table: &serde_json::Value) -> (Vec<String>, Vec<Vec<String>>) {
+    let (cols, rows, _) = extract_table_cells_limited(table, None);
+    (cols, rows)
+}
+
+fn extract_table_cells_limited(
+    table: &serde_json::Value,
+    limit: Option<usize>,
+) -> (Vec<String>, Vec<Vec<String>>, usize) {
     let cols: Vec<String> = table
         .get("columns")
         .and_then(serde_json::Value::as_array)
@@ -109,25 +122,28 @@ pub(crate) fn extract_table_cells(table: &serde_json::Value) -> (Vec<String>, Ve
                 .map(ToString::to_string)
                 .collect()
         });
-    let rows = table
+    let raw_rows = table
         .get("rows")
         .and_then(serde_json::Value::as_array)
-        .map_or_default(|arr| {
-            arr.iter()
-                .map(|row| {
-                    let obj = row.get("values").unwrap_or(row);
-                    cols.iter()
-                        .map(|c| {
-                            obj.get(c).map_or_else(String::new, |v| {
-                                v.as_str()
-                                    .map_or_else(|| v.to_string(), ToString::to_string)
-                            })
-                        })
-                        .collect()
+        .map_or_default(Vec::as_slice);
+    let total_rows = raw_rows.len();
+    let take_n = limit.map_or(total_rows, |l| l.min(total_rows));
+    let rows = raw_rows
+        .iter()
+        .take(take_n)
+        .map(|row| {
+            let obj = row.get("values").unwrap_or(row);
+            cols.iter()
+                .map(|c| {
+                    obj.get(c).map_or_else(String::new, |v| {
+                        v.as_str()
+                            .map_or_else(|| v.to_string(), ToString::to_string)
+                    })
                 })
                 .collect()
-        });
-    (cols, rows)
+        })
+        .collect();
+    (cols, rows, total_rows)
 }
 
 fn json_str<'a>(obj: &'a serde_json::Value, key: &str, default: &'a str) -> &'a str {
@@ -138,6 +154,22 @@ fn json_str<'a>(obj: &'a serde_json::Value, key: &str, default: &'a str) -> &'a 
 
 fn json_pretty(val: &impl serde::Serialize, fallback: &str) -> String {
     serde_json::to_string_pretty(val).unwrap_or_else(|_| fallback.to_string())
+}
+
+fn json_pretty_bounded(val: &impl serde::Serialize, fallback: &str, max_bytes: usize) -> String {
+    let raw = json_pretty(val, fallback);
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "{}\n… (truncated {} bytes; query REST API for full JSON)",
+        &raw[..cut],
+        raw.len().saturating_sub(cut)
+    )
 }
 
 fn json_str_vec(obj: &serde_json::Value, key: &str) -> Vec<String> {
@@ -192,27 +224,324 @@ fn diff_box(
     view! { <div class=cls><div class="kpi-label">{label}</div><div class="kpi-value" style=style>{count}</div></div> }
 }
 
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn format_redacted_html(raw: &str) -> String {
+    if raw.contains("<REDACTED>") {
+        let stripped = raw.replace("<REDACTED>", "");
+        format!(
+            "{}<span class=\"secret-badge\">🔒 REDACTED</span>",
+            escape_html(&stripped)
+        )
+    } else {
+        escape_html(raw)
+    }
+}
+
+const fn is_primitive_json(v: &serde_json::Value) -> bool {
+    matches!(
+        v,
+        serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_)
+    )
+}
+
+fn humanize_key(k: &str) -> String {
+    k.replace('_', " ")
+}
+
+fn render_object_item_html(
+    map: &serde_json::Map<String, serde_json::Value>,
+    depth: usize,
+) -> String {
+    const PRIMARY_KEYS: &[&str] = &[
+        "address",
+        "host",
+        "ip",
+        "peer_ip",
+        "list_name",
+        "name",
+        "prefix",
+        "device",
+        "node",
+        "interface",
+        "scope",
+        "id",
+        "rule",
+        "seq",
+        "sequence",
+    ];
+    let primary = PRIMARY_KEYS.iter().find_map(|&k| {
+        map.get(k).and_then(|v| match v {
+            serde_json::Value::String(s) if !s.is_empty() => Some((k, s.clone())),
+            serde_json::Value::Number(n) => Some((k, n.to_string())),
+            _ => None,
+        })
+    });
+    let primary_key = primary.as_ref().map(|(k, _)| *k);
+    let source_line = map
+        .get("source_line")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+
+    let mut out = String::from("<div class=\"sv-item\">");
+    if let Some((_, ref pval)) = primary {
+        out.push_str("<div class=\"sv-item-head\"><span class=\"mono\"><strong>");
+        out.push_str(&format_redacted_html(pval));
+        out.push_str("</strong></span>");
+        for (k, v) in map {
+            if primary_key == Some(k.as_str()) || k == "source_line" || v.is_null() {
+                continue;
+            }
+            if is_primitive_json(v) {
+                let txt = v
+                    .as_str()
+                    .map_or_else(|| v.to_string(), ToString::to_string);
+                if txt.is_empty() {
+                    continue;
+                }
+                out.push_str("<span class=\"pill mono\">");
+                out.push_str(&escape_html(&humanize_key(k)));
+                out.push_str(": ");
+                out.push_str(&format_redacted_html(&txt));
+                out.push_str("</span>");
+            }
+        }
+        out.push_str("</div>");
+    }
+
+    let mut nested = String::new();
+    for (k, v) in map {
+        if primary_key == Some(k.as_str()) || k == "source_line" || v.is_null() {
+            continue;
+        }
+        if primary.is_some() && is_primitive_json(v) {
+            continue;
+        }
+        nested.push_str("<span class=\"kv-key\">");
+        nested.push_str(&escape_html(&humanize_key(k)));
+        nested.push_str("</span><span class=\"kv-val\">");
+        nested.push_str(&render_structured_value(v, depth + 1));
+        nested.push_str("</span>");
+    }
+    if !nested.is_empty() {
+        out.push_str("<div class=\"sv-kv\">");
+        out.push_str(&nested);
+        out.push_str("</div>");
+    }
+    if let Some(src) = source_line {
+        out.push_str("<div class=\"sv-source-line mono\">");
+        out.push_str(&format_redacted_html(src));
+        out.push_str("</div>");
+    }
+    out.push_str("</div>");
+    out
+}
+
+/// Recursively renders any `serde_json::Value` as clean structured HTML (chips, compact
+/// item cards, named sub-cards, nested key-value grids) with zero raw JSON dumps.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn render_structured_value(val: &serde_json::Value, depth: usize) -> String {
+    if depth >= 6 {
+        return match val {
+            serde_json::Value::Array(a) => {
+                format!("<span class=\"pill mono\">{} item(s)</span>", a.len())
+            }
+            serde_json::Value::Object(m) => {
+                format!("<span class=\"pill mono\">{} field(s)</span>", m.len())
+            }
+            _ => format_redacted_html(&val.to_string()),
+        };
+    }
+    match val {
+        serde_json::Value::Null => "<span class=\"muted\">—</span>".to_string(),
+        serde_json::Value::Bool(b) => {
+            if *b {
+                "<span class=\"pill pill-ok\">true</span>".to_string()
+            } else {
+                "<span class=\"pill\">false</span>".to_string()
+            }
+        }
+        serde_json::Value::Number(n) => format!("<span class=\"mono\">{n}</span>"),
+        serde_json::Value::String(s) => {
+            if s.is_empty() {
+                "<span class=\"muted\">—</span>".to_string()
+            } else {
+                format_redacted_html(s)
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            if arr.is_empty() {
+                return "<span class=\"muted\">—</span>".to_string();
+            }
+            if arr.iter().all(is_primitive_json) {
+                let mut out = String::from("<div class=\"sv-chips\">");
+                for item in arr {
+                    let txt = item
+                        .as_str()
+                        .map_or_else(|| item.to_string(), ToString::to_string);
+                    out.push_str("<span class=\"pill mono\">");
+                    out.push_str(&format_redacted_html(&txt));
+                    out.push_str("</span>");
+                }
+                out.push_str("</div>");
+                return out;
+            }
+            let mut out = String::from("<div class=\"sv-list\">");
+            for item in arr.iter().take(100) {
+                if let serde_json::Value::Object(map) = item {
+                    out.push_str(&render_object_item_html(map, depth));
+                } else {
+                    out.push_str("<div class=\"sv-item\">");
+                    out.push_str(&render_structured_value(item, depth + 1));
+                    out.push_str("</div>");
+                }
+            }
+            if arr.len() > 100 {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    out,
+                    "<span class=\"muted\" style=\"font-size:11px;\">… and {} more item(s)</span>",
+                    arr.len() - 100
+                );
+            }
+            out.push_str("</div>");
+            out
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                return "<span class=\"muted\">—</span>".to_string();
+            }
+            let all_objects = map.values().all(serde_json::Value::is_object);
+            if all_objects {
+                let mut out = String::from("<div class=\"sv-list\">");
+                for (k, v) in map {
+                    out.push_str("<div class=\"sv-subcard\"><div class=\"sv-subcard-head\"><strong class=\"mono\">");
+                    out.push_str(&escape_html(k));
+                    out.push_str("</strong></div>");
+                    if let serde_json::Value::Object(inner) = v {
+                        let mut filtered = inner.clone();
+                        if filtered
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|n| n == k)
+                        {
+                            filtered.remove("name");
+                        }
+                        out.push_str(&render_structured_value(
+                            &serde_json::Value::Object(filtered),
+                            depth + 1,
+                        ));
+                    } else {
+                        out.push_str(&render_structured_value(v, depth + 1));
+                    }
+                    out.push_str("</div>");
+                }
+                out.push_str("</div>");
+                return out;
+            }
+            let mut out = String::from("<div class=\"sv-kv\">");
+            for (k, v) in map {
+                if v.is_null() {
+                    continue;
+                }
+                if let serde_json::Value::Array(a) = v
+                    && a.is_empty()
+                {
+                    continue;
+                }
+                if let serde_json::Value::Object(m) = v
+                    && m.is_empty()
+                {
+                    continue;
+                }
+                out.push_str("<span class=\"kv-key\">");
+                out.push_str(&escape_html(&humanize_key(k)));
+                out.push_str("</span><span class=\"kv-val\">");
+                out.push_str(&render_structured_value(v, depth + 1));
+                out.push_str("</span>");
+            }
+            out.push_str("</div>");
+            out
+        }
+    }
+}
+
+fn render_json_or_text_details(raw: &str, raw_label: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "<div class=\"muted\" style=\"font-size:12px;\">No additional details.</div>"
+            .to_string();
+    }
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
+    {
+        let structured = render_structured_value(&parsed, 0);
+        let bounded = json_pretty_bounded(&parsed, trimmed, MAX_SSR_JSON_PREVIEW_BYTES);
+        return format!(
+            "<div class=\"sv-root\">{structured}</div><details class=\"sv-raw-toggle\"><summary class=\"muted\" style=\"cursor:pointer;font-size:11.5px;margin-top:6px;\">Raw JSON: {}</summary><pre style=\"max-height:220px;margin-top:6px;\">{}</pre></details>",
+            escape_html(raw_label),
+            escape_html(&bounded)
+        );
+    }
+    let bounded_json = json_pretty_bounded(
+        &serde_json::json!({ "details": trimmed }),
+        "{}",
+        MAX_SSR_JSON_PREVIEW_BYTES,
+    );
+    format!(
+        "<div class=\"sv-root\"><div class=\"mono\" style=\"font-size:12px;white-space:pre-wrap;\">{}</div></div><details class=\"sv-raw-toggle\"><summary class=\"muted\" style=\"cursor:pointer;font-size:11.5px;margin-top:6px;\">Raw JSON: {}</summary><pre style=\"max-height:220px;margin-top:6px;\">{}</pre></details>",
+        format_redacted_html(trimmed),
+        escape_html(raw_label),
+        escape_html(&bounded_json)
+    )
+}
+
 fn finding_block(
     title: &'static str,
     count: usize,
     empty_msg: &'static str,
-    json: String,
+    val: &serde_json::Value,
+    raw_slug: &'static str,
     mb: bool,
 ) -> impl IntoView + use<> {
-    let (ok_s, pre_s) = if mb {
-        (
-            "margin-bottom:14px;",
-            "max-height:220px;margin-bottom:14px;",
-        )
+    let ok_s = if mb { "margin-bottom:14px;" } else { "" };
+    let body_html = if count == 0 {
+        String::new()
     } else {
-        ("", "max-height:220px;")
+        let structured = render_structured_value(val, 0);
+        let raw_json = json_pretty(val, "[]");
+        format!(
+            "<div class=\"sv-root\"{}>{structured}<details class=\"sv-raw-toggle\"><summary class=\"muted\" style=\"cursor:pointer;font-size:11.5px;margin-top:6px;\">Raw JSON: {raw_slug}</summary><pre style=\"max-height:220px;margin-top:6px;\">{}</pre></details></div>",
+            if mb {
+                " style=\"margin-bottom:14px;\""
+            } else {
+                ""
+            },
+            escape_html(&raw_json)
+        )
     };
     view! {
         <h4 class="muted" style="font-size:11.5px;text-transform:uppercase;margin:0 0 8px 0;">{title}</h4>
         {if count == 0 {
             view! { <div class="empty-ok" style=ok_s>{empty_msg}</div> }.into_any()
         } else {
-            view! { <pre style=pre_s>{json}</pre> }.into_any()
+            view! { <div inner_html=body_html></div> }.into_any()
         }}
     }
 }
@@ -487,6 +816,24 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
                 </div>
             </div>
 
+            // Unified Click-to-Dive-Deeper Drill-Down Modal with Breadcrumb History
+            <div class="modal-backdrop" id="studio-drill-modal" data-testid="drilldown-modal">
+                <div class="modal-panel nm-wide-modal" role="dialog" aria-label="Entity Detail Drill-Down">
+                    <div class="drawer-header">
+                        <div style="min-width:0;flex:1;">
+                            <div id="drill-breadcrumbs" class="drill-breadcrumbs" data-testid="drilldown-breadcrumbs"></div>
+                            <h3 id="drill-title" style="margin:0 0 4px 0;font-size:16px;">"Entity Detail"</h3>
+                            <div id="drill-sub" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+                        </div>
+                        <div style="display:flex;gap:6px;align-items:center;">
+                            <button type="button" id="drill-back" class="btn-ghost btn-sm" style="display:none;" aria-label="Back in drill-down history">"← Back"</button>
+                            <button type="button" id="drill-close" class="btn-ghost btn-sm" aria-label="Close Detail Drill-Down">"✕"</button>
+                        </div>
+                    </div>
+                    <div id="drill-body" class="drawer-body"></div>
+                </div>
+            </div>
+
             // Dataset Switcher Modal
             {render_dataset_modal(&catalog_for_modal, &active_tab, read_only)}
 
@@ -602,7 +949,6 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
 
     let snap_id = snap.id.clone();
     let active_lens = data.query.active_lens().to_string();
-    let fold = data.query.fold.unwrap_or(false);
     let coi = data.query.coi.clone().unwrap_or_default();
     let coi_hops = data.query.coi_hops.unwrap_or(2);
     let graph = data.graph.as_ref();
@@ -633,20 +979,25 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
     let edge_pages = total_edges.div_ceil(UI_PAGE_SIZE).max(1);
     let edge_start = (current_page.min(edge_pages) - 1) * UI_PAGE_SIZE;
     let stage_result = data.stage_result.clone();
-    let base_topo_href =
-        format!("/?snapshot={snap_id}&tab=topology&lens={active_lens}&fold={fold}");
-    let api_graph_prefix =
-        format!("/api/v1/snapshots/{snap_id}/graph?lens={active_lens}&fold={fold}&format=");
+    let effective_fold = data.query.fold.unwrap_or(auto_folded);
+    let has_focus = data.query.has_focus();
+    let reset_topo_href = data
+        .query
+        .topology_href(&snap_id, &active_lens, effective_fold, false);
+    let snap_enc = url_encode(&snap_id);
+    let api_graph_prefix = format!(
+        "/api/v1/snapshots/{snap_enc}/graph?lens={active_lens}&fold={effective_fold}&format="
+    );
 
     view! {
         <div class="topology-shell">
             <div class="card" style="padding:14px;">
                 <div class="card-header" style="margin-bottom:10px;">
-                    <div class="lens-bar">
+                    <div class="lens-bar" data-testid="topology-lens-bar">
                         {Lens::ALL.iter().map(|lens| {
-                            let href = format!("/?snapshot={snap_id}&tab=topology&lens={}&fold={fold}", lens.as_str());
+                            let href = data.query.topology_href(&snap_id, lens.as_str(), effective_fold, true);
                             let cls = if lens.as_str() == active_lens { "lens-pill active" } else { "lens-pill" };
-                            view! { <a href=href class=cls>{lens.label()}</a> }
+                            view! { <a href=href class=cls data-lens-pill=lens.as_str()>{lens.label()}</a> }
                         }).collect_view()}
                     </div>
                     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -657,12 +1008,12 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                     </div>
                 </div>
 
-                <form method="get" action="/" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
+                <form id="topo-projection-form" data-testid="topology-projection-form" method="get" action="/" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
                     <input type="hidden" name="snapshot" value=snap_id.clone()/>
                     <input type="hidden" name="tab" value="topology"/>
                     <input type="hidden" name="lens" value=active_lens.clone()/>
                     <label class="pill" style="cursor:pointer;">
-                        <input type="checkbox" name="fold" value="true" checked=fold style="margin:0;"/>
+                        <input type="checkbox" name="fold" value="true" checked=effective_fold style="margin:0;"/>
                         "Symmetry Folding (×N)"
                     </label>
                     <input type="text" name="coi" list="topo-nodes" value=coi placeholder="CoI root device..." style="width:190px;"/>
@@ -676,8 +1027,8 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                         }).collect_view()}
                     </select>
                     <button type="submit" class="btn-sm">"Apply Projection"</button>
-                    {if data.query.coi.is_some() || data.query.expand_cohort.is_some() {
-                        Some(view! { <a class="btn btn-ghost btn-sm" href=base_topo_href.clone()>"Clear Focus"</a> })
+                    {if has_focus {
+                        Some(view! { <a class="btn btn-ghost btn-sm" data-testid="clear-focus-btn" href=reset_topo_href.clone()>"Clear Focus"</a> })
                     } else {
                         None
                     }}
@@ -852,8 +1203,8 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                         </table>
                     </div>
                     {if edge_pages > 1 || device_pages > 1 {
-                        let prev_href = format!("{base_topo_href}&page={}", current_page.saturating_sub(1).max(1));
-                        let next_href = format!("{base_topo_href}&page={}", (current_page + 1).min(edge_pages.max(device_pages)));
+                        let prev_href = format!("{reset_topo_href}&page={}", current_page.saturating_sub(1).max(1));
+                        let next_href = format!("{reset_topo_href}&page={}", (current_page + 1).min(edge_pages.max(device_pages)));
                         Some(view! {
                             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;font-size:12px;" data-testid="topology-pagination">
                                 <span class="muted mono">
@@ -1023,9 +1374,22 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
         || format!("{{ /* no '{active_domain}' configuration on {active_device} */ }}"),
         |val| json_pretty(val, "{}"),
     );
-    let vendor_ext_json = dm
+    let active_domain_ssr_html = active_domain_val
+        .filter(|_| !active_domain_empty)
+        .map_or_default(|v| render_structured_value(v, 0));
+    let vendor_ext_html = dm
         .and_then(|m| m.vendor_ext.as_ref())
-        .map_or_else(|| "None".to_string(), |v| json_pretty(v, "None"));
+        .map_or_else(
+            || "<div class=\"muted\" style=\"font-size:12px;\">None</div>".to_string(),
+            |v| {
+                let structured = render_structured_value(v, 0);
+                let raw = json_pretty(v, "None");
+                format!(
+                    "<div class=\"sv-root\">{structured}</div><details class=\"sv-raw-toggle\"><summary class=\"muted\" style=\"cursor:pointer;font-size:11.5px;margin-top:6px;\">Raw JSON: vendor_ext</summary><pre style=\"max-height:220px;margin-top:6px;\">{}</pre></details>",
+                    escape_html(&raw)
+                )
+            },
+        );
     let cli_lines = dm.map_or_else(Vec::new, |m| m.source_cli_lines.clone());
     let residual_lines = dm.map_or_else(Vec::new, |m| m.residual_lines.clone());
     let residual_count = residual_lines.len();
@@ -1132,11 +1496,7 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
                             </div>
                         }.into_any()
                     } else {
-                        view! {
-                            <div class="nm-ssr-fallback muted" style="font-size:12px;margin-bottom:8px;">
-                                {format!("Structured view for domain '{active_domain}' on {active_device}:")}
-                            </div>
-                        }.into_any()
+                        view! { <div class="sv-root" inner_html=active_domain_ssr_html></div> }.into_any()
                     }}
                 </div>
 
@@ -1148,7 +1508,7 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
                 </details>
                 <details style="margin-top:10px;">
                     <summary class="muted" style="cursor:pointer;margin-bottom:6px;font-weight:600;">"Ring 2 VendorExtension (Redacted)"</summary>
-                    <pre style="max-height:220px;">{vendor_ext_json}</pre>
+                    <div inner_html=vendor_ext_html style="margin-top:6px;"></div>
                 </details>
             </div>
 
@@ -1161,7 +1521,22 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
                     </div>
                 </div>
                 <pre class="cli-viewer" id="cli-raw-block">
-                    {cli_lines.into_iter().enumerate().map(|(i, l)| render_cli_line_view(i, &l)).collect_view()}
+                    {
+                        let total_cli = cli_lines.len();
+                        let clipped = total_cli > MAX_SSR_CLI_LINES;
+                        view! {
+                            {cli_lines.into_iter().take(MAX_SSR_CLI_LINES).enumerate().map(|(i, l)| render_cli_line_view(i, &l)).collect_view()}
+                            {if clipped {
+                                Some(view! {
+                                    <div class="cli-line muted">
+                                        {format!("… {} additional CLI line(s) truncated in SSR view", total_cli - MAX_SSR_CLI_LINES)}
+                                    </div>
+                                })
+                            } else {
+                                None
+                            }}
+                        }
+                    }
                 </pre>
             </div>
 
@@ -1216,17 +1591,23 @@ fn render_workbench_section(data: &StudioPageData) -> impl IntoView {
     let rust_snippet = format!(
         "let net = Network::open(\"<snapshot_dir>\")?;\nlet table = net.routing().routes(\"{node_filter}\")?; // question: {active_q}"
     );
-    let csv_href =
-        format!("/ui/export.csv?snapshot={snap_id}&question={active_q}&node_filter={node_filter}");
+    let csv_href = format!(
+        "/ui/export.csv?snapshot={}&question={}&node_filter={}",
+        url_encode(&snap_id),
+        url_encode(&active_q),
+        url_encode(&node_filter)
+    );
 
-    let (columns, rows, verdict_str) = extract_answer_table(data.question_result.as_ref());
+    let (columns, rows, total_rows, verdict_str) =
+        extract_answer_table_values(data.question_result.as_ref());
     let verdict_cls = verdict_pill_class(&verdict_str);
+    let col_names_for_rows = columns.clone();
 
     view! {
         <div class="card">
             <div class="card-header">
                 <h2>"Schema-Driven Question Workbench"</h2>
-                <span class=verdict_cls>{format!("Verdict: {verdict_str} · {} rows", rows.len())}</span>
+                <span class=verdict_cls>{format!("Verdict: {verdict_str} · {total_rows} rows")}</span>
             </div>
             <form method="get" action="/" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
                 <input type="hidden" name="snapshot" value=snap_id.clone()/>
@@ -1257,7 +1638,13 @@ fn render_workbench_section(data: &StudioPageData) -> impl IntoView {
                     </div>
                     <div class="lens-bar">
                         {presets.into_iter().map(|p| {
-                            let href = format!("/?snapshot={snap_id}&tab=workbench&question={}", p.question);
+                            let pq = StudioQuery {
+                                snapshot: Some(snap_id.clone()),
+                                tab: Some("workbench".to_string()),
+                                question: Some(p.question.clone()),
+                                ..StudioQuery::default()
+                            };
+                            let href = format!("/?{}", pq.to_query_string());
                             let cls = if p.question == active_q { "lens-pill active" } else { "lens-pill" };
                             view! { <a class=cls href=href>{p.name}</a> }
                         }).collect_view()}
@@ -1279,18 +1666,34 @@ fn render_workbench_section(data: &StudioPageData) -> impl IntoView {
                         </tr>
                     </thead>
                     <tbody>
-                        {rows.into_iter().take(250).map(|row| view! {
-                            <tr>
-                                {row.into_iter().map(|cell| {
-                                    let lower = cell.to_ascii_lowercase();
-                                    if matches!(lower.as_str(), "unique_match" | "compatible" | "permit" | "accepted" | "deny" | "dropped" | "incompatible" | "no_route" | "proven" | "conditional" | "unverifiable") {
-                                        let cls = verdict_pill_class(&lower);
-                                        view! { <td><span class=cls>{cell}</span></td> }.into_any()
-                                    } else {
-                                        view! { <td class="mono">{cell}</td> }.into_any()
-                                    }
-                                }).collect_view()}
-                            </tr>
+                        {rows.into_iter().take(250).map(|row| {
+                            let cols_ref = col_names_for_rows.clone();
+                            view! {
+                                <tr>
+                                    {row.into_iter().enumerate().map(|(ci, val)| {
+                                        let col_lower = cols_ref.get(ci).map_or_else(String::new, |c| c.to_ascii_lowercase());
+                                        if let Some(s) = val.as_str() {
+                                            let lower = s.to_ascii_lowercase();
+                                            if matches!(lower.as_str(), "unique_match" | "compatible" | "permit" | "accepted" | "deny" | "dropped" | "incompatible" | "no_route" | "proven" | "conditional" | "unverifiable") {
+                                                let cls = verdict_pill_class(&lower);
+                                                return view! { <td><span class=cls>{s.to_string()}</span></td> }.into_any();
+                                            }
+                                            if matches!(col_lower.as_str(), "node" | "device" | "hostname" | "local_node" | "remote_node") && !s.is_empty() {
+                                                let name = s.to_string();
+                                                let name_attr = name.clone();
+                                                return view! {
+                                                    <td class="mono">
+                                                        <button type="button" class="pill mono drill-chip" data-drill-kind="device" data-drill-name=name_attr>{name}</button>
+                                                    </td>
+                                                }.into_any();
+                                            }
+                                            return view! { <td class="mono">{s.to_string()}</td> }.into_any();
+                                        }
+                                        let html = render_structured_value(&val, 0);
+                                        view! { <td inner_html=html></td> }.into_any()
+                                    }).collect_view()}
+                                </tr>
+                            }
                         }).collect_view()}
                     </tbody>
                 </table>
@@ -1308,14 +1711,39 @@ fn render_workbench_section(data: &StudioPageData) -> impl IntoView {
     .into_any()
 }
 
-fn extract_answer_table(
+fn extract_answer_table_values(
     resp: Option<&QuestionResponse>,
-) -> (Vec<String>, Vec<Vec<String>>, String) {
+) -> (Vec<String>, Vec<Vec<serde_json::Value>>, usize, String) {
     let Some(r) = resp else {
-        return (Vec::new(), Vec::new(), "proven".to_string());
+        return (Vec::new(), Vec::new(), 0, "proven".to_string());
     };
-    let (cols, rows) = extract_table_cells(&r.table);
-    (cols, rows, r.epistemic_verdict.clone())
+    let cols: Vec<String> = r
+        .table
+        .get("columns")
+        .and_then(serde_json::Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(|c| c.get("name").and_then(serde_json::Value::as_str))
+                .map(ToString::to_string)
+                .collect()
+        });
+    let raw_rows = r
+        .table
+        .get("rows")
+        .and_then(serde_json::Value::as_array)
+        .map_or_default(Vec::as_slice);
+    let total_rows = raw_rows.len();
+    let rows = raw_rows
+        .iter()
+        .take(250)
+        .map(|row| {
+            let obj = row.get("values").unwrap_or(row);
+            cols.iter()
+                .map(|c| obj.get(c).cloned().unwrap_or(serde_json::Value::Null))
+                .collect()
+        })
+        .collect();
+    (cols, rows, total_rows, r.epistemic_verdict.clone())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1346,12 +1774,32 @@ fn render_health_section(data: &StudioPageData) -> impl IntoView {
         .active_snapshot
         .as_ref()
         .map_or_else(String::new, |s| s.id.clone());
-    let cohorts_json = json_pretty(&health.symmetry, "{}");
-    let resiliency_json = json_pretty(&health.resiliency_issues, "[]");
-    let cp_json = json_pretty(&health.control_plane_findings, "[]");
-    let folded_canvas_href = format!("/?snapshot={snap_id}&tab=topology&fold=true");
+    let is_lazy_overview = health
+        .symmetry
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        == Some("lazy_overview");
+    let cohorts_json = json_pretty_bounded(&health.symmetry, "{}", MAX_SSR_JSON_PREVIEW_BYTES);
+    let folded_canvas_href =
+        data.query
+            .topology_href(&snap_id, data.query.active_lens(), true, false);
 
     view! {
+        {if is_lazy_overview {
+            Some(view! {
+                <div class="epistemic-banner" data-testid="health-lazy-banner" style="margin-bottom:12px;">
+                    <strong style="font-size:13px;">"Large-Fleet Lazy Health Overview"</strong>
+                    <div class="muted" style="font-size:12px;margin-top:2px;">
+                        {format!(
+                            "Showing zero-hydration site/role cohorts across {} devices without running full-fleet control-plane convergence. Expand a cohort on the Topology Canvas or run a node-scoped query to inspect per-device findings.",
+                            format_count(total_devices)
+                        )}
+                    </div>
+                </div>
+            })
+        } else {
+            None
+        }}
         <div class="grid-kpi" data-testid="fleet-kpi-grid">
             {kpi_card("Fleet Devices", total_devices.to_string(), "Active snapshot inventory", None, "")}
             {kpi_card("Symmetry Cohorts", cohort_count.to_string(), "Isomorphic site groups", None, "color:var(--accent);")}
@@ -1369,11 +1817,17 @@ fn render_health_section(data: &StudioPageData) -> impl IntoView {
                         <a class="btn btn-ghost btn-sm" href=folded_canvas_href>"Open Folded Canvas"</a>
                     </div>
                 </div>
-                {cohorts_raw.iter().map(|c| {
+                {cohorts_raw.iter().take(MAX_SSR_HEALTH_COHORTS).map(|c| {
                     let cid = json_str(c, "cohort_id", "cohort").to_string();
                     let canon = json_str(c, "canonical_site", &cid).to_string();
                     let members = json_str_vec(c, "members");
-                    let count = members.len();
+                    let count = c
+                        .get("member_count")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(members.len());
+                    let shown = members.len().min(MAX_SSR_HEALTH_MEMBERS_PER_COHORT);
+                    let remaining = count.saturating_sub(shown);
                     view! {
                         <div class="cohort-card">
                             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
@@ -1381,12 +1835,17 @@ fn render_health_section(data: &StudioPageData) -> impl IntoView {
                                 <span class="pill pill-accent mono">{format!("×{count}")}</span>
                             </div>
                             <div style="display:flex;flex-wrap:wrap;gap:5px;">
-                                {members.into_iter().map(|m| view! { <span class="pill mono">{m}</span> }).collect_view()}
+                                {members.into_iter().take(MAX_SSR_HEALTH_MEMBERS_PER_COHORT).map(|m| view! { <span class="pill mono">{m}</span> }).collect_view()}
+                                {if remaining > 0 {
+                                    Some(view! { <span class="pill muted mono">{format!("+{remaining} more")}</span> })
+                                } else {
+                                    None
+                                }}
                             </div>
                         </div>
                     }
                 }).collect_view()}
-                {snowflakes_raw.iter().map(|sf| {
+                {snowflakes_raw.iter().take(MAX_SSR_HEALTH_SNOWFLAKES).map(|sf| {
                     let site = json_str(sf, "site", "unknown").to_string();
                     let missing = json_str_vec(sf, "missing_features");
                     let extra = json_str_vec(sf, "extra_features");
@@ -1413,8 +1872,8 @@ fn render_health_section(data: &StudioPageData) -> impl IntoView {
                     <h3>"Resiliency Scanner & Control-Plane Security"</h3>
                     <span class="pill">{format!("{} total findings", resiliency_count + cp_count)}</span>
                 </div>
-                {finding_block("Resiliency Issues", resiliency_count, "✓ Zero resiliency issues detected", resiliency_json, true)}
-                {finding_block("Control-Plane Posture", cp_count, "✓ Zero control-plane security findings", cp_json, false)}
+                {finding_block("Resiliency Issues", resiliency_count, "✓ Zero resiliency issues detected", &health.resiliency_issues, "resiliency_issues", true)}
+                {finding_block("Control-Plane Posture", cp_count, "✓ Zero control-plane security findings", &health.control_plane_findings, "control_plane_findings", false)}
             </div>
         </div>
     }
@@ -1470,6 +1929,7 @@ fn render_assertions_section(data: &StudioPageData) -> impl IntoView {
                         let badge_txt = if item.passed { "PASS" } else { "FAIL" };
                         let cat = item.category.clone();
                         let passed_attr = if item.passed { "true" } else { "false" };
+                        let details_html = render_json_or_text_details(&item.details, "witness");
                         view! {
                             <div class=row_cls data-assert-cat=cat data-assert-passed=passed_attr>
                                 <div class="assertion-row-head">
@@ -1487,7 +1947,7 @@ fn render_assertions_section(data: &StudioPageData) -> impl IntoView {
                                         <span class="kv-key">"Expected"</span><span class="kv-val">{item.expected}</span>
                                         <span class="kv-key">"Actual"</span><span class="kv-val">{item.actual}</span>
                                     </div>
-                                    <pre style="max-height:220px;">{item.details}</pre>
+                                    <div inner_html=details_html></div>
                                 </details>
                             </div>
                         }

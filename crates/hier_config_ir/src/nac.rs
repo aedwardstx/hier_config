@@ -127,6 +127,7 @@ impl SwitchportNacPolicy {
 #[serde(deny_unknown_fields)]
 pub struct NacUserRole {
     /// Canonical user-role name.
+    #[serde(default)]
     pub name: String,
     /// Optional assigned VLAN ID (`vlan-id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

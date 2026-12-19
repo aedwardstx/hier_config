@@ -137,11 +137,19 @@ pub struct BgpIpv6Neighbor {
     /// Peer IPv6 address (global unicast or `fe80::` link-local).
     pub peer_ip: Ipv6Addr,
     /// Optional inbound route-policy / route-map name for IPv6 unicast.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_policy_in: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "route_policy_in"
+    )]
+    pub import_policy: Option<String>,
     /// Optional outbound route-policy / route-map name for IPv6 unicast.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_policy_out: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "route_policy_out"
+    )]
+    pub export_policy: Option<String>,
     /// Optional ordered inbound policy chain for IPv6 unicast.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub import_policy_chain: Vec<String>,
@@ -210,8 +218,8 @@ impl BgpIpv6Neighbor {
     pub const fn new(peer_ip: Ipv6Addr) -> Self {
         Self {
             peer_ip,
-            route_policy_in: None,
-            route_policy_out: None,
+            import_policy: None,
+            export_policy: None,
             import_policy_chain: Vec::new(),
             export_policy_chain: Vec::new(),
             distribute_list_in: None,
@@ -239,8 +247,8 @@ impl BgpIpv6Neighbor {
     #[must_use]
     pub fn af_settings(&self) -> crate::routing::BgpAfPeerSettings {
         crate::routing::BgpAfPeerSettings {
-            route_policy_in: self.route_policy_in.clone(),
-            route_policy_out: self.route_policy_out.clone(),
+            import_policy: self.import_policy.clone(),
+            export_policy: self.export_policy.clone(),
             import_policy_chain: self.import_policy_chain.clone(),
             export_policy_chain: self.export_policy_chain.clone(),
             distribute_list_in: self.distribute_list_in.clone(),
@@ -271,8 +279,8 @@ impl BgpIpv6Neighbor {
         };
         Some(Self {
             peer_ip: v6,
-            route_policy_in: nbr.import_policy.clone(),
-            route_policy_out: nbr.export_policy.clone(),
+            import_policy: nbr.import_policy.clone(),
+            export_policy: nbr.export_policy.clone(),
             import_policy_chain: nbr.import_policy_chain.clone(),
             export_policy_chain: nbr.export_policy_chain.clone(),
             distribute_list_in: nbr.distribute_list_in.clone(),

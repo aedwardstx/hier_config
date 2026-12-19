@@ -722,3 +722,142 @@ pub fn format_junos_dscp_value(val: u8) -> String {
         format_dscp_value(val)
     }
 }
+
+/// Ring 1 entity stored in a keyed map (`BTreeMap<K, V>` or `CatalogMap<V>`) whose
+/// inner identifier (`name` / `id` / `vni`) can be auto-hydrated from the enclosing
+/// map key during deserialization while rejecting explicit mismatches.
+pub trait KeyedEntity<K> {
+    /// Returns the entity's explicitly populated inner key, or `None` when omitted
+    /// (default empty string / zero).
+    fn entity_key(&self) -> Option<&K>;
+    /// Populates the entity's inner key from the enclosing map key.
+    fn set_entity_key(&mut self, key: K);
+}
+
+/// Deserializes a `BTreeMap<K, V>` where each `V: KeyedEntity<K>` automatically
+/// inherits its inner key from the map key when omitted, and returns a `serde`
+/// error when an explicitly supplied inner key disagrees with the map key.
+///
+/// # Errors
+///
+/// Returns a deserialization error if the underlying map fails to deserialize
+/// or if any entry specifies an inner key that differs from its map key.
+pub fn deserialize_keyed_btree_map<'de, D, K, V>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord + Clone + Eq + fmt::Display,
+    V: Deserialize<'de> + KeyedEntity<K>,
+{
+    let raw = std::collections::BTreeMap::<K, V>::deserialize(deserializer)?;
+    let mut out = std::collections::BTreeMap::new();
+    for (key, mut val) in raw {
+        match val.entity_key() {
+            Some(inner) if inner != &key => {
+                return Err(serde::de::Error::custom(format!(
+                    "map key '{key}' does not match inner key '{inner}'"
+                )));
+            }
+            Some(_) => {}
+            None => val.set_entity_key(key.clone()),
+        }
+        out.insert(key, val);
+    }
+    Ok(out)
+}
+
+/// Deserializes a [`crate::CatalogMap<V>`] where each `V: KeyedEntity<String>`
+/// automatically inherits its inner `name` from the map key when omitted, and
+/// returns a `serde` error when an explicitly supplied `name` disagrees with the
+/// map key.
+///
+/// # Errors
+///
+/// Returns a deserialization error if the underlying map fails to deserialize
+/// or if any entry specifies an inner key that differs from its map key.
+pub fn deserialize_keyed_catalog_map<'de, D, V>(
+    deserializer: D,
+) -> Result<crate::CatalogMap<V>, D::Error>
+where
+    D: Deserializer<'de>,
+    V: Deserialize<'de> + KeyedEntity<String>,
+{
+    let raw = deserialize_keyed_btree_map::<D, String, V>(deserializer)?;
+    let map = raw
+        .into_iter()
+        .map(|(k, v)| (std::sync::Arc::<str>::from(k), std::sync::Arc::new(v)))
+        .collect();
+    Ok(crate::CatalogMap::from_owned(map))
+}
+
+/// Helper to hydrate an entity's inner key in place if omitted/empty/zero.
+pub(crate) fn hydrate_keyed_btree_map<K: Clone, V: KeyedEntity<K>>(
+    map: &mut std::collections::BTreeMap<K, V>,
+) {
+    for (key, val) in map.iter_mut() {
+        if val.entity_key().is_none() {
+            val.set_entity_key(key.clone());
+        }
+    }
+}
+
+/// Helper to hydrate string-keyed `CatalogMap` entries in place if omitted/empty.
+pub(crate) fn hydrate_keyed_catalog_map<V: Clone + KeyedEntity<String>>(
+    map: &mut crate::CatalogMap<V>,
+) {
+    let keys_to_fix: Vec<String> = map
+        .iter()
+        .filter(|(_, v)| v.entity_key().is_none())
+        .map(|(k, _)| k.to_string())
+        .collect();
+    for key in keys_to_fix {
+        if let Some(existing) = map.get(&key) {
+            let mut cloned = (**existing).clone();
+            cloned.set_entity_key(key.clone());
+            map.insert(key, std::sync::Arc::new(cloned));
+        }
+    }
+}
+
+/// Implements [`KeyedEntity<String>`] for structs with a `pub name: String` field.
+#[macro_export]
+macro_rules! impl_keyed_entity_name {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl $crate::primitives::KeyedEntity<String> for $ty {
+                fn entity_key(&self) -> Option<&String> {
+                    if self.name.is_empty() {
+                        None
+                    } else {
+                        Some(&self.name)
+                    }
+                }
+
+                fn set_entity_key(&mut self, key: String) {
+                    self.name = key;
+                }
+            }
+        )+
+    };
+}
+
+/// Implements [`KeyedEntity<$key_ty>`] for structs with a numeric identifier field (`id` or `vni`).
+#[macro_export]
+macro_rules! impl_keyed_entity_num {
+    ($ty:ty, $field:ident, $key_ty:ty) => {
+        impl $crate::primitives::KeyedEntity<$key_ty> for $ty {
+            fn entity_key(&self) -> Option<&$key_ty> {
+                if self.$field == 0 {
+                    None
+                } else {
+                    Some(&self.$field)
+                }
+            }
+
+            fn set_entity_key(&mut self, key: $key_ty) {
+                self.$field = key;
+            }
+        }
+    };
+}

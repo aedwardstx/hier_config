@@ -505,7 +505,7 @@ fn merge_bgp_peer_group(
             &overlay.conditional_advertisements,
             policy,
         ),
-        enabled: base.enabled && overlay.enabled,
+        enabled: overlay.enabled.or(base.enabled),
     }
 }
 
@@ -608,7 +608,7 @@ fn merge_bgp_neighbor(
             &overlay.conditional_advertisements,
             policy,
         ),
-        enabled: base.enabled && overlay.enabled,
+        enabled: overlay.enabled.or(base.enabled),
     }
 }
 
@@ -629,6 +629,7 @@ fn merge_bgp_interface_neighbor(
         remote_as: merge_remote_as(base.remote_as, overlay.remote_as),
         remote_as_external: base.remote_as_external || overlay.remote_as_external,
         extended_nexthop: base.extended_nexthop || overlay.extended_nexthop,
+        enabled: overlay.enabled.or(base.enabled),
     }
 }
 
@@ -639,14 +640,14 @@ fn merge_bgp_ipv6_neighbor(
 ) -> BgpIpv6Neighbor {
     BgpIpv6Neighbor {
         peer_ip: overlay.peer_ip,
-        route_policy_in: overlay
-            .route_policy_in
+        import_policy: overlay
+            .import_policy
             .clone()
-            .or_else(|| base.route_policy_in.clone()),
-        route_policy_out: overlay
-            .route_policy_out
+            .or_else(|| base.import_policy.clone()),
+        export_policy: overlay
+            .export_policy
             .clone()
-            .or_else(|| base.route_policy_out.clone()),
+            .or_else(|| base.export_policy.clone()),
         import_policy_chain: merge_vec(
             &base.import_policy_chain,
             &overlay.import_policy_chain,
@@ -1400,6 +1401,7 @@ fn merge_services(base: &ServiceConfig, overlay: &ServiceConfig) -> ServiceConfi
         lb_pools: merge_map_replace(&base.lb_pools, &overlay.lb_pools),
         virtual_servers: merge_map_replace(&base.virtual_servers, &overlay.virtual_servers),
         qos_class_maps: merge_map_replace(&base.qos_class_maps, &overlay.qos_class_maps),
+        qos_policy_maps: merge_map_replace(&base.qos_policy_maps, &overlay.qos_policy_maps),
         nac_global_enabled: base.nac_global_enabled || overlay.nac_global_enabled,
         nac_user_roles: merge_map_replace(&base.nac_user_roles, &overlay.nac_user_roles),
     }
@@ -1794,7 +1796,7 @@ fn apply_bool_override(cfg: &mut NeutralConfig, path: &str, val: bool) {
                 && let Some(nbr) = bgp.neighbors.get_mut(&peer_ip)
             {
                 match field {
-                    "enabled" => nbr.enabled = val,
+                    "enabled" => nbr.enabled = Some(val),
                     "next_hop_self" => nbr.next_hop_self = val,
                     "route_reflector_client" => nbr.route_reflector_client = val,
                     "send_community" => nbr.send_community = val,

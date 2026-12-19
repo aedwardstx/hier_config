@@ -455,3 +455,142 @@ def test_all_ten_lazy_frozen_views_with_patch_validate_and_with_neutral() -> Non
     rendered = updated_dev.to_text(Platform.CISCO_IOS)
     assert "description new-uplink" in rendered
     assert "ip wccp 61" in rendered
+
+
+def test_v4_key_hydration_deep_views_tombstones_and_device_parity() -> None:
+    """Milestone A/B/C/D/E: map-key hydration, deep O(1) views, tombstones, DeviceConfig parity."""
+    # Auto-hydrated map keys without repeating inner name/id fields.
+    cfg = NeutralConfig.from_dict(
+        {
+            "system": {"hostname": "leaf-v4"},
+            "interfaces": {
+                "Ethernet1": {"mtu": 9216},
+                "Ethernet99": {"description": "decommission"},
+            },
+            "switching": {
+                "vlans": {
+                    "100": {"name": "USERS", "active": True},
+                    "999": {"name": "OLD", "active": False},
+                }
+            },
+            "security": {
+                "ipv4_acls": {
+                    "EDGE_IN": {
+                        "lines": [
+                            {
+                                "action": "permit",
+                                "protocol": "tcp",
+                                "src_prefix": "10.0.0.0/8",
+                                "dst_prefix": "0.0.0.0/0",
+                            }
+                        ]
+                    }
+                }
+            },
+            "policy": {
+                "prefix_lists": {
+                    "PL_IN": {
+                        "entries": [
+                            {
+                                "sequence": 10,
+                                "action": "permit",
+                                "prefix": "10.0.0.0/8",
+                            }
+                        ]
+                    }
+                },
+                "route_policies": {
+                    "RM_OUT": {"statements": [{"sequence": 10, "action": "permit"}]}
+                },
+            },
+            "services": {
+                "qos_policy_maps": {
+                    "WAN_OUT": {
+                        "classes": [
+                            {"class_name": "VOICE", "priority": True, "set_dscp": 46},
+                            {"class_name": "class-default", "bandwidth_percent": 50},
+                        ]
+                    }
+                }
+            },
+            "routing": {
+                "bgp_processes": [
+                    {
+                        "local_as": 65001,
+                        "multipath_relax": True,
+                        "neighbors": {
+                            "10.0.0.2": {"peer_ip": "10.0.0.2", "remote_as": 65002}
+                        },
+                    }
+                ]
+            },
+        }
+    )
+
+    assert cfg.interfaces["Ethernet1"].name == "Ethernet1"
+    assert cfg.interfaces["Ethernet1"].mtu == 9216
+
+    # Mismatched inner key raises ValueError.
+    with pytest.raises(ValueError, match="Ethernet2"):
+        NeutralConfig.from_dict({"interfaces": {"Ethernet1": {"name": "Ethernet2"}}})
+
+    # Deep O(1) sub-entity views.
+    sw = cfg.switching
+    assert sw is not None
+    v100 = sw.vlans[100]
+    assert v100.id == 100
+    assert v100.name == "USERS"
+    assert v100.active is True
+    assert v100.is_active is True
+
+    sec = cfg.security
+    assert sec is not None
+    acl = sec.ipv4_acls["EDGE_IN"]
+    assert acl.name == "EDGE_IN"
+    assert acl.line_count == 1
+    assert len(acl) == 1
+
+    rm = cfg.policy.route_policies["RM_OUT"]
+    assert rm.name == "RM_OUT"
+    assert rm.statement_count == 1
+
+    pl = cfg.policy.prefix_lists["PL_IN"]
+    assert pl.name == "PL_IN"
+    assert pl.entry_count == 1
+
+    svc = cfg.services
+    assert svc is not None
+    pm = svc.qos_policy_maps["WAN_OUT"]
+    assert pm.name == "WAN_OUT"
+    assert pm.class_names == ["VOICE", "class-default"]
+
+    # Tombstones & bool_overrides on merge() and with_patch().
+    pruned = cfg.merge(
+        NeutralConfig.from_dict({}),
+        remove_interfaces=["Ethernet99"],
+        remove_vlans=[999],
+        bool_overrides={"routing.bgp.default.65001.multipath_relax": False},
+    )
+    assert "Ethernet99" not in pruned.interfaces
+    assert pruned.switching is not None
+    assert 999 not in pruned.switching.vlans
+    assert (
+        pruned.routing.bgp_processes[0].to_dict().get("multipath_relax", False) is False
+    )
+
+    # DeviceConfig parity: .validate(), .with_patch(), and lazy domain getters.
+    ios_cfg = (
+        "hostname edge-v4\n"
+        "ip wccp 61\n"
+        "interface Ethernet1\n"
+        " ip address 10.1.0.1 255.255.255.254\n"
+    )
+    dev = DeviceConfig.from_text(Platform.CISCO_IOS, ios_cfg)
+    assert dev.system.hostname == "edge-v4"
+    assert "Ethernet1" in dev.interfaces
+    assert dev.validate() == []
+
+    patched_dev = dev.with_patch({"interfaces": {"Ethernet1": {"mtu": 9216}}})
+    assert patched_dev.interfaces["Ethernet1"].mtu == 9216
+    assert patched_dev.has_residuals is True
+    assert "ip wccp 61" in patched_dev.to_text(Platform.CISCO_IOS)

@@ -138,6 +138,7 @@ const fn is_unused_eligible(id: &StructureId) -> bool {
             | StructureKind::NacUserRole
             | StructureKind::RouteCondition
             | StructureKind::QosClassMap
+            | StructureKind::QosPolicyMap
             | StructureKind::BfdProfile
     )
 }
@@ -222,6 +223,9 @@ fn collect_definitions(model: &NeutralConfig, defined: &mut BTreeSet<StructureId
         }
         for name in svc.qos_class_maps.keys() {
             defined.insert(StructureId::new(StructureKind::QosClassMap, name));
+        }
+        for name in svc.qos_policy_maps.keys() {
+            defined.insert(StructureId::new(StructureKind::QosPolicyMap, name));
         }
     }
     if let Some(dormant) = model.dormant_structures.as_deref() {
@@ -328,6 +332,24 @@ fn collect_interface_references(model: &NeutralConfig, out: &mut Vec<StructureRe
                     StructureKind::Interface,
                     l2_if.as_str(),
                     format!("interface:{ifname}:static_arp:l2_interface"),
+                );
+            }
+        }
+        if let Some(svc) = iface.services.as_deref() {
+            if let Some(pm) = &svc.service_policy_in {
+                push_ref(
+                    out,
+                    StructureKind::QosPolicyMap,
+                    pm.as_str(),
+                    format!("interface:{ifname}:service_policy_in"),
+                );
+            }
+            if let Some(pm) = &svc.service_policy_out {
+                push_ref(
+                    out,
+                    StructureKind::QosPolicyMap,
+                    pm.as_str(),
+                    format!("interface:{ifname}:service_policy_out"),
                 );
             }
         }
@@ -575,8 +597,8 @@ fn collect_vrf_and_routing_references(model: &NeutralConfig, out: &mut Vec<Struc
                 collect_bgp_policy_refs(
                     out,
                     &ctx,
-                    nbr.route_policy_in.as_deref(),
-                    nbr.route_policy_out.as_deref(),
+                    nbr.import_policy.as_deref(),
+                    nbr.export_policy.as_deref(),
                     &[],
                     &[],
                     None,
@@ -1013,6 +1035,22 @@ fn collect_overlay_and_service_references(model: &NeutralConfig, out: &mut Vec<S
                 push_ref(out, StructureKind::Ipv4Acl, acl.as_str(), &ctx);
             }
         }
+        for (pm_name, pm) in &svc.qos_policy_maps {
+            let ctx = format!("qos_policy_map:{pm_name}");
+            for cls in &pm.classes {
+                if !cls.class_name.eq_ignore_ascii_case("class-default") {
+                    push_ref(
+                        out,
+                        StructureKind::QosClassMap,
+                        cls.class_name.as_str(),
+                        &ctx,
+                    );
+                }
+                if let Some(child_pm) = &cls.service_policy {
+                    push_ref(out, StructureKind::QosPolicyMap, child_pm.as_str(), &ctx);
+                }
+            }
+        }
     }
 }
 
@@ -1095,6 +1133,22 @@ fn collect_management_references(model: &NeutralConfig, out: &mut Vec<StructureR
             StructureKind::Ipv6Acl,
             acl.as_str(),
             "management:copp:acl_v6",
+        );
+    }
+    if let Some(pm) = &mgmt.copp.service_policy_in {
+        push_ref(
+            out,
+            StructureKind::QosPolicyMap,
+            pm.as_str(),
+            "management:copp:service_policy_in",
+        );
+    }
+    if let Some(pm) = &mgmt.copp.service_policy_out {
+        push_ref(
+            out,
+            StructureKind::QosPolicyMap,
+            pm.as_str(),
+            "management:copp:service_policy_out",
         );
     }
 }

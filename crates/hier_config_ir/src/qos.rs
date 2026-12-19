@@ -104,6 +104,7 @@ impl QosClassMatchClause {
 #[serde(deny_unknown_fields)]
 pub struct QosClassMap {
     /// Canonical `class-map` name.
+    #[serde(default)]
     pub name: String,
     /// Clause combination semantics (`match-all` vs `match-any`).
     #[serde(default)]
@@ -157,6 +158,78 @@ impl QosClassMap {
                 .clauses
                 .iter()
                 .any(|c| c.matches(dscp, cos, precedence, ip_protocol, qos_group, &acl_matches)),
+        }
+    }
+}
+
+/// Per-class `QoS` action block inside a [`QosPolicyMap`] (`class <name>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QosPolicyClass {
+    /// Referenced [`QosClassMap`] name (or `"class-default"`).
+    pub class_name: String,
+    /// Whether strict-priority queueing (`priority`) is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub priority: bool,
+    /// Optional strict-priority bandwidth cap in kbps (`priority <kbps>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_kbps: Option<u64>,
+    /// Optional guaranteed minimum bandwidth in kbps (`bandwidth <kbps>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_kbps: Option<u64>,
+    /// Optional guaranteed minimum bandwidth percentage (`bandwidth percent <pct>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_percent: Option<u8>,
+    /// Optional average traffic shaping rate in bps (`shape average <bps>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape_average_bps: Option<u64>,
+    /// Optional policing Committed Information Rate in bps (`police cir <bps>` / `police <bps>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub police_cir_bps: Option<u64>,
+    /// Optional DSCP remarking value (`0..=63`, `set dscp <val>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_dscp: Option<u8>,
+    /// Optional IEEE 802.1p `CoS` remarking value (`0..=7`, `set cos <val>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_cos: Option<u8>,
+    /// Optional queue limit in packets (`queue-limit <packets>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_limit_packets: Option<u32>,
+    /// Optional nested child [`QosPolicyMap`] name (`service-policy <child>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_policy: Option<String>,
+}
+
+impl QosPolicyClass {
+    /// Creates an empty [`QosPolicyClass`] for `class_name`.
+    #[must_use]
+    pub fn new(class_name: impl Into<String>) -> Self {
+        Self {
+            class_name: class_name.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Vendor-neutral `QoS` traffic policy (`policy-map`) containing ordered per-class actions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QosPolicyMap {
+    /// Canonical `policy-map` name.
+    #[serde(default)]
+    pub name: String,
+    /// Ordered per-class `QoS` action entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub classes: Vec<QosPolicyClass>,
+}
+
+impl QosPolicyMap {
+    /// Creates an empty [`QosPolicyMap`] with the given canonical name.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            classes: Vec::new(),
         }
     }
 }

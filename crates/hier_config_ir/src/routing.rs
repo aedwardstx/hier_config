@@ -46,10 +46,18 @@ pub struct RoutingConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rip_processes: Vec<RipProcess>,
     /// Named vendor-independent BFD profiles (`bfd-template` / `bfd profile`) keyed by profile name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_btree_map"
+    )]
     pub bfd_profiles: BTreeMap<String, BfdProfile>,
     /// Configured object trackers keyed by numeric track ID.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_btree_map"
+    )]
     pub track_objects: BTreeMap<u32, TrackObject>,
     /// Optional device-level IP, BGP (`MBGP` / `NG-MVPN` / `EVPN SMET`), and MPLS (`mLDP` / `P2MP-TE` / `Tree-SID` / `BIER`) multicast config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,19 +133,39 @@ impl RoutingConfig {
 #[serde(deny_unknown_fields)]
 pub struct PolicyCatalog {
     /// Configured prefix lists keyed by name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_btree_map"
+    )]
     pub prefix_lists: BTreeMap<String, PrefixList>,
     /// Configured BGP community lists keyed by name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_btree_map"
+    )]
     pub community_lists: BTreeMap<String, CommunityList>,
     /// Configured BGP AS-path access lists keyed by name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_btree_map"
+    )]
     pub as_path_lists: BTreeMap<String, AsPathAccessList>,
     /// Configured route policies keyed by name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_btree_map"
+    )]
     pub route_policies: BTreeMap<String, RoutePolicy>,
     /// Named route-existence conditions keyed by condition name (`policy-options condition`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_btree_map"
+    )]
     pub route_conditions: BTreeMap<String, RouteExistenceCondition>,
 }
 
@@ -501,6 +529,7 @@ pub enum TrackKind {
 #[serde(deny_unknown_fields)]
 pub struct TrackObject {
     /// Numeric track identifier (`track <id> ...`).
+    #[serde(default)]
     pub id: u32,
     /// Condition evaluated by this tracker.
     pub kind: TrackKind,
@@ -560,11 +589,19 @@ pub struct BgpConditionalInjection {
 #[serde(deny_unknown_fields)]
 pub struct BgpAfPeerSettings {
     /// Optional inbound route-policy / route-map name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_policy_in: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "route_policy_in"
+    )]
+    pub import_policy: Option<String>,
     /// Optional outbound route-policy / route-map name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_policy_out: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "route_policy_out"
+    )]
+    pub export_policy: Option<String>,
     /// Optional ordered inbound policy chain.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub import_policy_chain: Vec<String>,
@@ -657,10 +694,10 @@ macro_rules! define_bgp_peer_struct {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             pub ebgp_multihop: Option<u8>,
             /// Optional inbound route-policy / route-map name.
-            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[serde(default, skip_serializing_if = "Option::is_none", alias = "route_policy_in")]
             pub import_policy: Option<String>,
             /// Optional outbound route-policy / route-map name.
-            #[serde(default, skip_serializing_if = "Option::is_none")]
+            #[serde(default, skip_serializing_if = "Option::is_none", alias = "route_policy_out")]
             pub export_policy: Option<String>,
             /// Optional ordered inbound policy chain (e.g. Junos `import [ p1 p2 ]`).
             #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -759,13 +796,13 @@ macro_rules! define_bgp_peer_struct {
             /// Optional conditional BGP advertisement rules (`advertise-map` + `exist-map`/`non-exist-map`).
             #[serde(default, skip_serializing_if = "Vec::is_empty")]
             pub conditional_advertisements: Vec<BgpConditionalAdvertisement>,
-            /// Administrative status (`true` = enabled, `false` = shutdown).
-            #[serde(default = "default_true")]
-            pub enabled: bool,
+            /// Administrative status (`None` = inherit / default enabled, `Some(true)` = explicitly enabled / `no shutdown`, `Some(false)` = shutdown).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub enabled: Option<bool>,
         }
 
         impl $name {
-            /// Creates an administratively enabled instance.
+            /// Creates an administratively enabled instance (`enabled: None`, defaulting to enabled).
             pub $($new_const)? fn new($new_arg: $new_arg_ty) -> Self {
                 Self {
                     $id_field: $new_id_expr,
@@ -808,16 +845,22 @@ macro_rules! define_bgp_peer_struct {
                     suppress_peer_as_on_export: false,
                     advertise_peer_as: false,
                     conditional_advertisements: Vec::new(),
-                    enabled: true,
+                    enabled: None,
                 }
+            }
+
+            /// Returns whether this BGP peer / group is administratively enabled (`true` unless `enabled == Some(false)`).
+            #[must_use]
+            pub const fn is_enabled(&self) -> bool {
+                !matches!(self.enabled, Some(false))
             }
 
             /// Projects this peer's address-family attributes into a unified [`BgpAfPeerSettings`].
             #[must_use]
             pub fn af_settings(&self) -> BgpAfPeerSettings {
                 BgpAfPeerSettings {
-                    route_policy_in: self.import_policy.clone(),
-                    route_policy_out: self.export_policy.clone(),
+                    import_policy: self.import_policy.clone(),
+                    export_policy: self.export_policy.clone(),
                     import_policy_chain: self.import_policy_chain.clone(),
                     export_policy_chain: self.export_policy_chain.clone(),
                     distribute_list_in: self.distribute_list_in.clone(),
@@ -908,6 +951,7 @@ pub enum MetricOp {
 #[serde(deny_unknown_fields)]
 pub struct RouteExistenceCondition {
     /// Condition name.
+    #[serde(default)]
     pub name: String,
     /// Exact prefix that must exist in the target RIB / BGP table.
     pub prefix: IpPrefix,
@@ -1041,8 +1085,8 @@ impl BgpNeighbor {
             self.local_as_no_prepend |= group.local_as_no_prepend;
             self.local_as_replace_as |= group.local_as_replace_as;
         }
-        if !group.enabled {
-            self.enabled = false;
+        if self.enabled.is_none() {
+            self.enabled = group.enabled;
         }
     }
 }
@@ -1065,6 +1109,17 @@ pub struct BgpInterfaceNeighbor {
     /// Whether RFC 5549 IPv4-over-IPv6 extended next-hop is enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub extended_nexthop: bool,
+    /// Administrative status (`None` = inherit / default enabled, `Some(true)` = explicitly enabled, `Some(false)` = shutdown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+impl BgpInterfaceNeighbor {
+    /// Returns whether this interface-scoped BGP neighbor is administratively enabled (`true` unless `enabled == Some(false)`).
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        !matches!(self.enabled, Some(false))
+    }
 }
 
 /// Vendor-neutral BGP routing process configuration.
@@ -1314,6 +1369,7 @@ pub struct CommunityListEntry {
 #[serde(deny_unknown_fields)]
 pub struct CommunityList {
     /// Community-list name.
+    #[serde(default)]
     pub name: String,
     /// `true` for expanded regex community lists (`ip community-list expanded ...`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1548,6 +1604,7 @@ pub struct AsPathAccessListEntry {
 #[serde(deny_unknown_fields)]
 pub struct AsPathAccessList {
     /// AS-path access-list name.
+    #[serde(default)]
     pub name: String,
     /// Ordered match entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
