@@ -5,15 +5,15 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use hier_config_ir::{AclAction, NeutralConfig, PoolMember, SnatMode, VirtualServer};
+use hier_config_ir::{
+    AclAction, IpPrefix, Ipv4Prefix, Ipv6Prefix, NeutralConfig, PoolMember, SnatMode, VirtualServer,
+};
 
 use crate::Dataplane;
 use crate::acl::{compile_acl_to_bdds, test_filter};
 use crate::bdd::{BddArena, BddId, BddLimitError, BddVar};
 use crate::fib::FibAction;
-use crate::header_space::{
-    Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix, PortRange,
-};
+use crate::header_space::{Flow, HeaderSpace, PortRange};
 use crate::nat_pbr::expand_object_groups;
 use crate::rib::{TrackEvaluator, VrfRib};
 
@@ -233,29 +233,8 @@ pub fn eval_concrete_lb(
 
     let fib = dataplane.vrf_fib(node, vrf);
     let mut branches = Vec::new();
-    for member in eligible_members {
-        let actions = fib.and_then(|f| f.lookup(member.address));
-        let Some(actions) = actions else {
-            let mut rewritten = flow;
-            rewritten.dst_ip = member.address;
-            if member.port != 0 {
-                rewritten.dst_port = member.port;
-            }
-            branches.push(ConcreteLbBranch {
-                virtual_server: vs.name.clone(),
-                pool: vs.pool_name.clone(),
-                vip: vs.vip,
-                member_ip: member.address,
-                member_port: member.port,
-                snat_ip: None,
-                rewritten_flow: rewritten,
-                fib_action: None,
-            });
-            continue;
-        };
-
-        for action in actions {
-            let snat_ip = resolve_snat_ip(&device.neutral, vs.snat, action, member.address);
+    let make_branch =
+        |member: &PoolMember, snat_ip: Option<IpAddr>, fib_action: Option<FibAction>| {
             let mut rewritten = flow;
             rewritten.dst_ip = member.address;
             if member.port != 0 {
@@ -264,7 +243,7 @@ pub fn eval_concrete_lb(
             if let Some(sip) = snat_ip {
                 rewritten.src_ip = sip;
             }
-            branches.push(ConcreteLbBranch {
+            ConcreteLbBranch {
                 virtual_server: vs.name.clone(),
                 pool: vs.pool_name.clone(),
                 vip: vs.vip,
@@ -272,8 +251,17 @@ pub fn eval_concrete_lb(
                 member_port: member.port,
                 snat_ip,
                 rewritten_flow: rewritten,
-                fib_action: Some(action.clone()),
-            });
+                fib_action,
+            }
+        };
+    for member in eligible_members {
+        let Some(actions) = fib.and_then(|f| f.lookup(member.address)) else {
+            branches.push(make_branch(member, None, None));
+            continue;
+        };
+        for action in actions {
+            let snat_ip = resolve_snat_ip(&device.neutral, vs.snat, action, member.address);
+            branches.push(make_branch(member, snat_ip, Some(action.clone())));
         }
     }
 
@@ -550,26 +538,11 @@ fn encode_lb_target(
 }
 
 fn encode_host_ip(arena: &mut BddArena, ip: IpAddr, is_src: bool) -> Result<BddId, BddLimitError> {
-    match ip {
-        IpAddr::V4(v4) => {
-            let Ok(prefix) = HsIpv4Prefix::new(v4, 32) else {
-                return Ok(BddId::FALSE);
-            };
-            if is_src {
-                HeaderSpace::encode_src_ipv4_prefix(arena, prefix)
-            } else {
-                HeaderSpace::encode_dst_ipv4_prefix(arena, prefix)
-            }
-        }
-        IpAddr::V6(v6) => {
-            let Ok(prefix) = HsIpv6Prefix::new(v6, 128) else {
-                return Ok(BddId::FALSE);
-            };
-            if is_src {
-                HeaderSpace::encode_src_ipv6_prefix(arena, prefix)
-            } else {
-                HeaderSpace::encode_dst_ipv6_prefix(arena, prefix)
-            }
-        }
-    }
+    let Ok(prefix) = (match ip {
+        IpAddr::V4(v4) => Ipv4Prefix::new(v4, 32).map(IpPrefix::V4),
+        IpAddr::V6(v6) => Ipv6Prefix::new(v6, 128).map(IpPrefix::V6),
+    }) else {
+        return Ok(BddId::FALSE);
+    };
+    crate::firewall::encode_ir_prefix(arena, prefix, is_src)
 }
