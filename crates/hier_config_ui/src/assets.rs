@@ -89,7 +89,9 @@ button:active, .btn:active { transform: translateY(1px); }
 .kbd { display: inline-flex; align-items: center; padding: 1px 5px; border-radius: 4px; font-family: var(--font-mono); font-size: 10.5px; background: var(--surface-3); border: 1px solid var(--border-strong); color: var(--muted); }
 
 /* Main Workspace */
-.studio-main { padding: 16px 20px 36px; max-width: 1760px; margin: 0 auto; }
+.studio-main { padding: 16px 20px 36px; max-width: 1760px; margin: 0 auto; box-sizing: border-box; }
+body.has-drawer-open .studio-main { margin-right: var(--drawer-reserve-w, 0px); max-width: calc(100vw - var(--drawer-reserve-w, 0px)); transition: margin-right 180ms cubic-bezier(0.16, 1, 0.3, 1), max-width 180ms cubic-bezier(0.16, 1, 0.3, 1); }
+body.is-resizing .studio-main { transition: none; }
 .banner { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-radius: var(--radius-md); border-left: 4px solid var(--warn); margin-bottom: 14px; font-size: 13px; }
 .card { border-radius: var(--radius-lg); padding: 16px; margin-bottom: 16px; }
 .card-header { flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
@@ -2332,35 +2334,66 @@ pub const STUDIO_JS: &str = r##"
   });
 
   // Clean URL submission for Topology Projection form (preserves all regex, cohort, group_by, mgmt & CoI params)
-  $('topo-projection-form')?.addEventListener('submit', (ev) => {
-    ev.preventDefault();
-    const form = ev.currentTarget;
-    const params = new URLSearchParams();
-    const snap = form.querySelector('[name="snapshot"]')?.value || meta.snapshot || '';
-    const lens = form.querySelector('[name="lens"]')?.value || meta.lens || 'l3_routing';
-    const groupBy = form.querySelector('[name="group_by"]')?.value || '';
-    const includeMgmt = form.querySelector('[name="include_mgmt"]')?.value || '';
-    const foldChecked = Boolean(form.querySelector('[name="fold"]')?.checked);
-    const expandAllChecked = Boolean(form.querySelector('[name="expand_all"]')?.checked);
-    const nodeRegex = (form.querySelector('[name="node_regex"]')?.value || '').trim();
-    const cohortRegex = (form.querySelector('[name="cohort_regex"]')?.value || '').trim();
-    const coiVal = (form.querySelector('[name="coi"]')?.value || '').trim();
-    const hopsVal = form.querySelector('[name="coi_hops"]')?.value || '2';
-    if (snap) params.set('snapshot', snap);
-    params.set('tab', 'topology');
-    params.set('lens', lens);
-    if (groupBy) params.set('group_by', groupBy);
-    if (includeMgmt === 'true') params.set('include_mgmt', 'true');
-    params.set('fold', String(foldChecked));
-    if (expandAllChecked) params.set('expand_all', 'true');
-    if (nodeRegex) params.set('node_regex', nodeRegex);
-    if (cohortRegex) params.set('cohort_regex', cohortRegex);
-    if (coiVal) {
-      params.set('coi', coiVal);
-      params.set('coi_hops', hopsVal);
+  const topoProjectionForm = $('topo-projection-form');
+  if (topoProjectionForm) {
+    const initialNodeRegex = (topoProjectionForm.querySelector('[name="node_regex"]')?.value || '').trim();
+    const initialCohortRegex = (topoProjectionForm.querySelector('[name="cohort_regex"]')?.value || '').trim();
+    const clearStaleExpandCohort = () => {
+      const ecInput = topoProjectionForm.querySelector('[name="expand_cohort"]');
+      if (ecInput) ecInput.value = '';
+    };
+    topoProjectionForm.querySelector('[name="node_regex"]')?.addEventListener('input', (ev) => {
+      if ((ev.currentTarget.value || '').trim() !== initialNodeRegex) clearStaleExpandCohort();
+    });
+    topoProjectionForm.querySelector('[name="cohort_regex"]')?.addEventListener('input', (ev) => {
+      if ((ev.currentTarget.value || '').trim() !== initialCohortRegex) clearStaleExpandCohort();
+    });
+    const submitProjectionForm = () => {
+      if (typeof topoProjectionForm.requestSubmit === 'function') {
+        topoProjectionForm.requestSubmit();
+      } else {
+        topoProjectionForm.submit();
+      }
+    };
+    for (const sel of ['select[name="group_by"]', 'input[name="fold"]', 'input[name="expand_all"]']) {
+      topoProjectionForm.querySelector(sel)?.addEventListener('change', submitProjectionForm);
     }
-    window.location.href = `/?${params.toString()}`;
-  });
+    topoProjectionForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const form = ev.currentTarget;
+      const params = new URLSearchParams();
+      const snap = form.querySelector('[name="snapshot"]')?.value || meta.snapshot || '';
+      const lens = form.querySelector('[name="lens"]')?.value || meta.lens || 'l3_routing';
+      const groupBy = form.querySelector('[name="group_by"]')?.value || '';
+      const includeMgmt = form.querySelector('[name="include_mgmt"]')?.value || '';
+      const foldChecked = Boolean(form.querySelector('[name="fold"]')?.checked);
+      const expandAllChecked = Boolean(form.querySelector('[name="expand_all"]')?.checked);
+      const nodeRegex = (form.querySelector('[name="node_regex"]')?.value || '').trim();
+      const cohortRegex = (form.querySelector('[name="cohort_regex"]')?.value || '').trim();
+      const expandCohortRaw = (form.querySelector('[name="expand_cohort"]')?.value || '').trim();
+      const regexChanged = nodeRegex !== initialNodeRegex || cohortRegex !== initialCohortRegex;
+      const expandCohort = regexChanged ? '' : expandCohortRaw;
+      const coiVal = (form.querySelector('[name="coi"]')?.value || '').trim();
+      const hopsVal = form.querySelector('[name="coi_hops"]')?.value || '2';
+      if (snap) params.set('snapshot', snap);
+      params.set('tab', 'topology');
+      params.set('lens', lens);
+      if (groupBy) params.set('group_by', groupBy);
+      if (includeMgmt === 'true') params.set('include_mgmt', 'true');
+      params.set('fold', String(foldChecked));
+      if (expandAllChecked) params.set('expand_all', 'true');
+      if (nodeRegex) params.set('node_regex', nodeRegex);
+      if (cohortRegex) params.set('cohort_regex', cohortRegex);
+      if (expandCohort && !expandAllChecked && !coiVal) {
+        params.set('expand_cohort', expandCohort);
+      }
+      if (coiVal) {
+        params.set('coi', coiVal);
+        params.set('coi_hops', hopsVal);
+      }
+      window.location.href = `/?${params.toString()}`;
+    });
+  }
 
   const fetchDeviceModel = async (deviceId) => {
     if (!meta.snapshot || !deviceId) return null;
@@ -2511,11 +2544,30 @@ pub const STUDIO_JS: &str = r##"
     hoverOverlay.appendChild(clone);
   };
 
+  const syncDrawerReserve = () => {
+    let maxW = 0;
+    $$('.inspector-drawer.is-open').forEach((el) => {
+      const w = el.offsetWidth || parseInt(el.style.width || '0', 10) || 420;
+      if (w > maxW) maxW = w;
+    });
+    const clamped = maxW > 0 ? Math.min(maxW, Math.max(0, window.innerWidth - 360)) : 0;
+    document.documentElement.style.setProperty('--drawer-reserve-w', `${clamped}px`);
+    document.body.classList.toggle('has-drawer-open', clamped > 0);
+    if (typeof window.__hcCanvasRedraw === 'function') {
+      window.__hcCanvasRedraw();
+      requestAnimationFrame(() => window.__hcCanvasRedraw?.());
+    }
+  };
+  window.__hcSyncDrawerReserve = syncDrawerReserve;
+  window.addEventListener('resize', () => {
+    if (document.body.classList.contains('has-drawer-open')) syncDrawerReserve();
+  });
+
   const closeDrawer = () => {
     selectedNodeId = null; selectedEdgeId = null;
     clearHoverOverlay(); clearSpotlight();
     drawer?.classList.remove('is-open');
-    if (typeof window.__hcCanvasRedraw === 'function') window.__hcCanvasRedraw();
+    syncDrawerReserve();
   };
   onClick('inspector-close', closeDrawer);
 
@@ -2611,6 +2663,7 @@ pub const STUDIO_JS: &str = r##"
 
     drawerBody.innerHTML = html;
     drawer.classList.add('is-open');
+    syncDrawerReserve();
     bindJumpNodes(drawerBody);
 
     if (node.kind === 'device') {
@@ -2718,6 +2771,7 @@ pub const STUDIO_JS: &str = r##"
 
       drawerBody.innerHTML = html;
       drawer.classList.add('is-open');
+      syncDrawerReserve();
       bindJumpNodes(drawerBody);
 
       const cleanIp = (raw) => String(raw).split(',')[0].split('/')[0].trim();
@@ -3310,8 +3364,10 @@ pub const STUDIO_JS: &str = r##"
 
       const applyVal = (v) => {
         const clamped = Math.max(minV, Math.min(maxV, Math.round(v)));
-        if (axis === 'x-left') target.style.width = `${clamped}px`;
-        else if (axis === 'y-bottom') { target.style.height = `${clamped}px`; target.style.maxHeight = `${maxV}px`; }
+        if (axis === 'x-left') {
+          target.style.width = `${clamped}px`;
+          if (typeof window.__hcSyncDrawerReserve === 'function') window.__hcSyncDrawerReserve();
+        } else if (axis === 'y-bottom') { target.style.height = `${clamped}px`; target.style.maxHeight = `${maxV}px`; }
         if (typeof window.__hcCanvasRedraw === 'function') window.__hcCanvasRedraw();
       };
       const saved = Number(readStore(sizeKey(key)));
@@ -3996,8 +4052,8 @@ pub const STUDIO_JS: &str = r##"
     const refreshDiagBundle = async () => {
       try { const res = await rawFetch('/api/v1/diagnostics/bundle'); if (res.ok) renderDiagBundle(await res.json()); } catch {}
     };
-    onClick('studio-diag-trigger', () => { if (diagDrawer) { diagDrawer.classList.add('is-open'); refreshDiagBundle(); } });
-    onClick('diag-close', () => diagDrawer?.classList.remove('is-open'));
+    onClick('studio-diag-trigger', () => { if (diagDrawer) { diagDrawer.classList.add('is-open'); window.__hcSyncDrawerReserve?.(); refreshDiagBundle(); } });
+    onClick('diag-close', () => { diagDrawer?.classList.remove('is-open'); window.__hcSyncDrawerReserve?.(); });
     onClick('diag-refresh-btn', refreshDiagBundle);
     onClick('diag-clear-btn', async () => {
       try { await rawFetch('/api/v1/diagnostics/clear', { method: 'POST' }); if (diagCopyStatus) diagCopyStatus.textContent = 'Diagnostics buffer cleared.'; refreshDiagBundle(); } catch {}

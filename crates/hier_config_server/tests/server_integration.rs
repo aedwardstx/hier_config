@@ -1499,3 +1499,145 @@ async fn neutral_query_large_lazy_fleet_safety() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn perf_regression_350_device_multi_vlan_bgp_cohort_expand_and_warm_group_by_switch() {
+    use hier_config_server::{ApplicationService, Principal};
+    use hier_config_viz::{GraphOptions, GroupBy, Lens};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = tmp.path().join("cohort_350");
+    std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+    // 350 multi-VLAN + BGP + MLAG `ar-*` devices + 10 unrelated `dc-*` devices.
+    for i in 0..350_usize {
+        let pair = i / 2;
+        let side = i % 2;
+        let name = format!("ar-sw-{pair:03}-{side}");
+        let peer_oct3 = (pair / 60) + 1;
+        let peer_oct4 = (pair % 60) * 4 + 1;
+        let local_ip = peer_oct4 + side;
+        let peer_ip = peer_oct4 + (1 - side);
+        let asn = 65000 + (pair % 10);
+        let cfg = format!(
+            "hostname {name}\n!\n\
+             vlan 10,20,30,40,50,60,70,80,90,100\n!\n\
+             interface Loopback0\n ip address 10.255.{}.{}/32\n!\n\
+             interface Ethernet1\n no switchport\n ip address 10.100.{peer_oct3}.{local_ip}/30\n!\n\
+             interface Vlan10\n ip address 10.10.{}.{}/24\n!\n\
+             mlag configuration\n domain-id MLAG-{pair:03}\n local-interface Vlan4094\n peer-address 169.254.0.{}\n!\n\
+             router bgp {asn}\n router-id 10.255.{}.{}\n neighbor 10.100.{peer_oct3}.{peer_ip} remote-as {asn}\n!\n",
+            (i / 250) + 1,
+            (i % 250) + 1,
+            (pair % 200) + 1,
+            side + 1,
+            2 - side,
+            (i / 250) + 1,
+            (i % 250) + 1,
+        );
+        std::fs::write(repo_dir.join(format!("{name}.cfg")), cfg).expect("write ar cfg");
+    }
+    for i in 0..10_usize {
+        let name = format!("dc-leaf-{i:02}");
+        std::fs::write(
+            repo_dir.join(format!("{name}.cfg")),
+            format!(
+                "hostname {name}\n!\ninterface Loopback0\n ip address 10.200.0.{}/32\n!\n",
+                i + 1
+            ),
+        )
+        .expect("write dc cfg");
+    }
+
+    let registry =
+        Arc::new(SnapshotRegistry::new(None, None).with_allowed_roots(vec![repo_dir.clone()]));
+    let svc = ApplicationService::new(Arc::clone(&registry));
+    let principal = Principal::local_default(false);
+
+    let summary = svc
+        .load_directory(
+            &principal,
+            repo_dir.to_str().expect("utf8 path"),
+            Some("cohort_350".to_string()),
+            None,
+        )
+        .expect("load_directory");
+    assert_eq!(summary.stats.total_devices, 360);
+    assert_eq!(summary.stats.hydrated_devices, 0);
+
+    // Cold expand of 350-device `ar-` cohort under L3 Routing lens.
+    let cold_opts = GraphOptions {
+        lens: Lens::L3Routing,
+        group_by: GroupBy::ArchitecturalLayer,
+        cohort_regex: Some("(ar-).*".to_string()),
+        expand_cohort: Some("regex:ar-".to_string()),
+        fold_symmetry: true,
+        ..GraphOptions::default()
+    };
+    let t_cold = std::time::Instant::now();
+    let cold_graph = svc
+        .get_graph(&principal, "cohort_350", &cold_opts)
+        .expect("cold expand 350-device cohort");
+    let cold_ms = t_cold.elapsed().as_millis();
+    assert_eq!(cold_graph.stats.total_devices, 360);
+    assert!(
+        cold_graph.nodes.len() >= 350,
+        "expected >= 350 visible nodes in expanded cohort, got {}",
+        cold_graph.nodes.len()
+    );
+    assert!(
+        cold_graph.edges.iter().any(|e| e.protocol == "bgp"),
+        "expected synthesized BGP session edges in L3 routing lens"
+    );
+    let stats_after_cold = svc
+        .lazy_stats(&principal, "cohort_350")
+        .expect("lazy_stats");
+    assert_eq!(
+        stats_after_cold.hydrated_devices, 350,
+        "only the 350 ar-* cohort members should be hydrated (dc-* untouched)"
+    );
+    let cold_budget_ms: u128 = if cfg!(debug_assertions) {
+        15_000
+    } else {
+        5_000
+    };
+    assert!(
+        cold_ms < cold_budget_ms,
+        "cold 350-device cohort expand took {cold_ms}ms (budget < {cold_budget_ms}ms)"
+    );
+
+    // Warm Group By switches inside the expanded 350-device cohort must reuse the cached
+    // scoped (NetworkSnapshot, SynthesizedTopology) without re-hydrating and finish fast.
+    let warm_budget_ms: u128 = if cfg!(debug_assertions) { 1_000 } else { 200 };
+    for gb in [
+        GroupBy::MlagVpc,
+        GroupBy::BgpAsn,
+        GroupBy::L2Domain,
+        GroupBy::Vrf,
+    ] {
+        let warm_opts = GraphOptions {
+            group_by: gb,
+            ..cold_opts.clone()
+        };
+        let t_warm = std::time::Instant::now();
+        let warm_graph = svc
+            .get_graph(&principal, "cohort_350", &warm_opts)
+            .expect("warm group_by switch");
+        let warm_ms = t_warm.elapsed().as_millis();
+        assert_eq!(warm_graph.group_by, gb);
+        assert!(warm_graph.nodes.len() >= 350);
+        assert!(
+            warm_ms < warm_budget_ms,
+            "warm Group By switch ({}) on 350-device cohort took {warm_ms}ms (budget < {warm_budget_ms}ms)",
+            gb.as_str()
+        );
+    }
+
+    let stats_after_warm = svc
+        .lazy_stats(&principal, "cohort_350")
+        .expect("lazy_stats");
+    assert_eq!(
+        stats_after_warm.hydrated_devices, 350,
+        "warm Group By switches must not hydrate additional devices"
+    );
+}

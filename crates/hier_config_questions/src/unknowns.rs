@@ -140,6 +140,54 @@ impl UnknownsLedger {
         Self::build(snapshot, &devices, None, false)
     }
 
+    /// Computes only `(EpistemicVerdict, total_unknown_entries)` for a single `device`
+    /// without allocating [`UnknownEntry`] structs or running secret redaction regexes.
+    #[must_use]
+    pub fn summarize_device(snapshot: &NetworkSnapshot, device: &str) -> (EpistemicVerdict, usize) {
+        let Some(dev) = snapshot.device(device) else {
+            return (EpistemicVerdict::Proven, 0);
+        };
+        let mut total = 0usize;
+        let mut affecting_count = 0usize;
+        let mut critical_count = 0usize;
+
+        for node_id in dev.residual.tree.descendants(dev.residual.tree.root) {
+            if !dev
+                .residual
+                .tree
+                .get(node_id)
+                .is_some_and(hier_config_core::Node::is_leaf)
+            {
+                continue;
+            }
+            if dev.residual.is_dormant_lineage(node_id) {
+                continue;
+            }
+            let raw_lineage = dev.residual.tree.path(node_id);
+            let (_, impact, _) = classify_residual_lineage(&raw_lineage);
+            match impact {
+                ResidualImpact::Benign => {}
+                ResidualImpact::Affecting => affecting_count += 1,
+                ResidualImpact::Critical => critical_count += 1,
+            }
+            total += 1;
+        }
+
+        let runtime_unknowns =
+            collect_policy_runtime_unknowns(&dev.neutral, snapshot.resolutions());
+        affecting_count += runtime_unknowns.len();
+        total += runtime_unknowns.len();
+
+        let verdict = if critical_count > 0 {
+            EpistemicVerdict::Unverifiable
+        } else if affecting_count > 0 {
+            EpistemicVerdict::Conditional
+        } else {
+            EpistemicVerdict::Proven
+        };
+        (verdict, total)
+    }
+
     /// Builds an [`UnknownsLedger`] scoped to a specific set of `devices` in `snapshot`.
     #[must_use]
     pub fn for_devices(snapshot: &NetworkSnapshot, devices: &BTreeSet<String>) -> Self {

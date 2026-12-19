@@ -9,8 +9,9 @@ pub mod export;
 pub mod model;
 
 pub use builder::{
-    build_lazy_overview_graph, build_visual_graph, build_visual_graph_from_snapshot,
-    extract_cohort_key, regex_matches_device,
+    build_base_device_nodes, build_lazy_overview_graph, build_visual_graph,
+    build_visual_graph_from_cached, build_visual_graph_from_snapshot,
+    build_visual_graph_from_topology, extract_cohort_key, regex_matches_device,
 };
 pub use model::{
     BundledLinkSummary, CANVAS_RENDER_NODE_THRESHOLD, EdgeStatus, GraphOptions, GroupBy,

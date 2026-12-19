@@ -1706,3 +1706,69 @@ async fn workbench_neutral_query_controls_examples_and_ssr_execution() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn ssr_expanded_cohort_preserves_hidden_input_auto_submits_group_by_and_clears_focus() {
+    let app = make_ui_app(false, true);
+
+    // 1. Viewing an expanded cohort preserves expand_cohort in a hidden input inside the
+    //    projection form, wires auto-submit on group_by/fold/expand_all, and renders a
+    //    Clear Focus link that omits expand_cohort.
+    let expanded_html = get_ok(
+        &app,
+        "/?snapshot=scenario:bgp_session_mcdc&tab=topology&lens=l3_routing&group_by=mlag_vpc&cohort_regex=%28ar-%29.*&expand_cohort=regex%3Aar-&fold=true",
+    )
+    .await;
+    assert_contains_all(
+        &expanded_html,
+        &[
+            "data-testid=\"topology-projection-form\"",
+            "<input type=\"hidden\" name=\"expand_cohort\" value=\"regex:ar-\"",
+            "data-testid=\"group-by-select\" data-auto-submit=\"true\"",
+            "data-testid=\"expand-all-toggle\" data-auto-submit=\"true\"",
+            "data-testid=\"clear-focus-btn\"",
+        ],
+    );
+
+    // Verify the Clear Focus link specifically omits expand_cohort.
+    let clear_idx = expanded_html
+        .find("data-testid=\"clear-focus-btn\"")
+        .expect("clear-focus-btn present");
+    let clear_tag_end = expanded_html[clear_idx..]
+        .find("</a>")
+        .expect("closing anchor");
+    let clear_snippet = &expanded_html[clear_idx..clear_idx + clear_tag_end];
+    assert!(
+        !clear_snippet.contains("expand_cohort"),
+        "Clear Focus link must omit expand_cohort, got: {clear_snippet}"
+    );
+
+    // Verify inline Studio JS & CSS wire change auto-submit on group_by, fold, expand_all,
+    // clear stale expand_cohort, and shift the center workspace left when the right drawer opens/resizes.
+    assert_contains_all(
+        &expanded_html,
+        &[
+            "select[name=\"group_by\"]",
+            "input[name=\"fold\"]",
+            "input[name=\"expand_all\"]",
+            "requestSubmit",
+            "clearStaleExpandCohort",
+            "params.set('expand_cohort', expandCohort)",
+            "--drawer-reserve-w",
+            "__hcSyncDrawerReserve",
+            "body.has-drawer-open .studio-main",
+            "var(--drawer-reserve-w, 0px)",
+        ],
+    );
+
+    // 2. Without expand_cohort active, no hidden expand_cohort input is rendered in the form.
+    let overview_html = get_ok(
+        &app,
+        "/?snapshot=scenario:bgp_session_mcdc&tab=topology&lens=l3_routing",
+    )
+    .await;
+    assert_contains_none(
+        &overview_html,
+        &["<input type=\"hidden\" name=\"expand_cohort\""],
+    );
+}

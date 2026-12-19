@@ -12,8 +12,8 @@ use hier_config_questions::{
     ResiliencyScannerQuestion, SiteSymmetryQuestion, UnknownsLedger, UnknownsLedgerQuestion,
 };
 use hier_config_viz::{
-    GraphOptions, GroupBy, LARGE_FLEET_FOLD_THRESHOLD, Lens, VisualGraph,
-    build_lazy_overview_graph, build_visual_graph_from_snapshot,
+    GraphOptions, GroupBy, LARGE_FLEET_FOLD_THRESHOLD, Lens, VisualGraph, build_base_device_nodes,
+    build_lazy_overview_graph, build_visual_graph_from_cached,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -817,6 +817,34 @@ impl ApplicationService {
         })
     }
 
+    fn scoped_snapshot_and_topology(
+        &self,
+        ds: &crate::datasets::LoadedDataset,
+        snapshot_id: &str,
+        rev: u64,
+        scope_key: &str,
+        build_snap: impl FnOnce() -> Result<Arc<hier_config_topology::NetworkSnapshot>, ServerError>,
+    ) -> Result<Arc<crate::registry::ScopedTopologyEntry>, ServerError> {
+        if let Some(cached) = self
+            .registry
+            .get_cached_scoped_topology(snapshot_id, rev, scope_key)
+        {
+            return Ok(cached);
+        }
+        let _ = ds;
+        let snap = build_snap()?;
+        let topo = Arc::new(snap.synthesize());
+        let base_nodes = Arc::new(build_base_device_nodes(&snap));
+        let entry = Arc::new((snap, topo, base_nodes));
+        self.registry.put_cached_scoped_topology(
+            snapshot_id.to_string(),
+            rev,
+            scope_key.to_string(),
+            Arc::clone(&entry),
+        );
+        Ok(entry)
+    }
+
     /// Projects snapshot `snapshot_id` into a [`VisualGraph`] using `hier_config_viz`.
     ///
     /// Uses the [`SnapshotRegistry`] cache for `< 5 ms` repeated requests, builds a
@@ -861,36 +889,53 @@ impl ApplicationService {
         let graph = if !ds.lazy_files.is_empty() && node_regex.is_some() {
             // Custom regex filter on a lazy fleet: hydrate ONLY matching devices in parallel (no 100-device cap).
             let pat = node_regex.unwrap_or_default();
-            let matched = ds.match_devices_regex(pat);
-            let scoped_snap = ds.build_scoped_snapshot(&matched)?;
+            let scope_key = format!("node_regex:{pat}");
+            let entry =
+                self.scoped_snapshot_and_topology(&ds, snapshot_id, rev, &scope_key, || {
+                    let matched = ds.match_devices_regex(pat);
+                    ds.build_scoped_snapshot(&matched).map(Arc::new)
+                })?;
             let expanded_opts = GraphOptions {
                 expand_all: true,
                 fold_symmetry: false,
                 ..opts.clone()
             };
-            let mut g = build_visual_graph_from_snapshot(&scoped_snap, &expanded_opts);
+            let mut g =
+                build_visual_graph_from_cached(&entry.0, &entry.1, Some(&entry.2), &expanded_opts);
             g.stats.total_devices = total_devices;
             g
         } else if !ds.lazy_files.is_empty() && !opts.coi_nodes.is_empty() {
             // Scoped CoI drill-down on a lazy repo: hydrate ONLY focused device + 1-2 hop neighbors.
-            let scoped_names = ds.expand_lazy_coi(&opts.coi_nodes, opts.coi_hops, 24);
-            let scoped_snap = ds.build_scoped_snapshot(&scoped_names)?;
-            let mut g = build_visual_graph_from_snapshot(&scoped_snap, opts);
+            let scope_key = format!("coi:{}:{}", opts.coi_nodes.join(","), opts.coi_hops);
+            let entry =
+                self.scoped_snapshot_and_topology(&ds, snapshot_id, rev, &scope_key, || {
+                    let scoped_names = ds.expand_lazy_coi(&opts.coi_nodes, opts.coi_hops, 24);
+                    ds.build_scoped_snapshot(&scoped_names).map(Arc::new)
+                })?;
+            let mut g = build_visual_graph_from_cached(&entry.0, &entry.1, Some(&entry.2), opts);
             g.stats.total_devices = total_devices;
             g
         } else if !ds.lazy_files.is_empty()
             && let Some(cohort_id) = opts.expand_cohort.as_deref()
         {
             // Cohort click drill-down on a lazy fleet: hydrate ALL members of that cohort in parallel (no 100-device wall).
-            let members = ds.cohort_members(cohort_id, opts.cohort_regex.as_deref(), None);
-            let scoped_snap = ds.build_scoped_snapshot(&members)?;
+            let scope_key = format!(
+                "cohort:{cohort_id}:{}",
+                opts.cohort_regex.as_deref().unwrap_or("")
+            );
+            let entry =
+                self.scoped_snapshot_and_topology(&ds, snapshot_id, rev, &scope_key, || {
+                    let members = ds.cohort_members(cohort_id, opts.cohort_regex.as_deref(), None);
+                    ds.build_scoped_snapshot(&members).map(Arc::new)
+                })?;
             let expanded_opts = GraphOptions {
                 expand_cohort: None,
                 expand_all: true,
                 fold_symmetry: false,
                 ..opts.clone()
             };
-            let mut g = build_visual_graph_from_snapshot(&scoped_snap, &expanded_opts);
+            let mut g =
+                build_visual_graph_from_cached(&entry.0, &entry.1, Some(&entry.2), &expanded_opts);
             g.stats.total_devices = total_devices;
             g
         } else if !ds.lazy_files.is_empty()
@@ -905,8 +950,11 @@ impl ApplicationService {
             let summaries = ds.lazy_device_summaries();
             build_lazy_overview_graph(&summaries, opts)
         } else {
-            let snap = ds.snapshot()?;
-            build_visual_graph_from_snapshot(&snap, opts)
+            let entry =
+                self.scoped_snapshot_and_topology(&ds, snapshot_id, rev, "__full__", || {
+                    ds.snapshot()
+                })?;
+            build_visual_graph_from_cached(&entry.0, &entry.1, Some(&entry.2), opts)
         };
 
         self.registry

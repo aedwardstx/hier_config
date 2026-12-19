@@ -805,6 +805,7 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
                 "includeMgmt": data.query.include_mgmt.unwrap_or(false),
                 "nodeRegex": data.query.node_regex.as_deref().unwrap_or(""),
                 "cohortRegex": data.query.cohort_regex.as_deref().unwrap_or(""),
+                "expandCohort": data.query.expand_cohort.as_deref().unwrap_or(""),
                 "expandAll": data.query.expand_all.unwrap_or(false),
                 "domain": data.query.active_domain(),
                 "readOnly": data.read_only,
@@ -1138,6 +1139,13 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
     let coi_hops = data.query.coi_hops.unwrap_or(2);
     let node_regex = data.query.node_regex.clone().unwrap_or_default();
     let cohort_regex = data.query.cohort_regex.clone().unwrap_or_default();
+    let expand_cohort = data
+        .query
+        .expand_cohort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let expand_all = data.query.expand_all.unwrap_or(false);
     let graph = data.graph.as_ref();
     let visible_nodes_count = graph.map_or(0, |g| g.nodes.len());
@@ -1206,6 +1214,10 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
         api_graph_prefix.push_str("&cohort_regex=");
         api_graph_prefix.push_str(&url_encode(cohort_regex.trim()));
     }
+    if let Some(ec) = &expand_cohort {
+        api_graph_prefix.push_str("&expand_cohort=");
+        api_graph_prefix.push_str(&url_encode(ec));
+    }
     if expand_all {
         api_graph_prefix.push_str("&expand_all=true");
     }
@@ -1217,7 +1229,10 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
             <input type="hidden" name="tab" value="topology"/>
             <input type="hidden" name="lens" value=active_lens.clone()/>
             <input type="hidden" name="include_mgmt" value=include_mgmt.to_string()/>
-            <select name="group_by" aria-label="Group By" data-testid="group-by-select" title="Group swimlanes by">
+            {expand_cohort.as_ref().map(|ec| view! {
+                <input type="hidden" name="expand_cohort" value=ec.clone()/>
+            })}
+            <select name="group_by" aria-label="Group By" data-testid="group-by-select" data-auto-submit="true" title="Group swimlanes by">
                 {GroupBy::ALL.iter().map(|gb| {
                     let slug = gb.as_str();
                     let lbl = format!("Group: {}", gb.label());
@@ -1228,11 +1243,11 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
             <input type="text" name="cohort_regex" id="topo-cohort-regex" data-testid="cohort-regex-input" value=cohort_regex placeholder="Cohort regex (e.g. ^([^-]+)-)" title="Group devices into custom cohorts using capture group 1" style="width:195px;"/>
             <button type="button" id="save-cohort-btn" data-testid="save-cohort-btn" class="btn-ghost btn-sm" title="Save current regex filter/cohort preset to browser storage">"+ Save Cohort"</button>
             <label class="pill" style="cursor:pointer;" title="Show all devices on the hardware-accelerated canvas without auto-folding">
-                <input type="checkbox" name="expand_all" value="true" checked=expand_all data-testid="expand-all-toggle" style="margin:0;"/>
+                <input type="checkbox" name="expand_all" value="true" checked=expand_all data-testid="expand-all-toggle" data-auto-submit="true" style="margin:0;"/>
                 "Show All Devices"
             </label>
             <label class="pill" style="cursor:pointer;">
-                <input type="checkbox" name="fold" value="true" checked=effective_fold style="margin:0;"/>
+                <input type="checkbox" name="fold" value="true" checked=effective_fold data-auto-submit="true" style="margin:0;"/>
                 "Symmetry Folding (×N)"
             </label>
             <input type="text" name="coi" list="topo-nodes" value=coi placeholder="CoI root device..." style="width:165px;"/>

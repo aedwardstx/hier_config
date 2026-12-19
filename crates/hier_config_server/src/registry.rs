@@ -8,7 +8,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use hier_config_questions::StagedNetwork;
-use hier_config_viz::VisualGraph;
+use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
+use hier_config_viz::{VisualGraph, VisualNode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use utoipa::ToSchema;
@@ -28,9 +29,19 @@ use crate::sandbox::resolve_allowed_directory;
 use crate::service::{DeviceModelResponse, FleetHealthResponse};
 
 const MAX_GRAPH_CACHE_ENTRIES: usize = 128;
+const MAX_SCOPED_TOPOLOGY_CACHE_ENTRIES: usize = 32;
 const MAX_RELATIONSHIPS_CACHE_ENTRIES: usize = 128;
 const MAX_DEVICE_MODEL_CACHE_ENTRIES: usize = 64;
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Cached `(NetworkSnapshot, SynthesizedTopology, base_nodes)` tuple for a scoped projection
+/// (e.g. expanded cohort, regex filter, or `CoI`) so `Group By` / lens / mgmt switches
+/// skip config re-hydration, topology re-synthesis, and per-device unknowns summarization.
+pub type ScopedTopologyEntry = (
+    Arc<NetworkSnapshot>,
+    Arc<SynthesizedTopology>,
+    Arc<Vec<VisualNode>>,
+);
 
 type ScopedRevCache<T> = RwLock<BTreeMap<(String, u64, String), Arc<T>>>;
 type RepoFilesMap = BTreeMap<PathBuf, Vec<PathBuf>>;
@@ -120,6 +131,7 @@ pub struct SnapshotRegistry {
     snapshots: RwLock<BTreeMap<String, Arc<LoadedDataset>>>,
     stages: RwLock<BTreeMap<String, StageSession>>,
     graph_cache: RwLock<BTreeMap<GraphCacheKey, Arc<VisualGraph>>>,
+    scoped_topology_cache: ScopedRevCache<ScopedTopologyEntry>,
     relationships_cache: ScopedRevCache<RelationshipsResponse>,
     device_model_cache: ScopedRevCache<DeviceModelResponse>,
     assertions_cache: RwLock<BTreeMap<(String, u64), Arc<AssertionsResponse>>>,
@@ -155,6 +167,7 @@ impl SnapshotRegistry {
             snapshots: RwLock::new(BTreeMap::new()),
             stages: RwLock::new(BTreeMap::new()),
             graph_cache: RwLock::new(BTreeMap::new()),
+            scoped_topology_cache: RwLock::new(BTreeMap::new()),
             relationships_cache: RwLock::new(BTreeMap::new()),
             device_model_cache: RwLock::new(BTreeMap::new()),
             assertions_cache: RwLock::new(BTreeMap::new()),
@@ -253,6 +266,7 @@ impl SnapshotRegistry {
         if let Ok(mut g) = self.graph_cache.write() {
             g.retain(|k, _| k.snapshot_id != snapshot_id);
         }
+        Self::clear_scoped_rev_cache(&self.scoped_topology_cache, snapshot_id);
         Self::clear_scoped_rev_cache(&self.relationships_cache, snapshot_id);
         Self::clear_scoped_rev_cache(&self.device_model_cache, snapshot_id);
         Self::clear_rev_cache(&self.assertions_cache, snapshot_id);
@@ -284,6 +298,40 @@ impl SnapshotRegistry {
                 guard.clear();
             }
             guard.insert(key, graph);
+        }
+    }
+
+    /// Looks up a cached scoped `(NetworkSnapshot, SynthesizedTopology)` pair for
+    /// `(snapshot_id, revision, scope_key)`.
+    #[must_use]
+    pub fn get_cached_scoped_topology(
+        &self,
+        snapshot_id: &str,
+        revision: u64,
+        scope_key: &str,
+    ) -> Option<Arc<ScopedTopologyEntry>> {
+        self.scoped_topology_cache
+            .read()
+            .ok()?
+            .get(&(snapshot_id.to_string(), revision, scope_key.to_string()))
+            .cloned()
+    }
+
+    /// Stores a scoped `(NetworkSnapshot, SynthesizedTopology)` pair in the bounded
+    /// in-memory cache so switching `Group By`, `Lens`, or `include_mgmt` inside an
+    /// already-expanded cohort avoids re-cloning configs and re-synthesizing topology.
+    pub fn put_cached_scoped_topology(
+        &self,
+        snapshot_id: String,
+        revision: u64,
+        scope_key: String,
+        entry: Arc<ScopedTopologyEntry>,
+    ) {
+        if let Ok(mut guard) = self.scoped_topology_cache.write() {
+            if guard.len() >= MAX_SCOPED_TOPOLOGY_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert((snapshot_id, revision, scope_key), entry);
         }
     }
 
