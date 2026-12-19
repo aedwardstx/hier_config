@@ -11,9 +11,13 @@ pub mod rp_msdp;
 pub mod rpf;
 pub mod trace;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 
-use hier_config_ir::IpPrefix;
+use hier_config_ir::{
+    AclAction, DEFAULT_VRF, IpPrefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
+    is_multicast_ip,
+};
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
 
@@ -72,7 +76,7 @@ pub struct MulticastDataplane {
     /// Converged stateless `BIER` (`RFC 8279`) `256`-bit `BIFT` dataplane.
     pub bier: BierDataplane,
     /// Per-VRF elected BSR candidate tuples `(candidates, hash_mask_len)`.
-    pub bsr_by_vrf: BTreeMap<String, (Vec<(std::net::IpAddr, u8, bool)>, u8)>,
+    pub bsr_by_vrf: BTreeMap<String, (Vec<(IpAddr, u8, bool)>, u8)>,
     /// Observability statistics.
     pub stats: MulticastStats,
 }
@@ -172,5 +176,435 @@ pub fn compute_multicast_dataplane(
         bier,
         bsr_by_vrf,
         stats,
+    }
+}
+
+pub(crate) const fn prefix_len(p: IpPrefix) -> u8 {
+    match p {
+        IpPrefix::V4(v4) => v4.prefix_len(),
+        IpPrefix::V6(v6) => v6.prefix_len(),
+    }
+}
+
+pub(crate) fn ip_in_prefix(ip: IpAddr, prefix: IpPrefix) -> bool {
+    match (ip, prefix) {
+        (IpAddr::V4(v4), IpPrefix::V4(p4)) => {
+            let plen = p4.prefix_len();
+            plen == 0 || {
+                let mask = u32::MAX << (32 - u32::from(plen));
+                (u32::from(v4) & mask) == (u32::from(p4.addr()) & mask)
+            }
+        }
+        (IpAddr::V6(v6), IpPrefix::V6(p6)) => {
+            let plen = p6.prefix_len();
+            plen == 0 || {
+                let mask = u128::MAX << (128 - u32::from(plen));
+                (u128::from(v6) & mask) == (u128::from(p6.addr()) & mask)
+            }
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn fnv1a_ips(ips: &[IpAddr]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &ip in ips {
+        let mut feed = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        match ip {
+            IpAddr::V4(v4) => feed(&v4.octets()),
+            IpAddr::V6(v6) => feed(&v6.octets()),
+        }
+    }
+    h
+}
+
+pub(crate) fn iface_owns_subnet(iface: &NeutralInterface, target: IpAddr) -> bool {
+    match target {
+        IpAddr::V4(v4) => iface
+            .ipv4_addresses()
+            .iter()
+            .any(|p| ip_in_prefix(IpAddr::V4(v4), IpPrefix::V4(*p))),
+        IpAddr::V6(v6) => iface
+            .ipv6_addresses()
+            .iter()
+            .any(|p| ip_in_prefix(IpAddr::V6(v6), IpPrefix::V6(*p))),
+    }
+}
+
+pub(crate) fn find_iface_for_ip_in_vrf(
+    dev_cfg: &NeutralDeviceConfig,
+    vrf_key: &str,
+    ip: IpAddr,
+) -> Option<String> {
+    dev_cfg
+        .neutral
+        .interfaces
+        .iter()
+        .find_map(|(if_name, iface)| {
+            (iface.enabled
+                && iface.vrf().unwrap_or(DEFAULT_VRF) == vrf_key
+                && iface_owns_subnet(iface, ip))
+            .then(|| if_name.clone())
+        })
+}
+
+pub(crate) fn device_owns_ip(dev_cfg: &NeutralDeviceConfig, target: IpAddr) -> bool {
+    dev_cfg.neutral.interfaces.values().any(|iface| {
+        iface.enabled
+            && match target {
+                IpAddr::V4(v4) => iface.ipv4_addresses().iter().any(|p| p.addr() == v4),
+                IpAddr::V6(v6) => iface.ipv6_addresses().iter().any(|p| p.addr() == v6),
+            }
+    })
+}
+
+pub(crate) fn iface_primary_ip_by_af(
+    dev_cfg: &NeutralDeviceConfig,
+    iface_name: &str,
+    is_v6: bool,
+) -> Option<IpAddr> {
+    let iface = dev_cfg.neutral.interfaces.get(iface_name)?;
+    if is_v6 {
+        iface.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr()))
+    } else {
+        iface.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr()))
+    }
+}
+
+pub(crate) fn iface_primary_ip(dev_cfg: &NeutralDeviceConfig, iface_name: &str) -> Option<IpAddr> {
+    iface_primary_ip_by_af(dev_cfg, iface_name, false)
+        .or_else(|| iface_primary_ip_by_af(dev_cfg, iface_name, true))
+}
+
+pub(crate) fn remote_iface_to_peer(
+    node: &str,
+    iface: &str,
+    peer: &str,
+    topology: &SynthesizedTopology,
+) -> Option<String> {
+    find_l3_peer_on_iface(node, iface, topology)
+        .into_iter()
+        .find(|(n, _)| n == peer)
+        .map(|(_, rif)| rif)
+}
+
+pub(crate) fn collect_ip_maps(
+    snapshot: &NetworkSnapshot,
+) -> (BTreeMap<IpAddr, String>, BTreeMap<String, BTreeSet<IpAddr>>) {
+    let mut ip_to_node = BTreeMap::new();
+    let mut node_ips: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
+    for (dev_name, dev_cfg) in snapshot.devices() {
+        let entry = node_ips.entry(dev_name.clone()).or_default();
+        for iface in dev_cfg.neutral.interfaces.values() {
+            for ip in iface
+                .ipv4_addresses()
+                .iter()
+                .map(|p| IpAddr::V4(p.addr()))
+                .chain(iface.ipv6_addresses().iter().map(|p| IpAddr::V6(p.addr())))
+            {
+                ip_to_node.insert(ip, dev_name.clone());
+                entry.insert(ip);
+            }
+        }
+    }
+    (ip_to_node, node_ips)
+}
+
+pub(crate) fn collect_ip_to_node(snapshot: &NetworkSnapshot) -> BTreeMap<IpAddr, String> {
+    collect_ip_maps(snapshot).0
+}
+
+pub(crate) fn parse_svi_vlan_id(if_name: &str) -> Option<u16> {
+    if_name
+        .strip_prefix("Vlan")
+        .or_else(|| if_name.strip_prefix("vlan"))
+        .or_else(|| if_name.strip_prefix("irb."))
+        .and_then(|s| s.parse::<u16>().ok())
+}
+
+pub(crate) fn bsr_slice<'a>(
+    bsr_by_vrf: &'a BTreeMap<String, (Vec<(IpAddr, u8, bool)>, u8)>,
+    vrf: &str,
+) -> (&'a [(IpAddr, u8, bool)], u8) {
+    bsr_by_vrf
+        .get(vrf)
+        .map_or((&[], 30), |(c, m)| (c.as_slice(), *m))
+}
+
+fn acl_lines_for_af(
+    model: &NeutralConfig,
+    acl_name: &str,
+    is_v6: bool,
+) -> Option<Vec<(AclAction, Option<IpPrefix>, Option<IpPrefix>)>> {
+    if is_v6 {
+        let acl = model.ipv6_acls_or_empty().get(acl_name)?;
+        Some(
+            acl.lines
+                .iter()
+                .map(|l| {
+                    (
+                        l.action,
+                        l.src_prefix.map(IpPrefix::V6),
+                        l.dst_prefix.map(IpPrefix::V6),
+                    )
+                })
+                .collect(),
+        )
+    } else {
+        let acl = model.ipv4_acls_or_empty().get(acl_name)?;
+        Some(
+            acl.lines
+                .iter()
+                .map(|l| {
+                    (
+                        l.action,
+                        l.src_prefix.map(IpPrefix::V4),
+                        l.dst_prefix.map(IpPrefix::V4),
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Evaluates an IPv4/IPv6 ACL against a single multicast `group` IP.
+/// Returns `None` if `acl_name` does not exist; otherwise `Some((permitted, matched_prefix_len))`.
+pub(crate) fn acl_eval_group(
+    model: &NeutralConfig,
+    acl_name: &str,
+    group: IpAddr,
+) -> Option<(bool, u8)> {
+    let lines = acl_lines_for_af(model, acl_name, group.is_ipv6())?;
+    let default_plen = if group.is_ipv6() { 8 } else { 4 };
+    for (action, src, dst) in lines {
+        if dst.is_none_or(|p| ip_in_prefix(group, p)) && src.is_none_or(|p| ip_in_prefix(group, p))
+        {
+            let plen = dst.or(src).map_or(default_plen, prefix_len);
+            return Some((action == AclAction::Permit, plen));
+        }
+    }
+    Some((false, 0))
+}
+
+/// Evaluates an IPv4/IPv6 ACL against `(source, group)` (MSDP SA-filter and S-PMSI ACLs).
+/// Returns `true` if `acl_name` is missing or AF mismatches.
+pub(crate) fn acl_eval_sg(
+    model: &NeutralConfig,
+    acl_name: &str,
+    source: IpAddr,
+    group: IpAddr,
+) -> bool {
+    if source.is_ipv6() != group.is_ipv6() {
+        return true;
+    }
+    let Some(lines) = acl_lines_for_af(model, acl_name, group.is_ipv6()) else {
+        return true;
+    };
+    for (action, src, dst) in lines {
+        let matches = if let Some(dp) = dst {
+            src.is_none_or(|sp| ip_in_prefix(source, sp)) && ip_in_prefix(group, dp)
+        } else if let Some(sp) = src {
+            let sp_addr = match sp {
+                IpPrefix::V4(v4) => IpAddr::V4(v4.addr()),
+                IpPrefix::V6(v6) => IpAddr::V6(v6.addr()),
+            };
+            ip_in_prefix(
+                if is_multicast_ip(sp_addr) {
+                    group
+                } else {
+                    source
+                },
+                sp,
+            )
+        } else {
+            true
+        };
+        if matches {
+            return action == AclAction::Permit;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk_rpf_to_rp_owner(
+    snapshot: &NetworkSnapshot,
+    topology: &SynthesizedTopology,
+    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    route_arena: &RouteArena,
+    mbgp_ribs: &BTreeMap<String, BTreeMap<IpPrefix, MbgpRoute>>,
+    start_node: &str,
+    vrf: &str,
+    rp_ip: IpAddr,
+    fallback_any: bool,
+) -> Option<String> {
+    let mut cur = start_node.to_string();
+    let mut visited = BTreeSet::new();
+    for _ in 0..16 {
+        if !visited.insert(cur.clone()) {
+            break;
+        }
+        if snapshot
+            .devices()
+            .get(&cur)
+            .is_some_and(|d| device_owns_ip(d, rp_ip))
+        {
+            return Some(cur);
+        }
+        match resolve_rpf(
+            snapshot,
+            topology,
+            packed_ribs,
+            route_arena,
+            mbgp_ribs,
+            &cur,
+            vrf,
+            rp_ip,
+            None,
+        ) {
+            RpfOutcome::Resolved {
+                upstream_node: Some(next),
+                ..
+            } => cur = next,
+            _ => break,
+        }
+    }
+    let mut owners = snapshot
+        .devices()
+        .iter()
+        .filter(|(_, dcfg)| device_owns_ip(dcfg, rp_ip))
+        .map(|(name, _)| name.clone());
+    let first = owners.next()?;
+    if fallback_any || owners.next().is_none() {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    use std::collections::BTreeSet;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use hier_config_ir::{
+        AclAction, AclLine, IpAccessList, IpPrefix, Ipv4Prefix, MulticastActiveSource,
+        MulticastGroupJoin, NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVrf,
+        StaticRoute, StaticRouteNextHop, StaticRpEntry,
+    };
+    use hier_config_topology::NetworkSnapshot;
+
+    pub(crate) fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    pub(crate) fn p4(a: u8, b: u8, c: u8, d: u8, plen: u8) -> Ipv4Prefix {
+        Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), plen).expect("valid")
+    }
+
+    pub(crate) fn iface(name: &str, ip: Ipv4Prefix) -> NeutralInterface {
+        let mut i = NeutralInterface::new(name);
+        i.l3_mut().ipv4_addresses.push(ip);
+        i
+    }
+
+    pub(crate) fn vrf_iface(name: &str, ip: Ipv4Prefix, vrf: &str) -> NeutralInterface {
+        let mut i = iface(name, ip);
+        i.l3_mut().vrf = Some(vrf.into());
+        i
+    }
+
+    pub(crate) fn node(name: &str, ifaces: &[(&str, Ipv4Prefix)]) -> NeutralConfig {
+        let mut n = NeutralConfig::new();
+        n.system.hostname = Some(name.into());
+        for &(ifn, ip) in ifaces {
+            n.interfaces.insert(ifn.into(), iface(ifn, ip));
+        }
+        n
+    }
+
+    pub(crate) fn static_route(
+        vrf: &str,
+        prefix: Ipv4Prefix,
+        next_hop: StaticRouteNextHop,
+        ad: u8,
+    ) -> StaticRoute {
+        let mut r = StaticRoute::new(IpPrefix::V4(prefix), next_hop);
+        r.vrf = vrf.into();
+        r.admin_distance = Some(ad);
+        r
+    }
+
+    pub(crate) fn vrf(name: &str, rd: Option<&str>, rt: Option<&str>) -> NeutralVrf {
+        let rts: BTreeSet<String> = rt.into_iter().map(String::from).collect();
+        NeutralVrf {
+            name: name.into(),
+            route_distinguisher: rd.map(String::from),
+            import_route_targets: rts.clone(),
+            export_route_targets: rts,
+            ..NeutralVrf::default()
+        }
+    }
+
+    pub(crate) fn static_rp(rp_addr: IpAddr) -> StaticRpEntry {
+        StaticRpEntry {
+            rp_addr,
+            group_acl: None,
+            group_prefixes: vec![],
+            bidir: false,
+            override_dynamic: false,
+        }
+    }
+
+    pub(crate) fn active_src(
+        source: IpAddr,
+        group: IpAddr,
+        ingress_iface: Option<&str>,
+        rate_kbps: Option<u64>,
+    ) -> MulticastActiveSource {
+        MulticastActiveSource {
+            source,
+            group,
+            ingress_iface: ingress_iface.map(String::from),
+            rate_kbps,
+        }
+    }
+
+    pub(crate) fn join(group: IpAddr) -> MulticastGroupJoin {
+        MulticastGroupJoin {
+            group,
+            source: None,
+        }
+    }
+
+    pub(crate) fn acl_v4(name: &str, lines: &[(AclAction, Option<Ipv4Prefix>)]) -> IpAccessList {
+        IpAccessList {
+            name: name.into(),
+            lines: lines
+                .iter()
+                .map(|&(action, src)| {
+                    let mut l = AclLine::new(action);
+                    l.src_prefix = src;
+                    l
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn snap(
+        devices: impl IntoIterator<Item = (&'static str, NeutralConfig)>,
+    ) -> NetworkSnapshot {
+        let mut s = NetworkSnapshot::new();
+        s.insert_devices(
+            devices
+                .into_iter()
+                .map(|(n, cfg)| (n.into(), NeutralDeviceConfig::from_model(cfg))),
+        );
+        s
     }
 }

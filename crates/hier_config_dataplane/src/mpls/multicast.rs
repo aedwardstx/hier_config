@@ -12,15 +12,16 @@
 //! `SR-MPLS` / `SRv6` `Tree-SID` (`RFC 9524`) Replication Segments.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
-use hier_config_ir::{DEFAULT_DYNAMIC_LABEL_START, PmsiTunnelSpec, TeMetricType};
+use hier_config_ir::{DEFAULT_DYNAMIC_LABEL_START, PmsiTunnelSpec, RsvpP2mpTunnel, TeMetricType};
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
 
 use crate::mpls::cspf::{CspfRequest, TrafficEngineeringDb, solve_cspf};
 use crate::multicast::mvpn::PmsiBinding;
-use crate::multicast::rpf::{find_l3_peer_on_iface, find_local_iface_to_neighbor};
+use crate::multicast::rpf::find_local_iface_to_neighbor;
+use crate::multicast::{collect_ip_to_node, remote_iface_to_peer};
 
 /// MPLS multicast signaling protocol owning an [`MlfibEntry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -146,6 +147,33 @@ impl MplsMulticastDataplane {
     }
 }
 
+fn make_cspf_req(
+    source: &str,
+    destination: &str,
+    metric_type: TeMetricType,
+    bandwidth_kbps: u64,
+    affinity_include_all: BTreeSet<String>,
+    affinity_exclude_any: BTreeSet<String>,
+    exclude_links: BTreeSet<(String, String)>,
+) -> CspfRequest {
+    CspfRequest {
+        source: source.to_string(),
+        destination: destination.to_string(),
+        metric_type,
+        bandwidth_kbps,
+        max_metric: None,
+        setup_priority: 7,
+        require_rsvp: false,
+        affinity_include_any: BTreeSet::new(),
+        affinity_include_all,
+        affinity_exclude_any,
+        exclude_nodes: BTreeSet::new(),
+        exclude_links,
+        exclude_srlgs: BTreeSet::new(),
+        explicit_hops: Vec::new(),
+    }
+}
+
 /// Computes IGP-metric shortest-path hop list `[(node, out_iface, next_node)]` from `src` to `dst`
 /// via `TrafficEngineeringDb` / `solve_cspf` (`TeMetricType::Igp`), falling back to L3 BFS if needed.
 fn igp_shortest_path(
@@ -158,26 +186,19 @@ fn igp_shortest_path(
     if src == dst {
         return Some(Vec::new());
     }
-    let mut exclude_links = BTreeSet::new();
-    if let Some((from_n, from_if)) = avoid_link {
-        exclude_links.insert((from_n.to_string(), from_if.to_string()));
-    }
-    let req = CspfRequest {
-        source: src.to_string(),
-        destination: dst.to_string(),
-        metric_type: TeMetricType::Igp,
-        bandwidth_kbps: 0,
-        max_metric: None,
-        setup_priority: 7,
-        require_rsvp: false,
-        affinity_include_any: BTreeSet::new(),
-        affinity_include_all: BTreeSet::new(),
-        affinity_exclude_any: BTreeSet::new(),
-        exclude_nodes: BTreeSet::new(),
+    let exclude_links = avoid_link
+        .into_iter()
+        .map(|(n, i)| (n.to_string(), i.to_string()))
+        .collect();
+    let req = make_cspf_req(
+        src,
+        dst,
+        TeMetricType::Igp,
+        0,
+        BTreeSet::new(),
+        BTreeSet::new(),
         exclude_links,
-        exclude_srlgs: BTreeSet::new(),
-        explicit_hops: Vec::new(),
-    };
+    );
     if let Ok(path) = solve_cspf(ted, &req) {
         return Some(
             path.hops
@@ -200,19 +221,12 @@ fn bfs_l3_path(
     }
     let mut adj: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for edge in topology.layer3.edges() {
-        let n1 = &edge.node1.node;
-        let i1 = &edge.node1.interface;
-        let n2 = &edge.node2.node;
-        let i2 = &edge.node2.interface;
-        if avoid_link.is_none_or(|(fn1, fi1)| !(n1 == fn1 && i1 == fi1)) {
-            adj.entry(n1.clone())
-                .or_default()
-                .push((i1.clone(), n2.clone()));
-        }
-        if avoid_link.is_none_or(|(fn1, fi1)| !(n2 == fn1 && i2 == fi1)) {
-            adj.entry(n2.clone())
-                .or_default()
-                .push((i2.clone(), n1.clone()));
+        for (a, b) in [(&edge.node1, &edge.node2), (&edge.node2, &edge.node1)] {
+            if avoid_link.is_none_or(|(fn1, fi1)| !(a.node == fn1 && a.interface == fi1)) {
+                adj.entry(a.node.clone())
+                    .or_default()
+                    .push((a.interface.clone(), b.node.clone()));
+            }
         }
     }
     let mut queue = std::collections::VecDeque::new();
@@ -278,27 +292,87 @@ fn compute_frr_backup_iface(
     primary_iface: &str,
     next_node: &str,
 ) -> Option<String> {
-    let mut exclude_links = BTreeSet::new();
-    exclude_links.insert((lsr.to_string(), primary_iface.to_string()));
-    let req = CspfRequest {
-        source: lsr.to_string(),
-        destination: next_node.to_string(),
-        metric_type: TeMetricType::Igp,
-        bandwidth_kbps: 0,
-        max_metric: None,
-        setup_priority: 7,
-        require_rsvp: false,
-        affinity_include_any: BTreeSet::new(),
-        affinity_include_all: BTreeSet::new(),
-        affinity_exclude_any: BTreeSet::new(),
-        exclude_nodes: BTreeSet::new(),
+    let exclude_links = std::iter::once((lsr.to_string(), primary_iface.to_string())).collect();
+    let req = make_cspf_req(
+        lsr,
+        next_node,
+        TeMetricType::Igp,
+        0,
+        BTreeSet::new(),
+        BTreeSet::new(),
         exclude_links,
-        exclude_srlgs: BTreeSet::new(),
-        explicit_hops: Vec::new(),
-    };
+    );
     solve_cspf(ted, &req)
         .ok()
         .and_then(|p| p.hops.into_iter().next().map(|h| h.from_iface))
+}
+
+fn record_tree_hops<'a>(
+    hops: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    node_branches: &mut BTreeMap<String, BTreeSet<(String, String)>>,
+    node_in_label: &mut BTreeMap<String, u32>,
+    next_label: &mut u32,
+) {
+    for (u, out_if, v) in hops {
+        node_branches
+            .entry(u.to_string())
+            .or_default()
+            .insert((out_if.to_string(), v.to_string()));
+        node_in_label.entry(v.to_string()).or_insert_with(|| {
+            let l = *next_label;
+            *next_label += 1;
+            l
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_mlfib_entries(
+    root_node: &str,
+    protocol: MplsMulticastProtocol,
+    fec_key: &str,
+    node_branches: &BTreeMap<String, BTreeSet<(String, String)>>,
+    node_in_label: &BTreeMap<String, u32>,
+    is_leaf: impl Fn(&str) -> bool,
+    backup_for_branch: impl Fn(&str, &str, &str) -> Option<String>,
+    mofrr_backup_for_lsr: impl Fn(&str) -> Option<String>,
+    out: &mut MplsMulticastDataplane,
+) -> usize {
+    for (lsr, br_set) in node_branches {
+        let in_lbl = if lsr == root_node {
+            0
+        } else {
+            *node_in_label.get(lsr).unwrap_or(&0)
+        };
+        let branches = br_set
+            .iter()
+            .map(|(out_if, next_node)| {
+                let out_lbl = node_in_label.get(next_node).copied().unwrap_or(0);
+                let label_action = if in_lbl == 0 {
+                    MplsMulticastLabelAction::Push(out_lbl)
+                } else if is_leaf(next_node) && !node_branches.contains_key(next_node) {
+                    MplsMulticastLabelAction::Pop
+                } else {
+                    MplsMulticastLabelAction::Swap(out_lbl)
+                };
+                MplsReplicationBranch {
+                    out_iface: out_if.clone(),
+                    next_hop_node: next_node.clone(),
+                    label_action,
+                    backup_iface: backup_for_branch(lsr, out_if, next_node),
+                }
+            })
+            .collect();
+        out.mlfibs.entry(lsr.clone()).or_default().push(MlfibEntry {
+            node: lsr.clone(),
+            in_label: in_lbl,
+            protocol,
+            fec_key: fec_key.to_string(),
+            branches,
+            mofrr_backup_in_iface: mofrr_backup_for_lsr(lsr),
+        });
+    }
+    node_branches.len()
 }
 
 /// Computes `MLFIB` tables for `mLDP`, `RSVP-TE P2MP` (CSPF), and `SR Tree-SID`.
@@ -311,21 +385,7 @@ pub fn compute_mpls_multicast(
     let mut out = MplsMulticastDataplane::default();
     let mut next_label = DEFAULT_DYNAMIC_LABEL_START + 2_000;
     let ted = TrafficEngineeringDb::from_snapshot(snapshot, topology, &[]);
-
-    // Map IP -> node name for RSVP-TE leaf / Tree-SID next-hop resolution.
-    let mut ip_to_node: BTreeMap<IpAddr, String> = BTreeMap::new();
-    let mut ip4_to_node: BTreeMap<Ipv4Addr, String> = BTreeMap::new();
-    for (dev_name, dev_cfg) in snapshot.devices() {
-        for iface in dev_cfg.neutral.interfaces.values() {
-            for p4 in iface.ipv4_addresses() {
-                ip_to_node.insert(IpAddr::V4(p4.addr()), dev_name.clone());
-                ip4_to_node.insert(p4.addr(), dev_name.clone());
-            }
-            for p6 in iface.ipv6_addresses() {
-                ip_to_node.insert(IpAddr::V6(p6.addr()), dev_name.clone());
-            }
-        }
-    }
+    let ip_to_node = collect_ip_to_node(snapshot);
 
     // 1. mLDP P2MP trees from MVPN PMSI bindings (RFC 6388 / RFC 6512 / RFC 7431 MoFRR).
     for binding in pmsi_bindings {
@@ -359,7 +419,6 @@ pub fn compute_mpls_multicast(
             MplsMulticastProtocol::MldpP2mp
         };
 
-        // Merge all root -> leaf paths into per-node (in_label, branches) so shared core links never duplicate!
         let mut node_in_label: BTreeMap<String, u32> = BTreeMap::new();
         let mut node_branches: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
         let mut node_mofrr_backup: BTreeMap<String, String> = BTreeMap::new();
@@ -370,18 +429,13 @@ pub fn compute_mpls_multicast(
             else {
                 continue;
             };
-            for (u, out_if, v) in &hops {
-                node_branches
-                    .entry(u.clone())
-                    .or_default()
-                    .insert((out_if.clone(), v.clone()));
-                node_in_label.entry(v.clone()).or_insert_with(|| {
-                    let l = next_label;
-                    next_label += 1;
-                    l
-                });
-            }
-            // RFC 7431 MoFRR: build live-live disjoint backup upstream stream!
+            record_tree_hops(
+                hops.iter()
+                    .map(|(u, i, v)| (u.as_str(), i.as_str(), v.as_str())),
+                &mut node_branches,
+                &mut node_in_label,
+                &mut next_label,
+            );
             if mofrr_enabled {
                 if let Some((last_u, last_if, _)) = hops.last() {
                     if let Some(alt_hops) = igp_shortest_path(
@@ -391,32 +445,24 @@ pub fn compute_mpls_multicast(
                         leaf,
                         Some((last_u, last_if)),
                     ) {
-                        for (au, aif, av) in &alt_hops {
-                            node_branches
-                                .entry(au.clone())
-                                .or_default()
-                                .insert((aif.clone(), av.clone()));
-                            node_in_label.entry(av.clone()).or_insert_with(|| {
-                                let l = next_label;
-                                next_label += 1;
-                                l
-                            });
-                        }
-                        if let Some((first_u, first_if, _)) = hops.first() {
-                            if let Some((alt_first_u, alt_first_if, _)) = alt_hops.first() {
-                                if first_u == alt_first_u && first_if != alt_first_if {
-                                    branch_backup_if.insert(
-                                        (first_u.clone(), first_if.clone()),
-                                        alt_first_if.clone(),
-                                    );
-                                }
+                        record_tree_hops(
+                            alt_hops
+                                .iter()
+                                .map(|(u, i, v)| (u.as_str(), i.as_str(), v.as_str())),
+                            &mut node_branches,
+                            &mut node_in_label,
+                            &mut next_label,
+                        );
+                        if let (Some((fu, fif, _)), Some((afu, afif, _))) =
+                            (hops.first(), alt_hops.first())
+                        {
+                            if fu == afu && fif != afif {
+                                branch_backup_if.insert((fu.clone(), fif.clone()), afif.clone());
                             }
                         }
                         if let Some((alt_u, alt_if, _)) = alt_hops.last() {
-                            if let Some((_, remote_in)) =
-                                find_l3_peer_on_iface(alt_u, alt_if, topology)
-                                    .into_iter()
-                                    .find(|(n, _)| n == leaf)
+                            if let Some(remote_in) =
+                                remote_iface_to_peer(alt_u, alt_if, leaf, topology)
                             {
                                 node_mofrr_backup.insert(leaf.clone(), remote_in);
                             }
@@ -426,44 +472,21 @@ pub fn compute_mpls_multicast(
             }
         }
 
-        let mut tree_entries = 0usize;
-        for (lsr, br_set) in &node_branches {
-            let in_lbl = if lsr == &binding.ingress_pe {
-                0
-            } else {
-                *node_in_label.get(lsr).unwrap_or(&0)
-            };
-            let mut branches = Vec::new();
-            for (out_if, next_node) in br_set {
-                let out_lbl = node_in_label.get(next_node).copied().unwrap_or(0);
-                let action = if in_lbl == 0 {
-                    MplsMulticastLabelAction::Push(out_lbl)
-                } else if binding.leaf_pes.contains(next_node)
-                    && !node_branches.contains_key(next_node)
-                {
-                    MplsMulticastLabelAction::Pop
-                } else {
-                    MplsMulticastLabelAction::Swap(out_lbl)
-                };
-                branches.push(MplsReplicationBranch {
-                    out_iface: out_if.clone(),
-                    next_hop_node: next_node.clone(),
-                    label_action: action,
-                    backup_iface: branch_backup_if
-                        .get(&(lsr.clone(), out_if.clone()))
-                        .cloned(),
-                });
-            }
-            out.mlfibs.entry(lsr.clone()).or_default().push(MlfibEntry {
-                node: lsr.clone(),
-                in_label: in_lbl,
-                protocol,
-                fec_key: fec_key.clone(),
-                branches,
-                mofrr_backup_in_iface: node_mofrr_backup.get(lsr).cloned(),
-            });
-            tree_entries += 1;
-        }
+        let tree_entries = emit_mlfib_entries(
+            &binding.ingress_pe,
+            protocol,
+            &fec_key,
+            &node_branches,
+            &node_in_label,
+            |n| binding.leaf_pes.iter().any(|l| l == n),
+            |lsr, out_if, _| {
+                branch_backup_if
+                    .get(&(lsr.to_string(), out_if.to_string()))
+                    .cloned()
+            },
+            |lsr| node_mofrr_backup.get(lsr).cloned(),
+            &mut out,
+        );
 
         out.mldp_trees.push(MldpTree {
             root_node: binding.ingress_pe.clone(),
@@ -483,16 +506,9 @@ pub fn compute_mpls_multicast(
                 handled_rsvp_templates.insert((dev_name.clone(), tun.name.clone()));
                 build_rsvp_p2mp_tree(
                     dev_name,
-                    &tun.name,
-                    tun.tunnel_id,
-                    &tun.leaves,
-                    tun.metric_type,
-                    tun.affinity_include,
-                    tun.affinity_exclude,
-                    tun.bandwidth_kbps,
-                    tun.fast_reroute_link_node,
+                    tun,
                     pmsi_bindings,
-                    &ip4_to_node,
+                    &ip_to_node,
                     &ted,
                     &mut next_label,
                     &mut out,
@@ -500,22 +516,25 @@ pub fn compute_mpls_multicast(
             }
         }
     }
-    // Also materialize template-driven RSVP-TE P2MP bindings referenced by MVPN without an explicit tunnel stanza!
     for (idx, binding) in pmsi_bindings.iter().enumerate() {
         if let PmsiTunnelSpec::RsvpTeP2mp { template_name } = &binding.tunnel {
             if handled_rsvp_templates.insert((binding.ingress_pe.clone(), template_name.clone())) {
+                let tmpl = RsvpP2mpTunnel {
+                    name: template_name.clone(),
+                    tunnel_id: (100 + idx) as u16,
+                    source: None,
+                    leaves: Vec::new(),
+                    metric_type: TeMetricType::Te,
+                    affinity_include: 0,
+                    affinity_exclude: 0,
+                    bandwidth_kbps: None,
+                    fast_reroute_link_node: true,
+                };
                 build_rsvp_p2mp_tree(
                     &binding.ingress_pe,
-                    template_name,
-                    (100 + idx) as u16,
-                    &[],
-                    TeMetricType::Te,
-                    0,
-                    0,
-                    None,
-                    true,
+                    &tmpl,
                     pmsi_bindings,
-                    &ip4_to_node,
+                    &ip_to_node,
                     &ted,
                     &mut next_label,
                     &mut out,
@@ -548,7 +567,7 @@ pub fn compute_mpls_multicast(
                                 find_local_iface_to_neighbor(node_name, &next_node, topology)
                                     .unwrap_or_else(|| "auto".to_string())
                             });
-                            let action = match b.out_label {
+                            let label_action = match b.out_label {
                                 Some(lbl) if in_lbl == 0 => MplsMulticastLabelAction::Push(lbl),
                                 Some(lbl) => MplsMulticastLabelAction::Swap(lbl),
                                 None => MplsMulticastLabelAction::Pop,
@@ -556,7 +575,7 @@ pub fn compute_mpls_multicast(
                             MplsReplicationBranch {
                                 out_iface: resolved_if,
                                 next_hop_node: next_node,
-                                label_action: action,
+                                label_action,
                                 backup_iface: None,
                             }
                         })
@@ -612,41 +631,34 @@ pub fn compute_mpls_multicast(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_rsvp_p2mp_tree(
     headend: &str,
-    tun_name: &str,
-    tunnel_id: u16,
-    explicit_leaves: &[Ipv4Addr],
-    metric_type: TeMetricType,
-    affinity_include: u32,
-    affinity_exclude: u32,
-    bandwidth_kbps: Option<u64>,
-    fast_reroute: bool,
+    tun: &RsvpP2mpTunnel,
     pmsi_bindings: &[PmsiBinding],
-    ip4_to_node: &BTreeMap<Ipv4Addr, String>,
+    ip_to_node: &BTreeMap<IpAddr, String>,
     ted: &TrafficEngineeringDb,
     next_label: &mut u32,
     out: &mut MplsMulticastDataplane,
 ) {
-    let fec_key = format!("rsvp-p2mp:{headend}:{tun_name}");
+    let fec_key = format!("rsvp-p2mp:{headend}:{}", tun.name);
     let mut node_branches: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
     let mut node_in_label: BTreeMap<String, u32> = BTreeMap::new();
     let mut routed_leaves = Vec::new();
     let mut cspf_failures = Vec::new();
 
-    let inc_all = decode_affinity_bitmask(affinity_include, ted);
-    let exc_any = decode_affinity_bitmask(affinity_exclude, ted);
+    let inc_all = decode_affinity_bitmask(tun.affinity_include, ted);
+    let exc_any = decode_affinity_bitmask(tun.affinity_exclude, ted);
 
-    let mut target_leaf_nodes: Vec<(String, Option<String>)> = explicit_leaves
+    let mut target_leaf_nodes: Vec<(String, Option<String>)> = tun
+        .leaves
         .iter()
-        .map(|ip| (ip.to_string(), ip4_to_node.get(ip).cloned()))
+        .map(|ip| (ip.to_string(), ip_to_node.get(&IpAddr::V4(*ip)).cloned()))
         .collect();
     if target_leaf_nodes.is_empty() {
         for b in pmsi_bindings {
             if b.ingress_pe == headend {
                 if let PmsiTunnelSpec::RsvpTeP2mp { template_name } = &b.tunnel {
-                    if template_name == tun_name {
+                    if template_name == &tun.name {
                         for lp in &b.leaf_pes {
                             if !target_leaf_nodes
                                 .iter()
@@ -671,90 +683,51 @@ fn build_rsvp_p2mp_tree(
             cspf_failures.push((leaf_label, "unknown leaf IP".to_string()));
             continue;
         };
-        let req = CspfRequest {
-            source: headend.to_string(),
-            destination: leaf_node.clone(),
-            metric_type,
-            bandwidth_kbps: bandwidth_kbps.unwrap_or(0),
-            max_metric: None,
-            setup_priority: 7,
-            require_rsvp: false,
-            affinity_include_any: BTreeSet::new(),
-            affinity_include_all: inc_all.clone(),
-            affinity_exclude_any: exc_any.clone(),
-            exclude_nodes: BTreeSet::new(),
-            exclude_links: BTreeSet::new(),
-            exclude_srlgs: BTreeSet::new(),
-            explicit_hops: Vec::new(),
-        };
+        let req = make_cspf_req(
+            headend,
+            &leaf_node,
+            tun.metric_type,
+            tun.bandwidth_kbps.unwrap_or(0),
+            inc_all.clone(),
+            exc_any.clone(),
+            BTreeSet::new(),
+        );
         match solve_cspf(ted, &req) {
             Ok(path) => {
                 routed_leaves.push(leaf_node);
-                for hop in &path.hops {
-                    node_branches
-                        .entry(hop.from.clone())
-                        .or_default()
-                        .insert((hop.from_iface.clone(), hop.to.clone()));
-                    node_in_label.entry(hop.to.clone()).or_insert_with(|| {
-                        let l = *next_label;
-                        *next_label += 1;
-                        l
-                    });
-                }
+                record_tree_hops(
+                    path.hops
+                        .iter()
+                        .map(|h| (h.from.as_str(), h.from_iface.as_str(), h.to.as_str())),
+                    &mut node_branches,
+                    &mut node_in_label,
+                    next_label,
+                );
             }
-            Err(reason) => {
-                cspf_failures.push((leaf_label, format!("{reason:?}")));
-            }
+            Err(reason) => cspf_failures.push((leaf_label, format!("{reason:?}"))),
         }
     }
 
-    let merged_branch_nodes = node_branches.len();
-    for (lsr, br_set) in &node_branches {
-        let in_lbl = if lsr == headend {
-            0
-        } else {
-            *node_in_label.get(lsr).unwrap_or(&0)
-        };
-        let branches = br_set
-            .iter()
-            .map(|(out_if, next_node)| {
-                let out_lbl = node_in_label.get(next_node).copied().unwrap_or(0);
-                let action = if in_lbl == 0 {
-                    MplsMulticastLabelAction::Push(out_lbl)
-                } else if leaf_name_set.contains(next_node)
-                    && !node_branches.contains_key(next_node)
-                {
-                    MplsMulticastLabelAction::Pop
-                } else {
-                    MplsMulticastLabelAction::Swap(out_lbl)
-                };
-                let backup_iface = if fast_reroute {
-                    compute_frr_backup_iface(ted, lsr, out_if, next_node)
-                } else {
-                    None
-                };
-                MplsReplicationBranch {
-                    out_iface: out_if.clone(),
-                    next_hop_node: next_node.clone(),
-                    label_action: action,
-                    backup_iface,
-                }
-            })
-            .collect();
-        out.mlfibs.entry(lsr.clone()).or_default().push(MlfibEntry {
-            node: lsr.clone(),
-            in_label: in_lbl,
-            protocol: MplsMulticastProtocol::RsvpTeP2mp,
-            fec_key: fec_key.clone(),
-            branches,
-            mofrr_backup_in_iface: None,
-        });
-    }
+    let merged_branch_nodes = emit_mlfib_entries(
+        headend,
+        MplsMulticastProtocol::RsvpTeP2mp,
+        &fec_key,
+        &node_branches,
+        &node_in_label,
+        |n| leaf_name_set.contains(n),
+        |lsr, out_if, next_node| {
+            tun.fast_reroute_link_node
+                .then(|| compute_frr_backup_iface(ted, lsr, out_if, next_node))
+                .flatten()
+        },
+        |_| None,
+        out,
+    );
 
     out.rsvp_p2mp_trees.push(RsvpP2mpResolvedTree {
         headend: headend.to_string(),
-        name: tun_name.to_string(),
-        tunnel_id,
+        name: tun.name.clone(),
+        tunnel_id: tun.tunnel_id,
         leaves: routed_leaves,
         merged_branch_nodes,
         cspf_failures,
@@ -778,106 +751,57 @@ fn synthesize_auto_tree_sid(
         let Some(hops) = igp_shortest_path(ted, topology, root_node, leaf, None) else {
             continue;
         };
-        for (u, out_if, v) in hops {
-            node_branches
-                .entry(u)
-                .or_default()
-                .insert((out_if, v.clone()));
-            node_in_label.entry(v).or_insert_with(|| {
-                let l = *next_label;
-                *next_label += 1;
-                l
-            });
-        }
+        record_tree_hops(
+            hops.iter()
+                .map(|(u, i, v)| (u.as_str(), i.as_str(), v.as_str())),
+            &mut node_branches,
+            &mut node_in_label,
+            next_label,
+        );
     }
-    for (lsr, br_set) in &node_branches {
-        let in_lbl = if lsr == root_node {
-            0
-        } else {
-            *node_in_label.get(lsr).unwrap_or(&0)
-        };
-        let branches = br_set
-            .iter()
-            .map(|(out_if, next_node)| {
-                let out_lbl = node_in_label.get(next_node).copied().unwrap_or(0);
-                let action = if in_lbl == 0 {
-                    MplsMulticastLabelAction::Push(out_lbl)
-                } else if leaf_set.contains(next_node) && !node_branches.contains_key(next_node) {
-                    MplsMulticastLabelAction::Pop
-                } else {
-                    MplsMulticastLabelAction::Swap(out_lbl)
-                };
-                MplsReplicationBranch {
-                    out_iface: out_if.clone(),
-                    next_hop_node: next_node.clone(),
-                    label_action: action,
-                    backup_iface: None,
-                }
-            })
-            .collect();
-        out.mlfibs.entry(lsr.clone()).or_default().push(MlfibEntry {
-            node: lsr.clone(),
-            in_label: in_lbl,
-            protocol: MplsMulticastProtocol::SrTreeSid,
-            fec_key: fec_key.to_string(),
-            branches,
-            mofrr_backup_in_iface: None,
-        });
-        out.tree_sid_count += 1;
-    }
+    out.tree_sid_count += emit_mlfib_entries(
+        root_node,
+        MplsMulticastProtocol::SrTreeSid,
+        fec_key,
+        &node_branches,
+        &node_in_label,
+        |n| leaf_set.contains(n),
+        |_, _, _| None,
+        |_| None,
+        out,
+    );
 }
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
     use super::*;
     use crate::Dataplane;
-    use hier_config_ir::{
-        BgpProcess, Ipv4Prefix, MvpnSignalingMode, MvpnVrfConfig, NeutralConfig,
-        NeutralDeviceConfig, NeutralInterface, NeutralVrf, RsvpP2mpTunnel,
-    };
-
-    fn p4(a: u8, b: u8, c: u8, d: u8, plen: u8) -> Ipv4Prefix {
-        Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), plen).expect("valid")
-    }
-
-    fn iface(name: &str, ip: Ipv4Prefix) -> NeutralInterface {
-        let mut i = NeutralInterface::new(name);
-        i.l3_mut().ipv4_addresses.push(ip);
-        i
-    }
+    use crate::multicast::test_helpers::{node, p4, snap, vrf};
+    use hier_config_ir::{BgpProcess, MvpnSignalingMode, MvpnVrfConfig, RsvpP2mpTunnel};
 
     #[test]
     fn mofrr_dual_plane_and_rsvp_p2mp_frr_backup_branches_are_installed() {
-        // Diamond topology: pe1 --- p1 --- pe2
-        //                    \---- p2 ----/
-        let make_node = |name: &str, lo: u8| {
-            let mut n = NeutralConfig::new();
-            n.system.hostname = Some(name.into());
-            n.routing.bgp_processes.push(BgpProcess::new(65001));
-            n.interfaces
-                .insert("Loopback0".into(), iface("Loopback0", p4(10, 0, 0, lo, 32)));
-            n.multicast_mut().mpls_mut().mldp_enabled = true;
-            n.multicast_mut().mpls_mut().mldp_mofrr = true;
-            n
-        };
+        let make_node =
+            |name: &str, lo: u8, e1: hier_config_ir::Ipv4Prefix, e2: hier_config_ir::Ipv4Prefix| {
+                let mut n = node(
+                    name,
+                    &[
+                        ("Loopback0", p4(10, 0, 0, lo, 32)),
+                        ("Ethernet1", e1),
+                        ("Ethernet2", e2),
+                    ],
+                );
+                n.routing.bgp_processes.push(BgpProcess::new(65001));
+                n.multicast_mut().mpls_mut().mldp_enabled = true;
+                n.multicast_mut().mpls_mut().mldp_mofrr = true;
+                n
+            };
 
-        let mut pe1 = make_node("pe1", 1);
-        pe1.interfaces
-            .insert("Ethernet1".into(), iface("Ethernet1", p4(10, 1, 11, 1, 30)));
-        pe1.interfaces
-            .insert("Ethernet2".into(), iface("Ethernet2", p4(10, 1, 12, 1, 30)));
-        pe1.vrfs.insert(
-            "V1".into(),
-            NeutralVrf {
-                name: "V1".into(),
-                description: None,
-                route_distinguisher: Some("65001:1".into()),
-                import_route_targets: ["65001:1".into()].into_iter().collect(),
-                export_route_targets: ["65001:1".into()].into_iter().collect(),
-                max_ecmp_paths: None,
-                leak_policy: None,
-            },
-        );
+        let mut pe1 = make_node("pe1", 1, p4(10, 1, 11, 1, 30), p4(10, 1, 12, 1, 30));
+        pe1.vrfs
+            .insert("V1".into(), vrf("V1", Some("65001:1"), Some("65001:1")));
         pe1.multicast_mut().vrf_mut("V1").mvpn = Some(MvpnVrfConfig {
             mode: MvpnSignalingMode::BgpNgMvpnRfc6514,
             default_mdt_or_ipmsi: Some(PmsiTunnelSpec::MldpP2mp {
@@ -901,52 +825,19 @@ mod tests {
                 fast_reroute_link_node: true,
             });
 
-        let mut p1 = make_node("p1", 11);
-        p1.interfaces
-            .insert("Ethernet1".into(), iface("Ethernet1", p4(10, 1, 11, 2, 30)));
-        p1.interfaces
-            .insert("Ethernet2".into(), iface("Ethernet2", p4(10, 1, 21, 1, 30)));
-
-        let mut p2 = make_node("p2", 12);
-        p2.interfaces
-            .insert("Ethernet1".into(), iface("Ethernet1", p4(10, 1, 12, 2, 30)));
-        p2.interfaces
-            .insert("Ethernet2".into(), iface("Ethernet2", p4(10, 1, 22, 1, 30)));
-
-        let mut pe2 = make_node("pe2", 2);
-        pe2.interfaces
-            .insert("Ethernet1".into(), iface("Ethernet1", p4(10, 1, 21, 2, 30)));
-        pe2.interfaces
-            .insert("Ethernet2".into(), iface("Ethernet2", p4(10, 1, 22, 2, 30)));
-        pe2.vrfs.insert(
-            "V1".into(),
-            NeutralVrf {
-                name: "V1".into(),
-                description: None,
-                route_distinguisher: Some("65001:2".into()),
-                import_route_targets: ["65001:1".into()].into_iter().collect(),
-                export_route_targets: ["65001:1".into()].into_iter().collect(),
-                max_ecmp_paths: None,
-                leak_policy: None,
-            },
-        );
+        let p1 = make_node("p1", 11, p4(10, 1, 11, 2, 30), p4(10, 1, 21, 1, 30));
+        let p2 = make_node("p2", 12, p4(10, 1, 12, 2, 30), p4(10, 1, 22, 1, 30));
+        let mut pe2 = make_node("pe2", 2, p4(10, 1, 21, 2, 30), p4(10, 1, 22, 2, 30));
+        pe2.vrfs
+            .insert("V1".into(), vrf("V1", Some("65001:2"), Some("65001:1")));
         pe2.multicast_mut().vrf_mut("V1").mvpn = Some(MvpnVrfConfig::default());
 
-        let mut snap = NetworkSnapshot::new();
-        snap.insert_devices([
-            ("pe1".into(), NeutralDeviceConfig::from_model(pe1)),
-            ("p1".into(), NeutralDeviceConfig::from_model(p1)),
-            ("p2".into(), NeutralDeviceConfig::from_model(p2)),
-            ("pe2".into(), NeutralDeviceConfig::from_model(pe2)),
-        ]);
-        let dp = Dataplane::from_snapshot(&snap);
+        let dp =
+            Dataplane::from_snapshot(&snap([("pe1", pe1), ("p1", p1), ("p2", p2), ("pe2", pe2)]));
         let mm = &dp.multicast().mpls_multicast;
-
-        // MoFRR installs live-live branches across BOTH p1 and p2!
         assert!(mm.mlfibs.contains_key("p1"));
         assert!(mm.mlfibs.contains_key("p2"));
 
-        // RSVP-TE P2MP FRR populates `backup_iface` on headend pe1!
         let rsvp_head = mm
             .mlfibs
             .get("pe1")
