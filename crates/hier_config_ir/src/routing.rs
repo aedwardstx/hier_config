@@ -565,6 +565,7 @@ macro_rules! define_bgp_peer_struct {
         $(#[$meta])*
         #[allow(clippy::struct_excessive_bools)]
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
         pub struct $name {
             $(#[$id_meta])*
             pub $id_field: $id_ty,
