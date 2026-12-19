@@ -805,14 +805,16 @@ fn lower_static_route(text: &str, model: &mut NeutralConfig) -> bool {
     true
 }
 
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+#[allow(clippy::cognitive_complexity)]
 fn lower_spanning_tree(text: &str, model: &mut NeutralConfig) -> bool {
+    fn ensure_stp(m: &mut NeutralConfig, mode: StpMode) -> &mut StpConfig {
+        m.switching_mut()
+            .stp
+            .get_or_insert_with(|| StpConfig::new(mode))
+    }
     let tokens: Vec<&str> = text.split_whitespace().collect();
     if tokens.len() == 1 {
-        model
-            .switching_mut()
-            .stp
-            .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
+        ensure_stp(model, StpMode::RapidPvst);
         return true;
     }
     match tokens[1].to_ascii_lowercase().as_str() {
@@ -823,82 +825,54 @@ fn lower_spanning_tree(text: &str, model: &mut NeutralConfig) -> bool {
                 "pvst" | "stp" => StpMode::Pvst,
                 _ => return false,
             };
-            let stp = model
-                .switching_mut()
-                .stp
-                .get_or_insert_with(|| StpConfig::new(mode));
-            stp.mode = mode;
+            ensure_stp(model, mode).mode = mode;
             true
         }
         "force-version" if tokens.len() >= 3 => {
-            let stp = model
-                .switching_mut()
-                .stp
-                .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
-            if tokens[2].starts_with("mstp") {
-                stp.mode = StpMode::Mstp;
+            let mode = if tokens[2].starts_with("mstp") {
+                StpMode::Mstp
             } else if tokens[2].starts_with("rstp") {
-                stp.mode = StpMode::RapidPvst;
+                StpMode::RapidPvst
             } else {
-                stp.mode = StpMode::Pvst;
-            }
+                StpMode::Pvst
+            };
+            ensure_stp(model, StpMode::RapidPvst).mode = mode;
             true
         }
-        "priority" if tokens.len() >= 3 => {
-            if let Ok(prio) = tokens[2].parse::<u16>() {
-                let stp = model
-                    .switching_mut()
-                    .stp
-                    .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
-                stp.bridge_priority = Some(if prio <= 15 { prio * 4096 } else { prio });
-                true
-            } else {
-                false
-            }
-        }
+        "priority" if tokens.len() >= 3 => tokens[2].parse::<u16>().is_ok_and(|prio| {
+            ensure_stp(model, StpMode::RapidPvst).bridge_priority =
+                Some(if prio <= 15 { prio * 4096 } else { prio });
+            true
+        }),
         "vlan"
             if tokens.len() >= 5
                 && tokens[3].eq_ignore_ascii_case("priority")
-                && tokens[2].parse::<u16>().is_ok()
-                && tokens[4].parse::<u16>().is_ok() =>
+                && let (Ok(vid), Ok(prio)) =
+                    (tokens[2].parse::<u16>(), tokens[4].parse::<u16>()) =>
         {
-            let vid = tokens[2].parse::<u16>().unwrap_or(1);
-            let prio = tokens[4].parse::<u16>().unwrap_or(8);
-            let stp = model
-                .switching_mut()
-                .stp
-                .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
-            stp.vlan_priorities
+            ensure_stp(model, StpMode::RapidPvst)
+                .vlan_priorities
                 .insert(vid, if prio <= 15 { prio * 4096 } else { prio });
             true
         }
         "bpdu-protection-timeout" if tokens.len() >= 3 => {
-            if let Ok(secs) = tokens[2].parse::<u16>() {
-                let stp = model
-                    .switching_mut()
-                    .stp
-                    .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
-                stp.bpdu_protection_timeout_secs = Some(secs);
+            tokens[2].parse::<u16>().is_ok_and(|secs| {
+                ensure_stp(model, StpMode::RapidPvst).bpdu_protection_timeout_secs = Some(secs);
                 true
-            } else {
-                false
-            }
+            })
         }
         port_tok => {
             if !looks_like_port_spec(port_tok) || tokens.len() < 3 {
                 return false;
             }
             let ports = expand_procurve_port_list(port_tok);
-            if ports.is_empty() {
-                return false;
-            }
             let Some(parsed) = parse_procurve_stp_port_attrs(&tokens[2..]) else {
                 return false;
             };
-            model
-                .switching_mut()
-                .stp
-                .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
+            if ports.is_empty() {
+                return false;
+            }
+            ensure_stp(model, StpMode::RapidPvst);
             for port in ports {
                 model
                     .defined_structures_mut()
@@ -911,24 +885,16 @@ fn lower_spanning_tree(text: &str, model: &mut NeutralConfig) -> bool {
                     .protocols_mut()
                     .stp
                     .get_or_insert_with(StpInterfaceConfig::default);
-                if let Some(cost) = parsed.cost {
-                    cfg.cost = Some(cost);
+                if parsed.cost.is_some() {
+                    cfg.cost = parsed.cost;
                 }
-                if let Some(prio) = parsed.port_priority {
-                    cfg.port_priority = Some(prio);
+                if parsed.port_priority.is_some() {
+                    cfg.port_priority = parsed.port_priority;
                 }
-                if parsed.portfast {
-                    cfg.portfast = true;
-                }
-                if parsed.bpdu_guard {
-                    cfg.bpdu_guard = true;
-                }
-                if parsed.bpdu_filter {
-                    cfg.bpdu_filter = true;
-                }
-                if parsed.root_guard {
-                    cfg.root_guard = true;
-                }
+                cfg.portfast |= parsed.portfast;
+                cfg.bpdu_guard |= parsed.bpdu_guard;
+                cfg.bpdu_filter |= parsed.bpdu_filter;
+                cfg.root_guard |= parsed.root_guard;
             }
             true
         }

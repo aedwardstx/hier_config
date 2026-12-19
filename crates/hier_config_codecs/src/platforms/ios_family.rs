@@ -2128,177 +2128,121 @@ macro_rules! emit_bgp_peer_body {
     ($tree:expr, $parent_id:expr, $label:expr, $peer:expr, $pg:expr, $dialect:expr, $dedup:expr, $is_neighbor:expr) => {{
         let pg_opt: Option<&BgpPeerGroup> = $pg;
         let is_eos = $dialect == IosDialect::AristaEos;
-        if let Some(remote_as) = $peer.remote_as
-            && pg_opt.and_then(|g| g.remote_as) != Some(remote_as)
-        {
+        let mut emit_n = |suffix: &str| -> Result<(), RenderError> {
             add_line(
                 $tree,
                 $parent_id,
-                &format!("neighbor {} remote-as {remote_as}", $label),
+                &format!("neighbor {} {suffix}", $label),
                 $dedup,
             )?;
+            Ok(())
+        };
+        if let Some(remote_as) = $peer.remote_as
+            && pg_opt.and_then(|g| g.remote_as) != Some(remote_as)
+        {
+            emit_n(&format!("remote-as {remote_as}"))?;
         }
         if let Some(desc) = &$peer.description
             && pg_opt.and_then(|g| g.description.as_deref()) != Some(desc.as_str())
         {
-            add_line(
-                $tree,
-                $parent_id,
-                &format!("neighbor {} description {desc}", $label),
-                $dedup,
-            )?;
+            emit_n(&format!("description {desc}"))?;
         }
         if let Some(src) = &$peer.update_source
             && pg_opt.and_then(|g| g.update_source.as_deref()) != Some(src.as_str())
         {
-            add_line(
-                $tree,
-                $parent_id,
-                &format!("neighbor {} update-source {src}", $label),
-                $dedup,
-            )?;
+            emit_n(&format!("update-source {src}"))?;
         }
         if let Some(ttl) = $peer.ebgp_multihop
             && pg_opt.and_then(|g| g.ebgp_multihop) != Some(ttl)
         {
-            add_line(
-                $tree,
-                $parent_id,
-                &format!("neighbor {} ebgp-multihop {ttl}", $label),
-                $dedup,
-            )?;
+            emit_n(&format!("ebgp-multihop {ttl}"))?;
         }
         if let Some(pw) = &$peer.password
             && pg_opt.and_then(|g| g.password.as_ref()) != Some(pw)
         {
-            add_line(
-                $tree,
-                $parent_id,
-                &format!("neighbor {} password {}", $label, pw.reveal()),
-                $dedup,
-            )?;
+            emit_n(&format!("password {}", pw.reveal()))?;
         }
         if let Some(rm) = &$peer.import_policy
             && pg_opt.and_then(|g| g.import_policy.as_deref()) != Some(rm.as_str())
         {
-            let line = if is_eos && let Some(lp) = rm.strip_prefix(EOS_IMPORT_LOCALPREF_PREFIX) {
-                format!("neighbor {} import-localpref {lp}", $label)
+            if is_eos && let Some(lp) = rm.strip_prefix(EOS_IMPORT_LOCALPREF_PREFIX) {
+                emit_n(&format!("import-localpref {lp}"))?;
             } else {
-                format!("neighbor {} route-map {rm} in", $label)
-            };
-            add_line($tree, $parent_id, &line, $dedup)?;
+                emit_n(&format!("route-map {rm} in"))?;
+            }
         }
         if let Some(rm) = &$peer.export_policy
             && pg_opt.and_then(|g| g.export_policy.as_deref()) != Some(rm.as_str())
         {
-            add_line(
-                $tree,
-                $parent_id,
-                &format!("neighbor {} route-map {rm} out", $label),
-                $dedup,
-            )?;
+            emit_n(&format!("route-map {rm} out"))?;
         }
-        if $peer.next_hop_self && !pg_opt.is_some_and(|g| g.next_hop_self) {
-            add_line(
-                $tree,
-                $parent_id,
-                &format!("neighbor {} next-hop-self", $label),
-                $dedup,
-            )?;
-        }
-        if $peer.route_reflector_client && !pg_opt.is_some_and(|g| g.route_reflector_client) {
-            add_line(
-                $tree,
-                $parent_id,
-                &format!("neighbor {} route-reflector-client", $label),
-                $dedup,
-            )?;
-        }
-        if $peer.send_community && !pg_opt.is_some_and(|g| g.send_community) {
-            add_line(
-                $tree,
-                $parent_id,
-                &format!("neighbor {} send-community", $label),
-                $dedup,
-            )?;
+        for (flag, pg_flag, kw) in [
+            (
+                $peer.next_hop_self,
+                pg_opt.is_some_and(|g| g.next_hop_self),
+                "next-hop-self",
+            ),
+            (
+                $peer.route_reflector_client,
+                pg_opt.is_some_and(|g| g.route_reflector_client),
+                "route-reflector-client",
+            ),
+            (
+                $peer.send_community,
+                pg_opt.is_some_and(|g| g.send_community),
+                "send-community",
+            ),
+        ] {
+            if flag && !pg_flag {
+                emit_n(kw)?;
+            }
         }
         if $peer.default_originate
             && (!pg_opt.is_some_and(|g| g.default_originate)
                 || pg_opt.and_then(|g| g.default_originate_route_map.as_deref())
                     != $peer.default_originate_route_map.as_deref())
         {
-            let line = $peer.default_originate_route_map.as_ref().map_or_else(
-                || format!("neighbor {} default-originate", $label),
-                |rm| format!("neighbor {} default-originate route-map {rm}", $label),
-            );
-            add_line($tree, $parent_id, &line, $dedup)?;
+            match &$peer.default_originate_route_map {
+                Some(rm) => emit_n(&format!("default-originate route-map {rm}"))?,
+                None => emit_n("default-originate")?,
+            }
         }
-        let emit_ap_send = $peer.add_path_send && !pg_opt.is_some_and(|g| g.add_path_send);
-        let emit_ap_recv = $peer.add_path_receive && !pg_opt.is_some_and(|g| g.add_path_receive);
-        if emit_ap_send && emit_ap_recv {
-            add_line(
-                $tree,
-                $parent_id,
-                &format!("neighbor {} additional-paths send receive", $label),
-                $dedup,
-            )?;
-        } else if emit_ap_send {
-            add_line(
-                $tree,
-                $parent_id,
-                &format!("neighbor {} additional-paths send", $label),
-                $dedup,
-            )?;
-        } else if emit_ap_recv {
-            add_line(
-                $tree,
-                $parent_id,
-                &format!("neighbor {} additional-paths receive", $label),
-                $dedup,
-            )?;
+        match (
+            $peer.add_path_send && !pg_opt.is_some_and(|g| g.add_path_send),
+            $peer.add_path_receive && !pg_opt.is_some_and(|g| g.add_path_receive),
+        ) {
+            (true, true) => emit_n("additional-paths send receive")?,
+            (true, false) => emit_n("additional-paths send")?,
+            (false, true) => emit_n("additional-paths receive")?,
+            (false, false) => {}
         }
         if let Some(las) = $peer.local_as
             && pg_opt.and_then(|g| g.local_as) != Some(las)
         {
-            let mut line = format!("neighbor {} local-as {las}", $label);
+            let mut s = format!("local-as {las}");
             if $peer.local_as_no_prepend {
-                line.push_str(" no-prepend");
+                s.push_str(" no-prepend");
             }
             if $peer.local_as_replace_as {
-                line.push_str(" replace-as");
+                s.push_str(" replace-as");
             }
-            add_line($tree, $parent_id, &line, $dedup)?;
+            emit_n(&s)?;
         }
         if let Some(cnt) = $peer.allowas_in
             && pg_opt.and_then(|g| g.allowas_in) != Some(cnt)
         {
-            add_line(
-                $tree,
-                $parent_id,
-                &format!("neighbor {} allowas-in {cnt}", $label),
-                $dedup,
-            )?;
+            emit_n(&format!("allowas-in {cnt}"))?;
         }
         if is_eos
             && $is_neighbor
             && $peer.extended_nexthop
             && !pg_opt.is_some_and(|g| g.extended_nexthop)
         {
-            add_line(
-                $tree,
-                $parent_id,
-                &format!("neighbor {} capability extended-nexthop", $label),
-                $dedup,
-            )?;
+            emit_n("capability extended-nexthop")?;
         }
         if is_eos {
             if $peer.remove_private_as && !pg_opt.is_some_and(|g| g.remove_private_as) {
-                add_line(
-                    $tree,
-                    $parent_id,
-                    &format!("neighbor {} remove-private-as", $label),
-                    $dedup,
-                )?;
+                emit_n("remove-private-as")?;
             }
         } else {
             let rpa_any = $peer.remove_private_as
@@ -2310,34 +2254,24 @@ macro_rules! emit_bgp_peer_body {
                     && g.remove_private_as_replace_as == $peer.remove_private_as_replace_as
             });
             if rpa_any && !pg_rpa_matches {
-                let mut line = format!("neighbor {} remove-private-as", $label);
+                let mut s = String::from("remove-private-as");
                 if $peer.remove_private_as_all {
-                    line.push_str(" all");
+                    s.push_str(" all");
                 }
                 if $peer.remove_private_as_replace_as {
-                    line.push_str(" replace-as");
+                    s.push_str(" replace-as");
                 }
-                add_line($tree, $parent_id, &line, $dedup)?;
+                emit_n(&s)?;
             }
             if let Some(fl) = &$peer.filter_list_in
                 && pg_opt.and_then(|g| g.filter_list_in.as_deref()) != Some(fl.as_str())
             {
-                add_line(
-                    $tree,
-                    $parent_id,
-                    &format!("neighbor {} filter-list {fl} in", $label),
-                    $dedup,
-                )?;
+                emit_n(&format!("filter-list {fl} in"))?;
             }
             if let Some(fl) = &$peer.filter_list_out
                 && pg_opt.and_then(|g| g.filter_list_out.as_deref()) != Some(fl.as_str())
             {
-                add_line(
-                    $tree,
-                    $parent_id,
-                    &format!("neighbor {} filter-list {fl} out", $label),
-                    $dedup,
-                )?;
+                emit_n(&format!("filter-list {fl} out"))?;
             }
             for cond in &$peer.conditional_advertisements {
                 if pg_opt.is_some_and(|g| g.conditional_advertisements.contains(cond)) {
@@ -2348,59 +2282,335 @@ macro_rules! emit_bgp_peer_body {
                 } else {
                     "non-exist-map"
                 };
-                add_line(
-                    $tree,
-                    $parent_id,
-                    &format!(
-                        "neighbor {} advertise-map {} {kind} {}",
-                        $label, cond.advertise_map, cond.condition_map
-                    ),
-                    $dedup,
-                )?;
+                emit_n(&format!(
+                    "advertise-map {} {kind} {}",
+                    cond.advertise_map, cond.condition_map
+                ))?;
             }
         }
         if let Some(w) = $peer.weight
             && pg_opt.and_then(|g| g.weight) != Some(w)
         {
-            add_line(
-                $tree,
-                $parent_id,
-                &format!("neighbor {} weight {w}", $label),
-                $dedup,
-            )?;
+            emit_n(&format!("weight {w}"))?;
         }
         if let Some(dl) = &$peer.distribute_list_in
             && pg_opt.and_then(|g| g.distribute_list_in.as_deref()) != Some(dl.as_str())
         {
-            add_line(
-                $tree,
-                $parent_id,
-                &format!("neighbor {} distribute-list {dl} in", $label),
-                $dedup,
-            )?;
+            emit_n(&format!("distribute-list {dl} in"))?;
         }
         if let Some(dl) = &$peer.distribute_list_out
             && pg_opt.and_then(|g| g.distribute_list_out.as_deref()) != Some(dl.as_str())
         {
-            add_line(
-                $tree,
-                $parent_id,
-                &format!("neighbor {} distribute-list {dl} out", $label),
-                $dedup,
-            )?;
+            emit_n(&format!("distribute-list {dl} out"))?;
         }
         if !(is_eos && $is_neighbor)
             && $peer.extended_nexthop
             && !pg_opt.is_some_and(|g| g.extended_nexthop)
         {
-            add_line(
-                $tree,
-                $parent_id,
-                &format!("neighbor {} capability extended-nexthop", $label),
-                $dedup,
-            )?;
+            emit_n("capability extended-nexthop")?;
         }
     }};
+}
+
+/// Emits shared BGP process-level knobs (router-id, confederation, listen ranges,
+/// bestpath, injections, maxas-limit, default local-preference, distance).
+#[allow(clippy::cognitive_complexity)]
+pub(crate) fn emit_bgp_process_knobs(
+    tree: &mut Tree,
+    parent_id: NodeId,
+    proc: &BgpProcess,
+    dialect: IosDialect,
+) -> Result<(), RenderError> {
+    let dedup = dialect == IosDialect::CiscoIos;
+    let is_ios = dialect == IosDialect::CiscoIos;
+    let is_nxos = dialect == IosDialect::CiscoNxos;
+    if let Some(rid) = proc.router_id {
+        let kw = if is_ios || dialect == IosDialect::ArubaAoscx {
+            "bgp router-id"
+        } else {
+            "router-id"
+        };
+        add_line(tree, parent_id, &format!("{kw} {rid}"), dedup)?;
+    }
+    if let Some(cid) = proc.confederation_id {
+        let kw = if is_nxos {
+            "confederation identifier"
+        } else {
+            "bgp confederation identifier"
+        };
+        add_line(tree, parent_id, &format!("{kw} {cid}"), dedup)?;
+    }
+    if !proc.confederation_peers.is_empty() {
+        let peers = proc
+            .confederation_peers
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let kw = if is_nxos {
+            "confederation peers"
+        } else {
+            "bgp confederation peers"
+        };
+        add_line(tree, parent_id, &format!("{kw} {peers}"), dedup)?;
+    }
+    if !is_nxos {
+        for dyn_range in &proc.dynamic_peer_ranges {
+            add_line(
+                tree,
+                parent_id,
+                &format!(
+                    "bgp listen range {} peer-group {}",
+                    dyn_range.listen_range, dyn_range.peer_group
+                ),
+                dedup,
+            )?;
+        }
+    }
+    if is_nxos {
+        if proc.multipath_relax {
+            add_line(tree, parent_id, "bestpath as-path multipath-relax", false)?;
+        }
+        emit_bgp_nxos_med_and_lp(tree, parent_id, proc)?;
+        return Ok(());
+    }
+    for (flag, line) in [
+        (proc.multipath_relax, "bgp bestpath as-path multipath-relax"),
+        (
+            proc.bestpath_med_missing_as_worst,
+            "bgp bestpath med missing-as-worst",
+        ),
+        (proc.deterministic_med, "bgp deterministic-med"),
+        (proc.always_compare_med, "bgp always-compare-med"),
+        (is_ios && proc.auto_summary, "auto-summary"),
+    ] {
+        if flag {
+            add_line(tree, parent_id, line, dedup)?;
+        }
+    }
+    if is_ios {
+        for inj in &proc.conditional_injections {
+            let suffix = if inj.copy_attributes {
+                " copy-attributes"
+            } else {
+                ""
+            };
+            add_line(
+                tree,
+                parent_id,
+                &format!(
+                    "bgp inject-map {} exist-map {}{suffix}",
+                    inj.inject_map, inj.exist_map
+                ),
+                true,
+            )?;
+        }
+        if proc.redistribute_internal {
+            add_line(tree, parent_id, "bgp redistribute-internal", true)?;
+        }
+        if let Some(limit) = proc.maxas_limit {
+            add_line(tree, parent_id, &format!("bgp maxas-limit {limit}"), true)?;
+        }
+    }
+    if let Some(lp) = proc.default_local_preference {
+        add_line(
+            tree,
+            parent_id,
+            &format!("bgp default local-preference {lp}"),
+            dedup,
+        )?;
+    }
+    emit_bgp_distance(tree, parent_id, proc, dialect)
+}
+
+/// Emits NX-OS BGP MED bestpath knobs and default local-preference.
+pub(crate) fn emit_bgp_nxos_med_and_lp(
+    tree: &mut Tree,
+    parent_id: NodeId,
+    proc: &BgpProcess,
+) -> Result<(), RenderError> {
+    for (flag, line) in [
+        (
+            proc.bestpath_med_missing_as_worst,
+            "bestpath med missing-as-worst",
+        ),
+        (proc.deterministic_med, "bestpath med deterministic"),
+        (proc.always_compare_med, "bestpath med always-compare-med"),
+    ] {
+        if flag {
+            add_line_f(tree, parent_id, line)?;
+        }
+    }
+    if let Some(lp) = proc.default_local_preference {
+        add_line_f(tree, parent_id, &format!("default-local-preference {lp}"))?;
+    }
+    Ok(())
+}
+
+/// Emits `distance [bgp] <ebgp> <ibgp> <local>` when any BGP distance override is set.
+pub(crate) fn emit_bgp_distance(
+    tree: &mut Tree,
+    parent_id: NodeId,
+    proc: &BgpProcess,
+    dialect: IosDialect,
+) -> Result<(), RenderError> {
+    if proc.distance_ebgp.is_some() || proc.distance_ibgp.is_some() || proc.distance_local.is_some()
+    {
+        let (ebgp, ibgp, local) = (
+            proc.distance_ebgp.unwrap_or(20),
+            proc.distance_ibgp.unwrap_or(200),
+            proc.distance_local.unwrap_or(200),
+        );
+        let kw = if dialect == IosDialect::CiscoNxos {
+            "distance"
+        } else {
+            "distance bgp"
+        };
+        add_line(
+            tree,
+            parent_id,
+            &format!("{kw} {ebgp} {ibgp} {local}"),
+            dialect == IosDialect::CiscoIos,
+        )?;
+    }
+    Ok(())
+}
+
+/// Emits BGP `maximum-paths` statements for IOS, EOS, NX-OS, or AOS-CX.
+pub(crate) fn emit_bgp_maximum_paths(
+    tree: &mut Tree,
+    parent_id: NodeId,
+    proc: &BgpProcess,
+    dialect: IosDialect,
+) -> Result<(), RenderError> {
+    let dedup = dialect == IosDialect::CiscoIos;
+    let mp = proc
+        .maximum_paths
+        .or(if dedup { proc.maximum_paths_ebgp } else { None });
+    if let Some(n) = mp {
+        add_line(tree, parent_id, &format!("maximum-paths {n}"), dedup)?;
+    }
+    if dialect != IosDialect::ArubaAoscx {
+        if let Some(n) = proc.maximum_paths_ibgp {
+            add_line(tree, parent_id, &format!("maximum-paths ibgp {n}"), dedup)?;
+        }
+        if let Some(n) = proc.maximum_paths_eibgp {
+            add_line(tree, parent_id, &format!("maximum-paths eibgp {n}"), dedup)?;
+        }
+    }
+    Ok(())
+}
+
+/// Emits BGP `network` statements for IOS, EOS, NX-OS, or AOS-CX.
+pub(crate) fn emit_bgp_networks(
+    tree: &mut Tree,
+    parent_id: NodeId,
+    proc: &BgpProcess,
+    dialect: IosDialect,
+) -> Result<(), RenderError> {
+    let is_ios = dialect == IosDialect::CiscoIos;
+    for prefix in &proc.networks {
+        let rm_suffix = if dialect == IosDialect::ArubaAoscx {
+            String::new()
+        } else {
+            proc.network_policies
+                .get(prefix)
+                .map_or_else(String::new, |rm| format!(" route-map {rm}"))
+        };
+        let line = match (is_ios, prefix) {
+            (true, IpPrefix::V4(v4)) => {
+                let c = v4.canonical();
+                format!("network {} mask {}{rm_suffix}", c.addr(), c.mask())
+            }
+            _ => format!("network {prefix}{rm_suffix}"),
+        };
+        add_line(tree, parent_id, &line, is_ios)?;
+    }
+    Ok(())
+}
+
+/// Emits BGP `aggregate-address` statements for IOS, EOS, or AOS-CX.
+pub(crate) fn emit_bgp_aggregates(
+    tree: &mut Tree,
+    parent_id: NodeId,
+    proc: &BgpProcess,
+    dialect: IosDialect,
+) -> Result<(), RenderError> {
+    let is_ios = dialect == IosDialect::CiscoIos;
+    for agg in &proc.aggregates {
+        let mut line = match (is_ios, agg.prefix) {
+            (true, IpPrefix::V4(v4)) => {
+                let c = v4.canonical();
+                format!("aggregate-address {} {}", c.addr(), c.mask())
+            }
+            _ => format!("aggregate-address {}", agg.prefix),
+        };
+        if agg.summary_only {
+            line.push_str(" summary-only");
+        }
+        if dialect == IosDialect::AristaEos && proc.advertise_only_aggregates.contains(&agg.prefix)
+        {
+            line.push_str(" advertise-only");
+        }
+        add_line(tree, parent_id, &line, is_ios)?;
+    }
+    Ok(())
+}
+
+/// Emits BGP `redistribute <proto> [route-map <rm>]` statements across IOS-family dialects.
+pub(crate) fn emit_bgp_redistributions(
+    tree: &mut Tree,
+    parent_id: NodeId,
+    proc: &BgpProcess,
+    dialect: IosDialect,
+    default_ospf_id: Option<&str>,
+    default_eigrp_asn: Option<u32>,
+) -> Result<(), RenderError> {
+    let dedup = dialect == IosDialect::CiscoIos;
+    let connected_kw = if dialect == IosDialect::CiscoNxos {
+        "direct"
+    } else {
+        "connected"
+    };
+    let ospf_kw = default_ospf_id.map_or_else(|| "ospf".to_string(), |id| format!("ospf {id}"));
+    let eigrp_kw = default_eigrp_asn.map(|asn| format!("eigrp {asn}"));
+    let entries: [(bool, &str, Option<&String>); 5] = [
+        (
+            proc.redistribute_connected,
+            connected_kw,
+            proc.redistribute_connected_policy.as_ref(),
+        ),
+        (
+            proc.redistribute_static,
+            "static",
+            proc.redistribute_static_policy.as_ref(),
+        ),
+        (
+            proc.redistribute_ospf,
+            &ospf_kw,
+            proc.redistribute_ospf_policy.as_ref(),
+        ),
+        (
+            dialect != IosDialect::ArubaAoscx && proc.redistribute_rip,
+            "rip",
+            proc.redistribute_rip_policy.as_ref(),
+        ),
+        (
+            eigrp_kw.is_some() && proc.redistribute_eigrp,
+            eigrp_kw.as_deref().unwrap_or(""),
+            proc.redistribute_eigrp_policy.as_ref(),
+        ),
+    ];
+    for (enabled, proto, policy) in entries {
+        if enabled {
+            let line = match policy {
+                Some(rm) => format!("redistribute {proto} route-map {rm}"),
+                None => format!("redistribute {proto}"),
+            };
+            add_line(tree, parent_id, &line, dedup)?;
+        }
+    }
+    Ok(())
 }
 
 /// Emits a BGP peer-group for Cisco IOS or Arista EOS.
@@ -2697,7 +2907,7 @@ pub(crate) fn parse_route_tail(tokens: &[&str], dialect: IosDialect) -> Option<P
     Some((next_hop, admin_distance, tag, track_id))
 }
 
-/// Formats a static route line for NX-OS (`ip|ipv6 route ...`) or IOS-XR (`<prefix> ...`).
+/// Formats a static route line for EOS, NX-OS, IOS-XR, or Aruba AOS-CX.
 pub(crate) fn format_cidr_static_route(
     route: &StaticRoute,
     dialect: IosDialect,
@@ -2705,9 +2915,15 @@ pub(crate) fn format_cidr_static_route(
     let mut line = if dialect == IosDialect::CiscoXr {
         route.prefix.to_string()
     } else {
-        match route.prefix {
-            IpPrefix::V4(v4) => format!("ip route {v4}"),
-            IpPrefix::V6(v6) => format!("ipv6 route {v6}"),
+        let kw = if route.prefix.is_ipv6() {
+            "ipv6 route"
+        } else {
+            "ip route"
+        };
+        if dialect == IosDialect::AristaEos && route.vrf != DEFAULT_VRF {
+            format!("{kw} vrf {} {}", route.vrf, route.prefix)
+        } else {
+            format!("{kw} {}", route.prefix)
         }
     };
     match &route.next_hop {
@@ -2721,27 +2937,41 @@ pub(crate) fn format_cidr_static_route(
             let _ = write!(line, " {interface} {address}");
         }
         StaticRouteNextHop::Discard => {
-            line.push_str(" Null0");
-        }
-        StaticRouteNextHop::NextVrf { .. } => {
-            let platform = if dialect == IosDialect::CiscoXr {
-                Platform::CiscoXr
+            line.push_str(if dialect == IosDialect::ArubaAoscx {
+                " blackhole"
             } else {
-                Platform::CiscoNxos
-            };
-            return Err(RenderError::UnsupportedFeature {
-                platform,
-                feature: "static_route.next_vrf".to_string(),
+                " Null0"
             });
         }
+        StaticRouteNextHop::NextVrf { vrf } => {
+            let (platform, feature) = match dialect {
+                IosDialect::CiscoXr => (Platform::CiscoXr, "static_route.next_vrf".to_string()),
+                IosDialect::AristaEos => (
+                    Platform::AristaEos,
+                    format!("next-vrf static route ({vrf})"),
+                ),
+                IosDialect::ArubaAoscx => {
+                    (Platform::ArubaAoscx, "static_route.next_vrf".to_string())
+                }
+                _ => (Platform::CiscoNxos, "static_route.next_vrf".to_string()),
+            };
+            return Err(RenderError::UnsupportedFeature { platform, feature });
+        }
+    }
+    if dialect == IosDialect::ArubaAoscx && route.vrf != DEFAULT_VRF {
+        let _ = write!(line, " vrf {}", route.vrf);
     }
     if let Some(ad) = route.admin_distance {
-        let _ = write!(line, " {ad}");
+        if dialect == IosDialect::ArubaAoscx {
+            let _ = write!(line, " distance {ad}");
+        } else {
+            let _ = write!(line, " {ad}");
+        }
     }
     if let Some(tag) = route.tag {
         let _ = write!(line, " tag {tag}");
     }
-    if dialect != IosDialect::CiscoXr
+    if !matches!(dialect, IosDialect::CiscoXr | IosDialect::ArubaAoscx)
         && let Some(track) = route.track_id
     {
         let _ = write!(line, " track {track}");
@@ -2749,148 +2979,187 @@ pub(crate) fn format_cidr_static_route(
     Ok(line)
 }
 
+/// Canonicalizes an EOS or NX-OS `ip|ipv6 route ...` line (mask→CIDR, next-hop interface, NX-OS tail reorder).
+pub(crate) fn canonicalize_cidr_static_route_line_cow(
+    text: &str,
+    dialect: IosDialect,
+    canon_iface: fn(&str) -> Cow<'_, str>,
+    needs_tail_reorder: Option<fn(&[&str]) -> bool>,
+    append_tail: Option<fn(&mut String, &ParsedRouteTail)>,
+) -> Cow<'_, str> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.len() < 4 {
+        return Cow::Borrowed(text);
+    }
+    let is_v6 = tokens[0] == "ipv6";
+    let mut idx = 2;
+    if dialect == IosDialect::AristaEos && tokens.get(idx) == Some(&"vrf") && idx + 1 < tokens.len()
+    {
+        idx += 2;
+    }
+    let needs_mask_conv = !is_v6
+        && idx + 1 < tokens.len()
+        && tokens[idx].parse::<Ipv4Addr>().is_ok()
+        && tokens[idx + 1]
+            .parse::<Ipv4Addr>()
+            .ok()
+            .and_then(mask_to_prefix_len)
+            .is_some();
+    let nh_idx = if needs_mask_conv { idx + 2 } else { idx + 1 };
+    let needs_nh_conv = nh_idx < tokens.len()
+        && tokens[nh_idx].parse::<IpAddr>().is_err()
+        && matches!(canon_iface(tokens[nh_idx]), Cow::Owned(_));
+    let tail_reorder =
+        needs_tail_reorder.is_some_and(|f| f(tokens.get(nh_idx + 1..).unwrap_or(&[])));
+
+    if !needs_mask_conv
+        && !needs_nh_conv
+        && !tail_reorder
+        && !text.contains("  ")
+        && !text.contains('\t')
+    {
+        return Cow::Borrowed(text);
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let _ = write!(out, "{} {}", tokens[0], tokens[1]);
+    let mut cur = 2;
+    if dialect == IosDialect::AristaEos && tokens.get(cur) == Some(&"vrf") && cur + 1 < tokens.len()
+    {
+        let _ = write!(out, " vrf {}", tokens[cur + 1]);
+        cur += 2;
+    }
+    if !is_v6
+        && cur + 1 < tokens.len()
+        && let (Ok(net), Ok(mask)) = (
+            tokens[cur].parse::<Ipv4Addr>(),
+            tokens[cur + 1].parse::<Ipv4Addr>(),
+        )
+        && let Some(prefix_len) = mask_to_prefix_len(mask)
+    {
+        let _ = write!(out, " {net}/{prefix_len}");
+        cur += 2;
+    } else if cur < tokens.len() {
+        let _ = write!(out, " {}", tokens[cur]);
+        cur += 1;
+    }
+    if let Some(append) = append_tail
+        && let Some(parsed) = parse_route_tail(&tokens[nh_idx..], dialect)
+    {
+        append(&mut out, &parsed);
+        return Cow::Owned(out);
+    }
+    if cur < tokens.len() {
+        let nh = tokens[cur];
+        out.push(' ');
+        if nh.parse::<IpAddr>().is_ok() {
+            out.push_str(nh);
+        } else {
+            out.push_str(&canon_iface(nh));
+        }
+        cur += 1;
+    }
+    for extra in &tokens[cur..] {
+        out.push(' ');
+        out.push_str(extra);
+    }
+    Cow::Owned(out)
+}
+
 // ---------------------------------------------------------------------------
 // Shared IS-IS interface & OSPF lowering / emission (IOS / EOS)
 // ---------------------------------------------------------------------------
 
 /// Lowers interface-level IS-IS commands for Cisco IOS or Arista EOS.
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+#[allow(clippy::cognitive_complexity)]
 pub(crate) fn lower_interface_isis(
     text: &str,
     iface: &mut NeutralInterface,
     dialect: IosDialect,
 ) -> bool {
+    fn isis(i: &mut NeutralInterface) -> &mut IsisInterfaceConfig {
+        i.protocols_mut()
+            .isis
+            .get_or_insert_with(IsisInterfaceConfig::default)
+    }
     if dialect == IosDialect::CiscoIos {
         if text == "ip router isis" || text == "ipv6 router isis" {
-            iface
-                .protocols_mut()
-                .isis
-                .get_or_insert_with(IsisInterfaceConfig::default);
+            isis(iface);
             return true;
         }
         if let Some(tag) = text
             .strip_prefix("ip router isis ")
             .or_else(|| text.strip_prefix("ipv6 router isis "))
+            .map(str::trim)
+            && !tag.is_empty()
+            && !tag.contains(char::is_whitespace)
         {
-            let tag = tag.trim();
-            if !tag.is_empty() && !tag.contains(char::is_whitespace) {
-                iface
-                    .protocols_mut()
-                    .isis
-                    .get_or_insert_with(IsisInterfaceConfig::default)
-                    .process_tag = Some(tag.to_string());
-                return true;
-            }
-        }
-    } else if let Some(tag) = text.strip_prefix("isis enable ") {
-        let tag = tag.trim();
-        if !tag.is_empty() && !tag.contains(char::is_whitespace) {
-            iface
-                .protocols_mut()
-                .isis
-                .get_or_insert_with(IsisInterfaceConfig::default)
-                .process_tag = Some(tag.to_string());
+            isis(iface).process_tag = Some(tag.to_string());
             return true;
         }
+    } else if let Some(tag) = text.strip_prefix("isis enable ").map(str::trim)
+        && !tag.is_empty()
+        && !tag.contains(char::is_whitespace)
+    {
+        isis(iface).process_tag = Some(tag.to_string());
+        return true;
     }
     if let Some(lvl_s) = text.strip_prefix("isis circuit-type ")
         && let Some(level) = parse_isis_level(lvl_s.trim())
     {
-        iface
-            .protocols_mut()
-            .isis
-            .get_or_insert_with(IsisInterfaceConfig::default)
-            .level = Some(level);
+        isis(iface).level = Some(level);
         return true;
     }
     if let Some(rest) = text.strip_prefix("isis metric ") {
         let tokens: Vec<&str> = rest.split_whitespace().collect();
         match tokens.as_slice() {
-            [m_s] => {
-                if let Ok(m) = m_s.parse::<u32>() {
-                    let cfg = iface
-                        .protocols_mut()
-                        .isis
-                        .get_or_insert_with(IsisInterfaceConfig::default);
-                    cfg.metric_l1 = Some(m);
-                    cfg.metric_l2 = Some(m);
-                    return true;
-                }
+            [m_s] if m_s.parse::<u32>().is_ok() => {
+                let m = m_s.parse::<u32>().ok();
+                let cfg = isis(iface);
+                cfg.metric_l1 = m;
+                cfg.metric_l2 = m;
+                return true;
             }
-            [m_s, "level-1"] => {
-                if let Ok(m) = m_s.parse::<u32>() {
-                    iface
-                        .protocols_mut()
-                        .isis
-                        .get_or_insert_with(IsisInterfaceConfig::default)
-                        .metric_l1 = Some(m);
-                    return true;
-                }
+            [m_s, "level-1"] if m_s.parse::<u32>().is_ok() => {
+                isis(iface).metric_l1 = m_s.parse::<u32>().ok();
+                return true;
             }
-            [m_s, "level-2"] => {
-                if let Ok(m) = m_s.parse::<u32>() {
-                    iface
-                        .protocols_mut()
-                        .isis
-                        .get_or_insert_with(IsisInterfaceConfig::default)
-                        .metric_l2 = Some(m);
-                    return true;
-                }
+            [m_s, "level-2"] if m_s.parse::<u32>().is_ok() => {
+                isis(iface).metric_l2 = m_s.parse::<u32>().ok();
+                return true;
             }
             _ => {}
         }
     }
-    if text == "isis network point-to-point" {
-        iface
-            .protocols_mut()
-            .isis
-            .get_or_insert_with(IsisInterfaceConfig::default)
-            .network_type = Some(IsisNetworkType::PointToPoint);
-        return true;
-    }
-    if text == "isis network broadcast" {
-        iface
-            .protocols_mut()
-            .isis
-            .get_or_insert_with(IsisInterfaceConfig::default)
-            .network_type = Some(IsisNetworkType::Broadcast);
-        return true;
-    }
-    if text == "isis passive" {
-        iface
-            .protocols_mut()
-            .isis
-            .get_or_insert_with(IsisInterfaceConfig::default)
-            .passive = true;
-        return true;
+    match text {
+        "isis network point-to-point" => {
+            isis(iface).network_type = Some(IsisNetworkType::PointToPoint);
+            return true;
+        }
+        "isis network broadcast" => {
+            isis(iface).network_type = Some(IsisNetworkType::Broadcast);
+            return true;
+        }
+        "isis passive" => {
+            isis(iface).passive = true;
+            return true;
+        }
+        _ => {}
     }
     if dialect == IosDialect::CiscoIos {
         if let Some(key) = text
             .strip_prefix("isis password ")
             .or_else(|| text.strip_prefix("isis authentication key-chain "))
+            .map(str::trim)
+            && !key.is_empty()
         {
-            let key = key.trim();
-            if !key.is_empty() {
-                iface
-                    .protocols_mut()
-                    .isis
-                    .get_or_insert_with(IsisInterfaceConfig::default)
-                    .authentication_key = Some(SecretValue::new(key));
-                return true;
-            }
+            isis(iface).authentication_key = Some(SecretValue::new(key));
+            return true;
         }
     } else if let Some(rest) = text.strip_prefix("isis authentication key ") {
         let tokens: Vec<&str> = rest.split_whitespace().collect();
-        let key_opt = match tokens.as_slice() {
-            [k] | ["0" | "7", k] => Some(*k),
-            _ => None,
-        };
-        if let Some(key) = key_opt {
-            iface
-                .protocols_mut()
-                .isis
-                .get_or_insert_with(IsisInterfaceConfig::default)
-                .authentication_key = Some(SecretValue::new(key));
+        if let [key] | ["0" | "7", key] = tokens.as_slice() {
+            isis(iface).authentication_key = Some(SecretValue::new(*key));
             return true;
         }
     }
@@ -3154,7 +3423,8 @@ pub(crate) fn parse_channel_group(text: &str) -> Option<u32> {
     }
 }
 
-/// Lowers interface L2 switchport, LAG, PBR, and ACL binding lines for EOS or NX-OS.
+/// Lowers interface L2 switchport, LAG, PBR, and ACL binding lines for IOS, EOS, or NX-OS.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn lower_interface_l2_and_acl_leaf(
     text: &str,
     iface_name: &str,
@@ -3162,38 +3432,50 @@ pub(crate) fn lower_interface_l2_and_acl_leaf(
     refs: &mut Vec<StructureRef>,
     dialect: IosDialect,
 ) -> bool {
-    if text == "no switchport" {
-        iface.l2_mut().mode = Some(SwitchportMode::Routed);
-        return true;
-    }
-    if text == "switchport mode access" {
-        iface.l2_mut().mode = Some(SwitchportMode::Access);
-        return true;
-    }
-    if text == "switchport mode trunk" {
-        iface.l2_mut().mode = Some(SwitchportMode::Trunk);
-        return true;
+    let is_ios = dialect == IosDialect::CiscoIos;
+    match text {
+        "no switchport" => {
+            iface.l2_mut().mode = Some(SwitchportMode::Routed);
+            return true;
+        }
+        "switchport mode access" => {
+            iface.l2_mut().mode = Some(SwitchportMode::Access);
+            return true;
+        }
+        "switchport mode trunk" => {
+            iface.l2_mut().mode = Some(SwitchportMode::Trunk);
+            return true;
+        }
+        _ => {}
     }
     if let Some(rest) = text.strip_prefix("switchport access vlan ") {
-        if let Ok(vid) = rest.trim().parse::<u16>() {
+        if let Ok(vid) = rest.trim().parse::<u16>()
+            && (!is_ios || (1..=4094).contains(&vid))
+        {
             iface.l2_mut().access_vlan = Some(vid);
-            refs.push(StructureRef {
-                target: StructureId::new(StructureKind::Vlan, vid.to_string()),
-                context: format!("interface {iface_name} access_vlan"),
-                line_text: Some(text.to_string()),
-            });
+            push_ref(
+                refs,
+                StructureKind::Vlan,
+                vid.to_string(),
+                format!("interface {iface_name} access_vlan"),
+                text,
+            );
             return true;
         }
         return false;
     }
     if let Some(rest) = text.strip_prefix("switchport trunk native vlan ") {
-        if let Ok(vid) = rest.trim().parse::<u16>() {
+        if let Ok(vid) = rest.trim().parse::<u16>()
+            && (!is_ios || (1..=4094).contains(&vid))
+        {
             iface.l2_mut().native_vlan = Some(vid);
-            refs.push(StructureRef {
-                target: StructureId::new(StructureKind::Vlan, vid.to_string()),
-                context: format!("interface {iface_name} native_vlan"),
-                line_text: Some(text.to_string()),
-            });
+            push_ref(
+                refs,
+                StructureKind::Vlan,
+                vid.to_string(),
+                format!("interface {iface_name} native_vlan"),
+                text,
+            );
             return true;
         }
         return false;
@@ -3203,21 +3485,25 @@ pub(crate) fn lower_interface_l2_and_acl_leaf(
         if let Some(vlans) = parse_vlan_list(raw_list) {
             for vid in vlans {
                 iface.l2_mut().allowed_vlans.insert(vid);
-                refs.push(StructureRef {
-                    target: StructureId::new(StructureKind::Vlan, vid.to_string()),
-                    context: format!("interface {iface_name} allowed_vlans"),
-                    line_text: Some(text.to_string()),
-                });
+                if !is_ios {
+                    push_ref(
+                        refs,
+                        StructureKind::Vlan,
+                        vid.to_string(),
+                        format!("interface {iface_name} allowed_vlans"),
+                        text,
+                    );
+                }
             }
             return true;
         }
         return false;
     }
     if let Some(group_id) = parse_channel_group(text) {
-        let bundle_prefix = if dialect == IosDialect::AristaEos {
-            "Port-Channel"
-        } else {
-            "port-channel"
+        let bundle_prefix = match dialect {
+            IosDialect::CiscoIos => "Port-channel",
+            IosDialect::AristaEos => "Port-Channel",
+            _ => "port-channel",
         };
         let bundle_name = format!("{bundle_prefix}{group_id}");
         iface.set_bundle_id(bundle_name.clone());
@@ -3230,17 +3516,20 @@ pub(crate) fn lower_interface_l2_and_acl_leaf(
         );
         return true;
     }
-    if dialect == IosDialect::AristaEos && lower_interface_pbr_leaf(text, iface, refs) {
+    if matches!(dialect, IosDialect::AristaEos | IosDialect::CiscoIos)
+        && lower_interface_pbr_leaf(text, iface, refs)
+    {
         return true;
     }
     if let Some(rest) = text.strip_prefix("ip access-group ") {
         return lower_access_group(rest, text, iface_name, iface, refs, false, dialect);
     }
-    let v6_rest = if dialect == IosDialect::CiscoNxos {
-        text.strip_prefix("ipv6 traffic-filter ")
-            .or_else(|| text.strip_prefix("ipv6 access-group "))
-    } else {
-        text.strip_prefix("ipv6 access-group ")
+    let v6_rest = match dialect {
+        IosDialect::CiscoIos => text.strip_prefix("ipv6 traffic-filter "),
+        IosDialect::CiscoNxos => text
+            .strip_prefix("ipv6 traffic-filter ")
+            .or_else(|| text.strip_prefix("ipv6 access-group ")),
+        _ => text.strip_prefix("ipv6 access-group "),
     };
     if let Some(rest) = v6_rest {
         return lower_access_group(rest, text, iface_name, iface, refs, true, dialect);
@@ -3394,6 +3683,76 @@ pub(crate) fn lower_interface_l3_leaf(
     false
 }
 
+/// Emits interface switchport L2 properties and `channel-group` membership across IOS, EOS, and NX-OS.
+pub(crate) fn emit_interface_switchport_and_bundle(
+    tree: &mut Tree,
+    parent: NodeId,
+    iface: &NeutralInterface,
+    is_subinterface: bool,
+    dialect: IosDialect,
+) -> Result<(), RenderError> {
+    let dedup = dialect == IosDialect::CiscoIos;
+    if let Some(mode) = iface.switchport_mode() {
+        let cmd = match mode {
+            SwitchportMode::Access => "switchport mode access",
+            SwitchportMode::Trunk => "switchport mode trunk",
+            SwitchportMode::Routed => "no switchport",
+        };
+        add_line(tree, parent, cmd, dedup)?;
+    }
+    if let Some(vid) = iface.access_vlan() {
+        add_line(
+            tree,
+            parent,
+            &format!("switchport access vlan {vid}"),
+            dedup,
+        )?;
+    }
+    if !is_subinterface && let Some(vid) = iface.native_vlan() {
+        add_line(
+            tree,
+            parent,
+            &format!("switchport trunk native vlan {vid}"),
+            dedup,
+        )?;
+    }
+    if let Some(allowed) = iface.allowed_vlans() {
+        add_line(
+            tree,
+            parent,
+            &format!(
+                "switchport trunk allowed vlan {}",
+                format_vlan_ranges(&allowed.to_btree_set())
+            ),
+            dedup,
+        )?;
+    }
+    if let Some(bundle) = &iface.bundle_id {
+        let group_num = if dedup {
+            Some(
+                bundle
+                    .find(|c: char| c.is_ascii_digit())
+                    .map_or_else(|| bundle.as_ref(), |idx| &bundle[idx..]),
+            )
+        } else {
+            let idx = bundle
+                .rfind(|c: char| !c.is_ascii_digit())
+                .map_or(0, |i| i + 1);
+            let digits = &bundle[idx..];
+            (!digits.is_empty()).then_some(digits)
+        };
+        if let Some(num) = group_num {
+            add_line(
+                tree,
+                parent,
+                &format!("channel-group {num} mode active"),
+                dedup,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Emits interface L3 addresses, ACLs, PBR, uRPF, SNMP link-status, and shutdown for EOS or NX-OS.
 pub(crate) fn emit_interface_l3_and_acls(
     tree: &mut Tree,
@@ -3493,6 +3852,33 @@ pub(crate) fn reconcile_evpn_vxlan(model: &mut NeutralConfig, dialect: IosDialec
 /// Hook for dialect-specific `neighbor ...` or `redistribute ...` child lines.
 pub(crate) type BgpSubLineHook = fn(&str, &str, &mut BgpProcess, &mut Vec<StructureRef>) -> bool;
 
+/// Parses space-separated confederation peer ASNs (including `a-b` ranges) into `out`.
+pub(crate) fn parse_confederation_peers(peers_s: &str, out: &mut Vec<u32>) -> bool {
+    let mut asns = Vec::new();
+    for tok in peers_s.split_whitespace() {
+        if let Some((a_s, b_s)) = tok.split_once('-')
+            && let (Ok(a), Ok(b)) = (a_s.parse::<u32>(), b_s.parse::<u32>())
+            && a <= b
+            && b.saturating_sub(a) <= 4096
+        {
+            asns.extend(a..=b);
+        } else if let Ok(asn) = tok.parse::<u32>() {
+            asns.push(asn);
+        } else {
+            return false;
+        }
+    }
+    if asns.is_empty() {
+        return false;
+    }
+    for asn in asns {
+        if !out.contains(&asn) {
+            out.push(asn);
+        }
+    }
+    true
+}
+
 /// Lowers a child line of `router bgp` (or its IPv4 unicast AF / VRF) for IOS or EOS.
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub(crate) fn lower_bgp_child(
@@ -3517,31 +3903,10 @@ pub(crate) fn lower_bgp_child(
         proc.confederation_id = Some(cid);
         return true;
     }
-    if let Some(peers_s) = child.strip_prefix("bgp confederation peers ") {
-        let mut asns = Vec::new();
-        let mut ok = true;
-        for tok in peers_s.split_whitespace() {
-            if let Some((a_s, b_s)) = tok.split_once('-')
-                && let (Ok(a), Ok(b)) = (a_s.parse::<u32>(), b_s.parse::<u32>())
-                && a <= b
-                && b.saturating_sub(a) <= 4096
-            {
-                asns.extend(a..=b);
-            } else if let Ok(asn) = tok.parse::<u32>() {
-                asns.push(asn);
-            } else {
-                ok = false;
-                break;
-            }
-        }
-        if ok && !asns.is_empty() {
-            for asn in asns {
-                if !proc.confederation_peers.contains(&asn) {
-                    proc.confederation_peers.push(asn);
-                }
-            }
-            return true;
-        }
+    if let Some(peers_s) = child.strip_prefix("bgp confederation peers ")
+        && parse_confederation_peers(peers_s, &mut proc.confederation_peers)
+    {
+        return true;
     }
     if let Some(rest) = child.strip_prefix("bgp listen range ") {
         let tokens: Vec<&str> = rest.split_whitespace().collect();
