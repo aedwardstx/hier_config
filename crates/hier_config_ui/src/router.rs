@@ -243,7 +243,7 @@ fn build_page_data(
     let catalog = svc.list_datasets(principal)?;
 
     let active_snapshot = opt_non_empty(query.snapshot.as_deref())
-        .and_then(|id| svc.snapshot_summary(principal, id).ok())
+        .and_then(|id| snapshots.iter().find(|s| s.id == id).cloned())
         .or_else(|| snapshots.first().cloned());
 
     let (

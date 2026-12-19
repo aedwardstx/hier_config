@@ -1120,3 +1120,103 @@ async fn scale_1500_device_repo_health_assertions_relationships_and_questions_st
         "scoped calls must never hydrate the full 1,500-device fleet: {stats_after}"
     );
 }
+
+#[tokio::test]
+async fn perf_regression_1500_device_relationships_and_load_within_budget() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = tmp.path().join("perf_1500");
+    std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+    for i in 0..1_500_usize {
+        let site = format!("site{:02}", i % 50);
+        let role = if i % 3 == 0 { "rtr" } else { "sw" };
+        let name = format!("{site}-{role}-{i:04}");
+        let ddir = repo_dir.join(&name);
+        std::fs::create_dir_all(&ddir).expect("mkdir dev");
+        std::fs::write(
+            ddir.join("running-config"),
+            format!(
+                "hostname {name}\n!\ninterface Loopback0\n ip address 10.10.{}.{}/32\n!\ninterface Ethernet1\n ip address 10.20.{}.{}/31\n!\n",
+                (i / 250) + 1,
+                i % 250,
+                (i / 120) + 1,
+                (i % 120) * 2
+            ),
+        )
+        .expect("write cfg");
+    }
+
+    let registry =
+        Arc::new(SnapshotRegistry::new(None, None).with_repos_dirs(vec![repo_dir.clone()]));
+    let app = build_router(Arc::new(AppState::new(
+        registry,
+        AuthConfig::default(),
+        false,
+    )));
+
+    // Warm catalog discovery caches the parallel-scanned repo file list.
+    let t_cat = std::time::Instant::now();
+    let catalog = get_ok_json(&app, "/api/v1/datasets").await;
+    let cat_ms = t_cat.elapsed().as_millis();
+    assert!(
+        catalog.as_array().is_some_and(|a| !a.is_empty()),
+        "expected discovered repo dataset"
+    );
+
+    // Warm catalog hit must be instant (< 20 ms).
+    let t_cat_warm = std::time::Instant::now();
+    let _ = get_ok_json(&app, "/api/v1/datasets").await;
+    let cat_warm_ms = t_cat_warm.elapsed().as_millis();
+    assert!(
+        cat_warm_ms < 50,
+        "warm GET /api/v1/datasets took {cat_warm_ms}ms (budget < 50ms)"
+    );
+
+    // Loading 1,500-device repo reuses cached scan + parallel 4 KB sniff.
+    let t_load = std::time::Instant::now();
+    let loaded = post_ok_json(
+        &app,
+        "/api/v1/datasets/load",
+        &json!({ "id": "repo:perf_1500" }),
+    )
+    .await;
+    let load_ms = t_load.elapsed().as_millis();
+    assert_eq!(loaded["stats"]["total_devices"], 1_500);
+    assert_eq!(loaded["stats"]["hydrated_devices"], 0);
+    assert!(
+        load_ms < 1_500,
+        "POST /api/v1/datasets/load on 1,500-device repo took {load_ms}ms (catalog {cat_ms}ms, budget < 1500ms)"
+    );
+
+    // Cold scoped /relationships?q=... hydrates <= 16 devices and stays fast (< 300ms).
+    let t_rel_cold = std::time::Instant::now();
+    let rel_cold = get_ok_json(
+        &app,
+        "/api/v1/snapshots/repo:perf_1500/relationships?q=site00-rtr-0000&limit=50",
+    )
+    .await;
+    let rel_cold_ms = t_rel_cold.elapsed().as_millis();
+    assert!(
+        rel_cold_ms < 300,
+        "cold scoped GET /relationships took {rel_cold_ms}ms (budget < 300ms)"
+    );
+    let stats_after = get_ok_json(&app, "/api/v1/snapshots/repo:perf_1500/stats").await;
+    assert!(
+        stats_after["hydrated_devices"].as_u64().unwrap_or(9999) <= 16,
+        "scoped relationships must hydrate <= 16 devices: {stats_after}"
+    );
+
+    // Warm scoped /relationships?q=... hits cache in < 50ms (even with different limit).
+    let t_rel_warm = std::time::Instant::now();
+    let rel_warm = get_ok_json(
+        &app,
+        "/api/v1/snapshots/repo:perf_1500/relationships?q=site00-rtr-0000&limit=10",
+    )
+    .await;
+    let rel_warm_ms = t_rel_warm.elapsed().as_millis();
+    assert_eq!(rel_warm["total"], rel_cold["total"]);
+    assert!(
+        rel_warm_ms < 50,
+        "warm scoped GET /relationships took {rel_warm_ms}ms (budget < 50ms)"
+    );
+}

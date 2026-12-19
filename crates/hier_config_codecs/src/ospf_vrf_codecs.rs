@@ -15,17 +15,46 @@ use hier_config_ir::{
     NeutralConfig, NeutralInterface, NeutralVrf, OspfAdvancedConfig, OspfArea, OspfAreaType,
     OspfDefaultOriginate, OspfExternalMetricType, OspfNetworkType, OspfProcess,
     OspfRedistributePolicy, OspfRedistributeSource, RenderError, RibGroup, StructureId,
-    StructureKind, StructureRef, VendorExtension, VrfLeakConfig, parse_ospf_area,
+    StructureKind, VendorExtension, VrfLeakConfig, parse_ospf_area,
 };
 
-struct Emit<'a> {
-    tree: &'a mut Tree,
-    idemp: bool,
+pub(crate) struct TreeEmitter<'a> {
+    pub(crate) tree: &'a mut Tree,
+    pub(crate) idemp: bool,
 }
 
-impl Emit<'_> {
-    fn add(&mut self, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
+impl TreeEmitter<'_> {
+    pub(crate) fn add(&mut self, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
         Ok(self.tree.add_child(parent, text, self.idemp, self.idemp)?)
+    }
+
+    pub(crate) fn root(&mut self, text: &str) -> Result<NodeId, RenderError> {
+        let root = self.tree.root;
+        self.add(root, text)
+    }
+
+    pub(crate) fn add_if(
+        &mut self,
+        parent: NodeId,
+        cond: bool,
+        text: &str,
+    ) -> Result<(), RenderError> {
+        if cond {
+            self.add(parent, text)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn opt<T: std::fmt::Display>(
+        &mut self,
+        parent: NodeId,
+        prefix: &str,
+        val: Option<T>,
+    ) -> Result<(), RenderError> {
+        if let Some(v) = val {
+            self.add(parent, &format!("{prefix} {v}"))?;
+        }
+        Ok(())
     }
 }
 
@@ -184,7 +213,7 @@ fn ensure_vrf_leak<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut 
     ensure_vrf(model, vrf_name).leak_policy_mut()
 }
 
-fn ensure_vrf<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut NeutralVrf {
+pub(crate) fn ensure_vrf<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut NeutralVrf {
     model
         .vrfs
         .entry(vrf_name.to_string())
@@ -194,16 +223,13 @@ fn ensure_vrf<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut Neutr
         })
 }
 
-fn record_route_policy_ref(_model: &mut NeutralConfig, _name: &str, _context: String, _line: &str) {
-}
-
 /// Lowers advanced OSPF child statements inside an IOS or EOS `router ospf` stanza.
 ///
 /// Returns `true` if `child` was recognized and consumed.
 pub fn lower_ios_eos_ospf_advanced_child(
     child: &str,
     proc: &mut OspfProcess,
-    model: &mut NeutralConfig,
+    _model: &mut NeutralConfig,
 ) -> bool {
     // Handle Cisco IOS passive-interface default reset semantics:
     // - `passive-interface default` makes all interfaces passive (clearing prior active exceptions)
@@ -226,7 +252,7 @@ pub fn lower_ios_eos_ospf_advanced_child(
     if child == "default-information originate"
         || child.starts_with("default-information originate ")
     {
-        return lower_default_information_originate(child, proc, model);
+        return lower_default_information_originate(child, proc);
     }
 
     if let Some(rest) = child.strip_prefix("default-metric ") {
@@ -273,7 +299,7 @@ pub fn lower_ios_eos_ospf_advanced_child(
     }
 
     if let Some(rest) = child.strip_prefix("redistribute ") {
-        return lower_ospf_redistribute(rest, child, proc, model);
+        return lower_ospf_redistribute(rest, proc);
     }
 
     false
@@ -335,16 +361,12 @@ fn lower_ios_eos_area_line(rest: &str, proc: &mut OspfProcess) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn parse_ospf_external_opt(
     tokens: &[&str],
     idx: &mut usize,
     metric: &mut Option<u32>,
     metric_type: &mut OspfExternalMetricType,
     route_map: &mut Option<String>,
-    model: &mut NeutralConfig,
-    context: &str,
-    full_line: &str,
 ) -> Option<bool> {
     match tokens[*idx] {
         "metric" => {
@@ -369,7 +391,6 @@ fn parse_ospf_external_opt(
                 return Some(false);
             };
             *route_map = Some(rm.to_string());
-            record_route_policy_ref(model, rm, context.to_string(), full_line);
             *idx += 2;
             Some(true)
         }
@@ -394,21 +415,13 @@ fn append_ospf_external_opts(
     }
 }
 
-fn lower_default_information_originate(
-    child: &str,
-    proc: &mut OspfProcess,
-    model: &mut NeutralConfig,
-) -> bool {
+fn lower_default_information_originate(child: &str, proc: &mut OspfProcess) -> bool {
     let rest = child
         .strip_prefix("default-information originate")
         .unwrap_or("")
         .trim();
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     let mut cfg = OspfDefaultOriginate::default();
-    let context = format!(
-        "router ospf {} default-information originate",
-        proc.process_id
-    );
     let mut idx = 0;
     while idx < tokens.len() {
         if tokens[idx] == "always" {
@@ -420,9 +433,6 @@ fn lower_default_information_originate(
             &mut cfg.metric,
             &mut cfg.metric_type,
             &mut cfg.route_map,
-            model,
-            &context,
-            child,
         ) {
             if !ok {
                 return false;
@@ -435,12 +445,7 @@ fn lower_default_information_originate(
     true
 }
 
-fn lower_ospf_redistribute(
-    rest: &str,
-    full_line: &str,
-    proc: &mut OspfProcess,
-    model: &mut NeutralConfig,
-) -> bool {
+fn lower_ospf_redistribute(rest: &str, proc: &mut OspfProcess) -> bool {
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     let Some(&src_tok) = tokens.first() else {
         return false;
@@ -472,7 +477,6 @@ fn lower_ospf_redistribute(
         metric: None,
         metric_type: OspfExternalMetricType::E2,
     };
-    let context = format!("router ospf {} redistribute {src_tok}", proc.process_id);
 
     while idx < tokens.len() {
         if tokens[idx] == "subnets" {
@@ -483,9 +487,6 @@ fn lower_ospf_redistribute(
             &mut policy.metric,
             &mut policy.metric_type,
             &mut policy.route_map,
-            model,
-            &context,
-            full_line,
         ) {
             if !ok {
                 return false;
@@ -638,7 +639,7 @@ pub fn emit_ios_eos_ospf_advanced_children(
     check_idempotency: bool,
 ) -> Result<(), RenderError> {
     let adv = proc.advanced.as_deref();
-    let mut e = Emit {
+    let mut e = TreeEmitter {
         tree,
         idemp: check_idempotency,
     };
@@ -659,9 +660,7 @@ pub fn emit_ios_eos_ospf_advanced_children(
             );
             e.add(ospf_id, &line)?;
         }
-        if let Some(metric) = a.default_metric {
-            e.add(ospf_id, &format!("default-metric {metric}"))?;
-        }
+        e.opt(ospf_id, "default-metric", a.default_metric)?;
         if a.max_metric_router_lsa {
             let mut line = String::from("max-metric router-lsa");
             if a.max_metric_include_stub {
@@ -672,16 +671,14 @@ pub fn emit_ios_eos_ospf_advanced_children(
             }
             e.add(ospf_id, &line)?;
         }
-        if a.bfd_all_interfaces {
-            e.add(ospf_id, "bfd all-interfaces")?;
-        }
+        e.add_if(ospf_id, a.bfd_all_interfaces, "bfd all-interfaces")?;
     }
 
     emit_ios_eos_ospf_redistribute_lines(&mut e, ospf_id, proc, adv)
 }
 
 fn emit_ios_eos_ospf_redistribute_lines(
-    e: &mut Emit<'_>,
+    e: &mut TreeEmitter<'_>,
     ospf_id: NodeId,
     proc: &OspfProcess,
     adv: Option<&OspfAdvancedConfig>,
@@ -718,7 +715,7 @@ fn emit_ios_eos_ospf_redistribute_lines(
 }
 
 fn emit_ios_eos_ospf_area_lines(
-    e: &mut Emit<'_>,
+    e: &mut TreeEmitter<'_>,
     ospf_id: NodeId,
     proc: &OspfProcess,
     adv: Option<&OspfAdvancedConfig>,
@@ -790,7 +787,7 @@ fn emit_ios_eos_ospf_area_lines(
 }
 
 fn emit_redistribute_line(
-    e: &mut Emit<'_>,
+    e: &mut TreeEmitter<'_>,
     ospf_id: NodeId,
     source_name: &str,
     enabled: bool,
@@ -833,7 +830,7 @@ pub fn emit_ios_eos_interface_ospf_network_type(
             continue;
         };
         let mut emitted_any = false;
-        let mut e = Emit {
+        let mut e = TreeEmitter {
             tree,
             idemp: check_idempotency,
         };
@@ -933,21 +930,13 @@ fn insert_vrf_rt(
     }
 }
 
-fn set_vrf_route_map(
-    model: &mut NeutralConfig,
-    vrf_name: &str,
-    rm: &str,
-    is_import: bool,
-    label: &str,
-    line: &str,
-) {
+fn set_vrf_route_map(model: &mut NeutralConfig, vrf_name: &str, rm: &str, is_import: bool) {
     let leak = ensure_vrf_leak(model, vrf_name);
     if is_import {
         leak.import_route_map = Some(rm.to_string());
     } else {
         leak.export_route_map = Some(rm.to_string());
     }
-    record_route_policy_ref(model, rm, format!("vrf {vrf_name} {label}"), line);
 }
 
 fn lower_vrf_leak_leaf(text: &str, vrf_name: &str, model: &mut NeutralConfig) -> bool {
@@ -958,9 +947,9 @@ fn lower_vrf_leak_leaf(text: &str, vrf_name: &str, model: &mut NeutralConfig) ->
     } else if let Some(rt) = text.strip_prefix("route-target both ") {
         insert_vrf_rt(model, vrf_name, rt.trim(), true, true, false);
     } else if let Some(rm) = text.strip_prefix("import map ") {
-        set_vrf_route_map(model, vrf_name, rm.trim(), true, "import map", text);
+        set_vrf_route_map(model, vrf_name, rm.trim(), true);
     } else if let Some(rm) = text.strip_prefix("export map ") {
-        set_vrf_route_map(model, vrf_name, rm.trim(), false, "export map", text);
+        set_vrf_route_map(model, vrf_name, rm.trim(), false);
     } else {
         return false;
     }
@@ -983,13 +972,9 @@ pub fn emit_ios_vrf_leak_children(
         .get(vrf_name)
         .and_then(|v| v.leak_policy.as_deref())
     {
-        let mut e = Emit { tree, idemp: true };
-        if let Some(rm) = &leak.import_route_map {
-            e.add(vrf_id, &format!("import map {rm}"))?;
-        }
-        if let Some(rm) = &leak.export_route_map {
-            e.add(vrf_id, &format!("export map {rm}"))?;
-        }
+        let mut e = TreeEmitter { tree, idemp: true };
+        e.opt(vrf_id, "import map", leak.import_route_map.as_deref())?;
+        e.opt(vrf_id, "export map", leak.export_route_map.as_deref())?;
     }
     Ok(())
 }
@@ -1055,16 +1040,16 @@ pub fn lower_xr_vrf_leak_children(
             {
                 insert_vrf_rt(model, vrf_name, rt.trim(), is_import, !is_import, true);
                 consumed.mark(af_id);
-            } else if let Some((is_import, label, pol)) = af_text
+            } else if let Some((is_import, pol)) = af_text
                 .strip_prefix("import route-policy ")
-                .map(|p| (true, "import route-policy", p))
+                .map(|p| (true, p))
                 .or_else(|| {
                     af_text
                         .strip_prefix("export route-policy ")
-                        .map(|p| (false, "export route-policy", p))
+                        .map(|p| (false, p))
                 })
             {
-                set_vrf_route_map(model, vrf_name, pol.trim(), is_import, label, af_text);
+                set_vrf_route_map(model, vrf_name, pol.trim(), is_import);
                 consumed.mark(af_id);
             } else {
                 all_ok = false;
@@ -1107,12 +1092,9 @@ pub fn emit_xr_vrf_leak_children(
         }
     }
     if let Some(l) = leak {
-        if let Some(pol) = &l.import_route_map {
-            add_raw(tree, af_id, &format!("import route-policy {pol}"))?;
-        }
-        if let Some(pol) = &l.export_route_map {
-            add_raw(tree, af_id, &format!("export route-policy {pol}"))?;
-        }
+        let mut e = TreeEmitter { tree, idemp: false };
+        e.opt(af_id, "import route-policy", l.import_route_map.as_deref())?;
+        e.opt(af_id, "export route-policy", l.export_route_map.as_deref())?;
     }
     Ok(())
 }
@@ -1229,8 +1211,8 @@ fn ensure_junos_rib_group<'a>(
 /// Lowers Junos `set routing-options rib-groups ...` and `interface-routes rib-group ...` tokens.
 pub fn lower_junos_rib_group_tokens(
     rest: &[&str],
-    line_text: &str,
-    model: &mut NeutralConfig,
+    _line_text: &str,
+    _model: &mut NeutralConfig,
     vendor_ext: &mut Option<Box<VendorExtension>>,
 ) -> bool {
     match rest {
@@ -1259,12 +1241,6 @@ pub fn lower_junos_rib_group_tokens(
         }
         ["rib-groups", name, "import-policy", pol] => {
             ensure_junos_rib_group(vendor_ext, name).import_policy = Some((*pol).to_string());
-            record_route_policy_ref(
-                model,
-                pol,
-                format!("routing-options rib-groups {name} import-policy"),
-                line_text,
-            );
             true
         }
         ["interface-routes", "rib-group", "inet" | "inet6", _name] => true,
@@ -1332,8 +1308,8 @@ pub fn emit_junos_ospf_advanced(
     let Some(adv) = proc.advanced.as_deref() else {
         return Ok(());
     };
-    let root = tree.root;
-    let mut e = Emit { tree, idemp: false };
+    let mut e = TreeEmitter { tree, idemp: false };
+    let root = e.tree.root;
     for (&area_id, &ty) in &adv.area_types {
         let dotted = hier_config_ir::format_ospf_area_dotted(area_id);
         let suffix = match ty {
@@ -1517,8 +1493,6 @@ fn lower_interface_bfd_children(
         .get(iface_name)
         .and_then(|i| i.bfd().cloned());
     let mut isis_bfd: Option<bool> = None;
-    #[allow(clippy::collection_is_never_read)]
-    let mut bfd_refs: Vec<StructureRef> = Vec::new();
 
     lower_leaf_children(tree, iface_id, consumed, |line| {
         let toks: Vec<&str> = line.split_whitespace().collect();
@@ -1542,11 +1516,6 @@ fn lower_interface_bfd_children(
                 let cfg = bfd_cfg.get_or_insert_with(|| bfd_flag(true));
                 cfg.enabled = true;
                 cfg.profile = Some((*prof_name).to_string());
-                bfd_refs.push(StructureRef {
-                    target: StructureId::new(StructureKind::BfdProfile, *prof_name),
-                    context: format!("interface {iface_name} bfd template"),
-                    line_text: Some(line.to_string()),
-                });
                 true
             }
             ["bfd", "echo"] => {
@@ -1594,13 +1563,12 @@ pub fn emit_ios_eos_bfd_templates(
     model: &NeutralConfig,
     check_idempotency: bool,
 ) -> Result<(), RenderError> {
-    let root = tree.root;
-    let mut e = Emit {
+    let mut e = TreeEmitter {
         tree,
         idemp: check_idempotency,
     };
     for prof in model.routing.bfd_profiles.values() {
-        let header_id = e.add(root, &format!("bfd-template single-hop {}", prof.name))?;
+        let header_id = e.root(&format!("bfd-template single-hop {}", prof.name))?;
         let t = prof.timers;
         e.add(
             header_id,
@@ -1609,12 +1577,12 @@ pub fn emit_ios_eos_bfd_templates(
                 t.desired_min_tx_ms, t.required_min_rx_ms, t.detect_multiplier
             ),
         )?;
-        if t.echo_mode {
-            e.add(header_id, "echo")?;
-        }
-        if let Some(key) = &prof.authentication_key {
-            e.add(header_id, &format!("authentication sha-1 keychain {key}"))?;
-        }
+        e.add_if(header_id, t.echo_mode, "echo")?;
+        e.opt(
+            header_id,
+            "authentication sha-1 keychain",
+            prof.authentication_key.as_deref(),
+        )?;
     }
     Ok(())
 }
@@ -1630,16 +1598,14 @@ pub fn emit_ios_eos_interface_bfd(
     iface: &NeutralInterface,
     check_idempotency: bool,
 ) -> Result<(), RenderError> {
-    let mut e = Emit {
+    let mut e = TreeEmitter {
         tree,
         idemp: check_idempotency,
     };
     if let Some(bfd) = iface.bfd()
         && bfd.enabled
     {
-        if let Some(prof) = &bfd.profile {
-            e.add(iface_id, &format!("bfd template {prof}"))?;
-        }
+        e.opt(iface_id, "bfd template", bfd.profile.as_deref())?;
         if let Some(t) = bfd.timers {
             e.add(
                 iface_id,
@@ -1648,9 +1614,7 @@ pub fn emit_ios_eos_interface_bfd(
                     t.desired_min_tx_ms, t.required_min_rx_ms, t.detect_multiplier
                 ),
             )?;
-            if t.echo_mode {
-                e.add(iface_id, "bfd echo")?;
-            }
+            e.add_if(iface_id, t.echo_mode, "bfd echo")?;
         }
     }
     if let Some(isis) = iface.isis()

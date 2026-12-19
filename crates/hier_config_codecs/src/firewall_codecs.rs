@@ -7,12 +7,16 @@ use hier_config_core::{NodeId, Tree};
 use hier_config_ir::catalog::SharedStrSet;
 use hier_config_ir::codec::{LowerError, RenderError};
 use hier_config_ir::firewall::{
-    SecurityZone, WebfilterProfile, WebfilterUrlAction, WebfilterUrlEntry, WebfilterUrlMatchType,
-    ZonePolicyRule,
+    ApplicationGroup, SecurityZone, WebfilterProfile, WebfilterUrlAction, WebfilterUrlEntry,
+    WebfilterUrlMatchType, ZonePolicyRule,
 };
+use hier_config_ir::policy_fwd::{NatDirection, NatKind, NatRule};
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix};
 use hier_config_ir::residual::ConsumedNodes;
-use hier_config_ir::schema::{AclAction, IpAccessList, NeutralConfig, StructureId, StructureKind};
+use hier_config_ir::routing::BgpProcess;
+use hier_config_ir::schema::{
+    AclAction, IpAccessList, NeutralConfig, NeutralVrf, StructureId, StructureKind,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
@@ -47,7 +51,7 @@ fn child_texts(tree: &Tree, parent: NodeId) -> impl Iterator<Item = (NodeId, &st
         .filter_map(|id| tree.get(id).map(|n| (id, n.text.trim())))
 }
 
-fn leaf_texts(tree: &Tree, parent: NodeId) -> impl Iterator<Item = (NodeId, &str)> + '_ {
+pub(crate) fn leaf_texts(tree: &Tree, parent: NodeId) -> impl Iterator<Item = (NodeId, &str)> + '_ {
     tree.arena[parent].children.iter().filter_map(|id| {
         tree.get(id)
             .filter(|n| n.is_leaf())
@@ -59,12 +63,122 @@ fn edit_blocks(tree: &Tree, parent: NodeId) -> impl Iterator<Item = (NodeId, &st
     child_texts(tree, parent).filter_map(|(id, text)| text.strip_prefix("edit ").map(|r| (id, r)))
 }
 
-fn ensure_zone<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut SecurityZone {
+/// Insertion-ordered map backed by a `Vec<K>` + `BTreeMap<K, V>`.
+#[derive(Debug)]
+pub(crate) struct OrderedMap<K, V> {
+    pub(crate) order: Vec<K>,
+    pub(crate) map: BTreeMap<K, V>,
+}
+
+impl<K, V> Default for OrderedMap<K, V> {
+    fn default() -> Self {
+        Self {
+            order: Vec::new(),
+            map: BTreeMap::new(),
+        }
+    }
+}
+
+impl<K: Ord + Clone, V: Default> OrderedMap<K, V> {
+    pub(crate) fn entry_mut(&mut self, key: K) -> &mut V {
+        if !self.map.contains_key(&key) {
+            self.order.push(key.clone());
+        }
+        self.map.entry(key).or_default()
+    }
+
+    pub(crate) fn into_ordered_vec(mut self) -> Vec<(K, V)> {
+        self.order
+            .into_iter()
+            .filter_map(|k| self.map.remove(&k).map(|v| (k, v)))
+            .collect()
+    }
+
+    pub(crate) fn iter_ordered(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.order
+            .iter()
+            .filter_map(|k| self.map.get(k).map(|v| (k, v)))
+    }
+}
+
+pub(crate) fn ensure_zone<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut SecurityZone {
     model
         .security_mut()
         .security_zones
         .entry(name.to_string())
         .or_insert_with(|| SecurityZone::new(name))
+}
+
+pub(crate) fn ensure_vrf<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut NeutralVrf {
+    model
+        .vrfs
+        .entry(name.to_string())
+        .or_insert_with(|| NeutralVrf {
+            name: name.to_string(),
+            ..NeutralVrf::default()
+        })
+}
+
+pub(crate) fn ensure_app_group<'a>(
+    model: &'a mut NeutralConfig,
+    name: &str,
+) -> &'a mut ApplicationGroup {
+    model
+        .security_mut()
+        .application_groups
+        .entry(name.to_string())
+        .or_insert_with(|| ApplicationGroup::new(name))
+}
+
+pub(crate) const fn new_nat_rule(
+    name: String,
+    direction: NatDirection,
+    kind: NatKind,
+    vrf: Option<String>,
+) -> NatRule {
+    NatRule {
+        name,
+        direction,
+        kind,
+        match_acl: None,
+        match_prefix: None,
+        translated_prefix: None,
+        ip_protocol: None,
+        match_port: None,
+        translated_port: None,
+        pool_name: None,
+        interface: None,
+        vrf,
+        overload: false,
+        match_route_map: None,
+        reversible: false,
+    }
+}
+
+pub(crate) fn set_bgp_redist_proto(proc: &mut BgpProcess, proto: &str, policy: Option<String>) {
+    let (flag, slot) = match proto {
+        "static" | "static-route" => (
+            &mut proc.redistribute_static,
+            &mut proc.redistribute_static_policy,
+        ),
+        "connect" | "connected" | "interface" | "direct" | "kernel" => (
+            &mut proc.redistribute_connected,
+            &mut proc.redistribute_connected_policy,
+        ),
+        "ospf" | "ospf2" | "ospf2ase" => (
+            &mut proc.redistribute_ospf,
+            &mut proc.redistribute_ospf_policy,
+        ),
+        "rip" => (
+            &mut proc.redistribute_rip,
+            &mut proc.redistribute_rip_policy,
+        ),
+        _ => return,
+    };
+    *flag = true;
+    if policy.is_some() {
+        *slot = policy;
+    }
 }
 
 fn push_zone_policy(model: &mut NeutralConfig, rule: ZonePolicyRule) {
@@ -74,7 +188,7 @@ fn push_zone_policy(model: &mut NeutralConfig, rule: ZonePolicyRule) {
         .push(std::sync::Arc::new(rule));
 }
 
-fn zones_or_any(zones: &SharedStrSet) -> Vec<&str> {
+pub(crate) fn zones_or_any(zones: &SharedStrSet) -> Vec<&str> {
     if zones.is_empty() {
         vec!["any"]
     } else {
@@ -82,7 +196,7 @@ fn zones_or_any(zones: &SharedStrSet) -> Vec<&str> {
     }
 }
 
-fn parse_enable_disable(s: &str) -> Option<bool> {
+pub(crate) fn parse_enable_disable(s: &str) -> Option<bool> {
     match s.trim() {
         "enable" => Some(true),
         "disable" => Some(false),
@@ -90,7 +204,7 @@ fn parse_enable_disable(s: &str) -> Option<bool> {
     }
 }
 
-fn strip_quotes(s: &str) -> &str {
+pub(crate) fn strip_quotes(s: &str) -> &str {
     let trimmed = s.trim();
     trimmed
         .strip_prefix('"')
@@ -100,7 +214,7 @@ fn strip_quotes(s: &str) -> &str {
 
 /// Splits a whitespace-separated list of optionally double-quoted tokens
 /// (e.g. `"port1" "port2"` or `trust untrust`).
-fn split_quoted_tokens(input: &str) -> Vec<String> {
+pub(crate) fn split_quoted_tokens(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
@@ -127,7 +241,7 @@ fn split_quoted_tokens(input: &str) -> Vec<String> {
     out
 }
 
-fn format_quoted_list<'a, I>(items: I) -> String
+pub(crate) fn format_quoted_list<'a, I>(items: I) -> String
 where
     I: IntoIterator<Item = &'a str>,
 {
@@ -138,14 +252,12 @@ where
         .join(" ")
 }
 
-fn parse_ip_prefix_token(token: &str) -> Option<IpPrefix> {
-    if let Ok(v4) = token.parse::<Ipv4Prefix>() {
-        return Some(IpPrefix::V4(v4));
-    }
-    if let Ok(v6) = token.parse::<Ipv6Prefix>() {
-        return Some(IpPrefix::V6(v6));
-    }
-    None
+pub(crate) fn parse_ip_prefix_token(token: &str) -> Option<IpPrefix> {
+    token
+        .parse::<Ipv4Prefix>()
+        .map(IpPrefix::V4)
+        .or_else(|_| token.parse::<Ipv6Prefix>().map(IpPrefix::V6))
+        .ok()
 }
 
 fn parse_fortios_subnet(rest: &str) -> Option<IpPrefix> {
@@ -330,7 +442,7 @@ fn canonicalize_fortios_policy_leaf(text: &str) -> String {
     text.to_string()
 }
 
-fn scope_fortios_vdom_name(vdom: Option<&str>, name: &str) -> String {
+pub(crate) fn scope_fortios_vdom_name(vdom: Option<&str>, name: &str) -> String {
     match vdom {
         Some(v) if !v.is_empty() => format!("{v}::{name}"),
         _ => name.to_string(),
@@ -1178,45 +1290,12 @@ fn populate_single_permit_acl_summary(rule: &mut ZonePolicyRule, acl: &IpAccessL
     rule.dst_ports.extend_from_slice(&ace.dst_ports);
 }
 
-fn record_ios_class_acl_refs(
-    _model: &mut NeutralConfig,
-    cls: &IosInspectClass,
-    _context: &str,
-    mut rule: Option<&mut ZonePolicyRule>,
-) {
-    for (acls, _kind, _prefix, is_v6) in [
-        (
-            &cls.ipv4_acls,
-            StructureKind::Ipv4Acl,
-            "match access-group name",
-            false,
-        ),
-        (
-            &cls.ipv6_acls,
-            StructureKind::Ipv6Acl,
-            "match ipv6 access-group",
-            true,
-        ),
-    ] {
-        for acl_name in acls {
-            if let Some(r) = rule.as_deref_mut() {
-                if is_v6 {
-                    r.match_ipv6_acls.push(acl_name.clone());
-                } else {
-                    r.match_ipv4_acls.push(acl_name.clone());
-                }
-            }
-        }
-    }
-}
-
 fn synthesize_ios_zone_policies(
     zone_pairs: Vec<(String, String, String, Option<String>)>,
     inspect_policies: &BTreeMap<String, Vec<IosInspectPolicyEntry>>,
     inspect_classes: &BTreeMap<String, IosInspectClass>,
     model: &mut NeutralConfig,
 ) {
-    let mut attached_classes: BTreeSet<String> = BTreeSet::new();
     for (pair_name, src_zone, dst_zone, svc_policy) in zone_pairs {
         ensure_zone(model, &src_zone);
         ensure_zone(model, &dst_zone);
@@ -1229,28 +1308,21 @@ fn synthesize_ios_zone_policies(
                 let Some(action) = entry.action else {
                     continue;
                 };
-                attached_classes.insert(entry.class_name.clone());
                 let rule_name = if entries.len() == 1 {
                     pair_name.clone()
                 } else {
                     format!("{pair_name}-{}", idx + 1)
                 };
-                let mut rule = ZonePolicyRule::new(rule_name.clone(), action)
+                let mut rule = ZonePolicyRule::new(rule_name, action)
                     .with_src_zone(&src_zone)
                     .with_dst_zone(&dst_zone)
                     .with_stateful(entry.stateful)
                     .with_log(entry.log);
                 if let Some(cls) = inspect_classes.get(&entry.class_name) {
                     rule.match_all_selectors = cls.match_all;
-                    for proto in &cls.protocols {
-                        rule.applications.insert(proto.clone());
-                    }
-                    record_ios_class_acl_refs(
-                        model,
-                        cls,
-                        &format!("zone_policy {rule_name}"),
-                        Some(&mut rule),
-                    );
+                    rule.applications.extend(cls.protocols.iter().cloned());
+                    rule.match_ipv4_acls.extend(cls.ipv4_acls.iter().cloned());
+                    rule.match_ipv6_acls.extend(cls.ipv6_acls.iter().cloned());
                     if cls.protocols.is_empty()
                         && cls.ipv4_acls.len() == 1
                         && cls.ipv6_acls.is_empty()
@@ -1267,17 +1339,6 @@ fn synthesize_ios_zone_policies(
                 .with_dst_zone(&dst_zone)
                 .with_stateful(true);
             push_zone_policy(model, rule);
-        }
-    }
-
-    for (class_name, cls) in inspect_classes {
-        if !attached_classes.contains(class_name) {
-            record_ios_class_acl_refs(
-                model,
-                cls,
-                &format!("class-map type inspect {class_name}"),
-                None,
-            );
         }
     }
 }
@@ -1444,10 +1505,8 @@ pub fn emit_ios_zbfw(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
 pub struct JunosFirewallLowerState {
     /// Address-book entries keyed by `(zone, address_name)`.
     address_book: BTreeMap<(String, String), IpPrefix>,
-    /// Policy insertion order `(src_zone, dst_zone, policy_name)`.
-    policy_order: Vec<(String, String, String)>,
     /// Accumulated policy builders keyed by `(src_zone, dst_zone, policy_name)`.
-    policies: BTreeMap<(String, String, String), JunosSrxPolicyBuilder>,
+    policies: OrderedMap<(String, String, String), JunosSrxPolicyBuilder>,
 }
 
 #[derive(Debug, Default)]
@@ -1507,15 +1566,11 @@ pub fn lower_junos_security_tokens(
             policy_name,
             tail @ ..,
         ] => {
-            let key = (
+            let entry = state.policies.entry_mut((
                 (*src_zone).to_string(),
                 (*dst_zone).to_string(),
                 (*policy_name).to_string(),
-            );
-            if !state.policies.contains_key(&key) {
-                state.policy_order.push(key.clone());
-            }
-            let entry = state.policies.entry(key).or_default();
+            ));
             match tail {
                 [
                     "match",
@@ -1576,11 +1631,7 @@ fn resolve_junos_addrs(
 
 /// Finalizes accumulated Junos SRX policies into `model.zone_policies`.
 pub fn finalize_junos_firewall(state: JunosFirewallLowerState, model: &mut NeutralConfig) {
-    for key in state.policy_order {
-        let Some(builder) = state.policies.get(&key) else {
-            continue;
-        };
-        let (src_zone, dst_zone, policy_name) = key;
+    for ((src_zone, dst_zone, policy_name), builder) in state.policies.into_ordered_vec() {
         let action = builder.action.unwrap_or(AclAction::Deny);
         let mut rule = ZonePolicyRule::new(policy_name, action)
             .with_stateful(true)

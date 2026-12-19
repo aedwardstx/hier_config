@@ -853,6 +853,14 @@ fn parse_bundle_id(text: &str) -> Option<u32> {
 // IOS-XR prefix-set, route-policy (RPL), router bgp, and track
 // ---------------------------------------------------------------------------
 
+fn strip_xr_regex_pattern(line: &str) -> Option<String> {
+    let rest = line
+        .strip_prefix("ios-regex ")
+        .or_else(|| line.strip_prefix("dfa-regex "))?;
+    let pat = rest.trim().trim_matches('\'').trim_matches('"').to_string();
+    (!pat.is_empty()).then_some(pat)
+}
+
 fn lower_xr_prefix_set(
     tree: &Tree,
     node_id: NodeId,
@@ -864,15 +872,10 @@ fn lower_xr_prefix_set(
         return;
     }
     let mut entries = Vec::new();
-    let mut all_ok = true;
-    for cid in tree.arena[node_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let raw_line = child.text.split('#').next().unwrap_or("").trim();
+    let all_ok = ios_family::lower_children_with(tree, node_id, consumed, |_, raw, _, _| {
+        let raw_line = raw.split('#').next().unwrap_or("").trim();
         if raw_line.is_empty() || raw_line == "end-set" {
-            consumed.mark(cid);
-            continue;
+            return true;
         }
         let mut line_ok = true;
         let mut parsed_any = false;
@@ -886,28 +889,23 @@ fn lower_xr_prefix_set(
                 line_ok = false;
                 continue;
             };
-            let mut min_len = None;
-            let mut max_len = None;
-            let mut idx = 1;
+            let (mut min_len, mut max_len, mut idx) = (None, None, 1);
             while idx < tokens.len() {
-                match tokens.get(idx).copied() {
-                    Some("ge") => {
-                        min_len = tokens.get(idx + 1).and_then(|s| s.parse::<u8>().ok());
+                let val = tokens.get(idx + 1).and_then(|s| s.parse::<u8>().ok());
+                match tokens[idx] {
+                    "ge" => {
+                        min_len = val;
                         idx += 2;
                     }
-                    Some("le") => {
-                        max_len = tokens.get(idx + 1).and_then(|s| s.parse::<u8>().ok());
+                    "le" => {
+                        max_len = val;
                         idx += 2;
                     }
-                    Some("eq") => {
-                        let exact = tokens.get(idx + 1).and_then(|s| s.parse::<u8>().ok());
-                        min_len = exact;
-                        max_len = exact;
+                    "eq" => {
+                        (min_len, max_len) = (val, val);
                         idx += 2;
                     }
-                    _ => {
-                        idx += 1;
-                    }
+                    _ => idx += 1,
                 }
             }
             entries.push(PrefixListEntry {
@@ -919,12 +917,8 @@ fn lower_xr_prefix_set(
             });
             parsed_any = true;
         }
-        if line_ok && parsed_any {
-            consumed.mark(cid);
-        } else {
-            all_ok = false;
-        }
-    }
+        line_ok && parsed_any
+    });
     if all_ok {
         consumed.mark(node_id);
     }
@@ -942,9 +936,9 @@ fn emit_xr_prefix_sets(
     tree: &mut Tree,
     prefix_lists: &BTreeMap<String, PrefixList>,
 ) -> Result<(), RenderError> {
+    let mut e = ios_family::Emitter::new(tree, false);
     for pl in prefix_lists.values() {
-        let header_id =
-            ios_family::add_line_f(tree, tree.root, &format!("prefix-set {}", pl.name))?;
+        let header_id = e.line(e.tree.root, &format!("prefix-set {}", pl.name))?;
         for entry in &pl.entries {
             let mut line = format!("{}", entry.prefix);
             if let Some(ge) = entry.min_prefix_len {
@@ -953,9 +947,9 @@ fn emit_xr_prefix_sets(
             if let Some(le) = entry.max_prefix_len {
                 let _ = write!(line, " le {le}");
             }
-            ios_family::add_line_f(tree, header_id, &line)?;
+            e.line(header_id, &line)?;
         }
-        tree.add_child(header_id, "end-set", false, false)?;
+        e.line(header_id, "end-set")?;
     }
     Ok(())
 }
@@ -976,20 +970,13 @@ fn lower_xr_as_path_set(
         if line == "end-set" {
             return true;
         }
-        if let Some(rest) = line
-            .strip_prefix("ios-regex ")
-            .or_else(|| line.strip_prefix("dfa-regex "))
-        {
-            let pat = rest.trim().trim_matches('\'').trim_matches('"').to_string();
-            if !pat.is_empty() {
-                entries.push(AsPathAccessListEntry {
-                    action: AclAction::Permit,
-                    regex: pat,
-                });
-                return true;
-            }
-        }
-        false
+        strip_xr_regex_pattern(line).is_some_and(|regex| {
+            entries.push(AsPathAccessListEntry {
+                action: AclAction::Permit,
+                regex,
+            });
+            true
+        })
     });
     if all_ok {
         consumed.mark(node_id);
@@ -1011,13 +998,13 @@ fn emit_xr_as_path_sets(
     tree: &mut Tree,
     lists: &BTreeMap<String, AsPathAccessList>,
 ) -> Result<(), RenderError> {
+    let mut e = ios_family::Emitter::new(tree, false);
     for apl in lists.values() {
-        let header_id =
-            ios_family::add_line_f(tree, tree.root, &format!("as-path-set {}", apl.name))?;
+        let header_id = e.line(e.tree.root, &format!("as-path-set {}", apl.name))?;
         for entry in &apl.entries {
-            ios_family::add_line_f(tree, header_id, &format!("ios-regex '{}'", entry.regex))?;
+            e.line(header_id, &format!("ios-regex '{}'", entry.regex))?;
         }
-        tree.add_child(header_id, "end-set", false, false)?;
+        e.line(header_id, "end-set")?;
     }
     Ok(())
 }
@@ -1060,37 +1047,25 @@ fn lower_xr_community_set_inner(
 ) {
     let mut entries = Vec::new();
     let mut expanded = false;
-    let mut all_ok = true;
-    for cid in tree.arena[node_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
+    let all_ok = ios_family::lower_children_with(tree, node_id, consumed, |_, raw_text, _, _| {
         let raw = if ext_kind.is_some() {
-            child.text.split('#').next().unwrap_or("").trim()
+            raw_text.split('#').next().unwrap_or("").trim()
         } else {
-            child.text.trim()
+            raw_text.trim()
         };
         let line = raw.trim_end_matches(',').trim();
         if (ext_kind.is_some() && line.is_empty()) || line == "end-set" {
-            consumed.mark(cid);
-            continue;
+            return true;
         }
-        if let Some(rest) = line
-            .strip_prefix("ios-regex ")
-            .or_else(|| line.strip_prefix("dfa-regex "))
-        {
-            let pat = rest.trim().trim_matches('\'').trim_matches('"').to_string();
-            if !pat.is_empty() {
+        if line.starts_with("ios-regex ") || line.starts_with("dfa-regex ") {
+            return strip_xr_regex_pattern(line).is_some_and(|pat| {
                 expanded = true;
                 entries.push(CommunityListEntry {
                     action: AclAction::Permit,
                     communities: vec![pat],
                 });
-                consumed.mark(cid);
-                continue;
-            }
-            all_ok = false;
-            continue;
+                true
+            });
         }
         let comms: Vec<String> = if let Some(kind) = ext_kind {
             line.split(|c: char| c == ',' || c.is_whitespace())
@@ -1105,15 +1080,14 @@ fn lower_xr_community_set_inner(
                 .collect()
         };
         if comms.is_empty() {
-            all_ok = false;
-            continue;
+            return false;
         }
         entries.push(CommunityListEntry {
             action: AclAction::Permit,
             communities: comms,
         });
-        consumed.mark(cid);
-    }
+        true
+    });
     if all_ok {
         consumed.mark(node_id);
     }
@@ -1135,18 +1109,19 @@ fn emit_xr_community_sets(
     tree: &mut Tree,
     lists: &BTreeMap<String, CommunityList>,
 ) -> Result<(), RenderError> {
+    let mut e = ios_family::Emitter::new(tree, false);
     for cl in lists.values() {
         let is_rt_extcomm = !cl.expanded
             && !cl.entries.is_empty()
-            && cl.entries.iter().all(|e| {
-                !e.communities.is_empty() && e.communities.iter().all(|c| c.starts_with("rt:"))
+            && cl.entries.iter().all(|ent| {
+                !ent.communities.is_empty() && ent.communities.iter().all(|c| c.starts_with("rt:"))
             });
         let header = if is_rt_extcomm {
             format!("extcommunity-set rt {}", cl.name)
         } else {
             format!("community-set {}", cl.name)
         };
-        let header_id = ios_family::add_line_f(tree, tree.root, &header)?;
+        let header_id = e.line(e.tree.root, &header)?;
         for entry in &cl.entries {
             if entry.communities.is_empty() {
                 continue;
@@ -1163,9 +1138,9 @@ fn emit_xr_community_sets(
             } else {
                 entry.communities.join(" ")
             };
-            ios_family::add_line_f(tree, header_id, &line)?;
+            e.line(header_id, &line)?;
         }
-        tree.add_child(header_id, "end-set", false, false)?;
+        e.line(header_id, "end-set")?;
     }
     Ok(())
 }

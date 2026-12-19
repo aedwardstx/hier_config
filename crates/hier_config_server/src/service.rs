@@ -509,6 +509,13 @@ impl ApplicationService {
         device_name: &str,
     ) -> Result<DeviceModelResponse, ServerError> {
         let ds = self.read_dataset(principal, snapshot_id)?;
+        let rev = self.registry.revision();
+        if let Some(cached) = self
+            .registry
+            .get_cached_device_model(snapshot_id, rev, device_name)
+        {
+            return Ok((*cached).clone());
+        }
         let dev = ds.hydrate_single_device(device_name)?;
 
         // Always serialize with `include_secrets = false` so SecretValue is `"<REDACTED>"`.
@@ -539,7 +546,7 @@ impl ApplicationService {
             .execute(&scoped_snap);
         let unknowns = to_json_val(&unknowns_table)?;
 
-        Ok(DeviceModelResponse {
+        let resp = DeviceModelResponse {
             snapshot_id: snapshot_id.to_string(),
             device: device_name.to_string(),
             neutral,
@@ -548,8 +555,15 @@ impl ApplicationService {
             source_cli_lines,
             epistemic_verdict: format_verdict(ledger.verdict).to_string(),
             unknowns,
-            revision: self.registry.revision(),
-        })
+            revision: rev,
+        };
+        self.registry.put_cached_device_model(
+            snapshot_id.to_string(),
+            rev,
+            device_name.to_string(),
+            Arc::new(resp.clone()),
+        );
+        Ok(resp)
     }
 
     /// Renders a device's Ring 1 `NeutralConfig` into a target vendor platform's CLI.
@@ -702,19 +716,20 @@ impl ApplicationService {
     ) -> Result<RelationshipsResponse, ServerError> {
         let ds = self.read_dataset(principal, snapshot_id)?;
         let rev = self.registry.revision();
-        let cacheable = query.is_none_or(|q| q.trim().is_empty());
-        if cacheable && let Some(cached) = self.registry.get_cached_relationships(snapshot_id, rev)
+        let scope_key = query.map_or_else(String::new, |q| q.trim().to_ascii_lowercase());
+        if let Some(cached) =
+            self.registry
+                .get_cached_relationships_scoped(snapshot_id, rev, &scope_key)
         {
             return Ok((*cached).clone());
         }
         let resp = build_relationships_scoped(&ds, query, rev)?;
-        if cacheable {
-            self.registry.put_cached_relationships(
-                snapshot_id.to_string(),
-                rev,
-                Arc::new(resp.clone()),
-            );
-        }
+        self.registry.put_cached_relationships_scoped(
+            snapshot_id.to_string(),
+            rev,
+            scope_key,
+            Arc::new(resp.clone()),
+        );
         Ok(resp)
     }
 
@@ -858,7 +873,7 @@ impl ApplicationService {
             g
         } else if !ds.lazy_files.is_empty() && !opts.coi_nodes.is_empty() {
             // Scoped CoI drill-down on a lazy repo: hydrate ONLY focused device + 1-2 hop neighbors.
-            let scoped_names = ds.expand_lazy_coi(&opts.coi_nodes, opts.coi_hops, 200);
+            let scoped_names = ds.expand_lazy_coi(&opts.coi_nodes, opts.coi_hops, 24);
             let scoped_snap = ds.build_scoped_snapshot(&scoped_names)?;
             let mut g = build_visual_graph_from_snapshot(&scoped_snap, opts);
             g.stats.total_devices = total_devices;

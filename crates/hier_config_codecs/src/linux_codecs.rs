@@ -9,13 +9,15 @@
 //!   `clsact`, `ingress`, `sfq`, `flower`/`u32`/`fw` -> `drop`, `mirred egress redirect dev`,
 //!   `nat`, `skbedit mark`, `police`, `flowid`/`classid`).
 
-use crate::frr_cumulus_codecs::{make_static_route, tok_after};
+use crate::frr_cumulus_codecs::{make_static_route, push_unique, tok_after};
+use crate::mpls_codecs::ensure_iface;
+use crate::ospf_vrf_codecs::ensure_vrf as ensure_vrf_entry;
 use hier_config_ir::{
     AclAction, AclLine, DEFAULT_VRF, DeviceConfig, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix,
     Ipv6AccessList, Ipv6AclLine, Ipv6Prefix, LinuxMangleRule, LinuxPolicyRule, LinuxRuleAction,
-    NatDirection, NatKind, NatRule, NetworkObjectGroup, NeutralConfig, NeutralInterface,
-    NeutralVrf, PlatformExtensionData, PortRange, StaticRouteNextHop, StructureKind, TcAction,
-    TcClass, TcDirection, TcFilter, TcMatch, TcQdisc, TcQdiscKind, TcpFlags, VendorExtension,
+    NatDirection, NatKind, NatRule, NetworkObjectGroup, NeutralConfig, PlatformExtensionData,
+    PortRange, StaticRouteNextHop, TcAction, TcClass, TcDirection, TcFilter, TcMatch, TcQdisc,
+    TcQdiscKind, TcpFlags, VendorExtension,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -226,13 +228,6 @@ impl<'a> TokenCursor<'a> {
 
 fn parse_mark_u32(raw: &str) -> Option<u32> {
     parse_u32_hex_or_dec(raw.split('/').next().unwrap_or(raw))
-}
-
-fn ensure_interface<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut NeutralInterface {
-    model
-        .interfaces
-        .entry(name.to_string())
-        .or_insert_with(|| NeutralInterface::new(name))
 }
 
 /// Parses a Linux networking snippet (`ip`, `iptables-save`, `ip6tables-save`, `nftables`, `tc`)
@@ -978,18 +973,13 @@ fn parse_ip_addr(
     let dev =
         tok_after(args, "dev").ok_or_else(|| err(line_no, "missing 'dev <iface>' in ip addr"))?;
 
-    let iface = ensure_interface(model, dev);
+    let iface = ensure_iface(model, dev);
     if let Some(ns) = netns {
         iface.l3_mut().vrf = Some(ns.to_string());
     }
     match prefix {
-        IpPrefix::V4(v4) if !iface.ipv4_addresses().contains(&v4) => {
-            iface.l3_mut().ipv4_addresses.push(v4);
-        }
-        IpPrefix::V6(v6) if !iface.ipv6_addresses().contains(&v6) => {
-            iface.l3_mut().ipv6_addresses.push(v6);
-        }
-        _ => {}
+        IpPrefix::V4(v4) => push_unique(&mut iface.l3_mut().ipv4_addresses, v4),
+        IpPrefix::V6(v6) => push_unique(&mut iface.l3_mut().ipv6_addresses, v6),
     }
     Ok(())
 }
@@ -1015,7 +1005,7 @@ fn parse_ip_link(tokens: &[&str], netns: Option<&str>, model: &mut NeutralConfig
         }
     }
     if let Some(iface_name) = dev {
-        let iface = ensure_interface(model, iface_name);
+        let iface = ensure_iface(model, iface_name);
         if let Some(en) = enabled {
             iface.enabled = Some(en);
         }
@@ -1226,9 +1216,7 @@ fn parse_conntrack_states(
                 ));
             }
         };
-        if !out.contains(&state) {
-            out.push(state);
-        }
+        push_unique(&mut out, state);
     }
     if out.is_empty() {
         return Err(err(line_no, "empty conntrack state list"));
@@ -1238,9 +1226,7 @@ fn parse_conntrack_states(
 
 fn push_conntrack_states(rule: &mut ParsedFirewallRule, states: Vec<ConntrackState>) {
     for state in states {
-        if !rule.conntrack_states.contains(&state) {
-            rule.conntrack_states.push(state);
-        }
+        push_unique(&mut rule.conntrack_states, state);
     }
 }
 
@@ -1578,10 +1564,10 @@ fn parse_ipset_command(
                 return Ok(());
             };
             if ipset_types.get(name).is_some_and(|kind| kind == "list:set") {
-                let group = ensure_network_object_group(model, name);
-                if !group.nested_groups.iter().any(|g| g == entry) {
-                    group.nested_groups.push(entry.to_string());
-                }
+                push_unique(
+                    &mut ensure_network_object_group(model, name).nested_groups,
+                    entry.to_string(),
+                );
                 return Ok(());
             }
             let mut parts = entry.split(',');
@@ -1620,16 +1606,16 @@ fn add_port_spec_to_service_group(model: &mut NeutralConfig, name: &str, spec: &
         .entry(name.to_string())
         .or_insert_with(|| Arc::new(ServiceObjectGroup::new(name)));
     let grp = Arc::make_mut(arc);
-    let entry = ServiceObjectEntry {
-        protocol: proto,
-        src_ports: Vec::new(),
-        dst_ports: vec![pr],
-        icmp_type: None,
-        icmp_code: None,
-    };
-    if !grp.entries.contains(&entry) {
-        grp.entries.push(entry);
-    }
+    push_unique(
+        &mut grp.entries,
+        ServiceObjectEntry {
+            protocol: proto,
+            src_ports: Vec::new(),
+            dst_ports: vec![pr],
+            icmp_type: None,
+            icmp_code: None,
+        },
+    );
 }
 
 fn ensure_network_object_group<'a>(
@@ -1647,9 +1633,8 @@ fn ensure_network_object_group<'a>(
 fn add_prefix_to_object_group(model: &mut NeutralConfig, name: &str, prefix: IpPrefix) {
     let group = ensure_network_object_group(model, name);
     match prefix {
-        IpPrefix::V4(v4) if !group.prefixes.contains(&v4) => group.prefixes.push(v4),
-        IpPrefix::V6(v6) if !group.ipv6_prefixes.contains(&v6) => group.ipv6_prefixes.push(v6),
-        _ => {}
+        IpPrefix::V4(v4) => push_unique(&mut group.prefixes, v4),
+        IpPrefix::V6(v6) => push_unique(&mut group.ipv6_prefixes, v6),
     }
 }
 
@@ -2292,38 +2277,38 @@ fn parse_u32_match(cur: &mut TokenCursor<'_>, matcher: &mut TcMatch) {
     if !cur.eat("ip") {
         return;
     }
-    match cur.peek() {
-        Some("src") => {
-            cur.next();
-            matcher.src_prefix = cur.next().and_then(parse_ip_or_prefix);
-        }
-        Some("dst") => {
-            cur.next();
-            matcher.dst_prefix = cur.next().and_then(parse_ip_or_prefix);
-        }
-        Some("protocol") => {
-            cur.next();
-            matcher.protocol = cur.next().and_then(parse_ip_protocol);
-            cur.next();
-        }
-        Some("sport") => {
-            cur.next();
-            matcher.src_port = cur.next().and_then(parse_port_range);
-            cur.next();
-        }
-        Some("dport") => {
-            cur.next();
-            matcher.dst_port = cur.next().and_then(parse_port_range);
-            cur.next();
-        }
-        Some("dsfield" | "tos") => {
-            cur.next();
-            if let Some(raw) = cur.next().and_then(parse_u32_hex_or_dec) {
-                matcher.dscp = u8::try_from((raw >> 2) & 0x3f).ok();
+    let Some(field) = cur.peek() else {
+        return;
+    };
+    if matches!(
+        field,
+        "src" | "dst" | "protocol" | "sport" | "dport" | "dsfield" | "tos"
+    ) {
+        cur.next();
+        let val = cur.next();
+        match field {
+            "src" => matcher.src_prefix = val.and_then(parse_ip_or_prefix),
+            "dst" => matcher.dst_prefix = val.and_then(parse_ip_or_prefix),
+            "protocol" => {
+                matcher.protocol = val.and_then(parse_ip_protocol);
+                cur.next();
             }
-            cur.next();
+            "sport" => {
+                matcher.src_port = val.and_then(parse_port_range);
+                cur.next();
+            }
+            "dport" => {
+                matcher.dst_port = val.and_then(parse_port_range);
+                cur.next();
+            }
+            "dsfield" | "tos" => {
+                matcher.dscp = val
+                    .and_then(parse_u32_hex_or_dec)
+                    .and_then(|r| u8::try_from((r >> 2) & 0x3f).ok());
+                cur.next();
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -2425,13 +2410,7 @@ fn parse_tc_action(
 
 fn ensure_vrf(model: &mut NeutralConfig, name: &str) {
     if name != DEFAULT_VRF && name != "main" {
-        model
-            .vrfs
-            .entry(name.to_string())
-            .or_insert_with(|| NeutralVrf {
-                name: name.to_string(),
-                ..NeutralVrf::default()
-            });
+        ensure_vrf_entry(model, name);
     }
 }
 
@@ -2533,36 +2512,6 @@ fn push_firewall_acl(
     let mut dst_ports: Vec<PortRange> = spec.matcher.dst_port.into_iter().collect();
     dst_ports.extend_from_slice(&spec.extra.extra_dst_ports);
 
-    let _ctx_prefix = match family {
-        IptablesFamily::V4 => "acl",
-        IptablesFamily::V6 => "acl6",
-    };
-    for (og_opt, kind, _field) in [
-        (
-            spec.extra.src_object_group.as_deref(),
-            StructureKind::NetworkObjectGroup,
-            "src_object_group",
-        ),
-        (
-            spec.extra.dst_object_group.as_deref(),
-            StructureKind::NetworkObjectGroup,
-            "dst_object_group",
-        ),
-        (
-            spec.extra.service_object_group.as_deref(),
-            StructureKind::ServiceObjectGroup,
-            "service_object_group",
-        ),
-    ] {
-        if let Some(og) = og_opt {
-            let _base = if kind == StructureKind::NetworkObjectGroup {
-                og.trim_start_matches('!')
-            } else {
-                og
-            };
-        }
-    }
-
     match family {
         IptablesFamily::V4 => push_acl_line!(
             model.security_mut().ipv4_acls,
@@ -2588,7 +2537,7 @@ fn push_firewall_acl(
         ),
     }
     if let Some(ref iface_name) = spec.in_iface {
-        let iface = ensure_interface(model, iface_name);
+        let iface = ensure_iface(model, iface_name);
         match family {
             IptablesFamily::V4 if iface.ingress_ipv4_acl().is_none() => {
                 iface.security_mut().ingress_ipv4_acl = Some(acl_name.to_string());
@@ -2811,7 +2760,7 @@ fn parse_u32_hex_or_dec(token: &str) -> Option<u32> {
     }
 }
 
-fn parse_ip_protocol(token: &str) -> Option<IpProtocol> {
+pub(crate) fn parse_ip_protocol(token: &str) -> Option<IpProtocol> {
     match token.trim().to_ascii_lowercase().as_str() {
         "ip" | "all" | "any" => Some(IpProtocol::Any),
         "icmp" | "1" => Some(IpProtocol::Icmp),

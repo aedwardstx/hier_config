@@ -527,6 +527,28 @@ fn lower_vlan_ip_address(
     false
 }
 
+fn lower_children_all(
+    tree: &Tree,
+    section_id: NodeId,
+    consumed: &mut ConsumedNodes,
+    mut f: impl FnMut(&str) -> bool,
+) {
+    let mut all_consumed = true;
+    for child_id in tree.arena[section_id].children.iter() {
+        let Some(child) = tree.get(child_id) else {
+            continue;
+        };
+        if f(child.text.trim()) {
+            consumed.mark(child_id);
+        } else {
+            all_consumed = false;
+        }
+    }
+    if all_consumed {
+        consumed.mark(section_id);
+    }
+}
+
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn lower_interface_section(
     tree: &Tree,
@@ -538,14 +560,8 @@ fn lower_interface_section(
     for port in ports {
         let _ = ensure_defined_iface(model, port);
     }
-
-    let mut all_consumed = true;
-    for child_id in tree.arena[section_id].children.iter() {
-        let Some(child) = tree.get(child_id) else {
-            continue;
-        };
-        let line = child.text.trim();
-        let handled = if let Some(rest) = line.strip_prefix("name ") {
+    lower_children_all(tree, section_id, consumed, |line| {
+        if let Some(rest) = line.strip_prefix("name ") {
             let desc = unquote(rest);
             for_each_port(model, ports, |i| i.set_description(desc.clone()));
             true
@@ -557,9 +573,7 @@ fn lower_interface_section(
             let tokens: Vec<&str> = rest.split_whitespace().collect();
             parse_ipv4_prefix_tokens(&tokens).is_some_and(|(pfx, _)| {
                 for_each_port(model, ports, |i| {
-                    if !i.ipv4_addresses().contains(&pfx) {
-                        i.l3_mut().ipv4_addresses.push(pfx);
-                    }
+                    crate::codec_util::push_unique(&mut i.l3_mut().ipv4_addresses, pfx);
                 });
                 true
             })
@@ -604,18 +618,8 @@ fn lower_interface_section(
                 .all(|port| apply_acl_attachment(model, port, rest, true))
         } else {
             false
-        };
-
-        if handled {
-            consumed.mark(child_id);
-        } else {
-            all_consumed = false;
         }
-    }
-
-    if all_consumed {
-        consumed.mark(section_id);
-    }
+    });
 }
 
 fn assign_untagged_vlan(model: &mut NeutralConfig, port: &str, vlan_id: u16) {
@@ -1301,47 +1305,29 @@ fn lower_ospf_section(
     consumed: &mut ConsumedNodes,
 ) {
     let proc = ensure_default_ospf(model);
-    let mut all_consumed = true;
-
-    for child_id in tree.arena[section_id].children.iter() {
-        let Some(child) = tree.get(child_id) else {
-            continue;
-        };
-        let line = child.text.trim();
-        let handled = if line.eq_ignore_ascii_case("enable") {
+    lower_children_all(tree, section_id, consumed, |line| {
+        if line.eq_ignore_ascii_case("enable") {
             true
         } else if let Some(rest) = line.strip_prefix("area ") {
             let area_tok = rest.split_whitespace().next().unwrap_or_default();
-            if let Some(area_id) = parse_ospf_area(area_tok) {
-                proc.areas.entry(area_id).or_insert_with(|| OspfArea {
-                    id: area_id,
-                    stub: false,
-                    nssa: false,
-                });
-                true
-            } else {
-                false
-            }
+            parse_ospf_area(area_tok)
+                .map(|area_id| {
+                    proc.areas.entry(area_id).or_insert(OspfArea {
+                        id: area_id,
+                        stub: false,
+                        nssa: false,
+                    });
+                })
+                .is_some()
         } else if let Some(rest) = line.strip_prefix("router-id ") {
-            if let Ok(rid) = rest.trim().parse::<Ipv4Addr>() {
-                proc.router_id = Some(rid);
-                true
-            } else {
-                false
-            }
+            rest.trim()
+                .parse::<Ipv4Addr>()
+                .map(|rid| proc.router_id = Some(rid))
+                .is_ok()
         } else {
             false
-        };
-
-        if handled {
-            consumed.mark(child_id);
-        } else {
-            all_consumed = false;
         }
-    }
-    if all_consumed {
-        consumed.mark(section_id);
-    }
+    });
 }
 
 fn lower_rip_section(
@@ -1354,34 +1340,18 @@ fn lower_rip_section(
         model.routing.rip_processes.push(RipProcess::new());
     }
     let proc = &mut model.routing.rip_processes[0];
-    let mut all_consumed = true;
-
-    for child_id in tree.arena[section_id].children.iter() {
-        let Some(child) = tree.get(child_id) else {
-            continue;
-        };
-        let line = child.text.trim();
-        let handled = if line.eq_ignore_ascii_case("enable") {
+    lower_children_all(tree, section_id, consumed, |line| {
+        if line.eq_ignore_ascii_case("enable") {
             true
         } else if let Some(rest) = line.strip_prefix("network ") {
-            if let Ok(pfx) = rest.trim().parse::<Ipv4Prefix>() {
-                proc.networks.push(pfx);
-                true
-            } else {
-                false
-            }
+            rest.trim()
+                .parse::<Ipv4Prefix>()
+                .map(|pfx| proc.networks.push(pfx))
+                .is_ok()
         } else {
             false
-        };
-        if handled {
-            consumed.mark(child_id);
-        } else {
-            all_consumed = false;
         }
-    }
-    if all_consumed {
-        consumed.mark(section_id);
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1392,63 +1362,49 @@ fn emit_stp(tree: &mut Tree, root: NodeId, model: &NeutralConfig) -> Result<(), 
     let Some(stp) = model.stp() else {
         return Ok(());
     };
-    tree.add_child(root, "spanning-tree", false, false)?;
+    let mut e = ios_family::Emitter::new(tree, false);
+    e.line(root, "spanning-tree")?;
     let force_ver = match stp.mode {
         StpMode::Mstp => "mstp-operation",
         StpMode::RapidPvst => "rstp-operation",
         StpMode::Pvst | StpMode::Disabled => "stp-operation",
     };
-    ios_family::add_line_f(
-        tree,
+    e.line(root, &format!("spanning-tree force-version {force_ver}"))?;
+    e.opt(
         root,
-        &format!("spanning-tree force-version {force_ver}"),
+        stp.bridge_priority.map(|p| p / 4096),
+        "spanning-tree priority",
     )?;
-    if let Some(prio) = stp.bridge_priority {
-        ios_family::add_line_f(
-            tree,
-            root,
-            &format!("spanning-tree priority {}", prio / 4096),
-        )?;
-    }
     for (vid, prio) in &stp.vlan_priorities {
-        ios_family::add_line_f(
-            tree,
+        e.line(
             root,
             &format!("spanning-tree vlan {vid} priority {}", prio / 4096),
         )?;
     }
-    if let Some(secs) = stp.bpdu_protection_timeout_secs {
-        ios_family::add_line_f(
-            tree,
-            root,
-            &format!("spanning-tree bpdu-protection-timeout {secs}"),
-        )?;
-    }
+    e.opt(
+        root,
+        stp.bpdu_protection_timeout_secs,
+        "spanning-tree bpdu-protection-timeout",
+    )?;
     for (port, iface) in &model.interfaces {
         let Some(cfg) = iface.stp() else {
             continue;
         };
-        if let Some(cost) = cfg.cost {
-            ios_family::add_line_f(
-                tree,
-                root,
-                &format!("spanning-tree {port} path-cost {cost}"),
-            )?;
-        }
-        if let Some(prio) = cfg.port_priority {
-            ios_family::add_line_f(tree, root, &format!("spanning-tree {port} priority {prio}"))?;
-        }
-        if cfg.portfast {
-            ios_family::add_line_f(tree, root, &format!("spanning-tree {port} admin-edge-port"))?;
-        }
-        if cfg.bpdu_guard {
-            ios_family::add_line_f(tree, root, &format!("spanning-tree {port} bpdu-protection"))?;
-        }
-        if cfg.bpdu_filter {
-            ios_family::add_line_f(tree, root, &format!("spanning-tree {port} bpdu-filter"))?;
-        }
-        if cfg.root_guard {
-            ios_family::add_line_f(tree, root, &format!("spanning-tree {port} root-guard"))?;
+        e.opt_fmt(root, cfg.cost, |c| {
+            format!("spanning-tree {port} path-cost {c}")
+        })?;
+        e.opt_fmt(root, cfg.port_priority, |p| {
+            format!("spanning-tree {port} priority {p}")
+        })?;
+        for (cond, kw) in [
+            (cfg.portfast, "admin-edge-port"),
+            (cfg.bpdu_guard, "bpdu-protection"),
+            (cfg.bpdu_filter, "bpdu-filter"),
+            (cfg.root_guard, "root-guard"),
+        ] {
+            if cond {
+                e.line(root, &format!("spanning-tree {port} {kw}"))?;
+            }
         }
     }
     Ok(())
@@ -1672,22 +1628,21 @@ fn emit_routing_protocols(
     root: NodeId,
     model: &NeutralConfig,
 ) -> Result<(), RenderError> {
+    let mut e = ios_family::Emitter::new(tree, false);
     if let Some(ospf) = model.routing.ospf_processes.first() {
-        let oh = tree.add_child(root, "router ospf", false, false)?;
+        let oh = e.line(root, "router ospf")?;
         for area_id in ospf.areas.keys() {
-            ios_family::add_line_f(tree, oh, &format!("area {area_id}"))?;
+            e.line(oh, &format!("area {area_id}"))?;
         }
-        if let Some(rid) = ospf.router_id {
-            ios_family::add_line_f(tree, oh, &format!("router-id {rid}"))?;
-        }
-        ios_family::add_line_f(tree, oh, "enable")?;
+        e.opt(oh, ospf.router_id, "router-id")?;
+        e.line(oh, "enable")?;
     }
     if let Some(rip) = model.routing.rip_processes.first() {
-        let rh = tree.add_child(root, "router rip", false, false)?;
+        let rh = e.line(root, "router rip")?;
         for net in &rip.networks {
-            ios_family::add_line_f(tree, rh, &format!("network {net}"))?;
+            e.line(rh, &format!("network {net}"))?;
         }
-        ios_family::add_line_f(tree, rh, "enable")?;
+        e.line(rh, "enable")?;
     }
     Ok(())
 }
