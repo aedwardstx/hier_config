@@ -106,22 +106,22 @@ fn issue_8859_bidirectional_post_nat_destination_and_reverse_nat() {
     //   - SNAT on eth1: src 10.0.1.0/24 -> 192.168.10.1/32
     let mut fw = NeutralConfig::new();
     let mut eth0 = NeutralInterface::new("eth0");
-    eth0.ipv4_addresses.push(pfx4("10.0.1.1/24"));
+    eth0.l3_mut().ipv4_addresses.push(pfx4("10.0.1.1/24"));
     fw.interfaces.insert("eth0".to_string(), eth0);
 
     let mut eth1 = NeutralInterface::new("eth1");
-    eth1.ipv4_addresses.push(pfx4("192.168.10.1/24"));
+    eth1.l3_mut().ipv4_addresses.push(pfx4("192.168.10.1/24"));
     fw.interfaces.insert("eth1".to_string(), eth1);
 
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "trust".to_string(),
         SecurityZone::new("trust").with_interface("eth0"),
     );
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "dmz".to_string(),
         SecurityZone::new("dmz").with_interface("eth1"),
     );
-    fw.zone_policies.push(Arc::new(
+    fw.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("allow-vip-backend", AclAction::Permit)
             .with_src_zone("trust")
             .with_dst_zone("dmz")
@@ -131,7 +131,7 @@ fn issue_8859_bidirectional_post_nat_destination_and_reverse_nat() {
     ));
 
     // DNAT: 203.0.113.10:443 -> 192.168.10.20:8443
-    fw.nat_rules.push(NatRule {
+    fw.security_mut().nat_rules.push(NatRule {
         name: "dnat-vip".to_string(),
         vrf: None,
         interface: Some("eth0".to_string()),
@@ -150,7 +150,7 @@ fn issue_8859_bidirectional_post_nat_destination_and_reverse_nat() {
     });
 
     // SNAT: 10.0.1.0/24 -> 192.168.10.1/32 on egress eth1
-    fw.nat_rules.push(NatRule {
+    fw.security_mut().nat_rules.push(NatRule {
         name: "snat-dmz".to_string(),
         vrf: None,
         interface: Some("eth1".to_string()),
@@ -245,19 +245,19 @@ fn issue_8859_bidirectional_post_nat_destination_and_reverse_nat() {
 fn issue_8078_strict_and_loose_urpf_concrete_and_symbolic() {
     let mut r1 = NeutralConfig::new();
     let mut eth0 = NeutralInterface::new("eth0");
-    eth0.ipv4_addresses.push(pfx4("10.0.0.1/24"));
+    eth0.l3_mut().ipv4_addresses.push(pfx4("10.0.0.1/24"));
     r1.interfaces.insert("eth0".to_string(), eth0);
 
     let mut eth1 = NeutralInterface::new("eth1");
-    eth1.ipv4_addresses.push(pfx4("10.0.1.1/24"));
+    eth1.l3_mut().ipv4_addresses.push(pfx4("10.0.1.1/24"));
     r1.interfaces.insert("eth1".to_string(), eth1);
 
     let mut lo0 = NeutralInterface::new("Loopback0");
-    lo0.ipv4_addresses.push(pfx4("192.0.2.1/32"));
+    lo0.l3_mut().ipv4_addresses.push(pfx4("192.0.2.1/32"));
     r1.interfaces.insert("Loopback0".to_string(), lo0);
 
     // Asymmetric source subnet 172.16.1.0/24 is reachable via eth1 (NOT eth0).
-    r1.static_routes.push(StaticRoute {
+    r1.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IpPrefix::V4(pfx4("172.16.1.0/24")),
         next_hop: StaticRouteNextHop::Interface {
@@ -272,7 +272,7 @@ fn issue_8078_strict_and_loose_urpf_concrete_and_symbolic() {
         no_resolve: false,
     });
     // Null0 discard route for 203.0.113.0/24 (must fail BOTH strict and loose uRPF).
-    r1.static_routes.push(StaticRoute {
+    r1.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IpPrefix::V4(pfx4("203.0.113.0/24")),
         next_hop: StaticRouteNextHop::Discard,
@@ -389,20 +389,20 @@ fn issue_8078_strict_and_loose_urpf_concrete_and_symbolic() {
 fn issue_6186_junos_from_interface_and_interface_group_concrete_and_symbolic() {
     let mut r1 = NeutralConfig::new();
     let mut ge0 = NeutralInterface::new("ge-0/0/0.0");
-    ge0.ipv4_addresses.push(pfx4("10.0.0.1/30"));
+    ge0.l3_mut().ipv4_addresses.push(pfx4("10.0.0.1/30"));
     r1.interfaces.insert("ge-0/0/0.0".to_string(), ge0);
 
     let mut ge1 = NeutralInterface::new("ge-0/0/1.0");
-    ge1.ipv4_addresses.push(pfx4("10.0.1.1/30"));
+    ge1.l3_mut().ipv4_addresses.push(pfx4("10.0.1.1/30"));
     r1.interfaces.insert("ge-0/0/1.0".to_string(), ge1);
 
     let mut xe0 = NeutralInterface::new("xe-0/0/0.0");
-    xe0.ipv4_addresses.push(pfx4("10.0.2.1/30"));
+    xe0.l3_mut().ipv4_addresses.push(pfx4("10.0.2.1/30"));
     r1.interfaces.insert("xe-0/0/0.0".to_string(), xe0);
 
     let mut lo0 = NeutralInterface::new("lo0.0");
-    lo0.ipv4_addresses.push(pfx4("192.0.2.1/32"));
-    lo0.ingress_ipv4_acl = Some("PROTECT_RE".to_string());
+    lo0.l3_mut().ipv4_addresses.push(pfx4("192.0.2.1/32"));
+    lo0.security_mut().ingress_ipv4_acl = Some("PROTECT_RE".to_string());
     r1.interfaces.insert("lo0.0".to_string(), lo0);
 
     let acl = IpAccessList {
@@ -440,7 +440,9 @@ fn issue_6186_junos_from_interface_and_interface_group_concrete_and_symbolic() {
             ),
         ],
     };
-    r1.ipv4_acls.insert("PROTECT_RE".to_string(), acl.clone());
+    r1.security_mut()
+        .ipv4_acls
+        .insert("PROTECT_RE".to_string(), acl.clone());
 
     let ctx = InterfaceFilterContext::new()
         .with_interface_group("ge-0/0/0.0", 10)
@@ -534,7 +536,7 @@ fn issue_8764_large_zone_count_scales_linearly_without_quadratic_bdd_explosion()
     for i in 0..NUM_ZONES {
         let zname = format!("zone_{i}");
         let iname = format!("eth{i}");
-        cfg.security_zones.insert(
+        cfg.security_mut().security_zones.insert(
             zname.clone(),
             SecurityZone::new(zname).with_interface(iname),
         );
@@ -542,14 +544,14 @@ fn issue_8764_large_zone_count_scales_linearly_without_quadratic_bdd_explosion()
 
     // 10 specific zone-to-zone permit rules + 1 wildcard-src rule to zone_999.
     for i in 0..10 {
-        cfg.zone_policies.push(Arc::new(
+        cfg.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new(format!("allow_{i}"), AclAction::Permit)
                 .with_src_zone(format!("zone_{i}"))
                 .with_dst_zone(format!("zone_{}", i + 1))
                 .with_application("HTTPS"),
         ));
     }
-    cfg.zone_policies.push(Arc::new(
+    cfg.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("allow_to_shared", AclAction::Permit)
             .with_dst_zone("zone_999")
             .with_application("DNS"),
@@ -618,15 +620,15 @@ fn issue_8904_bidirectional_tcp_syn_to_syn_ack_and_established_acl() {
     // AND the stateful return session check!
     let mut fw = NeutralConfig::new();
     let mut eth0 = NeutralInterface::new("eth0");
-    eth0.ipv4_addresses.push(pfx4("192.0.2.1/24"));
+    eth0.l3_mut().ipv4_addresses.push(pfx4("192.0.2.1/24"));
     fw.interfaces.insert("eth0".to_string(), eth0);
 
     let mut eth1 = NeutralInterface::new("eth1");
-    eth1.ipv4_addresses.push(pfx4("198.51.100.1/24"));
-    eth1.ingress_ipv4_acl = Some("ESTABLISHED_ONLY".to_string());
+    eth1.l3_mut().ipv4_addresses.push(pfx4("198.51.100.1/24"));
+    eth1.security_mut().ingress_ipv4_acl = Some("ESTABLISHED_ONLY".to_string());
     fw.interfaces.insert("eth1".to_string(), eth1);
 
-    fw.ipv4_acls.insert(
+    fw.security_mut().ipv4_acls.insert(
         "ESTABLISHED_ONLY".to_string(),
         IpAccessList {
             name: "ESTABLISHED_ONLY".to_string(),
@@ -642,15 +644,15 @@ fn issue_8904_bidirectional_tcp_syn_to_syn_ack_and_established_acl() {
         },
     );
 
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "trust".to_string(),
         SecurityZone::new("trust").with_interface("eth0"),
     );
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "untrust".to_string(),
         SecurityZone::new("untrust").with_interface("eth1"),
     );
-    fw.zone_policies.push(Arc::new(
+    fw.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("allow-https", AclAction::Permit)
             .with_src_zone("trust")
             .with_dst_zone("untrust")
@@ -729,19 +731,19 @@ fn issue_5233_required_and_forbidden_transit_nodes_in_symbolic_bdd() {
     //   r1 sends all other traffic via FIB to bypass (10.0.2.2) -> r2 -> server (10.0.4.10/24)
     let mut r1 = NeutralConfig::new();
     let mut r1_c = NeutralInterface::new("eth0");
-    r1_c.ipv4_addresses.push(pfx4("10.0.0.1/24"));
-    r1_c.pbr_policy = Some("ROUTE_HTTPS_TO_FW".to_string());
+    r1_c.l3_mut().ipv4_addresses.push(pfx4("10.0.0.1/24"));
+    r1_c.security_mut().pbr_policy = Some("ROUTE_HTTPS_TO_FW".to_string());
     r1.interfaces.insert("eth0".to_string(), r1_c);
 
     let mut r1_fw = NeutralInterface::new("eth1");
-    r1_fw.ipv4_addresses.push(pfx4("10.0.1.1/30"));
+    r1_fw.l3_mut().ipv4_addresses.push(pfx4("10.0.1.1/30"));
     r1.interfaces.insert("eth1".to_string(), r1_fw);
 
     let mut r1_bp = NeutralInterface::new("eth2");
-    r1_bp.ipv4_addresses.push(pfx4("10.0.2.1/30"));
+    r1_bp.l3_mut().ipv4_addresses.push(pfx4("10.0.2.1/30"));
     r1.interfaces.insert("eth2".to_string(), r1_bp);
 
-    r1.ipv4_acls.insert(
+    r1.security_mut().ipv4_acls.insert(
         "MATCH_HTTPS".to_string(),
         IpAccessList {
             name: "MATCH_HTTPS".to_string(),
@@ -756,7 +758,7 @@ fn issue_5233_required_and_forbidden_transit_nodes_in_symbolic_bdd() {
             )],
         },
     );
-    r1.pbr_policies.insert(
+    r1.overlays_mut().pbr_policies.insert(
         "ROUTE_HTTPS_TO_FW".to_string(),
         PbrPolicy {
             name: "ROUTE_HTTPS_TO_FW".to_string(),
@@ -770,7 +772,7 @@ fn issue_5233_required_and_forbidden_transit_nodes_in_symbolic_bdd() {
         },
     );
     // Default route on r1 goes via bypass (10.0.2.2)
-    r1.static_routes.push(StaticRoute {
+    r1.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IpPrefix::V4(pfx4("10.0.4.0/24")),
         next_hop: StaticRouteNextHop::Ip {
@@ -787,12 +789,12 @@ fn issue_5233_required_and_forbidden_transit_nodes_in_symbolic_bdd() {
 
     let mut fw1 = NeutralConfig::new();
     let mut fw1_in = NeutralInterface::new("eth0");
-    fw1_in.ipv4_addresses.push(pfx4("10.0.1.2/30"));
+    fw1_in.l3_mut().ipv4_addresses.push(pfx4("10.0.1.2/30"));
     fw1.interfaces.insert("eth0".to_string(), fw1_in);
     let mut fw1_out = NeutralInterface::new("eth1");
-    fw1_out.ipv4_addresses.push(pfx4("10.0.3.1/30"));
+    fw1_out.l3_mut().ipv4_addresses.push(pfx4("10.0.3.1/30"));
     fw1.interfaces.insert("eth1".to_string(), fw1_out);
-    fw1.static_routes.push(StaticRoute {
+    fw1.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IpPrefix::V4(pfx4("10.0.4.0/24")),
         next_hop: StaticRouteNextHop::Ip {
@@ -809,12 +811,12 @@ fn issue_5233_required_and_forbidden_transit_nodes_in_symbolic_bdd() {
 
     let mut bypass = NeutralConfig::new();
     let mut bp_in = NeutralInterface::new("eth0");
-    bp_in.ipv4_addresses.push(pfx4("10.0.2.2/30"));
+    bp_in.l3_mut().ipv4_addresses.push(pfx4("10.0.2.2/30"));
     bypass.interfaces.insert("eth0".to_string(), bp_in);
     let mut bp_out = NeutralInterface::new("eth1");
-    bp_out.ipv4_addresses.push(pfx4("10.0.5.1/30"));
+    bp_out.l3_mut().ipv4_addresses.push(pfx4("10.0.5.1/30"));
     bypass.interfaces.insert("eth1".to_string(), bp_out);
-    bypass.static_routes.push(StaticRoute {
+    bypass.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IpPrefix::V4(pfx4("10.0.4.0/24")),
         next_hop: StaticRouteNextHop::Ip {
@@ -831,13 +833,13 @@ fn issue_5233_required_and_forbidden_transit_nodes_in_symbolic_bdd() {
 
     let mut r2 = NeutralConfig::new();
     let mut r2_fw = NeutralInterface::new("eth0");
-    r2_fw.ipv4_addresses.push(pfx4("10.0.3.2/30"));
+    r2_fw.l3_mut().ipv4_addresses.push(pfx4("10.0.3.2/30"));
     r2.interfaces.insert("eth0".to_string(), r2_fw);
     let mut r2_bp = NeutralInterface::new("eth1");
-    r2_bp.ipv4_addresses.push(pfx4("10.0.5.2/30"));
+    r2_bp.l3_mut().ipv4_addresses.push(pfx4("10.0.5.2/30"));
     r2.interfaces.insert("eth1".to_string(), r2_bp);
     let mut r2_srv = NeutralInterface::new("eth2");
-    r2_srv.ipv4_addresses.push(pfx4("10.0.4.1/24"));
+    r2_srv.l3_mut().ipv4_addresses.push(pfx4("10.0.4.1/24"));
     r2.interfaces.insert("eth2".to_string(), r2_srv);
 
     let client = HostEndpoint::new("client", "eth0")
@@ -974,13 +976,13 @@ fn issue_7511_early_short_circuit_ordered_preferences() {
 fn issue_7884_ignore_filters_reports_filter_skipped_distinctly() {
     let mut fw = NeutralConfig::new();
     let mut eth0 = NeutralInterface::new("eth0");
-    eth0.ipv4_addresses.push(pfx4("10.0.1.1/24"));
-    eth0.ingress_ipv4_acl = Some("DENY_IN".to_string());
+    eth0.l3_mut().ipv4_addresses.push(pfx4("10.0.1.1/24"));
+    eth0.security_mut().ingress_ipv4_acl = Some("DENY_IN".to_string());
     fw.interfaces.insert("eth0".to_string(), eth0);
 
     let mut eth1 = NeutralInterface::new("eth1");
-    eth1.ipv4_addresses.push(pfx4("10.0.2.1/24"));
-    eth1.egress_ipv4_acl = Some("DENY_OUT".to_string());
+    eth1.l3_mut().ipv4_addresses.push(pfx4("10.0.2.1/24"));
+    eth1.security_mut().egress_ipv4_acl = Some("DENY_OUT".to_string());
     fw.interfaces.insert("eth1".to_string(), eth1);
 
     let deny_all = |name: &str| IpAccessList {
@@ -995,17 +997,19 @@ fn issue_7884_ignore_filters_reports_filter_skipped_distinctly() {
             None,
         )],
     };
-    fw.ipv4_acls
+    fw.security_mut()
+        .ipv4_acls
         .insert("DENY_IN".to_string(), deny_all("DENY_IN"));
-    fw.ipv4_acls
+    fw.security_mut()
+        .ipv4_acls
         .insert("DENY_OUT".to_string(), deny_all("DENY_OUT"));
 
     // Also add security zones with implicit inter-zone deny!
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "trust".to_string(),
         SecurityZone::new("trust").with_interface("eth0"),
     );
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "untrust".to_string(),
         SecurityZone::new("untrust").with_interface("eth1"),
     );
@@ -1080,12 +1084,12 @@ fn issue_2292_omitted_src_ip_selects_egress_interface_or_loopback() {
 
     // Alphabetically first interface — must NOT be arbitrarily picked for unrelated routes!
     let mut gi0 = NeutralInterface::new("GigabitEthernet0/0");
-    gi0.ipv4_addresses.push(pfx4("10.0.0.1/24"));
+    gi0.l3_mut().ipv4_addresses.push(pfx4("10.0.0.1/24"));
     r1.interfaces.insert("GigabitEthernet0/0".to_string(), gi0);
 
     // Egress interface for 198.51.100.0/24
     let mut gi1 = NeutralInterface::new("GigabitEthernet0/1");
-    gi1.ipv4_addresses.push(pfx4("10.0.1.1/24"));
+    gi1.l3_mut().ipv4_addresses.push(pfx4("10.0.1.1/24"));
     r1.interfaces.insert("GigabitEthernet0/1".to_string(), gi1);
 
     // Unnumbered egress interface for 203.0.113.0/24 -> should fall back to Loopback0
@@ -1093,10 +1097,10 @@ fn issue_2292_omitted_src_ip_selects_egress_interface_or_loopback() {
     r1.interfaces.insert("GigabitEthernet0/2".to_string(), gi2);
 
     let mut lo0 = NeutralInterface::new("Loopback0");
-    lo0.ipv4_addresses.push(pfx4("192.0.2.1/32"));
+    lo0.l3_mut().ipv4_addresses.push(pfx4("192.0.2.1/32"));
     r1.interfaces.insert("Loopback0".to_string(), lo0);
 
-    r1.static_routes.push(StaticRoute {
+    r1.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IpPrefix::V4(pfx4("198.51.100.0/24")),
         next_hop: StaticRouteNextHop::Interface {
@@ -1110,7 +1114,7 @@ fn issue_2292_omitted_src_ip_selects_egress_interface_or_loopback() {
         color2: None,
         no_resolve: false,
     });
-    r1.static_routes.push(StaticRoute {
+    r1.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IpPrefix::V4(pfx4("203.0.113.0/24")),
         next_hop: StaticRouteNextHop::Interface {
@@ -1157,15 +1161,15 @@ fn issue_2292_omitted_src_ip_selects_egress_interface_or_loopback() {
 #[test]
 fn issue_2837_junos_custom_application_and_application_set_concrete_and_symbolic_parity() {
     let mut fw = NeutralConfig::new();
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "trust".to_string(),
         SecurityZone::new("trust").with_interface("ge-0/0/0.0"),
     );
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "untrust".to_string(),
         SecurityZone::new("untrust").with_interface("ge-0/0/1.0"),
     );
-    fw.service_object_groups.insert(
+    fw.security_mut().service_object_groups.insert(
         "CUSTOM_HTTPS".to_string(),
         Arc::new(ServiceObjectGroup {
             name: "CUSTOM_HTTPS".to_string(),
@@ -1179,7 +1183,7 @@ fn issue_2837_junos_custom_application_and_application_set_concrete_and_symbolic
             nested_groups: vec![],
         }),
     );
-    fw.service_object_groups.insert(
+    fw.security_mut().service_object_groups.insert(
         "CUSTOM_DNS".to_string(),
         Arc::new(ServiceObjectGroup {
             name: "CUSTOM_DNS".to_string(),
@@ -1193,7 +1197,7 @@ fn issue_2837_junos_custom_application_and_application_set_concrete_and_symbolic
             nested_groups: vec![],
         }),
     );
-    fw.application_groups.insert(
+    fw.security_mut().application_groups.insert(
         "WEB_APPS".to_string(),
         ApplicationGroup {
             name: "WEB_APPS".to_string(),
@@ -1204,7 +1208,7 @@ fn issue_2837_junos_custom_application_and_application_set_concrete_and_symbolic
         .with_src_zone("trust")
         .with_dst_zone("untrust");
     rule.applications.insert("WEB_APPS".to_string());
-    fw.zone_policies.push(Arc::new(rule));
+    fw.security_mut().zone_policies.push(Arc::new(rule));
 
     let https_8443 = tcp_syn(v4(10, 0, 0, 10), v4(198, 51, 100, 10), 50000, 8443);
     let dns_53 = Flow {
@@ -1264,12 +1268,12 @@ fn issue_2837_junos_custom_application_and_application_set_concrete_and_symbolic
 fn issue_5371_panos_virtual_wire_zone_policy_concrete_and_symbolic() {
     let mut r_a = NeutralConfig::new();
     let mut ra_e1 = NeutralInterface::new("Eth1");
-    ra_e1.ipv4_addresses.push(pfx4("10.0.0.1/30"));
+    ra_e1.l3_mut().ipv4_addresses.push(pfx4("10.0.0.1/30"));
     r_a.interfaces.insert("Eth1".to_string(), ra_e1);
 
     let mut r_z = NeutralConfig::new();
     let mut rz_e1 = NeutralInterface::new("Eth1");
-    rz_e1.ipv4_addresses.push(pfx4("10.0.0.2/30"));
+    rz_e1.l3_mut().ipv4_addresses.push(pfx4("10.0.0.2/30"));
     r_z.interfaces.insert("Eth1".to_string(), rz_e1);
 
     let mut vfw = NeutralConfig::new();
@@ -1281,20 +1285,22 @@ fn issue_5371_panos_virtual_wire_zone_policy_concrete_and_symbolic() {
         "ethernet1/2".to_string(),
         NeutralInterface::new("ethernet1/2"),
     );
-    vfw.transparent_bridges.push(TransparentBridgeChain::new(
-        "vw-inline",
-        "ethernet1/1",
-        "ethernet1/2",
-    ));
-    vfw.security_zones.insert(
+    vfw.switching_mut()
+        .transparent_bridges
+        .push(TransparentBridgeChain::new(
+            "vw-inline",
+            "ethernet1/1",
+            "ethernet1/2",
+        ));
+    vfw.security_mut().security_zones.insert(
         "VW_TRUST".to_string(),
         SecurityZone::new("VW_TRUST").with_interface("ethernet1/1"),
     );
-    vfw.security_zones.insert(
+    vfw.security_mut().security_zones.insert(
         "VW_UNTRUST".to_string(),
         SecurityZone::new("VW_UNTRUST").with_interface("ethernet1/2"),
     );
-    vfw.zone_policies.push(Arc::new(
+    vfw.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("allow-vw-https", AclAction::Permit)
             .with_src_zone("VW_TRUST")
             .with_dst_zone("VW_UNTRUST")
@@ -1397,8 +1403,8 @@ fn issue_5371_panos_virtual_wire_zone_policy_concrete_and_symbolic() {
 fn issue_8943_fortios_secondary_ip_subnet_traceroute_no_false_neighbor_unreachable() {
     let mut fgt = NeutralConfig::new();
     let mut port1 = NeutralInterface::new("port1");
-    port1.ipv4_addresses.push(pfx4("10.1.0.1/24"));
-    port1.ipv4_addresses.push(pfx4("10.2.0.1/24"));
+    port1.l3_mut().ipv4_addresses.push(pfx4("10.1.0.1/24"));
+    port1.l3_mut().ipv4_addresses.push(pfx4("10.2.0.1/24"));
     fgt.interfaces.insert("port1".to_string(), port1);
 
     // Unset mgmt interface (0.0.0.0/0 ignored by codec) has no ipv4_addresses.

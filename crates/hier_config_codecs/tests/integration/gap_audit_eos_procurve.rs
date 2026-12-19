@@ -1,4 +1,4 @@
-//! Bidirectional gap-audit tests for Arista EOS and HP ProCurve codecs.
+//! Bidirectional gap-audit tests for Arista EOS and HP `ProCurve` codecs.
 //!
 //! Verifies every P1/P2 forwarding gap added in `arista_eos.rs` and
 //! `hp_procurve.rs` against all three reversibility invariants:
@@ -21,10 +21,12 @@ fn assert_all_reversibility_invariants(platform: Platform, raw_cfg: &str) {
     let lowered = lower_tree(&tree).expect("lower vendor config");
 
     // 1. Model-only reversibility: lower(emit(model)) == model.
-    let emitted = codec.emit(&lowered.model).expect("emit model");
+    let emitted = codec
+        .emit(&lowered.neutral, lowered.vendor_ext.as_deref())
+        .expect("emit model");
     let re_lowered_model = lower_tree_model_only_ref(&emitted).expect("re-lower emitted model");
     assert_eq!(
-        re_lowered_model, lowered.model,
+        re_lowered_model.neutral, lowered.neutral,
         "{platform:?}: lower(emit(model)) != model"
     );
 
@@ -33,7 +35,7 @@ fn assert_all_reversibility_invariants(platform: Platform, raw_cfg: &str) {
         render_tree(&lowered, platform, RenderMode::Strict).expect("render strict same-vendor");
     let round_tripped = lower_tree(&rendered.tree).expect("re-lower strict render");
     assert_eq!(
-        round_tripped.model, lowered.model,
+        round_tripped.neutral, lowered.neutral,
         "{platform:?}: strict round-trip mutated model"
     );
     assert_eq!(
@@ -43,7 +45,12 @@ fn assert_all_reversibility_invariants(platform: Platform, raw_cfg: &str) {
     );
 
     // 3. Idempotent second emit: emit(lower(emit(model))) == emit(model).
-    let second_emit = codec.emit(&re_lowered_model).expect("second emit");
+    let second_emit = codec
+        .emit(
+            &re_lowered_model.neutral,
+            re_lowered_model.vendor_ext.as_deref(),
+        )
+        .expect("second emit");
     assert_eq!(
         tree_lines(&second_emit),
         tree_lines(&emitted),
@@ -51,6 +58,7 @@ fn assert_all_reversibility_invariants(platform: Platform, raw_cfg: &str) {
     );
 }
 
+#[allow(clippy::cognitive_complexity)]
 #[test]
 fn arista_eos_prefix_lists_with_and_without_seq_and_ipv6() {
     let cfg = "\
@@ -74,7 +82,7 @@ ipv6 prefix-list V6_PL deny ::/0 le 128
         tree_lines(&lowered.residual.tree)
     );
 
-    let mixed = &lowered.model.prefix_lists["MIXED_PL"];
+    let mixed = &lowered.neutral.policy.prefix_lists["MIXED_PL"];
     assert_eq!(mixed.entries.len(), 3);
     assert_eq!(mixed.entries[0].sequence, Some(10));
     assert_eq!(mixed.entries[0].min_prefix_len, Some(24));
@@ -84,14 +92,14 @@ ipv6 prefix-list V6_PL deny ::/0 le 128
     assert_eq!(mixed.entries[2].sequence, Some(30));
     assert_eq!(mixed.entries[2].action, AclAction::Deny);
 
-    let block = &lowered.model.prefix_lists["BLOCK_PL"];
+    let block = &lowered.neutral.policy.prefix_lists["BLOCK_PL"];
     assert_eq!(block.entries.len(), 3);
     assert_eq!(block.entries[0].min_prefix_len, Some(24));
     assert_eq!(block.entries[0].max_prefix_len, Some(24));
     assert_eq!(block.entries[1].sequence, Some(20));
     assert_eq!(block.entries[2].sequence, None);
 
-    let v6 = &lowered.model.prefix_lists["V6_PL"];
+    let v6 = &lowered.neutral.policy.prefix_lists["V6_PL"];
     assert_eq!(v6.entries.len(), 2);
     assert!(matches!(v6.entries[0].prefix, IpPrefix::V6(_)));
     assert_eq!(v6.entries[0].min_prefix_len, Some(48));
@@ -129,9 +137,9 @@ router bgp 65001
         "unexpected residual: {:?}",
         tree_lines(&lowered.residual.tree)
     );
-    assert!(lowered.model.vrfs.contains_key("MGMT"));
-    assert!(lowered.model.vrfs.contains_key("TENANT"));
-    assert!(lowered.model.vrfs.contains_key("BGP_ONLY"));
+    assert!(lowered.neutral.vrfs.contains_key("MGMT"));
+    assert!(lowered.neutral.vrfs.contains_key("TENANT"));
+    assert!(lowered.neutral.vrfs.contains_key("BGP_ONLY"));
 
     assert_all_reversibility_invariants(Platform::AristaEos, cfg);
 }
@@ -159,7 +167,7 @@ router bgp 65001
     let tree = Tree::from_str(Platform::AristaEos, cfg).expect("parse eos bgp");
     let lowered = lower_tree(&tree).expect("lower eos bgp");
 
-    let bgp = &lowered.model.bgp_processes[0];
+    let bgp = &lowered.neutral.routing.bgp_processes[0];
     let pg = &bgp.peer_groups["SPINE"];
     assert_eq!(pg.update_source.as_deref(), Some("Loopback0"));
     assert!(pg.send_community);
@@ -213,10 +221,10 @@ interface Ethernet1
     let lowered = lower_tree(&tree).expect("lower eos defaults");
 
     assert!(
-        !lowered.model.interfaces.contains_key("defaults"),
+        !lowered.neutral.interfaces.contains_key("defaults"),
         "interface defaults must not create a bogus NeutralInterface"
     );
-    assert!(lowered.model.interfaces.contains_key("Ethernet1"));
+    assert!(lowered.neutral.interfaces.contains_key("Ethernet1"));
     let residual_lines = tree_lines(&lowered.residual.tree);
     assert!(
         residual_lines
@@ -249,19 +257,19 @@ spanning-tree 4 admin-edge-port bpdu-protection
         "unexpected residual: {:?}",
         tree_lines(&lowered.residual.tree)
     );
-    let stp = lowered.model.stp.as_ref().expect("stp config");
+    let stp = lowered.neutral.stp().expect("stp config");
     assert_eq!(stp.mode, StpMode::RapidPvst);
     assert_eq!(stp.bridge_priority, Some(8192));
 
-    let p1 = lowered.model.interfaces["1"].stp.expect("port 1 stp");
+    let p1 = lowered.neutral.interfaces["1"].stp().expect("port 1 stp");
     assert!(p1.portfast);
     assert!(p1.bpdu_guard);
 
-    let p3 = lowered.model.interfaces["3"].stp.expect("port 3 stp");
+    let p3 = lowered.neutral.interfaces["3"].stp().expect("port 3 stp");
     assert_eq!(p3.cost, Some(2000));
     assert_eq!(p3.port_priority, Some(4));
 
-    let p4 = lowered.model.interfaces["4"].stp.expect("port 4 stp");
+    let p4 = lowered.neutral.interfaces["4"].stp().expect("port 4 stp");
     assert!(p4.portfast);
     assert!(p4.bpdu_guard);
 
@@ -291,31 +299,35 @@ aaa port-access authenticator 1 control auto
         "unexpected residual: {:?}",
         tree_lines(&lowered.residual.tree)
     );
-    assert!(lowered.model.vlans.contains_key(&10));
-    assert!(!lowered.model.interfaces.contains_key("Vlan10"));
+    assert!(lowered.neutral.vlans().is_some_and(|m| m.contains_key(&10)));
+    assert!(!lowered.neutral.interfaces.contains_key("Vlan10"));
 
-    let role = &lowered.model.nac_user_roles["CORP_POLICY"];
+    let role = &lowered
+        .neutral
+        .services
+        .as_deref()
+        .expect("services")
+        .nac_user_roles["CORP_POLICY"];
     assert_eq!(
         role.policy.as_deref(),
         Some("10 class ipv4 ALLOW_WEB action permit; 20 class ipv6 DENY_V6 action deny")
     );
 
     assert!(
-        lowered.model.interfaces["1"]
-            .nac_policy
-            .as_ref()
+        lowered.neutral.interfaces["1"]
+            .nac_policy()
             .is_some_and(|n| n.dot1x_enabled)
     );
     assert!(
-        lowered.model.interfaces["2"]
-            .nac_policy
-            .as_ref()
+        lowered.neutral.interfaces["2"]
+            .nac_policy()
             .is_some_and(|n| n.dot1x_enabled)
     );
 
     assert_all_reversibility_invariants(Platform::HpProcurve, cfg);
 }
 
+#[allow(clippy::cognitive_complexity)]
 #[test]
 fn hp_procurve_ipv4_and_ipv6_acl_edge_lines() {
     let cfg = "\
@@ -347,13 +359,13 @@ vlan 10
         tree_lines(&lowered.residual.tree)
     );
 
-    let std_acl = &lowered.model.ipv4_acls["MGMT_HOSTS"];
+    let std_acl = &lowered.neutral.ipv4_acls().unwrap()["MGMT_HOSTS"];
     assert_eq!(std_acl.lines.len(), 3);
     assert!(std_acl.lines[0].src_prefix.is_some());
     assert!(std_acl.lines[2].src_prefix.is_none());
     assert!(std_acl.lines[2].log);
 
-    let ext_acl = &lowered.model.ipv4_acls["WEB_FILTER"];
+    let ext_acl = &lowered.neutral.ipv4_acls().unwrap()["WEB_FILTER"];
     assert_eq!(ext_acl.lines.len(), 3);
     assert_eq!(ext_acl.lines[0].protocol, IpProtocol::Tcp);
     assert_eq!(ext_acl.lines[0].src_ports[0].start(), 1024);
@@ -362,7 +374,7 @@ vlan 10
     assert_eq!(ext_acl.lines[1].dst_ports[0].start(), 53);
     assert!(ext_acl.lines[2].log);
 
-    let v6_acl = &lowered.model.ipv6_acls["V6_EDGE"];
+    let v6_acl = &lowered.neutral.ipv6_acls().unwrap()["V6_EDGE"];
     assert_eq!(v6_acl.lines.len(), 3);
     assert_eq!(v6_acl.lines[0].protocol, IpProtocol::Tcp);
     assert_eq!(v6_acl.lines[0].dst_ports[0].start(), 443);
@@ -370,9 +382,7 @@ vlan 10
     assert!(v6_acl.lines[2].log);
 
     assert_eq!(
-        lowered.model.interfaces["Vlan10"]
-            .ingress_ipv6_acl
-            .as_deref(),
+        lowered.neutral.interfaces["Vlan10"].ingress_ipv6_acl(),
         Some("V6_EDGE")
     );
 

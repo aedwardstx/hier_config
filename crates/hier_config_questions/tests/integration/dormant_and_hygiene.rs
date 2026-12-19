@@ -40,12 +40,7 @@ fn lower_ios(cfg: &str, opts: LoweringOptions, retain_residual: bool) -> Neutral
     if retain_residual {
         lower_tree_with_codec_opts(&tree, codec, opts).expect("lower ios")
     } else {
-        let model = lower_tree_model_only_ref_with_codec_opts(&tree, codec, opts)
-            .expect("lower ios model-only");
-        NeutralDeviceConfig {
-            model,
-            residual: ResidualConfig::empty_for_platform(Platform::CiscoIos),
-        }
+        lower_tree_model_only_ref_with_codec_opts(&tree, codec, opts).expect("lower ios model-only")
     }
 }
 
@@ -81,7 +76,7 @@ ip access-list extended ORPHAN_ACL
 
     let tree = Tree::from_str(Platform::CiscoIos, &cfg).expect("parse ios");
     let codec = codec_for_platform(Platform::CiscoIos).expect("ios codec");
-    let model =
+    let mut dev =
         lower_tree_model_only_ref_with_codec_opts(&tree, codec, LoweringOptions::active_only())
             .expect("lower ios active_only");
 
@@ -112,7 +107,8 @@ ip access-list extended ORPHAN_ACL
         ResidualConfig::from_unconsumed_with_dormant(&tree, &consumed, &dormant_source_roots)
             .expect("project residual");
 
-    NeutralDeviceConfig { model, residual }
+    dev.residual = residual;
+    dev
 }
 
 #[test]
@@ -123,9 +119,10 @@ fn dormant_acl_keeps_verdict_proven_and_zero_parse_warnings_until_opted_in() {
         "expected dormant_roots to tag unapplied ORPHAN_ACL"
     );
     assert!(
-        dev.model
+        dev.neutral
             .dormant_structures
-            .contains(&StructureId::new(StructureKind::Ipv4Acl, "ORPHAN_ACL")),
+            .as_deref()
+            .is_some_and(|s| s.contains(&StructureId::new(StructureKind::Ipv4Acl, "ORPHAN_ACL"))),
         "expected ORPHAN_ACL in dormant_structures"
     );
 
@@ -286,7 +283,11 @@ fn unused_and_defined_structures_match_full_vs_active_only_with_and_without_resi
         "retain_residual=false must hold an empty residual tree"
     );
     assert!(
-        !active_no_res.model.dormant_structures.is_empty(),
+        active_no_res
+            .neutral
+            .dormant_structures
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()),
         "ActiveOnly must populate dormant_structures even when retain_residual=false"
     );
 
@@ -386,23 +387,17 @@ fn all_eleven_new_structure_kinds_roundtrip_through_defined_and_unused_questions
     let mut active_model = NeutralConfig::new();
     for (kind, label) in new_kinds {
         let id = StructureId::new(kind, format!("ORPHAN_{label}"));
-        full_model.defined_structures.insert(id.clone());
-        active_model.dormant_structures.insert(id);
+        full_model.defined_structures_mut().insert(id.clone());
+        active_model.dormant_structures_mut().insert(id);
     }
 
     let snap_full = NetworkSnapshot::new().with_device(
         "fw-1".to_string(),
-        NeutralDeviceConfig {
-            model: full_model,
-            residual: ResidualConfig::empty(),
-        },
+        NeutralDeviceConfig::from_model(full_model),
     );
     let snap_active = NetworkSnapshot::new().with_device(
         "fw-1".to_string(),
-        NeutralDeviceConfig {
-            model: active_model,
-            residual: ResidualConfig::empty(),
-        },
+        NeutralDeviceConfig::from_model(active_model),
     );
 
     let def_full = DefinedStructuresQuestion::new().execute(&snap_full);
@@ -414,4 +409,61 @@ fn all_eleven_new_structure_kinds_roundtrip_through_defined_and_unused_questions
     let unused_active = UnusedStructuresQuestion::new().execute(&snap_active);
     assert_eq!(unused_active, unused_full);
     assert_eq!(unused_active.rows().len(), new_kinds.len());
+}
+
+#[test]
+fn programmatic_neutral_config_structure_hygiene_via_derived_structure_graph() {
+    use hier_config_ir::{InterfaceConfig, IpAccessList};
+    use hier_config_questions::UndefinedReferencesQuestion;
+
+    // 1. Purely programmatic NeutralConfig (no parser call): interface references "EDGE_IN".
+    let mut model = NeutralConfig::new();
+    model.system.hostname = Some("prog-r1".to_string());
+    let mut gi0 = InterfaceConfig::new("GigabitEthernet0/0");
+    gi0.security_mut().ingress_ipv4_acl = Some("EDGE_IN".to_string());
+    model.interfaces.insert(gi0.name.clone(), gi0);
+
+    let snap_undef = NetworkSnapshot::new()
+        .with_device("prog-r1", NeutralDeviceConfig::from_model(model.clone()));
+    let undef = UndefinedReferencesQuestion::new().execute(&snap_undef);
+    assert_eq!(undef.len(), 1);
+    assert_eq!(
+        undef.rows()[0]
+            .get("structure_name")
+            .and_then(|v| v.as_str()),
+        Some("EDGE_IN")
+    );
+
+    // 2. Define "EDGE_IN" plus an unreferenced "ORPHAN_ACL": UndefinedReferences clears and
+    //    UnusedStructuresQuestion reports "ORPHAN_ACL".
+    model.security_mut().ipv4_acls.insert(
+        "EDGE_IN".to_string(),
+        IpAccessList {
+            name: "EDGE_IN".to_string(),
+            lines: Vec::new(),
+        },
+    );
+    model.security_mut().ipv4_acls.insert(
+        "ORPHAN_ACL".to_string(),
+        IpAccessList {
+            name: "ORPHAN_ACL".to_string(),
+            lines: Vec::new(),
+        },
+    );
+    let snap_hygiene =
+        NetworkSnapshot::new().with_device("prog-r1", NeutralDeviceConfig::from_model(model));
+    assert_eq!(
+        UndefinedReferencesQuestion::new()
+            .execute(&snap_hygiene)
+            .len(),
+        0
+    );
+    let unused = UnusedStructuresQuestion::new().execute(&snap_hygiene);
+    assert_eq!(unused.len(), 1);
+    assert_eq!(
+        unused.rows()[0]
+            .get("structure_name")
+            .and_then(|v| v.as_str()),
+        Some("ORPHAN_ACL")
+    );
 }

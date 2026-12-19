@@ -13,14 +13,14 @@ fn assert_stp_roundtrip(platform: Platform, raw: &str, expected_mode: StpMode) {
         "expected zero residual lines for {platform:?}, got: {:?}",
         ir1.residual.tree.lines(ir1.residual.tree.root, false)
     );
-    let stp = ir1.model.stp.as_ref().expect("model.stp populated");
+    let stp = ir1.neutral.stp().expect("model.stp populated");
     assert_eq!(stp.mode, expected_mode);
 
     let rendered = render_tree(&ir1, platform, RenderMode::Strict).expect("render strict");
     let ir2 = lower_tree(&rendered.tree).expect("re-lower rendered");
     assert_eq!(
-        ir1.model,
-        ir2.model,
+        ir1.neutral,
+        ir2.neutral,
         "lossless STP round-trip mismatch on {platform:?}:\n{:?}",
         rendered.tree.lines(rendered.tree.root, false)
     );
@@ -52,25 +52,23 @@ interface GigabitEthernet0/2
 
     let tree = Tree::from_str(Platform::CiscoIos, cfg).expect("parse");
     let ir = lower_tree(&tree).expect("lower");
-    let stp = ir.model.stp.as_ref().expect("stp");
+    let stp = ir.neutral.stp().expect("stp");
     assert_eq!(stp.bridge_priority, Some(8192));
     assert_eq!(stp.vlan_priorities.get(&10), Some(&4096));
     assert_eq!(stp.vlan_priorities.get(&20), Some(&16384));
     assert_eq!(stp.vlan_priorities.get(&30), Some(&16384));
     assert_eq!(stp.vlan_priorities.get(&31), Some(&16384));
 
-    let g1_stp = ir.model.interfaces["GigabitEthernet0/1"]
-        .stp
-        .as_ref()
+    let g1_stp = ir.neutral.interfaces["GigabitEthernet0/1"]
+        .stp()
         .expect("g1 stp");
     assert_eq!(g1_stp.cost, Some(19));
     assert_eq!(g1_stp.port_priority, Some(64));
     assert!(g1_stp.root_guard);
     assert!(!g1_stp.portfast);
 
-    let g2_stp = ir.model.interfaces["GigabitEthernet0/2"]
-        .stp
-        .as_ref()
+    let g2_stp = ir.neutral.interfaces["GigabitEthernet0/2"]
+        .stp()
         .expect("g2 stp");
     assert!(g2_stp.portfast);
     assert!(g2_stp.bpdu_guard);

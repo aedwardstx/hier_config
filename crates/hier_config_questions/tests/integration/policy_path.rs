@@ -33,7 +33,7 @@ fn tcp_syn(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16) -> Flow {
 
 fn iface_v4(name: &str, a: u8, b: u8, c: u8, d: u8, len: u8) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.ipv4_addresses.push(v4(a, b, c, d, len));
+    iface.l3_mut().ipv4_addresses.push(v4(a, b, c, d, len));
     iface
 }
 
@@ -67,19 +67,19 @@ fn multihop_zone_firewall_and_nat_boundary_tracks_pre_and_post_nat_tuples() {
     fw_edge
         .interfaces
         .insert("eth1".into(), iface_v4("eth1", 10, 10, 0, 1, 24));
-    fw_edge.security_zones.insert(
+    fw_edge.security_mut().security_zones.insert(
         "untrust".into(),
         SecurityZone::new("untrust").with_interface("eth0"),
     );
-    fw_edge.security_zones.insert(
+    fw_edge.security_mut().security_zones.insert(
         "dmz".into(),
         SecurityZone::new("dmz").with_interface("eth1"),
     );
-    fw_edge.static_routes.push(static_route_v4(
+    fw_edge.routing.static_routes.push(static_route_v4(
         v4(198, 51, 100, 0, 24),
         Ipv4Addr::new(10, 10, 0, 2),
     ));
-    fw_edge.nat_rules.push(NatRule {
+    fw_edge.security_mut().nat_rules.push(NatRule {
         name: "dnat-vip-https".into(),
         direction: NatDirection::Destination,
         kind: NatKind::Static,
@@ -96,7 +96,7 @@ fn multihop_zone_firewall_and_nat_boundary_tracks_pre_and_post_nat_tuples() {
         match_route_map: None,
         reversible: false,
     });
-    fw_edge.nat_rules.push(NatRule {
+    fw_edge.security_mut().nat_rules.push(NatRule {
         name: "snat-dmz-egress".into(),
         direction: NatDirection::Source,
         kind: NatKind::Static,
@@ -113,7 +113,7 @@ fn multihop_zone_firewall_and_nat_boundary_tracks_pre_and_post_nat_tuples() {
         match_route_map: None,
         reversible: false,
     });
-    fw_edge.zone_policies.push(Arc::new(
+    fw_edge.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("edge-allow-https-vip", AclAction::Permit)
             .with_src_zone("untrust")
             .with_dst_zone("dmz")
@@ -130,19 +130,19 @@ fn multihop_zone_firewall_and_nat_boundary_tracks_pre_and_post_nat_tuples() {
     fw_app
         .interfaces
         .insert("eth1".into(), iface_v4("eth1", 198, 51, 100, 1, 24));
-    fw_app.security_zones.insert(
+    fw_app.security_mut().security_zones.insert(
         "dmz".into(),
         SecurityZone::new("dmz").with_interface("eth0"),
     );
-    fw_app.security_zones.insert(
+    fw_app.security_mut().security_zones.insert(
         "app".into(),
         SecurityZone::new("app").with_interface("eth1"),
     );
-    fw_app.static_routes.push(static_route_v4(
+    fw_app.routing.static_routes.push(static_route_v4(
         v4(10, 99, 0, 0, 24),
         Ipv4Addr::new(10, 10, 0, 1),
     ));
-    fw_app.zone_policies.push(Arc::new(
+    fw_app.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("app-allow-translated-8443", AclAction::Permit)
             .with_src_zone("dmz")
             .with_dst_zone("app")
@@ -257,26 +257,26 @@ fn build_ecmp_diamond(edge_is_firewall: bool, asymmetric_return: bool) -> Networ
         .interfaces
         .insert("eth2".into(), iface_v4("eth2", 10, 2, 0, 1, 24));
     // Equal-cost routes to 198.51.100.0/24 via fw1 and fw2.
-    r_edge.static_routes.push(static_route_v4(
+    r_edge.routing.static_routes.push(static_route_v4(
         v4(198, 51, 100, 0, 24),
         Ipv4Addr::new(10, 1, 0, 2),
     ));
-    r_edge.static_routes.push(static_route_v4(
+    r_edge.routing.static_routes.push(static_route_v4(
         v4(198, 51, 100, 0, 24),
         Ipv4Addr::new(10, 2, 0, 2),
     ));
     if edge_is_firewall {
-        r_edge.security_zones.insert(
+        r_edge.security_mut().security_zones.insert(
             "lan".into(),
             SecurityZone::new("lan").with_interface("eth0"),
         );
-        r_edge.security_zones.insert(
+        r_edge.security_mut().security_zones.insert(
             "transit".into(),
             SecurityZone::new("transit")
                 .with_interface("eth1")
                 .with_interface("eth2"),
         );
-        r_edge.zone_policies.push(Arc::new(
+        r_edge.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("edge-permit-https", AclAction::Permit)
                 .with_src_zone("lan")
                 .with_dst_zone("transit")
@@ -291,23 +291,23 @@ fn build_ecmp_diamond(edge_is_firewall: bool, asymmetric_return: bool) -> Networ
             .insert("eth0".into(), iface_v4("eth0", 10, left_net, 0, 2, 24));
         fw.interfaces
             .insert("eth1".into(), iface_v4("eth1", 10, right_net, 0, 1, 24));
-        fw.security_zones.insert(
+        fw.security_mut().security_zones.insert(
             "trust".into(),
             SecurityZone::new("trust").with_interface("eth0"),
         );
-        fw.security_zones.insert(
+        fw.security_mut().security_zones.insert(
             "untrust".into(),
             SecurityZone::new("untrust").with_interface("eth1"),
         );
-        fw.static_routes.push(static_route_v4(
+        fw.routing.static_routes.push(static_route_v4(
             v4(198, 51, 100, 0, 24),
             Ipv4Addr::new(10, right_net, 0, 2),
         ));
-        fw.static_routes.push(static_route_v4(
+        fw.routing.static_routes.push(static_route_v4(
             v4(192, 0, 2, 0, 24),
             Ipv4Addr::new(10, left_net, 0, 1),
         ));
-        fw.zone_policies.push(Arc::new(
+        fw.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new(rule_name, AclAction::Permit)
                 .with_src_zone("trust")
                 .with_dst_zone("untrust")
@@ -333,19 +333,19 @@ fn build_ecmp_diamond(edge_is_firewall: bool, asymmetric_return: bool) -> Networ
 
     if asymmetric_return {
         // Return traffic ONLY goes via fw2 -> forward path through fw1 is asymmetric!
-        r_core.static_routes.push(static_route_v4(
+        r_core.routing.static_routes.push(static_route_v4(
             v4(192, 0, 2, 0, 24),
             Ipv4Addr::new(10, 12, 0, 1),
         ));
     } else {
         // Symmetric: forward goes only via fw1, return goes only via fw1 (no cross-asymmetry).
-        r_edge.static_routes.retain(|r| {
+        r_edge.routing.static_routes.retain(|r| {
             r.next_hop
                 != StaticRouteNextHop::Ip {
                     address: IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2)),
                 }
         });
-        r_core.static_routes.push(static_route_v4(
+        r_core.routing.static_routes.push(static_route_v4(
             v4(192, 0, 2, 0, 24),
             Ipv4Addr::new(10, 11, 0, 1),
         ));
@@ -455,15 +455,15 @@ fn denied_and_blackholed_paths_render_answer_table_and_epistemic_verdict() {
         .insert("eth0".into(), iface_v4("eth0", 192, 0, 2, 1, 24));
     fw.interfaces
         .insert("eth1".into(), iface_v4("eth1", 198, 51, 100, 1, 24));
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "trust".into(),
         SecurityZone::new("trust").with_interface("eth0"),
     );
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "untrust".into(),
         SecurityZone::new("untrust").with_interface("eth1"),
     );
-    fw.zone_policies.push(Arc::new(
+    fw.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("deny-ssh", AclAction::Deny)
             .with_src_zone("trust")
             .with_dst_zone("untrust")

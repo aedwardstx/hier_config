@@ -140,7 +140,7 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
                 if let (Some(&start_ip), Some(&end_ip)) =
                     (v4_members.iter().min(), v4_members.iter().max())
                 {
-                    model.nat_pools.insert(
+                    model.security_mut().nat_pools.insert(
                         name.clone(),
                         NatPool {
                             name: name.clone(),
@@ -150,7 +150,7 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
                         },
                     );
                     model
-                        .defined_structures
+                        .defined_structures_mut()
                         .insert(StructureId::new(StructureKind::NatPool, &name));
                 }
                 snatpools.insert(name, members);
@@ -166,7 +166,7 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
             let mut parts = header.split_whitespace();
             if let (Some(kind), Some(raw_name)) = (parts.next(), parts.next()) {
                 let mon_name = strip_f5_partition(raw_name).to_string();
-                model.defined_structures.insert(StructureId::new(
+                model.defined_structures_mut().insert(StructureId::new(
                     StructureKind::ServiceObjectGroup,
                     format!("f5-monitor:{mon_name}"),
                 ));
@@ -184,7 +184,7 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
             if let (Some(_kind), Some(raw_name)) = (parts.next(), parts.next()) {
                 let prof_name = strip_f5_partition(raw_name);
                 if !prof_name.is_empty() {
-                    model.defined_structures.insert(StructureId::new(
+                    model.defined_structures_mut().insert(StructureId::new(
                         StructureKind::ServiceObjectGroup,
                         format!("f5-profile:{prof_name}"),
                     ));
@@ -202,7 +202,7 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
             if let (Some(_kind), Some(raw_name)) = (parts.next(), parts.next()) {
                 let pers_name = strip_f5_partition(raw_name);
                 if !pers_name.is_empty() {
-                    model.defined_structures.insert(StructureId::new(
+                    model.defined_structures_mut().insert(StructureId::new(
                         StructureKind::ServiceObjectGroup,
                         format!("f5-persistence:{pers_name}"),
                     ));
@@ -241,18 +241,18 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
                     format!("f5-monitor:{mon}"),
                 );
                 if is_f5_builtin_monitor(mon) {
-                    model.defined_structures.insert(mon_id.clone());
+                    model.defined_structures_mut().insert(mon_id.clone());
                 }
-                model.structure_references.push(StructureRef {
+                model.structure_references_mut().push(StructureRef {
                     target: mon_id,
                     context: format!("lb_pool {name} monitor"),
                     line_text: None,
                 });
             }
             model
-                .defined_structures
+                .defined_structures_mut()
                 .insert(StructureId::new(StructureKind::LbPool, &name));
-            model.lb_pools.insert(name, pool);
+            model.services_mut().lb_pools.insert(name, pool);
             idx = next_idx;
         } else {
             idx += 1;
@@ -266,19 +266,21 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
             let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
             let (block, next_idx) = collect_brace_block(&lines, idx);
             record_f5_virtual_profile_and_persist_refs(&name, &block, model);
+            let empty_pools = BTreeMap::new();
+            let pools_ref = model.lb_pools().unwrap_or(&empty_pools);
             if let Some((vs, nat_rules)) =
-                parse_f5_virtual_block(&name, &block, &snatpools, &irule_pools, &model.lb_pools)
+                parse_f5_virtual_block(&name, &block, &snatpools, &irule_pools, pools_ref)
             {
-                model.nat_rules.extend(nat_rules);
+                model.security_mut().nat_rules.extend(nat_rules);
                 model
-                    .defined_structures
+                    .defined_structures_mut()
                     .insert(StructureId::new(StructureKind::VirtualServer, &name));
-                model.structure_references.push(StructureRef {
+                model.structure_references_mut().push(StructureRef {
                     target: StructureId::new(StructureKind::LbPool, &vs.pool_name),
                     context: format!("virtual_server {name} pool"),
                     line_text: None,
                 });
-                model.virtual_servers.insert(name, vs);
+                model.services_mut().virtual_servers.insert(name, vs);
             }
             idx = next_idx;
         } else {
@@ -324,9 +326,9 @@ fn record_f5_virtual_profile_and_persist_refs(
                         is_f5_builtin_persistence(name)
                     };
                     if is_builtin {
-                        model.defined_structures.insert(target.clone());
+                        model.defined_structures_mut().insert(target.clone());
                     }
-                    model.structure_references.push(StructureRef {
+                    model.structure_references_mut().push(StructureRef {
                         target,
                         context: format!("virtual_server {vs_name} {kind}"),
                         line_text: None,
@@ -373,7 +375,7 @@ fn parse_f5_standalone_snat(name: &str, block: &[&str], model: &mut NeutralConfi
     }
     if let Some(tr_ip) = translation {
         let match_prefix = origins.first().copied().map(IpPrefix::V4);
-        model.nat_rules.push(NatRule {
+        model.security_mut().nat_rules.push(NatRule {
             name: format!("f5-snat-{name}"),
             direction: NatDirection::Source,
             kind: NatKind::Static,
@@ -398,7 +400,7 @@ fn parse_f5_standalone_snat(name: &str, block: &[&str], model: &mut NeutralConfi
 pub fn emit_f5_bigip_lb(model: &NeutralConfig) -> String {
     let mut out = String::new();
 
-    for pool in model.lb_pools.values() {
+    for pool in model.lb_pools().into_iter().flat_map(BTreeMap::values) {
         let _ = writeln!(out, "ltm pool {} {{", pool.name);
         let _ = writeln!(
             out,
@@ -430,7 +432,11 @@ pub fn emit_f5_bigip_lb(model: &NeutralConfig) -> String {
         let _ = writeln!(out, "}}");
     }
 
-    for vs in model.virtual_servers.values() {
+    for vs in model
+        .virtual_servers()
+        .into_iter()
+        .flat_map(BTreeMap::values)
+    {
         let _ = writeln!(out, "ltm virtual {} {{", vs.name);
         if vs.vrf != DEFAULT_VRF {
             let _ = writeln!(out, "    route-domain {}", vs.vrf);
@@ -488,7 +494,10 @@ pub fn parse_a10_slb(text: &str, model: &mut NeutralConfig) {
         } else if let Some(rest) = trimmed.strip_prefix("ip nat pool ")
             && let Some(nat_pool) = parse_a10_nat_pool(rest)
         {
-            model.nat_pools.insert(nat_pool.name.clone(), nat_pool);
+            model
+                .security_mut()
+                .nat_pools
+                .insert(nat_pool.name.clone(), nat_pool);
         } else if let Some(rest) = trimmed.strip_prefix("ip as-path access-list ") {
             parse_a10_as_path_acl(rest, model);
         } else if let Some(rest) = trimmed.strip_prefix("ip route ") {
@@ -505,14 +514,14 @@ pub fn parse_a10_slb(text: &str, model: &mut NeutralConfig) {
         if let Some(host) = trimmed.strip_prefix("hostname ") {
             let host = host.trim();
             if !host.is_empty() {
-                model.hostname = Some(host.to_string());
+                model.system.hostname = Some(host.to_string());
             }
         } else if let Some(rest) = trimmed.strip_prefix("slb service-group ") {
             let mut parts = rest.split_whitespace();
             if let Some(name) = parts.next() {
                 let (children, next_idx) = collect_indented_block(&lines, idx + 1, base_indent);
                 let pool = parse_a10_service_group(name, &children, &servers);
-                model.lb_pools.insert(name.to_string(), pool);
+                model.services_mut().lb_pools.insert(name.to_string(), pool);
                 idx = next_idx;
                 continue;
             }
@@ -522,12 +531,17 @@ pub fn parse_a10_slb(text: &str, model: &mut NeutralConfig) {
                 && let Ok(vip) = ip_str.parse::<IpAddr>()
             {
                 let (children, next_idx) = collect_indented_block(&lines, idx + 1, base_indent);
+                let empty_nat_pools = BTreeMap::new();
+                let nat_pools_ref = model.nat_pools().unwrap_or(&empty_nat_pools);
                 let (vservers, snat_rules) =
-                    parse_a10_virtual_server(name, vip, &children, &model.nat_pools);
+                    parse_a10_virtual_server(name, vip, &children, nat_pools_ref);
                 for vs in vservers {
-                    model.virtual_servers.insert(vs.name.clone(), vs);
+                    model
+                        .services_mut()
+                        .virtual_servers
+                        .insert(vs.name.clone(), vs);
                 }
-                model.nat_rules.extend(snat_rules);
+                model.security_mut().nat_rules.extend(snat_rules);
                 idx = next_idx;
                 continue;
             }
@@ -562,7 +576,7 @@ pub fn parse_a10_slb(text: &str, model: &mut NeutralConfig) {
     }
 
     if bgp_redistribute_floating && !floating_ips.is_empty() {
-        for proc in &mut model.bgp_processes {
+        for proc in &mut model.routing.bgp_processes {
             for &ip in &floating_ips {
                 if let Ok(pfx) = Ipv4Prefix::new(ip, 32) {
                     let ip_pfx = IpPrefix::V4(pfx);
@@ -596,20 +610,23 @@ fn parse_a10_static_route(rest: &str, model: &mut NeutralConfig) {
         return;
     };
     let ad = toks.get(nh_idx + 1).and_then(|t| t.parse::<u8>().ok());
-    model.static_routes.push(hier_config_ir::StaticRoute {
-        vrf: DEFAULT_VRF.to_string(),
-        prefix: IpPrefix::V4(pfx),
-        next_hop: hier_config_ir::StaticRouteNextHop::Ip {
-            address: IpAddr::V4(nh_ip),
-        },
-        admin_distance: ad,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    model
+        .routing
+        .static_routes
+        .push(hier_config_ir::StaticRoute {
+            vrf: DEFAULT_VRF.to_string(),
+            prefix: IpPrefix::V4(pfx),
+            next_hop: hier_config_ir::StaticRouteNextHop::Ip {
+                address: IpAddr::V4(nh_ip),
+            },
+            admin_distance: ad,
+            tag: None,
+            track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
+            no_resolve: false,
+        });
 }
 
 fn parse_a10_ipv4_address(rest: &str) -> Option<Ipv4Prefix> {
@@ -646,9 +663,9 @@ fn parse_a10_interface(name: &str, children: &[&str], model: &mut NeutralConfig)
         let line = child.trim();
         if let Some(rest) = line.strip_prefix("ip address ") {
             if let Some(pfx) = parse_a10_ipv4_address(rest)
-                && !iface.ipv4_addresses.contains(&pfx)
+                && !iface.ipv4_addresses().contains(&pfx)
             {
-                iface.ipv4_addresses.push(pfx);
+                iface.l3_mut().ipv4_addresses.push(pfx);
             }
         } else if let Some(mtu_s) = line.strip_prefix("mtu ") {
             if let Ok(mtu) = mtu_s.trim().parse::<u32>() {
@@ -683,8 +700,8 @@ fn parse_a10_vrrp_vrid(
                 .interfaces
                 .entry(iface_name.clone())
                 .or_insert_with(|| NeutralInterface::new(iface_name.clone()));
-            if !iface.ipv4_addresses.contains(&pfx) {
-                iface.ipv4_addresses.push(pfx);
+            if !iface.ipv4_addresses().contains(&pfx) {
+                iface.l3_mut().ipv4_addresses.push(pfx);
             }
         }
     }
@@ -704,9 +721,10 @@ fn parse_a10_as_path_acl(rest: &str, model: &mut NeutralConfig) {
     };
     let regex = toks[2..].join(" ");
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::AsPathAccessList, &name));
     let acl = model
+        .policy_mut()
         .as_path_lists
         .entry(name.clone())
         .or_insert_with(|| AsPathAccessList {
@@ -790,7 +808,7 @@ fn parse_a10_bgp(asn: u32, children: &[&str], model: &mut NeutralConfig) -> bool
                     }
                     Some(["filter-list", fl, "in"]) => {
                         nbr.filter_list_in = Some((*fl).to_string());
-                        model.structure_references.push(StructureRef {
+                        model.structure_references_mut().push(StructureRef {
                             target: StructureId::new(StructureKind::AsPathAccessList, *fl),
                             context: format!("bgp neighbor {peer_ip} filter-list in"),
                             line_text: None,
@@ -798,7 +816,7 @@ fn parse_a10_bgp(asn: u32, children: &[&str], model: &mut NeutralConfig) -> bool
                     }
                     Some(["filter-list", fl, "out"]) => {
                         nbr.filter_list_out = Some((*fl).to_string());
-                        model.structure_references.push(StructureRef {
+                        model.structure_references_mut().push(StructureRef {
                             target: StructureId::new(StructureKind::AsPathAccessList, *fl),
                             context: format!("bgp neighbor {peer_ip} filter-list out"),
                             line_text: None,
@@ -824,7 +842,7 @@ fn parse_a10_bgp(asn: u32, children: &[&str], model: &mut NeutralConfig) -> bool
             proc.redistribute_static = true;
         }
     }
-    model.bgp_processes.push(proc);
+    model.routing.bgp_processes.push(proc);
     redistribute_floating
 }
 
@@ -833,7 +851,7 @@ fn parse_a10_bgp(asn: u32, children: &[&str], model: &mut NeutralConfig) -> bool
 pub fn emit_a10_slb(model: &NeutralConfig) -> String {
     let mut out = String::new();
 
-    for pool in model.lb_pools.values() {
+    for pool in model.lb_pools().into_iter().flat_map(BTreeMap::values) {
         let _ = writeln!(out, "slb service-group {} tcp", pool.name);
         let _ = writeln!(out, "    method {}", a10_algorithm_name(pool.algorithm));
         if let Some(monitor) = &pool.health_monitor {
@@ -853,7 +871,11 @@ pub fn emit_a10_slb(model: &NeutralConfig) -> String {
         }
     }
 
-    for vs in model.virtual_servers.values() {
+    for vs in model
+        .virtual_servers()
+        .into_iter()
+        .flat_map(BTreeMap::values)
+    {
         let _ = writeln!(out, "slb virtual-server {} {}", vs.name, vs.vip);
         if vs.vrf != DEFAULT_VRF {
             let _ = writeln!(out, "    vrf {}", vs.vrf);
@@ -922,7 +944,10 @@ pub fn parse_haproxy_lb(text: &str, model: &mut NeutralConfig) {
                     vs.snat_pool_ips = vec![ip];
                 }
             }
-            model.virtual_servers.insert(vs.name.clone(), vs);
+            model
+                .services_mut()
+                .virtual_servers
+                .insert(vs.name.clone(), vs);
         }
     }
 }
@@ -934,7 +959,10 @@ fn flush_haproxy_section(
     frontends: &mut Vec<HaProxyFrontendDraft>,
 ) {
     if let Some(pool) = current_pool.take() {
-        model.lb_pools.insert(pool.name.clone(), pool);
+        model
+            .services_mut()
+            .lb_pools
+            .insert(pool.name.clone(), pool);
     }
     if let Some(fe) = current_fe.take() {
         frontends.push(fe);
@@ -946,7 +974,11 @@ fn flush_haproxy_section(
 pub fn emit_haproxy_lb(model: &NeutralConfig) -> String {
     let mut out = String::new();
 
-    for vs in model.virtual_servers.values() {
+    for vs in model
+        .virtual_servers()
+        .into_iter()
+        .flat_map(BTreeMap::values)
+    {
         let _ = writeln!(out, "frontend {}", vs.name);
         let port = vs.vip_port.unwrap_or(0);
         let _ = writeln!(out, "    bind {}", format_ip_port(vs.vip, port));
@@ -977,7 +1009,7 @@ pub fn emit_haproxy_lb(model: &NeutralConfig) -> String {
         let _ = writeln!(out, "    default_backend {}", vs.pool_name);
     }
 
-    for pool in model.lb_pools.values() {
+    for pool in model.lb_pools().into_iter().flat_map(BTreeMap::values) {
         let _ = writeln!(out, "backend {}", pool.name);
         let _ = writeln!(
             out,
@@ -2107,7 +2139,10 @@ ltm virtual /Common/web-vip {
         let mut model = NeutralConfig::new();
         parse_lb_config(LbVendor::F5Bigip, cfg, &mut model);
 
-        let pool = model.lb_pools.get("web-pool").expect("pool");
+        let pool = model
+            .lb_pools()
+            .and_then(|m| m.get("web-pool"))
+            .expect("pool");
         assert_eq!(pool.algorithm, LbAlgorithm::LeastConnections);
         assert_eq!(pool.health_monitor.as_deref(), Some("http"));
         assert_eq!(pool.members.len(), 2);
@@ -2115,7 +2150,10 @@ ltm virtual /Common/web-vip {
         assert_eq!(pool.members[0].track_id, Some(10));
         assert!(!pool.members[1].enabled);
 
-        let vs = model.virtual_servers.get("web-vip").expect("vs");
+        let vs = model
+            .virtual_servers()
+            .and_then(|m| m.get("web-vip"))
+            .expect("vs");
         assert_eq!(vs.vip, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)));
         assert_eq!(vs.vip_port, Some(443));
         assert_eq!(vs.protocol, Some(6));
@@ -2124,8 +2162,8 @@ ltm virtual /Common/web-vip {
         let emitted = emit_lb_config(LbVendor::F5Bigip, &model);
         let mut reparsed = NeutralConfig::new();
         parse_f5_bigip_lb(&emitted, &mut reparsed);
-        assert_eq!(model.lb_pools, reparsed.lb_pools);
-        assert_eq!(model.virtual_servers, reparsed.virtual_servers);
+        assert_eq!(model.lb_pools(), reparsed.lb_pools());
+        assert_eq!(model.virtual_servers(), reparsed.virtual_servers());
     }
 
     #[test]
@@ -2149,7 +2187,10 @@ slb virtual-server api-vs 203.0.113.20
         let mut model = NeutralConfig::new();
         parse_lb_config(LbVendor::A10Acos, cfg, &mut model);
 
-        let pool = model.lb_pools.get("api-sg").expect("pool");
+        let pool = model
+            .lb_pools()
+            .and_then(|m| m.get("api-sg"))
+            .expect("pool");
         assert_eq!(pool.algorithm, LbAlgorithm::WeightedRoundRobin);
         assert_eq!(pool.members.len(), 2);
         assert_eq!(
@@ -2159,7 +2200,10 @@ slb virtual-server api-vs 203.0.113.20
         assert_eq!(pool.members[0].weight, 4);
         assert!(!pool.members[1].enabled);
 
-        let vs = model.virtual_servers.get("api-vs").expect("vs");
+        let vs = model
+            .virtual_servers()
+            .and_then(|m| m.get("api-vs"))
+            .expect("vs");
         assert_eq!(
             vs.snat,
             SnatMode::Pool(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)))
@@ -2169,8 +2213,8 @@ slb virtual-server api-vs 203.0.113.20
         let emitted = emit_lb_config(LbVendor::A10Acos, &model);
         let mut reparsed = NeutralConfig::new();
         parse_a10_slb(&emitted, &mut reparsed);
-        assert_eq!(model.lb_pools, reparsed.lb_pools);
-        assert_eq!(model.virtual_servers, reparsed.virtual_servers);
+        assert_eq!(model.lb_pools(), reparsed.lb_pools());
+        assert_eq!(model.virtual_servers(), reparsed.virtual_servers());
     }
 
     #[test]
@@ -2191,14 +2235,20 @@ backend app-be
         let mut model = NeutralConfig::new();
         parse_lb_config(LbVendor::HaProxy, cfg, &mut model);
 
-        let pool = model.lb_pools.get("app-be").expect("pool");
+        let pool = model
+            .lb_pools()
+            .and_then(|m| m.get("app-be"))
+            .expect("pool");
         assert_eq!(pool.algorithm, LbAlgorithm::SourceIpHash);
         assert_eq!(pool.health_monitor.as_deref(), Some("httpchk GET /health"));
         assert_eq!(pool.members.len(), 2);
         assert_eq!(pool.members[0].weight, 3);
         assert!(!pool.members[1].enabled);
 
-        let vs = model.virtual_servers.get("app-fe").expect("vs");
+        let vs = model
+            .virtual_servers()
+            .and_then(|m| m.get("app-fe"))
+            .expect("vs");
         assert_eq!(vs.vip, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 30)));
         assert_eq!(vs.vip_port, Some(80));
         assert_eq!(vs.protocol, Some(6));
@@ -2207,8 +2257,8 @@ backend app-be
         let emitted = emit_lb_config(LbVendor::HaProxy, &model);
         let mut reparsed = NeutralConfig::new();
         parse_haproxy_lb(&emitted, &mut reparsed);
-        assert_eq!(model.lb_pools, reparsed.lb_pools);
-        assert_eq!(model.virtual_servers, reparsed.virtual_servers);
+        assert_eq!(model.lb_pools(), reparsed.lb_pools());
+        assert_eq!(model.virtual_servers(), reparsed.virtual_servers());
     }
 
     #[test]
@@ -2243,7 +2293,10 @@ ltm virtual any-vip {
 ";
         let mut f5_model = NeutralConfig::new();
         parse_f5_bigip_lb(f5_edge, &mut f5_model);
-        let v6_vs = f5_model.virtual_servers.get("v6-vip").expect("v6-vip");
+        let v6_vs = f5_model
+            .virtual_servers()
+            .and_then(|m| m.get("v6-vip"))
+            .expect("v6-vip");
         assert_eq!(v6_vs.vrf, "prod");
         assert_eq!(v6_vs.vip_port, Some(443));
         assert_eq!(v6_vs.protocol, Some(17));
@@ -2252,8 +2305,8 @@ ltm virtual any-vip {
         let f5_out = emit_f5_bigip_lb(&f5_model);
         let mut f5_re = NeutralConfig::new();
         parse_f5_bigip_lb(&f5_out, &mut f5_re);
-        assert_eq!(f5_model.virtual_servers, f5_re.virtual_servers);
-        assert_eq!(f5_model.lb_pools, f5_re.lb_pools);
+        assert_eq!(f5_model.virtual_servers(), f5_re.virtual_servers());
+        assert_eq!(f5_model.lb_pools(), f5_re.lb_pools());
     }
 
     #[test]
@@ -2275,13 +2328,21 @@ slb virtual-server multi-vs 203.0.113.40
 ";
         let mut a10_model = NeutralConfig::new();
         parse_a10_slb(a10_edge, &mut a10_model);
-        assert!(a10_model.virtual_servers.contains_key("multi-vs:80"));
-        assert!(a10_model.virtual_servers.contains_key("multi-vs:443"));
+        assert!(
+            a10_model
+                .virtual_servers()
+                .is_some_and(|m| m.contains_key("multi-vs:80"))
+        );
+        assert!(
+            a10_model
+                .virtual_servers()
+                .is_some_and(|m| m.contains_key("multi-vs:443"))
+        );
         let a10_out = emit_a10_slb(&a10_model);
         let mut a10_re = NeutralConfig::new();
         parse_a10_slb(&a10_out, &mut a10_re);
-        assert_eq!(a10_model.lb_pools, a10_re.lb_pools);
-        assert_eq!(a10_model.virtual_servers, a10_re.virtual_servers);
+        assert_eq!(a10_model.lb_pools(), a10_re.lb_pools());
+        assert_eq!(a10_model.virtual_servers(), a10_re.virtual_servers());
     }
 
     #[test]
@@ -2303,7 +2364,10 @@ backend edge-be
 ";
         let mut hap_model = NeutralConfig::new();
         parse_haproxy_lb(hap_edge, &mut hap_model);
-        let fe = hap_model.virtual_servers.get("edge-fe").expect("edge-fe");
+        let fe = hap_model
+            .virtual_servers()
+            .and_then(|m| m.get("edge-fe"))
+            .expect("edge-fe");
         assert_eq!(fe.vrf, "edge");
         assert!(!fe.enabled);
         assert_eq!(fe.protocol, Some(17));
@@ -2315,8 +2379,8 @@ backend edge-be
         let hap_out = emit_haproxy_lb(&hap_model);
         let mut hap_re = NeutralConfig::new();
         parse_haproxy_lb(&hap_out, &mut hap_re);
-        assert_eq!(hap_model.lb_pools, hap_re.lb_pools);
-        assert_eq!(hap_model.virtual_servers, hap_re.virtual_servers);
+        assert_eq!(hap_model.lb_pools(), hap_re.lb_pools());
+        assert_eq!(hap_model.virtual_servers(), hap_re.virtual_servers());
     }
 
     #[test]
@@ -2372,10 +2436,10 @@ router bgp 1
 ";
         let mut model = NeutralConfig::new();
         parse_a10_slb(cfg, &mut model);
-        assert_eq!(model.hostname.as_deref(), Some("r1"));
+        assert_eq!(model.system.hostname.as_deref(), Some("r1"));
         let eth1 = model.interfaces.get("ethernet 1").expect("ethernet 1");
         assert_eq!(
-            eth1.ipv4_addresses,
+            eth1.ipv4_addresses(),
             vec!["10.0.1.1/24".parse::<Ipv4Prefix>().expect("prefix")]
         );
         assert_eq!(eth1.mtu, Some(1500));
@@ -2386,12 +2450,12 @@ router bgp 1
             .get("vrrp-a-vrid-1")
             .expect("vrrp-a-vrid-1");
         assert_eq!(
-            vrid1.ipv4_addresses,
+            vrid1.ipv4_addresses(),
             vec!["10.0.1.10/32".parse::<Ipv4Prefix>().expect("floating")]
         );
 
-        assert_eq!(model.bgp_processes.len(), 1);
-        let bgp = &model.bgp_processes[0];
+        assert_eq!(model.routing.bgp_processes.len(), 1);
+        let bgp = &model.routing.bgp_processes[0];
         assert_eq!(bgp.local_as, 1);
         assert_eq!(bgp.router_id, Some(Ipv4Addr::new(10, 0, 1, 1)));
         assert!(

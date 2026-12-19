@@ -25,10 +25,8 @@ fn pfx(s: &str) -> IpPrefix {
 }
 
 fn make_device(name: &str) -> NeutralDeviceConfig {
-    let cfg = NeutralConfig {
-        hostname: Some(name.to_string()),
-        ..NeutralConfig::default()
-    };
+    let mut cfg = NeutralConfig::default();
+    cfg.system.hostname = Some(name.to_string());
     NeutralDeviceConfig::new(cfg, ResidualConfig::default())
 }
 
@@ -36,10 +34,10 @@ fn add_iface(dev: &mut NeutralDeviceConfig, name: &str, cidr: &str) {
     let mut iface = NeutralInterface::new(name);
     let parsed: IpPrefix = cidr.parse().expect("valid cidr");
     match parsed {
-        IpPrefix::V4(v4) => iface.ipv4_addresses.push(v4),
-        IpPrefix::V6(v6) => iface.ipv6_addresses.push(v6),
+        IpPrefix::V4(v4) => iface.l3_mut().ipv4_addresses.push(v4),
+        IpPrefix::V6(v6) => iface.l3_mut().ipv6_addresses.push(v6),
     }
-    dev.model.interfaces.insert(name.to_string(), iface);
+    dev.neutral.interfaces.insert(name.to_string(), iface);
 }
 
 const fn make_nbr(peer: IpAddr, remote_as: u32) -> BgpNeighbor {
@@ -87,7 +85,7 @@ fn bf_6147_10422_local_as_ingress_egress_no_prepend_and_readvertise() {
         n12.local_as = Some(65088);
         n12.local_as_replace_as = egress_replace_as;
         b1.neighbors.insert(ip4(10, 0, 12, 2), n12);
-        r1.model.bgp_processes.push(b1);
+        r1.neutral.routing.bgp_processes.push(b1);
 
         let mut r2 = make_device("r2");
         add_iface(&mut r2, "GigabitEthernet0/0", "10.0.12.2/30");
@@ -100,7 +98,7 @@ fn bf_6147_10422_local_as_ingress_egress_no_prepend_and_readvertise() {
         b2.neighbors.insert(ip4(10, 0, 12, 1), n21);
         b2.neighbors
             .insert(ip4(10, 0, 23, 2), make_nbr(ip4(10, 0, 23, 2), 65003));
-        r2.model.bgp_processes.push(b2);
+        r2.neutral.routing.bgp_processes.push(b2);
 
         let mut r3 = make_device("r3");
         add_iface(&mut r3, "GigabitEthernet0/0", "10.0.23.2/30");
@@ -108,7 +106,7 @@ fn bf_6147_10422_local_as_ingress_egress_no_prepend_and_readvertise() {
         b3.router_id = Some(Ipv4Addr::new(3, 3, 3, 3));
         b3.neighbors
             .insert(ip4(10, 0, 23, 1), make_nbr(ip4(10, 0, 23, 1), 65002));
-        r3.model.bgp_processes.push(b3);
+        r3.neutral.routing.bgp_processes.push(b3);
 
         let snap = NetworkSnapshot::new()
             .with_device("r1", r1)
@@ -171,14 +169,14 @@ fn bf_10535_10544_deterministic_med_and_always_compare_med() {
         b_dst
             .neighbors
             .insert(ip4(10, 0, 3, 2), make_nbr(ip4(10, 0, 3, 2), 65001));
-        dst.model.bgp_processes.push(b_dst);
+        dst.neutral.routing.bgp_processes.push(b_dst);
 
         let make_peer =
             |name: &str, cidr: &str, dst_ip: IpAddr, asn: u32, rid: Ipv4Addr, med: u32| {
                 let mut d = make_device(name);
                 add_iface(&mut d, "GigabitEthernet0/0", cidr);
                 add_iface(&mut d, "Loopback0", "198.51.100.1/24");
-                d.model.route_policies.insert(
+                d.neutral.policy_mut().route_policies.insert(
                     "SET_MED".to_string(),
                     make_policy(
                         "SET_MED",
@@ -194,7 +192,7 @@ fn bf_10535_10544_deterministic_med_and_always_compare_med() {
                 let mut n = make_nbr(dst_ip, 65000);
                 n.export_policy = Some("SET_MED".to_string());
                 b.neighbors.insert(dst_ip, n);
-                d.model.bgp_processes.push(b);
+                d.neutral.routing.bgp_processes.push(b);
                 d
             };
 
@@ -272,7 +270,7 @@ fn bf_10536_5586_multipath_tiebreak_and_seeded_determinism() {
     b_dst
         .neighbors
         .insert(ip4(10, 0, 3, 2), make_nbr(ip4(10, 0, 3, 2), 65003));
-    dst.model.bgp_processes.push(b_dst);
+    dst.neutral.routing.bgp_processes.push(b_dst);
 
     let mut snap = NetworkSnapshot::new().with_device("dst", dst);
     for (idx, (asn, rid)) in [
@@ -293,7 +291,7 @@ fn bf_10536_5586_multipath_tiebreak_and_seeded_determinism() {
         b.networks.push(pfx("203.0.113.0/24"));
         b.neighbors
             .insert(ip4(10, 0, oct, 1), make_nbr(ip4(10, 0, oct, 1), 65000));
-        p.model.bgp_processes.push(b);
+        p.neutral.routing.bgp_processes.push(b);
         snap = snap.with_device(name, p);
     }
 
@@ -336,7 +334,7 @@ fn bf_10482_peer_as_suppression_evaluated_post_remove_private() {
         b1.networks.push(pfx("198.51.100.0/24"));
         b1.neighbors
             .insert(ip4(10, 0, 12, 2), make_nbr(ip4(10, 0, 12, 2), 100));
-        r1.model.bgp_processes.push(b1);
+        r1.neutral.routing.bgp_processes.push(b1);
 
         let mut r2 = make_device("r2");
         add_iface(&mut r2, "GigabitEthernet0/0", "10.0.12.2/30");
@@ -350,7 +348,7 @@ fn bf_10482_peer_as_suppression_evaluated_post_remove_private() {
         n23.remove_private_as = remove_private;
         n23.advertise_peer_as = advertise_peer_as;
         b2.neighbors.insert(ip4(10, 0, 23, 2), n23);
-        r2.model.bgp_processes.push(b2);
+        r2.neutral.routing.bgp_processes.push(b2);
 
         let mut r3 = make_device("r3");
         add_iface(&mut r3, "GigabitEthernet0/0", "10.0.23.2/30");
@@ -359,7 +357,7 @@ fn bf_10482_peer_as_suppression_evaluated_post_remove_private() {
         let mut n32 = make_nbr(ip4(10, 0, 23, 1), 100);
         n32.allowas_in = Some(1);
         b3.neighbors.insert(ip4(10, 0, 23, 1), n32);
-        r3.model.bgp_processes.push(b3);
+        r3.neutral.routing.bgp_processes.push(b3);
 
         let snap = NetworkSnapshot::new()
             .with_device("r1", r1)
@@ -397,7 +395,7 @@ fn bf_10421_10420_confed_strip_on_local_as_exit_and_confed_id_loop_check() {
     b1.networks.push(pfx("198.51.100.0/24"));
     b1.neighbors
         .insert(ip4(10, 0, 12, 2), make_nbr(ip4(10, 0, 12, 2), 65102));
-    r1.model.bgp_processes.push(b1);
+    r1.neutral.routing.bgp_processes.push(b1);
 
     let mut r2 = make_device("r2");
     add_iface(&mut r2, "GigabitEthernet0/0", "10.0.12.2/30");
@@ -411,7 +409,7 @@ fn bf_10421_10420_confed_strip_on_local_as_exit_and_confed_id_loop_check() {
     let mut n23 = make_nbr(ip4(10, 0, 23, 2), 65003);
     n23.local_as = Some(65000);
     b2.neighbors.insert(ip4(10, 0, 23, 2), n23);
-    r2.model.bgp_processes.push(b2);
+    r2.neutral.routing.bgp_processes.push(b2);
 
     let mut r3 = make_device("r3");
     add_iface(&mut r3, "GigabitEthernet0/0", "10.0.23.2/30");
@@ -419,7 +417,7 @@ fn bf_10421_10420_confed_strip_on_local_as_exit_and_confed_id_loop_check() {
     b3.router_id = Some(Ipv4Addr::new(3, 3, 3, 3));
     b3.neighbors
         .insert(ip4(10, 0, 23, 1), make_nbr(ip4(10, 0, 23, 1), 65000));
-    r3.model.bgp_processes.push(b3);
+    r3.neutral.routing.bgp_processes.push(b3);
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", r1)
@@ -442,7 +440,7 @@ fn bf_10421_10420_confed_strip_on_local_as_exit_and_confed_id_loop_check() {
     let mut tx = make_device("tx");
     add_iface(&mut tx, "GigabitEthernet0/0", "10.0.1.1/30");
     add_iface(&mut tx, "Loopback0", "203.0.113.1/24");
-    tx.model.route_policies.insert(
+    tx.neutral.policy_mut().route_policies.insert(
         "PREPEND_CONFED".to_string(),
         make_policy(
             "PREPEND_CONFED",
@@ -458,7 +456,7 @@ fn bf_10421_10420_confed_strip_on_local_as_exit_and_confed_id_loop_check() {
     let mut n_tx = make_nbr(ip4(10, 0, 1, 2), 65999);
     n_tx.export_policy = Some("PREPEND_CONFED".to_string());
     b_tx.neighbors.insert(ip4(10, 0, 1, 2), n_tx);
-    tx.model.bgp_processes.push(b_tx);
+    tx.neutral.routing.bgp_processes.push(b_tx);
 
     let mut rx = make_device("rx");
     add_iface(&mut rx, "GigabitEthernet0/0", "10.0.1.2/30");
@@ -468,7 +466,7 @@ fn bf_10421_10420_confed_strip_on_local_as_exit_and_confed_id_loop_check() {
     let mut n_rx = make_nbr(ip4(10, 0, 1, 1), 65003);
     n_rx.local_as = Some(65999);
     b_rx.neighbors.insert(ip4(10, 0, 1, 1), n_rx);
-    rx.model.bgp_processes.push(b_rx);
+    rx.neutral.routing.bgp_processes.push(b_rx);
 
     let snap_loop = NetworkSnapshot::new()
         .with_device("tx", tx)
@@ -493,11 +491,11 @@ fn bf_7611_junos_export_active_main_rib_routes() {
     add_iface(&mut r1, "GigabitEthernet0/0", "10.0.12.1/30");
     add_iface(&mut r1, "Loopback0", "198.51.100.1/24");
     add_iface(&mut r1, "Loopback1", "203.0.113.1/24");
-    r1.model.prefix_lists.insert(
+    r1.neutral.policy_mut().prefix_lists.insert(
         "ALLOW_198".to_string(),
         make_pl("ALLOW_198", "198.51.100.0/24"),
     );
-    r1.model.route_policies.insert(
+    r1.neutral.policy_mut().route_policies.insert(
         "JUNOS_EXP".to_string(),
         make_policy(
             "JUNOS_EXP",
@@ -514,7 +512,7 @@ fn bf_7611_junos_export_active_main_rib_routes() {
     let mut n12 = make_nbr(ip4(10, 0, 12, 2), 65002);
     n12.export_policy = Some("JUNOS_EXP".to_string());
     b1.neighbors.insert(ip4(10, 0, 12, 2), n12);
-    r1.model.bgp_processes.push(b1);
+    r1.neutral.routing.bgp_processes.push(b1);
 
     let mut r2 = make_device("r2");
     add_iface(&mut r2, "GigabitEthernet0/0", "10.0.12.2/30");
@@ -522,7 +520,7 @@ fn bf_7611_junos_export_active_main_rib_routes() {
     b2.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
     b2.neighbors
         .insert(ip4(10, 0, 12, 1), make_nbr(ip4(10, 0, 12, 1), 65001));
-    r2.model.bgp_processes.push(b2);
+    r2.neutral.routing.bgp_processes.push(b2);
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", r1)
@@ -625,10 +623,11 @@ fn bf_5375_unified_default_originate_gating_and_mutations() {
         if has_trigger_route {
             add_iface(&mut r1, "Loopback0", "198.51.100.1/24");
         }
-        r1.model
+        r1.neutral
+            .policy_mut()
             .prefix_lists
             .insert("TRIG".to_string(), make_pl("TRIG", "198.51.100.0/24"));
-        r1.model.route_policies.insert(
+        r1.neutral.policy_mut().route_policies.insert(
             "DEF_GATE".to_string(),
             make_policy(
                 "DEF_GATE",
@@ -647,7 +646,7 @@ fn bf_5375_unified_default_originate_gating_and_mutations() {
         n12.default_originate_route_map = Some("DEF_GATE".to_string());
         n12.send_community = true;
         b1.neighbors.insert(ip4(10, 0, 12, 2), n12);
-        r1.model.bgp_processes.push(b1);
+        r1.neutral.routing.bgp_processes.push(b1);
 
         let mut r2 = make_device("r2");
         add_iface(&mut r2, "GigabitEthernet0/0", "10.0.12.2/30");
@@ -655,7 +654,7 @@ fn bf_5375_unified_default_originate_gating_and_mutations() {
         b2.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
         b2.neighbors
             .insert(ip4(10, 0, 12, 1), make_nbr(ip4(10, 0, 12, 1), 65001));
-        r2.model.bgp_processes.push(b2);
+        r2.neutral.routing.bgp_processes.push(b2);
 
         let snap = NetworkSnapshot::new()
             .with_device("r1", r1)
@@ -691,7 +690,7 @@ fn bf_2926_rfc5549_ipv4_nlri_with_ipv6_next_hop() {
         let mut n12 = make_nbr(ip6_2, 65002);
         n12.extended_nexthop = extended_nexthop;
         b1.neighbors.insert(ip6_2, n12);
-        r1.model.bgp_processes.push(b1);
+        r1.neutral.routing.bgp_processes.push(b1);
 
         let mut r2 = make_device("r2");
         add_iface(&mut r2, "GigabitEthernet0/0", "2001:db8:0:1::2/64");
@@ -700,7 +699,7 @@ fn bf_2926_rfc5549_ipv4_nlri_with_ipv6_next_hop() {
         let mut n21 = make_nbr(ip6_1, 65001);
         n21.extended_nexthop = extended_nexthop;
         b2.neighbors.insert(ip6_1, n21);
-        r2.model.bgp_processes.push(b2);
+        r2.neutral.routing.bgp_processes.push(b2);
 
         let snap = NetworkSnapshot::new()
             .with_device("r1", r1)
@@ -778,7 +777,7 @@ fn bf_8719_expanded_community_list_space_and_underscore_delimiters() {
 fn bf_6333_redistribution_bgp_only_match_clauses_fail_on_static() {
     let mut r1 = make_device("r1");
     add_iface(&mut r1, "GigabitEthernet0/0", "10.0.12.1/30");
-    r1.model.static_routes.push(StaticRoute {
+    r1.neutral.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: pfx("198.51.100.0/24"),
         next_hop: StaticRouteNextHop::Discard,
@@ -790,11 +789,11 @@ fn bf_6333_redistribution_bgp_only_match_clauses_fail_on_static() {
         color2: None,
         no_resolve: false,
     });
-    r1.model.prefix_lists.insert(
+    r1.neutral.policy_mut().prefix_lists.insert(
         "PL_STATIC".to_string(),
         make_pl("PL_STATIC", "198.51.100.0/24"),
     );
-    r1.model.route_policies.insert(
+    r1.neutral.policy_mut().route_policies.insert(
         "REDIST_MAP".to_string(),
         make_policy(
             "REDIST_MAP",
@@ -824,7 +823,7 @@ fn bf_6333_redistribution_bgp_only_match_clauses_fail_on_static() {
     b1.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
     b1.redistribute_static = true;
     b1.redistribute_static_policy = Some("REDIST_MAP".to_string());
-    r1.model.bgp_processes.push(b1);
+    r1.neutral.routing.bgp_processes.push(b1);
 
     let snap = NetworkSnapshot::new().with_device("r1", r1);
     let dp = Dataplane::from_snapshot(&snap);
@@ -852,7 +851,7 @@ fn bf_6072_ios_auto_summary_classful_network_origination() {
         b1.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
         b1.auto_summary = auto_summary;
         b1.networks.push(pfx("10.0.0.0/8"));
-        r1.model.bgp_processes.push(b1);
+        r1.neutral.routing.bgp_processes.push(b1);
 
         let snap = NetworkSnapshot::new().with_device("r1", r1);
         let dp = Dataplane::from_snapshot(&snap);
@@ -876,7 +875,7 @@ fn bf_6301_ios_conditional_route_injection_copy_attributes() {
         if has_aggregate {
             add_iface(&mut r1, "Loopback0", "10.0.0.1/16");
         }
-        r1.model.route_policies.insert(
+        r1.neutral.policy_mut().route_policies.insert(
             "TAG_AGG".to_string(),
             make_policy(
                 "TAG_AGG",
@@ -896,17 +895,19 @@ fn bf_6301_ios_conditional_route_injection_copy_attributes() {
         n12.export_policy = Some("TAG_AGG".to_string());
         n12.send_community = true;
         b1.neighbors.insert(ip4(10, 0, 12, 2), n12);
-        r1.model.bgp_processes.push(b1);
+        r1.neutral.routing.bgp_processes.push(b1);
 
         let mut r2 = make_device("r2");
         add_iface(&mut r2, "GigabitEthernet0/0", "10.0.12.2/30");
-        r2.model
+        r2.neutral
+            .policy_mut()
             .prefix_lists
             .insert("EXIST_PL".to_string(), make_pl("EXIST_PL", "10.0.0.0/16"));
-        r2.model
+        r2.neutral
+            .policy_mut()
             .prefix_lists
             .insert("INJ_PL".to_string(), make_pl("INJ_PL", "10.0.1.0/24"));
-        r2.model.route_policies.insert(
+        r2.neutral.policy_mut().route_policies.insert(
             "EXIST_MAP".to_string(),
             make_policy(
                 "EXIST_MAP",
@@ -916,7 +917,7 @@ fn bf_6301_ios_conditional_route_injection_copy_attributes() {
                 }],
             ),
         );
-        r2.model.route_policies.insert(
+        r2.neutral.policy_mut().route_policies.insert(
             "INJECT_MAP".to_string(),
             make_policy(
                 "INJECT_MAP",
@@ -935,7 +936,7 @@ fn bf_6301_ios_conditional_route_injection_copy_attributes() {
             exist_map: "EXIST_MAP".to_string(),
             copy_attributes,
         });
-        r2.model.bgp_processes.push(b2);
+        r2.neutral.routing.bgp_processes.push(b2);
 
         let snap = NetworkSnapshot::new()
             .with_device("r1", r1)
@@ -971,14 +972,15 @@ fn bf_4297_junos_resolution_import_policy_constrains_nexthop() {
         b1.networks.push(pfx("198.51.100.0/24"));
         b1.neighbors
             .insert(ip4(10, 0, 12, 2), make_nbr(ip4(10, 0, 12, 2), 65002));
-        r1.model.bgp_processes.push(b1);
+        r1.neutral.routing.bgp_processes.push(b1);
 
         let mut r2 = make_device("r2");
         add_iface(&mut r2, "GigabitEthernet0/0", "10.0.12.2/30");
-        r2.model
+        r2.neutral
+            .policy_mut()
             .prefix_lists
             .insert("RES_PL".to_string(), make_pl("RES_PL", "10.0.12.0/30"));
-        r2.model.route_policies.insert(
+        r2.neutral.policy_mut().route_policies.insert(
             "RES_POL".to_string(),
             make_policy(
                 "RES_POL",
@@ -997,7 +999,7 @@ fn bf_4297_junos_resolution_import_policy_constrains_nexthop() {
         b2.resolution_import_policy = Some("RES_POL".to_string());
         b2.neighbors
             .insert(ip4(10, 0, 12, 1), make_nbr(ip4(10, 0, 12, 1), 65001));
-        r2.model.bgp_processes.push(b2);
+        r2.neutral.routing.bgp_processes.push(b2);
 
         let snap = NetworkSnapshot::new()
             .with_device("r1", r1)
@@ -1024,13 +1026,15 @@ fn bf_1836_ios_conditional_bgp_advertisement_exist_and_non_exist() {
         if has_condition_prefix {
             add_iface(&mut r1, "Loopback1", "198.51.100.1/24");
         }
-        r1.model
+        r1.neutral
+            .policy_mut()
             .prefix_lists
             .insert("ADV_PL".to_string(), make_pl("ADV_PL", "203.0.113.0/24"));
-        r1.model
+        r1.neutral
+            .policy_mut()
             .prefix_lists
             .insert("COND_PL".to_string(), make_pl("COND_PL", "198.51.100.0/24"));
-        r1.model.route_policies.insert(
+        r1.neutral.policy_mut().route_policies.insert(
             "ADV_MAP".to_string(),
             make_policy(
                 "ADV_MAP",
@@ -1040,7 +1044,7 @@ fn bf_1836_ios_conditional_bgp_advertisement_exist_and_non_exist() {
                 }],
             ),
         );
-        r1.model.route_policies.insert(
+        r1.neutral.policy_mut().route_policies.insert(
             "COND_MAP".to_string(),
             make_policy(
                 "COND_MAP",
@@ -1064,7 +1068,7 @@ fn bf_1836_ios_conditional_bgp_advertisement_exist_and_non_exist() {
                 advertise_when_exists,
             });
         b1.neighbors.insert(ip4(10, 0, 12, 2), n12);
-        r1.model.bgp_processes.push(b1);
+        r1.neutral.routing.bgp_processes.push(b1);
 
         let mut r2 = make_device("r2");
         add_iface(&mut r2, "GigabitEthernet0/0", "10.0.12.2/30");
@@ -1072,7 +1076,7 @@ fn bf_1836_ios_conditional_bgp_advertisement_exist_and_non_exist() {
         b2.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
         b2.neighbors
             .insert(ip4(10, 0, 12, 1), make_nbr(ip4(10, 0, 12, 1), 65001));
-        r2.model.bgp_processes.push(b2);
+        r2.neutral.routing.bgp_processes.push(b2);
 
         let snap = NetworkSnapshot::new()
             .with_device("r1", r1)
@@ -1110,7 +1114,7 @@ fn bf_1810_aggregate_discard_route_and_ad_from_explicit_ir_fields() {
         });
         b1.distance_aggregate = distance_aggregate;
         b1.install_aggregate_discard_route = install_discard;
-        r1.model.bgp_processes.push(b1);
+        r1.neutral.routing.bgp_processes.push(b1);
 
         let snap = NetworkSnapshot::new().with_device("r1", r1);
         let dp = Dataplane::from_snapshot(&snap);
@@ -1149,7 +1153,7 @@ fn bf_10557_rfc8326_graceful_shutdown_lowers_ebgp_local_pref_post_import() {
     let mut r_gshut = make_device("r_gshut");
     add_iface(&mut r_gshut, "GigabitEthernet0/0", "10.0.13.1/30");
     add_iface(&mut r_gshut, "Loopback0", "198.51.100.1/24");
-    r_gshut.model.route_policies.insert(
+    r_gshut.neutral.policy_mut().route_policies.insert(
         "TAG_GSHUT".to_string(),
         make_policy(
             "TAG_GSHUT",
@@ -1167,7 +1171,7 @@ fn bf_10557_rfc8326_graceful_shutdown_lowers_ebgp_local_pref_post_import() {
     ng.send_community = true;
     ng.export_policy = Some("TAG_GSHUT".to_string());
     b_g.neighbors.insert(ng.peer_ip, ng);
-    r_gshut.model.bgp_processes.push(b_g);
+    r_gshut.neutral.routing.bgp_processes.push(b_g);
 
     let mut r_norm = make_device("r_norm");
     add_iface(&mut r_norm, "GigabitEthernet0/0", "10.0.23.1/30");
@@ -1179,12 +1183,12 @@ fn bf_10557_rfc8326_graceful_shutdown_lowers_ebgp_local_pref_post_import() {
     nn.remote_as = Some(65003);
     nn.send_community = true;
     b_n.neighbors.insert(nn.peer_ip, nn);
-    r_norm.model.bgp_processes.push(b_n);
+    r_norm.neutral.routing.bgp_processes.push(b_n);
 
     let mut r_rx = make_device("r_rx");
     add_iface(&mut r_rx, "GigabitEthernet0/0", "10.0.13.2/30");
     add_iface(&mut r_rx, "GigabitEthernet0/1", "10.0.23.2/30");
-    r_rx.model.route_policies.insert(
+    r_rx.neutral.policy_mut().route_policies.insert(
         "BOOST_LP".to_string(),
         make_policy(
             "BOOST_LP",
@@ -1203,7 +1207,7 @@ fn bf_10557_rfc8326_graceful_shutdown_lowers_ebgp_local_pref_post_import() {
     let mut n2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 23, 1)));
     n2.remote_as = Some(65002);
     b_rx.neighbors.insert(n2.peer_ip, n2);
-    r_rx.model.bgp_processes.push(b_rx);
+    r_rx.neutral.routing.bgp_processes.push(b_rx);
 
     // When only r_gshut is present, r_rx installs the route with local_preference == 0 post-policy.
     let single_snap = NetworkSnapshot::new()

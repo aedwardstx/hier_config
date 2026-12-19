@@ -218,12 +218,12 @@ pub fn compute_mpls_multicast(
     let mut ip_to_node: BTreeMap<IpAddr, String> = BTreeMap::new();
     let mut ip4_to_node: BTreeMap<Ipv4Addr, String> = BTreeMap::new();
     for (dev_name, dev_cfg) in snapshot.devices() {
-        for iface in dev_cfg.model.interfaces.values() {
-            for p4 in &iface.ipv4_addresses {
+        for iface in dev_cfg.neutral.interfaces.values() {
+            for p4 in iface.ipv4_addresses() {
                 ip_to_node.insert(IpAddr::V4(p4.addr()), dev_name.clone());
                 ip4_to_node.insert(p4.addr(), dev_name.clone());
             }
-            for p6 in &iface.ipv6_addresses {
+            for p6 in iface.ipv6_addresses() {
                 ip_to_node.insert(IpAddr::V6(p6.addr()), dev_name.clone());
             }
         }
@@ -238,7 +238,7 @@ pub fn compute_mpls_multicast(
         let mofrr_enabled = snapshot
             .devices()
             .get(&binding.ingress_pe)
-            .and_then(|d| d.model.multicast.as_deref())
+            .and_then(|d| d.neutral.multicast())
             .and_then(|m| m.mpls.as_ref())
             .is_some_and(|mp| mp.mldp_mofrr);
 
@@ -331,21 +331,15 @@ pub fn compute_mpls_multicast(
 
     // 2. RSVP-TE P2MP CSPF sub-LSP trees (RFC 4875).
     let has_rsvp_p2mp = snapshot.devices().values().any(|d| {
-        d.model
-            .multicast
-            .as_deref()
+        d.neutral
+            .multicast()
             .and_then(|m| m.mpls.as_ref())
             .is_some_and(|mp| !mp.rsvp_p2mp_tunnels.is_empty())
     });
     if has_rsvp_p2mp {
         let ted = TrafficEngineeringDb::from_snapshot(snapshot, topology, &[]);
         for (dev_name, dev_cfg) in snapshot.devices() {
-            let Some(mpls_mcast) = dev_cfg
-                .model
-                .multicast
-                .as_deref()
-                .and_then(|m| m.mpls.as_ref())
-            else {
+            let Some(mpls_mcast) = dev_cfg.neutral.multicast().and_then(|m| m.mpls.as_ref()) else {
                 continue;
             };
             for tun in &mpls_mcast.rsvp_p2mp_tunnels {
@@ -446,12 +440,7 @@ pub fn compute_mpls_multicast(
 
     // 3. SR-MPLS / SRv6 Tree-SID (RFC 9524) Replication Segments.
     for dev_cfg in snapshot.devices().values() {
-        let Some(mpls_mcast) = dev_cfg
-            .model
-            .multicast
-            .as_deref()
-            .and_then(|m| m.mpls.as_ref())
-        else {
+        let Some(mpls_mcast) = dev_cfg.neutral.multicast().and_then(|m| m.mpls.as_ref()) else {
             continue;
         };
         for policy in &mpls_mcast.sr_p2mp_policies {

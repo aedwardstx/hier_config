@@ -4,6 +4,7 @@ use hier_config_codecs::{lower_tree, render_tree};
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{RenderMode, SrCandidatePathKind, TeMetricType, TiLfaTiebreakerKind};
 
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[test]
 fn cisco_xr_sr_mpls_tilfa_rsvp_srte_roundtrip_zero_residuals() {
     let cfg = "\
@@ -116,7 +117,7 @@ router isis CORE
         ir1.residual
     );
 
-    let mpls = ir1.model.mpls.as_deref().expect("mpls config populated");
+    let mpls = ir1.neutral.mpls().expect("mpls config populated");
     assert_eq!(mpls.srgb.map(|b| (b.start, b.end)), Some((16000, 23999)));
     assert_eq!(mpls.srlb.map(|b| (b.start, b.end)), Some((15000, 15999)));
     assert_eq!(mpls.maximum_sid_depth, Some(6));
@@ -140,11 +141,11 @@ router isis CORE
     assert!(mpls.sr_odn_colors.contains_key(&200));
 
     let g0 = ir1
-        .model
+        .neutral
         .interfaces
         .get("GigabitEthernet0/0/0/0")
         .expect("Gi0/0/0/0");
-    let g0_mpls = g0.mpls.as_deref().expect("Gi0/0/0/0 mpls");
+    let g0_mpls = g0.mpls().expect("Gi0/0/0/0 mpls");
     assert_eq!(g0_mpls.delay_us, Some(1500));
     assert_eq!(g0_mpls.te_metric, Some(50));
     assert_eq!(g0_mpls.rsvp_bandwidth_kbps, Some(1_000_000));
@@ -155,8 +156,7 @@ router isis CORE
     assert_eq!(g0_mpls.adj_sids[0].value, 24012);
 
     let g0_tl = g0
-        .isis
-        .as_ref()
+        .isis()
         .and_then(|i| i.ti_lfa.as_ref())
         .expect("TI-LFA on Gi0/0/0/0");
     assert!(g0_tl.enabled);
@@ -168,7 +168,8 @@ router isis CORE
     let rendered = render_tree(&ir1, Platform::CiscoXr, RenderMode::Strict).expect("emit xr mpls");
     let ir2 = lower_tree(&rendered.tree).expect("re-lower xr mpls");
     assert_eq!(
-        ir1.model.mpls, ir2.model.mpls,
+        ir1.neutral.mpls(),
+        ir2.neutral.mpls(),
         "MPLS IR must round-trip losslessly"
     );
 }
@@ -192,23 +193,14 @@ interface GigabitEthernet0/0
     )
     .expect("parse ios");
     let ios_ir = lower_tree(&ios_tree).expect("ios mpls");
-    assert!(
-        ios_ir
-            .model
-            .mpls
-            .as_deref()
-            .is_some_and(|m| m.ldp.is_some())
-    );
+    assert!(ios_ir.neutral.mpls().is_some_and(|m| m.ldp.is_some()));
     let gi = ios_ir
-        .model
+        .neutral
         .interfaces
         .get("GigabitEthernet0/0")
         .expect("Gi0/0");
-    assert_eq!(gi.mpls.as_deref().and_then(|m| m.te_metric), Some(25));
-    assert_eq!(
-        gi.mpls.as_deref().and_then(|m| m.rsvp_bandwidth_kbps),
-        Some(100_000)
-    );
+    assert_eq!(gi.mpls().and_then(|m| m.te_metric), Some(25));
+    assert_eq!(gi.mpls().and_then(|m| m.rsvp_bandwidth_kbps), Some(100_000));
 
     // Arista EOS
     let eos_tree = Tree::from_str(
@@ -224,10 +216,9 @@ interface Ethernet1
     )
     .expect("parse eos");
     let eos_ir = lower_tree(&eos_tree).expect("eos mpls");
-    let eth1 = eos_ir.model.interfaces.get("Ethernet1").expect("Eth1");
+    let eth1 = eos_ir.neutral.interfaces.get("Ethernet1").expect("Eth1");
     assert!(
-        eth1.mpls
-            .as_deref()
+        eth1.mpls()
             .and_then(|m| m.ti_lfa.as_ref())
             .is_some_and(|t| t.enabled && t.node_protection)
     );
@@ -249,7 +240,7 @@ set protocols source-packet-routing srgb index-range 8000
     )
     .expect("parse junos");
     let junos_ir = lower_tree(&junos_tree).expect("junos mpls");
-    let jmpls = junos_ir.model.mpls.as_deref().expect("junos mpls");
+    let jmpls = junos_ir.neutral.mpls().expect("junos mpls");
     assert_eq!(jmpls.srgb.map(|b| (b.start, b.end)), Some((16000, 23999)));
     assert_eq!(jmpls.rsvp_tunnels.len(), 1);
     assert_eq!(jmpls.rsvp_tunnels[0].bandwidth_kbps, Some(250_000));

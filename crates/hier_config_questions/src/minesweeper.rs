@@ -204,17 +204,12 @@ impl SearchRoutePoliciesQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
                 continue;
             }
-            let model = &device.model;
-            for policy_name in model.route_policies.keys() {
+            let model = &device.neutral;
+            for policy_name in model.policy.route_policies.keys() {
                 if !self.policies.is_empty() && !self.policies.iter().any(|p| p == policy_name) {
                     continue;
                 }
-                let mut eff_opts = self.eval_options.clone();
-                if !self.semantics_overridden
-                    && let Some(sem) = model.policy_vendor_semantics
-                {
-                    eff_opts.vendor_semantics = sem;
-                }
+                let eff_opts = self.eval_options.clone();
                 let mut query = SearchRoutePolicyQuery::new(
                     policy_name.clone(),
                     self.input_constraints.clone(),
@@ -355,16 +350,10 @@ impl CompareRoutePoliciesQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
                 continue;
             }
-            let mut opts_a = self.options_a.clone();
-            let mut opts_b = self.options_b.clone();
-            if !self.semantics_overridden
-                && let Some(sem) = device.model.policy_vendor_semantics
-            {
-                opts_a.vendor_semantics = sem;
-                opts_b.vendor_semantics = sem;
-            }
+            let opts_a = self.options_a.clone();
+            let opts_b = self.options_b.clone();
             if let Some(diff) = compare_route_policies_with_options(
-                &device.model,
+                &device.neutral,
                 &self.policy_a,
                 &self.policy_b,
                 &self.input_constraints,
@@ -493,7 +482,7 @@ impl ComparePeerGroupPoliciesQuestion {
                 continue;
             }
             if let Some(diff) = compare_peer_group_policies_with_options(
-                &device.model,
+                &device.neutral,
                 &self.peer_group_a,
                 &self.peer_group_b,
                 dir,

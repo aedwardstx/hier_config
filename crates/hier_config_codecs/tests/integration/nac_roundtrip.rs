@@ -48,14 +48,15 @@ fn assert_expected_stacked_nac(nac: &SwitchportNacPolicy) {
 }
 
 fn assert_procurve_user_roles(model: &NeutralConfig) {
-    assert_eq!(model.nac_user_roles.len(), 2);
+    let roles = &model.services.as_deref().expect("services").nac_user_roles;
+    assert_eq!(roles.len(), 2);
 
-    let corp_role = &model.nac_user_roles["CORP-DATA"];
+    let corp_role = &roles["CORP-DATA"];
     assert_eq!(corp_role.vlan_id, Some(100));
     assert_eq!(corp_role.policy.as_deref(), Some("CORP-POLICY"));
     assert_eq!(corp_role.reauth_period_secs, Some(3600));
 
-    let guest_role = &model.nac_user_roles["GUEST-ROLE"];
+    let guest_role = &roles["GUEST-ROLE"];
     assert_eq!(guest_role.vlan_id, Some(200));
     assert_eq!(guest_role.policy, None);
     assert_eq!(guest_role.reauth_period_secs, Some(1800));
@@ -64,8 +65,7 @@ fn assert_procurve_user_roles(model: &NeutralConfig) {
 fn assert_procurve_alpha_ports(model: &NeutralConfig) {
     for port in ["A1", "A2"] {
         let nac = model.interfaces[port]
-            .nac_policy
-            .as_ref()
+            .nac_policy()
             .expect("nac policy on alpha port");
         assert!(!nac.dot1x_enabled);
         assert!(nac.mab_enabled);
@@ -113,16 +113,21 @@ fn procurve_nac_lowers_out_of_residual_and_round_trips() {
         "expected empty residual after lowering NAC lines, got: {:?}",
         lowered.residual.leaf_lineages()
     );
-    assert!(lowered.model.nac_global_enabled);
-    assert_procurve_user_roles(&lowered.model);
+    assert!(
+        lowered
+            .neutral
+            .services
+            .as_deref()
+            .is_some_and(|s| s.nac_global_enabled)
+    );
+    assert_procurve_user_roles(&lowered.neutral);
     for port in ["1/1", "1/2", "1/3", "1/4"] {
-        let nac = lowered.model.interfaces[port]
-            .nac_policy
-            .as_ref()
+        let nac = lowered.neutral.interfaces[port]
+            .nac_policy()
             .expect("nac policy on stacked port");
         assert_expected_stacked_nac(nac);
     }
-    assert_procurve_alpha_ports(&lowered.model);
+    assert_procurve_alpha_ports(&lowered.neutral);
 
     // Strict same-vendor round-trip must preserve the entire NAC model losslessly.
     let rendered =
@@ -130,14 +135,33 @@ fn procurve_nac_lowers_out_of_residual_and_round_trips() {
     let reparsed = lower_tree(&rendered.tree).expect("re-lower procurve");
     assert!(reparsed.residual.is_empty());
     assert_eq!(
-        reparsed.model.nac_global_enabled,
-        lowered.model.nac_global_enabled
+        reparsed
+            .neutral
+            .services
+            .as_deref()
+            .is_some_and(|s| s.nac_global_enabled),
+        lowered
+            .neutral
+            .services
+            .as_deref()
+            .is_some_and(|s| s.nac_global_enabled)
     );
-    assert_eq!(reparsed.model.nac_user_roles, lowered.model.nac_user_roles);
+    assert_eq!(
+        reparsed
+            .neutral
+            .services
+            .as_deref()
+            .map(|s| &s.nac_user_roles),
+        lowered
+            .neutral
+            .services
+            .as_deref()
+            .map(|s| &s.nac_user_roles)
+    );
     for port in ["1/1", "1/2", "1/3", "1/4", "A1", "A2"] {
         assert_eq!(
-            reparsed.model.interfaces[port].nac_policy,
-            lowered.model.interfaces[port].nac_policy
+            reparsed.neutral.interfaces[port].nac_policy(),
+            lowered.neutral.interfaces[port].nac_policy()
         );
     }
 }
@@ -179,11 +203,16 @@ fn cisco_ios_ibns_dot1x_mab_lowers_and_round_trips_losslessly() {
         "expected empty residual after lowering IOS NAC lines, got: {:?}",
         lowered.residual.leaf_lineages()
     );
-    assert!(lowered.model.nac_global_enabled);
+    assert!(
+        lowered
+            .neutral
+            .services
+            .as_deref()
+            .is_some_and(|s| s.nac_global_enabled)
+    );
 
-    let gi1_nac = lowered.model.interfaces["GigabitEthernet1/0/1"]
-        .nac_policy
-        .as_ref()
+    let gi1_nac = lowered.neutral.interfaces["GigabitEthernet1/0/1"]
+        .nac_policy()
         .expect("nac policy on Gi1/0/1");
     assert_eq!(
         *gi1_nac,
@@ -208,16 +237,14 @@ fn cisco_ios_ibns_dot1x_mab_lowers_and_round_trips_losslessly() {
     );
 
     assert_eq!(
-        lowered.model.interfaces["GigabitEthernet1/0/2"]
-            .nac_policy
-            .as_ref()
+        lowered.neutral.interfaces["GigabitEthernet1/0/2"]
+            .nac_policy()
             .and_then(|p| p.port_control),
         Some(NacPortControl::ForceAuthorized)
     );
     assert_eq!(
-        lowered.model.interfaces["GigabitEthernet1/0/3"]
-            .nac_policy
-            .as_ref()
+        lowered.neutral.interfaces["GigabitEthernet1/0/3"]
+            .nac_policy()
             .and_then(|p| p.port_control),
         Some(NacPortControl::ForceUnauthorized)
     );
@@ -227,7 +254,7 @@ fn cisco_ios_ibns_dot1x_mab_lowers_and_round_trips_losslessly() {
         render_tree(&lowered, Platform::CiscoIos, RenderMode::Strict).expect("render ios");
     let reparsed = lower_tree(&rendered.tree).expect("re-lower ios");
     assert!(reparsed.residual.is_empty());
-    assert_eq!(reparsed.model, lowered.model);
+    assert_eq!(reparsed.neutral, lowered.neutral);
 }
 
 #[test]
@@ -250,19 +277,24 @@ fn nac_cross_vendor_translation_and_serde_round_trip() {
     assert!(lowered.residual.is_empty());
 
     // JSON serde round-trip on NeutralConfig.
-    let json = lowered.model.to_json(false).expect("serialize model");
+    let json = lowered.neutral.to_json(false).expect("serialize model");
     let decoded: NeutralConfig = serde_json::from_str(&json).expect("deserialize model");
-    assert_eq!(decoded, lowered.model);
+    assert_eq!(decoded, lowered.neutral);
 
     // Translate ProCurve NAC model to Cisco IOS and verify lowered semantics.
     let ios_rendered =
         render_tree(&lowered, Platform::CiscoIos, RenderMode::Strict).expect("render to ios");
     let ios_relowered = lower_tree(&ios_rendered.tree).expect("re-lower ios");
     assert!(ios_relowered.residual.is_empty());
-    assert!(ios_relowered.model.nac_global_enabled);
-    let port1_nac = ios_relowered.model.interfaces["1"]
-        .nac_policy
-        .as_ref()
+    assert!(
+        ios_relowered
+            .neutral
+            .services
+            .as_deref()
+            .is_some_and(|s| s.nac_global_enabled)
+    );
+    let port1_nac = ios_relowered.neutral.interfaces["1"]
+        .nac_policy()
         .expect("nac on port 1");
     assert!(port1_nac.dot1x_enabled);
     assert!(port1_nac.mab_enabled);

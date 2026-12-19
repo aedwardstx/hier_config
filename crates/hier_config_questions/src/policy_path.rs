@@ -762,13 +762,13 @@ impl HopAccumulator {
             && let Some(iface) = self.ingress_interface.as_deref()
         {
             self.ingress_zone =
-                interface_security_zone(&device.model, iface).map(|z| z.name.clone());
+                interface_security_zone(&device.neutral, iface).map(|z| z.name.clone());
         }
         if self.egress_zone.is_none()
             && let Some(iface) = self.egress_interface.as_deref()
         {
             self.egress_zone =
-                interface_security_zone(&device.model, iface).map(|z| z.name.clone());
+                interface_security_zone(&device.neutral, iface).map(|z| z.name.clone());
         }
     }
 
@@ -835,8 +835,8 @@ fn is_rule_stateful(snapshot: &NetworkSnapshot, node: &str, rule_name: Option<&s
         return false;
     };
     snapshot.device(node).is_some_and(|dev| {
-        dev.model
-            .zone_policies
+        dev.neutral
+            .zone_policies()
             .iter()
             .any(|rule| rule.name == name && rule.stateful)
     })
@@ -845,7 +845,7 @@ fn is_rule_stateful(snapshot: &NetworkSnapshot, node: &str, rule_name: Option<&s
 fn device_has_stateful_zone_policies(snapshot: &NetworkSnapshot, node: &str) -> bool {
     snapshot
         .device(node)
-        .is_some_and(|dev| dev.model.zone_policies.iter().any(|rule| rule.stateful))
+        .is_some_and(|dev| dev.neutral.zone_policies().iter().any(|rule| rule.stateful))
 }
 
 fn apply_nat_to_tuple(
@@ -1161,22 +1161,22 @@ mod tests {
     fn zone_firewall_with_snat_records_zones_and_pre_post_nat_tuples() {
         let mut fw = NeutralConfig::new();
         let mut p1 = NeutralInterface::new("port1");
-        p1.ipv4_addresses.push(v4(192, 0, 2, 1, 24));
+        p1.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 1, 24));
         fw.interfaces.insert("port1".to_string(), p1);
 
         let mut p2 = NeutralInterface::new("port2");
-        p2.ipv4_addresses.push(v4(198, 51, 100, 1, 24));
+        p2.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 1, 24));
         fw.interfaces.insert("port2".to_string(), p2);
 
-        fw.security_zones.insert(
+        fw.security_mut().security_zones.insert(
             "trust".to_string(),
             SecurityZone::new("trust").with_interface("port1"),
         );
-        fw.security_zones.insert(
+        fw.security_mut().security_zones.insert(
             "untrust".to_string(),
             SecurityZone::new("untrust").with_interface("port2"),
         );
-        fw.zone_policies.push(Arc::new(
+        fw.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("allow-https", AclAction::Permit)
                 .with_src_zone("trust")
                 .with_dst_zone("untrust")
@@ -1185,7 +1185,7 @@ mod tests {
                 .with_ip_protocol(IpProtocol::Tcp)
                 .with_dst_port(PortRange::single(443)),
         ));
-        fw.nat_rules.push(NatRule {
+        fw.security_mut().nat_rules.push(NatRule {
             name: "snat-egress".to_string(),
             direction: NatDirection::Source,
             kind: NatKind::Static,

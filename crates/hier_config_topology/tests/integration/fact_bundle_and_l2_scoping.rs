@@ -16,22 +16,22 @@ fn v4(s: &str) -> Ipv4Prefix {
 
 fn trunk_iface(name: &str, native: Option<u16>, allowed: &[u16]) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.switchport_mode = Some(SwitchportMode::Trunk);
-    iface.native_vlan = native;
-    iface.allowed_vlans = allowed.iter().copied().collect();
+    iface.l2_mut().mode = Some(SwitchportMode::Trunk);
+    iface.l2_mut().native_vlan = native;
+    iface.l2_mut().allowed_vlans = allowed.iter().copied().collect();
     iface
 }
 
 fn access_iface(name: &str, vlan: u16) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.switchport_mode = Some(SwitchportMode::Access);
-    iface.access_vlan = Some(vlan);
+    iface.l2_mut().mode = Some(SwitchportMode::Access);
+    iface.l2_mut().access_vlan = Some(vlan);
     iface
 }
 
 fn svi_iface(name: &str, ipv4: &str) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.ipv4_addresses.push(v4(ipv4));
+    iface.l3_mut().ipv4_addresses.push(v4(ipv4));
     iface
 }
 
@@ -40,7 +40,7 @@ fn device_with_interfaces(
     interfaces: impl IntoIterator<Item = NeutralInterface>,
 ) -> NeutralDeviceConfig {
     let mut cfg = NeutralConfig::new();
-    cfg.hostname = Some(hostname.to_string());
+    cfg.system.hostname = Some(hostname.to_string());
     for iface in interfaces {
         cfg.interfaces.insert(iface.name.clone(), iface);
     }
@@ -182,7 +182,7 @@ fn canonicalize_interface_name_covers_vendor_abbreviations() {
 #[test]
 fn layer1_and_lag_endpoint_resolution_uses_canonical_interface_names() {
     let mut sw1_m1 = NeutralInterface::new("GigabitEthernet1/0/1");
-    sw1_m1.bundle_id = Some("Po1".to_string());
+    sw1_m1.set_bundle_id("Po1".to_string());
     let sw1 = device_with_interfaces(
         "sw1",
         [

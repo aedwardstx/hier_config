@@ -1637,11 +1637,11 @@ impl TestFiltersQuestion {
                 continue;
             }
             if is_v4 {
-                for (acl_name, acl) in &device.model.ipv4_acls {
+                for (acl_name, acl) in device.neutral.ipv4_acls_or_empty() {
                     if !matches_filter_list(&self.filters, acl_name) {
                         continue;
                     }
-                    let expanded = expand_object_groups_cow(&device.model, acl);
+                    let expanded = expand_object_groups_cow(&device.neutral, acl);
                     let res = test_filter(&expanded, self.flow);
                     rows.push(
                         AnswerRow::new()
@@ -1657,11 +1657,11 @@ impl TestFiltersQuestion {
                 }
             }
             if is_v6 {
-                for (acl_name, acl) in &device.model.ipv6_acls {
+                for (acl_name, acl) in device.neutral.ipv6_acls_or_empty() {
                     if !matches_filter_list(&self.filters, acl_name) {
                         continue;
                     }
-                    let expanded = expand_ipv6_object_groups_cow(&device.model, acl);
+                    let expanded = expand_ipv6_object_groups_cow(&device.neutral, acl);
                     let res = test_ipv6_filter(&expanded, self.flow);
                     rows.push(
                         AnswerRow::new()
@@ -1790,10 +1790,10 @@ impl FilterLineReachabilityQuestion {
                 &mut v6_pos,
                 &mut rows,
             );
-            if !device.model.zone_policies.is_empty() {
+            if !device.neutral.zone_policies().is_empty() {
                 self.append_zone_policy_shadowed_rows(
                     node_name,
-                    &device.model,
+                    &device.neutral,
                     snapshot.resolutions(),
                     max_nodes,
                     &mut zone_cache,
@@ -1873,7 +1873,7 @@ struct ResolvedZoneRuleKey {
 
 fn collect_zone_policy_pairs(config: &hier_config_ir::NeutralConfig) -> BTreeSet<(&str, &str)> {
     let mut pairs = BTreeSet::new();
-    for rule in &config.zone_policies {
+    for rule in config.zone_policies() {
         if !rule.enabled {
             continue;
         }
@@ -1921,7 +1921,7 @@ fn resolve_zone_policy_key(
     resolutions: &hier_config_topology::RuntimeResolutions,
 ) -> Vec<ResolvedZoneRuleKey> {
     let mut key = Vec::new();
-    for (idx, rule) in config.zone_policies.iter().enumerate() {
+    for (idx, rule) in config.zone_policies().iter().enumerate() {
         if !rule.enabled || !rule.matches_zones(src_zone, dst_zone) {
             continue;
         }
@@ -1950,9 +1950,18 @@ fn resolve_zone_policy_key(
         let has_app_constraint = !rule.applications.is_empty();
         let mut expanded_apps = Vec::new();
         let mut resolved_services = Vec::new();
+        let empty_apps = BTreeMap::new();
+        let app_groups = config
+            .security
+            .as_deref()
+            .map_or(&empty_apps, |s| &s.application_groups);
         for app in &rule.applications {
-            for leaf in expand_application_name(app, &config.application_groups) {
-                if config.service_object_groups.contains_key(&leaf) {
+            for leaf in expand_application_name(app, app_groups) {
+                if config
+                    .security
+                    .as_deref()
+                    .is_some_and(|s| s.service_object_groups.contains_key(&leaf))
+                {
                     resolved_services.extend(resolve_service_object_group(config, &leaf));
                 } else {
                     expanded_apps.push(leaf);
@@ -2144,11 +2153,11 @@ fn collect_deduplicated_acls<'a>(
             continue;
         }
         if allow_v4 {
-            for (acl_name, acl) in &device.model.ipv4_acls {
+            for (acl_name, acl) in device.neutral.ipv4_acls_or_empty() {
                 if !matches_filter_list(filters, acl_name) {
                     continue;
                 }
-                let expanded = expand_object_groups_cow(&device.model, acl);
+                let expanded = expand_object_groups_cow(&device.neutral, acl);
                 let bucket = v4_index.entry(expanded.lines.len()).or_default();
                 let uid = if let Some(&existing) = bucket
                     .iter()
@@ -2165,11 +2174,11 @@ fn collect_deduplicated_acls<'a>(
             }
         }
         if allow_v6 {
-            for (acl_name, acl) in &device.model.ipv6_acls {
+            for (acl_name, acl) in device.neutral.ipv6_acls_or_empty() {
                 if !matches_filter_list(filters, acl_name) {
                     continue;
                 }
-                let expanded = expand_ipv6_object_groups_cow(&device.model, acl);
+                let expanded = expand_ipv6_object_groups_cow(&device.neutral, acl);
                 let bucket = v6_index.entry(expanded.lines.len()).or_default();
                 let uid = if let Some(&existing) = bucket
                     .iter()
@@ -4310,6 +4319,7 @@ impl InterfacePropertiesQuestion {
     }
 
     /// Extracts interface properties from `snapshot` into a sorted [`AnswerTable`].
+    #[allow(clippy::too_many_lines)]
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
         let columns = vec![
             AnswerColumn::new("node", AnswerColumnType::String),
@@ -4339,11 +4349,11 @@ impl InterfacePropertiesQuestion {
             if !matches_filter_list(&self.nodes, node_name) {
                 continue;
             }
-            for (iface_name, iface) in &device.model.interfaces {
+            for (iface_name, iface) in &device.neutral.interfaces {
                 if !matches_filter_list(&self.interfaces, iface_name) {
                     continue;
                 }
-                let effective_vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+                let effective_vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
                 if !matches_filter_list(&self.vrfs, effective_vrf) {
                     continue;
                 }
@@ -4351,17 +4361,21 @@ impl InterfacePropertiesQuestion {
                     continue;
                 }
                 let ipv4s: Vec<AnswerValue> = iface
-                    .ipv4_addresses
+                    .ipv4_addresses()
                     .iter()
                     .map(|p| AnswerValue::from(p.to_string()))
                     .collect();
                 let ipv6s: Vec<AnswerValue> = iface
-                    .ipv6_addresses
+                    .ipv6_addresses()
                     .iter()
                     .map(|p| AnswerValue::from(p.to_string()))
                     .collect();
-                let allowed_vlans: Vec<AnswerValue> =
-                    iface.allowed_vlans.iter().map(AnswerValue::from).collect();
+                let allowed_vlans: Vec<AnswerValue> = iface
+                    .allowed_vlans()
+                    .into_iter()
+                    .flat_map(IntoIterator::into_iter)
+                    .map(AnswerValue::from)
+                    .collect();
 
                 rows.push(
                     AnswerRow::new()
@@ -4370,34 +4384,47 @@ impl InterfacePropertiesQuestion {
                         .with_value("interface_type", classify_interface_type(iface_name, iface))
                         .with_value("active", iface.enabled)
                         .with_value("vrf", effective_vrf)
-                        .with_value("description", iface.description.clone())
+                        .with_value("description", iface.description().map(str::to_owned))
                         .with_value("mtu", iface.mtu)
                         .with_value(
                             "bandwidth",
-                            hier_config_ir::effective_interface_bandwidth_kbps(
-                                &device.model,
+                            hier_config_ir::effective_interface_bandwidth_kbps_with_ext(
+                                &device.neutral,
+                                device.vendor_ext.as_deref(),
                                 iface_name,
                             )
                             .and_then(|bw| i64::try_from(bw).ok()),
                         )
                         .with_value(
                             "snmp_trap_link_status",
-                            iface.snmp_trap_link_status.unwrap_or(true),
+                            iface.snmp_trap_link_status().unwrap_or(true),
                         )
                         .with_value("ipv4_addresses", AnswerValue::List(ipv4s))
                         .with_value("ipv6_addresses", AnswerValue::List(ipv6s))
                         .with_value(
                             "switchport_mode",
-                            iface.switchport_mode.map(switchport_mode_name),
+                            iface.switchport_mode().map(switchport_mode_name),
                         )
-                        .with_value("access_vlan", iface.access_vlan)
-                        .with_value("native_vlan", iface.native_vlan)
+                        .with_value("access_vlan", iface.access_vlan())
+                        .with_value("native_vlan", iface.native_vlan())
                         .with_value("allowed_vlans", AnswerValue::List(allowed_vlans))
-                        .with_value("bundle_id", iface.bundle_id.clone())
-                        .with_value("ingress_ipv4_acl", iface.ingress_ipv4_acl.clone())
-                        .with_value("egress_ipv4_acl", iface.egress_ipv4_acl.clone())
-                        .with_value("ingress_ipv6_acl", iface.ingress_ipv6_acl.clone())
-                        .with_value("egress_ipv6_acl", iface.egress_ipv6_acl.clone()),
+                        .with_value("bundle_id", iface.bundle_id().map(str::to_owned))
+                        .with_value(
+                            "ingress_ipv4_acl",
+                            iface.ingress_ipv4_acl().map(str::to_owned),
+                        )
+                        .with_value(
+                            "egress_ipv4_acl",
+                            iface.egress_ipv4_acl().map(str::to_owned),
+                        )
+                        .with_value(
+                            "ingress_ipv6_acl",
+                            iface.ingress_ipv6_acl().map(str::to_owned),
+                        )
+                        .with_value(
+                            "egress_ipv6_acl",
+                            iface.egress_ipv6_acl().map(str::to_owned),
+                        ),
                 );
             }
         }
@@ -4627,18 +4654,34 @@ impl UnusedStructuresQuestion {
                 }
             }
 
+            let graph = hier_config_ir::StructureGraph::from_device(device);
             let mut unused: BTreeSet<StructureId> = BTreeSet::new();
             for defined in device
-                .model
+                .neutral
                 .defined_structures
-                .iter()
+                .as_deref()
+                .into_iter()
+                .flatten()
                 .chain(f5_trunks.iter())
             {
                 if !is_structure_referenced(&referenced, defined) {
                     unused.insert(defined.clone());
                 }
             }
-            for dormant in &device.model.dormant_structures {
+            for derived_unused in
+                graph.unused_structures(device.neutral.dormant_structures.as_deref())
+            {
+                if !is_structure_referenced(&referenced, &derived_unused) {
+                    unused.insert(derived_unused);
+                }
+            }
+            for dormant in device
+                .neutral
+                .dormant_structures
+                .as_deref()
+                .into_iter()
+                .flatten()
+            {
                 unused.insert(dormant.clone());
             }
 
@@ -4728,12 +4771,16 @@ fn extract_f5_trunk_structures(
         collect_f5_vlan_trunk_ref(&path, last, &mut trunk_refs);
     }
 
-    for (iface_name, iface) in &device.model.interfaces {
+    for (iface_name, iface) in &device.neutral.interfaces {
         if let Some(bundle) = &iface.bundle_id {
             let norm = strip_f5_partition(bundle);
             let target = StructureId::new(StructureKind::Interface, norm);
             let known_trunk = defined_trunks.contains(&target)
-                || device.model.defined_structures.contains(&target);
+                || device
+                    .neutral
+                    .defined_structures
+                    .as_deref()
+                    .is_some_and(|s| s.contains(&target));
             if known_trunk {
                 trunk_refs.push(hier_config_ir::StructureRef {
                     target,
@@ -4819,7 +4866,7 @@ fn collect_route_policy_references(
     model: &hier_config_ir::NeutralConfig,
 ) -> Vec<hier_config_ir::StructureRef> {
     let mut refs = Vec::new();
-    for (policy_name, policy) in &model.route_policies {
+    for (policy_name, policy) in &model.policy.route_policies {
         for stmt in &policy.statements {
             for pl in stmt
                 .match_prefix_lists
@@ -4845,7 +4892,7 @@ fn collect_route_policy_references(
                 .chain(stmt.match_not_communities.iter())
                 .chain(stmt.delete_communities.iter())
             {
-                if model.community_lists.contains_key(comm) || !is_literal_community(comm) {
+                if model.policy.community_lists.contains_key(comm) || !is_literal_community(comm) {
                     refs.push(hier_config_ir::StructureRef {
                         target: StructureId::new(StructureKind::CommunityList, comm.clone()),
                         context: format!("route_policy:{policy_name}:match_community_list"),
@@ -4854,12 +4901,13 @@ fn collect_route_policy_references(
                 }
             }
             for acl in &stmt.match_acls {
-                let kind =
-                    if model.ipv6_acls.contains_key(acl) && !model.ipv4_acls.contains_key(acl) {
-                        StructureKind::Ipv6Acl
-                    } else {
-                        StructureKind::Ipv4Acl
-                    };
+                let kind = if model.ipv6_acls_or_empty().contains_key(acl)
+                    && !model.ipv4_acls_or_empty().contains_key(acl)
+                {
+                    StructureKind::Ipv6Acl
+                } else {
+                    StructureKind::Ipv4Acl
+                };
                 refs.push(hier_config_ir::StructureRef {
                     target: StructureId::new(kind, acl.clone()),
                     context: format!("route_policy:{policy_name}:match_acl"),
@@ -4922,7 +4970,12 @@ pub(crate) fn effective_structure_analysis(
     device: &hier_config_ir::NeutralDeviceConfig,
 ) -> (BTreeSet<StructureId>, Vec<hier_config_ir::StructureRef>) {
     let (f5_trunks, f5_refs) = extract_f5_trunk_structures(device);
-    let mut out = device.model.structure_references.clone();
+    let mut out = device
+        .neutral
+        .structure_references
+        .as_deref()
+        .cloned()
+        .unwrap_or_default();
     let mut seen: BTreeSet<(StructureKind, String)> = BTreeSet::new();
     for existing in &out {
         let norm_name = if existing.target.kind == StructureKind::Interface {
@@ -4932,7 +4985,10 @@ pub(crate) fn effective_structure_analysis(
         };
         seen.insert((existing.target.kind, norm_name));
     }
-    for sref in collect_route_policy_references(&device.model) {
+    for sref in hier_config_ir::StructureGraph::from_device(device).references {
+        push_unique_ref(&mut out, &mut seen, sref);
+    }
+    for sref in collect_route_policy_references(&device.neutral) {
         push_unique_ref(&mut out, &mut seen, sref);
     }
     for sref in f5_refs {
@@ -4944,36 +5000,52 @@ pub(crate) fn effective_structure_analysis(
 fn is_defined_in_model_tables(model: &hier_config_ir::NeutralConfig, target: &StructureId) -> bool {
     let name = &target.name;
     match target.kind {
-        StructureKind::Ipv4Acl => model.ipv4_acls.contains_key(name),
-        StructureKind::Ipv6Acl => model.ipv6_acls.contains_key(name),
-        StructureKind::PrefixList => model.prefix_lists.contains_key(name),
-        StructureKind::RoutePolicy => model.route_policies.contains_key(name),
+        StructureKind::Ipv4Acl => model.ipv4_acls_or_empty().contains_key(name),
+        StructureKind::Ipv6Acl => model.ipv6_acls_or_empty().contains_key(name),
+        StructureKind::PrefixList => model.policy.prefix_lists.contains_key(name),
+        StructureKind::RoutePolicy => model.policy.route_policies.contains_key(name),
         StructureKind::Vrf => model.vrfs.contains_key(name),
         StructureKind::Vlan => name
             .parse::<u16>()
-            .is_ok_and(|vid| model.vlans.contains_key(&vid)),
+            .is_ok_and(|vid| model.vlans().is_some_and(|m| m.contains_key(&vid))),
         StructureKind::Interface => {
             model.interfaces.contains_key(name)
                 || model.interfaces.contains_key(strip_f5_partition(name))
         }
-        StructureKind::NetworkObjectGroup => {
-            model.network_object_groups.contains_key(name.as_str())
-        }
-        StructureKind::ServiceObjectGroup => {
-            model.service_object_groups.contains_key(name.as_str())
-        }
-        StructureKind::CommunityList => model.community_lists.contains_key(name),
-        StructureKind::AsPathAccessList => model.as_path_lists.contains_key(name),
-        StructureKind::NatPool => model.nat_pools.contains_key(name),
-        StructureKind::PbrPolicy => model.pbr_policies.contains_key(name),
-        StructureKind::SecurityZone => model.security_zones.contains_key(name),
-        StructureKind::FirewallPolicy => model.zone_policies.iter().any(|r| &r.name == name),
-        StructureKind::LbPool => model.lb_pools.contains_key(name),
-        StructureKind::VirtualServer => model.virtual_servers.contains_key(name),
-        StructureKind::NacUserRole => model.nac_user_roles.contains_key(name),
-        StructureKind::RouteCondition => model.route_conditions.contains_key(name),
-        StructureKind::QosClassMap => model.qos_class_maps.contains_key(name),
-        StructureKind::BfdProfile => model.bfd_profiles.contains_key(name),
+        StructureKind::NetworkObjectGroup => model
+            .security
+            .as_deref()
+            .is_some_and(|s| s.network_object_groups.contains_key(name.as_str())),
+        StructureKind::ServiceObjectGroup => model
+            .security
+            .as_deref()
+            .is_some_and(|s| s.service_object_groups.contains_key(name.as_str())),
+        StructureKind::CommunityList => model.policy.community_lists.contains_key(name),
+        StructureKind::AsPathAccessList => model.policy.as_path_lists.contains_key(name),
+        StructureKind::NatPool => model
+            .security
+            .as_deref()
+            .is_some_and(|s| s.nat_pools.contains_key(name)),
+        StructureKind::PbrPolicy => model.pbr_policies().is_some_and(|m| m.contains_key(name)),
+        StructureKind::SecurityZone => model
+            .security
+            .as_deref()
+            .is_some_and(|s| s.security_zones.contains_key(name)),
+        StructureKind::FirewallPolicy => model.zone_policies().iter().any(|r| &r.name == name),
+        StructureKind::LbPool => model.lb_pools().is_some_and(|m| m.contains_key(name)),
+        StructureKind::VirtualServer => model
+            .virtual_servers()
+            .is_some_and(|m| m.contains_key(name)),
+        StructureKind::NacUserRole => model
+            .services
+            .as_deref()
+            .is_some_and(|s| s.nac_user_roles.contains_key(name)),
+        StructureKind::RouteCondition => model.policy.route_conditions.contains_key(name),
+        StructureKind::QosClassMap => model
+            .services
+            .as_deref()
+            .is_some_and(|s| s.qos_class_maps.contains_key(name)),
+        StructureKind::BfdProfile => model.routing.bfd_profiles.contains_key(name),
     }
 }
 
@@ -4987,19 +5059,33 @@ pub(crate) fn is_effective_structure_defined(
     if is_system_predefined_structure(target) {
         return true;
     }
-    if device.model.defined_structures.contains(target)
-        || device.model.dormant_structures.contains(target)
+    if device
+        .neutral
+        .defined_structures
+        .as_deref()
+        .is_some_and(|s| s.contains(target))
+        || device
+            .neutral
+            .dormant_structures
+            .as_deref()
+            .is_some_and(|s| s.contains(target))
         || f5_trunks.contains(target)
     {
         return true;
     }
     if target.kind == StructureKind::Interface {
         let norm = StructureId::new(StructureKind::Interface, strip_f5_partition(&target.name));
-        if device.model.defined_structures.contains(&norm) || f5_trunks.contains(&norm) {
+        if device
+            .neutral
+            .defined_structures
+            .as_deref()
+            .is_some_and(|s| s.contains(&norm))
+            || f5_trunks.contains(&norm)
+        {
             return true;
         }
     }
-    is_defined_in_model_tables(&device.model, target)
+    is_defined_in_model_tables(&device.neutral, target)
 }
 
 fn is_structure_referenced(referenced: &BTreeSet<StructureId>, defined: &StructureId) -> bool {
@@ -5231,7 +5317,7 @@ mod tests {
         for dev_idx in 0u8..4 {
             let mut cfg = NeutralConfig::new();
             let mut iface = NeutralInterface::new("Eth0");
-            iface.ipv4_addresses.push(
+            iface.l3_mut().ipv4_addresses.push(
                 format!("10.0.{dev_idx}.1/24")
                     .parse::<Ipv4Prefix>()
                     .expect("iface prefix"),
@@ -5243,7 +5329,7 @@ mod tests {
                 let pfx: IrIpPrefix = format!("192.168.{b2}.{b3}/32")
                     .parse()
                     .expect("static prefix");
-                cfg.static_routes.push(StaticRoute {
+                cfg.routing.static_routes.push(StaticRoute {
                     vrf: DEFAULT_VRF.to_owned(),
                     prefix: pfx,
                     next_hop: StaticRouteNextHop::Ip {
@@ -5347,7 +5433,7 @@ mod tests {
         for dev_idx in 0u8..5 {
             let mut cfg = NeutralConfig::new();
             let mut iface = NeutralInterface::new("Eth0");
-            iface.ipv4_addresses.push(
+            iface.l3_mut().ipv4_addresses.push(
                 format!("10.10.{dev_idx}.1/24")
                     .parse::<Ipv4Prefix>()
                     .expect("iface prefix"),
@@ -5366,7 +5452,7 @@ mod tests {
                         address: IpAddr::V4(Ipv4Addr::new(10, 10, dev_idx, 254)),
                     }
                 };
-                cfg.static_routes.push(StaticRoute {
+                cfg.routing.static_routes.push(StaticRoute {
                     vrf: DEFAULT_VRF.to_owned(),
                     prefix: pfx,
                     next_hop,
@@ -5490,33 +5576,33 @@ mod tests {
         };
 
         let mut model = hier_config_ir::NeutralConfig::new();
-        model.security_zones.insert(
+        model.security_mut().security_zones.insert(
             "TRUST".to_string(),
             SecurityZone::new("TRUST").with_interface("port1"),
         );
-        model.security_zones.insert(
+        model.security_mut().security_zones.insert(
             "DMZ".to_string(),
             SecurityZone::new("DMZ").with_interface("port2"),
         );
-        model.security_zones.insert(
+        model.security_mut().security_zones.insert(
             "UNTRUST".to_string(),
             SecurityZone::new("UNTRUST").with_interface("port3"),
         );
 
         // TRUST->UNTRUST: rule 0 + rule 1 jointly shadow rule 2
-        model.zone_policies.push(Arc::new(
+        model.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("trust-low-half", AclAction::Permit)
                 .with_src_zone("TRUST")
                 .with_dst_zone("UNTRUST")
                 .with_src_prefix("10.0.0.0/25".parse().expect("prefix")),
         ));
-        model.zone_policies.push(Arc::new(
+        model.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("trust-high-half", AclAction::Permit)
                 .with_src_zone("TRUST")
                 .with_dst_zone("UNTRUST")
                 .with_src_prefix("10.0.0.128/25".parse().expect("prefix")),
         ));
-        model.zone_policies.push(Arc::new(
+        model.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("trust-shadowed-24", AclAction::Deny)
                 .with_src_zone("TRUST")
                 .with_dst_zone("UNTRUST")
@@ -5524,12 +5610,12 @@ mod tests {
         ));
 
         // DMZ->UNTRUST: independent zone pair with single-rule shadowing (rule 3 shadows rule 4)
-        model.zone_policies.push(Arc::new(
+        model.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("dmz-allow-all", AclAction::Permit)
                 .with_src_zone("DMZ")
                 .with_dst_zone("UNTRUST"),
         ));
-        model.zone_policies.push(Arc::new(
+        model.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("dmz-shadowed-https", AclAction::Deny)
                 .with_src_zone("DMZ")
                 .with_dst_zone("UNTRUST")
@@ -5538,7 +5624,7 @@ mod tests {
         ));
 
         // TRUST->DMZ: non-shadowed distinct zone pair
-        model.zone_policies.push(Arc::new(
+        model.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("trust-to-dmz-ssh", AclAction::Permit)
                 .with_src_zone("TRUST")
                 .with_dst_zone("DMZ")
@@ -5646,12 +5732,14 @@ mod tests {
         for i in 0..20 {
             let mut model = hier_config_ir::NeutralConfig::new();
             model
+                .security_mut()
                 .security_zones
                 .insert("LAN".to_string(), SecurityZone::new("LAN"));
             model
+                .security_mut()
                 .security_zones
                 .insert("WAN".to_string(), SecurityZone::new("WAN"));
-            model.network_object_groups.insert(
+            model.security_mut().network_object_groups.insert(
                 "CORP_SUBNETS".to_string(),
                 Arc::new(NetworkObjectGroup {
                     name: "CORP_SUBNETS".to_string(),
@@ -5661,7 +5749,7 @@ mod tests {
                     nested_groups: Vec::new(),
                 }),
             );
-            model.zone_policies.clone_from(&shared_rules);
+            model.security_mut().zone_policies.clone_from(&shared_rules);
             snapshot = snapshot.with_device(
                 format!("fgt-{i:02}"),
                 NeutralDeviceConfig::from_model(model),
@@ -5671,12 +5759,14 @@ mod tests {
         // 1 firewall with the same rule Arcs but a different CORP_SUBNETS prefix (NOT shadowed)
         let mut distinct_model = hier_config_ir::NeutralConfig::new();
         distinct_model
+            .security_mut()
             .security_zones
             .insert("LAN".to_string(), SecurityZone::new("LAN"));
         distinct_model
+            .security_mut()
             .security_zones
             .insert("WAN".to_string(), SecurityZone::new("WAN"));
-        distinct_model.network_object_groups.insert(
+        distinct_model.security_mut().network_object_groups.insert(
             "CORP_SUBNETS".to_string(),
             Arc::new(NetworkObjectGroup {
                 name: "CORP_SUBNETS".to_string(),
@@ -5686,7 +5776,7 @@ mod tests {
                 nested_groups: Vec::new(),
             }),
         );
-        distinct_model.zone_policies = shared_rules;
+        distinct_model.security_mut().zone_policies = shared_rules;
         snapshot = snapshot.with_device(
             "fgt-distinct",
             NeutralDeviceConfig::from_model(distinct_model),

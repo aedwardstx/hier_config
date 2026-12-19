@@ -44,7 +44,7 @@ fn assert_lossless_roundtrip(platform: Platform, raw: &str) -> NeutralDeviceConf
     );
 
     let relowered = lower_tree(&rendered.tree).expect("re-lower rendered tree");
-    assert_eq!(relowered.model, lowered.model);
+    assert_eq!(relowered.neutral, lowered.neutral);
 
     lowered
 }
@@ -290,9 +290,10 @@ ip community-list expanded REGEX_COMM seq 10 permit 65001:.*
 ";
 
     let lowered = assert_lossless_roundtrip(Platform::CiscoNxos, raw);
-    let model = &lowered.model;
+    let model = &lowered.neutral;
 
     let pl = model
+        .policy
         .prefix_lists
         .get("EDGE_OUT")
         .expect("EDGE_OUT prefix-list");
@@ -304,6 +305,7 @@ ip community-list expanded REGEX_COMM seq 10 permit 65001:.*
     assert_eq!(pl.entries[1].action, AclAction::Deny);
 
     let std_cl = model
+        .policy
         .community_lists
         .get("CUST_COMM")
         .expect("CUST_COMM community-list");
@@ -314,6 +316,7 @@ ip community-list expanded REGEX_COMM seq 10 permit 65001:.*
     );
 
     let exp_cl = model
+        .policy
         .community_lists
         .get("REGEX_COMM")
         .expect("REGEX_COMM community-list");
@@ -339,24 +342,27 @@ ip route 203.0.113.0/24 Null0 200
 ";
 
     let lowered = assert_lossless_roundtrip(Platform::CiscoNxos, raw);
-    let model = &lowered.model;
+    let model = &lowered.neutral;
 
-    assert_eq!(model.static_routes.len(), 2);
-    assert_eq!(model.static_routes[0].vrf, DEFAULT_VRF);
-    assert_eq!(model.static_routes[0].tag, Some(100));
-    assert_eq!(model.static_routes[0].admin_distance, Some(50));
+    assert_eq!(model.routing.static_routes.len(), 2);
+    assert_eq!(model.routing.static_routes[0].vrf, DEFAULT_VRF);
+    assert_eq!(model.routing.static_routes[0].tag, Some(100));
+    assert_eq!(model.routing.static_routes[0].admin_distance, Some(50));
     assert_eq!(
-        model.static_routes[0].next_hop,
+        model.routing.static_routes[0].next_hop,
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 254))
         }
     );
-    assert_eq!(model.static_routes[1].next_hop, StaticRouteNextHop::Discard);
-    assert_eq!(model.static_routes[1].admin_distance, Some(200));
+    assert_eq!(
+        model.routing.static_routes[1].next_hop,
+        StaticRouteNextHop::Discard
+    );
+    assert_eq!(model.routing.static_routes[1].admin_distance, Some(200));
 
     let svi = model.interfaces.get("Vlan100").expect("Vlan100 interface");
-    assert_eq!(svi.fhrp_groups.len(), 1);
-    let hsrp = svi.fhrp_groups[0];
+    assert_eq!(svi.fhrp_groups().len(), 1);
+    let hsrp = svi.fhrp_groups()[0];
     assert_eq!(hsrp.protocol, FhrpProtocol::Hsrp);
     assert_eq!(hsrp.group_id, 100);
     assert_eq!(hsrp.virtual_ip, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
@@ -395,7 +401,7 @@ ip route vrf TENANT_A 203.0.113.0/24 192.0.2.254
 ";
 
     let lowered = assert_lossless_roundtrip(Platform::AristaEos, raw);
-    let model = &lowered.model;
+    let model = &lowered.neutral;
 
     assert!(
         lowered.residual.is_empty(),
@@ -404,7 +410,10 @@ ip route vrf TENANT_A 203.0.113.0/24 192.0.2.254
     );
 
     // EVPN MAC-VRF vlan stanza lowered into vxlan_vnis
-    let vni = model.vxlan_vnis.get(&10100).expect("VNI 10100");
+    let vni = model
+        .vxlan_vnis()
+        .and_then(|m| m.get(&10100))
+        .expect("VNI 10100");
     assert_eq!(vni.vlan, Some(100));
     assert_eq!(vni.route_distinguisher.as_deref(), Some("65001:10100"));
     assert!(vni.import_rts.contains("65001:10100"));
@@ -412,28 +421,30 @@ ip route vrf TENANT_A 203.0.113.0/24 192.0.2.254
 
     // Anycast gateway `ip address virtual`
     let svi = model.interfaces.get("Vlan100").expect("Vlan100 SVI");
-    assert_eq!(svi.vrf.as_deref(), Some("TENANT_A"));
+    assert_eq!(svi.vrf(), Some("TENANT_A"));
     assert_eq!(
-        svi.ipv4_addresses,
+        svi.ipv4_addresses(),
         vec!["192.0.2.1/24".parse::<Ipv4Prefix>().expect("prefix")]
     );
 
     // VRF-scoped static route
-    assert_eq!(model.static_routes.len(), 1);
-    assert_eq!(model.static_routes[0].vrf, "TENANT_A");
+    assert_eq!(model.routing.static_routes.len(), 1);
+    assert_eq!(model.routing.static_routes[0].vrf, "TENANT_A");
     assert_eq!(
-        model.static_routes[0].prefix,
+        model.routing.static_routes[0].prefix,
         "203.0.113.0/24".parse::<IpPrefix>().expect("prefix")
     );
 
     // Community lists
     let cl = model
+        .policy
         .community_lists
         .get("TRANSIT_IN")
         .expect("TRANSIT_IN community-list");
     assert!(!cl.expanded);
     assert_eq!(cl.entries[0].communities, vec!["65001:100".to_string()]);
     let exp = model
+        .policy
         .community_lists
         .get("AS_MATCH")
         .expect("AS_MATCH community-list");
@@ -462,19 +473,19 @@ vsx
 ";
 
     let lowered = assert_lossless_roundtrip(Platform::ArubaAoscx, raw);
-    let model = &lowered.model;
+    let model = &lowered.neutral;
     assert!(lowered.residual.is_empty());
 
-    assert_eq!(model.vlans.len(), 2);
-    assert_eq!(model.vlans[&10].name.as_deref(), Some("USERS"));
-    assert_eq!(model.vlans[&20].name.as_deref(), Some("SERVERS"));
+    assert_eq!(model.vlans().map_or(0, std::collections::BTreeMap::len), 2);
+    assert_eq!(model.vlans().unwrap()[&10].name.as_deref(), Some("USERS"));
+    assert_eq!(model.vlans().unwrap()[&20].name.as_deref(), Some("SERVERS"));
 
-    let stp = model.stp.as_ref().expect("STP config");
+    let stp = model.stp().expect("STP config");
     assert_eq!(stp.mode, StpMode::RapidPvst);
     assert_eq!(stp.vlan_priorities.get(&10), Some(&4096));
     assert!(stp.vlan_priorities.contains_key(&20));
 
-    let mlag = model.mlag.as_ref().expect("MLAG/VSX config");
+    let mlag = model.mlag().expect("MLAG/VSX config");
     assert_eq!(mlag.peer_link.as_deref(), Some("lag 256"));
     assert_eq!(
         mlag.peer_address,
@@ -508,27 +519,27 @@ interface vlan 10
 ";
 
     let lowered = assert_lossless_roundtrip(Platform::ArubaAoscx, raw);
-    let model = &lowered.model;
+    let model = &lowered.neutral;
     assert!(lowered.residual.is_empty());
 
     let p1 = model.interfaces.get("1/1/1").expect("1/1/1");
     assert!(p1.enabled);
-    assert_eq!(p1.switchport_mode, Some(SwitchportMode::Access));
-    assert_eq!(p1.bundle_id.as_deref(), Some("lag 1"));
+    assert_eq!(p1.switchport_mode(), Some(SwitchportMode::Access));
+    assert_eq!(p1.bundle_id(), Some("lag 1"));
 
     let p2 = model.interfaces.get("1/1/2").expect("1/1/2");
     assert!(!p2.enabled);
 
     let lag1 = model.interfaces.get("lag 1").expect("lag 1");
-    assert_eq!(lag1.switchport_mode, Some(SwitchportMode::Trunk));
-    assert_eq!(lag1.native_vlan, Some(10));
-    assert!(lag1.allowed_vlans.contains(&10));
-    assert!(lag1.allowed_vlans.contains(&20));
+    assert_eq!(lag1.switchport_mode(), Some(SwitchportMode::Trunk));
+    assert_eq!(lag1.native_vlan(), Some(10));
+    assert!(lag1.allowed_vlans().is_some_and(|v| v.contains(&10)));
+    assert!(lag1.allowed_vlans().is_some_and(|v| v.contains(&20)));
 
     let svi10 = model.interfaces.get("vlan 10").expect("vlan 10");
     assert_eq!(
-        svi10.ipv4_addresses,
+        svi10.ipv4_addresses(),
         vec!["192.0.2.1/24".parse::<Ipv4Prefix>().expect("prefix")]
     );
-    assert_eq!(svi10.ipv6_addresses.len(), 1);
+    assert_eq!(svi10.ipv6_addresses().len(), 1);
 }

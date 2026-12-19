@@ -18,10 +18,18 @@ use crate::rib::{
     EBGP_ADMIN_DISTANCE, RibNextHop, RibRoute, RouteProtocol, VrfRib, canonical_prefix,
 };
 
-/// Returns `true` if `config` defines any VRF Route-Target leaking or RIB-groups.
+/// Returns `true` if `device` defines any VRF Route-Target leaking or RIB-groups.
 #[must_use]
-pub fn has_vrf_leaking(config: &NeutralConfig) -> bool {
-    if !config.rib_groups.is_empty() || !config.vrf_leak_configs.is_empty() {
+pub fn has_vrf_leaking(device: &hier_config_ir::DeviceConfig) -> bool {
+    if device
+        .vendor_ext
+        .as_deref()
+        .is_some_and(|ve| !ve.data().rib_groups.is_empty())
+    {
+        return true;
+    }
+    let config = &device.neutral;
+    if config.vrfs.values().any(|v| v.leak_policy.is_some()) {
         return true;
     }
     let has_export = config
@@ -35,13 +43,14 @@ pub fn has_vrf_leaking(config: &NeutralConfig) -> bool {
     has_export && has_import
 }
 
-/// Computes leaked cross-VRF routes for `config` given its current per-VRF RIBs,
+/// Computes leaked cross-VRF routes for `device` given its current per-VRF RIBs,
 /// appending them to `dynamic_by_vrf` and returning sorted [`CrossVrfRouteProvenance`] records.
 pub(crate) fn compute_device_vrf_leaks(
-    config: &NeutralConfig,
+    device: &hier_config_ir::DeviceConfig,
     device_ribs: &BTreeMap<String, VrfRib>,
     dynamic_by_vrf: &mut BTreeMap<String, Vec<RibRoute>>,
 ) -> Vec<CrossVrfRouteProvenance> {
+    let config = &device.neutral;
     let mut provenance = BTreeSet::new();
     let conditions = compute_vrf_rib_conditions(config, device_ribs);
 
@@ -53,7 +62,7 @@ pub(crate) fn compute_device_vrf_leaks(
         &mut provenance,
     );
     leak_via_rib_groups(
-        config,
+        device,
         device_ribs,
         &conditions,
         dynamic_by_vrf,
@@ -67,11 +76,11 @@ fn compute_vrf_rib_conditions(
     config: &NeutralConfig,
     device_ribs: &BTreeMap<String, VrfRib>,
 ) -> Arc<BTreeSet<String>> {
-    if config.route_conditions.is_empty() {
+    if config.policy.route_conditions.is_empty() {
         return hier_config_ir::empty_satisfied_conditions();
     }
     let mut satisfied = BTreeSet::new();
-    for (name, cond) in &config.route_conditions {
+    for (name, cond) in &config.policy.route_conditions {
         let eff_vrf = if cond.vrf == "master" {
             DEFAULT_VRF
         } else {
@@ -100,10 +109,10 @@ fn effective_vrf_rts(
     if let Some(vrf) = config.vrfs.get(vrf_name) {
         import_rts.extend(vrf.import_route_targets.iter().cloned());
         export_rts.extend(vrf.export_route_targets.iter().cloned());
-    }
-    if let Some(leak) = config.vrf_leak_configs.get(vrf_name) {
-        import_rts.extend(leak.import_route_targets.iter().cloned());
-        export_rts.extend(leak.export_route_targets.iter().cloned());
+        if let Some(leak) = vrf.leak_policy.as_deref() {
+            import_rts.extend(leak.import_route_targets.iter().cloned());
+            export_rts.extend(leak.export_route_targets.iter().cloned());
+        }
     }
     (import_rts, export_rts)
 }
@@ -159,6 +168,7 @@ fn make_leak_policy_ctx(
     }
     let (as_path, color, color2) = if route.protocol == RouteProtocol::Static {
         config
+            .routing
             .static_routes
             .iter()
             .filter(|sr| sr.vrf == src_vrf && canonical_prefix(sr.prefix) == route.prefix)
@@ -199,7 +209,7 @@ fn evaluate_leak_policy_ctx(
     let Some(name) = policy_name else {
         return true;
     };
-    let Some(pol) = config.route_policies.get(name) else {
+    let Some(pol) = config.policy.route_policies.get(name) else {
         return false;
     };
     let nh_iface = match &route.next_hop {
@@ -208,15 +218,19 @@ fn evaluate_leak_policy_ctx(
         | RibNextHop::InterfaceAndIp { interface, .. } => Some(interface.as_str()),
         RibNextHop::Ip { .. } | RibNextHop::Discard | RibNextHop::NextVrf { .. } => None,
     };
+    let empty_v4 = BTreeMap::new();
+    let empty_v6 = BTreeMap::new();
+    let ipv4_acls = config.ipv4_acls().unwrap_or(&empty_v4);
+    let ipv6_acls = config.ipv6_acls().unwrap_or(&empty_v6);
     evaluate_route_policy_full_with_all_acls(
         pol,
         ctx,
-        &config.prefix_lists,
-        &config.community_lists,
-        &config.as_path_lists,
-        &config.ipv4_acls,
-        &config.ipv6_acls,
-        &config.route_policies,
+        &config.policy.prefix_lists,
+        &config.policy.community_lists,
+        &config.policy.as_path_lists,
+        ipv4_acls,
+        ipv6_acls,
+        &config.policy.route_policies,
         nh_iface,
     )
 }
@@ -240,8 +254,7 @@ fn leak_via_bgp_route_targets(
     dynamic_by_vrf: &mut BTreeMap<String, Vec<RibRoute>>,
     provenance: &mut BTreeSet<CrossVrfRouteProvenance>,
 ) {
-    let mut all_vrfs: BTreeSet<&str> = config.vrfs.keys().map(String::as_str).collect();
-    all_vrfs.extend(config.vrf_leak_configs.keys().map(String::as_str));
+    let all_vrfs: BTreeSet<&str> = config.vrfs.keys().map(String::as_str).collect();
 
     let rt_map: BTreeMap<&str, (BTreeSet<String>, BTreeSet<String>)> = all_vrfs
         .iter()
@@ -250,8 +263,9 @@ fn leak_via_bgp_route_targets(
 
     for (&src_vrf, (_, src_exports)) in &rt_map {
         let export_map = config
-            .vrf_leak_configs
+            .vrfs
             .get(src_vrf)
+            .and_then(|v| v.leak_policy.as_deref())
             .and_then(|l| l.export_route_map.as_deref());
         if src_exports.is_empty() && export_map.is_none() {
             continue;
@@ -265,8 +279,9 @@ fn leak_via_bgp_route_targets(
                 continue;
             }
             let import_map = config
-                .vrf_leak_configs
+                .vrfs
                 .get(dst_vrf)
+                .and_then(|v| v.leak_policy.as_deref())
                 .and_then(|l| l.import_route_map.as_deref());
             if dst_imports.is_empty() && import_map.is_none() {
                 continue;
@@ -336,14 +351,23 @@ fn leak_via_bgp_route_targets(
 }
 
 fn leak_via_rib_groups(
-    config: &NeutralConfig,
+    device: &hier_config_ir::DeviceConfig,
     device_ribs: &BTreeMap<String, VrfRib>,
     conditions: &Arc<BTreeSet<String>>,
     dynamic_by_vrf: &mut BTreeMap<String, Vec<RibRoute>>,
     provenance: &mut BTreeSet<CrossVrfRouteProvenance>,
 ) {
+    let Some(rib_groups) = device
+        .vendor_ext
+        .as_deref()
+        .map(|ve| &ve.data().rib_groups)
+        .filter(|m| !m.is_empty())
+    else {
+        return;
+    };
+    let config = &device.neutral;
     let empty_rts = BTreeSet::new();
-    for rg in config.rib_groups.values() {
+    for rg in rib_groups.values() {
         let Some(src_vrf) = rg.source_vrf() else {
             continue;
         };

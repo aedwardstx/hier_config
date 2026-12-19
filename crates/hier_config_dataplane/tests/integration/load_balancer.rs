@@ -43,19 +43,21 @@ fn build_lb_topology(
     backend_ingress_acl: Option<IpAccessList>,
 ) -> NetworkSnapshot {
     let mut lb = NeutralConfig::new();
-    lb.hostname = Some("lb1".to_string());
+    lb.system.hostname = Some("lb1".to_string());
 
     let mut ext = NeutralInterface::new("Ethernet1");
-    ext.ipv4_addresses
+    ext.l3_mut()
+        .ipv4_addresses
         .push(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 24).expect("prefix"));
     lb.interfaces.insert(ext.name.clone(), ext);
 
     let mut int = NeutralInterface::new("Ethernet2");
-    int.ipv4_addresses
+    int.l3_mut()
+        .ipv4_addresses
         .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 24).expect("prefix"));
     lb.interfaces.insert(int.name.clone(), int);
 
-    lb.track_objects.insert(
+    lb.routing.track_objects.insert(
         10,
         TrackObject {
             id: 10,
@@ -66,7 +68,7 @@ fn build_lb_topology(
             default_up: true,
         },
     );
-    lb.track_objects.insert(
+    lb.routing.track_objects.insert(
         20,
         TrackObject {
             id: 20,
@@ -100,7 +102,7 @@ fn build_lb_topology(
             tracked: false,
             interface_match: None,
         };
-        lb.ipv4_acls.insert(
+        lb.security_mut().ipv4_acls.insert(
             acl_name.to_string(),
             IpAccessList {
                 name: acl_name.to_string(),
@@ -119,14 +121,16 @@ fn build_lb_topology(
     );
     pool.members
         .push(PoolMember::new(v4(198, 51, 100, 12), 8080).with_track_id(20));
-    lb.lb_pools.insert(pool.name.clone(), pool);
+    lb.services_mut().lb_pools.insert(pool.name.clone(), pool);
 
     let mut vs = VirtualServer::new("web-vip", v4(203, 0, 113, 10), "web-pool");
     vs.vip_port = Some(443);
     vs.protocol = Some(6);
     vs.snat = snat;
     vs.source_filter_acl = source_filter_acl.map(str::to_string);
-    lb.virtual_servers.insert(vs.name.clone(), vs);
+    lb.services_mut()
+        .virtual_servers
+        .insert(vs.name.clone(), vs);
 
     let mut srv1 = HostEndpoint::new("srv1", "eth0");
     srv1.ipv4_addresses
@@ -418,13 +422,15 @@ fn symbolic_bdd_equivalence_and_differential_failover() {
 
 fn assert_vendor_lb_end_to_end(vendor: LbVendor, text: &str) {
     let mut lb = NeutralConfig::new();
-    lb.hostname = Some("lb1".to_string());
+    lb.system.hostname = Some("lb1".to_string());
     let mut ext = NeutralInterface::new("Ethernet1");
-    ext.ipv4_addresses
+    ext.l3_mut()
+        .ipv4_addresses
         .push(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 24).expect("prefix"));
     lb.interfaces.insert(ext.name.clone(), ext);
     let mut int = NeutralInterface::new("Ethernet2");
-    int.ipv4_addresses
+    int.l3_mut()
+        .ipv4_addresses
         .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 24).expect("prefix"));
     lb.interfaces.insert(int.name.clone(), int);
 
@@ -436,9 +442,10 @@ fn assert_vendor_lb_end_to_end(vendor: LbVendor, text: &str) {
         LbVendor::A10Acos => parse_a10_slb(&emitted, &mut reparsed),
         LbVendor::HaProxy => parse_haproxy_lb(&emitted, &mut reparsed),
     }
-    assert_eq!(lb.lb_pools, reparsed.lb_pools, "vendor={vendor:?}");
+    assert_eq!(lb.lb_pools(), reparsed.lb_pools(), "vendor={vendor:?}");
     assert_eq!(
-        lb.virtual_servers, reparsed.virtual_servers,
+        lb.virtual_servers(),
+        reparsed.virtual_servers(),
         "vendor={vendor:?}"
     );
 
@@ -538,15 +545,17 @@ fn ipv6_vip_automap_and_unroutable_member_edge_cases() {
     use std::net::Ipv6Addr;
 
     let mut lb = NeutralConfig::new();
-    lb.hostname = Some("lb6".to_string());
+    lb.system.hostname = Some("lb6".to_string());
 
     let mut ext = NeutralInterface::new("Ethernet1");
-    ext.ipv6_addresses
+    ext.l3_mut()
+        .ipv6_addresses
         .push(Ipv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1), 64).expect("v6"));
     lb.interfaces.insert(ext.name.clone(), ext);
 
     let mut int = NeutralInterface::new("Ethernet2");
-    int.ipv6_addresses
+    int.l3_mut()
+        .ipv6_addresses
         .push(Ipv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 1), 64).expect("v6"));
     lb.interfaces.insert(int.name.clone(), int);
 
@@ -557,15 +566,18 @@ fn ipv6_vip_automap_and_unroutable_member_edge_cases() {
     let mut pool = LoadBalancerPool::new("v6-pool");
     pool.members.push(PoolMember::new(srv6_ip, 0));
     pool.members.push(PoolMember::new(unroutable_ip, 8080));
-    lb.lb_pools.insert(pool.name.clone(), pool);
+    lb.services_mut().lb_pools.insert(pool.name.clone(), pool);
 
     let mut vs = VirtualServer::new("v6-vip", vip6, "v6-pool");
     vs.snat = SnatMode::Automap;
-    lb.virtual_servers.insert(vs.name.clone(), vs);
+    lb.services_mut()
+        .virtual_servers
+        .insert(vs.name.clone(), vs);
 
     let mut disabled_vs = VirtualServer::new("disabled-vip", v4(203, 0, 113, 99), "missing-pool");
     disabled_vs.enabled = false;
-    lb.virtual_servers
+    lb.services_mut()
+        .virtual_servers
         .insert(disabled_vs.name.clone(), disabled_vs);
 
     let mut srv6 = HostEndpoint::new("srv6", "eth0");

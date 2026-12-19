@@ -323,15 +323,17 @@ fn aws_vpc_endpoints_privatelink_and_direct_connect_gateway_bgp() {
 
     // On-prem border router peering via eBGP with AWS Direct Connect Gateway.
     let mut onprem = NeutralConfig::new();
-    onprem.hostname = Some("onprem-edge".to_string());
+    onprem.system.hostname = Some("onprem-edge".to_string());
     let mut gi0 = NeutralInterface::new("GigabitEthernet0/0");
-    gi0.ipv4_addresses
+    gi0.l3_mut()
+        .ipv4_addresses
         .push("169.254.20.2/30".parse().expect("p2p"));
     onprem
         .interfaces
         .insert("GigabitEthernet0/0".to_string(), gi0);
     let mut gi1 = NeutralInterface::new("GigabitEthernet0/1");
-    gi1.ipv4_addresses
+    gi1.l3_mut()
+        .ipv4_addresses
         .push("172.20.0.1/24".parse().expect("lan"));
     onprem
         .interfaces
@@ -347,7 +349,7 @@ fn aws_vpc_endpoints_privatelink_and_direct_connect_gateway_bgp() {
     onprem_bgp
         .neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(169, 254, 20, 1)), dxgw_nbr);
-    onprem.bgp_processes.push(onprem_bgp);
+    onprem.routing.bgp_processes.push(onprem_bgp);
 
     let mut onprem_host =
         HostEndpoint::new("onprem-db", "eth0").with_ipv4("172.20.0.10/24".parse().expect("host"));
@@ -476,7 +478,7 @@ fn azure_vnet_peering_direct_and_non_transitive() {
     // Verify reciprocal peering pair was deduplicated into a single /31 link.
     let vnet_a = snap.devices().get("vnet-a").expect("vnet-a");
     let peer_ifaces: Vec<&String> = vnet_a
-        .model
+        .neutral
         .interfaces
         .keys()
         .filter(|k| k.starts_with("peer-"))
@@ -640,17 +642,17 @@ fn azure_firewall_hub_and_spoke_udr_and_application_gateway() {
     // Verify Application Gateway lowered into VirtualServer + LoadBalancerPool on vnet-spoke-b.
     let spoke_b = snap.devices().get("vnet-spoke-b").expect("vnet-spoke-b");
     let vs = spoke_b
-        .model
-        .virtual_servers
-        .get("appgw-web")
+        .neutral
+        .virtual_servers()
+        .and_then(|m| m.get("appgw-web"))
         .expect("appgw-web virtual server");
     assert_eq!(vs.vip, IpAddr::V4(Ipv4Addr::new(10, 2, 0, 100)));
     assert_eq!(vs.vip_port, Some(443));
     assert_eq!(vs.protocol, Some(6));
     let pool = spoke_b
-        .model
-        .lb_pools
-        .get(&vs.pool_name)
+        .neutral
+        .lb_pools()
+        .and_then(|m| m.get(&vs.pool_name))
         .expect("appgw-web pool");
     assert_eq!(pool.members.len(), 1);
     assert_eq!(
@@ -849,15 +851,17 @@ fn azure_express_route_circuit_ebgp_hybrid_reachability() {
 
     // On-prem border router peering via eBGP with Azure ExpressRoute Gateway (default ASN 65515).
     let mut onprem = NeutralConfig::new();
-    onprem.hostname = Some("onprem-er-edge".to_string());
+    onprem.system.hostname = Some("onprem-er-edge".to_string());
     let mut gi0 = NeutralInterface::new("GigabitEthernet0/0");
-    gi0.ipv4_addresses
+    gi0.l3_mut()
+        .ipv4_addresses
         .push("169.254.40.2/30".parse().expect("p2p"));
     onprem
         .interfaces
         .insert("GigabitEthernet0/0".to_string(), gi0);
     let mut gi1 = NeutralInterface::new("GigabitEthernet0/1");
-    gi1.ipv4_addresses
+    gi1.l3_mut()
+        .ipv4_addresses
         .push("172.30.0.1/24".parse().expect("lan"));
     onprem
         .interfaces
@@ -873,7 +877,7 @@ fn azure_express_route_circuit_ebgp_hybrid_reachability() {
     onprem_bgp
         .neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(169, 254, 40, 1)), er_nbr);
-    onprem.bgp_processes.push(onprem_bgp);
+    onprem.routing.bgp_processes.push(onprem_bgp);
 
     let mut onprem_host =
         HostEndpoint::new("onprem-erp", "eth0").with_ipv4("172.30.0.10/24".parse().expect("host"));
@@ -893,7 +897,7 @@ fn azure_express_route_circuit_ebgp_hybrid_reachability() {
 
     // Verify ExpressRoute Virtual Network Gateway lowered with default ASN 65515.
     let er_gw = snap.devices().get("er-gw-prod-er").expect("er-gw-prod-er");
-    assert_eq!(er_gw.model.bgp_processes[0].local_as, 65_515);
+    assert_eq!(er_gw.neutral.routing.bgp_processes[0].local_as, 65_515);
 
     let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
@@ -997,15 +1001,17 @@ fn aws_dxgw_tgw_association_allowed_prefixes_unidirectional() {
 
     // On-prem border router advertising 172.25.0.0/24 (outside AllowedPrefixes).
     let mut onprem = NeutralConfig::new();
-    onprem.hostname = Some("onprem-edge".to_string());
+    onprem.system.hostname = Some("onprem-edge".to_string());
     let mut gi0 = NeutralInterface::new("GigabitEthernet0/0");
-    gi0.ipv4_addresses
+    gi0.l3_mut()
+        .ipv4_addresses
         .push("169.254.30.2/30".parse().expect("p2p"));
     onprem
         .interfaces
         .insert("GigabitEthernet0/0".to_string(), gi0);
     let mut gi1 = NeutralInterface::new("GigabitEthernet0/1");
-    gi1.ipv4_addresses
+    gi1.l3_mut()
+        .ipv4_addresses
         .push("172.25.0.1/24".parse().expect("lan"));
     onprem
         .interfaces
@@ -1021,7 +1027,7 @@ fn aws_dxgw_tgw_association_allowed_prefixes_unidirectional() {
     onprem_bgp
         .neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(169, 254, 30, 1)), dxgw_nbr);
-    onprem.bgp_processes.push(onprem_bgp);
+    onprem.routing.bgp_processes.push(onprem_bgp);
 
     let mut onprem_host =
         HostEndpoint::new("onprem-srv", "eth0").with_ipv4("172.25.0.10/24".parse().expect("host"));

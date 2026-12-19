@@ -24,11 +24,15 @@ pub fn lower_cisco_aaa_snmp(tree: &Tree, model: &mut NeutralConfig, consumed: &m
             && tokens[1].eq_ignore_ascii_case("authentication")
             && tokens[2].eq_ignore_ascii_case("login")
         {
-            model.aaa_login_lists.push(AaaLoginMethodList {
-                list_name: tokens[3].to_string(),
-                methods: tokens[4..].iter().map(|t| (*t).to_string()).collect(),
-                source_line: Some(line.to_string()),
-            });
+            model
+                .management_mut()
+                .aaa
+                .login_lists
+                .push(AaaLoginMethodList {
+                    list_name: tokens[3].to_string(),
+                    methods: tokens[4..].iter().map(|t| (*t).to_string()).collect(),
+                    source_line: Some(line.to_string()),
+                });
             consumed.mark(top_id);
             continue;
         }
@@ -67,11 +71,16 @@ pub fn lower_cisco_aaa_snmp(tree: &Tree, model: &mut NeutralConfig, consumed: &m
                 }
             }
             if supported {
-                model.snmp_communities.push(SnmpCommunity {
-                    community: SecretValue::new(community),
-                    access_mode: mode,
-                    client_filter: filter,
-                });
+                model
+                    .management_mut()
+                    .observability
+                    .snmp
+                    .communities
+                    .push(SnmpCommunity {
+                        community: SecretValue::new(community),
+                        access_mode: mode,
+                        client_filter: filter,
+                    });
                 consumed.mark(top_id);
             }
         }
@@ -84,7 +93,10 @@ pub fn lower_cisco_aaa_snmp(tree: &Tree, model: &mut NeutralConfig, consumed: &m
 /// # Errors
 /// Propagates tree insertion errors as [`RenderError`].
 pub fn emit_cisco_aaa_snmp(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for entry in &model.aaa_login_lists {
+    let Some(mgmt) = model.management.as_deref() else {
+        return Ok(());
+    };
+    for entry in &mgmt.aaa.login_lists {
         if entry.methods.is_empty() {
             continue;
         }
@@ -95,7 +107,7 @@ pub fn emit_cisco_aaa_snmp(tree: &mut Tree, model: &NeutralConfig) -> Result<(),
         );
         tree.add_child(tree.root, &line, false, false)?;
     }
-    for entry in &model.snmp_communities {
+    for entry in &mgmt.observability.snmp.communities {
         let mode = if entry.access_mode.eq_ignore_ascii_case("rw") {
             "RW"
         } else {
@@ -131,18 +143,15 @@ pub fn lower_junos_aaa_snmp_tokens(
             .map(str::to_string)
             .collect();
         if !methods.is_empty() {
-            if let Some(existing) = model
-                .aaa_login_lists
-                .iter_mut()
-                .find(|e| e.list_name == "default")
-            {
+            let aaa_lists = &mut model.management_mut().aaa.login_lists;
+            if let Some(existing) = aaa_lists.iter_mut().find(|e| e.list_name == "default") {
                 for m in methods {
                     if !existing.methods.contains(&m) {
                         existing.methods.push(m);
                     }
                 }
             } else {
-                model.aaa_login_lists.push(AaaLoginMethodList {
+                aaa_lists.push(AaaLoginMethodList {
                     list_name: "default".to_string(),
                     methods,
                     source_line: Some(line_text.to_string()),
@@ -178,8 +187,8 @@ pub fn lower_junos_aaa_snmp_tokens(
         if mode.is_none() && filter.is_none() {
             return false;
         }
-        if let Some(existing) = model
-            .snmp_communities
+        let snmp_comms = &mut model.management_mut().observability.snmp.communities;
+        if let Some(existing) = snmp_comms
             .iter_mut()
             .find(|c| c.community.reveal() == community)
         {
@@ -190,7 +199,7 @@ pub fn lower_junos_aaa_snmp_tokens(
                 existing.client_filter = Some(f);
             }
         } else {
-            model.snmp_communities.push(SnmpCommunity {
+            snmp_comms.push(SnmpCommunity {
                 community: SecretValue::new(community),
                 access_mode: mode.unwrap_or_else(|| "ro".to_string()),
                 client_filter: filter,
@@ -208,13 +217,16 @@ pub fn lower_junos_aaa_snmp_tokens(
 /// # Errors
 /// Propagates tree insertion errors as [`RenderError`].
 pub fn emit_junos_aaa_snmp(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for entry in &model.aaa_login_lists {
+    let Some(mgmt) = model.management.as_deref() else {
+        return Ok(());
+    };
+    for entry in &mgmt.aaa.login_lists {
         for method in &entry.methods {
             let line = format!("set system authentication-order {method}");
             tree.add_child(tree.root, &line, false, false)?;
         }
     }
-    for entry in &model.snmp_communities {
+    for entry in &mgmt.observability.snmp.communities {
         let auth = if entry.access_mode.eq_ignore_ascii_case("rw") {
             "read-write"
         } else {

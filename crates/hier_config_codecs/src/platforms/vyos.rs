@@ -56,6 +56,7 @@ impl PlatformCodec for VyosCodec {
     fn lower(
         &self,
         canonical_tree: &Tree,
+        _vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
         consumed: &mut ConsumedNodes,
     ) -> Result<NeutralConfig, LowerError> {
         let mut model = NeutralConfig::new();
@@ -85,17 +86,21 @@ impl PlatformCodec for VyosCodec {
         }
 
         finalize_vyos_state(state, &mut model, consumed);
-        model.structure_references.sort_by(|a, b| {
+        model.structure_references_mut().sort_by(|a, b| {
             (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
         });
 
         Ok(model)
     }
 
-    fn emit(&self, model: &NeutralConfig) -> Result<Tree, RenderError> {
+    fn emit(
+        &self,
+        model: &NeutralConfig,
+        vendor_ext: Option<&hier_config_ir::VendorExtension>,
+    ) -> Result<Tree, RenderError> {
         let mut tree = Tree::for_platform(Platform::Vyos);
 
-        if let Some(hostname) = &model.hostname {
+        if let Some(hostname) = &model.system.hostname {
             tree.add_child(
                 tree.root,
                 &format!("set system host-name {}", format_vyos_token(hostname)),
@@ -106,10 +111,14 @@ impl PlatformCodec for VyosCodec {
 
         emit_vrfs(&mut tree, &model.vrfs)?;
         emit_interfaces(&mut tree, &model.interfaces)?;
-        emit_static_routes(&mut tree, &model.static_routes)?;
-        emit_ipv4_firewalls(&mut tree, &model.ipv4_acls)?;
-        emit_ipv6_firewalls(&mut tree, &model.ipv6_acls)?;
-        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
+        emit_static_routes(&mut tree, &model.routing.static_routes)?;
+        if let Some(acls) = model.ipv4_acls() {
+            emit_ipv4_firewalls(&mut tree, acls)?;
+        }
+        if let Some(acls) = model.ipv6_acls() {
+            emit_ipv6_firewalls(&mut tree, acls)?;
+        }
+        crate::emit_platform_management_and_ext(self.platform(), model, vendor_ext, &mut tree)?;
 
         Ok(tree)
     }
@@ -248,7 +257,7 @@ fn ensure_interface<'a>(
     iface_name: &str,
 ) -> &'a mut NeutralInterface {
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Interface, iface_name));
     model
         .interfaces
@@ -258,7 +267,7 @@ fn ensure_interface<'a>(
 
 fn ensure_vrf<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut NeutralVrf {
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Vrf, vrf_name));
     model
         .vrfs
@@ -278,7 +287,7 @@ fn lower_set_tokens(
 ) -> bool {
     match tokens {
         ["system", "host-name", host] => {
-            model.hostname = Some((*host).to_string());
+            model.system.hostname = Some((*host).to_string());
             true
         }
         ["interfaces", _kind, iface, "vif", vid, rest @ ..] => {
@@ -326,7 +335,7 @@ fn lower_interface_rest(
 ) -> bool {
     match rest {
         ["description", desc] => {
-            ensure_interface(model, iface_name).description = Some((*desc).to_string());
+            ensure_interface(model, iface_name).set_description(*desc);
             true
         }
         ["disable"] => {
@@ -342,8 +351,8 @@ fn lower_interface_rest(
             }
         }
         ["vrf", vrf_name] => {
-            ensure_interface(model, iface_name).vrf = Some((*vrf_name).to_string());
-            model.structure_references.push(StructureRef {
+            ensure_interface(model, iface_name).l3_mut().vrf = Some((*vrf_name).to_string());
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(StructureKind::Vrf, *vrf_name),
                 context: format!("interface {iface_name} vrf"),
                 line_text: Some(line_text.to_string()),
@@ -352,11 +361,17 @@ fn lower_interface_rest(
         }
         ["address", cidr] => {
             if let Ok(v4) = cidr.parse::<Ipv4Prefix>() {
-                ensure_interface(model, iface_name).ipv4_addresses.push(v4);
+                ensure_interface(model, iface_name)
+                    .l3_mut()
+                    .ipv4_addresses
+                    .push(v4);
                 return true;
             }
             if let Ok(v6) = cidr.parse::<Ipv6Prefix>() {
-                ensure_interface(model, iface_name).ipv6_addresses.push(v6);
+                ensure_interface(model, iface_name)
+                    .l3_mut()
+                    .ipv6_addresses
+                    .push(v6);
                 return true;
             }
             false
@@ -370,23 +385,23 @@ fn lower_interface_rest(
             let iface = ensure_interface(model, iface_name);
             let (struct_kind, field) = match (*kind, *dir) {
                 ("name", "in") => {
-                    iface.ingress_ipv4_acl = Some((*acl_name).to_string());
+                    iface.security_mut().ingress_ipv4_acl = Some((*acl_name).to_string());
                     (StructureKind::Ipv4Acl, "ingress_ipv4_acl")
                 }
                 ("name", _) => {
-                    iface.egress_ipv4_acl = Some((*acl_name).to_string());
+                    iface.security_mut().egress_ipv4_acl = Some((*acl_name).to_string());
                     (StructureKind::Ipv4Acl, "egress_ipv4_acl")
                 }
                 (_, "in") => {
-                    iface.ingress_ipv6_acl = Some((*acl_name).to_string());
+                    iface.security_mut().ingress_ipv6_acl = Some((*acl_name).to_string());
                     (StructureKind::Ipv6Acl, "ingress_ipv6_acl")
                 }
                 _ => {
-                    iface.egress_ipv6_acl = Some((*acl_name).to_string());
+                    iface.security_mut().egress_ipv6_acl = Some((*acl_name).to_string());
                     (StructureKind::Ipv6Acl, "egress_ipv6_acl")
                 }
             };
-            model.structure_references.push(StructureRef {
+            model.structure_references_mut().push(StructureRef {
                 target: StructureId::new(struct_kind, *acl_name),
                 context: format!("interface {iface_name} {field}"),
                 line_text: Some(line_text.to_string()),
@@ -623,13 +638,13 @@ fn finalize_vyos_static_routes(
         let (vrf, prefix) = key;
         for (next_hop, admin_distance, node_id, line_text) in acc.next_hops {
             if let StaticRouteNextHop::Interface { ref interface } = next_hop {
-                model.structure_references.push(StructureRef {
+                model.structure_references_mut().push(StructureRef {
                     target: StructureId::new(StructureKind::Interface, interface.clone()),
                     context: "static_route next_hop".to_string(),
                     line_text: Some(line_text),
                 });
             }
-            model.static_routes.push(StaticRoute {
+            model.routing.static_routes.push(StaticRoute {
                 vrf: vrf.clone(),
                 prefix,
                 next_hop,
@@ -686,9 +701,10 @@ fn finalize_vyos_state(
         }
         if !lines.is_empty() {
             model
-                .defined_structures
+                .defined_structures_mut()
                 .insert(StructureId::new(StructureKind::Ipv4Acl, &name));
             model
+                .security_mut()
                 .ipv4_acls
                 .insert(name.clone(), IpAccessList { name, lines });
         }
@@ -727,9 +743,10 @@ fn finalize_vyos_state(
         }
         if !lines.is_empty() {
             model
-                .defined_structures
+                .defined_structures_mut()
                 .insert(StructureId::new(StructureKind::Ipv6Acl, &name));
             model
+                .security_mut()
                 .ipv6_acls
                 .insert(name.clone(), Ipv6AccessList { name, lines });
         }
@@ -769,10 +786,10 @@ fn emit_interfaces(
             None => format!("set interfaces {kind} {base}"),
         };
 
-        for addr in &iface.ipv4_addresses {
+        for addr in iface.ipv4_addresses() {
             tree.add_child(tree.root, &format!("{prefix} address {addr}"), false, false)?;
         }
-        for addr in &iface.ipv6_addresses {
+        for addr in iface.ipv6_addresses() {
             tree.add_child(tree.root, &format!("{prefix} address {addr}"), false, false)?;
         }
         if let Some(desc) = &iface.description {
@@ -786,10 +803,10 @@ fn emit_interfaces(
         if let Some(mtu) = iface.mtu {
             tree.add_child(tree.root, &format!("{prefix} mtu {mtu}"), false, false)?;
         }
-        if let Some(vrf) = &iface.vrf {
+        if let Some(vrf) = iface.vrf() {
             tree.add_child(tree.root, &format!("{prefix} vrf {vrf}"), false, false)?;
         }
-        if let Some(acl) = &iface.ingress_ipv4_acl {
+        if let Some(acl) = iface.ingress_ipv4_acl() {
             tree.add_child(
                 tree.root,
                 &format!("{prefix} firewall in name {acl}"),
@@ -797,7 +814,7 @@ fn emit_interfaces(
                 false,
             )?;
         }
-        if let Some(acl) = &iface.egress_ipv4_acl {
+        if let Some(acl) = iface.egress_ipv4_acl() {
             tree.add_child(
                 tree.root,
                 &format!("{prefix} firewall out name {acl}"),
@@ -805,7 +822,7 @@ fn emit_interfaces(
                 false,
             )?;
         }
-        if let Some(acl) = &iface.ingress_ipv6_acl {
+        if let Some(acl) = iface.ingress_ipv6_acl() {
             tree.add_child(
                 tree.root,
                 &format!("{prefix} firewall in ipv6-name {acl}"),
@@ -813,7 +830,7 @@ fn emit_interfaces(
                 false,
             )?;
         }
-        if let Some(acl) = &iface.egress_ipv6_acl {
+        if let Some(acl) = iface.egress_ipv6_acl() {
             tree.add_child(
                 tree.root,
                 &format!("{prefix} firewall out ipv6-name {acl}"),

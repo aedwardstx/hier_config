@@ -330,7 +330,7 @@ impl UnknownsLedger {
             // Record runtime-dependent firewall policy unknowns: unresolved FQDN
             // object-groups, unresolved ISDB services, and L7 webfilter profiles.
             let runtime_unknowns =
-                collect_policy_runtime_unknowns(&dev.model, snapshot.resolutions());
+                collect_policy_runtime_unknowns(&dev.neutral, snapshot.resolutions());
             for lineage in runtime_unknowns {
                 affecting_count += 1;
                 entries.push(UnknownEntry {
@@ -637,7 +637,11 @@ fn collect_unresolved_group_fqdns<'a>(
     if !visiting.insert(group_name) {
         return;
     }
-    if let Some(group) = model.network_object_groups.get(group_name) {
+    if let Some(group) = model
+        .security
+        .as_deref()
+        .and_then(|s| s.network_object_groups.get(group_name))
+    {
         for fqdn in &group.fqdns {
             if resolutions.resolve_fqdn(fqdn).is_none() {
                 out.insert(vec![
@@ -659,7 +663,7 @@ fn collect_policy_runtime_unknowns(
     resolutions: &hier_config_topology::RuntimeResolutions,
 ) -> Vec<Vec<String>> {
     let mut out: BTreeSet<Vec<String>> = BTreeSet::new();
-    for rule in &model.zone_policies {
+    for rule in model.zone_policies() {
         if !rule.enabled {
             continue;
         }
@@ -690,7 +694,7 @@ fn collect_policy_runtime_unknowns(
             ]);
         }
     }
-    for acl in model.ipv4_acls.values() {
+    for acl in model.ipv4_acls_or_empty().values() {
         for line in &acl.lines {
             for group_name in line
                 .src_object_group
@@ -708,7 +712,7 @@ fn collect_policy_runtime_unknowns(
             }
         }
     }
-    for acl in model.ipv6_acls.values() {
+    for acl in model.ipv6_acls_or_empty().values() {
         for line in &acl.lines {
             for group_name in line
                 .src_object_group

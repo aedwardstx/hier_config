@@ -463,8 +463,8 @@ impl Dataplane {
                             let peer_vrf = self
                                 .snapshot()
                                 .device(&l3e.node2.node)
-                                .and_then(|d| d.model.interfaces.get(&l3e.node2.interface))
-                                .and_then(|i| i.vrf.as_deref())
+                                .and_then(|d| d.neutral.interfaces.get(&l3e.node2.interface))
+                                .and_then(|i| i.vrf())
                                 .unwrap_or(hier_config_ir::DEFAULT_VRF);
                             if l3e.node1.node == cur_node
                                 && l3e.node1.interface == *iface
@@ -492,8 +492,8 @@ impl Dataplane {
                                 let peer_vrf = self
                                     .snapshot()
                                     .device(&l3e.node2.node)
-                                    .and_then(|d| d.model.interfaces.get(&l3e.node2.interface))
-                                    .and_then(|i| i.vrf.as_deref())
+                                    .and_then(|d| d.neutral.interfaces.get(&l3e.node2.interface))
+                                    .and_then(|i| i.vrf())
                                     .unwrap_or(hier_config_ir::DEFAULT_VRF)
                                     .to_string();
                                 if visited.insert((l3e.node2.node.clone(), peer_vrf.clone())) {
@@ -772,7 +772,7 @@ impl Dataplane {
         };
         let mut cache = SharedFibCache::new();
         if let Some(device) = self.inner.snapshot.devices().get(node) {
-            let local_by_vrf = fib::collect_device_local_ips(&device.model);
+            let local_by_vrf = fib::collect_device_local_ips(&device.neutral);
             let empty = std::collections::BTreeSet::new();
             let local_ips = local_by_vrf.get(vrf).unwrap_or(&empty);
             return VrfFib::from_packed_rib_shared(
@@ -805,14 +805,14 @@ impl Dataplane {
         let set = self.inner.owned_ips.get_or_init(|| {
             let mut ips = FxHashSet::default();
             for dev in self.inner.snapshot.devices().values() {
-                for iface in dev.model.interfaces.values() {
+                for iface in dev.neutral.interfaces.values() {
                     if !iface.enabled {
                         continue;
                     }
-                    for p in &iface.ipv4_addresses {
+                    for p in iface.ipv4_addresses() {
                         ips.insert(std::net::IpAddr::V4(p.addr()));
                     }
-                    for p in &iface.ipv6_addresses {
+                    for p in iface.ipv6_addresses() {
                         ips.insert(std::net::IpAddr::V6(p.addr()));
                     }
                 }
@@ -1319,7 +1319,7 @@ fn compile_all_fibs_from_packed(
         .filter_map(|(device_name, device)| {
             packed_ribs
                 .get(device_name)
-                .map(|routing_tables| (device_name, &device.model, routing_tables))
+                .map(|routing_tables| (device_name, &device.neutral, routing_tables))
         })
         .collect();
     for batch in dev_items.chunks(FIB_CHUNK_SIZE) {
@@ -1392,66 +1392,58 @@ fn interface_routing_equal(
 ) -> bool {
     a.name == b.name
         && a.enabled == b.enabled
-        && a.vrf == b.vrf
         && a.mtu == b.mtu
-        && a.ipv4_addresses == b.ipv4_addresses
-        && a.ipv6_addresses == b.ipv6_addresses
-        && a.switchport_mode == b.switchport_mode
-        && a.access_vlan == b.access_vlan
-        && a.native_vlan == b.native_vlan
-        && a.allowed_vlans == b.allowed_vlans
-        && a.bundle_id == b.bundle_id
-        && a.isis == b.isis
-        && a.eigrp == b.eigrp
-        && a.vlan_rewrite == b.vlan_rewrite
-        && a.fhrp_groups == b.fhrp_groups
-        && a.tunnel == b.tunnel
-        && a.stp == b.stp
-        && a.ospfv3 == b.ospfv3
-        && a.local_proxy_arp == b.local_proxy_arp
-        && a.static_arp_entries == b.static_arp_entries
         && a.bandwidth_kbps == b.bandwidth_kbps
-        && a.peer_interface == b.peer_interface
-        && a.bfd == b.bfd
+        && a.bundle_id == b.bundle_id
+        && a.l2 == b.l2
+        && a.l3 == b.l3
+        && a.protocols == b.protocols
+        && a.tunnel == b.tunnel
 }
 
 fn routing_referenced_acls_equal(
     a: &hier_config_ir::NeutralConfig,
     b: &hier_config_ir::NeutralConfig,
 ) -> bool {
-    if a.ipv4_acls == b.ipv4_acls {
+    if a.ipv4_acls() == b.ipv4_acls() {
         return true;
     }
-    for bgp in &a.bgp_processes {
+    for bgp in &a.routing.bgp_processes {
         for nbr in bgp.neighbors.values() {
             if let Some(name) = &nbr.distribute_list_in
-                && a.ipv4_acls.get(name) != b.ipv4_acls.get(name)
+                && a.ipv4_acls().and_then(|m| m.get(name))
+                    != b.ipv4_acls().and_then(|m| m.get(name))
             {
                 return false;
             }
             if let Some(name) = &nbr.distribute_list_out
-                && a.ipv4_acls.get(name) != b.ipv4_acls.get(name)
+                && a.ipv4_acls().and_then(|m| m.get(name))
+                    != b.ipv4_acls().and_then(|m| m.get(name))
             {
                 return false;
             }
         }
         for pg in bgp.peer_groups.values() {
             if let Some(name) = &pg.distribute_list_in
-                && a.ipv4_acls.get(name) != b.ipv4_acls.get(name)
+                && a.ipv4_acls().and_then(|m| m.get(name))
+                    != b.ipv4_acls().and_then(|m| m.get(name))
             {
                 return false;
             }
             if let Some(name) = &pg.distribute_list_out
-                && a.ipv4_acls.get(name) != b.ipv4_acls.get(name)
+                && a.ipv4_acls().and_then(|m| m.get(name))
+                    != b.ipv4_acls().and_then(|m| m.get(name))
             {
                 return false;
             }
         }
     }
-    for pol in a.route_policies.values() {
+    for pol in a.policy.route_policies.values() {
         for stmt in &pol.statements {
             for name in &stmt.match_acls {
-                if a.ipv4_acls.get(name) != b.ipv4_acls.get(name) {
+                if a.ipv4_acls().and_then(|m| m.get(name))
+                    != b.ipv4_acls().and_then(|m| m.get(name))
+                {
                     return false;
                 }
             }
@@ -1464,27 +1456,23 @@ fn routing_referenced_policies_equal(
     a: &hier_config_ir::NeutralConfig,
     b: &hier_config_ir::NeutralConfig,
 ) -> bool {
-    if a.prefix_lists == b.prefix_lists
-        && a.community_lists == b.community_lists
-        && a.as_path_lists == b.as_path_lists
-        && a.route_policies == b.route_policies
-    {
+    if Arc::ptr_eq(&a.policy, &b.policy) || a.policy == b.policy {
         return true;
     }
     let active = a.compute_active_structure_closure();
     for id in &active {
         let matched = match id.kind {
             hier_config_ir::StructureKind::RoutePolicy => {
-                a.route_policies.get(&id.name) == b.route_policies.get(&id.name)
+                a.policy.route_policies.get(&id.name) == b.policy.route_policies.get(&id.name)
             }
             hier_config_ir::StructureKind::PrefixList => {
-                a.prefix_lists.get(&id.name) == b.prefix_lists.get(&id.name)
+                a.policy.prefix_lists.get(&id.name) == b.policy.prefix_lists.get(&id.name)
             }
             hier_config_ir::StructureKind::CommunityList => {
-                a.community_lists.get(&id.name) == b.community_lists.get(&id.name)
+                a.policy.community_lists.get(&id.name) == b.policy.community_lists.get(&id.name)
             }
             hier_config_ir::StructureKind::AsPathAccessList => {
-                a.as_path_lists.get(&id.name) == b.as_path_lists.get(&id.name)
+                a.policy.as_path_lists.get(&id.name) == b.policy.as_path_lists.get(&id.name)
             }
             _ => true,
         };
@@ -1495,57 +1483,20 @@ fn routing_referenced_policies_equal(
     true
 }
 
-fn neutral_config_l2_and_policy_equal(
-    a: &hier_config_ir::NeutralConfig,
-    b: &hier_config_ir::NeutralConfig,
-) -> bool {
-    let base_ok = a.ip_forwarding == b.ip_forwarding
-        && a.stp == b.stp
-        && a.vrfs == b.vrfs
-        && a.vlans == b.vlans
-        && a.interfaces.len() == b.interfaces.len();
-    base_ok && routing_referenced_policies_equal(a, b)
-}
-
-fn neutral_config_igp_equal(
-    a: &hier_config_ir::NeutralConfig,
-    b: &hier_config_ir::NeutralConfig,
-) -> bool {
-    let ospf_ok = a.ospf_processes == b.ospf_processes
-        && a.ospfv3_processes == b.ospfv3_processes
-        && a.ospf_advanced == b.ospf_advanced
-        && a.vrf_leak_configs == b.vrf_leak_configs
-        && a.rib_groups == b.rib_groups;
-    let other_igp_ok = a.isis_processes == b.isis_processes
-        && a.eigrp_processes == b.eigrp_processes
-        && a.rip_processes == b.rip_processes
-        && a.bfd_profiles == b.bfd_profiles;
-    ospf_ok && other_igp_ok
-}
-
-fn neutral_config_bgp_and_overlay_equal(
-    a: &hier_config_ir::NeutralConfig,
-    b: &hier_config_ir::NeutralConfig,
-) -> bool {
-    let bgp_static_ok = a.bgp_processes == b.bgp_processes
-        && a.static_routes == b.static_routes
-        && a.track_objects == b.track_objects
-        && a.vxlan_vnis == b.vxlan_vnis
-        && a.mlag == b.mlag;
-    let overlay_ok = a.local_evpn_type2_routes == b.local_evpn_type2_routes
-        && a.transparent_bridges == b.transparent_bridges
-        && a.sdwan_overlay == b.sdwan_overlay
-        && a.linux_policy_rules == b.linux_policy_rules;
-    bgp_static_ok && overlay_ok
-}
-
 fn neutral_config_routing_equal(
     a: &hier_config_ir::NeutralConfig,
     b: &hier_config_ir::NeutralConfig,
 ) -> bool {
-    if !neutral_config_l2_and_policy_equal(a, b)
-        || !neutral_config_igp_equal(a, b)
-        || !neutral_config_bgp_and_overlay_equal(a, b)
+    if a.system.ip_forwarding != b.system.ip_forwarding
+        || a.vrfs != b.vrfs
+        || a.routing != b.routing
+    {
+        return false;
+    }
+    if a.switching != b.switching
+        || a.overlays != b.overlays
+        || a.interfaces.len() != b.interfaces.len()
+        || !routing_referenced_policies_equal(a, b)
     {
         return false;
     }
@@ -1557,22 +1508,18 @@ fn neutral_config_routing_equal(
             return false;
         }
     }
-    a.multicast == b.multicast && routing_referenced_acls_equal(a, b)
+    a.multicast() == b.multicast() && routing_referenced_acls_equal(a, b)
 }
 
 fn neutral_config_topology_equal(
     a: &hier_config_ir::NeutralConfig,
     b: &hier_config_ir::NeutralConfig,
 ) -> bool {
-    let base_ok = a.stp == b.stp
-        && a.vrfs == b.vrfs
-        && a.vlans == b.vlans
-        && a.vxlan_vnis == b.vxlan_vnis
-        && a.interfaces.len() == b.interfaces.len();
-    let overlay_ok = a.mlag == b.mlag
-        && a.transparent_bridges == b.transparent_bridges
-        && a.sdwan_overlay == b.sdwan_overlay;
-    if !base_ok || !overlay_ok {
+    if a.vrfs != b.vrfs
+        || a.switching != b.switching
+        || a.overlays != b.overlays
+        || a.interfaces.len() != b.interfaces.len()
+    {
         return false;
     }
     for (if_name, if_a) in &a.interfaces {
@@ -1598,7 +1545,7 @@ fn topology_inputs_equal(a: &NetworkSnapshot, b: &NetworkSnapshot) -> bool {
         let Some(dev_b) = b.devices().get(name) else {
             return false;
         };
-        if !neutral_config_topology_equal(&dev_a.model, &dev_b.model) {
+        if !neutral_config_topology_equal(&dev_a.neutral, &dev_b.neutral) {
             return false;
         }
     }
@@ -1618,7 +1565,7 @@ fn routing_inputs_equal(a: &NetworkSnapshot, b: &NetworkSnapshot) -> bool {
         let Some(dev_b) = b.devices().get(name) else {
             return false;
         };
-        if !neutral_config_routing_equal(&dev_a.model, &dev_b.model) {
+        if !neutral_config_routing_equal(&dev_a.neutral, &dev_b.neutral) {
             return false;
         }
     }

@@ -93,19 +93,19 @@ pub struct BroadcastDomainBoundary {
 /// explicitly `Routed`, carries at least one IPv4/IPv6 address, or terminates a
 /// tunnel.
 #[must_use]
-pub const fn is_l3_boundary_interface(iface: &NeutralInterface) -> bool {
+pub fn is_l3_boundary_interface(iface: &NeutralInterface) -> bool {
     if !iface.enabled || iface.bundle_id.is_some() {
         return false;
     }
     if matches!(
-        iface.switchport_mode,
+        iface.switchport_mode(),
         Some(SwitchportMode::Access | SwitchportMode::Trunk)
     ) {
         return false;
     }
-    matches!(iface.switchport_mode, Some(SwitchportMode::Routed))
-        || !iface.ipv4_addresses.is_empty()
-        || !iface.ipv6_addresses.is_empty()
+    matches!(iface.switchport_mode(), Some(SwitchportMode::Routed))
+        || !iface.ipv4_addresses().is_empty()
+        || !iface.ipv6_addresses().is_empty()
         || iface.tunnel.is_some()
 }
 
@@ -437,7 +437,7 @@ impl Layer2Topology {
             && snapshot
                 .devices()
                 .values()
-                .all(|d| d.model.mlag.is_none() && d.model.stp.is_none())
+                .all(|d| d.neutral.mlag().is_none() && d.neutral.stp().is_none())
         {
             return Self::default();
         }
@@ -472,7 +472,11 @@ impl Layer2Topology {
         }
 
         // 3. Merge multi-chassis LAGs (MLAG / vPC) across peer-link domains.
-        if snapshot.devices().values().any(|d| d.model.mlag.is_some()) {
+        if snapshot
+            .devices()
+            .values()
+            .any(|d| d.neutral.mlag().is_some())
+        {
             let mlag_pairs = synthesize_mlag_pairs(snapshot, active_l1);
             for mlag_edge in mlag_member_l2_edges(snapshot, &mlag_pairs) {
                 let src = interner.intern(mlag_edge.node1.node_interface());
@@ -790,7 +794,7 @@ fn is_effective_l3_interface(
     if !is_l3_boundary_interface(iface) {
         return false;
     }
-    let has_ip = !iface.ipv4_addresses.is_empty() || !iface.ipv6_addresses.is_empty();
+    let has_ip = !iface.ipv4_addresses().is_empty() || !iface.ipv6_addresses().is_empty();
     has_ip || dot1q_subinterface_vlans(snapshot, device_name, &iface.name).is_empty()
 }
 
@@ -819,7 +823,7 @@ fn collect_domain_routed_perimeter(
         let Some(device) = snapshot.device(device_name) else {
             continue;
         };
-        for iface in device.model.interfaces.values() {
+        for iface in device.neutral.interfaces.values() {
             if parse_svi_vlan(&iface.name).is_some() {
                 continue;
             }
@@ -917,25 +921,25 @@ pub fn effective_switchport_settings(
     endpoint: &NodeInterface,
 ) -> Option<EffectiveSwitchportSettings> {
     let (_, iface) = snapshot.resolve_interface(endpoint)?;
-    if let Some(bundle_name) = &iface.bundle_id {
-        let bundle_ep = NodeInterface::new(endpoint.node.clone(), bundle_name.clone());
+    if let Some(bundle_name) = iface.bundle_id() {
+        let bundle_ep = NodeInterface::new(endpoint.node.clone(), bundle_name.to_string());
         if let Some((parent_name, parent)) = snapshot.resolve_interface(&bundle_ep)
-            && parent.switchport_mode.is_some()
+            && parent.switchport_mode().is_some()
         {
             return Some(EffectiveSwitchportSettings {
-                switchport_mode: parent.switchport_mode,
-                access_vlan: parent.access_vlan,
-                native_vlan: parent.native_vlan,
-                allowed_vlans: parent.allowed_vlans.clone(),
+                switchport_mode: parent.switchport_mode(),
+                access_vlan: parent.access_vlan(),
+                native_vlan: parent.native_vlan(),
+                allowed_vlans: parent.allowed_vlans().cloned().unwrap_or_default(),
                 inherited_from: Some(parent_name.to_string()),
             });
         }
     }
     Some(EffectiveSwitchportSettings {
-        switchport_mode: iface.switchport_mode,
-        access_vlan: iface.access_vlan,
-        native_vlan: iface.native_vlan,
-        allowed_vlans: iface.allowed_vlans.clone(),
+        switchport_mode: iface.switchport_mode(),
+        access_vlan: iface.access_vlan(),
+        native_vlan: iface.native_vlan(),
+        allowed_vlans: iface.allowed_vlans().cloned().unwrap_or_default(),
         inherited_from: None,
     })
 }
@@ -984,7 +988,7 @@ pub fn is_svi_operationally_up(
     let Some(device) = snapshot.device(&endpoint.node) else {
         return false;
     };
-    for port in device.model.interfaces.values() {
+    for port in device.neutral.interfaces.values() {
         if !port.enabled || port.bundle_id.is_some() || parse_svi_vlan(&port.name).is_some() {
             continue;
         }
@@ -1085,7 +1089,7 @@ fn port_framing(snapshot: &NetworkSnapshot, endpoint: &NodeInterface) -> Option<
         let bundle_ep = NodeInterface::new(endpoint.node.clone(), bundle_name.clone());
         if let Some((_, parent)) = snapshot.resolve_interface(&bundle_ep)
             && parent.enabled
-            && parent.switchport_mode.is_some()
+            && parent.switchport_mode().is_some()
         {
             return interface_framing(snapshot, &endpoint.node, parent);
         }
@@ -1094,13 +1098,13 @@ fn port_framing(snapshot: &NetworkSnapshot, endpoint: &NodeInterface) -> Option<
 }
 
 fn parse_dot1q_subinterface(iface: &NeutralInterface) -> Option<(&str, u16)> {
-    if !matches!(iface.switchport_mode, None | Some(SwitchportMode::Routed)) {
+    if !matches!(iface.switchport_mode(), None | Some(SwitchportMode::Routed)) {
         return None;
     }
     if parse_svi_vlan(&iface.name).is_some() {
         return None;
     }
-    let vlan = iface.native_vlan?;
+    let vlan = iface.native_vlan()?;
     let (parent, unit) = iface.name.rsplit_once('.')?;
     if parent.is_empty() || unit.is_empty() || !unit.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -1118,8 +1122,8 @@ fn dot1q_subinterface_vlans(
     };
     let mut parent_canon: Option<String> = None;
     let mut vlans = BTreeSet::new();
-    for child in device.model.interfaces.values() {
-        if !child.enabled || child.bundle_id.is_some() || child.native_vlan.is_none() {
+    for child in device.neutral.interfaces.values() {
+        if !child.enabled || child.bundle_id.is_some() || child.native_vlan().is_none() {
             continue;
         }
         let Some((parent, vlan)) = parse_dot1q_subinterface(child) else {
@@ -1129,7 +1133,13 @@ fn dot1q_subinterface_vlans(
             let pc = parent_canon.get_or_insert_with(|| canonicalize_interface_name(parent_name));
             canonical_interfaces_match(&canonicalize_interface_name(parent), pc)
         };
-        if matches_parent && device.model.vlans.get(&vlan).is_none_or(|v| v.active) {
+        if matches_parent
+            && device
+                .neutral
+                .vlans()
+                .and_then(|vs| vs.get(&vlan))
+                .is_none_or(|v| v.active)
+        {
             vlans.insert(vlan);
         }
     }
@@ -1143,15 +1153,15 @@ fn device_vlan_is_active(
 ) -> bool {
     if explicit_vlans {
         device
-            .model
-            .vlans
-            .get(&vlan_id)
+            .neutral
+            .vlans()
+            .and_then(|vs| vs.get(&vlan_id))
             .is_some_and(|vlan| vlan.active)
     } else {
         device
-            .model
-            .vlans
-            .get(&vlan_id)
+            .neutral
+            .vlans()
+            .and_then(|vs| vs.get(&vlan_id))
             .is_none_or(|vlan| vlan.active)
     }
 }
@@ -1174,7 +1184,7 @@ fn interface_framing_with_device(
     explicit_vlans: bool,
     iface: &NeutralInterface,
 ) -> Option<PortFraming> {
-    match iface.switchport_mode {
+    match iface.switchport_mode() {
         None | Some(SwitchportMode::Routed) => {
             let tagged_vlans = dot1q_subinterface_vlans(snapshot, device_name, &iface.name);
             if !tagged_vlans.is_empty() {
@@ -1186,39 +1196,39 @@ fn interface_framing_with_device(
             Some(PortFraming::Untagged)
         }
         Some(SwitchportMode::Access) => {
-            let vlan = iface.access_vlan.unwrap_or(1);
+            let vlan = iface.access_vlan().unwrap_or(1);
             let active = device.is_none_or(|d| device_vlan_is_active(d, explicit_vlans, vlan));
             active.then_some(PortFraming::Access { vlan })
         }
         Some(SwitchportMode::Trunk) => {
-            let raw_native = iface.native_vlan.unwrap_or(1);
-            let native_vlan =
-                if iface.allowed_vlans.is_empty() || iface.allowed_vlans.contains(&raw_native) {
-                    device
-                        .is_none_or(|d| device_vlan_is_active(d, explicit_vlans, raw_native))
-                        .then_some(raw_native)
-                } else {
-                    None
-                };
-
-            let tagged_vlans = if iface.allowed_vlans.is_empty() {
-                device.map_or_default(|dev| {
-                    dev.model
-                        .vlans
-                        .values()
-                        .filter(|v| v.active && Some(v.id) != native_vlan)
-                        .map(|v| v.id)
-                        .collect()
-                })
+            let raw_native = iface.native_vlan().unwrap_or(1);
+            let allowed = iface.allowed_vlans();
+            let native_vlan = if allowed.is_none_or(|a| a.contains(&raw_native)) {
+                device
+                    .is_none_or(|d| device_vlan_is_active(d, explicit_vlans, raw_native))
+                    .then_some(raw_native)
             } else {
-                iface
-                    .allowed_vlans
+                None
+            };
+
+            let tagged_vlans = if let Some(allowed) = allowed {
+                allowed
                     .iter()
                     .filter(|&v| {
                         Some(v) != native_vlan
                             && device.is_none_or(|d| device_vlan_is_active(d, explicit_vlans, v))
                     })
                     .collect()
+            } else {
+                device
+                    .and_then(|dev| dev.neutral.vlans())
+                    .map_or_default(|vlans| {
+                        vlans
+                            .values()
+                            .filter(|v| v.active && Some(v.id) != native_vlan)
+                            .map(|v| v.id)
+                            .collect()
+                    })
             };
 
             Some(PortFraming::Trunk {
@@ -1326,7 +1336,7 @@ fn register_intra_device_vlans(
         let mut vlan_members: BTreeMap<u16, Vec<CompactL2Node>> = BTreeMap::new();
         let explicit_vlans = snapshot.device_requires_explicit_vlan_definition(device_name, device);
 
-        for iface in device.model.interfaces.values() {
+        for iface in device.neutral.interfaces.values() {
             if !iface.enabled || iface.bundle_id.is_some() {
                 continue;
             }
@@ -1358,7 +1368,7 @@ fn register_intra_device_vlans(
             }
 
             if matches!(
-                iface.switchport_mode,
+                iface.switchport_mode(),
                 Some(SwitchportMode::Access | SwitchportMode::Trunk)
             ) {
                 register_switchport_vlans(
@@ -1416,10 +1426,10 @@ fn connect_logical_link(
 
     let has_rewrite = snapshot
         .interface(ep1)
-        .is_some_and(|i| i.vlan_rewrite.is_some())
+        .is_some_and(|i| i.vlan_rewrite().is_some())
         || snapshot
             .interface(ep2)
-            .is_some_and(|i| i.vlan_rewrite.is_some());
+            .is_some_and(|i| i.vlan_rewrite().is_some());
     if has_rewrite {
         for (v1, v2) in match_vlan_rewrite_pairs(snapshot, ep1, ep2) {
             add_pair(v1, v2);
@@ -1597,22 +1607,22 @@ mod tests {
         let mut stp = StpConfig::new(StpMode::RapidPvst);
         for &v in vlans {
             stp = stp.with_vlan_priority(v, priority);
-            model.vlans.insert(v, NeutralVlan::new(v));
+            model.switching_mut().vlans.insert(v, NeutralVlan::new(v));
             let mut svi = NeutralInterface::new(format!("Vlan{v}"));
-            svi.switchport_mode = Some(SwitchportMode::Routed);
+            svi.l2_mut().mode = Some(SwitchportMode::Routed);
             model.interfaces.insert(svi.name.clone(), svi);
         }
-        model.stp = Some(stp);
+        model.switching_mut().stp = Some(stp);
         for port in ["Ethernet1", "Ethernet2"] {
             let mut trunk = NeutralInterface::new(port);
-            trunk.switchport_mode = Some(SwitchportMode::Trunk);
-            trunk.native_vlan = Some(1);
-            trunk.allowed_vlans = vlans.iter().copied().collect();
+            trunk.l2_mut().mode = Some(SwitchportMode::Trunk);
+            trunk.l2_mut().native_vlan = Some(1);
+            trunk.l2_mut().allowed_vlans = vlans.iter().copied().collect();
             model.interfaces.insert(trunk.name.clone(), trunk);
         }
         let mut access = NeutralInterface::new("Ethernet3");
-        access.switchport_mode = Some(SwitchportMode::Access);
-        access.access_vlan = Some(vlans[0]);
+        access.l2_mut().mode = Some(SwitchportMode::Access);
+        access.l2_mut().access_vlan = Some(vlans[0]);
         model.interfaces.insert(access.name.clone(), access);
         NeutralDeviceConfig::from_model(model)
     }
@@ -1700,7 +1710,7 @@ mod tests {
     fn compact_layer2_serde_roundtrip_rebuilds_csr_lookups() {
         let mut no_stp_snap = make_three_switch_triangle();
         for dev in no_stp_snap.devices_mut().values_mut() {
-            dev.model.stp = Some(StpConfig::new(StpMode::Disabled));
+            dev.neutral.switching_mut().stp = Some(StpConfig::new(StpMode::Disabled));
         }
         let no_stp_topo = no_stp_snap.synthesize();
         assert!(no_stp_topo.stp.is_empty());

@@ -45,11 +45,12 @@ pub use ti_lfa::{TiLfaSid, compute_ti_lfa_backups};
 #[must_use]
 pub fn snapshot_has_mpls(snapshot: &NetworkSnapshot) -> bool {
     snapshot.devices().values().any(|dev_cfg| {
-        let dev = &dev_cfg.model;
-        if dev.mpls.is_some() {
+        let dev = &dev_cfg.neutral;
+        if dev.mpls().is_some() {
             return true;
         }
         if dev
+            .routing
             .isis_processes
             .iter()
             .any(|p| p.sr_mpls_enabled || !p.flex_algos.is_empty() || p.ti_lfa.is_some())
@@ -57,6 +58,7 @@ pub fn snapshot_has_mpls(snapshot: &NetworkSnapshot) -> bool {
             return true;
         }
         if dev
+            .routing
             .ospf_processes
             .iter()
             .any(|p| p.sr_mpls_enabled || p.ti_lfa.is_some())
@@ -64,8 +66,8 @@ pub fn snapshot_has_mpls(snapshot: &NetworkSnapshot) -> bool {
             return true;
         }
         dev.interfaces.values().any(|i| {
-            i.mpls.is_some()
-                || i.isis.as_ref().is_some_and(|ic| {
+            i.mpls().is_some()
+                || i.isis().is_some_and(|ic| {
                     !ic.prefix_sids.is_empty() || ic.frr_ti_lfa || ic.ti_lfa.is_some()
                 })
         })

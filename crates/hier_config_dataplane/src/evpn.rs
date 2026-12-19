@@ -245,7 +245,11 @@ fn intern_type5_route(
 const SYNTHETIC_L3VPN_VNI_BASE: u32 = 16_777_216;
 
 fn resolve_pe_transport_ip(model: &NeutralConfig) -> Option<IpAddr> {
-    let default_bgp = model.bgp_processes.iter().find(|p| p.vrf == DEFAULT_VRF)?;
+    let default_bgp = model
+        .routing
+        .bgp_processes
+        .iter()
+        .find(|p| p.vrf == DEFAULT_VRF)?;
     for nbr in default_bgp.neighbors.values() {
         let eff = default_bgp.effective_neighbor(nbr);
         if let Some(ip) = eff.local_address {
@@ -254,7 +258,7 @@ fn resolve_pe_transport_ip(model: &NeutralConfig) -> Option<IpAddr> {
         if let Some(src_if) = &eff.update_source
             && let Some(iface) = model.interfaces.get(src_if)
             && iface.enabled
-            && let Some(pfx) = iface.ipv4_addresses.first()
+            && let Some(pfx) = iface.ipv4_addresses().first()
         {
             return Some(IpAddr::V4(pfx.addr()));
         }
@@ -262,8 +266,8 @@ fn resolve_pe_transport_ip(model: &NeutralConfig) -> Option<IpAddr> {
     for cand in ["Loopback0", "lo0.0", "lo0", "system"] {
         if let Some(iface) = model.interfaces.get(cand)
             && iface.enabled
-            && iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) == DEFAULT_VRF
-            && let Some(pfx) = iface.ipv4_addresses.first()
+            && iface.vrf().unwrap_or(DEFAULT_VRF) == DEFAULT_VRF
+            && let Some(pfx) = iface.ipv4_addresses().first()
         {
             return Some(IpAddr::V4(pfx.addr()));
         }
@@ -276,7 +280,9 @@ fn resolve_pe_transport_ip(model: &NeutralConfig) -> Option<IpAddr> {
 /// and a `DEFAULT_VRF` BGP process) that require synthesized L3VPN overlay exchange (`LV#69`).
 #[must_use]
 pub(crate) fn has_synthesized_l3vpn(model: &NeutralConfig) -> bool {
-    if !model.vxlan_vnis.is_empty() || resolve_pe_transport_ip(model).is_none() {
+    if !model.vxlan_vnis().is_none_or(BTreeMap::is_empty)
+        || resolve_pe_transport_ip(model).is_none()
+    {
         return false;
     }
     model.vrfs.iter().any(|(vrf_name, vrf)| {
@@ -287,11 +293,12 @@ pub(crate) fn has_synthesized_l3vpn(model: &NeutralConfig) -> bool {
 
 fn effective_vni_configs(model: &NeutralConfig) -> Vec<(u32, Cow<'_, VxlanVniConfig>)> {
     let mut out: Vec<(u32, Cow<'_, VxlanVniConfig>)> = model
-        .vxlan_vnis
-        .iter()
+        .vxlan_vnis()
+        .into_iter()
+        .flatten()
         .map(|(&vni, cfg)| (vni, Cow::Borrowed(cfg)))
         .collect();
-    if model.vxlan_vnis.is_empty()
+    if model.vxlan_vnis().is_none_or(BTreeMap::is_empty)
         && let Some(pe_ip) = resolve_pe_transport_ip(model)
     {
         for (ord, (vrf_name, vrf)) in model.vrfs.iter().enumerate() {
@@ -346,7 +353,7 @@ pub(crate) fn step_evpn_tables_dirty(
     if iter > 1 {
         let any_l3_vni_dirty = prev_dirty_rib_vrfs.iter().any(|(dev_name, vrf)| {
             snapshot.devices().get(dev_name).is_some_and(|d| {
-                effective_vni_configs(&d.model)
+                effective_vni_configs(&d.neutral)
                     .iter()
                     .any(|(_, cfg)| cfg.is_l3 && cfg.vrf.as_deref() == Some(vrf.as_str()))
             })
@@ -515,7 +522,7 @@ fn originate_evpn_routes(
 ) -> OriginatedEvpnPools {
     let mut out = OriginatedEvpnPools::default();
     for (device_name, device) in snapshot.devices() {
-        let model = &device.model;
+        let model = &device.neutral;
         let vni_cfgs = effective_vni_configs(model);
         for (vni, cfg) in &vni_cfgs {
             let vni = *vni;
@@ -587,7 +594,11 @@ fn originate_l2_vni_routes(
         &mut out.by_vni_type3,
     );
 
-    for local_t2 in &model.local_evpn_type2_routes {
+    for local_t2 in model
+        .overlays
+        .as_deref()
+        .map_or(&[][..], |o| o.local_evpn_type2_routes.as_slice())
+    {
         if local_t2.vni != vni {
             continue;
         }
@@ -675,8 +686,16 @@ fn originate_l3_vni_routes(
     route_arena: &RouteArena,
     out: &mut OriginatedEvpnPools,
 ) {
-    let vrf_bgp = model.bgp_processes.iter().find(|p| p.vrf == vrf_name);
-    let underlay_bgp = model.bgp_processes.iter().find(|p| p.vrf == DEFAULT_VRF);
+    let vrf_bgp = model
+        .routing
+        .bgp_processes
+        .iter()
+        .find(|p| p.vrf == vrf_name);
+    let underlay_bgp = model
+        .routing
+        .bgp_processes
+        .iter()
+        .find(|p| p.vrf == DEFAULT_VRF);
     let underlay_ebgp_as = underlay_bgp.and_then(|ub| {
         let has_ebgp = ub.neighbors.values().any(|n| {
             ub.effective_neighbor(n)
@@ -766,7 +785,7 @@ fn import_evpn_routes(
 ) -> CompactEvpnTables {
     let mut devices: BTreeMap<String, CompactEvpnRib> = BTreeMap::new();
     for (device_name, device) in snapshot.devices() {
-        let model = &device.model;
+        let model = &device.neutral;
         let vni_cfgs = effective_vni_configs(model);
         if vni_cfgs.is_empty() {
             continue;
@@ -1266,12 +1285,12 @@ fn resolve_underlay_vrf(snapshot: &NetworkSnapshot, node: &str, vni: u32) -> Str
     let Some(dev) = snapshot.device(node) else {
         return DEFAULT_VRF.to_string();
     };
-    let Some(cfg) = dev.model.vxlan_vnis.get(&vni) else {
+    let Some(cfg) = dev.neutral.vxlan_vnis().and_then(|m| m.get(&vni)) else {
         return DEFAULT_VRF.to_string();
     };
     if let Some(src_iface) = cfg.source_interface.as_deref()
-        && let Some(iface) = dev.model.interfaces.get(src_iface)
-        && let Some(vrf) = iface.vrf.as_deref()
+        && let Some(iface) = dev.neutral.interfaces.get(src_iface)
+        && let Some(vrf) = iface.vrf()
     {
         return vrf.to_string();
     }
@@ -1488,7 +1507,7 @@ fn check_interface_mtu(
 ) {
     let Some(configured_mtu) = snapshot
         .device(node)
-        .and_then(|dev| dev.model.interfaces.get(interface))
+        .and_then(|dev| dev.neutral.interfaces.get(interface))
         .and_then(|iface| iface.mtu)
     else {
         return;
@@ -1564,12 +1583,12 @@ pub fn elect_evpn_esi_designated_forwarders(
     let mut es_members: BTreeMap<String, EsiAccumulator> = BTreeMap::new();
 
     for (node, dev) in snapshot.devices() {
-        let model = &dev.model;
+        let model = &dev.neutral;
         let orig_ip = model
             .interfaces
             .get("lo0.0")
             .or_else(|| model.interfaces.get("Loopback0"))
-            .and_then(|i| i.ipv4_addresses.first())
+            .and_then(|i| i.ipv4_addresses().first())
             .map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |p| {
                 IpAddr::V4(p.addr())
             });
@@ -1577,7 +1596,7 @@ pub fn elect_evpn_esi_designated_forwarders(
             if !iface.enabled {
                 continue;
             }
-            let Some(esi_cfg) = &iface.evpn_esi else {
+            let Some(esi_cfg) = &iface.evpn_esi() else {
                 continue;
             };
             let Some(esi_str) = esi_cfg.esi.as_deref() else {
@@ -1597,13 +1616,15 @@ pub fn elect_evpn_esi_designated_forwarders(
             if esi_cfg.all_active.unwrap_or(false) {
                 entry.all_active = true;
             }
-            if let Some(vid) = iface.access_vlan.or(iface.native_vlan) {
+            if let Some(vid) = iface.access_vlan().or_else(|| iface.native_vlan()) {
                 entry.services.insert(u32::from(vid));
             }
-            for vid in &iface.allowed_vlans {
-                entry.services.insert(u32::from(vid));
+            if let Some(vlans) = iface.allowed_vlans() {
+                for vid in vlans {
+                    entry.services.insert(u32::from(vid));
+                }
             }
-            for &vni in model.vxlan_vnis.keys() {
+            for &vni in model.vxlan_vnis().into_iter().flat_map(BTreeMap::keys) {
                 entry.services.insert(vni);
             }
         }
@@ -1685,20 +1706,25 @@ mod tests {
             cfg.vrfs.insert("tenant".to_string(), vrf);
 
             let mut lo0 = NeutralInterface::new("Loopback0");
-            lo0.ipv4_addresses.push(vtep.parse().expect("vtep"));
+            lo0.l3_mut()
+                .ipv4_addresses
+                .push(vtep.parse().expect("vtep"));
             cfg.interfaces.insert("Loopback0".into(), lo0);
 
             let mut eth1 = NeutralInterface::new("Ethernet1/1");
-            eth1.ipv4_addresses
+            eth1.l3_mut()
+                .ipv4_addresses
                 .push(underlay_ip.parse().expect("underlay"));
             cfg.interfaces.insert("Ethernet1/1".into(), eth1);
 
             let mut eth2 = NeutralInterface::new("Ethernet1/2");
-            eth2.vrf = Some("tenant".into());
-            eth2.ipv4_addresses.push(tenant_ip.parse().expect("tenant"));
+            eth2.l3_mut().vrf = Some("tenant".into());
+            eth2.l3_mut()
+                .ipv4_addresses
+                .push(tenant_ip.parse().expect("tenant"));
             cfg.interfaces.insert("Ethernet1/2".into(), eth2);
 
-            cfg.static_routes.push(StaticRoute {
+            cfg.routing.static_routes.push(StaticRoute {
                 vrf: DEFAULT_VRF.into(),
                 prefix: remote_vtep.parse().expect("remote vtep"),
                 next_hop: StaticRouteNextHop::Ip {
@@ -1715,12 +1741,12 @@ mod tests {
 
             let mut l3_vni = VxlanVniConfig::l3(10001, "tenant");
             l3_vni.source_interface = Some("Loopback0".into());
-            cfg.vxlan_vnis.insert(10001, l3_vni);
+            cfg.overlays_mut().vxlan_vnis.insert(10001, l3_vni);
 
             let mut bgp = BgpProcess::new(65000);
             bgp.vrf = "tenant".into();
             bgp.redistribute_connected = redistribute_connected;
-            cfg.bgp_processes.push(bgp);
+            cfg.routing.bgp_processes.push(bgp);
 
             cfg
         };

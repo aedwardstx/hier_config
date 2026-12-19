@@ -5,8 +5,8 @@
 use std::net::IpAddr;
 
 use hier_config_ir::{
-    DEFAULT_VRF, IpPrefix, IpProtocol, LinuxRuleAction, NatDirection, NeutralConfig, TcAction,
-    TcClass, TcDirection, TcFilter, TcMatch, TcQdisc, TcQdiscKind,
+    DEFAULT_VRF, IpPrefix, IpProtocol, LinuxRuleAction, NatDirection, TcAction, TcClass,
+    TcDirection, TcFilter, TcMatch, TcQdisc, TcQdiscKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -179,15 +179,16 @@ pub const fn tc_match_flow(matcher: &TcMatch, flow: Flow, meta: PacketMeta) -> b
 /// priority order against `(flow, meta)`.
 #[must_use]
 pub fn eval_tc_filters(
-    config: &NeutralConfig,
+    device: &hier_config_ir::DeviceConfig,
     interface: &str,
     direction: TcDirection,
     flow: Flow,
     meta: PacketMeta,
 ) -> TcFilterOutcome {
-    let mut matching_filters: Vec<&TcFilter> = config
-        .linux_tc
-        .filters
+    let mut matching_filters: Vec<&TcFilter> = device
+        .vendor_ext
+        .as_deref()
+        .map_or(&[][..], |ve| ve.data().linux_tc.filters.as_slice())
         .iter()
         .filter(|f| f.interface == interface && f.direction == direction)
         .collect();
@@ -294,12 +295,16 @@ fn apply_tc_nat_action(
 /// `meta.fwmark` and `meta.dscp`.
 #[must_use]
 pub fn eval_linux_mangle(
-    config: &NeutralConfig,
+    device: &hier_config_ir::DeviceConfig,
     ingress_iface: Option<&str>,
     flow: Flow,
     mut meta: PacketMeta,
 ) -> PacketMeta {
-    for rule in &config.linux_mangle_rules {
+    let rules = device
+        .vendor_ext
+        .as_deref()
+        .map_or(&[][..], |ve| ve.data().linux_mangle_rules.as_slice());
+    for rule in rules {
         if let Some(req_iface) = &rule.interface
             && ingress_iface != Some(req_iface.as_str())
         {
@@ -333,12 +338,15 @@ pub fn eval_linux_policy_rules(
     meta: PacketMeta,
 ) -> Option<(u32, LinuxPolicyDecision)> {
     let device = dataplane.snapshot().device(node)?;
-    if device.model.linux_policy_rules.is_empty() {
+    let policy_rules = device
+        .vendor_ext
+        .as_deref()
+        .map_or(&[][..], |ve| ve.data().linux_policy_rules.as_slice());
+    if policy_rules.is_empty() {
         return None;
     }
 
-    let mut rules: Vec<&hier_config_ir::LinuxPolicyRule> =
-        device.model.linux_policy_rules.iter().collect();
+    let mut rules: Vec<&hier_config_ir::LinuxPolicyRule> = policy_rules.iter().collect();
     rules.sort_by_key(|r| r.priority);
 
     for rule in rules {
@@ -396,36 +404,32 @@ pub fn eval_linux_policy_rules(
 /// `interface`.
 #[must_use]
 pub fn classify_tc_qos(
-    config: &NeutralConfig,
+    device: &hier_config_ir::DeviceConfig,
     interface: &str,
     flow: Flow,
     dscp: u8,
     fwmark: u32,
 ) -> Option<TcQosClassification> {
-    let root_qdisc: Option<&TcQdisc> = config.linux_tc.qdiscs.iter().find(|q| {
+    let tc = &device.vendor_ext.as_deref()?.data().linux_tc;
+    let root_qdisc: Option<&TcQdisc> = tc.qdiscs.iter().find(|q| {
         q.interface == interface
             && q.parent.is_none()
             && !matches!(q.kind, TcQdiscKind::Ingress | TcQdiscKind::Clsact)
     });
 
-    let has_egress_filters = config
-        .linux_tc
+    let has_egress_filters = tc
         .filters
         .iter()
         .any(|f| f.interface == interface && f.direction == TcDirection::Egress);
 
-    let has_classes = config
-        .linux_tc
-        .classes
-        .iter()
-        .any(|c| c.interface == interface);
+    let has_classes = tc.classes.iter().any(|c| c.interface == interface);
 
     if root_qdisc.is_none() && !has_egress_filters && !has_classes {
         return None;
     }
 
     let outcome = eval_tc_filters(
-        config,
+        device,
         interface,
         TcDirection::Egress,
         flow,
@@ -456,17 +460,13 @@ pub fn classify_tc_qos(
     });
 
     let matched_class: Option<&TcClass> = class_handle.as_deref().and_then(|cid| {
-        config
-            .linux_tc
-            .classes
+        tc.classes
             .iter()
             .find(|c| c.interface == interface && c.handle == cid)
     });
 
     let leaf_qdisc: Option<String> = class_handle.as_deref().and_then(|cid| {
-        config
-            .linux_tc
-            .qdiscs
+        tc.qdiscs
             .iter()
             .find(|q| q.interface == interface && q.parent.as_deref() == Some(cid))
             .map(|q| q.kind.as_str().to_string())

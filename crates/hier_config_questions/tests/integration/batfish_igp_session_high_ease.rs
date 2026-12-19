@@ -22,7 +22,7 @@ use hier_config_ir::{
     Ipv6Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface, OspfAdvancedConfig,
     OspfDefaultOriginate, OspfExternalMetricType, OspfNetworkType, OspfProcess,
     OspfRedistributePolicy, OspfRedistributeSource, SecretValue, StaticRoute, StaticRouteNextHop,
-    SwitchportMode, VrfLeakConfig, VxlanVniConfig, infer_ospf_router_id, ospf_advanced_key,
+    SwitchportMode, VrfLeakConfig, VxlanVniConfig, infer_ospf_router_id,
 };
 use hier_config_questions::{
     AnswerValue, BgpPeerConfigurationQuestion, BgpSessionCompatibilityQuestion, BgpSessionStatus,
@@ -41,7 +41,7 @@ fn v6(s: &str) -> Ipv6Prefix {
 
 fn iface_v4(name: &str, cidr: &str) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.ipv4_addresses.push(v4(cidr));
+    iface.l3_mut().ipv4_addresses.push(v4(cidr));
     iface
 }
 
@@ -64,11 +64,10 @@ fn build_two_router_ospf_snapshot(
         .interface_areas
         .insert("GigabitEthernet0/0".to_string(), 0);
     ospf1.interface_areas.insert("Loopback0".to_string(), 0);
-    r1.ospf_processes.push(ospf1);
     if !r1_adv.is_empty() {
-        r1.ospf_advanced
-            .insert(ospf_advanced_key(DEFAULT_VRF, "1"), r1_adv);
+        ospf1.advanced = Some(Box::new(r1_adv));
     }
+    r1.routing.ospf_processes.push(ospf1);
 
     let mut r2 = NeutralConfig::new();
     let mut r2_eth = iface_v4("GigabitEthernet0/0", r2_link_cidr);
@@ -81,11 +80,10 @@ fn build_two_router_ospf_snapshot(
         .interface_areas
         .insert("GigabitEthernet0/0".to_string(), 0);
     ospf2.interface_areas.insert("Loopback0".to_string(), 0);
-    r2.ospf_processes.push(ospf2);
     if !r2_adv.is_empty() {
-        r2.ospf_advanced
-            .insert(ospf_advanced_key(DEFAULT_VRF, "1"), r2_adv);
+        ospf2.advanced = Some(Box::new(r2_adv));
     }
+    r2.routing.ospf_processes.push(ospf2);
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", NeutralDeviceConfig::from_model(r1))
@@ -225,7 +223,7 @@ fn ospf_default_metric_applies_to_redistribute_connected_with_default_20() {
             .interface_areas
             .insert("GigabitEthernet0/0".to_string(), 0);
         ospf1.redistribute_connected = true;
-        r1.ospf_processes.push(ospf1);
+        r1.routing.ospf_processes.push(ospf1);
 
         let mut adv1 = OspfAdvancedConfig {
             default_metric,
@@ -243,8 +241,7 @@ fn ospf_default_metric_applies_to_redistribute_connected_with_default_20() {
             );
         }
         if !adv1.is_empty() {
-            r1.ospf_advanced
-                .insert(ospf_advanced_key(DEFAULT_VRF, "1"), adv1);
+            r1.routing.ospf_processes[0].advanced = Some(Box::new(adv1));
         }
 
         let mut r2 = NeutralConfig::new();
@@ -256,7 +253,7 @@ fn ospf_default_metric_applies_to_redistribute_connected_with_default_20() {
         ospf2
             .interface_areas
             .insert("GigabitEthernet0/0".to_string(), 0);
-        r2.ospf_processes.push(ospf2);
+        r2.routing.ospf_processes.push(ospf2);
 
         NetworkSnapshot::new()
             .with_device("r1", NeutralDeviceConfig::from_model(r1))
@@ -313,7 +310,7 @@ fn ospf_admin_distance_and_external_admin_distance_overrides() {
         .insert("GigabitEthernet0/0".to_string(), 0);
     ospf1.interface_areas.insert("Loopback0".to_string(), 0);
     ospf1.redistribute_connected = true;
-    r1.ospf_processes.push(ospf1);
+    r1.routing.ospf_processes.push(ospf1);
 
     let mut r2 = NeutralConfig::new();
     r2.interfaces.insert(
@@ -324,7 +321,7 @@ fn ospf_admin_distance_and_external_admin_distance_overrides() {
     ospf2
         .interface_areas
         .insert("GigabitEthernet0/0".to_string(), 0);
-    r2.ospf_processes.push(ospf2);
+    r2.routing.ospf_processes.push(ospf2);
     let adv2 = OspfAdvancedConfig {
         admin_distance: Some(95),
         external_admin_distance: Some(150),
@@ -335,8 +332,7 @@ fn ospf_admin_distance_and_external_admin_distance_overrides() {
     assert_eq!(round_trip, adv2);
     assert_eq!(round_trip.effective_internal_ad(), 95);
     assert_eq!(round_trip.effective_external_ad(), 150);
-    r2.ospf_advanced
-        .insert(ospf_advanced_key(DEFAULT_VRF, "1"), adv2);
+    r2.routing.ospf_processes[0].advanced = Some(Box::new(adv2));
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", NeutralDeviceConfig::from_model(r1))
@@ -392,7 +388,7 @@ fn ospf_area_range_override_metric_sets_type3_summary_cost() {
         .interface_areas
         .insert("GigabitEthernet0/0".to_string(), 1);
     ospf1.interface_areas.insert("Loopback0".to_string(), 1);
-    r1.ospf_processes.push(ospf1);
+    r1.routing.ospf_processes.push(ospf1);
 
     let mut r2 = NeutralConfig::new();
     r2.interfaces.insert(
@@ -410,7 +406,7 @@ fn ospf_area_range_override_metric_sets_type3_summary_cost() {
     ospf2
         .interface_areas
         .insert("GigabitEthernet0/1".to_string(), 0);
-    r2.ospf_processes.push(ospf2);
+    r2.routing.ospf_processes.push(ospf2);
     let mut adv2 = OspfAdvancedConfig::default();
     adv2.area_ranges.push(
         OspfAreaRange {
@@ -421,8 +417,7 @@ fn ospf_area_range_override_metric_sets_type3_summary_cost() {
         }
         .with_override_metric(42),
     );
-    r2.ospf_advanced
-        .insert(ospf_advanced_key(DEFAULT_VRF, "1"), adv2);
+    r2.routing.ospf_processes[0].advanced = Some(Box::new(adv2));
 
     let mut r3 = NeutralConfig::new();
     r3.interfaces.insert(
@@ -436,7 +431,7 @@ fn ospf_area_range_override_metric_sets_type3_summary_cost() {
     ospf3
         .interface_costs
         .insert("GigabitEthernet0/0".to_string(), 5);
-    r3.ospf_processes.push(ospf3);
+    r3.routing.ospf_processes.push(ospf3);
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", NeutralDeviceConfig::from_model(r1))
@@ -469,7 +464,7 @@ fn ospf_default_information_originate_always_blocks_peer_default_route() {
     ospf1
         .interface_areas
         .insert("GigabitEthernet0/0".to_string(), 0);
-    r1.ospf_processes.push(ospf1);
+    r1.routing.ospf_processes.push(ospf1);
     let adv1 = OspfAdvancedConfig {
         default_information_originate: Some(OspfDefaultOriginate {
             always: true,
@@ -479,8 +474,7 @@ fn ospf_default_information_originate_always_blocks_peer_default_route() {
         }),
         ..OspfAdvancedConfig::default()
     };
-    r1.ospf_advanced
-        .insert(ospf_advanced_key(DEFAULT_VRF, "1"), adv1);
+    r1.routing.ospf_processes[0].advanced = Some(Box::new(adv1));
 
     let mut r2 = NeutralConfig::new();
     r2.interfaces.insert(
@@ -498,7 +492,7 @@ fn ospf_default_information_originate_always_blocks_peer_default_route() {
     ospf2
         .interface_areas
         .insert("GigabitEthernet0/1".to_string(), 0);
-    r2.ospf_processes.push(ospf2);
+    r2.routing.ospf_processes.push(ospf2);
     let adv2 = OspfAdvancedConfig {
         default_information_originate: Some(OspfDefaultOriginate {
             always: true,
@@ -508,8 +502,7 @@ fn ospf_default_information_originate_always_blocks_peer_default_route() {
         }),
         ..OspfAdvancedConfig::default()
     };
-    r2.ospf_advanced
-        .insert(ospf_advanced_key(DEFAULT_VRF, "1"), adv2);
+    r2.routing.ospf_processes[0].advanced = Some(Box::new(adv2));
 
     let mut r3 = NeutralConfig::new();
     r3.interfaces.insert(
@@ -520,7 +513,7 @@ fn ospf_default_information_originate_always_blocks_peer_default_route() {
     ospf3
         .interface_areas
         .insert("GigabitEthernet0/0".to_string(), 0);
-    r3.ospf_processes.push(ospf3);
+    r3.routing.ospf_processes.push(ospf3);
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", NeutralDeviceConfig::from_model(r1))
@@ -569,7 +562,7 @@ fn ospf_automatic_router_id_inference_highest_loopback_else_highest_non_loopback
         infer_ospf_router_id(&d1, &ospf1),
         Some(Ipv4Addr::new(10, 0, 0, 9))
     );
-    d1.ospf_processes.push(ospf1);
+    d1.routing.ospf_processes.push(ospf1);
 
     // Device 2: no active loopbacks -> highest active L3 non-loopback IPv4 wins (ignoring switchports).
     let mut d2 = NeutralConfig::new();
@@ -582,14 +575,14 @@ fn ospf_automatic_router_id_inference_highest_loopback_else_highest_non_loopback
         iface_v4("GigabitEthernet0/0/0/1", "172.16.9.1/24"),
     );
     let mut sw = iface_v4("GigabitEthernet0/0/0/2", "192.168.250.1/24");
-    sw.switchport_mode = Some(SwitchportMode::Access);
+    sw.l2_mut().mode = Some(SwitchportMode::Access);
     d2.interfaces.insert(sw.name.clone(), sw);
     let ospf2 = OspfProcess::new("CORE");
     assert_eq!(
         infer_ospf_router_id(&d2, &ospf2),
         Some(Ipv4Addr::new(172, 16, 9, 1))
     );
-    d2.ospf_processes.push(ospf2);
+    d2.routing.ospf_processes.push(ospf2);
 
     let snap = NetworkSnapshot::new()
         .with_device("xr1", NeutralDeviceConfig::from_model(d1))
@@ -628,7 +621,7 @@ fn eigrp_redistribute_without_explicit_metric_and_multiple_distinct_asns() {
         "GigabitEthernet0/1".to_string(),
         iface_v4("GigabitEthernet0/1", "192.0.2.1/24"),
     );
-    r1.static_routes.push(StaticRoute {
+    r1.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IpPrefix::V4(v4("203.0.113.0/24")),
         next_hop: StaticRouteNextHop::Discard,
@@ -666,7 +659,7 @@ fn eigrp_redistribute_without_explicit_metric_and_multiple_distinct_asns() {
         eigrp1.effective_seed_metric(None),
         EigrpSeedMetric::default()
     );
-    r1.eigrp_processes.push(eigrp1);
+    r1.routing.eigrp_processes.push(eigrp1);
 
     let mut r2 = NeutralConfig::new();
     r2.interfaces.insert(
@@ -675,7 +668,7 @@ fn eigrp_redistribute_without_explicit_metric_and_multiple_distinct_asns() {
     );
     let mut eigrp2 = EigrpProcess::new(100);
     eigrp2.networks.push(EigrpNetwork::new(v4("10.0.12.0/30")));
-    r2.eigrp_processes.push(eigrp2);
+    r2.routing.eigrp_processes.push(eigrp2);
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", NeutralDeviceConfig::from_model(r1))
@@ -847,11 +840,11 @@ fn ospf_session_compatibility_validates_mtu_mask_network_type_and_timers() {
 fn bgp_peer_configuration_reports_enabled_address_families() {
     let mut model = NeutralConfig::new();
     let mut eth = iface_v4("Ethernet1", "10.0.12.1/30");
-    eth.ipv6_addresses.push(v6("2001:db8:12::1/64"));
+    eth.l3_mut().ipv6_addresses.push(v6("2001:db8:12::1/64"));
     model.interfaces.insert(eth.name.clone(), eth);
 
     // Enable EVPN (VXLAN VNI) and VPNv4 (VRF route-target leaking).
-    model.vxlan_vnis.insert(
+    model.overlays_mut().vxlan_vnis.insert(
         10100,
         VxlanVniConfig {
             vni: 10100,
@@ -867,16 +860,17 @@ fn bgp_peer_configuration_reports_enabled_address_families() {
             export_rts: BTreeSet::new(),
         },
     );
-    model.vrf_leak_configs.insert(
-        "CUST_A".to_string(),
-        VrfLeakConfig {
-            vrf: "CUST_A".to_string(),
-            import_route_targets: BTreeSet::from(["65001:100".to_string()]),
-            export_route_targets: BTreeSet::from(["65001:100".to_string()]),
-            import_route_map: None,
-            export_route_map: None,
-        },
-    );
+    model
+        .vrfs
+        .entry("CUST_A".to_string())
+        .or_default()
+        .leak_policy = Some(Box::new(VrfLeakConfig {
+        vrf: "CUST_A".to_string(),
+        import_route_targets: BTreeSet::from(["65001:100".to_string()]),
+        export_route_targets: BTreeSet::from(["65001:100".to_string()]),
+        import_route_map: None,
+        export_route_map: None,
+    }));
 
     let mut bgp = BgpProcess::new(65001);
     let peer_v4 = IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2));
@@ -893,7 +887,7 @@ fn bgp_peer_configuration_reports_enabled_address_families() {
         activated_neighbors: vec![BgpIpv6Neighbor::new(peer_v6_addr)],
         ..BgpIpv6UnicastConfig::default()
     });
-    model.bgp_processes.push(bgp);
+    model.routing.bgp_processes.push(bgp);
 
     let snap = NetworkSnapshot::new().with_device("leaf1", NeutralDeviceConfig::from_model(model));
 
@@ -949,7 +943,7 @@ fn bgp_session_compatibility_checks_md5_password_direct_and_peer_group() {
             n1.password = pw1.map(SecretValue::from);
         }
         bgp1.neighbors.insert(n1.peer_ip, n1);
-        r1.bgp_processes.push(bgp1);
+        r1.routing.bgp_processes.push(bgp1);
 
         let mut r2 = NeutralConfig::new();
         r2.interfaces.insert(
@@ -961,7 +955,7 @@ fn bgp_session_compatibility_checks_md5_password_direct_and_peer_group() {
         n2.remote_as = Some(65001);
         n2.password = pw2.map(SecretValue::from);
         bgp2.neighbors.insert(n2.peer_ip, n2);
-        r2.bgp_processes.push(bgp2);
+        r2.routing.bgp_processes.push(bgp2);
 
         NetworkSnapshot::new()
             .with_device("r1", NeutralDeviceConfig::from_model(r1))

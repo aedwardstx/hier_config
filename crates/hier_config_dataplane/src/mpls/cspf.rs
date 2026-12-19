@@ -119,26 +119,26 @@ impl TrafficEngineeringDb {
     ) -> Self {
         let mut ted = Self::default();
         for (hostname, dev_cfg) in snapshot.devices() {
-            let dev = &dev_cfg.model;
+            let dev = &dev_cfg.neutral;
             ted.links_by_node.entry(hostname.clone()).or_default();
             let mut rid: Option<IpAddr> = dev
+                .routing
                 .ospf_processes
                 .first()
                 .and_then(|p| p.router_id.map(IpAddr::V4))
                 .or_else(|| {
-                    dev.mpls
-                        .as_deref()
+                    dev.mpls()
                         .and_then(|m| m.ldp.as_ref()?.router_id.map(IpAddr::V4))
                 });
             for (ifname, iface) in &dev.interfaces {
-                for pfx in &iface.ipv4_addresses {
+                for pfx in iface.ipv4_addresses() {
                     let ip = IpAddr::V4(pfx.addr());
                     ted.ip_to_node.entry(ip).or_insert_with(|| hostname.clone());
                     if rid.is_none() && ifname.to_ascii_lowercase().starts_with("loopback") {
                         rid = Some(ip);
                     }
                 }
-                for pfx in &iface.ipv6_addresses {
+                for pfx in iface.ipv6_addresses() {
                     let ip = IpAddr::V6(pfx.addr());
                     ted.ip_to_node.entry(ip).or_insert_with(|| hostname.clone());
                 }
@@ -153,12 +153,12 @@ impl TrafficEngineeringDb {
         for adj in isis_adjacencies {
             let iface = snapshot
                 .device(&adj.node)
-                .and_then(|d| d.model.interfaces.get(&adj.interface));
+                .and_then(|d| d.neutral.interfaces.get(&adj.interface));
             let metric = iface
-                .and_then(|i| i.isis.as_ref())
+                .and_then(|i| i.isis())
                 .and_then(|ic| ic.metric_l2.or(ic.metric_l1))
                 .unwrap_or(10);
-            let is_p2p = iface.and_then(|i| i.isis.as_ref()).is_some_and(|ic| {
+            let is_p2p = iface.and_then(|i| i.isis()).is_some_and(|ic| {
                 ic.network_type == Some(hier_config_ir::IsisNetworkType::PointToPoint)
             });
             isis_metric_map.insert((adj.node.clone(), adj.interface.clone()), (metric, !is_p2p));
@@ -234,11 +234,11 @@ fn build_ted_link(
     to_iface: &str,
     isis_metric_map: &BTreeMap<(String, String), (u32, bool)>,
 ) -> TedLink {
-    let from_dev = snapshot.device(from).map(|d| &d.model);
+    let from_dev = snapshot.device(from).map(|d| &d.neutral);
     let from_if = from_dev.and_then(|d| d.interfaces.get(from_iface));
     let to_if = snapshot
         .device(to)
-        .and_then(|d| d.model.interfaces.get(to_iface));
+        .and_then(|d| d.neutral.interfaces.get(to_iface));
 
     let (isis_metric, is_broadcast) = isis_metric_map
         .get(&(from.to_string(), from_iface.to_string()))
@@ -246,14 +246,15 @@ fn build_ted_link(
         .unwrap_or_else(|| {
             let ospf_cost = from_dev
                 .and_then(|d| {
-                    d.ospf_processes
+                    d.routing
+                        .ospf_processes
                         .iter()
                         .find_map(|p| p.interface_costs.get(from_iface).copied())
                 })
                 .unwrap_or(10);
             (ospf_cost, false)
         });
-    let mpls_if = from_if.and_then(|i| i.mpls.as_deref());
+    let mpls_if = from_if.and_then(|i| i.mpls());
     let te_metric = mpls_if.and_then(|m| m.te_metric).unwrap_or(isis_metric);
     let delay_us = mpls_if.and_then(|m| m.delay_us);
     let affinities = mpls_if.map_or_default(|m| m.affinities.clone());
@@ -261,9 +262,7 @@ fn build_ted_link(
     let max_bw = mpls_if.and_then(|m| m.rsvp_bandwidth_kbps);
     let unreserved = [max_bw.unwrap_or(u64::MAX); 8];
 
-    let ldp_dev = from_dev
-        .and_then(|d| d.mpls.as_deref())
-        .and_then(|m| m.ldp.as_ref());
+    let ldp_dev = from_dev.and_then(|d| d.mpls()).and_then(|m| m.ldp.as_ref());
     let ldp_enabled = mpls_if
         .and_then(|m| m.ldp_enabled)
         .unwrap_or_else(|| ldp_dev.is_some_and(|l| l.enabled && l.interfaces.contains(from_iface)));
@@ -272,16 +271,16 @@ fn build_ted_link(
         || ldp_enabled
         || rsvp_enabled
         || from_dev.is_some_and(|d| {
-            d.isis_processes.iter().any(|p| p.sr_mpls_enabled)
-                || d.ospf_processes.iter().any(|p| p.sr_mpls_enabled)
+            d.routing.isis_processes.iter().any(|p| p.sr_mpls_enabled)
+                || d.routing.ospf_processes.iter().any(|p| p.sr_mpls_enabled)
         });
 
     let src_addr = from_if
-        .and_then(|i| i.ipv4_addresses.first().map(|p| IpAddr::V4(p.addr())))
-        .or_else(|| from_if.and_then(|i| i.ipv6_addresses.first().map(|p| IpAddr::V6(p.addr()))));
+        .and_then(|i| i.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr())))
+        .or_else(|| from_if.and_then(|i| i.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr()))));
     let dst_addr = to_if
-        .and_then(|i| i.ipv4_addresses.first().map(|p| IpAddr::V4(p.addr())))
-        .or_else(|| to_if.and_then(|i| i.ipv6_addresses.first().map(|p| IpAddr::V6(p.addr()))));
+        .and_then(|i| i.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr())))
+        .or_else(|| to_if.and_then(|i| i.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr()))));
 
     TedLink {
         from: from.to_string(),

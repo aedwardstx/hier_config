@@ -16,7 +16,6 @@ use hier_config_ir::{
     BgpNeighbor, BgpProcess, DEFAULT_OSPF_HELLO_INTERVAL_SECS, DEFAULT_OSPF_PRIORITY, DEFAULT_VRF,
     IpPrefix, Ipv4Prefix, Ipv6Prefix, NeutralConfig, NeutralInterface, OspfAdvancedConfig,
     OspfNetworkType, OspfProcess, SecretValue, SwitchportMode, is_loopback_interface_name,
-    ospf_advanced_key,
 };
 use hier_config_topology::NodeInterface;
 use serde::{Deserialize, Serialize};
@@ -126,12 +125,12 @@ impl BgpSessionCompatibilityQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == device_name) {
                 continue;
             }
-            for bgp in &device.model.bgp_processes {
+            for bgp in &device.neutral.routing.bgp_processes {
                 let local_rib = dataplane.packed_vrf_rib(device_name, &bgp.vrf);
                 for nbr in bgp.neighbors.values() {
                     let row = evaluate_bgp_neighbor(
                         device_name,
-                        &device.model,
+                        &device.neutral,
                         bgp,
                         nbr,
                         local_rib,
@@ -243,7 +242,8 @@ fn evaluate_bgp_neighbor(
     };
 
     let Some(peer_bgp) = peer_dev
-        .model
+        .neutral
+        .routing
         .bgp_processes
         .iter()
         .find(|p| p.vrf == bgp.vrf)
@@ -492,22 +492,22 @@ impl OspfSessionCompatibilityQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == device_name) {
                 continue;
             }
-            for ospf in &device.model.ospf_processes {
-                for iface in device.model.interfaces.values() {
-                    if !iface.enabled || iface.bundle_id.is_some() {
+            for ospf in &device.neutral.routing.ospf_processes {
+                for iface in device.neutral.interfaces.values() {
+                    if !iface.enabled || iface.bundle_id().is_some() {
                         continue;
                     }
-                    let iface_vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+                    let iface_vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
                     if iface_vrf != ospf.vrf {
                         continue;
                     }
                     let Some(local_area) =
-                        ospf.area_for_interface(&iface.name, &iface.ipv4_addresses)
+                        ospf.area_for_interface(&iface.name, iface.ipv4_addresses())
                     else {
                         continue;
                     };
                     let local_passive = ospf.is_interface_passive(&iface.name);
-                    let local_ip = iface.ipv4_addresses.first().map(|p| p.addr().to_string());
+                    let local_ip = iface.ipv4_addresses().first().map(|p| p.addr().to_string());
                     let endpoint = NodeInterface::new(device_name.clone(), iface.name.clone());
                     let neighbors: Vec<_> = topology
                         .layer3
@@ -555,12 +555,9 @@ impl OspfSessionCompatibilityQuestion {
                     }
 
                     for edge in neighbors {
-                        let local_adv = device
-                            .model
-                            .ospf_advanced
-                            .get(&ospf_advanced_key(&ospf.vrf, &ospf.process_id));
+                        let local_adv = ospf.advanced.as_deref();
                         let remote_info = snapshot.devices().get(&edge.node2.node).and_then(|d| {
-                            find_ospf_iface_info(&d.model, &ospf.vrf, &edge.node2.interface)
+                            find_ospf_iface_info(&d.neutral, &ospf.vrf, &edge.node2.interface)
                         });
 
                         let (remote_area_val, status, reason) = match remote_info {
@@ -580,7 +577,7 @@ impl OspfSessionCompatibilityQuestion {
                             Some(remote) => {
                                 let area_val = AnswerValue::from(u64::from(remote.area));
                                 let (st, rsn) = evaluate_ospf_link_compatibility(
-                                    &device.model,
+                                    &device.neutral,
                                     ospf,
                                     local_area,
                                     local_passive,
@@ -687,7 +684,7 @@ fn ipv4_prefix_len_for_ip(iface: &NeutralInterface, ip: IpAddr) -> Option<u8> {
         return None;
     };
     iface
-        .ipv4_addresses
+        .ipv4_addresses()
         .iter()
         .find(|p| p.addr() == v4)
         .map(|p| p.prefix_len())
@@ -826,9 +823,9 @@ fn check_l1_subnet_mask_mismatch(
             continue;
         };
         let remote_dev = snapshot.devices().get(&remote_ep.node)?;
-        let remote_info = find_ospf_iface_info(&remote_dev.model, vrf, &remote_ep.interface)?;
-        for p1 in &local_iface.ipv4_addresses {
-            for p2 in &remote_info.iface.ipv4_addresses {
+        let remote_info = find_ospf_iface_info(&remote_dev.neutral, vrf, &remote_ep.interface)?;
+        for p1 in local_iface.ipv4_addresses() {
+            for p2 in remote_info.iface.ipv4_addresses() {
                 if p1.prefix_len() != p2.prefix_len()
                     && (p1.canonical().contains(p2.addr()) || p2.canonical().contains(p1.addr()))
                 {
@@ -859,17 +856,15 @@ fn find_ospf_iface_info<'a>(
     iface_name: &str,
 ) -> Option<RemoteOspfIfaceInfo<'a>> {
     let iface = config.interfaces.get(iface_name)?;
-    if !iface.enabled || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf {
+    if !iface.enabled || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
         return None;
     }
-    for ospf in &config.ospf_processes {
+    for ospf in &config.routing.ospf_processes {
         if ospf.vrf != vrf {
             continue;
         }
-        if let Some(area) = ospf.area_for_interface(iface_name, &iface.ipv4_addresses) {
-            let adv = config
-                .ospf_advanced
-                .get(&ospf_advanced_key(&ospf.vrf, &ospf.process_id));
+        if let Some(area) = ospf.area_for_interface(iface_name, iface.ipv4_addresses()) {
+            let adv = ospf.advanced.as_deref();
             return Some(RemoteOspfIfaceInfo {
                 model: config,
                 area,
@@ -886,21 +881,21 @@ fn find_ospf_iface_info<'a>(
 fn build_ip_owner_map(dataplane: &Dataplane) -> BTreeMap<(String, IpAddr), String> {
     let mut owners = BTreeMap::new();
     for (device_name, device) in dataplane.snapshot().devices() {
-        for iface in device.model.interfaces.values() {
-            if !iface.enabled || iface.bundle_id.is_some() {
+        for iface in device.neutral.interfaces.values() {
+            if !iface.enabled || iface.bundle_id().is_some() {
                 continue;
             }
             if matches!(
-                iface.switchport_mode,
+                iface.switchport_mode(),
                 Some(SwitchportMode::Access | SwitchportMode::Trunk)
             ) {
                 continue;
             }
-            let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF).to_string();
-            for p in &iface.ipv4_addresses {
+            let vrf = iface.vrf().unwrap_or(DEFAULT_VRF).to_string();
+            for p in iface.ipv4_addresses() {
                 owners.insert((vrf.clone(), IpAddr::V4(p.addr())), device_name.clone());
             }
-            for p in &iface.ipv6_addresses {
+            for p in iface.ipv6_addresses() {
                 owners.insert((vrf.clone(), IpAddr::V6(p.addr())), device_name.clone());
             }
         }
@@ -1027,25 +1022,25 @@ fn resolve_local_bgp_ip_packed(
         && iface.enabled
     {
         return match nbr.peer_ip {
-            IpAddr::V4(_) => iface.ipv4_addresses.first().map(|p| IpAddr::V4(p.addr())),
-            IpAddr::V6(_) => iface.ipv6_addresses.first().map(|p| IpAddr::V6(p.addr())),
+            IpAddr::V4(_) => iface.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr())),
+            IpAddr::V6(_) => iface.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr())),
         };
     }
 
     for iface in config.interfaces.values() {
-        if !iface.enabled || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf {
+        if !iface.enabled || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
             continue;
         }
         match nbr.peer_ip {
             IpAddr::V4(peer_v4) => {
-                for p in &iface.ipv4_addresses {
+                for p in iface.ipv4_addresses() {
                     if p.canonical().contains(peer_v4) {
                         return Some(IpAddr::V4(p.addr()));
                     }
                 }
             }
             IpAddr::V6(peer_v6) => {
-                for p in &iface.ipv6_addresses {
+                for p in iface.ipv6_addresses() {
                     if p.canonical().contains(peer_v6) {
                         return Some(IpAddr::V6(p.addr()));
                     }
@@ -1064,8 +1059,8 @@ fn resolve_local_bgp_ip_packed(
             && let Some(iface) = config.interfaces.get(name)
         {
             return match nbr.peer_ip {
-                IpAddr::V4(_) => iface.ipv4_addresses.first().map(|p| IpAddr::V4(p.addr())),
-                IpAddr::V6(_) => iface.ipv6_addresses.first().map(|p| IpAddr::V6(p.addr())),
+                IpAddr::V4(_) => iface.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr())),
+                IpAddr::V6(_) => iface.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr())),
             };
         }
     }

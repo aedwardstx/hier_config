@@ -97,7 +97,7 @@ pub fn compute_ti_lfa_backups(
         let msd = tl_cfg.max_sr_labels.or_else(|| {
             snapshot
                 .device(plr)
-                .and_then(|d| d.model.mpls.as_deref())
+                .and_then(|d| d.neutral.mpls())
                 .and_then(|m| m.maximum_sid_depth)
         });
         let Some(primary_link) = ted
@@ -198,17 +198,22 @@ pub fn compute_ti_lfa_backups(
 fn collect_ti_lfa_configs(snapshot: &NetworkSnapshot) -> BTreeMap<(String, String), TiLfaConfig> {
     let mut out = BTreeMap::new();
     for (hostname, dev_cfg) in snapshot.devices() {
-        let dev = &dev_cfg.model;
+        let dev = &dev_cfg.neutral;
         let proc_default = dev
+            .routing
             .isis_processes
             .iter()
             .find_map(|p| p.ti_lfa.clone())
-            .or_else(|| dev.ospf_processes.iter().find_map(|p| p.ti_lfa.clone()));
+            .or_else(|| {
+                dev.routing
+                    .ospf_processes
+                    .iter()
+                    .find_map(|p| p.ti_lfa.clone())
+            });
 
         for (ifname, iface) in &dev.interfaces {
             let iface_tl = iface
-                .isis
-                .as_ref()
+                .isis()
                 .and_then(|i| {
                     i.ti_lfa.clone().or_else(|| {
                         if i.frr_ti_lfa {
@@ -224,7 +229,7 @@ fn collect_ti_lfa_configs(snapshot: &NetworkSnapshot) -> BTreeMap<(String, Strin
                         }
                     })
                 })
-                .or_else(|| iface.mpls.as_deref().and_then(|m| m.ti_lfa.clone()))
+                .or_else(|| iface.mpls().and_then(|m| m.ti_lfa.clone()))
                 .or_else(|| proc_default.clone());
 
             if let Some(cfg) = iface_tl
@@ -822,7 +827,7 @@ mod tests {
         node_prot: bool,
     ) -> (String, NeutralDeviceConfig) {
         let mut cfg = NeutralConfig::new();
-        cfg.hostname = Some(name.into());
+        cfg.system.hostname = Some(name.into());
         let mut proc = IsisProcess::new("CORE");
         proc.sr_mpls_enabled = true;
         proc.srgb = Some(LabelBlock::new(srgb.0, srgb.1));
@@ -835,10 +840,11 @@ mod tests {
                 tiebreakers: Vec::new(),
             });
         }
-        cfg.isis_processes.push(proc);
+        cfg.routing.isis_processes.push(proc);
 
         let mut lo = NeutralInterface::new("Loopback0");
-        lo.ipv4_addresses
+        lo.l3_mut()
+            .ipv4_addresses
             .push(Ipv4Prefix::new(std::net::Ipv4Addr::from(ip), 32).expect("v4"));
         let mut ic = IsisInterfaceConfig::new(Some("CORE".into()));
         ic.prefix_sids.push(SrPrefixSid {
@@ -850,7 +856,7 @@ mod tests {
             n_flag_clear: false,
             strict_spf: false,
         });
-        lo.isis = Some(ic);
+        lo.protocols_mut().isis = Some(ic);
         cfg.interfaces.insert("Loopback0".into(), lo);
         (name.into(), NeutralDeviceConfig::from_model(cfg))
     }
@@ -905,7 +911,7 @@ mod tests {
         let mut s_dev = mk_node("S", [10, 0, 0, 1], (16000, 23999), 1, true, false);
         s_dev
             .1
-            .model
+            .neutral
             .interfaces
             .insert("to-E".into(), NeutralInterface::new("to-E"));
         snap.insert_devices([

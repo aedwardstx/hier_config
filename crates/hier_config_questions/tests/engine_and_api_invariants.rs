@@ -1318,7 +1318,7 @@ fn run_questions_deep_surface_invariants_check(
     let mut f5_ndc =
         lower_tree(&Tree::from_str(Platform::Generic, "hostname f5-orphan\n").expect("f5 generic"))
             .expect("f5 ndc");
-    parse_f5_bigip_lb(f5_undef_pool, &mut f5_ndc.model);
+    parse_f5_bigip_lb(f5_undef_pool, &mut f5_ndc.neutral);
     intro_snap.insert_devices([
         ("fgt-unk".to_string(), fgt_ndc),
         ("f5-orphan".to_string(), f5_ndc),
@@ -2427,7 +2427,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
     ));
     // Mutate IR-only Wave 2 fields on r-junos:
     if let Some(bgp) = r_junos
-        .model
+        .neutral
+        .routing
         .bgp_processes
         .iter_mut()
         .find(|p| p.vrf == "default")
@@ -2458,7 +2459,7 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         ];
     }
     // Add StaticRouteNextHop::NextVrf from default -> BLUE:
-    r_junos.model.static_routes.push(StaticRoute {
+    r_junos.neutral.routing.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
         prefix: "10.99.0.0/24".parse().expect("next-vrf prefix"),
         next_hop: StaticRouteNextHop::NextVrf {
@@ -2540,7 +2541,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         " neighbor 10.50.12.2 remote-as 65250\n",
     ));
     if let Some(bgp) = r_cond
-        .model
+        .neutral
+        .routing
         .bgp_processes
         .iter_mut()
         .find(|p| p.vrf == "default")
@@ -2637,7 +2639,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         " neighbor 10.60.13.2 next-hop-self\n",
     ));
     if let Some(bgp) = r_bdr1
-        .model
+        .neutral
+        .routing
         .bgp_processes
         .iter_mut()
         .find(|p| p.vrf == "default")
@@ -2701,7 +2704,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         " neighbor 10.77.2.2 remote-as 65702\n",
     ));
     if let Some(bgp) = r_res
-        .model
+        .neutral
+        .routing
         .bgp_processes
         .iter_mut()
         .find(|p| p.vrf == "default")
@@ -2828,7 +2832,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         " neighbor 10.77.1.2 remote-as 65701\n",
     ));
     if let Some(bgp) = r_res_missing
-        .model
+        .neutral
+        .routing
         .bgp_processes
         .iter_mut()
         .find(|p| p.vrf == "default")
@@ -2898,8 +2903,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         " ip address 10.9.9.1 255.255.255.0\n",
         " no shutdown\n",
     ));
-    let nat_cfg = &mut nat_ndc.model;
-    nat_cfg.nat_pools.insert(
+    let nat_cfg = &mut nat_ndc.neutral;
+    nat_cfg.security_mut().nat_pools.insert(
         "POOL-V4".to_string(),
         NatPool {
             name: "POOL-V4".to_string(),
@@ -2908,7 +2913,7 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             prefix_len: 24,
         },
     );
-    nat_cfg.nat_rules = vec![
+    nat_cfg.security_mut().nat_rules = vec![
         // Rule 0: VRF-scoped rule that will be skipped for "default"
         NatRule {
             name: "other-vrf".to_string(),
@@ -3549,7 +3554,7 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
     assert_eq!(v6_pre_dst, v6_dst_bdd);
 
     // Populate PBR policy explicitly (covering NextHop, NextVrf, and Drop branches):
-    nat_cfg.pbr_policies.insert(
+    nat_cfg.overlays_mut().pbr_policies.insert(
         "RM-PBR".to_string(),
         PbrPolicy {
             name: "RM-PBR".to_string(),
@@ -3572,7 +3577,7 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         },
     );
     if let Some(iface) = nat_cfg.interfaces.get_mut("GigabitEthernet0/0") {
-        iface.pbr_policy = Some("RM-PBR".to_string());
+        iface.security_mut().pbr_policy = Some("RM-PBR".to_string());
     }
 
     // Concrete & symbolic PBR:
@@ -3622,13 +3627,13 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         " permit ip 10.2.0.0 0.0.0.255 any\n",
     ));
     let acl6 = acl_ndc
-        .model
-        .ipv6_acls
+        .neutral
+        .ipv6_acls_or_empty()
         .get("FILTER-V6-IFACE")
         .expect("ipv6 acl");
     let acl4 = acl_ndc
-        .model
-        .ipv4_acls
+        .neutral
+        .ipv4_acls_or_empty()
         .get("FILTER-V4-IFACE")
         .expect("ipv4 acl");
 
@@ -4238,7 +4243,7 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
     let mut cfg = NeutralConfig::default();
     let mut s_auto = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     s_auto.set_as_path_prepend = vec![AUTO_AS_PLACEHOLDER];
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "AUTO_PREPEND".into(),
         make_pol("AUTO_PREPEND", vec![s_auto]),
     );
@@ -4295,7 +4300,7 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
     let mut bgp = BgpProcess::new(65_001);
     bgp.peer_groups.insert("PG_A".into(), pg_a);
     bgp.peer_groups.insert("PG_B".into(), pg_b);
-    cfg.bgp_processes.push(bgp);
+    cfg.routing.bgp_processes.push(bgp);
 
     let in_diff =
         compare_peer_group_policies(&cfg, "PG_A", "PG_B", MsDir::In).expect("inbound diverge");
@@ -4335,7 +4340,8 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
     t20.set_local_preference = Some(250);
     let mut t30 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     t30.sequence = Some(30);
-    cfg.route_policies
+    cfg.policy_mut()
+        .route_policies
         .insert("RMW_POL".into(), make_pol("RMW_POL", vec![t10, t20, t30]));
 
     let junos_opts = PolicyEvalOptions::new().with_vendor_semantics(PolicyVendorSemantics::junos());
@@ -4382,7 +4388,8 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
     let mut a20 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     a20.sequence = Some(20);
     a20.add_communities = vec!["65000:200".into()];
-    cfg.route_policies
+    cfg.policy_mut()
+        .route_policies
         .insert("ADD_CHAIN".into(), make_pol("ADD_CHAIN", vec![a10, a20]));
     let chain_base = PolicyEvalOptions::new()
         .with_statement_extension(
@@ -4410,9 +4417,10 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
     // #8173: as-path-prepend literal, AsExpr::LastAs, long regex prefix-stripping, upper-bound violation
     let mut lit_s = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     lit_s.set_as_path_prepend = vec![65_001, 65_001];
-    cfg.route_policies
+    cfg.policy_mut()
+        .route_policies
         .insert("PREPEND_2X".into(), make_pol("PREPEND_2X", vec![lit_s]));
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "POL_LAST_AS".into(),
         make_pol(
             "POL_LAST_AS",
@@ -4473,7 +4481,7 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
     );
 
     // #8172: Relative Uint32Op Add/Subtract/Set on LP and MED
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "REL_ARITH".into(),
         make_pol(
             "REL_ARITH",
@@ -4668,26 +4676,29 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
 
     let mk_if = |name: &str, cidr: &str| {
         let mut iface = NeutralInterface::new(name);
-        iface.ipv4_addresses.push(cidr.parse().expect("v4"));
+        iface
+            .l3_mut()
+            .ipv4_addresses
+            .push(cidr.parse().expect("v4"));
         iface
     };
     let mut e_r1 = NeutralConfig::new();
-    e_r1.hostname = Some("r1".into());
+    e_r1.system.hostname = Some("r1".into());
     e_r1.interfaces
         .insert("Gig0/0".into(), mk_if("Gig0/0", "192.0.2.1/30"));
     let mut e1 = EigrpProcess::new(100);
     e1.k_values = EigrpKValues::new(1, 1, 1, 0, 0);
     e1.networks
         .push(EigrpNetwork::new("192.0.2.0/30".parse().expect("v4")));
-    e_r1.eigrp_processes.push(e1);
+    e_r1.routing.eigrp_processes.push(e1);
     let mut e_r2 = NeutralConfig::new();
-    e_r2.hostname = Some("r2".into());
+    e_r2.system.hostname = Some("r2".into());
     e_r2.interfaces
         .insert("Gig0/0".into(), mk_if("Gig0/0", "192.0.2.2/30"));
     let mut e2 = EigrpProcess::new(100);
     e2.networks
         .push(EigrpNetwork::new("192.0.2.0/30".parse().expect("v4")));
-    e_r2.eigrp_processes.push(e2);
+    e_r2.routing.eigrp_processes.push(e2);
     let e_snap = NetworkSnapshot::new()
         .with_device("r1", NeutralDeviceConfig::from_model(e_r1))
         .with_device("r2", NeutralDeviceConfig::from_model(e_r2));
@@ -4732,7 +4743,7 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
 
     let mk_ospf = |name: &str, rid: Ipv4Addr, links: &[(&str, &str)], max_m: bool| {
         let mut dev = NeutralConfig::new();
-        dev.hostname = Some(name.into());
+        dev.system.hostname = Some(name.into());
         let mut ospf = OspfProcess::new("1");
         ospf.router_id = Some(rid);
         ospf.areas.insert(
@@ -4751,15 +4762,12 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
             });
         }
         if max_m {
-            dev.ospf_advanced.insert(
-                ospf_advanced_key(DEFAULT_VRF, "1"),
-                OspfAdvancedConfig {
-                    max_metric_router_lsa: true,
-                    ..OspfAdvancedConfig::default()
-                },
-            );
+            ospf.advanced = Some(Box::new(OspfAdvancedConfig {
+                max_metric_router_lsa: true,
+                ..OspfAdvancedConfig::default()
+            }));
         }
-        dev.ospf_processes.push(ospf);
+        dev.routing.ospf_processes.push(ospf);
         dev
     };
     let ospf_snap = NetworkSnapshot::new()
@@ -4821,14 +4829,16 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
     assert_eq!(rip_redistribution_seed_hops(Some(0)), None);
 
     let mut rip_r1 = NeutralConfig::new();
-    rip_r1.hostname = Some("r1".into());
+    rip_r1.system.hostname = Some("r1".into());
     let mut g0 = mk_if("Gig0/0", "10.1.12.1/30");
-    g0.ipv4_addresses.push("172.16.5.1/24".parse().expect("v4"));
+    g0.l3_mut()
+        .ipv4_addresses
+        .push("172.16.5.1/24".parse().expect("v4"));
     rip_r1.interfaces.insert("Gig0/0".into(), g0);
     rip_r1
         .interfaces
         .insert("Loopback0".into(), mk_if("Loopback0", "10.9.9.1/32"));
-    rip_r1.static_routes.push(StaticRoute {
+    rip_r1.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.into(),
         prefix: IpPrefix::V4("198.51.100.0/24".parse().expect("v4")),
         next_hop: StaticRouteNextHop::Discard,
@@ -4844,20 +4854,20 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
     rip1.networks.push("10.0.0.0/8".parse().expect("v4"));
     rip1.passive_interfaces.insert("Loopback0".into());
     rip1.redistribute_static = true;
-    rip_r1.rip_processes.push(rip1.clone());
+    rip_r1.routing.rip_processes.push(rip1.clone());
     assert_eq!(
         rip_matching_interfaces(&rip_r1, &rip1),
         vec!["Gig0/0", "Loopback0"]
     );
 
     let mut rip_r2 = NeutralConfig::new();
-    rip_r2.hostname = Some("r2".into());
+    rip_r2.system.hostname = Some("r2".into());
     rip_r2
         .interfaces
         .insert("Gig0/0".into(), mk_if("Gig0/0", "10.1.12.2/30"));
     let mut rip2 = RipProcess::new();
     rip2.networks.push("10.1.12.0/24".parse().expect("v4"));
-    rip_r2.rip_processes.push(rip2);
+    rip_r2.routing.rip_processes.push(rip2);
 
     let rip_snap = NetworkSnapshot::new()
         .with_device("r1", NeutralDeviceConfig::from_model(rip_r1))
@@ -4908,7 +4918,10 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
 
     let mk_if = |name: &str, cidr: &str| {
         let mut iface = NeutralInterface::new(name);
-        iface.ipv4_addresses.push(cidr.parse().expect("v4"));
+        iface
+            .l3_mut()
+            .ipv4_addresses
+            .push(cidr.parse().expect("v4"));
         iface
     };
     let tcp_syn = |src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16| Flow {
@@ -4927,9 +4940,9 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
     fw.interfaces
         .insert("eth0".into(), mk_if("eth0", "10.0.1.1/24"));
     let mut fw_e1 = mk_if("eth1", "192.168.10.1/24");
-    fw_e1.ingress_ipv4_acl = Some("ESTABLISHED_ONLY".into());
+    fw_e1.security_mut().ingress_ipv4_acl = Some("ESTABLISHED_ONLY".into());
     fw.interfaces.insert("eth1".into(), fw_e1);
-    fw.ipv4_acls.insert(
+    fw.security_mut().ipv4_acls.insert(
         "ESTABLISHED_ONLY".into(),
         IpAccessList {
             name: "ESTABLISHED_ONLY".into(),
@@ -4979,15 +4992,15 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
             ],
         },
     );
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "trust".into(),
         SecurityZone::new("trust").with_interface("eth0"),
     );
-    fw.security_zones.insert(
+    fw.security_mut().security_zones.insert(
         "dmz".into(),
         SecurityZone::new("dmz").with_interface("eth1"),
     );
-    fw.zone_policies.push(Arc::new(
+    fw.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("allow-vip", AclAction::Permit)
             .with_src_zone("trust")
             .with_dst_zone("dmz")
@@ -4995,7 +5008,7 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
             .with_dst_port(PortRange::single(8443))
             .with_stateful(true),
     ));
-    fw.nat_rules.push(NatRule {
+    fw.security_mut().nat_rules.push(NatRule {
         name: "dnat-vip".into(),
         vrf: None,
         interface: Some("eth0".into()),
@@ -5012,7 +5025,7 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
         match_route_map: None,
         reversible: false,
     });
-    fw.nat_rules.push(NatRule {
+    fw.security_mut().nat_rules.push(NatRule {
         name: "snat-dmz".into(),
         vrf: None,
         interface: Some("eth1".into()),
@@ -5067,13 +5080,13 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
     // 2. #8078 (Strict & Loose uRPF), #7884 (with_ignore_filters FilterSkipped), #2292 (trace_with_optional_src)
     let mut r1 = NeutralConfig::new();
     let mut r1_e0 = mk_if("eth0", "10.0.1.1/24");
-    r1_e0.ingress_ipv4_acl = Some("DENY_ALL".into());
+    r1_e0.security_mut().ingress_ipv4_acl = Some("DENY_ALL".into());
     r1.interfaces.insert("eth0".into(), r1_e0);
     r1.interfaces
         .insert("eth1".into(), mk_if("eth1", "10.0.2.1/24"));
     r1.interfaces
         .insert("Loopback0".into(), mk_if("Loopback0", "10.255.0.1/32"));
-    r1.ipv4_acls.insert(
+    r1.security_mut().ipv4_acls.insert(
         "DENY_ALL".into(),
         IpAccessList {
             name: "DENY_ALL".into(),
@@ -5100,7 +5113,7 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
             }],
         },
     );
-    r1.static_routes.push(StaticRoute {
+    r1.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.into(),
         prefix: IpPrefix::V4("198.51.100.0/24".parse().expect("v4")),
         next_hop: StaticRouteNextHop::Ip {
@@ -5190,9 +5203,9 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
     // 3. #6186: InterfaceFilterContext concrete & symbolic
     let mut jr = NeutralConfig::new();
     let mut ge0 = mk_if("ge-0/0/0.0", "10.0.0.1/24");
-    ge0.ingress_ipv4_acl = Some("PROTECT_RE".into());
+    ge0.security_mut().ingress_ipv4_acl = Some("PROTECT_RE".into());
     let mut ge1 = mk_if("ge-0/0/1.0", "10.0.1.1/24");
-    ge1.ingress_ipv4_acl = Some("PROTECT_RE".into());
+    ge1.security_mut().ingress_ipv4_acl = Some("PROTECT_RE".into());
     jr.interfaces.insert("ge-0/0/0.0".into(), ge0);
     jr.interfaces.insert("ge-0/0/1.0".into(), ge1);
     jr.interfaces
@@ -5244,7 +5257,8 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
             },
         ],
     };
-    jr.ipv4_acls
+    jr.security_mut()
+        .ipv4_acls
         .insert("PROTECT_RE".into(), protect_acl.clone());
     let if_ctx = InterfaceFilterContext::new()
         .with_interface_group("ge-0/0/0.0", 10)
@@ -5350,15 +5364,16 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
         let ifname = format!("eth{i}");
         let mut iface = NeutralInterface::new(&ifname);
         iface
+            .l3_mut()
             .ipv4_addresses
             .push(format!("10.{}.0.1/24", i + 1).parse().expect("v4"));
         big_fw.interfaces.insert(ifname.clone(), iface);
-        big_fw.security_zones.insert(
+        big_fw.security_mut().security_zones.insert(
             zname.clone(),
             SecurityZone::new(&zname).with_interface(&ifname),
         );
         if i > 0 {
-            big_fw.zone_policies.push(Arc::new(
+            big_fw.security_mut().zone_policies.push(Arc::new(
                 ZonePolicyRule::new(format!("allow_{i}"), AclAction::Permit)
                     .with_src_zone("zone_0")
                     .with_dst_zone(&zname)
@@ -5392,6 +5407,7 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
     let mk_if = |name: &str, ip: Ipv4Addr, plen: u8| {
         let mut iface = NeutralInterface::new(name);
         iface
+            .l3_mut()
             .ipv4_addresses
             .push(Ipv4Prefix::new(ip, plen).expect("v4"));
         iface
@@ -5399,7 +5415,7 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
 
     // #5147: DestinationReachabilityQuestion allowlist complement (compliant & violation)
     let mut d_r1 = NeutralConfig::new();
-    d_r1.hostname = Some("r1".into());
+    d_r1.system.hostname = Some("r1".into());
     d_r1.interfaces.insert(
         "GigabitEthernet0/0".into(),
         mk_if("GigabitEthernet0/0", Ipv4Addr::new(10, 0, 0, 1), 30),
@@ -5408,7 +5424,7 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
         "Loopback0".into(),
         mk_if("Loopback0", Ipv4Addr::new(10, 10, 0, 1), 24),
     );
-    d_r1.static_routes.push(StaticRoute {
+    d_r1.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.into(),
         prefix: IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 20, 0, 10), 32).expect("v4")),
         next_hop: StaticRouteNextHop::Ip {
@@ -5423,15 +5439,15 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
         no_resolve: false,
     });
     let mut d_r2 = NeutralConfig::new();
-    d_r2.hostname = Some("r2".into());
+    d_r2.system.hostname = Some("r2".into());
     let mut d_r2_g0 = mk_if("GigabitEthernet0/0", Ipv4Addr::new(10, 0, 0, 2), 30);
-    d_r2_g0.ingress_ipv4_acl = Some("PROTECT_APP".into());
+    d_r2_g0.security_mut().ingress_ipv4_acl = Some("PROTECT_APP".into());
     d_r2.interfaces.insert("GigabitEthernet0/0".into(), d_r2_g0);
     d_r2.interfaces.insert(
         "Loopback0".into(),
         mk_if("Loopback0", Ipv4Addr::new(10, 20, 0, 10), 32),
     );
-    d_r2.ipv4_acls.insert(
+    d_r2.security_mut().ipv4_acls.insert(
         "PROTECT_APP".into(),
         IpAccessList {
             name: "PROTECT_APP".into(),
@@ -5576,7 +5592,7 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
 
     // #4187: BgpRibQuestion best_path indicator with ECMP
     let mut b_r1 = NeutralConfig::new();
-    b_r1.hostname = Some("r1".into());
+    b_r1.system.hostname = Some("r1".into());
     b_r1.interfaces.insert(
         "Gig0/0".into(),
         mk_if("Gig0/0", Ipv4Addr::new(10, 0, 12, 1), 30),
@@ -5593,10 +5609,10 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
         n.remote_as = Some(65002);
         bgp1.neighbors.insert(n.peer_ip, n);
     }
-    b_r1.bgp_processes.push(bgp1);
+    b_r1.routing.bgp_processes.push(bgp1);
     let mk_peer = |name: &str, ip: Ipv4Addr, rid: Ipv4Addr, peer: Ipv4Addr| {
         let mut c = NeutralConfig::new();
-        c.hostname = Some(name.into());
+        c.system.hostname = Some(name.into());
         c.interfaces
             .insert("Gig0/0".into(), mk_if("Gig0/0", ip, 30));
         c.interfaces.insert(
@@ -5611,7 +5627,7 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
         let mut n = BgpNeighbor::new(IpAddr::V4(peer));
         n.remote_as = Some(65001);
         b.neighbors.insert(n.peer_ip, n);
-        c.bgp_processes.push(b);
+        c.routing.bgp_processes.push(b);
         c
     };
     let b_snap = NetworkSnapshot::new()
@@ -5656,7 +5672,7 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
 
     // #5829 (InterfacePropertiesQuestion interface_type) & #2646 (BgpPeerConfigurationQuestion local_interface)
     let mut sw = NeutralConfig::new();
-    sw.hostname = Some("sw1".into());
+    sw.system.hostname = Some("sw1".into());
     for name in [
         "GigabitEthernet0/0",
         "Port-Channel1",
@@ -5673,14 +5689,16 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
         let mut iface = NeutralInterface::new(name);
         if name == "Loopback0" {
             iface
+                .l3_mut()
                 .ipv4_addresses
                 .push(Ipv4Prefix::new(Ipv4Addr::new(1, 1, 1, 1), 32).expect("v4"));
         } else if name == "GigabitEthernet0/0" {
             iface
+                .l3_mut()
                 .ipv4_addresses
                 .push(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 1), 30).expect("v4"));
         } else if name == "Tunnel0" {
-            iface.tunnel = Some(TunnelConfig::default());
+            iface.tunnel = Some(Box::new(TunnelConfig::default()));
         }
         sw.interfaces.insert(name.into(), iface);
     }
@@ -5692,7 +5710,7 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
     let mut inf_n = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
     inf_n.remote_as = Some(65002);
     sw_bgp.neighbors.insert(inf_n.peer_ip, inf_n);
-    sw.bgp_processes.push(sw_bgp);
+    sw.routing.bgp_processes.push(sw_bgp);
     let sw_snap = NetworkSnapshot::new().with_device("sw1", NeutralDeviceConfig::from_model(sw));
     let if_props = InterfacePropertiesQuestion::new().execute(&sw_snap);
     assert_eq!(if_props.len(), 11);
@@ -5701,13 +5719,13 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
 
     // #8653: Catalyst system-cpp-* CoPP ACLs
     let mut cat = NeutralConfig::new();
-    cat.hostname = Some("cat9300".into());
-    cat.structure_references.push(StructureRef {
+    cat.system.hostname = Some("cat9300".into());
+    cat.structure_references_mut().push(StructureRef {
         target: StructureId::new(StructureKind::Ipv4Acl, "system-cpp-police-data"),
         context: "control-plane:class-map".into(),
         line_text: Some("match access-group name system-cpp-police-data".into()),
     });
-    cat.structure_references.push(StructureRef {
+    cat.structure_references_mut().push(StructureRef {
         target: StructureId::new(StructureKind::Ipv4Acl, "MISSING_CUSTOM_ACL"),
         context: "interface:GigabitEthernet1/0/1".into(),
         line_text: Some("ip access-group MISSING_CUSTOM_ACL in".into()),
@@ -5748,16 +5766,18 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
     tree.add_child(vlan_if, "1.4 {", false, false)
         .expect("phys 1.4");
     let mut f5_model = NeutralConfig::new();
-    f5_model.hostname = Some("f5-lb1".into());
+    f5_model.system.hostname = Some("f5-lb1".into());
     let f5_snap = NetworkSnapshot::new().with_device(
         "f5-lb1",
         NeutralDeviceConfig {
-            model: f5_model,
+            neutral: f5_model,
+            vendor_ext: None,
             residual: ResidualConfig {
                 source_platform: Some(Platform::Generic),
-                tree,
+                tree: Box::new(tree),
                 dormant_roots: BTreeSet::new(),
             },
+            provenance: None,
         },
     );
     assert!(DefinedStructuresQuestion::new().execute(&f5_snap).len() >= 2);
@@ -5836,7 +5856,7 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
     );
     let rich_tree = Tree::from_str(Platform::CiscoIos, rich_ios_cfg).expect("rich tree");
     let rich_ndc = lower_tree(&rich_tree).expect("rich ndc");
-    let dev_ribs = compute_device_ribs(&rich_ndc.model);
+    let dev_ribs = compute_device_ribs(&rich_ndc.neutral);
     let rib = dev_ribs.get("default").expect("default vrf rib");
     assert!(!rib.is_empty());
     assert_ne!(*rib, empty_rib);
@@ -5956,10 +5976,10 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
     let _ = fib_cache.intern_arc(Arc::clone(fib_shared_a.relative_fib()));
     assert_eq!(fib_shared_a.vrf(), fib_shared_b.vrf());
 
-    let compiled_dev = compile_device_fibs(&rich_ndc.model, &dev_ribs);
+    let compiled_dev = compile_device_fibs(&rich_ndc.neutral, &dev_ribs);
     assert!(compiled_dev.contains_key("default"));
     let compiled_dev_shared =
-        compile_device_fibs_shared(&rich_ndc.model, &dev_ribs, &mut fib_cache);
+        compile_device_fibs_shared(&rich_ndc.neutral, &dev_ribs, &mut fib_cache);
     assert!(compiled_dev_shared.contains_key("default"));
 
     let host = HostEndpoint::new("app-host-1", "eth0")
@@ -5980,7 +6000,7 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
         VrfFib::from_packed_rib_shared(&packed_rib, &packed_fib_arena, &local_ips, &mut fib_cache);
     let packed_dev_map = BTreeMap::from([("default".to_string(), packed_rib)]);
     let _compiled_packed_dev = hier_config_dataplane::fib::compile_device_fibs_from_packed_shared(
-        &rich_ndc.model,
+        &rich_ndc.neutral,
         &packed_dev_map,
         &packed_fib_arena,
         &mut fib_cache,
@@ -6037,8 +6057,8 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
     let track_eval = TrackEvaluator::new()
         .with_override(1, false)
         .with_override(2, true);
-    assert!(!track_eval.is_track_up(1, &rich_ndc.model, &dev_ribs));
-    assert!(track_eval.is_track_up(2, &rich_ndc.model, &dev_ribs));
+    assert!(!track_eval.is_track_up(1, &rich_ndc.neutral, &dev_ribs));
+    assert!(track_eval.is_track_up(2, &rich_ndc.neutral, &dev_ribs));
 
     // ------------------------------------------------------------------
     // 2. RouteArena, sub-arena forks, SharedRibCache, PackedVrfRib /
@@ -6275,12 +6295,12 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
     //    compile_zone_policy_to_bdds, ZonePolicyBddCache
     // ------------------------------------------------------------------
     let mut fw_cfg = NeutralConfig::new();
-    fw_cfg.firewall_sessions = FirewallSessionConfig {
+    fw_cfg.security_mut().firewall_sessions = FirewallSessionConfig {
         enabled: true,
         match_return_flows: true,
         ..Default::default()
     };
-    fw_cfg.security_zones.insert(
+    fw_cfg.security_mut().security_zones.insert(
         "trust".to_string(),
         SecurityZone {
             name: "trust".to_string(),
@@ -6288,7 +6308,7 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
             intra_zone_action: AclAction::Permit,
         },
     );
-    fw_cfg.security_zones.insert(
+    fw_cfg.security_mut().security_zones.insert(
         "untrust".to_string(),
         SecurityZone {
             name: "untrust".to_string(),
@@ -6296,21 +6316,21 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
             intra_zone_action: AclAction::Deny,
         },
     );
-    fw_cfg.application_groups.insert(
+    fw_cfg.security_mut().application_groups.insert(
         "web-apps".to_string(),
         ApplicationGroup {
             name: "web-apps".to_string(),
             members: vec!["https".to_string(), "nested-apps".to_string()],
         },
     );
-    fw_cfg.application_groups.insert(
+    fw_cfg.security_mut().application_groups.insert(
         "nested-apps".to_string(),
         ApplicationGroup {
             name: "nested-apps".to_string(),
             members: vec!["http".to_string(), "web-apps".to_string()],
         },
     );
-    fw_cfg.webfilter_profiles.insert(
+    fw_cfg.security_mut().webfilter_profiles.insert(
         "corp-wf".to_string(),
         WebfilterProfile {
             name: "corp-wf".to_string(),
@@ -6342,7 +6362,8 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
         negate_services: true,
         ..allow_rule.clone()
     };
-    fw_cfg.zone_policies = vec![Arc::new(allow_rule.clone()), Arc::new(wild_deny_rule)];
+    fw_cfg.security_mut().zone_policies =
+        vec![Arc::new(allow_rule.clone()), Arc::new(wild_deny_rule)];
 
     assert!(!zone_rule_matches_flow(&allow_rule, v4_flow));
     let mut literal_app_rule = allow_rule.clone();
@@ -6351,12 +6372,12 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
     assert!(zone_rule_matches_flow_with_groups(
         &allow_rule,
         v4_flow,
-        &fw_cfg.application_groups,
+        &fw_cfg.security.as_deref().unwrap().application_groups,
     ));
     assert!(!zone_rule_matches_flow_with_groups(
         &negated_rule,
         v4_flow,
-        &fw_cfg.application_groups,
+        &fw_cfg.security.as_deref().unwrap().application_groups,
     ));
 
     let zpi = ZonePolicyIndex::from_config(&fw_cfg);
@@ -6734,6 +6755,7 @@ fn run_topology_l2_snapshot_invariants_check(_scenario_name: &str) {
         &sw1_tree,
         LoweringOptions {
             mode: LoweringMode::ActiveOnly,
+            retain_provenance: false,
         },
     )
     .expect("active-only sw1");
@@ -7262,7 +7284,7 @@ fn run_core_ir_deep_invariants_check(
         "vsys1",
     )
     .expect("flatten vsys");
-    assert!(!vsys_ndc.model.zone_policies.is_empty());
+    assert!(!vsys_ndc.neutral.zone_policies().is_empty());
     assert!(
         hier_config_codecs::firewall_manager::flatten_panorama_device_vsys(
             &pan_active,
@@ -7293,12 +7315,12 @@ fn run_core_ir_deep_invariants_check(
     let dual_cfg =
         hier_config_codecs::linux_codecs::parse_linux_dual_stack_iptables(v4_ipt, v6_ipt)
             .expect("dual stack");
-    assert!(!dual_cfg.ipv4_acls.is_empty());
-    assert!(!dual_cfg.ipv6_acls.is_empty());
-    let mut v6_only = NeutralConfig::new();
+    assert!(!dual_cfg.neutral.ipv4_acls_or_empty().is_empty());
+    assert!(!dual_cfg.neutral.ipv6_acls_or_empty().is_empty());
+    let mut v6_only = NeutralDeviceConfig::from_model(NeutralConfig::new());
     hier_config_codecs::linux_codecs::parse_ip6tables_save_into(v6_ipt, &mut v6_only)
         .expect("ip6tables into");
-    assert!(!v6_only.ipv6_acls.is_empty());
+    assert!(!v6_only.neutral.ipv6_acls_or_empty().is_empty());
 }
 
 /// Exercises cross-cutting engine invariants for `HybridBitSet` (all 3 chunk
@@ -7708,9 +7730,9 @@ fn verify_engine_invariants() {
     let model_opts = lower_tree_model_only_ref_with_opts(&t1, LoweringOptions::active_only())
         .expect("lower_tree_model_only_ref_with_opts");
     let model_owned = lower_tree_model_only(t1).expect("lower_tree_model_only");
-    assert_eq!(model_ref, full_ndc.model);
-    assert_eq!(model_opts, full_ndc.model);
-    assert_eq!(model_owned, full_ndc.model);
+    assert_eq!(model_ref.neutral, full_ndc.neutral);
+    assert_eq!(model_opts.neutral, full_ndc.neutral);
+    assert_eq!(model_owned.neutral, full_ndc.neutral);
 
     let sel_net = EndpointSelector::parse_network("10.0.0.0/24").expect("network selector");
     let sel_dev = EndpointSelector::device("edge-1");
@@ -8119,18 +8141,21 @@ router bgp 65001
         let b = (i >> 8) & 0xff;
         let c = i & 0xff;
         let pfx: Ipv4Prefix = format!("10.{b}.{c}.0/24").parse().expect("pfx");
-        bulk_model.static_routes.push(hier_config_ir::StaticRoute {
-            vrf: "default".to_string(),
-            prefix: IpPrefix::V4(pfx),
-            next_hop: hier_config_ir::StaticRouteNextHop::Discard,
-            admin_distance: Some(1),
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
+        bulk_model
+            .routing
+            .static_routes
+            .push(hier_config_ir::StaticRoute {
+                vrf: "default".to_string(),
+                prefix: IpPrefix::V4(pfx),
+                next_hop: hier_config_ir::StaticRouteNextHop::Discard,
+                admin_distance: Some(1),
+                tag: None,
+                track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
+                no_resolve: false,
+            });
     }
     let bulk_snap =
         NetworkSnapshot::new().with_device("r_bulk", NeutralDeviceConfig::from_model(bulk_model));
@@ -8167,22 +8192,25 @@ router bgp 65001
         let b = (i >> 8) & 0xff;
         let c = i & 0xff;
         let pfx: Ipv4Prefix = format!("10.{b}.{c}.0/24").parse().expect("pfx");
-        med_model.static_routes.push(hier_config_ir::StaticRoute {
-            vrf: if i < 150 {
-                "default".to_string()
-            } else {
-                "VRF_B".to_string()
-            },
-            prefix: IpPrefix::V4(pfx),
-            next_hop: hier_config_ir::StaticRouteNextHop::Discard,
-            admin_distance: Some(if i % 2 == 0 { 1 } else { 5 }),
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
+        med_model
+            .routing
+            .static_routes
+            .push(hier_config_ir::StaticRoute {
+                vrf: if i < 150 {
+                    "default".to_string()
+                } else {
+                    "VRF_B".to_string()
+                },
+                prefix: IpPrefix::V4(pfx),
+                next_hop: hier_config_ir::StaticRouteNextHop::Discard,
+                admin_distance: Some(if i % 2 == 0 { 1 } else { 5 }),
+                tag: None,
+                track_id: None,
+                as_path: Vec::new(),
+                color: None,
+                color2: None,
+                no_resolve: false,
+            });
     }
     let med_snap =
         NetworkSnapshot::new().with_device("r_med", NeutralDeviceConfig::from_model(med_model));
@@ -8310,6 +8338,7 @@ router bgp 65001
     ng.ipv6_prefixes
         .push("2001:db8::/32".parse().expect("v6 prefix"));
     dev_fp
+        .security_mut()
         .network_object_groups
         .insert("CORP_NETS".to_string(), Arc::new(ng));
     let mut sg = hier_config_ir::ServiceObjectGroup::new("WEB_SVC");
@@ -8321,6 +8350,7 @@ router bgp 65001
         icmp_code: None,
     });
     dev_fp
+        .security_mut()
         .service_object_groups
         .insert("WEB_SVC".to_string(), Arc::new(sg));
     let mut devs = BTreeMap::from([
@@ -8444,7 +8474,7 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
     // Exercise extract_device_signature and PolicyPathQuestion on a minimal snapshot.
     let mut model = NeutralConfig::new();
     let mut iface = hier_config_ir::NeutralInterface::new("GigabitEthernet0/0");
-    iface.stp = Some(hier_config_ir::StpInterfaceConfig {
+    iface.protocols_mut().stp = Some(hier_config_ir::StpInterfaceConfig {
         portfast: true,
         bpdu_guard: true,
         root_guard: true,
@@ -8455,6 +8485,7 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
         .interfaces
         .insert("GigabitEthernet0/0".to_string(), iface);
     model
+        .routing
         .ospfv3_processes
         .push(hier_config_ir::Ospfv3Process::new("1"));
     let snap = NetworkSnapshot::new().with_device("edge01", NeutralDeviceConfig::from_model(model));
@@ -8490,24 +8521,30 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
     // streaming + parallel BGP AtomicUsize work-stealing (>= 64 devices).
     let mut ref_cfg = NeutralConfig::new();
     ref_cfg
-        .structure_references
+        .structure_references_mut()
         .push(hier_config_ir::StructureRef {
             target: hier_config_ir::StructureId::new(StructureKind::Ipv4Acl, "EDGE_IN"),
             context: "interface Gi0/0".to_string(),
             line_text: Some("ip access-group EDGE_IN in".to_string()),
         });
     ref_cfg.strip_structure_ref_line_text();
-    assert!(ref_cfg.structure_references[0].line_text.is_none());
+    assert!(
+        ref_cfg.structure_references.as_deref().unwrap()[0]
+            .line_text
+            .is_none()
+    );
 
     let mut par_snap = NetworkSnapshot::new();
     for idx in 0u8..68 {
         let mut m = NeutralConfig::new();
         let mut lo = hier_config_ir::NeutralInterface::new("Loopback0");
-        lo.ipv4_addresses
+        lo.l3_mut()
+            .ipv4_addresses
             .push(Ipv4Prefix::new(Ipv4Addr::new(10, 200, 0, idx + 1), 32).expect("lo"));
         m.interfaces.insert("Loopback0".to_string(), lo);
         let mut eth = hier_config_ir::NeutralInterface::new("GigabitEthernet0/0");
-        eth.ipv4_addresses
+        eth.l3_mut()
+            .ipv4_addresses
             .push(Ipv4Prefix::new(Ipv4Addr::new(10, 201, 0, idx + 1), 24).expect("eth"));
         m.interfaces.insert("GigabitEthernet0/0".to_string(), eth);
         let mut bgp = hier_config_ir::BgpProcess::new(65000 + u32::from(idx));
@@ -8531,7 +8568,7 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
                 bgp.neighbors.insert(nbr.peer_ip, nbr);
             }
         }
-        m.bgp_processes.push(bgp);
+        m.routing.bgp_processes.push(bgp);
         par_snap = par_snap.with_device(
             format!("par-r{idx}"),
             NeutralDeviceConfig::new(

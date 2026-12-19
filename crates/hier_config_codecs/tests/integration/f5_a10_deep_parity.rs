@@ -33,29 +33,32 @@ net route /Common/corp_net {
 ";
     let model = parse_f5_tmsh_config(cfg);
 
-    assert_eq!(model.hostname.as_deref(), Some("f5-dc1-01"));
+    assert_eq!(model.system.hostname.as_deref(), Some("f5-dc1-01"));
     assert_eq!(
-        model.vlans.get(&100).and_then(|v| v.name.as_deref()),
+        model
+            .vlans()
+            .and_then(|m| m.get(&100))
+            .and_then(|v| v.name.as_deref()),
         Some("VLAN_EXT")
     );
 
     let self_ext = model.interfaces.get("self_ext").expect("self_ext iface");
     assert_eq!(
-        self_ext.ipv4_addresses,
+        self_ext.ipv4_addresses(),
         vec!["192.0.2.1/24".parse::<Ipv4Prefix>().expect("self pfx")]
     );
-    assert_eq!(self_ext.access_vlan, Some(100));
-    assert_eq!(self_ext.switchport_mode, Some(SwitchportMode::Access));
+    assert_eq!(self_ext.access_vlan(), Some(100));
+    assert_eq!(self_ext.switchport_mode(), Some(SwitchportMode::Access));
 
-    assert_eq!(model.static_routes.len(), 2);
-    assert!(model.static_routes.iter().any(|r| {
+    assert_eq!(model.routing.static_routes.len(), 2);
+    assert!(model.routing.static_routes.iter().any(|r| {
         r.prefix == "0.0.0.0/0".parse::<IpPrefix>().expect("default")
             && r.next_hop
                 == StaticRouteNextHop::Ip {
                     address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 254)),
                 }
     }));
-    assert!(model.static_routes.iter().any(|r| {
+    assert!(model.routing.static_routes.iter().any(|r| {
         r.prefix == "10.20.0.0/16".parse::<IpPrefix>().expect("corp")
             && r.next_hop
                 == StaticRouteNextHop::Ip {
@@ -143,22 +146,31 @@ ltm virtual /Common/vs_explicit_pool {
 ";
     let model = parse_f5_tmsh_config(cfg);
 
-    let nat_pool = model.nat_pools.get("snat_edge").expect("snat_edge pool");
+    let nat_pool = model
+        .nat_pools()
+        .and_then(|m| m.get("snat_edge"))
+        .expect("snat_edge pool");
     assert_eq!(nat_pool.start_ip, Ipv4Addr::new(198, 51, 100, 50));
     assert_eq!(nat_pool.end_ip, Ipv4Addr::new(198, 51, 100, 51));
     assert_eq!(nat_pool.prefix_len, 32);
 
-    let web_pool = model.lb_pools.get("web_pool").expect("web_pool");
+    let web_pool = model
+        .lb_pools()
+        .and_then(|m| m.get("web_pool"))
+        .expect("web_pool");
     assert_eq!(web_pool.algorithm, LbAlgorithm::LeastConnections);
     assert_eq!(web_pool.health_monitor.as_deref(), Some("mon_http_health"));
     assert_eq!(web_pool.members[0].weight, 3);
 
-    let api_pool = model.lb_pools.get("api_pool").expect("api_pool");
+    let api_pool = model
+        .lb_pools()
+        .and_then(|m| m.get("api_pool"))
+        .expect("api_pool");
     assert_eq!(api_pool.health_monitor.as_deref(), Some("mon_https_health"));
 
     let vs_web = model
-        .virtual_servers
-        .get("vs_web_irule")
+        .virtual_servers()
+        .and_then(|m| m.get("vs_web_irule"))
         .expect("vs_web_irule");
     assert_eq!(vs_web.pool_name, "web_pool");
     assert_eq!(
@@ -167,7 +179,7 @@ ltm virtual /Common/vs_explicit_pool {
     );
 
     let snat_rule = model
-        .nat_rules
+        .nat_rules()
         .iter()
         .find(|r| r.pool_name.as_deref() == Some("snat_edge"))
         .expect("SNAT NatRule for snat_edge");
@@ -175,9 +187,12 @@ ltm virtual /Common/vs_explicit_pool {
     assert_eq!(snat_rule.kind, NatKind::DynamicPool);
     assert!(snat_rule.overload);
 
-    assert_eq!(model.virtual_servers["vs_api_direct"].pool_name, "api_pool");
     assert_eq!(
-        model.virtual_servers["vs_explicit_pool"].pool_name,
+        model.virtual_servers().unwrap()["vs_api_direct"].pool_name,
+        "api_pool"
+    );
+    assert_eq!(
+        model.virtual_servers().unwrap()["vs_explicit_pool"].pool_name,
         "web_pool"
     );
 }
@@ -202,9 +217,12 @@ slb service-group sg-dns udp
     let mut model = NeutralConfig::new();
     parse_lb_config(LbVendor::A10Acos, cfg, &mut model);
 
-    assert_eq!(model.hostname.as_deref(), Some("a10-lb-01"));
+    assert_eq!(model.system.hostname.as_deref(), Some("a10-lb-01"));
 
-    let sg_web = model.lb_pools.get("sg-web").expect("sg-web");
+    let sg_web = model
+        .lb_pools()
+        .and_then(|m| m.get("sg-web"))
+        .expect("sg-web");
     assert_eq!(sg_web.algorithm, LbAlgorithm::WeightedRoundRobin);
     assert_eq!(sg_web.health_monitor.as_deref(), Some("hc-http"));
     assert_eq!(sg_web.members.len(), 2);
@@ -220,7 +238,10 @@ slb service-group sg-dns udp
     );
     assert_eq!(sg_web.members[1].weight, 3);
 
-    let sg_dns = model.lb_pools.get("sg-dns").expect("sg-dns");
+    let sg_dns = model
+        .lb_pools()
+        .and_then(|m| m.get("sg-dns"))
+        .expect("sg-dns");
     assert_eq!(sg_dns.health_monitor.as_deref(), Some("hc-udp"));
     assert_eq!(sg_dns.members[0].port, 53);
     assert_eq!(sg_dns.members[0].weight, 2);
@@ -244,13 +265,19 @@ slb virtual-server vs-app 203.0.113.100
     let mut model = NeutralConfig::new();
     parse_lb_config(LbVendor::A10Acos, cfg, &mut model);
 
-    let p_web = model.nat_pools.get("snat-web").expect("snat-web");
+    let p_web = model
+        .nat_pools()
+        .and_then(|m| m.get("snat-web"))
+        .expect("snat-web");
     assert_eq!(p_web.start_ip, Ipv4Addr::new(198, 51, 100, 10));
     assert_eq!(p_web.end_ip, Ipv4Addr::new(198, 51, 100, 20));
     assert_eq!(p_web.prefix_len, 24);
-    assert_eq!(model.nat_pools["snat-api"].prefix_len, 24);
+    assert_eq!(model.nat_pools().unwrap()["snat-api"].prefix_len, 24);
 
-    let vs80 = model.virtual_servers.get("vs-app:80").expect("vs-app:80");
+    let vs80 = model
+        .virtual_servers()
+        .and_then(|m| m.get("vs-app:80"))
+        .expect("vs-app:80");
     assert_eq!(vs80.vip_port, Some(80));
     assert_eq!(vs80.protocol, Some(6));
     assert!(vs80.enabled);
@@ -259,7 +286,10 @@ slb virtual-server vs-app 203.0.113.100
         SnatMode::Pool(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)))
     );
 
-    let vs443 = model.virtual_servers.get("vs-app:443").expect("vs-app:443");
+    let vs443 = model
+        .virtual_servers()
+        .and_then(|m| m.get("vs-app:443"))
+        .expect("vs-app:443");
     assert_eq!(vs443.vip_port, Some(443));
     assert_eq!(vs443.protocol, Some(6));
     assert!(!vs443.enabled);
@@ -268,8 +298,8 @@ slb virtual-server vs-app 203.0.113.100
         SnatMode::Pool(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)))
     );
 
-    assert_eq!(model.nat_rules.len(), 2);
-    assert!(model.nat_rules.iter().all(|r| {
+    assert_eq!(model.nat_rules().len(), 2);
+    assert!(model.nat_rules().iter().all(|r| {
         r.direction == NatDirection::Source && r.kind == NatKind::DynamicPool && r.overload
     }));
 }

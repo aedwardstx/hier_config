@@ -163,12 +163,7 @@ pub fn is_group_in_ssm_range(
     vrf: &str,
     group: IpAddr,
 ) -> bool {
-    let Some(vcfg) = dev_cfg
-        .model
-        .multicast
-        .as_deref()
-        .and_then(|m| m.vrfs.get(vrf))
-    else {
+    let Some(vcfg) = dev_cfg.neutral.multicast().and_then(|m| m.vrfs.get(vrf)) else {
         return false;
     };
     match group {
@@ -213,7 +208,7 @@ pub fn synthesize_mfibs(
     // Collect all known active sources per VRF so ASM receivers can also build (S,G) SPTs.
     let mut vrf_sources: BTreeMap<(String, IpAddr), BTreeSet<IpAddr>> = BTreeMap::new();
     for dev_cfg in snapshot.devices().values() {
-        let Some(mcast) = dev_cfg.model.multicast.as_deref() else {
+        let Some(mcast) = dev_cfg.neutral.multicast() else {
             continue;
         };
         for (vrf_name, vcfg) in &mcast.vrfs {
@@ -228,15 +223,15 @@ pub fn synthesize_mfibs(
 
     // Walk every local receiver join (static_joins + igmp_join_groups) upstream.
     for (rx_node, dev_cfg) in snapshot.devices() {
-        let Some(mcast) = dev_cfg.model.multicast.as_deref() else {
+        let Some(mcast) = dev_cfg.neutral.multicast() else {
             continue;
         };
         for (if_name, icfg) in &mcast.interfaces {
             let vrf_name = dev_cfg
-                .model
+                .neutral
                 .interfaces
                 .get(if_name)
-                .and_then(|i| i.vrf.as_deref())
+                .and_then(|i| i.vrf())
                 .unwrap_or(DEFAULT_VRF)
                 .to_string();
 

@@ -50,25 +50,19 @@ fn issue_10441_panos_logical_router_set_format() {
     );
 
     let model = parse_palo_alto_config(cfg);
-    assert_eq!(model.hostname.as_deref(), Some("pa-are-01"));
+    assert_eq!(model.system.hostname.as_deref(), Some("pa-are-01"));
 
     // VRF and L3 interface bindings preserved
     assert!(model.vrfs.contains_key("vrf-corp"));
-    assert_eq!(model.interfaces["ethernet1/1"].vrf, None);
-    assert_eq!(
-        model.interfaces["ethernet1/2"].vrf.as_deref(),
-        Some("vrf-corp")
-    );
-    assert_eq!(
-        model.interfaces["ethernet1/3"].vrf.as_deref(),
-        Some("vrf-corp")
-    );
+    assert_eq!(model.interfaces["ethernet1/1"].vrf(), None);
+    assert_eq!(model.interfaces["ethernet1/2"].vrf(), Some("vrf-corp"));
+    assert_eq!(model.interfaces["ethernet1/3"].vrf(), Some("vrf-corp"));
 
     // Static route scoped to logical-router VRF
-    assert_eq!(model.static_routes.len(), 1);
-    assert_eq!(model.static_routes[0].vrf, "vrf-corp");
+    assert_eq!(model.routing.static_routes.len(), 1);
+    assert_eq!(model.routing.static_routes[0].vrf, "vrf-corp");
     assert_eq!(
-        model.static_routes[0].next_hop,
+        model.routing.static_routes[0].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "ethernet1/2".to_string(),
             address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 254)),
@@ -76,8 +70,8 @@ fn issue_10441_panos_logical_router_set_format() {
     );
 
     // OSPF process mapped cleanly into vrf-corp
-    assert_eq!(model.ospf_processes.len(), 1);
-    let ospf = &model.ospf_processes[0];
+    assert_eq!(model.routing.ospf_processes.len(), 1);
+    let ospf = &model.routing.ospf_processes[0];
     assert_eq!(ospf.vrf, "vrf-corp");
     assert_eq!(ospf.router_id, Some(Ipv4Addr::new(198, 51, 100, 1)));
     assert_eq!(ospf.interface_areas.get("ethernet1/2"), Some(&0));
@@ -87,8 +81,8 @@ fn issue_10441_panos_logical_router_set_format() {
     assert!(ospf.areas[&1].stub);
 
     // BGP process mapped cleanly into vrf-corp
-    assert_eq!(model.bgp_processes.len(), 1);
-    let bgp = &model.bgp_processes[0];
+    assert_eq!(model.routing.bgp_processes.len(), 1);
+    let bgp = &model.routing.bgp_processes[0];
     assert_eq!(bgp.vrf, "vrf-corp");
     assert_eq!(bgp.local_as, 65100);
     assert_eq!(bgp.router_id, Some(Ipv4Addr::new(198, 51, 100, 1)));
@@ -182,28 +176,24 @@ fn issue_10441_panos_logical_router_braces_format() {
 
     let model = parse_palo_alto_config(cfg);
     assert!(model.vrfs.contains_key("vrf-prod"));
+    assert_eq!(model.interfaces["ethernet1/1"].vrf(), Some("vrf-prod"));
+    assert_eq!(model.interfaces["ethernet1/2"].vrf(), Some("vrf-prod"));
+    assert_eq!(model.routing.static_routes.len(), 1);
+    assert_eq!(model.routing.static_routes[0].vrf, "vrf-prod");
+    assert_eq!(model.routing.ospf_processes.len(), 1);
+    assert_eq!(model.routing.ospf_processes[0].vrf, "vrf-prod");
     assert_eq!(
-        model.interfaces["ethernet1/1"].vrf.as_deref(),
-        Some("vrf-prod")
-    );
-    assert_eq!(
-        model.interfaces["ethernet1/2"].vrf.as_deref(),
-        Some("vrf-prod")
-    );
-    assert_eq!(model.static_routes.len(), 1);
-    assert_eq!(model.static_routes[0].vrf, "vrf-prod");
-    assert_eq!(model.ospf_processes.len(), 1);
-    assert_eq!(model.ospf_processes[0].vrf, "vrf-prod");
-    assert_eq!(
-        model.ospf_processes[0].interface_areas.get("ethernet1/1"),
+        model.routing.ospf_processes[0]
+            .interface_areas
+            .get("ethernet1/1"),
         Some(&0)
     );
-    assert_eq!(model.bgp_processes.len(), 1);
-    assert_eq!(model.bgp_processes[0].vrf, "vrf-prod");
-    assert_eq!(model.bgp_processes[0].local_as, 65300);
+    assert_eq!(model.routing.bgp_processes.len(), 1);
+    assert_eq!(model.routing.bgp_processes[0].vrf, "vrf-prod");
+    assert_eq!(model.routing.bgp_processes[0].local_as, 65300);
     let peer_ip: IpAddr = "10.20.0.2".parse().expect("peer ip");
     assert_eq!(
-        model.bgp_processes[0].neighbors[&peer_ip].remote_as,
+        model.routing.bgp_processes[0].neighbors[&peer_ip].remote_as,
         Some(65400)
     );
 }
@@ -232,8 +222,8 @@ fn issue_8347_panos_bgp_redistribution_profiles_and_routing_options() {
     );
 
     let model = parse_palo_alto_config(cfg);
-    assert_eq!(model.bgp_processes.len(), 1);
-    let bgp = &model.bgp_processes[0];
+    assert_eq!(model.routing.bgp_processes.len(), 1);
+    let bgp = &model.routing.bgp_processes[0];
     assert!(bgp.deterministic_med);
     assert!(bgp.always_compare_med);
     assert_eq!(bgp.default_local_preference, Some(150));
@@ -292,21 +282,15 @@ fn issue_8347_panos_set_nat_rules_ipsec_and_lag_interfaces() {
     let ae1 = model.interfaces.get("ae1").expect("ae1 LAG interface");
     assert_eq!(ae1.description.as_deref(), Some("Core-LAG"));
     assert_eq!(
-        ae1.ipv4_addresses,
+        ae1.ipv4_addresses(),
         vec!["10.10.0.1/24".parse().expect("ae1 ip")]
     );
     assert_eq!(
-        model.interfaces["ae1.100"].ipv4_addresses,
+        model.interfaces["ae1.100"].ipv4_addresses(),
         vec!["10.10.100.1/24".parse().expect("ae1.100 ip")]
     );
-    assert_eq!(
-        model.interfaces["ethernet1/1"].bundle_id.as_deref(),
-        Some("ae1")
-    );
-    assert_eq!(
-        model.interfaces["ethernet1/2"].bundle_id.as_deref(),
-        Some("ae1")
-    );
+    assert_eq!(model.interfaces["ethernet1/1"].bundle_id(), Some("ae1"));
+    assert_eq!(model.interfaces["ethernet1/2"].bundle_id(), Some("ae1"));
 
     // IPsec tunnel assertions
     let tun_if = model
@@ -314,8 +298,8 @@ fn issue_8347_panos_set_nat_rules_ipsec_and_lag_interfaces() {
         .get("tunnel.1")
         .expect("tunnel.1 interface");
     assert_eq!(tun_if.mtu, Some(1420));
-    assert_eq!(tun_if.bundle_id.as_deref(), Some("ethernet1/3"));
-    let tunnel = tun_if.tunnel.as_ref().expect("tunnel config");
+    assert_eq!(tun_if.bundle_id(), Some("ethernet1/3"));
+    let tunnel = tun_if.tunnel.as_deref().expect("tunnel config");
     assert!(tunnel.is_ipsec());
     assert_eq!(
         tunnel.source_ip,
@@ -328,15 +312,15 @@ fn issue_8347_panos_set_nat_rules_ipsec_and_lag_interfaces() {
     assert_eq!(tunnel.ipsec_profile.as_deref(), Some("IPSEC-AES256"));
 
     // NAT rules assertions (disabled rule excluded)
-    assert_eq!(model.nat_rules.len(), 2);
-    let snat = &model.nat_rules[0];
+    assert_eq!(model.nat_rules().len(), 2);
+    let snat = &model.nat_rules()[0];
     assert_eq!(snat.name, "snat-egress");
     assert_eq!(snat.direction, NatDirection::Source);
     assert_eq!(snat.kind, NatKind::DynamicPool);
     assert!(snat.overload);
     assert_eq!(snat.interface.as_deref(), Some("ethernet1/3"));
 
-    let dnat = &model.nat_rules[1];
+    let dnat = &model.nat_rules()[1];
     assert_eq!(dnat.name, "dnat-web");
     assert_eq!(dnat.direction, NatDirection::Destination);
     assert_eq!(dnat.kind, NatKind::Static);
@@ -411,21 +395,27 @@ nat server mail_static global 203.0.113.60 inside 10.1.0.60
     let lowered = lower_tree(&tree).expect("lower huawei usg");
 
     // Zones
-    assert_eq!(lowered.model.security_zones.len(), 2);
+    assert_eq!(
+        lowered
+            .neutral
+            .security_zones()
+            .map_or(0, std::collections::BTreeMap::len),
+        2
+    );
     assert!(
-        lowered.model.security_zones["trust"]
+        lowered.neutral.security_zones().unwrap()["trust"]
             .interfaces
             .contains("GigabitEthernet1/0/1")
     );
     assert!(
-        lowered.model.security_zones["untrust"]
+        lowered.neutral.security_zones().unwrap()["untrust"]
             .interfaces
             .contains("GigabitEthernet1/0/2")
     );
 
     // Security policy rules
-    assert_eq!(lowered.model.zone_policies.len(), 2);
-    let allow_web = &lowered.model.zone_policies[0];
+    assert_eq!(lowered.neutral.zone_policies().len(), 2);
+    let allow_web = &lowered.neutral.zone_policies()[0];
     assert_eq!(allow_web.name, "allow_web");
     assert_eq!(allow_web.action, AclAction::Permit);
     assert!(allow_web.src_zones.contains("trust"));
@@ -441,7 +431,7 @@ nat server mail_static global 203.0.113.60 inside 10.1.0.60
     assert!(allow_web.dst_ports.contains(&PortRange::single(443)));
     assert!(allow_web.dst_ports.contains(&PortRange::single(80)));
 
-    let deny_all = &lowered.model.zone_policies[1];
+    let deny_all = &lowered.neutral.zone_policies()[1];
     assert_eq!(deny_all.name, "deny_all");
     assert_eq!(deny_all.action, AclAction::Deny);
     assert!(deny_all.src_zones.is_empty());
@@ -449,28 +439,28 @@ nat server mail_static global 203.0.113.60 inside 10.1.0.60
 
     // NAT pools + NAT rules (2 SNAT from nat-policy + 2 DNAT from nat server)
     let pool = lowered
-        .model
-        .nat_pools
-        .get("SNAT_POOL")
+        .neutral
+        .nat_pools()
+        .and_then(|m| m.get("SNAT_POOL"))
         .expect("SNAT_POOL nat pool");
     assert_eq!(pool.start_ip, Ipv4Addr::new(203, 0, 113, 10));
     assert_eq!(pool.end_ip, Ipv4Addr::new(203, 0, 113, 20));
 
-    assert_eq!(lowered.model.nat_rules.len(), 4);
-    let snat_corp = &lowered.model.nat_rules[0];
+    assert_eq!(lowered.neutral.nat_rules().len(), 4);
+    let snat_corp = &lowered.neutral.nat_rules()[0];
     assert_eq!(snat_corp.name, "snat_corp");
     assert_eq!(snat_corp.direction, NatDirection::Source);
     assert_eq!(snat_corp.pool_name.as_deref(), Some("SNAT_POOL"));
     assert_eq!(snat_corp.interface.as_deref(), Some("untrust"));
     assert!(snat_corp.overload);
 
-    let snat_easy = &lowered.model.nat_rules[1];
+    let snat_easy = &lowered.neutral.nat_rules()[1];
     assert_eq!(snat_easy.name, "snat_easy");
     assert_eq!(snat_easy.direction, NatDirection::Source);
     assert_eq!(snat_easy.pool_name, None);
     assert!(snat_easy.overload);
 
-    let web_dnat = &lowered.model.nat_rules[2];
+    let web_dnat = &lowered.neutral.nat_rules()[2];
     assert_eq!(web_dnat.name, "web_dnat");
     assert_eq!(web_dnat.direction, NatDirection::Destination);
     assert_eq!(web_dnat.kind, NatKind::Static);
@@ -487,7 +477,7 @@ nat server mail_static global 203.0.113.60 inside 10.1.0.60
         Some(IpPrefix::V4("10.1.0.50/32".parse().expect("pfx")))
     );
 
-    let mail_static = &lowered.model.nat_rules[3];
+    let mail_static = &lowered.neutral.nat_rules()[3];
     assert_eq!(mail_static.name, "mail_static");
     assert_eq!(mail_static.direction, NatDirection::Destination);
     assert_eq!(mail_static.ip_protocol, None);
@@ -503,10 +493,13 @@ nat server mail_static global 203.0.113.60 inside 10.1.0.60
 
     let re_lowered = lower_tree(&rendered.tree).expect("re-lower huawei usg");
     assert_eq!(
-        re_lowered.model.security_zones,
-        lowered.model.security_zones
+        re_lowered.neutral.security_zones(),
+        lowered.neutral.security_zones()
     );
-    assert_eq!(re_lowered.model.zone_policies, lowered.model.zone_policies);
-    assert_eq!(re_lowered.model.nat_pools, lowered.model.nat_pools);
-    assert_eq!(re_lowered.model.nat_rules, lowered.model.nat_rules);
+    assert_eq!(
+        re_lowered.neutral.zone_policies(),
+        lowered.neutral.zone_policies()
+    );
+    assert_eq!(re_lowered.neutral.nat_pools(), lowered.neutral.nat_pools());
+    assert_eq!(re_lowered.neutral.nat_rules(), lowered.neutral.nat_rules());
 }

@@ -687,16 +687,10 @@ impl PolicyEvalOptions {
         }
     }
 
-    /// Creates [`PolicyEvalOptions`] inheriting `config.policy_vendor_semantics` when present (#8853).
+    /// Creates default [`PolicyEvalOptions`] (per-statement `TermFlow` governs semantics).
     #[must_use]
-    pub fn from_config(config: &NeutralConfig) -> Self {
-        Self {
-            vendor_semantics: config
-                .policy_vendor_semantics
-                .unwrap_or(PolicyVendorSemantics::ReadIntermediate),
-            session_context: None,
-            statement_extensions: BTreeMap::new(),
-        }
+    pub const fn from_config(_config: &NeutralConfig) -> Self {
+        Self::new()
     }
 
     /// Sets the per-vendor read-modify-write semantics.
@@ -727,11 +721,11 @@ impl PolicyEvalOptions {
     }
 
     /// Resolves effective [`BgpSessionContext`] by filling missing `local_as` from
-    /// `config.bgp_processes` when available.
+    /// `config.routing.bgp_processes` when available.
     fn effective_session(&self, config: &NeutralConfig) -> BgpSessionContext {
         let mut session = self.session_context.unwrap_or_default();
         if session.local_as.is_none() {
-            session.local_as = config.bgp_processes.first().map(|b| b.local_as);
+            session.local_as = config.routing.bgp_processes.first().map(|b| b.local_as);
         }
         session
     }
@@ -1038,7 +1032,7 @@ impl EffectivePolicy {
         match self {
             Self::PermitAll => (RoutePolicyAction::Permit, Some(route.clone())),
             Self::Single(name) => {
-                let Some(policy) = config.route_policies.get(name) else {
+                let Some(policy) = config.policy.route_policies.get(name) else {
                     return (RoutePolicyAction::Deny, None);
                 };
                 let orig = route.to_policy_context();
@@ -1073,7 +1067,7 @@ impl EffectivePolicy {
                 let mut ctx = orig.clone();
                 let mut chain_default_action = None;
                 for name in names {
-                    let Some(policy) = config.route_policies.get(name) else {
+                    let Some(policy) = config.policy.route_policies.get(name) else {
                         return (RoutePolicyAction::Deny, None);
                     };
                     let chain_orig = if options.vendor_semantics.matches_read_original() {
@@ -1122,18 +1116,18 @@ impl EffectivePolicy {
         match self {
             Self::PermitAll => (RoutePolicyAction::Permit, Some(route.clone())),
             Self::Single(name) => {
-                let Some(policy) = config.route_policies.get(name) else {
+                let Some(policy) = config.policy.route_policies.get(name) else {
                     return (RoutePolicyAction::Deny, None);
                 };
                 let mut ctx = route.to_policy_context();
                 let permitted = evaluate_route_policy_full(
                     policy,
                     &mut ctx,
-                    &config.prefix_lists,
-                    &config.community_lists,
-                    &config.as_path_lists,
-                    &config.ipv4_acls,
-                    &config.route_policies,
+                    &config.policy.prefix_lists,
+                    &config.policy.community_lists,
+                    &config.policy.as_path_lists,
+                    config.ipv4_acls_or_empty(),
+                    &config.policy.route_policies,
                 );
                 if permitted {
                     let out = SymbolicBgpRoute::from_policy_context(&ctx, route.origin, route.tag);
@@ -1147,11 +1141,11 @@ impl EffectivePolicy {
                 let permitted = evaluate_policy_chain(
                     names,
                     &mut ctx,
-                    &config.prefix_lists,
-                    &config.community_lists,
-                    &config.as_path_lists,
-                    &config.ipv4_acls,
-                    &config.route_policies,
+                    &config.policy.prefix_lists,
+                    &config.policy.community_lists,
+                    &config.policy.as_path_lists,
+                    config.ipv4_acls_or_empty(),
+                    &config.policy.route_policies,
                 );
                 if permitted {
                     let out = SymbolicBgpRoute::from_policy_context(&ctx, route.origin, route.tag);
@@ -1172,7 +1166,7 @@ fn policy_has_auto_as(
     if !visited.insert(policy_name.to_string()) {
         return false;
     }
-    let Some(policy) = config.route_policies.get(policy_name) else {
+    let Some(policy) = config.policy.route_policies.get(policy_name) else {
         return false;
     };
     for stmt in &policy.statements {
@@ -1196,6 +1190,7 @@ fn policy_has_auto_as(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn evaluate_policy_outcome_with_options(
     config: &NeutralConfig,
     policy: &RoutePolicy,
@@ -1213,15 +1208,12 @@ fn evaluate_policy_outcome_with_options(
     let mut steps = 0usize;
     let max_steps = policy.statements.len().saturating_add(1);
     let mut matched_permit = false;
+    let mut match_against_orig = options.vendor_semantics.matches_read_original();
 
     while idx < policy.statements.len() && steps < max_steps {
         steps += 1;
         let stmt = &policy.statements[idx];
-        let read_ctx: &RoutePolicyContext = if options.vendor_semantics.matches_read_original() {
-            orig_ctx
-        } else {
-            &*ctx
-        };
+        let read_ctx: &RoutePolicyContext = if match_against_orig { orig_ctx } else { &*ctx };
         if !statement_matches_concrete(stmt, read_ctx, config, options, session, depth) {
             idx += 1;
             continue;
@@ -1238,19 +1230,44 @@ fn evaluate_policy_outcome_with_options(
             ext,
             orig_ctx,
             ctx,
-            &config.community_lists,
+            &config.policy.community_lists,
             options.vendor_semantics,
             session,
         );
 
+        let flow = stmt.effective_on_match();
         if stmt.fallthrough {
-            idx += 1;
-            continue;
+            match flow {
+                hier_config_ir::TermFlow::NextPolicy { .. } => {
+                    return SymbolicOutcome::Fallthrough;
+                }
+                hier_config_ir::TermFlow::NextTerm {
+                    target_seq,
+                    match_original,
+                } => {
+                    if match_original {
+                        match_against_orig = true;
+                    }
+                    if let Some(seq) = target_seq {
+                        if let Some(next) = resolve_continue_target(policy, idx, seq) {
+                            idx = next;
+                            continue;
+                        }
+                        return SymbolicOutcome::Fallthrough;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                hier_config_ir::TermFlow::Terminate => {
+                    idx += 1;
+                    continue;
+                }
+            }
         }
         matched_permit = true;
 
         if let Some(callee_name) = &stmt.call_policy {
-            let Some(callee) = config.route_policies.get(callee_name) else {
+            let Some(callee) = config.policy.route_policies.get(callee_name) else {
                 return SymbolicOutcome::Deny;
             };
             let callee_orig_owned = if options.vendor_semantics.matches_read_original() {
@@ -1279,14 +1296,24 @@ fn evaluate_policy_outcome_with_options(
             }
         }
 
-        if let Some(target_seq) = stmt.continue_seq {
-            if let Some(next) = resolve_continue_target(policy, idx, target_seq) {
-                idx = next;
-                continue;
+        match flow {
+            hier_config_ir::TermFlow::Terminate => return SymbolicOutcome::Permit,
+            hier_config_ir::TermFlow::NextPolicy { .. } => return SymbolicOutcome::Fallthrough,
+            hier_config_ir::TermFlow::NextTerm {
+                target_seq,
+                match_original,
+            } => {
+                if match_original {
+                    match_against_orig = true;
+                }
+                let seq = target_seq.unwrap_or(0);
+                if let Some(next) = resolve_continue_target(policy, idx, seq) {
+                    idx = next;
+                    continue;
+                }
+                return SymbolicOutcome::Permit;
             }
-            return SymbolicOutcome::Permit;
         }
-        return SymbolicOutcome::Permit;
     }
 
     if matched_permit {
@@ -1307,15 +1334,15 @@ fn statement_matches_concrete(
     if !prefix_predicates_match(
         stmt,
         ctx.prefix,
-        &config.prefix_lists,
-        &config.ipv4_acls,
-        &config.ipv6_acls,
+        &config.policy.prefix_lists,
+        config.ipv4_acls_or_empty(),
+        config.ipv6_acls_or_empty(),
     ) {
         return false;
     }
     if !stmt.match_communities.is_empty()
         && !stmt.match_communities.iter().any(|c_name| {
-            config.community_lists.get(c_name).map_or_else(
+            config.policy.community_lists.get(c_name).map_or_else(
                 || ctx.communities.contains(c_name),
                 |cl| cl.matches(&ctx.communities),
             )
@@ -1324,7 +1351,7 @@ fn statement_matches_concrete(
         return false;
     }
     if stmt.match_not_communities.iter().any(|c_name| {
-        config.community_lists.get(c_name).map_or_else(
+        config.policy.community_lists.get(c_name).map_or_else(
             || ctx.communities.contains(c_name),
             |cl| cl.matches(&ctx.communities),
         )
@@ -1334,6 +1361,7 @@ fn statement_matches_concrete(
     if !stmt.match_as_path_lists.is_empty()
         && !stmt.match_as_path_lists.iter().any(|ap_name| {
             config
+                .policy
                 .as_path_lists
                 .get(ap_name)
                 .is_some_and(|ap| ap.matches(&ctx.as_path))
@@ -1373,7 +1401,7 @@ fn statement_matches_concrete(
         return false;
     }
     for pol_name in &stmt.match_policies {
-        let Some(sub_pol) = config.route_policies.get(pol_name) else {
+        let Some(sub_pol) = config.policy.route_policies.get(pol_name) else {
             return false;
         };
         let mut sub_ctx = ctx.clone();
@@ -1647,7 +1675,7 @@ fn resolve_peer_group_policy_and_session(
     peer_group_name: &str,
     direction: RoutePolicyDirection,
 ) -> (EffectivePolicy, BgpSessionContext) {
-    for bgp in &config.bgp_processes {
+    for bgp in &config.routing.bgp_processes {
         if let Some(pg) = bgp.peer_groups.get(peer_group_name) {
             let eff = match direction {
                 RoutePolicyDirection::In => {
@@ -1678,7 +1706,7 @@ fn resolve_peer_group_policy_and_session(
         }
     }
     let session = BgpSessionContext {
-        local_as: config.bgp_processes.first().map(|b| b.local_as),
+        local_as: config.routing.bgp_processes.first().map(|b| b.local_as),
         remote_as: None,
         direction,
     };
@@ -1938,6 +1966,7 @@ struct SymbolicPathState {
     set_origin: Option<BgpOrigin>,
     set_next_hop: Option<IpAddr>,
     default_action: Option<RoutePolicyAction>,
+    match_against_orig: bool,
 }
 
 impl SymbolicPathState {
@@ -2094,7 +2123,7 @@ fn collect_policy_refs(
     if !visited.insert(policy_name.to_string()) {
         return;
     }
-    let Some(policy) = config.route_policies.get(policy_name) else {
+    let Some(policy) = config.policy.route_policies.get(policy_name) else {
         return;
     };
     for stmt in &policy.statements {
@@ -2106,7 +2135,7 @@ fn collect_policy_refs(
         }
         for acl in &stmt.match_acls {
             refs.acls.insert(acl.clone());
-            if config.prefix_lists.contains_key(acl) {
+            if config.policy.prefix_lists.contains_key(acl) {
                 refs.prefix_lists.insert(acl.clone());
             }
         }
@@ -2135,14 +2164,14 @@ fn collect_community_refs(
         if name == "*" {
             continue;
         }
-        if let Some(cl) = config.community_lists.get(name) {
+        if let Some(cl) = config.policy.community_lists.get(name) {
             extract_community_list_atoms(cl, &mut refs.community_atoms);
         } else {
             refs.community_atoms.insert(name.clone());
         }
     }
     for c in stmt.set_communities.iter().chain(&stmt.add_communities) {
-        if let Some(cl) = config.community_lists.get(c) {
+        if let Some(cl) = config.policy.community_lists.get(c) {
             extract_community_list_atoms(cl, &mut refs.community_atoms);
         } else {
             refs.community_atoms.insert(c.clone());
@@ -2243,7 +2272,7 @@ fn collect_as_path_refs(
     refs: &mut PolicyRefs,
 ) {
     for ap_name in &stmt.match_as_path_lists {
-        if let Some(ap) = config.as_path_lists.get(ap_name) {
+        if let Some(ap) = config.policy.as_path_lists.get(ap_name) {
             for entry in &ap.entries {
                 refs.regex_patterns.push(entry.regex.clone());
                 extract_asns_from_regex(&entry.regex, &mut refs.as_numbers);
@@ -2358,7 +2387,7 @@ fn collect_v4_boundaries(
     for pl in refs
         .prefix_lists
         .iter()
-        .filter_map(|n| config.prefix_lists.get(n))
+        .filter_map(|n| config.policy.prefix_lists.get(n))
     {
         for entry in &pl.entries {
             if let IpPrefix::V4(v4) = entry.prefix {
@@ -2366,7 +2395,11 @@ fn collect_v4_boundaries(
             }
         }
     }
-    for acl in refs.acls.iter().filter_map(|n| config.ipv4_acls.get(n)) {
+    for acl in refs
+        .acls
+        .iter()
+        .filter_map(|n| config.ipv4_acls().and_then(|m| m.get(n)))
+    {
         for line in &acl.lines {
             if let Some(sp) = line.src_prefix {
                 add(sp);
@@ -2435,7 +2468,7 @@ fn collect_v6_intervals(
     for pl in refs
         .prefix_lists
         .iter()
-        .filter_map(|n| config.prefix_lists.get(n))
+        .filter_map(|n| config.policy.prefix_lists.get(n))
     {
         for entry in &pl.entries {
             if let IpPrefix::V6(v6) = entry.prefix {
@@ -2508,21 +2541,22 @@ fn dedup_prefixes_by_signature(
         let mut sig = Vec::with_capacity(pl_names.len() + acl_names.len() + 1);
         for name in &pl_names {
             let m = config
+                .policy
                 .prefix_lists
                 .get(*name)
                 .is_some_and(|pl| prefix_list_matches(pl, cand));
             sig.push(m);
         }
         for name in &acl_names {
-            let m = if let Some(acl) = config.ipv4_acls.get(*name)
+            let m = if let Some(acl) = config.ipv4_acls().and_then(|m| m.get(*name))
                 && matches!(cand, IpPrefix::V4(_))
             {
                 acl_matches_route_prefix(acl, cand)
-            } else if let Some(acl6) = config.ipv6_acls.get(*name)
+            } else if let Some(acl6) = config.ipv6_acls().and_then(|m| m.get(*name))
                 && matches!(cand, IpPrefix::V6(_))
             {
                 ipv6_acl_matches_route_prefix(acl6, cand)
-            } else if let Some(pl) = config.prefix_lists.get(*name) {
+            } else if let Some(pl) = config.policy.prefix_lists.get(*name) {
                 prefix_list_matches(pl, cand)
             } else {
                 false
@@ -2609,7 +2643,7 @@ fn push_stmt_guards(
     semantics: PolicyVendorSemantics,
     session: BgpSessionContext,
 ) {
-    let read_orig = semantics.matches_read_original();
+    let read_orig = state.match_against_orig || semantics.matches_read_original();
     if stmt_has_community_predicates(stmt) {
         state.comm_guards.push(CommunityGuard {
             ops_before: if read_orig {
@@ -2653,7 +2687,7 @@ fn enumerate_effective_paths(
             state: SymbolicPathState::default(),
         }],
         EffectivePolicy::Single(name) => {
-            let Some(policy) = config.route_policies.get(name) else {
+            let Some(policy) = config.policy.route_policies.get(name) else {
                 return vec![TerminalPath {
                     outcome: SymbolicOutcome::Deny,
                     state: SymbolicPathState::default(),
@@ -2687,7 +2721,7 @@ fn enumerate_effective_paths(
             let mut active = vec![SymbolicPathState::default()];
             let mut finished = Vec::new();
             for name in names {
-                let Some(policy) = config.route_policies.get(name) else {
+                let Some(policy) = config.policy.route_policies.get(name) else {
                     for st in active {
                         finished.push(TerminalPath {
                             outcome: SymbolicOutcome::Deny,
@@ -2762,9 +2796,9 @@ fn explore_policy(
     if !prefix_predicates_match(
         stmt,
         prefix,
-        &config.prefix_lists,
-        &config.ipv4_acls,
-        &config.ipv6_acls,
+        &config.policy.prefix_lists,
+        config.ipv4_acls_or_empty(),
+        config.ipv6_acls_or_empty(),
     ) {
         explore_policy(
             config,
@@ -2842,7 +2876,7 @@ fn explore_unmatched_statement(
 ) {
     let has_comm = stmt_has_community_predicates(stmt);
     let has_as = stmt_has_as_path_predicates(stmt);
-    let read_orig = options.vendor_semantics.matches_read_original();
+    let read_orig = state.match_against_orig || options.vendor_semantics.matches_read_original();
 
     if has_comm && has_as {
         let mut fail_comm = state.clone();
@@ -2950,7 +2984,7 @@ fn resolve_symbolic_match_policies(
 ) -> Vec<SymbolicPathState> {
     let mut active_states = vec![initial_state];
     for sub_name in match_policies {
-        let Some(sub_pol) = config.route_policies.get(sub_name) else {
+        let Some(sub_pol) = config.policy.route_policies.get(sub_name) else {
             for st in active_states {
                 explore_policy(
                     config,
@@ -3040,7 +3074,11 @@ fn resolve_symbolic_match_policies(
     active_states
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity
+)]
 fn explore_matched_statement(
     config: &NeutralConfig,
     policy: &RoutePolicy,
@@ -3084,26 +3122,64 @@ fn explore_matched_statement(
         let ext = options.extension_for(&policy.name, idx);
         cur_state.apply_mutations_with_options(stmt, ext, options.vendor_semantics);
 
+        let flow = stmt.effective_on_match();
         if stmt.fallthrough {
-            explore_policy(
-                config,
-                policy,
-                prefix,
-                idx + 1,
-                steps + 1,
-                matched_permit,
-                depth,
-                options,
-                session,
-                cur_state,
-                out,
-            );
+            match flow {
+                hier_config_ir::TermFlow::NextPolicy { match_original } => {
+                    if match_original {
+                        cur_state.match_against_orig = true;
+                    }
+                    out.push(TerminalPath {
+                        outcome: SymbolicOutcome::Fallthrough,
+                        state: cur_state,
+                    });
+                }
+                hier_config_ir::TermFlow::NextTerm {
+                    target_seq,
+                    match_original,
+                } => {
+                    if match_original {
+                        cur_state.match_against_orig = true;
+                    }
+                    let next_idx = target_seq
+                        .and_then(|seq| resolve_continue_target(policy, idx, seq))
+                        .unwrap_or(idx + 1);
+                    explore_policy(
+                        config,
+                        policy,
+                        prefix,
+                        next_idx,
+                        steps + 1,
+                        matched_permit,
+                        depth,
+                        options,
+                        session,
+                        cur_state,
+                        out,
+                    );
+                }
+                hier_config_ir::TermFlow::Terminate => {
+                    explore_policy(
+                        config,
+                        policy,
+                        prefix,
+                        idx + 1,
+                        steps + 1,
+                        matched_permit,
+                        depth,
+                        options,
+                        session,
+                        cur_state,
+                        out,
+                    );
+                }
+            }
             continue;
         }
 
         let post_call_states: Vec<SymbolicPathState> = if let Some(callee_name) = &stmt.call_policy
         {
-            let Some(callee) = config.route_policies.get(callee_name) else {
+            let Some(callee) = config.policy.route_policies.get(callee_name) else {
                 out.push(TerminalPath {
                     outcome: SymbolicOutcome::Deny,
                     state: cur_state,
@@ -3150,34 +3226,52 @@ fn explore_matched_statement(
             vec![cur_state]
         };
 
-        for st in post_call_states {
-            if let Some(target_seq) = stmt.continue_seq {
-                let next_idx = resolve_continue_target(policy, idx, target_seq);
-                if let Some(next) = next_idx {
-                    explore_policy(
-                        config,
-                        policy,
-                        prefix,
-                        next,
-                        steps + 1,
-                        true,
-                        depth,
-                        options,
-                        session,
-                        st,
-                        out,
-                    );
-                } else {
+        for mut st in post_call_states {
+            match flow {
+                hier_config_ir::TermFlow::NextTerm {
+                    target_seq,
+                    match_original,
+                } => {
+                    if match_original {
+                        st.match_against_orig = true;
+                    }
+                    let next_idx = resolve_continue_target(policy, idx, target_seq.unwrap_or(0));
+                    if let Some(next) = next_idx {
+                        explore_policy(
+                            config,
+                            policy,
+                            prefix,
+                            next,
+                            steps + 1,
+                            true,
+                            depth,
+                            options,
+                            session,
+                            st,
+                            out,
+                        );
+                    } else {
+                        out.push(TerminalPath {
+                            outcome: SymbolicOutcome::Permit,
+                            state: st,
+                        });
+                    }
+                }
+                hier_config_ir::TermFlow::NextPolicy { match_original } => {
+                    if match_original {
+                        st.match_against_orig = true;
+                    }
+                    out.push(TerminalPath {
+                        outcome: SymbolicOutcome::Fallthrough,
+                        state: st,
+                    });
+                }
+                hier_config_ir::TermFlow::Terminate => {
                     out.push(TerminalPath {
                         outcome: SymbolicOutcome::Permit,
                         state: st,
                     });
                 }
-            } else {
-                out.push(TerminalPath {
-                    outcome: SymbolicOutcome::Permit,
-                    state: st,
-                });
             }
         }
     }
@@ -3343,7 +3437,7 @@ fn solve_communities(
         }
         if guards
             .iter()
-            .all(|g| eval_community_guard(&candidate, g, &config.community_lists))
+            .all(|g| eval_community_guard(&candidate, g, &config.policy.community_lists))
             && extra_check(&candidate)
         {
             return Some(candidate);
@@ -3362,6 +3456,7 @@ fn eval_as_path_guard(initial: &[u32], guard: &AsPathGuard, config: &NeutralConf
     let list_ok = guard.match_as_path_lists.is_empty()
         || guard.match_as_path_lists.iter().any(|name| {
             config
+                .policy
                 .as_path_lists
                 .get(name)
                 .is_some_and(|ap| ap.matches(&current))
@@ -3963,7 +4058,7 @@ fn synthesize_for_output(
         let Some(out_c) = output else {
             return true;
         };
-        let out_comms = apply_community_ops(cand, &state.comm_ops, &config.community_lists);
+        let out_comms = apply_community_ops(cand, &state.comm_ops, &config.policy.community_lists);
         out_c
             .required_communities
             .iter()
@@ -4433,8 +4528,8 @@ fn synthesize_joint_route(
         let Some((ops_a, ops_b)) = require_comm_diff else {
             return true;
         };
-        let out_a = apply_community_ops(cand, ops_a, &config.community_lists);
-        let out_b = apply_community_ops(cand, ops_b, &config.community_lists);
+        let out_a = apply_community_ops(cand, ops_a, &config.policy.community_lists);
+        let out_b = apply_community_ops(cand, ops_b, &config.policy.community_lists);
         out_a != out_b
     })?;
 

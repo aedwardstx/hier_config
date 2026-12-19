@@ -497,7 +497,7 @@ pub fn flatten_panorama_device_with_base(
         .cloned()
         .or_else(|| device.base_config.clone())
         .unwrap_or_else(NeutralConfig::new);
-    model.hostname = Some(device.name.clone());
+    model.system.hostname = Some(device.name.clone());
 
     apply_device_network_basics(
         &mut model,
@@ -551,7 +551,7 @@ pub fn flatten_panorama_device_vsys(
         .base_config
         .clone()
         .unwrap_or_else(NeutralConfig::new);
-    model.hostname = Some(format!("{device_name}::{vsys_name}"));
+    model.system.hostname = Some(format!("{device_name}::{vsys_name}"));
     apply_device_network_basics(
         &mut model,
         &device.zones,
@@ -577,6 +577,7 @@ fn apply_panorama_dg_chain_to_model(
     for dg in &chain {
         for zone_name in &dg.zones {
             model
+                .security_mut()
                 .security_zones
                 .entry(zone_name.clone())
                 .or_insert_with(|| SecurityZone::new(zone_name.clone()));
@@ -597,7 +598,7 @@ fn apply_panorama_dg_chain_to_model(
                 if let Some(vsys) = vsys_prefix {
                     lowered.name = format!("{vsys}::{}", lowered.name);
                 }
-                model.zone_policies.push(Arc::new(lowered));
+                model.security_mut().zone_policies.push(Arc::new(lowered));
             }
         }
     }
@@ -609,7 +610,7 @@ fn apply_panorama_dg_chain_to_model(
             if let Some(vsys) = vsys_prefix {
                 lowered.name = format!("{vsys}::{}", lowered.name);
             }
-            model.zone_policies.push(Arc::new(lowered));
+            model.security_mut().zone_policies.push(Arc::new(lowered));
         }
     }
     // 3. Ancestor post_rules from leaf DeviceGroup up to root (Shared)
@@ -621,7 +622,7 @@ fn apply_panorama_dg_chain_to_model(
                 if let Some(vsys) = vsys_prefix {
                     lowered.name = format!("{vsys}::{}", lowered.name);
                 }
-                model.zone_policies.push(Arc::new(lowered));
+                model.security_mut().zone_policies.push(Arc::new(lowered));
             }
         }
     }
@@ -761,7 +762,7 @@ pub fn flatten_fortimanager_device_with_base(
         .cloned()
         .or_else(|| device.base_config.clone())
         .unwrap_or_else(NeutralConfig::new);
-    model.hostname = Some(device.name.clone());
+    model.system.hostname = Some(device.name.clone());
 
     apply_device_network_basics(
         &mut model,
@@ -775,6 +776,7 @@ pub fn flatten_fortimanager_device_with_base(
         let mut grp = NetworkObjectGroup::new(name.clone());
         grp.prefixes.clone_from(prefixes);
         model
+            .security_mut()
             .network_object_groups
             .insert(name.clone(), Arc::new(grp));
     }
@@ -783,33 +785,42 @@ pub fn flatten_fortimanager_device_with_base(
     // 1. Global ADOM header_policies (enabled only)
     for policy in &adom.header_policies {
         if policy.enabled {
-            model.zone_policies.push(Arc::new(lower_fortimanager_policy(
-                policy,
-                &resolved_addrs,
-                &device.dynamic_mappings,
-            )));
+            model
+                .security_mut()
+                .zone_policies
+                .push(Arc::new(lower_fortimanager_policy(
+                    policy,
+                    &resolved_addrs,
+                    &device.dynamic_mappings,
+                )));
         }
     }
     // 2. Policy-package policies (parent -> leaf, enabled only)
     for pkg in &pkg_chain {
         for policy in &pkg.policies {
             if policy.enabled {
-                model.zone_policies.push(Arc::new(lower_fortimanager_policy(
-                    policy,
-                    &resolved_addrs,
-                    &device.dynamic_mappings,
-                )));
+                model
+                    .security_mut()
+                    .zone_policies
+                    .push(Arc::new(lower_fortimanager_policy(
+                        policy,
+                        &resolved_addrs,
+                        &device.dynamic_mappings,
+                    )));
             }
         }
     }
     // 3. Global ADOM footer_policies (enabled only)
     for policy in &adom.footer_policies {
         if policy.enabled {
-            model.zone_policies.push(Arc::new(lower_fortimanager_policy(
-                policy,
-                &resolved_addrs,
-                &device.dynamic_mappings,
-            )));
+            model
+                .security_mut()
+                .zone_policies
+                .push(Arc::new(lower_fortimanager_policy(
+                    policy,
+                    &resolved_addrs,
+                    &device.dynamic_mappings,
+                )));
         }
     }
 
@@ -964,6 +975,7 @@ fn populate_panorama_app_groups(
 ) {
     for (name, members) in app_groups {
         let grp = model
+            .security_mut()
             .application_groups
             .entry(name.clone())
             .or_insert_with(|| ApplicationGroup::new(name.clone()));
@@ -987,6 +999,7 @@ fn populate_panorama_object_groups(
             grp.prefixes.push(pfx);
         }
         model
+            .security_mut()
             .network_object_groups
             .insert(name.clone(), Arc::new(grp));
     }
@@ -1002,6 +1015,7 @@ fn populate_panorama_object_groups(
             expand_panorama_addr_member(member, addrs, groups, &mut visited, &mut grp.prefixes);
         }
         model
+            .security_mut()
             .network_object_groups
             .insert(name.clone(), Arc::new(grp));
     }
@@ -1016,6 +1030,7 @@ fn populate_panorama_object_groups(
             icmp_code: None,
         });
         model
+            .security_mut()
             .service_object_groups
             .insert(name.clone(), Arc::new(sgrp));
     }
@@ -1324,6 +1339,7 @@ fn apply_device_network_basics(
 ) {
     for (zone_name, members) in zones {
         let zone = model
+            .security_mut()
             .security_zones
             .entry(zone_name.clone())
             .or_insert_with(|| SecurityZone::new(zone_name.clone()));
@@ -1339,16 +1355,16 @@ fn apply_device_network_basics(
             .or_insert_with(|| NeutralInterface::new(iface_name.clone()));
         for cidr in cidrs {
             if let Some(pfx) = parse_host_or_cidr(cidr)
-                && !iface.ipv4_addresses.contains(&pfx)
+                && !iface.ipv4_addresses().contains(&pfx)
             {
-                iface.ipv4_addresses.push(pfx);
+                iface.l3_mut().ipv4_addresses.push(pfx);
             }
         }
     }
 
     for route in static_routes {
         if let Some(sr) = lower_static_route(route) {
-            model.static_routes.push(sr);
+            model.routing.static_routes.push(sr);
         }
     }
 }

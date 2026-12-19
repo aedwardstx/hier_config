@@ -919,7 +919,7 @@ fn normalize_route_map_weights(raw_text: &str, model: &mut NeutralConfig) {
         return;
     }
 
-    for proc in &mut model.bgp_processes {
+    for proc in &mut model.routing.bgp_processes {
         for nbr in proc.neighbors.values_mut() {
             if nbr.weight.is_none()
                 && let Some(pol) = nbr.import_policy.as_deref()
@@ -1062,7 +1062,7 @@ fn build_junos_policy_statements(
                 max_prefix_len: None,
             })
             .collect();
-        model.prefix_lists.insert(
+        model.policy_mut().prefix_lists.insert(
             filter_list_name.clone(),
             PrefixList {
                 name: filter_list_name.clone(),
@@ -1084,7 +1084,7 @@ fn normalize_junos_batfish_policies(raw_text: &str, model: &mut NeutralConfig) {
     let (policies, proto_local_as, proto_local_addr) = collect_junos_policy_supplements(raw_text);
 
     if proto_local_as.is_some() || proto_local_addr.is_some() {
-        for proc in &mut model.bgp_processes {
+        for proc in &mut model.routing.bgp_processes {
             if let Some(asn) = proto_local_as
                 && proc.local_as == 0
             {
@@ -1106,11 +1106,11 @@ fn normalize_junos_batfish_policies(raw_text: &str, model: &mut NeutralConfig) {
     }
 
     for (pol_name, sup) in policies {
-        if !model.route_policies.contains_key(&pol_name)
+        if !model.policy.route_policies.contains_key(&pol_name)
             && let Some(default_action) = sup.default_action
         {
             let statements = build_junos_policy_statements(&pol_name, &sup, default_action, model);
-            model.route_policies.insert(
+            model.policy_mut().route_policies.insert(
                 pol_name.clone(),
                 RoutePolicy {
                     name: pol_name.clone(),
@@ -1123,7 +1123,7 @@ fn normalize_junos_batfish_policies(raw_text: &str, model: &mut NeutralConfig) {
         if sup.default_action == Some(RoutePolicyAction::Permit)
             && !sup.default_route_filters.is_empty()
         {
-            for proc in &mut model.bgp_processes {
+            for proc in &mut model.routing.bgp_processes {
                 let uses_export = proc.neighbors.values().any(|nbr| {
                     nbr.export_policy.as_deref() == Some(pol_name.as_str())
                         || nbr.export_policy_chain.iter().any(|p| p == &pol_name)
@@ -1315,7 +1315,8 @@ fn load_single_config_task(task: &ConfigLoadTask) -> Result<LoadedConfigItem, Sn
         let model = parse_frr_cumulus_sonic_config(&raw_text);
         let device = NeutralDeviceConfig::from_model(model);
         let device_name = device
-            .model
+            .neutral
+            .system
             .hostname
             .as_deref()
             .filter(|name| !name.is_empty())
@@ -1354,22 +1355,22 @@ fn load_single_config_task(task: &ConfigLoadTask) -> Result<LoadedConfigItem, Sn
             });
         }
     };
-    let mut model = lower_tree_model_only(tree).map_err(|err| SnapshotLoadError::ConfigLower {
+    let mut device = lower_tree_model_only(tree).map_err(|err| SnapshotLoadError::ConfigLower {
         path: task.confined_file.clone(),
         platform,
         message: err.to_string(),
     })?;
     if platform == Platform::JuniperJunos {
-        normalize_junos_batfish_policies(&raw_text, &mut model);
+        normalize_junos_batfish_policies(&raw_text, &mut device.neutral);
     } else if matches!(
         platform,
         Platform::AristaEos | Platform::CiscoIos | Platform::CiscoNxos
     ) {
-        normalize_route_map_weights(&raw_text, &mut model);
+        normalize_route_map_weights(&raw_text, &mut device.neutral);
     }
-    let device = NeutralDeviceConfig::from_model(model);
     let device_name = device
-        .model
+        .neutral
+        .system
         .hostname
         .clone()
         .filter(|name| !name.is_empty())
@@ -1913,10 +1914,10 @@ fn apply_runtime_data(snapshot: &mut NetworkSnapshot, data: &BatfishRuntimeDataF
             let Some(line_up) = iface_data.line_up else {
                 continue;
             };
-            if let Some(iface) = dev.model.interfaces.get_mut(iface_name) {
+            if let Some(iface) = dev.neutral.interfaces.get_mut(iface_name) {
                 iface.enabled = line_up;
             } else if let Some((_, iface)) = dev
-                .model
+                .neutral
                 .interfaces
                 .iter_mut()
                 .find(|(name, _)| name.eq_ignore_ascii_case(iface_name))
@@ -2235,9 +2236,9 @@ interface GigabitEthernet0/1
         assert!(ann.communities.contains("65010:99"));
 
         let r1 = snap.snapshot.device("r1").expect("r1");
-        assert!(r1.model.interfaces["GigabitEthernet0/0"].enabled);
+        assert!(r1.neutral.interfaces["GigabitEthernet0/0"].enabled);
         assert!(
-            !r1.model.interfaces["GigabitEthernet0/1"].enabled,
+            !r1.neutral.interfaces["GigabitEthernet0/1"].enabled,
             "runtime_data.json lineUp:false must disable interface"
         );
 
@@ -2318,9 +2319,9 @@ ipv6 access-list V6_TEST\n\
 
         assert!(loaded.snapshot.device("junos-clean").is_some());
         let cisco = loaded.snapshot.device("cisco-dups").expect("cisco-dups");
-        assert!(cisco.model.interfaces.contains_key("GigabitEthernet0/0"));
-        assert_eq!(cisco.model.bgp_processes.len(), 1);
-        assert_eq!(cisco.model.bgp_processes[0].neighbors.len(), 2);
+        assert!(cisco.neutral.interfaces.contains_key("GigabitEthernet0/0"));
+        assert_eq!(cisco.neutral.routing.bgp_processes.len(), 1);
+        assert_eq!(cisco.neutral.routing.bgp_processes[0].neighbors.len(), 2);
 
         fs::remove_dir_all(&dir).ok();
     }

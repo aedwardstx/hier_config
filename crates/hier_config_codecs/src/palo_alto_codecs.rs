@@ -60,7 +60,7 @@ pub fn parse_palo_alto_config(input: &str) -> NeutralConfig {
 #[must_use]
 pub fn emit_palo_alto_set(model: &NeutralConfig) -> String {
     let mut lines = Vec::new();
-    if let Some(hostname) = &model.hostname {
+    if let Some(hostname) = &model.system.hostname {
         lines.push(format!("set deviceconfig system hostname {hostname}"));
     }
     emit_panos_interfaces_and_zones(model, &mut lines);
@@ -81,7 +81,7 @@ fn emit_panos_interfaces_and_zones(model: &NeutralConfig, lines: &mut Vec<String
                 iface.name
             ));
         }
-        for pfx in &iface.ipv4_addresses {
+        for pfx in iface.ipv4_addresses() {
             if is_ae {
                 lines.push(format!(
                     "set network interface aggregate-ethernet {} layer3 ip {pfx}",
@@ -100,7 +100,12 @@ fn emit_panos_interfaces_and_zones(model: &NeutralConfig, lines: &mut Vec<String
             }
         }
     }
-    for vw in &model.transparent_bridges {
+    for vw in model
+        .switching
+        .as_deref()
+        .into_iter()
+        .flat_map(|s| &s.transparent_bridges)
+    {
         lines.push(format!(
             "set network virtual-wire {} interface1 {}",
             vw.name, vw.ingress_iface
@@ -110,7 +115,11 @@ fn emit_panos_interfaces_and_zones(model: &NeutralConfig, lines: &mut Vec<String
             vw.name, vw.egress_iface
         ));
     }
-    for zone in model.security_zones.values() {
+    for zone in model
+        .security_zones()
+        .into_iter()
+        .flat_map(BTreeMap::values)
+    {
         for iface in &zone.interfaces {
             lines.push(format!(
                 "set vsys vsys1 zone {} network layer3 {iface}",
@@ -121,7 +130,7 @@ fn emit_panos_interfaces_and_zones(model: &NeutralConfig, lines: &mut Vec<String
 }
 
 fn emit_panos_routes_and_apps(model: &NeutralConfig, lines: &mut Vec<String>) {
-    for route in &model.static_routes {
+    for route in &model.routing.static_routes {
         if let IpPrefix::V4(v4) = route.prefix {
             let rname = format!(
                 "r_{}_{}",
@@ -169,7 +178,12 @@ fn emit_panos_routes_and_apps(model: &NeutralConfig, lines: &mut Vec<String>) {
             }
         }
     }
-    for group in model.application_groups.values() {
+    for group in model
+        .security
+        .as_deref()
+        .into_iter()
+        .flat_map(|s| s.application_groups.values())
+    {
         if !group.members.is_empty() {
             lines.push(format!(
                 "set vsys vsys1 application-group {} members [ {} ]",
@@ -181,7 +195,7 @@ fn emit_panos_routes_and_apps(model: &NeutralConfig, lines: &mut Vec<String>) {
 }
 
 fn emit_panos_policies(model: &NeutralConfig, lines: &mut Vec<String>) {
-    for rule in &model.zone_policies {
+    for rule in model.zone_policies() {
         let base = format!("set vsys vsys1 rulebase security rules {}", rule.name);
         if !rule.src_zones.is_empty() {
             let zs: Vec<&str> = rule.src_zones.iter().collect();
@@ -214,13 +228,13 @@ fn emit_panos_policies(model: &NeutralConfig, lines: &mut Vec<String>) {
 
 fn emit_panos_nat_and_bgp(model: &NeutralConfig, lines: &mut Vec<String>) {
     emit_panos_nat_rules(model, lines);
-    for proc in &model.bgp_processes {
+    for proc in &model.routing.bgp_processes {
         emit_panos_bgp_process(proc, model, lines);
     }
 }
 
 fn emit_panos_nat_rules(model: &NeutralConfig, lines: &mut Vec<String>) {
-    for nat in &model.nat_rules {
+    for nat in model.nat_rules() {
         let base = format!("set vsys vsys1 rulebase nat rules {}", nat.name);
         if let Some(src) = nat.match_prefix
             && nat.direction == NatDirection::Source
@@ -262,12 +276,14 @@ fn emit_panos_bgp_process(proc: &BgpProcess, model: &NeutralConfig, lines: &mut 
     } else {
         proc.vrf.as_str()
     };
-    let base =
-        if vr != DEFAULT_VRF && model.vrfs.contains_key(vr) && !model.ospf_processes.is_empty() {
-            format!("set network logical-router {vr} vrf {vr} bgp")
-        } else {
-            format!("set network virtual-router {vr} protocol bgp")
-        };
+    let base = if vr != DEFAULT_VRF
+        && model.vrfs.contains_key(vr)
+        && !model.routing.ospf_processes.is_empty()
+    {
+        format!("set network logical-router {vr} vrf {vr} bgp")
+    } else {
+        format!("set network virtual-router {vr} protocol bgp")
+    };
     if proc.local_as != 0 {
         lines.push(format!("{base} local-as {}", proc.local_as));
     }
@@ -282,7 +298,7 @@ fn emit_panos_bgp_process(proc: &BgpProcess, model: &NeutralConfig, lines: &mut 
         for (dir, pol_opt) in [("import", &pg.import_policy), ("export", &pg.export_policy)] {
             if let Some(pol_name) = pol_opt
                 && emitted_policies.insert((dir, pol_name.clone()))
-                && let Some(pol) = model.route_policies.get(pol_name)
+                && let Some(pol) = model.policy.route_policies.get(pol_name)
             {
                 emit_panos_bgp_policy_rules(&base, dir, pol, model, lines);
             }
@@ -318,7 +334,7 @@ fn emit_panos_bgp_policy_rules(
         let rbase = format!("{bgp_base} policy {direction} rules {rname}");
         lines.push(format!("{rbase} enable yes"));
         for pl_name in &stmt.match_prefix_lists {
-            if let Some(pl) = model.prefix_lists.get(pl_name) {
+            if let Some(pl) = model.policy.prefix_lists.get(pl_name) {
                 for entry in &pl.entries {
                     let exact = if entry.min_prefix_len.is_none() && entry.max_prefix_len.is_none()
                     {
@@ -824,6 +840,7 @@ impl ScopedAddressBook {
 fn insert_model_net_group(model: &mut NeutralConfig, name: &str, prefixes: &[IpPrefix]) {
     let grp = Arc::make_mut(
         model
+            .security_mut()
             .network_object_groups
             .entry(name.to_string())
             .or_insert_with(|| Arc::new(NetworkObjectGroup::new(name))),
@@ -876,7 +893,7 @@ fn extract_router_vrf(tokens: &[String]) -> String {
 fn ensure_vrf(model: &mut NeutralConfig, vr: &str) {
     if vr != DEFAULT_VRF {
         model
-            .defined_structures
+            .defined_structures_mut()
             .insert(StructureId::new(StructureKind::Vrf, vr));
         model
             .vrfs
@@ -920,7 +937,7 @@ fn detect_rulebase_tier(tokens: &[String]) -> RulebaseTier {
 }
 
 struct PanosParseState {
-    model: NeutralConfig,
+    neutral: NeutralConfig,
     addr_book: ScopedAddressBook,
     pre_rules: OrderedMap<PendingRule>,
     local_rules: OrderedMap<PendingRule>,
@@ -938,7 +955,7 @@ struct PanosParseState {
 impl PanosParseState {
     fn new() -> Self {
         Self {
-            model: NeutralConfig::new(),
+            neutral: NeutralConfig::new(),
             addr_book: ScopedAddressBook::default(),
             pre_rules: OrderedMap::default(),
             local_rules: OrderedMap::default(),
@@ -973,22 +990,22 @@ fn parse_flat_set_lines(lines: &[String]) -> NeutralConfig {
 fn process_panos_tokens(tokens: &[String], state: &mut PanosParseState) {
     let vsys = extract_vsys(tokens);
 
-    if handle_hostname(tokens, &mut state.model)
-        || handle_application_group(tokens, &mut state.model)
+    if handle_hostname(tokens, &mut state.neutral)
+        || handle_application_group(tokens, &mut state.neutral)
         || handle_address_group(tokens, vsys.as_deref(), &mut state.addr_book)
         || handle_address_object(tokens, vsys.as_deref(), &mut state.addr_book)
     {
         return;
     }
     if handle_virtual_wire(tokens, &mut state.virtual_wires)
-        || handle_router_vrf_interface(tokens, &mut state.model)
+        || handle_router_vrf_interface(tokens, &mut state.neutral)
         || handle_ike_and_ipsec(tokens, &mut state.ike_gateways, &mut state.ipsec_tunnels)
-        || handle_interface(tokens, &mut state.model)
+        || handle_interface(tokens, &mut state.neutral)
     {
         return;
     }
-    if handle_zone(tokens, &mut state.model)
-        || handle_static_route(tokens, &mut state.static_routes, &mut state.model)
+    if handle_zone(tokens, &mut state.neutral)
+        || handle_static_route(tokens, &mut state.static_routes, &mut state.neutral)
         || handle_redist_profile(tokens, &mut state.redist_profiles)
         || handle_ospf(tokens, &mut state.ospf_vrs)
     {
@@ -1006,7 +1023,7 @@ fn handle_hostname(tokens: &[String], model: &mut NeutralConfig) -> bool {
     if let Some(pos) = tokens.iter().position(|t| t == "hostname")
         && pos + 1 < tokens.len()
     {
-        model.hostname = Some(tokens[pos + 1].clone());
+        model.system.hostname = Some(tokens[pos + 1].clone());
         return true;
     }
     false
@@ -1020,6 +1037,7 @@ fn handle_application_group(tokens: &[String], model: &mut NeutralConfig) -> boo
         let gname = tokens[pos + 1].clone();
         let (members, _) = parse_bracket_list_slice(&tokens[pos + 3..]);
         let grp = model
+            .security_mut()
             .application_groups
             .entry(gname.clone())
             .or_insert_with(|| ApplicationGroup::new(gname));
@@ -1161,7 +1179,7 @@ fn handle_router_vrf_interface(tokens: &[String], model: &mut NeutralConfig) -> 
             .entry(ifname.clone())
             .or_insert_with(|| NeutralInterface::new(ifname));
         if vr != DEFAULT_VRF {
-            iface.vrf = Some(vr.clone());
+            iface.l3_mut().vrf = Some(vr.clone());
         }
     }
     true
@@ -1310,14 +1328,14 @@ fn apply_panos_interface_attrs(
         .iter()
         .any(|t| t == "virtual-wire" || t == "layer2")
     {
-        iface.switchport_mode = Some(SwitchportMode::Trunk);
+        iface.l2_mut().mode = Some(SwitchportMode::Trunk);
     }
     let mut i = 0;
     while i < attr_slice.len() {
         match attr_slice[i].as_str() {
             "aggregate-group" if i + 1 < attr_slice.len() => {
                 let lag = attr_slice[i + 1].clone();
-                iface.bundle_id = Some(lag.clone());
+                iface.set_bundle_id(lag.clone());
                 *aggregate_target = Some(lag);
                 i += 2;
             }
@@ -1325,9 +1343,9 @@ fn apply_panos_interface_attrs(
                 let (ips, consumed) = parse_bracket_list_slice(&attr_slice[i + 1..]);
                 for raw_ip in ips {
                     if let Some(pfx) = parse_host_or_cidr(&raw_ip)
-                        && !iface.ipv4_addresses.contains(&pfx)
+                        && !iface.ipv4_addresses().contains(&pfx)
                     {
-                        iface.ipv4_addresses.push(pfx);
+                        iface.l3_mut().ipv4_addresses.push(pfx);
                     }
                 }
                 i += 1 + consumed.max(1);
@@ -1339,7 +1357,7 @@ fn apply_panos_interface_attrs(
                 i += 2;
             }
             "comment" if i + 1 < attr_slice.len() => {
-                iface.description = Some(attr_slice[i + 1].clone());
+                iface.set_description(attr_slice[i + 1].clone());
                 i += 2;
             }
             "link-state" if i + 1 < attr_slice.len() => {
@@ -1358,6 +1376,7 @@ fn handle_zone(tokens: &[String], model: &mut NeutralConfig) -> bool {
     {
         let zname = tokens[pos + 1].clone();
         let zone = model
+            .security_mut()
             .security_zones
             .entry(zname.clone())
             .or_insert_with(|| SecurityZone::new(zname));
@@ -2064,22 +2083,26 @@ fn parse_panos_dst_translation(rest: &[String], nat: &mut PendingNatRule) -> usi
 }
 
 fn finalize_panos_model(mut state: PanosParseState) -> NeutralConfig {
-    state.model.firewall_sessions.pre_nat_zone_policy = true;
-    state.addr_book.populate_model_groups(&mut state.model);
-    finalize_panos_virtual_wires(state.virtual_wires, &mut state.model);
-    finalize_panos_ipsec(&state.ike_gateways, state.ipsec_tunnels, &mut state.model);
-    finalize_panos_static_routes(state.static_routes, &mut state.model);
-    finalize_panos_ospf(state.ospf_vrs, &mut state.model);
-    finalize_panos_bgp(state.bgp_vrs, &state.redist_profiles, &mut state.model);
+    state
+        .neutral
+        .security_mut()
+        .firewall_sessions
+        .pre_nat_zone_policy = true;
+    state.addr_book.populate_model_groups(&mut state.neutral);
+    finalize_panos_virtual_wires(state.virtual_wires, &mut state.neutral);
+    finalize_panos_ipsec(&state.ike_gateways, state.ipsec_tunnels, &mut state.neutral);
+    finalize_panos_static_routes(state.static_routes, &mut state.neutral);
+    finalize_panos_ospf(state.ospf_vrs, &mut state.neutral);
+    finalize_panos_bgp(state.bgp_vrs, &state.redist_profiles, &mut state.neutral);
     finalize_panos_security_rules(
         state.pre_rules,
         state.local_rules,
         state.post_rules,
         &state.addr_book,
-        &mut state.model,
+        &mut state.neutral,
     );
-    finalize_panos_nat_rules(state.nat_rules, &state.addr_book, &mut state.model);
-    state.model
+    finalize_panos_nat_rules(state.nat_rules, &state.addr_book, &mut state.neutral);
+    state.neutral
 }
 
 fn finalize_panos_ipsec(
@@ -2095,7 +2118,7 @@ fn finalize_panos_ipsec(
             local_iface
                 .as_deref()
                 .and_then(|li| model.interfaces.get(li))
-                .and_then(|i| i.ipv4_addresses.first())
+                .and_then(|i| i.ipv4_addresses().first())
                 .map(|p| IpAddr::V4(p.addr()))
         });
         let destination_ip = gw.and_then(|g| g.peer_ip);
@@ -2110,16 +2133,18 @@ fn finalize_panos_ipsec(
             .interfaces
             .entry(iface_name.clone())
             .or_insert_with(|| NeutralInterface::new(iface_name));
-        if iface.bundle_id.is_none() {
-            iface.bundle_id = local_iface;
+        if iface.bundle_id.is_none()
+            && let Some(li) = local_iface
+        {
+            iface.set_bundle_id(li);
         }
-        iface.tunnel = Some(TunnelConfig {
+        iface.tunnel = Some(Box::new(TunnelConfig {
             source_ip,
             destination_ip,
             tunnel_key: None,
             ipsec_profile,
             pre_shared_key,
-        });
+        }));
     }
 }
 
@@ -2144,7 +2169,7 @@ fn finalize_panos_ospf(ospf_vrs: BTreeMap<String, PendingOspfVr>, model: &mut Ne
             || !proc.interface_areas.is_empty()
             || !proc.networks.is_empty();
         if has_content {
-            model.ospf_processes.push(proc);
+            model.routing.ospf_processes.push(proc);
         }
     }
 }
@@ -2159,7 +2184,7 @@ fn finalize_panos_virtual_wires(
             if !vw.tag_allowed.is_empty() {
                 chain = chain.with_vlan_filter(vw.tag_allowed);
             }
-            model.transparent_bridges.push(chain);
+            model.switching_mut().transparent_bridges.push(chain);
         }
     }
 }
@@ -2187,7 +2212,7 @@ fn finalize_panos_static_routes(
                 (None, None) => continue,
             }
         };
-        model.static_routes.push(StaticRoute {
+        model.routing.static_routes.push(StaticRoute {
             vrf: if pending.vrf.is_empty() {
                 DEFAULT_VRF.to_string()
             } else {
@@ -2233,7 +2258,7 @@ fn finalize_panos_security_rules(
         for svc in &pending.services {
             apply_panos_service(svc, &mut policy);
         }
-        model.zone_policies.push(Arc::new(policy));
+        model.security_mut().zone_policies.push(Arc::new(policy));
     }
 }
 
@@ -2286,7 +2311,7 @@ fn finalize_panos_nat_rules(
             } else {
                 true
             };
-            model.nat_rules.push(NatRule {
+            model.security_mut().nat_rules.push(NatRule {
                 name: name.clone(),
                 direction: NatDirection::Source,
                 kind,
@@ -2316,7 +2341,7 @@ fn finalize_panos_nat_rules(
                 })
             });
         if let Some(t_pfx) = resolved_t_dst {
-            model.nat_rules.push(NatRule {
+            model.security_mut().nat_rules.push(NatRule {
                 name,
                 direction: NatDirection::Destination,
                 kind: NatKind::Static,
@@ -2407,7 +2432,7 @@ fn finalize_panos_bgp(
             || !proc.neighbors.is_empty()
             || !proc.peer_groups.is_empty();
         if has_content {
-            model.bgp_processes.push(proc);
+            model.routing.bgp_processes.push(proc);
         }
     }
 }
@@ -2420,10 +2445,10 @@ fn resolve_panos_redist_prefix(
     if pfx.prefix_len() == 32 {
         let host_ip = pfx.network();
         for iface in interfaces.values() {
-            let iface_vr = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+            let iface_vr = iface.vrf().unwrap_or(DEFAULT_VRF);
             if iface.enabled
                 && iface_vr == vr
-                && let Some(owned) = iface.ipv4_addresses.iter().find(|a| a.addr() == host_ip)
+                && let Some(owned) = iface.ipv4_addresses().iter().find(|a| a.addr() == host_ip)
             {
                 // LV#47: PAN-OS redist-rules specifying an interface's host IP advertise its connected subnet.
                 return IpPrefix::V4(owned.canonical());
@@ -2456,9 +2481,9 @@ fn apply_panos_redist_profile(
     for ifname in &profile.interfaces {
         if let Some(iface) = model.interfaces.get(ifname)
             && iface.enabled
-            && iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) == vr
+            && iface.vrf().unwrap_or(DEFAULT_VRF) == vr
         {
-            for addr in &iface.ipv4_addresses {
+            for addr in iface.ipv4_addresses() {
                 let ip_pfx = IpPrefix::V4(addr.canonical());
                 if !bgp_proc.networks.contains(&ip_pfx) {
                     bgp_proc.networks.push(ip_pfx);
@@ -2469,7 +2494,7 @@ fn apply_panos_redist_profile(
             }
         }
     }
-    if !resolved_prefixes.is_empty() && !model.route_policies.contains_key(rule_name) {
+    if !resolved_prefixes.is_empty() && !model.policy.route_policies.contains_key(rule_name) {
         let pl_name = format!("__panos_redist_{vr}_{rule_name}");
         let entries = resolved_prefixes
             .iter()
@@ -2482,7 +2507,7 @@ fn apply_panos_redist_profile(
                 max_prefix_len: None,
             })
             .collect();
-        model.prefix_lists.insert(
+        model.policy_mut().prefix_lists.insert(
             pl_name.clone(),
             PrefixList {
                 name: pl_name.clone(),
@@ -2492,7 +2517,7 @@ fn apply_panos_redist_profile(
         let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
         stmt.sequence = Some(10);
         stmt.match_prefix_lists.push(pl_name);
-        model.route_policies.insert(
+        model.policy_mut().route_policies.insert(
             rule_name.to_string(),
             RoutePolicy {
                 name: rule_name.to_string(),
@@ -2525,8 +2550,8 @@ fn apply_panos_bgp_redistribution(
                 proc.networks.push(ip_pfx);
             }
         } else if let Some(iface) = model.interfaces.get(&rule_name) {
-            if iface.enabled && iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) == vr {
-                for addr in &iface.ipv4_addresses {
+            if iface.enabled && iface.vrf().unwrap_or(DEFAULT_VRF) == vr {
+                for addr in iface.ipv4_addresses() {
                     let ip_pfx = IpPrefix::V4(addr.canonical());
                     if !proc.networks.contains(&ip_pfx) {
                         proc.networks.push(ip_pfx);
@@ -2618,9 +2643,9 @@ fn build_panos_bgp_policy(
                 });
             }
             model
-                .defined_structures
+                .defined_structures_mut()
                 .insert(StructureId::new(StructureKind::PrefixList, &pl_name));
-            model.prefix_lists.insert(pl_name.clone(), pl);
+            model.policy_mut().prefix_lists.insert(pl_name.clone(), pl);
             stmt.match_prefix_lists.push(pl_name);
         }
 
@@ -2637,9 +2662,12 @@ fn build_panos_bgp_policy(
         return None;
     }
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::RoutePolicy, &policy_name));
-    model.route_policies.insert(policy_name.clone(), policy);
+    model
+        .policy_mut()
+        .route_policies
+        .insert(policy_name.clone(), policy);
     Some(policy_name)
 }
 
@@ -2674,6 +2702,7 @@ fn parse_scm_terraform_plan_json(root: &serde_json::Value) -> NeutralConfig {
             addresses.insert(name.to_string(), pfx);
             Arc::make_mut(
                 model
+                    .security_mut()
                     .network_object_groups
                     .entry(name.to_string())
                     .or_insert_with(|| Arc::new(NetworkObjectGroup::new(name))),
@@ -2714,7 +2743,7 @@ fn parse_scm_terraform_plan_json(root: &serde_json::Value) -> NeutralConfig {
             for svc in &json_str_list(vals.get("service")) {
                 apply_panos_service(svc, &mut rule);
             }
-            model.zone_policies.push(Arc::new(rule));
+            model.security_mut().zone_policies.push(Arc::new(rule));
         }
     }
 
@@ -2798,13 +2827,13 @@ mod tests {
         );
 
         let model = parse_palo_alto_config(cfg);
-        assert_eq!(model.hostname.as_deref(), Some("fw-panos-01"));
+        assert_eq!(model.system.hostname.as_deref(), Some("fw-panos-01"));
         assert_eq!(model.interfaces.len(), 2);
-        assert_eq!(model.security_zones.len(), 2);
-        assert_eq!(model.zone_policies.len(), 1);
-        assert_eq!(model.zone_policies[0].action, AclAction::Permit);
-        assert_eq!(model.zone_policies[0].dst_prefixes.len(), 1);
-        assert_eq!(model.static_routes.len(), 1);
+        assert_eq!(model.security_zones().map_or(0, BTreeMap::len), 2);
+        assert_eq!(model.zone_policies().len(), 1);
+        assert_eq!(model.zone_policies()[0].action, AclAction::Permit);
+        assert_eq!(model.zone_policies()[0].dst_prefixes.len(), 1);
+        assert_eq!(model.routing.static_routes.len(), 1);
 
         let emitted = emit_palo_alto_set(&model);
         assert!(emitted.contains("set deviceconfig system hostname fw-panos-01"));
@@ -2838,9 +2867,15 @@ mod tests {
             }
         }"#;
         let model = parse_palo_alto_config(plan);
-        assert_eq!(model.network_object_groups.len(), 1);
-        assert_eq!(model.zone_policies.len(), 1);
-        assert_eq!(model.zone_policies[0].action, AclAction::Permit);
-        assert_eq!(model.zone_policies[0].src_prefixes.len(), 1);
+        assert_eq!(
+            model
+                .security
+                .as_ref()
+                .map_or(0, |s| s.network_object_groups.len()),
+            1
+        );
+        assert_eq!(model.zone_policies().len(), 1);
+        assert_eq!(model.zone_policies()[0].action, AclAction::Permit);
+        assert_eq!(model.zone_policies()[0].src_prefixes.len(), 1);
     }
 }

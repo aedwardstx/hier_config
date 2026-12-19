@@ -65,9 +65,9 @@ end
 
     let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse fortios");
     let lowered = lower_tree(&tree).expect("lower fortios");
-    assert_eq!(lowered.model.zone_policies.len(), 2);
+    assert_eq!(lowered.neutral.zone_policies().len(), 2);
 
-    let r1 = &lowered.model.zone_policies[0];
+    let r1 = &lowered.neutral.zone_policies()[0];
     assert_eq!(r1.name, "deny-non-corp-non-web");
     assert_eq!(
         (
@@ -79,7 +79,7 @@ end
     );
     assert_eq!(r1.action, AclAction::Permit);
 
-    let r2 = &lowered.model.zone_policies[1];
+    let r2 = &lowered.neutral.zone_policies()[1];
     assert_eq!(r2.name, "explicit-disable-negate");
     assert_eq!(
         (
@@ -100,7 +100,10 @@ end
     assert!(rendered_text.contains("set service-negate enable"));
 
     let re_lowered = lower_tree(&rendered.tree).expect("re-lower");
-    assert_eq!(re_lowered.model.zone_policies, lowered.model.zone_policies);
+    assert_eq!(
+        re_lowered.neutral.zone_policies(),
+        lowered.neutral.zone_policies()
+    );
 }
 
 #[test]
@@ -154,14 +157,14 @@ end
     let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse fortios");
     let lowered = lower_tree(&tree).expect("lower fortios");
 
-    let port1 = lowered.model.interfaces.get("port1").expect("port1");
-    assert_eq!(port1.vrf.as_deref(), Some("root"));
+    let port1 = lowered.neutral.interfaces.get("port1").expect("port1");
+    assert_eq!(port1.vrf(), Some("root"));
     assert_eq!(
-        port1.ipv4_addresses,
+        port1.ipv4_addresses(),
         vec!["192.0.2.1/24".parse().expect("v4")]
     );
     assert_eq!(
-        port1.ipv6_addresses,
+        port1.ipv6_addresses(),
         vec![
             "2001:db8:1::1/64".parse().expect("v6 primary"),
             "2001:db8:1::2/64".parse().expect("v6 extra"),
@@ -173,13 +176,13 @@ end
     assert!(port1.enabled);
 
     // Subsequent interface after `port1` must also be parsed intact
-    let port2 = lowered.model.interfaces.get("port2").expect("port2");
+    let port2 = lowered.neutral.interfaces.get("port2").expect("port2");
     assert_eq!(
-        port2.ipv4_addresses,
+        port2.ipv4_addresses(),
         vec!["198.51.100.1/24".parse().expect("v4")]
     );
     // Default unset `::/0` is not added as a configured address
-    assert_eq!(port2.ipv6_addresses.len(), 0);
+    assert_eq!(port2.ipv6_addresses().len(), 0);
     assert_eq!(port2.description.as_deref(), Some("ipv4-only-lan"));
     assert!(!port2.enabled);
 
@@ -188,11 +191,11 @@ end
         render_tree(&lowered, Platform::FortinetFortios, RenderMode::Strict).expect("render");
     let re_lowered = lower_tree(&rendered.tree).expect("re-lower");
     assert_eq!(
-        re_lowered.model.interfaces["port1"].ipv6_addresses,
-        port1.ipv6_addresses
+        re_lowered.neutral.interfaces["port1"].ipv6_addresses(),
+        port1.ipv6_addresses()
     );
     assert_eq!(
-        re_lowered.model.interfaces["port1"].description,
+        re_lowered.neutral.interfaces["port1"].description,
         port1.description
     );
 }
@@ -201,6 +204,7 @@ end
 // [P1] #6977: FortiOS VDOM-scoped address and address-group objects
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_lines)]
 #[test]
 fn fortios_vdom_scoped_addresses_and_addrgrps_do_not_collide_indented() {
     let raw = r#"config vdom
@@ -257,34 +261,38 @@ end
     let lowered = lower_tree(&tree).expect("lower indented vdom");
 
     let addr_a = lowered
-        .model
-        .network_object_groups
-        .get("vdom-a::APP_SRV")
+        .neutral
+        .security
+        .as_deref()
+        .and_then(|s| s.network_object_groups.get("vdom-a::APP_SRV"))
         .expect("vdom-a::APP_SRV");
     let addr_b = lowered
-        .model
-        .network_object_groups
-        .get("vdom-b::APP_SRV")
+        .neutral
+        .security
+        .as_deref()
+        .and_then(|s| s.network_object_groups.get("vdom-b::APP_SRV"))
         .expect("vdom-b::APP_SRV");
     assert_eq!(addr_a.prefixes, vec!["10.1.0.10/32".parse().expect("a")]);
     assert_eq!(addr_b.prefixes, vec!["10.2.0.10/32".parse().expect("b")]);
 
     let grp_a = lowered
-        .model
-        .network_object_groups
-        .get("vdom-a::APP_GRP")
+        .neutral
+        .security
+        .as_deref()
+        .and_then(|s| s.network_object_groups.get("vdom-a::APP_GRP"))
         .expect("vdom-a::APP_GRP");
     let grp_b = lowered
-        .model
-        .network_object_groups
-        .get("vdom-b::APP_GRP")
+        .neutral
+        .security
+        .as_deref()
+        .and_then(|s| s.network_object_groups.get("vdom-b::APP_GRP"))
         .expect("vdom-b::APP_GRP");
     assert_eq!(grp_a.nested_groups, vec!["vdom-a::APP_SRV".to_string()]);
     assert_eq!(grp_b.nested_groups, vec!["vdom-b::APP_SRV".to_string()]);
 
     let pol_a = lowered
-        .model
-        .zone_policies
+        .neutral
+        .zone_policies()
         .iter()
         .find(|p| p.name == "vdom-a-allow")
         .expect("pol_a");
@@ -295,8 +303,8 @@ end
     assert!(pol_a.dst_object_groups.contains("vdom-a::APP_GRP"));
 
     let pol_b = lowered
-        .model
-        .zone_policies
+        .neutral
+        .zone_policies()
         .iter()
         .find(|p| p.name == "vdom-b-allow")
         .expect("pol_b");
@@ -361,19 +369,34 @@ end
     let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse flat vdom");
     let lowered = lower_tree(&tree).expect("lower flat vdom");
 
-    assert_eq!(lowered.model.hostname.as_deref(), Some("fgt-multi"));
     assert_eq!(
-        lowered.model.network_object_groups["root::DNS_SRV"].prefixes,
+        lowered.neutral.system.hostname.as_deref(),
+        Some("fgt-multi")
+    );
+    assert_eq!(
+        lowered
+            .neutral
+            .security
+            .as_deref()
+            .unwrap()
+            .network_object_groups["root::DNS_SRV"]
+            .prefixes,
         vec!["10.0.0.53/32".parse().expect("root dns")]
     );
     assert_eq!(
-        lowered.model.network_object_groups["tenant1::DNS_SRV"].prefixes,
+        lowered
+            .neutral
+            .security
+            .as_deref()
+            .unwrap()
+            .network_object_groups["tenant1::DNS_SRV"]
+            .prefixes,
         vec!["172.16.0.53/32".parse().expect("tenant1 dns")]
     );
 
     let root_pol = lowered
-        .model
-        .zone_policies
+        .neutral
+        .zone_policies()
         .iter()
         .find(|p| p.name == "root-dns")
         .expect("root-dns");
@@ -383,8 +406,8 @@ end
     );
 
     let tenant_pol = lowered
-        .model
-        .zone_policies
+        .neutral
+        .zone_policies()
         .iter()
         .find(|p| p.name == "tenant1-dns")
         .expect("tenant1-dns");
@@ -411,13 +434,15 @@ fn linux_iptables_state_and_conntrack_modules_map_to_stateful_acl_semantics() {
 COMMIT
 ";
 
-    let model = parse_linux_network_config(snippet).expect("parse stateful iptables");
-    assert!(model.firewall_sessions.enabled);
-    assert!(model.firewall_sessions.match_return_flows);
+    let model = parse_linux_network_config(snippet)
+        .expect("parse stateful iptables")
+        .neutral;
+    assert!(model.firewall_sessions().enabled);
+    assert!(model.firewall_sessions().match_return_flows);
 
     let acl = model
-        .ipv4_acls
-        .get("iptables_input")
+        .ipv4_acls()
+        .and_then(|m| m.get("iptables_input"))
         .expect("iptables_input");
     assert_eq!(acl.lines.len(), 5);
 
@@ -483,17 +508,25 @@ COMMIT
 COMMIT
 ";
 
-    let model = parse_linux_dual_stack_iptables(v4, v6).expect("parse dual-stack iptables");
+    let model = parse_linux_dual_stack_iptables(v4, v6)
+        .expect("parse dual-stack iptables")
+        .neutral;
 
     // Both IPv4 and IPv6 ACLs populated on the same NeutralConfig
-    let v4_acl = model.ipv4_acls.get("iptables_input").expect("v4 acl");
+    let v4_acl = model
+        .ipv4_acls()
+        .and_then(|m| m.get("iptables_input"))
+        .expect("v4 acl");
     assert_eq!(v4_acl.lines.len(), 3);
     assert_eq!(
         v4_acl.lines[1].src_prefix,
         Some("192.0.2.0/24".parse().expect("v4 src"))
     );
 
-    let v6_acl = model.ipv6_acls.get("ip6tables_input").expect("v6 acl");
+    let v6_acl = model
+        .ipv6_acls()
+        .and_then(|m| m.get("ip6tables_input"))
+        .expect("v6 acl");
     assert_eq!(v6_acl.lines.len(), 4);
     assert_eq!(
         v6_acl.lines[0].tcp_flags,
@@ -507,25 +540,50 @@ COMMIT
 
     // Same interface binds both ingress_ipv4_acl and ingress_ipv6_acl simultaneously
     let eth0 = model.interfaces.get("eth0").expect("eth0");
-    assert_eq!(eth0.ingress_ipv4_acl.as_deref(), Some("iptables_input"));
-    assert_eq!(eth0.ingress_ipv6_acl.as_deref(), Some("ip6tables_input"));
+    assert_eq!(eth0.ingress_ipv4_acl(), Some("iptables_input"));
+    assert_eq!(eth0.ingress_ipv6_acl(), Some("ip6tables_input"));
 
     // Also verify combined single-buffer parsing via `# Generated by ip6tables-save` header
     let combined = format!(
         "ip addr add 192.0.2.1/24 dev eth0\nip addr add 2001:db8:1::1/64 dev eth0\n{v4}\n{v6}"
     );
-    let combined_model = parse_linux_network_config(&combined).expect("parse combined");
-    assert_eq!(combined_model.ipv4_acls["iptables_input"].lines.len(), 3);
-    assert_eq!(combined_model.ipv6_acls["ip6tables_input"].lines.len(), 4);
+    let combined_model = parse_linux_network_config(&combined)
+        .expect("parse combined")
+        .neutral;
+    assert_eq!(
+        combined_model.ipv4_acls().unwrap()["iptables_input"]
+            .lines
+            .len(),
+        3
+    );
+    assert_eq!(
+        combined_model.ipv6_acls().unwrap()["ip6tables_input"]
+            .lines
+            .len(),
+        4
+    );
 
     // Also verify `_into` helpers merge cleanly with existing interface config
     let mut base = parse_linux_network_config("ip addr add 192.0.2.1/24 dev eth0\n").expect("base");
     parse_linux_dual_stack_iptables_into(v4, v6, &mut base).expect("merge dual-stack");
-    assert!(base.ipv4_acls.contains_key("iptables_input"));
-    assert!(base.ipv6_acls.contains_key("ip6tables_input"));
+    assert!(
+        base.neutral
+            .ipv4_acls()
+            .is_some_and(|m| m.contains_key("iptables_input"))
+    );
+    assert!(
+        base.neutral
+            .ipv6_acls()
+            .is_some_and(|m| m.contains_key("ip6tables_input"))
+    );
 
     let mut v6_only =
         parse_linux_network_config("ip addr add 2001:db8:1::1/64 dev eth0\n").expect("v6 base");
     parse_ip6tables_save_into(v6, &mut v6_only).expect("merge ip6tables");
-    assert!(v6_only.ipv6_acls.contains_key("ip6tables_input"));
+    assert!(
+        v6_only
+            .neutral
+            .ipv6_acls()
+            .is_some_and(|m| m.contains_key("ip6tables_input"))
+    );
 }

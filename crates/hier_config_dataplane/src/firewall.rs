@@ -433,8 +433,9 @@ pub fn interface_security_zone<'a>(
     iface: &str,
 ) -> Option<&'a SecurityZone> {
     config
-        .security_zones
-        .values()
+        .security_zones()
+        .into_iter()
+        .flat_map(|m| m.values())
         .find(|zone| zone.interfaces.contains(iface))
 }
 
@@ -536,7 +537,7 @@ impl ZonePolicyIndex {
     pub fn from_config(config: &NeutralConfig) -> Self {
         let mut iface_to_zone = FxHashMap::default();
         let mut zone_intra_action = FxHashMap::default();
-        for zone in config.security_zones.values() {
+        for zone in config.security_zones().into_iter().flat_map(|m| m.values()) {
             zone_intra_action.insert(zone.name.clone(), zone.intra_zone_action);
             for iface in &zone.interfaces {
                 iface_to_zone
@@ -550,7 +551,7 @@ impl ZonePolicyIndex {
         let mut by_dst_zone: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         let mut wildcard_dst = Vec::new();
 
-        for (idx, rule) in config.zone_policies.iter().enumerate() {
+        for (idx, rule) in config.zone_policies().iter().enumerate() {
             if !rule.enabled {
                 continue;
             }
@@ -668,7 +669,7 @@ impl ZonePolicyIndex {
         let mut permit_bdd = BddId::FALSE;
         let mut deny_bdd = BddId::FALSE;
         for &idx in &sig.rule_indices {
-            let Some(rule) = config.zone_policies.get(idx) else {
+            let Some(rule) = config.zone_policies().get(idx) else {
                 continue;
             };
             let rule_bdd = encode_zone_rule_bdd(arena, rule, config, resolutions)?;
@@ -710,8 +711,8 @@ impl ZonePolicyIndex {
         let src_zone = self.interface_zone(ingress)?;
         let dst_zone = self.interface_zone(egress_iface)?;
 
-        if config.firewall_sessions.enabled
-            && config.firewall_sessions.match_return_flows
+        if config.firewall_sessions().enabled
+            && config.firewall_sessions().match_return_flows
             && let Some(table) = sessions.as_deref()
             && let Some(hit) = table.find_return_session(node, flow, src_zone, dst_zone)
         {
@@ -726,7 +727,7 @@ impl ZonePolicyIndex {
 
         let rule_indices = self.applicable_rule_indices(src_zone, dst_zone);
         for idx in rule_indices {
-            let Some(rule) = config.zone_policies.get(idx) else {
+            let Some(rule) = config.zone_policies().get(idx) else {
                 continue;
             };
             if !zone_rule_matches_flow_with_context(rule, flow, config, resolutions) {
@@ -735,7 +736,10 @@ impl ZonePolicyIndex {
             let mut effective_action = rule.action;
             if effective_action == AclAction::Permit
                 && let (Some(profile_name), Some(l7_ctx)) = (&rule.webfilter_profile, l7)
-                && let Some(profile) = config.webfilter_profiles.get(profile_name)
+                && let Some(profile) = config
+                    .security
+                    .as_deref()
+                    .and_then(|s| s.webfilter_profiles.get(profile_name))
                 && matches!(
                     profile.evaluate_l7(l7_ctx.effective_host(), l7_ctx.http_url.as_deref()),
                     Some(WebfilterUrlAction::Block)
@@ -745,7 +749,7 @@ impl ZonePolicyIndex {
             }
             if effective_action == AclAction::Permit
                 && rule.stateful
-                && config.firewall_sessions.enabled
+                && config.firewall_sessions().enabled
                 && let Some(table) = sessions
             {
                 table.insert_forward_session(node, flow, src_zone, dst_zone, &rule.name);
@@ -855,7 +859,7 @@ pub fn evaluate_zone_transition_with_context(
     resolutions: Option<&RuntimeResolutions>,
     l7: Option<&L7FlowContext>,
 ) -> Option<ZonePolicyDecision> {
-    if config.security_zones.is_empty() && config.zone_policies.is_empty() {
+    if config.security_zones().is_none_or(BTreeMap::is_empty) && config.zone_policies().is_empty() {
         return None;
     }
     let ingress = ingress_iface?;
@@ -886,8 +890,8 @@ pub fn evaluate_zone_pair_with_context(
     resolutions: Option<&RuntimeResolutions>,
     l7: Option<&L7FlowContext>,
 ) -> ZonePolicyDecision {
-    if config.firewall_sessions.enabled
-        && config.firewall_sessions.match_return_flows
+    if config.firewall_sessions().enabled
+        && config.firewall_sessions().match_return_flows
         && let Some(table) = sessions.as_deref()
         && let Some(hit) = table.find_return_session(node, flow, src_zone, dst_zone)
     {
@@ -906,7 +910,10 @@ pub fn evaluate_zone_pair_with_context(
         let mut effective_action = matched_rule.action;
         if effective_action == AclAction::Permit
             && let (Some(profile_name), Some(l7_ctx)) = (&matched_rule.webfilter_profile, l7)
-            && let Some(profile) = config.webfilter_profiles.get(profile_name)
+            && let Some(profile) = config
+                .security
+                .as_deref()
+                .and_then(|s| s.webfilter_profiles.get(profile_name))
             && matches!(
                 profile.evaluate_l7(l7_ctx.effective_host(), l7_ctx.http_url.as_deref()),
                 Some(WebfilterUrlAction::Block)
@@ -916,7 +923,7 @@ pub fn evaluate_zone_pair_with_context(
         }
         if effective_action == AclAction::Permit
             && matched_rule.stateful
-            && config.firewall_sessions.enabled
+            && config.firewall_sessions().enabled
             && let Some(table) = sessions
         {
             table.insert_forward_session(node, flow, src_zone, dst_zone, &matched_rule.name);
@@ -932,8 +939,8 @@ pub fn evaluate_zone_pair_with_context(
 
     let default_action = if src_zone == dst_zone {
         config
-            .security_zones
-            .get(src_zone)
+            .security_zones()
+            .and_then(|m| m.get(src_zone))
             .map_or(AclAction::Permit, |z| z.intra_zone_action)
     } else {
         AclAction::Deny
@@ -959,16 +966,16 @@ pub fn resolve_local_accept_zone<'a>(
     vrf: &str,
     dst_ip: IpAddr,
 ) -> Option<&'a str> {
-    if config.security_zones.is_empty() && config.zone_policies.is_empty() {
+    if config.security_zones().is_none_or(BTreeMap::is_empty) && config.zone_policies().is_empty() {
         return None;
     }
     let owning_iface = config.interfaces.values().find(|iface| {
-        if !iface.enabled || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf {
+        if !iface.enabled || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
             return false;
         }
         match dst_ip {
-            IpAddr::V4(v4) => iface.ipv4_addresses.iter().any(|p| p.addr() == v4),
-            IpAddr::V6(v6) => iface.ipv6_addresses.iter().any(|p| p.addr() == v6),
+            IpAddr::V4(v4) => iface.ipv4_addresses().iter().any(|p| p.addr() == v4),
+            IpAddr::V6(v6) => iface.ipv6_addresses().iter().any(|p| p.addr() == v6),
         }
     });
     if let Some(owner) = owning_iface
@@ -979,18 +986,18 @@ pub fn resolve_local_accept_zone<'a>(
     for lo_name in ["lo0.0", "lo0"] {
         if let Some(lo_if) = config.interfaces.get(lo_name)
             && lo_if.enabled
-            && lo_if.vrf.as_deref().unwrap_or(DEFAULT_VRF) == vrf
+            && lo_if.vrf().unwrap_or(DEFAULT_VRF) == vrf
             && let Some(zone) = interface_security_zone(config, lo_name)
         {
             return Some(zone.name.as_str());
         }
     }
-    for zone_name in config.security_zones.keys() {
+    for zone_name in config.security_zones().into_iter().flat_map(|m| m.keys()) {
         if zone_name.eq_ignore_ascii_case("junos-host") || zone_name.eq_ignore_ascii_case("self") {
             return Some(zone_name.as_str());
         }
     }
-    for rule in &config.zone_policies {
+    for rule in config.zone_policies() {
         if !rule.enabled {
             continue;
         }
@@ -1095,7 +1102,7 @@ fn find_first_matching_zone_rule<'a>(
     flow: Flow,
     resolutions: Option<&RuntimeResolutions>,
 ) -> Option<&'a ZonePolicyRule> {
-    let policies = &config.zone_policies;
+    let policies = &config.zone_policies();
     if let (IpAddr::V4(src_v4), IpAddr::V4(dst_v4)) = (flow.src_ip, flow.dst_ip)
         && policies.len() >= 8
     {
@@ -1105,7 +1112,7 @@ fn find_first_matching_zone_rule<'a>(
         let mut batch: [Option<&'a ZonePolicyRule>; 8] = [None; 8];
         let mut batch_len = 0usize;
 
-        for rule_arc in policies {
+        for rule_arc in *policies {
             let rule = rule_arc.as_ref();
             if !rule.enabled || !rule.matches_zones(src_zone, dst_zone) {
                 continue;
@@ -1256,14 +1263,20 @@ pub fn zone_rule_matches_flow_with_context(
 
 fn zone_rule_acls_match_flow(rule: &ZonePolicyRule, flow: Flow, config: &NeutralConfig) -> bool {
     let eval_v4 = |acl_name: &str| -> bool {
-        config.ipv4_acls.get(acl_name).is_some_and(|acl| {
-            test_filter_with_config(config, acl, flow).action == AclAction::Permit
-        })
+        config
+            .ipv4_acls()
+            .and_then(|m| m.get(acl_name))
+            .is_some_and(|acl| {
+                test_filter_with_config(config, acl, flow).action == AclAction::Permit
+            })
     };
     let eval_v6 = |acl_name: &str| -> bool {
-        config.ipv6_acls.get(acl_name).is_some_and(|acl6| {
-            test_ipv6_filter_with_config(config, acl6, flow).action == AclAction::Permit
-        })
+        config
+            .ipv6_acls()
+            .and_then(|m| m.get(acl_name))
+            .is_some_and(|acl6| {
+                test_ipv6_filter_with_config(config, acl6, flow).action == AclAction::Permit
+            })
     };
     if rule.match_all_selectors {
         if !rule.match_ipv4_acls.is_empty() && !rule.match_ipv6_acls.is_empty() {
@@ -1386,7 +1399,11 @@ fn application_or_group_matches_flow_with_config<'a>(
     config: &'a NeutralConfig,
     visited: &mut BTreeSet<&'a str>,
 ) -> bool {
-    if let Some(group) = config.application_groups.get(app) {
+    if let Some(group) = config
+        .security
+        .as_deref()
+        .and_then(|s| s.application_groups.get(app))
+    {
         if !visited.insert(group.name.as_str()) {
             return false;
         }
@@ -1398,7 +1415,11 @@ fn application_or_group_matches_flow_with_config<'a>(
     if application_matches_flow(app, flow) {
         return true;
     }
-    if config.service_object_groups.contains_key(app) {
+    if config
+        .security
+        .as_deref()
+        .is_some_and(|s| s.service_object_groups.contains_key(app))
+    {
         return resolve_service_object_group(config, app)
             .into_iter()
             .any(|entry| service_object_entry_matches_flow(&entry, flow));
@@ -1520,7 +1541,7 @@ pub fn compile_zone_policy_to_bdds_with_resolutions(
     let mut permit_bdd = BddId::FALSE;
     let mut deny_bdd = BddId::FALSE;
 
-    for rule in &config.zone_policies {
+    for rule in config.zone_policies() {
         if !rule.enabled || !rule.matches_zones(src_zone, dst_zone) {
             continue;
         }
@@ -1536,8 +1557,8 @@ pub fn compile_zone_policy_to_bdds_with_resolutions(
     let remaining = arena.diff(BddId::TRUE, matched)?;
     let default_action = if src_zone == dst_zone {
         config
-            .security_zones
-            .get(src_zone)
+            .security_zones()
+            .and_then(|m| m.get(src_zone))
             .map_or(AclAction::Permit, |z| z.intra_zone_action)
     } else {
         AclAction::Deny
@@ -1560,7 +1581,7 @@ pub fn compile_zone_policy_to_bdds_with_resolutions(
 /// Uses the same header-space BDD encoding as [`compile_zone_policy_to_bdds`].
 /// Disabled rules (`!rule.enabled`) are skipped. Returned [`ShadowedLine`]
 /// `line_index` and `blocking_lines` values are zero-based indices into
-/// `config.zone_policies`.
+/// `config.zone_policies()`.
 ///
 /// # Errors
 /// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
@@ -1589,7 +1610,7 @@ pub fn zone_policy_line_reachability_with_resolutions(
     let mut prior_effective_bdds: Vec<(usize, BddId)> = Vec::new();
     let mut shadowed = Vec::new();
 
-    for (idx, rule) in config.zone_policies.iter().enumerate() {
+    for (idx, rule) in config.zone_policies().iter().enumerate() {
         if !rule.enabled || !rule.matches_zones(src_zone, dst_zone) {
             continue;
         }
@@ -1731,9 +1752,14 @@ fn encode_zone_rule_service_bdd(
     if !rule.applications.is_empty() {
         let app_bdd = if rule.match_all_selectors {
             let mut conj = BddId::TRUE;
+            let empty_apps = BTreeMap::new();
+            let app_groups = config
+                .security
+                .as_deref()
+                .map_or(&empty_apps, |s| &s.application_groups);
             for app in &rule.applications {
                 let mut group_disj = BddId::FALSE;
-                for leaf in expand_application_name(app, &config.application_groups) {
+                for leaf in expand_application_name(app, app_groups) {
                     let leaf_bdd = encode_zone_application_leaf(arena, &leaf, config)?;
                     group_disj = arena.or(group_disj, leaf_bdd)?;
                 }
@@ -1759,14 +1785,14 @@ fn encode_zone_rule_acls_bdd(
         }
         let mut conj = BddId::TRUE;
         for acl_name in &rule.match_ipv4_acls {
-            let Some(acl) = config.ipv4_acls.get(acl_name) else {
+            let Some(acl) = config.ipv4_acls().and_then(|m| m.get(acl_name)) else {
                 return Ok(BddId::FALSE);
             };
             let compiled = compile_acl_to_bdds_with_config(arena, config, acl)?;
             conj = arena.and(conj, compiled.permit_bdd)?;
         }
         for acl_name in &rule.match_ipv6_acls {
-            let Some(acl6) = config.ipv6_acls.get(acl_name) else {
+            let Some(acl6) = config.ipv6_acls().and_then(|m| m.get(acl_name)) else {
                 return Ok(BddId::FALSE);
             };
             let expanded = expand_ipv6_object_groups_cow(config, acl6);
@@ -1777,13 +1803,13 @@ fn encode_zone_rule_acls_bdd(
     } else {
         let mut disj = BddId::FALSE;
         for acl_name in &rule.match_ipv4_acls {
-            if let Some(acl) = config.ipv4_acls.get(acl_name) {
+            if let Some(acl) = config.ipv4_acls().and_then(|m| m.get(acl_name)) {
                 let compiled = compile_acl_to_bdds_with_config(arena, config, acl)?;
                 disj = arena.or(disj, compiled.permit_bdd)?;
             }
         }
         for acl_name in &rule.match_ipv6_acls {
-            if let Some(acl6) = config.ipv6_acls.get(acl_name) {
+            if let Some(acl6) = config.ipv6_acls().and_then(|m| m.get(acl_name)) {
                 let expanded = expand_ipv6_object_groups_cow(config, acl6);
                 let compiled = compile_ipv6_acl_to_bdds(arena, &expanded)?;
                 disj = arena.or(disj, compiled.permit_bdd)?;
@@ -1858,8 +1884,13 @@ fn encode_zone_applications(
     config: &NeutralConfig,
 ) -> Result<BddId, BddLimitError> {
     let mut disj = BddId::FALSE;
+    let empty_apps = BTreeMap::new();
+    let app_groups = config
+        .security
+        .as_deref()
+        .map_or(&empty_apps, |s| &s.application_groups);
     for app in applications {
-        for leaf in expand_application_name(app, &config.application_groups) {
+        for leaf in expand_application_name(app, app_groups) {
             let leaf_bdd = encode_zone_application_leaf(arena, &leaf, config)?;
             disj = arena.or(disj, leaf_bdd)?;
         }
@@ -1885,7 +1916,11 @@ fn encode_zone_application_leaf(
         }
         return Ok(app_bdd);
     }
-    if config.service_object_groups.contains_key(leaf) {
+    if config
+        .security
+        .as_deref()
+        .is_some_and(|s| s.service_object_groups.contains_key(leaf))
+    {
         let mut disj = BddId::FALSE;
         for entry in resolve_service_object_group(config, leaf) {
             let entry_bdd = encode_service_object_entry(arena, &entry)?;
@@ -2040,22 +2075,22 @@ mod tests {
     #[test]
     fn application_group_recursive_expansion_flow_matching_and_bdd() {
         let mut cfg = NeutralConfig::new();
-        cfg.security_zones.insert(
+        cfg.security_mut().security_zones.insert(
             "TRUST".to_string(),
             SecurityZone::new("TRUST").with_interface("ethernet1/1"),
         );
-        cfg.security_zones.insert(
+        cfg.security_mut().security_zones.insert(
             "UNTRUST".to_string(),
             SecurityZone::new("UNTRUST").with_interface("ethernet1/2"),
         );
-        cfg.application_groups.insert(
+        cfg.security_mut().application_groups.insert(
             "WEB_LEAF".to_string(),
             ApplicationGroup {
                 name: "WEB_LEAF".to_string(),
                 members: vec!["web-browsing".to_string(), "ssl".to_string()],
             },
         );
-        cfg.application_groups.insert(
+        cfg.security_mut().application_groups.insert(
             "CORP_APPS".to_string(),
             ApplicationGroup {
                 name: "CORP_APPS".to_string(),
@@ -2066,7 +2101,7 @@ mod tests {
                 ],
             },
         );
-        cfg.zone_policies.push(Arc::new(
+        cfg.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("allow-corp", AclAction::Permit)
                 .with_src_zone("TRUST")
                 .with_dst_zone("UNTRUST")
@@ -2074,7 +2109,10 @@ mod tests {
         ));
 
         assert_eq!(
-            expand_application_name("CORP_APPS", &cfg.application_groups),
+            expand_application_name(
+                "CORP_APPS",
+                &cfg.security.as_deref().unwrap().application_groups,
+            ),
             vec!["web-browsing", "ssl", "dns", "tcp/8443"]
         );
 
@@ -2198,7 +2236,7 @@ mod tests {
     #[test]
     fn zone_policy_line_reachability_detects_single_rule_shadowing_and_skips_disabled() {
         let mut cfg = NeutralConfig::new();
-        cfg.network_object_groups.insert(
+        cfg.security_mut().network_object_groups.insert(
             "CORP_NET".to_string(),
             Arc::new(hier_config_ir::NetworkObjectGroup {
                 name: "CORP_NET".to_string(),
@@ -2209,14 +2247,14 @@ mod tests {
             }),
         );
         // Rule 0: disabled permit-any (must NOT shadow later rules)
-        cfg.zone_policies.push(Arc::new(
+        cfg.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("disabled-any", AclAction::Permit)
                 .with_src_zone("TRUST")
                 .with_dst_zone("UNTRUST")
                 .with_enabled(false),
         ));
         // Rule 1: permit CORP_NET -> any https
-        cfg.zone_policies.push(Arc::new(
+        cfg.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("allow-corp-https", AclAction::Permit)
                 .with_src_zone("TRUST")
                 .with_dst_zone("UNTRUST")
@@ -2224,7 +2262,7 @@ mod tests {
                 .with_application("https"),
         ));
         // Rule 2: shadowed subset 10.0.1.0/24 -> any tcp/443
-        cfg.zone_policies.push(Arc::new(
+        cfg.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("deny-branch-https", AclAction::Deny)
                 .with_src_zone("TRUST")
                 .with_dst_zone("UNTRUST")
@@ -2233,7 +2271,7 @@ mod tests {
                 .with_dst_port(IrPortRange::single(443)),
         ));
         // Rule 3: independently unmatchable (unknown application)
-        cfg.zone_policies.push(Arc::new(
+        cfg.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("unknown-app", AclAction::Permit)
                 .with_src_zone("TRUST")
                 .with_dst_zone("UNTRUST")
@@ -2259,20 +2297,20 @@ mod tests {
     fn zone_policy_line_reachability_detects_multi_rule_union_shadowing() {
         let mut cfg = NeutralConfig::new();
         // Rule 0 + Rule 1 together cover 10.0.0.0/24 completely
-        cfg.zone_policies.push(Arc::new(
+        cfg.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("allow-low-half", AclAction::Permit)
                 .with_src_zone("TRUST")
                 .with_dst_zone("UNTRUST")
                 .with_src_prefix("10.0.0.0/25".parse().expect("prefix")),
         ));
-        cfg.zone_policies.push(Arc::new(
+        cfg.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("allow-high-half", AclAction::Permit)
                 .with_src_zone("TRUST")
                 .with_dst_zone("UNTRUST")
                 .with_src_prefix("10.0.0.128/25".parse().expect("prefix")),
         ));
         // Rule 2: shadowed by the union of Rule 0 and Rule 1
-        cfg.zone_policies.push(Arc::new(
+        cfg.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("deny-full-24", AclAction::Deny)
                 .with_src_zone("TRUST")
                 .with_dst_zone("UNTRUST")
@@ -2292,12 +2330,12 @@ mod tests {
     #[test]
     fn zone_policy_line_reachability_isolates_distinct_zone_pairs() {
         let mut cfg = NeutralConfig::new();
-        cfg.zone_policies.push(Arc::new(
+        cfg.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("trust-to-untrust-all", AclAction::Permit)
                 .with_src_zone("TRUST")
                 .with_dst_zone("UNTRUST"),
         ));
-        cfg.zone_policies.push(Arc::new(
+        cfg.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("dmz-to-untrust-https", AclAction::Permit)
                 .with_src_zone("DMZ")
                 .with_dst_zone("UNTRUST")
@@ -2320,11 +2358,11 @@ mod tests {
     #[test]
     fn zone_policy_negate_src_dst_and_service_concrete_and_bdd_agree() {
         let mut cfg = NeutralConfig::new();
-        cfg.security_zones.insert(
+        cfg.security_mut().security_zones.insert(
             "TRUST".to_string(),
             SecurityZone::new("TRUST").with_interface("port1"),
         );
-        cfg.security_zones.insert(
+        cfg.security_mut().security_zones.insert(
             "UNTRUST".to_string(),
             SecurityZone::new("UNTRUST").with_interface("port2"),
         );
@@ -2332,7 +2370,7 @@ mod tests {
         // Add 8 dummy non-matching rules first so policies.len() >= 8 exercises the SIMD path
         // and verifies negated rules bypass the SIMD fast path cleanly.
         for i in 0..8u8 {
-            cfg.zone_policies.push(Arc::new(
+            cfg.security_mut().zone_policies.push(Arc::new(
                 ZonePolicyRule::new(format!("dummy-{i}"), AclAction::Deny)
                     .with_src_zone("TRUST")
                     .with_dst_zone("UNTRUST")
@@ -2348,7 +2386,7 @@ mod tests {
         //   src NOT in 10.0.1.0/24
         //   dst NOT in 198.51.100.0/24
         //   service NOT HTTPS (tcp/443)
-        cfg.zone_policies.push(Arc::new(
+        cfg.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("allow-negated", AclAction::Permit)
                 .with_src_zone("TRUST")
                 .with_dst_zone("UNTRUST")

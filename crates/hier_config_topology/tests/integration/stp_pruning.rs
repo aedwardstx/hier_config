@@ -12,8 +12,8 @@ use std::collections::BTreeSet;
 
 fn trunk_iface(name: &str, allowed: &[u16]) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.switchport_mode = Some(SwitchportMode::Trunk);
-    iface.allowed_vlans = allowed.iter().copied().collect();
+    iface.l2_mut().mode = Some(SwitchportMode::Trunk);
+    iface.l2_mut().allowed_vlans = allowed.iter().copied().collect();
     iface
 }
 
@@ -30,7 +30,10 @@ fn has_l3_edge(
 
 fn svi_iface(name: &str, ipv4: &str) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.ipv4_addresses.push(ipv4.parse().expect("valid ipv4"));
+    iface
+        .l3_mut()
+        .ipv4_addresses
+        .push(ipv4.parse().expect("valid ipv4"));
     iface
 }
 
@@ -41,12 +44,15 @@ fn build_switch(
     vlans: &[u16],
 ) -> NeutralDeviceConfig {
     let mut model = NeutralConfig::new();
-    model.hostname = Some(hostname.to_string());
-    model.device_role = Some(DeviceRole::L2L3Switch);
-    model.ip_forwarding = Some(true);
-    model.stp = Some(stp);
+    model.system.hostname = Some(hostname.to_string());
+    model.system.device_role = Some(DeviceRole::L2L3Switch);
+    model.system.ip_forwarding = Some(true);
+    model.switching_mut().stp = Some(stp);
     for &vid in vlans {
-        model.vlans.insert(vid, NeutralVlan::new(vid));
+        model
+            .switching_mut()
+            .vlans
+            .insert(vid, NeutralVlan::new(vid));
     }
     model
         .interfaces
@@ -183,7 +189,7 @@ fn three_switch_ring_fails_over_cleanly_on_primary_link_shutdown() {
         .devices_mut()
         .get_mut("sw1")
         .expect("sw1")
-        .model
+        .neutral
         .interfaces
         .get_mut("Ethernet2")
         .expect("sw1 e2")
@@ -252,7 +258,12 @@ fn per_vlan_root_election_and_tie_breakers() {
 
     // Give sw1[Ethernet1] a higher port cost so VLAN 20 prefers sw1->sw3->sw2? No, cost 4 vs 4+4=8;
     // set cost = 20 on sw1[Ethernet1] so sw1's root port for VLAN 20 goes via sw3 (4+4=8 < 20).
-    sw1.model.interfaces.get_mut("Ethernet1").expect("e1").stp = Some(StpInterfaceConfig {
+    sw1.neutral
+        .interfaces
+        .get_mut("Ethernet1")
+        .expect("e1")
+        .protocols_mut()
+        .stp = Some(StpInterfaceConfig {
         cost: Some(20),
         port_priority: Some(64),
         ..StpInterfaceConfig::default()
@@ -309,7 +320,7 @@ fn per_vlan_root_election_and_tie_breakers() {
 fn stp_disabled_does_not_prune_links() {
     let mut snapshot = build_three_switch_ring();
     for dev in snapshot.devices_mut().values_mut() {
-        dev.model.stp = Some(StpConfig::new(StpMode::Disabled));
+        dev.neutral.switching_mut().stp = Some(StpConfig::new(StpMode::Disabled));
     }
     let topo = snapshot.synthesize();
     assert!(topo.stp.is_empty());

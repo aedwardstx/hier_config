@@ -1,4 +1,4 @@
-//! Integration tests for SRv6 (RFC 8986 / RFC 9800 uSID / RFC 9252 / RFC 9352)
+//! Integration tests for `SRv6` (RFC 8986 / RFC 9800 uSID / RFC 9252 / RFC 9352)
 //! lowering and lossless round-trip across IOS-XR, Arista EOS, Juniper Junos, Nokia SR-OS, and FRR.
 
 use hier_config_codecs::{
@@ -51,7 +51,7 @@ router bgp 65000
         ir1.residual
     );
 
-    let srv6 = ir1.model.srv6.as_deref().expect("srv6 config populated");
+    let srv6 = ir1.neutral.srv6().expect("srv6 config populated");
     assert!(srv6.enabled);
     assert_eq!(
         srv6.encap_source_address,
@@ -61,11 +61,12 @@ router bgp 65000
     assert_eq!(srv6.locators["MAIN"].format, Srv6SidFormat::UsidF3216);
     assert_eq!(srv6.locators["LOW-LAT"].algorithm, 128);
     assert_eq!(
-        ir1.model.isis_processes[0].srv6_locators,
+        ir1.neutral.routing.isis_processes[0].srv6_locators,
         vec!["MAIN".to_string(), "LOW-LAT".to_string()]
     );
     let vrf_bgp = ir1
-        .model
+        .neutral
+        .routing
         .bgp_processes
         .iter()
         .find(|p| p.vrf == "CUST_A")
@@ -76,7 +77,8 @@ router bgp 65000
     let rendered = render_tree(&ir1, Platform::CiscoXr, RenderMode::Strict).expect("emit xr srv6");
     let ir2 = lower_tree(&rendered.tree).expect("re-lower xr srv6");
     assert_eq!(
-        ir1.model.srv6, ir2.model.srv6,
+        ir1.neutral.srv6(),
+        ir2.neutral.srv6(),
         "SRv6 IR must round-trip losslessly"
     );
 }
@@ -97,7 +99,7 @@ router traffic-engineering
     )
     .expect("parse eos srv6");
     let eos_ir = lower_tree(&eos_tree).expect("lower eos srv6");
-    let eos_s6 = eos_ir.model.srv6.as_deref().expect("eos srv6");
+    let eos_s6 = eos_ir.neutral.srv6().expect("eos srv6");
     assert!(eos_s6.enabled);
     assert_eq!(eos_s6.locators["MAIN"].format, Srv6SidFormat::UsidF3216);
 
@@ -112,7 +114,7 @@ set routing-options source-packet-routing srv6 encapsulation source-address fc00
     )
     .expect("parse junos srv6");
     let junos_ir = lower_tree(&junos_tree).expect("lower junos srv6");
-    let j_s6 = junos_ir.model.srv6.as_deref().expect("junos srv6");
+    let j_s6 = junos_ir.neutral.srv6().expect("junos srv6");
     assert!(j_s6.enabled);
     assert_eq!(j_s6.locators["MAIN"].format, Srv6SidFormat::UsidF3216);
 
@@ -136,7 +138,7 @@ configure
 exit all
 ",
     );
-    let sros_s6 = sros.srv6.as_deref().expect("sros srv6");
+    let sros_s6 = sros.srv6().expect("sros srv6");
     assert!(sros_s6.enabled);
     assert!(sros_s6.locators.contains_key("MAIN"));
 
@@ -155,7 +157,7 @@ segment-routing
  exit
 ",
     );
-    let frr_s6 = frr.srv6.as_deref().expect("frr srv6");
+    let frr_s6 = frr.srv6().expect("frr srv6");
     assert!(frr_s6.enabled);
     assert_eq!(frr_s6.locators["MAIN"].format, Srv6SidFormat::UsidF3216);
 }

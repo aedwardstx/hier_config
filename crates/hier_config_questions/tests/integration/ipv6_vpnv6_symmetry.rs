@@ -61,18 +61,18 @@ fn v6_line(
 #[test]
 fn ipv6_acl_object_groups_shadowing_search_and_unknowns_symmetry() {
     let mut cfg = NeutralConfig::new();
-    cfg.network_object_groups.insert(
+    cfg.security_mut().network_object_groups.insert(
         "CORP_V6".to_string(),
         Arc::new(
             NetworkObjectGroup::new("CORP_V6")
                 .with_ipv6_prefix("2001:db8:10::/48".parse().expect("v6")),
         ),
     );
-    cfg.network_object_groups.insert(
+    cfg.security_mut().network_object_groups.insert(
         "FQDN_V6".to_string(),
         Arc::new(NetworkObjectGroup::new("FQDN_V6").with_fqdn("api6.example.com")),
     );
-    cfg.service_object_groups.insert(
+    cfg.security_mut().service_object_groups.insert(
         "HTTPS_SVC".to_string(),
         Arc::new(ServiceObjectGroup {
             name: "HTTPS_SVC".to_string(),
@@ -106,7 +106,7 @@ fn ipv6_acl_object_groups_shadowing_search_and_unknowns_symmetry() {
 
     let line3 = v6_line(AclAction::Deny, IpProtocol::Any, None, None, None);
 
-    cfg.ipv6_acls.insert(
+    cfg.security_mut().ipv6_acls.insert(
         "EDGE_V6_IN".to_string(),
         Ipv6AccessList {
             name: "EDGE_V6_IN".to_string(),
@@ -209,18 +209,20 @@ fn ipv6_pbr_concrete_and_symbolic_and_nat66_symbolic_symmetry() {
         },
     );
     let mut eth0 = NeutralInterface::new("Ethernet0");
-    eth0.ipv6_addresses
+    eth0.l3_mut()
+        .ipv6_addresses
         .push("2001:db8:a::1/64".parse().expect("v6"));
-    eth0.pbr_policy = Some("PBR_V6".to_string());
+    eth0.security_mut().pbr_policy = Some("PBR_V6".to_string());
     cfg.interfaces.insert(eth0.name.clone(), eth0);
 
     let mut lo1 = NeutralInterface::new("Loopback1");
-    lo1.vrf = Some("ALT".to_string());
-    lo1.ipv6_addresses
+    lo1.l3_mut().vrf = Some("ALT".to_string());
+    lo1.l3_mut()
+        .ipv6_addresses
         .push("2001:db8:b::1/128".parse().expect("v6"));
     cfg.interfaces.insert(lo1.name.clone(), lo1);
 
-    cfg.ipv6_acls.insert(
+    cfg.security_mut().ipv6_acls.insert(
         "MATCH_V6_WEB".to_string(),
         Ipv6AccessList {
             name: "MATCH_V6_WEB".to_string(),
@@ -233,7 +235,7 @@ fn ipv6_pbr_concrete_and_symbolic_and_nat66_symbolic_symmetry() {
             )],
         },
     );
-    cfg.pbr_policies.insert(
+    cfg.overlays_mut().pbr_policies.insert(
         "PBR_V6".to_string(),
         PbrPolicy {
             name: "PBR_V6".to_string(),
@@ -280,7 +282,7 @@ fn ipv6_pbr_concrete_and_symbolic_and_nat66_symbolic_symmetry() {
 fn ipv6_route_policy_acl_and_vpnv6_evpn_type5_export_symmetry() {
     // 1. Route-policy match ipv6 address <acl>
     let mut cfg = NeutralConfig::new();
-    cfg.ipv6_acls.insert(
+    cfg.security_mut().ipv6_acls.insert(
         "ALLOW_V6_TENANT".to_string(),
         Ipv6AccessList {
             name: "ALLOW_V6_TENANT".to_string(),
@@ -304,21 +306,21 @@ fn ipv6_route_policy_acl_and_vpnv6_evpn_type5_export_symmetry() {
     assert!(evaluate_route_policy_with_all_acls(
         &pol,
         &mut ctx_ok,
-        &cfg.prefix_lists,
-        &cfg.community_lists,
-        &cfg.as_path_lists,
-        &cfg.ipv4_acls,
-        &cfg.ipv6_acls,
+        &cfg.policy.prefix_lists,
+        &cfg.policy.community_lists,
+        &cfg.policy.as_path_lists,
+        cfg.ipv4_acls_or_empty(),
+        cfg.ipv6_acls_or_empty(),
     ));
     let mut ctx_deny = RoutePolicyContext::new("2001:db8:200:1::/64".parse().expect("v6"));
     assert!(!evaluate_route_policy_with_all_acls(
         &pol,
         &mut ctx_deny,
-        &cfg.prefix_lists,
-        &cfg.community_lists,
-        &cfg.as_path_lists,
-        &cfg.ipv4_acls,
-        &cfg.ipv6_acls,
+        &cfg.policy.prefix_lists,
+        &cfg.policy.community_lists,
+        &cfg.policy.as_path_lists,
+        cfg.ipv4_acls_or_empty(),
+        cfg.ipv6_acls_or_empty(),
     ));
 
     // 2. VPNv6 EVPN Type-5 export via BgpIpv6UnicastConfig
@@ -334,22 +336,26 @@ fn ipv6_route_policy_acl_and_vpnv6_evpn_type5_export_symmetry() {
         m.vrfs.insert(vrf.name.clone(), vrf);
 
         let mut lo0 = NeutralInterface::new("Loopback0");
-        lo0.ipv4_addresses
+        lo0.l3_mut()
+            .ipv4_addresses
             .push(format!("{lo_ip}/32").parse().expect("v4"));
         m.interfaces.insert(lo0.name.clone(), lo0);
 
         let mut eth0 = NeutralInterface::new("Ethernet0");
-        eth0.ipv4_addresses
+        eth0.l3_mut()
+            .ipv4_addresses
             .push(format!("{link_ip}/30").parse().expect("v4"));
         m.interfaces.insert(eth0.name.clone(), eth0);
 
         let mut eth1 = NeutralInterface::new("Ethernet1");
-        eth1.vrf = Some("TENANT_A".to_string());
-        eth1.ipv6_addresses.push(tenant_v6.parse().expect("v6"));
+        eth1.l3_mut().vrf = Some("TENANT_A".to_string());
+        eth1.l3_mut()
+            .ipv6_addresses
+            .push(tenant_v6.parse().expect("v6"));
         m.interfaces.insert(eth1.name.clone(), eth1);
 
         // Underlay static route to remote VTEP
-        m.static_routes.push(hier_config_ir::StaticRoute {
+        m.routing.static_routes.push(hier_config_ir::StaticRoute {
             vrf: "default".to_string(),
             prefix: format!("{peer_ip}/32").parse().expect("v4"),
             next_hop: hier_config_ir::StaticRouteNextHop::Ip {
@@ -378,12 +384,12 @@ fn ipv6_route_policy_acl_and_vpnv6_evpn_type5_export_symmetry() {
             redistribute_connected: true,
             redistribute_static: false,
         });
-        m.bgp_processes.push(vrf_bgp);
+        m.routing.bgp_processes.push(vrf_bgp);
 
         let mut l3vni = VxlanVniConfig::l3(50100, "TENANT_A");
         l3vni.source_interface = Some("Loopback0".to_string());
         l3vni.vtep_ip = Some(IpAddr::V4(lo_ip.parse::<Ipv4Addr>().expect("v4")));
-        m.vxlan_vnis.insert(50100, l3vni);
+        m.overlays_mut().vxlan_vnis.insert(50100, l3vni);
 
         NeutralDeviceConfig::from_model(m)
     };

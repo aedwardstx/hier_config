@@ -176,7 +176,7 @@ struct SrosVprnMeta {
 
 #[derive(Default)]
 struct SrosParseState {
-    model: NeutralConfig,
+    neutral: NeutralConfig,
     stack: Vec<SrosBlock>,
     vpls_services: BTreeMap<u32, SrosVplsMeta>,
     vprn_services: BTreeMap<u32, SrosVprnMeta>,
@@ -215,10 +215,10 @@ impl SrosParseState {
     }
 
     fn ensure_vrf(&mut self, vrf_name: &str) -> &mut NeutralVrf {
-        self.model
-            .defined_structures
+        self.neutral
+            .defined_structures_mut()
             .insert(StructureId::new(StructureKind::Vrf, vrf_name));
-        self.model
+        self.neutral
             .vrfs
             .entry(vrf_name.to_string())
             .or_insert_with(|| NeutralVrf {
@@ -230,18 +230,18 @@ impl SrosParseState {
 
     fn rekey_vrf_interface(&mut self, prev_vrf: &str, raw_name: &str) {
         let new_key = format!("{prev_vrf}/{raw_name}");
-        if self.model.interfaces.contains_key(&new_key) {
+        if self.neutral.interfaces.contains_key(&new_key) {
             return;
         }
-        if let Some(mut iface) = self.model.interfaces.remove(raw_name) {
+        if let Some(mut iface) = self.neutral.interfaces.remove(raw_name) {
             iface.name.clone_from(&new_key);
-            self.model.interfaces.insert(new_key.clone(), iface);
+            self.neutral.interfaces.insert(new_key.clone(), iface);
         }
-        self.model
-            .defined_structures
+        self.neutral
+            .defined_structures_mut()
             .remove(&StructureId::new(StructureKind::Interface, raw_name));
-        self.model
-            .defined_structures
+        self.neutral
+            .defined_structures_mut()
             .insert(StructureId::new(StructureKind::Interface, &new_key));
         if let Some(ip) = self.pending_ipv4_addr.remove(raw_name) {
             self.pending_ipv4_addr.insert(new_key.clone(), ip);
@@ -254,7 +254,7 @@ impl SrosParseState {
                 ifname.clone_from(&new_key);
             }
         }
-        for proc in &mut self.model.ospf_processes {
+        for proc in &mut self.neutral.routing.ospf_processes {
             if proc.vrf == prev_vrf {
                 if let Some(area) = proc.interface_areas.remove(raw_name) {
                     proc.interface_areas.insert(new_key.clone(), area);
@@ -302,18 +302,18 @@ impl SrosParseState {
 
     fn ensure_interface(&mut self, name: &str, vrf: Option<&str>) -> &mut NeutralInterface {
         let key = self.resolve_interface_key(name, vrf);
-        self.model
-            .defined_structures
+        self.neutral
+            .defined_structures_mut()
             .insert(StructureId::new(StructureKind::Interface, &key));
         let iface = self
-            .model
+            .neutral
             .interfaces
             .entry(key.clone())
             .or_insert_with(|| NeutralInterface::new(&key));
         if let Some(v) = vrf
             && v != DEFAULT_VRF
         {
-            iface.vrf = Some(v.to_string());
+            iface.l3_mut().vrf = Some(v.to_string());
         }
         iface
     }
@@ -333,10 +333,10 @@ impl SrosParseState {
             self.pending_ipv4_addr.get(key),
             self.pending_ipv4_plen.get(key),
         ) && let Ok(pfx) = Ipv4Prefix::new(addr, plen)
-            && let Some(iface) = self.model.interfaces.get_mut(key)
-            && !iface.ipv4_addresses.contains(&pfx)
+            && let Some(iface) = self.neutral.interfaces.get_mut(key)
+            && !iface.ipv4_addresses().contains(&pfx)
         {
-            iface.ipv4_addresses.push(pfx);
+            iface.l3_mut().ipv4_addresses.push(pfx);
         }
     }
 
@@ -387,9 +387,15 @@ impl SrosParseState {
     }
 
     fn ensure_bgp(&mut self, vrf: &str, asn: u32) -> usize {
-        if let Some(pos) = self.model.bgp_processes.iter().position(|p| p.vrf == vrf) {
-            if asn != 0 && self.model.bgp_processes[pos].local_as == 0 {
-                self.model.bgp_processes[pos].local_as = asn;
+        if let Some(pos) = self
+            .neutral
+            .routing
+            .bgp_processes
+            .iter()
+            .position(|p| p.vrf == vrf)
+        {
+            if asn != 0 && self.neutral.routing.bgp_processes[pos].local_as == 0 {
+                self.neutral.routing.bgp_processes[pos].local_as = asn;
             }
             return pos;
         }
@@ -402,13 +408,14 @@ impl SrosParseState {
         {
             proc.router_id = meta.router_id;
         }
-        self.model.bgp_processes.push(proc);
-        self.model.bgp_processes.len() - 1
+        self.neutral.routing.bgp_processes.push(proc);
+        self.neutral.routing.bgp_processes.len() - 1
     }
 
     fn ensure_ospf(&mut self, vrf: &str, instance: &str) -> usize {
         if let Some(pos) = self
-            .model
+            .neutral
+            .routing
             .ospf_processes
             .iter()
             .position(|p| p.vrf == vrf && p.process_id == instance)
@@ -424,27 +431,27 @@ impl SrosParseState {
         {
             proc.router_id = meta.router_id;
         }
-        self.model.ospf_processes.push(proc);
-        self.model.ospf_processes.len() - 1
+        self.neutral.routing.ospf_processes.push(proc);
+        self.neutral.routing.ospf_processes.len() - 1
     }
 
     fn resolve_system_ip(&self) -> Option<IpAddr> {
-        if let Some(sys) = self.model.interfaces.get("system")
-            && let Some(pfx) = sys.ipv4_addresses.first()
+        if let Some(sys) = self.neutral.interfaces.get("system")
+            && let Some(pfx) = sys.ipv4_addresses().first()
         {
             return Some(IpAddr::V4(pfx.addr()));
         }
         if let Some(rid) = self.global_router_id {
             return Some(IpAddr::V4(rid));
         }
-        for proc in &self.model.bgp_processes {
+        for proc in &self.neutral.routing.bgp_processes {
             if proc.vrf == DEFAULT_VRF
                 && let Some(rid) = proc.router_id
             {
                 return Some(IpAddr::V4(rid));
             }
         }
-        for proc in &self.model.ospf_processes {
+        for proc in &self.neutral.routing.ospf_processes {
             if proc.vrf == DEFAULT_VRF
                 && let Some(rid) = proc.router_id
             {
@@ -455,7 +462,7 @@ impl SrosParseState {
     }
 
     fn finalize(mut self) -> NeutralConfig {
-        self.model
+        self.neutral
             .vrfs
             .entry(DEFAULT_VRF.to_string())
             .or_insert_with(|| NeutralVrf {
@@ -463,7 +470,7 @@ impl SrosParseState {
                 max_ecmp_paths: Some(1),
                 ..NeutralVrf::default()
             });
-        for proc in &mut self.model.bgp_processes {
+        for proc in &mut self.neutral.routing.bgp_processes {
             proc.resolve_peer_group_inheritance();
             let has_export = proc
                 .neighbors
@@ -479,7 +486,7 @@ impl SrosParseState {
         }
         self.finalize_vpls_bindings();
         self.finalize_vprn_overlays();
-        self.model
+        self.neutral
     }
 
     fn finalize_vpls_bindings(&mut self) {
@@ -489,7 +496,8 @@ impl SrosParseState {
                 && (1..=4094).contains(&vid)
             {
                 let vlan = self
-                    .model
+                    .neutral
+                    .switching_mut()
                     .vlans
                     .entry(vid)
                     .or_insert_with(|| NeutralVlan::new(vid));
@@ -497,8 +505,8 @@ impl SrosParseState {
                 if let Some(name) = &vpls.name {
                     vlan.name = Some(name.clone());
                 }
-                self.model
-                    .defined_structures
+                self.neutral
+                    .defined_structures_mut()
                     .insert(StructureId::new(StructureKind::Vlan, vid.to_string()));
             }
             if let Some(name) = &vpls.name {
@@ -516,10 +524,10 @@ impl SrosParseState {
                         .filter(|v| (1..=4094).contains(v))
                 })
             {
-                if let Some(iface) = self.model.interfaces.get_mut(ifname) {
-                    iface.access_vlan = Some(vlan_id);
+                if let Some(iface) = self.neutral.interfaces.get_mut(ifname) {
+                    iface.l2_mut().access_vlan = Some(vlan_id);
                 }
-                self.model.structure_references.push(StructureRef {
+                self.neutral.structure_references_mut().push(StructureRef {
                     target: StructureId::new(StructureKind::Vlan, vlan_id.to_string()),
                     context: format!("routed-vpls {vpls_ref} interface {ifname}"),
                     line_text: None,
@@ -530,12 +538,12 @@ impl SrosParseState {
 
     fn finalize_vprn_overlays(&mut self) {
         let system_ip = self.resolve_system_ip();
-        let has_system_iface = self.model.interfaces.contains_key("system");
+        let has_system_iface = self.neutral.interfaces.contains_key("system");
         for meta in self.vprn_services.values() {
             if meta.auto_bind_disabled {
                 continue;
             }
-            let Some(vrf) = self.model.vrfs.get(&meta.vrf_name) else {
+            let Some(vrf) = self.neutral.vrfs.get(&meta.vrf_name) else {
                 continue;
             };
             let has_vpn_attrs = vrf.route_distinguisher.is_some()
@@ -552,11 +560,11 @@ impl SrosParseState {
             l3.route_distinguisher.clone_from(&vrf.route_distinguisher);
             l3.import_rts.clone_from(&vrf.import_route_targets);
             l3.export_rts.clone_from(&vrf.export_route_targets);
-            self.model.vxlan_vnis.insert(meta.id, l3);
+            self.neutral.overlays_mut().vxlan_vnis.insert(meta.id, l3);
         }
 
         if let Some(src_ip) = system_ip {
-            for iface in self.model.interfaces.values_mut() {
+            for iface in self.neutral.interfaces.values_mut() {
                 if let Some(tun) = &mut iface.tunnel
                     && tun.source_ip.is_none()
                 {
@@ -685,7 +693,9 @@ fn handle_sros_interface_line(state: &mut SrosParseState, ifname: &str, toks: &[
         }
         "description" if toks.len() >= 2 => {
             let desc = unquote(&toks[1..].join(" "));
-            state.ensure_interface(ifname, vrf_opt).description = Some(desc);
+            state
+                .ensure_interface(ifname, vrf_opt)
+                .set_description(desc);
         }
         "ip-mtu" | "mtu" if toks.len() >= 2 => {
             if let Ok(mtu) = toks[1].parse::<u32>() {
@@ -723,13 +733,13 @@ fn handle_sros_interface_address(
     let addr_tok = unquote(toks[1]);
     if let Ok(pfx) = addr_tok.parse::<Ipv4Prefix>() {
         let iface = state.ensure_interface(ifname, vrf_opt);
-        if !iface.ipv4_addresses.contains(&pfx) {
-            iface.ipv4_addresses.push(pfx);
+        if !iface.ipv4_addresses().contains(&pfx) {
+            iface.l3_mut().ipv4_addresses.push(pfx);
         }
     } else if let Ok(pfx6) = addr_tok.parse::<Ipv6Prefix>() {
         let iface = state.ensure_interface(ifname, vrf_opt);
-        if !iface.ipv6_addresses.contains(&pfx6) {
-            iface.ipv6_addresses.push(pfx6);
+        if !iface.ipv6_addresses().contains(&pfx6) {
+            iface.l3_mut().ipv6_addresses.push(pfx6);
         }
     } else if let Ok(ip4) = addr_tok.parse::<Ipv4Addr>() {
         let key = state.ensure_interface(ifname, vrf_opt).name.clone();
@@ -754,20 +764,21 @@ fn handle_sros_interface_sap(
     let key = state.ensure_interface(ifname, vrf_opt).name.clone();
     if let Some(vid) = vlan {
         state
-            .model
+            .neutral
+            .switching_mut()
             .vlans
             .entry(vid)
             .or_insert_with(|| NeutralVlan::new(vid));
-        if let Some(iface) = state.model.interfaces.get_mut(&key) {
-            iface.access_vlan = Some(vid);
+        if let Some(iface) = state.neutral.interfaces.get_mut(&key) {
+            iface.l2_mut().access_vlan = Some(vid);
         }
         let phys = state.ensure_interface(&port, None);
-        phys.allowed_vlans.insert(vid);
+        phys.l2_mut().allowed_vlans.insert(vid);
     } else if port != key {
         let phys = state.ensure_interface(&port, None);
-        phys.bundle_id = Some(key.clone());
+        phys.set_bundle_id(key.clone());
     }
-    state.model.structure_references.push(StructureRef {
+    state.neutral.structure_references_mut().push(StructureRef {
         target: StructureId::new(StructureKind::Interface, port),
         context: format!("sros sap {} on interface {key}", unquote(sap_tok)),
         line_text: None,
@@ -798,7 +809,7 @@ fn apply_sros_bgp_dir_policies(
     if policies.is_empty() {
         return;
     }
-    let Some(proc) = state.model.bgp_processes.get_mut(bgp_idx) else {
+    let Some(proc) = state.neutral.routing.bgp_processes.get_mut(bgp_idx) else {
         return;
     };
     if is_export {
@@ -850,7 +861,7 @@ fn handle_sros_isis_line(
 
     match toks[0] {
         "level-capability" if toks.len() >= 2 => {
-            if let Some(proc) = state.model.isis_processes.get_mut(isis_idx) {
+            if let Some(proc) = state.neutral.routing.isis_processes.get_mut(isis_idx) {
                 proc.level = match toks[1] {
                     "1" | "level-1" => IsisLevel::Level1,
                     "2" | "level-2" => IsisLevel::Level2,
@@ -860,7 +871,7 @@ fn handle_sros_isis_line(
         }
         "area-address" if toks.len() >= 2 => {
             let area = unquote(toks[1].trim_start_matches('[').trim_end_matches(']'));
-            if let Some(proc) = state.model.isis_processes.get_mut(isis_idx) {
+            if let Some(proc) = state.neutral.routing.isis_processes.get_mut(isis_idx) {
                 let sys = proc
                     .net_address
                     .as_ref()
@@ -870,7 +881,7 @@ fn handle_sros_isis_line(
         }
         "system-id" if toks.len() >= 2 => {
             let sys = unquote(toks[1]);
-            if let Some(proc) = state.model.isis_processes.get_mut(isis_idx) {
+            if let Some(proc) = state.neutral.routing.isis_processes.get_mut(isis_idx) {
                 let area = proc
                     .net_address
                     .as_ref()
@@ -883,12 +894,14 @@ fn handle_sros_isis_line(
             let vrf_opt = (vrf != DEFAULT_VRF).then_some(vrf);
             let key = state.ensure_interface(&raw_if, vrf_opt).name.clone();
             let tag = state
-                .model
+                .neutral
+                .routing
                 .isis_processes
                 .get(isis_idx)
                 .map(|p| p.tag.clone());
-            if let Some(iface) = state.model.interfaces.get_mut(&key) {
+            if let Some(iface) = state.neutral.interfaces.get_mut(&key) {
                 iface
+                    .protocols_mut()
                     .isis
                     .get_or_insert_with(|| IsisInterfaceConfig::new(tag));
             }
@@ -916,8 +929,8 @@ fn handle_sros_isis_iface_line(
 ) {
     use hier_config_ir::isis::IsisNetworkType;
 
-    if let Some(iface) = state.model.interfaces.get_mut(ifname)
-        && let Some(isis_cfg) = iface.isis.as_mut()
+    if let Some(iface) = state.neutral.interfaces.get_mut(ifname)
+        && let Some(isis_cfg) = iface.protocols.as_deref_mut().and_then(|p| p.isis.as_mut())
     {
         match toks[0] {
             "passive" => {
@@ -944,7 +957,7 @@ fn handle_sros_isis_iface_line(
 }
 
 fn handle_sros_bgp_export(state: &mut SrosParseState, bgp_idx: usize, toks: &[&str]) {
-    if let Some(proc) = state.model.bgp_processes.get_mut(bgp_idx) {
+    if let Some(proc) = state.neutral.routing.bgp_processes.get_mut(bgp_idx) {
         let policies = clean_sros_policy_tokens(toks);
         proc.export_active_rib_routes = true;
         if let Some(first) = policies.first() {
@@ -967,14 +980,14 @@ fn handle_sros_bgp_line(
     match toks[0] {
         "router-id" if toks.len() >= 2 => {
             if let Ok(rid) = toks[1].parse::<Ipv4Addr>()
-                && let Some(proc) = state.model.bgp_processes.get_mut(bgp_idx)
+                && let Some(proc) = state.neutral.routing.bgp_processes.get_mut(bgp_idx)
             {
                 proc.router_id = Some(rid);
             }
         }
         "autonomous-system" | "local-as" if toks.len() >= 2 => {
             if let Ok(asn) = toks[1].parse::<u32>()
-                && let Some(proc) = state.model.bgp_processes.get_mut(bgp_idx)
+                && let Some(proc) = state.neutral.routing.bgp_processes.get_mut(bgp_idx)
             {
                 proc.local_as = asn;
             }
@@ -1010,7 +1023,7 @@ fn handle_sros_bgp_line(
         }
         "group" if toks.len() >= 2 => {
             let gname = unquote(toks[1]);
-            if let Some(proc) = state.model.bgp_processes.get_mut(bgp_idx) {
+            if let Some(proc) = state.neutral.routing.bgp_processes.get_mut(bgp_idx) {
                 proc.peer_groups
                     .entry(gname.clone())
                     .or_insert_with(|| BgpPeerGroup::new(&gname));
@@ -1045,7 +1058,7 @@ fn handle_sros_bgp_neighbor_entry(
     let Ok(peer_ip) = clean_ip.parse::<IpAddr>() else {
         return;
     };
-    if let Some(proc) = state.model.bgp_processes.get_mut(bgp_idx) {
+    if let Some(proc) = state.neutral.routing.bgp_processes.get_mut(bgp_idx) {
         proc.neighbors
             .entry(peer_ip)
             .or_insert_with(|| BgpNeighbor::new(peer_ip));
@@ -1065,7 +1078,7 @@ fn apply_sros_bgp_family(state: &mut SrosParseState, bgp_idx: usize, families: &
         state.vpn_ipv6_enabled = true;
     }
     if has_v6
-        && let Some(proc) = state.model.bgp_processes.get_mut(bgp_idx)
+        && let Some(proc) = state.neutral.routing.bgp_processes.get_mut(bgp_idx)
         && proc.ipv6_unicast.is_none()
     {
         proc.ipv6_unicast = Some(BgpIpv6UnicastConfig::default());
@@ -1100,7 +1113,7 @@ fn handle_sros_bgp_group_line(
         && toks.len() >= 2
         && let Ok(peer_ip) = unquote(toks[1]).parse::<IpAddr>()
     {
-        if let Some(proc) = state.model.bgp_processes.get_mut(bgp_idx) {
+        if let Some(proc) = state.neutral.routing.bgp_processes.get_mut(bgp_idx) {
             let nbr = proc
                 .neighbors
                 .entry(peer_ip)
@@ -1114,7 +1127,7 @@ fn handle_sros_bgp_group_line(
         }
         return;
     }
-    let Some(proc) = state.model.bgp_processes.get_mut(bgp_idx) else {
+    let Some(proc) = state.neutral.routing.bgp_processes.get_mut(bgp_idx) else {
         return;
     };
     let local_as = proc.local_as;
@@ -1176,7 +1189,7 @@ fn handle_sros_bgp_neighbor_line(
     toks: &[&str],
     line: &str,
 ) {
-    let Some(proc) = state.model.bgp_processes.get_mut(bgp_idx) else {
+    let Some(proc) = state.neutral.routing.bgp_processes.get_mut(bgp_idx) else {
         return;
     };
     let Some(nbr) = proc.neighbors.get_mut(&peer_ip) else {
@@ -1243,8 +1256,8 @@ fn handle_sros_static_route_line(
                     .windows(2)
                     .find(|w| w[0] == "tag")
                     .and_then(|w| w[1].parse::<u32>().ok());
-                let route_idx = state.model.static_routes.len();
-                state.model.static_routes.push(StaticRoute {
+                let route_idx = state.neutral.routing.static_routes.len();
+                state.neutral.routing.static_routes.push(StaticRoute {
                     vrf: vrf.to_string(),
                     prefix,
                     next_hop: StaticRouteNextHop::Ip { address: nh },
@@ -1263,8 +1276,8 @@ fn handle_sros_static_route_line(
         }
         "indirect" if toks.len() >= 2 => {
             if let Ok(nh) = unquote(toks[1]).parse::<IpAddr>() {
-                let route_idx = state.model.static_routes.len();
-                state.model.static_routes.push(StaticRoute {
+                let route_idx = state.neutral.routing.static_routes.len();
+                state.neutral.routing.static_routes.push(StaticRoute {
                     vrf: vrf.to_string(),
                     prefix,
                     next_hop: StaticRouteNextHop::Ip { address: nh },
@@ -1282,8 +1295,8 @@ fn handle_sros_static_route_line(
             }
         }
         "black-hole" | "blackhole" => {
-            let route_idx = state.model.static_routes.len();
-            state.model.static_routes.push(StaticRoute {
+            let route_idx = state.neutral.routing.static_routes.len();
+            state.neutral.routing.static_routes.push(StaticRoute {
                 vrf: vrf.to_string(),
                 prefix,
                 next_hop: StaticRouteNextHop::Discard,
@@ -1316,7 +1329,8 @@ fn attach_lsp_to_static_route(
     let tun_iface_name = format!("lsp:{lsp_name}");
     let dest_ip = indirect_ip.or_else(|| {
         state
-            .model
+            .neutral
+            .routing
             .static_routes
             .get(route_idx)
             .and_then(|r| match r.next_hop {
@@ -1326,14 +1340,14 @@ fn attach_lsp_to_static_route(
             })
     });
     let iface = state.ensure_interface(&tun_iface_name, None);
-    iface.tunnel = Some(TunnelConfig {
+    iface.tunnel = Some(Box::new(TunnelConfig {
         source_ip: None,
         destination_ip: dest_ip,
         tunnel_key: None,
         ipsec_profile: None,
         pre_shared_key: None,
-    });
-    if let Some(route) = state.model.static_routes.get_mut(route_idx) {
+    }));
+    if let Some(route) = state.neutral.routing.static_routes.get_mut(route_idx) {
         route.next_hop = match dest_ip {
             Some(address) => StaticRouteNextHop::InterfaceAndIp {
                 interface: tun_iface_name,
@@ -1355,14 +1369,14 @@ fn handle_sros_ospf_line(
     match toks[0] {
         "router-id" if toks.len() >= 2 => {
             if let Ok(rid) = toks[1].parse::<Ipv4Addr>()
-                && let Some(proc) = state.model.ospf_processes.get_mut(ospf_idx)
+                && let Some(proc) = state.neutral.routing.ospf_processes.get_mut(ospf_idx)
             {
                 proc.router_id = Some(rid);
             }
         }
         "area" if toks.len() >= 2 => {
             if let Some(area_id) = parse_ospf_area(toks[1]) {
-                if let Some(proc) = state.model.ospf_processes.get_mut(ospf_idx) {
+                if let Some(proc) = state.neutral.routing.ospf_processes.get_mut(ospf_idx) {
                     proc.areas.entry(area_id).or_insert(OspfArea {
                         id: area_id,
                         stub: false,
@@ -1391,14 +1405,14 @@ fn handle_sros_ospf_area_line(
 ) {
     match toks[0] {
         "stub" => {
-            if let Some(proc) = state.model.ospf_processes.get_mut(ospf_idx)
+            if let Some(proc) = state.neutral.routing.ospf_processes.get_mut(ospf_idx)
                 && let Some(area) = proc.areas.get_mut(&area_id)
             {
                 area.stub = true;
             }
         }
         "nssa" => {
-            if let Some(proc) = state.model.ospf_processes.get_mut(ospf_idx)
+            if let Some(proc) = state.neutral.routing.ospf_processes.get_mut(ospf_idx)
                 && let Some(area) = proc.areas.get_mut(&area_id)
             {
                 area.nssa = true;
@@ -1409,7 +1423,7 @@ fn handle_sros_ospf_area_line(
             let vrf = state.current_vrf();
             let vrf_opt = (vrf != DEFAULT_VRF).then_some(vrf.as_str());
             let key = state.ensure_interface(&raw_ifname, vrf_opt).name.clone();
-            if let Some(proc) = state.model.ospf_processes.get_mut(ospf_idx) {
+            if let Some(proc) = state.neutral.routing.ospf_processes.get_mut(ospf_idx) {
                 proc.interface_areas.insert(key.clone(), area_id);
             }
             if opens_block {
@@ -1419,13 +1433,13 @@ fn handle_sros_ospf_area_line(
                 });
             } else if toks.len() >= 3 {
                 if toks[2] == "passive" {
-                    if let Some(proc) = state.model.ospf_processes.get_mut(ospf_idx) {
+                    if let Some(proc) = state.neutral.routing.ospf_processes.get_mut(ospf_idx) {
                         proc.passive_interfaces.insert(key);
                     }
                 } else if toks[2] == "metric"
                     && toks.len() >= 4
                     && let Ok(cost) = toks[3].parse::<u32>()
-                    && let Some(proc) = state.model.ospf_processes.get_mut(ospf_idx)
+                    && let Some(proc) = state.neutral.routing.ospf_processes.get_mut(ospf_idx)
                 {
                     proc.interface_costs.insert(key, cost);
                 }
@@ -1497,7 +1511,7 @@ fn handle_sros_vprn_line(
         "autonomous-system" if toks.len() >= 2 => {
             if let Ok(asn) = toks[1].parse::<u32>() {
                 let idx = state.ensure_bgp(vrf_name, asn);
-                state.model.bgp_processes[idx].local_as = asn;
+                state.neutral.routing.bgp_processes[idx].local_as = asn;
             }
         }
         "router-id" if toks.len() >= 2 => {
@@ -1505,7 +1519,7 @@ fn handle_sros_vprn_line(
                 if let Some(meta) = state.vprn_services.get_mut(&vprn_id) {
                     meta.router_id = Some(rid);
                 }
-                for proc in &mut state.model.bgp_processes {
+                for proc in &mut state.neutral.routing.bgp_processes {
                     if proc.vrf == vrf_name && proc.router_id.is_none() {
                         proc.router_id = Some(rid);
                     }
@@ -1581,7 +1595,7 @@ fn handle_sros_router_line(
         "autonomous-system" if toks.len() >= 2 => {
             if let Ok(asn) = toks[1].parse::<u32>() {
                 let idx = state.ensure_bgp(vrf, asn);
-                state.model.bgp_processes[idx].local_as = asn;
+                state.neutral.routing.bgp_processes[idx].local_as = asn;
             }
         }
         "router-id" if toks.len() >= 2 => {
@@ -1589,7 +1603,7 @@ fn handle_sros_router_line(
                 if vrf == DEFAULT_VRF {
                     state.global_router_id = Some(rid);
                 }
-                for proc in &mut state.model.bgp_processes {
+                for proc in &mut state.neutral.routing.bgp_processes {
                     if proc.vrf == vrf && proc.router_id.is_none() {
                         proc.router_id = Some(rid);
                     }
@@ -1645,15 +1659,16 @@ fn handle_sros_router_line(
         "isis" => {
             let tag = toks.get(1).copied().unwrap_or("0").to_string();
             let isis_idx = state
-                .model
+                .neutral
+                .routing
                 .isis_processes
                 .iter()
                 .position(|p| p.tag == tag && p.vrf == vrf)
                 .unwrap_or_else(|| {
                     let mut p = hier_config_ir::isis::IsisProcess::new(tag);
                     p.vrf = vrf.to_string();
-                    state.model.isis_processes.push(p);
-                    state.model.isis_processes.len() - 1
+                    state.neutral.routing.isis_processes.push(p);
+                    state.neutral.routing.isis_processes.len() - 1
                 });
             if opens_block {
                 state.stack.push(SrosBlock::Isis {
@@ -1788,7 +1803,7 @@ fn handle_sros_configure_child(state: &mut SrosParseState, toks: &[&str], opens_
     match toks[0] {
         "system" => {
             if toks.len() >= 3 && toks[1] == "name" {
-                state.model.hostname = Some(unquote(toks[2]));
+                state.neutral.system.hostname = Some(unquote(toks[2]));
             } else if opens_block {
                 state.stack.push(SrosBlock::System);
             }
@@ -1952,7 +1967,7 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
                     continue;
                 }
                 "name" if toks.len() >= 2 => {
-                    state.model.hostname = Some(unquote(toks[1]));
+                    state.neutral.system.hostname = Some(unquote(toks[1]));
                     continue;
                 }
                 _ => {}
@@ -1967,7 +1982,9 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
             Some(SrosBlock::Lag { lag_name }) => {
                 if toks[0] == "port" && toks.len() >= 2 {
                     let member = unquote(toks[1]);
-                    state.ensure_interface(&member, None).bundle_id = Some(lag_name);
+                    state
+                        .ensure_interface(&member, None)
+                        .set_bundle_id(lag_name);
                 }
                 if opens_block {
                     state.stack.push(SrosBlock::Generic);
@@ -1992,14 +2009,14 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
                 {
                     let bgp_idx = state.ensure_bgp(&vrf, 0);
                     let summary_only = toks.contains(&"summary-only");
-                    state.model.bgp_processes[bgp_idx].aggregates.push(
-                        hier_config_ir::BgpAggregate {
+                    state.neutral.routing.bgp_processes[bgp_idx]
+                        .aggregates
+                        .push(hier_config_ir::BgpAggregate {
                             prefix,
                             summary_only,
                             aggregator: None,
                             attribute_policy: None,
-                        },
-                    );
+                        });
                     if opens_block {
                         state.stack.push(SrosBlock::AggregateEntry { vrf, prefix });
                     }
@@ -2011,7 +2028,7 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
                 if toks[0] == "summary-only" {
                     let enabled = toks.get(1).is_none_or(|v| *v != "false");
                     let bgp_idx = state.ensure_bgp(&vrf, 0);
-                    if let Some(agg) = state.model.bgp_processes[bgp_idx]
+                    if let Some(agg) = state.neutral.routing.bgp_processes[bgp_idx]
                         .aggregates
                         .iter_mut()
                         .find(|a| a.prefix == prefix)
@@ -2060,7 +2077,7 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
             }
             Some(SrosBlock::System) => {
                 if toks[0] == "name" && toks.len() >= 2 {
-                    state.model.hostname = Some(unquote(toks[1]));
+                    state.neutral.system.hostname = Some(unquote(toks[1]));
                 } else if opens_block {
                     state.stack.push(SrosBlock::Generic);
                 }
@@ -2096,12 +2113,13 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
                             if let Some(vid) = vlan {
                                 vpls.sap_vlan = Some(vid);
                                 state
-                                    .model
+                                    .neutral
+                                    .switching_mut()
                                     .vlans
                                     .entry(vid)
                                     .or_insert_with(|| NeutralVlan::new(vid));
                                 let iface = state.ensure_interface(&port, None);
-                                iface.allowed_vlans.insert(vid);
+                                iface.l2_mut().allowed_vlans.insert(vid);
                             } else {
                                 state.ensure_interface(&port, None);
                             }
@@ -2147,14 +2165,14 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
                 match toks[0] {
                     "preference" if toks.len() >= 2 => {
                         if let Ok(ad) = toks[1].parse::<u8>()
-                            && let Some(r) = state.model.static_routes.get_mut(route_idx)
+                            && let Some(r) = state.neutral.routing.static_routes.get_mut(route_idx)
                         {
                             r.admin_distance = Some(ad);
                         }
                     }
                     "tag" if toks.len() >= 2 => {
                         if let Ok(tag) = toks[1].parse::<u32>()
-                            && let Some(r) = state.model.static_routes.get_mut(route_idx)
+                            && let Some(r) = state.neutral.routing.static_routes.get_mut(route_idx)
                         {
                             r.tag = Some(tag);
                         }
@@ -2164,12 +2182,13 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
                         attach_lsp_to_static_route(&mut state, route_idx, &lsp_name, None);
                     }
                     "tunnel-next-hop" => {
-                        let indirect_ip = state.model.static_routes.get(route_idx).and_then(|r| {
-                            match r.next_hop {
-                                StaticRouteNextHop::Ip { address } => Some(address),
-                                _ => None,
-                            }
-                        });
+                        let indirect_ip =
+                            state.neutral.routing.static_routes.get(route_idx).and_then(
+                                |r| match r.next_hop {
+                                    StaticRouteNextHop::Ip { address } => Some(address),
+                                    _ => None,
+                                },
+                            );
                         if opens_block && let Some(ip) = indirect_ip {
                             state.stack.push(SrosBlock::TunnelNextHop {
                                 route_idx,
@@ -2231,13 +2250,13 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
             }
             Some(SrosBlock::OspfAreaInterface { ospf_idx, ifname }) => {
                 if toks[0] == "passive" {
-                    if let Some(proc) = state.model.ospf_processes.get_mut(ospf_idx) {
+                    if let Some(proc) = state.neutral.routing.ospf_processes.get_mut(ospf_idx) {
                         proc.passive_interfaces.insert(ifname);
                     }
                 } else if toks[0] == "metric"
                     && toks.len() >= 2
                     && let Ok(cost) = toks[1].parse::<u32>()
-                    && let Some(proc) = state.model.ospf_processes.get_mut(ospf_idx)
+                    && let Some(proc) = state.neutral.routing.ospf_processes.get_mut(ospf_idx)
                 {
                     proc.interface_costs.insert(ifname, cost);
                 } else if opens_block {
@@ -2246,7 +2265,7 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
             }
             Some(SrosBlock::Ldp) => {
                 let ldp = state
-                    .model
+                    .neutral
                     .mpls_mut()
                     .ldp
                     .get_or_insert_with(hier_config_ir::LdpConfig::default);
@@ -2258,7 +2277,7 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
                     let m = iface.mpls_mut();
                     m.mpls_enabled = true;
                     m.ldp_enabled = Some(true);
-                    state.model.structure_references.push(StructureRef {
+                    state.neutral.structure_references_mut().push(StructureRef {
                         target: StructureId::new(StructureKind::Interface, ifname),
                         context: "sros ldp interface".to_string(),
                         line_text: None,
@@ -2277,7 +2296,8 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
                 if toks[0] == "ip-filter" && toks.len() >= 2 {
                     let fname = unquote(toks[1]);
                     state
-                        .model
+                        .neutral
+                        .security_mut()
                         .ipv4_acls
                         .entry(fname.clone())
                         .or_insert_with(|| IpAccessList {
@@ -2297,14 +2317,14 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
                         .stack
                         .push(SrosBlock::IpFilterEntry { filter_name: name });
                 } else if toks[0] == "action" && toks.len() >= 2 {
-                    push_sros_filter_action(&mut state.model, &name, toks[1]);
+                    push_sros_filter_action(&mut state.neutral, &name, toks[1]);
                 } else if opens_block {
                     state.stack.push(SrosBlock::Generic);
                 }
             }
             Some(SrosBlock::IpFilterEntry { filter_name }) => {
                 if toks[0] == "action" && toks.len() >= 2 {
-                    push_sros_filter_action(&mut state.model, &filter_name, toks[1]);
+                    push_sros_filter_action(&mut state.neutral, &filter_name, toks[1]);
                 } else if opens_block {
                     state.stack.push(SrosBlock::Generic);
                 }
@@ -2320,7 +2340,7 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
                     && toks.len() >= 2
                     && let Some(tpfx) = parse_ip_prefix(&unquote(toks[1]))
                 {
-                    let pl = ensure_sros_prefix_list(&mut state.model, &name);
+                    let pl = ensure_sros_prefix_list(&mut state.neutral, &name);
                     let seq = u32::try_from((pl.entries.len() + 1) * 10).unwrap_or(u32::MAX);
                     let tlen = tpfx.prefix_len();
                     pl.entries.push(PrefixListEntry {
@@ -2384,7 +2404,7 @@ pub fn parse_nokia_sros_config(input: &str) -> NeutralConfig {
 }
 
 fn push_sros_filter_action(model: &mut NeutralConfig, fname: &str, action_tok: &str) {
-    let Some(acl) = model.ipv4_acls.get_mut(fname) else {
+    let Some(acl) = model.security_mut().ipv4_acls.get_mut(fname) else {
         return;
     };
     let action = if action_tok.eq_ignore_ascii_case("forward") {
@@ -2433,17 +2453,18 @@ pub fn parse_fastpath_config(input: &str) -> NeutralConfig {
         }
 
         if let Some(rest) = trimmed.strip_prefix("hostname ") {
-            model.hostname = Some(unquote(rest));
+            model.system.hostname = Some(unquote(rest));
             continue;
         }
         if trimmed.eq_ignore_ascii_case("ip routing") {
-            model.ip_forwarding = Some(true);
+            model.system.ip_forwarding = Some(true);
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("vlan ") {
             for tok in rest.split([',', ' ']) {
                 if let Ok(vid) = tok.trim().parse::<u16>() {
                     model
+                        .switching_mut()
                         .vlans
                         .entry(vid)
                         .or_insert_with(|| NeutralVlan::new(vid));
@@ -2471,7 +2492,7 @@ pub fn parse_fastpath_config(input: &str) -> NeutralConfig {
                 && let Some(plen) = mask_to_prefix_len(mask)
                 && let Ok(pfx) = Ipv4Prefix::new(ip, plen)
             {
-                model.static_routes.push(StaticRoute {
+                model.routing.static_routes.push(StaticRoute {
                     vrf: DEFAULT_VRF.to_string(),
                     prefix: IpPrefix::V4(pfx),
                     next_hop: StaticRouteNextHop::Ip {
@@ -2499,9 +2520,9 @@ pub fn parse_fastpath_config(input: &str) -> NeutralConfig {
                         (toks[0].parse::<Ipv4Addr>(), toks[1].parse::<Ipv4Addr>())
                     && let Some(plen) = mask_to_prefix_len(mask)
                     && let Ok(pfx) = Ipv4Prefix::new(ip, plen)
-                    && !iface.ipv4_addresses.contains(&pfx)
+                    && !iface.ipv4_addresses().contains(&pfx)
                 {
-                    iface.ipv4_addresses.push(pfx);
+                    iface.l3_mut().ipv4_addresses.push(pfx);
                 }
             } else if trimmed == "shutdown" {
                 iface.enabled = false;
@@ -2523,9 +2544,10 @@ pub fn parse_mrv_config(input: &str) -> NeutralConfig {
 
 fn ensure_sros_prefix_list<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut PrefixList {
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::PrefixList, name));
     model
+        .policy_mut()
         .prefix_lists
         .entry(name.to_string())
         .or_insert_with(|| PrefixList {
@@ -2536,9 +2558,10 @@ fn ensure_sros_prefix_list<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a 
 
 fn ensure_sros_route_policy<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut RoutePolicy {
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::RoutePolicy, name));
     model
+        .policy_mut()
         .route_policies
         .entry(name.to_string())
         .or_insert_with(|| RoutePolicy {
@@ -2571,7 +2594,7 @@ fn handle_sros_policy_options_line(state: &mut SrosParseState, toks: &[&str], op
     match toks[0] {
         "prefix-list" if toks.len() >= 2 => {
             let name = unquote(toks[1]);
-            ensure_sros_prefix_list(&mut state.model, &name);
+            ensure_sros_prefix_list(&mut state.neutral, &name);
             if opens_block {
                 state.stack.push(SrosBlock::PrefixList { name });
             } else if toks.len() >= 3 {
@@ -2580,7 +2603,7 @@ fn handle_sros_policy_options_line(state: &mut SrosParseState, toks: &[&str], op
         }
         "policy-statement" if toks.len() >= 2 => {
             let name = unquote(toks[1]);
-            ensure_sros_route_policy(&mut state.model, &name);
+            ensure_sros_route_policy(&mut state.neutral, &name);
             if opens_block {
                 state.stack.push(SrosBlock::PolicyStatement { name });
             } else if toks.len() >= 3 {
@@ -2661,7 +2684,7 @@ fn handle_sros_prefix_list_line(
                 }
                 _ => {}
             }
-            let pl = ensure_sros_prefix_list(&mut state.model, pl_name);
+            let pl = ensure_sros_prefix_list(&mut state.neutral, pl_name);
             let seq = u32::try_from((pl.entries.len() + 1) * 10).unwrap_or(u32::MAX);
             pl.entries.push(PrefixListEntry {
                 sequence: Some(seq),
@@ -2718,7 +2741,7 @@ fn handle_sros_policy_statement_line(
 ) {
     match toks[0] {
         "entry" | "named-entry" if toks.len() >= 2 => {
-            let stmt_idx = ensure_sros_policy_entry(&mut state.model, policy_name, toks[1]);
+            let stmt_idx = ensure_sros_policy_entry(&mut state.neutral, policy_name, toks[1]);
             if opens_block {
                 state.stack.push(SrosBlock::PolicyStatementEntry {
                     policy_name: policy_name.to_string(),
@@ -2732,12 +2755,12 @@ fn handle_sros_policy_statement_line(
             if toks.len() >= 2
                 && let Some(act) = parse_sros_policy_action_tok(toks[1])
             {
-                set_sros_policy_default_action(&mut state.model, policy_name, act);
+                set_sros_policy_default_action(&mut state.neutral, policy_name, act);
             } else if toks.len() >= 3
                 && toks[1] == "action-type"
                 && let Some(act) = parse_sros_policy_action_tok(toks[2])
             {
-                set_sros_policy_default_action(&mut state.model, policy_name, act);
+                set_sros_policy_default_action(&mut state.neutral, policy_name, act);
             }
             if opens_block {
                 state.stack.push(SrosBlock::PolicyStatementDefaultAction {
@@ -2783,9 +2806,9 @@ fn handle_sros_policy_default_action_line(
         && toks.len() >= 2
         && let Some(act) = parse_sros_policy_action_tok(toks[1])
     {
-        set_sros_policy_default_action(&mut state.model, policy_name, act);
+        set_sros_policy_default_action(&mut state.neutral, policy_name, act);
     } else if let Some(act) = parse_sros_policy_action_tok(toks[0]) {
-        set_sros_policy_default_action(&mut state.model, policy_name, act);
+        set_sros_policy_default_action(&mut state.neutral, policy_name, act);
     }
     if opens_block {
         state.stack.push(SrosBlock::Generic);
@@ -2812,7 +2835,7 @@ fn handle_sros_policy_entry_line(
             }
         }
         "action" => {
-            apply_sros_entry_action(&mut state.model, policy_name, stmt_idx, &toks[1..]);
+            apply_sros_entry_action(&mut state.neutral, policy_name, stmt_idx, &toks[1..]);
             if opens_block {
                 state.stack.push(SrosBlock::PolicyStatementEntry {
                     policy_name: policy_name.to_string(),
@@ -2821,14 +2844,18 @@ fn handle_sros_policy_entry_line(
             }
         }
         "action-type" if toks.len() >= 2 => {
-            apply_sros_entry_action(&mut state.model, policy_name, stmt_idx, &toks[1..]);
+            apply_sros_entry_action(&mut state.neutral, policy_name, stmt_idx, &toks[1..]);
             if opens_block {
                 state.stack.push(SrosBlock::Generic);
             }
         }
         "local-preference" if toks.len() >= 2 => {
             if let Ok(lp) = toks[1].parse::<u32>()
-                && let Some(pol) = state.model.route_policies.get_mut(policy_name)
+                && let Some(pol) = state
+                    .neutral
+                    .policy_mut()
+                    .route_policies
+                    .get_mut(policy_name)
                 && let Some(stmt) = pol.statements.get_mut(stmt_idx)
             {
                 stmt.set_local_preference = Some(lp);
@@ -2836,7 +2863,11 @@ fn handle_sros_policy_entry_line(
         }
         "metric" if toks.len() >= 3 && toks[1] == "set" => {
             if let Ok(med) = toks[2].parse::<u32>()
-                && let Some(pol) = state.model.route_policies.get_mut(policy_name)
+                && let Some(pol) = state
+                    .neutral
+                    .policy_mut()
+                    .route_policies
+                    .get_mut(policy_name)
                 && let Some(stmt) = pol.statements.get_mut(stmt_idx)
             {
                 stmt.set_metric = Some(med);
@@ -2865,7 +2896,7 @@ fn apply_sros_entry_action(
         parse_sros_policy_action_tok(act_tok)
     };
     if let Some(act) = resolved
-        && let Some(pol) = model.route_policies.get_mut(policy_name)
+        && let Some(pol) = model.policy_mut().route_policies.get_mut(policy_name)
         && let Some(stmt) = pol.statements.get_mut(stmt_idx)
     {
         stmt.action = act;
@@ -2890,13 +2921,17 @@ fn handle_sros_policy_from_prefix_list(
         .filter(|s| !s.is_empty())
         .collect();
     for pl_name in &names {
-        state.model.structure_references.push(StructureRef {
+        state.neutral.structure_references_mut().push(StructureRef {
             target: StructureId::new(StructureKind::PrefixList, pl_name),
             context: format!("policy-statement {policy_name} from prefix-list"),
             line_text: None,
         });
     }
-    if let Some(pol) = state.model.route_policies.get_mut(policy_name)
+    if let Some(pol) = state
+        .neutral
+        .policy_mut()
+        .route_policies
+        .get_mut(policy_name)
         && let Some(stmt) = pol.statements.get_mut(stmt_idx)
     {
         for pl_name in names {
@@ -2920,7 +2955,11 @@ fn handle_sros_policy_from_line(
         }
         "protocol" if toks.len() >= 2 => {
             let start = if toks[1] == "name" { 2 } else { 1 };
-            if let Some(pol) = state.model.route_policies.get_mut(policy_name)
+            if let Some(pol) = state
+                .neutral
+                .policy_mut()
+                .route_policies
+                .get_mut(policy_name)
                 && let Some(stmt) = pol.statements.get_mut(stmt_idx)
             {
                 for &ptok in &toks[start..] {
@@ -2937,7 +2976,11 @@ fn handle_sros_policy_from_line(
             }
         }
         "name" if toks.len() >= 2 => {
-            if let Some(pol) = state.model.route_policies.get_mut(policy_name)
+            if let Some(pol) = state
+                .neutral
+                .policy_mut()
+                .route_policies
+                .get_mut(policy_name)
                 && let Some(stmt) = pol.statements.get_mut(stmt_idx)
             {
                 for &ptok in &toks[1..] {
@@ -2992,14 +3035,14 @@ fn handle_sros_flat_ospf_tail(state: &mut SrosParseState, vrf: &str, toks: &[&st
     match rest[0] {
         "router-id" if rest.len() >= 2 => {
             if let Ok(rid) = rest[1].parse::<Ipv4Addr>()
-                && let Some(proc) = state.model.ospf_processes.get_mut(ospf_idx)
+                && let Some(proc) = state.neutral.routing.ospf_processes.get_mut(ospf_idx)
             {
                 proc.router_id = Some(rid);
             }
         }
         "area" if rest.len() >= 2 => {
             if let Some(area_id) = parse_ospf_area(&unquote(rest[1])) {
-                if let Some(proc) = state.model.ospf_processes.get_mut(ospf_idx) {
+                if let Some(proc) = state.neutral.routing.ospf_processes.get_mut(ospf_idx) {
                     proc.areas.entry(area_id).or_insert(OspfArea {
                         id: area_id,
                         stub: false,
@@ -3155,12 +3198,12 @@ mod tests {
         );
 
         let model = parse_nokia_sros_config(cfg);
-        assert_eq!(model.hostname.as_deref(), Some("sros-pe1"));
+        assert_eq!(model.system.hostname.as_deref(), Some("sros-pe1"));
         assert!(model.interfaces.contains_key("to-core"));
-        assert_eq!(model.static_routes.len(), 1);
-        assert_eq!(model.bgp_processes[0].local_as, 65_100);
-        assert_eq!(model.bgp_processes[0].neighbors.len(), 1);
-        assert!(model.ipv4_acls.contains_key("10"));
+        assert_eq!(model.routing.static_routes.len(), 1);
+        assert_eq!(model.routing.bgp_processes[0].local_as, 65_100);
+        assert_eq!(model.routing.bgp_processes[0].neighbors.len(), 1);
+        assert!(model.ipv4_acls().is_some_and(|m| m.contains_key("10")));
     }
 
     #[test]
@@ -3176,12 +3219,12 @@ mod tests {
             "ip route 203.0.113.0 255.255.255.0 192.0.2.2\n",
         );
         let m = parse_fastpath_config(fp);
-        assert_eq!(m.hostname.as_deref(), Some("fp-sw1"));
-        assert_eq!(m.vlans.len(), 2);
+        assert_eq!(m.system.hostname.as_deref(), Some("fp-sw1"));
+        assert_eq!(m.vlans().map_or(0, BTreeMap::len), 2);
         assert!(m.interfaces.contains_key("0/1"));
-        assert_eq!(m.static_routes.len(), 1);
+        assert_eq!(m.routing.static_routes.len(), 1);
 
         let mrv = parse_mrv_config(fp);
-        assert_eq!(mrv.hostname.as_deref(), Some("fp-sw1"));
+        assert_eq!(mrv.system.hostname.as_deref(), Some("fp-sw1"));
     }
 }

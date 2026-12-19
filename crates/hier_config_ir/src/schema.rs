@@ -1,36 +1,34 @@
-//! Vendor-neutral device configuration schema (`NeutralConfig` and `NeutralDeviceConfig`).
+//! Vendor-neutral device configuration schema (`NeutralConfig`).
 
-use crate::bfd::{BfdProfile, InterfaceBfdConfig};
 use crate::catalog::CatalogMap;
-use crate::eigrp_rip::{EigrpInterfaceConfig, EigrpProcess, RipProcess};
-use crate::evpn::{
-    EvpnType2Route, FirstHopRedundancyGroup, MlagDomain, TunnelConfig, VlanRewrite, VxlanVniConfig,
+pub use crate::device::{DeviceConfig, NeutralDeviceConfig};
+use crate::evpn::{MlagDomain, VxlanVniConfig};
+use crate::firewall::{FilterInterfaceMatch, SecurityZone, ZonePolicyRule};
+pub use crate::interface::{
+    EvpnEsiConfig, InterfaceConfig, NeutralInterface, StaticArpEntry, SwitchportMode, UrpfMode,
 };
-use crate::firewall::{
-    ApplicationGroup, CbacInspectGroup, FilterInterfaceMatch, FirewallSessionConfig, SecurityZone,
-    WebfilterProfile, ZonePolicyRule,
-};
-use crate::ipv6_routing::{Ospfv3InterfaceConfig, Ospfv3Process};
-use crate::isis::{IsisInterfaceConfig, IsisProcess};
-use crate::linux_tc::{LinuxMangleRule, LinuxPolicyRule, LinuxTrafficControl};
 use crate::load_balancer::{LoadBalancerPool, VirtualServer};
-use crate::mpls::{MplsConfig, MplsInterfaceConfig};
-use crate::nac::{NacUserRole, SwitchportNacPolicy};
-use crate::nfv_sdwan::{SdWanOverlayConfig, TransparentBridgeChain};
-use crate::policy_fwd::{NatPool, NatRule, NetworkObjectGroup, PbrPolicy, ServiceObjectGroup};
+use crate::management::ManagementConfig;
+use crate::mpls::MplsConfig;
+use crate::overlays::OverlayTeConfig;
+use crate::policy_fwd::{NatPool, NatRule, PbrPolicy};
 use crate::primitives::{
     IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags, TtlMatch,
 };
 use crate::qos::{QosClassMap, QosMatchCriterion};
-use crate::residual::ResidualConfig;
 use crate::routing::{
-    AsPathAccessList, BgpOrigin, BgpProcess, CommunityList, MetricOp, OspfProcess,
-    RouteExistenceCondition, RouteMetricMatch, RouteSourceProtocol, TrackKind, TrackObject,
+    AsPathAccessList, BgpOrigin, CommunityList, MetricOp, PolicyCatalog, RouteExistenceCondition,
+    RouteMetricMatch, RouteSourceProtocol, RoutingConfig, TrackKind,
 };
 use crate::secret::{SecretValue, serialize_with_secrets};
-use crate::stp::{DeviceRole, StpConfig, StpInterfaceConfig};
-use crate::vlan_set::VlanSet;
-use crate::vrf_leak::{OspfAdvancedConfig, RibGroup, VrfLeakConfig};
+use crate::security::SecurityConfig;
+use crate::services::ServiceConfig;
+use crate::srv6::Srv6Config;
+use crate::stp::StpConfig;
+use crate::switching::SwitchingConfig;
+use crate::system::SystemIdentity;
+use crate::vendor_ext::VendorExtension;
+use crate::vrf_leak::VrfLeakConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -67,6 +65,25 @@ pub struct NeutralVrf {
     /// Optional per-VRF maximum ECMP paths cap on IGP routes (e.g. `Some(1)` on SR-OS unless `ecmp <N>`, LV#200).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_ecmp_paths: Option<u32>,
+    /// Optional per-VRF route-leaking policy absorbed directly onto this VRF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leak_policy: Option<Box<VrfLeakConfig>>,
+}
+
+/// Canonical alias for [`NeutralVrf`].
+pub type VrfConfig = NeutralVrf;
+
+impl NeutralVrf {
+    /// Returns a mutable reference to this VRF's [`VrfLeakConfig`], allocating on demand.
+    pub fn leak_policy_mut(&mut self) -> &mut VrfLeakConfig {
+        let name = self.name.clone();
+        self.leak_policy.get_or_insert_with(|| {
+            Box::new(VrfLeakConfig {
+                vrf: name,
+                ..VrfLeakConfig::default()
+            })
+        })
+    }
 }
 
 /// Optional vendor-neutral VLAN extensions stored behind `Option<Box<...>>` on [`NeutralVlan`].
@@ -120,21 +137,6 @@ impl NeutralVlan {
     }
 }
 
-/// Unicast Reverse Path Forwarding (uRPF) anti-spoofing mode (#8078).
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum UrpfMode {
-    /// uRPF disabled (default).
-    #[default]
-    Disabled,
-    /// Strict uRPF: `src_ip` must have an active FIB route egressing via the ingress interface.
-    Strict,
-    /// Loose uRPF: `src_ip` must have an active non-drop FIB route in the ingress VRF.
-    Loose,
-}
-
 /// Junos SRX chassis cluster fabric redundancy mode (`set chassis fabric redundancy-mode ...`, #10400).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -143,146 +145,6 @@ pub enum FabricRedundancyMode {
     Redundant,
     /// Active/active increased-bandwidth fabric mode (`increased-bandwidth`).
     IncreasedBandwidth,
-}
-
-/// Switchport encapsulation mode for Layer 2 / Layer 3 interfaces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SwitchportMode {
-    /// Access port carrying a single untagged VLAN.
-    Access,
-    /// 802.1Q trunk carrying one or more tagged VLANs (and optional native VLAN).
-    Trunk,
-    /// Routed Layer 3 interface (`no switchport`).
-    Routed,
-}
-
-/// Vendor-neutral network interface definition.
-#[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NeutralInterface {
-    /// Canonical interface name (e.g. `GigabitEthernet0/1`, `Ethernet1`, `ge-0/0/0.0`).
-    pub name: String,
-    /// Optional interface description.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// Administrative status (`true` = up, `false` = shutdown).
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// VRF membership (`None` denotes the default/global VRF).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vrf: Option<String>,
-    /// Optional Layer 3/interface MTU in bytes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mtu: Option<u32>,
-    /// Configured IPv4 interface addresses with prefix lengths.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ipv4_addresses: Vec<Ipv4Prefix>,
-    /// Configured IPv6 interface addresses with prefix lengths.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ipv6_addresses: Vec<Ipv6Prefix>,
-    /// Layer 2 / Layer 3 switchport mode.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub switchport_mode: Option<SwitchportMode>,
-    /// Access VLAN when `switchport_mode == Some(SwitchportMode::Access)`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access_vlan: Option<u16>,
-    /// Native (untagged) VLAN on a trunk interface.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_vlan: Option<u16>,
-    /// Allowed VLAN IDs on a trunk interface.
-    #[serde(default, skip_serializing_if = "VlanSet::is_empty")]
-    pub allowed_vlans: VlanSet,
-    /// Parent LAG/bundle interface name (e.g. `Port-Channel1`, `ae0`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bundle_id: Option<String>,
-    /// Inbound IPv4 ACL name applied on this interface.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ingress_ipv4_acl: Option<String>,
-    /// Outbound IPv4 ACL name applied on this interface.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub egress_ipv4_acl: Option<String>,
-    /// Inbound IPv6 ACL name applied on this interface.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ingress_ipv6_acl: Option<String>,
-    /// Outbound IPv6 ACL name applied on this interface.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub egress_ipv6_acl: Option<String>,
-    /// Optional IS-IS per-interface configuration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub isis: Option<IsisInterfaceConfig>,
-    /// Optional EIGRP / link-metric per-interface configuration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub eigrp: Option<EigrpInterfaceConfig>,
-    /// Optional 802.1Q VLAN tag rewrite action on this interface.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vlan_rewrite: Option<VlanRewrite>,
-    /// First-Hop Redundancy Protocol (VRRP/HSRP) groups configured on this interface.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fhrp_groups: Vec<FirstHopRedundancyGroup>,
-    /// Optional GRE/IPsec tunnel configuration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tunnel: Option<TunnelConfig>,
-    /// Optional Policy-Based Routing (PBR) policy name applied on ingress.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pbr_policy: Option<String>,
-    /// Optional per-interface Spanning Tree Protocol configuration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stp: Option<StpInterfaceConfig>,
-    /// Optional per-interface `OSPFv3` configuration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ospfv3: Option<Ospfv3InterfaceConfig>,
-    /// Optional per-switchport Network Access Control (802.1X / MAB) policy.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nac_policy: Option<SwitchportNacPolicy>,
-    /// Whether intra-subnet local proxy ARP (`ip local-proxy-arp`) is enabled on this interface.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub local_proxy_arp: bool,
-    /// Optional EVPN Ethernet Segment Identifier (ESI) configuration on LAG/AE interfaces.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evpn_esi: Option<EvpnEsiConfig>,
-    /// Static ARP entries configured on this interface (e.g. Junos IRB `arp <ip> l2-interface <if> mac <mac>`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub static_arp_entries: Vec<StaticArpEntry>,
-    /// Optional intra-device logical peer interface (e.g. Junos `lt-*` `peer-unit`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peer_interface: Option<String>,
-    /// Whether explicit IPv4 forwarding (`ip forward`) is enabled on an unnumbered/IPv6-only interface.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ipv4_forwarding_enabled: bool,
-    /// Optional per-interface Unicast Reverse Path Forwarding (uRPF) mode (#8078).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub urpf_mode: Option<UrpfMode>,
-    /// Whether uRPF accepts a `0.0.0.0/0` or `::/0` default route (`allow-default`, #8078).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub urpf_allow_default: bool,
-    /// Optional Junos `family inet|inet6 filter group <grp>` membership (#6186).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filter_group: Option<String>,
-    /// Optional Cisco IOS inbound CBAC inspection group (`ip inspect <name> in`, #1296).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cbac_in: Option<String>,
-    /// Optional Cisco IOS outbound CBAC inspection group (`ip inspect <name> out`, #1296).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cbac_out: Option<String>,
-    /// Optional explicit interface bandwidth in kilobits per second (`kbps`, #10400, LV#43).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bandwidth_kbps: Option<u64>,
-    /// Optional per-interface SNMP link-status trap setting (`Some(false)` = `no snmp trap link-status` / `no-traps`, #5686).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snmp_trap_link_status: Option<bool>,
-    /// Optional per-interface BFD liveness detection settings (#9736).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bfd: Option<InterfaceBfdConfig>,
-    /// Optional donor interface name for IPv4 unnumbered interfaces (`ip unnumbered` / `ip address unnumbered`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unnumbered_donor: Option<String>,
-    /// Optional per-interface MPLS, `LDP`, `RSVP-TE`, `TE`, `PM`, `SRLG`, and `Adj-SID` config (`8 B` when absent, `#10136`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mpls: Option<Box<MplsInterfaceConfig>>,
-    /// Optional per-interface L2/L3 services (DHCP helpers, voice VLAN, `PoE`, speed, PIM/IGMP, sFlow, redirects, `QoS`, flow monitors; `8 B` when absent).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub services: Option<Box<InterfaceServicesConfig>>,
 }
 
 /// DHCP relay / IP helper-address entry on an interface.
@@ -298,7 +160,7 @@ pub struct DhcpHelperAddress {
     pub vrf: Option<String>,
 }
 
-/// Boxed per-interface L2/L3 service attributes (`8 B` when absent on [`NeutralInterface`]).
+/// Boxed per-interface L2/L3 service attributes (`8 B` when absent on [`crate::InterfaceProtocols`]).
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterfaceServicesConfig {
@@ -390,92 +252,6 @@ pub struct InterfaceServicesConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_kv: BTreeMap<String, String>,
 }
-
-/// EVPN Ethernet Segment Identifier (ESI) configuration on an aggregated interface.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EvpnEsiConfig {
-    /// 10-byte Ethernet Segment Identifier (e.g. `"00:11:22:33:44:55:66:77:88:99"` or `"auto-derive"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub esi: Option<String>,
-    /// Explicit multi-homing redundancy mode (`Some(true)` = `all-active`, `Some(false)` = `single-active`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub all_active: Option<bool>,
-}
-
-/// Static ARP binding configured on an interface (optionally pinned to an L2 interface).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StaticArpEntry {
-    /// Resolved IP address.
-    pub ip: IpAddr,
-    /// Optional hardware MAC address (e.g. `"00:11:22:33:44:55"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mac: Option<String>,
-    /// Optional L2 egress interface binding (e.g. Junos IRB `l2-interface xe-0/0/1.0`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub l2_interface: Option<String>,
-}
-
-impl NeutralInterface {
-    /// Creates an administratively enabled interface with the given canonical name.
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            description: None,
-            enabled: true,
-            vrf: None,
-            mtu: None,
-            ipv4_addresses: Vec::new(),
-            ipv6_addresses: Vec::new(),
-            switchport_mode: None,
-            access_vlan: None,
-            native_vlan: None,
-            allowed_vlans: VlanSet::new(),
-            bundle_id: None,
-            ingress_ipv4_acl: None,
-            egress_ipv4_acl: None,
-            ingress_ipv6_acl: None,
-            egress_ipv6_acl: None,
-            isis: None,
-            eigrp: None,
-            vlan_rewrite: None,
-            fhrp_groups: Vec::new(),
-            tunnel: None,
-            pbr_policy: None,
-            stp: None,
-            ospfv3: None,
-            nac_policy: None,
-            local_proxy_arp: false,
-            evpn_esi: None,
-            static_arp_entries: Vec::new(),
-            peer_interface: None,
-            ipv4_forwarding_enabled: false,
-            urpf_mode: None,
-            urpf_allow_default: false,
-            filter_group: None,
-            cbac_in: None,
-            cbac_out: None,
-            bandwidth_kbps: None,
-            snmp_trap_link_status: None,
-            bfd: None,
-            unnumbered_donor: None,
-            mpls: None,
-            services: None,
-        }
-    }
-
-    /// Returns a mutable reference to this interface's [`MplsInterfaceConfig`], allocating it on demand.
-    pub fn mpls_mut(&mut self) -> &mut MplsInterfaceConfig {
-        self.mpls
-            .get_or_insert_with(|| Box::new(MplsInterfaceConfig::default()))
-    }
-
-    /// Returns a mutable reference to this interface's [`InterfaceServicesConfig`], allocating it on demand.
-    pub fn services_mut(&mut self) -> &mut InterfaceServicesConfig {
-        self.services
-            .get_or_insert_with(|| Box::new(InterfaceServicesConfig::default()))
-    }
-}
-
 /// Action taken by an ACL or prefix-list entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -861,9 +637,85 @@ pub struct RoutePolicyStatement {
     /// Optional relative or absolute `local-preference` operation (`add` / `subtract` / `set`, #8172).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_local_preference_op: Option<MetricOp>,
+    /// Explicit post-match control flow and original-vs-intermediate match semantics.
+    #[serde(default, skip_serializing_if = "TermFlow::is_default")]
+    pub on_match: TermFlow,
+}
+
+/// Explicit per-statement post-match control flow for a [`RoutePolicyStatement`].
+///
+/// Makes [`RoutePolicy`] 100% self-contained and vendor-neutral so policies from
+/// Cisco IOS/NX-OS/Arista EOS (`continue`, `match_original: true`) and Juniper Junos /
+/// Cisco IOS-XR (`next term` / `pass`, `match_original: false`) compose cleanly on the
+/// same [`NeutralConfig`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TermFlow {
+    /// Terminate policy evaluation with this statement's [`RoutePolicyAction`].
+    #[default]
+    Terminate,
+    /// Continue evaluating subsequent terms in the same policy.
+    NextTerm {
+        /// Optional jump target sequence number (`None` = immediately following statement).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_seq: Option<u32>,
+        /// When `true` (Cisco IOS/NX-OS/Arista EOS `continue`), subsequent statements match
+        /// against the **original** incoming route attributes while mutations accumulate.
+        /// When `false` (Junos `next term` / IOS-XR `pass`), subsequent statements match
+        /// against the **intermediate** mutated route.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        match_original: bool,
+    },
+    /// Exit the current policy and fall through to the next policy in the chain
+    /// (Junos `next policy`).
+    NextPolicy {
+        /// When `true`, subsequent policies match against the original incoming route.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        match_original: bool,
+    },
+}
+
+impl TermFlow {
+    /// Returns `true` when `self` is [`Self::Terminate`] (used by serde skip).
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Terminate)
+    }
 }
 
 impl RoutePolicyStatement {
+    /// Resolves the effective [`TermFlow`] for this statement, honoring explicit
+    /// `on_match` first and falling back to legacy `continue_seq` / `fallthrough` flags.
+    #[must_use]
+    pub const fn effective_on_match(&self) -> TermFlow {
+        if !matches!(self.on_match, TermFlow::Terminate) {
+            return self.on_match;
+        }
+        if self.fallthrough {
+            if matches!(self.continue_seq, Some(u32::MAX)) {
+                return TermFlow::NextPolicy {
+                    match_original: false,
+                };
+            }
+            return TermFlow::NextTerm {
+                target_seq: None,
+                match_original: false,
+            };
+        }
+        if let Some(seq) = self.continue_seq {
+            if seq == u32::MAX {
+                return TermFlow::NextPolicy {
+                    match_original: false,
+                };
+            }
+            return TermFlow::NextTerm {
+                target_seq: if seq == 0 { None } else { Some(seq) },
+                match_original: false,
+            };
+        }
+        TermFlow::Terminate
+    }
+
     /// Creates an empty [`RoutePolicyStatement`] with the given [`RoutePolicyAction`].
     #[must_use]
     pub const fn new(action: RoutePolicyAction) -> Self {
@@ -913,6 +765,7 @@ impl RoutePolicyStatement {
             match_metric: None,
             match_source_protocols: Vec::new(),
             set_local_preference_op: None,
+            on_match: TermFlow::Terminate,
         }
     }
 }
@@ -1110,214 +963,65 @@ pub struct StructureRef {
     pub line_text: Option<String>,
 }
 
-/// Vendor-neutral model of a single network device's configuration.
+fn is_routing_empty(r: &RoutingConfig) -> bool {
+    r.is_empty()
+}
+
+fn is_policy_empty(p: &PolicyCatalog) -> bool {
+    p.is_empty()
+}
+
+/// Pure Ring 1 vendor-neutral declarative configuration intent (`<= 256 B` stack footprint).
+///
+/// Organizes device intent into 10 cohesive domains with cold-boxed optional sub-domains
+/// and `Arc`-interned `PolicyCatalog` / `ManagementConfig` for fleet-wide deduplication.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NeutralConfig {
-    /// Device hostname, if configured.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hostname: Option<String>,
-    /// Optional functional device role in the network topology.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_role: Option<DeviceRole>,
-    /// Optional explicit IP forwarding toggle (`false` for pure L2 switches / end-hosts).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ip_forwarding: Option<bool>,
-    /// Optional device-level Spanning Tree Protocol configuration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stp: Option<StpConfig>,
-    /// Defined VRF instances keyed by canonical VRF name.
+    /// Core device identity (`hostname`, `device_role`, `ip_forwarding`).
+    #[serde(default, skip_serializing_if = "SystemIdentity::is_empty")]
+    pub system: SystemIdentity,
+    /// Defined VRF instances keyed by canonical VRF name (with per-VRF `leak_policy`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vrfs: BTreeMap<String, NeutralVrf>,
-    /// Defined VLANs keyed by VLAN ID.
+    /// Configured interfaces keyed by canonical interface name (`<= 128 B`/interface).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub vlans: BTreeMap<u16, NeutralVlan>,
-    /// Configured interfaces keyed by canonical interface name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub interfaces: BTreeMap<String, NeutralInterface>,
-    /// Configured IPv4 ACLs keyed by name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub ipv4_acls: BTreeMap<String, IpAccessList>,
-    /// Configured IPv6 ACLs keyed by name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub ipv6_acls: BTreeMap<String, Ipv6AccessList>,
-    /// Configured IPv4 network object-groups keyed by name (content-addressable via [`Arc`]).
-    #[serde(default, skip_serializing_if = "CatalogMap::is_empty")]
-    pub network_object_groups: CatalogMap<NetworkObjectGroup>,
-    /// Configured service object-groups keyed by name (content-addressable via [`Arc`]).
-    #[serde(default, skip_serializing_if = "CatalogMap::is_empty")]
-    pub service_object_groups: CatalogMap<ServiceObjectGroup>,
-    /// Configured NAT address pools keyed by name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub nat_pools: BTreeMap<String, NatPool>,
-    /// Configured ordered NAT translation rules.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub nat_rules: Vec<NatRule>,
-    /// Configured Policy-Based Routing (PBR) policies keyed by name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub pbr_policies: BTreeMap<String, PbrPolicy>,
-    /// Configured prefix lists keyed by name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub prefix_lists: BTreeMap<String, PrefixList>,
-    /// Configured BGP community lists keyed by name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub community_lists: BTreeMap<String, CommunityList>,
-    /// Configured BGP AS-path access lists keyed by name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub as_path_lists: BTreeMap<String, AsPathAccessList>,
-    /// Configured route policies keyed by name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub route_policies: BTreeMap<String, RoutePolicy>,
-    /// Named route-existence conditions keyed by condition name (`policy-options condition`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub route_conditions: BTreeMap<String, RouteExistenceCondition>,
-    /// Configured OSPF routing processes across VRFs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ospf_processes: Vec<OspfProcess>,
-    /// Configured `OSPFv3` (IPv6) routing processes across VRFs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ospfv3_processes: Vec<Ospfv3Process>,
-    /// Advanced OSPF process settings keyed by `ospf_advanced_key(vrf, process_id)`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub ospf_advanced: BTreeMap<String, OspfAdvancedConfig>,
-    /// Per-VRF route leaking policies keyed by canonical VRF name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub vrf_leak_configs: BTreeMap<String, VrfLeakConfig>,
-    /// Junos `routing-options rib-groups` definitions keyed by rib-group name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub rib_groups: BTreeMap<String, RibGroup>,
-    /// Configured IS-IS routing processes across VRFs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub isis_processes: Vec<IsisProcess>,
-    /// Configured EIGRP routing processes across VRFs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub eigrp_processes: Vec<EigrpProcess>,
-    /// Configured RIP routing processes across VRFs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rip_processes: Vec<RipProcess>,
-    /// Configured BGP routing processes across VRFs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bgp_processes: Vec<BgpProcess>,
-    /// Configured static routes across VRFs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub static_routes: Vec<StaticRoute>,
-    /// Configured object trackers keyed by numeric track ID.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub track_objects: BTreeMap<u32, TrackObject>,
-    /// Named structures defined in this configuration (for `unusedStructures`).
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub defined_structures: BTreeSet<StructureId>,
-    /// Named structures intentionally left dormant (unapplied or disabled)
-    /// during [`crate::LoweringMode::ActiveOnly`] lowering.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub dormant_structures: BTreeSet<StructureId>,
-    /// Named structure references (for `undefinedReferences`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub structure_references: Vec<StructureRef>,
+    pub interfaces: BTreeMap<String, InterfaceConfig>,
+    /// Cohesive routing protocol domain (`static`, `bgp`, `ospf`, `ospfv3`, `isis`, `eigrp`, `rip`, `bfd`, `track`).
+    #[serde(default, skip_serializing_if = "is_routing_empty")]
+    pub routing: Box<RoutingConfig>,
+    /// Content-addressable, `Arc`-shared routing policy catalog (`prefix_lists`, `community_lists`, `as_path_lists`, `route_policies`, `route_conditions`).
+    #[serde(default, skip_serializing_if = "is_policy_empty")]
+    pub policy: Arc<PolicyCatalog>,
+    /// Optional Layer 2 switching domain (`vlans`, `stp`, `mlag`, `transparent_bridges`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switching: Option<Box<SwitchingConfig>>,
+    /// Optional security, packet filtering, NAT, and zone-firewall domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<Box<SecurityConfig>>,
+    /// Optional overlay, MPLS/SRv6 TE, SD-WAN, and PBR domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlays: Option<Box<OverlayTeConfig>>,
+    /// Optional network services domain (`lb_pools`, `virtual_servers`, `qos_class_maps`, `nac`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<Box<ServiceConfig>>,
+    /// Optional Ring 1b vendor-neutral Management-Plane config (`Arc`-deduplicated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management: Option<Arc<ManagementConfig>>,
+    /// Open extension namespace (`"avd"`, `"netbox"`, `"anta"`, etc.) — `8 B` when unused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<Box<BTreeMap<String, serde_json::Value>>>,
     /// Modeled credentials/secrets keyed by logical identifier, redacted by default.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub secrets: BTreeMap<String, SecretValue>,
-    /// VXLAN L2/L3 VNI mappings keyed by VNI ID.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub vxlan_vnis: BTreeMap<u32, VxlanVniConfig>,
-    /// Optional MLAG / Cisco NX-OS vPC domain configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mlag: Option<MlagDomain>,
-    /// Locally originated EVPN Type-2 (MAC/IP) advertisements.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub local_evpn_type2_routes: Vec<EvpnType2Route>,
-    /// Transparent L2/SFC bump-in-the-wire NFV bridge chains configured on this device.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub transparent_bridges: Vec<TransparentBridgeChain>,
-    /// Optional SD-WAN overlay and application-aware path selection configuration.
+    pub secrets: Option<Box<BTreeMap<String, SecretValue>>>,
+    /// Named structures intentionally left dormant during [`crate::LoweringMode::ActiveOnly`] lowering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sdwan_overlay: Option<SdWanOverlayConfig>,
-    /// Configured load-balancer backend pools keyed by pool name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub lb_pools: BTreeMap<String, LoadBalancerPool>,
-    /// Configured load-balancer virtual servers (VIPs) keyed by virtual-server name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub virtual_servers: BTreeMap<String, VirtualServer>,
-    /// Named security zones keyed by canonical zone name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub security_zones: BTreeMap<String, SecurityZone>,
-    /// Named firewall application/service groups keyed by group name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub application_groups: BTreeMap<String, ApplicationGroup>,
-    /// Ordered zone-to-zone firewall policy rules (per-rule content-addressable via [`Arc`]).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub zone_policies: Vec<Arc<ZonePolicyRule>>,
-    /// Named L7 webfilter / URL-filter profiles keyed by profile name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub webfilter_profiles: BTreeMap<String, WebfilterProfile>,
-    /// Device-level stateful firewall session tracking configuration.
-    #[serde(default, skip_serializing_if = "FirewallSessionConfig::is_default")]
-    pub firewall_sessions: FirewallSessionConfig,
-    /// Linux policy-based routing rules (`ip rule`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub linux_policy_rules: Vec<LinuxPolicyRule>,
-    /// Linux netfilter mangle rules (`iptables *mangle` / `nftables` mark/DSCP).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub linux_mangle_rules: Vec<LinuxMangleRule>,
-    /// Linux Traffic Control (`tc`) qdiscs, classes, and filters.
-    #[serde(default, skip_serializing_if = "LinuxTrafficControl::is_empty")]
-    pub linux_tc: LinuxTrafficControl,
-    /// Whether global 802.1X / NAC authentication is enabled on the device.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub nac_global_enabled: bool,
-    /// Named AAA authorization user roles keyed by role name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub nac_user_roles: BTreeMap<String, NacUserRole>,
-    /// Modeled AAA login authentication method lists.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aaa_login_lists: Vec<AaaLoginMethodList>,
-    /// Modeled SNMP v1/v2c community entries.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub snmp_communities: Vec<SnmpCommunity>,
-    /// Optional VTP (VLAN Trunking Protocol) mode (e.g. Cisco `vtp mode transparent`).
+    pub dormant_structures: Option<Box<BTreeSet<StructureId>>>,
+    /// Temporary Milestone A field (removed in Milestone B Phase 3 when replaced by derived `StructureGraph`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vtp_mode: Option<VtpMode>,
-    /// Ordered DNS name-server addresses/hostnames in configured priority order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dns_servers: Vec<String>,
-    /// Ordered NTP server addresses/hostnames in configured priority order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ntp_servers: Vec<String>,
-    /// Ordered AAA (TACACS+/RADIUS/LDAP) server entries in configured priority order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aaa_servers: Vec<AaaServer>,
-    /// Cisco IOS/IOS-XE CBAC inspection groups (`ip inspect name <NAME> <proto>`, #1296).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub cbac_groups: BTreeMap<String, CbacInspectGroup>,
-    /// `QoS` traffic classification maps (`class-map`, #1835).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub qos_class_maps: BTreeMap<String, QosClassMap>,
-    /// Optional Junos SRX chassis cluster fabric redundancy mode (#10400).
+    pub defined_structures: Option<Box<BTreeSet<StructureId>>>,
+    /// Temporary Milestone A field (removed in Milestone B Phase 3 when replaced by derived `StructureGraph`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fabric_redundancy_mode: Option<FabricRedundancyMode>,
-    /// Named vendor-independent BFD profiles (`bfd-template` / `bfd profile`) keyed by profile name (#9736).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub bfd_profiles: BTreeMap<String, BfdProfile>,
-    /// Arista EOS Virtual ARP (VARP) global virtual-router MAC address (`ip virtual-router mac-address`, #7863).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub varp_virtual_router_mac: Option<String>,
-    /// Per-vendor read-modify-write route-policy semantics populated by platform codecs (#8853).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_vendor_semantics: Option<PolicyVendorSemantics>,
-    /// Optional device-level MPLS, `SR-MPLS`, `LDP`, `RSVP-TE`, and `SR-TE` config (`8 B` when absent, `#10136`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mpls: Option<Box<MplsConfig>>,
-    /// Optional device-level `SRv6` (RFC 8986 / RFC 9800 `uSID`) config (`8 B` when absent).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub srv6: Option<Box<crate::srv6::Srv6Config>>,
-    /// Ring 1b vendor-neutral Management-Plane config (`Arc`-deduplicated, `8 B` when absent).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub management: Option<Arc<crate::management::ManagementConfig>>,
-    /// Ring 2 typed vendor hardware/OS extension config (`8 B` when absent).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vendor_ext: Option<Box<crate::vendor_ext::VendorExtension>>,
-    /// Optional device-level IP, BGP (`MBGP` / `NG-MVPN` / `EVPN SMET`), and MPLS (`mLDP` / `P2MP-TE` / `Tree-SID` / `BIER`) multicast config (`8 B` when absent).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub multicast: Option<Box<crate::multicast::MulticastConfig>>,
+    pub structure_references: Option<Box<Vec<StructureRef>>>,
 }
 
 /// Per-vendor read-modify-write semantics for multi-term BGP route policies
@@ -1473,303 +1177,375 @@ impl NeutralConfig {
         Self::default()
     }
 
-    /// Returns a mutable reference to this device's [`MplsConfig`], allocating it on demand.
+    /// Returns the configured hostname, if set.
+    #[must_use]
+    pub fn hostname(&self) -> Option<&str> {
+        self.system.hostname.as_deref()
+    }
+
+    /// Sets the device hostname.
+    pub fn set_hostname(&mut self, hostname: impl Into<String>) {
+        self.system.hostname = Some(hostname.into());
+    }
+
+    /// Returns a mutable reference to this device's [`PolicyCatalog`], copy-on-write cloning the `Arc` on demand.
+    pub fn policy_mut(&mut self) -> &mut PolicyCatalog {
+        Arc::make_mut(&mut self.policy)
+    }
+
+    /// Returns a mutable reference to this device's [`SwitchingConfig`], allocating on demand.
+    pub fn switching_mut(&mut self) -> &mut SwitchingConfig {
+        self.switching
+            .get_or_insert_with(|| Box::new(SwitchingConfig::default()))
+    }
+
+    /// Returns a mutable reference to this device's [`SecurityConfig`], allocating on demand.
+    pub fn security_mut(&mut self) -> &mut SecurityConfig {
+        self.security
+            .get_or_insert_with(|| Box::new(SecurityConfig::default()))
+    }
+
+    /// Returns a mutable reference to this device's [`OverlayTeConfig`], allocating on demand.
+    pub fn overlays_mut(&mut self) -> &mut OverlayTeConfig {
+        self.overlays
+            .get_or_insert_with(|| Box::new(OverlayTeConfig::default()))
+    }
+
+    /// Returns a mutable reference to this device's [`ServiceConfig`], allocating on demand.
+    pub fn services_mut(&mut self) -> &mut ServiceConfig {
+        self.services
+            .get_or_insert_with(|| Box::new(ServiceConfig::default()))
+    }
+
+    /// Returns a mutable reference to this device's [`MplsConfig`], allocating on demand.
     pub fn mpls_mut(&mut self) -> &mut MplsConfig {
-        self.mpls
+        self.overlays_mut()
+            .mpls
             .get_or_insert_with(|| Box::new(MplsConfig::default()))
     }
 
-    /// Returns a mutable reference to this device's [`crate::srv6::Srv6Config`], allocating it on demand.
-    pub fn srv6_mut(&mut self) -> &mut crate::srv6::Srv6Config {
-        self.srv6
-            .get_or_insert_with(|| Box::new(crate::srv6::Srv6Config::default()))
+    /// Returns a mutable reference to this device's [`Srv6Config`], allocating on demand.
+    pub fn srv6_mut(&mut self) -> &mut Srv6Config {
+        self.overlays_mut()
+            .srv6
+            .get_or_insert_with(|| Box::new(Srv6Config::default()))
     }
 
-    /// Returns a mutable reference to this device's [`crate::multicast::MulticastConfig`], allocating it on demand.
+    /// Returns device-level multicast config (`routing.multicast`), if configured.
+    #[must_use]
+    pub fn multicast(&self) -> Option<&crate::multicast::MulticastConfig> {
+        self.routing.multicast.as_deref()
+    }
+
+    /// Returns a mutable reference to this device's [`crate::multicast::MulticastConfig`], allocating on demand.
     pub fn multicast_mut(&mut self) -> &mut crate::multicast::MulticastConfig {
-        self.multicast
+        self.routing
+            .multicast
             .get_or_insert_with(|| Box::new(crate::multicast::MulticastConfig::default()))
     }
 
-    /// Returns a mutable reference to this device's Ring 1b [`crate::management::ManagementConfig`],
+    /// Returns a mutable reference to this device's Ring 1b [`ManagementConfig`],
     /// allocating or copy-on-write cloning the `Arc` on demand.
-    pub fn management_mut(&mut self) -> &mut crate::management::ManagementConfig {
+    pub fn management_mut(&mut self) -> &mut ManagementConfig {
         let arc = self
             .management
-            .get_or_insert_with(|| Arc::new(crate::management::ManagementConfig::default()));
+            .get_or_insert_with(|| Arc::new(ManagementConfig::default()));
         Arc::make_mut(arc)
     }
 
-    /// Returns a mutable reference to this device's Ring 2 [`crate::vendor_ext::VendorExtension`],
-    /// initializing it for `platform` on demand.
-    pub fn vendor_ext_mut(
-        &mut self,
-        platform: hier_config_core::Platform,
-    ) -> &mut crate::vendor_ext::VendorExtension {
-        self.vendor_ext.get_or_insert_with(|| {
-            Box::new(crate::vendor_ext::VendorExtension::for_platform(platform))
-        })
+    /// Returns a mutable reference to the open `custom` extension map, allocating on demand.
+    pub fn custom_mut(&mut self) -> &mut BTreeMap<String, serde_json::Value> {
+        self.custom.get_or_insert_with(|| Box::new(BTreeMap::new()))
     }
 
-    /// Returns a merged [`crate::management::ManagementConfig`] view combining `self.management`
-    /// with any legacy top-level `ntp_servers`, `dns_servers`, `aaa_servers`, `aaa_login_lists`,
-    /// and `snmp_communities` entries.
+    /// Returns a mutable reference to the `secrets` map, allocating on demand.
+    pub fn secrets_mut(&mut self) -> &mut BTreeMap<String, SecretValue> {
+        self.secrets
+            .get_or_insert_with(|| Box::new(BTreeMap::new()))
+    }
+
+    /// Returns a mutable reference to `dormant_structures`, allocating on demand.
+    pub fn dormant_structures_mut(&mut self) -> &mut BTreeSet<StructureId> {
+        self.dormant_structures
+            .get_or_insert_with(|| Box::new(BTreeSet::new()))
+    }
+
+    /// Returns a mutable reference to `defined_structures` (Milestone A temporary helper).
+    pub fn defined_structures_mut(&mut self) -> &mut BTreeSet<StructureId> {
+        self.defined_structures
+            .get_or_insert_with(|| Box::new(BTreeSet::new()))
+    }
+
+    /// Returns a mutable reference to `structure_references` (Milestone A temporary helper).
+    pub fn structure_references_mut(&mut self) -> &mut Vec<StructureRef> {
+        self.structure_references
+            .get_or_insert_with(|| Box::new(Vec::new()))
+    }
+
+    // ---- Concise borrowing domain getters ----
+
+    /// Returns configured VLANs, if any.
     #[must_use]
-    pub fn effective_management(&self) -> crate::management::ManagementConfig {
-        let mut out = self.management.as_deref().cloned().unwrap_or_default();
-        for s in &self.ntp_servers {
-            if !out
-                .time_and_naming
-                .ntp_servers
-                .iter()
-                .any(|e| &e.address == s)
-            {
-                out.time_and_naming
-                    .ntp_servers
-                    .push(crate::management::NtpServerEntry {
-                        address: s.clone(),
-                        vrf: None,
-                        source_iface: None,
-                        prefer: false,
-                        key_id: None,
-                    });
-            }
-        }
-        for s in &self.dns_servers {
-            if !out
-                .time_and_naming
-                .dns_servers
-                .iter()
-                .any(|e| &e.address == s)
-            {
-                out.time_and_naming
-                    .dns_servers
-                    .push(crate::management::DnsServerEntry {
-                        address: s.clone(),
-                        vrf: None,
-                        source_iface: None,
-                    });
-            }
-        }
-        for list in &self.aaa_login_lists {
-            if !out.aaa.login_lists.contains(list) {
-                out.aaa.login_lists.push(list.clone());
-            }
-        }
-        for comm in &self.snmp_communities {
-            if !out.observability.snmp.communities.contains(comm) {
-                out.observability.snmp.communities.push(comm.clone());
-            }
-        }
-        out
+    pub fn vlans(&self) -> Option<&BTreeMap<u16, NeutralVlan>> {
+        self.switching.as_deref().map(|s| &s.vlans)
     }
 
-    /// Recursively shrinks heap-allocated `Vec` capacities across the entire
-    /// configuration model to fit their current lengths.
-    ///
-    /// Reduces steady-state memory footprint for large multi-device snapshots
-    /// after lowering completes.
+    /// Returns device-level STP config, if set.
+    #[must_use]
+    pub fn stp(&self) -> Option<&StpConfig> {
+        self.switching.as_deref().and_then(|s| s.stp.as_ref())
+    }
+
+    /// Returns device-level MLAG/vPC config, if set.
+    #[must_use]
+    pub fn mlag(&self) -> Option<&MlagDomain> {
+        self.switching.as_deref().and_then(|s| s.mlag.as_ref())
+    }
+
+    /// Returns configured IPv4 ACLs, if any.
+    #[must_use]
+    pub fn ipv4_acls(&self) -> Option<&BTreeMap<String, IpAccessList>> {
+        self.security.as_deref().map(|s| &s.ipv4_acls)
+    }
+
+    /// Returns configured IPv4 ACLs, or a shared static empty map when absent.
+    #[must_use]
+    pub fn ipv4_acls_or_empty(&self) -> &BTreeMap<String, IpAccessList> {
+        static EMPTY: BTreeMap<String, IpAccessList> = BTreeMap::new();
+        self.ipv4_acls().unwrap_or(&EMPTY)
+    }
+
+    /// Returns configured IPv6 ACLs, if any.
+    #[must_use]
+    pub fn ipv6_acls(&self) -> Option<&BTreeMap<String, Ipv6AccessList>> {
+        self.security.as_deref().map(|s| &s.ipv6_acls)
+    }
+
+    /// Returns configured IPv6 ACLs, or a shared static empty map when absent.
+    #[must_use]
+    pub fn ipv6_acls_or_empty(&self) -> &BTreeMap<String, Ipv6AccessList> {
+        static EMPTY: BTreeMap<String, Ipv6AccessList> = BTreeMap::new();
+        self.ipv6_acls().unwrap_or(&EMPTY)
+    }
+
+    /// Returns device-level firewall session config (or the default when `security` is `None`).
+    #[must_use]
+    pub fn firewall_sessions(&self) -> &crate::firewall::FirewallSessionConfig {
+        static DEFAULT: crate::firewall::FirewallSessionConfig =
+            crate::firewall::FirewallSessionConfig {
+                enabled: true,
+                match_return_flows: true,
+                pre_nat_zone_policy: false,
+            };
+        self.security
+            .as_deref()
+            .map_or(&DEFAULT, |s| &s.firewall_sessions)
+    }
+
+    /// Looks up inline [`crate::vrf_leak::OspfAdvancedConfig`] for `(vrf, process_id)`.
+    #[must_use]
+    pub fn ospf_advanced_for(
+        &self,
+        vrf: &str,
+        process_id: &str,
+    ) -> Option<&crate::vrf_leak::OspfAdvancedConfig> {
+        self.routing
+            .ospf_processes
+            .iter()
+            .find(|p| p.vrf == vrf && p.process_id == process_id)
+            .and_then(|p| p.advanced.as_deref())
+    }
+
+    /// Returns configured prefix lists.
+    #[must_use]
+    pub fn prefix_lists(&self) -> &BTreeMap<String, PrefixList> {
+        &self.policy.prefix_lists
+    }
+
+    /// Returns configured community lists.
+    #[must_use]
+    pub fn community_lists(&self) -> &BTreeMap<String, CommunityList> {
+        &self.policy.community_lists
+    }
+
+    /// Returns configured AS-path access lists.
+    #[must_use]
+    pub fn as_path_lists(&self) -> &BTreeMap<String, AsPathAccessList> {
+        &self.policy.as_path_lists
+    }
+
+    /// Returns configured route policies.
+    #[must_use]
+    pub fn route_policies(&self) -> &BTreeMap<String, RoutePolicy> {
+        &self.policy.route_policies
+    }
+
+    /// Returns configured route-existence conditions.
+    #[must_use]
+    pub fn route_conditions(&self) -> &BTreeMap<String, RouteExistenceCondition> {
+        &self.policy.route_conditions
+    }
+
+    /// Returns device-level MPLS config, if set.
+    #[must_use]
+    pub fn mpls(&self) -> Option<&MplsConfig> {
+        self.overlays.as_deref().and_then(|o| o.mpls.as_deref())
+    }
+
+    /// Returns device-level `SRv6` config, if set.
+    #[must_use]
+    pub fn srv6(&self) -> Option<&Srv6Config> {
+        self.overlays.as_deref().and_then(|o| o.srv6.as_deref())
+    }
+
+    /// Returns VXLAN VNI mappings, if any.
+    #[must_use]
+    pub fn vxlan_vnis(&self) -> Option<&BTreeMap<u32, VxlanVniConfig>> {
+        self.overlays.as_deref().map(|o| &o.vxlan_vnis)
+    }
+
+    /// Returns PBR policies, if any.
+    #[must_use]
+    pub fn pbr_policies(&self) -> Option<&BTreeMap<String, PbrPolicy>> {
+        self.overlays.as_deref().map(|o| &o.pbr_policies)
+    }
+
+    /// Returns security zones, if any.
+    #[must_use]
+    pub fn security_zones(&self) -> Option<&BTreeMap<String, SecurityZone>> {
+        self.security.as_deref().map(|s| &s.security_zones)
+    }
+
+    /// Returns ordered zone firewall policies.
+    #[must_use]
+    pub fn zone_policies(&self) -> &[Arc<ZonePolicyRule>] {
+        self.security
+            .as_deref()
+            .map_or(&[], |s| s.zone_policies.as_slice())
+    }
+
+    /// Returns NAT address pools, if any.
+    #[must_use]
+    pub fn nat_pools(&self) -> Option<&BTreeMap<String, NatPool>> {
+        self.security.as_deref().map(|s| &s.nat_pools)
+    }
+
+    /// Returns ordered NAT translation rules.
+    #[must_use]
+    pub fn nat_rules(&self) -> &[NatRule] {
+        self.security
+            .as_deref()
+            .map_or(&[], |s| s.nat_rules.as_slice())
+    }
+
+    /// Returns load-balancer backend pools, if any.
+    #[must_use]
+    pub fn lb_pools(&self) -> Option<&BTreeMap<String, LoadBalancerPool>> {
+        self.services.as_deref().map(|s| &s.lb_pools)
+    }
+
+    /// Returns load-balancer virtual servers, if any.
+    #[must_use]
+    pub fn virtual_servers(&self) -> Option<&BTreeMap<String, VirtualServer>> {
+        self.services.as_deref().map(|s| &s.virtual_servers)
+    }
+
+    /// Returns `QoS` class maps, if any.
+    #[must_use]
+    pub fn qos_class_maps(&self) -> Option<&BTreeMap<String, QosClassMap>> {
+        self.services.as_deref().map(|s| &s.qos_class_maps)
+    }
+
+    /// Returns a cloned [`ManagementConfig`] view from `self.management` (or empty default).
+    #[must_use]
+    pub fn effective_management(&self) -> ManagementConfig {
+        self.management.as_deref().cloned().unwrap_or_default()
+    }
+
+    /// Recursively shrinks heap-allocated `Vec` capacities and drops empty optional
+    /// domain boxes to minimize steady-state memory footprint.
     pub fn shrink_to_fit(&mut self) {
-        self.shrink_interfaces_and_acls();
-        self.shrink_routing_and_policies();
-        self.shrink_firewall_and_services();
-        self.structure_references.shrink_to_fit();
+        for iface in self.interfaces.values_mut() {
+            iface.shrink_to_fit();
+        }
+        self.routing.shrink_to_fit();
+        if let Some(pol) = Arc::get_mut(&mut self.policy) {
+            pol.shrink_to_fit();
+        }
+        self.shrink_optional_domains();
+        self.shrink_optional_metadata();
+    }
+
+    fn shrink_optional_domains(&mut self) {
+        if let Some(sw) = &mut self.switching {
+            if sw.is_empty() {
+                self.switching = None;
+            } else {
+                sw.shrink_to_fit();
+            }
+        }
+        if let Some(sec) = &mut self.security {
+            if sec.is_empty() {
+                self.security = None;
+            } else {
+                sec.shrink_to_fit();
+            }
+        }
+        if let Some(ovl) = &mut self.overlays {
+            if ovl.is_empty() {
+                self.overlays = None;
+            } else {
+                ovl.shrink_to_fit();
+            }
+        }
+        if let Some(svc) = &mut self.services {
+            if svc.is_empty() {
+                self.services = None;
+            } else {
+                svc.shrink_to_fit();
+            }
+        }
+    }
+
+    fn shrink_optional_metadata(&mut self) {
+        if self.custom.as_deref().is_some_and(BTreeMap::is_empty) {
+            self.custom = None;
+        }
+        if self.secrets.as_deref().is_some_and(BTreeMap::is_empty) {
+            self.secrets = None;
+        }
+        if self
+            .dormant_structures
+            .as_deref()
+            .is_some_and(BTreeSet::is_empty)
+        {
+            self.dormant_structures = None;
+        }
+        if self
+            .defined_structures
+            .as_deref()
+            .is_some_and(BTreeSet::is_empty)
+        {
+            self.defined_structures = None;
+        }
+        if let Some(refs) = &mut self.structure_references {
+            if refs.is_empty() {
+                self.structure_references = None;
+            } else {
+                refs.shrink_to_fit();
+            }
+        }
     }
 
     /// Drops raw `line_text` strings from [`Self::structure_references`] to
-    /// reduce steady-state memory footprint when `retain_residual = false`,
-    /// preserving `target` and `context` so hygiene queries stay accurate.
+    /// reduce steady-state memory footprint when `retain_residual = false`.
     pub fn strip_structure_ref_line_text(&mut self) {
-        for r in &mut self.structure_references {
-            r.line_text = None;
-        }
-        self.structure_references.shrink_to_fit();
-    }
-
-    fn shrink_interfaces_and_acls(&mut self) {
-        for iface in self.interfaces.values_mut() {
-            iface.ipv4_addresses.shrink_to_fit();
-            iface.ipv6_addresses.shrink_to_fit();
-            iface.fhrp_groups.shrink_to_fit();
-            if let Some(nac) = &mut iface.nac_policy {
-                nac.auth_priority.shrink_to_fit();
+        if let Some(refs) = &mut self.structure_references {
+            for r in refs.iter_mut() {
+                r.line_text = None;
             }
+            refs.shrink_to_fit();
         }
-        for acl in self.ipv4_acls.values_mut() {
-            acl.lines.shrink_to_fit();
-            for line in &mut acl.lines {
-                line.src_ports.shrink_to_fit();
-                line.dst_ports.shrink_to_fit();
-                line.dscps.shrink_to_fit();
-            }
-        }
-        for acl in self.ipv6_acls.values_mut() {
-            acl.lines.shrink_to_fit();
-            for line in &mut acl.lines {
-                line.src_ports.shrink_to_fit();
-                line.dst_ports.shrink_to_fit();
-                line.dscps.shrink_to_fit();
-            }
-        }
-        for group in self.network_object_groups.values_mut() {
-            if let Some(g) = Arc::get_mut(group) {
-                g.prefixes.shrink_to_fit();
-                g.nested_groups.shrink_to_fit();
-            }
-        }
-        for group in self.service_object_groups.values_mut() {
-            if let Some(g) = Arc::get_mut(group) {
-                g.entries.shrink_to_fit();
-                for entry in &mut g.entries {
-                    entry.src_ports.shrink_to_fit();
-                    entry.dst_ports.shrink_to_fit();
-                }
-                g.nested_groups.shrink_to_fit();
-            }
-        }
-        self.nat_rules.shrink_to_fit();
-        for policy in self.pbr_policies.values_mut() {
-            policy.entries.shrink_to_fit();
-        }
-    }
-
-    fn shrink_routing_and_policies(&mut self) {
-        self.shrink_policy_lists_and_maps();
-        self.shrink_igp_and_bgp_processes();
-    }
-
-    fn shrink_policy_lists_and_maps(&mut self) {
-        for pl in self.prefix_lists.values_mut() {
-            pl.entries.shrink_to_fit();
-        }
-        for cl in self.community_lists.values_mut() {
-            cl.entries.shrink_to_fit();
-            for entry in &mut cl.entries {
-                entry.communities.shrink_to_fit();
-            }
-        }
-        for apl in self.as_path_lists.values_mut() {
-            apl.entries.shrink_to_fit();
-        }
-        for rp in self.route_policies.values_mut() {
-            rp.statements.shrink_to_fit();
-            for stmt in &mut rp.statements {
-                stmt.match_prefix_lists.shrink_to_fit();
-                stmt.match_acls.shrink_to_fit();
-                stmt.match_communities.shrink_to_fit();
-                stmt.match_as_path_lists.shrink_to_fit();
-                stmt.set_as_path_prepend.shrink_to_fit();
-                stmt.set_communities.shrink_to_fit();
-                stmt.add_communities.shrink_to_fit();
-                stmt.delete_communities.shrink_to_fit();
-                stmt.match_not_prefix_lists.shrink_to_fit();
-                stmt.match_not_communities.shrink_to_fit();
-                stmt.match_interfaces.shrink_to_fit();
-                stmt.match_policies.shrink_to_fit();
-                stmt.match_conditions.shrink_to_fit();
-                stmt.match_instances.shrink_to_fit();
-                stmt.match_protocols.shrink_to_fit();
-                stmt.match_source_protocols.shrink_to_fit();
-            }
-        }
-    }
-
-    fn shrink_igp_and_bgp_processes(&mut self) {
-        self.ospf_processes.shrink_to_fit();
-        for proc in &mut self.ospf_processes {
-            proc.networks.shrink_to_fit();
-        }
-        self.ospfv3_processes.shrink_to_fit();
-        for proc in &mut self.ospfv3_processes {
-            proc.summary_addresses.shrink_to_fit();
-        }
-        for rg in self.rib_groups.values_mut() {
-            rg.target_vrfs.shrink_to_fit();
-        }
-        self.isis_processes.shrink_to_fit();
-        self.eigrp_processes.shrink_to_fit();
-        for proc in &mut self.eigrp_processes {
-            proc.networks.shrink_to_fit();
-        }
-        self.rip_processes.shrink_to_fit();
-        for proc in &mut self.rip_processes {
-            proc.networks.shrink_to_fit();
-        }
-        self.bgp_processes.shrink_to_fit();
-        for proc in &mut self.bgp_processes {
-            proc.confederation_peers.shrink_to_fit();
-            proc.dynamic_peer_ranges.shrink_to_fit();
-            proc.networks.shrink_to_fit();
-            proc.aggregates.shrink_to_fit();
-            for pg in proc.peer_groups.values_mut() {
-                pg.import_policy_chain.shrink_to_fit();
-                pg.export_policy_chain.shrink_to_fit();
-            }
-            for nbr in proc.neighbors.values_mut() {
-                nbr.import_policy_chain.shrink_to_fit();
-                nbr.export_policy_chain.shrink_to_fit();
-            }
-            if let Some(v6) = &mut proc.ipv6_unicast {
-                v6.networks.shrink_to_fit();
-                v6.activated_neighbors.shrink_to_fit();
-            }
-        }
-        self.static_routes.shrink_to_fit();
-        for sr in &mut self.static_routes {
-            sr.as_path.shrink_to_fit();
-        }
-    }
-
-    fn shrink_firewall_and_services(&mut self) {
-        self.structure_references.shrink_to_fit();
-        self.local_evpn_type2_routes.shrink_to_fit();
-        self.transparent_bridges.shrink_to_fit();
-        if let Some(sdwan) = &mut self.sdwan_overlay {
-            sdwan.path_policies.shrink_to_fit();
-            for policy in &mut sdwan.path_policies {
-                policy.preferred_colors.shrink_to_fit();
-                policy.backup_colors.shrink_to_fit();
-            }
-        }
-        for pool in self.lb_pools.values_mut() {
-            pool.members.shrink_to_fit();
-        }
-        for vs in self.virtual_servers.values_mut() {
-            vs.snat_pool_ips.shrink_to_fit();
-        }
-        for group in self.application_groups.values_mut() {
-            group.members.shrink_to_fit();
-        }
-        self.zone_policies.shrink_to_fit();
-        for rule_arc in &mut self.zone_policies {
-            if let Some(rule) = Arc::get_mut(rule_arc) {
-                rule.src_prefixes.shrink_to_fit();
-                rule.dst_prefixes.shrink_to_fit();
-                rule.ip_protocols.shrink_to_fit();
-                rule.dst_ports.shrink_to_fit();
-                rule.match_ipv4_acls.shrink_to_fit();
-                rule.match_ipv6_acls.shrink_to_fit();
-            }
-        }
-        for cm in self.qos_class_maps.values_mut() {
-            cm.clauses.shrink_to_fit();
-        }
-        self.linux_policy_rules.shrink_to_fit();
-        self.linux_mangle_rules.shrink_to_fit();
-        self.linux_tc.qdiscs.shrink_to_fit();
-        self.linux_tc.classes.shrink_to_fit();
-        self.linux_tc.filters.shrink_to_fit();
-        for filter in &mut self.linux_tc.filters {
-            filter.actions.shrink_to_fit();
-        }
-        self.aaa_login_lists.shrink_to_fit();
-        for entry in &mut self.aaa_login_lists {
-            entry.methods.shrink_to_fit();
-        }
-        self.snmp_communities.shrink_to_fit();
-        self.dns_servers.shrink_to_fit();
-        self.ntp_servers.shrink_to_fit();
-        self.aaa_servers.shrink_to_fit();
     }
 
     /// Serializes this model to JSON, redacting [`SecretValue`] fields unless
@@ -1792,12 +1568,42 @@ impl NeutralConfig {
     /// bindings, and enabled [`ZonePolicyRule`]s (`enabled == true`).
     #[must_use]
     pub fn compute_active_structure_closure(&self) -> BTreeSet<StructureId> {
+        self.compute_active_structure_closure_with_ext(None)
+    }
+
+    /// Computes the cycle-safe transitive closure of [`StructureId`]s reachable
+    /// from all active configuration roots, including optional Ring 2 [`VendorExtension`]
+    /// references (such as Junos `rib-groups`).
+    #[must_use]
+    pub fn compute_active_structure_closure_with_ext(
+        &self,
+        vendor_ext: Option<&VendorExtension>,
+    ) -> BTreeSet<StructureId> {
         let mut active = BTreeSet::new();
         let mut worklist = Vec::new();
 
         self.seed_interface_and_l2_roots(&mut active, &mut worklist);
         self.seed_routing_roots(&mut active, &mut worklist);
         self.seed_policy_and_service_roots(&mut active, &mut worklist);
+        if let Some(ext) = vendor_ext {
+            for rg in ext.data().rib_groups.values() {
+                enqueue_opt(
+                    &mut active,
+                    &mut worklist,
+                    StructureKind::Vrf,
+                    rg.source_vrf(),
+                );
+                for tgt in rg.target_vrfs() {
+                    enqueue_structure(&mut active, &mut worklist, StructureKind::Vrf, tgt);
+                }
+                enqueue_opt(
+                    &mut active,
+                    &mut worklist,
+                    StructureKind::RoutePolicy,
+                    rg.import_policy.as_deref(),
+                );
+            }
+        }
 
         while let Some(current) = worklist.pop() {
             self.expand_structure_references(&current, &mut active, &mut worklist);
@@ -1807,129 +1613,124 @@ impl NeutralConfig {
     }
 
     /// Prunes all policy/object structures not present in `active` from this
-    /// model, moving their [`StructureId`]s from [`Self::defined_structures`]
-    /// into [`Self::dormant_structures`], and returns the set of pruned IDs.
+    /// model, moving their [`StructureId`]s into [`Self::dormant_structures`],
+    /// and returns the set of pruned IDs.
+    #[allow(clippy::too_many_lines)]
     pub fn prune_unreachable_structures(
         &mut self,
         active: &BTreeSet<StructureId>,
     ) -> BTreeSet<StructureId> {
         let mut pruned = BTreeSet::new();
 
+        if let Some(sec) = &mut self.security {
+            prune_structure_map(
+                &mut sec.ipv4_acls,
+                StructureKind::Ipv4Acl,
+                active,
+                &mut pruned,
+            );
+            prune_structure_map(
+                &mut sec.ipv6_acls,
+                StructureKind::Ipv6Acl,
+                active,
+                &mut pruned,
+            );
+            prune_catalog_map(
+                &mut sec.network_object_groups,
+                StructureKind::NetworkObjectGroup,
+                active,
+                &mut pruned,
+            );
+            prune_catalog_map(
+                &mut sec.service_object_groups,
+                StructureKind::ServiceObjectGroup,
+                active,
+                &mut pruned,
+            );
+            prune_structure_map(
+                &mut sec.nat_pools,
+                StructureKind::NatPool,
+                active,
+                &mut pruned,
+            );
+            prune_zone_policies_vec(&mut sec.zone_policies, active, &mut pruned);
+        }
+
+        if !self.policy.is_empty() {
+            let pol = Arc::make_mut(&mut self.policy);
+            prune_structure_map(
+                &mut pol.prefix_lists,
+                StructureKind::PrefixList,
+                active,
+                &mut pruned,
+            );
+            prune_structure_map(
+                &mut pol.community_lists,
+                StructureKind::CommunityList,
+                active,
+                &mut pruned,
+            );
+            prune_structure_map(
+                &mut pol.as_path_lists,
+                StructureKind::AsPathAccessList,
+                active,
+                &mut pruned,
+            );
+            prune_structure_map(
+                &mut pol.route_policies,
+                StructureKind::RoutePolicy,
+                active,
+                &mut pruned,
+            );
+            prune_structure_map(
+                &mut pol.route_conditions,
+                StructureKind::RouteCondition,
+                active,
+                &mut pruned,
+            );
+        }
+
+        if let Some(ovl) = &mut self.overlays {
+            prune_structure_map(
+                &mut ovl.pbr_policies,
+                StructureKind::PbrPolicy,
+                active,
+                &mut pruned,
+            );
+        }
+
+        if let Some(svc) = &mut self.services {
+            prune_structure_map(
+                &mut svc.lb_pools,
+                StructureKind::LbPool,
+                active,
+                &mut pruned,
+            );
+            prune_structure_map(
+                &mut svc.nac_user_roles,
+                StructureKind::NacUserRole,
+                active,
+                &mut pruned,
+            );
+        }
+
         prune_structure_map(
-            &mut self.ipv4_acls,
-            StructureKind::Ipv4Acl,
-            active,
-            &mut pruned,
-        );
-        prune_structure_map(
-            &mut self.ipv6_acls,
-            StructureKind::Ipv6Acl,
-            active,
-            &mut pruned,
-        );
-        prune_catalog_map(
-            &mut self.network_object_groups,
-            StructureKind::NetworkObjectGroup,
-            active,
-            &mut pruned,
-        );
-        prune_catalog_map(
-            &mut self.service_object_groups,
-            StructureKind::ServiceObjectGroup,
-            active,
-            &mut pruned,
-        );
-        prune_structure_map(
-            &mut self.prefix_lists,
-            StructureKind::PrefixList,
-            active,
-            &mut pruned,
-        );
-        prune_structure_map(
-            &mut self.community_lists,
-            StructureKind::CommunityList,
-            active,
-            &mut pruned,
-        );
-        prune_structure_map(
-            &mut self.as_path_lists,
-            StructureKind::AsPathAccessList,
-            active,
-            &mut pruned,
-        );
-        prune_structure_map(
-            &mut self.route_policies,
-            StructureKind::RoutePolicy,
-            active,
-            &mut pruned,
-        );
-        prune_structure_map(
-            &mut self.route_conditions,
-            StructureKind::RouteCondition,
-            active,
-            &mut pruned,
-        );
-        prune_structure_map(
-            &mut self.nat_pools,
-            StructureKind::NatPool,
-            active,
-            &mut pruned,
-        );
-        prune_structure_map(
-            &mut self.pbr_policies,
-            StructureKind::PbrPolicy,
-            active,
-            &mut pruned,
-        );
-        prune_structure_map(
-            &mut self.lb_pools,
-            StructureKind::LbPool,
-            active,
-            &mut pruned,
-        );
-        prune_structure_map(
-            &mut self.nac_user_roles,
-            StructureKind::NacUserRole,
-            active,
-            &mut pruned,
-        );
-        prune_structure_map(
-            &mut self.bfd_profiles,
+            &mut self.routing.bfd_profiles,
             StructureKind::BfdProfile,
             active,
             &mut pruned,
         );
 
-        self.prune_zone_policies(active, &mut pruned);
-
-        for id in &pruned {
-            self.defined_structures.remove(id);
-            self.dormant_structures.insert(id.clone());
+        if !pruned.is_empty() {
+            for id in &pruned {
+                if let Some(defs) = &mut self.defined_structures {
+                    defs.remove(id);
+                }
+                self.dormant_structures_mut().insert(id.clone());
+            }
         }
 
         pruned
-    }
-
-    fn prune_zone_policies(
-        &mut self,
-        active: &BTreeSet<StructureId>,
-        pruned: &mut BTreeSet<StructureId>,
-    ) {
-        let any_pruned_policy = self.zone_policies.iter().any(|rule| {
-            let id = StructureId::new(StructureKind::FirewallPolicy, &rule.name);
-            !(rule.enabled && active.contains(&id))
-        });
-        if any_pruned_policy {
-            self.zone_policies.retain(|rule| {
-                let id = StructureId::new(StructureKind::FirewallPolicy, &rule.name);
-                if rule.enabled && active.contains(&id) {
-                    true
-                } else {
-                    pruned.insert(id);
-                    false
-                }
-            });
-        }
     }
 
     fn seed_interface_and_l2_roots(
@@ -1942,8 +1743,10 @@ impl NeutralConfig {
             self.seed_single_interface_roots(iface, active, worklist, &mut any_nac_switchport);
         }
 
-        if self.nac_global_enabled || any_nac_switchport {
-            for role_name in self.nac_user_roles.keys() {
+        if let Some(svc) = self.services.as_deref()
+            && (svc.nac_global_enabled || any_nac_switchport)
+        {
+            for role_name in svc.nac_user_roles.keys() {
                 enqueue_structure(active, worklist, StructureKind::NacUserRole, role_name);
             }
         }
@@ -1953,80 +1756,83 @@ impl NeutralConfig {
 
     fn seed_single_interface_roots(
         &self,
-        iface: &NeutralInterface,
+        iface: &InterfaceConfig,
         active: &mut BTreeSet<StructureId>,
         worklist: &mut Vec<StructureId>,
         any_nac_switchport: &mut bool,
     ) {
         enqueue_structure(active, worklist, StructureKind::Interface, &iface.name);
-        enqueue_opt(active, worklist, StructureKind::Vrf, iface.vrf.as_deref());
-        enqueue_opt_vlan(active, worklist, iface.access_vlan);
-        enqueue_opt_vlan(active, worklist, iface.native_vlan);
-        for vlan in &iface.allowed_vlans {
-            enqueue_vlan(active, worklist, vlan);
+        enqueue_opt(active, worklist, StructureKind::Vrf, iface.vrf());
+        enqueue_opt_vlan(active, worklist, iface.access_vlan());
+        enqueue_opt_vlan(active, worklist, iface.native_vlan());
+        if let Some(vlans) = iface.allowed_vlans() {
+            for vlan in vlans {
+                enqueue_vlan(active, worklist, vlan);
+            }
         }
         enqueue_opt(
             active,
             worklist,
             StructureKind::Interface,
-            iface.bundle_id.as_deref(),
+            iface.bundle_id(),
         );
         enqueue_opt(
             active,
             worklist,
             StructureKind::Ipv4Acl,
-            iface.ingress_ipv4_acl.as_deref(),
+            iface.ingress_ipv4_acl(),
         );
         enqueue_opt(
             active,
             worklist,
             StructureKind::Ipv4Acl,
-            iface.egress_ipv4_acl.as_deref(),
+            iface.egress_ipv4_acl(),
         );
         enqueue_opt(
             active,
             worklist,
             StructureKind::Ipv6Acl,
-            iface.ingress_ipv6_acl.as_deref(),
+            iface.ingress_ipv6_acl(),
         );
         enqueue_opt(
             active,
             worklist,
             StructureKind::Ipv6Acl,
-            iface.egress_ipv6_acl.as_deref(),
+            iface.egress_ipv6_acl(),
         );
         enqueue_opt(
             active,
             worklist,
             StructureKind::PbrPolicy,
-            iface.pbr_policy.as_deref(),
+            iface.pbr_policy(),
         );
         enqueue_opt(
             active,
             worklist,
             StructureKind::BfdProfile,
-            iface.bfd.as_ref().and_then(|b| b.profile.as_deref()),
+            iface.bfd().and_then(|b| b.profile.as_deref()),
         );
         enqueue_opt(
             active,
             worklist,
             StructureKind::BfdProfile,
             iface
-                .isis
-                .as_ref()
+                .isis()
                 .and_then(|i| i.bfd.as_ref())
                 .and_then(|b| b.profile.as_deref()),
         );
-        if let Some(nac) = &iface.nac_policy {
+        if let Some(nac) = iface.nac_policy() {
             *any_nac_switchport = true;
             enqueue_opt_vlan(active, worklist, nac.unauth_vlan);
             enqueue_opt_vlan(active, worklist, nac.auth_vlan);
-            for action in [&nac.critical_auth_action, &nac.server_alive_action]
-                .into_iter()
-                .flatten()
-            {
-                if self.nac_user_roles.contains_key(action) {
-                    enqueue_structure(active, worklist, StructureKind::NacUserRole, action);
+            if let Some(svc) = self.services.as_deref() {
+                for action in [&nac.critical_auth_action, &nac.server_alive_action]
+                    .into_iter()
+                    .flatten()
+                {
+                    if svc.nac_user_roles.contains_key(action) {
+                        enqueue_structure(active, worklist, StructureKind::NacUserRole, action);
+                    }
                 }
             }
         }
@@ -2037,25 +1843,33 @@ impl NeutralConfig {
         active: &mut BTreeSet<StructureId>,
         worklist: &mut Vec<StructureId>,
     ) {
-        for vni in self.vxlan_vnis.values() {
-            enqueue_opt_vlan(active, worklist, vni.vlan);
-            enqueue_opt(active, worklist, StructureKind::Vrf, vni.vrf.as_deref());
-            enqueue_opt(
-                active,
-                worklist,
-                StructureKind::Interface,
-                vni.source_interface.as_deref(),
-            );
-        }
-        for bridge in &self.transparent_bridges {
-            if let Some(acl) = &bridge.inline_acl {
-                enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
-                if self.ipv6_acls.contains_key(acl) {
-                    enqueue_structure(active, worklist, StructureKind::Ipv6Acl, acl);
-                }
+        if let Some(ovl) = self.overlays.as_deref() {
+            for vni in ovl.vxlan_vnis.values() {
+                enqueue_opt_vlan(active, worklist, vni.vlan);
+                enqueue_opt(active, worklist, StructureKind::Vrf, vni.vrf.as_deref());
+                enqueue_opt(
+                    active,
+                    worklist,
+                    StructureKind::Interface,
+                    vni.source_interface.as_deref(),
+                );
             }
-            for &vlan in &bridge.vlan_filter {
-                enqueue_vlan(active, worklist, vlan);
+        }
+        if let Some(sw) = self.switching.as_deref() {
+            for bridge in &sw.transparent_bridges {
+                if let Some(acl) = &bridge.inline_acl {
+                    enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
+                    if self
+                        .security
+                        .as_deref()
+                        .is_some_and(|s| s.ipv6_acls.contains_key(acl))
+                    {
+                        enqueue_structure(active, worklist, StructureKind::Ipv6Acl, acl);
+                    }
+                }
+                for &vlan in &bridge.vlan_filter {
+                    enqueue_vlan(active, worklist, vlan);
+                }
             }
         }
     }
@@ -2065,7 +1879,7 @@ impl NeutralConfig {
         active: &mut BTreeSet<StructureId>,
         worklist: &mut Vec<StructureId>,
     ) {
-        for route in &self.static_routes {
+        for route in &self.routing.static_routes {
             enqueue_structure(active, worklist, StructureKind::Vrf, &route.vrf);
             match &route.next_hop {
                 StaticRouteNextHop::Interface { interface }
@@ -2079,7 +1893,7 @@ impl NeutralConfig {
             }
         }
 
-        for track in self.track_objects.values() {
+        for track in self.routing.track_objects.values() {
             match &track.kind {
                 TrackKind::InterfaceLineProtocol { interface } => {
                     enqueue_structure(active, worklist, StructureKind::Interface, interface);
@@ -2102,12 +1916,12 @@ impl NeutralConfig {
         worklist: &mut Vec<StructureId>,
     ) {
         self.seed_ospf_roots(active, worklist);
-        self.seed_vrf_leak_and_rib_group_roots(active, worklist);
+        self.seed_vrf_leak_roots(active, worklist);
         self.seed_other_igp_roots(active, worklist);
     }
 
     fn seed_ospf_roots(&self, active: &mut BTreeSet<StructureId>, worklist: &mut Vec<StructureId>) {
-        for proc in &self.ospf_processes {
+        for proc in &self.routing.ospf_processes {
             enqueue_structure(active, worklist, StructureKind::Vrf, &proc.vrf);
             for iface in proc
                 .interface_areas
@@ -2118,86 +1932,76 @@ impl NeutralConfig {
             {
                 enqueue_structure(active, worklist, StructureKind::Interface, iface);
             }
+            if let Some(adv) = proc.advanced.as_deref() {
+                enqueue_opt(
+                    active,
+                    worklist,
+                    StructureKind::RoutePolicy,
+                    adv.default_information_originate
+                        .as_ref()
+                        .and_then(|d| d.route_map.as_deref()),
+                );
+                for policy in adv
+                    .redistribute_policies
+                    .values()
+                    .chain(adv.redistribute_eigrp.values())
+                {
+                    enqueue_opt(
+                        active,
+                        worklist,
+                        StructureKind::RoutePolicy,
+                        policy.route_map.as_deref(),
+                    );
+                }
+                for iface in adv
+                    .ospf_network_type
+                    .keys()
+                    .chain(&adv.ospf_mtu_ignore)
+                    .chain(adv.ospf_cost_fallback.keys())
+                    .chain(adv.bfd_interfaces.keys())
+                {
+                    enqueue_structure(active, worklist, StructureKind::Interface, iface);
+                }
+                for bfd_cfg in adv.bfd_interfaces.values() {
+                    enqueue_opt(
+                        active,
+                        worklist,
+                        StructureKind::BfdProfile,
+                        bfd_cfg.profile.as_deref(),
+                    );
+                }
+            }
         }
-        for proc in &self.ospfv3_processes {
+        for proc in &self.routing.ospfv3_processes {
             enqueue_structure(active, worklist, StructureKind::Vrf, &proc.vrf);
             for iface in proc.passive_interfaces.iter().chain(proc.interfaces.keys()) {
                 enqueue_structure(active, worklist, StructureKind::Interface, iface);
             }
         }
-        for adv in self.ospf_advanced.values() {
-            enqueue_opt(
-                active,
-                worklist,
-                StructureKind::RoutePolicy,
-                adv.default_information_originate
-                    .as_ref()
-                    .and_then(|d| d.route_map.as_deref()),
-            );
-            for policy in adv
-                .redistribute_policies
-                .values()
-                .chain(adv.redistribute_eigrp.values())
-            {
-                enqueue_opt(
-                    active,
-                    worklist,
-                    StructureKind::RoutePolicy,
-                    policy.route_map.as_deref(),
-                );
-            }
-            for iface in adv
-                .ospf_network_type
-                .keys()
-                .chain(&adv.ospf_mtu_ignore)
-                .chain(adv.ospf_cost_fallback.keys())
-                .chain(adv.bfd_interfaces.keys())
-            {
-                enqueue_structure(active, worklist, StructureKind::Interface, iface);
-            }
-            for bfd_cfg in adv.bfd_interfaces.values() {
-                enqueue_opt(
-                    active,
-                    worklist,
-                    StructureKind::BfdProfile,
-                    bfd_cfg.profile.as_deref(),
-                );
-            }
-        }
     }
 
-    fn seed_vrf_leak_and_rib_group_roots(
+    fn seed_vrf_leak_roots(
         &self,
         active: &mut BTreeSet<StructureId>,
         worklist: &mut Vec<StructureId>,
     ) {
-        for (vrf_key, leak) in &self.vrf_leak_configs {
-            enqueue_structure(active, worklist, StructureKind::Vrf, vrf_key);
-            enqueue_structure(active, worklist, StructureKind::Vrf, &leak.vrf);
-            enqueue_opt(
-                active,
-                worklist,
-                StructureKind::RoutePolicy,
-                leak.import_route_map.as_deref(),
-            );
-            enqueue_opt(
-                active,
-                worklist,
-                StructureKind::RoutePolicy,
-                leak.export_route_map.as_deref(),
-            );
-        }
-        for rg in self.rib_groups.values() {
-            enqueue_opt(active, worklist, StructureKind::Vrf, rg.source_vrf());
-            for tgt in rg.target_vrfs() {
-                enqueue_structure(active, worklist, StructureKind::Vrf, tgt);
+        for (vrf_key, vrf) in &self.vrfs {
+            if let Some(leak) = vrf.leak_policy.as_deref() {
+                enqueue_structure(active, worklist, StructureKind::Vrf, vrf_key);
+                enqueue_structure(active, worklist, StructureKind::Vrf, &leak.vrf);
+                enqueue_opt(
+                    active,
+                    worklist,
+                    StructureKind::RoutePolicy,
+                    leak.import_route_map.as_deref(),
+                );
+                enqueue_opt(
+                    active,
+                    worklist,
+                    StructureKind::RoutePolicy,
+                    leak.export_route_map.as_deref(),
+                );
             }
-            enqueue_opt(
-                active,
-                worklist,
-                StructureKind::RoutePolicy,
-                rg.import_policy.as_deref(),
-            );
         }
     }
 
@@ -2206,7 +2010,7 @@ impl NeutralConfig {
         active: &mut BTreeSet<StructureId>,
         worklist: &mut Vec<StructureId>,
     ) {
-        for proc in &self.isis_processes {
+        for proc in &self.routing.isis_processes {
             enqueue_structure(active, worklist, StructureKind::Vrf, &proc.vrf);
             for iface in proc
                 .passive_interfaces
@@ -2216,7 +2020,7 @@ impl NeutralConfig {
                 enqueue_structure(active, worklist, StructureKind::Interface, iface);
             }
         }
-        for proc in &self.eigrp_processes {
+        for proc in &self.routing.eigrp_processes {
             enqueue_structure(active, worklist, StructureKind::Vrf, &proc.vrf);
             for iface in proc
                 .passive_interfaces
@@ -2245,7 +2049,7 @@ impl NeutralConfig {
                 );
             }
         }
-        for proc in &self.rip_processes {
+        for proc in &self.routing.rip_processes {
             enqueue_structure(active, worklist, StructureKind::Vrf, &proc.vrf);
             for iface in proc
                 .passive_interfaces
@@ -2258,7 +2062,9 @@ impl NeutralConfig {
     }
 
     fn seed_bgp_roots(&self, active: &mut BTreeSet<StructureId>, worklist: &mut Vec<StructureId>) {
-        for proc in &self.bgp_processes {
+        let empty_v6: BTreeMap<String, Ipv6AccessList> = BTreeMap::new();
+        let ipv6_acls = self.security.as_deref().map_or(&empty_v6, |s| &s.ipv6_acls);
+        for proc in &self.routing.bgp_processes {
             enqueue_structure(active, worklist, StructureKind::Vrf, &proc.vrf);
             for policy in [
                 &proc.redistribute_connected_policy,
@@ -2296,7 +2102,7 @@ impl NeutralConfig {
                     pg.default_originate_route_map.as_deref(),
                     pg.distribute_list_in.as_deref(),
                     pg.distribute_list_out.as_deref(),
-                    &self.ipv6_acls,
+                    ipv6_acls,
                 );
                 for fl in [&pg.filter_list_in, &pg.filter_list_out]
                     .into_iter()
@@ -2317,7 +2123,7 @@ impl NeutralConfig {
                     nbr.default_originate_route_map.as_deref(),
                     nbr.distribute_list_in.as_deref(),
                     nbr.distribute_list_out.as_deref(),
-                    &self.ipv6_acls,
+                    ipv6_acls,
                 );
                 for fl in [&nbr.filter_list_in, &nbr.filter_list_out]
                     .into_iter()
@@ -2344,30 +2150,34 @@ impl NeutralConfig {
         active: &mut BTreeSet<StructureId>,
         worklist: &mut Vec<StructureId>,
     ) {
-        for rule in &self.nat_rules {
-            if let Some(acl) = &rule.match_acl {
-                enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
-            }
-            if let Some(rm) = &rule.match_route_map {
-                enqueue_structure(active, worklist, StructureKind::RoutePolicy, rm);
-            }
-            if let Some(pool) = &rule.pool_name {
-                enqueue_structure(active, worklist, StructureKind::NatPool, pool);
-            }
-            if let Some(iface) = &rule.interface {
-                enqueue_structure(active, worklist, StructureKind::Interface, iface);
-            }
-            if let Some(vrf) = &rule.vrf {
-                enqueue_structure(active, worklist, StructureKind::Vrf, vrf);
+        if let Some(sec) = self.security.as_deref() {
+            for rule in &sec.nat_rules {
+                if let Some(acl) = &rule.match_acl {
+                    enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
+                }
+                if let Some(rm) = &rule.match_route_map {
+                    enqueue_structure(active, worklist, StructureKind::RoutePolicy, rm);
+                }
+                if let Some(pool) = &rule.pool_name {
+                    enqueue_structure(active, worklist, StructureKind::NatPool, pool);
+                }
+                if let Some(iface) = &rule.interface {
+                    enqueue_structure(active, worklist, StructureKind::Interface, iface);
+                }
+                if let Some(vrf) = &rule.vrf {
+                    enqueue_structure(active, worklist, StructureKind::Vrf, vrf);
+                }
             }
         }
 
-        for vs in self.virtual_servers.values() {
-            enqueue_structure(active, worklist, StructureKind::VirtualServer, &vs.name);
-            enqueue_structure(active, worklist, StructureKind::Vrf, &vs.vrf);
-            enqueue_structure(active, worklist, StructureKind::LbPool, &vs.pool_name);
-            if let Some(acl) = &vs.source_filter_acl {
-                enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
+        if let Some(svc) = self.services.as_deref() {
+            for vs in svc.virtual_servers.values() {
+                enqueue_structure(active, worklist, StructureKind::VirtualServer, &vs.name);
+                enqueue_structure(active, worklist, StructureKind::Vrf, &vs.vrf);
+                enqueue_structure(active, worklist, StructureKind::LbPool, &vs.pool_name);
+                if let Some(acl) = &vs.source_filter_acl {
+                    enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
+                }
             }
         }
 
@@ -2379,27 +2189,31 @@ impl NeutralConfig {
         active: &mut BTreeSet<StructureId>,
         worklist: &mut Vec<StructureId>,
     ) {
-        for rule in self.zone_policies.iter().filter(|r| r.enabled) {
-            enqueue_structure(active, worklist, StructureKind::FirewallPolicy, &rule.name);
-            for zone in rule.src_zones.iter().chain(&rule.dst_zones) {
-                enqueue_structure(active, worklist, StructureKind::SecurityZone, zone);
-            }
-            for og in rule.src_object_groups.iter().chain(&rule.dst_object_groups) {
-                enqueue_structure(active, worklist, StructureKind::NetworkObjectGroup, og);
-            }
-            for app in &rule.applications {
-                enqueue_structure(active, worklist, StructureKind::ServiceObjectGroup, app);
-            }
-            for acl in &rule.match_ipv4_acls {
-                enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
-            }
-            for acl in &rule.match_ipv6_acls {
-                enqueue_structure(active, worklist, StructureKind::Ipv6Acl, acl);
+        if let Some(sec) = self.security.as_deref() {
+            for rule in sec.zone_policies.iter().filter(|r| r.enabled) {
+                enqueue_structure(active, worklist, StructureKind::FirewallPolicy, &rule.name);
+                for zone in rule.src_zones.iter().chain(&rule.dst_zones) {
+                    enqueue_structure(active, worklist, StructureKind::SecurityZone, zone);
+                }
+                for og in rule.src_object_groups.iter().chain(&rule.dst_object_groups) {
+                    enqueue_structure(active, worklist, StructureKind::NetworkObjectGroup, og);
+                }
+                for app in &rule.applications {
+                    enqueue_structure(active, worklist, StructureKind::ServiceObjectGroup, app);
+                }
+                for acl in &rule.match_ipv4_acls {
+                    enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
+                }
+                for acl in &rule.match_ipv6_acls {
+                    enqueue_structure(active, worklist, StructureKind::Ipv6Acl, acl);
+                }
             }
         }
 
-        for cm in self.qos_class_maps.values() {
-            enqueue_structure(active, worklist, StructureKind::QosClassMap, &cm.name);
+        if let Some(svc) = self.services.as_deref() {
+            for cm in svc.qos_class_maps.values() {
+                enqueue_structure(active, worklist, StructureKind::QosClassMap, &cm.name);
+            }
         }
     }
 
@@ -2413,7 +2227,11 @@ impl NeutralConfig {
             StructureKind::Ipv4Acl => self.expand_ipv4_acl(&current.name, active, worklist),
             StructureKind::Ipv6Acl => self.expand_ipv6_acl(&current.name, active, worklist),
             StructureKind::NetworkObjectGroup => {
-                if let Some(group) = self.network_object_groups.get(&current.name) {
+                if let Some(group) = self
+                    .security
+                    .as_deref()
+                    .and_then(|s| s.network_object_groups.get(&current.name))
+                {
                     for nested in &group.nested_groups {
                         enqueue_structure(
                             active,
@@ -2425,7 +2243,11 @@ impl NeutralConfig {
                 }
             }
             StructureKind::ServiceObjectGroup => {
-                if let Some(group) = self.service_object_groups.get(&current.name) {
+                if let Some(group) = self
+                    .security
+                    .as_deref()
+                    .and_then(|s| s.service_object_groups.get(&current.name))
+                {
                     for nested in &group.nested_groups {
                         enqueue_structure(
                             active,
@@ -2439,7 +2261,11 @@ impl NeutralConfig {
             StructureKind::RoutePolicy => self.expand_route_policy(&current.name, active, worklist),
             StructureKind::PbrPolicy => self.expand_pbr_policy(&current.name, active, worklist),
             StructureKind::SecurityZone => {
-                if let Some(zone) = self.security_zones.get(&current.name) {
+                if let Some(zone) = self
+                    .security
+                    .as_deref()
+                    .and_then(|s| s.security_zones.get(&current.name))
+                {
                     for iface in &zone.interfaces {
                         enqueue_structure(active, worklist, StructureKind::Interface, iface);
                     }
@@ -2449,12 +2275,16 @@ impl NeutralConfig {
                 self.expand_nac_user_role(&current.name, active, worklist);
             }
             StructureKind::RouteCondition => {
-                if let Some(rc) = self.route_conditions.get(&current.name) {
+                if let Some(rc) = self.policy.route_conditions.get(&current.name) {
                     enqueue_structure(active, worklist, StructureKind::Vrf, &rc.vrf);
                 }
             }
             StructureKind::QosClassMap => {
-                if let Some(cm) = self.qos_class_maps.get(&current.name) {
+                if let Some(cm) = self
+                    .services
+                    .as_deref()
+                    .and_then(|s| s.qos_class_maps.get(&current.name))
+                {
                     for clause in &cm.clauses {
                         match &clause.criterion {
                             QosMatchCriterion::Ipv4AccessGroup(acl) => {
@@ -2492,7 +2322,7 @@ impl NeutralConfig {
         active: &mut BTreeSet<StructureId>,
         worklist: &mut Vec<StructureId>,
     ) {
-        let Some(acl) = self.ipv6_acls.get(name) else {
+        let Some(acl) = self.security.as_deref().and_then(|s| s.ipv6_acls.get(name)) else {
             return;
         };
         for line in &acl.lines {
@@ -2523,7 +2353,7 @@ impl NeutralConfig {
         active: &mut BTreeSet<StructureId>,
         worklist: &mut Vec<StructureId>,
     ) {
-        let Some(acl) = self.ipv4_acls.get(name) else {
+        let Some(acl) = self.security.as_deref().and_then(|s| s.ipv4_acls.get(name)) else {
             return;
         };
         for line in &acl.lines {
@@ -2554,7 +2384,7 @@ impl NeutralConfig {
         active: &mut BTreeSet<StructureId>,
         worklist: &mut Vec<StructureId>,
     ) {
-        let Some(rp) = self.route_policies.get(name) else {
+        let Some(rp) = self.policy.route_policies.get(name) else {
             return;
         };
         for stmt in &rp.statements {
@@ -2567,7 +2397,11 @@ impl NeutralConfig {
             }
             for acl in &stmt.match_acls {
                 enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
-                if self.ipv6_acls.contains_key(acl) {
+                if self
+                    .security
+                    .as_deref()
+                    .is_some_and(|s| s.ipv6_acls.contains_key(acl))
+                {
                     enqueue_structure(active, worklist, StructureKind::Ipv6Acl, acl);
                 }
             }
@@ -2580,7 +2414,7 @@ impl NeutralConfig {
                 enqueue_structure(active, worklist, StructureKind::CommunityList, cl);
             }
             for cl in stmt.set_communities.iter().chain(&stmt.add_communities) {
-                if self.community_lists.contains_key(cl) {
+                if self.policy.community_lists.contains_key(cl) {
                     enqueue_structure(active, worklist, StructureKind::CommunityList, cl);
                 }
             }
@@ -2616,7 +2450,11 @@ impl NeutralConfig {
         active: &mut BTreeSet<StructureId>,
         worklist: &mut Vec<StructureId>,
     ) {
-        let Some(pbr) = self.pbr_policies.get(name) else {
+        let Some(pbr) = self
+            .overlays
+            .as_deref()
+            .and_then(|o| o.pbr_policies.get(name))
+        else {
             return;
         };
         for entry in &pbr.entries {
@@ -2641,16 +2479,46 @@ impl NeutralConfig {
         active: &mut BTreeSet<StructureId>,
         worklist: &mut Vec<StructureId>,
     ) {
-        let Some(role) = self.nac_user_roles.get(name) else {
+        let Some(role) = self
+            .services
+            .as_deref()
+            .and_then(|s| s.nac_user_roles.get(name))
+        else {
             return;
         };
         enqueue_opt_vlan(active, worklist, role.vlan_id);
         if let Some(policy) = &role.policy {
             enqueue_structure(active, worklist, StructureKind::Ipv4Acl, policy);
-            if self.ipv6_acls.contains_key(policy) {
+            if self
+                .security
+                .as_deref()
+                .is_some_and(|s| s.ipv6_acls.contains_key(policy))
+            {
                 enqueue_structure(active, worklist, StructureKind::Ipv6Acl, policy);
             }
         }
+    }
+}
+
+fn prune_zone_policies_vec(
+    zone_policies: &mut Vec<Arc<ZonePolicyRule>>,
+    active: &BTreeSet<StructureId>,
+    pruned: &mut BTreeSet<StructureId>,
+) {
+    let any_pruned_policy = zone_policies.iter().any(|rule| {
+        let id = StructureId::new(StructureKind::FirewallPolicy, &rule.name);
+        !(rule.enabled && active.contains(&id))
+    });
+    if any_pruned_policy {
+        zone_policies.retain(|rule| {
+            let id = StructureId::new(StructureKind::FirewallPolicy, &rule.name);
+            if rule.enabled && active.contains(&id) {
+                true
+            } else {
+                pruned.insert(id);
+                false
+            }
+        });
     }
 }
 
@@ -2763,41 +2631,6 @@ fn prune_catalog_map<V>(
     });
 }
 
-/// Complete device configuration envelope pairing a typed [`NeutralConfig`]
-/// with its [`ResidualConfig`] tree of unmodeled vendor commands.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NeutralDeviceConfig {
-    /// Modeled vendor-neutral configuration.
-    pub model: NeutralConfig,
-    /// Unmodeled vendor-specific commands preserved as a first-class `Tree`.
-    pub residual: ResidualConfig,
-}
-
-impl NeutralDeviceConfig {
-    /// Creates an envelope from an explicit model and residual tree.
-    pub const fn new(model: NeutralConfig, residual: ResidualConfig) -> Self {
-        Self { model, residual }
-    }
-
-    /// Creates a residual-free device configuration from a programmatic model.
-    pub fn from_model(model: NeutralConfig) -> Self {
-        Self {
-            model,
-            residual: ResidualConfig::empty(),
-        }
-    }
-
-    /// Serializes this device envelope to JSON, redacting [`SecretValue`] fields
-    /// unless `include_secrets` is `true`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`serde_json::Error`] if JSON serialization fails.
-    pub fn to_json(&self, include_secrets: bool) -> Result<String, serde_json::Error> {
-        serialize_with_secrets(include_secrets, || serde_json::to_string_pretty(self))
-    }
-}
-
 fn junos_fpc_slot(iface_name: &str) -> Option<u32> {
     let base = iface_name.split('.').next().unwrap_or(iface_name);
     let (_, rest) = base.split_once('-')?;
@@ -2843,16 +2676,26 @@ fn default_physical_bandwidth_kbps(iface_name: &str) -> Option<u64> {
 
 /// Computes the effective operational bandwidth of `iface_name` in kilobits per
 /// second (`kbps`), accounting for explicit `bandwidth_kbps`, EIGRP bandwidth,
-/// LAG member aggregation, Junos SRX `reth` `chassis fabric redundancy-mode`
-/// (`redundant` active-node capacity vs `increased-bandwidth` cluster capacity,
-/// #10400), logical subinterfaces, and standard physical interface speeds (LV#43).
+/// LAG member aggregation, logical subinterfaces, and standard physical interface speeds.
 #[must_use]
 pub fn effective_interface_bandwidth_kbps(config: &NeutralConfig, iface_name: &str) -> Option<u64> {
-    effective_interface_bandwidth_inner(config, iface_name, 0)
+    effective_interface_bandwidth_kbps_with_ext(config, None, iface_name)
+}
+
+/// Computes the effective operational bandwidth of `iface_name` in `kbps`, also
+/// consulting Ring 2 `vendor_ext` (such as Junos SRX `reth` `chassis fabric redundancy-mode`, #10400).
+#[must_use]
+pub fn effective_interface_bandwidth_kbps_with_ext(
+    config: &NeutralConfig,
+    vendor_ext: Option<&VendorExtension>,
+    iface_name: &str,
+) -> Option<u64> {
+    effective_interface_bandwidth_inner(config, vendor_ext, iface_name, 0)
 }
 
 fn effective_interface_bandwidth_inner(
     config: &NeutralConfig,
+    vendor_ext: Option<&VendorExtension>,
     iface_name: &str,
     depth: u8,
 ) -> Option<u64> {
@@ -2863,7 +2706,7 @@ fn effective_interface_bandwidth_inner(
         if let Some(bw) = iface.bandwidth_kbps {
             return Some(bw);
         }
-        if let Some(eigrp_bw) = iface.eigrp.as_ref().and_then(|e| e.bandwidth_kbps) {
+        if let Some(eigrp_bw) = iface.eigrp().and_then(|e| e.bandwidth_kbps) {
             return Some(u64::from(eigrp_bw));
         }
     } else {
@@ -2871,8 +2714,7 @@ fn effective_interface_bandwidth_inner(
             m.name
                 .strip_prefix(iface_name)
                 .is_some_and(|r| r.starts_with('.'))
-                || m.bundle_id
-                    .as_deref()
+                || m.bundle_id()
                     .is_some_and(|b| b.eq_ignore_ascii_case(iface_name))
         });
         if !has_subif_or_member {
@@ -2882,17 +2724,16 @@ fn effective_interface_bandwidth_inner(
 
     let base_name = iface_name.split('.').next().unwrap_or(iface_name);
     if base_name != iface_name && config.interfaces.contains_key(base_name) {
-        return effective_interface_bandwidth_inner(config, base_name, depth + 1);
+        return effective_interface_bandwidth_inner(config, vendor_ext, base_name, depth + 1);
     }
 
-    let members: Vec<&NeutralInterface> = config
+    let members: Vec<&InterfaceConfig> = config
         .interfaces
         .values()
         .filter(|m| {
             m.enabled
                 && m.name != base_name
-                && m.bundle_id
-                    .as_deref()
+                && m.bundle_id()
                     .is_some_and(|b| b.eq_ignore_ascii_case(base_name))
         })
         .collect();
@@ -2904,17 +2745,17 @@ fn effective_interface_bandwidth_inner(
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_digit());
-        if is_reth
-            && config.fabric_redundancy_mode != Some(FabricRedundancyMode::IncreasedBandwidth)
-        {
+        let fabric_redundancy_mode = vendor_ext.and_then(|ve| ve.data().fabric_redundancy_mode);
+        if is_reth && fabric_redundancy_mode != Some(FabricRedundancyMode::IncreasedBandwidth) {
             let mut node0_bw = 0u64;
             let mut node1_bw = 0u64;
             let mut per_fpc: BTreeMap<u32, u64> = BTreeMap::new();
             let mut has_low = false;
             let mut has_high = false;
             for m in &members {
-                let mbw = effective_interface_bandwidth_inner(config, &m.name, depth + 1)
-                    .unwrap_or(1_000_000);
+                let mbw =
+                    effective_interface_bandwidth_inner(config, vendor_ext, &m.name, depth + 1)
+                        .unwrap_or(1_000_000);
                 if let Some(fpc) = junos_fpc_slot(&m.name) {
                     *per_fpc.entry(fpc).or_default() += mbw;
                     if fpc >= 5 {
@@ -2939,7 +2780,7 @@ fn effective_interface_bandwidth_inner(
 
         let mut total = 0u64;
         for m in &members {
-            let mbw = effective_interface_bandwidth_inner(config, &m.name, depth + 1)
+            let mbw = effective_interface_bandwidth_inner(config, vendor_ext, &m.name, depth + 1)
                 .unwrap_or(1_000_000);
             total = total.saturating_add(mbw);
         }

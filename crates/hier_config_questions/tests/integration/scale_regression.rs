@@ -1017,6 +1017,24 @@ fn compact_ir_and_dataplane_struct_size_budgets() {
         "VlanSet regressed to {vlan_set_bytes} B (budget <= 16 B)"
     );
 
+    let iface_bytes = size_of::<hier_config_ir::InterfaceConfig>();
+    assert!(
+        iface_bytes <= 128,
+        "InterfaceConfig regressed to {iface_bytes} B (budget <= 128 B)"
+    );
+
+    let neutral_bytes = size_of::<hier_config_ir::NeutralConfig>();
+    assert!(
+        neutral_bytes <= 256,
+        "NeutralConfig regressed to {neutral_bytes} B (budget <= 256 B)"
+    );
+
+    let device_bytes = size_of::<hier_config_ir::DeviceConfig>();
+    assert!(
+        device_bytes <= 336,
+        "DeviceConfig regressed to {device_bytes} B (budget <= 336 B)"
+    );
+
     let rib_entry_bytes = size_of::<hier_config_dataplane::PackedRibEntry>();
     assert!(
         rib_entry_bytes <= 16,

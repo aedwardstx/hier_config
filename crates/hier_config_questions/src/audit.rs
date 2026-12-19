@@ -107,7 +107,7 @@ impl EndpointSelector {
             }
             Self::Interface(node, iface) => {
                 if let Some(dev) = snapshot.device(node)
-                    && let Some(cfg) = dev.model.interfaces.get(iface)
+                    && let Some(cfg) = dev.neutral.interfaces.get(iface)
                     && cfg.enabled
                 {
                     locs.insert(StartLocation::interface(node.clone(), iface.clone()));
@@ -1901,22 +1901,22 @@ fn collect_network_starts<F>(
     }
 
     for (dev_name, device) in snapshot.devices() {
-        for iface in device.model.interfaces.values() {
-            if !iface.enabled || iface.bundle_id.is_some() {
+        for iface in device.neutral.interfaces.values() {
+            if !iface.enabled || iface.bundle_id().is_some() {
                 continue;
             }
             if matches!(
-                iface.switchport_mode,
+                iface.switchport_mode(),
                 Some(SwitchportMode::Access | SwitchportMode::Trunk)
             ) {
                 continue;
             }
             let matches = iface
-                .ipv4_addresses
+                .ipv4_addresses()
                 .iter()
                 .any(|&p| predicate(IpPrefix::V4(p)))
                 || iface
-                    .ipv6_addresses
+                    .ipv6_addresses()
                     .iter()
                     .any(|&p| predicate(IpPrefix::V6(p)));
             if matches {
@@ -1936,12 +1936,12 @@ fn resolve_device_starts(
 ) {
     if let Some(dev) = snapshot.device(name) {
         out.insert(StartLocation::node_vrf(name, DEFAULT_VRF));
-        for vrf in dev.model.vrfs.keys() {
+        for vrf in dev.neutral.vrfs.keys() {
             out.insert(StartLocation::node_vrf(name, vrf.clone()));
         }
-        for iface in dev.model.interfaces.values() {
-            if let Some(vrf) = &iface.vrf {
-                out.insert(StartLocation::node_vrf(name, vrf.clone()));
+        for iface in dev.neutral.interfaces.values() {
+            if let Some(vrf) = iface.vrf() {
+                out.insert(StartLocation::node_vrf(name, vrf.to_string()));
             }
         }
     }
@@ -1959,20 +1959,20 @@ fn collect_device_or_host_ips(
     out: &mut BTreeSet<HsIpPrefix>,
 ) {
     if let Some(dev) = snapshot.device(name) {
-        for iface in dev.model.interfaces.values() {
-            if !iface.enabled || iface.bundle_id.is_some() {
+        for iface in dev.neutral.interfaces.values() {
+            if !iface.enabled || iface.bundle_id().is_some() {
                 continue;
             }
-            let iface_vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+            let iface_vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
             if vrf_filter.is_some_and(|v| v != iface_vrf) {
                 continue;
             }
-            for p in &iface.ipv4_addresses {
+            for p in iface.ipv4_addresses() {
                 if let Ok(host) = HsIpv4Prefix::new(p.addr(), 32) {
                     out.insert(HsIpPrefix::V4(host));
                 }
             }
-            for p in &iface.ipv6_addresses {
+            for p in iface.ipv6_addresses() {
                 if let Ok(host) = HsIpv6Prefix::new(p.addr(), 128) {
                     out.insert(HsIpPrefix::V6(host));
                 }
@@ -2003,15 +2003,15 @@ fn collect_interface_ips(
     out: &mut BTreeSet<HsIpPrefix>,
 ) {
     if let Some(dev) = snapshot.device(node)
-        && let Some(iface) = dev.model.interfaces.get(iface_name)
+        && let Some(iface) = dev.neutral.interfaces.get(iface_name)
         && iface.enabled
     {
-        for p in &iface.ipv4_addresses {
+        for p in iface.ipv4_addresses() {
             if let Ok(hp) = HsIpv4Prefix::new(p.addr(), 32) {
                 out.insert(HsIpPrefix::V4(hp));
             }
         }
-        for p in &iface.ipv6_addresses {
+        for p in iface.ipv6_addresses() {
             if let Ok(hp) = HsIpv6Prefix::new(p.addr(), 128) {
                 out.insert(HsIpPrefix::V6(hp));
             }

@@ -73,7 +73,7 @@ impl ManagementPostureQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
                 continue;
             }
-            let mgmt = dev.model.effective_management();
+            let mgmt = dev.neutral.effective_management();
 
             let weak_ssh_ver = mgmt
                 .access
@@ -286,7 +286,7 @@ impl TelemetryAndFlowQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
                 continue;
             }
-            let mgmt = dev.model.effective_management();
+            let mgmt = dev.neutral.effective_management();
 
             for api in &mgmt.access.apis {
                 let endpoint = api
@@ -334,7 +334,7 @@ impl TelemetryAndFlowQuestion {
                 );
             }
 
-            if let Some(ext) = dev.model.vendor_ext.as_deref() {
+            if let Some(ext) = dev.vendor_ext.as_deref() {
                 for agent in ext.telemetry_agent_postures() {
                     table.push_row(
                         AnswerRow::new()
@@ -388,7 +388,7 @@ impl VendorExtensionsQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
                 continue;
             }
-            if let Some(ext) = dev.model.vendor_ext.as_deref() {
+            if let Some(ext) = dev.vendor_ext.as_deref() {
                 for row in ext.flatten_entries() {
                     table.push_row(
                         AnswerRow::new()

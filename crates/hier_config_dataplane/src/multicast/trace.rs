@@ -503,9 +503,8 @@ fn check_boundary_and_ttl(
         return true;
     };
     let Some(icfg) = dev_cfg
-        .model
-        .multicast
-        .as_deref()
+        .neutral
+        .multicast()
         .and_then(|m| m.interfaces.get(out_iface))
     else {
         return true;
@@ -530,7 +529,7 @@ fn check_boundary_and_ttl(
     }
     if let Some(acl_name) = &icfg.boundary_acl {
         if let IpAddr::V4(g4) = group {
-            if let Some(acl) = dev_cfg.model.ipv4_acls.get(acl_name) {
+            if let Some(acl) = dev_cfg.neutral.ipv4_acls_or_empty().get(acl_name) {
                 let mut permitted = false;
                 for line in &acl.lines {
                     let matches = line.dst_prefix.map_or(true, |p| {

@@ -32,7 +32,7 @@ use child::PyHConfigChild;
 use children::{PyHConfigChildren, PyHConfigChildrenIter};
 use errors::{DuplicateChildError, HierConfigError, InvalidConfigError, UnmodeledResidualError};
 use lazy_snapshot::PyLazySnapshot;
-use neutral::PyNeutralConfig;
+use neutral::{PyDeviceConfig, PyNeutralConfig, PySemanticDiff, PySemanticDiffEntry};
 use questions::{
     PyAnswerTable, PyAssertionResult, PyAuditFinding, PyAuditReport, PyFlow, PyNetworkAuditSuite,
     PyTrace,
@@ -222,6 +222,9 @@ fn _hier_config_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHConfigChildrenIter>()?;
     m.add_class::<comments::PyNodeComments>()?;
     m.add_class::<PyNeutralConfig>()?;
+    m.add_class::<PyDeviceConfig>()?;
+    m.add_class::<PySemanticDiff>()?;
+    m.add_class::<PySemanticDiffEntry>()?;
     m.add_class::<PyLazySnapshot>()?;
     m.add_class::<PyNetworkSnapshot>()?;
     m.add_class::<PyFlow>()?;

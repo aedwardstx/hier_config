@@ -101,7 +101,7 @@ set protocols bgp group EBGP neighbor 10.0.34.1 peer-as 65001
 ";
     // Add connected redistribution on r4 so 198.51.100.0/24 is originated into BGP.
     let mut r4_dev = parse_device(Platform::JuniperJunos, r4_junos);
-    r4_dev.model.bgp_processes[0].redistribute_connected = true;
+    r4_dev.neutral.routing.bgp_processes[0].redistribute_connected = true;
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", parse_device(Platform::CiscoIos, r1_cfg))
@@ -1179,7 +1179,7 @@ ip route 192.0.2.50 255.255.255.255 198.51.100.2 track 5
 ";
     let t_dev = parse_device(Platform::CiscoIos, track_cfg);
     let ribs = hier_config_dataplane::compute_device_ribs_with_tracks(
-        &t_dev.model,
+        &t_dev.neutral,
         &TrackEvaluator::new(),
     );
     let rib = ribs.get(DEFAULT_VRF).expect("default rib");
@@ -1231,7 +1231,7 @@ set protocols bgp group EBGP neighbor 198.51.100.2 peer-as 65002
 set protocols bgp group EBGP neighbor 198.51.100.2 local-as 65099
 ";
     let mut j_dev = parse_device(Platform::JuniperJunos, j_exp);
-    j_dev.model.bgp_processes[0].redistribute_connected = true;
+    j_dev.neutral.routing.bgp_processes[0].redistribute_connected = true;
     let peer_ios = "\
 hostname peer-ios
 interface GigabitEthernet0/0
@@ -1358,8 +1358,14 @@ fn upstream_batfish_bgp_and_rpl_testrigs() {
         let a1 = load_corpus_config(&corpus, &format!("{base}/a1"), Platform::AristaEos);
         let n2 = load_corpus_config(&corpus, &format!("{base}/n2"), Platform::CiscoNxos);
         let x = load_corpus_config(&corpus, &format!("{base}/x"), Platform::CiscoIos);
-        assert_eq!(a1.model.bgp_processes[0].confederation_id, Some(64510));
-        assert_eq!(n2.model.bgp_processes[0].confederation_id, Some(64510));
+        assert_eq!(
+            a1.neutral.routing.bgp_processes[0].confederation_id,
+            Some(64510)
+        );
+        assert_eq!(
+            n2.neutral.routing.bgp_processes[0].confederation_id,
+            Some(64510)
+        );
         let snap = NetworkSnapshot::new()
             .with_device("a1", a1)
             .with_device("n2", n2)
@@ -1446,7 +1452,7 @@ fn upstream_batfish_bgp_and_rpl_testrigs() {
         let base = format!("{res}/vendor/arista/grammar/snapshots/arista-bgp-local-as/configs");
         let r1 = load_corpus_config(&corpus, &format!("{base}/r1"), Platform::AristaEos);
         let mut r2 = load_corpus_config(&corpus, &format!("{base}/r2"), Platform::AristaEos);
-        r2.model.bgp_processes[0].redistribute_connected = true;
+        r2.neutral.routing.bgp_processes[0].redistribute_connected = true;
         let snap = NetworkSnapshot::new()
             .with_device("r1", r1)
             .with_device("r2", r2);
@@ -1473,8 +1479,8 @@ fn upstream_batfish_bgp_and_rpl_testrigs() {
             &format!("{base}/arista_enabled"),
             Platform::AristaEos,
         );
-        assert!(!disabled.model.bgp_processes[0].multipath_relax);
-        assert_eq!(enabled.model.bgp_processes[0].local_as, 1);
+        assert!(!disabled.neutral.routing.bgp_processes[0].multipath_relax);
+        assert_eq!(enabled.neutral.routing.bgp_processes[0].local_as, 1);
     }
 
     // 7. arista-bgp-remove-private-as

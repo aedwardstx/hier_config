@@ -129,15 +129,17 @@ fn route_arena_fork_preserves_parent_ids() {
 #[test]
 fn packed_vrf_rib_and_bgp_table_round_trip_losslessly() {
     let mut cfg = NeutralConfig::new();
-    cfg.hostname = Some("r1".to_string());
+    cfg.system.hostname = Some("r1".to_string());
     let mut eth0 = NeutralInterface::new("Ethernet0");
-    eth0.ipv4_addresses
+    eth0.l3_mut()
+        .ipv4_addresses
         .push(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 1), 24).expect("v4"));
-    eth0.ipv6_addresses
+    eth0.l3_mut()
+        .ipv6_addresses
         .push(Ipv6Prefix::new("2001:db8:1::1".parse().expect("v6"), 64).expect("v6"));
     cfg.interfaces.insert(eth0.name.clone(), eth0);
 
-    cfg.static_routes.push(StaticRoute {
+    cfg.routing.static_routes.push(StaticRoute {
         prefix: v4_prefix(203, 0, 113, 0, 24),
         next_hop: StaticRouteNextHop::InterfaceAndIp {
             interface: "Ethernet0".to_string(),
@@ -152,7 +154,7 @@ fn packed_vrf_rib_and_bgp_table_round_trip_losslessly() {
         color2: None,
         no_resolve: false,
     });
-    cfg.static_routes.push(StaticRoute {
+    cfg.routing.static_routes.push(StaticRoute {
         prefix: v4_prefix(198, 51, 100, 0, 24),
         next_hop: StaticRouteNextHop::Discard,
         vrf: DEFAULT_VRF.to_string(),
@@ -164,7 +166,7 @@ fn packed_vrf_rib_and_bgp_table_round_trip_losslessly() {
         color2: None,
         no_resolve: false,
     });
-    cfg.static_routes.push(StaticRoute {
+    cfg.routing.static_routes.push(StaticRoute {
         prefix: v6_prefix("2001:db8:2::".parse().expect("v6"), 48),
         next_hop: StaticRouteNextHop::InterfaceAndIp {
             interface: "Ethernet0".to_string(),
@@ -232,23 +234,25 @@ fn build_fifty_leaf_snapshot() -> NetworkSnapshot {
     for i in 0u8..50 {
         let name = format!("leaf-{i:02}");
         let mut cfg = NeutralConfig::new();
-        cfg.hostname = Some(name.clone());
+        cfg.system.hostname = Some(name.clone());
 
         let base_octet = i * 4;
         let spine_ip = Ipv4Addr::new(198, 51, 100, base_octet + 1);
         let leaf_ip = Ipv4Addr::new(198, 51, 100, base_octet + 2);
         let mut eth1 = NeutralInterface::new("Ethernet1");
-        eth1.ipv4_addresses
+        eth1.l3_mut()
+            .ipv4_addresses
             .push(Ipv4Prefix::new(leaf_ip, 30).expect("valid /30"));
         cfg.interfaces.insert(eth1.name.clone(), eth1);
 
         let lo_ip = Ipv4Addr::new(192, 0, 2, i + 1);
         let mut lo0 = NeutralInterface::new("Loopback0");
-        lo0.ipv4_addresses
+        lo0.l3_mut()
+            .ipv4_addresses
             .push(Ipv4Prefix::new(lo_ip, 32).expect("valid /32"));
         cfg.interfaces.insert(lo0.name.clone(), lo0);
 
-        cfg.static_routes.push(StaticRoute {
+        cfg.routing.static_routes.push(StaticRoute {
             prefix: v4_prefix(0, 0, 0, 0, 0),
             next_hop: StaticRouteNextHop::InterfaceAndIp {
                 interface: "Ethernet1".to_string(),
@@ -264,7 +268,7 @@ fn build_fifty_leaf_snapshot() -> NetworkSnapshot {
             no_resolve: false,
         });
         for j in 0u8..16 {
-            cfg.static_routes.push(StaticRoute {
+            cfg.routing.static_routes.push(StaticRoute {
                 prefix: v4_prefix(203, 0, 113, j * 16, 28),
                 next_hop: StaticRouteNextHop::InterfaceAndIp {
                     interface: "Ethernet1".to_string(),
@@ -280,7 +284,7 @@ fn build_fifty_leaf_snapshot() -> NetworkSnapshot {
                 no_resolve: false,
             });
         }
-        cfg.static_routes.push(StaticRoute {
+        cfg.routing.static_routes.push(StaticRoute {
             prefix: v4_prefix(203, 0, 113, 240, 28),
             next_hop: StaticRouteNextHop::Discard,
             vrf: DEFAULT_VRF.to_string(),
@@ -579,14 +583,15 @@ fn bmp_oracle_diff_classifies_three_discrepancy_buckets() {
 #[test]
 fn simd_packed_rib_lookup_and_bgp_attr_membership() {
     let mut cfg = NeutralConfig::new();
-    cfg.hostname = Some("r-simd".to_string());
+    cfg.system.hostname = Some("r-simd".to_string());
     let mut eth0 = NeutralInterface::new("Ethernet0");
-    eth0.ipv4_addresses
+    eth0.l3_mut()
+        .ipv4_addresses
         .push(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 1), 24).expect("v4"));
     cfg.interfaces.insert(eth0.name.clone(), eth0);
 
     for i in 0u8..32 {
-        cfg.static_routes.push(StaticRoute {
+        cfg.routing.static_routes.push(StaticRoute {
             prefix: v4_prefix(198, 51, i, 0, 24),
             next_hop: StaticRouteNextHop::Discard,
             vrf: DEFAULT_VRF.to_string(),

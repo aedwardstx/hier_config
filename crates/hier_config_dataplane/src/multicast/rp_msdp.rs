@@ -124,9 +124,8 @@ pub fn resolve_rp_for_group(
     let dev_cfg = snapshot.devices().get(node)?;
     let vrf_key = if vrf.is_empty() { DEFAULT_VRF } else { vrf };
     let vcfg = dev_cfg
-        .model
-        .multicast
-        .as_deref()
+        .neutral
+        .multicast()
         .and_then(|m| m.vrfs.get(vrf_key));
 
     // 1. IPv6 Embedded-RP (RFC 3956)
@@ -144,7 +143,7 @@ pub fn resolve_rp_for_group(
         for rp in &v.rp_config.static_rps {
             if rp.override_dynamic && rp.rp_addr.is_ipv6() == group.is_ipv6() {
                 if rp_matches_group(
-                    &dev_cfg.model,
+                    &dev_cfg.neutral,
                     rp.group_acl.as_deref(),
                     &rp.group_prefixes,
                     group,
@@ -187,7 +186,7 @@ pub fn resolve_rp_for_group(
         for rp in &v.rp_config.static_rps {
             if !rp.override_dynamic && rp.rp_addr.is_ipv6() == group.is_ipv6() {
                 if rp_matches_group(
-                    &dev_cfg.model,
+                    &dev_cfg.neutral,
                     rp.group_acl.as_deref(),
                     &rp.group_prefixes,
                     group,
@@ -212,7 +211,7 @@ fn rp_matches_group(
     }
     if let Some(acl_name) = group_acl {
         if let IpAddr::V4(g4) = group {
-            if let Some(acl) = model.ipv4_acls.get(acl_name) {
+            if let Some(acl) = model.ipv4_acls_or_empty().get(acl_name) {
                 for line in &acl.lines {
                     let matches = line.dst_prefix.map_or(true, |p| {
                         prefix_contains_ip(IpPrefix::V4(p), IpAddr::V4(g4))
@@ -259,11 +258,14 @@ fn iface_primary_ip(
     dev_cfg: &hier_config_ir::NeutralDeviceConfig,
     iface_name: &str,
 ) -> Option<IpAddr> {
-    let iface = dev_cfg.model.interfaces.get(iface_name)?;
-    if let Some(p4) = iface.ipv4_addresses.first() {
+    let iface = dev_cfg.neutral.interfaces.get(iface_name)?;
+    if let Some(p4) = iface.ipv4_addresses().first() {
         return Some(IpAddr::V4(p4.addr()));
     }
-    iface.ipv6_addresses.first().map(|p6| IpAddr::V6(p6.addr()))
+    iface
+        .ipv6_addresses()
+        .first()
+        .map(|p6| IpAddr::V6(p6.addr()))
 }
 
 /// Converges RP discovery tables (BSR / Auto-RP / Static / Embedded-RP) and
@@ -291,15 +293,15 @@ pub fn converge_rp_and_msdp(
     let mut ip_to_node: BTreeMap<IpAddr, String> = BTreeMap::new();
 
     for (dev_name, dev_cfg) in snapshot.devices() {
-        for iface in dev_cfg.model.interfaces.values() {
-            for p4 in &iface.ipv4_addresses {
+        for iface in dev_cfg.neutral.interfaces.values() {
+            for p4 in iface.ipv4_addresses() {
                 ip_to_node.insert(IpAddr::V4(p4.addr()), dev_name.clone());
             }
-            for p6 in &iface.ipv6_addresses {
+            for p6 in iface.ipv6_addresses() {
                 ip_to_node.insert(IpAddr::V6(p6.addr()), dev_name.clone());
             }
         }
-        let Some(mcast) = dev_cfg.model.multicast.as_deref() else {
+        let Some(mcast) = dev_cfg.neutral.multicast() else {
             continue;
         };
         for (vrf_name, vcfg) in &mcast.vrfs {
@@ -338,7 +340,7 @@ pub fn converge_rp_and_msdp(
     // Build per-(device, vrf) RP mapping summaries and detect cross-device RP conflicts.
     let mut vrf_distinct_rps: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
     for (dev_name, dev_cfg) in snapshot.devices() {
-        let Some(mcast) = dev_cfg.model.multicast.as_deref() else {
+        let Some(mcast) = dev_cfg.neutral.multicast() else {
             continue;
         };
         for (vrf_name, vcfg) in &mcast.vrfs {
@@ -426,7 +428,7 @@ pub fn converge_rp_and_msdp(
 
     // Seed local MSDP / Anycast-RP SA entries from active_sources on RPs.
     for (dev_name, dev_cfg) in snapshot.devices() {
-        let Some(mcast) = dev_cfg.model.multicast.as_deref() else {
+        let Some(mcast) = dev_cfg.neutral.multicast() else {
             continue;
         };
         for (vrf_name, vcfg) in &mcast.vrfs {
@@ -460,7 +462,7 @@ pub fn converge_rp_and_msdp(
         let mut changed = false;
         let current = msdp_caches.clone();
         for (dev_name, dev_cfg) in snapshot.devices() {
-            let Some(mcast) = dev_cfg.model.multicast.as_deref() else {
+            let Some(mcast) = dev_cfg.neutral.multicast() else {
                 continue;
             };
             for (vrf_name, vcfg) in &mcast.vrfs {

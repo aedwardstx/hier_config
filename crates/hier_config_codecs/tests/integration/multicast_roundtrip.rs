@@ -27,7 +27,8 @@ fn assert_zero_residual_roundtrip(
     let rendered = render_tree(&ndc, platform, RenderMode::Strict).expect("render tree");
     let re_lowered = lower_tree(&rendered.tree).expect("re-lower rendered tree");
     assert_eq!(
-        ndc.model.multicast, re_lowered.model.multicast,
+        ndc.neutral.multicast(),
+        re_lowered.neutral.multicast(),
         "multicast IR must survive lossless round-trip on {platform:?}"
     );
     ndc
@@ -73,7 +74,7 @@ router bgp 65001
   neighbor 10.0.0.2 route-reflector-client
 ";
     let ndc = assert_zero_residual_roundtrip(Platform::CiscoIos, cfg);
-    let mcast = ndc.model.multicast.as_deref().expect("multicast lowered");
+    let mcast = ndc.neutral.multicast().expect("multicast lowered");
     let def = mcast.vrfs.get(DEFAULT_VRF).expect("default vrf");
     assert!(def.enabled);
     assert!(def.ssm_enabled);
@@ -137,7 +138,7 @@ bier
   encapsulation mpls 16000 16015
 ";
     let ndc = assert_zero_residual_roundtrip(Platform::CiscoXr, cfg);
-    let mcast = ndc.model.multicast.as_deref().expect("xr multicast");
+    let mcast = ndc.neutral.multicast().expect("xr multicast");
     let mpls = mcast.mpls.as_ref().expect("mpls multicast");
     assert!(mpls.mldp_enabled);
     assert!(mpls.mldp_mofrr);
@@ -163,9 +164,8 @@ interface Ethernet1
     let eos_ndc = assert_zero_residual_roundtrip(Platform::AristaEos, eos_cfg);
     assert!(
         eos_ndc
-            .model
-            .multicast
-            .as_deref()
+            .neutral
+            .multicast()
             .is_some_and(|m| m.interfaces.contains_key("Ethernet1"))
     );
 
@@ -178,9 +178,8 @@ set routing-instances CUST_C provider-tunnel ldp-p2mp
 ";
     let junos_ndc = assert_zero_residual_roundtrip(Platform::JuniperJunos, junos_cfg);
     let cust_c = junos_ndc
-        .model
-        .multicast
-        .as_deref()
+        .neutral
+        .multicast()
         .and_then(|m| m.vrfs.get("CUST_C"))
         .expect("CUST_C");
     assert!(cust_c.mvpn.is_some());
@@ -195,9 +194,8 @@ evpn
 ";
     let nxos_ndc = assert_zero_residual_roundtrip(Platform::CiscoNxos, nxos_cfg);
     let evpn = nxos_ndc
-        .model
-        .multicast
-        .as_deref()
+        .neutral
+        .multicast()
         .and_then(|m| m.evpn.as_ref())
         .expect("nxos evpn multicast");
     assert!(evpn.smet_enabled);
@@ -210,7 +208,7 @@ fn forwarding_only_mode_skips_multicast_allocation_when_requested() {
     let tree = Tree::from_str(Platform::CiscoIos, cfg).expect("parse");
     let ndc = lower_tree_with_opts(&tree, LoweringOptions::forwarding_only()).expect("lower");
     assert!(
-        ndc.model.multicast.is_none(),
+        ndc.neutral.multicast().is_none(),
         "ForwardingOnly must not allocate MulticastConfig"
     );
 }
@@ -222,7 +220,7 @@ fn frr_and_sros_standalone_multicast_parsers_populate_ir() {
         "ip pim rp-address 10.255.0.1\ninterface eth0\n ip pim\n ip igmp\n ip igmp join 239.1.1.1\n",
         &mut frr_model,
     );
-    let fm = frr_model.multicast.as_deref().expect("frr multicast");
+    let fm = frr_model.multicast().expect("frr multicast");
     assert_eq!(
         fm.interfaces.get("eth0").and_then(|i| i.pim_mode),
         Some(PimMode::Sparse)
@@ -237,7 +235,7 @@ fn frr_and_sros_standalone_multicast_parsers_populate_ir() {
         "vprn 100\n pim\n  address 10.255.0.1\n exit\n mvpn\n  mldp\n exit\n",
         &mut sros_model,
     );
-    let sm = sros_model.multicast.as_deref().expect("sros multicast");
+    let sm = sros_model.multicast().expect("sros multicast");
     assert!(
         sm.vrfs
             .get("vprn-100")

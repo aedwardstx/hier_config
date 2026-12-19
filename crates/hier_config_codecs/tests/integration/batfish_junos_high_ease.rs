@@ -35,11 +35,11 @@ set security policies global policy GLOBAL_WEB then permit no-services-offload
 set security policies global policy GLOBAL_WEB then log session-init
 ";
     let lowered = lower_junos(cfg);
-    assert_eq!(lowered.model.zone_policies.len(), 2);
+    assert_eq!(lowered.neutral.zone_policies().len(), 2);
 
     let zone_rule = lowered
-        .model
-        .zone_policies
+        .neutral
+        .zone_policies()
         .iter()
         .find(|r| r.name == "ALLOW_NO_OFFLOAD")
         .expect("zone policy ALLOW_NO_OFFLOAD");
@@ -49,8 +49,8 @@ set security policies global policy GLOBAL_WEB then log session-init
     assert!(zone_rule.applications.contains("junos-https"));
 
     let global_rule = lowered
-        .model
-        .zone_policies
+        .neutral
+        .zone_policies()
         .iter()
         .find(|r| r.name == "GLOBAL_WEB")
         .expect("global policy GLOBAL_WEB");
@@ -94,8 +94,8 @@ set security policies from-zone trust to-zone untrust policy EXCLUDE_RULE then p
 ";
     let lowered = lower_junos(cfg);
     let rule = lowered
-        .model
-        .zone_policies
+        .neutral
+        .zone_policies()
         .iter()
         .find(|r| r.name == "EXCLUDE_RULE")
         .expect("policy EXCLUDE_RULE");
@@ -148,38 +148,50 @@ set interfaces ge-0/0/4 unit 0 family ethernet-switching vlan members all
 
     // Default mode when `interface-mode` is omitted on a single-VLAN port is Access.
     let ge1 = lowered
-        .model
+        .neutral
         .interfaces
         .get("ge-0/0/1.0")
         .expect("ge-0/0/1.0");
-    assert_eq!(ge1.switchport_mode, Some(SwitchportMode::Access));
-    assert_eq!(ge1.access_vlan, Some(10));
+    assert_eq!(ge1.switchport_mode(), Some(SwitchportMode::Access));
+    assert_eq!(ge1.access_vlan(), Some(10));
 
     // ELS physical `native-vlan-id CORP` propagates to `ge-0/0/2.0` + bracketed members.
     let ge2 = lowered
-        .model
+        .neutral
         .interfaces
         .get("ge-0/0/2.0")
         .expect("ge-0/0/2.0");
-    assert_eq!(ge2.switchport_mode, Some(SwitchportMode::Trunk));
-    assert_eq!(ge2.native_vlan, Some(10));
-    assert_eq!(ge2.allowed_vlans, BTreeSet::from([10, 20, 30]));
+    assert_eq!(ge2.switchport_mode(), Some(SwitchportMode::Trunk));
+    assert_eq!(ge2.native_vlan(), Some(10));
+    assert_eq!(
+        ge2.allowed_vlans()
+            .map(|v| v.iter().collect::<BTreeSet<_>>()),
+        Some(BTreeSet::from([10, 20, 30]))
+    );
 
     // Numeric range `10-12`.
     let ge3 = lowered
-        .model
+        .neutral
         .interfaces
         .get("ge-0/0/3.0")
         .expect("ge-0/0/3.0");
-    assert_eq!(ge3.allowed_vlans, BTreeSet::from([10, 11, 12]));
+    assert_eq!(
+        ge3.allowed_vlans()
+            .map(|v| v.iter().collect::<BTreeSet<_>>()),
+        Some(BTreeSet::from([10, 11, 12]))
+    );
 
     // Keyword `all` expands to all defined VLANs.
     let ge4 = lowered
-        .model
+        .neutral
         .interfaces
         .get("ge-0/0/4.0")
         .expect("ge-0/0/4.0");
-    assert_eq!(ge4.allowed_vlans, BTreeSet::from([10, 20, 30]));
+    assert_eq!(
+        ge4.allowed_vlans()
+            .map(|v| v.iter().collect::<BTreeSet<_>>()),
+        Some(BTreeSet::from([10, 20, 30]))
+    );
 }
 
 #[test]
@@ -192,11 +204,11 @@ set interfaces gr-0/0/0 unit 0 family inet address 10.255.0.1/30
 ";
     let lowered = lower_junos(cfg);
     let gr0 = lowered
-        .model
+        .neutral
         .interfaces
         .get("gr-0/0/0.0")
         .expect("gr-0/0/0.0");
-    let tun = gr0.tunnel.as_ref().expect("GRE tunnel config");
+    let tun = gr0.tunnel.as_deref().expect("GRE tunnel config");
     assert_eq!(tun.source_ip, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
     assert_eq!(
         tun.destination_ip,
@@ -204,7 +216,7 @@ set interfaces gr-0/0/0 unit 0 family inet address 10.255.0.1/30
     );
     assert_eq!(tun.tunnel_key, Some(42));
     assert_eq!(
-        gr0.ipv4_addresses,
+        gr0.ipv4_addresses(),
         vec!["10.255.0.1/30".parse::<Ipv4Prefix>().unwrap()]
     );
 
@@ -236,12 +248,18 @@ set interfaces xe-0/0/1 unit 200 encapsulation vlan-bridge
 set interfaces irb unit 300 family inet address 10.30.0.1/24
 ";
     let lowered = lower_junos(cfg);
-    assert!(lowered.model.vxlan_vnis.contains_key(&10100));
+    assert!(
+        lowered
+            .neutral
+            .vxlan_vnis()
+            .is_some_and(|m| m.contains_key(&10100))
+    );
 
     let referenced_vlans: BTreeSet<&str> = lowered
-        .model
+        .neutral
         .structure_references
         .iter()
+        .flat_map(|v| v.iter())
         .filter(|r| r.target.kind == StructureKind::Vlan)
         .map(|r| r.target.name.as_str())
         .collect();
@@ -259,15 +277,17 @@ set interfaces irb unit 300 family inet address 10.30.0.1/24
     );
 
     let unused: BTreeSet<&StructureId> = lowered
-        .model
+        .neutral
         .defined_structures
         .iter()
+        .flat_map(|s| s.iter())
         .filter(|id| {
             id.kind == StructureKind::Vlan
                 && !lowered
-                    .model
+                    .neutral
                     .structure_references
                     .iter()
+                    .flat_map(|v| v.iter())
                     .any(|r| &r.target == *id)
         })
         .collect();
@@ -290,17 +310,18 @@ set interfaces ge-0/0/1 unit 0 family inet6 filter input-list [ V6_CHAIN1 V6_CHA
 ";
     let lowered = lower_junos(cfg);
     let ge0 = lowered
-        .model
+        .neutral
         .interfaces
         .get("ge-0/0/0.0")
         .expect("ge-0/0/0.0");
-    assert_eq!(ge0.ingress_ipv6_acl.as_deref(), Some("V6_IN"));
-    assert_eq!(ge0.egress_ipv6_acl.as_deref(), Some("V6_OUT"));
+    assert_eq!(ge0.ingress_ipv6_acl(), Some("V6_IN"));
+    assert_eq!(ge0.egress_ipv6_acl(), Some("V6_OUT"));
 
     let referenced_v6: BTreeSet<&str> = lowered
-        .model
+        .neutral
         .structure_references
         .iter()
+        .flat_map(|v| v.iter())
         .filter(|r| r.target.kind == StructureKind::Ipv6Acl)
         .map(|r| r.target.name.as_str())
         .collect();
@@ -321,18 +342,19 @@ set interfaces ae0 unit 0 family ethernet-switching interface-mode trunk
 ";
     let lowered = lower_junos(cfg);
     let ae0 = lowered
-        .model
+        .neutral
         .interfaces
         .get("ae0")
         .expect("ae0 must be defined in model.interfaces");
-    let esi = ae0.evpn_esi.as_ref().expect("ae0 EVPN ESI must be parsed");
+    let esi = ae0.evpn_esi().expect("ae0 EVPN ESI must be parsed");
     assert_eq!(esi.esi.as_deref(), Some("00:11:22:33:44:55:66:77:88:99"));
     assert_eq!(esi.all_active, Some(true));
     assert!(
         lowered
-            .model
+            .neutral
             .defined_structures
-            .contains(&StructureId::new(StructureKind::Interface, "ae0"))
+            .as_deref()
+            .is_some_and(|s| s.contains(&StructureId::new(StructureKind::Interface, "ae0")))
     );
 
     let rendered =
@@ -369,22 +391,27 @@ set interfaces interface-range TRUNK_PORTS unit 0 family ethernet-switching vlan
     let lowered = lower_junos(cfg);
     for iface_name in ["ge-0/0/1.0", "ge-0/0/10.0", "ge-0/0/11.0", "ge-0/0/12.0"] {
         let iface = lowered
-            .model
+            .neutral
             .interfaces
             .get(iface_name)
             .unwrap_or_else(|| panic!("expected expanded member {iface_name}"));
-        assert_eq!(iface.switchport_mode, Some(SwitchportMode::Access));
-        assert_eq!(iface.access_vlan, Some(100));
+        assert_eq!(iface.switchport_mode(), Some(SwitchportMode::Access));
+        assert_eq!(iface.access_vlan(), Some(100));
     }
 
     let trunk = lowered
-        .model
+        .neutral
         .interfaces
         .get("ge-0/0/20.0")
         .expect("ge-0/0/20.0");
-    assert_eq!(trunk.switchport_mode, Some(SwitchportMode::Trunk));
-    assert_eq!(trunk.native_vlan, Some(100));
-    assert_eq!(trunk.allowed_vlans, BTreeSet::from([100, 200]));
+    assert_eq!(trunk.switchport_mode(), Some(SwitchportMode::Trunk));
+    assert_eq!(trunk.native_vlan(), Some(100));
+    assert_eq!(
+        trunk
+            .allowed_vlans()
+            .map(|v| v.iter().collect::<BTreeSet<_>>()),
+        Some(BTreeSet::from([100, 200]))
+    );
 }
 
 #[test]
@@ -404,7 +431,8 @@ set protocols ospf area 0.0.0.1 interface ge-0/0/1.0
 ";
     let lowered = lower_junos(cfg);
     let ospf = lowered
-        .model
+        .neutral
+        .routing
         .ospf_processes
         .iter()
         .find(|p| p.vrf == DEFAULT_VRF)
@@ -436,27 +464,36 @@ set policy-options policy-statement LEAK_FROM_VRF term T1 then accept
     let lowered = lower_junos(cfg);
     assert!(
         lowered
-            .model
+            .neutral
+            .policy
             .route_policies
             .contains_key("LEAK_FROM_MASTER")
     );
-    assert!(lowered.model.route_policies.contains_key("LEAK_FROM_VRF"));
+    assert!(
+        lowered
+            .neutral
+            .policy
+            .route_policies
+            .contains_key("LEAK_FROM_VRF")
+    );
 
     // `master` aliases DEFAULT_VRF and must NOT produce an undefined VRF reference.
     assert!(
         !lowered
-            .model
+            .neutral
             .structure_references
             .iter()
+            .flat_map(|v| v.iter())
             .any(|r| r.target == StructureId::new(StructureKind::Vrf, "master")),
         "master must alias DEFAULT_VRF, not reference an undefined VRF"
     );
     // Non-default VRF_A IS tracked as a VRF reference.
     assert!(
         lowered
-            .model
+            .neutral
             .structure_references
             .iter()
+            .flat_map(|v| v.iter())
             .any(|r| r.target == StructureId::new(StructureKind::Vrf, "VRF_A"))
     );
 }
@@ -474,14 +511,16 @@ set routing-options rib-groups MASTER_RG import-policy [ POL1 POL2 ]
 set routing-options interface-routes rib-group inet MASTER_RG
 ";
     let lowered = lower_junos(cfg);
-    assert!(lowered.model.rib_groups.contains_key("EMPTY_RG"));
-    assert!(lowered.model.rib_groups.contains_key("PARTIAL_RG"));
+    let rib_groups = &lowered
+        .vendor_ext
+        .as_deref()
+        .expect("vendor_ext")
+        .data()
+        .rib_groups;
+    assert!(rib_groups.contains_key("EMPTY_RG"));
+    assert!(rib_groups.contains_key("PARTIAL_RG"));
 
-    let master_rg = lowered
-        .model
-        .rib_groups
-        .get("MASTER_RG")
-        .expect("MASTER_RG");
+    let master_rg = rib_groups.get("MASTER_RG").expect("MASTER_RG");
     assert_eq!(master_rg.source_vrf(), Some(DEFAULT_VRF));
     assert_eq!(master_rg.target_vrfs(), vec!["VRF_A"]);
     assert_eq!(master_rg.import_policy.as_deref(), Some("POL1"));
@@ -495,8 +534,8 @@ set routing-options static route 10.200.0.0/16 as-path path \"65001 65002\"
 set routing-options static route 10.200.0.0/16 as-path origin igp
 ";
     let lowered = lower_junos(cfg);
-    assert_eq!(lowered.model.static_routes.len(), 1);
-    let route = &lowered.model.static_routes[0];
+    assert_eq!(lowered.neutral.routing.static_routes.len(), 1);
+    let route = &lowered.neutral.routing.static_routes[0];
     assert_eq!(
         route.prefix,
         IpPrefix::V4("10.200.0.0/16".parse::<Ipv4Prefix>().unwrap())

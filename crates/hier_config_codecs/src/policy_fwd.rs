@@ -97,7 +97,7 @@ pub fn lower_interface_pbr_leaf(
         return false;
     };
 
-    iface.pbr_policy = Some(name.to_string());
+    iface.security_mut().pbr_policy = Some(name.to_string());
     refs.push(StructureRef {
         target: StructureId::new(StructureKind::RoutePolicy, name),
         context: format!("interface {} pbr_policy", iface.name),
@@ -117,7 +117,7 @@ pub fn synthesize_pbr_policies(
     let bound_policies: BTreeSet<String> = model
         .interfaces
         .values()
-        .filter_map(|iface| iface.pbr_policy.clone())
+        .filter_map(|iface| iface.pbr_policy().map(str::to_string))
         .collect();
 
     for top_id in tree.arena[tree.root].children.iter() {
@@ -183,6 +183,7 @@ pub fn synthesize_pbr_policies(
                 consumed.mark(cid);
             }
             let policy = model
+                .overlays_mut()
                 .pbr_policies
                 .entry(name.to_string())
                 .or_insert_with(|| PbrPolicy::new(name));
@@ -234,6 +235,7 @@ fn lower_network_object_group(
 ) {
     let group = std::sync::Arc::make_mut(
         model
+            .security_mut()
             .network_object_groups
             .entry(name.to_string())
             .or_insert_with(|| std::sync::Arc::new(NetworkObjectGroup::new(name))),
@@ -291,6 +293,7 @@ fn lower_service_object_group(
 ) {
     let group = std::sync::Arc::make_mut(
         model
+            .security_mut()
             .service_object_groups
             .entry(name.to_string())
             .or_insert_with(|| std::sync::Arc::new(ServiceObjectGroup::new(name))),
@@ -438,7 +441,7 @@ fn lower_nat_pool(
         return false;
     };
 
-    model.nat_pools.insert(
+    model.security_mut().nat_pools.insert(
         name.to_string(),
         NatPool {
             name: name.to_string(),
@@ -474,7 +477,7 @@ where
         _ => return false,
     };
 
-    let rule_idx = model.nat_rules.len() + 1;
+    let rule_idx = model.nat_rules().len() + 1;
     if tokens[4] == "static" {
         let (ip_protocol, ip1_str, port1, ip2_str, port2, tail) =
             if tokens.len() >= 10 && matches!(tokens[5], "tcp" | "udp") {
@@ -526,7 +529,7 @@ where
         else {
             return false;
         };
-        model.nat_rules.push(NatRule {
+        model.security_mut().nat_rules.push(NatRule {
             name: format!("{prefix_name}_{rule_idx}"),
             direction,
             kind: NatKind::Static,
@@ -561,12 +564,12 @@ where
             ),
             _ => return false,
         };
-        model.structure_references.push(StructureRef {
+        model.structure_references_mut().push(StructureRef {
             target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
             context: format!("nat_rule {prefix_name}_{rule_idx}"),
             line_text: Some(text.to_string()),
         });
-        model.nat_rules.push(NatRule {
+        model.security_mut().nat_rules.push(NatRule {
             name: format!("{prefix_name}_{rule_idx}"),
             direction: NatDirection::Source,
             kind: NatKind::DynamicPool,
@@ -598,12 +601,12 @@ where
             _ => return false,
         };
         let rule_name = format!("nat_inside_route_map:{rm_name}:{rule_idx}");
-        model.structure_references.push(StructureRef {
+        model.structure_references_mut().push(StructureRef {
             target: StructureId::new(StructureKind::RoutePolicy, rm_name),
             context: format!("nat_rule {rule_name}"),
             line_text: Some(text.to_string()),
         });
-        model.nat_rules.push(NatRule {
+        model.security_mut().nat_rules.push(NatRule {
             name: rule_name,
             direction: NatDirection::Source,
             kind: NatKind::DynamicPool,
@@ -653,7 +656,10 @@ fn parse_nat_tail(tail: &[&str]) -> (Option<String>, bool, bool) {
 }
 
 fn emit_network_object_groups(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for group in model.network_object_groups.values() {
+    let Some(sec) = model.security.as_deref() else {
+        return Ok(());
+    };
+    for group in sec.network_object_groups.values() {
         let parent = tree.add_child(
             tree.root,
             &format!("object-group network {}", group.name),
@@ -676,7 +682,10 @@ fn emit_network_object_groups(tree: &mut Tree, model: &NeutralConfig) -> Result<
 }
 
 fn emit_service_object_groups(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for group in model.service_object_groups.values() {
+    let Some(sec) = model.security.as_deref() else {
+        return Ok(());
+    };
+    for group in sec.service_object_groups.values() {
         let parent = tree.add_child(
             tree.root,
             &format!("object-group service {}", group.name),
@@ -738,7 +747,11 @@ fn format_port_spec(ports: &[PortRange]) -> Option<String> {
 }
 
 fn emit_nat_pools(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for pool in model.nat_pools.values() {
+    for pool in model
+        .nat_pools()
+        .into_iter()
+        .flat_map(std::collections::BTreeMap::values)
+    {
         let mask = prefix_len_to_mask(pool.prefix_len);
         let line = format!(
             "ip nat pool {} {} {} netmask {mask}",
@@ -778,7 +791,7 @@ fn format_dynamic_pool_nat_line(rule: &NatRule) -> Option<String> {
 }
 
 fn emit_nat_rules(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for rule in &model.nat_rules {
+    for rule in model.nat_rules() {
         let mut line = match (rule.direction, rule.kind) {
             (NatDirection::Source, NatKind::Static) => {
                 let (Some(m), Some(t)) = (rule.match_ipv4_prefix(), rule.translated_ipv4_prefix())
@@ -839,7 +852,11 @@ fn emit_nat_rules(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderEr
 }
 
 fn emit_pbr_policies(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for policy in model.pbr_policies.values() {
+    for policy in model
+        .pbr_policies()
+        .into_iter()
+        .flat_map(std::collections::BTreeMap::values)
+    {
         for (idx, entry) in policy.entries.iter().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             let seq = entry

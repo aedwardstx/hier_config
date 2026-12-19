@@ -165,10 +165,20 @@ fn lv30_aws_nat_gateway_stateful_outbound_snat_and_return_reachability() {
     let nat_dev = snap
         .device("nat-prod")
         .expect("nat-prod must be lowered as a dedicated NeutralDeviceConfig");
-    assert!(nat_dev.model.firewall_sessions.enabled);
-    assert!(nat_dev.model.firewall_sessions.match_return_flows);
-    assert!(nat_dev.model.security_zones.contains_key("inside"));
-    assert!(nat_dev.model.security_zones.contains_key("outside"));
+    assert!(nat_dev.neutral.firewall_sessions().enabled);
+    assert!(nat_dev.neutral.firewall_sessions().match_return_flows);
+    assert!(
+        nat_dev
+            .neutral
+            .security_zones()
+            .is_some_and(|m| m.contains_key("inside"))
+    );
+    assert!(
+        nat_dev
+            .neutral
+            .security_zones()
+            .is_some_and(|m| m.contains_key("outside"))
+    );
 
     let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
@@ -556,15 +566,15 @@ fn lv35_aws_nlb_client_ip_preservation_and_self_hairpin_blocking() {
     load_aws_json_into_snapshot(&mut snap, aws_json).expect("load aws");
 
     let vpc_dev = snap.device("vpc-lb").expect("vpc-lb");
-    let network_vs = &vpc_dev.model.virtual_servers["nlb-single"];
+    let network_vs = &vpc_dev.neutral.virtual_servers().unwrap()["nlb-single"];
     assert_eq!(network_vs.snat, SnatMode::None);
     assert!(network_vs.deny_self_hairpin);
 
-    let app_vs = &vpc_dev.model.virtual_servers["alb-default"];
+    let app_vs = &vpc_dev.neutral.virtual_servers().unwrap()["alb-default"];
     assert_eq!(app_vs.snat, SnatMode::Automap);
     assert!(!app_vs.deny_self_hairpin);
 
-    let snat_vs = &vpc_dev.model.virtual_servers["nlb-snat"];
+    let snat_vs = &vpc_dev.neutral.virtual_servers().unwrap()["nlb-snat"];
     assert_eq!(snat_vs.snat, SnatMode::Automap);
     assert!(!snat_vs.deny_self_hairpin);
 
@@ -840,13 +850,15 @@ fn lv32_aws_vpn_gateway_endpoint_ip_tcp_filtering_and_transit() {
     }"#;
 
     let mut cgw = NeutralConfig::new();
-    cgw.hostname = Some("cgw-1".to_string());
+    cgw.system.hostname = Some("cgw-1".to_string());
     let mut tun0 = NeutralInterface::new("Tunnel0");
-    tun0.ipv4_addresses
+    tun0.l3_mut()
+        .ipv4_addresses
         .push("169.254.44.2/30".parse().expect("tun"));
     cgw.interfaces.insert("Tunnel0".to_string(), tun0);
     let mut lan0 = NeutralInterface::new("GigabitEthernet0/0");
-    lan0.ipv4_addresses
+    lan0.l3_mut()
+        .ipv4_addresses
         .push("172.16.10.1/24".parse().expect("lan"));
     cgw.interfaces
         .insert("GigabitEthernet0/0".to_string(), lan0);
@@ -859,7 +871,7 @@ fn lv32_aws_vpn_gateway_endpoint_ip_tcp_filtering_and_transit() {
     nbr.remote_as = Some(64_512);
     bgp.neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(169, 254, 44, 1)), nbr);
-    cgw.bgp_processes.push(bgp);
+    cgw.routing.bgp_processes.push(bgp);
 
     let mut onprem_host = HostEndpoint::new("onprem-host", "eth0")
         .with_ipv4("172.16.10.10/24".parse().expect("host"));

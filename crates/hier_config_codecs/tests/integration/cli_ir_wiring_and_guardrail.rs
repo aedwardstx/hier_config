@@ -5,7 +5,7 @@ use hier_config_codecs::{lower_tree, parse_cisco_asa_config, render_tree};
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{
     DEFAULT_VRF, EigrpSeedMetric, NeutralConfig, NeutralDeviceConfig, RenderMode, RenderOutput,
-    StructureId, StructureKind, ospf_advanced_key,
+    StructureId, StructureKind,
 };
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -42,7 +42,7 @@ fn assert_lossless_roundtrip(platform: Platform, raw: &str) -> NeutralDeviceConf
             .lines(relowered.residual.tree.root, false)
     );
     assert_eq!(
-        relowered.model, lowered.model,
+        relowered.neutral, lowered.neutral,
         "{platform:?} round-trip model mismatch"
     );
     lowered
@@ -76,7 +76,8 @@ router bgp 65001
 ";
     let lowered = assert_lossless_roundtrip(Platform::CiscoIos, cfg);
     let bgp = lowered
-        .model
+        .neutral
+        .routing
         .bgp_processes
         .first()
         .expect("IOS BGP process");
@@ -109,9 +110,10 @@ router bgp 65001
 
     assert!(
         lowered
-            .model
+            .neutral
             .structure_references
             .iter()
+            .flat_map(|v| v.iter())
             .any(|r| r.target == StructureId::new(StructureKind::AsPathAccessList, "10")),
         "filter-list 10 must record an AsPathAccessList structure reference"
     );
@@ -133,25 +135,22 @@ router ospf 3
     let lowered = assert_lossless_roundtrip(Platform::CiscoIos, cfg);
 
     let adv1 = lowered
-        .model
-        .ospf_advanced
-        .get(&ospf_advanced_key(DEFAULT_VRF, "1"))
+        .neutral
+        .ospf_advanced_for(DEFAULT_VRF, "1")
         .expect("ospf 1 advanced");
     assert_eq!(adv1.admin_distance, Some(95));
     assert_eq!(adv1.external_admin_distance, None);
 
     let adv2 = lowered
-        .model
-        .ospf_advanced
-        .get(&ospf_advanced_key(DEFAULT_VRF, "2"))
+        .neutral
+        .ospf_advanced_for(DEFAULT_VRF, "2")
         .expect("ospf 2 advanced");
     assert_eq!(adv2.admin_distance, Some(105));
     assert_eq!(adv2.external_admin_distance, Some(130));
 
     let adv3 = lowered
-        .model
-        .ospf_advanced
-        .get(&ospf_advanced_key(DEFAULT_VRF, "3"))
+        .neutral
+        .ospf_advanced_for(DEFAULT_VRF, "3")
         .expect("ospf 3 advanced");
     assert_eq!(adv3.admin_distance, None);
     assert_eq!(adv3.external_admin_distance, Some(140));
@@ -174,7 +173,8 @@ router eigrp 100
 ";
     let lowered = assert_lossless_roundtrip(Platform::CiscoIos, cfg);
     let eigrp = lowered
-        .model
+        .neutral
+        .routing
         .eigrp_processes
         .first()
         .expect("IOS EIGRP 100");
@@ -232,7 +232,8 @@ router bgp 65002
 ";
     let lowered = assert_lossless_roundtrip(Platform::CiscoNxos, cfg);
     let rm = lowered
-        .model
+        .neutral
+        .policy
         .route_policies
         .get("RM_IFACE")
         .expect("RM_IFACE");
@@ -242,7 +243,8 @@ router bgp 65002
     );
 
     let bgp = lowered
-        .model
+        .neutral
+        .routing
         .bgp_processes
         .first()
         .expect("NX-OS BGP process");
@@ -271,14 +273,16 @@ router bgp 65003
 ";
     let lowered = assert_lossless_roundtrip(Platform::AristaEos, cfg);
     let rm = lowered
-        .model
+        .neutral
+        .policy
         .route_policies
         .get("RM_REPLACE")
         .expect("RM_REPLACE");
     assert_eq!(rm.statements[0].set_as_path_replace_all, Some(65100));
 
     let bgp = lowered
-        .model
+        .neutral
+        .routing
         .bgp_processes
         .first()
         .expect("EOS BGP process");
@@ -301,15 +305,12 @@ set protocols ospf area 0.0.0.0 area-range 10.10.0.0/16 override-metric 42
 ";
     let lowered = assert_lossless_roundtrip(Platform::JuniperJunos, cfg);
     let ospf = lowered
-        .model
+        .neutral
+        .routing
         .ospf_processes
         .first()
         .expect("Junos OSPF process");
-    let adv = lowered
-        .model
-        .ospf_advanced
-        .get(&ospf_advanced_key(&ospf.vrf, &ospf.process_id))
-        .expect("Junos OSPF advanced");
+    let adv = ospf.advanced.as_deref().expect("Junos OSPF advanced");
     assert_eq!(adv.admin_distance, Some(15));
     assert_eq!(adv.external_admin_distance, Some(155));
     assert_eq!(adv.area_ranges.len(), 1);
@@ -330,8 +331,8 @@ set security policies from-zone trust to-zone untrust policy EXCLUDE_RULE then p
 ";
     let lowered = assert_lossless_roundtrip(Platform::JuniperJunos, junos_cfg);
     let rule = lowered
-        .model
-        .zone_policies
+        .neutral
+        .zone_policies()
         .iter()
         .find(|r| r.name == "EXCLUDE_RULE")
         .expect("EXCLUDE_RULE");
@@ -365,8 +366,8 @@ end
 ";
     let fortios_lowered = lower_text(Platform::FortinetFortios, fortios_cfg);
     let f_rule = fortios_lowered
-        .model
-        .zone_policies
+        .neutral
+        .zone_policies()
         .first()
         .expect("FortiOS zone policy");
     assert!(f_rule.negate_src_addresses);
@@ -390,8 +391,8 @@ end
     let relowered_junos = lower_tree(&xvendor_junos.tree).expect("re-lower cross-vendor Junos");
     assert!(relowered_junos.residual.is_empty());
     let j_rule = relowered_junos
-        .model
-        .zone_policies
+        .neutral
+        .zone_policies()
         .first()
         .expect("relowered Junos rule");
     assert!(j_rule.negate_src_addresses);
@@ -538,46 +539,54 @@ access-group OUTSIDE_IN in interface outside
     );
 
     let corpus: Vec<&NeutralConfig> = vec![
-        &ios.model,
-        &nxos.model,
-        &xr.model,
-        &eos.model,
-        &junos.model,
-        &fortios.model,
+        &ios.neutral,
+        &nxos.neutral,
+        &xr.neutral,
+        &eos.neutral,
+        &junos.neutral,
+        &fortios.neutral,
         &asa_model,
     ];
 
     // Guardrail assertions: every newly wired routing/firewall IR knob MUST be
     // populated from real vendor CLI parsing across the multi-vendor corpus.
     assert!(
-        corpus
+        corpus.iter().any(|m| m
+            .routing
+            .bgp_processes
             .iter()
-            .any(|m| m.bgp_processes.iter().any(|b| b.distance_ebgp.is_some()
+            .any(|b| b.distance_ebgp.is_some()
                 && b.distance_ibgp.is_some()
                 && b.distance_local.is_some())),
         "BgpProcess.distance_{{ebgp,ibgp,local}} not exercised by CLI corpus"
     );
     assert!(
-        corpus
+        corpus.iter().any(|m| m
+            .routing
+            .bgp_processes
             .iter()
-            .any(|m| m.bgp_processes.iter().any(|b| b.maxas_limit.is_some())),
+            .any(|b| b.maxas_limit.is_some())),
         "BgpProcess.maxas_limit not exercised by CLI corpus"
     );
     assert!(
         corpus.iter().any(|m| m
+            .routing
             .bgp_processes
             .iter()
             .any(|b| b.bestpath_med_missing_as_worst)),
         "BgpProcess.bestpath_med_missing_as_worst not exercised by CLI corpus"
     );
     assert!(
-        corpus
+        corpus.iter().any(|m| m
+            .routing
+            .bgp_processes
             .iter()
-            .any(|m| m.bgp_processes.iter().any(|b| b.redistribute_internal)),
+            .any(|b| b.redistribute_internal)),
         "BgpProcess.redistribute_internal not exercised by CLI corpus"
     );
     assert!(
         corpus.iter().any(|m| m
+            .routing
             .bgp_processes
             .iter()
             .any(|b| b.default_local_preference.is_some())),
@@ -585,71 +594,88 @@ access-group OUTSIDE_IN in interface outside
     );
     assert!(
         corpus.iter().any(|m| m
+            .routing
             .bgp_processes
             .iter()
             .any(|b| b.maximum_paths.is_some() && b.maximum_paths_ibgp.is_some())),
         "BgpProcess.maximum_paths / maximum_paths_ibgp not exercised by CLI corpus"
     );
     assert!(
-        corpus.iter().any(|m| m.bgp_processes.iter().any(|b| {
-            b.neighbors.values().any(|n| {
-                n.remove_private_as && n.remove_private_as_all && n.remove_private_as_replace_as
-            })
-        })),
+        corpus
+            .iter()
+            .any(|m| m.routing.bgp_processes.iter().any(|b| {
+                b.neighbors.values().any(|n| {
+                    n.remove_private_as && n.remove_private_as_all && n.remove_private_as_replace_as
+                })
+            })),
         "BgpNeighbor.remove_private_as{{,_all,_replace_as}} not exercised by CLI corpus"
     );
     assert!(
-        corpus.iter().any(|m| m.bgp_processes.iter().any(|b| {
-            b.neighbors
-                .values()
-                .any(|n| n.filter_list_in.is_some() && n.filter_list_out.is_some())
-        })),
+        corpus
+            .iter()
+            .any(|m| m.routing.bgp_processes.iter().any(|b| {
+                b.neighbors
+                    .values()
+                    .any(|n| n.filter_list_in.is_some() && n.filter_list_out.is_some())
+            })),
         "BgpNeighbor.filter_list_{{in,out}} not exercised by CLI corpus"
     );
     assert!(
         corpus.iter().any(|m| m
-            .ospf_advanced
-            .values()
+            .routing
+            .ospf_processes
+            .iter()
+            .filter_map(|p| p.advanced.as_deref())
             .any(|a| a.admin_distance.is_some() && a.external_admin_distance.is_some())),
         "OspfAdvancedConfig.{{admin_distance,external_admin_distance}} not exercised by CLI corpus"
     );
     assert!(
         corpus.iter().any(|m| m
-            .ospf_advanced
-            .values()
+            .routing
+            .ospf_processes
+            .iter()
+            .filter_map(|p| p.advanced.as_deref())
             .any(|a| a.area_ranges.iter().any(|r| r.override_metric().is_some()))),
         "OspfAreaRange.override_metric not exercised by CLI corpus"
     );
     assert!(
-        corpus.iter().any(|m| m.eigrp_processes.iter().any(|e| {
-            e.default_metric.is_some() && e.redistribute_bgp && e.redistribute_eigrp.len() >= 2
-        })),
+        corpus
+            .iter()
+            .any(|m| m.routing.eigrp_processes.iter().any(|e| {
+                e.default_metric.is_some() && e.redistribute_bgp && e.redistribute_eigrp.len() >= 2
+            })),
         "EigrpProcess.{{default_metric,redistribute_bgp,redistribute_eigrp}} not exercised by CLI corpus"
     );
     assert!(
         corpus.iter().any(|m| m
+            .policy
             .route_policies
             .values()
             .any(|rp| { rp.statements.iter().any(|s| !s.match_interfaces.is_empty()) })),
         "RoutePolicyStatement.match_interfaces not exercised by CLI corpus"
     );
     assert!(
-        corpus.iter().any(|m| m.route_policies.values().any(|rp| {
-            rp.statements
-                .iter()
-                .any(|s| s.set_as_path_replace_all.is_some())
-        })),
+        corpus
+            .iter()
+            .any(|m| m.policy.route_policies.values().any(|rp| {
+                rp.statements
+                    .iter()
+                    .any(|s| s.set_as_path_replace_all.is_some())
+            })),
         "RoutePolicyStatement.set_as_path_replace_all not exercised by CLI corpus"
     );
     assert!(
         corpus.iter().any(|m| m
-            .zone_policies
+            .zone_policies()
             .iter()
             .any(|z| z.negate_src_addresses && z.negate_dst_addresses)),
         "ZonePolicyRule.{{negate_src_addresses,negate_dst_addresses}} not exercised by CLI corpus"
     );
     assert!(
-        !asa_model.ipv4_acls.is_empty() && !xr.model.bgp_processes.is_empty(),
+        !asa_model
+            .ipv4_acls()
+            .is_none_or(std::collections::BTreeMap::is_empty)
+            && !xr.neutral.routing.bgp_processes.is_empty(),
         "ASA and XR corpus entries must populate modeled IR structures"
     );
 }

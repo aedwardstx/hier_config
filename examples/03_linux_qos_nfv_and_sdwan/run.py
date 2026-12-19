@@ -69,26 +69,30 @@ def _load_snapshot(
         json.loads((configs / "nfv-ips1.json").read_text(encoding="utf-8")),
     )
     if block_c2_port:
-        acls = cast("dict[str, object]", nfv_model["ipv4_acls"])
-        acls["IPS_BLOCK_C2"] = {
-            "name": "IPS_BLOCK_C2",
-            "lines": [
-                {
-                    "name": "drop-c2-4444",
-                    "sequence": 10,
-                    "action": "deny",
-                    "protocol": "tcp",
-                    "dst_ports": [{"start": 4444, "end": 4444}],
+        nfv_model["security"] = {
+            "ipv4_acls": {
+                "IPS_BLOCK_C2": {
+                    "name": "IPS_BLOCK_C2",
+                    "lines": [
+                        {
+                            "name": "drop-c2-4444",
+                            "sequence": 10,
+                            "action": "deny",
+                            "protocol": "tcp",
+                            "dst_ports": [{"start": 4444, "end": 4444}],
+                        },
+                        {
+                            "name": "allow-rest",
+                            "sequence": 20,
+                            "action": "permit",
+                            "protocol": "any",
+                        },
+                    ],
                 },
-                {
-                    "name": "allow-rest",
-                    "sequence": 20,
-                    "action": "permit",
-                    "protocol": "any",
-                },
-            ],
+            },
         }
-        bridges = cast("list[dict[str, object]]", nfv_model["transparent_bridges"])
+        switching = cast("dict[str, object]", nfv_model["switching"])
+        bridges = cast("list[dict[str, object]]", switching["transparent_bridges"])
         bridges[0]["inline_acl"] = "IPS_BLOCK_C2"
     snap.add_device("nfv-ips1", NeutralConfig.from_json(json.dumps(nfv_model)))
 

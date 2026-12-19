@@ -78,7 +78,8 @@ def _load_snapshot(
         json.loads((configs / "fw1.json").read_text(encoding="utf-8")),
     )
     if not permit_https:
-        policies = cast("list[dict[str, object]]", fw_model["zone_policies"])
+        sec = cast("dict[str, object]", fw_model["security"])
+        policies = cast("list[dict[str, object]]", sec["zone_policies"])
         policies[0]["action"] = "deny"
     snap.add_device("fw1", NeutralConfig.from_json(json.dumps(fw_model)))
 
@@ -87,7 +88,8 @@ def _load_snapshot(
         json.loads((configs / "lb1.json").read_text(encoding="utf-8")),
     )
     if not backends_healthy:
-        trackers = cast("dict[str, dict[str, object]]", lb_model["track_objects"])
+        routing = cast("dict[str, object]", lb_model["routing"])
+        trackers = cast("dict[str, dict[str, object]]", routing["track_objects"])
         for tracker in trackers.values():
             tracker["default_up"] = False
     snap.add_device("lb1", NeutralConfig.from_json(json.dumps(lb_model)))

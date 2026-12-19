@@ -1451,7 +1451,7 @@ mod tests {
         );
         // Ensure NeutralConfig and NeutralInterface construct cleanly with multicast absent.
         let nc = NeutralConfig::new();
-        assert!(nc.multicast.is_none());
+        assert!(nc.multicast().is_none());
         let _iface_size = size_of::<NeutralInterface>();
     }
 }

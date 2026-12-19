@@ -179,8 +179,9 @@ impl IsisSessionCompatibilityQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == device_name) {
                 continue;
             }
-            for iface in device.model.interfaces.values() {
-                let Some(local) = resolve_isis_interface_binding(&device.model, &iface.name) else {
+            for iface in device.neutral.interfaces.values() {
+                let Some(local) = resolve_isis_interface_binding(&device.neutral, &iface.name)
+                else {
                     continue;
                 };
                 let peers =
@@ -195,7 +196,7 @@ impl IsisSessionCompatibilityQuestion {
                             "no Layer 3 or Layer 1 adjacency on interface",
                         )
                     };
-                    let bfd_en = resolve_isis_bfd_endpoint(&device.model, &local).is_some();
+                    let bfd_en = resolve_isis_bfd_endpoint(&device.neutral, &local).is_some();
                     rows.push(make_session_row(
                         device_name,
                         &local,
@@ -214,11 +215,11 @@ impl IsisSessionCompatibilityQuestion {
                 for (remote_node, remote_iface) in peers {
                     let remote_dev = snapshot.devices().get(&remote_node);
                     let remote_binding = remote_dev
-                        .and_then(|d| resolve_isis_interface_binding(&d.model, &remote_iface));
+                        .and_then(|d| resolve_isis_interface_binding(&d.neutral, &remote_iface));
                     let (bfd_enabled, bfd_compatible) = evaluate_isis_bfd_compatibility(
-                        &device.model,
+                        &device.neutral,
                         &local,
-                        remote_dev.map(|d| &d.model),
+                        remote_dev.map(|d| &d.neutral),
                         remote_binding.as_ref(),
                     );
                     let (status, reason) = evaluate_isis_pair(
@@ -462,11 +463,11 @@ impl IsisProcessConfigQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == hostname) {
                 continue;
             }
-            let dev = &dev_cfg.model;
-            for proc in &dev.isis_processes {
+            let dev = &dev_cfg.neutral;
+            for proc in &dev.routing.isis_processes {
                 let srgb = proc
                     .srgb
-                    .or_else(|| dev.mpls.as_deref().and_then(|m| m.srgb))
+                    .or_else(|| dev.mpls().and_then(|m| m.srgb))
                     .map(|b| format!("{}-{}", b.start, b.end));
                 let flex_ids: Vec<AnswerValue> = proc
                     .flex_algos
@@ -475,7 +476,7 @@ impl IsisProcessConfigQuestion {
                     .collect();
                 let ti_lfa_on = proc.ti_lfa.as_ref().is_some_and(|t| t.enabled)
                     || dev.interfaces.values().any(|i| {
-                        i.isis.as_ref().is_some_and(|ic| {
+                        i.isis().is_some_and(|ic| {
                             ic.frr_ti_lfa || ic.ti_lfa.as_ref().is_some_and(|t| t.enabled)
                         })
                     });

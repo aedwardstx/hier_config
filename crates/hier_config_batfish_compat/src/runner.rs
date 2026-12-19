@@ -1823,20 +1823,20 @@ fn run_ospf_status_case(
         if !matches_batfish_pattern_list(&node_patterns, node) {
             continue;
         }
-        for ospf in &dev.model.ospf_processes {
-            for (iface_name, iface) in &dev.model.interfaces {
+        for ospf in &dev.neutral.routing.ospf_processes {
+            for (iface_name, iface) in &dev.neutral.interfaces {
                 if !iface.enabled {
                     continue;
                 }
                 if !matches_batfish_pattern_list(&iface_patterns, iface_name) {
                     continue;
                 }
-                let iface_vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+                let iface_vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
                 if iface_vrf != ospf.vrf {
                     continue;
                 }
                 let in_ospf = ospf.interface_areas.contains_key(iface_name)
-                    || iface.ipv4_addresses.iter().any(|p| {
+                    || iface.ipv4_addresses().iter().any(|p| {
                         ospf.networks
                             .iter()
                             .any(|n| n.prefix.canonical().contains(p.addr()))
@@ -2851,12 +2851,13 @@ fn resolve_start_locations(raw: &str, snapshot: &NetworkSnapshot) -> Vec<StartLo
         }
         if let Some(dev) = snapshot.device(inner) {
             let ifaces: Vec<StartLocation> = dev
-                .model
+                .neutral
                 .interfaces
                 .values()
                 .filter(|iface| {
                     iface.enabled
-                        && (!iface.ipv4_addresses.is_empty() || !iface.ipv6_addresses.is_empty())
+                        && (!iface.ipv4_addresses().is_empty()
+                            || !iface.ipv6_addresses().is_empty())
                         && !iface.name.to_ascii_lowercase().starts_with("loopback")
                 })
                 .map(|iface| StartLocation::interface(inner, &iface.name))
@@ -2885,14 +2886,14 @@ fn resolve_ip_specifier(raw: &str, snapshot: &NetworkSnapshot) -> Result<IpAddr,
         }
     }
     if let Some(dev) = snapshot.device(trimmed) {
-        if let Some(lo) = dev.model.interfaces.get("Loopback0")
-            && let Some(v4) = lo.ipv4_addresses.first()
+        if let Some(lo) = dev.neutral.interfaces.get("Loopback0")
+            && let Some(v4) = lo.ipv4_addresses().first()
         {
             return Ok(IpAddr::V4(v4.addr()));
         }
-        for iface in dev.model.interfaces.values() {
+        for iface in dev.neutral.interfaces.values() {
             if iface.enabled
-                && let Some(v4) = iface.ipv4_addresses.first()
+                && let Some(v4) = iface.ipv4_addresses().first()
             {
                 return Ok(IpAddr::V4(v4.addr()));
             }
@@ -2966,11 +2967,11 @@ fn infer_src_ip(start: Option<&StartLocation>, snapshot: &NetworkSnapshot) -> Ip
             }
             if let Some(dev) = snapshot.device(node)
                 && let Some(v4) = dev
-                    .model
+                    .neutral
                     .interfaces
                     .values()
                     .find(|i| i.enabled)
-                    .and_then(|i| i.ipv4_addresses.first())
+                    .and_then(|i| i.ipv4_addresses().first())
             {
                 return IpAddr::V4(v4.addr());
             }
@@ -2978,8 +2979,8 @@ fn infer_src_ip(start: Option<&StartLocation>, snapshot: &NetworkSnapshot) -> Ip
         }
         Some(StartLocation::Interface { node, interface }) => {
             if let Some(dev) = snapshot.device(node)
-                && let Some(iface) = dev.model.interfaces.get(interface)
-                && let Some(v4) = iface.ipv4_addresses.first()
+                && let Some(iface) = dev.neutral.interfaces.get(interface)
+                && let Some(v4) = iface.ipv4_addresses().first()
             {
                 return IpAddr::V4(v4.addr());
             }

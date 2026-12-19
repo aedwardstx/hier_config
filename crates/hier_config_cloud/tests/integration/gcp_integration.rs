@@ -244,7 +244,8 @@ fn gcp_vpc_peering_exchanges_subnets_custom_routes_and_is_non_transitive() {
     let exported_pfx: Ipv4Prefix = "198.51.100.0/24".parse().expect("prefix");
     assert!(
         vpc_b
-            .model
+            .neutral
+            .routing
             .static_routes
             .iter()
             .any(|r| r.prefix == IpPrefix::V4(exported_pfx)),
@@ -312,15 +313,17 @@ fn gcp_cloud_router_bgp_hybrid_onprem_nat_vpn_and_forwarding_rule() {
 
     // Build an on-prem border router + host to verify unified hybrid BGP reachability.
     let mut onprem = NeutralConfig::new();
-    onprem.hostname = Some("onprem-edge".to_string());
+    onprem.system.hostname = Some("onprem-edge".to_string());
     let mut gi0 = NeutralInterface::new("GigabitEthernet0/0");
-    gi0.ipv4_addresses
+    gi0.l3_mut()
+        .ipv4_addresses
         .push("169.254.10.2/30".parse().expect("p2p"));
     onprem
         .interfaces
         .insert("GigabitEthernet0/0".to_string(), gi0);
     let mut gi1 = NeutralInterface::new("GigabitEthernet0/1");
-    gi1.ipv4_addresses
+    gi1.l3_mut()
+        .ipv4_addresses
         .push("172.16.10.1/24".parse().expect("lan"));
     onprem
         .interfaces
@@ -336,7 +339,7 @@ fn gcp_cloud_router_bgp_hybrid_onprem_nat_vpn_and_forwarding_rule() {
     onprem_bgp
         .neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(169, 254, 10, 1)), cr_nbr);
-    onprem.bgp_processes.push(onprem_bgp);
+    onprem.routing.bgp_processes.push(onprem_bgp);
 
     let mut onprem_host = HostEndpoint::new("onprem-app", "eth0")
         .with_ipv4("172.16.10.50/24".parse().expect("host ip"));
@@ -360,10 +363,18 @@ fn gcp_cloud_router_bgp_hybrid_onprem_nat_vpn_and_forwarding_rule() {
 
     // Verify Cloud NAT SNAT rule & Cloud LB VirtualServer lowered onto vpc-hybrid.
     let vpc = snap.devices().get("vpc-hybrid").expect("vpc-hybrid");
-    assert_eq!(vpc.model.nat_rules.len(), 1);
-    assert_eq!(vpc.model.nat_rules[0].name, "nat-east1");
-    assert!(vpc.model.virtual_servers.contains_key("ilb-api"));
-    assert!(vpc.model.lb_pools.contains_key("ilb-api-pool"));
+    assert_eq!(vpc.neutral.nat_rules().len(), 1);
+    assert_eq!(vpc.neutral.nat_rules()[0].name, "nat-east1");
+    assert!(
+        vpc.neutral
+            .virtual_servers()
+            .is_some_and(|m| m.contains_key("ilb-api"))
+    );
+    assert!(
+        vpc.neutral
+            .lb_pools()
+            .is_some_and(|m| m.contains_key("ilb-api-pool"))
+    );
     assert!(snap.devices().contains_key("gcp-vpn-vpn-branch"));
 
     // Verify live eBGP convergence between onprem-edge <-> cr-east1 <-> vpc-hybrid.

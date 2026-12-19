@@ -192,7 +192,6 @@ pub fn translate_device(
         .map(|p| p.as_str().to_string())
         .or_else(|| {
             source
-                .model
                 .vendor_ext
                 .as_deref()
                 .map(|e| e.platform_name().to_string())
@@ -204,7 +203,8 @@ pub fn translate_device(
         ..TranslationReport::default()
     };
 
-    let mut model = source.model.clone();
+    let mut model = source.neutral.clone();
+    let mut vendor_ext = source.vendor_ext.clone();
 
     // 1. Build deterministic interface & VRF rename maps.
     let iface_map = build_interface_rename_map(&model, spec);
@@ -245,7 +245,7 @@ pub fn translate_device(
 
     // 4. Classify and adapt Ring 2 VendorExtension entries.
     let same_platform = source.residual.source_platform == Some(spec.target_platform);
-    if !same_platform && let Some(src_ext) = model.vendor_ext.take() {
+    if !same_platform && let Some(src_ext) = vendor_ext.take() {
         let mut target_ext = VendorExtension::for_platform(spec.target_platform);
         for row in src_ext.flatten_entries() {
             match row.portability {
@@ -285,7 +285,7 @@ pub fn translate_device(
             }
         }
         if !target_ext.data().is_empty() {
-            model.vendor_ext = Some(Box::new(target_ext));
+            vendor_ext = Some(Box::new(target_ext));
         }
     }
 
@@ -303,8 +303,10 @@ pub fn translate_device(
 
     // 5. Render to target platform (enforcing strict Ring 3 residual checks).
     let candidate = NeutralDeviceConfig {
-        model,
+        neutral: model,
+        vendor_ext,
         residual: source.residual.clone(),
+        provenance: source.provenance.clone(),
     };
     let output = render_tree(&candidate, spec.target_platform, mode)?;
     if let Some(ref dropped) = output.dropped_residual {
@@ -323,8 +325,10 @@ pub fn translate_device(
 
     Ok(TranslatedDevice {
         config: NeutralDeviceConfig {
-            model: candidate.model,
+            neutral: candidate.neutral,
+            vendor_ext: candidate.vendor_ext,
             residual: final_residual,
+            provenance: candidate.provenance,
         },
         rendered: output.tree,
         report,
@@ -420,11 +424,15 @@ fn rewrite_interfaces(model: &mut NeutralConfig, map: &BTreeMap<String, String>)
     for (k, mut iface) in old_ifaces {
         let new_k = map_name(&k, map);
         iface.name.clone_from(&new_k);
-        map_opt_name(&mut iface.bundle_id, map);
+        if let Some(bundle) = iface.bundle_id()
+            && let Some(new_name) = map.get(bundle)
+        {
+            iface.set_bundle_id(new_name.clone());
+        }
         model.interfaces.insert(new_k, iface);
     }
 
-    for route in &mut model.static_routes {
+    for route in &mut model.routing.static_routes {
         match &mut route.next_hop {
             StaticRouteNextHop::Interface { interface: iface }
             | StaticRouteNextHop::InterfaceAndIp {
@@ -438,33 +446,36 @@ fn rewrite_interfaces(model: &mut NeutralConfig, map: &BTreeMap<String, String>)
         }
     }
 
-    for bgp in &mut model.bgp_processes {
+    for bgp in &mut model.routing.bgp_processes {
         for neighbor in bgp.neighbors.values_mut() {
             map_opt_name(&mut neighbor.update_source, map);
         }
     }
 
-    for ospf in &mut model.ospf_processes {
+    for ospf in &mut model.routing.ospf_processes {
         let old = std::mem::take(&mut ospf.passive_interfaces);
         for iface in old {
             ospf.passive_interfaces.insert(map_name(&iface, map));
         }
     }
 
-    let old_defs = std::mem::take(&mut model.defined_structures);
-    for mut id in old_defs {
-        if id.kind == StructureKind::Interface
-            && let Some(new_name) = map.get(id.name.as_str())
-        {
-            id.name.clone_from(new_name);
+    if let Some(old_defs) = model.defined_structures.take() {
+        for mut id in *old_defs {
+            if id.kind == StructureKind::Interface
+                && let Some(new_name) = map.get(id.name.as_str())
+            {
+                id.name.clone_from(new_name);
+            }
+            model.defined_structures_mut().insert(id);
         }
-        model.defined_structures.insert(id);
     }
-    for sref in &mut model.structure_references {
-        if sref.target.kind == StructureKind::Interface
-            && let Some(new_name) = map.get(sref.target.name.as_str())
-        {
-            sref.target.name = new_name.clone();
+    if let Some(refs) = model.structure_references.as_deref_mut() {
+        for sref in refs {
+            if sref.target.kind == StructureKind::Interface
+                && let Some(new_name) = map.get(sref.target.name.as_str())
+            {
+                sref.target.name = new_name.clone();
+            }
         }
     }
 
@@ -502,37 +513,42 @@ fn rewrite_vrfs(model: &mut NeutralConfig, map: &BTreeMap<String, String>) {
         model.vrfs.insert(new_k, vrf);
     }
     for iface in model.interfaces.values_mut() {
-        map_opt_name(&mut iface.vrf, map);
+        if let Some(l3) = iface.l3.as_deref_mut() {
+            map_opt_name(&mut l3.vrf, map);
+        }
     }
-    for route in &mut model.static_routes {
+    for route in &mut model.routing.static_routes {
         if let Some(new_v) = map.get(route.vrf.as_str()) {
             route.vrf = new_v.clone();
         }
     }
-    for bgp in &mut model.bgp_processes {
+    for bgp in &mut model.routing.bgp_processes {
         if let Some(new_v) = map.get(bgp.vrf.as_str()) {
             bgp.vrf = new_v.clone();
         }
     }
-    for ospf in &mut model.ospf_processes {
+    for ospf in &mut model.routing.ospf_processes {
         if let Some(new_v) = map.get(ospf.vrf.as_str()) {
             ospf.vrf = new_v.clone();
         }
     }
-    let old_defs = std::mem::take(&mut model.defined_structures);
-    for mut id in old_defs {
-        if id.kind == StructureKind::Vrf
-            && let Some(new_name) = map.get(id.name.as_str())
-        {
-            id.name.clone_from(new_name);
+    if let Some(old_defs) = model.defined_structures.take() {
+        for mut id in *old_defs {
+            if id.kind == StructureKind::Vrf
+                && let Some(new_name) = map.get(id.name.as_str())
+            {
+                id.name.clone_from(new_name);
+            }
+            model.defined_structures_mut().insert(id);
         }
-        model.defined_structures.insert(id);
     }
-    for sref in &mut model.structure_references {
-        if sref.target.kind == StructureKind::Vrf
-            && let Some(new_name) = map.get(sref.target.name.as_str())
-        {
-            sref.target.name = new_name.clone();
+    if let Some(refs) = model.structure_references.as_deref_mut() {
+        for sref in refs {
+            if sref.target.kind == StructureKind::Vrf
+                && let Some(new_name) = map.get(sref.target.name.as_str())
+            {
+                sref.target.name = new_name.clone();
+            }
         }
     }
 
@@ -573,7 +589,12 @@ fn validate_management_references(model: &NeutralConfig) -> Vec<(String, String,
     let Some(mgmt) = model.management.as_deref() else {
         return Vec::new();
     };
-    let defined_acls: BTreeSet<&str> = model.ipv4_acls.keys().map(String::as_str).collect();
+    let defined_acls: BTreeSet<&str> = model
+        .ipv4_acls()
+        .into_iter()
+        .flat_map(BTreeMap::keys)
+        .map(String::as_str)
+        .collect();
     let defined_vrfs: BTreeSet<&str> = model.vrfs.keys().map(String::as_str).collect();
     let mut issues = Vec::new();
 

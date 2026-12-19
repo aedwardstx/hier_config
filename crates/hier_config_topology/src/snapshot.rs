@@ -862,15 +862,26 @@ impl NetworkSnapshot {
             stats.dormant_structures_count = data
                 .devices
                 .values()
-                .map(|d| d.model.dormant_structures.len())
+                .map(|d| {
+                    d.neutral
+                        .dormant_structures
+                        .as_deref()
+                        .map_or(0, BTreeSet::len)
+                })
                 .sum();
             return stats;
         }
         let mut stats = FleetPolicyStats::default();
         for dev in data.devices.values() {
-            stats.total_object_group_bindings += dev.model.network_object_groups.len();
-            stats.total_service_group_bindings += dev.model.service_object_groups.len();
-            stats.dormant_structures_count += dev.model.dormant_structures.len();
+            if let Some(sec) = dev.neutral.security.as_deref() {
+                stats.total_object_group_bindings += sec.network_object_groups.len();
+                stats.total_service_group_bindings += sec.service_object_groups.len();
+            }
+            stats.dormant_structures_count += dev
+                .neutral
+                .dormant_structures
+                .as_deref()
+                .map_or(0, BTreeSet::len);
         }
         stats
     }
@@ -882,7 +893,7 @@ impl NetworkSnapshot {
     /// invoking either callback. Otherwise:
     /// - If the device carries a non-empty `residual.tree`, invokes
     ///   `hydrate_from_residual(device)` to lower the residual tree in full mode
-    ///   and merges the promoted structures into `device.model`.
+    ///   and merges the promoted structures into `device.neutral`.
     /// - Otherwise, looks up the device's registered [`DeviceSource`] and invokes
     ///   `hydrate_from_source(source)` to reload the full device configuration.
     ///
@@ -911,7 +922,11 @@ impl NetworkSnapshot {
                 )));
             };
             (
-                device.model.dormant_structures.len(),
+                device
+                    .neutral
+                    .dormant_structures
+                    .as_deref()
+                    .map_or(0, BTreeSet::len),
                 !device.residual.is_empty(),
             )
         };
@@ -928,8 +943,8 @@ impl NetworkSnapshot {
             };
             let data = self.data_mut();
             if let Some(device) = data.devices.get_mut(device_name) {
-                merge_hydrated_model(&mut device.model, promoted.model);
-                device.model.dormant_structures.clear();
+                merge_hydrated_model(&mut device.neutral, promoted.neutral);
+                device.neutral.dormant_structures_mut().clear();
                 device.residual = promoted.residual;
                 data.policy_cache
                     .intern_device_in_place(device_name, device);
@@ -943,7 +958,7 @@ impl NetworkSnapshot {
             ))
         })?;
         let mut hydrated = hydrate_from_source(&source)?;
-        hydrated.model.dormant_structures.clear();
+        hydrated.neutral.dormant_structures_mut().clear();
         let data = self.data_mut();
         data.policy_cache
             .intern_device_in_place(device_name, &mut hydrated);
@@ -1040,16 +1055,16 @@ impl NetworkSnapshot {
     }
 
     /// Resolves `interface_name` on `device_name` to its exact key in
-    /// `device.model.interfaces`, using canonical interface-name normalization
+    /// `device.neutral.interfaces`, using canonical interface-name normalization
     /// (e.g., `Gi1/0/1` -> `GigabitEthernet1/0/1`) when an exact key is absent.
     pub fn resolve_interface_name(&self, device_name: &str, interface_name: &str) -> Option<&str> {
         let device = self.devices().get(device_name)?;
-        if let Some((key, _)) = device.model.interfaces.get_key_value(interface_name) {
+        if let Some((key, _)) = device.neutral.interfaces.get_key_value(interface_name) {
             return Some(key.as_str());
         }
         let target = canonicalize_interface_name(interface_name);
         device
-            .model
+            .neutral
             .interfaces
             .keys()
             .find(|key| canonical_interfaces_match(&target, &canonicalize_interface_name(key)))
@@ -1063,12 +1078,12 @@ impl NetworkSnapshot {
         endpoint: &NodeInterface,
     ) -> Option<(&str, &NeutralInterface)> {
         let device = self.devices().get(&endpoint.node)?;
-        if let Some((key, iface)) = device.model.interfaces.get_key_value(&endpoint.interface) {
+        if let Some((key, iface)) = device.neutral.interfaces.get_key_value(&endpoint.interface) {
             return Some((key.as_str(), iface));
         }
         let target = canonicalize_interface_name(&endpoint.interface);
         device
-            .model
+            .neutral
             .interfaces
             .iter()
             .find(|(key, _)| canonical_interfaces_match(&target, &canonicalize_interface_name(key)))
@@ -1089,7 +1104,7 @@ impl NetworkSnapshot {
         }
         if let Some(device) = self.devices().get(&endpoint.node) {
             let target = canonicalize_interface_name(&endpoint.interface);
-            for iface in device.model.interfaces.values() {
+            for iface in device.neutral.interfaces.values() {
                 if !iface.enabled {
                     continue;
                 }
@@ -1129,7 +1144,12 @@ impl NetworkSnapshot {
         device_name: &str,
         device: &NeutralDeviceConfig,
     ) -> bool {
-        if device.model.vtp_mode == Some(VtpMode::Transparent) {
+        if device
+            .vendor_ext
+            .as_deref()
+            .and_then(|ve| ve.data().vtp_mode)
+            == Some(VtpMode::Transparent)
+        {
             return true;
         }
         let platform = device
@@ -1161,15 +1181,15 @@ impl NetworkSnapshot {
         };
         if self.device_requires_explicit_vlan_definition(device_name, device) {
             return device
-                .model
-                .vlans
-                .get(&vlan_id)
+                .neutral
+                .vlans()
+                .and_then(|vs| vs.get(&vlan_id))
                 .is_some_and(|vlan| vlan.active);
         }
         device
-            .model
-            .vlans
-            .get(&vlan_id)
+            .neutral
+            .vlans()
+            .and_then(|vs| vs.get(&vlan_id))
             .is_none_or(|vlan| vlan.active)
     }
 
@@ -1177,7 +1197,7 @@ impl NetworkSnapshot {
     pub(crate) fn is_vlan_explicitly_inactive(&self, device_name: &str, vlan_id: u16) -> bool {
         self.devices()
             .get(device_name)
-            .and_then(|device| device.model.vlans.get(&vlan_id))
+            .and_then(|device| device.neutral.vlans().and_then(|vs| vs.get(&vlan_id)))
             .is_some_and(|vlan| !vlan.active)
     }
 
@@ -1212,7 +1232,7 @@ impl NetworkSnapshot {
             return Vec::new();
         };
         let mut deps = BTreeSet::new();
-        for iface in device.model.interfaces.values() {
+        for iface in device.neutral.interfaces.values() {
             if parse_svi_vlan(&iface.name).is_none()
                 && let Some((parent, unit)) = iface.name.rsplit_once('.')
                 && !parent.is_empty()
@@ -1227,10 +1247,10 @@ impl NetworkSnapshot {
                     inferred_parent: resolved.is_none(),
                 });
             }
-            if let Some(bundle_name) = &iface.bundle_id {
+            if let Some(bundle_name) = iface.bundle_id() {
                 let resolved = self.resolve_interface_name(device_name, bundle_name);
                 deps.insert(InterfaceDependency {
-                    dependent: resolved.unwrap_or(bundle_name.as_str()).to_string(),
+                    dependent: resolved.unwrap_or(bundle_name).to_string(),
                     target: iface.name.clone(),
                     kind: InterfaceDependencyType::Aggregate,
                     inferred_parent: resolved.is_none(),
@@ -1272,20 +1292,25 @@ impl NetworkSnapshot {
         let mut has_sdwan = false;
         for d in self.devices().values() {
             if !has_tunnels
-                && d.model
+                && d.neutral
                     .interfaces
                     .values()
                     .any(|i| i.enabled && i.tunnel.is_some())
             {
                 has_tunnels = true;
             }
-            if !has_vxlan && !d.model.vxlan_vnis.is_empty() {
+            if !has_vxlan && d.neutral.vxlan_vnis().is_some_and(|v| !v.is_empty()) {
                 has_vxlan = true;
             }
-            if !has_mlag && d.model.mlag.is_some() {
+            if !has_mlag && d.neutral.mlag().is_some() {
                 has_mlag = true;
             }
-            if !has_sdwan && d.model.sdwan_overlay.is_some() {
+            if !has_sdwan
+                && d.neutral
+                    .overlays
+                    .as_deref()
+                    .is_some_and(|o| o.sdwan_overlay.is_some())
+            {
                 has_sdwan = true;
             }
         }
@@ -1390,7 +1415,7 @@ impl NetworkSnapshot {
             let (total_lines, modeled_lines) = if let Some(raw_lines) = raw_total {
                 (raw_lines, raw_lines - residual_lines)
             } else {
-                let modeled_estimate = estimate_modeled_lines(&device.model);
+                let modeled_estimate = estimate_modeled_lines(&device.neutral);
                 (modeled_estimate + residual_lines, modeled_estimate)
             };
 
@@ -1487,35 +1512,35 @@ fn compute_coverage_pct(modeled_lines: usize, total_lines: usize, residual_lines
 fn estimate_interface_lines(iface: &NeutralInterface) -> usize {
     1 + usize::from(iface.description.is_some())
         + usize::from(!iface.enabled)
-        + usize::from(iface.vrf.is_some())
+        + usize::from(iface.vrf().is_some())
         + usize::from(iface.mtu.is_some())
-        + iface.ipv4_addresses.len()
-        + iface.ipv6_addresses.len()
-        + usize::from(iface.switchport_mode.is_some())
-        + usize::from(iface.access_vlan.is_some())
-        + usize::from(iface.native_vlan.is_some())
-        + usize::from(!iface.allowed_vlans.is_empty())
+        + iface.ipv4_addresses().len()
+        + iface.ipv6_addresses().len()
+        + usize::from(iface.switchport_mode().is_some())
+        + usize::from(iface.access_vlan().is_some())
+        + usize::from(iface.native_vlan().is_some())
+        + usize::from(iface.allowed_vlans().is_some())
         + usize::from(iface.bundle_id.is_some())
-        + usize::from(iface.ingress_ipv4_acl.is_some())
-        + usize::from(iface.egress_ipv4_acl.is_some())
-        + usize::from(iface.ingress_ipv6_acl.is_some())
-        + usize::from(iface.egress_ipv6_acl.is_some())
-        + usize::from(iface.isis.is_some())
-        + usize::from(iface.eigrp.is_some())
-        + iface.fhrp_groups.len()
+        + usize::from(iface.ingress_ipv4_acl().is_some())
+        + usize::from(iface.egress_ipv4_acl().is_some())
+        + usize::from(iface.ingress_ipv6_acl().is_some())
+        + usize::from(iface.egress_ipv6_acl().is_some())
+        + usize::from(iface.isis().is_some())
+        + usize::from(iface.eigrp().is_some())
+        + iface.fhrp_groups().len()
         + usize::from(iface.tunnel.is_some())
-        + usize::from(iface.pbr_policy.is_some())
-        + usize::from(iface.stp.is_some())
-        + usize::from(iface.ospfv3.is_some())
-        + usize::from(iface.nac_policy.is_some())
+        + usize::from(iface.pbr_policy().is_some())
+        + usize::from(iface.stp().is_some())
+        + usize::from(iface.ospfv3().is_some())
+        + usize::from(iface.nac_policy().is_some())
 }
 
 fn estimate_modeled_lines(model: &NeutralConfig) -> usize {
-    let mut count = usize::from(model.hostname.is_some())
-        + usize::from(model.ip_forwarding.is_some())
-        + usize::from(model.stp.is_some())
+    let mut count = usize::from(model.system.hostname.is_some())
+        + usize::from(model.system.ip_forwarding.is_some())
+        + usize::from(model.stp().is_some())
         + model.vrfs.len()
-        + model.vlans.len();
+        + model.vlans().map_or(0, BTreeMap::len);
 
     count += model
         .interfaces
@@ -1523,77 +1548,93 @@ fn estimate_modeled_lines(model: &NeutralConfig) -> usize {
         .map(estimate_interface_lines)
         .sum::<usize>();
 
+    if let Some(sec) = model.security.as_deref() {
+        count += sec
+            .ipv4_acls
+            .values()
+            .map(|a| 1 + a.lines.len())
+            .sum::<usize>();
+        count += sec
+            .ipv6_acls
+            .values()
+            .map(|a| 1 + a.lines.len())
+            .sum::<usize>();
+        count += sec.network_object_groups.len();
+        count += sec.service_object_groups.len();
+        count += sec.nat_pools.len();
+        count += sec.nat_rules.len();
+        count += sec.security_zones.len();
+        count += sec.zone_policies.len();
+    }
+    if let Some(ovl) = model.overlays.as_deref() {
+        count += ovl
+            .pbr_policies
+            .values()
+            .map(|p| 1 + p.entries.len())
+            .sum::<usize>();
+        count += ovl.vxlan_vnis.len();
+    }
     count += model
-        .ipv4_acls
-        .values()
-        .map(|a| 1 + a.lines.len())
-        .sum::<usize>();
-    count += model
-        .ipv6_acls
-        .values()
-        .map(|a| 1 + a.lines.len())
-        .sum::<usize>();
-    count += model.network_object_groups.len();
-    count += model.service_object_groups.len();
-    count += model.nat_pools.len();
-    count += model.nat_rules.len();
-    count += model
-        .pbr_policies
-        .values()
-        .map(|p| 1 + p.entries.len())
-        .sum::<usize>();
-    count += model
+        .policy
         .prefix_lists
         .values()
         .map(|p| 1 + p.entries.len())
         .sum::<usize>();
     count += model
+        .policy
         .community_lists
         .values()
         .map(|c| 1 + c.entries.len())
         .sum::<usize>();
     count += model
+        .policy
         .as_path_lists
         .values()
         .map(|a| 1 + a.entries.len())
         .sum::<usize>();
     count += model
+        .policy
         .route_policies
         .values()
         .map(|r| 1 + r.statements.len())
         .sum::<usize>();
     count += model
+        .routing
         .ospf_processes
         .iter()
         .map(|p| 1 + p.networks.len() + p.areas.len())
         .sum::<usize>();
-    count += model.ospfv3_processes.len();
-    count += model.isis_processes.len();
+    count += model.routing.ospfv3_processes.len();
+    count += model.routing.isis_processes.len();
     count += model
+        .routing
         .eigrp_processes
         .iter()
         .map(|p| 1 + p.networks.len())
         .sum::<usize>();
     count += model
+        .routing
         .rip_processes
         .iter()
         .map(|p| 1 + p.networks.len())
         .sum::<usize>();
     count += model
+        .routing
         .bgp_processes
         .iter()
         .map(|p| 1 + p.neighbors.len() + p.networks.len() + p.aggregates.len())
         .sum::<usize>();
-    count += model.static_routes.len();
-    count += model.track_objects.len();
-    count += model.vxlan_vnis.len();
-    count += usize::from(model.mlag.is_some());
-    count += model.security_zones.len();
-    count += model.zone_policies.len();
-    count += model.lb_pools.len();
-    count += model.virtual_servers.len();
-    count += model.aaa_login_lists.len();
-    count += model.snmp_communities.len();
+    count += model.routing.static_routes.len();
+    count += model.routing.track_objects.len();
+    count += usize::from(model.mlag().is_some());
+    if let Some(svc) = model.services.as_deref() {
+        count += svc.lb_pools.len();
+        count += svc.virtual_servers.len();
+    }
+    if let Some(mgmt) = model.management.as_deref() {
+        count += mgmt.aaa.login_lists.len();
+        count += mgmt.observability.snmp.communities.len();
+    }
     count
 }
 
@@ -1619,42 +1660,51 @@ fn merge_catalog_map<V>(
 }
 
 fn merge_hydrated_model(target: &mut NeutralConfig, promoted: NeutralConfig) {
-    merge_map(&mut target.ipv4_acls, promoted.ipv4_acls);
-    merge_map(&mut target.ipv6_acls, promoted.ipv6_acls);
-    merge_catalog_map(
-        &mut target.network_object_groups,
-        promoted.network_object_groups,
-    );
-    merge_catalog_map(
-        &mut target.service_object_groups,
-        promoted.service_object_groups,
-    );
-    merge_map(&mut target.prefix_lists, promoted.prefix_lists);
-    merge_map(&mut target.community_lists, promoted.community_lists);
-    merge_map(&mut target.as_path_lists, promoted.as_path_lists);
-    merge_map(&mut target.route_policies, promoted.route_policies);
-    merge_map(&mut target.route_conditions, promoted.route_conditions);
-    merge_map(&mut target.nat_pools, promoted.nat_pools);
-    merge_map(&mut target.pbr_policies, promoted.pbr_policies);
-    merge_map(&mut target.security_zones, promoted.security_zones);
-    merge_map(&mut target.lb_pools, promoted.lb_pools);
-    merge_map(&mut target.virtual_servers, promoted.virtual_servers);
-    merge_map(&mut target.nac_user_roles, promoted.nac_user_roles);
-    if !promoted.zone_policies.is_empty() {
-        let existing: BTreeSet<String> = target
-            .zone_policies
-            .iter()
-            .map(|r| r.name.clone())
-            .collect();
-        for rule in promoted.zone_policies {
-            if !existing.contains(&rule.name) {
-                target.zone_policies.push(rule);
+    if let Some(p_sec) = promoted.security {
+        let t_sec = target.security_mut();
+        merge_map(&mut t_sec.ipv4_acls, p_sec.ipv4_acls);
+        merge_map(&mut t_sec.ipv6_acls, p_sec.ipv6_acls);
+        merge_catalog_map(
+            &mut t_sec.network_object_groups,
+            p_sec.network_object_groups,
+        );
+        merge_catalog_map(
+            &mut t_sec.service_object_groups,
+            p_sec.service_object_groups,
+        );
+        merge_map(&mut t_sec.nat_pools, p_sec.nat_pools);
+        merge_map(&mut t_sec.security_zones, p_sec.security_zones);
+        if !p_sec.zone_policies.is_empty() {
+            let existing: BTreeSet<String> =
+                t_sec.zone_policies.iter().map(|r| r.name.clone()).collect();
+            for rule in p_sec.zone_policies {
+                if !existing.contains(&rule.name) {
+                    t_sec.zone_policies.push(rule);
+                }
             }
         }
     }
-    target
-        .defined_structures
-        .extend(promoted.defined_structures);
+    if !promoted.policy.is_empty() {
+        let p_pol = Arc::unwrap_or_clone(promoted.policy);
+        let t_pol = target.policy_mut();
+        merge_map(&mut t_pol.prefix_lists, p_pol.prefix_lists);
+        merge_map(&mut t_pol.community_lists, p_pol.community_lists);
+        merge_map(&mut t_pol.as_path_lists, p_pol.as_path_lists);
+        merge_map(&mut t_pol.route_policies, p_pol.route_policies);
+        merge_map(&mut t_pol.route_conditions, p_pol.route_conditions);
+    }
+    if let Some(p_ovl) = promoted.overlays {
+        merge_map(&mut target.overlays_mut().pbr_policies, p_ovl.pbr_policies);
+    }
+    if let Some(p_svc) = promoted.services {
+        let t_svc = target.services_mut();
+        merge_map(&mut t_svc.lb_pools, p_svc.lb_pools);
+        merge_map(&mut t_svc.virtual_servers, p_svc.virtual_servers);
+        merge_map(&mut t_svc.nac_user_roles, p_svc.nac_user_roles);
+    }
+    if let Some(p_defs) = promoted.defined_structures {
+        target.defined_structures_mut().extend(*p_defs);
+    }
 }
 
 #[cfg(test)]
@@ -1665,7 +1715,7 @@ mod tests {
     #[test]
     fn device_source_and_cold_hydration_promote_dormant_structures() {
         let mut model = NeutralConfig::default();
-        model.dormant_structures.insert(StructureId::new(
+        model.dormant_structures_mut().insert(StructureId::new(
             StructureKind::NetworkObjectGroup,
             "ORPHAN_NET",
         ));
@@ -1697,7 +1747,8 @@ mod tests {
                     grp.prefixes.push(
                         Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24).expect("valid prefix"),
                     );
-                    full.network_object_groups
+                    full.security_mut()
+                        .network_object_groups
                         .insert("ORPHAN_NET".to_owned(), Arc::new(grp));
                     Ok(NeutralDeviceConfig::from_model(full))
                 },
@@ -1706,8 +1757,18 @@ mod tests {
 
         assert_eq!(promoted, 1);
         let fw = snap.device("fw-1").expect("fw-1 present");
-        assert!(fw.model.dormant_structures.is_empty());
-        assert!(fw.model.network_object_groups.contains_key("ORPHAN_NET"));
+        assert!(
+            fw.neutral
+                .dormant_structures
+                .as_deref()
+                .is_none_or(BTreeSet::is_empty)
+        );
+        assert!(
+            fw.neutral
+                .security
+                .as_deref()
+                .is_some_and(|s| s.network_object_groups.contains_key("ORPHAN_NET"))
+        );
         assert_eq!(snap.policy_memory_stats().dormant_structures_count, 0);
         assert_eq!(snap.policy_memory_stats().unique_object_groups, 1);
     }
@@ -1722,6 +1783,7 @@ mod tests {
         for idx in 0..5 {
             let mut model = NeutralConfig::default();
             model
+                .security_mut()
                 .network_object_groups
                 .insert("SHARED".to_owned(), Arc::new(grp.clone()));
             batch.push((format!("fw-{idx}"), NeutralDeviceConfig::from_model(model)));

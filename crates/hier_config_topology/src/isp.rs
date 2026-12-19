@@ -228,19 +228,21 @@ pub fn apply_isp_configuration(
 
         let (_, model) = isp_models.entry(att.remote_asn).or_insert_with(|| {
             let mut m = NeutralConfig::new();
-            m.hostname = Some(isp_name.clone());
-            m.bgp_processes.push(BgpProcess::new(att.remote_asn));
+            m.system.hostname = Some(isp_name.clone());
+            m.routing
+                .bgp_processes
+                .push(BgpProcess::new(att.remote_asn));
             (isp_name.clone(), m)
         });
 
         let isp_iface_name = format!("To-{}-{}", att.border_node, idx);
         let mut isp_iface = NeutralInterface::new(isp_iface_name.clone());
         if let Ok(pfx) = Ipv4Prefix::new(att.remote_ip, att.border_prefix_len) {
-            isp_iface.ipv4_addresses.push(pfx);
+            isp_iface.l3_mut().ipv4_addresses.push(pfx);
         }
         model.interfaces.insert(isp_iface_name.clone(), isp_iface);
 
-        let proc = &mut model.bgp_processes[0];
+        let proc = &mut model.routing.bgp_processes[0];
         if proc.router_id.is_none() {
             proc.router_id = Some(att.remote_ip);
         }
@@ -259,8 +261,10 @@ pub fn apply_isp_configuration(
         if let Some(info) = node_info_by_asn.get(asn) {
             for ann in &info.isp_announcements {
                 if let Ok(pfx) = ann.prefix.parse::<Ipv4Prefix>() {
-                    model.bgp_processes[0].networks.push(IpPrefix::V4(pfx));
-                    model.static_routes.push(StaticRoute {
+                    model.routing.bgp_processes[0]
+                        .networks
+                        .push(IpPrefix::V4(pfx));
+                    model.routing.static_routes.push(StaticRoute {
                         vrf: DEFAULT_VRF.to_string(),
                         prefix: IpPrefix::V4(pfx),
                         next_hop: StaticRouteNextHop::Discard,
@@ -322,12 +326,12 @@ pub fn apply_isp_configuration(
     if !transit_asns.is_empty() {
         const INTERNET_ASN: u32 = 65_535;
         let mut inet = NeutralConfig::new();
-        inet.hostname = Some("internet".to_string());
+        inet.system.hostname = Some("internet".to_string());
         let mut inet_bgp = BgpProcess::new(INTERNET_ASN);
         inet_bgp.router_id = Some(Ipv4Addr::new(240, 254, 254, 254));
         if let Ok(default_pfx) = Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0) {
             inet_bgp.networks.push(IpPrefix::V4(default_pfx));
-            inet.static_routes.push(StaticRoute {
+            inet.routing.static_routes.push(StaticRoute {
                 vrf: DEFAULT_VRF.to_string(),
                 prefix: IpPrefix::V4(default_pfx),
                 next_hop: StaticRouteNextHop::Discard,
@@ -340,7 +344,7 @@ pub fn apply_isp_configuration(
                 no_resolve: false,
             });
         }
-        inet.bgp_processes.push(inet_bgp);
+        inet.routing.bgp_processes.push(inet_bgp);
 
         for (idx, asn) in transit_asns.iter().enumerate() {
             let octet = u8::try_from(idx % 250).unwrap_or(0);
@@ -400,10 +404,10 @@ fn wire_p2p_bgp(
 ) {
     let mut iface = NeutralInterface::new(iface_name);
     if let Ok(pfx) = Ipv4Prefix::new(local_ip, 31) {
-        iface.ipv4_addresses.push(pfx);
+        iface.l3_mut().ipv4_addresses.push(pfx);
     }
     model.interfaces.insert(iface_name.to_string(), iface);
-    if let Some(proc) = model.bgp_processes.first_mut() {
+    if let Some(proc) = model.routing.bgp_processes.first_mut() {
         let mut nbr = BgpNeighbor::new(IpAddr::V4(remote_ip));
         nbr.remote_as = Some(remote_asn);
         proc.neighbors.insert(IpAddr::V4(remote_ip), nbr);
@@ -422,12 +426,12 @@ fn discover_border_interface_peers(
         return;
     };
     let (actual_host, dev_cfg) = dev;
-    let Some((actual_iface, iface_cfg)) = find_iface_ci(&dev_cfg.model, iface_name) else {
+    let Some((actual_iface, iface_cfg)) = find_iface_ci(&dev_cfg.neutral, iface_name) else {
         return;
     };
 
-    for &local_pfx in &iface_cfg.ipv4_addresses {
-        for proc in &dev_cfg.model.bgp_processes {
+    for &local_pfx in iface_cfg.ipv4_addresses() {
+        for proc in &dev_cfg.neutral.routing.bgp_processes {
             for (&peer_ip, nbr) in &proc.neighbors {
                 let IpAddr::V4(remote_ip) = peer_ip else {
                     continue;
@@ -474,7 +478,7 @@ fn discover_explicit_bgp_peer(
         return;
     };
     let mut found_proc_and_asn = None;
-    for proc in &dev_cfg.model.bgp_processes {
+    for proc in &dev_cfg.neutral.routing.bgp_processes {
         if let Some(nbr) = proc.neighbors.get(&IpAddr::V4(remote_ip))
             && let Some(remote_asn) = nbr.remote_as
         {
@@ -494,20 +498,20 @@ fn discover_explicit_bgp_peer(
 
     // Locate the border interface containing `remote_ip` (or matching `iface_hint`).
     let matched_iface = dev_cfg
-        .model
+        .neutral
         .interfaces
         .iter()
         .find_map(|(name, cfg)| {
-            cfg.ipv4_addresses
+            cfg.ipv4_addresses()
                 .iter()
                 .find(|pfx| pfx.contains(remote_ip))
                 .map(|pfx| (name.clone(), pfx.addr(), pfx.prefix_len()))
         })
         .or_else(|| {
             iface_hint
-                .and_then(|h| find_iface_ci(&dev_cfg.model, h))
+                .and_then(|h| find_iface_ci(&dev_cfg.neutral, h))
                 .and_then(|(name, cfg)| {
-                    cfg.ipv4_addresses
+                    cfg.ipv4_addresses()
                         .first()
                         .map(|pfx| (name, pfx.addr(), pfx.prefix_len()))
                 })

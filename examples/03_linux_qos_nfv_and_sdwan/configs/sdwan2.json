@@ -1,26 +1,30 @@
 {
-  "hostname": "sdwan2",
+  "system": {"hostname": "sdwan2"},
   "interfaces": {
-    "eth0": {"name": "eth0", "enabled": true, "ipv4_addresses": ["203.0.113.2/30"]},
-    "eth1": {"name": "eth1", "enabled": true, "ipv4_addresses": ["198.51.100.1/24"]}
+    "eth0": {"name": "eth0", "enabled": true, "l3": {"ipv4_addresses": ["203.0.113.2/30"]}},
+    "eth1": {"name": "eth1", "enabled": true, "l3": {"ipv4_addresses": ["198.51.100.1/24"]}}
   },
-  "static_routes": [
-    {
-      "vrf": "default",
-      "prefix": "192.0.2.0/24",
-      "next_hop": {"type": "ip", "address": "203.0.113.1"}
-    }
-  ],
-  "sdwan_overlay": {
-    "site_id": 200,
-    "system_ip": "198.51.100.1",
-    "tunnel_colors": {"eth0": "mpls", "eth2": "biz-internet"},
-    "sla_classes": {
-      "voice": {
-        "name": "voice",
-        "max_latency_ms": 50,
-        "max_loss_pct_x100": 100,
-        "max_jitter_ms": 15
+  "routing": {
+    "static_routes": [
+      {
+        "vrf": "default",
+        "prefix": "192.0.2.0/24",
+        "next_hop": {"type": "ip", "address": "203.0.113.1"}
+      }
+    ]
+  },
+  "overlays": {
+    "sdwan_overlay": {
+      "site_id": 200,
+      "system_ip": "198.51.100.1",
+      "tunnel_colors": {"eth0": "mpls", "eth2": "biz-internet"},
+      "sla_classes": {
+        "voice": {
+          "name": "voice",
+          "max_latency_ms": 50,
+          "max_loss_pct_x100": 100,
+          "max_jitter_ms": 15
+        }
       }
     }
   }

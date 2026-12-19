@@ -13,7 +13,7 @@ use hier_config_dataplane::{
 };
 use hier_config_ir::vrf_leak::{OspfAreaRange, OspfVirtualLink};
 use hier_config_ir::{
-    DEFAULT_VRF, IpPrefix, Ipv4Prefix, NeutralDeviceConfig, OspfArea, RenderMode, ospf_advanced_key,
+    DEFAULT_VRF, IpPrefix, Ipv4Prefix, NeutralDeviceConfig, OspfArea, RenderMode,
 };
 use hier_config_topology::NetworkSnapshot;
 
@@ -521,14 +521,15 @@ fn assert_ospf_advanced_roundtrip(platform: Platform, raw: &str) -> NeutralDevic
     let dev = parse_device(platform, raw);
     let rendered = render_tree(&dev, platform, RenderMode::Strict).expect("render strict");
     let relowered = lower_tree(&rendered.tree).expect("relower");
-    assert_eq!(dev.model.ospf_advanced, relowered.model.ospf_advanced);
+    assert_eq!(
+        dev.neutral.routing.ospf_processes,
+        relowered.neutral.routing.ospf_processes
+    );
     dev
 }
 
 #[test]
 fn ospf_virtual_link_and_area_range_codecs_roundtrip_ios_eos_nxos() {
-    let key = ospf_advanced_key(DEFAULT_VRF, "1");
-
     // 1. Cisco IOS lowering + Strict round-trip.
     let ios_dev = assert_ospf_advanced_roundtrip(
         Platform::CiscoIos,
@@ -542,9 +543,8 @@ router ospf 1
 ",
     );
     let ios_adv = ios_dev
-        .model
-        .ospf_advanced
-        .get(&key)
+        .neutral
+        .ospf_advanced_for(DEFAULT_VRF, "1")
         .expect("ios ospf_advanced");
     assert!(!ios_adv.is_empty());
     assert_eq!(
@@ -588,9 +588,8 @@ router ospf 1
 ",
     );
     let eos_adv = eos_dev
-        .model
-        .ospf_advanced
-        .get(&key)
+        .neutral
+        .ospf_advanced_for(DEFAULT_VRF, "1")
         .expect("eos ospf_advanced");
     assert_eq!(eos_adv.virtual_links.len(), 1);
     assert_eq!(eos_adv.area_ranges.len(), 1);
@@ -608,9 +607,8 @@ router ospf 1
 ",
     );
     let nxos_adv = nxos_dev
-        .model
-        .ospf_advanced
-        .get(&key)
+        .neutral
+        .ospf_advanced_for(DEFAULT_VRF, "1")
         .expect("nxos ospf_advanced");
     assert_eq!(nxos_adv.virtual_links.len(), 1);
     assert_eq!(nxos_adv.virtual_links[0].transit_area.id, 1);
@@ -632,11 +630,9 @@ set protocols ospf area 0.0.0.1 area-range 10.30.0.0/16
 set protocols ospf area 0.0.0.1 area-range 10.31.0.0/16 restrict
 ",
     );
-    let junos_key = ospf_advanced_key(DEFAULT_VRF, "default");
     let junos_adv = junos_dev
-        .model
-        .ospf_advanced
-        .get(&junos_key)
+        .neutral
+        .ospf_advanced_for(DEFAULT_VRF, "default")
         .expect("junos ospf_advanced");
     assert_eq!(
         junos_adv.virtual_links,

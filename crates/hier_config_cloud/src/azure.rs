@@ -339,7 +339,7 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
     // 1. VNets, Subnets, and NSGs.
     for vnet in &az.vnets {
         let mut model = NeutralConfig::new();
-        model.hostname = Some(vnet.name.clone());
+        model.system.hostname = Some(vnet.name.clone());
 
         let mut prefixes: Vec<Ipv4Prefix> = vnet
             .address_prefixes
@@ -359,19 +359,25 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                 continue;
             };
             let mut iface = NeutralInterface::new(sub.name.clone());
-            iface.ipv4_addresses.push(gw_pfx);
+            iface.l3_mut().ipv4_addresses.push(gw_pfx);
 
             if let Some(nsg_name) = &sub.nsg_name
                 && let Some(nsg) = nsg_by_name.get(nsg_name.as_str())
             {
                 let (in_acl, out_acl) = lower_nsg(nsg);
                 if !in_acl.lines.is_empty() {
-                    iface.ingress_ipv4_acl = Some(in_acl.name.clone());
-                    model.ipv4_acls.insert(in_acl.name.clone(), in_acl);
+                    iface.security_mut().ingress_ipv4_acl = Some(in_acl.name.clone());
+                    model
+                        .security_mut()
+                        .ipv4_acls
+                        .insert(in_acl.name.clone(), in_acl);
                 }
                 if !out_acl.lines.is_empty() {
-                    iface.egress_ipv4_acl = Some(out_acl.name.clone());
-                    model.ipv4_acls.insert(out_acl.name.clone(), out_acl);
+                    iface.security_mut().egress_ipv4_acl = Some(out_acl.name.clone());
+                    model
+                        .security_mut()
+                        .ipv4_acls
+                        .insert(out_acl.name.clone(), out_acl);
                 }
             }
 
@@ -414,24 +420,29 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
         };
 
         let mut fw_m = NeutralConfig::new();
-        fw_m.hostname = Some(fw.name.clone());
+        fw_m.system.hostname = Some(fw.name.clone());
 
         let policy_acl = lower_azure_firewall_acl(fw);
         let acl_name_opt = if policy_acl.lines.is_empty() {
             None
         } else {
             let name = policy_acl.name.clone();
-            fw_m.ipv4_acls.insert(name.clone(), policy_acl);
+            fw_m.security_mut()
+                .ipv4_acls
+                .insert(name.clone(), policy_acl);
             Some(name)
         };
 
         let mut iface = NeutralInterface::new(fw.subnet_name.clone());
-        iface.ipv4_addresses.push(fw_pfx);
-        iface.ingress_ipv4_acl.clone_from(&acl_name_opt);
+        iface.l3_mut().ipv4_addresses.push(fw_pfx);
+        iface
+            .security_mut()
+            .ingress_ipv4_acl
+            .clone_from(&acl_name_opt);
         fw_m.interfaces.insert(fw.subnet_name.clone(), iface);
 
         if let Ok(default_pfx) = "0.0.0.0/0".parse::<Ipv4Prefix>() {
-            fw_m.static_routes.push(StaticRoute {
+            fw_m.routing.static_routes.push(StaticRoute {
                 vrf: DEFAULT_VRF.to_string(),
                 prefix: IpPrefix::V4(default_pfx),
                 next_hop: StaticRouteNextHop::Ip {
@@ -488,7 +499,7 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                 {
                     if let Some(model) = vnet_models.get_mut(&vnet.name) {
                         let acl_name = format!("pbr-udr-{}-{}-{idx}", vnet.name, sub.name);
-                        model.ipv4_acls.insert(
+                        model.security_mut().ipv4_acls.insert(
                             acl_name.clone(),
                             IpAccessList {
                                 name: acl_name.clone(),
@@ -550,7 +561,7 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                                 if let Some(fw_m) = fw_models.get_mut(fw_name) {
                                     add_azure_p2p_iface(fw_m, &fw_iface, fw_ip);
                                     if let Some(iface) = fw_m.interfaces.get_mut(&fw_iface) {
-                                        iface.ingress_ipv4_acl.clone_from(acl_opt);
+                                        iface.security_mut().ingress_ipv4_acl.clone_from(acl_opt);
                                     }
                                 }
                                 extra_l1.push(Layer1Edge::new(
@@ -572,7 +583,7 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                 };
 
                 if let Some(model) = vnet_models.get_mut(&vnet.name) {
-                    model.static_routes.push(StaticRoute {
+                    model.routing.static_routes.push(StaticRoute {
                         vrf: DEFAULT_VRF.to_string(),
                         prefix: IpPrefix::V4(dst),
                         next_hop,
@@ -591,7 +602,7 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                 && let Some(model) = vnet_models.get_mut(&vnet.name)
             {
                 let pbr_name = format!("pbr-udr-{}-{}", vnet.name, sub.name);
-                model.pbr_policies.insert(
+                model.overlays_mut().pbr_policies.insert(
                     pbr_name.clone(),
                     PbrPolicy {
                         name: pbr_name.clone(),
@@ -599,7 +610,7 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                     },
                 );
                 if let Some(iface) = model.interfaces.get_mut(&sub.name) {
-                    iface.pbr_policy = Some(pbr_name);
+                    iface.security_mut().pbr_policy = Some(pbr_name);
                 }
             }
         }
@@ -631,7 +642,7 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                 track_id: None,
             })
             .collect();
-        vnet.lb_pools.insert(
+        vnet.services_mut().lb_pools.insert(
             pool_name.clone(),
             LoadBalancerPool {
                 name: pool_name.clone(),
@@ -640,7 +651,7 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                 health_monitor: Some("http".to_string()),
             },
         );
-        vnet.virtual_servers.insert(
+        vnet.services_mut().virtual_servers.insert(
             appgw.name.clone(),
             VirtualServer {
                 name: appgw.name.clone(),
@@ -722,7 +733,7 @@ fn add_azure_p2p_iface(model: &mut NeutralConfig, name: &str, ip: Ipv4Addr) {
 fn add_azure_p2p_iface_with_plen(model: &mut NeutralConfig, name: &str, ip: Ipv4Addr, plen: u8) {
     let mut iface = NeutralInterface::new(name);
     if let Ok(pfx) = Ipv4Prefix::new(ip, plen) {
-        iface.ipv4_addresses.push(pfx);
+        iface.l3_mut().ipv4_addresses.push(pfx);
     }
     model.interfaces.insert(name.to_string(), iface);
 }
@@ -748,7 +759,7 @@ fn lower_azure_express_route_circuits(
 
         let gw_name = format!("er-gw-{}", circuit.name);
         let mut gw_m = NeutralConfig::new();
-        gw_m.hostname = Some(gw_name.clone());
+        gw_m.system.hostname = Some(gw_name.clone());
 
         let mut bgp = BgpProcess::new(circuit.gateway_asn);
         let default_vnet_asn = if circuit.gateway_asn == 65_534 {
@@ -765,6 +776,7 @@ fn lower_azure_express_route_circuits(
             add_azure_p2p_iface(vnet, &gw_name, vnet_ip);
 
             let effective_vnet_asn = vnet
+                .routing
                 .bgp_processes
                 .iter()
                 .find(|p| p.vrf == DEFAULT_VRF)
@@ -791,13 +803,18 @@ fn lower_azure_express_route_circuits(
 
             let mut to_gw_nbr = BgpNeighbor::new(IpAddr::V4(gw_ip));
             to_gw_nbr.remote_as = Some(circuit.gateway_asn);
-            if let Some(existing) = vnet.bgp_processes.iter_mut().find(|p| p.vrf == DEFAULT_VRF) {
+            if let Some(existing) = vnet
+                .routing
+                .bgp_processes
+                .iter_mut()
+                .find(|p| p.vrf == DEFAULT_VRF)
+            {
                 existing.neighbors.insert(IpAddr::V4(gw_ip), to_gw_nbr);
             } else {
                 let mut vnet_bgp = BgpProcess::new(effective_vnet_asn);
                 vnet_bgp.router_id = Some(vnet_ip);
                 vnet_bgp.neighbors.insert(IpAddr::V4(gw_ip), to_gw_nbr);
-                vnet.bgp_processes.push(vnet_bgp);
+                vnet.routing.bgp_processes.push(vnet_bgp);
             }
 
             extra_l1.push(Layer1Edge::new(
@@ -821,7 +838,7 @@ fn lower_azure_express_route_circuits(
             ));
         }
 
-        gw_m.bgp_processes.push(bgp);
+        gw_m.routing.bgp_processes.push(bgp);
         snapshot
             .devices_mut()
             .insert(gw_name, NeutralDeviceConfig::from_model(gw_m));
@@ -835,11 +852,12 @@ fn push_unique_azure_route(
 ) {
     let target = IpPrefix::V4(pfx);
     if !model
+        .routing
         .static_routes
         .iter()
         .any(|r| r.vrf == DEFAULT_VRF && r.prefix == target && r.next_hop == next_hop)
     {
-        model.static_routes.push(StaticRoute {
+        model.routing.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.to_string(),
             prefix: target,
             next_hop,

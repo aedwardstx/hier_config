@@ -2,19 +2,191 @@
 //! matching primitives (`CommunityList`, `AsPathAccessList`, `PrefixList` matching,
 //! and `RoutePolicy` evaluation).
 
-use crate::ipv6_routing::BgpIpv6UnicastConfig;
+use crate::bfd::BfdProfile;
+use crate::eigrp_rip::{EigrpProcess, RipProcess};
+use crate::ipv6_routing::{BgpIpv6UnicastConfig, Ospfv3Process};
+use crate::isis::IsisProcess;
 use crate::mpls::{LabelBlock, TiLfaConfig};
 use crate::primitives::{IpPrefix, Ipv4Prefix};
 use crate::schema::{
-    AclAction, DEFAULT_VRF, IpAccessList, PrefixList, RoutePolicy, RoutePolicyAction,
+    AclAction, DEFAULT_VRF, IpAccessList, PrefixList, RoutePolicy, RoutePolicyAction, StaticRoute,
 };
 use crate::secret::SecretValue;
+use crate::vrf_leak::OspfAdvancedConfig;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, OnceLock};
+
+/// Cohesive device-level routing protocol domain (`routing: Box<RoutingConfig>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingConfig {
+    /// Configured static routes across VRFs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_routes: Vec<StaticRoute>,
+    /// Configured BGP routing processes across VRFs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bgp_processes: Vec<BgpProcess>,
+    /// Configured OSPF routing processes across VRFs (with [`OspfAdvancedConfig`] folded inline).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ospf_processes: Vec<OspfProcess>,
+    /// Configured `OSPFv3` (IPv6) routing processes across VRFs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ospfv3_processes: Vec<Ospfv3Process>,
+    /// Configured IS-IS routing processes across VRFs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isis_processes: Vec<IsisProcess>,
+    /// Configured EIGRP routing processes across VRFs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub eigrp_processes: Vec<EigrpProcess>,
+    /// Configured RIP routing processes across VRFs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rip_processes: Vec<RipProcess>,
+    /// Named vendor-independent BFD profiles (`bfd-template` / `bfd profile`) keyed by profile name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bfd_profiles: BTreeMap<String, BfdProfile>,
+    /// Configured object trackers keyed by numeric track ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub track_objects: BTreeMap<u32, TrackObject>,
+    /// Optional device-level IP, BGP (`MBGP` / `NG-MVPN` / `EVPN SMET`), and MPLS (`mLDP` / `P2MP-TE` / `Tree-SID` / `BIER`) multicast config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multicast: Option<Box<crate::multicast::MulticastConfig>>,
+}
+
+impl RoutingConfig {
+    /// Returns `true` when no routing protocols, static routes, BFD profiles, or trackers are configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.static_routes.is_empty()
+            && self.bgp_processes.is_empty()
+            && self.ospf_processes.is_empty()
+            && self.ospfv3_processes.is_empty()
+            && self.isis_processes.is_empty()
+            && self.eigrp_processes.is_empty()
+            && self.rip_processes.is_empty()
+            && self.bfd_profiles.is_empty()
+            && self.track_objects.is_empty()
+            && self.multicast.is_none()
+    }
+
+    /// Shrinks internal collection capacities to fit.
+    pub fn shrink_to_fit(&mut self) {
+        self.ospf_processes.shrink_to_fit();
+        for proc in &mut self.ospf_processes {
+            proc.networks.shrink_to_fit();
+        }
+        self.ospfv3_processes.shrink_to_fit();
+        for proc in &mut self.ospfv3_processes {
+            proc.summary_addresses.shrink_to_fit();
+        }
+        self.isis_processes.shrink_to_fit();
+        self.eigrp_processes.shrink_to_fit();
+        for proc in &mut self.eigrp_processes {
+            proc.networks.shrink_to_fit();
+        }
+        self.rip_processes.shrink_to_fit();
+        for proc in &mut self.rip_processes {
+            proc.networks.shrink_to_fit();
+        }
+        self.bgp_processes.shrink_to_fit();
+        for proc in &mut self.bgp_processes {
+            proc.confederation_peers.shrink_to_fit();
+            proc.dynamic_peer_ranges.shrink_to_fit();
+            proc.networks.shrink_to_fit();
+            proc.aggregates.shrink_to_fit();
+            for pg in proc.peer_groups.values_mut() {
+                pg.import_policy_chain.shrink_to_fit();
+                pg.export_policy_chain.shrink_to_fit();
+            }
+            for nbr in proc.neighbors.values_mut() {
+                nbr.import_policy_chain.shrink_to_fit();
+                nbr.export_policy_chain.shrink_to_fit();
+            }
+            if let Some(v6) = &mut proc.ipv6_unicast {
+                v6.networks.shrink_to_fit();
+                v6.activated_neighbors.shrink_to_fit();
+            }
+        }
+        self.static_routes.shrink_to_fit();
+        for sr in &mut self.static_routes {
+            sr.as_path.shrink_to_fit();
+        }
+    }
+}
+
+/// Content-addressable, `Arc`-shared routing policy catalog (`policy: Arc<PolicyCatalog>`).
+///
+/// Shared across identical spines/leaves via `FleetPolicyStore` so fleet-wide
+/// policy definitions are allocated once in memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyCatalog {
+    /// Configured prefix lists keyed by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prefix_lists: BTreeMap<String, PrefixList>,
+    /// Configured BGP community lists keyed by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub community_lists: BTreeMap<String, CommunityList>,
+    /// Configured BGP AS-path access lists keyed by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub as_path_lists: BTreeMap<String, AsPathAccessList>,
+    /// Configured route policies keyed by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub route_policies: BTreeMap<String, RoutePolicy>,
+    /// Named route-existence conditions keyed by condition name (`policy-options condition`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub route_conditions: BTreeMap<String, RouteExistenceCondition>,
+}
+
+impl PolicyCatalog {
+    /// Returns `true` when all policy maps are empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.prefix_lists.is_empty()
+            && self.community_lists.is_empty()
+            && self.as_path_lists.is_empty()
+            && self.route_policies.is_empty()
+            && self.route_conditions.is_empty()
+    }
+
+    /// Shrinks internal collection capacities to fit.
+    pub fn shrink_to_fit(&mut self) {
+        for pl in self.prefix_lists.values_mut() {
+            pl.entries.shrink_to_fit();
+        }
+        for cl in self.community_lists.values_mut() {
+            cl.entries.shrink_to_fit();
+            for entry in &mut cl.entries {
+                entry.communities.shrink_to_fit();
+            }
+        }
+        for apl in self.as_path_lists.values_mut() {
+            apl.entries.shrink_to_fit();
+        }
+        for rp in self.route_policies.values_mut() {
+            rp.statements.shrink_to_fit();
+            for stmt in &mut rp.statements {
+                stmt.match_prefix_lists.shrink_to_fit();
+                stmt.match_acls.shrink_to_fit();
+                stmt.match_communities.shrink_to_fit();
+                stmt.match_as_path_lists.shrink_to_fit();
+                stmt.set_as_path_prepend.shrink_to_fit();
+                stmt.set_communities.shrink_to_fit();
+                stmt.add_communities.shrink_to_fit();
+                stmt.delete_communities.shrink_to_fit();
+                stmt.match_not_prefix_lists.shrink_to_fit();
+                stmt.match_not_communities.shrink_to_fit();
+                stmt.match_interfaces.shrink_to_fit();
+                stmt.match_policies.shrink_to_fit();
+                stmt.match_conditions.shrink_to_fit();
+                stmt.match_instances.shrink_to_fit();
+                stmt.match_protocols.shrink_to_fit();
+                stmt.match_source_protocols.shrink_to_fit();
+            }
+        }
+    }
+}
 
 const fn default_true() -> bool {
     true
@@ -202,6 +374,9 @@ pub struct OspfProcess {
     /// Optional process-level `TI-LFA` configuration on this OSPF process (`RFC 9855`, `#10136`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ti_lfa: Option<TiLfaConfig>,
+    /// Advanced OSPF process settings folded inline (timers, area types, ABR/ASBR policies, virtual links).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advanced: Option<Box<OspfAdvancedConfig>>,
 }
 
 impl OspfProcess {
@@ -225,7 +400,14 @@ impl OspfProcess {
             sr_mpls_prefer: false,
             srgb: None,
             ti_lfa: None,
+            advanced: None,
         }
+    }
+
+    /// Returns a mutable reference to this process's [`OspfAdvancedConfig`], allocating on demand.
+    pub fn advanced_mut(&mut self) -> &mut OspfAdvancedConfig {
+        self.advanced
+            .get_or_insert_with(|| Box::new(OspfAdvancedConfig::default()))
     }
 
     /// Returns `true` if `iface_name` is passive in this OSPF process.
@@ -2291,7 +2473,11 @@ fn find_continue_target_index(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity
+)]
 fn evaluate_route_policy_outcome_inner(
     policy: &RoutePolicy,
     ctx: &mut RoutePolicyContext,
@@ -2313,11 +2499,22 @@ fn evaluate_route_policy_outcome_inner(
     let mut steps = 0usize;
     let max_steps = policy.statements.len().saturating_add(1);
     let mut matched_permit = false;
+    let mut orig_ctx: Option<RoutePolicyContext> = None;
+    let mut match_against_orig = false;
 
     while idx < policy.statements.len() && steps < max_steps {
         steps += 1;
         let stmt = &policy.statements[idx];
-        if reject_bgp_only_matches && statement_rejected_for_non_bgp(stmt, ctx) {
+        if reject_bgp_only_matches
+            && statement_rejected_for_non_bgp(
+                stmt,
+                if match_against_orig {
+                    orig_ctx.as_ref().unwrap_or(&*ctx)
+                } else {
+                    &*ctx
+                },
+            )
+        {
             idx += 1;
             continue;
         }
@@ -2340,9 +2537,14 @@ fn evaluate_route_policy_outcome_inner(
             idx += 1;
             continue;
         }
+        let match_ctx: &RoutePolicyContext = if match_against_orig {
+            orig_ctx.as_ref().unwrap_or(&*ctx)
+        } else {
+            &*ctx
+        };
         if !statement_matches_context(
             stmt,
-            ctx,
+            match_ctx,
             prefix_lists,
             community_lists,
             as_path_lists,
@@ -2353,19 +2555,56 @@ fn evaluate_route_policy_outcome_inner(
             idx += 1;
             continue;
         }
-        if !stmt.fallthrough && stmt.action == RoutePolicyAction::Deny {
+        let flow = stmt.effective_on_match();
+        let is_non_terminating_fallthrough =
+            stmt.fallthrough || matches!(flow, crate::schema::TermFlow::NextPolicy { .. });
+        if !is_non_terminating_fallthrough && stmt.action == RoutePolicyAction::Deny {
             return PolicyOutcome::Deny;
+        }
+        if matches!(
+            flow,
+            crate::schema::TermFlow::NextTerm {
+                match_original: true,
+                ..
+            } | crate::schema::TermFlow::NextPolicy {
+                match_original: true,
+            }
+        ) && orig_ctx.is_none()
+        {
+            orig_ctx = Some(ctx.clone());
         }
         apply_statement_mutations(stmt, ctx, community_lists);
         if let Some(def_act) = stmt.set_default_action {
             *chain_default_action = Some(def_act);
         }
         if stmt.fallthrough {
-            if stmt.continue_seq == Some(u32::MAX) {
-                return PolicyOutcome::Fallthrough;
+            match flow {
+                crate::schema::TermFlow::NextPolicy { .. } => {
+                    return PolicyOutcome::Fallthrough;
+                }
+                crate::schema::TermFlow::NextTerm {
+                    target_seq,
+                    match_original,
+                } => {
+                    if match_original {
+                        match_against_orig = true;
+                    }
+                    if let Some(seq) = target_seq {
+                        if let Some(next) = find_continue_target_index(&policy.statements, idx, seq)
+                        {
+                            idx = next;
+                            continue;
+                        }
+                        return PolicyOutcome::Fallthrough;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                crate::schema::TermFlow::Terminate => {
+                    idx += 1;
+                    continue;
+                }
             }
-            idx += 1;
-            continue;
         }
         matched_permit = true;
 
@@ -2388,14 +2627,24 @@ fn evaluate_route_policy_outcome_inner(
             return PolicyOutcome::Deny;
         }
 
-        if let Some(target_seq) = stmt.continue_seq {
-            if let Some(next) = find_continue_target_index(&policy.statements, idx, target_seq) {
-                idx = next;
-                continue;
+        match flow {
+            crate::schema::TermFlow::Terminate => return PolicyOutcome::Permit,
+            crate::schema::TermFlow::NextPolicy { .. } => return PolicyOutcome::Fallthrough,
+            crate::schema::TermFlow::NextTerm {
+                target_seq,
+                match_original,
+            } => {
+                if match_original {
+                    match_against_orig = true;
+                }
+                let seq = target_seq.unwrap_or(0);
+                if let Some(next) = find_continue_target_index(&policy.statements, idx, seq) {
+                    idx = next;
+                    continue;
+                }
+                return PolicyOutcome::Permit;
             }
-            return PolicyOutcome::Permit;
         }
-        return PolicyOutcome::Permit;
     }
 
     if matched_permit {

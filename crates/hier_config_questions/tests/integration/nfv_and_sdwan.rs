@@ -20,15 +20,17 @@ use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
 fn assert_traffic_traverses_nfv_verifies_network_a_to_z_inline_inspection() {
     let mut r_a = NeutralConfig::new();
     let mut a_lo = NeutralInterface::new("Loopback0");
-    a_lo.ipv4_addresses
+    a_lo.l3_mut()
+        .ipv4_addresses
         .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32).expect("v4"));
     r_a.interfaces.insert("Loopback0".to_string(), a_lo);
     let mut a_eth = NeutralInterface::new("Eth1");
     a_eth
+        .l3_mut()
         .ipv4_addresses
         .push(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 1), 30).expect("v4"));
     r_a.interfaces.insert("Eth1".to_string(), a_eth);
-    r_a.static_routes.push(StaticRoute {
+    r_a.routing.static_routes.push(StaticRoute {
         vrf: "default".to_string(),
         prefix: IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24).expect("v4")),
         next_hop: StaticRouteNextHop::Ip {
@@ -48,7 +50,7 @@ fn assert_traffic_traverses_nfv_verifies_network_a_to_z_inline_inspection() {
         .insert("Eth1".to_string(), NeutralInterface::new("Eth1"));
     vfw.interfaces
         .insert("Eth2".to_string(), NeutralInterface::new("Eth2"));
-    vfw.ipv4_acls.insert(
+    vfw.security_mut().ipv4_acls.insert(
         "INLINE_IPS".to_string(),
         IpAccessList {
             name: "INLINE_IPS".to_string(),
@@ -75,18 +77,20 @@ fn assert_traffic_traverses_nfv_verifies_network_a_to_z_inline_inspection() {
             }],
         },
     );
-    vfw.transparent_bridges.push(
+    vfw.switching_mut().transparent_bridges.push(
         TransparentBridgeChain::new("ips-wire", "Eth1", "Eth2").with_inline_acl("INLINE_IPS"),
     );
 
     let mut r_z = NeutralConfig::new();
     let mut z_eth = NeutralInterface::new("Eth1");
     z_eth
+        .l3_mut()
         .ipv4_addresses
         .push(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 2), 30).expect("v4"));
     r_z.interfaces.insert("Eth1".to_string(), z_eth);
     let mut z_lo = NeutralInterface::new("Loopback0");
-    z_lo.ipv4_addresses
+    z_lo.l3_mut()
+        .ipv4_addresses
         .push(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 10), 32).expect("v4"));
     r_z.interfaces.insert("Loopback0".to_string(), z_lo);
 
@@ -138,7 +142,7 @@ fn sdwan_paths_question_full_mesh_healthy_and_failover() {
         .with_backup_colors(["biz-internet"]);
 
     let mut site_a = NeutralConfig::new();
-    site_a.sdwan_overlay = Some(
+    site_a.overlays_mut().sdwan_overlay = Some(
         SdWanOverlayConfig::new(1, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
             .with_tunnel_color("Gig0/0", "mpls")
             .with_tunnel_color("Gig0/1", "biz-internet")
@@ -147,7 +151,7 @@ fn sdwan_paths_question_full_mesh_healthy_and_failover() {
     );
 
     let mut site_b = NeutralConfig::new();
-    site_b.sdwan_overlay = Some(
+    site_b.overlays_mut().sdwan_overlay = Some(
         SdWanOverlayConfig::new(2, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
             .with_tunnel_color("Gig0/0", "mpls")
             .with_tunnel_color("Gig0/1", "biz-internet")

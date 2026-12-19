@@ -329,11 +329,12 @@ fn sweep_single_vendor(
         match outcome {
             Ok(LowerOutcome::Loaded(dev)) => {
                 stats.loaded += 1;
-                stats.total_interfaces += dev.model.interfaces.len();
-                stats.total_acls += dev.model.ipv4_acls.len() + dev.model.ipv6_acls.len();
-                stats.total_bgp += dev.model.bgp_processes.len();
-                stats.total_ospf +=
-                    dev.model.ospf_processes.len() + dev.model.ospfv3_processes.len();
+                stats.total_interfaces += dev.neutral.interfaces.len();
+                stats.total_acls +=
+                    dev.neutral.ipv4_acls_or_empty().len() + dev.neutral.ipv6_acls_or_empty().len();
+                stats.total_bgp += dev.neutral.routing.bgp_processes.len();
+                stats.total_ospf += dev.neutral.routing.ospf_processes.len()
+                    + dev.neutral.routing.ospfv3_processes.len();
                 stats.residual_lines += dev.residual.len();
             }
             Ok(LowerOutcome::ParseError) => {
@@ -450,11 +451,11 @@ fn vendor_corpus_zero_panic_parse_and_lower_sweep() {
 
 fn semantic_fields_match(a: &NeutralConfig, b: &NeutralConfig) -> bool {
     a.interfaces == b.interfaces
-        && a.ipv4_acls == b.ipv4_acls
-        && a.ipv6_acls == b.ipv6_acls
-        && a.bgp_processes == b.bgp_processes
-        && a.ospf_processes == b.ospf_processes
-        && a.static_routes == b.static_routes
+        && a.ipv4_acls_or_empty() == b.ipv4_acls_or_empty()
+        && a.ipv6_acls_or_empty() == b.ipv6_acls_or_empty()
+        && a.routing.bgp_processes == b.routing.bgp_processes
+        && a.routing.ospf_processes == b.routing.ospf_processes
+        && a.routing.static_routes == b.routing.static_routes
         && a.vrfs == b.vrfs
 }
 
@@ -475,11 +476,11 @@ fn check_single_file_reversibility(
 ) -> Result<(bool, bool), bool> {
     let out1 = render_tree(dev1, platform, RenderMode::Strict).map_err(|_| true)?;
     let dev2 = lower_tree(&out1.tree).map_err(|_| false)?;
-    let pass1_eq = semantic_fields_match(&dev1.model, &dev2.model);
+    let pass1_eq = semantic_fields_match(&dev1.neutral, &dev2.neutral);
 
     let out2 = render_tree(&dev2, platform, RenderMode::Strict).map_err(|_| true)?;
     let dev3 = lower_tree(&out2.tree).map_err(|_| false)?;
-    let idempotent = semantic_fields_match(&dev2.model, &dev3.model);
+    let idempotent = semantic_fields_match(&dev2.neutral, &dev3.neutral);
 
     Ok((pass1_eq, idempotent))
 }

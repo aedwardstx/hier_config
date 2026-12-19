@@ -32,7 +32,7 @@ fn issue_10108_auto_as_outbound_resolves_local_as_and_proves_output_prefix() {
     let mut cfg = NeutralConfig::default();
     let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     stmt.set_as_path_prepend = vec![AUTO_AS_PLACEHOLDER];
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "OUT_PREPEND_AUTO".to_string(),
         make_policy("OUT_PREPEND_AUTO", vec![stmt]),
     );
@@ -76,7 +76,7 @@ fn issue_10108_auto_as_inbound_preserves_peer_group_remote_as_context() {
     let mut cfg = NeutralConfig::default();
     let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     stmt.set_as_path_prepend = vec![AUTO_AS_PLACEHOLDER];
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "PREPEND_AUTO".to_string(),
         make_policy("PREPEND_AUTO", vec![stmt]),
     );
@@ -94,7 +94,7 @@ fn issue_10108_auto_as_inbound_preserves_peer_group_remote_as_context() {
     let mut bgp = BgpProcess::new(65_001);
     bgp.peer_groups.insert("PG_A".to_string(), pg_a);
     bgp.peer_groups.insert("PG_B".to_string(), pg_b);
-    cfg.bgp_processes.push(bgp);
+    cfg.routing.bgp_processes.push(bgp);
 
     // Inbound: AutoAs resolves to remote_as (65100 vs 65200) -> MUST diverge.
     let in_diff = compare_peer_group_policies(&cfg, "PG_A", "PG_B", RoutePolicyDirection::In)
@@ -122,7 +122,7 @@ fn issue_10108_auto_as_inbound_preserves_peer_group_remote_as_context() {
     );
 
     // Override PG_A local-as -> outbound MUST now diverge (65099 vs 65001).
-    cfg.bgp_processes[0]
+    cfg.routing.bgp_processes[0]
         .peer_groups
         .get_mut("PG_A")
         .expect("PG_A exists")
@@ -151,7 +151,7 @@ fn issue_10108_auto_as_without_bgp_process_falls_back_cleanly() {
     let mut cfg = NeutralConfig::default();
     let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     stmt.set_as_path_prepend = vec![AUTO_AS_PLACEHOLDER];
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "AUTO_FALLBACK".to_string(),
         make_policy("AUTO_FALLBACK", vec![stmt]),
     );
@@ -196,7 +196,7 @@ fn issue_8853_junos_read_intermediate_vs_cisco_ios_read_original_matches() {
     let mut term30 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     term30.sequence = Some(30);
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "RMW_CONTINUE".to_string(),
         make_policy("RMW_CONTINUE", vec![term10, term20, term30]),
     );
@@ -277,7 +277,7 @@ fn issue_8853_read_original_all_vs_read_intermediate_additive_communities_and_me
     term20.sequence = Some(20);
     term20.add_communities = vec!["65000:200".to_string()];
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "ADD_CHAIN".to_string(),
         make_policy("ADD_CHAIN", vec![term10, term20]),
     );
@@ -332,7 +332,7 @@ fn issue_8173_as_path_prepend_long_regex_prefix_and_upper_bound_violation() {
     let mut cfg = NeutralConfig::default();
     let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     stmt.set_as_path_prepend = vec![65_001, 65_001];
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "PREPEND_2X".to_string(),
         make_policy("PREPEND_2X", vec![stmt]),
     );
@@ -392,7 +392,7 @@ fn issue_8173_as_path_prepend_long_regex_prefix_and_upper_bound_violation() {
 #[test]
 fn issue_8173_as_path_prepend_last_as_vs_literal_and_replace_all() {
     let mut cfg = NeutralConfig::default();
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "POL_LAST_AS".to_string(),
         make_policy(
             "POL_LAST_AS",
@@ -401,7 +401,7 @@ fn issue_8173_as_path_prepend_last_as_vs_literal_and_replace_all() {
     );
     let mut lit_stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     lit_stmt.set_as_path_prepend = vec![65_001, 65_001];
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "POL_LIT".to_string(),
         make_policy("POL_LIT", vec![lit_stmt]),
     );
@@ -451,7 +451,7 @@ fn issue_8173_as_path_prepend_last_as_vs_literal_and_replace_all() {
 #[test]
 fn issue_8172_relative_local_pref_and_med_preimage_and_unsat() {
     let mut cfg = NeutralConfig::default();
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "REL_ARITH".to_string(),
         make_policy(
             "REL_ARITH",
@@ -528,18 +528,19 @@ fn issue_8172_relative_arithmetic_composition_and_saturation_boundary() {
     let mut s2 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     s2.sequence = Some(20);
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "TWO_STEP".to_string(),
         make_policy("TWO_STEP", vec![s1.clone(), s2.clone()]),
     );
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "ONE_STEP".to_string(),
         make_policy(
             "ONE_STEP",
             vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
         ),
     );
-    cfg.route_policies
+    cfg.policy_mut()
+        .route_policies
         .insert("ADD_SUB".to_string(), make_policy("ADD_SUB", vec![s1, s2]));
 
     // (+10 then +20) == (+30) over ALL u32 values including u32::MAX saturation!

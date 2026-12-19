@@ -21,11 +21,13 @@ fn assert_all_reversibility_invariants(platform: Platform, raw_cfg: &str) -> Neu
     let lowered = lower_tree(&tree).expect("lower vendor config");
 
     // 1. Model-only reversibility: lower(emit(model)) == model.
-    let emitted = codec.emit(&lowered.model).expect("emit model");
+    let emitted = codec
+        .emit(&lowered.neutral, lowered.vendor_ext.as_deref())
+        .expect("emit model");
     let re_lowered_model = lower_tree_model_only_ref(&emitted).expect("re-lower emitted model");
     assert_eq!(
-        re_lowered_model,
-        lowered.model,
+        re_lowered_model.neutral,
+        lowered.neutral,
         "{platform:?}: lower(emit(model)) != model\n--- emitted ---\n{}",
         tree_lines(&emitted).join("\n")
     );
@@ -39,8 +41,8 @@ fn assert_all_reversibility_invariants(platform: Platform, raw_cfg: &str) -> Neu
     );
     let round_tripped = lower_tree(&rendered.tree).expect("re-lower strict render");
     assert_eq!(
-        round_tripped.model,
-        lowered.model,
+        round_tripped.neutral,
+        lowered.neutral,
         "{platform:?}: strict round-trip mutated model\n--- rendered ---\n{}",
         tree_lines(&rendered.tree).join("\n")
     );
@@ -51,7 +53,12 @@ fn assert_all_reversibility_invariants(platform: Platform, raw_cfg: &str) -> Neu
     );
 
     // 3. Idempotent second emit: emit(lower(emit(model))) == emit(model).
-    let second_emit = codec.emit(&re_lowered_model).expect("second emit");
+    let second_emit = codec
+        .emit(
+            &re_lowered_model.neutral,
+            re_lowered_model.vendor_ext.as_deref(),
+        )
+        .expect("second emit");
     assert_eq!(
         tree_lines(&second_emit),
         tree_lines(&emitted),
@@ -98,9 +105,9 @@ interface 1/1/1
     lag 10
 ";
     let lowered = assert_all_reversibility_invariants(Platform::ArubaAoscx, raw);
-    let model = &lowered.model;
+    let model = &lowered.neutral;
 
-    let mlag = model.mlag.as_ref().expect("mlag domain populated");
+    let mlag = model.mlag().expect("mlag domain populated");
     assert_eq!(mlag.peer_link.as_deref(), Some("lag 256"));
     assert_eq!(
         mlag.member_lags.get(&10).map(String::as_str),
@@ -112,29 +119,35 @@ interface 1/1/1
     );
 
     let lag10 = &model.interfaces["lag 10"];
-    assert_eq!(lag10.switchport_mode, Some(SwitchportMode::Trunk));
-    assert_eq!(lag10.native_vlan, Some(10));
-    assert_eq!(lag10.allowed_vlans.len(), 4094);
+    assert_eq!(lag10.switchport_mode(), Some(SwitchportMode::Trunk));
+    assert_eq!(lag10.native_vlan(), Some(10));
+    assert_eq!(
+        lag10
+            .allowed_vlans()
+            .map_or(0, hier_config_ir::VlanSet::len),
+        4094
+    );
 
     let lag20 = &model.interfaces["lag 20"];
-    assert_eq!(lag20.switchport_mode, Some(SwitchportMode::Trunk));
-    assert_eq!(lag20.native_vlan, Some(10));
-    assert!(lag20.allowed_vlans.contains(&10));
-    assert!(lag20.allowed_vlans.contains(&20));
-    assert_eq!(lag20.allowed_vlans.len(), 2);
-
+    assert_eq!(lag20.switchport_mode(), Some(SwitchportMode::Trunk));
+    assert_eq!(lag20.native_vlan(), Some(10));
+    assert!(lag20.allowed_vlans().is_some_and(|v| v.contains(&10)));
+    assert!(lag20.allowed_vlans().is_some_and(|v| v.contains(&20)));
     assert_eq!(
-        model.interfaces["1/1/1"].bundle_id.as_deref(),
-        Some("lag 10")
+        lag20
+            .allowed_vlans()
+            .map_or(0, hier_config_ir::VlanSet::len),
+        2
     );
+
+    assert_eq!(model.interfaces["1/1/1"].bundle_id(), Some("lag 10"));
 
     // `ip igmp snooping enable` is modeled in `MulticastConfig::igmp_snooping_vlans`,
     // and `vsx-sync`, `multi-chassis`, `lacp rate`, `native ... tag`, and `allowed all`
     // must NOT leak into residual.
     assert!(
         model
-            .multicast
-            .as_deref()
+            .multicast()
             .and_then(|m| m.igmp_snooping_vlans.get(&10))
             .is_some_and(|s| s.enabled),
         "expected VLAN 10 IGMP snooping modeled in MulticastConfig"
@@ -165,12 +178,14 @@ interface lag 5 multi-chassis
         "unexpected residual: {:?}",
         tree_lines(&lowered.residual.tree)
     );
-    let mlag = lowered.model.mlag.as_ref().expect("mlag domain populated");
+    let mlag = lowered.neutral.mlag().expect("mlag domain populated");
     assert_eq!(mlag.member_lags.get(&5).map(String::as_str), Some("lag 5"));
-    assert!(lowered.model.interfaces.contains_key("lag 5"));
+    assert!(lowered.neutral.interfaces.contains_key("lag 5"));
 
     let codec = codec_for_platform(Platform::ArubaAoscx).expect("aoscx codec");
-    let emitted = codec.emit(&lowered.model).expect("emit model");
+    let emitted = codec
+        .emit(&lowered.neutral, lowered.vendor_ext.as_deref())
+        .expect("emit model");
     let lines = tree_lines(&emitted);
     assert!(
         lines
@@ -205,26 +220,24 @@ vlan 30
  ipv6 address dhcp full
 ";
     let lowered = assert_all_reversibility_invariants(Platform::HpProcurve, raw);
-    let model = &lowered.model;
+    let model = &lowered.neutral;
 
     assert_eq!(
-        model.interfaces["Vlan10"].ipv6_addresses,
+        model.interfaces["Vlan10"].ipv6_addresses(),
         vec!["2001:db8:10::1/64".parse::<Ipv6Prefix>().unwrap()]
     );
     let v20_svc = model.interfaces["Vlan20"]
-        .services
-        .as_deref()
+        .services()
         .expect("Vlan20 IPv6 services");
     assert!(v20_svc.ipv6_enabled);
     assert_eq!(v20_svc.ipv6_dhcp_mode.as_deref(), Some("full"));
     assert_eq!(
-        model.interfaces["Vlan30"].ipv6_addresses,
+        model.interfaces["Vlan30"].ipv6_addresses(),
         vec!["2001:db8:30::1/64".parse::<Ipv6Prefix>().unwrap()]
     );
     assert_eq!(
         model.interfaces["Vlan30"]
-            .services
-            .as_deref()
+            .services()
             .and_then(|s| s.ipv6_dhcp_mode.as_deref()),
         Some("full")
     );
@@ -265,11 +278,13 @@ ip routing vrf TENANT
         "no ip routing vrf MGMT must not leak into residual, got: {:?}",
         tree_lines(&lowered.residual.tree)
     );
-    assert!(lowered.model.vrfs.contains_key("MGMT"));
-    assert!(lowered.model.vrfs.contains_key("TENANT"));
+    assert!(lowered.neutral.vrfs.contains_key("MGMT"));
+    assert!(lowered.neutral.vrfs.contains_key("TENANT"));
 
     let codec = codec_for_platform(Platform::AristaEos).expect("eos codec");
-    let emitted = codec.emit(&lowered.model).expect("emit model");
+    let emitted = codec
+        .emit(&lowered.neutral, lowered.vendor_ext.as_deref())
+        .expect("emit model");
     let lines = tree_lines(&emitted);
     assert!(
         lines.iter().any(|l| l.trim() == "no ip routing vrf MGMT"),
@@ -300,10 +315,10 @@ interface Ethernet1
 ";
     let lowered = assert_all_reversibility_invariants(Platform::AristaEos, raw);
     assert!(
-        !lowered.model.interfaces.contains_key("defaults"),
+        !lowered.neutral.interfaces.contains_key("defaults"),
         "interface defaults must never create a bogus NeutralInterface"
     );
-    assert!(lowered.model.interfaces.contains_key("Ethernet1"));
+    assert!(lowered.neutral.interfaces.contains_key("Ethernet1"));
 
     let residual_lines = tree_lines(&lowered.residual.tree);
     assert!(
@@ -342,14 +357,18 @@ vrf definition TENANT
         "empty VRF address-family blocks must not leak into residual, got: {:?}",
         tree_lines(&lowered.residual.tree)
     );
-    assert!(lowered.model.vrfs.contains_key("MGMT"));
+    assert!(lowered.neutral.vrfs.contains_key("MGMT"));
     assert_eq!(
-        lowered.model.vrfs["TENANT"].route_distinguisher.as_deref(),
+        lowered.neutral.vrfs["TENANT"]
+            .route_distinguisher
+            .as_deref(),
         Some("65001:100")
     );
 
     let codec = codec_for_platform(Platform::CiscoIos).expect("ios codec");
-    let emitted = codec.emit(&lowered.model).expect("emit model");
+    let emitted = codec
+        .emit(&lowered.neutral, lowered.vendor_ext.as_deref())
+        .expect("emit model");
     let lines = tree_lines(&emitted);
     assert!(
         lines.iter().any(|l| l.trim() == "address-family ipv4"),

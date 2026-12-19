@@ -180,14 +180,14 @@ pub fn converge_mbgp_safi2(
     // Map IP -> (device_name, iface_name) for peer resolution.
     let mut ip_to_owner: BTreeMap<IpAddr, (String, String)> = BTreeMap::new();
     for (dev_name, dev_cfg) in snapshot.devices() {
-        for (if_name, iface) in &dev_cfg.model.interfaces {
+        for (if_name, iface) in &dev_cfg.neutral.interfaces {
             if !iface.enabled {
                 continue;
             }
-            for p4 in &iface.ipv4_addresses {
+            for p4 in iface.ipv4_addresses() {
                 ip_to_owner.insert(IpAddr::V4(p4.addr()), (dev_name.clone(), if_name.clone()));
             }
-            for p6 in &iface.ipv6_addresses {
+            for p6 in iface.ipv6_addresses() {
                 ip_to_owner.insert(IpAddr::V6(p6.addr()), (dev_name.clone(), if_name.clone()));
             }
         }
@@ -195,12 +195,7 @@ pub fn converge_mbgp_safi2(
 
     // Seed locally originated SAFI 2 networks.
     for (dev_name, dev_cfg) in snapshot.devices() {
-        let Some(mbgp) = dev_cfg
-            .model
-            .multicast
-            .as_deref()
-            .and_then(|m| m.mbgp.as_ref())
-        else {
+        let Some(mbgp) = dev_cfg.neutral.multicast().and_then(|m| m.mbgp.as_ref()) else {
             continue;
         };
         let entry = ribs.entry(dev_name.clone()).or_default();
@@ -241,16 +236,12 @@ pub fn converge_mbgp_safi2(
         let mut changed = false;
         let current = ribs.clone();
         for (dev_name, dev_cfg) in snapshot.devices() {
-            let Some(mbgp) = dev_cfg
-                .model
-                .multicast
-                .as_deref()
-                .and_then(|m| m.mbgp.as_ref())
-            else {
+            let Some(mbgp) = dev_cfg.neutral.multicast().and_then(|m| m.mbgp.as_ref()) else {
                 continue;
             };
             let local_as = dev_cfg
-                .model
+                .neutral
+                .routing
                 .bgp_processes
                 .first()
                 .map_or(65000, |b| b.local_as);
@@ -268,7 +259,7 @@ pub fn converge_mbgp_safi2(
                 let peer_as = snapshot
                     .devices()
                     .get(peer_node)
-                    .and_then(|d| d.model.bgp_processes.first())
+                    .and_then(|d| d.neutral.routing.bgp_processes.first())
                     .map_or(local_as, |b| b.local_as);
                 let is_ebgp = peer_as != local_as;
                 let ad = if is_ebgp { 20 } else { 200 };
@@ -437,18 +428,18 @@ pub fn resolve_rpf(
     let vrf_key = if vrf.is_empty() { DEFAULT_VRF } else { vrf };
 
     // 1. Check directly connected interfaces in this VRF.
-    for (if_name, iface) in &dev_cfg.model.interfaces {
+    for (if_name, iface) in &dev_cfg.neutral.interfaces {
         if !iface.enabled {
             continue;
         }
-        let if_vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+        let if_vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
         if if_vrf != vrf_key {
             continue;
         }
         match target_ip {
             IpAddr::V4(v4) => {
                 if iface
-                    .ipv4_addresses
+                    .ipv4_addresses()
                     .iter()
                     .any(|p| ip_matches_prefix(IpAddr::V4(v4), IpPrefix::V4(*p)))
                 {
@@ -459,7 +450,7 @@ pub fn resolve_rpf(
             }
             IpAddr::V6(v6) => {
                 if iface
-                    .ipv6_addresses
+                    .ipv6_addresses()
                     .iter()
                     .any(|p| ip_matches_prefix(IpAddr::V6(v6), IpPrefix::V6(*p)))
                 {
@@ -472,9 +463,8 @@ pub fn resolve_rpf(
     }
 
     let mcast_vrf = dev_cfg
-        .model
-        .multicast
-        .as_deref()
+        .neutral
+        .multicast()
         .and_then(|m| m.vrfs.get(vrf_key));
     let lookup_mode =
         mcast_vrf.map_or(RpfLookupMode::LongestPrefixAcrossAll, |v| v.rpf_lookup_mode);
@@ -640,9 +630,8 @@ pub fn resolve_rpf(
 
     // Verify PIM is enabled on the chosen incoming interface (detects unicast-vs-PIM blackhole!).
     let pim_enabled = dev_cfg
-        .model
-        .multicast
-        .as_deref()
+        .neutral
+        .multicast()
         .and_then(|m| m.interfaces.get(&chosen.incoming_iface))
         .is_some_and(|icfg| {
             if target_ip.is_ipv6() {
@@ -676,17 +665,17 @@ fn find_iface_for_ip_in_vrf(
     vrf_key: &str,
     nh: IpAddr,
 ) -> Option<String> {
-    for (if_name, iface) in &dev_cfg.model.interfaces {
+    for (if_name, iface) in &dev_cfg.neutral.interfaces {
         if !iface.enabled {
             continue;
         }
-        if iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf_key {
+        if iface.vrf().unwrap_or(DEFAULT_VRF) != vrf_key {
             continue;
         }
         match nh {
             IpAddr::V4(v4) => {
                 if iface
-                    .ipv4_addresses
+                    .ipv4_addresses()
                     .iter()
                     .any(|p| ip_matches_prefix(IpAddr::V4(v4), IpPrefix::V4(*p)))
                 {
@@ -695,7 +684,7 @@ fn find_iface_for_ip_in_vrf(
             }
             IpAddr::V6(v6) => {
                 if iface
-                    .ipv6_addresses
+                    .ipv6_addresses()
                     .iter()
                     .any(|p| ip_matches_prefix(IpAddr::V6(v6), IpPrefix::V6(*p)))
                 {

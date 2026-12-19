@@ -305,15 +305,15 @@ impl DecTableRef<'_> {
 
     fn ingress_acl_name(self, iface: &NeutralInterface) -> Option<&str> {
         match self {
-            Self::V4(_) => iface.ingress_ipv4_acl.as_deref(),
-            Self::V6(_) => iface.ingress_ipv6_acl.as_deref(),
+            Self::V4(_) => iface.ingress_ipv4_acl(),
+            Self::V6(_) => iface.ingress_ipv6_acl(),
         }
     }
 
     fn egress_acl_name(self, iface: &NeutralInterface) -> Option<&str> {
         match self {
-            Self::V4(_) => iface.egress_ipv4_acl.as_deref(),
-            Self::V6(_) => iface.egress_ipv6_acl.as_deref(),
+            Self::V4(_) => iface.egress_ipv4_acl(),
+            Self::V6(_) => iface.egress_ipv6_acl(),
         }
     }
 
@@ -324,8 +324,8 @@ impl DecTableRef<'_> {
     fn peer_matches_nh(self, iface: &NeutralInterface, nh: IpAddr) -> bool {
         let _ = self;
         match nh {
-            IpAddr::V4(v4) => iface.ipv4_addresses.iter().any(|a| a.addr() == v4),
-            IpAddr::V6(v6) => iface.ipv6_addresses.iter().any(|a| a.addr() == v6),
+            IpAddr::V4(v4) => iface.ipv4_addresses().iter().any(|a| a.addr() == v4),
+            IpAddr::V6(v6) => iface.ipv6_addresses().iter().any(|a| a.addr() == v6),
         }
     }
 
@@ -357,20 +357,20 @@ impl DecTableRef<'_> {
         let mut owned = AtomBitSet::empty(self.len());
         let snapshot = dataplane.snapshot();
         for dev in snapshot.devices().values() {
-            for iface in dev.model.interfaces.values() {
+            for iface in dev.neutral.interfaces.values() {
                 if !iface.enabled {
                     continue;
                 }
                 match self {
                     Self::V4(_) => {
-                        for p in &iface.ipv4_addresses {
+                        for p in iface.ipv4_addresses() {
                             if let Some(idx) = self.dec_for_ip(IpAddr::V4(p.addr())) {
                                 owned.set(idx);
                             }
                         }
                     }
                     Self::V6(_) => {
-                        for p in &iface.ipv6_addresses {
+                        for p in iface.ipv6_addresses() {
                             if let Some(idx) = self.dec_for_ip(IpAddr::V6(p.addr())) {
                                 owned.set(idx);
                             }
@@ -627,14 +627,16 @@ impl<'a> FactoredReachabilityEngine<'a> {
             return false;
         }
         dataplane.snapshot().devices().values().all(|d| {
-            d.model.security_zones.is_empty()
-                && d.model.zone_policies.is_empty()
-                && d.model.virtual_servers.is_empty()
-                && d.model.pbr_policies.is_empty()
-                && d.model.linux_tc.is_empty()
+            d.neutral.security_zones().is_none_or(BTreeMap::is_empty)
+                && d.neutral.zone_policies().is_empty()
+                && d.neutral.virtual_servers().is_none_or(BTreeMap::is_empty)
+                && d.neutral.pbr_policies().is_none_or(BTreeMap::is_empty)
+                && d.vendor_ext
+                    .as_deref()
+                    .is_none_or(|e| e.data().linux_tc.is_empty())
                 && !d
-                    .model
-                    .nat_rules
+                    .neutral
+                    .nat_rules()
                     .iter()
                     .any(|r| matches!(r.direction, NatDirection::Destination))
         })
@@ -668,21 +670,16 @@ impl<'a> FactoredReachabilityEngine<'a> {
 
         for (node_name, dev) in self.dataplane.snapshot().devices() {
             let applied: FxHashSet<&str> = dev
-                .model
+                .neutral
                 .interfaces
                 .values()
-                .flat_map(|i| {
-                    i.ingress_ipv4_acl
-                        .as_deref()
-                        .into_iter()
-                        .chain(i.egress_ipv4_acl.as_deref())
-                })
+                .flat_map(|i| i.ingress_ipv4_acl().into_iter().chain(i.egress_ipv4_acl()))
                 .collect();
-            for (acl_name, acl) in &dev.model.ipv4_acls {
+            for (acl_name, acl) in dev.neutral.ipv4_acls_or_empty() {
                 if !applied.contains(acl_name.as_str()) {
                     continue;
                 }
-                let expanded = expand_object_groups_cow(&dev.model, acl);
+                let expanded = expand_object_groups_cow(&dev.neutral, acl);
                 let bucket = unique_acls.entry(expanded.lines.len()).or_default();
                 let pred_idx = if let Some((_, existing_idx)) =
                     bucket.iter().find(|(lines, _)| lines == &expanded.lines)
@@ -739,21 +736,16 @@ impl<'a> FactoredReachabilityEngine<'a> {
 
         for (node_name, dev) in self.dataplane.snapshot().devices() {
             let applied: FxHashSet<&str> = dev
-                .model
+                .neutral
                 .interfaces
                 .values()
-                .flat_map(|i| {
-                    i.ingress_ipv6_acl
-                        .as_deref()
-                        .into_iter()
-                        .chain(i.egress_ipv6_acl.as_deref())
-                })
+                .flat_map(|i| i.ingress_ipv6_acl().into_iter().chain(i.egress_ipv6_acl()))
                 .collect();
-            for (acl_name, acl) in &dev.model.ipv6_acls {
+            for (acl_name, acl) in dev.neutral.ipv6_acls_or_empty() {
                 if !applied.contains(acl_name.as_str()) {
                     continue;
                 }
-                let expanded = crate::nat_pbr::expand_ipv6_object_groups_cow(&dev.model, acl);
+                let expanded = crate::nat_pbr::expand_ipv6_object_groups_cow(&dev.neutral, acl);
                 let bucket = unique_acls.entry(expanded.lines.len()).or_default();
                 let pred_idx = if let Some((_, existing_idx)) =
                     bucket.iter().find(|(lines, _)| lines == &expanded.lines)
@@ -907,7 +899,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
                 .dataplane
                 .snapshot()
                 .device(node)
-                .and_then(|d| d.model.interfaces.get(in_if))
+                .and_then(|d| d.neutral.interfaces.get(in_if))
                 .and_then(|i| dec_table.ingress_acl_name(i))
             && let Some(&pred_idx) = device_acl_pred_idx.get(&(node, acl_name))
         {
@@ -969,8 +961,8 @@ impl<'a> FactoredReachabilityEngine<'a> {
                                     .dataplane
                                     .snapshot()
                                     .device(&edge.node2.node)
-                                    .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
-                                    .and_then(|i| i.vrf.clone())
+                                    .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
+                                    .and_then(|i| i.vrf().map(str::to_owned))
                                     .unwrap_or_else(|| DEFAULT_VRF.to_owned());
                                 self.propagate(
                                     &edge.node2.node,
@@ -1054,7 +1046,9 @@ impl<'a> FactoredReachabilityEngine<'a> {
                                     self.dataplane
                                         .snapshot()
                                         .device(&edge.node2.node)
-                                        .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
+                                        .and_then(|d| {
+                                            d.neutral.interfaces.get(&edge.node2.interface)
+                                        })
                                         .is_some_and(|i| dec_table.peer_matches_nh(i, nh))
                                 })
                         })
@@ -1070,8 +1064,8 @@ impl<'a> FactoredReachabilityEngine<'a> {
                                 .dataplane
                                 .snapshot()
                                 .device(&edge.node2.node)
-                                .and_then(|d| d.model.interfaces.get(&edge.node2.interface))
-                                .and_then(|i| i.vrf.clone())
+                                .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
+                                .and_then(|i| i.vrf().map(str::to_owned))
                                 .unwrap_or_else(|| DEFAULT_VRF.to_owned());
                             self.propagate(
                                 &edge.node2.node,
@@ -1120,7 +1114,7 @@ impl<'a> FactoredReachabilityEngine<'a> {
             .dataplane
             .snapshot()
             .device(node)
-            .and_then(|d| d.model.interfaces.get(egress_iface))
+            .and_then(|d| d.neutral.interfaces.get(egress_iface))
             .and_then(|i| dec_table.egress_acl_name(i))
             && let Some(&pred_idx) = device_acl_pred_idx.get(&(node, acl_name))
         {
@@ -1146,8 +1140,10 @@ impl<'a> FactoredReachabilityEngine<'a> {
                 .map(|_| (node.clone(), vrf.clone(), None)),
             StartLocation::Interface { node, interface } => {
                 let dev = self.dataplane.snapshot().device(node)?;
-                let iface = dev.model.interfaces.get(interface)?;
-                let vrf = iface.vrf.clone().unwrap_or_else(|| DEFAULT_VRF.to_owned());
+                let iface = dev.neutral.interfaces.get(interface)?;
+                let vrf = iface
+                    .vrf()
+                    .map_or_else(|| DEFAULT_VRF.to_owned(), str::to_owned);
                 Some((node.clone(), vrf, Some(interface.clone())))
             }
         }
@@ -1333,9 +1329,10 @@ mod tests {
         let mut spine = NeutralConfig::new();
         for i in 1u8..=4 {
             let mut eth = NeutralInterface::new(format!("eth{i}"));
-            eth.ipv4_addresses
+            eth.l3_mut()
+                .ipv4_addresses
                 .push(IrIpv4Prefix::new(Ipv4Addr::new(10, 100, i, 1), 30).expect("v4"));
-            eth.ipv6_addresses.push(
+            eth.l3_mut().ipv6_addresses.push(
                 IrIpv6Prefix::new(
                     Ipv6Addr::new(0x2001, 0xdb8, u16::from(i), 0, 0, 0, 0, 1),
                     64,
@@ -1350,9 +1347,10 @@ mod tests {
         for i in 1u8..=4 {
             let mut leaf = NeutralConfig::new();
             let mut eth0 = NeutralInterface::new("eth0");
-            eth0.ipv4_addresses
+            eth0.l3_mut()
+                .ipv4_addresses
                 .push(IrIpv4Prefix::new(Ipv4Addr::new(10, 100, i, 2), 30).expect("v4"));
-            eth0.ipv6_addresses.push(
+            eth0.l3_mut().ipv6_addresses.push(
                 IrIpv6Prefix::new(
                     Ipv6Addr::new(0x2001, 0xdb8, u16::from(i), 0, 0, 0, 0, 2),
                     64,
@@ -1362,9 +1360,10 @@ mod tests {
             leaf.interfaces.insert("eth0".to_string(), eth0);
 
             let mut lo0 = NeutralInterface::new("Loopback0");
-            lo0.ipv4_addresses
+            lo0.l3_mut()
+                .ipv4_addresses
                 .push(IrIpv4Prefix::new(Ipv4Addr::new(10, 254, 0, i), 32).expect("v4"));
-            lo0.ipv6_addresses.push(
+            lo0.l3_mut().ipv6_addresses.push(
                 IrIpv6Prefix::new(
                     Ipv6Addr::new(0x2001, 0xdb8, 0xff, 0, 0, 0, 0, u16::from(i)),
                     128,
@@ -1403,7 +1402,7 @@ mod tests {
                         )),
                     },
                 };
-                leaf.static_routes.push(StaticRoute {
+                leaf.routing.static_routes.push(StaticRoute {
                     vrf: DEFAULT_VRF.to_string(),
                     prefix: pfx,
                     next_hop: nh,

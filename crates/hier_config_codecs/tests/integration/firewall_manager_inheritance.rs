@@ -191,11 +191,11 @@ fn panorama_multi_level_rulebase_evaluation_order() {
         parse_panorama_export_json(PANORAMA_MULTI_LEVEL_JSON).expect("parse panorama export json");
     let cfg = flatten_panorama_device(&export, "fw-branch-1").expect("flatten fw-branch-1");
 
-    assert_eq!(cfg.model.hostname.as_deref(), Some("fw-branch-1"));
+    assert_eq!(cfg.neutral.system.hostname.as_deref(), Some("fw-branch-1"));
 
     let rule_names: Vec<&str> = cfg
-        .model
-        .zone_policies
+        .neutral
+        .zone_policies()
         .iter()
         .map(|r| r.name.as_str())
         .collect();
@@ -217,7 +217,7 @@ fn panorama_multi_level_rulebase_evaluation_order() {
     );
 
     // Verify service shadowing: Branch-DG overrides SVC_APP from 8443 -> 9443.
-    let app_rule = &cfg.model.zone_policies[2];
+    let app_rule = &cfg.neutral.zone_policies()[2];
     assert_eq!(app_rule.action, AclAction::Permit);
     assert_eq!(app_rule.ip_protocols, vec![IpProtocol::Tcp]);
     assert_eq!(
@@ -225,9 +225,10 @@ fn panorama_multi_level_rulebase_evaluation_order() {
         vec![PortRange::new(9443, 9443).expect("port 9443")]
     );
     let svc_grp = cfg
-        .model
-        .service_object_groups
-        .get("SVC_APP")
+        .neutral
+        .security
+        .as_deref()
+        .and_then(|s| s.service_object_groups.get("SVC_APP"))
         .expect("SVC_APP service object group");
     assert_eq!(
         svc_grp.entries[0].dst_ports,
@@ -236,22 +237,22 @@ fn panorama_multi_level_rulebase_evaluation_order() {
 
     // Verify zones, interfaces, and static routes are lowered cleanly.
     assert!(
-        cfg.model.security_zones["trust"]
+        cfg.neutral.security_zones().unwrap()["trust"]
             .interfaces
             .contains("ethernet1/1")
     );
     assert!(
-        cfg.model.security_zones["untrust"]
+        cfg.neutral.security_zones().unwrap()["untrust"]
             .interfaces
             .contains("ethernet1/2")
     );
     assert_eq!(
-        cfg.model.interfaces["ethernet1/1"].ipv4_addresses,
+        cfg.neutral.interfaces["ethernet1/1"].ipv4_addresses(),
         vec!["203.0.113.1/24".parse::<Ipv4Prefix>().expect("cidr")]
     );
-    assert_eq!(cfg.model.static_routes.len(), 1);
+    assert_eq!(cfg.neutral.routing.static_routes.len(), 1);
     assert_eq!(
-        cfg.model.static_routes[0].next_hop,
+        cfg.neutral.routing.static_routes[0].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "ethernet1/2".to_string(),
             address: "192.0.2.254".parse().expect("ip"),
@@ -268,12 +269,24 @@ fn panorama_object_shadowing_does_not_mutate_sibling_device_groups() {
     // Branch-DG shadows Region-US (198.51.100.0/24) and Shared (192.0.2.0/24) with 203.0.113.0/24.
     let branch_cfg = &all["fw-branch-1"];
     assert_eq!(
-        branch_cfg.model.network_object_groups["CORP_NET"].prefixes,
+        branch_cfg
+            .neutral
+            .security
+            .as_deref()
+            .unwrap()
+            .network_object_groups["CORP_NET"]
+            .prefixes,
         vec!["203.0.113.0/24".parse::<Ipv4Prefix>().expect("cidr")]
     );
     // Address group TRUSTED_NETS defined in Shared expands using Branch-DG's shadowed CORP_NET.
     assert_eq!(
-        branch_cfg.model.network_object_groups["TRUSTED_NETS"].prefixes,
+        branch_cfg
+            .neutral
+            .security
+            .as_deref()
+            .unwrap()
+            .network_object_groups["TRUSTED_NETS"]
+            .prefixes,
         vec![
             "203.0.113.0/24".parse::<Ipv4Prefix>().expect("cidr"),
             "203.0.113.53/32".parse::<Ipv4Prefix>().expect("cidr"),
@@ -283,12 +296,18 @@ fn panorama_object_shadowing_does_not_mutate_sibling_device_groups() {
     // Sibling-DG under Region-US is untouched by Branch-DG and sees Region-US's 198.51.100.0/24.
     let sibling_cfg = &all["fw-sibling-1"];
     assert_eq!(
-        sibling_cfg.model.network_object_groups["CORP_NET"].prefixes,
+        sibling_cfg
+            .neutral
+            .security
+            .as_deref()
+            .unwrap()
+            .network_object_groups["CORP_NET"]
+            .prefixes,
         vec!["198.51.100.0/24".parse::<Ipv4Prefix>().expect("cidr")]
     );
     let sibling_rule = sibling_cfg
-        .model
-        .zone_policies
+        .neutral
+        .zone_policies()
         .iter()
         .find(|r| r.name == "sibling-pre-allow")
         .expect("sibling-pre-allow");
@@ -302,7 +321,13 @@ fn panorama_object_shadowing_does_not_mutate_sibling_device_groups() {
     // Device-local override beats even leaf Branch-DG: Shared < Region-US < Branch-DG < Local.
     let local_cfg = &all["fw-local-override"];
     assert_eq!(
-        local_cfg.model.network_object_groups["CORP_NET"].prefixes,
+        local_cfg
+            .neutral
+            .security
+            .as_deref()
+            .unwrap()
+            .network_object_groups["CORP_NET"]
+            .prefixes,
         vec!["192.0.2.128/25".parse::<Ipv4Prefix>().expect("cidr")]
     );
 }
@@ -349,15 +374,16 @@ fn panorama_merges_with_existing_base_neutral_config() {
         parse_panorama_export_json(PANORAMA_MULTI_LEVEL_JSON).expect("parse panorama export json");
     let mut base = NeutralConfig::new();
     let mut mgmt = NeutralInterface::new("mgmt0");
-    mgmt.ipv4_addresses
+    mgmt.l3_mut()
+        .ipv4_addresses
         .push("198.51.100.10/24".parse::<Ipv4Prefix>().expect("cidr"));
     base.interfaces.insert("mgmt0".to_string(), mgmt);
 
     let cfg = flatten_panorama_device_with_base(&export, "fw-branch-1", Some(&base))
         .expect("flatten with base");
-    assert!(cfg.model.interfaces.contains_key("mgmt0"));
-    assert!(cfg.model.interfaces.contains_key("ethernet1/1"));
-    assert_eq!(cfg.model.zone_policies.len(), 7);
+    assert!(cfg.neutral.interfaces.contains_key("mgmt0"));
+    assert!(cfg.neutral.interfaces.contains_key("ethernet1/1"));
+    assert_eq!(cfg.neutral.zone_policies().len(), 7);
 }
 
 const FORTIMANAGER_ADOM_JSON: &str = r#"{
@@ -517,14 +543,14 @@ fn fortimanager_adom_header_package_footer_order_and_dynamic_mappings() {
         "global-footer-implicit-deny",
     ];
     let site1_names: Vec<&str> = site1
-        .model
-        .zone_policies
+        .neutral
+        .zone_policies()
         .iter()
         .map(|p| p.name.as_str())
         .collect();
     let site2_names: Vec<&str> = site2
-        .model
-        .zone_policies
+        .neutral
+        .zone_policies()
         .iter()
         .map(|p| p.name.as_str())
         .collect();
@@ -534,17 +560,29 @@ fn fortimanager_adom_header_package_footer_order_and_dynamic_mappings() {
     // Per-device dynamic address mapping from the same shared package:
     // LAN_NET -> 192.0.2.0/24 on fg-site1, 198.51.100.0/24 on fg-site2.
     assert_eq!(
-        site1.model.network_object_groups["LAN_NET"].prefixes,
+        site1
+            .neutral
+            .security
+            .as_deref()
+            .unwrap()
+            .network_object_groups["LAN_NET"]
+            .prefixes,
         vec!["192.0.2.0/24".parse::<Ipv4Prefix>().expect("cidr")]
     );
     assert_eq!(
-        site2.model.network_object_groups["LAN_NET"].prefixes,
+        site2
+            .neutral
+            .security
+            .as_deref()
+            .unwrap()
+            .network_object_groups["LAN_NET"]
+            .prefixes,
         vec!["198.51.100.0/24".parse::<Ipv4Prefix>().expect("cidr")]
     );
 
     // Check resolved src_prefixes and dynamic WAN_INTF bindings in the package rule.
-    let site1_https = &site1.model.zone_policies[2];
-    let site2_https = &site2.model.zone_policies[2];
+    let site1_https = &site1.neutral.zone_policies()[2];
+    let site2_https = &site2.neutral.zone_policies()[2];
     assert_eq!(
         site1_https.src_prefixes,
         vec![IpPrefix::V4(
@@ -566,9 +604,9 @@ fn fortimanager_adom_header_package_footer_order_and_dynamic_mappings() {
     );
 
     // Verify site1 static route and zones.
-    assert_eq!(site1.model.static_routes.len(), 1);
+    assert_eq!(site1.neutral.routing.static_routes.len(), 1);
     assert!(
-        site1.model.security_zones["lan"]
+        site1.neutral.security_zones().unwrap()["lan"]
             .interfaces
             .contains("port2")
     );

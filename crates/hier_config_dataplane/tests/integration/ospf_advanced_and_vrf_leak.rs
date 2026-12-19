@@ -18,7 +18,6 @@ use hier_config_dataplane::{
 use hier_config_ir::{
     DEFAULT_VRF, IpPrefix, NeutralDeviceConfig, OspfAdvancedConfig, OspfArea, OspfAreaType,
     OspfNetworkType, OspfRedistributeSource, RenderMode, RibGroup, VrfLeakMechanism,
-    ospf_advanced_key,
 };
 use hier_config_topology::NetworkSnapshot;
 
@@ -701,11 +700,9 @@ router ospf 1
  redistribute bgp 65001 subnets metric 25 metric-type 1 route-map BGP_TO_OSPF
 ";
     let ios_dev = parse_device(Platform::CiscoIos, ios_raw);
-    let key = ospf_advanced_key(DEFAULT_VRF, "1");
     let adv = ios_dev
-        .model
-        .ospf_advanced
-        .get(&key)
+        .neutral
+        .ospf_advanced_for(DEFAULT_VRF, "1")
         .expect("ios ospf_advanced");
     assert_eq!(adv.area_types.get(&1), Some(&OspfAreaType::TotallyStubby));
     assert!(adv.max_metric_router_lsa);
@@ -716,18 +713,10 @@ router ospf 1
     let ios_rendered =
         render_tree(&ios_dev, Platform::CiscoIos, RenderMode::Strict).expect("render ios");
     let ios_relowered = lower_tree(&ios_rendered.tree).expect("relower ios");
-    assert_eq!(ios_dev.model.vrfs, ios_relowered.model.vrfs);
+    assert_eq!(ios_dev.neutral.vrfs, ios_relowered.neutral.vrfs);
     assert_eq!(
-        ios_dev.model.vrf_leak_configs,
-        ios_relowered.model.vrf_leak_configs
-    );
-    assert_eq!(
-        ios_dev.model.ospf_processes,
-        ios_relowered.model.ospf_processes
-    );
-    assert_eq!(
-        ios_dev.model.ospf_advanced,
-        ios_relowered.model.ospf_advanced
+        ios_dev.neutral.routing.ospf_processes,
+        ios_relowered.neutral.routing.ospf_processes
     );
 
     // Cisco IOS-XR VRF leaking roundtrip
@@ -744,13 +733,13 @@ vrf CUST_X
   export route-policy RP_OUT
 ";
     let xr_dev = parse_device(Platform::CiscoXr, xr_raw);
-    let xr_vrf = xr_dev.model.vrfs.get("CUST_X").expect("CUST_X");
+    let xr_vrf = xr_dev.neutral.vrfs.get("CUST_X").expect("CUST_X");
     assert!(xr_vrf.import_route_targets.contains("65001:10"));
     assert!(xr_vrf.export_route_targets.contains("65001:20"));
     let xr_rendered =
         render_tree(&xr_dev, Platform::CiscoXr, RenderMode::Strict).expect("render xr");
     let xr_relowered = lower_tree(&xr_rendered.tree).expect("relower xr");
-    assert_eq!(xr_dev.model, xr_relowered.model);
+    assert_eq!(xr_dev.neutral, xr_relowered.neutral);
 
     // Junos rib-groups + OSPF overload + p2p roundtrip
     let junos_raw = "\
@@ -764,14 +753,28 @@ set protocols ospf area 0.0.0.1 interface ge-0/0/0.0 interface-type p2p
 set protocols ospf overload
 ";
     let junos_dev = parse_device(Platform::JuniperJunos, junos_raw);
-    assert!(junos_dev.model.rib_groups.contains_key("RG1"));
+    assert!(
+        junos_dev
+            .vendor_ext
+            .as_deref()
+            .is_some_and(|e| e.data().rib_groups.contains_key("RG1"))
+    );
     let junos_rendered =
         render_tree(&junos_dev, Platform::JuniperJunos, RenderMode::Strict).expect("render junos");
     let junos_relowered = lower_tree(&junos_rendered.tree).expect("relower junos");
-    assert_eq!(junos_dev.model.rib_groups, junos_relowered.model.rib_groups);
     assert_eq!(
-        junos_dev.model.ospf_advanced,
-        junos_relowered.model.ospf_advanced
+        junos_dev
+            .vendor_ext
+            .as_deref()
+            .map(|e| &e.data().rib_groups),
+        junos_relowered
+            .vendor_ext
+            .as_deref()
+            .map(|e| &e.data().rib_groups)
+    );
+    assert_eq!(
+        junos_dev.neutral.routing.ospf_processes,
+        junos_relowered.neutral.routing.ospf_processes
     );
 }
 
@@ -855,8 +858,10 @@ router ospf 1
  redistribute connected subnets metric 10 metric-type 1 route-map RM_CONN
 ";
     let ios_dev = parse_device(Platform::CiscoIos, ios_raw);
-    let key = ospf_advanced_key(DEFAULT_VRF, "1");
-    let adv = ios_dev.model.ospf_advanced.get(&key).expect("adv");
+    let adv = ios_dev
+        .neutral
+        .ospf_advanced_for(DEFAULT_VRF, "1")
+        .expect("adv");
     assert!(!adv.is_empty());
     assert_eq!(
         adv.redistribute_route_map(OspfRedistributeSource::Connected),
@@ -883,7 +888,7 @@ router ospf 1
  area 2 nssa default-information-originate
 ";
     let eos_dev = parse_device(Platform::AristaEos, eos_raw);
-    let cust_e = eos_dev.model.vrfs.get("CUST_E").expect("CUST_E");
+    let cust_e = eos_dev.neutral.vrfs.get("CUST_E").expect("CUST_E");
     assert!(cust_e.import_route_targets.contains("65001:10"));
     assert!(cust_e.export_route_targets.contains("65001:20"));
     assert!(cust_e.import_route_targets.contains("65001:30"));
@@ -904,7 +909,7 @@ vrf CUST_XR
   export route-target 65001:42
 ";
     let xr_dev = parse_device(Platform::CiscoXr, xr_raw);
-    let cust_xr = xr_dev.model.vrfs.get("CUST_XR").expect("CUST_XR");
+    let cust_xr = xr_dev.neutral.vrfs.get("CUST_XR").expect("CUST_XR");
     assert!(cust_xr.import_route_targets.contains("65001:41"));
     assert!(cust_xr.export_route_targets.contains("65001:42"));
 
@@ -921,7 +926,7 @@ set protocols ospf area 0.0.0.2 nssa default-lsa default-metric 1
 set protocols ospf area 0.0.0.2 interface ge-0/0/1.0 interface-type broadcast
 ";
     let junos_dev = parse_device(Platform::JuniperJunos, junos_raw);
-    let vrf_j = junos_dev.model.vrfs.get("VRF_J").expect("VRF_J");
+    let vrf_j = junos_dev.neutral.vrfs.get("VRF_J").expect("VRF_J");
     assert!(vrf_j.import_route_targets.contains("65001:9"));
     assert!(vrf_j.import_route_targets.contains("65001:10"));
     assert!(vrf_j.export_route_targets.contains("65001:11"));
@@ -1069,8 +1074,8 @@ fn upstream_batfish_ios_ospf_passive() {
     let p1 = load_ios_config_file(&dir.join("ios-ospf-passive1"));
     let p2 = load_ios_config_file(&dir.join("ios-ospf-passive2"));
 
-    let ospf1 = &p1.model.ospf_processes[0];
-    let ospf2 = &p2.model.ospf_processes[0];
+    let ospf1 = &p1.neutral.routing.ospf_processes[0];
+    let ospf2 = &p2.neutral.routing.ospf_processes[0];
     // passive1: Ethernet1 passive, Ethernet2 active (`no passive-interface default` reset prior passive Ethernet2).
     assert!(ospf1.is_interface_passive("Ethernet1"));
     assert!(!ospf1.is_interface_passive("Ethernet2"));

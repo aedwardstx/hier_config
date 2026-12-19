@@ -8,7 +8,6 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_codecs::{parse_dscp_value, parse_linux_network_config};
 use hier_config_dataplane::{Dataplane, Flow, TcpFlags};
-use hier_config_ir::NeutralDeviceConfig;
 use hier_config_questions::{AnswerValue, LinuxTcQosQuestion, assert_qos_class};
 use hier_config_topology::NetworkSnapshot;
 
@@ -28,10 +27,9 @@ tc filter add dev eth1 parent 1: protocol ip pref 10 flower dscp ef flowid 1:10
 tc filter add dev eth1 parent 1: protocol ip pref 20 flower fwmark 0x20 flowid 1:20
 tc filter add dev eth1 parent 1: protocol ip pref 30 flower ip_proto tcp dst_port 6667 action drop
 ";
-    let mut model = parse_linux_network_config(cfg).expect("valid Linux tc config");
-    model.hostname = Some("linux-gw1".to_string());
-    let snap =
-        NetworkSnapshot::new().with_device("linux-gw1", NeutralDeviceConfig::from_model(model));
+    let mut dev = parse_linux_network_config(cfg).expect("valid Linux tc config");
+    dev.neutral.system.hostname = Some("linux-gw1".to_string());
+    let snap = NetworkSnapshot::new().with_device("linux-gw1", dev);
     Dataplane::from_snapshot(&snap)
 }
 

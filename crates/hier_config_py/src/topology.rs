@@ -13,8 +13,7 @@ use hier_config_dataplane::{
 };
 use hier_config_ir::{
     AclAction, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, LowerError, LoweringMode,
-    LoweringOptions, NeutralDeviceConfig, PortRange, ResidualConfig, RoutePolicyAction,
-    StructureKind,
+    LoweringOptions, NeutralDeviceConfig, PortRange, RoutePolicyAction, StructureKind,
 };
 use hier_config_questions::{
     BgpRibQuestion, BgpSessionCompatibilityQuestion, BidirectionalTracerouteQuestion,
@@ -141,20 +140,18 @@ fn parse_and_lower_single(
         } else {
             LoweringMode::Full
         },
+        retain_provenance: false,
     };
     let tree = Tree::from_str(effective_platform, text_to_parse).map_err(|err| err.to_string())?;
     if opts.retain_residual {
         hier_config_ir::lower_tree_with_codec_opts(&tree, codec, lower_opts)
             .map_err(|err| err.to_string())
     } else {
-        let mut model =
+        let mut device =
             hier_config_ir::lower_tree_model_only_with_codec_opts(tree, codec, lower_opts)
                 .map_err(|err| err.to_string())?;
-        model.strip_structure_ref_line_text();
-        Ok(NeutralDeviceConfig::new(
-            model,
-            ResidualConfig::empty_for_platform(effective_platform),
-        ))
+        device.neutral.strip_structure_ref_line_text();
+        Ok(device)
     }
 }
 
@@ -347,10 +344,13 @@ impl PyNetworkSnapshot {
         }
         let has_matching_dormant = |device: &NeutralDeviceConfig| {
             device
-                .model
+                .neutral
                 .dormant_structures
-                .iter()
-                .any(|s| kinds.contains(&s.kind) && names.iter().any(|n| *n == s.name))
+                .as_deref()
+                .is_some_and(|ds| {
+                    ds.iter()
+                        .any(|s| kinds.contains(&s.kind) && names.iter().any(|n| *n == s.name))
+                })
         };
         let to_hydrate: Vec<String> = match nodes {
             Some(target_nodes) => target_nodes
@@ -749,10 +749,10 @@ impl PyNetworkSnapshot {
             .detach(move || {
                 let needs_hydration = snap.device(&dev_name).is_some_and(|device| {
                     device
-                        .model
+                        .neutral
                         .dormant_structures
-                        .iter()
-                        .any(|s| s.kind == acl_kind && s.name == acl)
+                        .as_deref()
+                        .is_some_and(|ds| ds.iter().any(|s| s.kind == acl_kind && s.name == acl))
                 });
                 let promoted = if needs_hydration {
                     hydrate_single_device_in_snapshot(&mut snap, &dev_name)?
@@ -763,14 +763,14 @@ impl PyNetworkSnapshot {
                     .devices_mut()
                     .get_mut(&dev_name)
                     .ok_or_else(|| format!("device '{dev_name}' not found in snapshot"))?;
-                let iface = device.model.interfaces.get_mut(&if_name).ok_or_else(|| {
+                let iface = device.neutral.interfaces.get_mut(&if_name).ok_or_else(|| {
                     format!("interface '{if_name}' not found on device '{dev_name}'")
                 })?;
                 match (ip_version, is_ingress) {
-                    (4, true) => iface.ingress_ipv4_acl = Some(acl),
-                    (4, false) => iface.egress_ipv4_acl = Some(acl),
-                    (_, true) => iface.ingress_ipv6_acl = Some(acl),
-                    (_, false) => iface.egress_ipv6_acl = Some(acl),
+                    (4, true) => iface.security_mut().ingress_ipv4_acl = Some(acl),
+                    (4, false) => iface.security_mut().egress_ipv4_acl = Some(acl),
+                    (_, true) => iface.security_mut().ingress_ipv6_acl = Some(acl),
+                    (_, false) => iface.security_mut().egress_ipv6_acl = Some(acl),
                 }
                 snap.intern_device_policies();
                 Ok::<(NetworkSnapshot, usize), String>((snap, promoted))

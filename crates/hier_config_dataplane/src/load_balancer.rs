@@ -94,8 +94,9 @@ pub struct SymbolicLbPartition {
 #[must_use]
 pub fn ordered_virtual_servers<'a>(config: &'a NeutralConfig, vrf: &str) -> Vec<&'a VirtualServer> {
     let mut servers: Vec<&VirtualServer> = config
-        .virtual_servers
-        .values()
+        .virtual_servers()
+        .into_iter()
+        .flat_map(BTreeMap::values)
         .filter(|vs| vs.enabled && vs.vrf == vrf)
         .collect();
     servers.sort_by_key(|vs| {
@@ -116,7 +117,7 @@ pub fn healthy_pool_members<'a>(
     tracks: &TrackEvaluator,
     pool_name: &str,
 ) -> Vec<&'a PoolMember> {
-    let Some(pool) = config.lb_pools.get(pool_name) else {
+    let Some(pool) = config.lb_pools().and_then(|m| m.get(pool_name)) else {
         return Vec::new();
     };
     pool.members
@@ -152,9 +153,9 @@ pub fn resolve_snat_ip(
             };
             let iface = config.interfaces.get(iface_name)?;
             if member_ip.is_ipv6() {
-                iface.ipv6_addresses.first().map(|p| IpAddr::V6(p.addr()))
+                iface.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr()))
             } else {
-                iface.ipv4_addresses.first().map(|p| IpAddr::V4(p.addr()))
+                iface.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr()))
             }
         }
     }
@@ -171,19 +172,23 @@ pub fn eval_concrete_lb(
     flow: Flow,
 ) -> Option<ConcreteLbDecision> {
     let device = dataplane.snapshot().device(node)?;
-    if device.model.virtual_servers.is_empty() {
+    if device
+        .neutral
+        .virtual_servers()
+        .is_none_or(BTreeMap::is_empty)
+    {
         return None;
     }
 
-    let vs = ordered_virtual_servers(&device.model, vrf)
+    let vs = ordered_virtual_servers(&device.neutral, vrf)
         .into_iter()
         .find(|vs| vs_matches_concrete(vs, flow))?;
 
     if let Some(acl_name) = &vs.source_filter_acl
         && flow.src_ip.is_ipv4()
-        && let Some(acl) = device.model.ipv4_acls.get(acl_name)
+        && let Some(acl) = device.neutral.ipv4_acls().and_then(|m| m.get(acl_name))
     {
-        let expanded = expand_object_groups(&device.model, acl);
+        let expanded = expand_object_groups(&device.neutral, acl);
         let res = test_filter(&expanded, flow);
         if res.action == AclAction::Deny {
             return Some(ConcreteLbDecision::DeniedBySourceAcl {
@@ -196,7 +201,7 @@ pub fn eval_concrete_lb(
     let empty_ribs = BTreeMap::new();
     let device_ribs = dataplane.device_ribs(node).unwrap_or(&empty_ribs);
     let healthy = healthy_pool_members(
-        &device.model,
+        &device.neutral,
         device_ribs,
         dataplane.tracks(),
         &vs.pool_name,
@@ -250,7 +255,7 @@ pub fn eval_concrete_lb(
         };
 
         for action in actions {
-            let snat_ip = resolve_snat_ip(&device.model, vs.snat, action, member.address);
+            let snat_ip = resolve_snat_ip(&device.neutral, vs.snat, action, member.address);
             let mut rewritten = flow;
             rewritten.dst_ip = member.address;
             if member.port != 0 {
@@ -300,7 +305,11 @@ pub fn partition_symbolic_lb(
     let Some(device) = dataplane.snapshot().device(node) else {
         return Ok(out);
     };
-    if device.model.virtual_servers.is_empty() {
+    if device
+        .neutral
+        .virtual_servers()
+        .is_none_or(BTreeMap::is_empty)
+    {
         return Ok(out);
     }
 
@@ -309,7 +318,7 @@ pub fn partition_symbolic_lb(
     let fib = dataplane.vrf_fib(node, vrf);
     let mut remaining = flows;
 
-    for vs in ordered_virtual_servers(&device.model, vrf) {
+    for vs in ordered_virtual_servers(&device.neutral, vrf) {
         if remaining.is_false() {
             break;
         }
@@ -325,9 +334,9 @@ pub fn partition_symbolic_lb(
 
         if let Some(acl_name) = &vs.source_filter_acl
             && vs.vip.is_ipv4()
-            && let Some(acl) = device.model.ipv4_acls.get(acl_name)
+            && let Some(acl) = device.neutral.ipv4_acls().and_then(|m| m.get(acl_name))
         {
-            let expanded = expand_object_groups(&device.model, acl);
+            let expanded = expand_object_groups(&device.neutral, acl);
             let compiled = compile_acl_to_bdds(arena, &expanded)?;
             let denied = arena.and(matched, compiled.deny_bdd)?;
             out.denied_in = arena.or(out.denied_in, denied)?;
@@ -338,7 +347,7 @@ pub fn partition_symbolic_lb(
         }
 
         let healthy: Vec<&PoolMember> = healthy_pool_members(
-            &device.model,
+            &device.neutral,
             device_ribs,
             dataplane.tracks(),
             &vs.pool_name,
@@ -381,7 +390,7 @@ pub fn partition_symbolic_lb(
             };
 
             for action in actions {
-                let snat_ip = resolve_snat_ip(&device.model, vs.snat, action, member.address);
+                let snat_ip = resolve_snat_ip(&device.neutral, vs.snat, action, member.address);
                 let snat_pool_ips: Vec<IpAddr> = if vs.snat_pool_ips.is_empty() {
                     snat_ip.into_iter().collect()
                 } else {

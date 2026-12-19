@@ -19,7 +19,9 @@ fn assert_full_reversibility(platform: Platform, raw: &str) {
 
     // Invariant 1: lower(emit(model)) == model
     let model = lower_tree_model_only_ref(&source_tree).expect("lower model only");
-    let emitted = codec.emit(&model).expect("emit model");
+    let emitted = codec
+        .emit(&model.neutral, model.vendor_ext.as_deref())
+        .expect("emit model");
     let relowered = lower_tree_model_only_ref(&emitted).expect("re-lower emitted tree");
     assert_eq!(
         relowered,
@@ -30,8 +32,10 @@ fn assert_full_reversibility(platform: Platform, raw: &str) {
 
     // Also via render_tree with empty residual
     let model_only_device = NeutralDeviceConfig {
-        model: model.clone(),
+        neutral: model.neutral.clone(),
+        vendor_ext: model.vendor_ext.clone(),
         residual: ResidualConfig::empty_for_platform(platform),
+        provenance: None,
     };
     let rendered_mo = render_tree(&model_only_device, platform, RenderMode::Strict)
         .expect("render model-only strict");
@@ -41,14 +45,14 @@ fn assert_full_reversibility(platform: Platform, raw: &str) {
 
     // Invariant 2: Full lossless same-vendor Strict round-trip
     let lowered_full = lower_tree(&source_tree).expect("full lower_tree");
-    assert_eq!(lowered_full.model, model);
+    assert_eq!(lowered_full.neutral, model.neutral);
     let rendered_full =
         render_tree(&lowered_full, platform, RenderMode::Strict).expect("strict render");
     assert!(rendered_full.dropped_residual.is_none());
     let relowered_full = lower_tree(&rendered_full.tree).expect("re-lower full strict");
     assert_eq!(
-        relowered_full.model,
-        lowered_full.model,
+        relowered_full.neutral,
+        lowered_full.neutral,
         "Full round-trip model mismatch for {platform:?}\n--- rendered ---\n{}",
         rendered_full
             .tree
@@ -72,7 +76,9 @@ fn assert_full_reversibility(platform: Platform, raw: &str) {
     );
 
     // Invariant 3: Idempotent second emit
-    let emitted_second = codec.emit(&relowered).expect("second emit");
+    let emitted_second = codec
+        .emit(&relowered.neutral, relowered.vendor_ext.as_deref())
+        .expect("second emit");
     assert_eq!(
         emitted_second.lines(emitted_second.root, false),
         emitted.lines(emitted.root, false),
@@ -121,25 +127,19 @@ end
 
     let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse fortios");
     let lowered = lower_tree(&tree).expect("lower fortios");
-    let model = &lowered.model;
+    let model = &lowered.neutral;
 
-    assert_eq!(model.interfaces["lag1"].vrf.as_deref(), Some("root"));
+    assert_eq!(model.interfaces["lag1"].vrf(), Some("root"));
     assert!(model.interfaces["lag1"].enabled);
-    assert_eq!(model.interfaces["port1"].bundle_id.as_deref(), Some("lag1"));
-    assert_eq!(model.interfaces["port2"].bundle_id.as_deref(), Some("lag1"));
+    assert_eq!(model.interfaces["port1"].bundle_id(), Some("lag1"));
+    assert_eq!(model.interfaces["port2"].bundle_id(), Some("lag1"));
 
-    assert_eq!(model.interfaces["vlan100"].vrf.as_deref(), Some("TENANT"));
-    assert_eq!(model.interfaces["vlan100"].native_vlan, Some(100));
-    assert_eq!(
-        model.interfaces["vlan100"].bundle_id.as_deref(),
-        Some("lag1")
-    );
+    assert_eq!(model.interfaces["vlan100"].vrf(), Some("TENANT"));
+    assert_eq!(model.interfaces["vlan100"].native_vlan(), Some(100));
+    assert_eq!(model.interfaces["vlan100"].bundle_id(), Some("lag1"));
 
     assert!(model.interfaces["ipsec-hq"].tunnel.is_some());
-    assert_eq!(
-        model.interfaces["ipsec-hq"].bundle_id.as_deref(),
-        Some("wan1")
-    );
+    assert_eq!(model.interfaces["ipsec-hq"].bundle_id(), Some("wan1"));
 
     assert!(!model.interfaces["port4"].enabled);
 
@@ -195,7 +195,12 @@ end
 
     let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse fortios");
     let lowered = lower_tree(&tree).expect("lower fortios");
-    let groups = &lowered.model.network_object_groups;
+    let groups = &lowered
+        .neutral
+        .security
+        .as_deref()
+        .expect("security")
+        .network_object_groups;
 
     assert!(groups.contains_key("CORP_LAN"));
     assert_eq!(
@@ -238,6 +243,7 @@ end
 // 3. FortiOS: router bgp & router ospf
 // ============================================================================
 
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[test]
 fn fortios_router_bgp_and_ospf_round_trip() {
     let raw = "\
@@ -310,10 +316,10 @@ end
 
     let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse fortios");
     let lowered = lower_tree(&tree).expect("lower fortios");
-    let model = &lowered.model;
+    let model = &lowered.neutral;
 
-    assert_eq!(model.bgp_processes.len(), 1);
-    let bgp = &model.bgp_processes[0];
+    assert_eq!(model.routing.bgp_processes.len(), 1);
+    let bgp = &model.routing.bgp_processes[0];
     assert_eq!(bgp.local_as, 65001);
     assert_eq!(bgp.router_id, Some(Ipv4Addr::new(10, 255, 0, 1)));
     let peer: IpAddr = "10.0.12.2".parse().unwrap();
@@ -336,8 +342,8 @@ end
     );
     assert!(bgp.redistribute_static);
 
-    assert_eq!(model.ospf_processes.len(), 1);
-    let ospf = &model.ospf_processes[0];
+    assert_eq!(model.routing.ospf_processes.len(), 1);
+    let ospf = &model.routing.ospf_processes[0];
     assert_eq!(ospf.router_id, Some(Ipv4Addr::new(10, 255, 0, 1)));
     assert!(ospf.passive_interfaces.contains("lan1"));
     assert!(ospf.areas.contains_key(&0));
@@ -418,6 +424,7 @@ interface 1/1/1
 // 5. Aruba AOS-CX: LAG LACP, loopback/vlan + VRF attach, static routes, BGP
 // ============================================================================
 
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[test]
 fn aoscx_lag_vrf_static_routes_and_bgp_round_trip() {
     let raw = "\
@@ -465,7 +472,7 @@ ntp server 10.0.0.1
 
     let tree = Tree::from_str(Platform::ArubaAoscx, raw).expect("parse aoscx");
     let lowered = lower_tree(&tree).expect("lower aoscx");
-    let model = &lowered.model;
+    let model = &lowered.neutral;
 
     assert!(model.vrfs.contains_key("TENANT"));
     assert_eq!(
@@ -474,41 +481,45 @@ ntp server 10.0.0.1
     );
 
     assert_eq!(
-        model.interfaces["lag 10"].switchport_mode,
+        model.interfaces["lag 10"].switchport_mode(),
         Some(SwitchportMode::Trunk)
     );
-    assert_eq!(model.interfaces["lag 10"].native_vlan, Some(10));
-    assert!(model.interfaces["lag 10"].allowed_vlans.contains(&20));
+    assert_eq!(model.interfaces["lag 10"].native_vlan(), Some(10));
+    assert!(
+        model.interfaces["lag 10"]
+            .allowed_vlans()
+            .is_some_and(|v| v.contains(&20))
+    );
 
     assert_eq!(
-        model.interfaces["lag 20"].switchport_mode,
+        model.interfaces["lag 20"].switchport_mode(),
         Some(SwitchportMode::Access)
     );
-    assert_eq!(model.interfaces["lag 20"].access_vlan, Some(10));
+    assert_eq!(model.interfaces["lag 20"].access_vlan(), Some(10));
 
     assert_eq!(
-        model.interfaces["loopback 0"].ipv4_addresses,
+        model.interfaces["loopback 0"].ipv4_addresses(),
         vec!["10.255.0.1/32".parse::<Ipv4Prefix>().unwrap()]
     );
 
-    assert_eq!(model.interfaces["vlan 10"].vrf.as_deref(), Some("TENANT"));
+    assert_eq!(model.interfaces["vlan 10"].vrf(), Some("TENANT"));
     assert_eq!(
-        model.interfaces["vlan 10"].ipv4_addresses,
+        model.interfaces["vlan 10"].ipv4_addresses(),
         vec!["10.10.0.1/24".parse::<Ipv4Prefix>().unwrap()]
     );
 
-    assert_eq!(model.static_routes.len(), 2);
-    assert_eq!(model.static_routes[0].vrf, "default");
+    assert_eq!(model.routing.static_routes.len(), 2);
+    assert_eq!(model.routing.static_routes[0].vrf, "default");
     assert_eq!(
-        model.static_routes[0].next_hop,
+        model.routing.static_routes[0].next_hop,
         StaticRouteNextHop::Ip {
             address: "192.0.2.254".parse().unwrap(),
         }
     );
-    assert_eq!(model.static_routes[1].vrf, "TENANT");
+    assert_eq!(model.routing.static_routes[1].vrf, "TENANT");
 
-    assert_eq!(model.bgp_processes.len(), 2);
-    let default_bgp = &model.bgp_processes[0];
+    assert_eq!(model.routing.bgp_processes.len(), 2);
+    let default_bgp = &model.routing.bgp_processes[0];
     assert_eq!(default_bgp.local_as, 65001);
     assert_eq!(default_bgp.vrf, "default");
     assert_eq!(default_bgp.router_id, Some(Ipv4Addr::new(10, 255, 0, 1)));
@@ -522,7 +533,7 @@ ntp server 10.0.0.1
     );
     assert!(default_bgp.redistribute_connected);
 
-    let tenant_bgp = &model.bgp_processes[1];
+    let tenant_bgp = &model.routing.bgp_processes[1];
     assert_eq!(tenant_bgp.local_as, 65001);
     assert_eq!(tenant_bgp.vrf, "TENANT");
     let peer2: IpAddr = "10.10.0.254".parse().unwrap();
@@ -539,7 +550,7 @@ ntp server 10.0.0.1
     );
     assert_eq!(
         lowered
-            .model
+            .neutral
             .effective_management()
             .time_and_naming
             .ntp_servers

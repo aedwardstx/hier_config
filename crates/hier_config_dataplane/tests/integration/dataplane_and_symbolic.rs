@@ -78,8 +78,8 @@ const fn make_v6_flow(src: Ipv6Addr, dst: Ipv6Addr, proto: u8, sport: u16, dport
 
 fn make_iface(name: &str, v4: &[&str], v6: &[&str]) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.ipv4_addresses = v4.iter().map(|s| v4_prefix(s)).collect();
-    iface.ipv6_addresses = v6.iter().map(|s| v6_prefix(s)).collect();
+    iface.l3_mut().ipv4_addresses = v4.iter().map(|s| v4_prefix(s)).collect();
+    iface.l3_mut().ipv6_addresses = v6.iter().map(|s| v6_prefix(s)).collect();
     iface
 }
 
@@ -89,7 +89,7 @@ fn device_with_config(model: NeutralConfig) -> NeutralDeviceConfig {
 
 fn build_r1() -> NeutralConfig {
     let mut r1 = NeutralConfig::new();
-    r1.hostname = Some("r1".to_string());
+    r1.system.hostname = Some("r1".to_string());
     for name in ["red", "blue"] {
         r1.vrfs.insert(
             name.to_string(),
@@ -112,11 +112,11 @@ fn build_r1() -> NeutralConfig {
         make_iface("Gi0/9", &["10.9.9.1/30"], &[]),
     );
     let mut red_if = make_iface("Gi0/2", &["10.50.0.1/24"], &[]);
-    red_if.vrf = Some("red".to_string());
+    red_if.l3_mut().vrf = Some("red".to_string());
     r1.interfaces.insert("Gi0/2".to_string(), red_if);
 
     let mut blue_if = make_iface("Gi0/3", &["10.60.0.1/24"], &[]);
-    blue_if.vrf = Some("blue".to_string());
+    blue_if.l3_mut().vrf = Some("blue".to_string());
     r1.interfaces.insert("Gi0/3".to_string(), blue_if);
 
     let mut shut_if = make_iface("Gi0/8", &["10.8.8.1/24"], &[]);
@@ -124,13 +124,13 @@ fn build_r1() -> NeutralConfig {
     r1.interfaces.insert("Gi0/8".to_string(), shut_if);
 
     let mut sw_if = make_iface("Gi0/7", &["10.7.7.1/24"], &[]);
-    sw_if.switchport_mode = Some(SwitchportMode::Access);
+    sw_if.l2_mut().mode = Some(SwitchportMode::Access);
     r1.interfaces.insert("Gi0/7".to_string(), sw_if);
 
     let mut high_ad_backup = static_route(DEFAULT_VRF, "10.4.4.4/32", StaticRouteNextHop::Discard);
     high_ad_backup.admin_distance = Some(200);
 
-    r1.static_routes.extend([
+    r1.routing.static_routes.extend([
         static_ip(
             DEFAULT_VRF,
             "10.4.4.4/32",
@@ -193,15 +193,15 @@ fn build_r1() -> NeutralConfig {
 
 fn build_r2() -> NeutralConfig {
     let mut r2 = NeutralConfig::new();
-    r2.hostname = Some("r2".to_string());
+    r2.system.hostname = Some("r2".to_string());
     let mut r2_gi0 = make_iface("Gi0/0", &["10.0.12.2/30"], &["2001:db8:12::2/64"]);
-    r2_gi0.ingress_ipv4_acl = Some("BLOCK_TELNET".to_string());
+    r2_gi0.security_mut().ingress_ipv4_acl = Some("BLOCK_TELNET".to_string());
     r2.interfaces.insert("Gi0/0".to_string(), r2_gi0);
     r2.interfaces.insert(
         "Gi0/1".to_string(),
         make_iface("Gi0/1", &["10.0.24.1/30"], &["2001:db8:24::1/64"]),
     );
-    r2.ipv4_acls.insert(
+    r2.security_mut().ipv4_acls.insert(
         "BLOCK_TELNET".to_string(),
         IpAccessList {
             name: "BLOCK_TELNET".to_string(),
@@ -251,7 +251,7 @@ fn build_r2() -> NeutralConfig {
             ],
         },
     );
-    r2.static_routes.extend([
+    r2.routing.static_routes.extend([
         static_ip(
             DEFAULT_VRF,
             "10.4.4.4/32",
@@ -278,15 +278,15 @@ fn build_r2() -> NeutralConfig {
 
 fn build_r3() -> NeutralConfig {
     let mut r3 = NeutralConfig::new();
-    r3.hostname = Some("r3".to_string());
+    r3.system.hostname = Some("r3".to_string());
     r3.interfaces.insert(
         "Gi0/0".to_string(),
         make_iface("Gi0/0", &["10.0.13.2/30"], &[]),
     );
     let mut r3_gi1 = make_iface("Gi0/1", &["10.0.34.1/30"], &[]);
-    r3_gi1.egress_ipv4_acl = Some("ONLY_HTTPS".to_string());
+    r3_gi1.security_mut().egress_ipv4_acl = Some("ONLY_HTTPS".to_string());
     r3.interfaces.insert("Gi0/1".to_string(), r3_gi1);
-    r3.ipv4_acls.insert(
+    r3.security_mut().ipv4_acls.insert(
         "ONLY_HTTPS".to_string(),
         IpAccessList {
             name: "ONLY_HTTPS".to_string(),
@@ -313,7 +313,7 @@ fn build_r3() -> NeutralConfig {
             }],
         },
     );
-    r3.static_routes.push(static_ip(
+    r3.routing.static_routes.push(static_ip(
         DEFAULT_VRF,
         "10.4.4.4/32",
         IpAddr::V4(Ipv4Addr::new(10, 0, 34, 2)),
@@ -323,7 +323,7 @@ fn build_r3() -> NeutralConfig {
 
 fn build_r4() -> NeutralConfig {
     let mut r4 = NeutralConfig::new();
-    r4.hostname = Some("r4".to_string());
+    r4.system.hostname = Some("r4".to_string());
     r4.interfaces.insert(
         "Gi0/0".to_string(),
         make_iface("Gi0/0", &["10.0.24.2/30"], &["2001:db8:24::2/64"]),
@@ -537,7 +537,7 @@ fn recursive_static_routes_and_cycle_guard() {
     );
     floating_backup.admin_distance = Some(10);
 
-    cfg.static_routes.extend([
+    cfg.routing.static_routes.extend([
         static_ip(
             DEFAULT_VRF,
             "10.1.0.0/24",
@@ -818,7 +818,7 @@ fn two_snapshot_differential_reachability() {
     let ref_dp = Dataplane::from_snapshot(&ref_snap);
 
     let mut r2_cand = ref_snap.device("r2").expect("r2").clone();
-    r2_cand.model.ipv4_acls.insert(
+    r2_cand.neutral.security_mut().ipv4_acls.insert(
         "BLOCK_TELNET".to_string(),
         IpAccessList {
             name: "BLOCK_TELNET".to_string(),

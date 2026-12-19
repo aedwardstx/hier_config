@@ -72,9 +72,8 @@ set protocols isis interface ge-0/0/0.0 bfd-liveness-detection transmit-interval
         d2.residual.leaf_lineages()
     );
 
-    let bfd1 = d1.model.interfaces["ge-0/0/0.0"]
-        .isis
-        .as_ref()
+    let bfd1 = d1.neutral.interfaces["ge-0/0/0.0"]
+        .isis()
         .and_then(|i| i.bfd.as_ref())
         .expect("r1 isis bfd");
     assert!(bfd1.enabled);
@@ -83,9 +82,8 @@ set protocols isis interface ge-0/0/0.0 bfd-liveness-detection transmit-interval
     assert_eq!(t1.required_min_rx_ms, 100);
     assert_eq!(t1.detect_multiplier, 4);
 
-    let bfd2 = d2.model.interfaces["ge-0/0/0.0"]
-        .isis
-        .as_ref()
+    let bfd2 = d2.neutral.interfaces["ge-0/0/0.0"]
+        .isis()
         .and_then(|i| i.bfd.as_ref())
         .expect("r2 isis bfd");
     let t2 = bfd2.timers.expect("r2 timers");
@@ -96,7 +94,7 @@ set protocols isis interface ge-0/0/0.0 bfd-liveness-detection transmit-interval
     // Verify lossless Junos round-trip.
     let rt1 = render_tree(&d1, Platform::JuniperJunos, RenderMode::Strict).expect("render r1");
     let d1_re = lower_tree(&rt1.tree).expect("relower r1");
-    assert_eq!(d1_re.model, d1.model);
+    assert_eq!(d1_re.neutral, d1.neutral);
 
     // Compatible BFD timers form IS-IS adjacency.
     let snap_ok = NetworkSnapshot::new()
@@ -164,14 +162,15 @@ router ospf 1
         da.residual.leaf_lineages()
     );
     assert!(
-        da.model
+        da.neutral
             .defined_structures
-            .contains(&StructureId::new(StructureKind::BfdProfile, "FAST_BFD"))
+            .as_deref()
+            .is_some_and(|s| s.contains(&StructureId::new(StructureKind::BfdProfile, "FAST_BFD")))
     );
     let rt_a = render_tree(&da, Platform::CiscoIos, RenderMode::Strict).expect("render ios-a");
     assert_eq!(
-        lower_tree(&rt_a.tree).expect("relower ios-a").model,
-        da.model
+        lower_tree(&rt_a.tree).expect("relower ios-a").neutral,
+        da.neutral
     );
 
     let dp_ospf = Dataplane::from_snapshot(
@@ -311,7 +310,10 @@ router eigrp 20
         d2.residual.leaf_lineages()
     );
     let d2_rt = render_tree(&d2, Platform::CiscoIos, RenderMode::Strict).expect("render r2");
-    assert_eq!(lower_tree(&d2_rt.tree).expect("relower r2").model, d2.model);
+    assert_eq!(
+        lower_tree(&d2_rt.tree).expect("relower r2").neutral,
+        d2.neutral
+    );
 
     let dp = Dataplane::from_snapshot(
         &NetworkSnapshot::new()
@@ -356,13 +358,17 @@ set protocols ospf3 realm ipv4-unicast area 0.0.0.0 interface lo0.0 passive
     let d2 = parse_dev(Platform::JuniperJunos, r2);
     assert!(d1.residual.is_empty());
     assert!(
-        d1.model
+        d1.neutral
+            .routing
             .ospfv3_processes
             .iter()
             .any(|p| p.address_family == Ospfv3AddressFamily::Ipv4Unicast)
     );
     let rt1 = render_tree(&d1, Platform::JuniperJunos, RenderMode::Strict).expect("render r1");
-    assert_eq!(lower_tree(&rt1.tree).expect("relower r1").model, d1.model);
+    assert_eq!(
+        lower_tree(&rt1.tree).expect("relower r1").neutral,
+        d1.neutral
+    );
 
     let dp = Dataplane::from_snapshot(
         &NetworkSnapshot::new()
@@ -455,19 +461,22 @@ router ospf CORE
         "xr1 residual: {:?}",
         d1.residual.leaf_lineages()
     );
-    let ospf1 = &d1.model.ospf_processes[0];
+    let ospf1 = &d1.neutral.routing.ospf_processes[0];
     assert_eq!(
         ospf1.router_id_selection,
         RouterIdSelectionOrder::LowestLoopbackIndex
     );
     // #7868: Loopback0 (10.0.0.1) beats Loopback10 (10.255.0.1) under LowestLoopbackIndex!
     assert_eq!(
-        infer_ospf_router_id_for_process(&d1.model, ospf1),
+        infer_ospf_router_id_for_process(&d1.neutral, ospf1),
         Some(Ipv4Addr::new(10, 0, 0, 1))
     );
 
     let rt1 = render_tree(&d1, Platform::CiscoXr, RenderMode::Strict).expect("render xr1");
-    assert_eq!(lower_tree(&rt1.tree).expect("relower xr1").model, d1.model);
+    assert_eq!(
+        lower_tree(&rt1.tree).expect("relower xr1").neutral,
+        d1.neutral
+    );
 
     // LV#51: Bundle-Ether1 on xr1 has 1 active member (1000 Mbps <= 1500 Mbps threshold),
     // so cost-fallback 500 triggers and xr1 prefers GigabitEthernet0/0/0/2 (cost 50 + 1 = 51)!
@@ -616,7 +625,7 @@ router isis CORE
         "unexpected residual lines: {:?}",
         dev.residual.leaf_lineages()
     );
-    let isis = &dev.model.isis_processes[0];
+    let isis = &dev.neutral.routing.isis_processes[0];
     assert!(isis.distribute_link_state);
     assert_eq!(isis.nsf_mode.as_deref(), Some("ietf"));
     assert_eq!(isis.affinity_map.get("RED"), Some(&1));
@@ -624,14 +633,12 @@ router isis CORE
     assert!(isis.sr_mpls_prefer);
     assert!(isis.microloop_avoidance_sr);
     assert!(isis.flex_algos.contains_key(&128));
-    let lo_isis = dev.model.interfaces["Loopback0"]
-        .isis
-        .as_ref()
+    let lo_isis = dev.neutral.interfaces["Loopback0"]
+        .isis()
         .expect("lo0 isis");
     assert_eq!(lo_isis.prefix_sids.len(), 2);
-    let tengige_isis = dev.model.interfaces["TenGigE0/0/0/0"]
-        .isis
-        .as_ref()
+    let tengige_isis = dev.neutral.interfaces["TenGigE0/0/0/0"]
+        .isis()
         .expect("xe isis");
     assert!(tengige_isis.frr_per_prefix);
     assert!(tengige_isis.frr_ti_lfa);
@@ -640,7 +647,7 @@ router isis CORE
     let rendered = render_tree(&dev, Platform::CiscoXr, RenderMode::Strict).expect("render xr");
     let relowered = lower_tree(&rendered.tree).expect("relower xr");
     assert!(relowered.residual.is_empty());
-    assert_eq!(relowered.model, dev.model);
+    assert_eq!(relowered.neutral, dev.neutral);
 }
 
 // ===========================================================================
@@ -786,7 +793,13 @@ router ospf 1
 ";
     let dn1 = parse_dev(Platform::CiscoNxos, nx1);
     let dn2 = parse_dev(Platform::CiscoNxos, nx2);
-    assert!(dn1.model.ospf_processes.iter().any(|p| p.vrf == "TENANT"));
+    assert!(
+        dn1.neutral
+            .routing
+            .ospf_processes
+            .iter()
+            .any(|p| p.vrf == "TENANT")
+    );
     let dp_nx = Dataplane::from_snapshot(
         &NetworkSnapshot::new()
             .with_device("nx1", dn1)
@@ -901,7 +914,7 @@ router eigrp FABRIC
 ";
     let dw1 = parse_dev(Platform::CiscoIos, w1);
     let dw2 = parse_dev(Platform::CiscoIos, w2);
-    assert!(dw1.model.eigrp_processes[0].wide_metrics);
+    assert!(dw1.neutral.routing.eigrp_processes[0].wide_metrics);
     let dp_wide = Dataplane::from_snapshot(
         &NetworkSnapshot::new()
             .with_device("w1", dw1)
@@ -963,11 +976,11 @@ set routing-instances VRF_B routing-options auto-export
     );
 
     // LV#115: virtual-gateway-address registers active FHRP group.
-    let irb = &dev.model.interfaces["irb.10"];
-    assert_eq!(irb.fhrp_groups.len(), 1);
-    assert_eq!(irb.fhrp_groups[0].protocol, FhrpProtocol::Vrrp);
+    let irb = &dev.neutral.interfaces["irb.10"];
+    assert_eq!(irb.fhrp_groups().len(), 1);
+    assert_eq!(irb.fhrp_groups()[0].protocol, FhrpProtocol::Vrrp);
     assert_eq!(
-        irb.fhrp_groups[0].virtual_ip,
+        irb.fhrp_groups()[0].virtual_ip,
         IpAddr::V4(Ipv4Addr::new(10, 10, 10, 1))
     );
 
@@ -1222,8 +1235,18 @@ router bgp 65000
 ";
     let d_pe1 = parse_dev(Platform::CiscoIos, pe1);
     let d_pe2 = parse_dev(Platform::CiscoXr, pe2);
-    assert!(d_pe1.model.vxlan_vnis.is_empty());
-    assert!(d_pe2.model.vxlan_vnis.is_empty());
+    assert!(
+        d_pe1
+            .neutral
+            .vxlan_vnis()
+            .is_none_or(std::collections::BTreeMap::is_empty)
+    );
+    assert!(
+        d_pe2
+            .neutral
+            .vxlan_vnis()
+            .is_none_or(std::collections::BTreeMap::is_empty)
+    );
 
     let dp = Dataplane::from_snapshot(
         &NetworkSnapshot::new()
@@ -1285,9 +1308,9 @@ fn lv_232_sonic_config_db_port_speed_mtu_admin_status_and_description() {
     let eth0 = &dev.interfaces["Ethernet0"];
     assert!(eth0.enabled);
     assert_eq!(eth0.mtu, Some(9100));
-    assert_eq!(eth0.description.as_deref(), Some("Spine-1 Uplink"));
+    assert_eq!(eth0.description(), Some("Spine-1 Uplink"));
     assert_eq!(
-        eth0.eigrp.as_ref().and_then(|e| e.bandwidth_kbps),
+        eth0.eigrp().and_then(|e| e.bandwidth_kbps),
         Some(100_000_000)
     );
     assert!(!dev.interfaces["Ethernet4"].enabled);
@@ -1368,8 +1391,8 @@ exit
     // LV#203: Both colliding "to-ce" interfaces exist under VRF-scoped keys!
     assert!(d1.interfaces.contains_key("CUST_A/to-ce"));
     assert!(d1.interfaces.contains_key("CUST_B/to-ce"));
-    assert_eq!(d1.interfaces["CUST_A/to-ce"].vrf.as_deref(), Some("CUST_A"));
-    assert_eq!(d1.interfaces["CUST_B/to-ce"].vrf.as_deref(), Some("CUST_B"));
+    assert_eq!(d1.interfaces["CUST_A/to-ce"].vrf(), Some("CUST_A"));
+    assert_eq!(d1.interfaces["CUST_B/to-ce"].vrf(), Some("CUST_B"));
 
     // LV#200: sros1 defaults to `max_ecmp_paths == Some(1)`; sros2 has `ecmp 2`.
     assert_eq!(d1.vrfs[DEFAULT_VRF].max_ecmp_paths, Some(1));

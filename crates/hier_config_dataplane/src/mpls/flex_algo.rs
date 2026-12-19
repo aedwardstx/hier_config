@@ -76,13 +76,14 @@ impl FlexAlgoTables {
             BTreeMap::new();
 
         for (hostname, dev_cfg) in snapshot.devices() {
-            let dev = &dev_cfg.model;
+            let dev = &dev_cfg.neutral;
             let sys_id = dev
+                .routing
                 .isis_processes
                 .first()
                 .and_then(|p| p.net_address.as_ref().map(|n| n.raw.clone()))
                 .unwrap_or_else(|| hostname.clone());
-            for proc in &dev.isis_processes {
+            for proc in &dev.routing.isis_processes {
                 for (&algo_id, fad) in &proc.flex_algos {
                     if algo_id < 128 {
                         continue;
@@ -102,7 +103,7 @@ impl FlexAlgoTables {
             }
             // Also count routers advertising a Prefix-SID for an algo_id >= 128 as participants.
             for iface in dev.interfaces.values() {
-                if let Some(isis) = &iface.isis {
+                if let Some(isis) = iface.isis() {
                     for sid in &isis.prefix_sids {
                         if let Some(algo) = sid.algorithm
                             && algo >= 128
@@ -354,7 +355,7 @@ mod tests {
 
     fn mk_flex_dev(hostname: &str, prio: u8, metric: &str) -> (String, NeutralDeviceConfig) {
         let mut cfg = NeutralConfig::new();
-        cfg.hostname = Some(hostname.into());
+        cfg.system.hostname = Some(hostname.into());
         let mut proc = IsisProcess::new("CORE");
         proc.sr_mpls_enabled = true;
         proc.flex_algos.insert(
@@ -369,7 +370,7 @@ mod tests {
                 affinity_include_all: Vec::new(),
             },
         );
-        cfg.isis_processes.push(proc);
+        cfg.routing.isis_processes.push(proc);
         (hostname.into(), NeutralDeviceConfig::from_model(cfg))
     }
 

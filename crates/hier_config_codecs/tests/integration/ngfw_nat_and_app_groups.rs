@@ -1,8 +1,8 @@
 //! Integration tests for Section 2B parity:
 //! - Cisco ASA Twice-NAT 3-section ordering (before-auto -> object auto-NAT -> after-auto)
 //! - Juniper Junos SRX multi-pool source & destination NAT
-//! - Fortinet FortiOS `config firewall vip` (DNAT / port-forward VIP) & `config firewall ippool` (SNAT)
-//! - Application-ID groups (PAN-OS `application-group`, FortiOS `service group` / `application-list`)
+//! - Fortinet `FortiOS` `config firewall vip` (DNAT / port-forward VIP) & `config firewall ippool` (SNAT)
+//! - Application-ID groups (PAN-OS `application-group`, `FortiOS` `service group` / `application-list`)
 
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -14,6 +14,7 @@ use hier_config_ir::firewall::resolve_firewall_application;
 use hier_config_ir::policy_fwd::{NatDirection, NatKind};
 use hier_config_ir::primitives::{IpProtocol, Ipv4Prefix, PortRange};
 
+#[allow(clippy::cognitive_complexity)]
 #[test]
 fn asa_twice_nat_respects_three_section_ordering() {
     // Deliberately place Section 3 (after-auto) first, Section 2 (object auto-NAT) second,
@@ -57,53 +58,54 @@ fn asa_twice_nat_respects_three_section_ordering() {
     // [1] Section 1 destination (198.51.100.50/32 -> 172.16.50.50/32)
     // [2] Section 2 object auto-NAT (10.10.0.20/32 -> 203.0.113.20/32)
     // [3] Section 3 after-auto (10.10.0.0/24 -> 203.0.113.30/32)
-    assert_eq!(model.nat_rules.len(), 4);
+    assert_eq!(model.nat_rules().len(), 4);
 
-    assert!(model.nat_rules[0].name.starts_with("asa-nat-s1-"));
-    assert_eq!(model.nat_rules[0].direction, NatDirection::Source);
-    assert_eq!(model.nat_rules[0].kind, NatKind::Static);
+    assert!(model.nat_rules()[0].name.starts_with("asa-nat-s1-"));
+    assert_eq!(model.nat_rules()[0].direction, NatDirection::Source);
+    assert_eq!(model.nat_rules()[0].kind, NatKind::Static);
     assert_eq!(
-        model.nat_rules[0].match_ipv4_prefix(),
+        model.nat_rules()[0].match_ipv4_prefix(),
         Some("10.10.0.0/24".parse::<Ipv4Prefix>().expect("pfx"))
     );
     assert_eq!(
-        model.nat_rules[0].translated_ipv4_prefix(),
+        model.nat_rules()[0].translated_ipv4_prefix(),
         Some("203.0.113.10/32".parse::<Ipv4Prefix>().expect("pfx"))
     );
 
-    assert!(model.nat_rules[1].name.ends_with("-dst"));
-    assert_eq!(model.nat_rules[1].direction, NatDirection::Destination);
+    assert!(model.nat_rules()[1].name.ends_with("-dst"));
+    assert_eq!(model.nat_rules()[1].direction, NatDirection::Destination);
     assert_eq!(
-        model.nat_rules[1].match_ipv4_prefix(),
+        model.nat_rules()[1].match_ipv4_prefix(),
         Some("198.51.100.50/32".parse::<Ipv4Prefix>().expect("pfx"))
     );
     assert_eq!(
-        model.nat_rules[1].translated_ipv4_prefix(),
+        model.nat_rules()[1].translated_ipv4_prefix(),
         Some("172.16.50.50/32".parse::<Ipv4Prefix>().expect("pfx"))
     );
 
-    assert_eq!(model.nat_rules[2].name, "asa-nat-s2-AUTO_HOST");
-    assert_eq!(model.nat_rules[2].direction, NatDirection::Source);
-    assert_eq!(model.nat_rules[2].kind, NatKind::Static);
+    assert_eq!(model.nat_rules()[2].name, "asa-nat-s2-AUTO_HOST");
+    assert_eq!(model.nat_rules()[2].direction, NatDirection::Source);
+    assert_eq!(model.nat_rules()[2].kind, NatKind::Static);
     assert_eq!(
-        model.nat_rules[2].match_ipv4_prefix(),
+        model.nat_rules()[2].match_ipv4_prefix(),
         Some("10.10.0.20/32".parse::<Ipv4Prefix>().expect("pfx"))
     );
     assert_eq!(
-        model.nat_rules[2].translated_ipv4_prefix(),
+        model.nat_rules()[2].translated_ipv4_prefix(),
         Some("203.0.113.20/32".parse::<Ipv4Prefix>().expect("pfx"))
     );
 
-    assert!(model.nat_rules[3].name.starts_with("asa-nat-s3-"));
-    assert_eq!(model.nat_rules[3].direction, NatDirection::Source);
-    assert_eq!(model.nat_rules[3].kind, NatKind::DynamicPool);
-    assert_eq!(model.nat_rules[3].pool_name.as_deref(), Some("MAPPED_S3"));
+    assert!(model.nat_rules()[3].name.starts_with("asa-nat-s3-"));
+    assert_eq!(model.nat_rules()[3].direction, NatDirection::Source);
+    assert_eq!(model.nat_rules()[3].kind, NatKind::DynamicPool);
+    assert_eq!(model.nat_rules()[3].pool_name.as_deref(), Some("MAPPED_S3"));
     assert_eq!(
-        model.nat_rules[3].translated_ipv4_prefix(),
+        model.nat_rules()[3].translated_ipv4_prefix(),
         Some("203.0.113.30/32".parse::<Ipv4Prefix>().expect("pfx"))
     );
 }
 
+#[allow(clippy::cognitive_complexity)]
 #[test]
 fn junos_srx_multi_pool_source_and_destination_nat() {
     let cfg = concat!(
@@ -123,16 +125,33 @@ fn junos_srx_multi_pool_source_and_destination_nat() {
     );
 
     let tree = Tree::from_str(Platform::JuniperJunos, cfg).expect("parse junos");
-    let model = lower_tree_model_only_ref(&tree).expect("lower junos");
+    let model = lower_tree_model_only_ref(&tree)
+        .expect("lower junos")
+        .neutral;
 
-    assert_eq!(model.nat_pools.len(), 3);
-    assert!(model.nat_pools.contains_key("CORP_POOL"));
-    assert!(model.nat_pools.contains_key("GUEST_POOL"));
-    assert!(model.nat_pools.contains_key("WEB_POOL"));
+    assert_eq!(
+        model.nat_pools().map_or(0, std::collections::BTreeMap::len),
+        3
+    );
+    assert!(
+        model
+            .nat_pools()
+            .is_some_and(|m| m.contains_key("CORP_POOL"))
+    );
+    assert!(
+        model
+            .nat_pools()
+            .is_some_and(|m| m.contains_key("GUEST_POOL"))
+    );
+    assert!(
+        model
+            .nat_pools()
+            .is_some_and(|m| m.contains_key("WEB_POOL"))
+    );
 
-    assert_eq!(model.nat_rules.len(), 3);
+    assert_eq!(model.nat_rules().len(), 3);
 
-    let r0 = &model.nat_rules[0];
+    let r0 = &model.nat_rules()[0];
     assert_eq!(r0.name, "TRUST_TO_UNTRUST/CORP_SNAT");
     assert_eq!(r0.direction, NatDirection::Source);
     assert_eq!(r0.kind, NatKind::DynamicPool);
@@ -146,7 +165,7 @@ fn junos_srx_multi_pool_source_and_destination_nat() {
         Some("203.0.113.0/28".parse::<Ipv4Prefix>().expect("pfx"))
     );
 
-    let r1 = &model.nat_rules[1];
+    let r1 = &model.nat_rules()[1];
     assert_eq!(r1.name, "TRUST_TO_UNTRUST/GUEST_SNAT");
     assert_eq!(r1.direction, NatDirection::Source);
     assert_eq!(r1.pool_name.as_deref(), Some("GUEST_POOL"));
@@ -155,7 +174,7 @@ fn junos_srx_multi_pool_source_and_destination_nat() {
         Some("198.51.100.0/29".parse::<Ipv4Prefix>().expect("pfx"))
     );
 
-    let r2 = &model.nat_rules[2];
+    let r2 = &model.nat_rules()[2];
     assert_eq!(r2.name, "UNTRUST_DNAT/WEB_VIP");
     assert_eq!(r2.direction, NatDirection::Destination);
     assert_eq!(r2.kind, NatKind::Static);
@@ -171,6 +190,7 @@ fn junos_srx_multi_pool_source_and_destination_nat() {
     assert!(r2.overload);
 }
 
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[test]
 fn fortios_vip_portforward_dnat_ippool_snat_and_service_groups() {
     let cfg = concat!(
@@ -231,11 +251,13 @@ fn fortios_vip_portforward_dnat_ippool_snat_and_service_groups() {
     );
 
     let tree = Tree::from_str(Platform::FortinetFortios, cfg).expect("parse fortios");
-    let mut model = lower_tree_model_only_ref(&tree).expect("lower fortios");
+    let mut model = lower_tree_model_only_ref(&tree)
+        .expect("lower fortios")
+        .neutral;
 
     // DNAT NatRule + VirtualServer for port-forwarding VIP
     let vip_rule = model
-        .nat_rules
+        .nat_rules()
         .iter()
         .find(|r| r.name == "WEB_VIP")
         .expect("WEB_VIP nat rule");
@@ -255,13 +277,16 @@ fn fortios_vip_portforward_dnat_ippool_snat_and_service_groups() {
     assert!(vip_rule.overload);
 
     let vs = model
-        .virtual_servers
-        .get("WEB_VIP")
+        .virtual_servers()
+        .and_then(|m| m.get("WEB_VIP"))
         .expect("WEB_VIP virtual server");
     assert_eq!(vs.vip, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 44)));
     assert_eq!(vs.vip_port, Some(443));
     assert_eq!(vs.protocol, Some(6));
-    let lb_pool = model.lb_pools.get(&vs.pool_name).expect("vip lb pool");
+    let lb_pool = model
+        .lb_pools()
+        .and_then(|m| m.get(&vs.pool_name))
+        .expect("vip lb pool");
     assert_eq!(lb_pool.members.len(), 1);
     assert_eq!(
         lb_pool.members[0].address,
@@ -271,7 +296,7 @@ fn fortios_vip_portforward_dnat_ippool_snat_and_service_groups() {
 
     // SNAT NatRule + NatPool for ippool
     let snat_rule = model
-        .nat_rules
+        .nat_rules()
         .iter()
         .find(|r| r.name == "OUTBOUND_SNAT")
         .expect("OUTBOUND_SNAT nat rule");
@@ -282,21 +307,29 @@ fn fortios_vip_portforward_dnat_ippool_snat_and_service_groups() {
         snat_rule.translated_ipv4_prefix(),
         Some("203.0.113.100/30".parse::<Ipv4Prefix>().expect("pfx"))
     );
-    assert!(model.nat_pools.contains_key("OUTBOUND_SNAT"));
+    assert!(
+        model
+            .nat_pools()
+            .is_some_and(|m| m.contains_key("OUTBOUND_SNAT"))
+    );
 
     // Application groups lowered & bound on policy
     assert_eq!(
-        model.application_groups["WEB_SVC_GRP"].members,
+        model.security.as_deref().unwrap().application_groups["WEB_SVC_GRP"].members,
         vec!["HTTP".to_string(), "HTTPS".to_string()]
     );
     assert_eq!(
-        model.application_groups["CORP_APP_LIST"].members,
+        model.security.as_deref().unwrap().application_groups["CORP_APP_LIST"].members,
         vec!["ssl".to_string(), "dns".to_string()]
     );
-    assert_eq!(model.zone_policies.len(), 1);
-    assert!(model.zone_policies[0].applications.contains("WEB_SVC_GRP"));
+    assert_eq!(model.zone_policies().len(), 1);
     assert!(
-        model.zone_policies[0]
+        model.zone_policies()[0]
+            .applications
+            .contains("WEB_SVC_GRP")
+    );
+    assert!(
+        model.zone_policies()[0]
             .applications
             .contains("CORP_APP_LIST")
     );
@@ -325,21 +358,27 @@ fn panos_application_group_lowering_and_signature_resolution() {
     );
 
     let model = parse_palo_alto_config(cfg);
-    assert_eq!(model.application_groups.len(), 2);
     assert_eq!(
-        model.application_groups["WEB_LEAF"].members,
+        model
+            .security
+            .as_deref()
+            .map_or(0, |s| s.application_groups.len()),
+        2
+    );
+    assert_eq!(
+        model.security.as_deref().unwrap().application_groups["WEB_LEAF"].members,
         vec!["web-browsing".to_string(), "ssl".to_string()]
     );
     assert_eq!(
-        model.application_groups["CORP_APPS"].members,
+        model.security.as_deref().unwrap().application_groups["CORP_APPS"].members,
         vec![
             "WEB_LEAF".to_string(),
             "dns".to_string(),
             "tcp/8443".to_string()
         ]
     );
-    assert_eq!(model.zone_policies.len(), 1);
-    assert!(model.zone_policies[0].applications.contains("CORP_APPS"));
+    assert_eq!(model.zone_policies().len(), 1);
+    assert!(model.zone_policies()[0].applications.contains("CORP_APPS"));
 
     assert_eq!(
         resolve_firewall_application("web-browsing"),

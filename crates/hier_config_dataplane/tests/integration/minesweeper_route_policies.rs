@@ -33,7 +33,7 @@ fn v4(s: &str) -> Ipv4Prefix {
 #[test]
 fn finds_witness_prefix_slipping_through_overly_broad_permit() {
     let mut cfg = NeutralConfig::default();
-    cfg.prefix_lists.insert(
+    cfg.policy_mut().prefix_lists.insert(
         "DENY_LOWER_HALF".to_string(),
         PrefixList {
             name: "DENY_LOWER_HALF".to_string(),
@@ -46,7 +46,7 @@ fn finds_witness_prefix_slipping_through_overly_broad_permit() {
             }],
         },
     );
-    cfg.prefix_lists.insert(
+    cfg.policy_mut().prefix_lists.insert(
         "ALLOW_WHOLE_BLOCK".to_string(),
         PrefixList {
             name: "ALLOW_WHOLE_BLOCK".to_string(),
@@ -69,7 +69,7 @@ fn finds_witness_prefix_slipping_through_overly_broad_permit() {
     permit_stmt.match_prefix_lists = vec!["ALLOW_WHOLE_BLOCK".to_string()];
     permit_stmt.set_local_preference = Some(150);
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "EDGE_IN".to_string(),
         RoutePolicy {
             name: "EDGE_IN".to_string(),
@@ -95,20 +95,20 @@ fn finds_witness_prefix_slipping_through_overly_broad_permit() {
     // Independent check with evaluate_route_policy_full
     let mut ctx = witness.input_route.to_policy_context();
     assert!(evaluate_route_policy_full(
-        &cfg.route_policies["EDGE_IN"],
+        &cfg.policy.route_policies["EDGE_IN"],
         &mut ctx,
-        &cfg.prefix_lists,
-        &cfg.community_lists,
-        &cfg.as_path_lists,
-        &cfg.ipv4_acls,
-        &cfg.route_policies,
+        &cfg.policy.prefix_lists,
+        &cfg.policy.community_lists,
+        &cfg.policy.as_path_lists,
+        cfg.ipv4_acls_or_empty(),
+        &cfg.policy.route_policies,
     ));
 }
 
 #[test]
 fn proves_unsat_when_deny_blocks_all_target_prefixes_and_communities() {
     let mut cfg = NeutralConfig::default();
-    cfg.prefix_lists.insert(
+    cfg.policy_mut().prefix_lists.insert(
         "BOGONS".to_string(),
         PrefixList {
             name: "BOGONS".to_string(),
@@ -121,7 +121,7 @@ fn proves_unsat_when_deny_blocks_all_target_prefixes_and_communities() {
             }],
         },
     );
-    cfg.community_lists.insert(
+    cfg.policy_mut().community_lists.insert(
         "BLACKHOLE".to_string(),
         CommunityList {
             name: "BLACKHOLE".to_string(),
@@ -141,7 +141,7 @@ fn proves_unsat_when_deny_blocks_all_target_prefixes_and_communities() {
 
     let permit_rest = RoutePolicyStatement::new(RoutePolicyAction::Permit);
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "STRICT_IN".to_string(),
         RoutePolicy {
             name: "STRICT_IN".to_string(),
@@ -195,7 +195,7 @@ fn output_constraint_checking_finds_violation_and_proves_fix() {
 
     // Buggy policy: sets LP=200 on 192.0.2.0/24, but forgets to set LP=200 on 203.0.113.0/24
     // and never strips forbidden community 65000:666!
-    cfg.prefix_lists.insert(
+    cfg.policy_mut().prefix_lists.insert(
         "CUST_A".to_string(),
         PrefixList {
             name: "CUST_A".to_string(),
@@ -218,7 +218,7 @@ fn output_constraint_checking_finds_violation_and_proves_fix() {
     s2.set_local_preference = Some(200);
     // Bug: forgets to delete 65000:666 on fallback permit!
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "BUGGY_LP_STRIP".to_string(),
         RoutePolicy {
             name: "BUGGY_LP_STRIP".to_string(),
@@ -249,7 +249,7 @@ fn output_constraint_checking_finds_violation_and_proves_fix() {
     s2_fixed.set_local_preference = Some(200);
     s2_fixed.delete_communities = vec!["65000:666".to_string()];
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "FIXED_LP_STRIP".to_string(),
         RoutePolicy {
             name: "FIXED_LP_STRIP".to_string(),
@@ -279,7 +279,7 @@ fn continue_seq_and_call_policy_chaining() {
     sub_stmt.set_tag = Some(777);
     sub_stmt.set_origin = Some(BgpOrigin::Igp);
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "SUB_TAGGER".to_string(),
         RoutePolicy {
             name: "SUB_TAGGER".to_string(),
@@ -306,7 +306,7 @@ fn continue_seq_and_call_policy_chaining() {
     main_30.call_policy = Some("SUB_TAGGER".to_string());
     main_30.set_metric = Some(40);
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "MAIN_CHAIN".to_string(),
         RoutePolicy {
             name: "MAIN_CHAIN".to_string(),
@@ -344,7 +344,7 @@ fn continue_seq_and_call_policy_chaining() {
 fn compare_route_policies_proves_equivalence_of_differently_structured_policies() {
     let mut cfg = NeutralConfig::default();
 
-    cfg.prefix_lists.insert(
+    cfg.policy_mut().prefix_lists.insert(
         "PL_A".to_string(),
         PrefixList {
             name: "PL_A".to_string(),
@@ -357,7 +357,7 @@ fn compare_route_policies_proves_equivalence_of_differently_structured_policies(
             }],
         },
     );
-    cfg.prefix_lists.insert(
+    cfg.policy_mut().prefix_lists.insert(
         "PL_B".to_string(),
         PrefixList {
             name: "PL_B".to_string(),
@@ -370,7 +370,7 @@ fn compare_route_policies_proves_equivalence_of_differently_structured_policies(
             }],
         },
     );
-    cfg.prefix_lists.insert(
+    cfg.policy_mut().prefix_lists.insert(
         "PL_COMBINED".to_string(),
         PrefixList {
             name: "PL_COMBINED".to_string(),
@@ -395,7 +395,7 @@ fn compare_route_policies_proves_equivalence_of_differently_structured_policies(
     a2.set_local_preference = Some(250);
     a2.set_metric = Some(10);
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "POL_SPLIT".to_string(),
         RoutePolicy {
             name: "POL_SPLIT".to_string(),
@@ -415,7 +415,7 @@ fn compare_route_policies_proves_equivalence_of_differently_structured_policies(
     b2.match_prefix_lists = vec!["PL_COMBINED".to_string()];
     b2.set_metric = Some(10);
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "POL_MERGED".to_string(),
         RoutePolicy {
             name: "POL_MERGED".to_string(),
@@ -440,14 +440,14 @@ fn compare_route_policies_catches_subtle_metric_and_community_delete_divergences
     let mut m2 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     m2.set_metric = Some(20);
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "MED_10".to_string(),
         RoutePolicy {
             name: "MED_10".to_string(),
             statements: vec![m1],
         },
     );
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "MED_20".to_string(),
         RoutePolicy {
             name: "MED_20".to_string(),
@@ -464,7 +464,7 @@ fn compare_route_policies_catches_subtle_metric_and_community_delete_divergences
     assert!(med_diff.differences.iter().any(|d| d.contains("med")));
 
     // Case 2: subtle community-delete divergence
-    cfg.community_lists.insert(
+    cfg.policy_mut().community_lists.insert(
         "NO_EXPORT_LIST".to_string(),
         CommunityList {
             name: "NO_EXPORT_LIST".to_string(),
@@ -481,14 +481,14 @@ fn compare_route_policies_catches_subtle_metric_and_community_delete_divergences
 
     let c_keep = RoutePolicyStatement::new(RoutePolicyAction::Permit);
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "COMM_DEL".to_string(),
         RoutePolicy {
             name: "COMM_DEL".to_string(),
             statements: vec![c_del],
         },
     );
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "COMM_KEEP".to_string(),
         RoutePolicy {
             name: "COMM_KEEP".to_string(),
@@ -527,14 +527,14 @@ fn compare_route_policies_catches_set_vs_add_community_via_sentinel() {
     let mut add_c = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     add_c.add_communities = vec!["65001:100".to_string()];
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "SET_COMM".to_string(),
         RoutePolicy {
             name: "SET_COMM".to_string(),
             statements: vec![set_c],
         },
     );
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "ADD_COMM".to_string(),
         RoutePolicy {
             name: "ADD_COMM".to_string(),
@@ -570,7 +570,7 @@ fn supports_acls_as_path_lists_negated_predicates_and_ipv6() {
     let mut cfg = NeutralConfig::default();
 
     // Extended ACL matching 203.0.113.0/24 specifically
-    cfg.ipv4_acls.insert(
+    cfg.security_mut().ipv4_acls.insert(
         "ACL_203".to_string(),
         IpAccessList {
             name: "ACL_203".to_string(),
@@ -598,7 +598,7 @@ fn supports_acls_as_path_lists_negated_predicates_and_ipv6() {
         },
     );
 
-    cfg.as_path_lists.insert(
+    cfg.policy_mut().as_path_lists.insert(
         "AP_TRANSIT".to_string(),
         AsPathAccessList {
             name: "AP_TRANSIT".to_string(),
@@ -609,7 +609,7 @@ fn supports_acls_as_path_lists_negated_predicates_and_ipv6() {
         },
     );
 
-    cfg.community_lists.insert(
+    cfg.policy_mut().community_lists.insert(
         "EXP_COMM".to_string(),
         CommunityList {
             name: "EXP_COMM".to_string(),
@@ -630,7 +630,7 @@ fn supports_acls_as_path_lists_negated_predicates_and_ipv6() {
     stmt.match_not_communities = vec!["65001:999".to_string()];
     stmt.set_next_hop = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "COMPLEX_V4".to_string(),
         RoutePolicy {
             name: "COMPLEX_V4".to_string(),
@@ -659,7 +659,7 @@ fn supports_acls_as_path_lists_negated_predicates_and_ipv6() {
 fn supports_ipv6_prefix_space_and_match_not_prefix_lists() {
     let mut cfg = NeutralConfig::default();
 
-    cfg.prefix_lists.insert(
+    cfg.policy_mut().prefix_lists.insert(
         "V6_DENY".to_string(),
         PrefixList {
             name: "V6_DENY".to_string(),
@@ -674,7 +674,7 @@ fn supports_ipv6_prefix_space_and_match_not_prefix_lists() {
     );
     let mut v6_stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     v6_stmt.match_not_prefix_lists = vec!["V6_DENY".to_string()];
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "V6_POL".to_string(),
         RoutePolicy {
             name: "V6_POL".to_string(),
@@ -704,28 +704,28 @@ fn compare_peer_group_policies_checks_inbound_and_outbound() {
     let mut p_out_b = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     p_out_b.set_as_path_prepend = vec![65001, 65001];
 
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "IN_A".to_string(),
         RoutePolicy {
             name: "IN_A".to_string(),
             statements: vec![p_in_a],
         },
     );
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "IN_B".to_string(),
         RoutePolicy {
             name: "IN_B".to_string(),
             statements: vec![p_in_b],
         },
     );
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "OUT_A".to_string(),
         RoutePolicy {
             name: "OUT_A".to_string(),
             statements: vec![p_out_a],
         },
     );
-    cfg.route_policies.insert(
+    cfg.policy_mut().route_policies.insert(
         "OUT_B".to_string(),
         RoutePolicy {
             name: "OUT_B".to_string(),
@@ -744,7 +744,7 @@ fn compare_peer_group_policies_checks_inbound_and_outbound() {
     let mut bgp = BgpProcess::new(65001);
     bgp.peer_groups.insert(pg_a.name.clone(), pg_a);
     bgp.peer_groups.insert(pg_b.name.clone(), pg_b);
-    cfg.bgp_processes.push(bgp);
+    cfg.routing.bgp_processes.push(bgp);
 
     // Inbound policies are equivalent (even though pg_b uses import_policy_chain)
     assert!(

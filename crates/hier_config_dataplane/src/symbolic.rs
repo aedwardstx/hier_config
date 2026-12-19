@@ -338,11 +338,11 @@ impl SymbolicCaches {
         let snapshot = dataplane.snapshot();
         let mut ips = Vec::new();
         for dev in snapshot.devices().values() {
-            for iface in dev.model.interfaces.values() {
+            for iface in dev.neutral.interfaces.values() {
                 if !iface.enabled {
                     continue;
                 }
-                for p in &iface.ipv4_addresses {
+                for p in iface.ipv4_addresses() {
                     ips.push(p.addr().to_bits());
                 }
             }
@@ -364,11 +364,11 @@ impl SymbolicCaches {
         let snapshot = dataplane.snapshot();
         let mut ips = Vec::new();
         for dev in snapshot.devices().values() {
-            for iface in dev.model.interfaces.values() {
+            for iface in dev.neutral.interfaces.values() {
                 if !iface.enabled {
                     continue;
                 }
-                for p in &iface.ipv6_addresses {
+                for p in iface.ipv6_addresses() {
                     ips.push(p.addr().to_bits());
                 }
             }
@@ -414,14 +414,14 @@ impl SymbolicCaches {
         let snapshot = dataplane.snapshot();
         let Some(egress_if) = snapshot
             .device(node)
-            .and_then(|d| d.model.interfaces.get(iface_name))
+            .and_then(|d| d.neutral.interfaces.get(iface_name))
         else {
             let owned = self.all_owned_dst_bdd(arena, dataplane, is_v6)?;
             self.owned_dst_by_iface.insert(cache_key, owned);
             return Ok(owned);
         };
         if is_v6 {
-            if egress_if.ipv6_addresses.is_empty() {
+            if egress_if.ipv6_addresses().is_empty() {
                 let owned = self.all_owned_dst_bdd(arena, dataplane, true)?;
                 self.owned_dst_by_iface.insert(cache_key, owned);
                 return Ok(owned);
@@ -429,7 +429,7 @@ impl SymbolicCaches {
             self.ensure_owned_v6_sorted(dataplane);
             let mut matched_ips = Vec::new();
             if let Some(sorted) = self.owned_v6_sorted.as_deref() {
-                for s in &egress_if.ipv6_addresses {
+                for s in egress_if.ipv6_addresses() {
                     let net = s.network().to_bits();
                     let plen = s.prefix_len();
                     let end = if plen == 0 {
@@ -456,7 +456,7 @@ impl SymbolicCaches {
             self.owned_dst_by_iface.insert(cache_key, owned);
             Ok(owned)
         } else {
-            if egress_if.ipv4_addresses.is_empty() {
+            if egress_if.ipv4_addresses().is_empty() {
                 let owned = self.all_owned_dst_bdd(arena, dataplane, false)?;
                 self.owned_dst_by_iface.insert(cache_key, owned);
                 return Ok(owned);
@@ -464,7 +464,7 @@ impl SymbolicCaches {
             self.ensure_owned_v4_sorted(dataplane);
             let mut matched_ips = Vec::new();
             if let Some(sorted) = self.owned_v4_sorted.as_deref() {
-                for s in &egress_if.ipv4_addresses {
+                for s in egress_if.ipv4_addresses() {
                     let net = s.network().to_bits();
                     let plen = s.prefix_len();
                     let end = if plen == 0 {
@@ -1089,8 +1089,8 @@ impl<'a> SymbolicReachabilityEngine<'a> {
 
     fn interface_vrf(&self, node: &str, interface: &str) -> Option<String> {
         if let Some(device) = self.dataplane.snapshot().device(node) {
-            let iface = device.model.interfaces.get(interface)?;
-            return Some(iface.vrf.as_deref().unwrap_or(DEFAULT_VRF).to_string());
+            let iface = device.neutral.interfaces.get(interface)?;
+            return Some(iface.vrf().unwrap_or(DEFAULT_VRF).to_string());
         }
         if let Some(host) = self.dataplane.snapshot().host(node)
             && host.interface == interface
@@ -1219,12 +1219,12 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         }
 
         if let Some(device) = self.dataplane.snapshot().device(node)
-            && !device.model.nat_rules.is_empty()
+            && !device.neutral.nat_rules().is_empty()
         {
             let (dnat_matches, unmatched) = partition_symbolic_nat_all_cached(
                 arena,
                 node,
-                &device.model,
+                &device.neutral,
                 vrf,
                 ingress_iface,
                 NatDirection::Destination,
@@ -1423,17 +1423,17 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         let memo_eligible = no_path_constraints
             && (depth >= 1 || caches.is_multi_start)
             && self.dataplane.snapshot().device(node).is_none_or(|d| {
-                d.model.security_zones.is_empty()
-                    && d.model.zone_policies.is_empty()
-                    && d.model.nat_rules.is_empty()
-                    && d.model.virtual_servers.is_empty()
-                    && d.model.interfaces.values().all(|i| !i.local_proxy_arp)
-                    && d.model
-                        .ipv4_acls
+                d.neutral.security_zones().is_none_or(BTreeMap::is_empty)
+                    && d.neutral.zone_policies().is_empty()
+                    && d.neutral.nat_rules().is_empty()
+                    && d.neutral.virtual_servers().is_none_or(BTreeMap::is_empty)
+                    && d.neutral.interfaces.values().all(|i| !i.local_proxy_arp())
+                    && d.neutral
+                        .ipv4_acls_or_empty()
                         .values()
                         .all(|a| a.lines.iter().all(|l| l.interface_match.is_none()))
-                    && d.model
-                        .ipv6_acls
+                    && d.neutral
+                        .ipv6_acls_or_empty()
                         .values()
                         .all(|a| a.lines.iter().all(|l| l.interface_match.is_none()))
             });
@@ -1601,7 +1601,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             .dataplane
             .snapshot()
             .device(node)
-            .is_some_and(|d| !d.model.virtual_servers.is_empty())
+            .is_some_and(|d| !d.neutral.virtual_servers().is_none_or(BTreeMap::is_empty))
         {
             self.apply_symbolic_lb(
                 arena,
@@ -2140,12 +2140,12 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         }
         let is_transit = ingress_iface.is_some();
         if let Some(device) = self.dataplane.snapshot().device(node)
-            && !device.model.nat_rules.is_empty()
+            && !device.neutral.nat_rules().is_empty()
         {
             let (snat_matches, unmatched) = partition_symbolic_nat_all_cached(
                 arena,
                 node,
-                &device.model,
+                &device.neutral,
                 vrf,
                 Some(iface),
                 NatDirection::Source,
@@ -2360,12 +2360,12 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         }
         let is_transit = ingress_iface.is_some();
         if let Some(device) = self.dataplane.snapshot().device(node)
-            && !device.model.nat_rules.is_empty()
+            && !device.neutral.nat_rules().is_empty()
         {
             let (snat_matches, unmatched) = partition_symbolic_nat_all_cached(
                 arena,
                 node,
-                &device.model,
+                &device.neutral,
                 vrf,
                 Some(egress_iface),
                 NatDirection::Source,
@@ -2617,16 +2617,16 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         }
         let protect_re_iface = self.dataplane.snapshot().device(node).and_then(|device| {
             device
-                .model
+                .neutral
                 .interfaces
                 .values()
                 .find(|iface| {
                     let is_lo0 = iface.name == "lo0" || iface.name.starts_with("lo0.");
-                    let same_vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) == vrf;
+                    let same_vrf = iface.vrf().unwrap_or(DEFAULT_VRF) == vrf;
                     let has_acl = if is_v6 {
-                        iface.ingress_ipv6_acl.is_some()
+                        iface.ingress_ipv6_acl().is_some()
                     } else {
-                        iface.ingress_ipv4_acl.is_some()
+                        iface.ingress_ipv4_acl().is_some()
                     };
                     iface.enabled
                         && is_lo0
@@ -2723,12 +2723,12 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             .dataplane
             .snapshot()
             .device(node)
-            .and_then(|d| d.model.interfaces.get(iface))
+            .and_then(|d| d.neutral.interfaces.get(iface))
         else {
             return Ok(arp_failed);
         };
         let static_ips: Vec<IpAddr> = iface_cfg
-            .static_arp_entries
+            .static_arp_entries()
             .iter()
             .filter(|e| e.ip.is_ipv6() == is_v6)
             .map(|e| e.ip)
@@ -2871,13 +2871,18 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         let Some(device) = self.dataplane.snapshot().device(node) else {
             return Ok((flows, BddId::FALSE));
         };
-        if device.model.security_zones.is_empty() && device.model.zone_policies.is_empty() {
+        if device
+            .neutral
+            .security_zones()
+            .is_none_or(BTreeMap::is_empty)
+            && device.neutral.zone_policies().is_empty()
+        {
             return Ok((flows, BddId::FALSE));
         }
         let Some(src_zone) = caches
             .zone_indices
             .entry(node.to_string())
-            .or_insert_with(|| ZonePolicyIndex::from_config(&device.model))
+            .or_insert_with(|| ZonePolicyIndex::from_config(&device.neutral))
             .interface_zone(ingress)
             .map(str::to_owned)
         else {
@@ -2887,7 +2892,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             return Ok((flows, BddId::FALSE));
         };
 
-        let ip_zones = collect_accept_ip_zones(&device.model, vrf, fib, is_v6);
+        let ip_zones = collect_accept_ip_zones(&device.neutral, vrf, fib, is_v6);
         if ip_zones.is_empty() {
             return Ok((flows, BddId::FALSE));
         }
@@ -2896,7 +2901,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             return self.partition_accept_flows_by_ip_zone(
                 arena,
                 node,
-                &device.model,
+                &device.neutral,
                 &src_zone,
                 ip_zones,
                 flows,
@@ -2907,13 +2912,19 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             return Ok((flows, BddId::FALSE));
         };
         let pre_nat_dnat = device
-            .model
-            .firewall_sessions
+            .neutral
+            .firewall_sessions()
             .pre_nat_zone_policy
             .then_some(caches.active_hop_dnat)
             .flatten();
-        let compiled =
-            self.compile_cached_zone_pair(arena, node, &device.model, &src_zone, dst_zone, caches)?;
+        let compiled = self.compile_cached_zone_pair(
+            arena,
+            node,
+            &device.neutral,
+            &src_zone,
+            dst_zone,
+            caches,
+        )?;
         intersect_compiled_zone_policy(arena, flows, &compiled, pre_nat_dnat)
     }
 
@@ -2929,7 +2940,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         caches: &mut SymbolicCaches,
     ) -> Result<(BddId, BddId), BddLimitError> {
         let pre_nat_dnat = config
-            .firewall_sessions
+            .firewall_sessions()
             .pre_nat_zone_policy
             .then_some(caches.active_hop_dnat)
             .flatten();
@@ -2976,13 +2987,18 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         let Some(device) = self.dataplane.snapshot().device(node) else {
             return Ok((flows, BddId::FALSE));
         };
-        if device.model.security_zones.is_empty() && device.model.zone_policies.is_empty() {
+        if device
+            .neutral
+            .security_zones()
+            .is_none_or(BTreeMap::is_empty)
+            && device.neutral.zone_policies().is_empty()
+        {
             return Ok((flows, BddId::FALSE));
         }
         let index = caches
             .zone_indices
             .entry(node.to_string())
-            .or_insert_with(|| ZonePolicyIndex::from_config(&device.model));
+            .or_insert_with(|| ZonePolicyIndex::from_config(&device.neutral));
         let Some(src_zone) = index.interface_zone(ingress) else {
             return Ok((flows, BddId::FALSE));
         };
@@ -2992,15 +3008,15 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         let zone_cache = caches.zone_bdd_caches.entry(node.to_string()).or_default();
         let compiled = index.compile_zone_policy_cached(
             arena,
-            &device.model,
+            &device.neutral,
             src_zone,
             dst_zone,
             Some(self.dataplane.snapshot().resolutions()),
             zone_cache,
         )?;
         let pre_nat_dnat = device
-            .model
-            .firewall_sessions
+            .neutral
+            .firewall_sessions()
             .pre_nat_zone_policy
             .then_some(caches.active_hop_dnat)
             .flatten();
@@ -3106,7 +3122,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     arena.and(v4_in, cached.deny_bdd)?,
                 ));
             }
-            let device_cfg = self.dataplane.snapshot().device(node).map(|d| &d.model);
+            let device_cfg = self.dataplane.snapshot().device(node).map(|d| &d.neutral);
             let has_line_im = acl.lines.iter().any(|l| l.interface_match.is_some());
             if self.interface_filter_ctx.is_some() || has_line_im {
                 let compiled = compile_acl_to_bdds_with_config_for_interface(
@@ -3140,7 +3156,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             return eval_ipv4_acl_restricted(arena, &expanded.lines, v4_in);
         }
         let expanded = if let Some(device) = self.dataplane.snapshot().device(node) {
-            expand_object_groups_cow(&device.model, acl)
+            expand_object_groups_cow(&device.neutral, acl)
         } else {
             std::borrow::Cow::Borrowed(acl)
         };
@@ -3175,7 +3191,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     arena.and(v6_in, cached.deny_bdd)?,
                 ));
             }
-            let device_cfg = self.dataplane.snapshot().device(node).map(|d| &d.model);
+            let device_cfg = self.dataplane.snapshot().device(node).map(|d| &d.neutral);
             let has_line_im = acl.lines.iter().any(|l| l.interface_match.is_some());
             if self.interface_filter_ctx.is_some() || has_line_im {
                 let compiled = compile_ipv6_acl_to_bdds_with_config_for_interface(
@@ -3209,7 +3225,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             return eval_ipv6_acl_restricted(arena, &expanded.lines, v6_in);
         }
         let expanded = if let Some(device) = self.dataplane.snapshot().device(node) {
-            expand_ipv6_object_groups_cow(&device.model, acl)
+            expand_ipv6_object_groups_cow(&device.neutral, acl)
         } else {
             std::borrow::Cow::Borrowed(acl)
         };
@@ -3218,13 +3234,13 @@ impl<'a> SymbolicReachabilityEngine<'a> {
 
     fn lookup_ipv4_acl(&self, node: &str, iface: &str, ingress: bool) -> Option<&IpAccessList> {
         if let Some(device) = self.dataplane.snapshot().device(node) {
-            let iface_cfg = device.model.interfaces.get(iface)?;
+            let iface_cfg = device.neutral.interfaces.get(iface)?;
             let name = if ingress {
-                iface_cfg.ingress_ipv4_acl.as_deref()?
+                iface_cfg.ingress_ipv4_acl()?
             } else {
-                iface_cfg.egress_ipv4_acl.as_deref()?
+                iface_cfg.egress_ipv4_acl()?
             };
-            return device.model.ipv4_acls.get(name);
+            return device.neutral.ipv4_acls().and_then(|m| m.get(name));
         }
         if let Some(host) = self.dataplane.snapshot().host(node)
             && host.interface == iface
@@ -3240,13 +3256,13 @@ impl<'a> SymbolicReachabilityEngine<'a> {
 
     fn lookup_ipv6_acl(&self, node: &str, iface: &str, ingress: bool) -> Option<&Ipv6AccessList> {
         if let Some(device) = self.dataplane.snapshot().device(node) {
-            let iface_cfg = device.model.interfaces.get(iface)?;
+            let iface_cfg = device.neutral.interfaces.get(iface)?;
             let name = if ingress {
-                iface_cfg.ingress_ipv6_acl.as_deref()?
+                iface_cfg.ingress_ipv6_acl()?
             } else {
-                iface_cfg.egress_ipv6_acl.as_deref()?
+                iface_cfg.egress_ipv6_acl()?
             };
-            return device.model.ipv6_acls.get(name);
+            return device.neutral.ipv6_acls().and_then(|m| m.get(name));
         }
         if let Some(host) = self.dataplane.snapshot().host(node)
             && host.interface == iface
@@ -3269,14 +3285,14 @@ fn encode_peer_interface_subnets(
 ) -> Result<BddId, BddLimitError> {
     let mut subnet_bdd = BddId::FALSE;
     if is_v6 {
-        for pfx in &peer_if.ipv6_addresses {
+        for pfx in peer_if.ipv6_addresses() {
             if let Ok(hs) = HsIpv6Prefix::new(pfx.network(), pfx.prefix_len()) {
                 let b = caches.dst_v6_prefix(arena, hs)?;
                 subnet_bdd = arena.or(subnet_bdd, b)?;
             }
         }
     } else {
-        for pfx in &peer_if.ipv4_addresses {
+        for pfx in peer_if.ipv4_addresses() {
             if let Ok(hs) = HsIpv4Prefix::new(pfx.network(), pfx.prefix_len()) {
                 let b = caches.dst_v4_prefix(arena, hs)?;
                 subnet_bdd = arena.or(subnet_bdd, b)?;

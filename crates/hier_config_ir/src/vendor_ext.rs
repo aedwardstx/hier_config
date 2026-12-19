@@ -8,6 +8,10 @@
 //! cross-vendor translation disposition (`MappedEquivalent` / `SafeTargetDefaultDrop` /
 //! `ManualHardwareReview`).
 
+use crate::firewall::CbacInspectGroup;
+use crate::linux_tc::{LinuxMangleRule, LinuxPolicyRule, LinuxTrafficControl};
+use crate::schema::{FabricRedundancyMode, VtpMode};
+use crate::vrf_leak::RibGroup;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -64,8 +68,9 @@ pub struct TelemetryAgentPosture {
     pub endpoints: Vec<String>,
 }
 
-/// Shared structured hardware/OS extension payload used across all 14 `Platform` variants.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Shared structured hardware/OS extension payload used across all 14 `Platform` variants
+/// and extended platforms (such as Linux).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformExtensionData {
     /// ASIC / TCAM forwarding profile (e.g., `"vxlan-routing"`, `"l3-heavy"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,6 +93,42 @@ pub struct PlatformExtensionData {
     /// Additional typed hardware/OS key-value attributes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_attributes: BTreeMap<String, String>,
+    /// Optional Cisco VTP (VLAN Trunking Protocol) mode (`vtp mode transparent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vtp_mode: Option<VtpMode>,
+    /// Cisco IOS/IOS-XE CBAC inspection groups (`ip inspect name <NAME> <proto>`, #1296).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cbac_groups: BTreeMap<String, CbacInspectGroup>,
+    /// Cisco IOS per-interface inbound CBAC inspection group (`iface -> group_name`, #1296).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub interface_cbac_in: BTreeMap<String, String>,
+    /// Cisco IOS per-interface outbound CBAC inspection group (`iface -> group_name`, #1296).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub interface_cbac_out: BTreeMap<String, String>,
+    /// Junos `routing-options rib-groups` definitions keyed by rib-group name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rib_groups: BTreeMap<String, RibGroup>,
+    /// Optional Junos SRX chassis cluster fabric redundancy mode (#10400).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fabric_redundancy_mode: Option<FabricRedundancyMode>,
+    /// Junos per-interface `family inet|inet6 filter group <grp>` membership (`iface -> group`, #6186).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub interface_filter_groups: BTreeMap<String, String>,
+    /// Junos per-interface intra-device logical peer interface (`lt-*` `peer-unit`, `iface -> peer`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub interface_peers: BTreeMap<String, String>,
+    /// Arista EOS Virtual ARP (VARP) global virtual-router MAC address (`ip virtual-router mac-address`, #7863).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub varp_virtual_router_mac: Option<String>,
+    /// Linux policy-based routing rules (`ip rule`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linux_policy_rules: Vec<LinuxPolicyRule>,
+    /// Linux netfilter mangle rules (`iptables *mangle` / `nftables` mark/DSCP).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linux_mangle_rules: Vec<LinuxMangleRule>,
+    /// Linux Traffic Control (`tc`) qdiscs, classes, and filters.
+    #[serde(default, skip_serializing_if = "LinuxTrafficControl::is_empty")]
+    pub linux_tc: LinuxTrafficControl,
     /// Structured non-secret vendor-specific multi-line hardware/OS stanzas (`header -> lines`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub stanzas: BTreeMap<String, Vec<String>>,
@@ -104,12 +145,24 @@ impl PlatformExtensionData {
             && self.daemons.is_empty()
             && self.event_scripts.is_empty()
             && self.extra_attributes.is_empty()
+            && self.vtp_mode.is_none()
+            && self.cbac_groups.is_empty()
+            && self.interface_cbac_in.is_empty()
+            && self.interface_cbac_out.is_empty()
+            && self.rib_groups.is_empty()
+            && self.fabric_redundancy_mode.is_none()
+            && self.interface_filter_groups.is_empty()
+            && self.interface_peers.is_empty()
+            && self.varp_virtual_router_mac.is_none()
+            && self.linux_policy_rules.is_empty()
+            && self.linux_mangle_rules.is_empty()
+            && self.linux_tc.is_empty()
             && self.stanzas.is_empty()
     }
 }
 
-/// Ring 2 typed vendor extension covering all 14 built-in `Platform` variants.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Ring 2 typed vendor extension covering all 14 built-in `Platform` variants plus Linux.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "platform", rename_all = "snake_case")]
 pub enum VendorExtension {
     /// Arista EOS hardware, `TerminAttr` daemon, TCAM profile, and `event-handler` extensions.
@@ -140,6 +193,8 @@ pub enum VendorExtension {
     RuckusFastiron(PlatformExtensionData),
     /// VyOS system/kernel extensions.
     Vyos(PlatformExtensionData),
+    /// Linux networking (`ip rule`, `iptables`/`nftables` mangle, `tc`) extensions.
+    Linux(PlatformExtensionData),
 }
 
 impl VendorExtension {
@@ -183,6 +238,7 @@ impl VendorExtension {
             Self::NokiaSrl(_) => "nokia_srl",
             Self::RuckusFastiron(_) => "ruckus_fastiron",
             Self::Vyos(_) => "vyos",
+            Self::Linux(_) => "linux",
         }
     }
 
@@ -203,7 +259,8 @@ impl VendorExtension {
             | Self::JuniperJunos(d)
             | Self::NokiaSrl(d)
             | Self::RuckusFastiron(d)
-            | Self::Vyos(d) => d,
+            | Self::Vyos(d)
+            | Self::Linux(d) => d,
         }
     }
 
@@ -223,7 +280,8 @@ impl VendorExtension {
             | Self::JuniperJunos(d)
             | Self::NokiaSrl(d)
             | Self::RuckusFastiron(d)
-            | Self::Vyos(d) => d,
+            | Self::Vyos(d)
+            | Self::Linux(d) => d,
         }
     }
 

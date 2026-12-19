@@ -6,14 +6,14 @@
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 
-use hier_config_core::{NodeId, Tree};
+use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::vrf_leak::{OspfAreaRange, OspfVirtualLink};
 use hier_config_ir::{
     BfdProfile, BfdTimers, ConsumedNodes, DEFAULT_VRF, InterfaceBfdConfig, Ipv4Prefix,
     NeutralConfig, NeutralInterface, NeutralVrf, OspfAdvancedConfig, OspfArea, OspfAreaType,
     OspfDefaultOriginate, OspfExternalMetricType, OspfNetworkType, OspfProcess,
     OspfRedistributePolicy, OspfRedistributeSource, RenderError, RibGroup, StructureId,
-    StructureKind, StructureRef, VrfLeakConfig, ospf_advanced_key, parse_ospf_area,
+    StructureKind, StructureRef, VendorExtension, VrfLeakConfig, parse_ospf_area,
 };
 
 fn subnet_mask_to_prefix_len(mask: Ipv4Addr) -> Option<u8> {
@@ -61,12 +61,7 @@ fn upsert_area_range(adv: &mut OspfAdvancedConfig, range: OspfAreaRange) {
     }
 }
 
-fn record_virtual_link(
-    transit_id: u32,
-    peer_s: &str,
-    proc: &mut OspfProcess,
-    model: &mut NeutralConfig,
-) -> bool {
+fn record_virtual_link(transit_id: u32, peer_s: &str, proc: &mut OspfProcess) -> bool {
     let Ok(peer_router_id) = peer_s.parse::<Ipv4Addr>() else {
         return false;
     };
@@ -76,7 +71,7 @@ fn record_virtual_link(
         nssa: false,
     });
     upsert_virtual_link(
-        ensure_ospf_advanced(model, proc),
+        proc.advanced_mut(),
         OspfVirtualLink {
             transit_area,
             peer_router_id,
@@ -85,12 +80,7 @@ fn record_virtual_link(
     true
 }
 
-fn lower_ios_eos_area_range(
-    area_id: u32,
-    tokens: &[&str],
-    proc: &mut OspfProcess,
-    model: &mut NeutralConfig,
-) -> bool {
+fn lower_ios_eos_area_range(area_id: u32, tokens: &[&str], proc: &mut OspfProcess) -> bool {
     let (prefix, mut idx) = if let Some(tok) = tokens.get(2)
         && tok.contains('/')
     {
@@ -141,7 +131,7 @@ fn lower_ios_eos_area_range(
         nssa: false,
     });
     upsert_area_range(
-        ensure_ospf_advanced(model, proc),
+        proc.advanced_mut(),
         OspfAreaRange {
             area_id,
             prefix,
@@ -157,7 +147,6 @@ fn record_junos_area_range(
     pfx_s: &str,
     not_advertise: bool,
     proc: &mut OspfProcess,
-    model: &mut NeutralConfig,
 ) -> bool {
     let Some(area_id) = parse_ospf_area(area_s) else {
         return false;
@@ -171,7 +160,7 @@ fn record_junos_area_range(
         nssa: false,
     });
     upsert_area_range(
-        ensure_ospf_advanced(model, proc),
+        proc.advanced_mut(),
         OspfAreaRange {
             area_id,
             prefix: pfx.canonical(),
@@ -182,27 +171,13 @@ fn record_junos_area_range(
     true
 }
 
-fn ensure_ospf_advanced<'a>(
-    model: &'a mut NeutralConfig,
-    proc: &OspfProcess,
-) -> &'a mut OspfAdvancedConfig {
-    let key = ospf_advanced_key(&proc.vrf, &proc.process_id);
-    model.ospf_advanced.entry(key).or_default()
-}
-
 fn ensure_vrf_leak<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut VrfLeakConfig {
-    model
-        .vrf_leak_configs
-        .entry(vrf_name.to_string())
-        .or_insert_with(|| VrfLeakConfig {
-            vrf: vrf_name.to_string(),
-            ..VrfLeakConfig::default()
-        })
+    ensure_vrf(model, vrf_name).leak_policy_mut()
 }
 
 fn ensure_vrf<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut NeutralVrf {
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Vrf, vrf_name));
     model
         .vrfs
@@ -214,7 +189,7 @@ fn ensure_vrf<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut Neutr
 }
 
 fn record_route_policy_ref(model: &mut NeutralConfig, name: &str, context: String, line: &str) {
-    model.structure_references.push(StructureRef {
+    model.structure_references_mut().push(StructureRef {
         target: StructureId::new(StructureKind::RoutePolicy, name),
         context,
         line_text: Some(line.to_string()),
@@ -244,7 +219,7 @@ pub fn lower_ios_eos_ospf_advanced_child(
     }
 
     if let Some(rest) = child.strip_prefix("area ") {
-        return lower_ios_eos_area_line(rest, proc, model);
+        return lower_ios_eos_area_line(rest, proc);
     }
 
     if child == "default-information originate"
@@ -255,7 +230,7 @@ pub fn lower_ios_eos_ospf_advanced_child(
 
     if let Some(rest) = child.strip_prefix("default-metric ") {
         if let Ok(metric) = rest.trim().parse::<u32>() {
-            ensure_ospf_advanced(model, proc).default_metric = Some(metric);
+            proc.advanced_mut().default_metric = Some(metric);
             return true;
         }
         return false;
@@ -284,7 +259,7 @@ pub fn lower_ios_eos_ospf_advanced_child(
                 _ => return false,
             }
         }
-        let adv = ensure_ospf_advanced(model, proc);
+        let adv = proc.advanced_mut();
         adv.max_metric_router_lsa = true;
         adv.max_metric_include_stub = include_stub;
         adv.max_metric_summary_lsa = summary_lsa;
@@ -292,7 +267,7 @@ pub fn lower_ios_eos_ospf_advanced_child(
     }
 
     if child == "bfd all-interfaces" {
-        ensure_ospf_advanced(model, proc).bfd_all_interfaces = true;
+        proc.advanced_mut().bfd_all_interfaces = true;
         return true;
     }
 
@@ -303,7 +278,7 @@ pub fn lower_ios_eos_ospf_advanced_child(
     false
 }
 
-fn lower_ios_eos_area_line(rest: &str, proc: &mut OspfProcess, model: &mut NeutralConfig) -> bool {
+fn lower_ios_eos_area_line(rest: &str, proc: &mut OspfProcess) -> bool {
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     if tokens.len() < 2 {
         return false;
@@ -327,7 +302,7 @@ fn lower_ios_eos_area_line(rest: &str, proc: &mut OspfProcess, model: &mut Neutr
                 })
                 .stub = true;
             if no_summary {
-                ensure_ospf_advanced(model, proc)
+                proc.advanced_mut()
                     .area_types
                     .insert(area_id, OspfAreaType::TotallyStubby);
             }
@@ -354,7 +329,7 @@ fn lower_ios_eos_area_line(rest: &str, proc: &mut OspfProcess, model: &mut Neutr
                 })
                 .nssa = true;
             if no_summary || no_redistribution || default_originate {
-                let adv = ensure_ospf_advanced(model, proc);
+                let adv = proc.advanced_mut();
                 if no_summary {
                     adv.area_types.insert(area_id, OspfAreaType::TotallyNssa);
                 }
@@ -367,15 +342,15 @@ fn lower_ios_eos_area_line(rest: &str, proc: &mut OspfProcess, model: &mut Neutr
             }
             true
         }
-        "virtual-link" => tokens.len() == 3 && record_virtual_link(area_id, tokens[2], proc, model),
-        "range" => lower_ios_eos_area_range(area_id, &tokens, proc, model),
+        "virtual-link" => tokens.len() == 3 && record_virtual_link(area_id, tokens[2], proc),
+        "range" => lower_ios_eos_area_range(area_id, &tokens, proc),
         _ => false,
     }
 }
 
 fn lower_default_information_originate(
     child: &str,
-    proc: &OspfProcess,
+    proc: &mut OspfProcess,
     model: &mut NeutralConfig,
 ) -> bool {
     let rest = child
@@ -428,7 +403,7 @@ fn lower_default_information_originate(
             _ => return false,
         }
     }
-    ensure_ospf_advanced(model, proc).default_information_originate = Some(cfg);
+    proc.advanced_mut().default_information_originate = Some(cfg);
     true
 }
 
@@ -509,9 +484,7 @@ fn lower_ospf_redistribute(
     }
 
     if let Some(asn) = eigrp_asn {
-        ensure_ospf_advanced(model, proc)
-            .redistribute_eigrp
-            .insert(asn, policy);
+        proc.advanced_mut().redistribute_eigrp.insert(asn, policy);
         return true;
     }
 
@@ -531,7 +504,7 @@ fn lower_ospf_redistribute(
         || policy.metric.is_some()
         || policy.metric_type != OspfExternalMetricType::E2
     {
-        ensure_ospf_advanced(model, proc)
+        proc.advanced_mut()
             .redistribute_policies
             .insert(source, policy);
     }
@@ -595,15 +568,16 @@ pub fn lower_ios_eos_ospf_interface_network_types(
             let iface_vrf = model
                 .interfaces
                 .get(iface_name.as_str())
-                .and_then(|i| i.vrf.as_deref())
-                .unwrap_or(DEFAULT_VRF);
-            let proc_key = model
+                .and_then(|i| i.vrf())
+                .unwrap_or(DEFAULT_VRF)
+                .to_string();
+            if let Some(proc) = model
+                .routing
                 .ospf_processes
-                .iter()
+                .iter_mut()
                 .find(|p| p.vrf == iface_vrf)
-                .map(|p| ospf_advanced_key(&p.vrf, &p.process_id));
-            if let Some(key) = proc_key {
-                let adv = model.ospf_advanced.entry(key).or_default();
+            {
+                let adv = proc.advanced_mut();
                 if let Some(nt) = net_type {
                     adv.ospf_network_type.insert(iface_name.clone(), nt);
                 }
@@ -648,11 +622,10 @@ pub fn emit_ios_eos_ospf_advanced_children(
     tree: &mut Tree,
     ospf_id: NodeId,
     proc: &OspfProcess,
-    model: &NeutralConfig,
+    _model: &NeutralConfig,
     check_idempotency: bool,
 ) -> Result<(), RenderError> {
-    let key = ospf_advanced_key(&proc.vrf, &proc.process_id);
-    let adv = model.ospf_advanced.get(&key);
+    let adv = proc.advanced.as_deref();
 
     emit_ios_eos_ospf_area_lines(tree, ospf_id, proc, adv, check_idempotency)?;
 
@@ -884,12 +857,11 @@ pub fn emit_ios_eos_interface_ospf_network_type(
     model: &NeutralConfig,
     check_idempotency: bool,
 ) -> Result<(), RenderError> {
-    for ospf in &model.ospf_processes {
+    for ospf in &model.routing.ospf_processes {
         if ospf.vrf != iface_vrf {
             continue;
         }
-        let key = ospf_advanced_key(&ospf.vrf, &ospf.process_id);
-        let Some(adv) = model.ospf_advanced.get(&key) else {
+        let Some(adv) = ospf.advanced.as_deref() else {
             continue;
         };
         let mut emitted_any = false;
@@ -1046,7 +1018,11 @@ pub fn emit_ios_vrf_leak_children(
     vrf_name: &str,
     model: &NeutralConfig,
 ) -> Result<(), RenderError> {
-    if let Some(leak) = model.vrf_leak_configs.get(vrf_name) {
+    if let Some(leak) = model
+        .vrfs
+        .get(vrf_name)
+        .and_then(|v| v.leak_policy.as_deref())
+    {
         if let Some(rm) = &leak.import_route_map {
             tree.add_child(vrf_id, &format!("import map {rm}"), true, true)?;
         }
@@ -1203,9 +1179,9 @@ pub fn emit_xr_vrf_leak_children(
     tree: &mut Tree,
     vrf_id: NodeId,
     vrf: &NeutralVrf,
-    model: &NeutralConfig,
+    _model: &NeutralConfig,
 ) -> Result<(), RenderError> {
-    let leak = model.vrf_leak_configs.get(&vrf.name);
+    let leak = vrf.leak_policy.as_deref();
     let has_rts = !vrf.import_route_targets.is_empty() || !vrf.export_route_targets.is_empty();
     let has_pols =
         leak.is_some_and(|l| l.import_route_map.is_some() || l.export_route_map.is_some());
@@ -1244,7 +1220,7 @@ pub fn emit_xr_vrf_leak_children(
 pub fn lower_junos_ospf_advanced_tokens(
     rest: &[&str],
     proc: &mut OspfProcess,
-    model: &mut NeutralConfig,
+    _model: &mut NeutralConfig,
 ) -> bool {
     match rest {
         ["area", area_s, "stub", "no-summaries"] => {
@@ -1259,7 +1235,7 @@ pub fn lower_junos_ospf_advanced_tokens(
                     nssa: false,
                 })
                 .stub = true;
-            ensure_ospf_advanced(model, proc)
+            proc.advanced_mut()
                 .area_types
                 .insert(area, OspfAreaType::TotallyStubby);
             true
@@ -1276,7 +1252,7 @@ pub fn lower_junos_ospf_advanced_tokens(
                     nssa: false,
                 })
                 .nssa = true;
-            ensure_ospf_advanced(model, proc)
+            proc.advanced_mut()
                 .area_types
                 .insert(area, OspfAreaType::TotallyNssa);
             true
@@ -1293,7 +1269,7 @@ pub fn lower_junos_ospf_advanced_tokens(
                     nssa: false,
                 })
                 .nssa = true;
-            let adv = ensure_ospf_advanced(model, proc);
+            let adv = proc.advanced_mut();
             adv.area_types.entry(area).or_insert(OspfAreaType::Nssa);
             adv.nssa_default_originate.insert(area);
             true
@@ -1313,13 +1289,13 @@ pub fn lower_junos_ospf_advanced_tokens(
                 stub: false,
                 nssa: false,
             });
-            ensure_ospf_advanced(model, proc)
+            proc.advanced_mut()
                 .ospf_network_type
                 .insert((*iface).to_string(), nt);
             true
         }
         ["area", area_s, "virtual-link", "neighbor-id", peer_s] => parse_ospf_area(area_s)
-            .is_some_and(|transit_id| record_virtual_link(transit_id, peer_s, proc, model)),
+            .is_some_and(|transit_id| record_virtual_link(transit_id, peer_s, proc)),
         [
             "area",
             _backbone_s,
@@ -1329,15 +1305,15 @@ pub fn lower_junos_ospf_advanced_tokens(
             "transit-area",
             transit_s,
         ] => parse_ospf_area(transit_s)
-            .is_some_and(|transit_id| record_virtual_link(transit_id, peer_s, proc, model)),
+            .is_some_and(|transit_id| record_virtual_link(transit_id, peer_s, proc)),
         ["area", area_s, "area-range", pfx_s] => {
-            record_junos_area_range(area_s, pfx_s, false, proc, model)
+            record_junos_area_range(area_s, pfx_s, false, proc)
         }
         ["area", area_s, "area-range", pfx_s, "restrict"] => {
-            record_junos_area_range(area_s, pfx_s, true, proc, model)
+            record_junos_area_range(area_s, pfx_s, true, proc)
         }
         ["overload"] => {
-            ensure_ospf_advanced(model, proc).max_metric_router_lsa = true;
+            proc.advanced_mut().max_metric_router_lsa = true;
             true
         }
         _ => false,
@@ -1376,10 +1352,15 @@ pub fn lower_junos_rib_group_tokens(
     rest: &[&str],
     line_text: &str,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<VendorExtension>>,
 ) -> bool {
     match rest {
         ["rib-groups", name, "export-rib", rib] => {
-            let rg = model
+            let rg = vendor_ext
+                .get_or_insert_with(|| {
+                    Box::new(VendorExtension::for_platform(Platform::JuniperJunos))
+                })
+                .data_mut()
                 .rib_groups
                 .entry((*name).to_string())
                 .or_insert_with(|| RibGroup {
@@ -1390,7 +1371,11 @@ pub fn lower_junos_rib_group_tokens(
             true
         }
         ["rib-groups", name, "import-rib", ribs @ ..] if !ribs.is_empty() => {
-            let rg = model
+            let rg = vendor_ext
+                .get_or_insert_with(|| {
+                    Box::new(VendorExtension::for_platform(Platform::JuniperJunos))
+                })
+                .data_mut()
                 .rib_groups
                 .entry((*name).to_string())
                 .or_insert_with(|| RibGroup {
@@ -1414,7 +1399,11 @@ pub fn lower_junos_rib_group_tokens(
             true
         }
         ["rib-groups", name, "import-policy", pol] => {
-            let rg = model
+            let rg = vendor_ext
+                .get_or_insert_with(|| {
+                    Box::new(VendorExtension::for_platform(Platform::JuniperJunos))
+                })
+                .data_mut()
                 .rib_groups
                 .entry((*name).to_string())
                 .or_insert_with(|| RibGroup {
@@ -1482,8 +1471,14 @@ pub fn lower_junos_vrf_target_tokens(
 /// # Errors
 ///
 /// Propagates tree construction errors as [`RenderError`].
-pub fn emit_junos_rib_groups(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for rg in model.rib_groups.values() {
+pub fn emit_junos_rib_groups(
+    tree: &mut Tree,
+    vendor_ext: Option<&VendorExtension>,
+) -> Result<(), RenderError> {
+    let Some(ext) = vendor_ext else {
+        return Ok(());
+    };
+    for rg in ext.data().rib_groups.values() {
         if let Some(src) = &rg.source_vrf {
             let exp_rib = vrf_to_junos_rib_name(src);
             tree.add_child(
@@ -1540,10 +1535,9 @@ pub fn emit_junos_rib_groups(tree: &mut Tree, model: &NeutralConfig) -> Result<(
 pub fn emit_junos_ospf_advanced(
     tree: &mut Tree,
     proc: &OspfProcess,
-    model: &NeutralConfig,
+    _model: &NeutralConfig,
 ) -> Result<(), RenderError> {
-    let key = ospf_advanced_key(&proc.vrf, &proc.process_id);
-    let Some(adv) = model.ospf_advanced.get(&key) else {
+    let Some(adv) = proc.advanced.as_deref() else {
         return Ok(());
     };
     for (&area_id, &ty) in &adv.area_types {
@@ -1752,12 +1746,12 @@ fn lower_single_bfd_profile_node(
     }
 
     let sid = StructureId::new(StructureKind::BfdProfile, name);
-    model.defined_structures.insert(sid.clone());
+    model.defined_structures_mut().insert(sid.clone());
     consumed.record_definition(sid, node_id);
     if all_ok {
         consumed.mark(node_id);
     }
-    model.bfd_profiles.insert(
+    model.routing.bfd_profiles.insert(
         name.to_string(),
         BfdProfile {
             name: name.to_string(),
@@ -1774,8 +1768,10 @@ fn lower_interface_bfd_children(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let mut bfd_cfg: Option<InterfaceBfdConfig> =
-        model.interfaces.get(iface_name).and_then(|i| i.bfd.clone());
+    let mut bfd_cfg: Option<InterfaceBfdConfig> = model
+        .interfaces
+        .get(iface_name)
+        .and_then(|i| i.bfd().cloned());
     let mut isis_bfd: Option<bool> = None;
     let mut bfd_refs: Vec<StructureRef> = Vec::new();
 
@@ -1857,15 +1853,15 @@ fn lower_interface_bfd_children(
         }
     }
 
-    model.structure_references.extend(bfd_refs);
+    model.structure_references_mut().extend(bfd_refs);
     if (bfd_cfg.is_some() || isis_bfd.is_some())
         && let Some(iface) = model.interfaces.get_mut(iface_name)
     {
         if let Some(cfg) = bfd_cfg {
-            iface.bfd = Some(cfg);
+            iface.protocols_mut().bfd = Some(cfg);
         }
         if let Some(enabled) = isis_bfd {
-            let isis_cfg = iface.isis.get_or_insert_default();
+            let isis_cfg = iface.protocols_mut().isis.get_or_insert_default();
             isis_cfg.bfd = Some(InterfaceBfdConfig {
                 enabled,
                 timers: None,
@@ -1885,7 +1881,7 @@ pub fn emit_ios_eos_bfd_templates(
     model: &NeutralConfig,
     check_idempotency: bool,
 ) -> Result<(), RenderError> {
-    for prof in model.bfd_profiles.values() {
+    for prof in model.routing.bfd_profiles.values() {
         let header_id = tree.add_child(
             tree.root,
             &format!("bfd-template single-hop {}", prof.name),
@@ -1928,7 +1924,7 @@ pub fn emit_ios_eos_interface_bfd(
     iface: &NeutralInterface,
     check_idempotency: bool,
 ) -> Result<(), RenderError> {
-    if let Some(bfd) = &iface.bfd
+    if let Some(bfd) = iface.bfd()
         && bfd.enabled
     {
         if let Some(prof) = &bfd.profile {
@@ -1954,7 +1950,7 @@ pub fn emit_ios_eos_interface_bfd(
             }
         }
     }
-    if let Some(isis) = &iface.isis
+    if let Some(isis) = iface.isis()
         && let Some(isis_bfd) = &isis.bfd
     {
         let line = if isis_bfd.enabled {

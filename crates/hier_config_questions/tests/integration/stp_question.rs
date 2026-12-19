@@ -14,21 +14,24 @@ use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface, StpPo
 fn build_ring_snapshot() -> NetworkSnapshot {
     let make_sw = |name: &str, prio: u16, ip: &str| {
         let mut model = NeutralConfig::new();
-        model.hostname = Some(name.to_string());
-        model.device_role = Some(DeviceRole::L2L3Switch);
-        model.ip_forwarding = Some(true);
-        model.stp = Some(StpConfig::new(StpMode::RapidPvst).with_vlan_priority(10, prio));
-        model.vlans.insert(10, NeutralVlan::new(10));
+        model.system.hostname = Some(name.to_string());
+        model.system.device_role = Some(DeviceRole::L2L3Switch);
+        model.system.ip_forwarding = Some(true);
+        model.switching_mut().stp =
+            Some(StpConfig::new(StpMode::RapidPvst).with_vlan_priority(10, prio));
+        model.switching_mut().vlans.insert(10, NeutralVlan::new(10));
 
         for port in ["Ethernet1", "Ethernet2"] {
             let mut iface = NeutralInterface::new(port);
-            iface.switchport_mode = Some(SwitchportMode::Trunk);
-            iface.allowed_vlans.insert(10);
+            iface.l2_mut().mode = Some(SwitchportMode::Trunk);
+            iface.l2_mut().allowed_vlans.insert(10);
             model.interfaces.insert(port.to_string(), iface);
         }
 
         let mut svi = NeutralInterface::new("Vlan10");
-        svi.ipv4_addresses.push(ip.parse().expect("valid ipv4"));
+        svi.l3_mut()
+            .ipv4_addresses
+            .push(ip.parse().expect("valid ipv4"));
         model.interfaces.insert("Vlan10".to_string(), svi);
         NeutralDeviceConfig::from_model(model)
     };
@@ -131,7 +134,7 @@ fn stp_topology_question_failover_preserves_svi_reachability() {
         .devices_mut()
         .get_mut("sw1")
         .expect("sw1")
-        .model
+        .neutral
         .interfaces
         .get_mut("Ethernet2")
         .expect("e2")

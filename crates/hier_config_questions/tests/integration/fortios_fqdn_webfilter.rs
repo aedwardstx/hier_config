@@ -124,34 +124,43 @@ fn fortios_fqdn_isdb_and_webfilter_lower_and_round_trip() {
 
     // 1. FQDN and wildcard-FQDN preserved in NetworkObjectGroup
     let api = dev
-        .model
+        .neutral
+        .security
+        .as_deref()
+        .unwrap()
         .network_object_groups
         .get("api-host")
         .expect("api-host group");
     assert_eq!(api.fqdns, vec!["api.example.com".to_string()]);
 
     let cdn = dev
-        .model
+        .neutral
+        .security
+        .as_deref()
+        .unwrap()
         .network_object_groups
         .get("partner-cdn")
         .expect("partner-cdn group");
     assert_eq!(cdn.fqdns, vec!["*.cdn.example.org".to_string()]);
 
     // 2. ISDB and webfilter-profile preserved on ZonePolicyRule
-    assert_eq!(dev.model.zone_policies.len(), 3);
+    assert_eq!(dev.neutral.zone_policies().len(), 3);
     assert_eq!(
-        dev.model.zone_policies[0].webfilter_profile.as_deref(),
+        dev.neutral.zone_policies()[0].webfilter_profile.as_deref(),
         Some("corp-web")
     );
     assert!(
-        dev.model.zone_policies[1]
+        dev.neutral.zone_policies()[1]
             .internet_services
             .contains("Microsoft-Office365")
     );
 
     // 3. Webfilter profile and URL entries preserved on NeutralConfig
     let wf = dev
-        .model
+        .neutral
+        .security
+        .as_deref()
+        .unwrap()
         .webfilter_profiles
         .get("corp-web")
         .expect("corp-web profile");
@@ -174,7 +183,10 @@ fn fortios_fqdn_isdb_and_webfilter_lower_and_round_trip() {
     let re_lowered = lower_fortios(&rendered_text);
     assert_eq!(
         re_lowered
-            .model
+            .neutral
+            .security
+            .as_deref()
+            .unwrap()
             .network_object_groups
             .get("api-host")
             .expect("api-host")
@@ -183,7 +195,10 @@ fn fortios_fqdn_isdb_and_webfilter_lower_and_round_trip() {
     );
     assert_eq!(
         re_lowered
-            .model
+            .neutral
+            .security
+            .as_deref()
+            .unwrap()
             .webfilter_profiles
             .get("corp-web")
             .expect("corp-web")

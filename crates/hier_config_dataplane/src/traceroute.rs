@@ -160,8 +160,8 @@ impl UrpfConfig {
 }
 
 /// Resolves the effective `(UrpfMode, allow_default)` for `(node, ingress_iface)` by
-/// combining any explicit [`UrpfConfig`] override with lowered `iface.urpf_mode` /
-/// `iface.urpf_allow_default` on [`hier_config_ir::NeutralInterface`] (#8078).
+/// combining any explicit [`UrpfConfig`] override with lowered `iface.urpf_mode()` /
+/// `iface.urpf_allow_default()` on [`hier_config_ir::NeutralInterface`] (#8078).
 #[must_use]
 pub(crate) fn resolve_effective_urpf(
     dataplane: &Dataplane,
@@ -172,9 +172,10 @@ pub(crate) fn resolve_effective_urpf(
     let iface_cfg = dataplane
         .snapshot()
         .device(node)
-        .and_then(|d| d.model.interfaces.get(ingress_iface));
-    let iface_mode = iface_cfg.and_then(|i| i.urpf_mode);
-    let iface_allow_default = iface_cfg.is_some_and(|i| i.urpf_allow_default);
+        .and_then(|d| d.neutral.interfaces.get(ingress_iface));
+    let iface_mode = iface_cfg.and_then(hier_config_ir::InterfaceConfig::urpf_mode);
+    let iface_allow_default =
+        iface_cfg.is_some_and(hier_config_ir::InterfaceConfig::urpf_allow_default);
 
     if let Some(urpf) = urpf_override {
         if let Some(&explicit_mode) = urpf
@@ -200,7 +201,7 @@ pub(crate) fn resolve_effective_urpf(
     }
 }
 
-/// Outcome of resolving `target_ip` against `iface.static_arp_entries` (#6185).
+/// Outcome of resolving `target_ip` against `iface.static_arp_entries()` (#6185).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StaticArpResolution {
     /// Static ARP resolved `target_ip` via `l2_interface` / L1 link to modeled peer(s).
@@ -254,7 +255,7 @@ fn append_static_arp_neighbor_peers(
     let Some(rem_dev) = snapshot.device(&nbr.node) else {
         return;
     };
-    for rem_if in rem_dev.model.interfaces.values() {
+    for rem_if in rem_dev.neutral.interfaces.values() {
         if !rem_if.enabled {
             continue;
         }
@@ -267,8 +268,8 @@ fn append_static_arp_neighbor_peers(
             continue;
         }
         let owns = match target_ip {
-            IpAddr::V4(v4) => rem_if.ipv4_addresses.iter().any(|p| p.addr() == v4),
-            IpAddr::V6(v6) => rem_if.ipv6_addresses.iter().any(|p| p.addr() == v6),
+            IpAddr::V4(v4) => rem_if.ipv4_addresses().iter().any(|p| p.addr() == v4),
+            IpAddr::V6(v6) => rem_if.ipv6_addresses().iter().any(|p| p.addr() == v6),
         };
         if owns {
             let peer_endpoint = NodeInterface::new(nbr.node.clone(), rem_if.name.clone());
@@ -289,19 +290,19 @@ pub(crate) fn resolve_static_arp_target(
     target_ip: IpAddr,
 ) -> Option<StaticArpResolution> {
     let device = dataplane.snapshot().device(node)?;
-    let iface_cfg = device.model.interfaces.get(iface_name)?;
+    let iface_cfg = device.neutral.interfaces.get(iface_name)?;
     if !iface_cfg.enabled {
         return None;
     }
     let entry = iface_cfg
-        .static_arp_entries
+        .static_arp_entries()
         .iter()
         .find(|e| e.ip == target_ip)?;
 
     let mut candidate_ports: Vec<&str> = Vec::new();
     let out_iface = if let Some(ref l2_if) = entry.l2_interface {
         if device
-            .model
+            .neutral
             .interfaces
             .get(l2_if)
             .is_some_and(|i| !i.enabled)
@@ -310,7 +311,7 @@ pub(crate) fn resolve_static_arp_target(
         }
         if let Some((base, _)) = l2_if.split_once('.') {
             if device
-                .model
+                .neutral
                 .interfaces
                 .get(base)
                 .is_some_and(|i| !i.enabled)
@@ -368,10 +369,10 @@ pub(crate) fn local_proxy_arp_edges<'a>(
             let peer_if = dataplane
                 .snapshot()
                 .device(&edge.node2.node)?
-                .model
+                .neutral
                 .interfaces
                 .get(&edge.node2.interface)?;
-            (peer_if.enabled && peer_if.local_proxy_arp).then_some((edge, peer_if))
+            (peer_if.enabled && peer_if.local_proxy_arp()).then_some((edge, peer_if))
         })
         .collect()
 }
@@ -801,14 +802,14 @@ impl<'a> TracerouteEngine<'a> {
 
         let device = self.dataplane.snapshot().device(&node)?;
         let iface_primary_ip = |iface_name: &str| -> Option<IpAddr> {
-            let iface = device.model.interfaces.get(iface_name)?;
+            let iface = device.neutral.interfaces.get(iface_name)?;
             if !iface.enabled {
                 return None;
             }
             if is_v6 {
-                iface.ipv6_addresses.first().map(|p| IpAddr::V6(p.addr()))
+                iface.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr()))
             } else {
-                iface.ipv4_addresses.first().map(|p| IpAddr::V4(p.addr()))
+                iface.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr()))
             }
         };
 
@@ -826,14 +827,14 @@ impl<'a> TracerouteEngine<'a> {
 
         // 3. Enabled loopback interface IP in the same VRF.
         let mut fallback_ip: Option<IpAddr> = None;
-        for iface in device.model.interfaces.values() {
-            if !iface.enabled || iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf {
+        for iface in device.neutral.interfaces.values() {
+            if !iface.enabled || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
                 continue;
             }
             let ip = if is_v6 {
-                iface.ipv6_addresses.first().map(|p| IpAddr::V6(p.addr()))
+                iface.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr()))
             } else {
-                iface.ipv4_addresses.first().map(|p| IpAddr::V4(p.addr()))
+                iface.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr()))
             };
             let Some(ip) = ip else {
                 continue;
@@ -970,8 +971,8 @@ impl<'a> TracerouteEngine<'a> {
                     .dataplane
                     .snapshot()
                     .device(node)
-                    .and_then(|d| d.model.interfaces.get(interface))
-                    .and_then(|i| i.vrf.as_deref())
+                    .and_then(|d| d.neutral.interfaces.get(interface))
+                    .and_then(|i| i.vrf())
                     .unwrap_or("default");
                 (node.as_str(), vrf)
             }
@@ -1089,13 +1090,13 @@ impl<'a> TracerouteEngine<'a> {
                                 .snapshot()
                                 .device(&cur_node)
                                 .is_some_and(|d| {
-                                    d.model.interfaces.values().any(|i| {
-                                        i.vrf.as_deref().unwrap_or("default") == target_vrf
+                                    d.neutral.interfaces.values().any(|i| {
+                                        i.vrf().unwrap_or("default") == target_vrf
                                             && (i
-                                                .ipv4_addresses
+                                                .ipv4_addresses()
                                                 .iter()
                                                 .any(|p| IpAddr::V4(p.addr()) == flow.dst_ip)
-                                                || i.ipv6_addresses
+                                                || i.ipv6_addresses()
                                                     .iter()
                                                     .any(|p| IpAddr::V6(p.addr()) == flow.dst_ip))
                                     })
@@ -1280,8 +1281,8 @@ impl<'a> TracerouteEngine<'a> {
                     .dataplane
                     .snapshot()
                     .device(node)
-                    .and_then(|d| d.model.interfaces.get(interface))
-                    .and_then(|i| i.vrf.as_deref())
+                    .and_then(|d| d.neutral.interfaces.get(interface))
+                    .and_then(|i| i.vrf())
                     .unwrap_or("default");
                 (node.as_str(), vrf)
             }
@@ -1397,11 +1398,11 @@ impl<'a> TracerouteEngine<'a> {
                     .snapshot()
                     .device(&cur_node)
                     .is_some_and(|d| {
-                        d.model.interfaces.values().any(|i| {
-                            i.ipv4_addresses
+                        d.neutral.interfaces.values().any(|i| {
+                            i.ipv4_addresses()
                                 .iter()
                                 .any(|p| IpAddr::V4(p.addr()) == flow.dst_ip)
-                                || i.ipv6_addresses
+                                || i.ipv6_addresses()
                                     .iter()
                                     .any(|p| IpAddr::V6(p.addr()) == flow.dst_ip)
                         })
@@ -1764,8 +1765,8 @@ impl<'a> TracerouteEngine<'a> {
 
     fn interface_vrf(&self, node: &str, interface: &str) -> Option<String> {
         if let Some(device) = self.dataplane.snapshot().device(node) {
-            let iface = device.model.interfaces.get(interface)?;
-            return Some(iface.vrf.as_deref().unwrap_or(DEFAULT_VRF).to_string());
+            let iface = device.neutral.interfaces.get(interface)?;
+            return Some(iface.vrf().unwrap_or(DEFAULT_VRF).to_string());
         }
         if let Some(host) = self.dataplane.snapshot().host(node)
             && host.interface == interface
@@ -1816,10 +1817,12 @@ impl<'a> TracerouteEngine<'a> {
 
             // Linux `tc` ingress filters run before netfilter/ACL/routing.
             if let Some(device) = self.dataplane.snapshot().device(node)
-                && !device.model.linux_tc.filters.is_empty()
+                && device
+                    .vendor_ext
+                    .as_deref()
+                    .is_some_and(|ve| !ve.data().linux_tc.filters.is_empty())
             {
-                let tc_res =
-                    eval_tc_filters(&device.model, iface, TcDirection::Ingress, flow, meta);
+                let tc_res = eval_tc_filters(device, iface, TcDirection::Ingress, flow, meta);
                 for (direction, original_ip, translated_ip) in tc_res.nat_transforms {
                     steps.push(TraceHopStep::Transformed {
                         rule_name: format!("tc_ingress_{iface}"),
@@ -1866,9 +1869,12 @@ impl<'a> TracerouteEngine<'a> {
             }
 
             if let Some(device) = self.dataplane.snapshot().device(node)
-                && !device.model.linux_mangle_rules.is_empty()
+                && device
+                    .vendor_ext
+                    .as_deref()
+                    .is_some_and(|ve| !ve.data().linux_mangle_rules.is_empty())
             {
-                meta = eval_linux_mangle(&device.model, Some(iface), flow, meta);
+                meta = eval_linux_mangle(device, Some(iface), flow, meta);
             }
 
             if !self.check_urpf(node, vrf, iface, flow, &mut steps) {
@@ -1900,9 +1906,12 @@ impl<'a> TracerouteEngine<'a> {
 
             self.record_cbac_session(node, iface, false, flow, sessions.as_deref_mut());
         } else if let Some(device) = self.dataplane.snapshot().device(node)
-            && !device.model.linux_mangle_rules.is_empty()
+            && device
+                .vendor_ext
+                .as_deref()
+                .is_some_and(|ve| !ve.data().linux_mangle_rules.is_empty())
         {
-            meta = eval_linux_mangle(&device.model, None, flow, meta);
+            meta = eval_linux_mangle(device, None, flow, meta);
         }
 
         let pre_dnat_flow = flow;
@@ -2618,8 +2627,8 @@ impl<'a> TracerouteEngine<'a> {
         .into_iter()
         .filter_map(|(edge, peer_if)| {
             let in_peer_subnet = match flow.dst_ip {
-                IpAddr::V4(v4) => peer_if.ipv4_addresses.iter().any(|p| p.contains(v4)),
-                IpAddr::V6(v6) => peer_if.ipv6_addresses.iter().any(|p| p.contains(v6)),
+                IpAddr::V4(v4) => peer_if.ipv4_addresses().iter().any(|p| p.contains(v4)),
+                IpAddr::V6(v6) => peer_if.ipv6_addresses().iter().any(|p| p.contains(v6)),
             };
             (in_peer_subnet && flow.dst_ip != edge.ip1).then_some(edge)
         })
@@ -2884,7 +2893,7 @@ impl<'a> TracerouteEngine<'a> {
         self.dataplane.is_ip_owned(ip)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn try_handle_evpn_vtep_forward(
         &self,
         node: &str,
@@ -2924,11 +2933,13 @@ impl<'a> TracerouteEngine<'a> {
             .snapshot()
             .device(node)
             .and_then(|dev| {
-                dev.model
-                    .vxlan_vnis
-                    .values()
-                    .find(|cfg| cfg.is_l3 && cfg.vrf.as_deref() == Some(vrf))
-                    .and_then(|cfg| resolve_vtep_ip(&dev.model, cfg))
+                dev.neutral
+                    .vxlan_vnis()
+                    .and_then(|m| {
+                        m.values()
+                            .find(|cfg| cfg.is_l3 && cfg.vrf.as_deref() == Some(vrf))
+                    })
+                    .and_then(|cfg| resolve_vtep_ip(&dev.neutral, cfg))
             })
             .unwrap_or(flow.src_ip);
 
@@ -2976,7 +2987,7 @@ impl<'a> TracerouteEngine<'a> {
                     .dataplane
                     .snapshot()
                     .device(&remote)
-                    .and_then(|dev| resolve_remote_vtep_vrf(&dev.model, r5))
+                    .and_then(|dev| resolve_remote_vtep_vrf(&dev.neutral, r5))
             {
                 self.visit_hop(
                     &remote,
@@ -3019,10 +3030,14 @@ impl<'a> TracerouteEngine<'a> {
         let Some(device) = self.dataplane.snapshot().device(node) else {
             return Some((flow, meta, iface.to_string()));
         };
-        if device.model.linux_tc.filters.is_empty() {
+        if device
+            .vendor_ext
+            .as_deref()
+            .is_none_or(|ve| ve.data().linux_tc.filters.is_empty())
+        {
             return Some((flow, meta, iface.to_string()));
         }
-        let tc_res = eval_tc_filters(&device.model, iface, TcDirection::Egress, flow, meta);
+        let tc_res = eval_tc_filters(device, iface, TcDirection::Egress, flow, meta);
         for (direction, original_ip, translated_ip) in tc_res.nat_transforms {
             steps.push(TraceHopStep::Transformed {
                 rule_name: format!("tc_egress_{iface}"),
@@ -3186,24 +3201,31 @@ impl<'a> TracerouteEngine<'a> {
         let Some(device) = self.dataplane.snapshot().device(node) else {
             return;
         };
-        if device.model.firewall_sessions.enabled
-            && device.model.firewall_sessions.match_return_flows
-            && device.model.security_zones.is_empty()
+        if device.neutral.firewall_sessions().enabled
+            && device.neutral.firewall_sessions().match_return_flows
+            && device
+                .neutral
+                .security_zones()
+                .is_none_or(BTreeMap::is_empty)
         {
             table.insert_forward_session(node, flow, "conntrack", "conntrack", "conntrack");
         }
-        let Some(iface_cfg) = device.model.interfaces.get(iface) else {
+        let Some(ext) = device
+            .vendor_ext
+            .as_deref()
+            .map(hier_config_ir::VendorExtension::data)
+        else {
             return;
         };
         let group_name = if on_egress {
-            iface_cfg.cbac_out.as_deref()
+            ext.interface_cbac_out.get(iface).map(String::as_str)
         } else {
-            iface_cfg.cbac_in.as_deref()
+            ext.interface_cbac_in.get(iface).map(String::as_str)
         };
         let Some(group_name) = group_name else {
             return;
         };
-        let Some(group) = device.model.cbac_groups.get(group_name) else {
+        let Some(group) = ext.cbac_groups.get(group_name) else {
             return;
         };
         if group.matches_packet(flow.ip_protocol, flow.src_port, flow.dst_port) {
@@ -3269,10 +3291,10 @@ impl<'a> TracerouteEngine<'a> {
         let Some(device) = self.dataplane.snapshot().device(node) else {
             return true;
         };
-        let Some(src_zone) = interface_security_zone(&device.model, ingress) else {
+        let Some(src_zone) = interface_security_zone(&device.neutral, ingress) else {
             return true;
         };
-        let Some(dst_zone) = resolve_local_accept_zone(&device.model, vrf, flow.dst_ip) else {
+        let Some(dst_zone) = resolve_local_accept_zone(&device.neutral, vrf, flow.dst_ip) else {
             return true;
         };
         if dst_zone == src_zone.name {
@@ -3285,14 +3307,14 @@ impl<'a> TracerouteEngine<'a> {
             });
             return true;
         }
-        let policy_flow = if device.model.firewall_sessions.pre_nat_zone_policy {
+        let policy_flow = if device.neutral.firewall_sessions().pre_nat_zone_policy {
             meta.pre_dnat_flow.unwrap_or(flow)
         } else {
             flow
         };
         let decision = evaluate_zone_pair_with_context(
             node,
-            &device.model,
+            &device.neutral,
             &src_zone.name,
             dst_zone,
             policy_flow,
@@ -3302,8 +3324,8 @@ impl<'a> TracerouteEngine<'a> {
         );
         if decision.action == AclAction::Deny {
             if policy_flow != flow
-                && device.model.firewall_sessions.enabled
-                && device.model.firewall_sessions.match_return_flows
+                && device.neutral.firewall_sessions().enabled
+                && device.neutral.firewall_sessions().match_return_flows
                 && let Some(ret) = sessions.as_deref().and_then(|s| {
                     s.find_return_session(node, flow, &decision.src_zone, &decision.dst_zone)
                 })
@@ -3325,7 +3347,7 @@ impl<'a> TracerouteEngine<'a> {
         }
         if policy_flow != flow
             && !decision.matched_session
-            && device.model.firewall_sessions.enabled
+            && device.neutral.firewall_sessions().enabled
             && let Some(table) = sessions
         {
             table.insert_forward_session(
@@ -3361,11 +3383,14 @@ impl<'a> TracerouteEngine<'a> {
         };
         if self.ignore_filters {
             if let Some(ingress) = ingress_iface
-                && (!device.model.security_zones.is_empty()
-                    || !device.model.zone_policies.is_empty())
+                && (!device
+                    .neutral
+                    .security_zones()
+                    .is_none_or(BTreeMap::is_empty)
+                    || !device.neutral.zone_policies().is_empty())
                 && let (Some(src_zone), Some(dst_zone)) = (
-                    interface_security_zone(&device.model, ingress),
-                    interface_security_zone(&device.model, egress_iface),
+                    interface_security_zone(&device.neutral, ingress),
+                    interface_security_zone(&device.neutral, egress_iface),
                 )
             {
                 steps.push(TraceHopStep::FilterSkipped {
@@ -3375,14 +3400,14 @@ impl<'a> TracerouteEngine<'a> {
             }
             return true;
         }
-        let policy_flow = if device.model.firewall_sessions.pre_nat_zone_policy {
+        let policy_flow = if device.neutral.firewall_sessions().pre_nat_zone_policy {
             meta.pre_dnat_flow.unwrap_or(flow)
         } else {
             flow
         };
         let Some(decision) = evaluate_zone_transition_with_context(
             node,
-            &device.model,
+            &device.neutral,
             ingress_iface,
             egress_iface,
             policy_flow,
@@ -3394,8 +3419,8 @@ impl<'a> TracerouteEngine<'a> {
         };
         if decision.action == AclAction::Deny {
             if policy_flow != flow
-                && device.model.firewall_sessions.enabled
-                && device.model.firewall_sessions.match_return_flows
+                && device.neutral.firewall_sessions().enabled
+                && device.neutral.firewall_sessions().match_return_flows
                 && let Some(ret) = sessions.as_deref().and_then(|s| {
                     s.find_return_session(node, flow, &decision.src_zone, &decision.dst_zone)
                 })
@@ -3417,7 +3442,7 @@ impl<'a> TracerouteEngine<'a> {
         }
         if policy_flow != flow
             && !decision.matched_session
-            && device.model.firewall_sessions.enabled
+            && device.neutral.firewall_sessions().enabled
             && let Some(table) = sessions
         {
             table.insert_forward_session(
@@ -3529,7 +3554,7 @@ impl<'a> TracerouteEngine<'a> {
             });
             return rewritten;
         }
-        if let Some(tr) = apply_concrete_nat(&device.model, vrf, iface, direction, flow) {
+        if let Some(tr) = apply_concrete_nat(&device.neutral, vrf, iface, direction, flow) {
             if let Some(table) = sessions {
                 let (orig_port, trans_port) = match direction {
                     NatDirection::Source => (flow.src_port, tr.flow.src_port),
@@ -3581,13 +3606,13 @@ impl<'a> TracerouteEngine<'a> {
         is_v6: bool,
     ) -> Option<String> {
         let device = self.dataplane.snapshot().device(node)?;
-        let lo_iface = device.model.interfaces.values().find(|iface| {
+        let lo_iface = device.neutral.interfaces.values().find(|iface| {
             let is_lo0 = iface.name == "lo0" || iface.name.starts_with("lo0.");
-            let same_vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) == vrf;
+            let same_vrf = iface.vrf().unwrap_or(DEFAULT_VRF) == vrf;
             let has_acl = if is_v6 {
-                iface.ingress_ipv6_acl.is_some()
+                iface.ingress_ipv6_acl().is_some()
             } else {
-                iface.ingress_ipv4_acl.is_some()
+                iface.ingress_ipv4_acl().is_some()
             };
             iface.enabled
                 && is_lo0
@@ -3609,7 +3634,7 @@ impl<'a> TracerouteEngine<'a> {
         meta: PacketMeta,
     ) -> Option<(String, FilterResult)> {
         let device = self.dataplane.snapshot().device(node)?;
-        let lo_iface = device.model.interfaces.values().find(|iface| {
+        let lo_iface = device.neutral.interfaces.values().find(|iface| {
             if !iface.enabled {
                 return false;
             }
@@ -3619,13 +3644,13 @@ impl<'a> TracerouteEngine<'a> {
             if ingress_iface == Some(iface.name.as_str()) {
                 return false;
             }
-            if iface.vrf.as_deref().unwrap_or(DEFAULT_VRF) != vrf {
+            if iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
                 return false;
             }
             if flow.dst_ip.is_ipv4() {
-                iface.ingress_ipv4_acl.is_some()
+                iface.ingress_ipv4_acl().is_some()
             } else {
-                iface.ingress_ipv6_acl.is_some()
+                iface.ingress_ipv6_acl().is_some()
             }
         })?;
         self.eval_interface_acl(node, &lo_iface.name, true, flow, meta, ingress_iface)
@@ -3641,7 +3666,7 @@ impl<'a> TracerouteEngine<'a> {
         match_iface: Option<&str>,
     ) -> Option<(String, FilterResult)> {
         let effective_iface = match_iface.unwrap_or(iface);
-        let device_cfg = self.dataplane.snapshot().device(node).map(|d| &d.model);
+        let device_cfg = self.dataplane.snapshot().device(node).map(|d| &d.neutral);
         if flow.dst_ip.is_ipv4() {
             let acl = self.lookup_ipv4_acl(node, iface, ingress)?;
             let res = test_filter_full(
@@ -3669,13 +3694,13 @@ impl<'a> TracerouteEngine<'a> {
 
     fn lookup_ipv4_acl(&self, node: &str, iface: &str, ingress: bool) -> Option<&IpAccessList> {
         if let Some(device) = self.dataplane.snapshot().device(node) {
-            let iface_cfg = device.model.interfaces.get(iface)?;
+            let iface_cfg = device.neutral.interfaces.get(iface)?;
             let name = if ingress {
-                iface_cfg.ingress_ipv4_acl.as_deref()?
+                iface_cfg.ingress_ipv4_acl()?
             } else {
-                iface_cfg.egress_ipv4_acl.as_deref()?
+                iface_cfg.egress_ipv4_acl()?
             };
-            return device.model.ipv4_acls.get(name);
+            return device.neutral.ipv4_acls().and_then(|m| m.get(name));
         }
         if let Some(host) = self.dataplane.snapshot().host(node)
             && host.interface == iface
@@ -3691,13 +3716,13 @@ impl<'a> TracerouteEngine<'a> {
 
     fn lookup_ipv6_acl(&self, node: &str, iface: &str, ingress: bool) -> Option<&Ipv6AccessList> {
         if let Some(device) = self.dataplane.snapshot().device(node) {
-            let iface_cfg = device.model.interfaces.get(iface)?;
+            let iface_cfg = device.neutral.interfaces.get(iface)?;
             let name = if ingress {
-                iface_cfg.ingress_ipv6_acl.as_deref()?
+                iface_cfg.ingress_ipv6_acl()?
             } else {
-                iface_cfg.egress_ipv6_acl.as_deref()?
+                iface_cfg.egress_ipv6_acl()?
             };
-            return device.model.ipv6_acls.get(name);
+            return device.neutral.ipv6_acls().and_then(|m| m.get(name));
         }
         if let Some(host) = self.dataplane.snapshot().host(node)
             && host.interface == iface
@@ -3826,17 +3851,19 @@ mod junos_protect_re_tests {
     fn test_junos_2764_lo0_protect_re_filter_on_accepted_traffic() {
         let mut model = NeutralConfig::new();
         let mut ge0 = NeutralInterface::new("ge-0/0/0.0");
-        ge0.ipv4_addresses
+        ge0.l3_mut()
+            .ipv4_addresses
             .push("10.0.0.1/30".parse::<Ipv4Prefix>().unwrap());
         model.interfaces.insert("ge-0/0/0.0".to_string(), ge0);
 
         let mut lo0 = NeutralInterface::new("lo0.0");
-        lo0.ipv4_addresses
+        lo0.l3_mut()
+            .ipv4_addresses
             .push("192.0.2.1/32".parse::<Ipv4Prefix>().unwrap());
-        lo0.ingress_ipv4_acl = Some("PROTECT_RE".to_string());
+        lo0.security_mut().ingress_ipv4_acl = Some("PROTECT_RE".to_string());
         model.interfaces.insert("lo0.0".to_string(), lo0);
 
-        model.ipv4_acls.insert(
+        model.security_mut().ipv4_acls.insert(
             "PROTECT_RE".to_string(),
             IpAccessList {
                 name: "PROTECT_RE".to_string(),

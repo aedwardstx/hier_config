@@ -331,21 +331,19 @@ pub const fn eigrp_k_values_compatible(
 
 fn effective_interface_bw_delay(iface: &NeutralInterface) -> (u32, u32) {
     let bw = iface
-        .eigrp
-        .as_ref()
+        .eigrp()
         .and_then(|e| e.bandwidth_kbps)
         .filter(|&b| b > 0)
         .unwrap_or(DEFAULT_EIGRP_BANDWIDTH_KBPS);
     let delay = iface
-        .eigrp
-        .as_ref()
+        .eigrp()
         .and_then(|e| e.delay_tens_usec)
         .unwrap_or(DEFAULT_EIGRP_DELAY_TENS_USEC);
     (bw, delay)
 }
 
 fn effective_interface_delay_psec(iface: &NeutralInterface, bw_kbps: u32) -> u64 {
-    if let Some(d) = iface.eigrp.as_ref().and_then(|e| e.delay_tens_usec) {
+    if let Some(d) = iface.eigrp().and_then(|e| e.delay_tens_usec) {
         u64::from(d).saturating_mul(10_000_000)
     } else if bw_kbps >= 1_000_000 {
         10_000_000_000_000 / u64::from(bw_kbps)
@@ -388,11 +386,11 @@ fn compute_eigrp_route_metric(
     }
 }
 
-pub(crate) const fn is_active_l3_interface(iface: &NeutralInterface) -> bool {
+pub(crate) fn is_active_l3_interface(iface: &NeutralInterface) -> bool {
     iface.enabled
         && iface.bundle_id.is_none()
         && !matches!(
-            iface.switchport_mode,
+            iface.switchport_mode(),
             Some(SwitchportMode::Access | SwitchportMode::Trunk)
         )
 }
@@ -404,15 +402,15 @@ pub(crate) fn interface_matches_eigrp_process(
     if !is_active_l3_interface(iface) {
         return false;
     }
-    let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+    let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
     if vrf != proc.vrf {
         return false;
     }
-    if iface.eigrp.as_ref().and_then(|e| e.asn) == Some(proc.asn) {
+    if iface.eigrp().and_then(|e| e.asn) == Some(proc.asn) {
         return true;
     }
     iface
-        .ipv4_addresses
+        .ipv4_addresses()
         .iter()
         .any(|p| proc.matches_ipv4(p.addr()))
 }
@@ -421,12 +419,12 @@ fn interface_matches_rip_process(iface: &NeutralInterface, proc: &RipProcess) ->
     if !is_active_l3_interface(iface) {
         return false;
     }
-    let vrf = iface.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+    let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
     if vrf != proc.vrf {
         return false;
     }
     iface
-        .ipv4_addresses
+        .ipv4_addresses()
         .iter()
         .any(|p| proc.matches_ipv4(p.addr()))
 }
@@ -464,6 +462,7 @@ fn matching_eigrp_processes<'a>(
     iface: &'a NeutralInterface,
 ) -> Vec<&'a EigrpProcess> {
     config
+        .routing
         .eigrp_processes
         .iter()
         .filter(|proc| interface_matches_eigrp_process(iface, proc))
@@ -497,25 +496,25 @@ pub fn compute_eigrp_adjacencies(
             continue;
         };
         let (Some(iface1), Some(iface2)) = (
-            dev1.model.interfaces.get(&edge.node1.interface),
-            dev2.model.interfaces.get(&edge.node2.interface),
+            dev1.neutral.interfaces.get(&edge.node1.interface),
+            dev2.neutral.interfaces.get(&edge.node2.interface),
         ) else {
             continue;
         };
 
-        let procs1 = matching_eigrp_processes(&dev1.model, iface1);
-        let procs2 = matching_eigrp_processes(&dev2.model, iface2);
+        let procs1 = matching_eigrp_processes(&dev1.neutral, iface1);
+        let procs2 = matching_eigrp_processes(&dev2.neutral, iface2);
         let (bw1, delay1) = effective_interface_bw_delay(iface1);
 
         for p1 in &procs1 {
-            if p1.is_interface_passive(&iface1.name, iface1.eigrp.as_ref()) {
+            if p1.is_interface_passive(&iface1.name, iface1.eigrp()) {
                 continue;
             }
             for p2 in &procs2 {
                 if p1.vrf != p2.vrf || p1.asn != p2.asn || p1.k_values != p2.k_values {
                     continue;
                 }
-                if p2.is_interface_passive(&iface2.name, iface2.eigrp.as_ref()) {
+                if p2.is_interface_passive(&iface2.name, iface2.eigrp()) {
                     continue;
                 }
                 let key = (
@@ -663,7 +662,7 @@ fn collect_dirty_eigrp_keys(
     let mut dirty_keys: FxHashSet<(String, String)> = FxHashSet::default();
     for key in prev_dirty_rib_vrfs {
         if let Some(dev) = snapshot.devices().get(&key.0)
-            && dev.model.eigrp_processes.iter().any(|p| {
+            && dev.neutral.routing.eigrp_processes.iter().any(|p| {
                 p.vrf == key.1
                     && (p.redistribute_connected
                         || p.redistribute_static
@@ -678,7 +677,8 @@ fn collect_dirty_eigrp_keys(
         for key in prev_dirty_eigrp_vrfs {
             if let Some(dev) = snapshot.devices().get(&key.0)
                 && dev
-                    .model
+                    .neutral
+                    .routing
                     .eigrp_processes
                     .iter()
                     .any(|p| p.vrf == key.1 && !p.redistribute_eigrp.is_empty())
@@ -705,7 +705,7 @@ fn originate_eigrp_routes<'a, S: V4RedistRibSource>(
     let mut proc_index: BTreeMap<(&'a str, &'a str, u32), &'a EigrpProcess> = BTreeMap::new();
 
     for (device_name, device) in snapshot.devices() {
-        for proc in &device.model.eigrp_processes {
+        for proc in &device.neutral.routing.eigrp_processes {
             let key = (device_name.clone(), proc.vrf.clone());
             if let Some(filter) = dirty_filter
                 && !filter.contains(&key)
@@ -714,10 +714,10 @@ fn originate_eigrp_routes<'a, S: V4RedistRibSource>(
             }
             proc_index.insert((device_name.as_str(), proc.vrf.as_str(), proc.asn), proc);
             let table = candidates.entry(key).or_default();
-            let internal_prefixes = originate_eigrp_internal(&device.model, proc, table);
+            let internal_prefixes = originate_eigrp_internal(&device.neutral, proc, table);
             originate_eigrp_external(
                 device_name,
-                &device.model,
+                &device.neutral,
                 proc,
                 ribs,
                 prev,
@@ -786,7 +786,7 @@ fn originate_eigrp_internal(
             DEFAULT_EIGRP_LOAD,
             DEFAULT_EIGRP_RELIABILITY,
         );
-        for addr in &iface.ipv4_addresses {
+        for addr in iface.ipv4_addresses() {
             let prefix = canonical_prefix(IpPrefix::V4(*addr));
             internal_prefixes.insert(prefix);
             table
@@ -965,7 +965,7 @@ fn eval_eigrp_redist_policy(
     let Some(rm_name) = pol_name else {
         return Some(seed_metric);
     };
-    let policy = model.route_policies.get(rm_name)?;
+    let policy = model.policy.route_policies.get(rm_name)?;
     let mut ctx = RoutePolicyContext::new(prefix);
     ctx.metric = src_metric;
     ctx.source_protocol = Some(src_proto);
@@ -973,10 +973,10 @@ fn eval_eigrp_redist_policy(
     if !evaluate_route_policy_with_acls(
         policy,
         &mut ctx,
-        &model.prefix_lists,
-        &model.community_lists,
-        &model.as_path_lists,
-        &model.ipv4_acls,
+        &model.policy.prefix_lists,
+        &model.policy.community_lists,
+        &model.policy.as_path_lists,
+        model.ipv4_acls_or_empty(),
     ) {
         return None;
     }
@@ -1001,7 +1001,7 @@ fn collect_eigrp_source_as_prefixes(
     let mut src_candidates: BTreeMap<IpPrefix, (u32, bool)> = BTreeMap::new();
 
     // 1. Connected/network-statement prefixes owned by the source EIGRP AS process.
-    for src_proc in &model.eigrp_processes {
+    for src_proc in &model.routing.eigrp_processes {
         if src_proc.vrf != vrf || src_proc.asn != src_asn {
             continue;
         }
@@ -1019,7 +1019,7 @@ fn collect_eigrp_source_as_prefixes(
                 DEFAULT_EIGRP_LOAD,
                 DEFAULT_EIGRP_RELIABILITY,
             );
-            for addr in &iface.ipv4_addresses {
+            for addr in iface.ipv4_addresses() {
                 let prefix = canonical_prefix(IpPrefix::V4(*addr));
                 src_candidates
                     .entry(prefix)
@@ -1092,7 +1092,7 @@ fn originate_eigrp_inter_as_redistribution(
             }
             let mut eff_metric = seed_metric;
             if let Some(rm_name) = entry.route_map.as_deref() {
-                let Some(policy) = model.route_policies.get(rm_name) else {
+                let Some(policy) = model.policy.route_policies.get(rm_name) else {
                     continue;
                 };
                 let mut ctx = RoutePolicyContext::new(prefix);
@@ -1106,10 +1106,10 @@ fn originate_eigrp_inter_as_redistribution(
                 if !evaluate_route_policy_with_acls(
                     policy,
                     &mut ctx,
-                    &model.prefix_lists,
-                    &model.community_lists,
-                    &model.as_path_lists,
-                    &model.ipv4_acls,
+                    &model.policy.prefix_lists,
+                    &model.policy.community_lists,
+                    &model.policy.as_path_lists,
+                    model.ipv4_acls_or_empty(),
                 ) {
                     continue;
                 }
@@ -1177,7 +1177,7 @@ fn propagate_eigrp_routes(
         let adj_delay_psec = snapshot
             .devices()
             .get(&adj.node)
-            .and_then(|d| d.model.interfaces.get(&adj.interface))
+            .and_then(|d| d.neutral.interfaces.get(&adj.interface))
             .map_or_else(
                 || u64::from(adj.delay_tens_usec).saturating_mul(10_000_000),
                 |iface| effective_interface_delay_psec(iface, adj.bandwidth_kbps),
@@ -1346,21 +1346,21 @@ pub(crate) fn compute_rip_peerings(
             continue;
         };
         let (Some(iface1), Some(iface2)) = (
-            dev1.model.interfaces.get(&edge.node1.interface),
-            dev2.model.interfaces.get(&edge.node2.interface),
+            dev1.neutral.interfaces.get(&edge.node1.interface),
+            dev2.neutral.interfaces.get(&edge.node2.interface),
         ) else {
             continue;
         };
-        let vrf1 = iface1.vrf.as_deref().unwrap_or(DEFAULT_VRF);
-        let vrf2 = iface2.vrf.as_deref().unwrap_or(DEFAULT_VRF);
+        let vrf1 = iface1.vrf().unwrap_or(DEFAULT_VRF);
+        let vrf2 = iface2.vrf().unwrap_or(DEFAULT_VRF);
         if vrf1 != vrf2 {
             continue;
         }
 
-        let active1 = dev1.model.rip_processes.iter().any(|p| {
+        let active1 = dev1.neutral.routing.rip_processes.iter().any(|p| {
             interface_matches_rip_process(iface1, p) && !p.is_interface_passive(&iface1.name)
         });
-        let active2 = dev2.model.rip_processes.iter().any(|p| {
+        let active2 = dev2.neutral.routing.rip_processes.iter().any(|p| {
             interface_matches_rip_process(iface2, p) && !p.is_interface_passive(&iface2.name)
         });
 
@@ -1453,7 +1453,8 @@ pub(crate) fn step_rip_tables_dirty(
     for key in prev_dirty_rib_vrfs {
         if let Some(dev) = snapshot.devices().get(&key.0)
             && dev
-                .model
+                .neutral
+                .routing
                 .rip_processes
                 .iter()
                 .any(|p| p.vrf == key.1 && (p.redistribute_connected || p.redistribute_static))
@@ -1514,7 +1515,7 @@ fn originate_rip_routes<'a, S: V4RedistRibSource>(
     let mut ad_by_node_vrf: BTreeMap<(&'a str, &'a str), u8> = BTreeMap::new();
 
     for (device_name, device) in snapshot.devices() {
-        for proc in &device.model.rip_processes {
+        for proc in &device.neutral.routing.rip_processes {
             let key = (device_name.clone(), proc.vrf.clone());
             if let Some(filter) = dirty_filter
                 && !filter.contains(&key)
@@ -1531,11 +1532,11 @@ fn originate_rip_routes<'a, S: V4RedistRibSource>(
             let table = candidates.entry(key).or_default();
 
             let mut internal_prefixes = BTreeSet::new();
-            for iface in device.model.interfaces.values() {
+            for iface in device.neutral.interfaces.values() {
                 if !interface_matches_rip_process(iface, proc) {
                     continue;
                 }
-                for addr in &iface.ipv4_addresses {
+                for addr in iface.ipv4_addresses() {
                     let prefix = canonical_prefix(IpPrefix::V4(*addr));
                     internal_prefixes.insert(prefix);
                     table.entry(prefix).or_default().push(RipRouteEntry {

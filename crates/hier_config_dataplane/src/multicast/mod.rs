@@ -102,7 +102,7 @@ pub fn snapshot_has_multicast(snapshot: &NetworkSnapshot) -> bool {
     snapshot
         .devices()
         .values()
-        .any(|d| d.model.multicast.as_deref().is_some_and(|m| !m.is_empty()))
+        .any(|d| d.neutral.multicast().is_some_and(|m| !m.is_empty()))
 }
 
 /// Converges the complete multicast control-plane and dataplane for `snapshot`.

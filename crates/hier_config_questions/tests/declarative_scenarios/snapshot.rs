@@ -147,14 +147,17 @@ pub(crate) fn parse_standalone_device(
     platform: DevicePlatform,
     text: &str,
 ) -> NeutralDeviceConfig {
+    if platform == DevicePlatform::Linux {
+        return parse_linux_network_config(text).unwrap_or_else(|err| {
+            panic!("scenario '{label}': parse_linux_network_config failed for '{dev_name}': {err}")
+        });
+    }
     let model = match platform {
         DevicePlatform::CiscoAsa => parse_cisco_asa_config(text),
         DevicePlatform::PaloAlto => parse_palo_alto_config(text),
         DevicePlatform::CheckPoint => parse_checkpoint_config(text),
         DevicePlatform::FrrCumulusSonic => parse_frr_cumulus_sonic_config(text),
-        DevicePlatform::Linux => parse_linux_network_config(text).unwrap_or_else(|err| {
-            panic!("scenario '{label}': parse_linux_network_config failed for '{dev_name}': {err}")
-        }),
+        DevicePlatform::Linux => unreachable!(),
         DevicePlatform::F5Bigip => {
             let mut m = NeutralConfig::new();
             parse_f5_bigip_lb(text, &mut m);
@@ -455,12 +458,12 @@ pub(crate) fn verify_snapshot_acl_store(label: &str, snapshot: &NetworkSnapshot)
     let mut bdd_gc_checked = false;
 
     for (dev_name, dev_cfg) in snapshot.devices() {
-        for acl in dev_cfg.model.ipv4_acls.values() {
+        for acl in dev_cfg.neutral.ipv4_acls_or_empty().values() {
             v4_seen += 1;
             verify_ipv4_acl_intern(label, dev_name, &mut store, acl);
 
             let compiled = fdd.compile_ipv4_acl(acl);
-            let compiled_cfg = fdd.compile_ipv4_acl_with_config(&dev_cfg.model, acl);
+            let compiled_cfg = fdd.compile_ipv4_acl_with_config(&dev_cfg.neutral, acl);
             let universe = fdd.encode_ipv4_only();
             let restricted = fdd.compile_ipv4_acl_restricted(acl, universe);
             assert_eq!(
@@ -472,12 +475,12 @@ pub(crate) fn verify_snapshot_acl_store(label: &str, snapshot: &NetworkSnapshot)
             if let Some(witness) = fdd.sat_flow(compiled.permit) {
                 assert!(fdd.eval(compiled.permit, witness));
                 assert!(!fdd.eval(compiled.deny, witness));
-                let _ = test_filter_with_config(&dev_cfg.model, acl, witness);
+                let _ = test_filter_with_config(&dev_cfg.neutral, acl, witness);
                 let canon = store.intern_ipv4(acl);
                 let soa = canon.to_soa_matcher();
                 let _ = test_soa_filter(&soa, witness);
             }
-            let _ = filter_line_reachability_with_config(&mut reach_arena, &dev_cfg.model, acl);
+            let _ = filter_line_reachability_with_config(&mut reach_arena, &dev_cfg.neutral, acl);
             let _projected = fdd.exists_field(compiled.permit, FddField::SrcPort);
             let nat_pfx: Ipv4Prefix = "100.64.0.0/16".parse().expect("valid nat prefix");
             let _rewritten = fdd.rewrite_ipv4_field(compiled.permit, FddField::SrcIp, nat_pfx);
@@ -488,7 +491,7 @@ pub(crate) fn verify_snapshot_acl_store(label: &str, snapshot: &NetworkSnapshot)
                 let mut arena = BddArena::new();
                 let compiled_bdd = compile_acl_to_bdds(&mut arena, acl)
                     .expect("compile_acl_to_bdds for GC verification");
-                let _ = compile_acl_to_bdds_with_config(&mut arena, &dev_cfg.model, acl)
+                let _ = compile_acl_to_bdds_with_config(&mut arena, &dev_cfg.neutral, acl)
                     .expect("compile_acl_to_bdds_with_config");
                 let pinned = arena.allocated_slots();
                 let scratch = arena
@@ -500,7 +503,7 @@ pub(crate) fn verify_snapshot_acl_store(label: &str, snapshot: &NetworkSnapshot)
                 let _ = arena.fixed_leading_bits_u32(compiled_bdd.permit_bdd, 0, 16);
             }
         }
-        for acl in dev_cfg.model.ipv6_acls.values() {
+        for acl in dev_cfg.neutral.ipv6_acls_or_empty().values() {
             v6_seen += 1;
             verify_ipv6_acl_intern(label, dev_name, &mut store, acl);
 
@@ -515,10 +518,10 @@ pub(crate) fn verify_snapshot_acl_store(label: &str, snapshot: &NetworkSnapshot)
             if let Some(witness) = fdd.sat_flow(compiled.permit) {
                 assert!(fdd.eval(compiled.permit, witness));
                 assert!(!fdd.eval(compiled.deny, witness));
-                let _ = test_ipv6_filter_with_config(&dev_cfg.model, acl, witness);
+                let _ = test_ipv6_filter_with_config(&dev_cfg.neutral, acl, witness);
             }
             let _ =
-                ipv6_filter_line_reachability_with_config(&mut reach_arena, &dev_cfg.model, acl);
+                ipv6_filter_line_reachability_with_config(&mut reach_arena, &dev_cfg.neutral, acl);
             let _ =
                 compile_ipv6_acl_to_bdds(&mut reach_arena, acl).expect("compile_ipv6_acl_to_bdds");
         }
@@ -530,10 +533,10 @@ pub(crate) fn verify_snapshot_acl_store(label: &str, snapshot: &NetworkSnapshot)
     assert_eq!(cache_stats.unique_acls, store.unique_count());
     let _ = snap_cache.store();
     if let Some((dev_name, dev_cfg)) = snapshot.devices().iter().next() {
-        if let Some(acl_name) = dev_cfg.model.ipv4_acls.keys().next() {
+        if let Some(acl_name) = dev_cfg.neutral.ipv4_acls_or_empty().keys().next() {
             assert!(snap_cache.get_ipv4(dev_name, acl_name).is_some());
         }
-        if let Some(acl_name) = dev_cfg.model.ipv6_acls.keys().next() {
+        if let Some(acl_name) = dev_cfg.neutral.ipv6_acls_or_empty().keys().next() {
             assert!(snap_cache.get_ipv6(dev_name, acl_name).is_some());
         }
     }
@@ -764,6 +767,7 @@ pub(crate) fn build_snapshot_with_cache(
     };
     let opts = LoweringOptions {
         mode: lowering_mode,
+        retain_provenance: false,
     };
 
     let mut view_counts: BTreeMap<usize, usize> = BTreeMap::new();
@@ -901,22 +905,22 @@ pub(crate) fn build_snapshot_with_cache(
                 if lowering_mode == LoweringMode::Full {
                     match standalone {
                         DevicePlatform::PaloAlto => {
-                            let _ = emit_palo_alto_set(&neutral.model);
+                            let _ = emit_palo_alto_set(&neutral.neutral);
                         }
                         DevicePlatform::F5Bigip | DevicePlatform::F5Tmsh => {
-                            let _ = emit_f5_bigip_lb(&neutral.model);
+                            let _ = emit_f5_bigip_lb(&neutral.neutral);
                         }
                         DevicePlatform::A10Acos => {
-                            let _ = emit_a10_slb(&neutral.model);
+                            let _ = emit_a10_slb(&neutral.neutral);
                         }
                         DevicePlatform::HaProxy => {
-                            let _ = emit_haproxy_lb(&neutral.model);
+                            let _ = emit_haproxy_lb(&neutral.neutral);
                         }
                         DevicePlatform::Linux => {
-                            let _ = emit_linux_network_config(&neutral.model);
+                            let _ = emit_linux_network_config(&neutral);
                         }
                         DevicePlatform::OpenConfig => {
-                            let emitted = emit_openconfig_json(&neutral.model).unwrap_or_else(|err| {
+                            let emitted = emit_openconfig_json(&neutral.neutral).unwrap_or_else(|err| {
                                 panic!(
                                     "scenario '{label}': emit_openconfig_json failed for '{dev_name}': {err}"
                                 )
@@ -961,12 +965,13 @@ pub(crate) fn build_snapshot_with_cache(
         };
         if !dev.transparent_bridges.is_empty() {
             neutral
-                .model
+                .neutral
+                .switching_mut()
                 .transparent_bridges
                 .extend(dev.transparent_bridges.iter().cloned());
         }
         if let Some(sdwan) = &dev.sdwan_overlay {
-            neutral.model.sdwan_overlay = Some(sdwan.clone());
+            neutral.neutral.overlays_mut().sdwan_overlay = Some(sdwan.clone());
         }
         for spec in &dev.generated_static_routes {
             let vrf = spec
@@ -996,7 +1001,8 @@ pub(crate) fn build_snapshot_with_cache(
                     }
                 };
                 neutral
-                    .model
+                    .neutral
+                    .routing
                     .static_routes
                     .push(hier_config_ir::StaticRoute {
                         vrf: vrf.clone(),

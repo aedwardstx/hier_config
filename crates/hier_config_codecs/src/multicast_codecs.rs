@@ -87,17 +87,17 @@ const fn cisco_pim_mode_str(mode: PimMode) -> &'static str {
 }
 
 fn append_structure_refs(model: &mut NeutralConfig) {
-    let Some(mcast) = model.multicast.as_deref() else {
+    let Some(mcast) = model.multicast() else {
         return;
     };
     let refs = mcast.collect_structure_refs();
     for r in refs {
         if !model
-            .structure_references
+            .structure_references_mut()
             .iter()
             .any(|existing| existing.target == r.target && existing.context == r.context)
         {
-            model.structure_references.push(r);
+            model.structure_references_mut().push(r);
         }
     }
 }
@@ -126,12 +126,8 @@ pub fn lower_platform_multicast(
         | Platform::Vyos
         | Platform::Generic => lower_cisco_ios_multicast(tree, model, consumed),
     }
-    if model
-        .multicast
-        .as_deref()
-        .is_some_and(MulticastConfig::is_empty)
-    {
-        model.multicast = None;
+    if model.multicast().is_some_and(MulticastConfig::is_empty) {
+        model.routing.multicast = None;
     } else {
         append_structure_refs(model);
     }
@@ -147,7 +143,7 @@ pub fn emit_platform_multicast(
     model: &NeutralConfig,
     tree: &mut Tree,
 ) -> Result<(), RenderError> {
-    let Some(mcast) = model.multicast.as_deref() else {
+    let Some(mcast) = model.multicast() else {
         return Ok(());
     };
     if mcast.is_empty() {
@@ -1469,7 +1465,11 @@ fn emit_cisco_bgp_multicast(
     if !has_mbgp && !has_mvpn {
         return Ok(());
     }
-    let asn = model.bgp_processes.first().map_or(65000, |b| b.local_as);
+    let asn = model
+        .routing
+        .bgp_processes
+        .first()
+        .map_or(65000, |b| b.local_as);
     let bgp_node = tree.add_child(tree.root, &format!("router bgp {asn}"), false, false)?;
     if let Some(mbgp) = &mcast.mbgp {
         if !mbgp.networks_v4.is_empty() || mbgp.neighbors.iter().any(|n| n.activate_v4) {
@@ -2722,12 +2722,8 @@ pub fn lower_frr_multicast_lines(text: &str, model: &mut NeutralConfig) {
             _ => {}
         }
     }
-    if model
-        .multicast
-        .as_deref()
-        .is_some_and(MulticastConfig::is_empty)
-    {
-        model.multicast = None;
+    if model.multicast().is_some_and(MulticastConfig::is_empty) {
+        model.routing.multicast = None;
     } else {
         append_structure_refs(model);
     }
@@ -2823,12 +2819,8 @@ pub fn lower_sros_multicast_lines(text: &str, model: &mut NeutralConfig) {
             _ => {}
         }
     }
-    if model
-        .multicast
-        .as_deref()
-        .is_some_and(MulticastConfig::is_empty)
-    {
-        model.multicast = None;
+    if model.multicast().is_some_and(MulticastConfig::is_empty) {
+        model.routing.multicast = None;
     } else {
         append_structure_refs(model);
     }

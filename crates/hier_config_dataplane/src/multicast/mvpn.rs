@@ -205,20 +205,20 @@ impl MvpnDataplane {
 }
 
 fn device_loopback_ip(dev_cfg: &hier_config_ir::NeutralDeviceConfig) -> IpAddr {
-    if let Some(bgp) = dev_cfg.model.bgp_processes.first() {
+    if let Some(bgp) = dev_cfg.neutral.routing.bgp_processes.first() {
         if let Some(rid) = bgp.router_id {
             return IpAddr::V4(rid);
         }
     }
-    for (name, iface) in &dev_cfg.model.interfaces {
+    for (name, iface) in &dev_cfg.neutral.interfaces {
         if name.to_ascii_lowercase().starts_with("lo") {
-            if let Some(p4) = iface.ipv4_addresses.first() {
+            if let Some(p4) = iface.ipv4_addresses().first() {
                 return IpAddr::V4(p4.addr());
             }
         }
     }
-    for iface in dev_cfg.model.interfaces.values() {
-        if let Some(p4) = iface.ipv4_addresses.first() {
+    for iface in dev_cfg.neutral.interfaces.values() {
+        if let Some(p4) = iface.ipv4_addresses().first() {
             return IpAddr::V4(p4.addr());
         }
     }
@@ -358,12 +358,13 @@ pub fn converge_mvpn_and_evpn_smet(
     let mut distinct_asns: BTreeSet<u32> = BTreeSet::new();
 
     for (dev_name, dev_cfg) in snapshot.devices() {
-        let Some(mcast) = dev_cfg.model.multicast.as_deref() else {
+        let Some(mcast) = dev_cfg.neutral.multicast() else {
             continue;
         };
         let pe_ip = device_loopback_ip(dev_cfg);
         let local_as = dev_cfg
-            .model
+            .neutral
+            .routing
             .bgp_processes
             .first()
             .map_or(65000, |b| b.local_as);
@@ -373,7 +374,7 @@ pub fn converge_mvpn_and_evpn_smet(
                 continue;
             };
             distinct_asns.insert(local_as);
-            let neutral_vrf = dev_cfg.model.vrfs.get(vrf_name);
+            let neutral_vrf = dev_cfg.neutral.vrfs.get(vrf_name);
             let rd = neutral_vrf
                 .and_then(|v| v.route_distinguisher.clone())
                 .unwrap_or_else(|| format!("{local_as}:{}", vrf_idx + 1));
@@ -387,10 +388,10 @@ pub fn converge_mvpn_and_evpn_smet(
             let mut receiver_joins = Vec::new();
             for (if_name, icfg) in &mcast.interfaces {
                 let if_vrf = dev_cfg
-                    .model
+                    .neutral
                     .interfaces
                     .get(if_name)
-                    .and_then(|i| i.vrf.as_deref())
+                    .and_then(|i| i.vrf())
                     .unwrap_or(DEFAULT_VRF);
                 if if_vrf == vrf_name {
                     for j in icfg.static_joins.iter().chain(icfg.igmp_join_groups.iter()) {
@@ -829,13 +830,18 @@ fn converge_evpn_smet(
     let mut smet_joins: BTreeMap<(u32, IpAddr, Option<IpAddr>), BTreeSet<String>> = BTreeMap::new();
 
     for (dev_name, dev_cfg) in snapshot.devices() {
-        for &vni_id in dev_cfg.model.vxlan_vnis.keys() {
+        for &vni_id in dev_cfg
+            .neutral
+            .vxlan_vnis()
+            .into_iter()
+            .flat_map(|m| m.keys())
+        {
             vni_vteps
                 .entry(vni_id)
                 .or_default()
                 .insert(dev_name.clone());
         }
-        let Some(mcast) = dev_cfg.model.multicast.as_deref() else {
+        let Some(mcast) = dev_cfg.neutral.multicast() else {
             continue;
         };
         let Some(evpn) = &mcast.evpn else {
@@ -846,7 +852,12 @@ fn converge_evpn_smet(
         }
         for icfg in mcast.interfaces.values() {
             for join in icfg.static_joins.iter().chain(icfg.igmp_join_groups.iter()) {
-                for &vni_id in dev_cfg.model.vxlan_vnis.keys() {
+                for &vni_id in dev_cfg
+                    .neutral
+                    .vxlan_vnis()
+                    .into_iter()
+                    .flat_map(|m| m.keys())
+                {
                     smet_joins
                         .entry((vni_id, join.group, join.source))
                         .or_default()
@@ -877,7 +888,7 @@ fn converge_evpn_smet(
             let oism_sbd_vni = snapshot
                 .devices()
                 .get(src_vtep)
-                .and_then(|d| d.model.multicast.as_deref())
+                .and_then(|d| d.neutral.multicast())
                 .and_then(|m| m.evpn.as_ref())
                 .filter(|e| e.oism_enabled)
                 .and_then(|e| e.sbd_vni);

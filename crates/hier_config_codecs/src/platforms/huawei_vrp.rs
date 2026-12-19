@@ -47,6 +47,7 @@ impl PlatformCodec for HuaweiVrpCodec {
     fn lower(
         &self,
         canonical_tree: &Tree,
+        _vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
         consumed: &mut ConsumedNodes,
     ) -> Result<NeutralConfig, LowerError> {
         let mut model = NeutralConfig::new();
@@ -56,9 +57,13 @@ impl PlatformCodec for HuaweiVrpCodec {
         Ok(model)
     }
 
-    fn emit(&self, model: &NeutralConfig) -> Result<Tree, RenderError> {
+    fn emit(
+        &self,
+        model: &NeutralConfig,
+        vendor_ext: Option<&hier_config_ir::VendorExtension>,
+    ) -> Result<Tree, RenderError> {
         let mut tree = Tree::for_platform(Platform::HuaweiVrp);
-        if let Some(hostname) = &model.hostname {
+        if let Some(hostname) = &model.system.hostname {
             tree.add_child(tree.root, &format!("sysname {hostname}"), false, false)?;
         }
         emit_vrp_vrfs(&mut tree, model)?;
@@ -74,7 +79,7 @@ impl PlatformCodec for HuaweiVrpCodec {
         emit_vrp_static_routes(&mut tree, model)?;
         emit_vrp_ospf(&mut tree, model)?;
         emit_vrp_bgp(&mut tree, model)?;
-        crate::emit_platform_management_and_ext(self.platform(), model, &mut tree)?;
+        crate::emit_platform_management_and_ext(self.platform(), model, vendor_ext, &mut tree)?;
         Ok(tree)
     }
 }
@@ -183,18 +188,19 @@ fn lower_vrp_root_node(
         && node.is_leaf()
         && !host.is_empty()
     {
-        model.hostname = Some(host.to_string());
+        model.system.hostname = Some(host.to_string());
         consumed.mark(child_id);
     } else if let Some(rest) = text.strip_prefix("vlan batch ")
         && node.is_leaf()
     {
         for vid in parse_vrp_vlan_tokens(rest) {
             model
+                .switching_mut()
                 .vlans
                 .entry(vid)
                 .or_insert_with(|| NeutralVlan::new(vid));
             model
-                .defined_structures
+                .defined_structures_mut()
                 .insert(StructureId::new(StructureKind::Vlan, vid.to_string()));
         }
         consumed.mark(child_id);
@@ -269,13 +275,14 @@ fn lower_vrp_vlan_stanza(
     if vid == 0 || vid > 4094 {
         return;
     }
+    model
+        .defined_structures_mut()
+        .insert(StructureId::new(StructureKind::Vlan, vid.to_string()));
     let vlan = model
+        .switching_mut()
         .vlans
         .entry(vid)
         .or_insert_with(|| NeutralVlan::new(vid));
-    model
-        .defined_structures
-        .insert(StructureId::new(StructureKind::Vlan, vid.to_string()));
     let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
     if children.is_empty() {
         consumed.mark(node_id);
@@ -314,7 +321,7 @@ fn lower_vrp_vrf_stanza(
         return;
     }
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Vrf, name));
     let vrf = model
         .vrfs
@@ -396,6 +403,7 @@ fn parse_vrp_vpn_target(rest: &str, vrf: &mut NeutralVrf) {
 fn lower_vrp_stp_global(text: &str, model: &mut NeutralConfig) -> bool {
     if text == "stp disable" {
         let stp = model
+            .switching_mut()
             .stp
             .get_or_insert_with(|| StpConfig::new(StpMode::Disabled));
         stp.mode = StpMode::Disabled;
@@ -403,6 +411,7 @@ fn lower_vrp_stp_global(text: &str, model: &mut NeutralConfig) -> bool {
     }
     if text == "stp enable" {
         model
+            .switching_mut()
             .stp
             .get_or_insert_with(|| StpConfig::new(StpMode::Mstp));
         return true;
@@ -416,7 +425,11 @@ fn lower_vrp_stp_global(text: &str, model: &mut NeutralConfig) -> bool {
                 "mstp" => StpMode::Mstp,
                 _ => return false,
             };
-            model.stp.get_or_insert_with(|| StpConfig::new(mode)).mode = mode;
+            model
+                .switching_mut()
+                .stp
+                .get_or_insert_with(|| StpConfig::new(mode))
+                .mode = mode;
             true
         }
         ["stp", "priority", prio_s] => {
@@ -424,6 +437,7 @@ fn lower_vrp_stp_global(text: &str, model: &mut NeutralConfig) -> bool {
                 return false;
             };
             model
+                .switching_mut()
                 .stp
                 .get_or_insert_with(|| StpConfig::new(StpMode::Mstp))
                 .bridge_priority = Some(prio);
@@ -444,7 +458,7 @@ fn lower_vrp_interface_stanza(
         return;
     }
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Interface, name));
     let iface = model
         .interfaces
@@ -476,7 +490,7 @@ fn lower_vrp_interface_stanza(
     if all_consumed {
         consumed.mark(node_id);
     }
-    model.structure_references.extend(refs);
+    model.structure_references_mut().extend(refs);
 }
 
 fn lower_vrp_interface_leaf(
@@ -486,7 +500,7 @@ fn lower_vrp_interface_leaf(
     refs: &mut Vec<StructureRef>,
 ) -> bool {
     if let Some(desc) = text.strip_prefix("description ") {
-        iface.description = Some(desc.trim().to_string());
+        iface.set_description(desc.trim().to_string());
         return true;
     }
     if text == "shutdown" {
@@ -506,7 +520,7 @@ fn lower_vrp_interface_leaf(
     if let Some(vrf) = text.strip_prefix("ip binding vpn-instance ").map(str::trim)
         && !vrf.is_empty()
     {
-        iface.vrf = Some(vrf.to_string());
+        iface.l3_mut().vrf = Some(vrf.to_string());
         refs.push(StructureRef {
             target: StructureId::new(StructureKind::Vrf, vrf),
             context: format!("interface {iface_name} vrf"),
@@ -515,16 +529,16 @@ fn lower_vrp_interface_leaf(
         return true;
     }
     if let Some(pfx) = parse_ipv4_cmd(text) {
-        if !iface.ipv4_addresses.contains(&pfx) {
-            iface.ipv4_addresses.push(pfx);
+        if !iface.ipv4_addresses().contains(&pfx) {
+            iface.l3_mut().ipv4_addresses.push(pfx);
         }
         return true;
     }
     if let Some(rest) = text.strip_prefix("ipv6 address ")
         && let Some(Ok(pfx6)) = rest.split_whitespace().next().map(str::parse::<Ipv6Prefix>)
     {
-        if !iface.ipv6_addresses.contains(&pfx6) {
-            iface.ipv6_addresses.push(pfx6);
+        if !iface.ipv6_addresses().contains(&pfx6) {
+            iface.l3_mut().ipv6_addresses.push(pfx6);
         }
         return true;
     }
@@ -538,13 +552,13 @@ fn lower_vrp_interface_l2_stp_acl(
     refs: &mut Vec<StructureRef>,
 ) -> bool {
     if text == "undo portswitch" {
-        iface.switchport_mode = Some(SwitchportMode::Routed);
+        iface.l2_mut().mode = Some(SwitchportMode::Routed);
         return true;
     }
     if let Some(mode) = text.strip_prefix("port link-type ").map(str::trim) {
         match mode {
-            "access" => iface.switchport_mode = Some(SwitchportMode::Access),
-            "trunk" | "hybrid" => iface.switchport_mode = Some(SwitchportMode::Trunk),
+            "access" => iface.l2_mut().mode = Some(SwitchportMode::Access),
+            "trunk" | "hybrid" => iface.l2_mut().mode = Some(SwitchportMode::Trunk),
             _ => return false,
         }
         return true;
@@ -552,24 +566,24 @@ fn lower_vrp_interface_l2_stp_acl(
     if let Some(vid_s) = text.strip_prefix("port default vlan ")
         && let Ok(vid) = vid_s.trim().parse::<u16>()
     {
-        iface.switchport_mode = Some(SwitchportMode::Access);
-        iface.access_vlan = Some(vid);
+        iface.l2_mut().mode = Some(SwitchportMode::Access);
+        iface.l2_mut().access_vlan = Some(vid);
         return true;
     }
     if let Some(vid_s) = text.strip_prefix("port trunk pvid vlan ")
         && let Ok(vid) = vid_s.trim().parse::<u16>()
     {
-        iface.switchport_mode = Some(SwitchportMode::Trunk);
-        iface.native_vlan = Some(vid);
+        iface.l2_mut().mode = Some(SwitchportMode::Trunk);
+        iface.l2_mut().native_vlan = Some(vid);
         return true;
     }
     if let Some(rest) = text.strip_prefix("port trunk allow-pass vlan ") {
-        iface.switchport_mode = Some(SwitchportMode::Trunk);
+        iface.l2_mut().mode = Some(SwitchportMode::Trunk);
         if rest.trim().eq_ignore_ascii_case("all") {
-            iface.allowed_vlans.extend(1..=4094);
+            iface.l2_mut().allowed_vlans.extend(1..=4094);
         } else {
             for vid in parse_vrp_vlan_tokens(rest) {
-                iface.allowed_vlans.insert(vid);
+                iface.l2_mut().allowed_vlans.insert(vid);
             }
         }
         return true;
@@ -577,11 +591,12 @@ fn lower_vrp_interface_l2_stp_acl(
     if let Some(id_s) = text.strip_prefix("eth-trunk ")
         && let Ok(id) = id_s.trim().parse::<u32>()
     {
-        iface.bundle_id = Some(format!("Eth-Trunk{id}"));
+        iface.set_bundle_id(format!("Eth-Trunk{id}"));
         return true;
     }
     if text == "stp edged-port enable" {
         iface
+            .protocols_mut()
             .stp
             .get_or_insert_with(StpInterfaceConfig::default)
             .portfast = true;
@@ -589,6 +604,7 @@ fn lower_vrp_interface_l2_stp_acl(
     }
     if text == "stp root-protection" {
         iface
+            .protocols_mut()
             .stp
             .get_or_insert_with(StpInterfaceConfig::default)
             .root_guard = true;
@@ -598,6 +614,7 @@ fn lower_vrp_interface_l2_stp_acl(
         && let Ok(cost) = cost_s.trim().parse::<u32>()
     {
         iface
+            .protocols_mut()
             .stp
             .get_or_insert_with(StpInterfaceConfig::default)
             .cost = Some(cost);
@@ -611,7 +628,7 @@ fn lower_vrp_interface_l2_stp_acl(
         };
         match dir {
             "inbound" => {
-                iface.ingress_ipv4_acl = Some(acl_name.to_string());
+                iface.security_mut().ingress_ipv4_acl = Some(acl_name.to_string());
                 refs.push(StructureRef {
                     target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
                     context: format!("interface {iface_name} ingress_ipv4_acl"),
@@ -620,7 +637,7 @@ fn lower_vrp_interface_l2_stp_acl(
                 return true;
             }
             "outbound" => {
-                iface.egress_ipv4_acl = Some(acl_name.to_string());
+                iface.security_mut().egress_ipv4_acl = Some(acl_name.to_string());
                 refs.push(StructureRef {
                     target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
                     context: format!("interface {iface_name} egress_ipv4_acl"),
@@ -638,7 +655,7 @@ fn lower_vrp_static_route(rest: &str, model: &mut NeutralConfig) -> bool {
     let Some(route) = parse_vrp_static_route(rest) else {
         return false;
     };
-    model.static_routes.push(route);
+    model.routing.static_routes.push(route);
     true
 }
 
@@ -826,7 +843,7 @@ fn lower_vrp_ospf_stanza(
     if all_consumed {
         consumed.mark(node_id);
     }
-    model.ospf_processes.push(proc);
+    model.routing.ospf_processes.push(proc);
 }
 
 fn lower_vrp_bgp_stanza(
@@ -872,7 +889,7 @@ fn lower_vrp_bgp_stanza(
     if all_consumed {
         consumed.mark(node_id);
     }
-    model.bgp_processes.push(proc);
+    model.routing.bgp_processes.push(proc);
 }
 
 fn lower_vrp_bgp_leaf(text: &str, proc: &mut BgpProcess) -> bool {
@@ -984,9 +1001,10 @@ fn lower_vrp_acl_stanza(
         _ => return,
     };
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Ipv4Acl, &name));
     let acl = model
+        .security_mut()
         .ipv4_acls
         .entry(name.clone())
         .or_insert_with(|| IpAccessList {
@@ -1136,6 +1154,7 @@ fn lower_vrp_firewall_zone_stanza(
         return;
     }
     let zone = model
+        .security_mut()
         .security_zones
         .entry(name.to_string())
         .or_insert_with(|| SecurityZone::new(name));
@@ -1217,7 +1236,7 @@ fn lower_vrp_security_rule(
     }
     rule.ip_protocols.sort();
     rule.dst_ports.sort();
-    model.zone_policies.push(Arc::new(rule));
+    model.security_mut().zone_policies.push(Arc::new(rule));
     all_consumed
 }
 
@@ -1374,7 +1393,7 @@ fn lower_vrp_nat_pool_stanza(
         }
     }
     if let (Some(s), Some(e)) = (start_ip, end_ip) {
-        model.nat_pools.insert(
+        model.security_mut().nat_pools.insert(
             name.to_string(),
             NatPool {
                 name: name.to_string(),
@@ -1522,7 +1541,7 @@ fn push_vrp_nat_policy_rule(
 ) {
     match act {
         VrpNatAction::SourceEasyIp => {
-            model.nat_rules.push(NatRule {
+            model.security_mut().nat_rules.push(NatRule {
                 name: rname.to_string(),
                 direction: NatDirection::Source,
                 kind: NatKind::DynamicPool,
@@ -1541,7 +1560,7 @@ fn push_vrp_nat_policy_rule(
             });
         }
         VrpNatAction::SourcePool { pool, overload } => {
-            model.nat_rules.push(NatRule {
+            model.security_mut().nat_rules.push(NatRule {
                 name: rname.to_string(),
                 direction: NatDirection::Source,
                 kind: NatKind::DynamicPool,
@@ -1561,7 +1580,7 @@ fn push_vrp_nat_policy_rule(
         }
         VrpNatAction::DestinationStatic { ip } => {
             if let Ok(t_pfx) = Ipv4Prefix::new(ip, 32) {
-                model.nat_rules.push(NatRule {
+                model.security_mut().nat_rules.push(NatRule {
                     name: rname.to_string(),
                     direction: NatDirection::Destination,
                     kind: NatKind::Static,
@@ -1684,7 +1703,7 @@ fn lower_vrp_nat_server(rest: &str, model: &mut NeutralConfig) -> bool {
         Some(p) => format!("nat-server-{g_ip}-{p}"),
         None => format!("nat-server-{g_ip}"),
     });
-    model.nat_rules.push(NatRule {
+    model.security_mut().nat_rules.push(NatRule {
         name: rule_name,
         direction: NatDirection::Destination,
         kind: NatKind::Static,
@@ -1741,7 +1760,11 @@ fn emit_vrp_vrfs(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderErr
 }
 
 fn emit_vrp_vlans(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for vlan in model.vlans.values() {
+    for vlan in model
+        .vlans()
+        .into_iter()
+        .flat_map(std::collections::BTreeMap::values)
+    {
         let node = tree.add_child(tree.root, &format!("vlan {}", vlan.id), false, false)?;
         if let Some(name) = &vlan.name {
             tree.add_child(node, &format!("name {name}"), false, false)?;
@@ -1751,7 +1774,7 @@ fn emit_vrp_vlans(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderEr
 }
 
 fn emit_vrp_stp_global(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    let Some(stp) = &model.stp else {
+    let Some(stp) = model.stp() else {
         return Ok(());
     };
     if stp.mode == StpMode::Disabled {
@@ -1772,7 +1795,11 @@ fn emit_vrp_stp_global(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
 }
 
 fn emit_vrp_acls(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for acl in model.ipv4_acls.values() {
+    for acl in model
+        .ipv4_acls()
+        .into_iter()
+        .flat_map(std::collections::BTreeMap::values)
+    {
         let header = if acl.name.chars().all(|c| c.is_ascii_digit()) {
             format!("acl number {}", acl.name)
         } else {
@@ -1822,7 +1849,7 @@ fn emit_vrp_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
         if let Some(desc) = &iface.description {
             tree.add_child(node, &format!("description {desc}"), false, false)?;
         }
-        if let Some(vrf) = &iface.vrf {
+        if let Some(vrf) = iface.vrf() {
             tree.add_child(
                 node,
                 &format!("ip binding vpn-instance {vrf}"),
@@ -1834,7 +1861,7 @@ fn emit_vrp_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
             tree.add_child(node, &format!("mtu {mtu}"), false, false)?;
         }
         emit_vrp_interface_l2(tree, node, iface)?;
-        for addr in &iface.ipv4_addresses {
+        for addr in iface.ipv4_addresses() {
             tree.add_child(
                 node,
                 &format!("ip address {} {}", addr.addr(), addr.mask()),
@@ -1842,10 +1869,10 @@ fn emit_vrp_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
                 false,
             )?;
         }
-        for addr in &iface.ipv6_addresses {
+        for addr in iface.ipv6_addresses() {
             tree.add_child(node, &format!("ipv6 address {addr}"), false, false)?;
         }
-        if let Some(stp) = &iface.stp {
+        if let Some(stp) = iface.stp() {
             if stp.portfast {
                 tree.add_child(node, "stp edged-port enable", false, false)?;
             }
@@ -1856,7 +1883,7 @@ fn emit_vrp_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
                 tree.add_child(node, &format!("stp cost {cost}"), false, false)?;
             }
         }
-        if let Some(acl) = &iface.ingress_ipv4_acl {
+        if let Some(acl) = iface.ingress_ipv4_acl() {
             tree.add_child(
                 node,
                 &format!("traffic-filter inbound acl {acl}"),
@@ -1864,7 +1891,7 @@ fn emit_vrp_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
                 false,
             )?;
         }
-        if let Some(acl) = &iface.egress_ipv4_acl {
+        if let Some(acl) = iface.egress_ipv4_acl() {
             tree.add_child(
                 node,
                 &format!("traffic-filter outbound acl {acl}"),
@@ -1884,28 +1911,28 @@ fn emit_vrp_interface_l2(
     node: NodeId,
     iface: &NeutralInterface,
 ) -> Result<(), RenderError> {
-    match iface.switchport_mode {
+    match iface.switchport_mode() {
         Some(SwitchportMode::Routed) => {
             tree.add_child(node, "undo portswitch", false, false)?;
         }
         Some(SwitchportMode::Access) => {
             tree.add_child(node, "port link-type access", false, false)?;
-            if let Some(vid) = iface.access_vlan {
+            if let Some(vid) = iface.access_vlan() {
                 tree.add_child(node, &format!("port default vlan {vid}"), false, false)?;
             }
         }
         Some(SwitchportMode::Trunk) => {
             tree.add_child(node, "port link-type trunk", false, false)?;
-            if let Some(vid) = iface.native_vlan {
+            if let Some(vid) = iface.native_vlan() {
                 tree.add_child(node, &format!("port trunk pvid vlan {vid}"), false, false)?;
             }
-            if !iface.allowed_vlans.is_empty() {
-                let line = if iface.allowed_vlans.len() == 4094 {
+            if let Some(allowed) = iface.allowed_vlans() {
+                let line = if allowed.len() == 4094 {
                     "port trunk allow-pass vlan all".to_string()
                 } else {
                     format!(
                         "port trunk allow-pass vlan {}",
-                        format_vrp_vlans(&iface.allowed_vlans.to_btree_set())
+                        format_vrp_vlans(&allowed.to_btree_set())
                     )
                 };
                 tree.add_child(node, &line, false, false)?;
@@ -1922,7 +1949,11 @@ fn emit_vrp_interface_l2(
 }
 
 fn emit_vrp_firewall_zones(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for zone in model.security_zones.values() {
+    for zone in model
+        .security_zones()
+        .into_iter()
+        .flat_map(std::collections::BTreeMap::values)
+    {
         let node = tree.add_child(
             tree.root,
             &format!("firewall zone {}", zone.name),
@@ -1937,11 +1968,11 @@ fn emit_vrp_firewall_zones(tree: &mut Tree, model: &NeutralConfig) -> Result<(),
 }
 
 fn emit_vrp_security_policy(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    if model.zone_policies.is_empty() {
+    if model.zone_policies().is_empty() {
         return Ok(());
     }
     let root = tree.add_child(tree.root, "security-policy", false, false)?;
-    for rule in &model.zone_policies {
+    for rule in model.zone_policies() {
         let rnode = tree.add_child(root, &format!("rule name {}", rule.name), false, false)?;
         for z in &rule.src_zones {
             tree.add_child(rnode, &format!("source-zone {z}"), false, false)?;
@@ -2001,7 +2032,11 @@ fn emit_vrp_security_policy(tree: &mut Tree, model: &NeutralConfig) -> Result<()
 }
 
 fn emit_vrp_nat_pools(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for pool in model.nat_pools.values() {
+    for pool in model
+        .nat_pools()
+        .into_iter()
+        .flat_map(std::collections::BTreeMap::values)
+    {
         let node = tree.add_child(
             tree.root,
             &format!("nat address-group {}", pool.name),
@@ -2020,7 +2055,7 @@ fn emit_vrp_nat_pools(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rend
 
 fn emit_vrp_nat_policy(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     let snat_rules: Vec<&NatRule> = model
-        .nat_rules
+        .nat_rules()
         .iter()
         .filter(|r| r.direction == NatDirection::Source)
         .collect();
@@ -2056,7 +2091,7 @@ fn emit_vrp_nat_policy(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Ren
 }
 
 fn emit_vrp_nat_servers(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for rule in &model.nat_rules {
+    for rule in model.nat_rules() {
         if rule.direction != NatDirection::Destination {
             continue;
         }
@@ -2096,7 +2131,7 @@ fn emit_vrp_nat_servers(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Re
 }
 
 fn emit_vrp_static_routes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for route in &model.static_routes {
+    for route in &model.routing.static_routes {
         let IpPrefix::V4(v4) = route.prefix else {
             continue;
         };
@@ -2127,7 +2162,7 @@ fn emit_vrp_static_routes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), 
 }
 
 fn emit_vrp_ospf(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for proc in &model.ospf_processes {
+    for proc in &model.routing.ospf_processes {
         let mut header = format!("ospf {}", proc.process_id);
         if let Some(rid) = proc.router_id {
             let _ = write!(header, " router-id {rid}");
@@ -2171,7 +2206,7 @@ fn emit_vrp_ospf(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderErr
 
 #[allow(clippy::cognitive_complexity)]
 fn emit_vrp_bgp(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for proc in &model.bgp_processes {
+    for proc in &model.routing.bgp_processes {
         let node = tree.add_child(tree.root, &format!("bgp {}", proc.local_as), false, false)?;
         if let Some(rid) = proc.router_id {
             tree.add_child(node, &format!("router-id {rid}"), false, false)?;

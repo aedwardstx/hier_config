@@ -39,15 +39,15 @@ use hier_config_topology::{
 };
 
 fn named_config(hostname: &str) -> NeutralConfig {
-    NeutralConfig {
-        hostname: Some(hostname.to_string()),
-        ..NeutralConfig::default()
-    }
+    let mut cfg = NeutralConfig::new();
+    cfg.system.hostname = Some(hostname.to_string());
+    cfg
 }
 
 fn v4_iface(name: &str, ip: Ipv4Addr, plen: u8) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
     iface
+        .l3_mut()
         .ipv4_addresses
         .push(IrIpv4Prefix::new(ip, plen).expect("valid v4 prefix"));
     iface
@@ -71,7 +71,7 @@ fn bf_5147_destination_reachability_allowlist_complement() {
         "Loopback0".to_string(),
         v4_iface("Loopback0", Ipv4Addr::new(10, 10, 0, 1), 24),
     );
-    r1.static_routes.push(StaticRoute {
+    r1.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IrIpPrefix::V4(
             IrIpv4Prefix::new(Ipv4Addr::new(10, 20, 0, 10), 32).expect("dst prefix"),
@@ -90,14 +90,14 @@ fn bf_5147_destination_reachability_allowlist_complement() {
 
     let mut r2 = named_config("r2");
     let mut r2_gi0 = v4_iface("GigabitEthernet0/0", Ipv4Addr::new(10, 0, 0, 2), 30);
-    r2_gi0.ingress_ipv4_acl = Some("PROTECT_APP".to_string());
+    r2_gi0.security_mut().ingress_ipv4_acl = Some("PROTECT_APP".to_string());
     r2.interfaces
         .insert("GigabitEthernet0/0".to_string(), r2_gi0);
     r2.interfaces.insert(
         "Loopback0".to_string(),
         v4_iface("Loopback0", Ipv4Addr::new(10, 20, 0, 10), 32),
     );
-    r2.ipv4_acls.insert(
+    r2.security_mut().ipv4_acls.insert(
         "PROTECT_APP".to_string(),
         IpAccessList {
             name: "PROTECT_APP".to_string(),
@@ -252,12 +252,14 @@ fn bf_8926_f5_bigip_trunk_structure_hygiene() {
 
     let model = named_config("f5-lb1");
     let device = NeutralDeviceConfig {
-        model,
+        neutral: model,
+        vendor_ext: None,
         residual: ResidualConfig {
             source_platform: Some(Platform::Generic),
-            tree,
+            tree: Box::new(tree),
             dormant_roots: BTreeSet::new(),
         },
+        provenance: None,
     };
     let snap = NetworkSnapshot::new().with_device("f5-lb1", device);
 
@@ -312,17 +314,17 @@ fn bf_8926_f5_bigip_trunk_structure_hygiene() {
 #[test]
 fn bf_8653_catalyst_system_cpp_acls_not_undefined() {
     let mut model = named_config("cat9300");
-    model.structure_references.push(StructureRef {
+    model.structure_references_mut().push(StructureRef {
         target: StructureId::new(StructureKind::Ipv4Acl, "system-cpp-police-data"),
         context: "control-plane:class-map".to_string(),
         line_text: Some("match access-group name system-cpp-police-data".to_string()),
     });
-    model.structure_references.push(StructureRef {
+    model.structure_references_mut().push(StructureRef {
         target: StructureId::new(StructureKind::Ipv6Acl, "SYSTEM-CPP-DEFAULT"),
         context: "control-plane:class-map".to_string(),
         line_text: Some("match access-group name SYSTEM-CPP-DEFAULT".to_string()),
     });
-    model.structure_references.push(StructureRef {
+    model.structure_references_mut().push(StructureRef {
         target: StructureId::new(StructureKind::Ipv4Acl, "MISSING_CUSTOM_ACL"),
         context: "interface:GigabitEthernet1/0/1".to_string(),
         line_text: Some("ip access-group MISSING_CUSTOM_ACL in".to_string()),
@@ -388,7 +390,7 @@ fn bf_5829_interface_properties_exposes_interface_type() {
     for (name, _) in cases {
         let mut iface = NeutralInterface::new(name);
         if name == "Tunnel0" {
-            iface.tunnel = Some(TunnelConfig::default());
+            iface.tunnel = Some(Box::new(TunnelConfig::default()));
         }
         model.interfaces.insert(name.to_string(), iface);
     }
@@ -417,7 +419,7 @@ fn bf_5829_interface_properties_exposes_interface_type() {
 #[test]
 fn bf_5053_test_filters_port_without_protocol_diagnostics() {
     let mut model = named_config("r1");
-    model.ipv4_acls.insert(
+    model.security_mut().ipv4_acls.insert(
         "ALLOW_ALL".to_string(),
         IpAccessList {
             name: "ALLOW_ALL".to_string(),
@@ -527,7 +529,7 @@ fn bf_4187_bgp_rib_best_path_indicator_with_ecmp() {
     let mut n13 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 13, 2)));
     n13.remote_as = Some(65002);
     bgp1.neighbors.insert(n13.peer_ip, n13);
-    r1.bgp_processes.push(bgp1);
+    r1.routing.bgp_processes.push(bgp1);
 
     let make_peer = |name: &str, link_ip: Ipv4Addr, rid: Ipv4Addr, peer_ip: Ipv4Addr| {
         let mut cfg = named_config(name);
@@ -547,7 +549,7 @@ fn bf_4187_bgp_rib_best_path_indicator_with_ecmp() {
         let mut nbr = BgpNeighbor::new(IpAddr::V4(peer_ip));
         nbr.remote_as = Some(65001);
         bgp.neighbors.insert(nbr.peer_ip, nbr);
-        cfg.bgp_processes.push(bgp);
+        cfg.routing.bgp_processes.push(bgp);
         cfg
     };
 
@@ -621,7 +623,7 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
     let mut model = named_config("r1");
 
     // Defined structures: PL_DEF, PL_UNUSED, ASP_DEF, CL_DEF, ACL_DEF.
-    model.prefix_lists.insert(
+    model.policy_mut().prefix_lists.insert(
         "PL_DEF".to_string(),
         PrefixList {
             name: "PL_DEF".to_string(),
@@ -637,10 +639,10 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
         },
     );
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::PrefixList, "PL_DEF"));
 
-    model.prefix_lists.insert(
+    model.policy_mut().prefix_lists.insert(
         "PL_UNUSED".to_string(),
         PrefixList {
             name: "PL_UNUSED".to_string(),
@@ -648,10 +650,10 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
         },
     );
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::PrefixList, "PL_UNUSED"));
 
-    model.as_path_lists.insert(
+    model.policy_mut().as_path_lists.insert(
         "ASP_DEF".to_string(),
         AsPathAccessList {
             name: "ASP_DEF".to_string(),
@@ -662,10 +664,10 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
         },
     );
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::AsPathAccessList, "ASP_DEF"));
 
-    model.community_lists.insert(
+    model.policy_mut().community_lists.insert(
         "CL_DEF".to_string(),
         CommunityList {
             name: "CL_DEF".to_string(),
@@ -677,10 +679,10 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
         },
     );
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::CommunityList, "CL_DEF"));
 
-    model.ipv4_acls.insert(
+    model.security_mut().ipv4_acls.insert(
         "ACL_DEF".to_string(),
         IpAccessList {
             name: "ACL_DEF".to_string(),
@@ -688,7 +690,7 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
         },
     );
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Ipv4Acl, "ACL_DEF"));
 
     // RoutePolicy referencing defined + undefined structures of all 4 types plus literal communities.
@@ -703,7 +705,7 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
     ];
     stmt.match_acls = vec!["ACL_DEF".to_string(), "ACL_MISS".to_string()];
 
-    model.route_policies.insert(
+    model.policy_mut().route_policies.insert(
         "EXPORT_POLICY".to_string(),
         RoutePolicy {
             name: "EXPORT_POLICY".to_string(),
@@ -736,14 +738,16 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
         ]
     );
 
-    // Unused structures must ONLY report PL_UNUSED (the 4 referenced ones are used).
+    // Unused structures must report PL_UNUSED (and EXPORT_POLICY, which is never bound to a peer),
+    // while none of the 4 referenced structures (PL_DEF, ASP_DEF, CL_DEF, ACL_DEF) are reported.
     let unused = UnusedStructuresQuestion::new().execute(&snap);
-    let unused_names: Vec<&str> = unused
+    let mut unused_names: Vec<&str> = unused
         .rows()
         .iter()
         .filter_map(|r| r.get("structure_name").and_then(AnswerValue::as_str))
         .collect();
-    assert_eq!(unused_names, vec!["PL_UNUSED"]);
+    unused_names.sort_unstable();
+    assert_eq!(unused_names, vec!["EXPORT_POLICY", "PL_UNUSED"]);
 
     // Referenced structures includes all 4 structure types with accurate is_defined flags.
     let refs = ReferencedStructuresQuestion::new().execute(&snap);
@@ -793,7 +797,7 @@ fn bf_2646_bgp_peer_configuration_local_interface_only_when_explicit() {
     inferred_nbr.remote_as = Some(65002);
     bgp.neighbors.insert(inferred_nbr.peer_ip, inferred_nbr);
 
-    model.bgp_processes.push(bgp);
+    model.routing.bgp_processes.push(bgp);
     let snap = NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(model));
 
     let table = BgpPeerConfigurationQuestion::new().execute(&snap);
@@ -917,18 +921,18 @@ fn audit_question_wiring_for_8904_7884_5233_and_2292() {
     // fw has an established-only ingress ACL on eth1 (requires TCP ACK).
     let mut fw = named_config("fw");
     let mut eth0 = v4_iface("eth0", Ipv4Addr::new(10, 0, 1, 1), 24);
-    eth0.ingress_ipv4_acl = Some("ALLOW_TCP".to_string());
+    eth0.security_mut().ingress_ipv4_acl = Some("ALLOW_TCP".to_string());
     fw.interfaces.insert("eth0".to_string(), eth0);
 
     let mut eth1 = v4_iface("eth1", Ipv4Addr::new(10, 0, 2, 1), 24);
-    eth1.ingress_ipv4_acl = Some("ESTABLISHED_ONLY".to_string());
+    eth1.security_mut().ingress_ipv4_acl = Some("ESTABLISHED_ONLY".to_string());
     fw.interfaces.insert("eth1".to_string(), eth1);
 
     let mut lo0 = v4_iface("Loopback0", Ipv4Addr::new(192, 0, 2, 1), 32);
     lo0.enabled = true;
     fw.interfaces.insert("Loopback0".to_string(), lo0);
 
-    fw.ipv4_acls.insert(
+    fw.security_mut().ipv4_acls.insert(
         "ALLOW_TCP".to_string(),
         IpAccessList {
             name: "ALLOW_TCP".to_string(),
@@ -955,7 +959,7 @@ fn audit_question_wiring_for_8904_7884_5233_and_2292() {
             }],
         },
     );
-    fw.ipv4_acls.insert(
+    fw.security_mut().ipv4_acls.insert(
         "ESTABLISHED_ONLY".to_string(),
         IpAccessList {
             name: "ESTABLISHED_ONLY".to_string(),

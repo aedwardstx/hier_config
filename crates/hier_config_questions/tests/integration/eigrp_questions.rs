@@ -15,15 +15,16 @@ use hier_config_topology::{Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInte
 
 fn routed_iface(name: &str, cidr: &str) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.switchport_mode = Some(SwitchportMode::Routed);
+    iface.l2_mut().mode = Some(SwitchportMode::Routed);
     iface
+        .l3_mut()
         .ipv4_addresses
         .push(cidr.parse::<Ipv4Prefix>().expect("valid ipv4 prefix"));
     iface
 }
 
 fn device_config(hostname: &str, mut model: NeutralConfig) -> NeutralDeviceConfig {
-    model.hostname = Some(hostname.to_string());
+    model.system.hostname = Some(hostname.to_string());
     NeutralDeviceConfig::from_model(model)
 }
 
@@ -37,7 +38,7 @@ fn eigrp_edges_question_and_edges_question_edge_type_eigrp() {
     let mut e1 = EigrpProcess::new(100);
     e1.networks
         .push(EigrpNetwork::new("192.0.2.0/24".parse().expect("prefix")));
-    r1.eigrp_processes.push(e1);
+    r1.routing.eigrp_processes.push(e1);
 
     let mut r2 = NeutralConfig::new();
     r2.interfaces.insert(
@@ -53,7 +54,7 @@ fn eigrp_edges_question_and_edges_question_edge_type_eigrp() {
         .push(EigrpNetwork::new("192.0.2.0/24".parse().expect("prefix")));
     e2.networks
         .push(EigrpNetwork::new("203.0.113.2/32".parse().expect("prefix")));
-    r2.eigrp_processes.push(e2);
+    r2.routing.eigrp_processes.push(e2);
 
     let mut l1 = Layer1Topology::new();
     l1.add_edge(Layer1Edge::new(
@@ -134,7 +135,7 @@ fn routes_question_reports_rip_protocol() {
     );
     let mut rip1 = RipProcess::new();
     rip1.networks.push("192.0.2.0/24".parse().expect("prefix"));
-    r1.rip_processes.push(rip1);
+    r1.routing.rip_processes.push(rip1);
 
     let mut r2 = NeutralConfig::new();
     r2.interfaces.insert(
@@ -149,7 +150,7 @@ fn routes_question_reports_rip_protocol() {
     rip2.networks.push("192.0.2.0/24".parse().expect("prefix"));
     rip2.networks
         .push("198.51.100.0/24".parse().expect("prefix"));
-    r2.rip_processes.push(rip2);
+    r2.routing.rip_processes.push(rip2);
 
     let mut l1 = Layer1Topology::new();
     l1.add_edge(Layer1Edge::new(

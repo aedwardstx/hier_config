@@ -32,7 +32,7 @@ use hier_config_dataplane::traceroute::{FlowDisposition, StartLocation, Tracerou
 use hier_config_ir::{
     AclAction, FabricRedundancyMode, NeutralDeviceConfig, PackedIpv4AclLine, PackedIpv6AclLine,
     QosClassMatchMode, RenderMode, StructureId, StructureKind, TtlMatch, UrpfMode,
-    effective_interface_bandwidth_kbps,
+    effective_interface_bandwidth_kbps, effective_interface_bandwidth_kbps_with_ext,
 };
 use hier_config_topology::{HostEndpoint, Layer1Topology, NetworkSnapshot, NodeInterface};
 
@@ -170,11 +170,11 @@ ipv6 access-list EDGE_V6_IN
     );
     let rendered = render_platform(&dev, Platform::AristaEos);
     let dev_rt = lower_platform(Platform::AristaEos, &rendered);
-    assert_eq!(dev.model.ipv4_acls, dev_rt.model.ipv4_acls);
-    assert_eq!(dev.model.ipv6_acls, dev_rt.model.ipv6_acls);
+    assert_eq!(dev.neutral.ipv4_acls(), dev_rt.neutral.ipv4_acls());
+    assert_eq!(dev.neutral.ipv6_acls(), dev_rt.neutral.ipv6_acls());
 
-    let acl4 = &dev.model.ipv4_acls["EDGE_IN"];
-    let acl6 = &dev.model.ipv6_acls["EDGE_V6_IN"];
+    let acl4 = &dev.neutral.ipv4_acls_or_empty()["EDGE_IN"];
+    let acl6 = &dev.neutral.ipv6_acls_or_empty()["EDGE_V6_IN"];
     assert!(acl4.lines[0].tracked);
     assert_eq!(acl4.lines[1].dscps, vec![46]);
     assert_eq!(acl4.lines[1].ttl, TtlMatch::gt(60));
@@ -284,7 +284,7 @@ set firewall family inet filter VOICE_VIDEO_FILTER term DENY_REST then discard
     let rendered = render_platform(&dev, Platform::JuniperJunos);
     assert!(rendered.contains("from dscp"));
     let dev_rt = lower_platform(Platform::JuniperJunos, &rendered);
-    assert_eq!(dev.model.ipv4_acls, dev_rt.model.ipv4_acls);
+    assert_eq!(dev.neutral.ipv4_acls(), dev_rt.neutral.ipv4_acls());
 
     let snap = NetworkSnapshot::new()
         .with_device("junos-qos-fw", dev)
@@ -365,12 +365,12 @@ ip route 203.0.113.0 255.255.255.0 198.51.100.254
 "
         );
         let dev = lower_platform(Platform::CiscoIos, &cfg);
-        assert_eq!(dev.model.nat_rules.len(), 1);
+        assert_eq!(dev.neutral.nat_rules().len(), 1);
         assert_eq!(
-            dev.model.nat_rules[0].match_route_map.as_deref(),
+            dev.neutral.nat_rules()[0].match_route_map.as_deref(),
             Some("RM_PARTNER")
         );
-        assert_eq!(dev.model.nat_rules[0].reversible, reversible);
+        assert_eq!(dev.neutral.nat_rules()[0].reversible, reversible);
         let emitted = render_platform(&dev, Platform::CiscoIos);
         assert_eq!(emitted.contains("reversible"), reversible);
         dev
@@ -494,7 +494,7 @@ fn assert_other_vendor_urpf_lowering() {
         "interface Ethernet1/1\n  ip verify unicast source reachable-via rx\n",
     );
     assert_eq!(
-        nxos.model.interfaces["Ethernet1/1"].urpf_mode,
+        nxos.neutral.interfaces["Ethernet1/1"].urpf_mode(),
         Some(UrpfMode::Strict)
     );
     let eos = lower_platform(
@@ -502,7 +502,7 @@ fn assert_other_vendor_urpf_lowering() {
         "interface Ethernet1\n   ip verify unicast source reachable-via any\n",
     );
     assert_eq!(
-        eos.model.interfaces["Ethernet1"].urpf_mode,
+        eos.neutral.interfaces["Ethernet1"].urpf_mode(),
         Some(UrpfMode::Loose)
     );
     let xr = lower_platform(
@@ -510,7 +510,7 @@ fn assert_other_vendor_urpf_lowering() {
         "interface TenGigE0/0/0/0\n ipv4 verify unicast source reachable-via rx\n!\n",
     );
     assert_eq!(
-        xr.model.interfaces["TenGigE0/0/0/0"].urpf_mode,
+        xr.neutral.interfaces["TenGigE0/0/0/0"].urpf_mode(),
         Some(UrpfMode::Strict)
     );
     let junos = lower_platform(
@@ -521,11 +521,11 @@ set interfaces ge-0/0/1 unit 0 family inet rpf-check mode loose
 ",
     );
     assert_eq!(
-        junos.model.interfaces["ge-0/0/0.0"].urpf_mode,
+        junos.neutral.interfaces["ge-0/0/0.0"].urpf_mode(),
         Some(UrpfMode::Strict)
     );
     assert_eq!(
-        junos.model.interfaces["ge-0/0/1.0"].urpf_mode,
+        junos.neutral.interfaces["ge-0/0/1.0"].urpf_mode(),
         Some(UrpfMode::Loose)
     );
 }
@@ -548,15 +548,15 @@ ip route 0.0.0.0 0.0.0.0 198.51.100.254
 ",
     );
     assert_eq!(
-        ios.model.interfaces["GigabitEthernet0/0"].urpf_mode,
+        ios.neutral.interfaces["GigabitEthernet0/0"].urpf_mode(),
         Some(UrpfMode::Strict)
     );
-    assert!(!ios.model.interfaces["GigabitEthernet0/0"].urpf_allow_default);
+    assert!(!ios.neutral.interfaces["GigabitEthernet0/0"].urpf_allow_default());
     assert_eq!(
-        ios.model.interfaces["GigabitEthernet0/1"].urpf_mode,
+        ios.neutral.interfaces["GigabitEthernet0/1"].urpf_mode(),
         Some(UrpfMode::Loose)
     );
-    assert!(ios.model.interfaces["GigabitEthernet0/1"].urpf_allow_default);
+    assert!(ios.neutral.interfaces["GigabitEthernet0/1"].urpf_allow_default());
     assert!(
         render_platform(&ios, Platform::CiscoIos)
             .contains("ip verify unicast source reachable-via rx")
@@ -636,14 +636,17 @@ set firewall family inet filter PROTECT_RE term DENY_ALL then discard
     let dev = lower_platform(Platform::JuniperJunos, junos_cfg);
     assert!(has_no_residual(&dev));
     assert_eq!(
-        dev.model.interfaces["ge-0/0/0.0"].filter_group.as_deref(),
+        dev.vendor_ext
+            .as_deref()
+            .and_then(|e| e.data().interface_filter_groups.get("ge-0/0/0.0"))
+            .map(String::as_str),
         Some("UNTRUST_GRP")
     );
     let rt = lower_platform(
         Platform::JuniperJunos,
         &render_platform(&dev, Platform::JuniperJunos),
     );
-    assert_eq!(dev.model.ipv4_acls, rt.model.ipv4_acls);
+    assert_eq!(dev.neutral.ipv4_acls(), rt.neutral.ipv4_acls());
 
     let snap = NetworkSnapshot::new().with_device("junos-re", dev);
     let dp = Dataplane::from_snapshot(&snap);
@@ -777,11 +780,16 @@ interface GigabitEthernet0/1
         has_no_residual(&dev),
         "CBAC commands must leave zero residual"
     );
-    assert!(dev.model.cbac_groups.contains_key("CBAC_WAN"));
+    assert!(
+        dev.vendor_ext
+            .as_deref()
+            .is_some_and(|e| e.data().cbac_groups.contains_key("CBAC_WAN"))
+    );
     assert_eq!(
-        dev.model.interfaces["GigabitEthernet0/1"]
-            .cbac_out
-            .as_deref(),
+        dev.vendor_ext
+            .as_deref()
+            .and_then(|e| e.data().interface_cbac_out.get("GigabitEthernet0/1"))
+            .map(String::as_str),
         Some("CBAC_WAN")
     );
 
@@ -865,14 +873,19 @@ class-map match-all NON_REALTIME_TCP
         has_no_residual(&dev),
         "IOS-XR class-map must leave zero residual"
     );
-    assert!(dev.model.defined_structures.contains(&StructureId::new(
-        StructureKind::QosClassMap,
-        "NON_REALTIME_TCP"
-    )));
+    assert!(
+        dev.neutral
+            .defined_structures
+            .as_deref()
+            .is_some_and(|s| s.contains(&StructureId::new(
+                StructureKind::QosClassMap,
+                "NON_REALTIME_TCP"
+            )))
+    );
     let cm = dev
-        .model
-        .qos_class_maps
-        .get("NON_REALTIME_TCP")
+        .neutral
+        .qos_class_maps()
+        .and_then(|m| m.get("NON_REALTIME_TCP"))
         .expect("QosClassMap");
     assert_eq!(cm.match_mode, QosClassMatchMode::MatchAll);
     assert_eq!(cm.clauses.len(), 2);
@@ -886,7 +899,7 @@ class-map match-all NON_REALTIME_TCP
     let emitted = render_platform(&dev, Platform::CiscoXr);
     assert!(emitted.contains("match not dscp ef cs6"));
     let rt = lower_platform(Platform::CiscoXr, &emitted);
-    assert_eq!(dev.model.qos_class_maps, rt.model.qos_class_maps);
+    assert_eq!(dev.neutral.qos_class_maps(), rt.neutral.qos_class_maps());
 }
 
 // ============================================================================
@@ -905,28 +918,42 @@ set interfaces reth0 unit 0 family inet address 10.0.0.1/24
 ";
     let dev_red = lower_platform(Platform::JuniperJunos, junos_redundant);
     assert_eq!(
-        dev_red.model.fabric_redundancy_mode,
+        dev_red
+            .vendor_ext
+            .as_deref()
+            .and_then(|e| e.data().fabric_redundancy_mode),
         Some(FabricRedundancyMode::Redundant)
     );
     assert_eq!(
-        dev_red.model.interfaces["ge-0/0/0"].snmp_trap_link_status,
+        dev_red.neutral.interfaces["ge-0/0/0"].snmp_trap_link_status(),
         Some(false)
     );
     // Redundant mode: 1x1G on node0 (ge-0/0/0) vs 1x1G on node1 (ge-7/0/0) -> active capacity = 1_000_000 kbps
     assert_eq!(
-        effective_interface_bandwidth_kbps(&dev_red.model, "reth0"),
+        effective_interface_bandwidth_kbps_with_ext(
+            &dev_red.neutral,
+            dev_red.vendor_ext.as_deref(),
+            "reth0"
+        ),
         Some(1_000_000)
     );
 
     let junos_inc = junos_redundant.replace("redundant\n", "increased-bandwidth\n");
     let dev_inc = lower_platform(Platform::JuniperJunos, &junos_inc);
     assert_eq!(
-        dev_inc.model.fabric_redundancy_mode,
+        dev_inc
+            .vendor_ext
+            .as_deref()
+            .and_then(|e| e.data().fabric_redundancy_mode),
         Some(FabricRedundancyMode::IncreasedBandwidth)
     );
     // Increased-bandwidth mode: both nodes active -> 2_000_000 kbps
     assert_eq!(
-        effective_interface_bandwidth_kbps(&dev_inc.model, "reth0"),
+        effective_interface_bandwidth_kbps_with_ext(
+            &dev_inc.neutral,
+            dev_inc.vendor_ext.as_deref(),
+            "reth0"
+        ),
         Some(2_000_000)
     );
 
@@ -939,7 +966,7 @@ interface GigabitEthernet0/1
 ",
     );
     assert_eq!(
-        ios_snmp.model.interfaces["GigabitEthernet0/1"].snmp_trap_link_status,
+        ios_snmp.neutral.interfaces["GigabitEthernet0/1"].snmp_trap_link_status(),
         Some(false)
     );
     assert!(render_platform(&ios_snmp, Platform::CiscoIos).contains("no snmp trap link-status"));

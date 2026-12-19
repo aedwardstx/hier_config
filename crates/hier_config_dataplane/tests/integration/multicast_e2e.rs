@@ -24,7 +24,7 @@ fn p4(a: u8, b: u8, c: u8, d: u8, plen: u8) -> Ipv4Prefix {
 
 fn make_iface(name: &str, ip: Ipv4Prefix) -> NeutralInterface {
     let mut i = NeutralInterface::new(name);
-    i.ipv4_addresses.push(ip);
+    i.l3_mut().ipv4_addresses.push(ip);
     i
 }
 
@@ -50,7 +50,7 @@ fn native_pim_sm_one_to_two_replication_rpt_and_spt() {
     // r1 (source) --- 10.0.12.0/30 --- rp (10.255.0.1) --- 10.0.23.0/30 --- r3 (rx1)
     //                                                  \-- 10.0.24.0/30 --- r4 (rx2)
     let mut r1 = NeutralConfig::new();
-    r1.hostname = Some("r1".into());
+    r1.system.hostname = Some("r1".into());
     r1.interfaces.insert(
         "Ethernet0".into(),
         make_iface("Ethernet0", p4(192, 168, 1, 1, 24)),
@@ -59,7 +59,8 @@ fn native_pim_sm_one_to_two_replication_rpt_and_spt() {
         "Ethernet1".into(),
         make_iface("Ethernet1", p4(10, 0, 12, 1, 30)),
     );
-    r1.static_routes
+    r1.routing
+        .static_routes
         .push(static_route_v4(p4(10, 255, 0, 1, 32), v4(10, 0, 12, 2)));
     let m1 = r1.multicast_mut();
     m1.default_vrf_mut().enabled = true;
@@ -85,7 +86,7 @@ fn native_pim_sm_one_to_two_replication_rpt_and_spt() {
     m1.interface_mut("Ethernet1").pim_mode = Some(PimMode::Sparse);
 
     let mut rp = NeutralConfig::new();
-    rp.hostname = Some("rp".into());
+    rp.system.hostname = Some("rp".into());
     rp.interfaces.insert(
         "Loopback0".into(),
         make_iface("Loopback0", p4(10, 255, 0, 1, 32)),
@@ -102,7 +103,8 @@ fn native_pim_sm_one_to_two_replication_rpt_and_spt() {
         "Ethernet3".into(),
         make_iface("Ethernet3", p4(10, 0, 24, 1, 30)),
     );
-    rp.static_routes
+    rp.routing
+        .static_routes
         .push(static_route_v4(p4(192, 168, 1, 0, 24), v4(10, 0, 12, 1)));
     let mrp = rp.multicast_mut();
     mrp.default_vrf_mut().enabled = true;
@@ -122,7 +124,7 @@ fn native_pim_sm_one_to_two_replication_rpt_and_spt() {
 
     let make_rx = |name: &str, link_ip: Ipv4Prefix, nh: IpAddr| {
         let mut rx = NeutralConfig::new();
-        rx.hostname = Some(name.into());
+        rx.system.hostname = Some(name.into());
         rx.interfaces
             .insert("Ethernet1".into(), make_iface("Ethernet1", link_ip));
         rx.interfaces.insert(
@@ -130,7 +132,7 @@ fn native_pim_sm_one_to_two_replication_rpt_and_spt() {
             make_iface("Ethernet0", p4(192, 168, 100, 1, 24)),
         );
         for pfx in [p4(10, 255, 0, 1, 32), p4(192, 168, 1, 0, 24)] {
-            rx.static_routes.push(static_route_v4(pfx, nh));
+            rx.routing.static_routes.push(static_route_v4(pfx, nh));
         }
         let m = rx.multicast_mut();
         m.default_vrf_mut().enabled = true;
@@ -196,7 +198,7 @@ fn pim_blackhole_boundary_acl_and_l2_snooping_detection() {
     let mut snap = NetworkSnapshot::new();
 
     let mut r1 = NeutralConfig::new();
-    r1.hostname = Some("r1".into());
+    r1.system.hostname = Some("r1".into());
     r1.interfaces.insert(
         "Ethernet0".into(),
         make_iface("Ethernet0", p4(192, 168, 1, 1, 24)),
@@ -212,7 +214,7 @@ fn pim_blackhole_boundary_acl_and_l2_snooping_detection() {
 
     // r2 has route to 192.168.1.0/24 via Ethernet1, but NO PIM on Ethernet1!
     let mut r2 = NeutralConfig::new();
-    r2.hostname = Some("r2".into());
+    r2.system.hostname = Some("r2".into());
     r2.interfaces.insert(
         "Ethernet1".into(),
         make_iface("Ethernet1", p4(10, 0, 12, 2, 30)),
@@ -221,7 +223,8 @@ fn pim_blackhole_boundary_acl_and_l2_snooping_detection() {
         "Vlan100".into(),
         make_iface("Vlan100", p4(10, 100, 0, 1, 24)),
     );
-    r2.static_routes
+    r2.routing
+        .static_routes
         .push(static_route_v4(p4(192, 168, 1, 0, 24), v4(10, 0, 12, 1)));
     let m2 = r2.multicast_mut();
     m2.default_vrf_mut().enabled = true;
@@ -265,14 +268,14 @@ fn pim_blackhole_boundary_acl_and_l2_snooping_detection() {
 
     // Also verify boundary ACL blocks group 239.9.9.9 on local receiver.
     let mut r_acl = NeutralConfig::new();
-    r_acl.hostname = Some("r_acl".into());
+    r_acl.system.hostname = Some("r_acl".into());
     r_acl.interfaces.insert(
         "Ethernet0".into(),
         make_iface("Ethernet0", p4(10, 50, 0, 1, 24)),
     );
     let mut deny_line = AclLine::new(AclAction::Deny);
     deny_line.src_prefix = Some(p4(239, 9, 0, 0, 16));
-    r_acl.ipv4_acls.insert(
+    r_acl.security_mut().ipv4_acls.insert(
         "DENY_239_9".into(),
         IpAccessList {
             name: "DENY_239_9".into(),
@@ -311,7 +314,7 @@ fn pim_blackhole_boundary_acl_and_l2_snooping_detection() {
 fn msdp_mesh_group_propagates_sa_across_anycast_rps() {
     let mut snap = NetworkSnapshot::new();
     let mut rp1 = NeutralConfig::new();
-    rp1.hostname = Some("rp1".into());
+    rp1.system.hostname = Some("rp1".into());
     rp1.interfaces.insert(
         "Loopback0".into(),
         make_iface("Loopback0", p4(10, 0, 0, 1, 32)),
@@ -340,7 +343,7 @@ fn msdp_mesh_group_propagates_sa_across_anycast_rps() {
     });
 
     let mut rp2 = NeutralConfig::new();
-    rp2.hostname = Some("rp2".into());
+    rp2.system.hostname = Some("rp2".into());
     rp2.interfaces.insert(
         "Loopback0".into(),
         make_iface("Loopback0", p4(10, 0, 0, 2, 32)),
@@ -386,7 +389,7 @@ fn ng_mvpn_types_1_to_7_umh_and_spmsi_switchover() {
 
     let make_pe = |name: &str, lo: Ipv4Addr, is_source: bool, rt: &str| {
         let mut pe = NeutralConfig::new();
-        pe.hostname = Some(name.into());
+        pe.system.hostname = Some(name.into());
         let mut vrf = NeutralVrf {
             name: "CUST_A".into(),
             description: None,
@@ -394,16 +397,17 @@ fn ng_mvpn_types_1_to_7_umh_and_spmsi_switchover() {
             import_route_targets: [rt.to_string()].into_iter().collect(),
             export_route_targets: [rt.to_string()].into_iter().collect(),
             max_ecmp_paths: None,
+            leak_policy: None,
         };
         vrf.name = "CUST_A".into();
         pe.vrfs.insert("CUST_A".into(), vrf);
-        pe.bgp_processes.push(BgpProcess::new(65001));
+        pe.routing.bgp_processes.push(BgpProcess::new(65001));
         pe.interfaces.insert(
             "Loopback0".into(),
             make_iface("Loopback0", Ipv4Prefix::new(lo, 32).unwrap()),
         );
         let mut cust_if = make_iface("Ethernet0", p4(10, 10, lo.octets()[3], 1, 24));
-        cust_if.vrf = Some("CUST_A".into());
+        cust_if.l3_mut().vrf = Some("CUST_A".into());
         pe.interfaces.insert("Ethernet0".into(), cust_if);
 
         let m = pe.multicast_mut();
@@ -557,8 +561,10 @@ fn evpn_type6_smet_prunes_imet_bum_flood_list() {
 
     let make_vtep = |name: &str, has_rx: bool| {
         let mut vtep = NeutralConfig::new();
-        vtep.hostname = Some(name.into());
-        vtep.vxlan_vnis.insert(10010, VxlanVniConfig::l2(10010, 10));
+        vtep.system.hostname = Some(name.into());
+        vtep.overlays_mut()
+            .vxlan_vnis
+            .insert(10010, VxlanVniConfig::l2(10010, 10));
         let m = vtep.multicast_mut();
         m.evpn = Some(EvpnMulticastConfig {
             igmp_snooping_proxy: true,
@@ -622,8 +628,8 @@ fn mpls_multicast_mldp_rsvp_p2mp_treesid_and_bier_bift() {
     //                                       \-- pe3 (BFR-3)
     let make_core_node = |name: &str, lo: Ipv4Addr, bfr_id: u16, bsl: BitStringLength| {
         let mut cfg = NeutralConfig::new();
-        cfg.hostname = Some(name.into());
-        cfg.bgp_processes.push(BgpProcess::new(65001));
+        cfg.system.hostname = Some(name.into());
+        cfg.routing.bgp_processes.push(BgpProcess::new(65001));
         cfg.interfaces.insert(
             "Loopback0".into(),
             make_iface("Loopback0", Ipv4Prefix::new(lo, 32).unwrap()),
@@ -670,6 +676,7 @@ fn mpls_multicast_mldp_rsvp_p2mp_treesid_and_bier_bift() {
             import_route_targets: ["65001:100".into()].into_iter().collect(),
             export_route_targets: ["65001:100".into()].into_iter().collect(),
             max_ecmp_paths: None,
+            leak_policy: None,
         },
     );
     pe1.multicast_mut().vrf_mut("VPN1").mvpn = Some(MvpnVrfConfig {
@@ -769,6 +776,7 @@ fn mpls_multicast_mldp_rsvp_p2mp_treesid_and_bier_bift() {
             import_route_targets: ["65001:100".into()].into_iter().collect(),
             export_route_targets: ["65001:100".into()].into_iter().collect(),
             max_ecmp_paths: None,
+            leak_policy: None,
         },
     );
     pe2.multicast_mut().vrf_mut("VPN1").mvpn = Some(MvpnVrfConfig::default());
@@ -792,6 +800,7 @@ fn mpls_multicast_mldp_rsvp_p2mp_treesid_and_bier_bift() {
             import_route_targets: ["65001:100".into()].into_iter().collect(),
             export_route_targets: ["65001:100".into()].into_iter().collect(),
             max_ecmp_paths: None,
+            leak_policy: None,
         },
     );
     pe3.multicast_mut().vrf_mut("VPN1").mvpn = Some(MvpnVrfConfig::default());

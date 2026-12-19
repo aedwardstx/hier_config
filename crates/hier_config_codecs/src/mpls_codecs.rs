@@ -261,7 +261,7 @@ fn lower_xr_tunnel_te_leaf(
 
 fn ensure_iface<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut NeutralInterface {
     model
-        .defined_structures
+        .defined_structures_mut()
         .insert(StructureId::new(StructureKind::Interface, name));
     model
         .interfaces
@@ -1287,7 +1287,7 @@ fn lower_xr_explicit_path(
 pub fn emit_xr_mpls_config(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     emit_xr_perf_measurement_and_srlg(tree, model)?;
     crate::srv6_codecs::emit_xr_srv6_config(tree, model)?;
-    let Some(mpls) = model.mpls.as_deref() else {
+    let Some(mpls) = model.mpls() else {
         return Ok(());
     };
     emit_xr_segment_routing_section(tree, model, mpls)?;
@@ -1305,8 +1305,7 @@ fn emit_xr_perf_measurement_and_srlg(
         .iter()
         .filter_map(|(name, iface)| {
             iface
-                .mpls
-                .as_deref()
+                .mpls()
                 .and_then(|m| m.delay_us)
                 .map(|d| (name.as_str(), d))
         })
@@ -1325,8 +1324,7 @@ fn emit_xr_perf_measurement_and_srlg(
         .iter()
         .filter_map(|(name, iface)| {
             iface
-                .mpls
-                .as_deref()
+                .mpls()
                 .filter(|m| !m.srlgs.is_empty())
                 .map(|m| (name.as_str(), &m.srlgs))
         })
@@ -1356,7 +1354,7 @@ fn emit_xr_segment_routing_section(
     let has_adj = model
         .interfaces
         .values()
-        .any(|i| i.mpls.as_deref().is_some_and(|m| !m.adj_sids.is_empty()));
+        .any(|i| i.mpls().is_some_and(|m| !m.adj_sids.is_empty()));
     let has_te = mpls.maximum_sid_depth.is_some()
         || !mpls.sr_segment_lists.is_empty()
         || !mpls.sr_policies.is_empty()
@@ -1384,7 +1382,7 @@ fn emit_xr_segment_routing_section(
     if has_adj {
         let adj_id = tree.add_child(sr_id, "adjacency-sid", false, false)?;
         for (ifname, iface) in &model.interfaces {
-            let Some(m) = iface.mpls.as_deref().filter(|m| !m.adj_sids.is_empty()) else {
+            let Some(m) = iface.mpls().filter(|m| !m.adj_sids.is_empty()) else {
                 continue;
             };
             let if_id = tree.add_child(adj_id, &format!("interface {ifname}"), false, false)?;
@@ -1611,8 +1609,7 @@ fn emit_xr_ldp_and_te_sections(
         .iter()
         .filter_map(|(name, iface)| {
             iface
-                .mpls
-                .as_deref()
+                .mpls()
                 .filter(|m| m.te_enabled || m.te_metric.is_some() || !m.affinities.is_empty())
                 .map(|m| (name.as_str(), m))
         })
@@ -1855,7 +1852,7 @@ pub fn lower_ios_eos_mpls_interface_leaf(text: &str, iface: &mut NeutralInterfac
             if *mode == "node-protection" {
                 tl.node_protection = true;
             }
-            if let Some(isis) = iface.isis.as_mut() {
+            if let Some(isis) = iface.protocols.as_deref_mut().and_then(|p| p.isis.as_mut()) {
                 isis.frr_per_prefix = true;
                 isis.frr_ti_lfa = true;
             }

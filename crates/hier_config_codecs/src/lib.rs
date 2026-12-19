@@ -28,6 +28,7 @@ pub mod palo_alto_codecs;
 pub mod platforms;
 pub mod policy_fwd;
 pub mod preprocess;
+pub mod registry;
 pub mod sros_and_legacy_codecs;
 pub mod srv6_codecs;
 pub mod stp_codecs;
@@ -42,10 +43,11 @@ pub mod vendor_ext_codecs;
 pub fn emit_platform_management_and_ext(
     platform: Platform,
     model: &NeutralConfig,
+    vendor_ext: Option<&hier_config_ir::VendorExtension>,
     tree: &mut Tree,
 ) -> Result<(), RenderError> {
     management_codecs::emit_platform_management(platform, model, tree)?;
-    vendor_ext_codecs::emit_platform_vendor_ext(platform, model, tree)?;
+    vendor_ext_codecs::emit_platform_vendor_ext(platform, vendor_ext, tree)?;
     multicast_codecs::emit_platform_multicast(platform, model, tree)?;
     Ok(())
 }
@@ -59,6 +61,7 @@ macro_rules! impl_management_and_vendor_ext_hooks {
             &self,
             canonical_tree: &hier_config_core::Tree,
             model: &mut hier_config_ir::NeutralConfig,
+            vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
             consumed: &mut hier_config_ir::ConsumedNodes,
         ) -> Result<(), hier_config_ir::LowerError> {
             let platform = self.platform();
@@ -71,7 +74,7 @@ macro_rules! impl_management_and_vendor_ext_hooks {
             $crate::vendor_ext_codecs::lower_platform_vendor_ext(
                 platform,
                 canonical_tree,
-                model,
+                vendor_ext,
                 consumed,
             );
             $crate::multicast_codecs::lower_platform_multicast(
@@ -128,6 +131,10 @@ pub use platforms::{
     RuckusFastironCodec, VYOS_CODEC, VyosCodec, expand_procurve_port_list,
 };
 pub use preprocess::{detect_platform_override, preprocess_config_text};
+pub use registry::{
+    CodecCapabilities, CodecError, CodecRegistry, NeutralCodec, PlatformId, device_from_text,
+    device_to_text, register_neutral_codec, registered_codec_ids, unregister_neutral_codec,
+};
 pub use sros_and_legacy_codecs::{
     parse_fastpath_config, parse_mrv_config, parse_nokia_sros_config,
 };
@@ -199,13 +206,13 @@ pub fn lower_tree_with_opts(
 /// Returns [`LowerError::UnsupportedPlatform`] if no codec is registered for
 /// `tree.driver.platform`, or propagates errors from
 /// [`lower_tree_model_only_ref_with_codec`].
-pub fn lower_tree_model_only_ref(tree: &Tree) -> Result<NeutralConfig, LowerError> {
+pub fn lower_tree_model_only_ref(tree: &Tree) -> Result<NeutralDeviceConfig, LowerError> {
     let codec = codec_for_platform(tree.driver.platform)
         .ok_or(LowerError::UnsupportedPlatform(tree.driver.platform))?;
     lower_tree_model_only_ref_with_codec(tree, codec)
 }
 
-/// Lowers a borrowed `tree` into a [`NeutralConfig`] model using explicit
+/// Lowers a borrowed `tree` into a [`NeutralDeviceConfig`] using explicit
 /// [`LoweringOptions`] without building a [`hier_config_ir::ResidualConfig`]
 /// tree, using the built-in codec for `tree.driver.platform`.
 ///
@@ -217,20 +224,20 @@ pub fn lower_tree_model_only_ref(tree: &Tree) -> Result<NeutralConfig, LowerErro
 pub fn lower_tree_model_only_ref_with_opts(
     tree: &Tree,
     opts: LoweringOptions,
-) -> Result<NeutralConfig, LowerError> {
+) -> Result<NeutralDeviceConfig, LowerError> {
     let codec = codec_for_platform(tree.driver.platform)
         .ok_or(LowerError::UnsupportedPlatform(tree.driver.platform))?;
     lower_tree_model_only_ref_with_codec_opts(tree, codec, opts)
 }
 
-/// Lowers an owned `tree` into a [`NeutralConfig`] model without building a
+/// Lowers an owned `tree` into a [`NeutralDeviceConfig`] without building a
 /// [`hier_config_ir::ResidualConfig`] tree, using the built-in codec for `tree.driver.platform`.
 ///
 /// # Errors
 ///
 /// Returns [`LowerError::UnsupportedPlatform`] if no codec is registered for
 /// `tree.driver.platform`, or propagates errors from [`lower_tree_model_only_with_codec`].
-pub fn lower_tree_model_only(tree: Tree) -> Result<NeutralConfig, LowerError> {
+pub fn lower_tree_model_only(tree: Tree) -> Result<NeutralDeviceConfig, LowerError> {
     let codec = codec_for_platform(tree.driver.platform)
         .ok_or(LowerError::UnsupportedPlatform(tree.driver.platform))?;
     lower_tree_model_only_with_codec(tree, codec)
@@ -274,12 +281,13 @@ snmp-server community corp-ro RO 10
 ";
         let ios_tree = Tree::from_str(Platform::CiscoIos, ios).expect("parse ios");
         let lowered_ios = lower_tree(&ios_tree).expect("lower ios");
-        assert_eq!(lowered_ios.model.aaa_login_lists.len(), 1);
-        assert_eq!(lowered_ios.model.aaa_login_lists[0].list_name, "default");
-        assert_eq!(lowered_ios.model.snmp_communities.len(), 1);
-        assert_eq!(lowered_ios.model.snmp_communities[0].access_mode, "ro");
+        let ios_mgmt = lowered_ios.neutral.effective_management();
+        assert_eq!(ios_mgmt.aaa.login_lists.len(), 1);
+        assert_eq!(ios_mgmt.aaa.login_lists[0].list_name, "default");
+        assert_eq!(ios_mgmt.observability.snmp.communities.len(), 1);
+        assert_eq!(ios_mgmt.observability.snmp.communities[0].access_mode, "ro");
         assert_eq!(
-            lowered_ios.model.snmp_communities[0]
+            ios_mgmt.observability.snmp.communities[0]
                 .client_filter
                 .as_deref(),
             Some("10")
@@ -287,13 +295,11 @@ snmp-server community corp-ro RO 10
         let rendered_ios =
             render_tree(&lowered_ios, Platform::CiscoIos, RenderMode::Strict).expect("render ios");
         let re_ios = lower_tree(&rendered_ios.tree).expect("re-lower ios");
+        let re_ios_mgmt = re_ios.neutral.effective_management();
+        assert_eq!(re_ios_mgmt.aaa.login_lists, ios_mgmt.aaa.login_lists);
         assert_eq!(
-            re_ios.model.aaa_login_lists,
-            lowered_ios.model.aaa_login_lists
-        );
-        assert_eq!(
-            re_ios.model.snmp_communities,
-            lowered_ios.model.snmp_communities
+            re_ios_mgmt.observability.snmp.communities,
+            ios_mgmt.observability.snmp.communities
         );
 
         let junos = "\
@@ -305,15 +311,19 @@ set snmp community corp-rw clients 192.0.2.0/24
 ";
         let junos_tree = Tree::from_str(Platform::JuniperJunos, junos).expect("parse junos");
         let lowered_junos = lower_tree(&junos_tree).expect("lower junos");
-        assert_eq!(lowered_junos.model.aaa_login_lists.len(), 1);
+        let junos_mgmt = lowered_junos.neutral.effective_management();
+        assert_eq!(junos_mgmt.aaa.login_lists.len(), 1);
         assert_eq!(
-            lowered_junos.model.aaa_login_lists[0].methods,
+            junos_mgmt.aaa.login_lists[0].methods,
             vec!["tacplus", "password"]
         );
-        assert_eq!(lowered_junos.model.snmp_communities.len(), 1);
-        assert_eq!(lowered_junos.model.snmp_communities[0].access_mode, "rw");
+        assert_eq!(junos_mgmt.observability.snmp.communities.len(), 1);
         assert_eq!(
-            lowered_junos.model.snmp_communities[0]
+            junos_mgmt.observability.snmp.communities[0].access_mode,
+            "rw"
+        );
+        assert_eq!(
+            junos_mgmt.observability.snmp.communities[0]
                 .client_filter
                 .as_deref(),
             Some("192.0.2.0/24")
@@ -337,9 +347,9 @@ interface GigabitEthernet0/1
 ip route 0.0.0.0 0.0.0.0 10.0.0.254
 ";
         let tree = Tree::from_str(Platform::CiscoIos, ios).expect("parse ios");
-        let full = lower_tree(&tree).expect("full").model;
-        let by_ref = lower_tree_model_only_ref(&tree).expect("ref");
-        let by_owned = lower_tree_model_only(tree).expect("owned");
+        let full = lower_tree(&tree).expect("full").neutral;
+        let by_ref = lower_tree_model_only_ref(&tree).expect("ref").neutral;
+        let by_owned = lower_tree_model_only(tree).expect("owned").neutral;
         assert_eq!(by_ref, full);
         assert_eq!(by_owned, full);
     }
@@ -361,7 +371,8 @@ router bgp 65001
         let tree = Tree::from_str(Platform::CiscoNxos, cfg).expect("parse nxos");
         let lowered = lower_tree(&tree).expect("lower nxos");
         let policy = lowered
-            .model
+            .neutral
+            .policy
             .route_policies
             .get("IBGP_IN")
             .expect("IBGP_IN");
@@ -370,20 +381,29 @@ router bgp 65001
             Some("5.5.5.5".parse().expect("ip"))
         );
         assert_eq!(policy.statements[0].set_local_preference, Some(300));
-        assert!(lowered.model.track_objects.contains_key(&10));
-        assert!(lowered.model.track_objects.contains_key(&20));
-        assert_eq!(lowered.model.static_routes[0].track_id, Some(10));
-        assert!(lowered.model.bgp_processes[0].redistribute_rip);
+        assert!(lowered.neutral.routing.track_objects.contains_key(&10));
+        assert!(lowered.neutral.routing.track_objects.contains_key(&20));
+        assert_eq!(lowered.neutral.routing.static_routes[0].track_id, Some(10));
+        assert!(lowered.neutral.routing.bgp_processes[0].redistribute_rip);
 
         let rendered =
             render_tree(&lowered, Platform::CiscoNxos, RenderMode::Strict).expect("render nxos");
         let re = lower_tree(&rendered.tree).expect("re-lower nxos");
-        assert_eq!(re.model.route_policies, lowered.model.route_policies);
-        assert_eq!(re.model.track_objects, lowered.model.track_objects);
-        assert_eq!(re.model.static_routes, lowered.model.static_routes);
         assert_eq!(
-            re.model.bgp_processes[0].redistribute_rip,
-            lowered.model.bgp_processes[0].redistribute_rip
+            re.neutral.policy.route_policies,
+            lowered.neutral.policy.route_policies
+        );
+        assert_eq!(
+            re.neutral.routing.track_objects,
+            lowered.neutral.routing.track_objects
+        );
+        assert_eq!(
+            re.neutral.routing.static_routes,
+            lowered.neutral.routing.static_routes
+        );
+        assert_eq!(
+            re.neutral.routing.bgp_processes[0].redistribute_rip,
+            lowered.neutral.routing.bgp_processes[0].redistribute_rip
         );
     }
 
@@ -401,7 +421,7 @@ router bgp 2
 ";
         let tree = Tree::from_str(Platform::CiscoIos, cfg).expect("parse ios");
         let lowered = lower_tree(&tree).expect("lower ios");
-        let bgp = &lowered.model.bgp_processes[0];
+        let bgp = &lowered.neutral.routing.bgp_processes[0];
         assert_eq!(bgp.dynamic_peer_ranges.len(), 1);
         assert_eq!(
             bgp.dynamic_peer_ranges[0].listen_range,
@@ -411,14 +431,17 @@ router bgp 2
         assert_eq!(bgp.peer_groups["r3r4group"].remote_as, Some(3));
         assert!(bgp.redistribute_rip);
         assert_eq!(
-            lowered.model.interfaces["FastEthernet0/0"].ipv4_addresses,
+            lowered.neutral.interfaces["FastEthernet0/0"].ipv4_addresses(),
             vec!["2.0.0.1/30".parse().expect("pfx")]
         );
 
         let rendered =
             render_tree(&lowered, Platform::CiscoIos, RenderMode::Strict).expect("render ios");
         let re = lower_tree(&rendered.tree).expect("re-lower ios");
-        assert_eq!(re.model.bgp_processes, lowered.model.bgp_processes);
+        assert_eq!(
+            re.neutral.routing.bgp_processes,
+            lowered.neutral.routing.bgp_processes
+        );
     }
 
     #[test]
@@ -436,13 +459,21 @@ set switch-options vtep-source-interface lo0.0
         let tree = Tree::from_str(Platform::JuniperJunos, cfg).expect("parse junos");
         let lowered = lower_tree(&tree).expect("lower junos");
 
-        let l2 = lowered.model.vxlan_vnis.get(&10100).expect("L2 VNI 10100");
+        let l2 = lowered
+            .neutral
+            .vxlan_vnis()
+            .and_then(|m| m.get(&10100))
+            .expect("L2 VNI 10100");
         assert!(!l2.is_l3);
         assert_eq!(l2.vlan, Some(100));
         assert_eq!(l2.source_interface.as_deref(), Some("lo0.0"));
         assert_eq!(l2.vtep_ip, Some("172.16.0.1".parse().expect("vtep")));
 
-        let l3 = lowered.model.vxlan_vnis.get(&50000).expect("L3 VNI 50000");
+        let l3 = lowered
+            .neutral
+            .vxlan_vnis()
+            .and_then(|m| m.get(&50000))
+            .expect("L3 VNI 50000");
         assert!(l3.is_l3);
         assert_eq!(l3.vrf.as_deref(), Some("TENANT-A"));
         assert_eq!(l3.source_interface.as_deref(), Some("lo0.0"));
@@ -455,7 +486,7 @@ set switch-options vtep-source-interface lo0.0
         let rendered = render_tree(&lowered, Platform::JuniperJunos, RenderMode::Strict)
             .expect("render junos");
         let re = lower_tree(&rendered.tree).expect("re-lower junos");
-        assert_eq!(re.model.vxlan_vnis, lowered.model.vxlan_vnis);
+        assert_eq!(re.neutral.vxlan_vnis(), lowered.neutral.vxlan_vnis());
     }
 
     #[test]
@@ -493,16 +524,17 @@ router bgp 65000
         let r2 = lower_tree(&Tree::from_str(Platform::CiscoNxos, r2_cfg).expect("r2"))
             .expect("lower r2");
 
-        let r1_vrf = &r1.model.vrfs["tenant"];
+        let r1_vrf = &r1.neutral.vrfs["tenant"];
         assert!(r1_vrf.import_route_targets.contains("auto"));
         assert!(r1_vrf.export_route_targets.is_empty());
 
-        let r2_vrf = &r2.model.vrfs["tenant"];
+        let r2_vrf = &r2.neutral.vrfs["tenant"];
         assert!(r2_vrf.import_route_targets.contains("auto"));
         assert!(r2_vrf.export_route_targets.contains("auto"));
 
         let r1_vrf_bgp = r1
-            .model
+            .neutral
+            .routing
             .bgp_processes
             .iter()
             .find(|p| p.vrf == "tenant")
@@ -510,7 +542,8 @@ router bgp 65000
         assert!(!r1_vrf_bgp.redistribute_connected);
 
         let r2_vrf_bgp = r2
-            .model
+            .neutral
+            .routing
             .bgp_processes
             .iter()
             .find(|p| p.vrf == "tenant")
@@ -523,7 +556,10 @@ router bgp 65000
 
         let rendered = render_tree(&r2, Platform::CiscoNxos, RenderMode::Strict).expect("render");
         let re = lower_tree(&rendered.tree).expect("re-lower");
-        assert_eq!(re.model.vrfs, r2.model.vrfs);
-        assert_eq!(re.model.bgp_processes, r2.model.bgp_processes);
+        assert_eq!(re.neutral.vrfs, r2.neutral.vrfs);
+        assert_eq!(
+            re.neutral.routing.bgp_processes,
+            r2.neutral.routing.bgp_processes
+        );
     }
 }

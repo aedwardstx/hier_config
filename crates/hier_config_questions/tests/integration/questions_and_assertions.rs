@@ -100,7 +100,7 @@ fn load_batfish_testrig(name: &str) -> NetworkSnapshot {
         let cleaned = strip_rancid_header(&raw);
         let tree = config_from_text(platform, &cleaned).expect("parse vendor config");
         let neutral = lower_tree(&tree).expect("lower vendor config");
-        let hostname = neutral.model.hostname.clone().unwrap_or_else(|| {
+        let hostname = neutral.neutral.system.hostname.clone().unwrap_or_else(|| {
             path.file_stem()
                 .expect("stem")
                 .to_string_lossy()
@@ -744,7 +744,7 @@ interface GigabitEthernet0/1
         .expect("lower r1");
     let mut r2_dev = lower_tree(&config_from_text(Platform::CiscoIos, r2_cfg).expect("parse r2"))
         .expect("lower r2");
-    r2_dev.model.ipv6_acls.insert(
+    r2_dev.neutral.security_mut().ipv6_acls.insert(
         "V6_IN".to_owned(),
         hier_config_ir::Ipv6AccessList {
             name: "V6_IN".to_owned(),
@@ -771,8 +771,8 @@ interface GigabitEthernet0/1
             }],
         },
     );
-    if let Some(iface) = r2_dev.model.interfaces.get_mut("GigabitEthernet0/0") {
-        iface.ingress_ipv6_acl = Some("V6_IN".to_owned());
+    if let Some(iface) = r2_dev.neutral.interfaces.get_mut("GigabitEthernet0/0") {
+        iface.security_mut().ingress_ipv6_acl = Some("V6_IN".to_owned());
     }
 
     let snap = NetworkSnapshot::new()
@@ -916,24 +916,24 @@ fn edges_layer2_summary_mode_returns_compact_broadcast_domains() {
 
     let mut sw1 = NeutralConfig::new();
     let mut sw1_g1 = NeutralInterface::new("GigabitEthernet0/1");
-    sw1_g1.switchport_mode = Some(SwitchportMode::Trunk);
-    sw1_g1.allowed_vlans = hier_config_ir::VlanSet::from([10, 20]);
+    sw1_g1.l2_mut().mode = Some(SwitchportMode::Trunk);
+    sw1_g1.l2_mut().allowed_vlans = hier_config_ir::VlanSet::from([10, 20]);
     sw1.interfaces.insert(sw1_g1.name.clone(), sw1_g1);
 
     let mut sw1_g2 = NeutralInterface::new("GigabitEthernet0/2");
-    sw1_g2.switchport_mode = Some(SwitchportMode::Access);
-    sw1_g2.access_vlan = Some(10);
+    sw1_g2.l2_mut().mode = Some(SwitchportMode::Access);
+    sw1_g2.l2_mut().access_vlan = Some(10);
     sw1.interfaces.insert(sw1_g2.name.clone(), sw1_g2);
 
     let mut sw2 = NeutralConfig::new();
     let mut sw2_g1 = NeutralInterface::new("GigabitEthernet0/1");
-    sw2_g1.switchport_mode = Some(SwitchportMode::Trunk);
-    sw2_g1.allowed_vlans = hier_config_ir::VlanSet::from([10, 20]);
+    sw2_g1.l2_mut().mode = Some(SwitchportMode::Trunk);
+    sw2_g1.l2_mut().allowed_vlans = hier_config_ir::VlanSet::from([10, 20]);
     sw2.interfaces.insert(sw2_g1.name.clone(), sw2_g1);
 
     let mut sw2_g2 = NeutralInterface::new("GigabitEthernet0/2");
-    sw2_g2.switchport_mode = Some(SwitchportMode::Access);
-    sw2_g2.access_vlan = Some(20);
+    sw2_g2.l2_mut().mode = Some(SwitchportMode::Access);
+    sw2_g2.l2_mut().access_vlan = Some(20);
     sw2.interfaces.insert(sw2_g2.name.clone(), sw2_g2);
 
     let mut l1 = Layer1Topology::new();

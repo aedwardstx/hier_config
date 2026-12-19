@@ -153,49 +153,67 @@ fn openconfig_system_interfaces_vlans_and_switchport() {
     }"#;
 
     let model = parse_openconfig_json("fallback-host", payload).expect("parse openconfig");
-    assert_eq!(model.hostname.as_deref(), Some("edge-oc-1"));
-    assert_eq!(model.dns_servers, vec!["1.1.1.1", "8.8.8.8"]);
-    assert_eq!(model.ntp_servers, vec!["192.0.2.123"]);
+    assert_eq!(model.system.hostname.as_deref(), Some("edge-oc-1"));
+    let dns: Vec<&str> = model.management.as_deref().map_or_else(Vec::new, |m| {
+        m.time_and_naming
+            .dns_servers
+            .iter()
+            .map(|s| s.address.as_str())
+            .collect()
+    });
+    let ntp: Vec<&str> = model.management.as_deref().map_or_else(Vec::new, |m| {
+        m.time_and_naming
+            .ntp_servers
+            .iter()
+            .map(|s| s.address.as_str())
+            .collect()
+    });
+    assert_eq!(dns, vec!["1.1.1.1", "8.8.8.8"]);
+    assert_eq!(ntp, vec!["192.0.2.123"]);
 
-    assert_eq!(model.vlans.len(), 3);
-    assert_eq!(model.vlans[&10].name.as_deref(), Some("USERS"));
-    assert!(model.vlans[&10].active);
-    assert!(!model.vlans[&99].active);
+    assert_eq!(model.vlans().map_or(0, BTreeMap::len), 3);
+    assert_eq!(model.vlans().unwrap()[&10].name.as_deref(), Some("USERS"));
+    assert!(model.vlans().unwrap()[&10].active);
+    assert!(!model.vlans().unwrap()[&99].active);
 
     let eth1 = &model.interfaces["Ethernet1"];
     assert_eq!(eth1.description.as_deref(), Some("Uplink to spine"));
     assert_eq!(eth1.mtu, Some(9216));
     assert!(eth1.enabled);
     assert_eq!(
-        eth1.ipv4_addresses,
+        eth1.ipv4_addresses(),
         vec!["10.0.0.1/30".parse::<Ipv4Prefix>().expect("v4")]
     );
     assert_eq!(
-        eth1.ipv6_addresses,
+        eth1.ipv6_addresses(),
         vec!["2001:db8:1::1/64".parse::<Ipv6Prefix>().expect("v6")]
     );
 
     let eth1_100 = &model.interfaces["Ethernet1.100"];
     assert_eq!(eth1_100.description.as_deref(), Some("Tenant-A subif"));
-    assert_eq!(eth1_100.access_vlan, Some(100));
+    assert_eq!(eth1_100.access_vlan(), Some(100));
     assert_eq!(
-        eth1_100.ipv4_addresses,
+        eth1_100.ipv4_addresses(),
         vec!["10.100.0.1/24".parse::<Ipv4Prefix>().expect("v4")]
     );
 
     let eth2 = &model.interfaces["Ethernet2"];
-    assert_eq!(eth2.bundle_id.as_deref(), Some("Port-Channel1"));
-    assert_eq!(eth2.switchport_mode, Some(SwitchportMode::Access));
-    assert_eq!(eth2.access_vlan, Some(10));
+    assert_eq!(eth2.bundle_id(), Some("Port-Channel1"));
+    assert_eq!(eth2.switchport_mode(), Some(SwitchportMode::Access));
+    assert_eq!(eth2.access_vlan(), Some(10));
 
     let po1 = &model.interfaces["Port-Channel1"];
-    assert_eq!(po1.switchport_mode, Some(SwitchportMode::Trunk));
-    assert_eq!(po1.native_vlan, Some(10));
-    assert_eq!(po1.allowed_vlans, BTreeSet::from([10, 20, 21, 22]));
+    assert_eq!(po1.switchport_mode(), Some(SwitchportMode::Trunk));
+    assert_eq!(po1.native_vlan(), Some(10));
+    assert_eq!(
+        po1.allowed_vlans()
+            .map(|v| v.iter().collect::<BTreeSet<_>>()),
+        Some(BTreeSet::from([10, 20, 21, 22]))
+    );
 
     let svi = &model.interfaces["Vlan10"];
     assert_eq!(
-        svi.ipv4_addresses,
+        svi.ipv4_addresses(),
         vec!["10.10.0.1/24".parse::<Ipv4Prefix>().expect("svi")]
     );
 
@@ -401,36 +419,36 @@ fn openconfig_network_instances_static_bgp_ospf_and_vrf() {
     }"#;
 
     let model = parse_openconfig_json("r1", payload).expect("parse network-instances");
-    assert_eq!(model.hostname.as_deref(), Some("r1"));
+    assert_eq!(model.system.hostname.as_deref(), Some("r1"));
 
     // VRF + interface binding
     let vrf = &model.vrfs["TENANT_A"];
     assert_eq!(vrf.description.as_deref(), Some("Tenant A routing table"));
     assert_eq!(vrf.route_distinguisher.as_deref(), Some("65001:100"));
     assert!(vrf.import_route_targets.contains("65001:100"));
-    assert_eq!(
-        model.interfaces["Ethernet1.100"].vrf.as_deref(),
-        Some("TENANT_A")
-    );
+    assert_eq!(model.interfaces["Ethernet1.100"].vrf(), Some("TENANT_A"));
 
     // Static routes
-    assert_eq!(model.static_routes.len(), 4);
-    assert_eq!(model.static_routes[0].vrf, DEFAULT_VRF);
-    assert_eq!(model.static_routes[0].admin_distance, Some(10));
-    assert_eq!(model.static_routes[0].tag, Some(42));
-    assert_eq!(model.static_routes[1].next_hop, StaticRouteNextHop::Discard);
+    assert_eq!(model.routing.static_routes.len(), 4);
+    assert_eq!(model.routing.static_routes[0].vrf, DEFAULT_VRF);
+    assert_eq!(model.routing.static_routes[0].admin_distance, Some(10));
+    assert_eq!(model.routing.static_routes[0].tag, Some(42));
     assert_eq!(
-        model.static_routes[2].next_hop,
+        model.routing.static_routes[1].next_hop,
+        StaticRouteNextHop::Discard
+    );
+    assert_eq!(
+        model.routing.static_routes[2].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "Ethernet1".to_string(),
             address: IpAddr::V6("2001:db8:1::2".parse::<Ipv6Addr>().expect("v6")),
         }
     );
-    assert_eq!(model.static_routes[3].vrf, "TENANT_A");
+    assert_eq!(model.routing.static_routes[3].vrf, "TENANT_A");
 
     // BGP global, peer-group inheritance, IPv4 & IPv6 AFIs
-    assert_eq!(model.bgp_processes.len(), 1);
-    let bgp = &model.bgp_processes[0];
+    assert_eq!(model.routing.bgp_processes.len(), 1);
+    let bgp = &model.routing.bgp_processes[0];
     assert_eq!(bgp.local_as, 65001);
     assert_eq!(bgp.router_id, Some(Ipv4Addr::new(10, 255, 0, 1)));
     assert_eq!(bgp.maximum_paths_ebgp, Some(4));
@@ -456,8 +474,8 @@ fn openconfig_network_instances_static_bgp_ospf_and_vrf() {
     assert_eq!(v6_nbr.route_policy_in.as_deref(), Some("V6_IN"));
 
     // OSPF
-    assert_eq!(model.ospf_processes.len(), 1);
-    let ospf = &model.ospf_processes[0];
+    assert_eq!(model.routing.ospf_processes.len(), 1);
+    let ospf = &model.routing.ospf_processes[0];
     assert_eq!(ospf.router_id, Some(Ipv4Addr::new(10, 255, 0, 1)));
     assert_eq!(ospf.interface_areas.get("Ethernet1"), Some(&0));
     assert_eq!(ospf.interface_costs.get("Ethernet1"), Some(&100));
@@ -613,7 +631,7 @@ fn openconfig_acl_and_routing_policy_evaluation() {
 
     let model = parse_openconfig_json("r-acl", payload).expect("parse acl + routing-policy");
 
-    let acl4 = &model.ipv4_acls["EDGE_IN_V4"];
+    let acl4 = &model.ipv4_acls().unwrap()["EDGE_IN_V4"];
     assert_eq!(acl4.lines.len(), 2);
     assert_eq!(acl4.lines[0].protocol, IpProtocol::Tcp);
     assert_eq!(
@@ -627,17 +645,17 @@ fn openconfig_acl_and_routing_policy_evaluation() {
     );
     assert!(acl4.lines[0].log);
 
-    let acl6 = &model.ipv6_acls["EDGE_IN_V6"];
+    let acl6 = &model.ipv6_acls().unwrap()["EDGE_IN_V6"];
     assert_eq!(acl6.lines.len(), 1);
     assert_eq!(acl6.lines[0].protocol, IpProtocol::Icmpv6);
 
     let eth1 = &model.interfaces["Ethernet1"];
-    assert_eq!(eth1.ingress_ipv4_acl.as_deref(), Some("EDGE_IN_V4"));
-    assert_eq!(eth1.ingress_ipv6_acl.as_deref(), Some("EDGE_IN_V6"));
-    assert_eq!(eth1.egress_ipv4_acl.as_deref(), Some("EDGE_IN_V4"));
+    assert_eq!(eth1.ingress_ipv4_acl(), Some("EDGE_IN_V4"));
+    assert_eq!(eth1.ingress_ipv6_acl(), Some("EDGE_IN_V6"));
+    assert_eq!(eth1.egress_ipv4_acl(), Some("EDGE_IN_V4"));
 
     // Evaluate parsed route policy against matching and non-matching routes.
-    let policy = &model.route_policies["SPINE_IN"];
+    let policy = &model.policy.route_policies["SPINE_IN"];
     assert_eq!(policy.statements.len(), 2);
     assert_eq!(policy.statements[0].action, RoutePolicyAction::Permit);
     assert_eq!(policy.statements[1].action, RoutePolicyAction::Deny);
@@ -664,11 +682,11 @@ fn openconfig_acl_and_routing_policy_evaluation() {
     assert!(evaluate_route_policy_full(
         policy,
         &mut ctx_ok,
-        &model.prefix_lists,
-        &model.community_lists,
-        &model.as_path_lists,
-        &model.ipv4_acls,
-        &model.route_policies,
+        &model.policy.prefix_lists,
+        &model.policy.community_lists,
+        &model.policy.as_path_lists,
+        model.ipv4_acls_or_empty(),
+        &model.policy.route_policies,
     ));
     assert_eq!(ctx_ok.local_preference, 250);
     assert_eq!(ctx_ok.metric, 50);
@@ -698,11 +716,11 @@ fn openconfig_acl_and_routing_policy_evaluation() {
     assert!(!evaluate_route_policy_full(
         policy,
         &mut ctx_deny,
-        &model.prefix_lists,
-        &model.community_lists,
-        &model.as_path_lists,
-        &model.ipv4_acls,
-        &model.route_policies,
+        &model.policy.prefix_lists,
+        &model.policy.community_lists,
+        &model.policy.as_path_lists,
+        model.ipv4_acls_or_empty(),
+        &model.policy.route_policies,
     ));
 }
 
@@ -831,15 +849,33 @@ fn openconfig_prefixed_and_unprefixed_keys_equivalent_and_roundtrip() {
     assert!(emitted.contains("\"openconfig-routing-policy:routing-policy\""));
 
     let reparsed = parse_openconfig_json("ignored", &emitted).expect("reparse emitted");
-    assert_eq!(reparsed.hostname, parsed.hostname);
-    assert_eq!(reparsed.dns_servers, parsed.dns_servers);
-    assert_eq!(reparsed.ntp_servers, parsed.ntp_servers);
-    assert_eq!(reparsed.vlans, parsed.vlans);
+    assert_eq!(reparsed.system.hostname, parsed.system.hostname);
+    assert_eq!(
+        reparsed
+            .management
+            .as_deref()
+            .map(|m| &m.time_and_naming.dns_servers),
+        parsed
+            .management
+            .as_deref()
+            .map(|m| &m.time_and_naming.dns_servers)
+    );
+    assert_eq!(
+        reparsed
+            .management
+            .as_deref()
+            .map(|m| &m.time_and_naming.ntp_servers),
+        parsed
+            .management
+            .as_deref()
+            .map(|m| &m.time_and_naming.ntp_servers)
+    );
+    assert_eq!(reparsed.vlans(), parsed.vlans());
     assert_eq!(reparsed.interfaces, parsed.interfaces);
-    assert_eq!(reparsed.static_routes, parsed.static_routes);
-    assert_eq!(reparsed.ipv4_acls, parsed.ipv4_acls);
-    assert_eq!(reparsed.prefix_lists, parsed.prefix_lists);
-    assert_eq!(reparsed.route_policies, parsed.route_policies);
+    assert_eq!(reparsed.routing.static_routes, parsed.routing.static_routes);
+    assert_eq!(reparsed.ipv4_acls(), parsed.ipv4_acls());
+    assert_eq!(reparsed.policy.prefix_lists, parsed.policy.prefix_lists);
+    assert_eq!(reparsed.policy.route_policies, parsed.policy.route_policies);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -870,7 +906,7 @@ fn simulate_ipv4_traceroute(
             if !iface.enabled {
                 continue;
             }
-            if iface.ipv4_addresses.iter().any(|p| p.contains(dst_ip)) {
+            if iface.ipv4_addresses().iter().any(|p| p.contains(dst_ip)) {
                 return (
                     path,
                     TraceOutcome::Delivered {
@@ -883,6 +919,7 @@ fn simulate_ipv4_traceroute(
 
         // Longest-prefix match over static routes in default VRF.
         let best = cfg
+            .routing
             .static_routes
             .iter()
             .filter(|r| r.vrf == DEFAULT_VRF)
@@ -911,7 +948,7 @@ fn simulate_ipv4_traceroute(
         let peer = devices.iter().find_map(|(name, dev)| {
             dev.interfaces.values().find_map(|iface| {
                 let owns =
-                    iface.enabled && iface.ipv4_addresses.iter().any(|p| p.addr() == next_ip);
+                    iface.enabled && iface.ipv4_addresses().iter().any(|p| p.addr() == next_ip);
                 owns.then(|| (name.clone(), iface))
             })
         });
@@ -920,8 +957,10 @@ fn simulate_ipv4_traceroute(
             return (path, TraceOutcome::NoRoute { node: current });
         };
 
-        if let Some(acl_name) = &ingress_iface.ingress_ipv4_acl
-            && let Some(acl) = devices[&next_node].ipv4_acls.get(acl_name)
+        if let Some(acl_name) = ingress_iface.ingress_ipv4_acl()
+            && let Some(acl) = devices[&next_node]
+                .ipv4_acls()
+                .and_then(|m| m.get(acl_name))
         {
             let matcher = SoaIpv4AclMatcher::from_ip_access_list(acl);
             let decision = matcher
@@ -939,7 +978,7 @@ fn simulate_ipv4_traceroute(
                     path,
                     TraceOutcome::DeniedByAcl {
                         node: next_node,
-                        acl: acl_name.clone(),
+                        acl: acl_name.to_string(),
                     },
                 );
             }
@@ -1171,29 +1210,34 @@ fn openconfig_multi_device_topology_convergence_traceroute_and_cross_vendor_rend
         // Verify every device round-trips losslessly through OpenConfig JSON.
         let emitted = emit_openconfig_json(&parsed).expect("emit device");
         let reparsed = parse_openconfig_json(name, &emitted).expect("reparse device");
-        assert_eq!(reparsed.hostname, parsed.hostname);
+        assert_eq!(reparsed.system.hostname, parsed.system.hostname);
         assert_eq!(reparsed.interfaces, parsed.interfaces);
-        assert_eq!(reparsed.static_routes, parsed.static_routes);
-        assert_eq!(reparsed.bgp_processes, parsed.bgp_processes);
-        assert_eq!(reparsed.ospf_processes, parsed.ospf_processes);
-        assert_eq!(reparsed.ipv4_acls, parsed.ipv4_acls);
+        assert_eq!(reparsed.routing.static_routes, parsed.routing.static_routes);
+        assert_eq!(reparsed.routing.bgp_processes, parsed.routing.bgp_processes);
+        assert_eq!(
+            reparsed.routing.ospf_processes,
+            parsed.routing.ospf_processes
+        );
+        assert_eq!(reparsed.ipv4_acls(), parsed.ipv4_acls());
         devices.insert(name.to_string(), parsed);
     }
 
     // Verify OSPF area 0 adjacency consistency and BGP peer reciprocity.
     assert_eq!(
-        devices["leaf-1"].ospf_processes[0].area_for_interface("Ethernet1", &[]),
-        devices["spine-1"].ospf_processes[0].area_for_interface("Ethernet1", &[])
+        devices["leaf-1"].routing.ospf_processes[0].area_for_interface("Ethernet1", &[]),
+        devices["spine-1"].routing.ospf_processes[0].area_for_interface("Ethernet1", &[])
     );
     assert_eq!(
-        devices["spine-1"].bgp_processes[0].neighbors[&IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1))]
+        devices["spine-1"].routing.bgp_processes[0].neighbors
+            [&IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1))]
             .remote_as,
-        Some(devices["leaf-1"].bgp_processes[0].local_as)
+        Some(devices["leaf-1"].routing.bgp_processes[0].local_as)
     );
     assert_eq!(
-        devices["spine-1"].bgp_processes[0].neighbors[&IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2))]
+        devices["spine-1"].routing.bgp_processes[0].neighbors
+            [&IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2))]
             .remote_as,
-        Some(devices["leaf-2"].bgp_processes[0].local_as)
+        Some(devices["leaf-2"].routing.bgp_processes[0].local_as)
     );
 
     // Traceroute 1: HTTPS (TCP/443) from leaf-1 (10.10.1.10) to leaf-2 (10.10.2.20) succeeds.
@@ -1236,8 +1280,10 @@ fn openconfig_multi_device_topology_convergence_traceroute_and_cross_vendor_rend
 
     // Cross-vendor rendering: OpenConfig -> NeutralDeviceConfig -> Cisco IOS text.
     let device_cfg = NeutralDeviceConfig {
-        model: devices["leaf-1"].clone(),
+        neutral: devices["leaf-1"].clone(),
+        vendor_ext: None,
         residual: ResidualConfig::empty(),
+        provenance: None,
     };
     let rendered =
         render_tree(&device_cfg, Platform::CiscoIos, RenderMode::Strict).expect("render ios");

@@ -1,54 +1,58 @@
 {
-  "hostname": "fw1",
+  "system": {"hostname": "fw1"},
   "interfaces": {
     "port1": {
       "name": "port1",
       "enabled": true,
-      "ipv4_addresses": ["192.0.2.130/30"]
+      "l3": {"ipv4_addresses": ["192.0.2.130/30"]}
     },
     "port2": {
       "name": "port2",
       "enabled": true,
-      "ipv4_addresses": ["198.51.100.1/24"]
+      "l3": {"ipv4_addresses": ["198.51.100.1/24"]}
     }
   },
-  "static_routes": [
-    {
-      "vrf": "default",
-      "prefix": "192.0.2.0/25",
-      "next_hop": {"type": "ip", "address": "192.0.2.129"}
-    },
-    {
-      "vrf": "default",
-      "prefix": "198.51.100.100/32",
-      "next_hop": {"type": "ip", "address": "198.51.100.2"}
-    }
-  ],
-  "security_zones": {
-    "TRUST": {"name": "TRUST", "interfaces": ["port1"]},
-    "DMZ": {"name": "DMZ", "interfaces": ["port2"]}
+  "routing": {
+    "static_routes": [
+      {
+        "vrf": "default",
+        "prefix": "192.0.2.0/25",
+        "next_hop": {"type": "ip", "address": "192.0.2.129"}
+      },
+      {
+        "vrf": "default",
+        "prefix": "198.51.100.100/32",
+        "next_hop": {"type": "ip", "address": "198.51.100.2"}
+      }
+    ]
   },
-  "zone_policies": [
-    {
-      "name": "trust-to-dmz-https",
-      "src_zones": ["TRUST"],
-      "dst_zones": ["DMZ"],
-      "src_prefixes": ["192.0.2.0/25"],
-      "dst_prefixes": ["198.51.100.0/24"],
-      "protocols": ["tcp"],
-      "dst_ports": [{"start": 443, "end": 443}],
-      "applications": ["HTTPS"],
-      "action": "permit",
-      "stateful": true,
-      "log": true
+  "security": {
+    "security_zones": {
+      "TRUST": {"name": "TRUST", "interfaces": ["port1"]},
+      "DMZ": {"name": "DMZ", "interfaces": ["port2"]}
     },
-    {
-      "name": "dmz-to-trust-deny",
-      "src_zones": ["DMZ"],
-      "dst_zones": ["TRUST"],
-      "action": "deny",
-      "stateful": true,
-      "log": true
-    }
-  ]
+    "zone_policies": [
+      {
+        "name": "trust-to-dmz-https",
+        "src_zones": ["TRUST"],
+        "dst_zones": ["DMZ"],
+        "src_prefixes": ["192.0.2.0/25"],
+        "dst_prefixes": ["198.51.100.0/24"],
+        "protocols": ["tcp"],
+        "dst_ports": [{"start": 443, "end": 443}],
+        "applications": ["HTTPS"],
+        "action": "permit",
+        "stateful": true,
+        "log": true
+      },
+      {
+        "name": "dmz-to-trust-deny",
+        "src_zones": ["DMZ"],
+        "dst_zones": ["TRUST"],
+        "action": "deny",
+        "stateful": true,
+        "log": true
+      }
+    ]
+  }
 }

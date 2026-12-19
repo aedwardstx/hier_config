@@ -237,12 +237,7 @@ pub fn compute_bier_dataplane(
     // Collect all BIER routers per sub-domain: sd -> Vec<(node, bfr_id, bsl, base_label)>
     let mut sd_routers: BTreeMap<u8, Vec<(String, u16, BitStringLength, u32)>> = BTreeMap::new();
     for (dev_name, dev_cfg) in snapshot.devices() {
-        let Some(mpls_mcast) = dev_cfg
-            .model
-            .multicast
-            .as_deref()
-            .and_then(|m| m.mpls.as_ref())
-        else {
+        let Some(mpls_mcast) = dev_cfg.neutral.multicast().and_then(|m| m.mpls.as_ref()) else {
             continue;
         };
         for (&sd_id, sd) in &mpls_mcast.bier_domains {

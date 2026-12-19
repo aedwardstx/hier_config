@@ -551,7 +551,7 @@ fn test_dataplane_rig_11_track() {
     // NX-OS codec lowers tracks 20, 30, 50, 60 (route reachability & interface line-protocol).
     for id in [20_u32, 30, 50, 60] {
         assert!(
-            r1.model.track_objects.contains_key(&id),
+            r1.neutral.routing.track_objects.contains_key(&id),
             "r1 must parse NX-OS track {id}"
         );
     }
@@ -562,17 +562,25 @@ fn test_dataplane_rig_11_track() {
     // - track 50: ip route 10.3.0.0/24 reachability -> DOWN (Ethernet1/3 is shutdown)
     // - track 60: interface Ethernet1/3 line-protocol -> DOWN
     let eval = TrackEvaluator::new();
-    assert!(eval.evaluate_object(&r1.model.track_objects[&20], &r1.model, r1_ribs));
-    assert!(eval.evaluate_object(&r1.model.track_objects[&30], &r1.model, r1_ribs));
-    assert!(!eval.evaluate_object(&r1.model.track_objects[&50], &r1.model, r1_ribs));
-    assert!(!eval.evaluate_object(&r1.model.track_objects[&60], &r1.model, r1_ribs));
+    assert!(eval.evaluate_object(&r1.neutral.routing.track_objects[&20], &r1.neutral, r1_ribs));
+    assert!(eval.evaluate_object(&r1.neutral.routing.track_objects[&30], &r1.neutral, r1_ribs));
+    assert!(!eval.evaluate_object(&r1.neutral.routing.track_objects[&50], &r1.neutral, r1_ribs));
+    assert!(!eval.evaluate_object(&r1.neutral.routing.track_objects[&60], &r1.neutral, r1_ribs));
 
     // Verify TrackEvaluator override flips state cleanly.
     let override_eval = TrackEvaluator::new()
         .with_override(20, false)
         .with_override(50, true);
-    assert!(!override_eval.evaluate_object(&r1.model.track_objects[&20], &r1.model, r1_ribs));
-    assert!(override_eval.evaluate_object(&r1.model.track_objects[&50], &r1.model, r1_ribs));
+    assert!(!override_eval.evaluate_object(
+        &r1.neutral.routing.track_objects[&20],
+        &r1.neutral,
+        r1_ribs
+    ));
+    assert!(override_eval.evaluate_object(
+        &r1.neutral.routing.track_objects[&50],
+        &r1.neutral,
+        r1_ribs
+    ));
 }
 
 #[test]

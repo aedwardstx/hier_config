@@ -69,6 +69,7 @@ fn lower_interface_eigrp_metrics(
                 && kbps > 0
             {
                 iface
+                    .protocols_mut()
                     .eigrp
                     .get_or_insert_with(EigrpInterfaceConfig::default)
                     .bandwidth_kbps = Some(kbps);
@@ -77,6 +78,7 @@ fn lower_interface_eigrp_metrics(
         } else if let Some(rest) = text.strip_prefix("delay ") {
             if let Ok(delay) = rest.trim().parse::<u32>() {
                 iface
+                    .protocols_mut()
                     .eigrp
                     .get_or_insert_with(EigrpInterfaceConfig::default)
                     .delay_tens_usec = Some(delay);
@@ -85,6 +87,7 @@ fn lower_interface_eigrp_metrics(
         } else if let Some(rest) = text.strip_prefix("ip router eigrp ") {
             if let Ok(asn) = rest.trim().parse::<u32>() {
                 iface
+                    .protocols_mut()
                     .eigrp
                     .get_or_insert_with(EigrpInterfaceConfig::default)
                     .asn = Some(asn);
@@ -94,6 +97,7 @@ fn lower_interface_eigrp_metrics(
             && let Ok(asn) = rest.trim().parse::<u32>()
         {
             let cfg = iface
+                .protocols_mut()
                 .eigrp
                 .get_or_insert_with(EigrpInterfaceConfig::default);
             cfg.asn = Some(asn);
@@ -169,11 +173,11 @@ fn lower_eigrp_process<F>(
         }
     }
 
-    model.structure_references.extend(policy_refs);
+    model.structure_references_mut().extend(policy_refs);
     if has_base_children || vrf_procs.is_empty() {
-        model.eigrp_processes.push(base_proc);
+        model.routing.eigrp_processes.push(base_proc);
     }
-    model.eigrp_processes.extend(vrf_procs);
+    model.routing.eigrp_processes.extend(vrf_procs);
 }
 
 fn lower_named_eigrp_process<F>(
@@ -250,8 +254,8 @@ fn lower_named_eigrp_process<F>(
 
     if any_af {
         consumed.mark(top_id);
-        model.structure_references.extend(policy_refs);
-        model.eigrp_processes.extend(procs);
+        model.structure_references_mut().extend(policy_refs);
+        model.routing.eigrp_processes.extend(procs);
     }
 }
 
@@ -426,7 +430,7 @@ fn lower_rip_process<F>(
         }
     }
 
-    model.rip_processes.push(proc);
+    model.routing.rip_processes.push(proc);
 }
 
 fn lower_rip_child<F>(line: &str, proc: &mut RipProcess, canonicalize_iface: &F) -> bool
@@ -507,7 +511,7 @@ pub fn emit_interface_eigrp_metrics(
     iface: &NeutralInterface,
     check_dup: bool,
 ) -> Result<(), RenderError> {
-    let Some(eigrp) = &iface.eigrp else {
+    let Some(eigrp) = iface.eigrp() else {
         return Ok(());
     };
     if let Some(bw) = eigrp.bandwidth_kbps {
@@ -546,7 +550,7 @@ pub fn emit_eigrp_and_rip_processes(
     model: &NeutralConfig,
     check_dup: bool,
 ) -> Result<(), RenderError> {
-    for proc in &model.eigrp_processes {
+    for proc in &model.routing.eigrp_processes {
         if proc.wide_metrics {
             let header = format!("router eigrp WIDE_{}", proc.asn);
             let router_id = tree.add_child(tree.root, &header, check_dup, check_dup)?;
@@ -585,7 +589,7 @@ fn emit_rip_processes(
     model: &NeutralConfig,
     check_dup: bool,
 ) -> Result<(), RenderError> {
-    for proc in &model.rip_processes {
+    for proc in &model.routing.rip_processes {
         let header = if proc.vrf == DEFAULT_VRF {
             "router rip".to_string()
         } else {
@@ -758,10 +762,11 @@ fn emit_eigrp_redistribute_children(
     }
     if proc.redistribute_bgp {
         let bgp_asn = model
+            .routing
             .bgp_processes
             .iter()
             .find(|b| b.vrf == proc.vrf)
-            .or_else(|| model.bgp_processes.first())
+            .or_else(|| model.routing.bgp_processes.first())
             .map_or(proc.asn, |b| b.local_as);
         let line = match &proc.redistribute_bgp_policy {
             Some(rm) => format!("redistribute bgp {bgp_asn} route-map {rm}"),
@@ -771,10 +776,11 @@ fn emit_eigrp_redistribute_children(
     }
     if proc.redistribute_ospf {
         let ospf_pid = model
+            .routing
             .ospf_processes
             .iter()
             .find(|o| o.vrf == proc.vrf)
-            .or_else(|| model.ospf_processes.first())
+            .or_else(|| model.routing.ospf_processes.first())
             .map_or("1", |o| o.process_id.as_str());
         let line = match &proc.redistribute_ospf_policy {
             Some(rm) => format!("redistribute ospf {ospf_pid} route-map {rm}"),

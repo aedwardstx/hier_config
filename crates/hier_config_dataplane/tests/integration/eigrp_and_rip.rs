@@ -26,12 +26,13 @@ fn routed_iface(
     delay_tens_usec: Option<u32>,
 ) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.switchport_mode = Some(SwitchportMode::Routed);
+    iface.l2_mut().mode = Some(SwitchportMode::Routed);
     iface
+        .l3_mut()
         .ipv4_addresses
         .push(cidr.parse::<Ipv4Prefix>().expect("valid ipv4 prefix"));
     if bw_kbps.is_some() || delay_tens_usec.is_some() {
-        iface.eigrp = Some(EigrpInterfaceConfig {
+        iface.protocols_mut().eigrp = Some(EigrpInterfaceConfig {
             asn: None,
             passive: false,
             bandwidth_kbps: bw_kbps,
@@ -42,7 +43,7 @@ fn routed_iface(
 }
 
 fn device_config(hostname: &str, mut model: NeutralConfig) -> NeutralDeviceConfig {
-    model.hostname = Some(hostname.to_string());
+    model.system.hostname = Some(hostname.to_string());
     NeutralDeviceConfig::from_model(model)
 }
 
@@ -75,7 +76,7 @@ fn eigrp_adjacency_mismatch_as_kvalues_and_passive() {
     let mut e1 = EigrpProcess::new(100);
     e1.networks
         .push(EigrpNetwork::new("192.0.2.0/24".parse().expect("prefix")));
-    r1.eigrp_processes.push(e1);
+    r1.routing.eigrp_processes.push(e1);
 
     // r2: mismatched AS 200
     let mut r2 = NeutralConfig::new();
@@ -86,7 +87,7 @@ fn eigrp_adjacency_mismatch_as_kvalues_and_passive() {
     let mut e2 = EigrpProcess::new(200);
     e2.networks
         .push(EigrpNetwork::new("192.0.2.0/24".parse().expect("prefix")));
-    r2.eigrp_processes.push(e2);
+    r2.routing.eigrp_processes.push(e2);
 
     // r3: mismatched K-values
     let mut r3 = NeutralConfig::new();
@@ -98,7 +99,7 @@ fn eigrp_adjacency_mismatch_as_kvalues_and_passive() {
     e3.k_values = EigrpKValues::new(1, 0, 2, 0, 0);
     e3.networks
         .push(EigrpNetwork::new("192.0.2.0/24".parse().expect("prefix")));
-    r3.eigrp_processes.push(e3);
+    r3.routing.eigrp_processes.push(e3);
 
     // r4: passive interface
     let mut r4 = NeutralConfig::new();
@@ -110,7 +111,7 @@ fn eigrp_adjacency_mismatch_as_kvalues_and_passive() {
     e4.networks
         .push(EigrpNetwork::new("192.0.2.0/24".parse().expect("prefix")));
     e4.passive_interfaces.insert("GigabitEthernet0/1".into());
-    r4.eigrp_processes.push(e4);
+    r4.routing.eigrp_processes.push(e4);
 
     // r5: matching neighbor + passive loopback advertised into EIGRP
     let mut r5 = NeutralConfig::new();
@@ -128,7 +129,7 @@ fn eigrp_adjacency_mismatch_as_kvalues_and_passive() {
     e5.networks
         .push(EigrpNetwork::new("203.0.113.5/32".parse().expect("prefix")));
     e5.passive_interfaces.insert("Loopback0".into());
-    r5.eigrp_processes.push(e5);
+    r5.routing.eigrp_processes.push(e5);
 
     let mut l1 = Layer1Topology::new();
     l1.add_edge(link("r1", "GigabitEthernet0/1", "r2", "GigabitEthernet0/1"));
@@ -184,7 +185,7 @@ fn eigrp_router(
             .networks
             .push(EigrpNetwork::new(net.parse().expect("prefix")));
     }
-    cfg.eigrp_processes.push(eigrp);
+    cfg.routing.eigrp_processes.push(eigrp);
     device_config(name, cfg)
 }
 
@@ -287,7 +288,7 @@ fn eigrp_internal_vs_external_admin_distance() {
     let mut e1 = EigrpProcess::new(100);
     e1.networks
         .push(EigrpNetwork::new("192.0.2.0/24".parse().expect("prefix")));
-    r1.eigrp_processes.push(e1);
+    r1.routing.eigrp_processes.push(e1);
 
     let mut r2 = NeutralConfig::new();
     r2.interfaces.insert(
@@ -295,7 +296,7 @@ fn eigrp_internal_vs_external_admin_distance() {
         routed_iface("GigabitEthernet0/1", "192.0.2.2/30", None, None),
     );
     for pfx in ["198.51.100.0/24", "203.0.113.0/24"] {
-        r2.static_routes.push(StaticRoute {
+        r2.routing.static_routes.push(StaticRoute {
             vrf: DEFAULT_VRF.into(),
             prefix: pfx.parse().expect("prefix"),
             next_hop: StaticRouteNextHop::Discard,
@@ -312,7 +313,7 @@ fn eigrp_internal_vs_external_admin_distance() {
     e2.networks
         .push(EigrpNetwork::new("192.0.2.0/24".parse().expect("prefix")));
     e2.redistribute_static = true;
-    r2.eigrp_processes.push(e2);
+    r2.routing.eigrp_processes.push(e2);
 
     let mut r3 = NeutralConfig::new();
     r3.interfaces.insert(
@@ -328,7 +329,7 @@ fn eigrp_internal_vs_external_admin_distance() {
         .push(EigrpNetwork::new("192.0.2.0/24".parse().expect("prefix")));
     e3.networks
         .push(EigrpNetwork::new("203.0.113.0/24".parse().expect("prefix")));
-    r3.eigrp_processes.push(e3);
+    r3.routing.eigrp_processes.push(e3);
 
     let mut l1 = Layer1Topology::new();
     l1.add_edge(link("r1", "GigabitEthernet0/1", "r2", "GigabitEthernet0/1"));
@@ -366,7 +367,7 @@ fn rip_node_config(name: &str, ifaces: &[(&str, &str)]) -> NeutralDeviceConfig {
     rip.networks.push("192.0.2.0/24".parse().expect("rip net"));
     rip.networks
         .push("203.0.113.0/24".parse().expect("rip net"));
-    cfg.rip_processes.push(rip);
+    cfg.routing.rip_processes.push(rip);
     device_config(name, cfg)
 }
 
@@ -470,7 +471,7 @@ fn rip_16_hop_infinity_limit() {
         rip.networks.push("192.0.2.0/24".parse().expect("rip net"));
         rip.networks
             .push("203.0.113.0/24".parse().expect("rip net"));
-        cfg.rip_processes.push(rip);
+        cfg.routing.rip_processes.push(rip);
         chain = chain.with_device(name.clone(), device_config(&name, cfg));
     }
     let chain_dp = Dataplane::from_snapshot(&chain.with_layer1(chain_l1));
@@ -505,7 +506,7 @@ fn add_multi_protocol_processes(
             "203.0.113.99/32".parse().expect("prefix"),
         ));
     }
-    cfg.eigrp_processes.push(eigrp);
+    cfg.routing.eigrp_processes.push(eigrp);
 
     let mut ospf = OspfProcess::new("1");
     ospf.networks.push(OspfNetwork {
@@ -518,12 +519,12 @@ fn add_multi_protocol_processes(
             area: 0,
         });
     }
-    cfg.ospf_processes.push(ospf);
+    cfg.routing.ospf_processes.push(ospf);
 
     let mut isis = IsisProcess::new("");
     isis.net_address = IsisNetAddress::parse(net_hex);
     isis.level = IsisLevel::Level2;
-    cfg.isis_processes.push(isis);
+    cfg.routing.isis_processes.push(isis);
 
     let mut rip = RipProcess::new();
     rip.networks.push("192.0.2.0/24".parse().expect("prefix"));
@@ -531,7 +532,7 @@ fn add_multi_protocol_processes(
         rip.networks
             .push("203.0.113.99/32".parse().expect("prefix"));
     }
-    cfg.rip_processes.push(rip);
+    cfg.routing.rip_processes.push(rip);
 
     let mut bgp = BgpProcess::new(65001);
     bgp.router_id = Some(router_id);
@@ -542,7 +543,7 @@ fn add_multi_protocol_processes(
     let mut neighbor = BgpNeighbor::new(peer_ip);
     neighbor.remote_as = Some(65001);
     bgp.neighbors.insert(peer_ip, neighbor);
-    cfg.bgp_processes.push(bgp);
+    cfg.routing.bgp_processes.push(bgp);
 }
 
 #[test]
@@ -559,7 +560,7 @@ fn admin_distance_ranking_matches_batfish_standard() {
 
     let mut r1 = NeutralConfig::new();
     let mut r1_if = routed_iface("GigabitEthernet0/1", "192.0.2.1/30", None, None);
-    r1_if.isis = Some(IsisInterfaceConfig::new(None));
+    r1_if.protocols_mut().isis = Some(IsisInterfaceConfig::new(None));
     r1.interfaces.insert("GigabitEthernet0/1".into(), r1_if);
     add_multi_protocol_processes(
         &mut r1,
@@ -571,10 +572,10 @@ fn admin_distance_ranking_matches_batfish_standard() {
 
     let mut r2 = NeutralConfig::new();
     let mut r2_if = routed_iface("GigabitEthernet0/1", "192.0.2.2/30", None, None);
-    r2_if.isis = Some(IsisInterfaceConfig::new(None));
+    r2_if.protocols_mut().isis = Some(IsisInterfaceConfig::new(None));
     r2.interfaces.insert("GigabitEthernet0/1".into(), r2_if);
     let mut r2_lo = routed_iface("Loopback0", "203.0.113.99/32", None, None);
-    r2_lo.isis = Some(IsisInterfaceConfig::new(None));
+    r2_lo.protocols_mut().isis = Some(IsisInterfaceConfig::new(None));
     r2.interfaces.insert("Loopback0".into(), r2_lo);
     add_multi_protocol_processes(
         &mut r2,

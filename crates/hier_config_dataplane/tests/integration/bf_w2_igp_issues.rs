@@ -34,7 +34,7 @@ use hier_config_ir::{
     NeutralConfig, NeutralDeviceConfig, NeutralInterface, OspfAdvancedConfig, OspfArea,
     OspfNetwork, OspfProcess, PrefixList, PrefixListEntry, RenderMode, ResidualConfig, RipProcess,
     RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
-    TunnelConfig, ospf_advanced_key,
+    TunnelConfig,
 };
 use hier_config_topology::NetworkSnapshot;
 
@@ -48,18 +48,18 @@ fn ip4(s: &str) -> Ipv4Addr {
 
 fn mk_device(hostname: &str) -> NeutralConfig {
     let mut cfg = NeutralConfig::new();
-    cfg.hostname = Some(hostname.to_string());
+    cfg.system.hostname = Some(hostname.to_string());
     cfg
 }
 
 fn mk_iface(name: &str, cidr: &str) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.ipv4_addresses.push(v4(cidr));
+    iface.l3_mut().ipv4_addresses.push(v4(cidr));
     iface
 }
 
 fn add_device(snapshot: NetworkSnapshot, cfg: NeutralConfig) -> NetworkSnapshot {
-    let name = cfg.hostname.clone().expect("hostname");
+    let name = cfg.system.hostname.clone().expect("hostname");
     snapshot.with_device(
         name,
         NeutralDeviceConfig::new(cfg, ResidualConfig::default()),
@@ -86,7 +86,7 @@ fn bf_8567_eigrp_inter_as_redistribution_advertises_connected_and_learned_routes
     let mut e10_r1 = EigrpProcess::new(10);
     e10_r1.networks.push(EigrpNetwork::new(v4("10.1.0.0/24")));
     e10_r1.networks.push(EigrpNetwork::new(v4("192.0.2.0/30")));
-    r1.eigrp_processes.push(e10_r1);
+    r1.routing.eigrp_processes.push(e10_r1);
 
     let mut r2 = mk_device("r2");
     r2.interfaces
@@ -102,7 +102,7 @@ fn bf_8567_eigrp_inter_as_redistribution_advertises_connected_and_learned_routes
     e10_r2.networks.push(EigrpNetwork::new(v4("192.0.2.0/30")));
     e10_r2.networks.push(EigrpNetwork::new(v4("10.2.10.0/24")));
     e10_r2.networks.push(EigrpNetwork::new(v4("10.2.99.0/24")));
-    r2.eigrp_processes.push(e10_r2);
+    r2.routing.eigrp_processes.push(e10_r2);
 
     // Prefix-list & route-map permitting 10.1.0.0/24 and 10.2.10.0/24, denying 10.2.99.0/24.
     let pl = PrefixList {
@@ -124,7 +124,7 @@ fn bf_8567_eigrp_inter_as_redistribution_advertises_connected_and_learned_routes
             },
         ],
     };
-    r2.prefix_lists.insert("ALLOW_AS10".into(), pl);
+    r2.policy_mut().prefix_lists.insert("ALLOW_AS10".into(), pl);
 
     let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     stmt.sequence = Some(10);
@@ -133,7 +133,9 @@ fn bf_8567_eigrp_inter_as_redistribution_advertises_connected_and_learned_routes
         name: "AS10_TO_AS20".into(),
         statements: vec![stmt],
     };
-    r2.route_policies.insert("AS10_TO_AS20".into(), rm);
+    r2.policy_mut()
+        .route_policies
+        .insert("AS10_TO_AS20".into(), rm);
 
     let mut e20_r2 = EigrpProcess::new(20);
     e20_r2
@@ -152,7 +154,7 @@ fn bf_8567_eigrp_inter_as_redistribution_advertises_connected_and_learned_routes
             route_map: Some("AS10_TO_AS20".into()),
         },
     );
-    r2.eigrp_processes.push(e20_r2);
+    r2.routing.eigrp_processes.push(e20_r2);
 
     let mut r3 = mk_device("r3");
     r3.interfaces
@@ -161,7 +163,7 @@ fn bf_8567_eigrp_inter_as_redistribution_advertises_connected_and_learned_routes
     e20_r3
         .networks
         .push(EigrpNetwork::new(v4("198.51.100.0/30")));
-    r3.eigrp_processes.push(e20_r3);
+    r3.routing.eigrp_processes.push(e20_r3);
 
     let snap = NetworkSnapshot::new();
     let snap = add_device(snap, r1);
@@ -207,7 +209,7 @@ fn bf_8313_bidirectional_eigrp_to_bgp_and_ibgp_to_eigrp_redistribution() {
         let mut e_r1 = EigrpProcess::new(100);
         e_r1.networks.push(EigrpNetwork::new(v4("10.10.0.0/24")));
         e_r1.networks.push(EigrpNetwork::new(v4("192.0.2.0/30")));
-        r1.eigrp_processes.push(e_r1);
+        r1.routing.eigrp_processes.push(e_r1);
 
         let mut r2 = mk_device("r2");
         r2.interfaces
@@ -224,7 +226,7 @@ fn bf_8313_bidirectional_eigrp_to_bgp_and_ibgp_to_eigrp_redistribution() {
             load: 1,
             mtu: 1500,
         });
-        r2.eigrp_processes.push(e_r2);
+        r2.routing.eigrp_processes.push(e_r2);
 
         let mut b_r2 = BgpProcess::new(65000);
         b_r2.router_id = Some(ip4("198.51.100.1"));
@@ -234,7 +236,7 @@ fn bf_8313_bidirectional_eigrp_to_bgp_and_ibgp_to_eigrp_redistribution() {
         let mut n_r3 = BgpNeighbor::new(peer_r3);
         n_r3.remote_as = Some(65000);
         b_r2.neighbors.insert(peer_r3, n_r3);
-        r2.bgp_processes.push(b_r2);
+        r2.routing.bgp_processes.push(b_r2);
 
         let mut r3 = mk_device("r3");
         r3.interfaces
@@ -248,7 +250,7 @@ fn bf_8313_bidirectional_eigrp_to_bgp_and_ibgp_to_eigrp_redistribution() {
         let mut n_r2 = BgpNeighbor::new(peer_r2);
         n_r2.remote_as = Some(65000);
         b_r3.neighbors.insert(peer_r2, n_r2);
-        r3.bgp_processes.push(b_r3);
+        r3.routing.bgp_processes.push(b_r3);
 
         let snap = NetworkSnapshot::new();
         let snap = add_device(snap, r1);
@@ -369,10 +371,9 @@ fn bf_6070_and_6071_ospf_max_metric_stub_vs_transit_and_multi_router_selection()
                 max_metric_router_lsa: true,
                 ..OspfAdvancedConfig::default()
             };
-            dev.ospf_advanced
-                .insert(ospf_advanced_key(DEFAULT_VRF, "1"), adv);
+            ospf.advanced = Some(Box::new(adv));
         }
-        dev.ospf_processes.push(ospf);
+        dev.routing.ospf_processes.push(ospf);
         dev
     };
 
@@ -439,13 +440,13 @@ fn bf_7280_and_936_rip_network_matching_and_default_metric_redistribution() {
     let mut r1 = mk_device("r1");
     let mut g0 = mk_iface("Gig0/0", "10.1.12.1/30");
     // Secondary IP matched by a classful network statement
-    g0.ipv4_addresses.push(v4("172.16.5.1/24"));
+    g0.l3_mut().ipv4_addresses.push(v4("172.16.5.1/24"));
     r1.interfaces.insert("Gig0/0".into(), g0);
     r1.interfaces
         .insert("Loopback0".into(), mk_iface("Loopback0", "10.9.9.1/32"));
     r1.interfaces
         .insert("Gig0/1".into(), mk_iface("Gig0/1", "203.0.113.1/24"));
-    r1.static_routes.push(StaticRoute {
+    r1.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IpPrefix::V4(v4("198.51.100.0/24")),
         next_hop: StaticRouteNextHop::Discard,
@@ -463,7 +464,7 @@ fn bf_7280_and_936_rip_network_matching_and_default_metric_redistribution() {
     rip1.networks.push(v4("10.0.0.0/8"));
     rip1.passive_interfaces.insert("Loopback0".into());
     rip1.redistribute_static = true;
-    r1.rip_processes.push(rip1.clone());
+    r1.routing.rip_processes.push(rip1.clone());
 
     let matched = rip_matching_interfaces(&r1, &rip1);
     assert_eq!(matched, vec!["Gig0/0", "Loopback0"]);
@@ -473,7 +474,7 @@ fn bf_7280_and_936_rip_network_matching_and_default_metric_redistribution() {
         .insert("Gig0/0".into(), mk_iface("Gig0/0", "10.1.12.2/30"));
     let mut rip2 = RipProcess::new();
     rip2.networks.push(v4("10.1.12.0/24"));
-    r2.rip_processes.push(rip2);
+    r2.routing.rip_processes.push(rip2);
 
     let snap = NetworkSnapshot::new();
     let snap = add_device(snap, r1);
@@ -608,14 +609,14 @@ fn bf_4090_eigrp_adjacency_and_routes_over_gre_ipsec_tunnel() {
     r1.interfaces
         .insert("Loopback0".into(), mk_iface("Loopback0", "10.100.1.1/24"));
     let mut tun1 = mk_iface("Tunnel0", "172.16.0.1/30");
-    tun1.tunnel = Some(TunnelConfig {
+    tun1.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some(IpAddr::V4(ip4("198.51.100.1"))),
         destination_ip: Some(IpAddr::V4(ip4("198.51.100.2"))),
         tunnel_key: Some(42),
         ipsec_profile: Some("IPSEC_PROF".into()),
         pre_shared_key: None,
-    });
-    tun1.eigrp = Some(EigrpInterfaceConfig {
+    }));
+    tun1.protocols_mut().eigrp = Some(EigrpInterfaceConfig {
         asn: Some(50),
         ..EigrpInterfaceConfig::default()
     });
@@ -623,7 +624,7 @@ fn bf_4090_eigrp_adjacency_and_routes_over_gre_ipsec_tunnel() {
 
     let mut e1 = EigrpProcess::new(50);
     e1.networks.push(EigrpNetwork::new(v4("10.100.1.0/24")));
-    r1.eigrp_processes.push(e1);
+    r1.routing.eigrp_processes.push(e1);
 
     let mut r2 = mk_device("r2");
     r2.interfaces
@@ -631,19 +632,19 @@ fn bf_4090_eigrp_adjacency_and_routes_over_gre_ipsec_tunnel() {
     r2.interfaces
         .insert("Loopback0".into(), mk_iface("Loopback0", "10.200.2.1/24"));
     let mut tun2 = mk_iface("Tunnel0", "172.16.0.2/30");
-    tun2.tunnel = Some(TunnelConfig {
+    tun2.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some(IpAddr::V4(ip4("198.51.100.2"))),
         destination_ip: Some(IpAddr::V4(ip4("198.51.100.1"))),
         tunnel_key: Some(42),
         ipsec_profile: Some("IPSEC_PROF".into()),
         pre_shared_key: None,
-    });
+    }));
     r2.interfaces.insert("Tunnel0".into(), tun2);
 
     let mut e2 = EigrpProcess::new(50);
     e2.networks.push(EigrpNetwork::new(v4("172.16.0.0/30")));
     e2.networks.push(EigrpNetwork::new(v4("10.200.2.0/24")));
-    r2.eigrp_processes.push(e2);
+    r2.routing.eigrp_processes.push(e2);
 
     let snap = NetworkSnapshot::new();
     let snap = add_device(snap, r1);
@@ -762,7 +763,7 @@ fn bf_1946_eigrp_k1_to_k6_composite_metric_and_neighbor_mismatch() {
     let mut e1 = EigrpProcess::new(100);
     e1.k_values = EigrpKValues::new(1, 1, 1, 0, 0);
     e1.networks.push(EigrpNetwork::new(v4("192.0.2.0/30")));
-    r1.eigrp_processes.push(e1);
+    r1.routing.eigrp_processes.push(e1);
 
     let mut r2 = mk_device("r2");
     r2.interfaces
@@ -770,7 +771,7 @@ fn bf_1946_eigrp_k1_to_k6_composite_metric_and_neighbor_mismatch() {
     let mut e2 = EigrpProcess::new(100);
     e2.k_values = EigrpKValues::default();
     e2.networks.push(EigrpNetwork::new(v4("192.0.2.0/30")));
-    r2.eigrp_processes.push(e2);
+    r2.routing.eigrp_processes.push(e2);
 
     let snap = NetworkSnapshot::new();
     let snap = add_device(snap, r1);
@@ -806,10 +807,16 @@ router rip
 ";
     let r1_dev =
         lower_tree(&Tree::from_str(Platform::CiscoIos, rip_r1).expect("parse")).expect("lower");
-    assert_eq!(r1_dev.model.rip_processes[0].default_metric, Some(5));
+    assert_eq!(
+        r1_dev.neutral.routing.rip_processes[0].default_metric,
+        Some(5)
+    );
     let r1_rt = render_tree(&r1_dev, Platform::CiscoIos, RenderMode::Strict).expect("render");
     let r1_re = lower_tree(&r1_rt.tree).expect("relower");
-    assert_eq!(r1_re.model.rip_processes, r1_dev.model.rip_processes);
+    assert_eq!(
+        r1_re.neutral.routing.rip_processes,
+        r1_dev.neutral.routing.rip_processes
+    );
     let r2_dev =
         lower_tree(&Tree::from_str(Platform::CiscoIos, rip_r2).expect("parse")).expect("lower");
     let rip_snap = NetworkSnapshot::new()
@@ -851,9 +858,12 @@ router eigrp 100
         lower_tree(&Tree::from_str(Platform::CiscoIos, eigrp_r1).expect("parse")).expect("lower");
     let e2_dev =
         lower_tree(&Tree::from_str(Platform::CiscoIos, eigrp_r2).expect("parse")).expect("lower");
-    assert_eq!(e1_dev.model.eigrp_processes[0].rib_scale, Some(128));
-    assert!(e1_dev.model.eigrp_processes[0].auto_summary);
-    assert_eq!(e1_dev.model.eigrp_processes[0].k_values.k6, 2);
+    assert_eq!(
+        e1_dev.neutral.routing.eigrp_processes[0].rib_scale,
+        Some(128)
+    );
+    assert!(e1_dev.neutral.routing.eigrp_processes[0].auto_summary);
+    assert_eq!(e1_dev.neutral.routing.eigrp_processes[0].k_values.k6, 2);
     let eigrp_snap = NetworkSnapshot::new()
         .with_device("e1", e1_dev)
         .with_device("e2", e2_dev);
@@ -883,7 +893,10 @@ router ospf 1
 ";
     let o1_dev =
         lower_tree(&Tree::from_str(Platform::CiscoIos, ospf_cfg).expect("parse")).expect("lower");
-    let adv = &o1_dev.model.ospf_advanced[&ospf_advanced_key(DEFAULT_VRF, "1")];
+    let adv = o1_dev
+        .neutral
+        .ospf_advanced_for(DEFAULT_VRF, "1")
+        .expect("ospf advanced");
     assert_eq!(adv.default_metric, Some(55));
     assert_eq!(adv.ospf_priority.get("GigabitEthernet0/0"), Some(&0));
     assert!(
@@ -895,5 +908,8 @@ router ospf 1
     assert_eq!(adv.max_metric_summary_lsa, Some(16_711_680));
     let o1_rt = render_tree(&o1_dev, Platform::CiscoIos, RenderMode::Strict).expect("render");
     let o1_re = lower_tree(&o1_rt.tree).expect("relower");
-    assert_eq!(o1_re.model.ospf_advanced, o1_dev.model.ospf_advanced);
+    assert_eq!(
+        o1_re.neutral.ospf_advanced_for(DEFAULT_VRF, "1"),
+        o1_dev.neutral.ospf_advanced_for(DEFAULT_VRF, "1")
+    );
 }

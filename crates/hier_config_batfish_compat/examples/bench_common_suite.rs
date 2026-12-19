@@ -316,11 +316,12 @@ fn verify_tier1_misc(rel: &str, loaded: &LoadedSnapshot, dp: &Dataplane) -> (usi
                 .snapshot
                 .devices()
                 .values()
-                .any(|d| !d.model.ipv4_acls.is_empty())
+                .any(|d| !d.neutral.ipv4_acls_or_empty().is_empty())
         );
     } else if rel.ends_with("/ios-ospf-passive") {
         assert!(loaded.snapshot.devices().values().any(|d| {
-            d.model
+            d.neutral
+                .routing
                 .ospf_processes
                 .iter()
                 .any(|p| !p.passive_interfaces.is_empty() || p.passive_interface_default)
@@ -385,7 +386,10 @@ fn verify_tier2_single(rel: &str, loaded: &LoadedSnapshot, dp: &Dataplane) -> (u
     }
     if rel.ends_with("/bgp-confederation-arista-nxos") {
         let a1 = loaded.snapshot.device("a1").expect("a1");
-        assert_eq!(a1.model.bgp_processes[0].confederation_id, Some(64510));
+        assert_eq!(
+            a1.neutral.routing.bgp_processes[0].confederation_id,
+            Some(64510)
+        );
         let tbl = BgpSessionCompatibilityQuestion::new().execute(dp);
         assert!(!tbl.is_empty());
         return (1, tbl.len());

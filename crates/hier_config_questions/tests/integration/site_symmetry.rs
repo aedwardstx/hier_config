@@ -19,7 +19,7 @@ use hier_config_topology::NetworkSnapshot;
 
 fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
     let mut model = NeutralConfig::new();
-    model.hostname = Some(format!("site{site_idx:02}-rtr1"));
+    model.system.hostname = Some(format!("site{site_idx:02}-rtr1"));
 
     model.vrfs.insert(
         "CORP".to_string(),
@@ -41,7 +41,7 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
     );
 
     let mut lo0 = NeutralInterface::new("Loopback0");
-    lo0.ipv4_addresses.push(
+    lo0.l3_mut().ipv4_addresses.push(
         format!("10.255.{site_idx}.1/32")
             .parse::<Ipv4Prefix>()
             .expect("valid loopback ip"),
@@ -49,35 +49,38 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
     model.interfaces.insert("Loopback0".to_string(), lo0);
 
     let mut wan = NeutralInterface::new("GigabitEthernet0/0");
-    wan.switchport_mode = Some(SwitchportMode::Routed);
-    wan.ipv4_addresses.push(
+    wan.l2_mut().mode = Some(SwitchportMode::Routed);
+    wan.l3_mut().ipv4_addresses.push(
         format!("198.51.100.{}/30", u16::from(site_idx) * 4 + 1)
             .parse::<Ipv4Prefix>()
             .expect("valid wan ip"),
     );
-    wan.ingress_ipv4_acl = Some("WAN-INGRESS".to_string());
+    wan.security_mut().ingress_ipv4_acl = Some("WAN-INGRESS".to_string());
     model
         .interfaces
         .insert("GigabitEthernet0/0".to_string(), wan);
 
     let mut po1 = NeutralInterface::new("Port-Channel1");
-    po1.switchport_mode = Some(SwitchportMode::Trunk);
+    po1.l2_mut().mode = Some(SwitchportMode::Trunk);
     model.interfaces.insert("Port-Channel1".to_string(), po1);
 
     let mut svi10 = NeutralInterface::new("Vlan10");
-    svi10.vrf = Some("CORP".to_string());
-    svi10.ipv4_addresses.push(
+    svi10.l3_mut().vrf = Some("CORP".to_string());
+    svi10.l3_mut().ipv4_addresses.push(
         format!("10.{site_idx}.10.1/24")
             .parse::<Ipv4Prefix>()
             .expect("valid svi10 ip"),
     );
-    svi10.fhrp_groups.push(FirstHopRedundancyGroup {
-        protocol: FhrpProtocol::Vrrp,
-        group_id: 10,
-        virtual_ip: IpAddr::V4(Ipv4Addr::new(10, site_idx, 10, 254)),
-        priority: 120,
-        preempt: true,
-    });
+    svi10
+        .protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol: FhrpProtocol::Vrrp,
+            group_id: 10,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, site_idx, 10, 254)),
+            priority: 120,
+            preempt: true,
+        });
     model.interfaces.insert("Vlan10".to_string(), svi10);
 
     let mut ospf = OspfProcess::new("1");
@@ -96,7 +99,7 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
             .expect("ospf net"),
         area: 0,
     });
-    model.ospf_processes.push(ospf);
+    model.routing.ospf_processes.push(ospf);
 
     let mut bgp = BgpProcess::new(asn);
     bgp.router_id = Some(Ipv4Addr::new(10, 255, site_idx, 1));
@@ -112,9 +115,9 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
     nbr.import_policy = Some("RM-HUB-IN".to_string());
     nbr.export_policy = Some("RM-HUB-OUT".to_string());
     bgp.neighbors.insert(peer_ip, nbr);
-    model.bgp_processes.push(bgp);
+    model.routing.bgp_processes.push(bgp);
 
-    model.static_routes.push(StaticRoute {
+    model.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: "0.0.0.0/0".parse::<IpPrefix>().expect("default route"),
         next_hop: StaticRouteNextHop::Ip { address: peer_ip },
@@ -127,7 +130,7 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
         no_resolve: false,
     });
 
-    model.ipv4_acls.insert(
+    model.security_mut().ipv4_acls.insert(
         "WAN-INGRESS".to_string(),
         IpAccessList {
             name: "WAN-INGRESS".to_string(),
@@ -182,14 +185,14 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
         },
     );
 
-    model.route_policies.insert(
+    model.policy_mut().route_policies.insert(
         "RM-HUB-IN".to_string(),
         RoutePolicy {
             name: "RM-HUB-IN".to_string(),
             statements: vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
         },
     );
-    model.route_policies.insert(
+    model.policy_mut().route_policies.insert(
         "RM-HUB-OUT".to_string(),
         RoutePolicy {
             name: "RM-HUB-OUT".to_string(),
@@ -198,17 +201,22 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
     );
 
     model
+        .security_mut()
         .security_zones
         .insert("inside".to_string(), SecurityZone::new("inside"));
     model
+        .security_mut()
         .security_zones
         .insert("outside".to_string(), SecurityZone::new("outside"));
-    model.zone_policies.push(Arc::new(ZonePolicyRule::new(
-        "CORP-TO-INET",
-        AclAction::Permit,
-    )));
+    model
+        .security_mut()
+        .zone_policies
+        .push(Arc::new(ZonePolicyRule::new(
+            "CORP-TO-INET",
+            AclAction::Permit,
+        )));
 
-    model.nat_rules.push(NatRule {
+    model.security_mut().nat_rules.push(NatRule {
         name: "PAT-OUT".to_string(),
         direction: NatDirection::Source,
         kind: NatKind::DynamicPool,
@@ -233,8 +241,9 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
         match_route_map: None,
         reversible: false,
     });
-    model.stp = Some(StpConfig::new(StpMode::RapidPvst).with_bridge_priority(4096));
+    model.switching_mut().stp = Some(StpConfig::new(StpMode::RapidPvst).with_bridge_priority(4096));
     model
+        .overlays_mut()
         .vxlan_vnis
         .insert(10010, VxlanVniConfig::l3(10010, "CORP"));
 
@@ -243,18 +252,19 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
 
 fn build_standard_branch_switch(site_idx: u8) -> NeutralDeviceConfig {
     let mut model = NeutralConfig::new();
-    model.hostname = Some(format!("site{site_idx:02}-sw1"));
-    model.stp = Some(StpConfig::new(StpMode::RapidPvst).with_bridge_priority(32_768));
+    model.system.hostname = Some(format!("site{site_idx:02}-sw1"));
+    model.switching_mut().stp =
+        Some(StpConfig::new(StpMode::RapidPvst).with_bridge_priority(32_768));
 
     let mut uplink = NeutralInterface::new("Port-Channel1");
-    uplink.switchport_mode = Some(SwitchportMode::Trunk);
+    uplink.l2_mut().mode = Some(SwitchportMode::Trunk);
     model.interfaces.insert("Port-Channel1".to_string(), uplink);
 
     for port_num in 1..=2_u8 {
         let name = format!("GigabitEthernet0/{port_num}");
         let mut access = NeutralInterface::new(&name);
-        access.switchport_mode = Some(SwitchportMode::Access);
-        access.access_vlan = Some(10);
+        access.l2_mut().mode = Some(SwitchportMode::Access);
+        access.l2_mut().access_vlan = Some(10);
         model.interfaces.insert(name, access);
     }
 
@@ -311,15 +321,15 @@ fn drifted_snowflake_site_flagged_with_exact_delta_and_nearest_cohort() {
 
     // Site 06 drifts: drops VRF GUEST, adds extra ACL TEMP-BYPASS, and swaps BGP export policy.
     let mut drifted = build_standard_branch_router(6, 65106);
-    drifted.model.vrfs.remove("GUEST");
-    drifted.model.ipv4_acls.insert(
+    drifted.neutral.vrfs.remove("GUEST");
+    drifted.neutral.security_mut().ipv4_acls.insert(
         "TEMP-BYPASS".to_string(),
         IpAccessList {
             name: "TEMP-BYPASS".to_string(),
             lines: Vec::new(),
         },
     );
-    if let Some(bgp) = drifted.model.bgp_processes.first_mut()
+    if let Some(bgp) = drifted.neutral.routing.bgp_processes.first_mut()
         && let Some(pg) = bgp.peer_groups.get_mut("HUB-WAN")
     {
         pg.export_policy = Some("RM-CUSTOM-OUT".to_string());
@@ -379,7 +389,7 @@ fn explicit_site_map_vs_automatic_prefix_and_deterministic_answer_table() {
 
     // Add a drifted 4th site with an extra static route.
     let mut chi_rtr = build_standard_branch_router(4, 65204);
-    chi_rtr.model.static_routes.push(StaticRoute {
+    chi_rtr.neutral.routing.static_routes.push(StaticRoute {
         vrf: "CORP".to_string(),
         prefix: "10.99.0.0/16".parse::<IpPrefix>().expect("prefix"),
         next_hop: StaticRouteNextHop::Discard,
