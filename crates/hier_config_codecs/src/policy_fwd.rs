@@ -2,7 +2,9 @@
 //! static/dynamic NAT rules & pools, and Policy-Based Routing (PBR) across
 //! Cisco IOS/IOS-XE, Arista EOS, Cisco NX-OS, and Cisco IOS-XR.
 
+use crate::ospf_vrf_codecs::TreeEmitter;
 use crate::platforms::cisco_ios::canonicalize_l4_port;
+use crate::platforms::vrp_comware_common::mask_bits_to_plen;
 use hier_config_core::{NodeId, Tree};
 use hier_config_ir::codec::RenderError;
 use hier_config_ir::policy_fwd::{
@@ -277,7 +279,7 @@ fn lower_network_object_group(
             }
             [ip_s, mask_s] => {
                 if let (Ok(ip), Ok(mask)) = (ip_s.parse::<Ipv4Addr>(), mask_s.parse::<Ipv4Addr>())
-                    && let Some(len) = mask_to_prefix_len(mask)
+                    && let Some(len) = mask_bits_to_plen(mask.to_bits())
                     && let Ok(prefix) = Ipv4Prefix::new(ip, len)
                 {
                     group.prefixes.push(prefix);
@@ -428,7 +430,7 @@ fn lower_nat_pool(
         "netmask" => tokens[7]
             .parse::<Ipv4Addr>()
             .ok()
-            .and_then(mask_to_prefix_len),
+            .and_then(|m| mask_bits_to_plen(m.to_bits())),
         "prefix-length" => tokens[7].parse::<u8>().ok().filter(|&l| l <= 32),
         _ => None,
     };
@@ -553,7 +555,7 @@ where
             "interface" => (None, Some(canonicalize_iface(tokens[7]))),
             _ => return false,
         };
-        let (rule_name, _ref_kind, match_acl, match_route_map) = if tokens[4] == "list" {
+        let (rule_name, match_acl, match_route_map) = if tokens[4] == "list" {
             let prefix = if pool_name.is_some() {
                 "nat_inside_pool"
             } else {
@@ -561,14 +563,12 @@ where
             };
             (
                 format!("{prefix}_{rule_idx}"),
-                StructureKind::Ipv4Acl,
                 Some(src_name.to_string()),
                 None,
             )
         } else {
             (
                 format!("nat_inside_route_map:{src_name}:{rule_idx}"),
-                StructureKind::RoutePolicy,
                 None,
                 Some(src_name.to_string()),
             )
@@ -805,6 +805,7 @@ fn emit_nat_rules(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderEr
 }
 
 fn emit_pbr_policies(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    let mut em = TreeEmitter { tree, idemp: true };
     for policy in model
         .pbr_policies()
         .into_iter()
@@ -815,23 +816,11 @@ fn emit_pbr_policies(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
             let seq = entry
                 .sequence
                 .unwrap_or_else(|| ((idx as u32) + 1) * PBR_SEQ_STEP);
-            let parent = add_line(
-                tree,
-                tree.root,
-                &format!("route-map {} permit {seq}", policy.name),
-            )?;
-            if let Some(acl) = &entry.match_acl {
-                add_line(tree, parent, &format!("match ip address {acl}"))?;
-            }
-            if let Some(nh) = entry.set_next_hop {
-                add_line(tree, parent, &format!("set ip next-hop {nh}"))?;
-            }
-            if let Some(vrf) = &entry.set_next_vrf {
-                add_line(tree, parent, &format!("set vrf {vrf}"))?;
-            }
-            if entry.drop {
-                add_line(tree, parent, "set interface Null0")?;
-            }
+            let parent = em.root(&format!("route-map {} permit {seq}", policy.name))?;
+            em.opt(parent, "match ip address", entry.match_acl.as_deref())?;
+            em.opt(parent, "set ip next-hop", entry.set_next_hop)?;
+            em.opt(parent, "set vrf", entry.set_next_vrf.as_deref())?;
+            em.add_if(parent, entry.drop, "set interface Null0")?;
         }
     }
     Ok(())
@@ -863,18 +852,6 @@ fn strip_leading_sequence<'a>(tokens: &'a [&'a str]) -> &'a [&'a str] {
         &tokens[1..]
     } else {
         tokens
-    }
-}
-
-const fn mask_to_prefix_len(mask: Ipv4Addr) -> Option<u8> {
-    let bits = mask.to_bits();
-    let ones = bits.leading_ones();
-    let zeros = bits.trailing_zeros();
-    if ones + zeros == 32 {
-        #[allow(clippy::cast_possible_truncation)]
-        Some(ones as u8)
-    } else {
-        None
     }
 }
 

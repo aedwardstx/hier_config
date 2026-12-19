@@ -12,12 +12,14 @@ use std::net::{IpAddr, Ipv4Addr};
 use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix, Ipv6Prefix};
 use hier_config_ir::routing::{BgpAggregate, BgpNeighbor, BgpProcess};
 use hier_config_ir::schema::{
-    AclAction, DEFAULT_VRF, NeutralConfig, NeutralInterface, NeutralVlan, PrefixList,
-    PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute,
-    StaticRouteNextHop, SwitchportMode,
+    DEFAULT_VRF, NeutralConfig, NeutralVlan, StaticRouteNextHop, SwitchportMode,
 };
 
+use crate::frr_cumulus_codecs::{
+    make_static_route, parse_frr_prefix_list, parse_frr_route_map_header, push_unique,
+};
 use crate::lb_codecs::parse_f5_bigip_lb;
+use crate::mpls_codecs::ensure_iface;
 
 /// Parses a structured F5 BIG-IP TMSH (+ optional IMISH) configuration into
 /// [`NeutralConfig`].
@@ -64,18 +66,12 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
                             None
                         };
                         if let Some(next_hop) = next_hop {
-                            model.routing.static_routes.push(StaticRoute {
-                                vrf: DEFAULT_VRF.to_string(),
+                            model.routing.static_routes.push(make_static_route(
+                                DEFAULT_VRF.to_string(),
                                 prefix,
                                 next_hop,
-                                admin_distance: None,
-                                tag: None,
-                                track_id: None,
-                                as_path: Vec::new(),
-                                color: None,
-                                color2: None,
-                                no_resolve: false,
-                            });
+                                None,
+                            ));
                         }
                     }
                     current_route_gw = None;
@@ -93,10 +89,7 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
         if let Some(header) = line.strip_suffix('{').map(str::trim) {
             if let Some(rest) = header.strip_prefix("net self ") {
                 let name = strip_partition(rest);
-                model
-                    .interfaces
-                    .entry(name.clone())
-                    .or_insert_with(|| NeutralInterface::new(name.clone()));
+                ensure_iface(&mut model, &name);
                 current_self = Some(name);
             } else if let Some(rest) = header.strip_prefix("net vlan ") {
                 current_vlan = Some(strip_partition(rest));
@@ -137,16 +130,12 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
         // `net self { address <ip/plen>; vlan <vlan> }`
         if let Some(self_name) = &current_self {
             if toks[0] == "address" && toks.len() >= 2 {
-                if let Ok(pfx) = toks[1].parse::<Ipv4Prefix>()
-                    && let Some(iface) = model.interfaces.get_mut(self_name)
-                    && !iface.ipv4_addresses().contains(&pfx)
-                {
-                    iface.l3_mut().ipv4_addresses.push(pfx);
-                } else if let Ok(pfx6) = toks[1].parse::<Ipv6Prefix>()
-                    && let Some(iface) = model.interfaces.get_mut(self_name)
-                    && !iface.ipv6_addresses().contains(&pfx6)
-                {
-                    iface.l3_mut().ipv6_addresses.push(pfx6);
+                if let Some(iface) = model.interfaces.get_mut(self_name) {
+                    if let Ok(pfx) = toks[1].parse::<Ipv4Prefix>() {
+                        push_unique(&mut iface.l3_mut().ipv4_addresses, pfx);
+                    } else if let Ok(pfx6) = toks[1].parse::<Ipv6Prefix>() {
+                        push_unique(&mut iface.l3_mut().ipv6_addresses, pfx6);
+                    }
                 }
                 continue;
             }
@@ -194,40 +183,18 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
 
         // `net routing bgp { local-as <asn>; router-id <ip>; neighbor { <ip> { ... } }; ... }`
         if in_bgp {
-            if toks[0] == "local-as"
-                && toks.len() >= 2
-                && let Ok(asn) = toks[1].parse::<u32>()
+            if let ["local-as", asn_s, ..] = toks.as_slice()
+                && let Ok(asn) = asn_s.parse::<u32>()
                 && let Some(proc) = model.routing.bgp_processes.first_mut()
             {
                 proc.local_as = asn;
-            } else if toks[0] == "router-id"
-                && toks.len() >= 2
-                && let Ok(rid) = toks[1].parse::<Ipv4Addr>()
+            } else if let ["router-id", rid_s, ..] = toks.as_slice()
+                && let Ok(rid) = rid_s.parse::<Ipv4Addr>()
                 && let Some(proc) = model.routing.bgp_processes.first_mut()
             {
                 proc.router_id = Some(rid);
-            } else if toks[0] == "redistribute" && toks.len() >= 2 {
-                apply_f5_bgp_redistribute(&toks[1..], &mut model, &mut redistribute_kernel);
-            } else if toks[0] == "aggregate-address"
-                && toks.len() >= 2
-                && let Ok(pfx) = toks[1].parse::<Ipv4Prefix>()
-                && let Some(proc) = model.routing.bgp_processes.first_mut()
-            {
-                proc.aggregates.push(BgpAggregate {
-                    prefix: IpPrefix::V4(pfx),
-                    summary_only: toks.contains(&"summary-only"),
-                    aggregator: None,
-                    attribute_policy: None,
-                });
-            } else if toks[0] == "network"
-                && toks.len() >= 2
-                && let Ok(pfx) = toks[1].parse::<Ipv4Prefix>()
-                && let Some(proc) = model.routing.bgp_processes.first_mut()
-            {
-                let ip_pfx = IpPrefix::V4(pfx);
-                if !proc.networks.contains(&ip_pfx) {
-                    proc.networks.push(ip_pfx);
-                }
+            } else if matches!(toks[0], "redistribute" | "aggregate-address" | "network") {
+                parse_f5_imish_bgp_line(&toks, &mut model, &mut redistribute_kernel);
             } else if let Some(peer_ip) = current_bgp_peer
                 && let Some(proc) = model.routing.bgp_processes.first_mut()
                 && let Some(nbr) = proc.neighbors.get_mut(&peer_ip)
@@ -252,9 +219,9 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
                 }
                 in_imish_bgp = true;
             } else if let Some(rest) = line.strip_prefix("route-map ") {
-                current_route_map = parse_f5_imish_route_map_header(rest, &mut model);
+                current_route_map = parse_frr_route_map_header(rest, &mut model);
             } else if let Some(rest) = line.strip_prefix("ip prefix-list ") {
-                parse_f5_imish_prefix_list(rest, &mut model);
+                parse_frr_prefix_list(rest, &mut model, false);
             }
         } else if in_imish_bgp {
             parse_f5_imish_bgp_line(&toks, &mut model, &mut redistribute_kernel);
@@ -277,10 +244,8 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
                     IpAddr::V4(v4) => Ipv4Prefix::new(v4, 32).ok().map(IpPrefix::V4),
                     IpAddr::V6(v6) => Ipv6Prefix::new(v6, 128).ok().map(IpPrefix::V6),
                 };
-                if let Some(pfx) = pfx_opt
-                    && !proc.networks.contains(&pfx)
-                {
-                    proc.networks.push(pfx);
+                if let Some(pfx) = pfx_opt {
+                    push_unique(&mut proc.networks, pfx);
                 }
             }
         }
@@ -391,10 +356,7 @@ fn parse_f5_imish_bgp_line(
         }
         ["network", cidr, ..] => {
             if let Ok(v4) = cidr.parse::<Ipv4Prefix>() {
-                let ip_pfx = IpPrefix::V4(v4);
-                if !proc.networks.contains(&ip_pfx) {
-                    proc.networks.push(ip_pfx);
-                }
+                push_unique(&mut proc.networks, IpPrefix::V4(v4));
             }
         }
         ["aggregate-address", cidr, rest @ ..] => {
@@ -418,35 +380,6 @@ fn parse_f5_imish_bgp_line(
         }
         _ => {}
     }
-}
-
-fn parse_f5_imish_route_map_header(
-    rest: &str,
-    model: &mut NeutralConfig,
-) -> Option<(String, usize)> {
-    let toks: Vec<&str> = rest.split_whitespace().collect();
-    if toks.len() < 3 {
-        return None;
-    }
-    let name = toks[0].to_string();
-    let action = match toks[1] {
-        "permit" => RoutePolicyAction::Permit,
-        "deny" => RoutePolicyAction::Deny,
-        _ => return None,
-    };
-    let seq = toks[2].parse::<u32>().ok()?;
-    let policy = model
-        .policy_mut()
-        .route_policies
-        .entry(name.clone())
-        .or_insert_with(|| RoutePolicy {
-            name: name.clone(),
-            statements: Vec::new(),
-        });
-    let mut stmt = RoutePolicyStatement::new(action);
-    stmt.sequence = Some(seq);
-    policy.statements.push(stmt);
-    Some((name, policy.statements.len() - 1))
 }
 
 fn parse_f5_imish_route_map_line(
@@ -480,53 +413,6 @@ fn parse_f5_imish_route_map_line(
         }
         _ => {}
     }
-}
-
-fn parse_f5_imish_prefix_list(rest: &str, model: &mut NeutralConfig) {
-    let toks: Vec<&str> = rest.split_whitespace().collect();
-    if toks.len() < 4 {
-        return;
-    }
-    let name = toks[0].to_string();
-    let (seq, idx) = if toks[1] == "seq" && toks.len() >= 6 {
-        (toks[2].parse::<u32>().ok(), 3)
-    } else {
-        (None, 1)
-    };
-    let action = match toks.get(idx).copied() {
-        Some("permit") => AclAction::Permit,
-        Some("deny") => AclAction::Deny,
-        _ => return,
-    };
-    let Some(Ok(v4)) = toks.get(idx + 1).map(|s| s.parse::<Ipv4Prefix>()) else {
-        return;
-    };
-    let mut ge = None;
-    let mut le = None;
-    let mut k = idx + 2;
-    while k + 1 < toks.len() {
-        if toks[k] == "ge" {
-            ge = toks[k + 1].parse::<u8>().ok();
-        } else if toks[k] == "le" {
-            le = toks[k + 1].parse::<u8>().ok();
-        }
-        k += 2;
-    }
-    let pl = model
-        .policy_mut()
-        .prefix_lists
-        .entry(name.clone())
-        .or_insert_with(|| PrefixList {
-            name,
-            entries: Vec::new(),
-        });
-    pl.entries.push(PrefixListEntry {
-        sequence: seq,
-        action,
-        prefix: IpPrefix::V4(v4),
-        min_prefix_len: ge,
-        max_prefix_len: le,
-    });
 }
 
 fn strip_partition(raw: &str) -> String {

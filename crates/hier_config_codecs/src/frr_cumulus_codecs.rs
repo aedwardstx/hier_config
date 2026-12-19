@@ -24,7 +24,7 @@ use hier_config_ir::routing::{
 };
 use hier_config_ir::schema::{
     AclAction, DEFAULT_VRF, NeutralConfig, NeutralVlan, NeutralVrf, RoutePolicy, RoutePolicyAction,
-    RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureKind,
+    RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
 };
 use serde_json::Value;
 
@@ -215,8 +215,6 @@ fn parse_evpn_es_id(raw: &str) -> Option<u32> {
     Some(val)
 }
 
-fn push_ref(_model: &mut NeutralConfig, _kind: StructureKind, _target: &str, _context: String) {}
-
 fn apply_evpn_mh_attrs(ifname: &str, attrs: &[&str], model: &mut NeutralConfig) {
     ensure_interface(model, ifname);
     let mlag = ensure_mlag(model);
@@ -227,63 +225,8 @@ fn apply_evpn_mh_attrs(ifname: &str, attrs: &[&str], model: &mut NeutralConfig) 
                 mlag.member_lags.insert(id, ifname.to_string());
             }
         }
-        ["es-df-pref", pref_s, ..] => {
-            push_ref(
-                model,
-                StructureKind::Interface,
-                ifname,
-                format!("evpn mh es-df-pref {pref_s}"),
-            );
-        }
-        ["uplink", ..] => {
-            if mlag.peer_link.is_none() {
-                mlag.peer_link = Some(ifname.to_string());
-            }
-            push_ref(
-                model,
-                StructureKind::Interface,
-                ifname,
-                "evpn mh uplink".to_string(),
-            );
-        }
-        _ => {}
-    }
-}
-
-fn record_interface_multicast_ref(
-    ifname: &str,
-    proto: &str,
-    rest: &[&str],
-    model: &mut NeutralConfig,
-) {
-    ensure_interface(model, ifname);
-    let context = if rest.is_empty() {
-        format!("ip {proto}")
-    } else {
-        format!("ip {proto} {}", rest.join(" "))
-    };
-    push_ref(model, StructureKind::Interface, ifname, context);
-}
-
-fn parse_global_pim_tokens(toks: &[&str], model: &mut NeutralConfig) {
-    match toks {
-        ["rp", rp_ip, rest @ ..] => {
-            if let Ok(ip) = rp_ip.parse::<IpAddr>() {
-                let ctx = if rest.is_empty() {
-                    format!("ip pim rp {ip}")
-                } else {
-                    format!("ip pim rp {ip} {}", rest.join(" "))
-                };
-                push_ref(model, StructureKind::Interface, "lo", ctx);
-            }
-        }
-        ["register-accept-list", acl, ..] => {
-            push_ref(
-                model,
-                StructureKind::Ipv4Acl,
-                acl,
-                format!("ip pim register-accept-list {acl}"),
-            );
+        ["uplink", ..] if mlag.peer_link.is_none() => {
+            mlag.peer_link = Some(ifname.to_string());
         }
         _ => {}
     }
@@ -291,15 +234,15 @@ fn parse_global_pim_tokens(toks: &[&str], model: &mut NeutralConfig) {
 
 fn add_iface_ip(model: &mut NeutralConfig, ifname: &str, cidr: &str) {
     if let Ok(pfx) = cidr.parse::<Ipv4Prefix>() {
-        let iface = ensure_interface(model, ifname);
-        if !iface.ipv4_addresses().contains(&pfx) {
-            iface.l3_mut().ipv4_addresses.push(pfx);
-        }
+        push_unique(
+            &mut ensure_interface(model, ifname).l3_mut().ipv4_addresses,
+            pfx,
+        );
     } else if let Ok(pfx6) = cidr.parse::<Ipv6Prefix>() {
-        let iface = ensure_interface(model, ifname);
-        if !iface.ipv6_addresses().contains(&pfx6) {
-            iface.l3_mut().ipv6_addresses.push(pfx6);
-        }
+        push_unique(
+            &mut ensure_interface(model, ifname).l3_mut().ipv6_addresses,
+            pfx6,
+        );
     }
 }
 
@@ -428,7 +371,6 @@ fn parse_cumulus_nclu(input: &str) -> NeutralConfig {
                 }
             }
             "bgp" => parse_nclu_bgp(&toks[1..], &mut model),
-            "pim" => parse_global_pim_tokens(&toks[1..], &mut model),
             "evpn" if toks.len() >= 2 && toks[1] == "mh" => {
                 let _ = ensure_mlag(&mut model);
             }
@@ -567,17 +509,6 @@ fn apply_nclu_interface_attrs(ifname: &str, attrs: &[&str], model: &mut NeutralC
         }
         ["clag", rest @ ..] => apply_nclu_clag_attrs(ifname, rest, model),
         ["evpn", "mh", rest @ ..] => apply_evpn_mh_attrs(ifname, rest, model),
-        ["bond", "lacp-bypass-allow", ..] | ["bond-lacp-bypass-allow", ..] => {
-            push_ref(
-                model,
-                StructureKind::Interface,
-                ifname,
-                "bond-lacp-bypass-allow".to_string(),
-            );
-        }
-        [proto @ ("pim" | "igmp"), rest @ ..] => {
-            record_interface_multicast_ref(ifname, proto, rest, model);
-        }
         _ => {}
     }
 }
@@ -678,14 +609,7 @@ fn parse_nclu_bgp(toks: &[&str], model: &mut NeutralConfig) {
             if rest[2] == "interface" {
                 ensure_interface(model, target);
                 if rest.len() >= 5 && rest[3] == "peer-group" {
-                    let pg_name = rest[4];
-                    ensure_peer_group(ensure_bgp_vrf(model, vrf, 0), pg_name);
-                    push_ref(
-                        model,
-                        StructureKind::Interface,
-                        target,
-                        format!("bgp neighbor {target} peer-group {pg_name}"),
-                    );
+                    ensure_peer_group(ensure_bgp_vrf(model, vrf, 0), rest[4]);
                 }
             } else {
                 let bgp_idx = ensure_bgp_vrf_idx(model, vrf, 0);
@@ -694,11 +618,10 @@ fn parse_nclu_bgp(toks: &[&str], model: &mut NeutralConfig) {
         }
         "network" if rest.len() >= 2 => {
             if let Ok(pfx) = rest[1].parse::<Ipv4Prefix>() {
-                let proc = ensure_bgp_vrf(model, vrf, 0);
-                let ip_pfx = IpPrefix::V4(pfx);
-                if !proc.networks.contains(&ip_pfx) {
-                    proc.networks.push(ip_pfx);
-                }
+                push_unique(
+                    &mut ensure_bgp_vrf(model, vrf, 0).networks,
+                    IpPrefix::V4(pfx),
+                );
             }
         }
         "l2vpn" if rest.len() >= 2 && rest[1] == "evpn" => {
@@ -757,7 +680,6 @@ fn parse_frr_conf_into(input: &str, model: &mut NeutralConfig) {
         Vrf(String),
         Bgp(usize),
         Ospf(usize),
-        Pim,
         RouteMap(String, usize),
     }
 
@@ -840,15 +762,10 @@ fn parse_frr_conf_into(input: &str, model: &mut NeutralConfig) {
                 let ospf_toks: Vec<&str> = trimmed.split_whitespace().collect();
                 let ospf_vrf = tok_after(&ospf_toks, "vrf").unwrap_or(DEFAULT_VRF);
                 section = Section::Ospf(ensure_ospf_vrf(model, ospf_vrf));
-            } else if trimmed == "router pim" || trimmed.starts_with("router pim ") {
-                section = Section::Pim;
-            } else if let Some(rest) = trimmed.strip_prefix("ip pim ") {
-                let toks: Vec<&str> = rest.split_whitespace().collect();
-                parse_global_pim_tokens(&toks, model);
             } else if trimmed.starts_with("evpn mh") {
                 let _ = ensure_mlag(model);
             } else if let Some(rest) = trimmed.strip_prefix("ip prefix-list ") {
-                parse_frr_prefix_list(rest, model);
+                parse_frr_prefix_list(rest, model, true);
             } else if let Some(rest) = trimmed.strip_prefix("route-map ") {
                 if let Some((rm_name, stmt_idx)) = parse_frr_route_map_header(rest, model) {
                     section = Section::RouteMap(rm_name, stmt_idx);
@@ -887,10 +804,6 @@ fn parse_frr_conf_into(input: &str, model: &mut NeutralConfig) {
             }
             Section::Ospf(idx) => {
                 parse_frr_ospf_line(*idx, trimmed, model);
-            }
-            Section::Pim => {
-                let toks: Vec<&str> = trimmed.split_whitespace().collect();
-                parse_global_pim_tokens(&toks, model);
             }
             Section::RouteMap(rm_name, stmt_idx) => {
                 parse_frr_route_map_line(rm_name, *stmt_idx, trimmed, model);
@@ -1019,23 +932,6 @@ fn parse_frr_interface_clag_and_misc(ifname: &str, trimmed: &str, model: &mut Ne
     if let Some(rest) = trimmed.strip_prefix("evpn mh ") {
         let toks: Vec<&str> = rest.split_whitespace().collect();
         apply_evpn_mh_attrs(ifname, &toks, model);
-    } else if trimmed.starts_with("bond-lacp-bypass-allow") {
-        ensure_interface(model, ifname);
-        push_ref(
-            model,
-            StructureKind::Interface,
-            ifname,
-            "bond-lacp-bypass-allow".to_string(),
-        );
-    } else if let Some((proto, rest_str)) = [("pim", "ip pim"), ("igmp", "ip igmp")]
-        .into_iter()
-        .find_map(|(p, pfx)| {
-            (trimmed == pfx || trimmed.starts_with(&format!("{pfx} ")))
-                .then(|| (p, trimmed.strip_prefix(pfx).unwrap_or("").trim()))
-        })
-    {
-        let rest: Vec<&str> = rest_str.split_whitespace().collect();
-        record_interface_multicast_ref(ifname, proto, &rest, model);
     } else if let Some(rest) = trimmed.strip_prefix("ip ospf ") {
         parse_frr_interface_ospf_line(ifname, rest.trim(), model);
     } else if matches!(trimmed, "shutdown" | "no shutdown") {
@@ -1262,9 +1158,7 @@ fn parse_frr_bgp_line(
         ["network", pfx_s, tail @ ..] => {
             if let Ok(pfx) = pfx_s.parse::<Ipv4Prefix>() {
                 let ip_pfx = IpPrefix::V4(pfx.canonical());
-                if !proc.networks.contains(&ip_pfx) {
-                    proc.networks.push(ip_pfx);
-                }
+                push_unique(&mut proc.networks, ip_pfx);
                 if let ["route-map", rm, ..] = tail {
                     proc.network_policies.insert(ip_pfx, (*rm).to_string());
                 }
@@ -1344,14 +1238,6 @@ fn parse_frr_bgp_neighbor(bgp_idx: usize, rest: &[&str], model: &mut NeutralConf
                     entry.remote_as = Some(asn);
                 }
             }
-        }
-        if let Some(pg_name) = pg_opt {
-            push_ref(
-                model,
-                StructureKind::Interface,
-                target,
-                format!("bgp neighbor {target} peer-group {pg_name}"),
-            );
         }
         return;
     }
@@ -1466,7 +1352,10 @@ fn apply_frr_peer_group_attrs(pg: &mut BgpPeerGroup, attrs: &[&str], local_as: u
     apply_frr_common_bgp_peer_attrs!(pg, attrs, local_as);
 }
 
-fn parse_frr_route_map_header(rest: &str, model: &mut NeutralConfig) -> Option<(String, usize)> {
+pub(crate) fn parse_frr_route_map_header(
+    rest: &str,
+    model: &mut NeutralConfig,
+) -> Option<(String, usize)> {
     let toks: Vec<&str> = rest.split_whitespace().collect();
     if toks.len() < 3 {
         return None;
@@ -1561,7 +1450,7 @@ fn parse_acl_action(tok: &str) -> Option<AclAction> {
     }
 }
 
-fn parse_frr_prefix_list(rest: &str, model: &mut NeutralConfig) {
+pub(crate) fn parse_frr_prefix_list(rest: &str, model: &mut NeutralConfig, default_le_32: bool) {
     let toks: Vec<&str> = rest.split_whitespace().collect();
     if toks.len() < 3 || toks.get(1) == Some(&"description") {
         return;
@@ -1594,7 +1483,7 @@ fn parse_frr_prefix_list(rest: &str, model: &mut NeutralConfig) {
     let tail = &toks[idx + 2..];
     let ge = tok_after(tail, "ge").and_then(|s| s.parse::<u8>().ok());
     let mut le = tok_after(tail, "le").and_then(|s| s.parse::<u8>().ok());
-    if (pfx_tok.eq_ignore_ascii_case("any") || ge.is_some()) && le.is_none() {
+    if default_le_32 && (pfx_tok.eq_ignore_ascii_case("any") || ge.is_some()) && le.is_none() {
         le = Some(32);
     }
     let pl = model

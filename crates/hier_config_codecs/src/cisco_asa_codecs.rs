@@ -10,8 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use crate::frr_cumulus_codecs::make_static_route;
+use crate::frr_cumulus_codecs::{make_static_route, push_unique};
+use crate::linux_codecs::parse_ip_protocol;
 use crate::mpls_codecs::ensure_iface;
+use crate::ospf_vrf_codecs::ensure_vrf;
 use crate::platforms::vrp_comware_common::mask_bits_to_plen;
 use hier_config_ir::AaaLoginMethodList;
 use hier_config_ir::CatalogMap;
@@ -25,8 +27,7 @@ use hier_config_ir::policy_fwd::{
 };
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, PortRange};
 use hier_config_ir::schema::{
-    AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig, NeutralVrf, StaticRouteNextHop,
-    StructureKind,
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig, StaticRouteNextHop,
 };
 use hier_config_ir::secret::SecretValue;
 
@@ -143,15 +144,6 @@ fn parse_ip_mask_prefix(ip_tok: &str, mask_tok: &str) -> Option<Ipv4Prefix> {
     Ipv4Prefix::new(ip, mask_bits_to_plen(u32::from(mask))?).ok()
 }
 
-fn push_asa_ref(
-    _model: &mut NeutralConfig,
-    _kind: StructureKind,
-    _target: impl Into<String>,
-    _context: impl Into<String>,
-    _line: &str,
-) {
-}
-
 #[must_use]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
@@ -252,13 +244,7 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
             if let Some(rest) = trimmed.strip_prefix("context ") {
                 let ctx_name = rest.split_whitespace().next().unwrap_or("").to_string();
                 if !ctx_name.is_empty() {
-                    model
-                        .vrfs
-                        .entry(ctx_name.clone())
-                        .or_insert_with(|| NeutralVrf {
-                            name: ctx_name.clone(),
-                            ..NeutralVrf::default()
-                        });
+                    ensure_vrf(&mut model, &ctx_name);
                     current_stanza = Some(AsaStanza::Context(ctx_name));
                 }
                 continue;
@@ -329,9 +315,8 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                     if toks.len() >= 2
                         && let Some(pfx) = parse_ip_mask_prefix(toks[0], toks[1])
                         && let Some(iface) = model.interfaces.get_mut(ifname)
-                        && !iface.ipv4_addresses().contains(&pfx)
                     {
-                        iface.l3_mut().ipv4_addresses.push(pfx);
+                        push_unique(&mut iface.l3_mut().ipv4_addresses, pfx);
                     }
                 } else if let Some(rest) = trimmed.strip_prefix("channel-group ") {
                     let toks: Vec<&str> = rest.split_whitespace().collect();
@@ -467,15 +452,8 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
     }
     for entry in &pending_aaa_hosts {
         let resolved_iface = resolve_asa_nameif_or_iface(&entry.nameif, &nameif_to_iface, &model);
-        push_asa_ref(
-            &mut model,
-            StructureKind::Interface,
-            &resolved_iface,
-            format!("aaa-server {} host {}", entry.group, entry.host),
-            &entry.line,
-        );
-        let list = ensure_aaa_group(&mut aaa_groups, &entry.group, &entry.line);
-        list.methods
+        ensure_aaa_group(&mut aaa_groups, &entry.group, &entry.line)
+            .methods
             .push(format!("host:{}@{resolved_iface}", entry.host));
     }
     for list in aaa_groups.into_values() {
@@ -528,18 +506,12 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
 }
 
 fn parse_asa_protocol_token(tok: &str) -> Option<IpProtocol> {
-    match tok.to_ascii_lowercase().as_str() {
-        "ip" => Some(IpProtocol::Any),
-        "tcp" => Some(IpProtocol::Tcp),
-        "udp" => Some(IpProtocol::Udp),
-        "icmp" => Some(IpProtocol::Icmp),
-        "icmp6" | "icmpv6" => Some(IpProtocol::Icmpv6),
-        "esp" => Some(IpProtocol::Esp),
-        "ah" => Some(IpProtocol::Ah),
-        "gre" => Some(IpProtocol::Gre),
-        "igmp" => Some(IpProtocol::Igmp),
-        "ospf" => Some(IpProtocol::Ospf),
-        other => other.parse::<u8>().ok().map(IpProtocol::Number),
+    if tok.eq_ignore_ascii_case("icmp6") {
+        Some(IpProtocol::Icmpv6)
+    } else if matches!(tok.to_ascii_lowercase().as_str(), "all" | "any") {
+        None
+    } else {
+        parse_ip_protocol(tok)
     }
 }
 
@@ -589,18 +561,19 @@ fn push_port_object_entries(
     }
 }
 
-fn push_service_object_entries(grp: &mut ServiceObjectGroup, toks: &[&str]) -> Option<String> {
+fn push_service_object_entries(grp: &mut ServiceObjectGroup, toks: &[&str]) {
     if (toks[1].eq_ignore_ascii_case("object") || toks[1].eq_ignore_ascii_case("object-group"))
         && toks.len() >= 3
     {
-        let nested = toks[2].to_string();
-        grp.nested_groups.push(nested.clone());
-        return Some(nested);
+        grp.nested_groups.push(toks[2].to_string());
+        return;
     }
     let protos: Vec<IpProtocol> = if toks[1].eq_ignore_ascii_case("tcp-udp") {
         vec![IpProtocol::Tcp, IpProtocol::Udp]
+    } else if let Some(p) = parse_asa_protocol_token(toks[1]) {
+        vec![p]
     } else {
-        vec![parse_asa_protocol_token(toks[1])?]
+        return;
     };
     let mut src_ports = Vec::new();
     let mut dst_ports = Vec::new();
@@ -629,7 +602,6 @@ fn push_service_object_entries(grp: &mut ServiceObjectGroup, toks: &[&str]) -> O
             ..ServiceObjectEntry::default()
         });
     }
-    None
 }
 
 fn parse_asa_service_group_child(
@@ -642,36 +614,21 @@ fn parse_asa_service_group_child(
     let Some(first) = toks.first().map(|s| s.to_ascii_lowercase()) else {
         return;
     };
-    let mut nested_ref: Option<String> = None;
-
-    if let Some(grp_arc) = model.security_mut().service_object_groups.get_mut(gname) {
-        let grp = Arc::make_mut(grp_arc);
-        match first.as_str() {
-            "port-object" => {
-                if let Some((range, _)) = parse_asa_port_op(&toks[1..]) {
-                    push_port_object_entries(grp, group_proto, range);
-                }
+    let Some(grp_arc) = model.security_mut().service_object_groups.get_mut(gname) else {
+        return;
+    };
+    let grp = Arc::make_mut(grp_arc);
+    match first.as_str() {
+        "port-object" => {
+            if let Some((range, _)) = parse_asa_port_op(&toks[1..]) {
+                push_port_object_entries(grp, group_proto, range);
             }
-            "group-object" | "port-object-group" if toks.len() >= 2 => {
-                let nested = toks[1].to_string();
-                grp.nested_groups.push(nested.clone());
-                nested_ref = Some(nested);
-            }
-            "service-object" | "service" if toks.len() >= 2 => {
-                nested_ref = push_service_object_entries(grp, &toks);
-            }
-            _ => {}
         }
-    }
-
-    if let Some(nested) = nested_ref {
-        push_asa_ref(
-            model,
-            StructureKind::ServiceObjectGroup,
-            nested,
-            format!("object-group service {gname}"),
-            line,
-        );
+        "group-object" | "port-object-group" if toks.len() >= 2 => {
+            grp.nested_groups.push(toks[1].to_string());
+        }
+        "service-object" | "service" if toks.len() >= 2 => push_service_object_entries(grp, &toks),
+        _ => {}
     }
 }
 
@@ -710,15 +667,8 @@ fn parse_asa_protocol_group_child(
                 .nested_groups
                 .push(nested.clone());
             if let Some(grp_arc) = model.security_mut().service_object_groups.get_mut(gname) {
-                Arc::make_mut(grp_arc).nested_groups.push(nested.clone());
+                Arc::make_mut(grp_arc).nested_groups.push(nested);
             }
-            push_asa_ref(
-                model,
-                StructureKind::ServiceObjectGroup,
-                nested,
-                format!("object-group protocol {gname}"),
-                line,
-            );
         }
         _ => {}
     }
@@ -735,9 +685,7 @@ fn expand_protocol_object_group(
     }
     if let Some(grp) = groups.get(name) {
         for &p in &grp.protocols {
-            if !out.contains(&p) {
-                out.push(p);
-            }
+            push_unique(out, p);
         }
         for nested in &grp.nested_groups {
             expand_protocol_object_group(nested, groups, visited, out);
@@ -930,30 +878,6 @@ fn parse_asa_acl_line(
 
     let log = toks[cursor..].iter().any(|t| t.eq_ignore_ascii_case("log"));
 
-    for (og_opt, dir) in [(&src_og, "src"), (&dst_og, "dst")] {
-        if let Some(og) = og_opt {
-            push_asa_ref(
-                model,
-                StructureKind::NetworkObjectGroup,
-                og,
-                format!("access-list {acl_name} {dir}"),
-                line,
-            );
-        }
-    }
-    for svc_ref in [&proto_obj_ref, &src_port_og, &dst_port_og]
-        .into_iter()
-        .flatten()
-    {
-        push_asa_ref(
-            model,
-            StructureKind::ServiceObjectGroup,
-            svc_ref,
-            format!("access-list {acl_name} service"),
-            line,
-        );
-    }
-
     if let Some(sec) = model.security.as_deref() {
         for (og, is_src, out) in [
             (&src_port_og, true, &mut src_ports),
@@ -1110,17 +1034,6 @@ fn parse_asa_access_group(
     model: &mut NeutralConfig,
 ) {
     let toks: Vec<&str> = line.split_whitespace().collect();
-    // `access-group <acl> global` applies across all interfaces.
-    if toks.len() >= 3 && toks[2].eq_ignore_ascii_case("global") {
-        push_asa_ref(
-            model,
-            StructureKind::Ipv4Acl,
-            toks[1],
-            "access-group global",
-            line,
-        );
-        return;
-    }
     if toks.len() < 5 || !toks[3].eq_ignore_ascii_case("interface") {
         return;
     }
@@ -1133,30 +1046,20 @@ fn parse_asa_access_group(
         }
     }
     let acl_name = toks[1].to_string();
-    let dir = toks[2];
-    let nameif = toks[4];
-    let ifname = resolve_asa_nameif_or_iface(nameif, nameif_to_iface, model);
-    let is_in = if dir.eq_ignore_ascii_case("in") {
+    let is_in = if toks[2].eq_ignore_ascii_case("in") {
         true
-    } else if dir.eq_ignore_ascii_case("out") {
+    } else if toks[2].eq_ignore_ascii_case("out") {
         false
     } else {
         return;
     };
-    let iface = ensure_iface(model, &ifname);
+    let ifname = resolve_asa_nameif_or_iface(toks[4], nameif_to_iface, model);
+    let sec = ensure_iface(model, &ifname).security_mut();
     if is_in {
-        iface.security_mut().ingress_ipv4_acl = Some(acl_name.clone());
+        sec.ingress_ipv4_acl = Some(acl_name);
     } else {
-        iface.security_mut().egress_ipv4_acl = Some(acl_name.clone());
+        sec.egress_ipv4_acl = Some(acl_name);
     }
-    let dir_label = if is_in { "ingress" } else { "egress" };
-    push_asa_ref(
-        model,
-        StructureKind::Ipv4Acl,
-        &acl_name,
-        format!("interface {ifname} {dir_label}_ipv4_acl"),
-        line,
-    );
 }
 
 struct PendingAsaNat {
@@ -1577,13 +1480,6 @@ fn parse_asa_context_child(ctx_name: &str, line: &str, model: &mut NeutralConfig
         if mapped_if != phys_if && iface.description.is_none() {
             iface.set_description(format!("allocated from {phys_if}"));
         }
-        push_asa_ref(
-            model,
-            StructureKind::Vrf,
-            ctx_name,
-            format!("context {ctx_name} allocate-interface {mapped_if}"),
-            line,
-        );
     }
 }
 
@@ -1596,11 +1492,10 @@ fn parse_asa_aaa_server_top(
     let toks: Vec<&str> = rest.split_whitespace().collect();
     let group = (*toks.first()?).to_string();
     if toks.len() >= 3 && toks[1].eq_ignore_ascii_case("protocol") {
-        let proto = toks[2].to_ascii_lowercase();
-        let list = ensure_aaa_group(aaa_groups, &group, full_line);
-        if !list.methods.contains(&proto) {
-            list.methods.push(proto);
-        }
+        push_unique(
+            &mut ensure_aaa_group(aaa_groups, &group, full_line).methods,
+            toks[2].to_ascii_lowercase(),
+        );
         return None;
     }
     if toks.len() >= 4
