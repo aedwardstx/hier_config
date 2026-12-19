@@ -39,14 +39,12 @@ use crate::sandbox::resolve_sandboxed_path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DatasetKind {
-    /// Standard local snapshot directory (`configs/` + optional `layer1_topology.json`).
+    /// Local snapshot or generic config directory (`configs/`, `--config-dir`, `--repos-dir`).
     SnapshotDir,
     /// Self-contained example directory under `--examples-dir` (`example:<dir>`).
     ExampleDir,
     /// Declarative `schema_version: 1` JSON scenario under `--scenarios-dir` (`scenario:<stem>`).
     DeclarativeScenario,
-    /// Generic local config directory or multi-snapshot repository subdirectory (`repo:<subpath>`).
-    ConfigDir,
 }
 
 /// Scenario check definition preserved on a [`LoadedDataset`] for assertion evaluation.
@@ -1155,7 +1153,7 @@ pub fn discover_repo_dirs(repos_roots: &[PathBuf]) -> Vec<DatasetCatalogEntry> {
                     if seen_ids.insert(id.clone()) {
                         catalog.push(DatasetCatalogEntry {
                             id,
-                            kind: DatasetKind::ConfigDir,
+                            kind: DatasetKind::SnapshotDir,
                             name: child_name.to_string(),
                             description: Some(format!(
                                 "Config directory '{child_name}' ({count} files)"
@@ -1194,7 +1192,7 @@ pub fn discover_repo_dirs(repos_roots: &[PathBuf]) -> Vec<DatasetCatalogEntry> {
                 if seen_ids.insert(id.clone()) {
                     catalog.push(DatasetCatalogEntry {
                         id,
-                        kind: DatasetKind::ConfigDir,
+                        kind: DatasetKind::SnapshotDir,
                         name: rel.clone(),
                         description: Some(format!("Config directory '{rel}' ({count} files)")),
                         device_count: count,
@@ -1509,7 +1507,7 @@ pub fn load_config_dir(
 
     Ok(LoadedDataset {
         id,
-        kind: DatasetKind::ConfigDir,
+        kind: DatasetKind::SnapshotDir,
         name,
         description: Some(format!("Config directory: {}", canon.display())),
         network: holder,

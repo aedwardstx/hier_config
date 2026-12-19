@@ -596,7 +596,7 @@ async fn loads_generic_config_directory_and_enforces_sandbox_and_repo_discovery(
             .as_array()
             .expect("array")
             .iter()
-            .any(|e| e["id"] == "repo:site_alpha" && e["kind"] == "config_dir"),
+            .any(|e| e["id"] == "repo:site_alpha" && e["kind"] == "snapshot_dir"),
         "expected repo:site_alpha in catalog: {catalog}"
     );
 
@@ -622,7 +622,7 @@ async fn loads_generic_config_directory_and_enforces_sandbox_and_repo_discovery(
     assert_eq!(load_resp.status(), StatusCode::OK);
     let summary = body_json(load_resp).await;
     assert_eq!(summary["name"], "Alpha Site");
-    assert_eq!(summary["kind"], "config_dir");
+    assert_eq!(summary["kind"], "snapshot_dir");
     let devs = summary["devices"].as_array().expect("devices");
     assert!(devs.iter().any(|d| d == "r1"));
     assert!(devs.iter().any(|d| d == "r2"));
