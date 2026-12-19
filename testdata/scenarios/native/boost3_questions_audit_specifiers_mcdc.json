@@ -1,0 +1,459 @@
+{
+  "schema_version": 1,
+  "name": "boost3_questions_audit_specifiers_mcdc",
+  "description": "High-coverage declarative scenario exercising questions, audit_suite, specifiers, filter_table, outliers, compare_same_name, interface_mtu, resiliency/security, route_leak_simulation, Junos reth bandwidth, STP/L2/VRRP, and differential perturbations.",
+  "devices": [
+    {
+      "name": "r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname r1\n!\nip vrf TENANT_A\n rd 65001:10\n!\nip vrf TENANT_B\n rd 65001:20\n!\ninterface Loopback0\n ip address 10.0.0.1 255.255.255.255\n ipv6 address 2001:db8::1/128\n!\ninterface GigabitEthernet0/0\n ip address 10.1.12.1 255.255.255.252\n ipv6 address 2001:db8:12::1/64\n ip ospf 1 area 0\n ip access-group EDGE_IN in\n mtu 1500\n no shutdown\n!\ninterface GigabitEthernet0/1\n ip address 10.1.13.1 255.255.255.252\n ip ospf 1 area 0\n mtu 9000\n no shutdown\n!\ninterface GigabitEthernet0/2\n ip vrf forwarding TENANT_A\n ip address 10.10.1.1 255.255.255.0\n mtu 1400\n no shutdown\n!\ninterface GigabitEthernet0/3\n ip vrf forwarding TENANT_B\n ip address 10.20.1.1 255.255.255.0\n mtu 1500\n no shutdown\n!\ninterface GigabitEthernet0/4\n description dormant-link\n ip address 10.99.99.1 255.255.255.252\n shutdown\n!\nrouter ospf 1\n router-id 10.0.0.1\n network 10.0.0.1 0.0.0.0 area 0\n!\nrouter bgp 65001\n bgp router-id 10.0.0.1\n neighbor 10.1.12.2 remote-as 65002\n neighbor 10.1.12.2 route-map RM_EXPORT out\n neighbor 10.1.13.2 remote-as 65003\n network 10.0.0.1 mask 255.255.255.255\n network 192.168.100.0 mask 255.255.255.0\n!\nip route 192.168.100.0 255.255.255.0 Null0\nip route 198.51.100.0 255.255.255.0 10.1.12.2 tag 100\nip route 198.51.100.0 255.255.255.0 10.1.13.2 tag 200\nip route 203.0.113.0 255.255.255.0 10.1.12.2 10 tag 10\nip route 203.0.113.0 255.255.255.0 10.1.13.2 20 tag 20\n!\nip access-list extended EDGE_IN\n permit tcp 10.0.0.0 0.255.255.255 any eq 443\n permit icmp any any\n permit ip any any\n!\nip access-list extended UNUSED_ACL\n permit ip 10.0.0.0 0.255.255.255 any\n!\nip prefix-list PFX_BIG seq 5 permit 10.1.0.0/16 le 24\nip prefix-list PFX_BIG seq 10 permit 10.2.0.0/16 le 24\nip prefix-list PFX_BIG seq 15 permit 10.3.0.0/16 le 24\nip prefix-list PFX_BIG seq 20 permit 10.4.0.0/16 le 24\nip prefix-list PFX_BIG seq 25 permit 10.5.0.0/16 le 24\nip prefix-list PFX_BIG seq 30 permit 10.6.0.0/16 le 24\nip prefix-list PFX_BIG seq 35 permit 10.7.0.0/16 le 24\nip prefix-list PFX_BIG seq 40 permit 10.8.0.0/16 le 24\nip prefix-list PFX_BIG seq 45 permit 192.168.100.0/24\n!\nroute-map RM_EXPORT permit 10\n match ip address prefix-list PFX_BIG\n set local-preference 200\nroute-map RM_EXPORT permit 20\n!\ncontrol-plane\n service-policy input COPP_POLICY\n!\nsnmp-server community public RO\nsnmp-server community secret RW\naaa new-model\naaa authentication login default group tacacs+ local\n!\n"
+    },
+    {
+      "name": "r2",
+      "platform": "JUNIPER_JUNOS",
+      "config": "system {\n    host-name r2;\n}\ninterfaces {\n    ge-0/0/0 {\n        mtu 1500;\n        unit 0 {\n            family inet {\n                address 10.1.12.2/30;\n            }\n            family inet6 {\n                address 2001:db8:12::2/64;\n            }\n        }\n    }\n    ge-0/0/1 {\n        gigether-options {\n            redundant-parent reth0;\n        }\n    }\n    ge-7/0/1 {\n        gigether-options {\n            redundant-parent reth0;\n        }\n    }\n    ge-0/0/2 {\n        gigether-options {\n            redundant-parent reth1;\n        }\n    }\n    ge-1/0/2 {\n        gigether-options {\n            redundant-parent reth1;\n        }\n    }\n    reth0 {\n        unit 0 {\n            family inet {\n                address 10.2.23.1/30;\n            }\n        }\n    }\n    reth1 {\n        unit 0 {\n            family inet {\n                address 10.2.24.1/30;\n            }\n        }\n    }\n    lo0 {\n        unit 0 {\n            family inet {\n                address 10.0.0.2/32;\n            }\n            family inet6 {\n                address 2001:db8::2/128;\n            }\n        }\n    }\n}\nrouting-options {\n    router-id 10.0.0.2;\n    autonomous-system 65002;\n}\nprotocols {\n    ospf {\n        area 0.0.0.0 {\n            interface ge-0/0/0.0;\n            interface reth0.0;\n            interface lo0.0 {\n                passive;\n            }\n        }\n    }\n    bgp {\n        group EBGP {\n            type external;\n            neighbor 10.1.12.1 {\n                peer-as 65001;\n            }\n        }\n    }\n}\nfirewall {\n    family inet {\n        filter EDGE_IN {\n            term allow-https {\n                from {\n                    protocol tcp;\n                    destination-port 443;\n                }\n                then accept;\n            }\n            term allow-all {\n                then accept;\n            }\n        }\n    }\n}\n"
+    },
+    {
+      "name": "r3",
+      "platform": "CISCO_IOS",
+      "config": "hostname r3\n!\ninterface Loopback0\n ip address 10.0.0.3 255.255.255.255\n!\ninterface GigabitEthernet0/0\n ip address 10.1.13.2 255.255.255.252\n ip ospf 1 area 0\n mtu 1500\n no shutdown\n!\ninterface GigabitEthernet0/1\n ip address 10.2.23.2 255.255.255.252\n ip ospf 1 area 0\n mtu 1500\n no shutdown\n!\nrouter ospf 1\n router-id 10.0.0.3\n network 10.0.0.3 0.0.0.0 area 0\n!\nrouter bgp 65003\n bgp router-id 10.0.0.3\n neighbor 10.1.13.1 remote-as 65001\n network 10.0.0.3 mask 255.255.255.255\n!\nip access-list extended EDGE_IN\n permit tcp 10.0.0.0 0.255.255.255 any eq 80\n permit ip any any\n!\nsnmp-server community public RO\n!\n"
+    },
+    {
+      "name": "sw1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname sw1\n!\nvlan 10\n   name USERS\n!\nvlan 20\n   name SERVERS\n!\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 4096\nspanning-tree vlan 20 priority 8192\n!\ninterface Ethernet1\n   switchport trunk allowed vlan 10,20\n   switchport mode trunk\n   no shutdown\n!\ninterface Ethernet2\n   switchport trunk allowed vlan 10,20\n   switchport mode trunk\n   no shutdown\n!\ninterface Ethernet3\n   switchport access vlan 10\n   switchport mode access\n   no shutdown\n!\ninterface Vlan10\n   ip address 10.100.10.2/24\n   vrrp 10 ipv4 10.100.10.1\n   vrrp 10 priority-level 150\n   no shutdown\n!\n"
+    },
+    {
+      "name": "sw2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname sw2\n!\nvlan 10\n   name USERS\n!\nvlan 20\n   name SERVERS\n!\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 32768\nspanning-tree vlan 20 priority 4096\n!\ninterface Ethernet1\n   switchport trunk allowed vlan 10,20\n   switchport mode trunk\n   no shutdown\n!\ninterface Ethernet2\n   switchport trunk allowed vlan 10,20\n   switchport mode trunk\n   no shutdown\n!\ninterface Ethernet3\n   switchport access vlan 20\n   switchport mode access\n   no shutdown\n!\ninterface Vlan10\n   ip address 10.100.10.3/24\n   vrrp 10 ipv4 10.100.10.1\n   vrrp 10 priority-level 100\n   no shutdown\n!\n"
+    }
+  ],
+  "layer1_edges": [
+    {"node1": "r1", "iface1": "GigabitEthernet0/0", "node2": "r2", "iface2": "ge-0/0/0.0"},
+    {"node1": "r1", "iface1": "GigabitEthernet0/1", "node2": "r3", "iface2": "GigabitEthernet0/0"},
+    {"node1": "r2", "iface1": "reth0.0", "node2": "r3", "iface2": "GigabitEthernet0/1"},
+    {"node1": "sw1", "iface1": "Ethernet1", "node2": "sw2", "iface2": "Ethernet1"},
+    {"node1": "sw1", "iface1": "Ethernet2", "node2": "sw2", "iface2": "Ethernet2"}
+  ],
+  "checks": [
+    {
+      "question": "resolve_node_specifier",
+      "params": {"specifier": "r1, r2, r3 \\ r3"},
+      "expect": {"min_rows": 2}
+    },
+    {
+      "question": "resolve_node_specifier",
+      "params": {"specifier": "/r.*/ & /.*2/"},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "resolve_interface_specifier",
+      "params": {"specifier": "@vrf(TENANT_A)", "nodes": "r1"},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "resolve_interface_specifier",
+      "params": {"specifier": "r1[GigabitEthernet0/0, GigabitEthernet0/1] \\ r1[GigabitEthernet0/1]"},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "resolve_ip_specifier",
+      "params": {"specifier": "2001:db8::1-2001:db8::10"},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "resolve_ip_specifier",
+      "params": {"specifier": "10.0.0.1-10.0.0.3, 10.1.12.0/30 \\ 10.0.0.2"},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "resolve_ip_specifier",
+      "params": {"specifier": "GigabitEthernet0/0"},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "resolve_filter_specifier",
+      "params": {"specifier": "/EDGE.*/", "nodes": "r1,r2,r3"},
+      "expect": {"min_rows": 2}
+    },
+    {
+      "question": "resolve_location_specifier",
+      "params": {"specifier": "@enter(r1[GigabitEthernet0/0]), r2[ge-0/0/0.0]"},
+      "expect": {"min_rows": 2}
+    },
+    {
+      "question": "resolve_ips_of_location_specifier",
+      "params": {"specifier": "r1[Loopback0], r2[lo0.0]"},
+      "expect": {"min_rows": 2}
+    },
+    {
+      "question": "interface_properties",
+      "params": {"nodes": ["r1", "r2"], "only_active": true},
+      "expect": {"min_rows": 4}
+    },
+    {
+      "question": "interface_properties",
+      "params": {"nodes": ["r1"], "vrfs": ["TENANT_A"]},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "interface_mtu",
+      "params": {"mtu_bytes": 1500, "comparator": "<"},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "interface_mtu",
+      "params": {"mtu_bytes": 1500, "comparator": ">"},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "interface_mtu",
+      "params": {"mtu_bytes": 1500, "comparator": "=="},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "interface_mtu",
+      "params": {"mtu_bytes": 1500, "comparator": "<="},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "interface_mtu",
+      "params": {"mtu_bytes": 1500, "comparator": ">="},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "switched_vlan_properties",
+      "params": {"nodes": ["sw1", "sw2"], "vlans": [10, 20]},
+      "expect": {"min_rows": 2}
+    },
+    {
+      "question": "vrrp_properties",
+      "params": {"nodes": ["sw1", "sw2"]},
+      "expect": {"min_rows": 2}
+    },
+    {
+      "question": "vrrp_hsrp_properties",
+      "params": {"nodes": ["sw1", "sw2"]},
+      "expect": {"min_rows": 2}
+    },
+    {
+      "question": "stp_topology",
+      "params": {"nodes": ["sw1", "sw2"]},
+      "expect": {"min_rows": 2}
+    },
+    {
+      "question": "assertions",
+      "params": {"kind": "stp_root_bridge", "vlan": 10, "expected_root": "sw1"},
+      "expect": {"passed": true}
+    },
+    {
+      "question": "assertions",
+      "params": {"kind": "stp_root_bridge", "vlan": 10, "expected_root": "sw2"},
+      "expect": {"passed": false}
+    },
+    {
+      "question": "assertions",
+      "params": {"kind": "stp_port_state", "vlan": 10, "node": "sw1", "interface": "Ethernet1", "expected_role": "designated"},
+      "expect": {"passed": true}
+    },
+    {
+      "question": "assertions",
+      "params": {"kind": "stp_port_state", "vlan": 10, "node": "sw2", "interface": "Ethernet2", "expected_role": "blocked"},
+      "expect": {"passed": true}
+    },
+    {
+      "question": "defined_structures",
+      "params": {"nodes": ["r1", "r3"], "structure_types": ["ipv4_acl"]},
+      "expect": {"min_rows": 2}
+    },
+    {
+      "question": "referenced_structures",
+      "params": {"nodes": ["r1"], "names": ["EDGE_IN"]},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "named_structures",
+      "params": {"nodes": ["r1", "r3"], "names": ["EDGE_IN"]},
+      "expect": {"min_rows": 2}
+    },
+    {
+      "question": "unused_structures",
+      "params": {"nodes": ["r1"]},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "compare_same_name",
+      "params": {"nodes": ["r1", "r3"], "names": ["EDGE_IN"]},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "outliers",
+      "params": {"nodes": ["r1", "r2", "r3"], "hypothesis": "same_definition"},
+      "expect": {"min_rows": 0}
+    },
+    {
+      "question": "outliers",
+      "params": {"nodes": ["r1", "r2", "r3"], "hypothesis": "same_name"},
+      "expect": {"min_rows": 0}
+    },
+    {
+      "question": "aaa_authentication_login",
+      "params": {"nodes": ["r1"]},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "snmp_community_clients",
+      "params": {"nodes": ["r1", "r3"], "communities": ["public"]},
+      "expect": {"min_rows": 2}
+    },
+    {
+      "question": "control_plane_security",
+      "params": {"nodes": ["r1", "r2", "r3"]},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "resiliency_issues",
+      "params": {"nodes": ["r1", "r2", "r3"]},
+      "expect": {"min_rows": 0}
+    },
+    {
+      "question": "route_leak_simulation",
+      "params": {"source_node": "r1", "mode": "default"},
+      "expect": {"min_rows": 0}
+    },
+    {
+      "question": "route_leak_simulation",
+      "params": {"source_node": "r1", "mode": "hijack", "target_prefix": "10.0.0.3/32"},
+      "expect": {"min_rows": 0}
+    },
+    {
+      "question": "route_leak_simulation",
+      "params": {"source_node": "r1", "mode": "custom", "prefixes": ["198.51.100.0/24"]},
+      "expect": {"min_rows": 0}
+    },
+    {
+      "question": "routes",
+      "params": {"nodes": ["r1"]},
+      "expect": {"min_rows": 4}
+    },
+    {
+      "question": "lpm_routes",
+      "params": {"nodes": ["r1"], "ip": "198.51.100.5"},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "prefix_tracer",
+      "params": {"prefix": "192.168.100.0/24"},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "ip_owners",
+      "params": {"nodes": ["r1", "r2", "r3"]},
+      "expect": {"min_rows": 6}
+    },
+    {
+      "question": "unique_ip_assignments",
+      "params": {},
+      "expect": {"min_rows": 0}
+    },
+    {
+      "question": "filter_table",
+      "params": {"source_question": "routes", "columns": ["node", "network", "protocol"], "filter": "node == r1"},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "filter_table",
+      "params": {"source_question": "interface_properties", "columns": ["node", "interface", "active"], "filter": "node ~= ^r[0-9]+$"},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "filter_table",
+      "params": {"source_question": "bgp_rib", "columns": ["node", "network"], "filter": "node != sw1"},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "filter_table",
+      "params": {"source_question": "defined_structures", "columns": ["node", "structure_name"]},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "filter_table",
+      "params": {"source_question": "ip_owners", "columns": ["node", "ip"]},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "filter_table",
+      "params": {"source_question": "vi_model", "columns": ["node"]},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "filter_table",
+      "params": {"source_question": "node_properties", "columns": ["node"]},
+      "expect": {"min_rows": 1}
+    },
+    {
+      "question": "init_issues",
+      "params": {},
+      "expect": {"min_rows": 0}
+    },
+    {
+      "question": "parse_warning",
+      "params": {},
+      "expect": {"min_rows": 0}
+    },
+    {
+      "question": "vi_conversion_status",
+      "params": {},
+      "expect": {"min_rows": 5}
+    },
+    {
+      "question": "vi_conversion_warning",
+      "params": {},
+      "expect": {"min_rows": 0}
+    },
+    {
+      "question": "user_provided_layer1_edges",
+      "params": {},
+      "expect": {"min_rows": 5}
+    },
+    {
+      "question": "file_parse_status",
+      "params": {},
+      "expect": {"min_rows": 5}
+    },
+    {
+      "question": "fleet_unknowns_summary",
+      "params": {"include_benign": true},
+      "expect": {"min_rows": 0}
+    },
+    {
+      "question": "fleet_unknowns_summary",
+      "params": {"include_benign": false},
+      "expect": {"min_rows": 0}
+    },
+    {
+      "question": "unknowns_ledger",
+      "params": {},
+      "expect": {"min_rows": 0}
+    },
+    {
+      "question": "audit_suite",
+      "params": {
+        "checks": [
+          "no_loops",
+          "no_shadowed_filters",
+          "bgp_sessions_compatible",
+          "ospf_sessions_compatible"
+        ],
+        "assertions": [
+          {
+            "type": "network_can_reach",
+            "name": "r1_to_r3_loopback",
+            "src": {"device": "r1"},
+            "dst": {"device": "r3"},
+            "require_all_headers": false
+          },
+          {
+            "type": "require_vrf_isolation",
+            "name": "tenant_a_b_isolated",
+            "node_a": "r1",
+            "vrf_a": "TENANT_A",
+            "node_b": "r1",
+            "vrf_b": "TENANT_B"
+          },
+          {
+            "type": "bgp_adjacency",
+            "name": "r1_r2_ebgp",
+            "device_a": "r1",
+            "device_b": "r2",
+            "expected_as_pair": [65001, 65002]
+          },
+          {
+            "type": "ospf_adjacency",
+            "name": "r1_r2_ospf",
+            "device_a": "r1",
+            "device_b": "r2",
+            "expected_area": 0
+          },
+          {
+            "type": "l3_adjacency",
+            "name": "r1_r3_l3",
+            "device_a": "r1",
+            "device_b": "r3"
+          },
+          {
+            "type": "no_protocol_adjacency",
+            "name": "no_bgp_r2_r3",
+            "protocol": "bgp",
+            "device_a": "r2",
+            "device_b": "r3"
+          },
+          {
+            "type": "no_protocol_adjacency",
+            "name": "no_isis_r1_r2",
+            "protocol": "isis",
+            "device_a": "r1",
+            "device_b": "r2"
+          },
+          {
+            "type": "multipath_consistency",
+            "name": "r1_to_r3_mp",
+            "src": {"device": "r1"},
+            "dst": {"device": "r3"}
+          }
+        ]
+      },
+      "expect": {"passed": true}
+    },
+    {
+      "question": "audit_suite",
+      "params": {
+        "checks": ["no_unused_structures", "no_undefined_references"],
+        "assertions": [
+          {
+            "type": "network_cannot_reach",
+            "name": "expect_fail_r1_r3",
+            "src": {"device": "r1"},
+            "dst": {"device": "r3"}
+          },
+          {
+            "type": "isis_adjacency",
+            "name": "expect_fail_isis",
+            "device_a": "r1",
+            "device_b": "r2",
+            "expected_level": "level2"
+          },
+          {
+            "type": "no_protocol_adjacency",
+            "name": "expect_fail_no_ospf",
+            "protocol": "ospf",
+            "device_a": "r1",
+            "device_b": "r2"
+          }
+        ]
+      },
+      "expect": {"passed": false}
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "change_static_and_drop_link",
+      "replace_cli": {
+        "device": "r1",
+        "target": "ip route 198.51.100.0 255.255.255.0 10.1.12.2 tag 100",
+        "replacement": "ip route 198.51.101.0 255.255.255.0 10.1.12.2 tag 101"
+      },
+      "remove_layer1_edges": [
+        {"node1": "r2", "iface1": "reth0.0", "node2": "r3", "iface2": "GigabitEthernet0/1"}
+      ],
+      "checks": [
+        {
+          "question": "routes",
+          "params": {"nodes": ["r1"]},
+          "expect": {"min_rows": 4}
+        }
+      ]
+    }
+  ]
+}

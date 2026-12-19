@@ -153,6 +153,7 @@ use hier_config_topology::{
 };
 use serde::Deserialize;
 
+mod boost3_hooks;
 mod checks_routing;
 mod checks_security;
 mod schema;
