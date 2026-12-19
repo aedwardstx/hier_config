@@ -64,7 +64,12 @@ pub fn build_visual_graph_from_snapshot(
     }
 
     nodes.sort_by(|a, b| a.id.cmp(&b.id));
-    edges.sort_by(|a, b| a.id.cmp(&b.id));
+    edges.sort_by(|a, b| {
+        a.status
+            .severity_rank()
+            .cmp(&b.status.severity_rank())
+            .then_with(|| a.id.cmp(&b.id))
+    });
     groups.sort_by(|a, b| a.id.cmp(&b.id));
 
     let truncated = apply_element_cap(opts.max_elements, &mut nodes, &mut edges);
@@ -233,6 +238,65 @@ fn collect_device_protocols(dev: &NeutralDeviceConfig) -> Vec<&'static str> {
     protocols
 }
 
+fn compute_modeled_pct(dev: &NeutralDeviceConfig, unknown_count: usize) -> usize {
+    if unknown_count == 0 {
+        return 100;
+    }
+    let modeled_units = dev.neutral.interfaces.len()
+        + dev.neutral.vrfs.len()
+        + dev.neutral.routing.bgp_processes.len() * 3
+        + dev.neutral.routing.ospf_processes.len() * 3
+        + dev.neutral.routing.isis_processes.len() * 3
+        + dev.neutral.routing.static_routes.len()
+        + dev.neutral.security.as_deref().map_or(0, |s| {
+            s.ipv4_acls.len() + s.nat_rules.len() + s.zone_policies.len()
+        })
+        + 4;
+    (modeled_units * 100 / (modeled_units + unknown_count)).clamp(5, 99)
+}
+
+fn collect_interface_summaries(
+    dev: &NeutralDeviceConfig,
+) -> (Option<String>, Vec<String>, Vec<String>) {
+    let mut ips = Vec::new();
+    let mut loopback_ip: Option<String> = None;
+    let mut iface_summaries = Vec::new();
+    for (iname, iface) in dev.neutral.interfaces.iter().take(16) {
+        let mut ip_parts = Vec::new();
+        if let Some(l3) = iface.l3.as_deref() {
+            for p in &l3.ipv4_addresses {
+                let s = p.to_string();
+                if loopback_ip.is_none() && iname.to_ascii_lowercase().starts_with("lo") {
+                    loopback_ip = Some(s.clone());
+                }
+                if ips.len() < 12 {
+                    ips.push(s.clone());
+                }
+                ip_parts.push(s);
+            }
+            for p in &l3.ipv6_addresses {
+                let s = p.to_string();
+                if ips.len() < 12 {
+                    ips.push(s.clone());
+                }
+                ip_parts.push(s);
+            }
+        }
+        let state = if iface.is_enabled() { "up" } else { "down" };
+        let ip_str = if ip_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", ip_parts.join(","))
+        };
+        iface_summaries.push(format!("{iname}[{state}]{ip_str}"));
+    }
+    (
+        loopback_ip.or_else(|| ips.first().cloned()),
+        ips,
+        iface_summaries,
+    )
+}
+
 fn build_device_metadata(
     dev: &NeutralDeviceConfig,
     unknown_count: usize,
@@ -257,33 +321,9 @@ fn build_device_metadata(
             metadata.insert("router_id".to_string(), rid.to_string());
         }
     }
-    let mut ips = Vec::new();
-    let mut iface_summaries = Vec::new();
-    for (iname, iface) in dev.neutral.interfaces.iter().take(16) {
-        let mut ip_parts = Vec::new();
-        if let Some(l3) = iface.l3.as_deref() {
-            for p in &l3.ipv4_addresses {
-                let s = p.to_string();
-                if ips.len() < 12 {
-                    ips.push(s.clone());
-                }
-                ip_parts.push(s);
-            }
-            for p in &l3.ipv6_addresses {
-                let s = p.to_string();
-                if ips.len() < 12 {
-                    ips.push(s.clone());
-                }
-                ip_parts.push(s);
-            }
-        }
-        let state = if iface.is_enabled() { "up" } else { "down" };
-        let ip_str = if ip_parts.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", ip_parts.join(","))
-        };
-        iface_summaries.push(format!("{iname}[{state}]{ip_str}"));
+    let (primary_ip, ips, iface_summaries) = collect_interface_summaries(dev);
+    if let Some(primary) = primary_ip {
+        metadata.insert("primary_ip".to_string(), primary);
     }
     if !ips.is_empty() {
         metadata.insert("ips".to_string(), ips.join(", "));
@@ -291,6 +331,10 @@ fn build_device_metadata(
     if !iface_summaries.is_empty() {
         metadata.insert("iface_summary".to_string(), iface_summaries.join(" | "));
     }
+    metadata.insert(
+        "modeled_pct".to_string(),
+        compute_modeled_pct(dev, unknown_count).to_string(),
+    );
     metadata.insert("unknowns".to_string(), unknown_count.to_string());
     metadata
 }
@@ -430,7 +474,15 @@ fn build_l1_lens(
                 continue;
             }
             let mut metadata = BTreeMap::new();
-            enrich_interface_edge_metadata(snapshot, &key.0, &key.1, &key.2, &key.3, &mut metadata);
+            metadata.insert("link_origin".to_string(), "explicit_l1".to_string());
+            let status = enrich_interface_edge_metadata(
+                snapshot,
+                &key.0,
+                &key.1,
+                &key.2,
+                &key.3,
+                &mut metadata,
+            );
             edges.push(VisualEdge {
                 id: format!("l1:{}:{}-{}:{}", key.0, key.1, key.2, key.3),
                 source: key.0,
@@ -439,7 +491,7 @@ fn build_l1_lens(
                 target_iface: Some(key.3.clone()),
                 label: format!("{} ↔ {}", key.1, key.3),
                 protocol: "l1".to_string(),
-                status: EdgeStatus::Up,
+                status,
                 bidirectional: true,
                 metadata,
             });
@@ -458,7 +510,15 @@ fn build_l1_lens(
                 continue;
             }
             let mut metadata = BTreeMap::new();
-            enrich_interface_edge_metadata(snapshot, &key.0, &key.1, &key.2, &key.3, &mut metadata);
+            metadata.insert("link_origin".to_string(), "inferred_l3".to_string());
+            let status = enrich_interface_edge_metadata(
+                snapshot,
+                &key.0,
+                &key.1,
+                &key.2,
+                &key.3,
+                &mut metadata,
+            );
             edges.push(VisualEdge {
                 id: format!("l1_inferred:{}:{}-{}:{}", key.0, key.1, key.2, key.3),
                 source: key.0,
@@ -467,7 +527,7 @@ fn build_l1_lens(
                 target_iface: Some(key.3.clone()),
                 label: format!("{} ↔ {}", key.1, key.3),
                 protocol: "l1_inferred".to_string(),
-                status: EdgeStatus::Up,
+                status,
                 bidirectional: true,
                 metadata,
             });
@@ -515,11 +575,23 @@ fn build_l2_stp_lens(
         let is_blocked = blocked_ports.contains(&(key.0.clone(), key.1.clone()))
             || blocked_ports.contains(&(key.2.clone(), key.3.clone()));
         let mut metadata = BTreeMap::new();
-        enrich_interface_edge_metadata(snapshot, &key.0, &key.1, &key.2, &key.3, &mut metadata);
+        metadata.insert("link_origin".to_string(), "inferred_l2".to_string());
+        let iface_status =
+            enrich_interface_edge_metadata(snapshot, &key.0, &key.1, &key.2, &key.3, &mut metadata);
         metadata.insert(
             "stp_state".to_string(),
             if is_blocked { "blocking" } else { "forwarding" }.to_string(),
         );
+        let status = if iface_status == EdgeStatus::Down {
+            EdgeStatus::Down
+        } else if is_blocked {
+            metadata
+                .entry("problem_reason".to_string())
+                .or_insert_with(|| "STP port in blocking/alternate state".to_string());
+            EdgeStatus::Blocked
+        } else {
+            iface_status
+        };
         edges.push(VisualEdge {
             id: format!("l2:{}:{}-{}:{}", key.0, key.1, key.2, key.3),
             source: key.0,
@@ -532,11 +604,7 @@ fn build_l2_stp_lens(
                 format!("L2 {} / {}", key.1, key.3)
             },
             protocol: "stp".to_string(),
-            status: if is_blocked {
-                EdgeStatus::Blocked
-            } else {
-                EdgeStatus::Up
-            },
+            status,
             bidirectional: true,
             metadata,
         });
@@ -596,6 +664,7 @@ fn append_session_edges(
         }
         let mut metadata = BTreeMap::new();
         metadata.insert("status".to_string(), status_raw.clone());
+        metadata.insert("link_origin".to_string(), "protocol".to_string());
         for extra_key in [
             "reason",
             "vrf",
@@ -604,19 +673,39 @@ fn append_session_edges(
             "local_ip",
             "remote_ip",
             "area",
+            "network_type",
+            "cost",
+            "level",
+            "metric",
             "interface",
+            "remote_interface",
         ] {
             let val = cell_str(row, extra_key);
             if !val.is_empty() {
                 metadata.insert(extra_key.to_string(), val);
             }
         }
+        if status.is_problem() {
+            let reason = metadata
+                .get("reason")
+                .cloned()
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "{} session status: {status_raw}",
+                        protocol.to_ascii_uppercase()
+                    )
+                });
+            metadata.insert("problem_reason".to_string(), reason);
+        }
+        let src_iface = metadata.get("interface").cloned();
+        let dst_iface = metadata.get("remote_interface").cloned();
         edges.push(VisualEdge {
             id: format!("{protocol}:{a}-{b}"),
             source: a,
             target: b,
-            source_iface: None,
-            target_iface: None,
+            source_iface: src_iface,
+            target_iface: dst_iface,
             label: format!("{} ({status_raw})", protocol.to_ascii_uppercase()),
             protocol: protocol.to_string(),
             status,
@@ -643,7 +732,9 @@ fn build_l3_routing_lens(
             continue;
         }
         let mut metadata = BTreeMap::new();
-        enrich_interface_edge_metadata(snapshot, &key.0, &key.1, &key.2, &key.3, &mut metadata);
+        metadata.insert("link_origin".to_string(), "inferred_l3".to_string());
+        let status =
+            enrich_interface_edge_metadata(snapshot, &key.0, &key.1, &key.2, &key.3, &mut metadata);
         edges.push(VisualEdge {
             id: format!("l3:{}:{}-{}:{}", key.0, key.1, key.2, key.3),
             source: key.0,
@@ -652,7 +743,7 @@ fn build_l3_routing_lens(
             target_iface: Some(key.3.clone()),
             label: format!("L3 {} / {}", key.1, key.3),
             protocol: "l3".to_string(),
-            status: EdgeStatus::Up,
+            status,
             bidirectional: true,
             metadata,
         });
@@ -1106,6 +1197,93 @@ fn apply_element_cap(
     true
 }
 
+fn enrich_endpoint_l3_l2(
+    iface: &hier_config_ir::InterfaceConfig,
+    prefix: &str,
+    metadata: &mut BTreeMap<String, String>,
+) {
+    if let Some(l3) = iface.l3.as_deref() {
+        if let Some(ip) = l3.ipv4_addresses.first() {
+            metadata.insert(format!("{prefix}_ip"), ip.to_string());
+        } else if let Some(ip6) = l3.ipv6_addresses.first() {
+            metadata.insert(format!("{prefix}_ip"), ip6.to_string());
+        }
+        if let Some(ip6) = l3.ipv6_addresses.first() {
+            metadata.insert(format!("{prefix}_ipv6"), ip6.to_string());
+        }
+        if let Some(vrf) = &l3.vrf {
+            metadata.insert(format!("{prefix}_vrf"), vrf.clone());
+            metadata
+                .entry("vrf".to_string())
+                .or_insert_with(|| vrf.clone());
+        }
+    }
+    if let Some(l2) = iface.l2.as_deref() {
+        if let Some(vlan) = l2.access_vlan {
+            metadata
+                .entry("access_vlan".to_string())
+                .or_insert_with(|| vlan.to_string());
+        }
+        if let Some(nv) = l2.native_vlan {
+            metadata
+                .entry("native_vlan".to_string())
+                .or_insert_with(|| nv.to_string());
+        }
+        if !l2.allowed_vlans.is_empty() {
+            metadata
+                .entry("allowed_vlans".to_string())
+                .or_insert_with(|| format!("{:?}", l2.allowed_vlans));
+        }
+    }
+}
+
+fn enrich_endpoint_acls(
+    iface: &hier_config_ir::InterfaceConfig,
+    prefix: &str,
+    metadata: &mut BTreeMap<String, String>,
+) {
+    let Some(sec) = iface.security.as_deref() else {
+        return;
+    };
+    let mut acls = Vec::new();
+    for (tag, acl) in [
+        ("in", &sec.ingress_ipv4_acl),
+        ("out", &sec.egress_ipv4_acl),
+        ("in6", &sec.ingress_ipv6_acl),
+        ("out6", &sec.egress_ipv6_acl),
+    ] {
+        if let Some(name) = acl {
+            acls.push(format!("{tag}:{name}"));
+        }
+    }
+    if !acls.is_empty() {
+        metadata.insert(format!("{prefix}_acls"), acls.join(", "));
+    }
+}
+
+fn enrich_endpoint_metadata(
+    iface: &hier_config_ir::InterfaceConfig,
+    prefix: &str,
+    metadata: &mut BTreeMap<String, String>,
+) -> (bool, Option<u32>) {
+    let enabled = iface.is_enabled();
+    metadata.insert(
+        format!("{prefix}_admin"),
+        if enabled { "up" } else { "down" }.to_string(),
+    );
+    if let Some(mtu) = iface.mtu {
+        metadata.insert(format!("{prefix}_mtu"), mtu.to_string());
+    }
+    if let Some(desc) = iface.description.as_deref()
+        && !desc.is_empty()
+    {
+        metadata.insert(format!("{prefix}_desc"), desc.to_string());
+    }
+    enrich_endpoint_l3_l2(iface, prefix, metadata);
+    enrich_endpoint_acls(iface, prefix, metadata);
+    (enabled, iface.mtu)
+}
+
 fn enrich_interface_edge_metadata(
     snapshot: &NetworkSnapshot,
     src_node: &str,
@@ -1113,38 +1291,46 @@ fn enrich_interface_edge_metadata(
     dst_node: &str,
     dst_iface: &str,
     metadata: &mut BTreeMap<String, String>,
-) {
+) -> EdgeStatus {
+    let mut src_up = true;
+    let mut dst_up = true;
+    let mut src_mtu = None;
+    let mut dst_mtu = None;
+
     if let Some(iface) = snapshot
         .device(src_node)
         .and_then(|d| d.neutral.interfaces.get(src_iface))
     {
-        if let Some(l3) = iface.l3.as_deref() {
-            if let Some(ip) = l3.ipv4_addresses.first() {
-                metadata.insert("source_ip".to_string(), ip.to_string());
-            } else if let Some(ip6) = l3.ipv6_addresses.first() {
-                metadata.insert("source_ip".to_string(), ip6.to_string());
-            }
-            if let Some(vrf) = &l3.vrf {
-                metadata.insert("vrf".to_string(), vrf.clone());
-            }
-        }
-        if let Some(l2) = iface.l2.as_deref()
-            && let Some(vlan) = l2.access_vlan
-        {
-            metadata.insert("access_vlan".to_string(), vlan.to_string());
-        }
+        (src_up, src_mtu) = enrich_endpoint_metadata(iface, "source", metadata);
     }
     if let Some(iface) = snapshot
         .device(dst_node)
         .and_then(|d| d.neutral.interfaces.get(dst_iface))
-        && let Some(l3) = iface.l3.as_deref()
     {
-        if let Some(ip) = l3.ipv4_addresses.first() {
-            metadata.insert("target_ip".to_string(), ip.to_string());
-        } else if let Some(ip6) = l3.ipv6_addresses.first() {
-            metadata.insert("target_ip".to_string(), ip6.to_string());
-        }
+        (dst_up, dst_mtu) = enrich_endpoint_metadata(iface, "target", metadata);
     }
+
+    if !src_up || !dst_up {
+        let reason = match (src_up, dst_up) {
+            (false, false) => {
+                format!("Both {src_node}:{src_iface} and {dst_node}:{dst_iface} are admin down")
+            }
+            (false, true) => format!("{src_node}:{src_iface} is administratively shutdown"),
+            _ => format!("{dst_node}:{dst_iface} is administratively shutdown"),
+        };
+        metadata.insert("problem_reason".to_string(), reason);
+        return EdgeStatus::Down;
+    }
+    if let (Some(m1), Some(m2)) = (src_mtu, dst_mtu)
+        && m1 != m2
+    {
+        metadata.insert(
+            "problem_reason".to_string(),
+            format!("MTU mismatch: {src_node}:{src_iface} ({m1}) vs {dst_node}:{dst_iface} ({m2})"),
+        );
+        return EdgeStatus::Degraded;
+    }
+    EdgeStatus::Up
 }
 
 fn assign_deterministic_layout(nodes: &mut [VisualNode], edges: &[VisualEdge]) {
@@ -1176,11 +1362,11 @@ fn assign_deterministic_layout(nodes: &mut [VisualNode], edges: &[VisualEdge]) {
     }
 
     let max_per_row = 7_usize;
-    let col_spacing = 240.0_f64;
-    let row_spacing = 152.0_f64;
-    let subrow_spacing = 112.0_f64;
-    let left_margin = 165.0_f64;
-    let top_margin = 96.0_f64;
+    let col_spacing = 264.0_f64;
+    let row_spacing = 176.0_f64;
+    let subrow_spacing = 132.0_f64;
+    let left_margin = 180.0_f64;
+    let top_margin = 104.0_f64;
 
     // Initial X estimate by index within each tier.
     let mut tier_order: Vec<Vec<usize>> = by_tier.into_values().collect();

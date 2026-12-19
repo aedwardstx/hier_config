@@ -16,7 +16,7 @@ use hier_config_server::{
 use hier_config_viz::GraphOptions;
 use serde::Deserialize;
 
-use crate::state::StudioQuery;
+use crate::state::{AssertionItem, StudioQuery};
 use crate::views::{StudioPageData, render_studio_html};
 
 #[derive(Debug, Deserialize)]
@@ -209,6 +209,7 @@ fn build_page_data(
     let mut graph = None;
     let mut trace_summary = None;
     let mut fleet_health = None;
+    let mut assertions = Vec::new();
 
     if let Some(snap) = &active_snapshot {
         match query.active_tab() {
@@ -260,6 +261,9 @@ fn build_page_data(
                     Ok(res) => question_result = Some(res),
                     Err(err) => banner = Some(err.to_string()),
                 }
+            }
+            "assertions" => {
+                assertions = evaluate_ssr_assertions(svc, principal, &snap.id);
             }
             "health" => match svc.fleet_health(principal, &snap.id) {
                 Ok(h) => fleet_health = Some(h),
@@ -326,6 +330,187 @@ fn build_page_data(
         trace_summary,
         stage_result,
         fleet_health,
+        assertions,
         banner,
     })
+}
+
+fn append_fleet_health_assertions(
+    svc: &ApplicationService,
+    principal: &Principal,
+    snapshot_id: &str,
+    items: &mut Vec<AssertionItem>,
+) {
+    let Ok(health) = svc.fleet_health(principal, snapshot_id) else {
+        return;
+    };
+    let res_issues = health.resiliency_issues.as_array().map_or(0, Vec::len);
+    items.push(AssertionItem {
+        name: "Zero Resiliency / SPOF Issues".to_string(),
+        category: "resiliency".to_string(),
+        passed: res_issues == 0,
+        severity: if res_issues > 0 { "high" } else { "info" }.to_string(),
+        summary: if res_issues == 0 {
+            "No single points of failure or redundancy gaps detected".to_string()
+        } else {
+            format!("{res_issues} resiliency issue(s) detected across fleet")
+        },
+        details: serde_json::to_string_pretty(&health.resiliency_issues)
+            .unwrap_or_else(|_| "[]".to_string()),
+        expected: "0 resiliency issues".to_string(),
+        actual: format!("{res_issues} issue(s)"),
+    });
+
+    let cp_findings = health.control_plane_findings.as_array().map_or(0, Vec::len);
+    items.push(AssertionItem {
+        name: "Control-Plane Security Posture".to_string(),
+        category: "security".to_string(),
+        passed: cp_findings == 0,
+        severity: if cp_findings > 0 { "high" } else { "info" }.to_string(),
+        summary: if cp_findings == 0 {
+            "No unauthenticated or weak control-plane security findings".to_string()
+        } else {
+            format!("{cp_findings} control-plane security finding(s) detected")
+        },
+        details: serde_json::to_string_pretty(&health.control_plane_findings)
+            .unwrap_or_else(|_| "[]".to_string()),
+        expected: "0 control-plane findings".to_string(),
+        actual: format!("{cp_findings} finding(s)"),
+    });
+
+    let snowflakes = health
+        .symmetry
+        .get("snowflakes")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    items.push(AssertionItem {
+        name: "Site Symmetry Consistency (Zero Snowflakes)".to_string(),
+        category: "hygiene".to_string(),
+        passed: snowflakes == 0,
+        severity: if snowflakes > 0 { "medium" } else { "info" }.to_string(),
+        summary: if snowflakes == 0 {
+            "All peer sites conform to symmetric structural cohorts".to_string()
+        } else {
+            format!("{snowflakes} structural snowflake outlier(s) detected")
+        },
+        details: serde_json::to_string_pretty(&health.symmetry)
+            .unwrap_or_else(|_| "{}".to_string()),
+        expected: "0 structural snowflakes".to_string(),
+        actual: format!("{snowflakes} snowflake(s)"),
+    });
+}
+
+fn append_protocol_session_assertions(
+    svc: &ApplicationService,
+    principal: &Principal,
+    snapshot_id: &str,
+    items: &mut Vec<AssertionItem>,
+) {
+    for (q_slug, label, cat) in [
+        (
+            "bgp_session_compatibility",
+            "BGP Session Compatibility",
+            "routing",
+        ),
+        (
+            "ospf_session_compatibility",
+            "OSPF Session Compatibility",
+            "routing",
+        ),
+        (
+            "isis_session_compatibility",
+            "IS-IS Session Compatibility",
+            "routing",
+        ),
+    ] {
+        let Ok(resp) = svc.run_question(
+            principal,
+            snapshot_id,
+            &QuestionRequest {
+                question: q_slug.to_string(),
+                nodes: Vec::new(),
+                params: serde_json::Value::Null,
+            },
+        ) else {
+            continue;
+        };
+        let rows = resp
+            .table
+            .get("rows")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let failing: Vec<&serde_json::Value> = rows
+            .iter()
+            .filter(|r| {
+                let obj = r.get("values").unwrap_or(r);
+                let st = obj
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                !st.is_empty() && !st.contains("UNIQUE_MATCH") && st != "COMPATIBLE"
+            })
+            .collect();
+        let fail_cnt = failing.len();
+        items.push(AssertionItem {
+            name: label.to_string(),
+            category: cat.to_string(),
+            passed: fail_cnt == 0,
+            severity: if fail_cnt > 0 { "critical" } else { "info" }.to_string(),
+            summary: if rows.is_empty() {
+                format!("No {label} sessions configured in snapshot")
+            } else if fail_cnt == 0 {
+                format!("All {} session(s) are compatible", rows.len())
+            } else {
+                format!(
+                    "{fail_cnt} of {} session(s) are incompatible or degraded",
+                    rows.len()
+                )
+            },
+            details: serde_json::to_string_pretty(&failing).unwrap_or_else(|_| "[]".to_string()),
+            expected: "All sessions UNIQUE_MATCH / COMPATIBLE".to_string(),
+            actual: format!("{fail_cnt} incompatible out of {}", rows.len()),
+        });
+    }
+}
+
+fn evaluate_ssr_assertions(
+    svc: &ApplicationService,
+    principal: &Principal,
+    snapshot_id: &str,
+) -> Vec<AssertionItem> {
+    let mut items = Vec::new();
+    append_fleet_health_assertions(svc, principal, snapshot_id, &mut items);
+    append_protocol_session_assertions(svc, principal, snapshot_id, &mut items);
+
+    if let Ok(resp) = svc.run_question(
+        principal,
+        snapshot_id,
+        &QuestionRequest {
+            question: "undefined_references".to_string(),
+            nodes: Vec::new(),
+            params: serde_json::Value::Null,
+        },
+    ) {
+        let count = resp.row_count;
+        items.push(AssertionItem {
+            name: "Zero Undefined References".to_string(),
+            category: "hygiene".to_string(),
+            passed: count == 0,
+            severity: if count > 0 { "high" } else { "info" }.to_string(),
+            summary: if count == 0 {
+                "All referenced ACLs, route-maps, VRFs, and prefix-lists are defined".to_string()
+            } else {
+                format!("{count} undefined reference(s) found")
+            },
+            details: serde_json::to_string_pretty(&resp.table).unwrap_or_else(|_| "{}".to_string()),
+            expected: "0 undefined references".to_string(),
+            actual: format!("{count} undefined reference(s)"),
+        });
+    }
+
+    // Float failing assertions to the very top!
+    items.sort_by(|a, b| a.passed.cmp(&b.passed).then_with(|| a.name.cmp(&b.name)));
+    items
 }
