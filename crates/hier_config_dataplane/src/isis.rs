@@ -460,6 +460,14 @@ fn evaluate_isis_link(
         (false, false) => return None,
     };
 
+    if !hier_config_ir::is_loopback_interface_name(iface1)
+        && !hier_config_ir::is_loopback_interface_name(iface2)
+        && hier_config_ir::effective_mtu(dev1, iface1).mtu
+            != hier_config_ir::effective_mtu(dev2, iface2).mtu
+    {
+        return None;
+    }
+
     let (_bfd_enabled, bfd_ok) =
         evaluate_isis_bfd_compatibility(&dev1.neutral, &b1, Some(&dev2.neutral), Some(&b2));
     if !bfd_ok {

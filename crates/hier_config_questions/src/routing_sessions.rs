@@ -443,7 +443,7 @@ impl OspfSessionCompatibilityQuestion {
                     for edge in neighbors {
                         let local_adv = ospf.advanced.as_deref();
                         let remote_info = snapshot.devices().get(&edge.node2.node).and_then(|d| {
-                            find_ospf_iface_info(&d.neutral, &ospf.vrf, &edge.node2.interface)
+                            find_ospf_iface_info(d, &ospf.vrf, &edge.node2.interface)
                         });
 
                         let (remote_area_val, status, reason) = match remote_info {
@@ -463,7 +463,7 @@ impl OspfSessionCompatibilityQuestion {
                             Some(remote) => {
                                 let area_val = AnswerValue::from(u64::from(remote.area));
                                 let (st, rsn) = evaluate_ospf_link_compatibility(
-                                    &device.neutral,
+                                    device,
                                     ospf,
                                     local_area,
                                     local_passive,
@@ -498,10 +498,9 @@ impl OspfSessionCompatibilityQuestion {
     }
 }
 
-const DEFAULT_IPV4_IP_MTU: u32 = 1500;
-
 #[derive(Clone, Copy)]
 struct RemoteOspfIfaceInfo<'a> {
+    device: &'a hier_config_ir::DeviceConfig,
     model: &'a NeutralConfig,
     area: u32,
     passive: bool,
@@ -576,7 +575,7 @@ fn ipv4_prefix_len_for_ip(iface: &NeutralInterface, ip: IpAddr) -> Option<u8> {
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_ospf_link_compatibility(
-    local_model: &NeutralConfig,
+    local_dev: &hier_config_ir::DeviceConfig,
     local_ospf: &OspfProcess,
     local_area: u32,
     local_passive: bool,
@@ -586,6 +585,7 @@ fn evaluate_ospf_link_compatibility(
     remote: RemoteOspfIfaceInfo<'_>,
     remote_ip: IpAddr,
 ) -> (OspfSessionStatus, &'static str) {
+    let local_model = &local_dev.neutral;
     if local_passive || remote.passive {
         return (
             OspfSessionStatus::Passive,
@@ -609,8 +609,8 @@ fn evaluate_ospf_link_compatibility(
     {
         return (OspfSessionStatus::Incompatible, "OSPF subnet mask mismatch");
     }
-    let local_mtu = local_iface.mtu.unwrap_or(DEFAULT_IPV4_IP_MTU);
-    let remote_mtu = remote.iface.mtu.unwrap_or(DEFAULT_IPV4_IP_MTU);
+    let local_mtu = hier_config_ir::effective_mtu(local_dev, &local_iface.name).mtu;
+    let remote_mtu = hier_config_ir::effective_mtu(remote.device, &remote.iface.name).mtu;
     let local_ignores_mtu =
         local_adv.is_some_and(|a| a.ospf_mtu_ignore.contains(&local_iface.name));
     let remote_ignores_mtu = remote
@@ -707,7 +707,7 @@ fn check_l1_subnet_mask_mismatch(
             continue;
         };
         let remote_dev = snapshot.devices().get(&remote_ep.node)?;
-        let remote_info = find_ospf_iface_info(&remote_dev.neutral, vrf, &remote_ep.interface)?;
+        let remote_info = find_ospf_iface_info(remote_dev, vrf, &remote_ep.interface)?;
         for p1 in local_iface.ipv4_addresses() {
             for p2 in remote_info.iface.ipv4_addresses() {
                 if p1.prefix_len() != p2.prefix_len()
@@ -733,10 +733,11 @@ fn check_l1_subnet_mask_mismatch(
 }
 
 fn find_ospf_iface_info<'a>(
-    config: &'a NeutralConfig,
+    device: &'a hier_config_ir::DeviceConfig,
     vrf: &str,
     iface_name: &str,
 ) -> Option<RemoteOspfIfaceInfo<'a>> {
+    let config = &device.neutral;
     let iface = config.interfaces.get(iface_name)?;
     if !iface.is_enabled() || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
         return None;
@@ -748,6 +749,7 @@ fn find_ospf_iface_info<'a>(
         if let Some(area) = ospf.area_for_interface(iface_name, iface.ipv4_addresses()) {
             let adv = ospf.advanced.as_deref();
             return Some(RemoteOspfIfaceInfo {
+                device,
                 model: config,
                 area,
                 passive: ospf.is_interface_passive(iface_name),

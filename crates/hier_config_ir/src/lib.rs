@@ -26,6 +26,7 @@ pub mod load_balancer;
 pub mod management;
 pub mod merge;
 pub mod mpls;
+pub mod mtu;
 pub mod multicast;
 pub mod nac;
 pub mod nfv_sdwan;
@@ -124,6 +125,11 @@ pub use mpls::{
     RsvpPathOption, RsvpTeTunnel, SrAdjSid, SrCandidatePath, SrCandidatePathKind,
     SrExplicitSegment, SrOdnTemplate, SrTePolicy, StaticMplsLsp, TeMetricType, TiLfaConfig,
     TiLfaTiebreaker, TiLfaTiebreakerKind,
+};
+pub use mtu::{
+    DEFAULT_ETHERNET_IP_MTU, DEFAULT_GRE_IPV4_MTU, DEFAULT_IPSEC_TUNNEL_MTU, DEFAULT_LOOPBACK_MTU,
+    DEFAULT_PROCURVE_JUMBO_MTU, EffectiveMtu, MtuSource, effective_mtu,
+    effective_mtu_for_device_with_default, effective_mtu_with_ext,
 };
 pub use multicast::{
     BierEncap, BierSubDomainConfig, BierUnderlay, BitStringLength, BsrCandidate,

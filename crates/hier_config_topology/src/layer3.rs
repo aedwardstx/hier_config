@@ -7,7 +7,10 @@ use crate::layer1::Layer1Topology;
 use crate::layer2::{Layer2Topology, is_switchport_l2, parse_svi_vlan};
 use crate::nfv_sdwan::{InlineNfvHop, synthesize_transparent_nfv_l3_edges};
 use crate::snapshot::{NetworkSnapshot, NodeInterface, device_vlan_is_active};
-use hier_config_ir::{DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix};
+use hier_config_ir::{
+    DEFAULT_ETHERNET_IP_MTU, DEFAULT_VRF, EffectiveMtu, IpPrefix, Ipv4Prefix, Ipv6Prefix,
+    MtuSource, effective_mtu, is_loopback_interface_name,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
@@ -176,6 +179,60 @@ impl Layer3Topology {
             .take_while(|edge| &edge.node1 == endpoint)
             .collect()
     }
+
+    /// Returns all directed Layer 3 edges whose endpoints have mismatched
+    /// effective IP/L3 MTUs (exempting loopback endpoints).
+    #[must_use]
+    pub fn mtu_mismatches(&self, snapshot: &NetworkSnapshot) -> Vec<Layer3MtuMismatch> {
+        let mut mismatches = Vec::new();
+        for edge in &self.edges {
+            if is_loopback_interface_name(&edge.node1.interface)
+                || is_loopback_interface_name(&edge.node2.interface)
+            {
+                continue;
+            }
+            let mtu1 = resolve_l3_endpoint_mtu(snapshot, &edge.node1);
+            let mtu2 = resolve_l3_endpoint_mtu(snapshot, &edge.node2);
+            if mtu1.mtu != mtu2.mtu {
+                mismatches.push(Layer3MtuMismatch {
+                    node1: edge.node1.clone(),
+                    node2: edge.node2.clone(),
+                    mtu1,
+                    mtu2,
+                    vrf: edge.vrf.clone(),
+                });
+            }
+        }
+        mismatches
+    }
+}
+
+/// Layer 3 adjacency endpoint pair whose effective IP/L3 MTUs do not match.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Layer3MtuMismatch {
+    /// Local interface or host endpoint.
+    pub node1: NodeInterface,
+    /// Remote peer interface or host endpoint.
+    pub node2: NodeInterface,
+    /// Resolved effective IP/L3 MTU on `node1`.
+    pub mtu1: EffectiveMtu,
+    /// Resolved effective IP/L3 MTU on `node2`.
+    pub mtu2: EffectiveMtu,
+    /// VRF shared by both endpoints.
+    pub vrf: String,
+}
+
+/// Resolves the effective IP/L3 MTU of a Layer 3 [`NodeInterface`] endpoint in
+/// `snapshot` (devices use [`effective_mtu`]; hosts default to `1500`).
+#[must_use]
+pub fn resolve_l3_endpoint_mtu(
+    snapshot: &NetworkSnapshot,
+    endpoint: &NodeInterface,
+) -> EffectiveMtu {
+    snapshot.device(&endpoint.node).map_or_else(
+        || EffectiveMtu::new(DEFAULT_ETHERNET_IP_MTU, MtuSource::VendorDefault),
+        |dev| effective_mtu(dev, &endpoint.interface),
+    )
 }
 
 fn min_edge_for_pair(node1: NodeInterface, node2: NodeInterface) -> Layer3Edge {

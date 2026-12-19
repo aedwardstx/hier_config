@@ -713,13 +713,23 @@ impl InterfaceMtuQuestion {
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
         let columns = answer_columns! {
             "interface": Str, "node": Str, "interface_name": Str, "vrf": Str,
-            "mtu": Int,
+            "mtu": Int, "mtu_source": Str,
         };
 
         let mut rows = Vec::new();
         for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for (iface_name, iface) in &device.neutral.interfaces {
-                let effective_mtu = iface.mtu.unwrap_or(self.default_mtu);
+                let resolved = hier_config_ir::effective_mtu_for_device_with_default(
+                    device,
+                    iface_name,
+                    self.default_mtu,
+                );
+                // Preserve backward compatibility for implicit loopbacks when comparing against `default_mtu`.
+                let effective_mtu = if resolved.source == hier_config_ir::MtuSource::VendorDefault {
+                    self.default_mtu
+                } else {
+                    resolved.mtu
+                };
                 if !self.comparator.matches(effective_mtu, self.mtu_bytes) {
                     continue;
                 }
@@ -729,6 +739,7 @@ impl InterfaceMtuQuestion {
                     "node" => node.as_str(),
                     "interface_name" => iface_name.as_str(), "vrf" => vrf,
                     "mtu" => effective_mtu,
+                    "mtu_source" => resolved.source.as_str(),
                 });
             }
         }

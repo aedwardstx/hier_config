@@ -1437,7 +1437,6 @@ fn apply_ospf_adv_node_flags(
     }
 }
 
-const DEFAULT_IPV4_IP_MTU: u32 = 1500;
 const DEFAULT_BUNDLE_MEMBER_BW_KBPS: u64 = 1_000_000;
 
 fn effective_ospf_interface_cost(
@@ -1512,21 +1511,23 @@ pub fn resolve_ospf_bfd_endpoint<'a>(
 }
 
 fn ospf_link_mtu_and_bfd_ok(
-    src_model: &NeutralConfig,
+    src_dev: &hier_config_ir::DeviceConfig,
     src_adv: Option<&OspfAdvancedConfig>,
     src_if_name: &str,
-    dst_model: &NeutralConfig,
+    dst_dev: &hier_config_ir::DeviceConfig,
     dst_adv: Option<&OspfAdvancedConfig>,
     dst_if_name: &str,
 ) -> bool {
+    let src_model = &src_dev.neutral;
+    let dst_model = &dst_dev.neutral;
     let (Some(src_iface), Some(dst_iface)) = (
         src_model.interfaces.get(src_if_name),
         dst_model.interfaces.get(dst_if_name),
     ) else {
         return false;
     };
-    let src_mtu = src_iface.mtu.unwrap_or(DEFAULT_IPV4_IP_MTU);
-    let dst_mtu = dst_iface.mtu.unwrap_or(DEFAULT_IPV4_IP_MTU);
+    let src_mtu = hier_config_ir::effective_mtu(src_dev, src_if_name).mtu;
+    let dst_mtu = hier_config_ir::effective_mtu(dst_dev, dst_if_name).mtu;
     let src_ignores_mtu = src_adv.is_some_and(|a| a.ospf_mtu_ignore.contains(src_if_name));
     let dst_ignores_mtu = dst_adv.is_some_and(|a| a.ospf_mtu_ignore.contains(dst_if_name));
     if (dst_mtu > src_mtu && !src_ignores_mtu) || (src_mtu > dst_mtu && !dst_ignores_mtu) {
@@ -1592,10 +1593,10 @@ fn populate_ospf_adjacencies(
         let dst_adv = process_advanced(&dst_dev.neutral, dst_proc);
 
         if !ospf_link_mtu_and_bfd_ok(
-            &src_dev.neutral,
+            src_dev,
             src_adv,
             &edge.node1.interface,
-            &dst_dev.neutral,
+            dst_dev,
             dst_adv,
             &edge.node2.interface,
         ) {

@@ -22,6 +22,7 @@ mod eigrp_questions;
 mod epistemic_and_coverage;
 mod evpn_and_fhrp_questions;
 mod fortios_fqdn_webfilter;
+mod implicit_mtu;
 mod introspection_and_specifiers;
 mod ipv6_vpnv6_symmetry;
 mod isis_questions;
