@@ -10,6 +10,14 @@
 
 use crate::common::{assert_zero_residual_and_lossless, lower_raw};
 use hier_config_core::Platform;
+use hier_config_ir::NeutralDeviceConfig;
+
+fn assert_secrets_not_leaked(lowered: &NeutralDeviceConfig, secrets: &[&str]) {
+    let red_json = serde_json::to_string(&lowered.neutral).expect("redacted json");
+    for &secret in secrets {
+        assert!(!red_json.contains(secret), "secret {secret} leaked");
+    }
+}
 
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -481,9 +489,7 @@ vlan 20
         mgmt.aaa.server_groups["radius"].servers[0].time_windows,
         vec!["plus-or-minus-time-window", "30"]
     );
-    let red_json = serde_json::to_string(&lowered.neutral).expect("redacted json");
-    assert!(!red_json.contains("FAKE_RAD_KEY_01"));
-    assert!(!red_json.contains("FAKE_TAC_KEY_01"));
+    assert_secrets_not_leaked(&lowered, &["FAKE_RAD_KEY_01", "FAKE_TAC_KEY_01"]);
     assert!(
         lowered.neutral.vlans().expect("vlans")[&20]
             .extensions
@@ -629,19 +635,16 @@ router bgp 65001
 ";
 
     let lowered = assert_zero_residual_and_lossless(Platform::CiscoNxos, raw);
-    let red_json = serde_json::to_string(&lowered.neutral).expect("redacted json");
-    for secret in [
-        "FAKE_TACACS_GLOBAL_KEY",
-        "FAKE_USER_HASH_01",
-        "FAKE_SNMP_AUTH",
-        "FAKE_SNMP_PRIV",
-        "FAKE_HSRP_AUTH",
-    ] {
-        assert!(
-            !red_json.contains(secret),
-            "secret {secret} leaked in redacted JSON"
-        );
-    }
+    assert_secrets_not_leaked(
+        &lowered,
+        &[
+            "FAKE_TACACS_GLOBAL_KEY",
+            "FAKE_USER_HASH_01",
+            "FAKE_SNMP_AUTH",
+            "FAKE_SNMP_PRIV",
+            "FAKE_HSRP_AUTH",
+        ],
+    );
     assert_eq!(
         lowered.neutral.vlans().expect("vlans")[&300]
             .extensions
@@ -691,15 +694,15 @@ vlan 40
 ";
 
     let lowered = assert_zero_residual_and_lossless(Platform::ArubaAoscx, raw);
-    let red_json = serde_json::to_string(&lowered.neutral).expect("redacted json");
-    for secret in [
-        "FAKE_AOSCX_TAC_KEY",
-        "FAKE_AOSCX_USER_HASH",
-        "FAKE_AOSCX_SNMP_AUTH",
-        "FAKE_AOSCX_SNMP_PRIV",
-    ] {
-        assert!(!red_json.contains(secret), "secret {secret} leaked");
-    }
+    assert_secrets_not_leaked(
+        &lowered,
+        &[
+            "FAKE_AOSCX_TAC_KEY",
+            "FAKE_AOSCX_USER_HASH",
+            "FAKE_AOSCX_SNMP_AUTH",
+            "FAKE_AOSCX_SNMP_PRIV",
+        ],
+    );
     assert!(
         lowered
             .neutral

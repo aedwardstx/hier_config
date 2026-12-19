@@ -4,14 +4,14 @@
 //! All IP prefixes in these tests strictly use RFC 5737 documentation blocks
 //! (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`).
 
-use crate::common::v4_pfx;
+use crate::common::{ip_pfx, ip4, net_group, sec_zone, svc_group, v4_pfx};
 use hier_config_codecs::{
     FortiManagerAdom, FortiManagerDevice, FortiManagerPolicyPackage, PanoramaDeviceGroup,
     PanoramaExport, PanoramaManagedDevice, flatten_fortimanager_all, flatten_fortimanager_device,
     flatten_panorama_all, flatten_panorama_device, flatten_panorama_device_with_base,
     parse_fortimanager_adom_json, parse_panorama_export_json,
 };
-use hier_config_ir::primitives::{IpPrefix, IpProtocol, PortRange};
+use hier_config_ir::primitives::{IpProtocol, PortRange};
 use hier_config_ir::schema::{AclAction, NeutralConfig, NeutralInterface, StaticRouteNextHop};
 use std::collections::BTreeMap;
 
@@ -83,25 +83,17 @@ fn panorama_multi_level_rulebase_evaluation_order() {
         app_rule.dst_ports,
         vec![PortRange::new(9443, 9443).expect("port 9443")]
     );
-    let svc_grp = cfg
-        .neutral
-        .security
-        .as_deref()
-        .and_then(|s| s.service_object_groups.get("SVC_APP"))
-        .expect("SVC_APP service object group");
-    assert_eq!(
-        svc_grp.entries[0].dst_ports,
-        vec![PortRange::new(9443, 9443).expect("port 9443")]
-    );
+    let svc_grp = svc_group(&cfg.neutral, "SVC_APP");
+    assert_eq!(svc_grp.entries[0].dst_ports, vec![PortRange::single(9443)]);
 
     // Verify zones, interfaces, and static routes are lowered cleanly.
     assert!(
-        cfg.neutral.security_zones().unwrap()["trust"]
+        sec_zone(&cfg.neutral, "trust")
             .interfaces
             .contains("ethernet1/1")
     );
     assert!(
-        cfg.neutral.security_zones().unwrap()["untrust"]
+        sec_zone(&cfg.neutral, "untrust")
             .interfaces
             .contains("ethernet1/2")
     );
@@ -114,7 +106,7 @@ fn panorama_multi_level_rulebase_evaluation_order() {
         cfg.neutral.routing.static_routes[0].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "ethernet1/2".to_string(),
-            address: "192.0.2.254".parse().expect("ip"),
+            address: ip4(192, 0, 2, 254),
         }
     );
 }
@@ -128,37 +120,19 @@ fn panorama_object_shadowing_does_not_mutate_sibling_device_groups() {
     // Branch-DG shadows Region-US (198.51.100.0/24) and Shared (192.0.2.0/24) with 203.0.113.0/24.
     let branch_cfg = &all["fw-branch-1"];
     assert_eq!(
-        branch_cfg
-            .neutral
-            .security
-            .as_deref()
-            .unwrap()
-            .network_object_groups["CORP_NET"]
-            .prefixes,
+        net_group(&branch_cfg.neutral, "CORP_NET").prefixes,
         vec![v4_pfx("203.0.113.0/24")]
     );
     // Address group TRUSTED_NETS defined in Shared expands using Branch-DG's shadowed CORP_NET.
     assert_eq!(
-        branch_cfg
-            .neutral
-            .security
-            .as_deref()
-            .unwrap()
-            .network_object_groups["TRUSTED_NETS"]
-            .prefixes,
-        vec![v4_pfx("203.0.113.0/24"), v4_pfx("203.0.113.53/32"),]
+        net_group(&branch_cfg.neutral, "TRUSTED_NETS").prefixes,
+        vec![v4_pfx("203.0.113.0/24"), v4_pfx("203.0.113.53/32")]
     );
 
     // Sibling-DG under Region-US is untouched by Branch-DG and sees Region-US's 198.51.100.0/24.
     let sibling_cfg = &all["fw-sibling-1"];
     assert_eq!(
-        sibling_cfg
-            .neutral
-            .security
-            .as_deref()
-            .unwrap()
-            .network_object_groups["CORP_NET"]
-            .prefixes,
+        net_group(&sibling_cfg.neutral, "CORP_NET").prefixes,
         vec![v4_pfx("198.51.100.0/24")]
     );
     let sibling_rule = sibling_cfg
@@ -167,21 +141,11 @@ fn panorama_object_shadowing_does_not_mutate_sibling_device_groups() {
         .iter()
         .find(|r| r.name == "sibling-pre-allow")
         .expect("sibling-pre-allow");
-    assert_eq!(
-        sibling_rule.src_prefixes,
-        vec![IpPrefix::V4(v4_pfx("198.51.100.0/24"))]
-    );
+    assert_eq!(sibling_rule.src_prefixes, vec![ip_pfx("198.51.100.0/24")]);
 
     // Device-local override beats even leaf Branch-DG: Shared < Region-US < Branch-DG < Local.
-    let local_cfg = &all["fw-local-override"];
     assert_eq!(
-        local_cfg
-            .neutral
-            .security
-            .as_deref()
-            .unwrap()
-            .network_object_groups["CORP_NET"]
-            .prefixes,
+        net_group(&all["fw-local-override"].neutral, "CORP_NET").prefixes,
         vec![v4_pfx("192.0.2.128/25")]
     );
 }
@@ -297,52 +261,27 @@ fn fortimanager_adom_header_package_footer_order_and_dynamic_mappings() {
     // Per-device dynamic address mapping from the same shared package:
     // LAN_NET -> 192.0.2.0/24 on fg-site1, 198.51.100.0/24 on fg-site2.
     assert_eq!(
-        site1
-            .neutral
-            .security
-            .as_deref()
-            .unwrap()
-            .network_object_groups["LAN_NET"]
-            .prefixes,
+        net_group(&site1.neutral, "LAN_NET").prefixes,
         vec![v4_pfx("192.0.2.0/24")]
     );
     assert_eq!(
-        site2
-            .neutral
-            .security
-            .as_deref()
-            .unwrap()
-            .network_object_groups["LAN_NET"]
-            .prefixes,
+        net_group(&site2.neutral, "LAN_NET").prefixes,
         vec![v4_pfx("198.51.100.0/24")]
     );
 
     // Check resolved src_prefixes and dynamic WAN_INTF bindings in the package rule.
     let site1_https = &site1.neutral.zone_policies()[2];
     let site2_https = &site2.neutral.zone_policies()[2];
-    assert_eq!(
-        site1_https.src_prefixes,
-        vec![IpPrefix::V4(v4_pfx("192.0.2.0/24"))]
-    );
-    assert_eq!(
-        site2_https.src_prefixes,
-        vec![IpPrefix::V4(v4_pfx("198.51.100.0/24"))]
-    );
+    assert_eq!(site1_https.src_prefixes, vec![ip_pfx("192.0.2.0/24")]);
+    assert_eq!(site2_https.src_prefixes, vec![ip_pfx("198.51.100.0/24")]);
     assert!(site1_https.dst_zones.contains("port1"));
     assert!(site2_https.dst_zones.contains("wan2"));
     assert_eq!(site1_https.ip_protocols, vec![IpProtocol::Tcp]);
-    assert_eq!(
-        site1_https.dst_ports,
-        vec![PortRange::new(443, 443).expect("port 443")]
-    );
+    assert_eq!(site1_https.dst_ports, vec![PortRange::single(443)]);
 
     // Verify site1 static route and zones.
     assert_eq!(site1.neutral.routing.static_routes.len(), 1);
-    assert!(
-        site1.neutral.security_zones().unwrap()["lan"]
-            .interfaces
-            .contains("port2")
-    );
+    assert!(sec_zone(&site1.neutral, "lan").interfaces.contains("port2"));
 }
 
 #[test]

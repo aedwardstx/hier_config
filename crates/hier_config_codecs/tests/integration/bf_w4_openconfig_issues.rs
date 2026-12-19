@@ -2,16 +2,16 @@
 
 #![allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 
-use crate::common::{assert_contains_all, ip4, render_text, v4_pfx};
+use crate::common::{assert_contains_all, ip_pfx, ip4, render_text, v4_pfx, v6_pfx};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use hier_config_codecs::{OpenConfigError, emit_openconfig_json, parse_openconfig_json};
 use hier_config_core::Platform;
 use hier_config_ir::{
-    AclAction, BgpOrigin, DEFAULT_VRF, IpPrefix, IpProtocol, Ipv6Prefix, NeutralConfig,
-    NeutralDeviceConfig, PortRange, ResidualConfig, RoutePolicyAction, RoutePolicyContext,
-    SoaIpv4AclMatcher, StaticRouteNextHop, SwitchportMode, TcpFlags, evaluate_route_policy_full,
+    AclAction, BgpOrigin, DEFAULT_VRF, IpPrefix, IpProtocol, NeutralConfig, NeutralDeviceConfig,
+    PortRange, RoutePolicyAction, RoutePolicyContext, SoaIpv4AclMatcher, StaticRouteNextHop,
+    SwitchportMode, TcpFlags, evaluate_route_policy_full,
 };
 
 #[test]
@@ -68,10 +68,7 @@ fn openconfig_system_interfaces_vlans_and_switchport() {
     assert_eq!(eth1.mtu, Some(9216));
     assert!(eth1.enabled);
     assert_eq!(eth1.ipv4_addresses(), vec![v4_pfx("10.0.0.1/30")]);
-    assert_eq!(
-        eth1.ipv6_addresses(),
-        vec!["2001:db8:1::1/64".parse::<Ipv6Prefix>().expect("v6")]
-    );
+    assert_eq!(eth1.ipv6_addresses(), vec![v6_pfx("2001:db8:1::1/64")]);
 
     let eth1_100 = &model.interfaces["Ethernet1.100"];
     assert_eq!(eth1_100.description.as_deref(), Some("Tenant-A subif"));
@@ -255,23 +252,8 @@ fn openconfig_acl_and_routing_policy_evaluation() {
     assert_eq!(policy.statements[1].action, RoutePolicyAction::Deny);
 
     let mut ctx_ok = RoutePolicyContext {
-        prefix: "10.0.5.0/24".parse::<IpPrefix>().expect("pfx"),
-        local_preference: 100,
-        metric: 0,
         as_path: vec![65000],
-        communities: BTreeSet::new(),
-        next_hop: None,
-        origin: None,
-        tag: None,
-        color: None,
-        color2: None,
-        satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
-        source_vrf: None,
-        next_hop_self: false,
-        protocol: None,
-        weight: None,
-        source_protocol: None,
-        is_external_route: false,
+        ..RoutePolicyContext::new(ip_pfx("10.0.5.0/24"))
     };
     assert!(evaluate_route_policy_full(
         policy,
@@ -289,23 +271,8 @@ fn openconfig_acl_and_routing_policy_evaluation() {
     assert!(ctx_ok.communities.contains("65001:200"));
 
     let mut ctx_deny = RoutePolicyContext {
-        prefix: "203.0.113.0/24".parse::<IpPrefix>().expect("pfx"),
-        local_preference: 100,
-        metric: 0,
         as_path: vec![65000],
-        communities: BTreeSet::new(),
-        next_hop: None,
-        origin: None,
-        tag: None,
-        color: None,
-        color2: None,
-        satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
-        source_vrf: None,
-        next_hop_self: false,
-        protocol: None,
-        weight: None,
-        source_protocol: None,
-        is_external_route: false,
+        ..RoutePolicyContext::new(ip_pfx("203.0.113.0/24"))
     };
     assert!(!evaluate_route_policy_full(
         policy,
@@ -341,34 +308,29 @@ fn openconfig_prefixed_and_unprefixed_keys_equivalent_and_roundtrip() {
     let emitted = emit_openconfig_json(&parsed).expect("emit prefixed openconfig json");
 
     // Emitted JSON uses canonical RFC 7951 module-prefixed top-level keys.
-    assert!(emitted.contains("\"openconfig-system:system\""));
-    assert!(emitted.contains("\"openconfig-interfaces:interfaces\""));
-    assert!(emitted.contains("\"openconfig-vlan:vlans\""));
-    assert!(emitted.contains("\"openconfig-network-instance:network-instances\""));
-    assert!(emitted.contains("\"openconfig-acl:acl\""));
-    assert!(emitted.contains("\"openconfig-routing-policy:routing-policy\""));
+    assert_contains_all(
+        &emitted,
+        &[
+            "\"openconfig-system:system\"",
+            "\"openconfig-interfaces:interfaces\"",
+            "\"openconfig-vlan:vlans\"",
+            "\"openconfig-network-instance:network-instances\"",
+            "\"openconfig-acl:acl\"",
+            "\"openconfig-routing-policy:routing-policy\"",
+        ],
+    );
 
     let reparsed = parse_openconfig_json("ignored", &emitted).expect("reparse emitted");
     assert_eq!(reparsed.system.hostname, parsed.system.hostname);
     assert_eq!(
-        reparsed
-            .management
-            .as_deref()
-            .map(|m| &m.time_and_naming.dns_servers),
-        parsed
-            .management
-            .as_deref()
-            .map(|m| &m.time_and_naming.dns_servers)
-    );
-    assert_eq!(
-        reparsed
-            .management
-            .as_deref()
-            .map(|m| &m.time_and_naming.ntp_servers),
-        parsed
-            .management
-            .as_deref()
-            .map(|m| &m.time_and_naming.ntp_servers)
+        reparsed.management.as_deref().map(|m| (
+            &m.time_and_naming.dns_servers,
+            &m.time_and_naming.ntp_servers
+        )),
+        parsed.management.as_deref().map(|m| (
+            &m.time_and_naming.dns_servers,
+            &m.time_and_naming.ntp_servers
+        )),
     );
     assert_eq!(reparsed.vlans(), parsed.vlans());
     assert_eq!(reparsed.interfaces, parsed.interfaces);
@@ -620,15 +582,9 @@ fn openconfig_multi_device_topology_convergence_traceroute_and_cross_vendor_rend
     );
 
     // Cross-vendor rendering: OpenConfig -> NeutralDeviceConfig -> Cisco IOS text.
-    let device_cfg = NeutralDeviceConfig {
-        neutral: devices["leaf-1"].clone(),
-        vendor_ext: None,
-        residual: ResidualConfig::empty(),
-        provenance: None,
-    };
-    let ios_text = render_text(&device_cfg, Platform::CiscoIos);
+    let device_cfg = NeutralDeviceConfig::from_model(devices["leaf-1"].clone());
     assert_contains_all(
-        &ios_text,
+        &render_text(&device_cfg, Platform::CiscoIos),
         &["hostname leaf-1", "router bgp 65101", "router ospf 1"],
     );
 }

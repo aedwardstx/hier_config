@@ -3,20 +3,18 @@
 //! across Tier-1 codecs (`CISCO_IOS`, `ARISTA_EOS`, `JUNIPER_JUNOS`).
 
 use crate::common::{
-    assert_lossless_roundtrip, assert_model_roundtrip, assert_password_redacted, ip4,
-    lower_and_assert_model_roundtrip, lower_raw, render_config, tree_lines,
+    assert_lossless_roundtrip, assert_model_roundtrip, assert_password_redacted, ip_pfx, ip4,
+    ipv4_acl, lower_and_assert_model_roundtrip, lower_raw, render_and_relower, render_lines,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
-use hier_config_codecs::lower_tree;
 use hier_config_core::Platform;
 use hier_config_ir::{
     AclAction, AsPathAccessList, AsPathAccessListEntry, CommunityList, CommunityListEntry,
-    IpPrefix, PrefixList, PrefixListEntry, REDACTION_PLACEHOLDER, RenderMode, RoutePolicy,
-    RoutePolicyAction, RoutePolicyContext, RoutePolicyStatement, evaluate_route_policy,
-    format_as_path, format_ospf_area_dotted, matches_as_path_regex, parse_ospf_area,
-    prefix_list_matches,
+    PrefixList, PrefixListEntry, REDACTION_PLACEHOLDER, RoutePolicy, RoutePolicyAction,
+    RoutePolicyContext, RoutePolicyStatement, evaluate_route_policy, format_as_path,
+    format_ospf_area_dotted, matches_as_path_regex, parse_ospf_area, prefix_list_matches,
 };
 
 #[test]
@@ -174,9 +172,7 @@ router bgp 65002
     assert_eq!(lowered.neutral.policy.prefix_lists.len(), 1);
     assert_eq!(lowered.neutral.policy.route_policies.len(), 2);
 
-    let json = lowered.to_json(false).expect("json");
-    assert!(!json.contains("EosSecretKey"));
-    assert!(json.contains(REDACTION_PLACEHOLDER));
+    assert_password_redacted(&lowered, "EosSecretKey");
 }
 
 #[test]
@@ -218,9 +214,7 @@ set protocols bgp group EBGP neighbor 10.0.23.1 authentication-key JunosAuthKey9
     assert_eq!(lowered.neutral.routing.bgp_processes.len(), 1);
     assert_eq!(lowered.neutral.routing.bgp_processes[0].local_as, 65003);
 
-    let json = lowered.to_json(false).expect("json");
-    assert!(!json.contains("JunosAuthKey99"));
-    assert!(json.contains(REDACTION_PLACEHOLDER));
+    assert_password_redacted(&lowered, "JunosAuthKey99");
 }
 
 #[test]
@@ -257,14 +251,14 @@ fn sample_prefix_list() -> PrefixList {
             PrefixListEntry {
                 sequence: Some(10),
                 action: AclAction::Deny,
-                prefix: "10.0.0.0/24".parse::<IpPrefix>().expect("p"),
+                prefix: ip_pfx("10.0.0.0/24"),
                 min_prefix_len: None,
                 max_prefix_len: None,
             },
             PrefixListEntry {
                 sequence: Some(20),
                 action: AclAction::Permit,
-                prefix: "10.0.0.0/16".parse::<IpPrefix>().expect("p"),
+                prefix: ip_pfx("10.0.0.0/16"),
                 min_prefix_len: Some(24),
                 max_prefix_len: Some(28),
             },
@@ -319,9 +313,9 @@ fn route_policy_evaluation_mutates_attributes_on_match() {
     let ok = evaluate_route_policy(
         &policy,
         &mut ctx,
-        &std::collections::BTreeMap::from([("PL".to_string(), pl)]),
-        &std::collections::BTreeMap::from([("CL".to_string(), cl)]),
-        &std::collections::BTreeMap::from([("AP".to_string(), ap)]),
+        &BTreeMap::from([("PL".to_string(), pl)]),
+        &BTreeMap::from([("CL".to_string(), cl)]),
+        &BTreeMap::from([("AP".to_string(), ap)]),
     );
     assert!(ok);
     assert_eq!(ctx.local_preference, 300);
@@ -432,44 +426,21 @@ route-map as1_to_as2 permit 1
     assert!(!cl.matches(&BTreeSet::from(["1:2".to_string()])));
     assert!(!cl.matches(&BTreeSet::from(["12:1".to_string()])));
 
-    let acl_101 = lowered
-        .neutral
-        .ipv4_acls()
-        .and_then(|m| m.get("101"))
-        .expect("acl 101");
-    assert!(acl_matches_route_prefix(
-        acl_101,
-        "203.0.113.0/26".parse().expect("p")
-    ));
-    assert!(!acl_matches_route_prefix(
-        acl_101,
-        "203.0.113.0/27".parse().expect("p")
-    ));
-    assert!(!acl_matches_route_prefix(
-        acl_101,
-        "203.0.113.64/26".parse().expect("p")
-    ));
+    let acl_101 = ipv4_acl(&lowered.neutral, "101");
+    for (pfx, expected) in [
+        ("203.0.113.0/26", true),
+        ("203.0.113.0/27", false),
+        ("203.0.113.64/26", false),
+    ] {
+        assert_eq!(
+            acl_matches_route_prefix(acl_101, ip_pfx(pfx)),
+            expected,
+            "{pfx}"
+        );
+    }
 
     let rm_out = &lowered.neutral.policy.route_policies["as1_to_as2"];
-    let mut ctx = RoutePolicyContext {
-        prefix: "203.0.113.0/26".parse().expect("p"),
-        local_preference: 100,
-        metric: 0,
-        as_path: Vec::new(),
-        communities: BTreeSet::new(),
-        next_hop: None,
-        origin: None,
-        tag: None,
-        color: None,
-        color2: None,
-        satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
-        source_vrf: None,
-        next_hop_self: false,
-        protocol: None,
-        weight: None,
-        source_protocol: None,
-        is_external_route: false,
-    };
+    let mut ctx = RoutePolicyContext::new(ip_pfx("203.0.113.0/26"));
     assert!(evaluate_route_policy_with_acls(
         rm_out,
         &mut ctx,
@@ -856,8 +827,7 @@ set protocols bgp group EBGP neighbor 192.0.2.4 remove-private
     assert!(j_nbr.add_path_send && j_nbr.add_path_receive);
 
     // Round-trip Junos advanced BGP & policy statements through render -> re-lower!
-    let j_ren = render_config(&j_low, Platform::JuniperJunos, RenderMode::Strict);
-    let j_re = lower_tree(&j_ren.tree).expect("relower junos");
+    let (_, j_re) = render_and_relower(&j_low, Platform::JuniperJunos);
     assert_eq!(
         j_re.neutral.routing.bgp_processes[0].confederation_id,
         Some(64510)
@@ -958,8 +928,7 @@ router bgp 65001
    default-originate
    allowas-in
 ";
-    let xr_tree = hier_config_core::config_from_text(Platform::CiscoXr, xr_edge).expect("xr");
-    let mut xr_low = lower_tree(&xr_tree).expect("lower xr");
+    let mut xr_low = lower_raw(Platform::CiscoXr, xr_edge);
     xr_low.neutral.routing.track_objects.insert(
         99,
         hier_config_ir::TrackObject::new(
@@ -970,8 +939,7 @@ router bgp 65001
             },
         ),
     );
-    let xr_ren = render_config(&xr_low, Platform::CiscoXr, RenderMode::Strict);
-    assert_ne!(tree_lines(&xr_ren.tree).len(), 0);
+    assert_ne!(render_lines(&xr_low, Platform::CiscoXr).len(), 0);
 
     // NX-OS edge cases: deny route-map, match prefix-list, continue without seq, origins egp/incomplete,
     // shutdown neighbor, default-originate without rm, allowas-in default.
@@ -1001,13 +969,16 @@ fn route_policy_continue_delete_community_origin_tag_call_and_chain_semantics() 
     use hier_config_ir::{
         BgpOrigin, evaluate_policy_chain, evaluate_route_policy_full, is_private_as,
     };
-    use std::collections::BTreeMap;
 
-    assert!(is_private_as(64512));
-    assert!(is_private_as(65534));
-    assert!(is_private_as(4_200_000_000));
-    assert!(!is_private_as(64511));
-    assert!(!is_private_as(65535));
+    for (asn, expected) in [
+        (64512, true),
+        (65534, true),
+        (4_200_000_000, true),
+        (64511, false),
+        (65535, false),
+    ] {
+        assert_eq!(is_private_as(asn), expected, "{asn}");
+    }
 
     let cl_del = CommunityList {
         name: "DEL_ME".to_string(),
@@ -1055,8 +1026,8 @@ fn route_policy_continue_delete_community_origin_tag_call_and_chain_semantics() 
     ]);
     let cls = BTreeMap::from([("DEL_ME".to_string(), cl_del)]);
 
-    let no_prefix_lists = BTreeMap::new();
-    let no_comm_lists = BTreeMap::new();
+    let no_prefixes = BTreeMap::new();
+    let no_comms = BTreeMap::new();
     let no_as_paths = BTreeMap::new();
     let no_acls = BTreeMap::new();
     let mut ctx = RoutePolicyContext {
@@ -1066,12 +1037,12 @@ fn route_policy_continue_delete_community_origin_tag_call_and_chain_semantics() 
             "65001:888".to_string(),
             "65001:999".to_string(),
         ]),
-        ..RoutePolicyContext::new("203.0.113.0/24".parse().expect("p"))
+        ..RoutePolicyContext::new(ip_pfx("203.0.113.0/24"))
     };
     assert!(evaluate_route_policy_full(
         &main_pol,
         &mut ctx,
-        &no_prefix_lists,
+        &no_prefixes,
         &cls,
         &no_as_paths,
         &no_acls,
@@ -1093,12 +1064,12 @@ fn route_policy_continue_delete_community_origin_tag_call_and_chain_semantics() 
         ("P_NOMATCH".to_string(), p_nomatch),
         ("SUB".to_string(), policies["SUB"].clone()),
     ]);
-    let mut chain_ctx = RoutePolicyContext::new("198.51.100.0/24".parse().expect("p"));
+    let mut chain_ctx = RoutePolicyContext::new(ip_pfx("198.51.100.0/24"));
     assert!(evaluate_policy_chain(
         &["P_NOMATCH".to_string(), "SUB".to_string()],
         &mut chain_ctx,
-        &no_prefix_lists,
-        &no_comm_lists,
+        &no_prefixes,
+        &no_comms,
         &no_as_paths,
         &no_acls,
         &chain_policies,
@@ -1125,7 +1096,7 @@ fn route_policy_continue_delete_community_origin_tag_call_and_chain_semantics() 
     };
     let mut neg_ctx = RoutePolicyContext {
         as_path: vec![65001],
-        ..RoutePolicyContext::new("198.51.100.0/24".parse().expect("p"))
+        ..RoutePolicyContext::new(ip_pfx("198.51.100.0/24"))
     };
     assert!(evaluate_route_policy_full(
         &rpl_neg,
@@ -1140,7 +1111,7 @@ fn route_policy_continue_delete_community_origin_tag_call_and_chain_semantics() 
 
     let mut neg_fail = RoutePolicyContext {
         as_path: vec![65001, 65002, 65003],
-        ..RoutePolicyContext::new("10.0.1.0/24".parse().expect("p"))
+        ..RoutePolicyContext::new(ip_pfx("10.0.1.0/24"))
     };
     assert!(evaluate_route_policy_full(
         &rpl_neg,
@@ -1154,8 +1125,8 @@ fn route_policy_continue_delete_community_origin_tag_call_and_chain_semantics() 
     assert!(!evaluate_policy_chain(
         &["MISSING_POL".to_string()],
         &mut neg_fail,
-        &no_prefix_lists,
-        &no_comm_lists,
+        &no_prefixes,
+        &no_comms,
         &no_as_paths,
         &no_acls,
         &policies,

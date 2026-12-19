@@ -7,8 +7,8 @@
 //! - P2 Medium: #10488, #6576, #4850, #7950, #2837
 
 use crate::common::{
-    assert_lines_contain_all, assert_lines_contain_exact, has_def, ip4, lower_junos,
-    render_and_relower, render_lines as render_platform_lines, v4_pfx,
+    app_group, assert_render_lines_contain, assert_render_lines_exact, assert_zero_residual,
+    has_def, has_ref, ip4, ipv4_acl, lower_junos, render_and_relower, svc_group, v4_pfx,
 };
 use hier_config_codecs::platforms::juniper_junos::{
     JUNOS_ISIS_DEFAULT_BFD_MULTIPLIER, JUNOS_ISIS_DEFAULT_PRIORITY,
@@ -17,14 +17,10 @@ use hier_config_codecs::platforms::juniper_junos::{
 };
 use hier_config_core::Platform;
 use hier_config_ir::{
-    AclAction, IpPrefix, IpProtocol, NeutralDeviceConfig, PortRange, RoutePolicyAction, StpMode,
-    StructureId, StructureKind, SwitchportMode, VlanRewrite, prefix_list_matches,
+    AclAction, IpPrefix, IpProtocol, PortRange, RoutePolicyAction, StpMode, StructureKind,
+    SwitchportMode, VlanRewrite, prefix_list_matches,
 };
 use std::collections::BTreeSet;
-
-fn render_lines(lowered: &NeutralDeviceConfig) -> Vec<String> {
-    render_platform_lines(lowered, Platform::JuniperJunos)
-}
 
 #[test]
 fn test_junos_6187_deactivate_excludes_interfaces_and_policy_actions() {
@@ -51,11 +47,13 @@ deactivate policy-options policy-statement EXPORT term T1 then accept
     assert_eq!(pol.statements[0].action, RoutePolicyAction::Deny);
 
     // Lossless round-trip preserves deactivate statement and deactivated lines in residual.
-    let lines = render_lines(&lowered);
-    assert!(lines.iter().any(|l| l == "deactivate interfaces ge-0/0/1"));
-    assert_lines_contain_exact(
-        &lines,
-        &["deactivate policy-options policy-statement EXPORT term T1 then accept"],
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
+        &[
+            "deactivate interfaces ge-0/0/1",
+            "deactivate policy-options policy-statement EXPORT term T1 then accept",
+        ],
     );
 }
 
@@ -91,19 +89,22 @@ set policy-options prefix-list LOCAL_IFACES apply-path \"interfaces <*> unit <*>
     assert_eq!(iface_pl.entries.len(), 1);
     assert_eq!(iface_pl.entries[0].prefix.to_string(), "172.16.1.1/24");
 
-    let lines = render_lines(&lowered);
-    assert!(lines.iter().any(|l| l.contains("apply-path")));
+    assert_render_lines_contain(&lowered, Platform::JuniperJunos, &["apply-path"]);
 }
 
 #[test]
 fn test_junos_4849_interface_range_wildcards_and_char_classes() {
-    assert!(junos_wildcard_matches("xe-*/0/*", "xe-0/0/1"));
-    assert!(junos_wildcard_matches("xe-*/0/*", "xe-2/0/47"));
-    assert!(!junos_wildcard_matches("xe-*/0/*", "xe-0/1/1"));
-    assert!(junos_wildcard_matches("ge-0/0/[0-47]", "ge-0/0/0"));
-    assert!(junos_wildcard_matches("ge-0/0/[0-47]", "ge-0/0/4"));
-    assert!(junos_wildcard_matches("ge-0/0/[0-47]", "ge-0/0/7"));
-    assert!(!junos_wildcard_matches("ge-0/0/[0-47]", "ge-0/0/5"));
+    for (pat, cand, expected) in [
+        ("xe-*/0/*", "xe-0/0/1", true),
+        ("xe-*/0/*", "xe-2/0/47", true),
+        ("xe-*/0/*", "xe-0/1/1", false),
+        ("ge-0/0/[0-47]", "ge-0/0/0", true),
+        ("ge-0/0/[0-47]", "ge-0/0/4", true),
+        ("ge-0/0/[0-47]", "ge-0/0/7", true),
+        ("ge-0/0/[0-47]", "ge-0/0/5", false),
+    ] {
+        assert_eq!(junos_wildcard_matches(pat, cand), expected, "{pat} {cand}");
+    }
 
     let cfg = "\
 set vlans ACCESS vlan-id 100
@@ -117,30 +118,17 @@ set interfaces interface-range EDGE unit 0 family ethernet-switching interface-m
 set interfaces interface-range EDGE unit 0 family ethernet-switching vlan members ACCESS
 ";
     let lowered = lower_junos(cfg);
-    assert_eq!(
-        lowered
-            .neutral
-            .interfaces
-            .get("xe-0/0/1")
-            .and_then(|i| i.mtu),
-        Some(9000)
-    );
-    assert_eq!(
-        lowered
-            .neutral
-            .interfaces
-            .get("xe-1/0/2")
-            .and_then(|i| i.mtu),
-        Some(9000)
-    );
-    assert_eq!(
-        lowered
-            .neutral
-            .interfaces
-            .get("xe-0/1/3")
-            .and_then(|i| i.mtu),
-        None
-    );
+    for (name, expected_mtu) in [
+        ("xe-0/0/1", Some(9000)),
+        ("xe-1/0/2", Some(9000)),
+        ("xe-0/1/3", None),
+    ] {
+        assert_eq!(
+            lowered.neutral.interfaces.get(name).and_then(|i| i.mtu),
+            expected_mtu,
+            "{name}"
+        );
+    }
 
     for port in ["ge-0/0/0.0", "ge-0/0/1.0", "ge-0/0/2.0", "ge-0/0/7.0"] {
         let iface = lowered
@@ -223,8 +211,11 @@ set routing-instances TENANT1 protocols evpn ip-prefix-routes vni 50001
     assert_eq!(l3.vrf.as_deref(), Some("TENANT1"));
     assert_eq!(l3.source_interface.as_deref(), Some("lo0.0"));
 
-    let lines = render_lines(&lowered);
-    assert_lines_contain_exact(&lines, &["set vlans V100 vxlan encapsulate-inner-vlan"]);
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
+        &["set vlans V100 vxlan encapsulate-inner-vlan"],
+    );
 }
 
 #[test]
@@ -265,8 +256,11 @@ set policy-options policy-statement FILTER_IN term T1 from route-filter 10.1.2.0
     assert_eq!(eval(p16), Some(RoutePolicyAction::Deny));
     assert_eq!(eval(p24_other), Some(RoutePolicyAction::Permit));
 
-    let lines = render_lines(&lowered);
-    assert_lines_contain_all(&lines, &["route-filter 10.1.0.0/16 exact reject"]);
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
+        &["route-filter 10.1.0.0/16 exact reject"],
+    );
 }
 
 #[test]
@@ -310,26 +304,21 @@ set interfaces ge-5/0/0 gigether-options redundant-parent reth0
 set interfaces reth0 unit 0 family inet address 10.10.0.1/24
 ";
     let lowered = lower_junos(cfg);
-    assert_eq!(
-        lowered
-            .neutral
-            .interfaces
-            .get("ge-0/0/0")
-            .and_then(|i| i.bundle_id()),
-        Some("reth0")
-    );
-    assert_eq!(
-        lowered
-            .neutral
-            .interfaces
-            .get("ge-5/0/0")
-            .and_then(|i| i.bundle_id()),
-        Some("reth0")
-    );
+    for port in ["ge-0/0/0", "ge-5/0/0"] {
+        assert_eq!(
+            lowered
+                .neutral
+                .interfaces
+                .get(port)
+                .and_then(|i| i.bundle_id()),
+            Some("reth0"),
+            "{port}"
+        );
+    }
 
-    let lines = render_lines(&lowered);
-    assert_lines_contain_exact(
-        &lines,
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
         &[
             "set chassis fabric redundancy-mode increased-bandwidth",
             "set interfaces ge-0/0/0 gigether-options redundant-parent reth0",
@@ -366,22 +355,19 @@ set interfaces ge-0/0/0 description Core | Link 1
 set interfaces ge-0/0/1 unit 0 description \u{201C}Smart Quoted | Peer\u{201D}
 ";
     let lowered = lower_junos(cfg);
-    assert_eq!(
-        lowered
-            .neutral
-            .interfaces
-            .get("ge-0/0/0")
-            .and_then(|i| i.description.as_deref()),
-        Some("Core | Link 1")
-    );
-    assert_eq!(
-        lowered
-            .neutral
-            .interfaces
-            .get("ge-0/0/1.0")
-            .and_then(|i| i.description.as_deref()),
-        Some("Smart Quoted | Peer")
-    );
+    for (iface, expected) in [
+        ("ge-0/0/0", Some("Core | Link 1")),
+        ("ge-0/0/1.0", Some("Smart Quoted | Peer")),
+    ] {
+        assert_eq!(
+            lowered
+                .neutral
+                .interfaces
+                .get(iface)
+                .and_then(|i| i.description.as_deref()),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -397,22 +383,14 @@ set protocols rstp interface all edge
         lowered.neutral.stp().map(|s| s.mode),
         Some(StpMode::RapidPvst)
     );
-    assert!(
-        lowered
-            .neutral
-            .interfaces
-            .get("ge-0/0/1.0")
-            .and_then(|i| i.stp())
-            .is_some_and(|s| s.portfast)
-    );
-    assert!(
-        lowered
-            .neutral
-            .interfaces
-            .get("ge-0/0/2.0")
-            .and_then(|i| i.stp())
-            .is_some_and(|s| s.portfast)
-    );
+    for iface in ["ge-0/0/1.0", "ge-0/0/2.0"] {
+        assert!(
+            lowered.neutral.interfaces[iface]
+                .stp()
+                .is_some_and(|s| s.portfast),
+            "{iface}"
+        );
+    }
 }
 
 #[test]
@@ -433,17 +411,17 @@ set interfaces irb unit 10 family inet address 10.10.10.1/24 arp 10.10.10.50 l2-
         irb.static_arp_entries()[0].l2_interface.as_deref(),
         Some("xe-0/0/1.0")
     );
-    assert!(
-        lowered
-            .neutral
-            .structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| { r.target == StructureId::new(StructureKind::Interface, "xe-0/0/1.0") })
-    );
+    assert!(has_ref(
+        &lowered.neutral,
+        StructureKind::Interface,
+        "xe-0/0/1.0"
+    ));
 
-    let lines = render_lines(&lowered);
-    assert_lines_contain_all(&lines, &["arp 10.10.10.50 l2-interface xe-0/0/1.0"]);
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
+        &["arp 10.10.10.50 l2-interface xe-0/0/1.0"],
+    );
 }
 
 #[test]
@@ -454,34 +432,18 @@ set protocols ospf3 realm ipv4-unicast area 0.0.0.0 interface ge-0/0/1.0
 set protocols ospf3 realm ipv6-multicast area 0.0.0.1 interface ge-0/0/2.0 passive
 ";
     let lowered = lower_junos(cfg);
-    assert!(
-        lowered
-            .neutral
-            .routing
-            .ospfv3_processes
-            .iter()
-            .any(|p| p.process_id == "default")
-    );
-    assert!(
-        lowered
-            .neutral
-            .routing
-            .ospfv3_processes
-            .iter()
-            .any(|p| p.process_id == "default:ipv4-unicast")
-    );
-    let mcast = lowered
-        .neutral
-        .routing
-        .ospfv3_processes
+    let procs = &lowered.neutral.routing.ospfv3_processes;
+    assert!(procs.iter().any(|p| p.process_id == "default"));
+    assert!(procs.iter().any(|p| p.process_id == "default:ipv4-unicast"));
+    let mcast = procs
         .iter()
         .find(|p| p.process_id == "default:ipv6-multicast")
         .expect("ipv6-multicast realm process");
     assert!(mcast.passive_interfaces.contains("ge-0/0/2.0"));
 
-    let lines = render_lines(&lowered);
-    assert_lines_contain_all(
-        &lines,
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
         &[
             "protocols ospf3 realm ipv4-unicast",
             "protocols ospf3 realm ipv6-multicast",
@@ -504,26 +466,16 @@ set protocols isis interface ge-0/0/1.0 level 2 hold-time 30
 set protocols isis interface ge-0/0/1.0 level 2 priority 100
 ";
     let lowered = lower_junos(cfg);
-    assert!(
-        lowered
-            .neutral
-            .interfaces
-            .get("ge-0/0/0.0")
-            .and_then(|i| i.isis())
-            .is_some()
-    );
-    assert!(
-        lowered
-            .neutral
-            .interfaces
-            .get("ge-0/0/1.0")
-            .and_then(|i| i.isis())
-            .is_some()
-    );
+    for iface in ["ge-0/0/0.0", "ge-0/0/1.0"] {
+        assert!(
+            lowered.neutral.interfaces[iface].isis().is_some(),
+            "{iface}"
+        );
+    }
 
-    let lines = render_lines(&lowered);
-    assert_lines_contain_all(
-        &lines,
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
         &[
             "bfd-liveness-detection minimum-interval 100",
             "hold-time 30",
@@ -542,27 +494,21 @@ set routing-options aggregate route 10.0.0.0/16 policy AGG_POL
 set policy-options policy-statement AGG_POL term T1 then accept
 ";
     let lowered = lower_junos(cfg);
-    let bgp = lowered
-        .neutral
-        .routing
-        .bgp_processes
-        .first()
-        .expect("BGP process");
+    let bgp = &lowered.neutral.routing.bgp_processes[0];
     assert_eq!(bgp.aggregates.len(), 1);
     assert_eq!(bgp.aggregates[0].prefix.to_string(), "10.0.0.0/16");
     assert!(bgp.aggregates[0].summary_only);
-    assert!(
-        lowered
-            .neutral
-            .structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| { r.target == StructureId::new(StructureKind::RoutePolicy, "AGG_POL") })
-    );
+    assert!(has_ref(
+        &lowered.neutral,
+        StructureKind::RoutePolicy,
+        "AGG_POL"
+    ));
 
-    let lines = render_lines(&lowered);
-    assert!(lines.iter().any(|l| l
-        == "set routing-options aggregate route 10.0.0.0/16 as-path aggregator 65001 192.0.2.1"));
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
+        &["set routing-options aggregate route 10.0.0.0/16 as-path aggregator 65001 192.0.2.1"],
+    );
 }
 
 #[test]
@@ -575,9 +521,9 @@ set interfaces ge-0/0/0 unit 0 no-traps
     assert!(lowered.neutral.interfaces.contains_key("ge-0/0/0"));
     assert!(lowered.neutral.interfaces.contains_key("ge-0/0/0.0"));
 
-    let lines = render_lines(&lowered);
-    assert_lines_contain_exact(
-        &lines,
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
         &[
             "set interfaces ge-0/0/0 no-traps",
             "set interfaces ge-0/0/0 unit 0 no-traps",
@@ -605,9 +551,9 @@ set policy-options policy-statement COLOR_POL term T1 then accept
             .contains_key("COLOR_POL")
     );
 
-    let lines = render_lines(&lowered);
-    assert_lines_contain_all(
-        &lines,
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
         &[
             "static route 10.99.0.0/16 color 100",
             "from color 100",
@@ -625,8 +571,11 @@ set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan-rewrite translate 
     let iface = &lowered.neutral.interfaces["ge-0/0/1.0"];
     assert_eq!(iface.vlan_rewrite(), Some(&VlanRewrite::Swap(100, 200)));
 
-    let lines = render_lines(&lowered);
-    assert_lines_contain_all(&lines, &["vlan-rewrite translate 100 200"]);
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
+        &["vlan-rewrite translate 100 200"],
+    );
 }
 
 #[test]
@@ -656,56 +605,25 @@ set protocols connections interface-switch XC1 interface ge-0/0/2.0
         peers.get("lt-0/0/0.1").map(String::as_str),
         Some("lt-0/0/0.0")
     );
-    assert!(
-        lowered
-            .neutral
-            .structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| { r.target == StructureId::new(StructureKind::Interface, "lt-0/0/0.1") })
-    );
-    assert_eq!(
-        lowered
-            .neutral
-            .switching
-            .as_deref()
-            .map_or(0, |s| s.transparent_bridges.len()),
-        1
-    );
-    assert_eq!(
-        lowered
-            .neutral
-            .switching
-            .as_deref()
-            .unwrap()
-            .transparent_bridges[0]
-            .name,
-        "XC1"
-    );
-    assert_eq!(
-        lowered
-            .neutral
-            .switching
-            .as_deref()
-            .unwrap()
-            .transparent_bridges[0]
-            .ingress_iface,
-        "ge-0/0/1.0"
-    );
-    assert_eq!(
-        lowered
-            .neutral
-            .switching
-            .as_deref()
-            .unwrap()
-            .transparent_bridges[0]
-            .egress_iface,
-        "ge-0/0/2.0"
-    );
+    assert!(has_ref(
+        &lowered.neutral,
+        StructureKind::Interface,
+        "lt-0/0/0.1"
+    ));
+    let bridges = &lowered
+        .neutral
+        .switching
+        .as_deref()
+        .expect("switching")
+        .transparent_bridges;
+    assert_eq!(bridges.len(), 1);
+    assert_eq!(bridges[0].name, "XC1");
+    assert_eq!(bridges[0].ingress_iface, "ge-0/0/1.0");
+    assert_eq!(bridges[0].egress_iface, "ge-0/0/2.0");
 
-    let lines = render_lines(&lowered);
-    assert_lines_contain_all(
-        &lines,
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
         &[
             "lt-0/0/0 unit 0 peer-unit 1",
             "protocols connections interface-switch XC1",
@@ -715,12 +633,16 @@ set protocols connections interface-switch XC1 interface ge-0/0/2.0
 
 #[test]
 fn test_junos_7950_firewall_filter_from_dscp() {
-    assert_eq!(parse_junos_dscp("ef"), Some(46));
-    assert_eq!(parse_junos_dscp("af41"), Some(34));
-    assert_eq!(parse_junos_dscp("cs6"), Some(48));
-    assert_eq!(parse_junos_dscp("be"), Some(0));
-    assert_eq!(parse_junos_dscp("46"), Some(46));
-    assert_eq!(parse_junos_dscp("64"), None);
+    for (tok, expected) in [
+        ("ef", Some(46)),
+        ("af41", Some(34)),
+        ("cs6", Some(48)),
+        ("be", Some(0)),
+        ("46", Some(46)),
+        ("64", None),
+    ] {
+        assert_eq!(parse_junos_dscp(tok), expected, "{tok}");
+    }
 
     let cfg = "\
 set firewall family inet filter QOS_IN term VOICE from dscp ef
@@ -729,16 +651,15 @@ set firewall family inet filter QOS_IN term DATA from dscp [ af11 af21 ]
 set firewall family inet filter QOS_IN term DATA then accept
 ";
     let lowered = lower_junos(cfg);
-    let acl = lowered
-        .neutral
-        .ipv4_acls()
-        .and_then(|m| m.get("QOS_IN"))
-        .expect("QOS_IN filter");
+    let acl = ipv4_acl(&lowered.neutral, "QOS_IN");
     assert_eq!(acl.lines.len(), 2);
     assert_eq!(acl.lines[0].action, AclAction::Permit);
 
-    let lines = render_lines(&lowered);
-    assert_lines_contain_all(&lines, &["from dscp ef", "from dscp [ af11 af21 ]"]);
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
+        &["from dscp ef", "from dscp [ af11 af21 ]"],
+    );
 }
 
 #[test]
@@ -753,40 +674,27 @@ set applications application-set WEB_APPS application CUSTOM_DNS
 ";
     let lowered = lower_junos(cfg);
 
-    let https = lowered
-        .neutral
-        .security
-        .as_deref()
-        .and_then(|s| s.service_object_groups.get("CUSTOM_HTTPS"))
-        .expect("CUSTOM_HTTPS service object group");
+    let https = svc_group(&lowered.neutral, "CUSTOM_HTTPS");
     assert_eq!(https.entries.len(), 1);
     assert_eq!(https.entries[0].protocol, IpProtocol::Tcp);
     assert_eq!(https.entries[0].dst_ports, vec![PortRange::single(8443)]);
 
-    let app_set = lowered
-        .neutral
-        .security
-        .as_deref()
-        .and_then(|s| s.application_groups.get("WEB_APPS"))
-        .expect("WEB_APPS application group");
+    let app_set = app_group(&lowered.neutral, "WEB_APPS");
     assert_eq!(
         app_set.members,
         vec!["CUSTOM_HTTPS".to_string(), "CUSTOM_DNS".to_string()]
     );
-    assert!(has_def(
-        &lowered.neutral,
-        StructureKind::ServiceObjectGroup,
-        "CUSTOM_HTTPS"
-    ));
-    assert!(has_def(
-        &lowered.neutral,
-        StructureKind::ServiceObjectGroup,
-        "WEB_APPS"
-    ));
+    for name in ["CUSTOM_HTTPS", "WEB_APPS"] {
+        assert!(has_def(
+            &lowered.neutral,
+            StructureKind::ServiceObjectGroup,
+            name
+        ));
+    }
 
-    let lines = render_lines(&lowered);
-    assert_lines_contain_exact(
-        &lines,
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
         &[
             "set applications application CUSTOM_HTTPS protocol tcp",
             "set applications application-set WEB_APPS application CUSTOM_HTTPS",
@@ -810,11 +718,7 @@ set protocols bgp group EBGP neighbor 192.0.2.2 peer-as 65002
 set protocols bgp group EBGP neighbor 192.0.2.3 advertise-peer-as
 ";
     let lowered = lower_junos(cfg);
-    assert!(
-        lowered.residual.is_empty(),
-        "expected zero residual, got: {:?}",
-        lowered.residual
-    );
+    assert_zero_residual(&lowered, "junos bgp");
     let bgp = &lowered.neutral.routing.bgp_processes[0];
     assert!(bgp.deterministic_med);
     assert!(bgp.export_active_rib_routes);
@@ -831,13 +735,14 @@ set protocols bgp group EBGP neighbor 192.0.2.3 advertise-peer-as
     let caller = &lowered.neutral.policy.route_policies["P_CALLER"];
     assert_eq!(caller.statements[0].match_policies, vec!["! P_BLOCK"]);
 
-    let lines = render_lines(&lowered);
-    assert_lines_contain_exact(
-        &lines,
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
         &["set routing-options resolution rib inet.0 import RES_POL"],
     );
-    assert_lines_contain_all(
-        &lines,
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
         &[
             "from policy ( ! P_BLOCK )",
             "neighbor 192.0.2.3 advertise-peer-as",
