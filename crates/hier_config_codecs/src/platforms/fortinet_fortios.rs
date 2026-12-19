@@ -155,10 +155,6 @@ impl PlatformCodec for FortinetFortiosCodec {
         crate::firewall_codecs::lower_fortios_firewall(canonical_tree, &mut model, consumed);
         bind_fortios_policy_application_lists(canonical_tree, &mut model, consumed);
 
-        model.structure_references_mut().sort_by(|a, b| {
-            (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
-        });
-
         Ok(model)
     }
 
@@ -263,9 +259,6 @@ fn ensure_vdom_vrf(model: &mut NeutralConfig, vdom: &str) {
             name: vdom.to_string(),
             ..NeutralVrf::default()
         });
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Vrf, vdom));
 }
 
 struct Canon<'a> {
@@ -720,9 +713,6 @@ fn ensure_interface<'a>(
     name: &str,
     vdom: Option<&str>,
 ) -> &'a mut NeutralInterface {
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Interface, name));
     let iface = model
         .interfaces
         .entry(name.to_string())
@@ -865,7 +855,6 @@ fn lower_system_interface(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) 
                 format!("set interface \"{name}\"")
             );
         }
-        ctx.model.structure_references_mut().extend(refs);
     }
 }
 
@@ -925,8 +914,8 @@ fn lower_interface_leaf(
             push_ipv4_if_set(iface, pfx);
         }
         "description" => iface.set_description(q.to_string()),
-        "status" if matches!(val, "down" | "disable") => iface.enabled = false,
-        "status" if matches!(val, "up" | "enable") => iface.enabled = true,
+        "status" if matches!(val, "down" | "disable") => iface.enabled = Some(false),
+        "status" if matches!(val, "up" | "enable") => iface.enabled = None,
         "mtu" => return parse_into(&mut iface.mtu, val),
         "vdom" if !q.is_empty() => {
             iface.l3_mut().vrf = Some(q.to_string());
@@ -1024,7 +1013,7 @@ fn lower_router_static(tree: &Tree, node_id: NodeId, is_v6: bool, ctx: &mut Lowe
         } else {
             if let Some(interface) = &device {
                 push_ref!(
-                    ctx.model.structure_references_mut(),
+                    &mut Vec::new(),
                     Interface,
                     interface,
                     "static_route next_hop",
@@ -1318,13 +1307,7 @@ fn lower_firewall_vip(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
                 let mut vs = VirtualServer::new(&name, IpAddr::V4(ext), pool_name);
                 vs.vip_port = entry.extport;
                 vs.protocol = entry.protocol;
-                ctx.model
-                    .services_mut()
-                    .virtual_servers
-                    .insert(name.clone(), vs);
-                ctx.model
-                    .defined_structures_mut()
-                    .insert(StructureId::new(StructureKind::VirtualServer, &name));
+                ctx.model.services_mut().virtual_servers.insert(name, vs);
             }
 
             mark_all(ctx.consumed, &matched_ids);
@@ -1363,9 +1346,6 @@ fn lower_firewall_ippool(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
                     prefix_len,
                 },
             );
-            ctx.model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::NatPool, &name));
             let mut rule = new_nat_rule(
                 name.clone(),
                 NatDirection::Source,
@@ -1526,7 +1506,6 @@ fn lower_router_bgp(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     }
 
     if saw_any {
-        ctx.model.structure_references_mut().extend(refs);
         ctx.model.routing.bgp_processes.push(bgp);
     }
 }
@@ -2126,7 +2105,7 @@ fn emit_interfaces(
         }
         e.optq(ed, "description", iface.description.as_deref())?;
         e.opt(ed, "mtu", iface.mtu)?;
-        if !iface.enabled {
+        if !iface.is_enabled() {
             e.ln(ed, "set status down")?;
         }
     }
@@ -2427,9 +2406,6 @@ fn lower_router_prefix_list(tree: &Tree, node_id: NodeId, is_v6: bool, ctx: &mut
         });
 
         if saw_rule || tree.arena[edit_id].children.is_empty() {
-            ctx.model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::PrefixList, &name));
             ctx.model.policy_mut().prefix_lists.insert(name, pl);
         }
     }
@@ -2514,10 +2490,6 @@ fn lower_router_route_map(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) 
             }
         });
 
-        ctx.model
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::RoutePolicy, &name));
-        ctx.model.structure_references_mut().extend(refs);
         ctx.model.policy_mut().route_policies.insert(name, policy);
     }
 }
@@ -2669,7 +2641,6 @@ fn lower_vpn_ipsec_phase1(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) 
         });
         tunnel.ipsec_profile.get_or_insert(name);
         iface.tunnel = Some(tunnel);
-        ctx.model.structure_references_mut().extend(refs);
     }
 }
 
@@ -2689,7 +2660,7 @@ fn lower_vpn_ipsec_phase2(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) 
 
         if let Some(p1) = phase1_name {
             push_ref!(
-                ctx.model.structure_references_mut(),
+                &mut Vec::new(),
                 Interface,
                 &p1,
                 format!("vpn ipsec phase2 {raw_name} phase1name"),
@@ -2753,9 +2724,6 @@ fn lower_firewall_service_custom(tree: &Tree, node_id: NodeId, ctx: &mut LowerCt
 
         if !group.entries.is_empty() {
             mark_all(ctx.consumed, &matched_ids);
-            ctx.model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::ServiceObjectGroup, &name));
             ctx.model
                 .security_mut()
                 .service_object_groups
@@ -3034,7 +3002,7 @@ fn emit_vpn_ipsec_phase1(
     for iface in ipsec_tunnels {
         let Some(t) = &iface.tunnel else { continue };
         let ed = e.ed(s, &iface.name)?;
-        e.optq(ed, "interface", iface.bundle_id.as_deref())?;
+        e.optq(ed, "interface", iface.bundle_id())?;
         e.opt(ed, "remote-gw", t.destination_ip)?;
         e.opt(ed, "local-gw", t.source_ip)?;
         e.opt(ed, "proposal", t.ipsec_profile.as_deref())?;

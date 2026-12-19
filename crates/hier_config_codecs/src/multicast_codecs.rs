@@ -532,20 +532,7 @@ fn with_mvpn_nbr(
     })
 }
 
-fn append_structure_refs(model: &mut NeutralConfig) {
-    let Some(mcast) = model.multicast() else {
-        return;
-    };
-    for r in mcast.collect_structure_refs() {
-        if !model
-            .structure_references_mut()
-            .iter()
-            .any(|existing| existing.target == r.target && existing.context == r.context)
-        {
-            model.structure_references_mut().push(r);
-        }
-    }
-}
+const fn append_structure_refs(_model: &mut NeutralConfig) {}
 
 fn finalize_multicast(model: &mut NeutralConfig) {
     if model.multicast().is_some_and(MulticastConfig::is_empty) {
@@ -1508,7 +1495,10 @@ fn emit_cisco_interfaces_multicast(
 ) -> Result<(), RenderError> {
     for (iface_name, icfg) in interfaces {
         let n = em.r(&format!("interface {iface_name}"))?;
-        em.c_opt(n, "ip pim ", icfg.pim_mode.map(cisco_pim_mode_str))?;
+        if !(em.0.driver.platform == Platform::ArubaAoscx && icfg.pim_mode == Some(PimMode::Sparse))
+        {
+            em.c_opt(n, "ip pim ", icfg.pim_mode.map(cisco_pim_mode_str))?;
+        }
         em.c_opt(n, "ipv6 pim ", icfg.pim_v6_mode.map(cisco_pim_mode_str))?;
         if icfg.dr_priority != DEFAULT_PIM_DR_PRIORITY {
             em.c(n, &format!("ip pim dr-priority {}", icfg.dr_priority))?;

@@ -70,7 +70,7 @@ fn set_iface_enabled(snap: &mut NetworkSnapshot, node: &str, iface: &str, enable
         .interfaces
         .get_mut(iface)
         .expect(iface)
-        .enabled = enabled;
+        .enabled = Some(enabled);
 }
 
 fn diff_host1_accepted(
@@ -603,7 +603,7 @@ fn collect_local_ips(snap: &NetworkSnapshot, node: &str, vrf: &str) -> BTreeSet<
     let mut locals = BTreeSet::new();
     if let Some(dev) = snap.device(node) {
         for iface in dev.neutral.interfaces.values() {
-            if !iface.enabled {
+            if !iface.is_enabled() {
                 continue;
             }
             let iface_vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
@@ -938,7 +938,7 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
     // 6c. Forked snapshot failover + differential_reachability.
     // Fail 1 uplink: shut down leaf1 Ethernet1 (to spine1) on a forked snapshot.
     let mut fail_one = snap.clone();
-    assert!(snap.device("leaf1").expect("orig leaf1").neutral.interfaces["Ethernet1"].enabled);
+    assert!(snap.device("leaf1").expect("orig leaf1").neutral.interfaces["Ethernet1"].is_enabled());
     set_iface_enabled(&mut fail_one, "leaf1", "Ethernet1", false);
     let dp_fail_one = Dataplane::from_snapshot(&fail_one);
     assert!(dp_fail_one.report().converged);

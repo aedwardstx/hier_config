@@ -154,7 +154,7 @@ fn three_switch_ring_fails_over_cleanly_on_primary_link_shutdown() {
         .interfaces
         .get_mut("Ethernet2")
         .expect("sw1 e2")
-        .enabled = false;
+        .enabled = Some(false);
 
     let topo = snapshot.synthesize();
 

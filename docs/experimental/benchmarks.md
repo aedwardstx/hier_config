@@ -156,7 +156,8 @@ Measured via `./target/release/examples/bench_diverse_scale --bmp-scale` and `--
 | **Interned `RouteArena` Handles** | `PrefixId(u32)`, `PathAttrId(u32)`, `NextHopGroupId(u32)` (`route_arena.rs`, packed `Box<[u32]>` AS-path & `Box<[u64]>` communities) | **`4 B/handle`** |
 | **FIB LPM Trie Node** | `TrieNode { children: [u32; 2], value: u32 }` in `Arc<RelativeVrfFib>` (`fib.rs`) | **`12 B/node`**, shared across identical leaves |
 | **Packed ACL Line (IPv4 / IPv6)** | `PackedIpv4AclLine` / `PackedIpv6AclLine` in `Arc<CanonicalAcl>` (`canonical_acl.rs`) | **`<= 32 B` (V4) / `<= 56 B` (V6)**, shared `O(unique ACLs)` |
-| **Fleet Policy Interning** | `FleetPolicyStore` (`Arc<NetworkObjectGroup>`, `Arc<ServiceObjectGroup>`, `Arc<ZonePolicy>`) | **`8 B` `Arc` pointer/binding**, shared `O(unique templates)` |
+| **Fleet Policy Interning** | `FleetPolicyStore` (`Arc<PolicyCatalog>`, `Arc<ManagementConfig>`, `Arc<NetworkObjectGroup>`, `Arc<ServiceObjectGroup>`, `Arc<ZonePolicy>`) | **`8 B` `Arc` pointer/binding**, shared `O(unique templates)` (`clos_500` RSS `99.9 -> 90.2 MiB`, `-9.7%`) |
+| **Compact Neutral IR Envelopes** | `NeutralConfig` (10 domains, side-table-free), cold-boxed `InterfaceConfig`, 3-Ring `DeviceConfig` (`device.rs`) | **`<= 240 B` (`NeutralConfig`) / `<= 128 B` (`InterfaceConfig`) / `<= 336 B` (`DeviceConfig`)** |
 | **Symbolic Nodes** | `BddNode` (`bdd.rs`, SwissTable) / `FddNode` (`fdd.rs`) + `HybridBitSet` (`bitset.rs`) | **`12 B` (`BddNode`)**, `< 256 B` sparse DFZ bitset |
 
 ---

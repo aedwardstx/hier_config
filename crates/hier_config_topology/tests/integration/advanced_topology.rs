@@ -60,6 +60,8 @@ fn fhrp_iface(
             virtual_ip,
             priority,
             preempt,
+            virtual_mac: None,
+            auth: None,
         });
     iface
 }

@@ -12,9 +12,7 @@ use hier_config_ir::firewall::{
 };
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix};
 use hier_config_ir::residual::ConsumedNodes;
-use hier_config_ir::schema::{
-    AclAction, IpAccessList, NeutralConfig, StructureId, StructureKind, StructureRef,
-};
+use hier_config_ir::schema::{AclAction, IpAccessList, NeutralConfig, StructureId, StructureKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
@@ -1179,12 +1177,12 @@ fn populate_single_permit_acl_summary(rule: &mut ZonePolicyRule, acl: &IpAccessL
 }
 
 fn record_ios_class_acl_refs(
-    model: &mut NeutralConfig,
+    _model: &mut NeutralConfig,
     cls: &IosInspectClass,
-    context: &str,
+    _context: &str,
     mut rule: Option<&mut ZonePolicyRule>,
 ) {
-    for (acls, kind, prefix, is_v6) in [
+    for (acls, _kind, _prefix, is_v6) in [
         (
             &cls.ipv4_acls,
             StructureKind::Ipv4Acl,
@@ -1206,11 +1204,6 @@ fn record_ios_class_acl_refs(
                     r.match_ipv4_acls.push(acl_name.clone());
                 }
             }
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(kind, acl_name),
-                context: context.to_string(),
-                line_text: Some(format!("{prefix} {acl_name}")),
-            });
         }
     }
 }

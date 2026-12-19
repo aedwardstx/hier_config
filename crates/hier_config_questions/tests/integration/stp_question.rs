@@ -129,7 +129,7 @@ fn stp_topology_question_failover_preserves_svi_reachability() {
         .interfaces
         .get_mut("Ethernet2")
         .expect("e2")
-        .enabled = false;
+        .enabled = Some(false);
     let failover_dp = Dataplane::from_snapshot(&failover_snap);
     let failover_table = StpTopologyQuestion::new().execute_on_dataplane(&failover_dp);
     assert!(assert_stp_root_bridge(&failover_table, 10, "sw1").is_passed());

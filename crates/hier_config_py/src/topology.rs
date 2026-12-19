@@ -157,10 +157,8 @@ fn parse_and_lower_single(
         hier_config_ir::lower_tree_with_codec_opts(&tree, codec, lower_opts)
             .map_err(|err| err.to_string())
     } else {
-        let mut device =
-            hier_config_ir::lower_tree_model_only_with_codec_opts(tree, codec, lower_opts)
-                .map_err(|err| err.to_string())?;
-        device.neutral.strip_structure_ref_line_text();
+        let device = hier_config_ir::lower_tree_model_only_with_codec_opts(tree, codec, lower_opts)
+            .map_err(|err| err.to_string())?;
         Ok(device)
     }
 }
@@ -765,7 +763,9 @@ impl_network_snapshot_pymethods! {
             #[gen_stub(override_type(type_repr="NeutralConfig", imports=()))]
             neutral_config: &PyNeutralConfig,
         ) -> PyResult<()> {
-            self.replace_snapshot(|snap| snap.with_device(name, (*neutral_config.inner).clone()))
+            self.replace_snapshot(|snap| {
+                snap.with_device(name, (*neutral_config.to_device_config()).clone())
+            })
         }
 
         /// Lowers a vendor `HConfig` to `NeutralConfig` and inserts it under `name`.

@@ -12,7 +12,6 @@ use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
     NeutralInterface, NeutralVrf, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
-    StructureRef,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -86,9 +85,6 @@ impl PlatformCodec for VyosCodec {
         }
 
         finalize_vyos_state(state, &mut model, consumed);
-        model.structure_references_mut().sort_by(|a, b| {
-            (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
-        });
 
         Ok(model)
     }
@@ -269,18 +265,12 @@ fn ensure_interface<'a>(
     iface_name: &str,
 ) -> &'a mut NeutralInterface {
     model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Interface, iface_name));
-    model
         .interfaces
         .entry(iface_name.to_string())
         .or_insert_with(|| NeutralInterface::new(iface_name))
 }
 
 fn ensure_vrf<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut NeutralVrf {
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Vrf, vrf_name));
     model
         .vrfs
         .entry(vrf_name.to_string())
@@ -342,7 +332,7 @@ fn lower_set_tokens(
 fn lower_interface_rest(
     iface_name: &str,
     rest: &[&str],
-    line_text: &str,
+    _line_text: &str,
     model: &mut NeutralConfig,
 ) -> bool {
     match rest {
@@ -351,7 +341,7 @@ fn lower_interface_rest(
             true
         }
         ["disable"] => {
-            ensure_interface(model, iface_name).enabled = false;
+            ensure_interface(model, iface_name).enabled = Some(false);
             true
         }
         ["mtu", mtu_str] => {
@@ -364,11 +354,6 @@ fn lower_interface_rest(
         }
         ["vrf", vrf_name] => {
             ensure_interface(model, iface_name).l3_mut().vrf = Some((*vrf_name).to_string());
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::Vrf, *vrf_name),
-                context: format!("interface {iface_name} vrf"),
-                line_text: Some(line_text.to_string()),
-            });
             true
         }
         ["address", cidr] => {
@@ -395,7 +380,7 @@ fn lower_interface_rest(
             acl_name,
         ] => {
             let iface = ensure_interface(model, iface_name);
-            let (struct_kind, field) = match (*kind, *dir) {
+            let (_struct_kind, _field) = match (*kind, *dir) {
                 ("name", "in") => {
                     iface.security_mut().ingress_ipv4_acl = Some((*acl_name).to_string());
                     (StructureKind::Ipv4Acl, "ingress_ipv4_acl")
@@ -413,11 +398,6 @@ fn lower_interface_rest(
                     (StructureKind::Ipv6Acl, "egress_ipv6_acl")
                 }
             };
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(struct_kind, *acl_name),
-                context: format!("interface {iface_name} {field}"),
-                line_text: Some(line_text.to_string()),
-            });
             true
         }
         _ => false,
@@ -584,14 +564,8 @@ fn finalize_vyos_static_routes(
             continue;
         };
         let (vrf, prefix) = key;
-        for (next_hop, admin_distance, node_id, line_text) in acc.next_hops {
-            if let StaticRouteNextHop::Interface { ref interface } = next_hop {
-                model.structure_references_mut().push(StructureRef {
-                    target: StructureId::new(StructureKind::Interface, interface.clone()),
-                    context: "static_route next_hop".to_string(),
-                    line_text: Some(line_text),
-                });
-            }
+        for (next_hop, admin_distance, node_id, _line_text) in acc.next_hops {
+            if let StaticRouteNextHop::Interface { interface: _ } = next_hop {}
             model.routing.static_routes.push(StaticRoute {
                 vrf: vrf.clone(),
                 prefix,
@@ -629,9 +603,6 @@ fn finalize_firewalls<P, L>(
             }
         }
         if !lines.is_empty() {
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(kind, &name));
             insert_acl(model, name, lines);
         }
     }
@@ -760,7 +731,7 @@ fn emit_interfaces(
                 add_root_line(tree, &format!("{prefix} firewall {dir} {fw_kind} {acl}"))?;
             }
         }
-        if !iface.enabled {
+        if !iface.is_enabled() {
             add_root_line(tree, &format!("{prefix} disable"))?;
         }
     }

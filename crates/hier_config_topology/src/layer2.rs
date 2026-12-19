@@ -89,7 +89,7 @@ pub struct BroadcastDomainBoundary {
 /// and routed/IP-configured/tunnel).
 #[must_use]
 pub fn is_l3_boundary_interface(iface: &NeutralInterface) -> bool {
-    if !iface.enabled || iface.bundle_id.is_some() || is_switchport_l2(iface) {
+    if !iface.is_enabled() || iface.bundle_id.is_some() || is_switchport_l2(iface) {
         return false;
     }
     matches!(iface.switchport_mode(), Some(SwitchportMode::Routed))
@@ -839,7 +839,7 @@ fn resolve_bundle_switchport<'a>(
     snapshot
         .resolve_interface(&bundle_ep)
         .filter(|(_, parent)| {
-            (!require_enabled || parent.enabled) && parent.switchport_mode().is_some()
+            (!require_enabled || parent.is_enabled()) && parent.switchport_mode().is_some()
         })
 }
 
@@ -889,7 +889,7 @@ pub fn is_svi_operationally_up(
 ) -> bool {
     let Some((_, iface)) = snapshot
         .resolve_interface(endpoint)
-        .filter(|(_, i)| i.enabled)
+        .filter(|(_, i)| i.is_enabled())
     else {
         return false;
     };
@@ -902,7 +902,7 @@ pub fn is_svi_operationally_up(
         return false;
     };
     device.neutral.interfaces.values().any(|port| {
-        port.enabled
+        port.is_enabled()
             && port.bundle_id.is_none()
             && parse_svi_vlan(&port.name).is_none()
             && switchport_carries_vlan(snapshot, &endpoint.node, port, vlan_id)
@@ -952,18 +952,18 @@ fn resolve_logical_interface(
     let Some((mut cur_name, mut cur_iface)) = snapshot.resolve_interface(physical) else {
         return snapshot.resolve_enabled_endpoint(physical);
     };
-    if !cur_iface.enabled {
+    if !cur_iface.is_enabled() {
         return None;
     }
     for _ in 0..4 {
-        let Some(bundle_name) = &cur_iface.bundle_id else {
+        let Some(bundle_name) = cur_iface.bundle_id() else {
             break;
         };
         let (resolved_name, bundle_iface) = snapshot.resolve_interface(&NodeInterface::new(
             physical.node.clone(),
-            bundle_name.clone(),
+            bundle_name.to_string(),
         ))?;
-        if !bundle_iface.enabled {
+        if !bundle_iface.is_enabled() {
             return None;
         }
         cur_name = resolved_name;
@@ -988,7 +988,7 @@ fn port_framing(snapshot: &NetworkSnapshot, endpoint: &NodeInterface) -> Option<
             .is_interface_enabled(endpoint)
             .then_some(PortFraming::Untagged);
     };
-    if !iface.enabled {
+    if !iface.is_enabled() {
         return None;
     }
     let effective = resolve_bundle_switchport(snapshot, &endpoint.node, iface, true)
@@ -1027,7 +1027,7 @@ fn dot1q_subinterface_vlans(
         .neutral
         .interfaces
         .values()
-        .filter(|c| c.enabled && c.bundle_id.is_none() && c.native_vlan().is_some())
+        .filter(|c| c.is_enabled() && c.bundle_id.is_none() && c.native_vlan().is_some())
         .filter_map(|c| {
             let (parent, vlan) = parse_dot1q_subinterface(c)?;
             let matches = parent.eq_ignore_ascii_case(parent_name) || {
@@ -1040,7 +1040,7 @@ fn dot1q_subinterface_vlans(
                     .neutral
                     .vlans()
                     .and_then(|vs| vs.get(&vlan))
-                    .is_none_or(|v| v.active))
+                    .is_none_or(hier_config_ir::NeutralVlan::is_active))
             .then_some(vlan)
         })
         .collect()
@@ -1066,7 +1066,7 @@ pub(crate) fn active_trunk_vlans(
             .map_or_default(|vlans| {
                 vlans
                     .values()
-                    .filter(|v| v.active && Some(v.id) != exclude_vlan)
+                    .filter(|v| v.is_active() && Some(v.id) != exclude_vlan)
                     .map(|v| v.id)
                     .collect()
             })
@@ -1167,7 +1167,7 @@ impl IntraDeviceRegistrar<'_> {
             .resolve_interface(&NodeInterface::new(device_name, parent))
         {
             Some((name, p_iface)) => {
-                (p_iface.enabled && p_iface.bundle_id.is_none()).then_some(name)
+                (p_iface.is_enabled() && p_iface.bundle_id.is_none()).then_some(name)
             }
             None => Some(parent),
         };
@@ -1241,7 +1241,7 @@ fn register_intra_device_vlans(
         let explicit_vlans = snapshot.device_requires_explicit_vlan_definition(device_name, device);
 
         for iface in device.neutral.interfaces.values() {
-            if !iface.enabled || iface.bundle_id.is_some() {
+            if !iface.is_enabled() || iface.bundle_id.is_some() {
                 continue;
             }
             if let Some(svi_vlan) = parse_svi_vlan(&iface.name) {

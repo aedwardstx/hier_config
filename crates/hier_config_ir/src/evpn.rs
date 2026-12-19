@@ -255,6 +255,8 @@ pub enum FhrpProtocol {
     Vrrp,
     /// Cisco Hot Standby Router Protocol (RFC 2281).
     Hsrp,
+    /// Aruba AOS-CX VSX / EVPN Anycast Active Gateway (`active-gateway ip <ip>`).
+    ActiveGateway,
 }
 
 impl FhrpProtocol {
@@ -264,25 +266,32 @@ impl FhrpProtocol {
         match self {
             Self::Vrrp => "vrrp",
             Self::Hsrp => "hsrp",
+            Self::ActiveGateway => "active_gateway",
         }
     }
 }
 
-/// First-Hop Redundancy Protocol (VRRP / HSRP) group configured on an interface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// First-Hop Redundancy Protocol (VRRP / HSRP / Active-Gateway) group configured on an interface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirstHopRedundancyGroup {
-    /// Protocol (`Vrrp` or `Hsrp`).
+    /// Protocol (`Vrrp`, `Hsrp`, or `ActiveGateway`).
     pub protocol: FhrpProtocol,
-    /// Numeric VRRP/HSRP group ID.
+    /// Numeric VRRP/HSRP group ID (`0` for Active-Gateway).
     pub group_id: u16,
     /// Shared virtual gateway IP address.
     pub virtual_ip: IpAddr,
+    /// Optional explicit virtual gateway MAC address (e.g. AOS-CX `active-gateway ip mac <mac>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_mac: Option<String>,
     /// Configured election priority (higher wins; defaults to 100).
     #[serde(default = "default_fhrp_priority")]
     pub priority: u16,
     /// Whether preemption is enabled.
     #[serde(default)]
     pub preempt: bool,
+    /// Optional FHRP group authentication secret (redacted via [`SecretValue`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<SecretValue>,
 }
 
 /// GRE / `IPsec` overlay tunnel interface configuration.

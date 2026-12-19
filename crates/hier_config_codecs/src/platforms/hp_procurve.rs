@@ -260,9 +260,6 @@ fn lower_global_leaf(text: &str, model: &mut NeutralConfig) -> bool {
                     .interfaces
                     .entry(port.clone())
                     .or_insert_with(|| NeutralInterface::new(port.clone()));
-                model
-                    .defined_structures_mut()
-                    .insert(StructureId::new(StructureKind::Interface, port));
             }
             return true;
         }
@@ -278,9 +275,6 @@ fn ensure_iface<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut Neutral
 }
 
 fn ensure_defined_iface<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut NeutralInterface {
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Interface, name.to_string()));
     ensure_iface(model, name)
 }
 
@@ -412,9 +406,6 @@ fn lower_vlan_section(
         .vlans
         .entry(vlan_id)
         .or_insert_with(|| NeutralVlan::new(vlan_id));
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Vlan, vlan_id.to_string()));
     let svi_name = format!("Vlan{vlan_id}");
     let has_static_ipv6 = tree.arena[section_id].children.iter().any(|cid| {
         tree.get(cid)
@@ -560,7 +551,7 @@ fn lower_interface_section(
             true
         } else if line.eq_ignore_ascii_case("disable") || line.eq_ignore_ascii_case("enable") {
             let en = line.eq_ignore_ascii_case("enable");
-            for_each_port(model, ports, |i| i.enabled = en);
+            for_each_port(model, ports, |i| i.enabled = Some(en));
             true
         } else if let Some(rest) = line.strip_prefix("ip address ") {
             let tokens: Vec<&str> = rest.split_whitespace().collect();
@@ -818,9 +809,6 @@ fn lower_spanning_tree(text: &str, model: &mut NeutralConfig) -> bool {
             }
             ensure_stp(model, StpMode::RapidPvst);
             for port in ports {
-                model
-                    .defined_structures_mut()
-                    .insert(StructureId::new(StructureKind::Interface, port.clone()));
                 let iface = model
                     .interfaces
                     .entry(port.clone())
@@ -956,9 +944,6 @@ fn lower_acl_section(
             );
             StructureKind::Ipv4Acl
         };
-        model
-            .defined_structures_mut()
-            .insert(StructureId::new(kind, acl_name.to_string()));
         consumed.record_definition(StructureId::new(kind, acl_name), section_id);
         consumed.mark(section_id);
     }
@@ -1636,7 +1621,7 @@ fn emit_interfaces(
                 None => {}
             }
         }
-        if !iface.enabled {
+        if !iface.is_enabled() {
             ios_family::add_line_f(tree, ih, "disable")?;
         }
     }
@@ -1756,7 +1741,7 @@ mod tests {
             lowered.neutral.interfaces["24"].switchport_mode(),
             Some(SwitchportMode::Trunk)
         );
-        assert!(!lowered.neutral.interfaces["3"].enabled);
+        assert!(!lowered.neutral.interfaces["3"].is_enabled());
         assert_eq!(lowered.neutral.interfaces["23"].bundle_id(), Some("trk1"));
         assert_eq!(lowered.neutral.routing.static_routes.len(), 1);
         assert_eq!(

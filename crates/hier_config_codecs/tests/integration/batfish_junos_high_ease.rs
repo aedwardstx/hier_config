@@ -171,18 +171,12 @@ set interfaces irb unit 300 family inet address 10.30.0.1/24
             (StructureKind::Vlan, "300"),
         ],
     );
-    let unused: BTreeSet<&StructureId> = lowered
-        .neutral
-        .defined_structures
+    let graph = hier_config_ir::StructureGraph::from_model(&lowered.neutral);
+    let unused: BTreeSet<&StructureId> = graph
+        .defined
         .iter()
-        .flat_map(|s| s.iter())
         .filter(|id| {
-            id.kind == StructureKind::Vlan
-                && !lowered
-                    .neutral
-                    .structure_references
-                    .as_deref()
-                    .is_some_and(|v| v.iter().any(|r| &r.target == *id))
+            id.kind == StructureKind::Vlan && !graph.references.iter().any(|r| &r.target == *id)
         })
         .collect();
     assert!(
@@ -207,11 +201,10 @@ set interfaces ge-0/0/1 unit 0 family inet6 filter input-list [ V6_CHAIN1 V6_CHA
     assert_eq!(ge0.ingress_ipv6_acl(), Some("V6_IN"));
     assert_eq!(ge0.egress_ipv6_acl(), Some("V6_OUT"));
 
-    let referenced_v6: BTreeSet<&str> = lowered
-        .neutral
-        .structure_references
+    let v6_graph = hier_config_ir::StructureGraph::from_device(&lowered);
+    let referenced_v6: BTreeSet<&str> = v6_graph
+        .references
         .iter()
-        .flat_map(|v| v.iter())
         .filter(|r| r.target.kind == StructureKind::Ipv6Acl)
         .map(|r| r.target.name.as_str())
         .collect();

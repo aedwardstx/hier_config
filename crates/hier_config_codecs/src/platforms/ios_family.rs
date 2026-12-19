@@ -226,7 +226,6 @@ pub(crate) fn lower_ipv4_acl_stanza_with(
         return;
     }
     let id = StructureId::new(StructureKind::Ipv4Acl, name);
-    model.defined_structures_mut().insert(id.clone());
     consumed.record_definition(id, node_id);
     let acl = model
         .security_mut()
@@ -266,7 +265,6 @@ pub(crate) fn lower_ipv6_acl_stanza_with(
         return;
     }
     let id = StructureId::new(StructureKind::Ipv6Acl, name);
-    model.defined_structures_mut().insert(id.clone());
     consumed.record_definition(id, node_id);
     let acl = model
         .security_mut()
@@ -844,9 +842,6 @@ pub(crate) fn parse_prefix_list_entry(
     }
 
     model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::PrefixList, name));
-    model
         .policy_mut()
         .prefix_lists
         .entry(name.to_string())
@@ -992,11 +987,7 @@ fn lower_comm_list_inner(
     } else {
         parse_cisco_extcomm_literals(tail)?
     };
-    if is_ext {
-        model
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::CommunityList, name));
-    }
+
     let cl = model
         .policy_mut()
         .community_lists
@@ -1171,9 +1162,6 @@ pub(crate) fn lower_route_map_stanza(
 
     consumed.mark(node_id);
     consumed.record_definition(StructureId::new(StructureKind::RoutePolicy, name), node_id);
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::RoutePolicy, name));
 
     let mut stmt = RoutePolicyStatement {
         sequence,
@@ -1188,13 +1176,7 @@ pub(crate) fn lower_route_map_stanza(
             continue;
         }
         let child_text = child.text.trim();
-        if lower_route_map_child(
-            child_text,
-            name,
-            dialect,
-            &mut stmt,
-            model.structure_references_mut(),
-        ) {
+        if lower_route_map_child(child_text, name, dialect, &mut stmt, &mut Vec::new()) {
             consumed.mark(cid);
         }
     }
@@ -3475,7 +3457,7 @@ pub(crate) fn lower_isis_child_common(
     child: &str,
     dialect: IosDialect,
     proc: &mut hier_config_ir::IsisProcess,
-    model: &mut NeutralConfig,
+    _model: &mut NeutralConfig,
 ) -> bool {
     let canon_iface = |raw: &str| match dialect {
         IosDialect::AristaEos => canonicalize_eos_interface_name(raw),
@@ -3500,7 +3482,7 @@ pub(crate) fn lower_isis_child_common(
         && !vrf_name.contains(char::is_whitespace)
     {
         push_ref(
-            model.structure_references_mut(),
+            &mut Vec::new(),
             StructureKind::Vrf,
             vrf_name,
             format!("router isis {} vrf", proc.tag),
@@ -3552,11 +3534,11 @@ pub(crate) fn lower_interface_l3_leaf(
             return true;
         }
         "shutdown" => {
-            iface.enabled = false;
+            iface.enabled = Some(false);
             return true;
         }
         "no shutdown" => {
-            iface.enabled = true;
+            iface.enabled = None;
             return true;
         }
         _ => {}
@@ -3698,12 +3680,12 @@ pub(crate) fn emit_interface_switchport_and_bundle(
             format_vlan_ranges(&allowed.to_btree_set())
         )
     })?;
-    if let Some(bundle) = &iface.bundle_id {
+    if let Some(bundle) = iface.bundle_id() {
         let group_num = if dedup {
             Some(
                 bundle
                     .find(|c: char| c.is_ascii_digit())
-                    .map_or_else(|| bundle.as_ref(), |idx| &bundle[idx..]),
+                    .map_or(bundle, |idx| &bundle[idx..]),
             )
         } else {
             let idx = bundle
@@ -3773,7 +3755,7 @@ pub(crate) fn emit_interface_l3_and_acls(
             },
         )?;
     }
-    e.flag(parent, !iface.enabled, "shutdown")
+    e.flag(parent, !iface.is_enabled(), "shutdown")
 }
 
 /// Reconciles EVPN L3 VNI route-distinguisher and route-targets with VRF definitions for EOS or NX-OS.
@@ -4637,14 +4619,13 @@ pub(crate) fn lower_children_with(
 /// Records a structure definition on both `model` and `consumed`.
 #[inline]
 pub(crate) fn define_structure(
-    model: &mut NeutralConfig,
+    _model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
     kind: StructureKind,
     name: &str,
     node_id: NodeId,
 ) {
     let id = StructureId::new(kind, name);
-    model.defined_structures_mut().insert(id.clone());
     consumed.record_definition(id, node_id);
 }
 
@@ -4739,17 +4720,6 @@ pub(crate) fn lower_interface_services_leaf(
                 iface.services_mut().service_policy_out = Some(name.to_string());
                 return true;
             }
-            if matches!(
-                text,
-                "switchport"
-                    | "nmsp attachment suppress"
-                    | "negotiation auto"
-                    | "trust device cisco-phone"
-                    | "auto qos voip cisco-phone"
-            ) {
-                iface.services_mut().extra_flags.insert(text.to_string());
-                return true;
-            }
         }
         IosDialect::CiscoNxos => {
             if let Some(ip) = strip_parse::<IpAddr>(text, "ip dhcp relay address ") {
@@ -4763,26 +4733,8 @@ pub(crate) fn lower_interface_services_leaf(
                 }
                 return true;
             }
-            for key in ["bind interface", "fex associate"] {
-                if let Some(rest) = text.strip_prefix(key).and_then(|r| r.strip_prefix(' ')) {
-                    iface
-                        .services_mut()
-                        .extra_kv
-                        .insert(key.to_string(), rest.trim().to_string());
-                    return true;
-                }
-            }
             if let Some(rest) = text.strip_prefix("switchport description ") {
                 iface.services_mut().switchport_description = Some(rest.trim().to_string());
-                return true;
-            }
-            if matches!(
-                text,
-                "switchport mode fex-fabric"
-                    | "switchport trunk mode on"
-                    | "logging event port link-status"
-            ) {
-                iface.services_mut().extra_flags.insert(text.to_string());
                 return true;
             }
         }
@@ -4803,14 +4755,6 @@ pub(crate) fn lower_interface_services_leaf(
                 _ => None,
             } {
                 iface.services_mut().sflow_enabled = Some(v);
-                return true;
-            }
-            if let Some(val) = text
-                .strip_prefix("pim ipv4 local-interface ")
-                .map(str::trim)
-                && !val.is_empty()
-            {
-                iface.services_mut().pim_local_interface = Some(val.to_string());
                 return true;
             }
             if let Some(rest) = text.strip_prefix("port-channel lacp fallback ") {
@@ -4917,7 +4861,7 @@ pub(crate) fn emit_vlans(
     for vlan in model.vlans().into_iter().flat_map(BTreeMap::values) {
         let node = e.line(e.tree.root, &format!("vlan {}", vlan.id))?;
         e.opt_str(node, vlan.name.as_deref(), "name")?;
-        e.flag(node, !vlan.active, inactive_cmd)?;
+        e.flag(node, !vlan.is_active(), inactive_cmd)?;
         if dialect == IosDialect::AristaEos
             && let Some(ext) = &vlan.extensions
         {
@@ -4983,17 +4927,8 @@ pub(crate) fn emit_vrfs(
             }
         }
         if dialect == IosDialect::CiscoIos {
-            for af in ["address-family ipv4", "address-family ipv6"] {
-                let ctx = format!("vrf {} {af}", vrf.name);
-                e.flag(
-                    node,
-                    model.structure_references.as_deref().is_some_and(|refs| {
-                        refs.iter()
-                            .any(|r| r.target.kind == StructureKind::Vrf && r.context == ctx)
-                    }),
-                    af,
-                )?;
-            }
+            e.flag(node, vrf.ipv4_routing == Some(true), "address-family ipv4")?;
+            e.flag(node, vrf.ipv6_routing == Some(true), "address-family ipv6")?;
             crate::ospf_vrf_codecs::emit_ios_vrf_leak_children(e.tree, node, &vrf.name, model)?;
         } else if dialect == IosDialect::CiscoXr {
             crate::ospf_vrf_codecs::emit_xr_vrf_leak_children(e.tree, node, vrf, model)?;

@@ -4425,16 +4425,10 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
     // #8653: Catalyst system-cpp-* CoPP ACLs
     let mut cat = NeutralConfig::new();
     cat.system.hostname = Some("cat9300".into());
-    cat.structure_references_mut().push(StructureRef {
-        target: StructureId::new(StructureKind::Ipv4Acl, "system-cpp-police-data"),
-        context: "control-plane:class-map".into(),
-        line_text: Some("match access-group name system-cpp-police-data".into()),
-    });
-    cat.structure_references_mut().push(StructureRef {
-        target: StructureId::new(StructureKind::Ipv4Acl, "MISSING_CUSTOM_ACL"),
-        context: "interface:GigabitEthernet1/0/1".into(),
-        line_text: Some("ip access-group MISSING_CUSTOM_ACL in".into()),
-    });
+    cat.management_mut().copp.host_protect_acl_v4 = Some("system-cpp-police-data".into());
+    let mut gi1 = NeutralInterface::new("GigabitEthernet1/0/1");
+    gi1.security_mut().ingress_ipv4_acl = Some("MISSING_CUSTOM_ACL".into());
+    cat.interfaces.insert(gi1.name.clone(), gi1);
     let cat_snap =
         NetworkSnapshot::new().with_device("cat9300", NeutralDeviceConfig::from_model(cat));
     let cat_undef = UndefinedReferencesQuestion::new().execute(&cat_snap);
@@ -6841,23 +6835,11 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
     .execute(&dp);
     assert!(!empty_pp.to_answer_table().is_empty());
 
-    // Exercise Tier 0 scale optimizations: strip_structure_ref_line_text,
+    // Exercise Tier 0 scale optimizations: provenance elision by default,
     // ResidualConfig::empty_for_platform zero-rules driver, parallel initial RIB
     // streaming + parallel BGP AtomicUsize work-stealing (>= 64 devices).
-    let mut ref_cfg = NeutralConfig::new();
-    ref_cfg
-        .structure_references_mut()
-        .push(hier_config_ir::StructureRef {
-            target: hier_config_ir::StructureId::new(StructureKind::Ipv4Acl, "EDGE_IN"),
-            context: "interface Gi0/0".to_string(),
-            line_text: Some("ip access-group EDGE_IN in".to_string()),
-        });
-    ref_cfg.strip_structure_ref_line_text();
-    assert!(
-        ref_cfg.structure_references.as_deref().unwrap()[0]
-            .line_text
-            .is_none()
-    );
+    let ref_dev = NeutralDeviceConfig::from_model(NeutralConfig::new());
+    assert!(ref_dev.provenance.is_none());
 
     let mut par_snap = NetworkSnapshot::new();
     for idx in 0u8..68 {
@@ -6935,4 +6917,249 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
         .match_prefix_lists
         .push("PL1".to_string());
     assert!(!indep_pol.is_prefix_independent());
+}
+
+#[test]
+fn test_neutral_v2_merge_diff_builders_and_cohesion_invariants() {
+    use hier_config_ir::{
+        AclAction, AclEntry, AclLine, BgpIpv6Neighbor, BgpNeighbor, BgpProcess, DEFAULT_VRF,
+        DeviceRole, EigrpProcess, FhrpProtocol, FirstHopRedundancyGroup, InterfaceConfig,
+        InterfaceServicesConfig, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6AclLine, Ipv6Prefix,
+        IsisProcess, MulticastConfig, NeutralConfig, NeutralVlan, NeutralVrf, OspfProcess,
+        Ospfv3Process, PimMode, RipProcess, SecretValue, StaticRoute, StaticRouteNextHop,
+        SwitchportMode, VrfMulticastConfig,
+    };
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let mut base_eth = InterfaceConfig::new("Ethernet1")
+        .with_description("base")
+        .with_enabled(false)
+        .with_mtu(1500)
+        .with_bandwidth_kbps(10_000_000)
+        .with_bundle_id("Port-Channel1")
+        .with_vrf("CORP")
+        .with_ipv4_address("10.1.0.1/31".parse().expect("v4"))
+        .with_ipv6_address("2001:db8::1/64".parse().expect("v6"))
+        .with_switchport_mode(SwitchportMode::Trunk)
+        .with_access_vlan(10)
+        .with_native_vlan(1)
+        .with_ingress_ipv4_acl("IN_V4")
+        .with_egress_ipv4_acl("OUT_V4");
+    base_eth
+        .protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol: FhrpProtocol::ActiveGateway,
+            group_id: 0,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 254)),
+            priority: 100,
+            preempt: false,
+            virtual_mac: Some("00:00:5e:00:53:01".to_string()),
+            auth: Some(SecretValue::new("secret-key")),
+        });
+    base_eth.services_mut().speed = Some("10000".to_string());
+    base_eth.services_mut().loop_protect = true;
+
+    let mut base = NeutralConfig::new()
+        .with_hostname("leaf-base")
+        .with_device_role(DeviceRole::L2Switch)
+        .with_ip_forwarding(true)
+        .with_vrf(
+            NeutralVrf::new("CORP")
+                .with_description("Corp")
+                .with_route_distinguisher("65001:10")
+                .with_import_route_target("65001:10")
+                .with_export_route_target("65001:10")
+                .with_max_ecmp_paths(8),
+        )
+        .with_interface(base_eth)
+        .with_bgp_process(
+            BgpProcess::new(65001)
+                .with_vrf("CORP")
+                .with_router_id(Ipv4Addr::new(10, 0, 0, 1))
+                .with_neighbor(BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 0))))
+                .with_network(IpPrefix::V4("10.10.0.0/24".parse().expect("v4")))
+                .with_maximum_paths(4),
+        )
+        .with_ospf_process(OspfProcess::new("1"))
+        .with_static_route(StaticRoute::new(
+            IpPrefix::V4("192.0.2.0/24".parse().expect("v4")),
+            StaticRouteNextHop::Ip {
+                address: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 0)),
+            },
+        ))
+        .with_vlan(NeutralVlan {
+            id: 100,
+            name: Some("OLD".to_string()),
+            active: Some(false),
+            extensions: None,
+        });
+    base.routing.ospfv3_processes.push(Ospfv3Process::new("1"));
+    base.routing.isis_processes.push(IsisProcess::new("CORE"));
+    base.routing.eigrp_processes.push(EigrpProcess::new(100));
+    base.routing.rip_processes.push(RipProcess::new());
+    let mut base_mc = MulticastConfig::default();
+    base_mc.vrfs.insert(
+        DEFAULT_VRF.to_string(),
+        VrfMulticastConfig {
+            enabled: true,
+            ..VrfMulticastConfig::default()
+        },
+    );
+    base_mc.interface_mut("Ethernet1").pim_mode = Some(PimMode::Sparse);
+    base.routing.multicast = Some(Box::new(base_mc));
+
+    let mut ov_eth = InterfaceConfig::new("Ethernet1").with_description("overlay");
+    ov_eth
+        .protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol: FhrpProtocol::ActiveGateway,
+            group_id: 0,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 254)),
+            priority: 120,
+            preempt: true,
+            virtual_mac: None,
+            auth: None,
+        });
+    ov_eth.services = Some(Box::new(InterfaceServicesConfig {
+        voice_vlan: Some(200),
+        poe_enabled: Some(true),
+        ip_redirects: Some(false),
+        ipv6_redirects: Some(false),
+        sflow_enabled: Some(true),
+        cdp_enabled: Some(true),
+        udld_mode: Some("aggressive".to_string()),
+        service_policy_in: Some("QOS_IN".to_string()),
+        service_policy_out: Some("QOS_OUT".to_string()),
+        qos_trust: Some("dscp".to_string()),
+        loop_protect_vlans: Some("10-20".to_string()),
+        switchport_description: Some("sw".to_string()),
+        lacp_fallback_mode: Some("individual".to_string()),
+        lacp_fallback_timeout: Some(90),
+        ..InterfaceServicesConfig::default()
+    }));
+
+    let mut overlay = NeutralConfig::new()
+        .with_interface(ov_eth)
+        .with_bgp_process(
+            BgpProcess::new(65001)
+                .with_vrf("CORP")
+                .with_neighbor(BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2)))),
+        )
+        .with_ospf_process(OspfProcess::new("1"))
+        .with_vlan(NeutralVlan {
+            id: 100,
+            name: Some("NEW".to_string()),
+            active: None,
+            extensions: None,
+        });
+    overlay
+        .routing
+        .ospfv3_processes
+        .push(Ospfv3Process::new("1"));
+    overlay
+        .routing
+        .isis_processes
+        .push(IsisProcess::new("CORE"));
+    overlay.routing.eigrp_processes.push(EigrpProcess::new(100));
+    overlay.routing.rip_processes.push(RipProcess::new());
+    let mut ov_mc = MulticastConfig::default();
+    ov_mc.vrfs.insert(
+        DEFAULT_VRF.to_string(),
+        VrfMulticastConfig {
+            ssm_enabled: true,
+            ..VrfMulticastConfig::default()
+        },
+    );
+    ov_mc.interface_mut("Ethernet1").igmp_enabled = true;
+    ov_mc.interface_mut("Ethernet1").pim_local_interface = Some("Loopback0".to_string());
+    overlay.routing.multicast = Some(Box::new(ov_mc));
+
+    let merged = base.merge(&overlay);
+    assert!(!merged.interfaces["Ethernet1"].is_enabled());
+    assert_eq!(merged.routing.bgp_processes.len(), 1);
+    assert_eq!(merged.routing.ospf_processes.len(), 1);
+    assert_eq!(merged.routing.ospfv3_processes.len(), 1);
+    assert_eq!(merged.routing.isis_processes.len(), 1);
+    assert_eq!(merged.routing.eigrp_processes.len(), 1);
+    assert_eq!(merged.routing.rip_processes.len(), 1);
+
+    let diff = base.semantic_diff(&merged);
+    assert!(!diff.is_empty());
+    assert!(base.semantic_diff(&base).is_empty());
+
+    let mut v4: AclEntry<Ipv4Prefix> = AclLine::new(AclAction::Permit);
+    v4.protocol = IpProtocol::Tcp;
+    let mut v6: AclEntry<Ipv6Prefix> = Ipv6AclLine::new(AclAction::Permit);
+    v6.protocol = IpProtocol::Tcp;
+    assert_eq!(v4.action, v6.action);
+
+    let mut v6_peer = BgpNeighbor::new("2001:db8::1".parse().expect("ip"));
+    v6_peer.route_reflector_client = true;
+    v6_peer.send_community = true;
+    let converted = BgpIpv6Neighbor::from_bgp_neighbor(&v6_peer).expect("ipv6 peer");
+    assert!(converted.route_reflector_client);
+
+    // Dataplane incremental seed + minesweeper per-statement TermFlow + cross-vendor translate.
+    let mut r1 = NeutralConfig::new().with_hostname("r1");
+    r1.interfaces.insert(
+        "Ethernet1".to_string(),
+        InterfaceConfig::new("Ethernet1").with_ipv4_address("10.0.12.1/30".parse().expect("pfx")),
+    );
+    let mut r2 = NeutralConfig::new().with_hostname("r2");
+    r2.interfaces.insert(
+        "Ethernet1".to_string(),
+        InterfaceConfig::new("Ethernet1").with_ipv4_address("10.0.12.2/30".parse().expect("pfx")),
+    );
+    let snap1 = NetworkSnapshot::new()
+        .with_device("r1", NeutralDeviceConfig::from_model(r1.clone()))
+        .with_device("r2", NeutralDeviceConfig::from_model(r2));
+    let mut r1_mod = r1;
+    r1_mod.interfaces.insert(
+        "Loopback0".to_string(),
+        InterfaceConfig::new("Loopback0").with_ipv4_address("10.255.0.1/32".parse().expect("pfx")),
+    );
+    let snap2 = snap1.with_device("r1", NeutralDeviceConfig::from_model(r1_mod));
+    let dp2 = Dataplane::from_snapshot_with_seed(&snap2, 42);
+    assert!(dp2.report().converged);
+
+    let mut pol_cfg = NeutralConfig::new().with_hostname("pol1");
+    let mut stmt = hier_config_ir::RoutePolicyStatement::new(RoutePolicyAction::Permit);
+    stmt.set_local_preference = Some(250);
+    stmt.set_metric = Some(50);
+    stmt.add_communities.push("65001:100".to_string());
+    pol_cfg.policy_mut().route_policies.insert(
+        "P1".to_string(),
+        hier_config_ir::RoutePolicy {
+            name: "P1".to_string(),
+            statements: vec![stmt],
+        },
+    );
+    let ms = hier_config_dataplane::minesweeper::search_route_policy(
+        &pol_cfg,
+        "P1",
+        &BgpRouteConstraints::default(),
+        RoutePolicyAction::Permit,
+        None,
+    );
+    assert!(ms.is_some());
+
+    let eos_dev = hier_config_codecs::device_from_text(
+        Platform::AristaEos,
+        "hostname eos1\ninterface Ethernet1\n no switchport\n ip address 10.0.1.1/24\n",
+        LoweringOptions::default(),
+    )
+    .expect("eos");
+    let tr = hier_config_codecs::translate_device(
+        &eos_dev,
+        &hier_config_codecs::MigrationSpec::new(Platform::JuniperJunos),
+        RenderMode::AuditDropResidual,
+    )
+    .expect("translate");
+    assert!(!tr.rendered.lines(tr.rendered.root, false).is_empty());
+
+    let xml = r#"<config><devices><entry name="localhost.localdomain"><device-group><entry name="DG1"><pre-rulebase><security><rules><entry name="AllowWeb"><from><member>trust</member></from><to><member>untrust</member></to><source><member>any</member></source><destination><member>any</member></destination><service><member>any</member></service><action>allow</action></entry></rules></security></pre-rulebase></entry></device-group></entry></devices></config>"#;
+    let pan = hier_config_codecs::firewall_manager::parse_panorama_export_xml(xml).expect("pan");
+    assert!(!pan.device_groups.is_empty());
 }

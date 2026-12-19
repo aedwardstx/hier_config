@@ -360,7 +360,7 @@ fn ospf_automatic_router_id_inference_highest_loopback_else_highest_non_loopback
         add_v4(&mut d1, n, c);
     }
     let mut shut_lo = iface_v4("Loopback2", "10.0.0.99/32");
-    shut_lo.enabled = false;
+    shut_lo.enabled = Some(false);
     d1.interfaces.insert(shut_lo.name.clone(), shut_lo);
     let ospf1 = OspfProcess::new("CORE");
     assert_eq!(

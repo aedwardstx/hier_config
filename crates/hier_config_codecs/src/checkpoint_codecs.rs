@@ -21,8 +21,7 @@ use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix, Ipv6Prefix};
 use hier_config_ir::routing::{BgpNeighbor, BgpProcess, OspfArea, OspfProcess, parse_ospf_area};
 use hier_config_ir::schema::{
     AclAction, DEFAULT_VRF, NeutralConfig, NeutralInterface, PrefixList, PrefixListEntry,
-    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRouteNextHop, StructureId,
-    StructureKind, StructureRef,
+    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRouteNextHop,
 };
 
 /// Parses a Check Point Gaia CLI or Management JSON package into [`NeutralConfig`].
@@ -50,9 +49,6 @@ struct GaiaParseState {
 
 impl GaiaParseState {
     fn ensure_interface(&mut self, ifname: &str) -> &mut NeutralInterface {
-        self.neutral
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::Interface, ifname));
         ensure_iface(&mut self.neutral, ifname)
     }
 
@@ -83,9 +79,6 @@ impl GaiaParseState {
     }
 
     fn ensure_route_policy_stmt(&mut self, name: &str, seq: u32) -> &mut RoutePolicyStatement {
-        self.neutral
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::RoutePolicy, name));
         let pol = self
             .neutral
             .policy_mut()
@@ -105,13 +98,8 @@ impl GaiaParseState {
         &mut pol.statements[last]
     }
 
-    fn push_route_policy_ref(&mut self, name: String, context: String) {
-        self.neutral.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::RoutePolicy, name),
-            context,
-            line_text: None,
-        });
-    }
+    #[allow(clippy::unused_self, clippy::needless_pass_by_ref_mut)]
+    fn push_route_policy_ref(&mut self, _name: String, _context: String) {}
 
     fn apply_global_router_id(&mut self) {
         let Some(rid) = self.global_router_id else {
@@ -227,9 +215,9 @@ fn parse_gaia_interface(state: &mut GaiaParseState, toks: &[&str]) {
         "state" if toks.len() >= 4 => {
             let iface = state.ensure_interface(ifname);
             if toks[3] == "off" {
-                iface.enabled = false;
+                iface.enabled = Some(false);
             } else if toks[3] == "on" {
-                iface.enabled = true;
+                iface.enabled = None;
             }
         }
         "mtu" if toks.len() >= 4 => {
@@ -555,13 +543,6 @@ fn push_gaia_prefix_list_match<'a>(
     stmt_seq: u32,
 ) -> &'a mut RoutePolicyStatement {
     let (min_prefix_len, max_prefix_len) = parse_gaia_prefix_bounds(prefix, rest);
-    state
-        .neutral
-        .defined_structures_mut()
-        .insert(StructureId::new(
-            StructureKind::PrefixList,
-            &prefix_list_name,
-        ));
     let pl = state
         .neutral
         .policy_mut()
@@ -666,10 +647,6 @@ fn parse_gaia_inbound_route_filter(state: &mut GaiaParseState, toks: &[&str]) {
 
     let pol_name = format!("cp_inbound_bgp_{asn}");
     state.remote_as_import_policy.insert(asn, pol_name.clone());
-    state
-        .neutral
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::RoutePolicy, &pol_name));
 
     match tail {
         ["prefix", pfx_s, rest @ ..] => {

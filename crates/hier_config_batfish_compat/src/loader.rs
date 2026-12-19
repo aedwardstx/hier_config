@@ -1791,14 +1791,14 @@ fn apply_runtime_data(snapshot: &mut NetworkSnapshot, data: &BatfishRuntimeDataF
                 continue;
             };
             if let Some(iface) = dev.neutral.interfaces.get_mut(iface_name) {
-                iface.enabled = line_up;
+                iface.enabled = Some(line_up);
             } else if let Some((_, iface)) = dev
                 .neutral
                 .interfaces
                 .iter_mut()
                 .find(|(name, _)| name.eq_ignore_ascii_case(iface_name))
             {
-                iface.enabled = line_up;
+                iface.enabled = Some(line_up);
             }
         }
     }
@@ -2029,9 +2029,9 @@ COMMIT
         assert!(ann.communities.contains("4:1") && ann.communities.contains("65010:99"));
 
         let r1 = snap.snapshot.device("r1").expect("r1");
-        assert!(r1.neutral.interfaces["GigabitEthernet0/0"].enabled);
+        assert!(r1.neutral.interfaces["GigabitEthernet0/0"].is_enabled());
         assert!(
-            !r1.neutral.interfaces["GigabitEthernet0/1"].enabled,
+            !r1.neutral.interfaces["GigabitEthernet0/1"].is_enabled(),
             "runtime_data.json lineUp:false must disable interface"
         );
     }

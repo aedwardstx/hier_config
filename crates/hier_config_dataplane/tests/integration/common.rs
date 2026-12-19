@@ -399,14 +399,12 @@ pub(crate) fn lower_and_roundtrip(platform: Platform, raw: &str) -> NeutralDevic
         dev.residual.tree.lines(dev.residual.tree.root, false)
     );
     let rendered = render_tree(&dev, platform, RenderMode::Strict).expect("render strict");
-    let mut re_lowered = lower_tree(&rendered.tree).expect("re-lower rendered config");
+    let re_lowered = lower_tree(&rendered.tree).expect("re-lower rendered config");
     let targets = |d: &NeutralDeviceConfig| -> BTreeSet<_> {
-        d.neutral
-            .structure_references
-            .as_deref()
+        hier_config_ir::StructureGraph::from_device(d)
+            .references
             .into_iter()
-            .flatten()
-            .map(|r| r.target.clone())
+            .map(|r| r.target)
             .collect()
     };
     assert_eq!(
@@ -414,11 +412,8 @@ pub(crate) fn lower_and_roundtrip(platform: Platform, raw: &str) -> NeutralDevic
         targets(&re_lowered),
         "referenced structures mismatch"
     );
-    let mut lhs = dev.neutral.clone();
-    lhs.structure_references_mut().clear();
-    re_lowered.neutral.structure_references_mut().clear();
     assert_eq!(
-        lhs, re_lowered.neutral,
+        dev.neutral, re_lowered.neutral,
         "lossless round-trip mismatch on {platform:?}"
     );
     dev

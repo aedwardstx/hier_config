@@ -277,7 +277,7 @@ fn build_device_metadata(
                 ip_parts.push(s);
             }
         }
-        let state = if iface.enabled { "up" } else { "down" };
+        let state = if iface.is_enabled() { "up" } else { "down" };
         let ip_str = if ip_parts.is_empty() {
             String::new()
         } else {

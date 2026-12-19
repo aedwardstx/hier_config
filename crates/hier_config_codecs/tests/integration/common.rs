@@ -65,7 +65,11 @@ pub(crate) fn tree_text(tree: &Tree) -> String {
 pub(crate) fn lower_raw(platform: Platform, raw: &str) -> NeutralDeviceConfig {
     let tree = Tree::from_str(platform, raw)
         .unwrap_or_else(|e| panic!("parse {platform:?} config failed: {e}"));
-    lower_tree(&tree).unwrap_or_else(|e| panic!("lower {platform:?} config failed: {e}"))
+    hier_config_codecs::lower_tree_with_opts(
+        &tree,
+        hier_config_ir::LoweringOptions::full().with_retain_provenance(true),
+    )
+    .unwrap_or_else(|e| panic!("lower {platform:?} config failed: {e}"))
 }
 
 pub(crate) fn lower_junos(raw: &str) -> NeutralDeviceConfig {
@@ -355,7 +359,11 @@ pub(crate) fn assert_config_view_base_parity(model: &NeutralConfig, view: &Confi
             iv.description(),
             "desc {name}"
         );
-        assert_eq!(iface.enabled, iv.enabled(), "enabled mismatch on {name}");
+        assert_eq!(
+            iface.is_enabled(),
+            iv.enabled(),
+            "enabled mismatch on {name}"
+        );
         assert_eq!(
             iface.vrf().unwrap_or(""),
             iv.vrf(),
@@ -521,18 +529,25 @@ pub(crate) fn sec_zone<'a>(model: &'a NeutralConfig, name: &str) -> &'a Security
 
 pub(crate) fn has_ref(model: &NeutralConfig, kind: StructureKind, name: &str) -> bool {
     let target = StructureId::new(kind, name);
-    model
-        .structure_references
-        .as_deref()
-        .is_some_and(|refs| refs.iter().any(|r| r.target == target))
+    hier_config_ir::StructureGraph::from_model(model)
+        .references
+        .iter()
+        .any(|r| r.target == target)
+}
+
+pub(crate) fn has_dev_ref(dev: &NeutralDeviceConfig, kind: StructureKind, name: &str) -> bool {
+    let target = StructureId::new(kind, name);
+    hier_config_ir::StructureGraph::from_device(dev)
+        .references
+        .iter()
+        .any(|r| r.target == target)
 }
 
 pub(crate) fn has_def(model: &NeutralConfig, kind: StructureKind, name: &str) -> bool {
     let target = StructureId::new(kind, name);
-    model
-        .defined_structures
-        .as_deref()
-        .is_some_and(|defs| defs.contains(&target))
+    hier_config_ir::StructureGraph::from_model(model)
+        .defined
+        .contains(&target)
 }
 
 pub(crate) fn assert_refs(model: &NeutralConfig, refs: &[(StructureKind, &str)]) {

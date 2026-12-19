@@ -323,7 +323,7 @@ pub fn compute_ospfv3_adjacencies(
         ) else {
             continue;
         };
-        if !iface1.enabled || !iface2.enabled {
+        if !iface1.is_enabled() || !iface2.is_enabled() {
             continue;
         }
         let vrf1 = iface1.vrf().unwrap_or(DEFAULT_VRF);
@@ -508,7 +508,7 @@ fn compute_next_ospfv3_tables_with_source<S: V6RibSource>(
 
     for (node, dev) in snapshot.devices() {
         for iface in dev.neutral.interfaces.values() {
-            if !iface.enabled {
+            if !iface.is_enabled() {
                 continue;
             }
             let vrf = iface.vrf().unwrap_or(DEFAULT_VRF).to_string();
@@ -964,7 +964,7 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
     let mut v6_owner: BTreeMap<(String, Ipv6Addr), String> = BTreeMap::new();
     for (node, dev) in snapshot.devices() {
         for iface in dev.neutral.interfaces.values() {
-            if !iface.enabled {
+            if !iface.is_enabled() {
                 continue;
             }
             let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
@@ -1336,7 +1336,7 @@ fn resolve_local_bgp_v6_ip(
         return Some(ip);
     }
     if let Some(src_iface) = &nbr.update_source
-        && let Some(iface) = model.interfaces.get(src_iface).filter(|i| i.enabled)
+        && let Some(iface) = model.interfaces.get(src_iface).filter(|i| i.is_enabled())
         && let Some(ip) = first_global_v6(iface)
     {
         return Some(ip);
@@ -1344,7 +1344,7 @@ fn resolve_local_bgp_v6_ip(
     model
         .interfaces
         .values()
-        .filter(|i| i.enabled && i.vrf().unwrap_or(DEFAULT_VRF) == vrf)
+        .filter(|i| i.is_enabled() && i.vrf().unwrap_or(DEFAULT_VRF) == vrf)
         .find_map(first_global_v6)
 }
 

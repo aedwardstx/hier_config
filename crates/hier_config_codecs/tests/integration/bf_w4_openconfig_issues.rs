@@ -53,8 +53,8 @@ fn openconfig_system_interfaces_vlans_and_switchport() {
         &model.interfaces["Port-Channel1"],
     );
     assert_all!(
-        model.vlans().unwrap()[&10].active; !model.vlans().unwrap()[&99].active;
-        eth1.enabled; !model.interfaces["Ethernet9"].enabled;
+        model.vlans().unwrap()[&10].is_active(); !model.vlans().unwrap()[&99].is_active();
+        eth1.is_enabled(); !model.interfaces["Ethernet9"].is_enabled();
     );
     assert_eqs!(
         model.system.hostname.as_deref() => Some("edge-oc-1");
@@ -292,7 +292,7 @@ fn simulate_ipv4_traceroute(
 
         // Check if destination belongs to a directly connected subnet on this device.
         for iface in cfg.interfaces.values() {
-            if !iface.enabled {
+            if !iface.is_enabled() {
                 continue;
             }
             if iface.ipv4_addresses().iter().any(|p| p.contains(dst_ip)) {
@@ -336,8 +336,8 @@ fn simulate_ipv4_traceroute(
         // Locate peer device owning `next_ip` and evaluate its ingress IPv4 ACL.
         let peer = devices.iter().find_map(|(name, dev)| {
             dev.interfaces.values().find_map(|iface| {
-                let owns =
-                    iface.enabled && iface.ipv4_addresses().iter().any(|p| p.addr() == next_ip);
+                let owns = iface.is_enabled()
+                    && iface.ipv4_addresses().iter().any(|p| p.addr() == next_ip);
                 owns.then(|| (name.clone(), iface))
             })
         });

@@ -128,24 +128,27 @@ impl PlatformCodec for AristaEosCodec {
         );
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
 
+        let routed_vrfs = ipv4_routed_vrfs(&model);
         for (prefix, nodes) in [
             ("ip routing vrf", ip_routing_vrf_nodes),
             ("no ip routing vrf", no_ip_routing_vrf_nodes),
         ] {
             for (node_id, vrf_name) in nodes {
-                model
+                let vrf = model
                     .vrfs
                     .entry(vrf_name.clone())
                     .or_insert_with(|| NeutralVrf {
                         name: vrf_name.clone(),
                         ..NeutralVrf::default()
                     });
-                model
-                    .defined_structures_mut()
-                    .insert(StructureId::new(StructureKind::Vrf, vrf_name.clone()));
+                if prefix == "no ip routing vrf" {
+                    vrf.ipv4_routing = Some(false);
+                } else if !routed_vrfs.contains(&vrf_name) {
+                    vrf.ipv4_routing = Some(true);
+                }
                 let ctx = format!("{prefix} {vrf_name}");
                 ios_family::push_ref(
-                    model.structure_references_mut(),
+                    &mut Vec::new(),
                     StructureKind::Vrf,
                     vrf_name,
                     ctx.clone(),
@@ -154,10 +157,6 @@ impl PlatformCodec for AristaEosCodec {
                 consumed.mark(node_id);
             }
         }
-
-        model.structure_references_mut().sort_by(|a, b| {
-            (&a.target, &a.context, &a.line_text).cmp(&(&b.target, &b.context, &b.line_text))
-        });
 
         Ok(model)
     }
@@ -217,28 +216,11 @@ impl PlatformCodec for AristaEosCodec {
         emit_eos_mlag(&mut tree, model)?;
 
         let routed_vrfs = ipv4_routed_vrfs(model);
-        let vrf_refs_matching = |prefix: &str| -> BTreeSet<&str> {
-            model
-                .structure_references
-                .as_deref()
-                .into_iter()
-                .flatten()
-                .filter_map(|r| {
-                    (r.target.kind == StructureKind::Vrf
-                        && r.context == format!("{prefix} {}", r.target.name))
-                    .then_some(r.target.name.as_str())
-                })
-                .collect()
-        };
-        let explicit_ip_routing_vrfs = vrf_refs_matching("ip routing vrf");
-        let no_ip_routing_vrfs = vrf_refs_matching("no ip routing vrf");
         let root = tree.root;
-        for vrf_name in model.vrfs.keys() {
-            if no_ip_routing_vrfs.contains(vrf_name.as_str()) {
+        for (vrf_name, vrf) in &model.vrfs {
+            if vrf.ipv4_routing == Some(false) {
                 ios_family::add_line_f(&mut tree, root, &format!("no ip routing vrf {vrf_name}"))?;
-            } else if explicit_ip_routing_vrfs.contains(vrf_name.as_str())
-                || routed_vrfs.contains(vrf_name)
-            {
+            } else if vrf.ipv4_routing == Some(true) || routed_vrfs.contains(vrf_name) {
                 ios_family::add_line_f(&mut tree, root, &format!("ip routing vrf {vrf_name}"))?;
             }
         }
@@ -599,9 +581,6 @@ fn lower_vrf_stanza(
     if vrf_name.is_empty() {
         return;
     }
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Vrf, vrf_name));
     let vrf = model
         .vrfs
         .entry(vrf_name.to_string())
@@ -652,9 +631,6 @@ fn lower_vlan_stanza(
     if vlan_id == 0 || vlan_id > 4094 {
         return;
     }
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Vlan, vlan_id.to_string()));
     let vlan = model
         .switching_mut()
         .vlans
@@ -672,7 +648,7 @@ fn lower_vlan_stanza(
             vlan.name = Some(name.trim().to_string());
             consumed.mark(child_id);
         } else if matches!(text, "state suspend" | "state active") {
-            vlan.active = text == "state active";
+            vlan.active = Some(text == "state active");
             consumed.mark(child_id);
         } else if let Some(tg_name) = text.strip_prefix("trunk group ").map(str::trim)
             && !tg_name.is_empty()
@@ -726,9 +702,6 @@ fn lower_interface_stanza(
     if name.is_empty() {
         return;
     }
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Interface, &name));
     let iface = model
         .interfaces
         .entry(name.clone())
@@ -737,7 +710,8 @@ fn lower_interface_stanza(
         consumed.mark(node_id);
         return;
     }
-    let (mut refs, mut mlag_id, mut pending_nat_rules) = (Vec::new(), None, Vec::new());
+    let (mut refs, mut mlag_id, mut pim_local_if, mut pending_nat_rules) =
+        (Vec::new(), None, None, Vec::new());
     for (child_id, text, is_leaf) in ios_family::child_nodes(tree, node_id) {
         if !is_leaf {
             continue;
@@ -745,6 +719,13 @@ fn lower_interface_stanza(
         if lower_interface_leaf(text, &name, iface, &mut refs)
             || lower_eos_interface_nat_line(text, &name, &mut pending_nat_rules, &mut refs)
         {
+            consumed.mark(child_id);
+        } else if let Some(val) = text
+            .strip_prefix("pim ipv4 local-interface ")
+            .map(str::trim)
+            && !val.is_empty()
+        {
+            pim_local_if = Some(val.to_string());
             consumed.mark(child_id);
         } else if let Some(id) = ios_family::strip_parse::<u32>(text, "mlag ") {
             mlag_id = Some(id);
@@ -759,6 +740,12 @@ fn lower_interface_stanza(
         }
     }
     model.security_mut().nat_rules.extend(pending_nat_rules);
+    if let Some(li) = pim_local_if {
+        model
+            .multicast_mut()
+            .interface_mut(&name)
+            .pim_local_interface = Some(li);
+    }
     if let Some(id) = mlag_id {
         model
             .switching_mut()
@@ -767,7 +754,6 @@ fn lower_interface_stanza(
             .member_lags
             .insert(id, name);
     }
-    model.structure_references_mut().extend(refs);
 }
 
 fn lower_interface_leaf(
@@ -865,7 +851,7 @@ fn lower_static_route(is_v6: bool, rest: &str, full_line: &str, model: &mut Neut
 
     if vrf != DEFAULT_VRF {
         ios_family::push_ref(
-            model.structure_references_mut(),
+            &mut Vec::new(),
             StructureKind::Vrf,
             &vrf,
             format!("static_route {prefix} vrf"),
@@ -1383,6 +1369,13 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
         crate::ospf_vrf_codecs::emit_ios_eos_interface_bfd(tree, parent, iface, false)?;
         crate::eigrp_rip_codecs::emit_interface_eigrp_metrics(tree, parent, iface, false)?;
         crate::ipv6_routing_codecs::emit_ios_eos_interface_ospfv3(tree, parent, iface, false)?;
+        if let Some(li) = model
+            .multicast()
+            .and_then(|mc| mc.interfaces.get(&iface.name))
+            .and_then(|i| i.pim_local_interface.as_deref())
+        {
+            ios_family::add_line_f(tree, parent, &format!("pim ipv4 local-interface {li}"))?;
+        }
         if let Some(mlag) = model.mlag() {
             for (&id, member) in &mlag.member_lags {
                 if member == &iface.name {
@@ -1443,11 +1436,6 @@ fn emit_eos_interface_services(
             },
         )?;
     }
-    e.opt_str(
-        parent,
-        svc.pim_local_interface.as_deref(),
-        "pim ipv4 local-interface",
-    )?;
     e.opt_str(parent, svc.speed.as_deref(), "speed")?;
     e.opt_str(
         parent,
@@ -1642,7 +1630,7 @@ fn lower_ospf_stanza(
         [id] => ((*id).to_string(), DEFAULT_VRF.to_string()),
         [id, "vrf", vrf_name] => {
             ios_family::push_ref(
-                model.structure_references_mut(),
+                &mut Vec::new(),
                 StructureKind::Vrf,
                 *vrf_name,
                 format!("router ospf {id} vrf"),
@@ -1715,7 +1703,7 @@ fn lower_bgp_stanza(
                 tree,
                 cid,
                 &mut default_proc,
-                model.structure_references_mut(),
+                &mut Vec::new(),
                 consumed,
                 false,
             );
@@ -1750,13 +1738,7 @@ fn lower_bgp_stanza(
             );
             continue;
         }
-        if child.is_leaf()
-            && lower_eos_bgp_child(
-                child_text,
-                &mut default_proc,
-                model.structure_references_mut(),
-            )
-        {
+        if child.is_leaf() && lower_eos_bgp_child(child_text, &mut default_proc, &mut Vec::new()) {
             consumed.mark(cid);
         }
     }
@@ -1780,7 +1762,7 @@ fn lower_eos_bgp_vrf_stanza(
     consumed: &mut ConsumedNodes,
 ) {
     ios_family::push_ref(
-        model.structure_references_mut(),
+        &mut Vec::new(),
         StructureKind::Vrf,
         vrf_name,
         format!("router bgp {local_as} vrf"),
@@ -1810,7 +1792,7 @@ fn lower_eos_bgp_vrf_stanza(
                 tree,
                 vrf_cid,
                 vrf_proc,
-                model.structure_references_mut(),
+                &mut Vec::new(),
                 consumed,
                 false,
             );
@@ -1827,9 +1809,7 @@ fn lower_eos_bgp_vrf_stanza(
                 })
                 .route_distinguisher = Some(rd.to_string());
             consumed.mark(vrf_cid);
-        } else if is_leaf
-            && lower_eos_bgp_child(vc_text, vrf_proc, model.structure_references_mut())
-        {
+        } else if is_leaf && lower_eos_bgp_child(vc_text, vrf_proc, &mut Vec::new()) {
             consumed.mark(vrf_cid);
         }
     }
@@ -1840,11 +1820,11 @@ fn lower_eos_bgp_ipv4_af_children(
     tree: &Tree,
     af_node: NodeId,
     proc: &mut BgpProcess,
-    model: &mut NeutralConfig,
+    _model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
     let all_ok = ios_family::lower_children_with(tree, af_node, consumed, |_, text, is_leaf, _| {
-        is_leaf && lower_eos_bgp_child(text, proc, model.structure_references_mut())
+        is_leaf && lower_eos_bgp_child(text, proc, &mut Vec::new())
     });
     if all_ok {
         consumed.mark(af_node);
@@ -1871,17 +1851,11 @@ fn resolve_eos_vrf_bgp_peer_groups(
 fn lower_eos_bgp_evpn_vlan(
     tree: &Tree,
     vlan_node_id: NodeId,
-    local_as: u32,
+    _local_as: u32,
     vlan_id: u16,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    model.structure_references_mut().push(StructureRef {
-        target: StructureId::new(StructureKind::Vlan, vlan_id.to_string()),
-        context: format!("router bgp {local_as} vlan"),
-        line_text: Some(format!("vlan {vlan_id}")),
-    });
-
     let existing_vni_key = model
         .vxlan_vnis()
         .into_iter()
@@ -2113,7 +2087,7 @@ fn lower_isis_stanza(
         [tag] => ((*tag).to_string(), DEFAULT_VRF.to_string()),
         [tag, "vrf", vrf_name] => {
             ios_family::push_ref(
-                model.structure_references_mut(),
+                &mut Vec::new(),
                 StructureKind::Vrf,
                 *vrf_name,
                 format!("router isis {tag} vrf"),
@@ -2318,7 +2292,7 @@ fn lower_eos_tacacs_vrf_refs(tree: &Tree, model: &mut NeutralConfig, consumed: &
                     }
                     ["server", addr, "vrf", vrf_name, rest @ ..] => {
                         ios_family::push_ref(
-                            model.structure_references_mut(),
+                            &mut Vec::new(),
                             StructureKind::Vrf,
                             *vrf_name,
                             format!("aaa group server tacacs+ {group_name} server"),
@@ -2346,7 +2320,7 @@ fn lower_eos_tacacs_vrf_refs(tree: &Tree, model: &mut NeutralConfig, consumed: &
                     .and_then(|pos| tokens.get(pos + 1).copied());
                 if let Some(vrf_name) = vrf_opt {
                     ios_family::push_ref(
-                        model.structure_references_mut(),
+                        &mut Vec::new(),
                         StructureKind::Vrf,
                         vrf_name,
                         "tacacs-server host vrf".to_string(),

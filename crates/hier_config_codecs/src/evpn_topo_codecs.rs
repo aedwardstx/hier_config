@@ -126,6 +126,8 @@ fn upsert_fhrp_group(
             virtual_ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             priority: DEFAULT_FHRP_PRIORITY,
             preempt: false,
+            virtual_mac: None,
+            auth: None,
         };
         update(&mut group);
         iface.protocols_mut().fhrp_groups.push(group);
@@ -144,12 +146,13 @@ pub fn emit_fhrp_lines(
     is_eos: bool,
 ) -> Result<(), RenderError> {
     let mut groups = iface.fhrp_groups().to_vec();
-    groups.sort();
+    groups.sort_by_key(|g| (g.protocol, g.group_id, g.virtual_ip));
     for g in groups {
         let (kw, ip_kw, prio_kw) = match g.protocol {
             FhrpProtocol::Vrrp if is_eos => ("vrrp", "ipv4", "priority-level"),
             FhrpProtocol::Vrrp => ("vrrp", "ip", "priority"),
             FhrpProtocol::Hsrp => ("standby", "ip", "priority"),
+            FhrpProtocol::ActiveGateway => continue,
         };
         add_line(
             tree,
@@ -823,7 +826,7 @@ pub fn emit_junos_unit_evpn_topo(
 ) -> Result<(), RenderError> {
     let unit_prefix = format!("set interfaces {phys} unit {unit}");
     let mut groups = iface.fhrp_groups().to_vec();
-    groups.sort();
+    groups.sort_by_key(|g| (g.protocol, g.group_id, g.virtual_ip));
     for g in groups {
         if g.group_id == 0 {
             emit_junos_unit_vga(tree, &unit_prefix, iface, g.virtual_ip)?;

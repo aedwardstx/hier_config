@@ -11,7 +11,7 @@ use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::primitives::{Ipv4Prefix, Ipv6Prefix};
 use hier_config_ir::residual::ConsumedNodes;
-use hier_config_ir::schema::{NeutralConfig, NeutralInterface, StructureId, StructureKind};
+use hier_config_ir::schema::{NeutralConfig, NeutralInterface};
 use std::net::Ipv4Addr;
 
 // ---------------------------------------------------------------------------
@@ -105,7 +105,7 @@ impl PlatformCodec for NokiaSrlCodec {
             if let Some(desc) = &iface.description {
                 add_root_line(&mut tree, &format!("{iface_prefix} description {desc}"))?;
             }
-            if !iface.enabled {
+            if !iface.is_enabled() {
                 add_root_line(&mut tree, &format!("{iface_prefix} admin-state disable"))?;
             }
             let sub_prefix = format!("set interface {base} subinterface {}", sub.unwrap_or("0"));
@@ -129,9 +129,6 @@ fn split_srl_interface_name(name: &str) -> (&str, Option<&str>) {
 }
 
 fn ensure_iface<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut NeutralInterface {
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Interface, name));
     model
         .interfaces
         .entry(name.to_string())
@@ -161,7 +158,7 @@ fn lower_nokia_srl_line(text: &str, model: &mut NeutralConfig) -> bool {
     };
     match rest {
         ["admin-state", "disable"] => {
-            ensure_iface(model, &iface_name).enabled = false;
+            ensure_iface(model, &iface_name).enabled = Some(false);
             true
         }
         ["description", ..] => text
@@ -419,9 +416,9 @@ fn lower_hierarchical_iface_leaf(
     if let Some(desc_rest) = ltext.strip_prefix(desc_prefix) {
         iface.set_description(strip_quotes(desc_rest).to_string());
     } else if ltext == syntax.disable_kw {
-        iface.enabled = false;
+        iface.enabled = Some(false);
     } else if ltext == syntax.enable_kw {
-        iface.enabled = true;
+        iface.enabled = None;
     } else if let Some(prefix) = parse_ipv4_cmd(ltext) {
         iface.l3_mut().ipv4_addresses.push(prefix);
     } else if syntax.supports_ipv6
@@ -514,7 +511,7 @@ fn emit_hierarchical(
                 add_line(&mut tree, node, &format!("ipv6 address {addr}"))?;
             }
         }
-        if !iface.enabled {
+        if !iface.is_enabled() {
             add_line(&mut tree, node, syntax.disable_kw)?;
         }
     }

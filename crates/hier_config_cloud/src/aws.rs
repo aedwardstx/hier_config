@@ -2219,10 +2219,9 @@ fn resolve_route_fw_target(
 
 fn snapshot_device_owns_ipv4(snapshot: &NetworkSnapshot, ip: Ipv4Addr) -> bool {
     snapshot.devices().values().any(|dev| {
-        dev.neutral
-            .interfaces
-            .values()
-            .any(|iface| iface.enabled && iface.ipv4_addresses().iter().any(|p| p.addr() == ip))
+        dev.neutral.interfaces.values().any(|iface| {
+            iface.is_enabled() && iface.ipv4_addresses().iter().any(|p| p.addr() == ip)
+        })
     })
 }
 

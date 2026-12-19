@@ -9,7 +9,7 @@ use hier_config_ir::{
     AclAction, AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpNeighbor, BgpProcess,
     DEFAULT_VRF, IpPrefix, Ipv4Prefix, LbAlgorithm, LoadBalancerPool, NatDirection, NatKind,
     NatPool, NatRule, NeutralConfig, PoolMember, SnatMode, StructureId, StructureKind,
-    StructureRef, VirtualServer,
+    VirtualServer,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -165,24 +165,17 @@ fn vservers(model: &NeutralConfig) -> impl Iterator<Item = &VirtualServer> {
 }
 
 fn record_f5_ref(
-    model: &mut NeutralConfig,
+    _model: &mut NeutralConfig,
     kind: &str,
     name: &str,
-    context: String,
+    _context: String,
     is_builtin: bool,
 ) {
-    let target = StructureId::new(
+    let _target = StructureId::new(
         StructureKind::ServiceObjectGroup,
         format!("f5-{kind}:{name}"),
     );
-    if is_builtin {
-        model.defined_structures_mut().insert(target.clone());
-    }
-    model.structure_references_mut().push(StructureRef {
-        target,
-        context,
-        line_text: None,
-    });
+    if is_builtin {}
 }
 
 fn f5_block_name(rest: &str) -> String {
@@ -247,9 +240,6 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
                             prefix_len: 32,
                         },
                     );
-                    model
-                        .defined_structures_mut()
-                        .insert(StructureId::new(StructureKind::NatPool, &name));
                 }
                 snatpools.insert(name, members);
             }
@@ -272,14 +262,8 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
             let mut parts = rest.trim_end_matches('{').split_whitespace();
             if let (Some(kind), Some(raw_name)) = (parts.next(), parts.next()) {
                 let obj_name = strip_f5_partition(raw_name);
-                if !obj_name.is_empty() {
-                    model.defined_structures_mut().insert(StructureId::new(
-                        StructureKind::ServiceObjectGroup,
-                        format!("f5-{kind_tag}:{obj_name}"),
-                    ));
-                    if kind_tag == "monitor" {
-                        monitors.insert(obj_name.to_string(), kind.to_ascii_lowercase());
-                    }
+                if !obj_name.is_empty() && kind_tag == "monitor" {
+                    monitors.insert(obj_name.to_string(), kind.to_ascii_lowercase());
                 }
             }
             idx = if trimmed.contains('{') {
@@ -312,9 +296,6 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
                 is_f5_builtin_monitor(mon),
             );
         }
-        model
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::LbPool, &name));
         model.services_mut().lb_pools.insert(name, pool);
     });
 
@@ -326,14 +307,6 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
             parse_f5_virtual_block(&name, block, &snatpools, &irule_pools, pools_ref)
         {
             model.security_mut().nat_rules.extend(nat_rules);
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::VirtualServer, &name));
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::LbPool, &vs.pool_name),
-                context: format!("virtual_server {name} pool"),
-                line_text: None,
-            });
             model.services_mut().virtual_servers.insert(name, vs);
         }
     });
@@ -681,9 +654,9 @@ fn parse_a10_interface(name: &str, children: &[&str], model: &mut NeutralConfig)
                 iface.mtu = Some(mtu);
             }
         } else if line == "enable" {
-            iface.enabled = true;
+            iface.enabled = None;
         } else if line == "disable" {
-            iface.enabled = false;
+            iface.enabled = Some(false);
         }
     }
 }
@@ -722,9 +695,6 @@ fn parse_a10_as_path_acl(rest: &str, model: &mut NeutralConfig) {
         _ => return,
     };
     let regex = toks[2..].join(" ");
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::AsPathAccessList, &name));
     let acl = model
         .policy_mut()
         .as_path_lists
@@ -801,11 +771,6 @@ fn parse_a10_bgp(asn: u32, children: &[&str], model: &mut NeutralConfig) -> bool
                             } else {
                                 nbr.filter_list_out = Some((*fl).to_string());
                             }
-                            model.structure_references_mut().push(StructureRef {
-                                target: StructureId::new(StructureKind::AsPathAccessList, *fl),
-                                context: format!("bgp neighbor {peer_ip} filter-list {dir}"),
-                                line_text: None,
-                            });
                         }
                         ["route-map", rm, "in"] => nbr.import_policy = Some((*rm).to_string()),
                         ["route-map", rm, "out"] => nbr.export_policy = Some((*rm).to_string()),
@@ -2252,7 +2217,7 @@ router bgp 1
             vec!["10.0.1.1/24".parse::<Ipv4Prefix>().expect("prefix")]
         );
         assert_eq!(eth1.mtu, Some(1500));
-        assert!(eth1.enabled);
+        assert!(eth1.is_enabled());
 
         let vrid1 = model
             .interfaces

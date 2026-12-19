@@ -46,6 +46,8 @@ fn build_fabric_snapshot() -> NetworkSnapshot {
                 virtual_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
                 priority: vrrp_prio,
                 preempt,
+                auth: None,
+                virtual_mac: None,
             });
         leaf.interfaces.insert("Vlan10".into(), svi);
         let mut tun = routed_iface("Tunnel0", &format!("198.51.100.{}/30", 100 + eth_oct), None);

@@ -14,10 +14,9 @@ use crate::common::{
     routed_iface1, snap_models, svi_iface, trunk_iface, tunnel_iface, v4,
 };
 use hier_config_core::Platform;
-use hier_config_ir::schema::VtpMode;
 use hier_config_ir::{
     DEFAULT_VRF, FhrpProtocol, NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVlan,
-    SwitchportMode,
+    SwitchportMode, VtpMode,
 };
 use hier_config_topology::{
     InterfaceDependencyType, NetworkSnapshot, failed_ipsec_tunnel_interfaces,
@@ -141,7 +140,7 @@ fn bf_8569_svi_operational_status_consistent_for_standard_and_extended_vlans() {
         .vlans
         .get_mut(&2500)
         .expect("vlan 2500")
-        .active = false;
+        .active = Some(false);
     sw.interfaces.insert(
         "Ethernet1".to_string(),
         trunk_iface("Ethernet1", None, &[10, 1005, 1006, 2500]),

@@ -65,7 +65,7 @@ fn add_fhrp(
     groups: &[(FhrpProtocol, u16, &str, u16, bool)],
 ) {
     let mut iface = routed_iface(name, cidr, None);
-    iface.enabled = enabled;
+    iface.enabled = Some(enabled);
     for &(protocol, group_id, vip, priority, preempt) in groups {
         iface
             .protocols_mut()
@@ -76,6 +76,8 @@ fn add_fhrp(
                 virtual_ip: vip.parse().expect("vip"),
                 priority,
                 preempt,
+                auth: None,
+                virtual_mac: None,
             });
     }
     cfg.interfaces.insert(name.into(), iface);

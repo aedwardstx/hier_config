@@ -248,7 +248,6 @@ fn lower_eigrp_process<F>(
         }
     }
 
-    model.structure_references_mut().extend(policy_refs);
     if has_base_children || vrf_procs.is_empty() {
         model.routing.eigrp_processes.push(base_proc);
     }
@@ -317,7 +316,6 @@ fn lower_named_eigrp_process<F>(
 
     if any_af {
         consumed.mark(top_id);
-        model.structure_references_mut().extend(policy_refs);
         model.routing.eigrp_processes.extend(procs);
     }
 }

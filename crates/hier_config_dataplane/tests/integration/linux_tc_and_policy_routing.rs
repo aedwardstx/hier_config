@@ -285,7 +285,7 @@ tc filter add dev eth0 egress protocol ip pref 5 flower src_ip 192.0.2.0/24 acti
     let model = parse_linux_network_config(snippet).expect("valid netns+netem snippet");
     assert!(model.neutral.vrfs.contains_key("tenant_a"));
     assert_eq!(model.neutral.interfaces["eth0"].vrf(), Some("tenant_a"));
-    assert!(!model.neutral.interfaces["eth1"].enabled);
+    assert!(!model.neutral.interfaces["eth1"].is_enabled());
     let tc = &linux_ext(&model).linux_tc;
     assert_eq!(tc.qdiscs[0].kind, TcQdiscKind::Netem);
     assert_eq!(tc.qdiscs[0].delay_ms, Some(25));

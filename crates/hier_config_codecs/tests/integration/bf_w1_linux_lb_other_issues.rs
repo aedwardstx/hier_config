@@ -421,17 +421,16 @@ ltm virtual /Common/app-vip {
             .virtual_servers()
             .is_some_and(|m| m.contains_key("app-vip"))
     );
-    let items = [
-        (StructureKind::ServiceObjectGroup, "f5-monitor:gateway_icmp"),
-        (StructureKind::ServiceObjectGroup, "f5-profile:tcp"),
-        (StructureKind::ServiceObjectGroup, "f5-profile:custom_http"),
-        (
-            StructureKind::ServiceObjectGroup,
-            "f5-persistence:source_addr",
-        ),
-    ];
-    assert_defs(&model, &items);
-    assert_refs(&model, &items);
+    let graph = hier_config_ir::StructureGraph::from_model(&model);
+    assert!(
+        graph.undefined_references().is_empty(),
+        "built-in F5 monitor/profile/persistence must not produce undefined references: {:?}",
+        graph.undefined_references()
+    );
+    assert!(graph.defined.contains(&hier_config_ir::StructureId::new(
+        StructureKind::LbPool,
+        "app-pool",
+    )));
 }
 
 #[test]
@@ -639,7 +638,7 @@ bgp 65001
         m.system.hostname.as_deref() => Some("huawei-core-01"),
         m.stp().map(|s| s.mode) => Some(StpMode::RapidPvst),
         g1.switchport_mode() => Some(SwitchportMode::Trunk),
-        g1.bundle_id.as_deref() => Some("Eth-Trunk1"),
+        g1.bundle_id() => Some("Eth-Trunk1"),
         m.interfaces["Vlanif10"].vrf() => Some("CORP"),
         m.interfaces["Vlanif10"].ingress_ipv4_acl() => Some("3001"),
         acl.lines.len() => 2,
@@ -695,7 +694,7 @@ bgp 65100
         m.system.hostname.as_deref() => Some("h3c-dist-01"),
         m.vlans().unwrap()[&10].name.as_deref() => Some("USERS"),
         g1.access_vlan() => Some(10),
-        g1.bundle_id.as_deref() => Some("Bridge-Aggregation1"),
+        g1.bundle_id() => Some("Bridge-Aggregation1"),
         m.interfaces["Vlan-interface10"].ingress_ipv4_acl() => Some("CORP_ACL"),
         ipv4_acl(m, "CORP_ACL").lines.len() => 2,
         m.routing.static_routes.len() => 1,

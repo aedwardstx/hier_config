@@ -217,32 +217,14 @@ fn bf_8926_f5_bigip_trunk_structure_hygiene() {
 #[test]
 fn bf_8653_catalyst_system_cpp_acls_not_undefined() {
     let mut model = named_config("cat9300");
-    for (kind, name, ctx, line) in [
-        (
-            StructureKind::Ipv4Acl,
-            "system-cpp-police-data",
-            "control-plane:class-map",
-            "match access-group name system-cpp-police-data",
-        ),
-        (
-            StructureKind::Ipv6Acl,
-            "SYSTEM-CPP-DEFAULT",
-            "control-plane:class-map",
-            "match access-group name SYSTEM-CPP-DEFAULT",
-        ),
-        (
-            StructureKind::Ipv4Acl,
-            "MISSING_CUSTOM_ACL",
-            "interface:GigabitEthernet1/0/1",
-            "ip access-group MISSING_CUSTOM_ACL in",
-        ),
-    ] {
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(kind, name),
-            context: ctx.into(),
-            line_text: Some(line.into()),
-        });
-    }
+    let mut cpp = NeutralInterface::new("ControlPlane0");
+    cpp.security_mut().ingress_ipv4_acl = Some("system-cpp-police-data".to_string());
+    cpp.security_mut().ingress_ipv6_acl = Some("SYSTEM-CPP-DEFAULT".to_string());
+    model.interfaces.insert(cpp.name.clone(), cpp);
+
+    let mut g1 = NeutralInterface::new("GigabitEthernet1/0/1");
+    g1.security_mut().ingress_ipv4_acl = Some("MISSING_CUSTOM_ACL".to_string());
+    model.interfaces.insert(g1.name.clone(), g1);
 
     let snap = snap_from_models([("cat9300", model)]);
     let undef = UndefinedReferencesQuestion::new().execute(&snap);
@@ -525,17 +507,6 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
             lines: Vec::new(),
         },
     );
-    for (kind, name) in [
-        (StructureKind::PrefixList, "PL_DEF"),
-        (StructureKind::PrefixList, "PL_UNUSED"),
-        (StructureKind::AsPathAccessList, "ASP_DEF"),
-        (StructureKind::CommunityList, "CL_DEF"),
-        (StructureKind::Ipv4Acl, "ACL_DEF"),
-    ] {
-        model
-            .defined_structures_mut()
-            .insert(StructureId::new(kind, name));
-    }
 
     // RoutePolicy referencing defined + undefined structures of all 4 types plus literal communities.
     let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);

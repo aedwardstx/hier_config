@@ -63,7 +63,7 @@ fn wire_to_local_vlans(
         }
         return map;
     };
-    if !iface.enabled {
+    if !iface.is_enabled() {
         return map;
     }
 
@@ -96,7 +96,7 @@ fn wire_to_local_vlans(
                 .device(&endpoint.node)
                 .and_then(|d| d.neutral.vlans())
             {
-                for vlan in vlans.values().filter(|v| v.active) {
+                for vlan in vlans.values().filter(|v| v.is_active()) {
                     map.entry(Some(vlan.id)).or_default().insert(local_target);
                 }
             }
@@ -284,7 +284,7 @@ pub fn mlag_member_l2_edges(
             let (Some(i1), Some(i2)) = (snapshot.interface(&ep1), snapshot.interface(&ep2)) else {
                 continue;
             };
-            if !i1.enabled || !i2.enabled {
+            if !i1.is_enabled() || !i2.is_enabled() {
                 continue;
             }
             let vlans1 = interface_local_vlans(snapshot, &pair.node1, i1);
@@ -369,7 +369,7 @@ pub struct IpOwners {
 }
 
 fn is_enabled_ipsec_tunnel(iface: &NeutralInterface) -> bool {
-    iface.enabled && iface.tunnel.as_deref().is_some_and(TunnelConfig::is_ipsec)
+    iface.is_enabled() && iface.tunnel.as_deref().is_some_and(TunnelConfig::is_ipsec)
 }
 
 impl IpOwners {
@@ -460,7 +460,7 @@ fn register_device_ip_owners(
 ) {
     for (device_name, device) in snapshot.devices() {
         for iface in device.neutral.interfaces.values() {
-            if !iface.enabled
+            if !iface.is_enabled()
                 || iface.bundle_id.is_some()
                 || is_switchport_l2(iface)
                 || (iface.ipv4_addresses().is_empty() && iface.ipv6_addresses().is_empty())
@@ -533,7 +533,7 @@ pub fn resolve_fhrp_active_owners(
             .neutral
             .interfaces
             .values()
-            .filter(|i| i.enabled && i.bundle_id.is_none() && !i.fhrp_groups().is_empty())
+            .filter(|i| i.is_enabled() && i.bundle_id.is_none() && !i.fhrp_groups().is_empty())
         {
             let vrf = iface.vrf().unwrap_or(DEFAULT_VRF).to_string();
             let ep = NodeInterface::new(device_name.clone(), iface.name.clone());
@@ -653,7 +653,12 @@ struct TunnelEndpoint<'a> {
 fn collect_tunnel_endpoints(snapshot: &NetworkSnapshot) -> Vec<TunnelEndpoint<'_>> {
     let mut endpoints = Vec::new();
     for (device_name, device) in snapshot.devices() {
-        for iface in device.neutral.interfaces.values().filter(|i| i.enabled) {
+        for iface in device
+            .neutral
+            .interfaces
+            .values()
+            .filter(|i| i.is_enabled())
+        {
             let Some(tun) = &iface.tunnel else { continue };
             let Some(src) = tun.source_ip.filter(|ip| !ip.is_unspecified()) else {
                 continue;
@@ -964,7 +969,7 @@ pub fn resolve_vtep_ip(config: &NeutralConfig, vni_cfg: &VxlanVniConfig) -> Opti
         let iface = config
             .interfaces
             .get(vni_cfg.source_interface.as_deref()?)
-            .filter(|i| i.enabled)?;
+            .filter(|i| i.is_enabled())?;
         iface
             .ipv4_addresses()
             .first()
@@ -1050,7 +1055,7 @@ fn vxlan_vteps_compatible(
 fn device_owns_ip(snapshot: &NetworkSnapshot, device_name: &str, ip: IpAddr) -> bool {
     snapshot.device(device_name).is_some_and(|dev| {
         dev.neutral.interfaces.values().any(|iface| {
-            iface.enabled
+            iface.is_enabled()
                 && match ip {
                     IpAddr::V4(v4) => iface.ipv4_addresses().iter().any(|p| p.addr() == v4),
                     IpAddr::V6(v6) => iface.ipv6_addresses().iter().any(|p| p.addr() == v6),

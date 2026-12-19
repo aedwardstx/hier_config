@@ -244,3 +244,71 @@ def test_device_config_unified_from_text_and_translation() -> None:
     # Translate to Cisco NX-OS via DeviceConfig.translate_to.
     translated = dev_from_neutral.translate_to(Platform.CISCO_NXOS, audit=True)
     assert "hostname leaf-01" in str(translated["rendered_text"])
+
+
+def test_neutral_config_lazy_domain_views_and_deep_schema() -> None:
+    """Verify O(1) Arc-backed frozen lazy views and deep Draft 2020-12 schema."""
+    cfg = NeutralConfig(
+        hostname="spine-01",
+        vrfs={
+            "CORP": {
+                "name": "CORP",
+                "route_distinguisher": "65001:10",
+                "max_ecmp_paths": 8,
+            },
+        },
+        interfaces={
+            "Ethernet1": {
+                "name": "Ethernet1",
+                "description": "to-leaf-01",
+                "mtu": 9214,
+                "l3": {
+                    "vrf": "CORP",
+                    "ipv4_addresses": ["10.1.0.1/31"],
+                },
+            },
+        },
+        routing={
+            "bgp_processes": [
+                {
+                    "local_as": 65001,
+                    "vrf": "CORP",
+                    "router_id": "10.0.0.1",
+                    "maximum_paths": 4,
+                },
+            ],
+        },
+    )
+
+    assert cfg.system.hostname == "spine-01"
+    assert cfg.system["hostname"] == "spine-01"
+    assert "hostname" in cfg.system
+
+    vrf = cfg.vrfs["CORP"]
+    assert vrf.name == "CORP"
+    assert vrf.route_distinguisher == "65001:10"
+    assert vrf.max_ecmp_paths == 8
+    assert len(cfg.vrfs) == 1
+
+    eth1 = cfg.interfaces["Ethernet1"]
+    assert eth1.name == "Ethernet1"
+    assert eth1.description == "to-leaf-01"
+    assert eth1.mtu == 9214
+    assert eth1.is_enabled is True
+    assert eth1.vrf == "CORP"
+    assert eth1.ipv4_addresses == ["10.1.0.1/31"]
+    assert list(cfg.interfaces) == ["Ethernet1"]
+
+    assert len(cfg.routing.bgp_processes) == 1
+    bgp = cfg.routing.bgp_processes[0]
+    assert bgp.local_as == 65001
+    assert bgp.vrf == "CORP"
+    assert bgp.router_id == "10.0.0.1"
+    assert bgp.maximum_paths == 4
+
+    schema_doc = json.loads(NeutralConfig.json_schema())
+    assert len(schema_doc["$defs"]) >= 50
+    assert (
+        schema_doc["$defs"]["InterfaceConfig"]["properties"]["services"]["$ref"]
+        == "#/$defs/InterfaceServicesConfig"
+    )

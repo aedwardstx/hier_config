@@ -1816,7 +1816,7 @@ fn run_ospf_status_case(
         }
         for ospf in &dev.neutral.routing.ospf_processes {
             for (iface_name, iface) in &dev.neutral.interfaces {
-                if !iface.enabled
+                if !iface.is_enabled()
                     || !matches_batfish_pattern_list(&iface_patterns, iface_name)
                     || iface.vrf().unwrap_or(DEFAULT_VRF) != ospf.vrf
                 {
@@ -2637,7 +2637,7 @@ fn resolve_start_locations(raw: &str, snapshot: &NetworkSnapshot) -> Vec<StartLo
                 .interfaces
                 .values()
                 .filter(|iface| {
-                    iface.enabled
+                    iface.is_enabled()
                         && (!iface.ipv4_addresses().is_empty()
                             || !iface.ipv6_addresses().is_empty())
                         && !iface.name.to_ascii_lowercase().starts_with("loopback")
@@ -2676,7 +2676,7 @@ fn first_node_ip(node: &str, snapshot: &NetworkSnapshot, prefer_loopback: bool) 
     dev.neutral
         .interfaces
         .values()
-        .filter(|i| i.enabled)
+        .filter(|i| i.is_enabled())
         .find_map(|i| i.ipv4_addresses().first().map(|v4| IpAddr::V4(v4.addr())))
 }
 

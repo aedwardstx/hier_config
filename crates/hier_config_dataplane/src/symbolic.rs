@@ -405,7 +405,7 @@ impl SymbolicCaches {
         let mut ips = Vec::new();
         for dev in snapshot.devices().values() {
             for iface in dev.neutral.interfaces.values() {
-                if iface.enabled {
+                if iface.is_enabled() {
                     for &p in F::iface_prefixes(iface) {
                         ips.push(F::addr_to_bits(F::ir_prefix_addr(p)));
                     }

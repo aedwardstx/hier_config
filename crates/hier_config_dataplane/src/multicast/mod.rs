@@ -246,7 +246,7 @@ pub(crate) fn find_iface_for_ip_in_vrf(
         .interfaces
         .iter()
         .find_map(|(if_name, iface)| {
-            (iface.enabled
+            (iface.is_enabled()
                 && iface.vrf().unwrap_or(DEFAULT_VRF) == vrf_key
                 && iface_owns_subnet(iface, ip))
             .then(|| if_name.clone())
@@ -255,7 +255,7 @@ pub(crate) fn find_iface_for_ip_in_vrf(
 
 pub(crate) fn device_owns_ip(dev_cfg: &NeutralDeviceConfig, target: IpAddr) -> bool {
     dev_cfg.neutral.interfaces.values().any(|iface| {
-        iface.enabled
+        iface.is_enabled()
             && match target {
                 IpAddr::V4(v4) => iface.ipv4_addresses().iter().any(|p| p.addr() == v4),
                 IpAddr::V6(v6) => iface.ipv6_addresses().iter().any(|p| p.addr() == v6),

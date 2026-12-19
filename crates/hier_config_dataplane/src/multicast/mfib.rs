@@ -884,7 +884,7 @@ fn compute_local_oif_target(
             .interfaces
             .iter()
             .filter(|(_, iface)| {
-                iface.enabled
+                iface.is_enabled()
                     && iface.l2.as_ref().is_some_and(|l2| {
                         l2.access_vlan == Some(vid) || l2.allowed_vlans.contains(&vid)
                     })

@@ -7,6 +7,7 @@
 //! [`hier_config_core::Tree`], pruning any container whose descendants were all
 //! consumed.
 
+use crate::device::SourceProvenance;
 use crate::schema::StructureId;
 use crate::secret::redact_lineage;
 use hier_config_core::{Driver, DriverRules, NodeId, Platform, Tree, TreeError};
@@ -25,6 +26,8 @@ pub struct ConsumedNodes {
     words: Vec<u64>,
     /// Source tree root [`NodeId`]s defining each lowered [`StructureId`].
     pub definition_spans: DefinitionProvenance,
+    /// Optional CLI line-text provenance retained only when `LoweringOptions::retain_provenance == true`.
+    pub provenance: Option<SourceProvenance>,
 }
 
 impl ConsumedNodes {
@@ -33,6 +36,7 @@ impl ConsumedNodes {
         Self {
             words: Vec::new(),
             definition_spans: BTreeMap::new(),
+            provenance: None,
         }
     }
 
@@ -42,18 +46,29 @@ impl ConsumedNodes {
         Self {
             words: vec![0; word_count],
             definition_spans: BTreeMap::new(),
+            provenance: None,
         }
     }
 
     /// Creates a [`ConsumedNodes`] bitset pre-sized for all active nodes in `tree`.
     pub fn for_tree(tree: &Tree) -> Self {
+        Self::for_tree_with_provenance(tree, false)
+    }
+
+    /// Creates a [`ConsumedNodes`] bitset pre-sized for `tree`, optionally collecting
+    /// CLI source-line provenance into [`SourceProvenance`].
+    pub fn for_tree_with_provenance(tree: &Tree, retain_provenance: bool) -> Self {
         let max_index = tree
             .arena
             .iter()
             .map(|(id, _)| id.index as usize)
             .max()
             .map_or(0, |idx| idx + 1);
-        Self::with_capacity(max_index)
+        let mut consumed = Self::with_capacity(max_index);
+        if retain_provenance {
+            consumed.provenance = Some(SourceProvenance::default());
+        }
+        consumed
     }
 
     /// Marks `id` as consumed.
@@ -98,6 +113,29 @@ impl ConsumedNodes {
         let spans = self.definition_spans.entry(id).or_default();
         if !spans.contains(&node_id) {
             spans.push(node_id);
+        }
+    }
+
+    /// Records a source CLI line defining `id` when provenance retention is enabled.
+    pub fn record_definition_line(&mut self, id: StructureId, line: impl Into<String>) {
+        if let Some(prov) = &mut self.provenance {
+            prov.definition_lines
+                .entry(id)
+                .or_default()
+                .push(line.into());
+        }
+    }
+
+    /// Records a source CLI line referencing `target` at `context` when provenance retention is enabled.
+    pub fn record_reference_line(
+        &mut self,
+        target: StructureId,
+        context: impl Into<String>,
+        line: impl Into<String>,
+    ) {
+        if let Some(prov) = &mut self.provenance {
+            prov.reference_lines
+                .insert((target, context.into()), line.into());
         }
     }
 

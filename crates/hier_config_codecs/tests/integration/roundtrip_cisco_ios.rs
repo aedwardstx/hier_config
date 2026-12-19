@@ -154,7 +154,7 @@ fn fixture_static_l3_r1_ios_roundtrips_losslessly() {
     assert_eq!(g0.description.as_deref(), Some("Access segment to host1"));
     assert_eq!(g0.ipv4_addresses(), vec![v4_pfx("192.0.2.1/26")]);
     assert_eq!(g0.ipv6_addresses(), vec![v6_pfx("2001:db8:1::1/64")]);
-    assert!(g0.enabled);
+    assert!(g0.is_enabled());
 
     assert_eq!(lowered.neutral.routing.static_routes.len(), 4);
     assert_eq!(lowered.neutral.routing.static_routes[0].vrf, DEFAULT_VRF);
@@ -314,8 +314,8 @@ fn assert_comprehensive_vrf_vlan_and_acl(model: &NeutralConfig) {
     assert_all!(
         corp.import_route_targets.contains("65001:100"),
         corp.export_route_targets.contains("65001:100"),
-        model.vlans().unwrap()[&10].active,
-        !model.vlans().unwrap()[&20].active,
+        model.vlans().unwrap()[&10].is_active(),
+        !model.vlans().unwrap()[&20].is_active(),
     );
     assert_eqs!(
         corp.route_distinguisher.as_deref() => Some("65001:100"),
@@ -635,31 +635,23 @@ fn build_arb_neutral_config(
             export_route_targets: BTreeSet::from([format!("65000:{vlan_id}")]),
             max_ecmp_paths: None,
             leak_policy: None,
+            ipv4_routing: None,
+            ipv6_routing: None,
         },
     );
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Vrf, &vrf_name));
 
     let mut vlan = NeutralVlan::new(vlan_id);
     vlan.name = Some(format!("VL_{vlan_id}"));
     model.switching_mut().vlans.insert(vlan_id, vlan);
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Vlan, vlan_id.to_string()));
 
     populate_arb_acls(&mut model, v4, v6, dst_port);
 
     let mut iface = NeutralInterface::new("GigabitEthernet0/1");
     iface.set_description("Generated interface".to_string());
-    iface.enabled = enabled;
+    iface.enabled = if enabled { None } else { Some(false) };
     iface.l3_mut().ipv4_addresses.push(v4);
     iface.l3_mut().ipv6_addresses.push(v6);
     model.interfaces.insert(iface.name.clone(), iface);
-    model.defined_structures_mut().insert(StructureId::new(
-        StructureKind::Interface,
-        "GigabitEthernet0/1",
-    ));
 
     model.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
@@ -701,9 +693,6 @@ fn populate_arb_acls(model: &mut NeutralConfig, v4: Ipv4Prefix, v6: Ipv6Prefix, 
             ],
         },
     );
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv4Acl, &acl_name));
 
     let v6_acl_name = "FILTER_V6".to_string();
     model.security_mut().ipv6_acls.insert(
@@ -718,9 +707,6 @@ fn populate_arb_acls(model: &mut NeutralConfig, v4: Ipv4Prefix, v6: Ipv6Prefix, 
             }],
         },
     );
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv6Acl, &v6_acl_name));
 }
 
 proptest! {

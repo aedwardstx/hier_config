@@ -28,7 +28,7 @@ use hier_config_ir::routing::{
 use hier_config_ir::schema::{
     AclAction, DEFAULT_VRF, NeutralConfig, NeutralInterface, NeutralVrf, PrefixList,
     PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRouteNextHop,
-    StructureId, StructureKind, SwitchportMode,
+    SwitchportMode,
 };
 use hier_config_ir::secret::SecretValue;
 
@@ -815,9 +815,6 @@ fn extract_router_vrf(tokens: &[String]) -> String {
 fn ensure_vrf(model: &mut NeutralConfig, vr: &str) {
     if vr != DEFAULT_VRF {
         model
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::Vrf, vr));
-        model
             .vrfs
             .entry(vr.to_string())
             .or_insert_with(|| NeutralVrf {
@@ -1202,7 +1199,7 @@ fn apply_panos_interface_attrs(
                 i += 2;
             }
             "link-state" if i + 1 < attr_slice.len() => {
-                iface.enabled = !attr_slice[i + 1].eq_ignore_ascii_case("down");
+                iface.enabled = Some(!attr_slice[i + 1].eq_ignore_ascii_case("down"));
                 i += 2;
             }
             _ => i += 1,
@@ -2069,7 +2066,7 @@ fn resolve_panos_redist_prefix(
         let host_ip = pfx.network();
         for iface in interfaces.values() {
             let iface_vr = iface.vrf().unwrap_or(DEFAULT_VRF);
-            if iface.enabled
+            if iface.is_enabled()
                 && iface_vr == vr
                 && let Some(owned) = iface.ipv4_addresses().iter().find(|a| a.addr() == host_ip)
             {
@@ -2099,7 +2096,7 @@ fn apply_panos_redist_profile(
     }
     for ifname in &profile.interfaces {
         if let Some(iface) = model.interfaces.get(ifname)
-            && iface.enabled
+            && iface.is_enabled()
             && iface.vrf().unwrap_or(DEFAULT_VRF) == vr
         {
             for addr in iface.ipv4_addresses() {
@@ -2163,7 +2160,7 @@ fn apply_panos_bgp_redistribution(
             let ip_pfx = resolve_panos_redist_prefix(vr, pfx, &model.interfaces);
             push_unique(&mut proc.networks, ip_pfx);
         } else if let Some(iface) = model.interfaces.get(&rule_name) {
-            if iface.enabled && iface.vrf().unwrap_or(DEFAULT_VRF) == vr {
+            if iface.is_enabled() && iface.vrf().unwrap_or(DEFAULT_VRF) == vr {
                 for addr in iface.ipv4_addresses() {
                     push_unique(&mut proc.networks, IpPrefix::V4(addr.canonical()));
                 }
@@ -2248,9 +2245,6 @@ fn build_panos_bgp_policy(
                     max_prefix_len: if exact { None } else { Some(32) },
                 });
             }
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::PrefixList, &pl_name));
             model.policy_mut().prefix_lists.insert(pl_name.clone(), pl);
             stmt.match_prefix_lists.push(pl_name);
         }
@@ -2267,9 +2261,6 @@ fn build_panos_bgp_policy(
     if policy.statements.is_empty() {
         return None;
     }
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::RoutePolicy, &policy_name));
     model
         .policy_mut()
         .route_policies

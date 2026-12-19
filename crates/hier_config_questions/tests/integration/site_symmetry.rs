@@ -64,6 +64,8 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
             virtual_ip: IpAddr::V4(Ipv4Addr::new(10, site_idx, 10, 254)),
             priority: 120,
             preempt: true,
+            virtual_mac: None,
+            auth: None,
         });
 
     let mut ospf = OspfProcess::new("1");

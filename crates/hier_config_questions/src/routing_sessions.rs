@@ -383,7 +383,7 @@ impl OspfSessionCompatibilityQuestion {
         for (device_name, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for ospf in &device.neutral.routing.ospf_processes {
                 for iface in device.neutral.interfaces.values() {
-                    if !iface.enabled || iface.bundle_id().is_some() {
+                    if !iface.is_enabled() || iface.bundle_id().is_some() {
                         continue;
                     }
                     let iface_vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
@@ -738,7 +738,7 @@ fn find_ospf_iface_info<'a>(
     iface_name: &str,
 ) -> Option<RemoteOspfIfaceInfo<'a>> {
     let iface = config.interfaces.get(iface_name)?;
-    if !iface.enabled || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
+    if !iface.is_enabled() || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
         return None;
     }
     for ospf in &config.routing.ospf_processes {
@@ -764,7 +764,7 @@ fn build_ip_owner_map(dataplane: &Dataplane) -> BTreeMap<(String, IpAddr), Strin
     let mut owners = BTreeMap::new();
     for (device_name, device) in dataplane.snapshot().devices() {
         for iface in device.neutral.interfaces.values() {
-            if !iface.enabled || iface.bundle_id().is_some() {
+            if !iface.is_enabled() || iface.bundle_id().is_some() {
                 continue;
             }
             if matches!(
@@ -901,7 +901,7 @@ fn resolve_local_bgp_ip_packed(
     }
     if let Some(src_iface) = &nbr.update_source
         && let Some(iface) = config.interfaces.get(src_iface)
-        && iface.enabled
+        && iface.is_enabled()
     {
         return match nbr.peer_ip {
             IpAddr::V4(_) => iface.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr())),
@@ -910,7 +910,7 @@ fn resolve_local_bgp_ip_packed(
     }
 
     for iface in config.interfaces.values() {
-        if !iface.enabled || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
+        if !iface.is_enabled() || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
             continue;
         }
         match nbr.peer_ip {

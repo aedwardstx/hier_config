@@ -79,7 +79,7 @@ fn build_r1() -> NeutralConfig {
     }
     r1.interfaces.get_mut("Gi0/2").expect("Gi0/2").l3_mut().vrf = Some("red".into());
     r1.interfaces.get_mut("Gi0/3").expect("Gi0/3").l3_mut().vrf = Some("blue".into());
-    r1.interfaces.get_mut("Gi0/8").expect("Gi0/8").enabled = false;
+    r1.interfaces.get_mut("Gi0/8").expect("Gi0/8").enabled = Some(false);
     r1.interfaces.get_mut("Gi0/7").expect("Gi0/7").l2_mut().mode = Some(SwitchportMode::Access);
 
     let mut high_ad_backup = static_route(DEFAULT_VRF, "10.4.4.4/32", StaticRouteNextHop::Discard);

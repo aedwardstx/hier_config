@@ -283,15 +283,8 @@ impl PlatformCodec for CiscoIosCodec {
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
         crate::firewall_codecs::lower_ios_zbfw(canonical_tree, &mut model, consumed);
         lower_ios_cbac_inspection(canonical_tree, &mut model, vendor_ext, consumed);
-        lower_ios_crypto_keyring_and_isakmp(canonical_tree, &mut model);
+        lower_ios_crypto_keyring_and_isakmp(canonical_tree, &mut model, consumed);
         lower_ios_qos_class_maps(canonical_tree, &mut model, consumed);
-
-        model.structure_references_mut().sort_by(|a, b| {
-            a.context
-                .cmp(&b.context)
-                .then_with(|| a.target.cmp(&b.target))
-                .then_with(|| a.line_text.cmp(&b.line_text))
-        });
 
         Ok(model)
     }
@@ -663,9 +656,6 @@ fn lower_vrf(tree: &Tree, vrf_id: NodeId, model: &mut NeutralConfig, consumed: &
         return;
     }
     consumed.mark(vrf_id);
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Vrf, name));
     let vrf = model
         .vrfs
         .entry(name.to_string())
@@ -689,7 +679,6 @@ fn lower_vrf(tree: &Tree, vrf_id: NodeId, model: &mut NeutralConfig, consumed: &
             lower_vrf_address_family(tree, child_id, name, vrf, &mut all_af_refs, consumed);
         }
     }
-    model.structure_references_mut().extend(all_af_refs);
     crate::ospf_vrf_codecs::lower_ios_vrf_leak_children(tree, vrf_id, name, model, consumed);
 }
 
@@ -725,6 +714,11 @@ fn lower_vrf_address_family(
     if any_consumed {
         consumed.mark(af_id);
         if !had_route_target {
+            if canonical_af == "address-family ipv6" {
+                vrf.ipv6_routing = Some(true);
+            } else {
+                vrf.ipv4_routing = Some(true);
+            }
             ios_family::push_ref(
                 refs,
                 StructureKind::Vrf,
@@ -748,9 +742,6 @@ fn lower_vlan(
         return;
     };
     consumed.mark(vlan_id_node);
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Vlan, id.to_string()));
     let vlan = model
         .switching_mut()
         .vlans
@@ -761,7 +752,7 @@ fn lower_vlan(
             vlan.name = Some(name.trim().to_string());
             consumed.mark(child_id);
         } else if matches!(child, "shutdown" | "no shutdown") {
-            vlan.active = child == "no shutdown";
+            vlan.active = Some(child == "no shutdown");
             consumed.mark(child_id);
         }
     }
@@ -791,9 +782,6 @@ fn lower_interface(
         return;
     }
     consumed.mark(iface_id);
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Interface, &name));
     let mut iface = model
         .interfaces
         .remove(&name)
@@ -856,7 +844,6 @@ fn lower_interface(
             ext.interface_cbac_out.insert(name.clone(), grp);
         }
     }
-    model.structure_references_mut().extend(refs);
     model.interfaces.insert(name, iface);
 }
 
@@ -875,11 +862,11 @@ fn lower_interface_child(
     }
     match trimmed {
         "shutdown" => {
-            iface.enabled = false;
+            iface.enabled = Some(false);
             return true;
         }
         "no shutdown" => {
-            iface.enabled = true;
+            iface.enabled = None;
             return true;
         }
         "ip local-proxy-arp" => {
@@ -1056,13 +1043,7 @@ fn lower_ios_qos_class_maps(tree: &Tree, model: &mut NeutralConfig, consumed: &m
             }
         }
         if all_ok || cm.description.is_some() || !cm.clauses.is_empty() {
-            model
-                .services_mut()
-                .qos_class_maps
-                .insert(class_name.clone(), cm);
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::QosClassMap, class_name));
+            model.services_mut().qos_class_maps.insert(class_name, cm);
             if all_ok {
                 consumed.mark(top_id);
             }
@@ -1149,7 +1130,7 @@ fn lower_ipv4_static_route(text: &str, model: &mut NeutralConfig) -> bool {
     };
     if route.vrf != DEFAULT_VRF {
         ios_family::push_ref(
-            model.structure_references_mut(),
+            &mut Vec::new(),
             StructureKind::Vrf,
             &route.vrf,
             format!("static_route {}", route.prefix),
@@ -1166,7 +1147,7 @@ fn lower_ipv6_static_route(text: &str, model: &mut NeutralConfig) -> bool {
     };
     if route.vrf != DEFAULT_VRF {
         ios_family::push_ref(
-            model.structure_references_mut(),
+            &mut Vec::new(),
             StructureKind::Vrf,
             &route.vrf,
             format!("static_route {}", route.prefix),
@@ -1987,7 +1968,7 @@ fn emit_ios_interface_security_and_state(
             },
         )?;
     }
-    e.flag(iface_id, !iface.enabled, "shutdown")
+    e.flag(iface_id, !iface.is_enabled(), "shutdown")
 }
 
 fn emit_interface_l2_and_acl(
@@ -2039,9 +2020,6 @@ fn emit_interface_l2_and_acl(
             svc.service_policy_out.as_deref(),
             "service-policy output",
         )?;
-        for flag in &svc.extra_flags {
-            e.line(iface_id, flag)?;
-        }
     }
     e.opt_str(iface_id, iface.pbr_policy(), "ip policy route-map")
 }
@@ -2177,7 +2155,7 @@ fn lower_ospf_process(
         [id] => ((*id).to_string(), DEFAULT_VRF.to_string()),
         [id, "vrf", vrf_name] => {
             ios_family::push_ref(
-                model.structure_references_mut(),
+                &mut Vec::new(),
                 StructureKind::Vrf,
                 *vrf_name,
                 format!("router ospf {id} vrf"),
@@ -2274,7 +2252,7 @@ fn lower_bgp_process(
                 tree,
                 child_id,
                 &mut default_proc,
-                model.structure_references_mut(),
+                &mut Vec::new(),
                 consumed,
                 true,
             );
@@ -2295,7 +2273,7 @@ fn lower_bgp_process(
                     exit_node = Some(af_child_id);
                     continue;
                 }
-                if lower_bgp_child(af_text, &mut default_proc, model.structure_references_mut()) {
+                if lower_bgp_child(af_text, &mut default_proc, &mut Vec::new()) {
                     consumed.mark(af_child_id);
                 } else {
                     all_consumed = false;
@@ -2316,7 +2294,7 @@ fn lower_bgp_process(
             && !vrf_name.is_empty()
         {
             ios_family::push_ref(
-                model.structure_references_mut(),
+                &mut Vec::new(),
                 StructureKind::Vrf,
                 vrf_name,
                 format!("router bgp {local_as} vrf"),
@@ -2331,18 +2309,14 @@ fn lower_bgp_process(
             for af_child_id in tree.arena[child_id].children.iter() {
                 let af_text = tree.arena[af_child_id].text.trim();
                 if af_text == "exit-address-family"
-                    || lower_bgp_child(af_text, vrf_proc, model.structure_references_mut())
+                    || lower_bgp_child(af_text, vrf_proc, &mut Vec::new())
                 {
                     consumed.mark(af_child_id);
                 }
             }
             continue;
         }
-        if lower_bgp_child(
-            child_text,
-            &mut default_proc,
-            model.structure_references_mut(),
-        ) {
+        if lower_bgp_child(child_text, &mut default_proc, &mut Vec::new()) {
             consumed.mark(child_id);
         }
     }
@@ -2543,7 +2517,11 @@ fn lower_ios_eigrp_extras(tree: &Tree, model: &mut NeutralConfig, consumed: &mut
             {
                 consumed.mark(child_id);
             }
-            model.structure_references_mut().extend(refs);
+            for r in refs {
+                if let Some(line) = r.line_text {
+                    consumed.record_reference_line(r.target, r.context, line);
+                }
+            }
         }
     }
 }
@@ -2894,11 +2872,11 @@ fn lower_top_routing_and_secrets(
         .map(str::trim)
     {
         if !rm_name.is_empty() && !rm_name.contains(char::is_whitespace) {
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::RoutePolicy, rm_name),
-                context: "ip local policy route-map".to_string(),
-                line_text: Some(text.to_string()),
-            });
+            consumed.record_reference_line(
+                StructureId::new(StructureKind::RoutePolicy, rm_name),
+                "ip local policy route-map",
+                text,
+            );
         }
         return;
     }
@@ -3098,7 +3076,7 @@ fn lower_isis_process(
     let mut proc = IsisProcess::new(tag);
     if let Some(vrf_name) = inline_vrf {
         ios_family::push_ref(
-            model.structure_references_mut(),
+            &mut Vec::new(),
             StructureKind::Vrf,
             &vrf_name,
             format!("router isis {} vrf", proc.tag),
@@ -3109,7 +3087,7 @@ fn lower_isis_process(
 
     for child_id in tree.arena[isis_id].children.iter() {
         let child = tree.arena[child_id].text.trim();
-        if lower_isis_child(child, &mut proc, model) {
+        if lower_isis_child(child, &mut proc, model, consumed) {
             consumed.mark(child_id);
         } else if child == "address-family ipv6" || child == "address-family ipv6 unicast" {
             proc.ipv6_enabled = true;
@@ -3119,9 +3097,9 @@ fn lower_isis_process(
             for grand_id in tree.arena[child_id].children.iter() {
                 let grand = tree.arena[grand_id].text.trim();
                 if grand.starts_with("redistribute ") {
-                    record_isis_route_map_refs(grand, &proc.tag, "redistribute", model);
+                    record_isis_route_map_refs(grand, &proc.tag, "redistribute", consumed);
                 } else if grand.starts_with("fast-reroute per-prefix ") {
-                    record_isis_route_map_refs(grand, &proc.tag, "fast-reroute", model);
+                    record_isis_route_map_refs(grand, &proc.tag, "fast-reroute", consumed);
                 }
             }
         }
@@ -3148,13 +3126,13 @@ fn lower_isis_ipv6_af(
             proc.summary_addresses.push(summary);
             consumed.mark(grand_id);
         } else if grand.starts_with("redistribute ") {
-            if lower_isis_redistribute(grand, IsisAddressFamily::Ipv6, proc, model) {
+            if lower_isis_redistribute(grand, IsisAddressFamily::Ipv6, proc, model, consumed) {
                 consumed.mark(grand_id);
             } else {
-                record_isis_route_map_refs(grand, &proc.tag, "redistribute", model);
+                record_isis_route_map_refs(grand, &proc.tag, "redistribute", consumed);
             }
         } else if grand.starts_with("fast-reroute per-prefix ") {
-            record_isis_route_map_refs(grand, &proc.tag, "fast-reroute", model);
+            record_isis_route_map_refs(grand, &proc.tag, "fast-reroute", consumed);
         }
     }
 }
@@ -3202,7 +3180,7 @@ fn parse_ios_isis_l2_to_l1_leak(
     tokens: &[&str],
     default_af: IsisAddressFamily,
     proc: &mut IsisProcess,
-    model: &mut NeutralConfig,
+    _model: &mut NeutralConfig,
     line: &str,
 ) -> bool {
     // Matches forms:
@@ -3230,7 +3208,7 @@ fn parse_ios_isis_l2_to_l1_leak(
                 let name = tokens[idx + 1];
                 policy.route_map = Some(name.to_string());
                 ios_family::push_ref(
-                    model.structure_references_mut(),
+                    &mut Vec::new(),
                     StructureKind::RoutePolicy,
                     name,
                     format!("router isis {} redistribute", proc.tag),
@@ -3242,7 +3220,7 @@ fn parse_ios_isis_l2_to_l1_leak(
                 let name = tokens[idx + 2];
                 policy.prefix_list = Some(name.to_string());
                 ios_family::push_ref(
-                    model.structure_references_mut(),
+                    &mut Vec::new(),
                     StructureKind::PrefixList,
                     name,
                     format!("router isis {} redistribute", proc.tag),
@@ -3291,6 +3269,7 @@ fn lower_isis_redistribute(
     af: IsisAddressFamily,
     proc: &mut IsisProcess,
     model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
 ) -> bool {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.len() < 2 || tokens[0] != "redistribute" {
@@ -3299,7 +3278,7 @@ fn lower_isis_redistribute(
     if tokens[1] == "isis" && parse_ios_isis_l2_to_l1_leak(&tokens, af, proc, model, line) {
         return true;
     }
-    record_isis_route_map_refs(line, &proc.tag, "redistribute", model);
+    record_isis_route_map_refs(line, &proc.tag, "redistribute", consumed);
 
     let (protocol, source_process, tail_idx) = match tokens[1] {
         "connected" => {
@@ -3367,7 +3346,12 @@ fn lower_isis_redistribute(
     true
 }
 
-fn lower_isis_child(child: &str, proc: &mut IsisProcess, model: &mut NeutralConfig) -> bool {
+fn lower_isis_child(
+    child: &str,
+    proc: &mut IsisProcess,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) -> bool {
     if ios_family::lower_isis_child_common(child, IosDialect::CiscoIos, proc, model) {
         return true;
     }
@@ -3380,22 +3364,20 @@ fn lower_isis_child(child: &str, proc: &mut IsisProcess, model: &mut NeutralConf
         return true;
     }
     if child.starts_with("redistribute ") {
-        return lower_isis_redistribute(child, IsisAddressFamily::Ipv4, proc, model);
+        return lower_isis_redistribute(child, IsisAddressFamily::Ipv4, proc, model, consumed);
     }
     if child.starts_with("fast-reroute per-prefix ") {
-        record_isis_route_map_refs(child, &proc.tag, "fast-reroute", model);
+        record_isis_route_map_refs(child, &proc.tag, "fast-reroute", consumed);
     }
     false
 }
 
-fn record_isis_route_map_refs(line: &str, proc_tag: &str, ctx: &str, model: &mut NeutralConfig) {
+fn record_isis_route_map_refs(line: &str, proc_tag: &str, ctx: &str, consumed: &mut ConsumedNodes) {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     for pair in tokens.windows(2) {
         if pair[0] == "route-map" && !pair[1].is_empty() {
-            ios_family::push_ref(
-                model.structure_references_mut(),
-                StructureKind::RoutePolicy,
-                pair[1],
+            consumed.record_reference_line(
+                StructureId::new(StructureKind::RoutePolicy, pair[1]),
                 format!("router isis {proc_tag} {ctx}"),
                 line,
             );
@@ -3652,7 +3634,6 @@ fn lower_ios_policy_list(
     if all_ok {
         consumed.mark(top_id);
     }
-    model.structure_references_mut().extend(refs);
     ios_family::define_structure(model, consumed, StructureKind::RoutePolicy, name, top_id);
     model
         .policy_mut()
@@ -3669,11 +3650,15 @@ fn lower_ios_policy_list(
 /// Resolves VRF-scoped `crypto keyring <name> [vrf <vrf>]` definitions,
 /// `crypto isakmp profile <prof>` keyring/VRF references, and `crypto ipsec profile`
 /// PSK auto-binding onto tunnel interfaces (#8104).
-fn lower_ios_crypto_keyring_and_isakmp(tree: &Tree, model: &mut NeutralConfig) {
+fn lower_ios_crypto_keyring_and_isakmp(
+    tree: &Tree,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) {
     let mut keyrings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut keyring_psks: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
-    collect_ios_crypto_keyrings(tree, model, &mut keyrings, &mut keyring_psks);
-    let isakmp_resolved = resolve_ios_isakmp_profiles(tree, model, &keyrings);
+    collect_ios_crypto_keyrings(tree, model, consumed, &mut keyrings, &mut keyring_psks);
+    let isakmp_resolved = resolve_ios_isakmp_profiles(tree, consumed, &keyrings);
     let ipsec_to_isakmp = collect_ios_ipsec_profile_map(tree);
     bind_ios_tunnel_keyring_psks(model, &ipsec_to_isakmp, &isakmp_resolved, &keyring_psks);
 }
@@ -3681,6 +3666,7 @@ fn lower_ios_crypto_keyring_and_isakmp(tree: &Tree, model: &mut NeutralConfig) {
 fn collect_ios_crypto_keyrings(
     tree: &Tree,
     model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
     keyrings: &mut BTreeMap<String, BTreeSet<String>>,
     keyring_psks: &mut BTreeMap<(String, String), Vec<(String, String)>>,
 ) {
@@ -3702,10 +3688,8 @@ fn collect_ios_crypto_keyrings(
             .insert(vrf_key.clone());
 
         if let Some(vrf) = vrf_opt {
-            ios_family::push_ref(
-                model.structure_references_mut(),
-                StructureKind::Vrf,
-                vrf,
+            consumed.record_reference_line(
+                StructureId::new(StructureKind::Vrf, vrf),
                 format!("crypto keyring {kr_name} vrf"),
                 text,
             );
@@ -3738,7 +3722,7 @@ fn collect_ios_crypto_keyrings(
 
 fn resolve_ios_isakmp_profiles(
     tree: &Tree,
-    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
     keyrings: &BTreeMap<String, BTreeSet<String>>,
 ) -> BTreeMap<String, (String, String)> {
     let mut isakmp_resolved: BTreeMap<String, (String, String)> = BTreeMap::new();
@@ -3758,10 +3742,8 @@ fn resolve_ios_isakmp_profiles(
                 && !vrf.is_empty()
             {
                 prof_vrf = Some(vrf.to_string());
-                ios_family::push_ref(
-                    model.structure_references_mut(),
-                    StructureKind::Vrf,
-                    vrf,
+                consumed.record_reference_line(
+                    StructureId::new(StructureKind::Vrf, vrf),
                     format!("crypto isakmp profile {prof_name} vrf"),
                     line,
                 );
@@ -3780,11 +3762,11 @@ fn resolve_ios_isakmp_profiles(
                 .or_else(|| kr_vrfs.iter().next().map(String::as_str));
             if let Some(vrf) = resolved_vrf {
                 if vrf != DEFAULT_VRF {
-                    model.structure_references_mut().push(StructureRef {
-                        target: StructureId::new(StructureKind::Vrf, vrf),
-                        context: format!("crypto isakmp profile {prof_name} keyring {kr_name}"),
-                        line_text: Some(format!("keyring {kr_name}")),
-                    });
+                    consumed.record_reference_line(
+                        StructureId::new(StructureKind::Vrf, vrf),
+                        format!("crypto isakmp profile {prof_name} keyring {kr_name}"),
+                        text,
+                    );
                 }
                 isakmp_resolved.insert(prof_name.to_string(), (kr_name, vrf.to_string()));
             }

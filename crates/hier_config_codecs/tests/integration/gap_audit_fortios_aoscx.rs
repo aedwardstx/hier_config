@@ -53,7 +53,7 @@ end
     let ifs = &lowered.neutral.interfaces;
     let res = residual_lines(&lowered);
     assert_all!(
-        ifs["lag1"].enabled; ifs["ipsec-hq"].tunnel.is_some(); !ifs["port4"].enabled;
+        ifs["lag1"].is_enabled(); ifs["ipsec-hq"].tunnel.is_some(); !ifs["port4"].is_enabled();
         !res.iter().any(|l| l.contains("set type") || l.contains("set vlanid") || l.contains("set interface") || l.contains("set member"));
     );
     assert_eqs!(

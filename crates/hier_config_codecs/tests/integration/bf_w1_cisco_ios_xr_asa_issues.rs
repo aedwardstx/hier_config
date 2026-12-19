@@ -129,8 +129,8 @@ router eigrp 100
             .contains_key("AppGigabitEthernet1/0/1")
     );
     assert_eq!(ir.neutral.routing.eigrp_processes.len(), 1);
-    assert!(has_ref(
-        &ir.neutral,
+    assert!(crate::common::has_dev_ref(
+        &ir,
         StructureKind::PrefixList,
         "EIGRP_IN_PFX"
     ));
@@ -148,8 +148,8 @@ route-map LOCAL_PBR permit 10
 ip local policy route-map LOCAL_PBR
 ";
     let ir = lower_strict(Platform::CiscoIos, cfg);
-    assert!(has_ref(
-        &ir.neutral,
+    assert!(crate::common::has_dev_ref(
+        &ir,
         StructureKind::RoutePolicy,
         "LOCAL_PBR"
     ));
@@ -189,10 +189,10 @@ crypto isakmp profile VPN_PROF
         "crypto isakmp profile VPN_PROF keyring VPN_KEYS",
     ] {
         assert!(
-            ir.neutral
-                .structure_references
-                .as_deref()
-                .is_some_and(|v| v.iter().any(|r| r.target == cust_vrf && r.context == ctx)),
+            hier_config_ir::StructureGraph::from_device(&ir)
+                .references
+                .iter()
+                .any(|r| r.target == cust_vrf && r.context == ctx),
             "{ctx}"
         );
     }

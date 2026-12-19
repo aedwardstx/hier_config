@@ -416,26 +416,11 @@ fn map_opt_name(opt: &mut Option<String>, map: &BTreeMap<String, String>) {
     }
 }
 
-fn rewrite_structures(
-    model: &mut NeutralConfig,
-    kind: StructureKind,
-    map: &BTreeMap<String, String>,
+const fn rewrite_structures(
+    _model: &mut NeutralConfig,
+    _kind: StructureKind,
+    _map: &BTreeMap<String, String>,
 ) {
-    if let Some(old_defs) = model.defined_structures.take() {
-        for mut id in *old_defs {
-            if id.kind == kind {
-                map_in_place(&mut id.name, map);
-            }
-            model.defined_structures_mut().insert(id);
-        }
-    }
-    if let Some(refs) = model.structure_references.as_deref_mut() {
-        for sref in refs {
-            if sref.target.kind == kind {
-                map_in_place(&mut sref.target.name, map);
-            }
-        }
-    }
 }
 
 fn rewrite_interfaces(model: &mut NeutralConfig, map: &BTreeMap<String, String>) {

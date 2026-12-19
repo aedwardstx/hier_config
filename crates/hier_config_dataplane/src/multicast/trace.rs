@@ -1175,7 +1175,7 @@ fn select_active_branch_iface(
         .neutral
         .interfaces
         .get(&br.out_iface)
-        .is_none_or(|i| i.enabled)
+        .is_none_or(hier_config_ir::InterfaceConfig::is_enabled)
     {
         Some(br.out_iface.clone())
     } else {

@@ -2227,7 +2227,7 @@ fn run_target_multipath_consistency(
     let mut dst_prefixes = Vec::new();
     for (_, device) in crate::dsl::filtered_devices(dataplane.snapshot(), target_nodes) {
         for iface in device.neutral.interfaces.values() {
-            if iface.enabled && is_loopback_interface_name(&iface.name) == loopbacks_only {
+            if iface.is_enabled() && is_loopback_interface_name(&iface.name) == loopbacks_only {
                 push_hs_addr_prefixes(
                     iface.ipv4_addresses(),
                     iface.ipv6_addresses(),

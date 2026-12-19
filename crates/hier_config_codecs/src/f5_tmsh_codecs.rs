@@ -14,7 +14,7 @@ use hier_config_ir::routing::{BgpAggregate, BgpNeighbor, BgpProcess};
 use hier_config_ir::schema::{
     AclAction, DEFAULT_VRF, NeutralConfig, NeutralInterface, NeutralVlan, PrefixList,
     PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute,
-    StaticRouteNextHop, StructureId, StructureKind, SwitchportMode,
+    StaticRouteNextHop, SwitchportMode,
 };
 
 use crate::lb_codecs::parse_f5_bigip_lb;
@@ -435,9 +435,6 @@ fn parse_f5_imish_route_map_header(
         _ => return None,
     };
     let seq = toks[2].parse::<u32>().ok()?;
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::RoutePolicy, &name));
     let policy = model
         .policy_mut()
         .route_policies
@@ -515,9 +512,6 @@ fn parse_f5_imish_prefix_list(rest: &str, model: &mut NeutralConfig) {
         }
         k += 2;
     }
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::PrefixList, &name));
     let pl = model
         .policy_mut()
         .prefix_lists

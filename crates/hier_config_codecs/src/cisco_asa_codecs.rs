@@ -13,6 +13,7 @@ use std::sync::Arc;
 use crate::frr_cumulus_codecs::make_static_route;
 use crate::mpls_codecs::ensure_iface;
 use crate::platforms::vrp_comware_common::mask_bits_to_plen;
+use hier_config_ir::AaaLoginMethodList;
 use hier_config_ir::CatalogMap;
 use hier_config_ir::eigrp_rip::{
     EigrpInterfaceConfig, EigrpKValues, EigrpNetwork, EigrpProcess, EigrpSeedMetric,
@@ -24,8 +25,8 @@ use hier_config_ir::policy_fwd::{
 };
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, PortRange};
 use hier_config_ir::schema::{
-    AaaLoginMethodList, AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig, NeutralVrf,
-    StaticRouteNextHop, StructureId, StructureKind, StructureRef,
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig, NeutralVrf, StaticRouteNextHop,
+    StructureKind,
 };
 use hier_config_ir::secret::SecretValue;
 
@@ -96,9 +97,6 @@ fn populate_builtin_asa_service_objects(model: &mut NeutralConfig) {
             .security_mut()
             .service_object_groups
             .insert(name.to_string(), Arc::new(grp));
-        model
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::ServiceObjectGroup, name));
     }
 }
 
@@ -109,9 +107,6 @@ fn ensure_asa_network_group(model: &mut NeutralConfig, gname: &str) {
         .network_object_groups
         .entry(gname.to_string())
         .or_insert_with(|| Arc::new(NetworkObjectGroup::new(gname)));
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::NetworkObjectGroup, gname));
 }
 
 fn ensure_asa_service_group(model: &mut NeutralConfig, gname: &str) {
@@ -120,9 +115,6 @@ fn ensure_asa_service_group(model: &mut NeutralConfig, gname: &str) {
         .service_object_groups
         .entry(gname.to_string())
         .or_insert_with(|| Arc::new(ServiceObjectGroup::new(gname)));
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::ServiceObjectGroup, gname));
 }
 
 fn parse_host_v4(tok: &str) -> Option<Ipv4Prefix> {
@@ -152,17 +144,12 @@ fn parse_ip_mask_prefix(ip_tok: &str, mask_tok: &str) -> Option<Ipv4Prefix> {
 }
 
 fn push_asa_ref(
-    model: &mut NeutralConfig,
-    kind: StructureKind,
-    target: impl Into<String>,
-    context: impl Into<String>,
-    line: &str,
+    _model: &mut NeutralConfig,
+    _kind: StructureKind,
+    _target: impl Into<String>,
+    _context: impl Into<String>,
+    _line: &str,
 ) {
-    model.structure_references_mut().push(StructureRef {
-        target: StructureId::new(kind, target),
-        context: context.into(),
-        line_text: Some(line.to_string()),
-    });
 }
 
 #[must_use]
@@ -272,9 +259,6 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                             name: ctx_name.clone(),
                             ..NeutralVrf::default()
                         });
-                    model
-                        .defined_structures_mut()
-                        .insert(StructureId::new(StructureKind::Vrf, ctx_name.clone()));
                     current_stanza = Some(AsaStanza::Context(ctx_name));
                 }
                 continue;
@@ -377,7 +361,7 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                 } else if matches!(trimmed, "shutdown" | "no shutdown")
                     && let Some(iface) = model.interfaces.get_mut(ifname)
                 {
-                    iface.enabled = trimmed == "no shutdown";
+                    iface.enabled = Some(trimmed == "no shutdown");
                 }
             }
             Some(AsaStanza::Context(ctx_name)) => {
@@ -448,10 +432,6 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                                         prefix_len: 32,
                                     },
                                 );
-                                model.defined_structures_mut().insert(StructureId::new(
-                                    StructureKind::NatPool,
-                                    gname.clone(),
-                                ));
                             }
                         }
                         ["group-object", name, ..] => grp.nested_groups.push((*name).to_string()),
@@ -1037,9 +1017,6 @@ fn parse_asa_acl_line(
             interface_match: None,
         });
     }
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv4Acl, acl_name));
 }
 
 const fn proto_sort_key(proto: IpProtocol) -> u16 {

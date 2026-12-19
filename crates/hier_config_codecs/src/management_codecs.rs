@@ -26,8 +26,8 @@ use hier_config_ir::{
     LocalUser, ManagementApiConfig, ManagementApiKind, ManagementConfig, NeutralConfig,
     NtpServerEntry, PkiConfig, PkiTrustpoint, RenderError, SecretValue, SnmpCommunity,
     SnmpTrapHost, SnmpV3Group, SnmpV3SecurityLevel, SnmpV3User, SnmpV3View, SshServiceConfig,
-    StructureId, StructureKind, StructureRef, SyslogTarget, TelemetryDestinationGroup,
-    TelemetrySensorGroup, TelemetrySubscription, TlsSslProfile,
+    StructureKind, SyslogTarget, TelemetryDestinationGroup, TelemetrySensorGroup,
+    TelemetrySubscription, TlsSslProfile,
 };
 
 // ---------------------------------------------------------------------------
@@ -111,41 +111,17 @@ impl LowerCtx<'_> {
         self.consumed.mark(id);
     }
 
-    fn record_ref(&mut self, kind: StructureKind, name: &str, context: &str, line: &str) {
-        let trimmed = name.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
-            return;
-        }
-        let redacted = redact_mgmt_ref_line(line);
-        let target = StructureId::new(kind, trimmed);
-        if self
-            .model
-            .structure_references
-            .as_deref()
-            .is_some_and(|refs| {
-                refs.iter().any(|r| {
-                    r.target == target
-                        && (r.line_text.as_deref() == Some(redacted.as_str())
-                            || r.line_text.as_deref() == Some(line))
-                })
-            })
-        {
-            return;
-        }
-        self.model.structure_references_mut().push(StructureRef {
-            target,
-            context: context.to_string(),
-            line_text: Some(redacted),
-        });
+    #[allow(clippy::unused_self, clippy::needless_pass_by_ref_mut)]
+    const fn record_ref(&mut self, _kind: StructureKind, _name: &str, _context: &str, _line: &str) {
     }
 
-    fn vrf_ref(&mut self, vrf: Option<&str>, context: &str, line: &str) {
+    const fn vrf_ref(&mut self, vrf: Option<&str>, context: &str, line: &str) {
         if let Some(v) = vrf {
             self.record_ref(StructureKind::Vrf, v, context, line);
         }
     }
 
-    fn acl_ref(&mut self, acl: Option<&str>, context: &str, line: &str) {
+    const fn acl_ref(&mut self, acl: Option<&str>, context: &str, line: &str) {
         if let Some(a) = acl {
             self.record_ref(StructureKind::Ipv4Acl, a, context, line);
         }
@@ -544,6 +520,7 @@ fn unconsumed_top<'a>(
         .collect()
 }
 
+#[allow(dead_code)]
 fn redact_mgmt_ref_line(line: &str) -> String {
     let base = hier_config_ir::redact_secret_line(line);
     let tokens: Vec<&str> = base.split_whitespace().collect();

@@ -117,7 +117,7 @@ fn collect_transparent_bridge_transitions(
 ) -> BTreeMap<NodeInterface, Vec<BridgeTransition>> {
     let mut map: BTreeMap<NodeInterface, Vec<BridgeTransition>> = BTreeMap::new();
     let is_transparent_l2 = |i: &hier_config_ir::NeutralInterface| {
-        i.enabled && i.ipv4_addresses().is_empty() && i.ipv6_addresses().is_empty()
+        i.is_enabled() && i.ipv4_addresses().is_empty() && i.ipv6_addresses().is_empty()
     };
     for (device_name, device) in snapshot.devices() {
         let Some(sw) = device.neutral.switching.as_deref() else {
@@ -188,7 +188,7 @@ fn collect_l3_endpoint_addrs(
     let mut endpoints = BTreeMap::new();
     for (device_name, device) in snapshot.devices() {
         for iface in device.neutral.interfaces.values().filter(|i| {
-            i.enabled && i.bundle_id.is_none() && i.tunnel.is_none() && !is_switchport_l2(i)
+            i.is_enabled() && i.bundle_id.is_none() && i.tunnel.is_none() && !is_switchport_l2(i)
         }) {
             let addrs = collect_peering_addrs(
                 iface.vrf().unwrap_or(DEFAULT_VRF),
@@ -460,7 +460,7 @@ fn is_sdwan_iface_enabled(snapshot: &NetworkSnapshot, node: &str, iface_name: &s
     snapshot
         .device(node)
         .and_then(|dev| dev.neutral.interfaces.get(iface_name))
-        .is_none_or(|iface| iface.enabled)
+        .is_none_or(hier_config_ir::InterfaceConfig::is_enabled)
 }
 
 #[cfg(test)]

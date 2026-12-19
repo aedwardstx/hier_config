@@ -137,7 +137,7 @@ end
         &lowered.neutral.interfaces["port2"],
     );
     let (_, re) = render_and_relower(&lowered, Platform::FortinetFortios);
-    assert_all!(p1.enabled; !p2.enabled);
+    assert_all!(p1.is_enabled(); !p2.is_enabled());
     assert_eqs!(
         p1.vrf() => Some("root"); p1.ipv4_addresses() => vec![v4_pfx("192.0.2.1/24")];
         p1.ipv6_addresses() => vec![v6_pfx("2001:db8:1::1/64"), v6_pfx("2001:db8:1::2/64")];

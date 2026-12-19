@@ -3758,7 +3758,7 @@ impl InterfacePropertiesQuestion {
                 crate::dsl::filtered_interfaces(device, &self.interfaces, &self.vrfs)
             {
                 let effective_vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
-                if self.only_active && !iface.enabled {
+                if self.only_active && !iface.is_enabled() {
                     continue;
                 }
                 let ipv4s: Vec<AnswerValue> = iface
@@ -3962,13 +3962,8 @@ define_table_question! {
                 }
             }
             let graph = hier_config_ir::StructureGraph::from_device(device);
-            let mut unused: BTreeSet<StructureId> = device
-                .neutral
-                .defined_structures
-                .as_deref()
-                .into_iter()
-                .flatten()
-                .chain(f5_trunks.iter())
+            let mut unused: BTreeSet<StructureId> = f5_trunks
+                .iter()
                 .filter(|d| !is_structure_referenced(&referenced, d))
                 .cloned()
                 .collect();
@@ -4062,12 +4057,8 @@ fn extract_f5_trunk_structures(
         if let Some(bundle) = &iface.bundle_id {
             let norm = strip_f5_partition(bundle);
             let target = StructureId::new(StructureKind::Interface, norm);
-            let known_trunk = defined_trunks.contains(&target)
-                || device
-                    .neutral
-                    .defined_structures
-                    .as_deref()
-                    .is_some_and(|s| s.contains(&target));
+            let known_trunk =
+                defined_trunks.contains(&target) || device.neutral.interfaces.contains_key(norm);
             if known_trunk {
                 trunk_refs.push(hier_config_ir::StructureRef {
                     target,
@@ -4267,23 +4258,19 @@ pub(crate) fn effective_structure_analysis(
     device: &hier_config_ir::NeutralDeviceConfig,
 ) -> (BTreeSet<StructureId>, Vec<hier_config_ir::StructureRef>) {
     let (f5_trunks, f5_refs) = extract_f5_trunk_structures(device);
-    let mut out = device
-        .neutral
-        .structure_references
-        .as_deref()
-        .cloned()
-        .unwrap_or_default();
+    let mut out: Vec<hier_config_ir::StructureRef> = Vec::new();
     let mut seen: BTreeSet<(StructureKind, String)> = BTreeSet::new();
-    for existing in &out {
-        let norm_name = if existing.target.kind == StructureKind::Interface {
-            strip_f5_partition(&existing.target.name).to_string()
-        } else {
-            existing.target.name.clone()
-        };
-        seen.insert((existing.target.kind, norm_name));
-    }
     for sref in hier_config_ir::StructureGraph::from_device(device).references {
         push_unique_ref(&mut out, &mut seen, sref);
+    }
+    if !device.residual.dormant_roots.is_empty()
+        && let Some(codec) =
+            hier_config_codecs::codec_for_platform(device.residual.tree.driver.platform)
+        && let Ok(res_dev) = hier_config_ir::lower_tree_with_codec(&device.residual.tree, codec)
+    {
+        for sref in hier_config_ir::StructureGraph::from_device(&res_dev).references {
+            push_unique_ref(&mut out, &mut seen, sref);
+        }
     }
     for sref in collect_route_policy_references(&device.neutral) {
         push_unique_ref(&mut out, &mut seen, sref);
@@ -4358,27 +4345,16 @@ pub(crate) fn is_effective_structure_defined(
     }
     if device
         .neutral
-        .defined_structures
+        .dormant_structures
         .as_deref()
         .is_some_and(|s| s.contains(target))
-        || device
-            .neutral
-            .dormant_structures
-            .as_deref()
-            .is_some_and(|s| s.contains(target))
         || f5_trunks.contains(target)
     {
         return true;
     }
     if target.kind == StructureKind::Interface {
         let norm = StructureId::new(StructureKind::Interface, strip_f5_partition(&target.name));
-        if device
-            .neutral
-            .defined_structures
-            .as_deref()
-            .is_some_and(|s| s.contains(&norm))
-            || f5_trunks.contains(&norm)
-        {
+        if f5_trunks.contains(&norm) {
             return true;
         }
     }

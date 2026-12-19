@@ -143,7 +143,10 @@ set interfaces xe-0/0/1 unit 0 family inet address 10.0.2.1/30
 ";
     let lowered = lower_junos(cfg);
     let ifs = &lowered.neutral.interfaces;
-    assert_all!(!ifs["ge-0/0/0.0"].enabled, ifs["xe-0/0/0.0"].enabled);
+    assert_all!(
+        !ifs["ge-0/0/0.0"].is_enabled(),
+        ifs["xe-0/0/0.0"].is_enabled()
+    );
     assert_eqs!(
         ifs["ge-0/0/0.0"].mtu => Some(9192),
         ifs["xe-0/0/0.0"].mtu => Some(9192),
@@ -458,8 +461,8 @@ set policy-options policy-statement AGG_POL term T1 then accept
     assert_eq!(bgp.aggregates.len(), 1);
     assert_eq!(bgp.aggregates[0].prefix.to_string(), "10.0.0.0/16");
     assert!(bgp.aggregates[0].summary_only);
-    assert!(has_ref(
-        &lowered.neutral,
+    assert!(crate::common::has_dev_ref(
+        &lowered,
         StructureKind::RoutePolicy,
         "AGG_POL"
     ));
@@ -563,8 +566,8 @@ set protocols connections interface-switch XC1 interface ge-0/0/2.0
         .as_deref()
         .expect("switching")
         .transparent_bridges;
-    assert!(has_ref(
-        &lowered.neutral,
+    assert!(crate::common::has_dev_ref(
+        &lowered,
         StructureKind::Interface,
         "lt-0/0/0.1"
     ));

@@ -1326,7 +1326,7 @@ fn ospf_match_addrs<'a>(model: &'a NeutralConfig, iface: &'a NeutralInterface) -
         iface
             .unnumbered_donor()
             .and_then(|d| model.interfaces.get(d))
-            .filter(|di| di.enabled)
+            .filter(|di| di.is_enabled())
             .map_or_else(|| iface.ipv4_addresses(), |di| di.ipv4_addresses())
     } else {
         iface.ipv4_addresses()
@@ -1345,7 +1345,7 @@ fn populate_ospf_node_process(
     let mut next_connected_id = u32::try_from(node.static_routes.len()).unwrap_or(0);
 
     for iface in model.interfaces.values() {
-        if !iface.enabled || iface.bundle_id.is_some() {
+        if !iface.is_enabled() || iface.bundle_id.is_some() {
             continue;
         }
         if iface.vrf().unwrap_or(DEFAULT_VRF) != ospf.vrf {
@@ -1459,7 +1459,7 @@ fn effective_ospf_interface_cost(
     for member in model.interfaces.values() {
         if member.bundle_id() == Some(iface_name) {
             member_count += 1;
-            if member.enabled {
+            if member.is_enabled() {
                 let bw = member
                     .eigrp()
                     .and_then(|e| e.bandwidth_kbps)
@@ -1484,7 +1484,7 @@ fn effective_ospf_interface_cost(
     }
 
     if let Some(iface) = model.interfaces.get(iface_name) {
-        if !iface.enabled {
+        if !iface.is_enabled() {
             return fallback_cost;
         }
         if let Some(thresh) = threshold_mbps_opt
@@ -3489,7 +3489,7 @@ fn find_active_ospf_iface<'a>(
     iface_name: &str,
 ) -> Option<(&'a OspfProcess, u32, u32)> {
     let iface = config.interfaces.get(iface_name)?;
-    if !iface.enabled || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
+    if !iface.is_enabled() || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
         return None;
     }
     let ospf_match_addrs = ospf_match_addrs(config, iface);

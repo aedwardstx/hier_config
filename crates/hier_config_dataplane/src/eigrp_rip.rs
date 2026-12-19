@@ -382,7 +382,7 @@ fn compute_eigrp_route_metric(
 }
 
 pub(crate) fn is_active_l3_interface(iface: &NeutralInterface) -> bool {
-    iface.enabled
+    iface.is_enabled()
         && iface.bundle_id.is_none()
         && !matches!(
             iface.switchport_mode(),

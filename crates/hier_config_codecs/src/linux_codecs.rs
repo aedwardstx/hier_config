@@ -14,9 +14,8 @@ use hier_config_ir::{
     AclAction, AclLine, DEFAULT_VRF, DeviceConfig, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix,
     Ipv6AccessList, Ipv6AclLine, Ipv6Prefix, LinuxMangleRule, LinuxPolicyRule, LinuxRuleAction,
     NatDirection, NatKind, NatRule, NetworkObjectGroup, NeutralConfig, NeutralInterface,
-    NeutralVrf, PlatformExtensionData, PortRange, StaticRouteNextHop, StructureId, StructureKind,
-    StructureRef, TcAction, TcClass, TcDirection, TcFilter, TcMatch, TcQdisc, TcQdiscKind,
-    TcpFlags, VendorExtension,
+    NeutralVrf, PlatformExtensionData, PortRange, StaticRouteNextHop, StructureKind, TcAction,
+    TcClass, TcDirection, TcFilter, TcMatch, TcQdisc, TcQdiscKind, TcpFlags, VendorExtension,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -558,7 +557,7 @@ pub fn emit_linux_network_config(device: &DeviceConfig) -> String {
         for addr in iface.ipv6_addresses() {
             let _ = writeln!(out, "ip addr add {addr} dev {}", iface.name);
         }
-        if !iface.enabled {
+        if !iface.is_enabled() {
             let _ = writeln!(out, "ip link set dev {} down", iface.name);
         }
     }
@@ -1018,7 +1017,7 @@ fn parse_ip_link(tokens: &[&str], netns: Option<&str>, model: &mut NeutralConfig
     if let Some(iface_name) = dev {
         let iface = ensure_interface(model, iface_name);
         if let Some(en) = enabled {
-            iface.enabled = en;
+            iface.enabled = Some(en);
         }
         if let Some(v) = vrf {
             iface.l3_mut().vrf = Some(v);
@@ -1615,9 +1614,6 @@ fn add_port_spec_to_service_group(model: &mut NeutralConfig, name: &str, spec: &
     let Some(pr) = parse_port_range(port_s) else {
         return;
     };
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::ServiceObjectGroup, name));
     let arc = model
         .security_mut()
         .service_object_groups
@@ -1640,9 +1636,6 @@ fn ensure_network_object_group<'a>(
     model: &'a mut NeutralConfig,
     name: &str,
 ) -> &'a mut NetworkObjectGroup {
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::NetworkObjectGroup, name));
     let arc = model
         .security_mut()
         .network_object_groups
@@ -2540,11 +2533,11 @@ fn push_firewall_acl(
     let mut dst_ports: Vec<PortRange> = spec.matcher.dst_port.into_iter().collect();
     dst_ports.extend_from_slice(&spec.extra.extra_dst_ports);
 
-    let ctx_prefix = match family {
+    let _ctx_prefix = match family {
         IptablesFamily::V4 => "acl",
         IptablesFamily::V6 => "acl6",
     };
-    for (og_opt, kind, field) in [
+    for (og_opt, kind, _field) in [
         (
             spec.extra.src_object_group.as_deref(),
             StructureKind::NetworkObjectGroup,
@@ -2562,16 +2555,11 @@ fn push_firewall_acl(
         ),
     ] {
         if let Some(og) = og_opt {
-            let base = if kind == StructureKind::NetworkObjectGroup {
+            let _base = if kind == StructureKind::NetworkObjectGroup {
                 og.trim_start_matches('!')
             } else {
                 og
             };
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(kind, base),
-                context: format!("{ctx_prefix} {acl_name} {field}"),
-                line_text: None,
-            });
         }
     }
 

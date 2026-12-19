@@ -91,6 +91,8 @@ pub(crate) fn fhrp_v6_iface(
             virtual_ip,
             priority,
             preempt: true,
+            virtual_mac: None,
+            auth: None,
         });
     iface
 }

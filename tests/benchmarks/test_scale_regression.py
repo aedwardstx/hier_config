@@ -261,9 +261,9 @@ def test_clos_500_dual_stack_rss_and_latency_ceiling(tmp_path: Path) -> None:
     assert cold_total_s <= 0.65, (
         f"500-device Clos cold_total_s {cold_total_s:.4f}s exceeds 0.65s ceiling"
     )
-    assert max_rss_mib <= 120.0, (
-        f"500-device Dual-Stack Clos Max RSS {max_rss_mib:.1f} MiB exceeds 120.0 MiB ceiling "
-        "(checks SharedFibCache deduplication)"
+    assert max_rss_mib <= 110.0, (
+        f"500-device Dual-Stack Clos Max RSS {max_rss_mib:.1f} MiB exceeds 110.0 MiB ceiling "
+        "(checks SharedFibCache + FleetPolicyStore deduplication)"
     )
 
 

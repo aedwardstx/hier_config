@@ -269,9 +269,9 @@ fn apply_oper_status_overrides(
         if let Some(iface) = devices
             .get_mut(&dev_name)
             .and_then(|dev| dev.neutral.interfaces.get_mut(&iface_name))
-            .filter(|i| i.enabled)
+            .filter(|i| i.is_enabled())
         {
-            iface.enabled = false;
+            iface.enabled = Some(false);
             report.interfaces_marked_down += 1;
         }
     }

@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 fn shutdown_interface_prunes_l1_l2_and_l3_edges() {
     let r1_gi0 = routed_iface("GigabitEthernet0/0", &["10.0.0.1/30"]);
     let mut r2_gi0 = routed_iface("GigabitEthernet0/0", &["10.0.0.2/30"]);
-    r2_gi0.enabled = false;
+    r2_gi0.enabled = Some(false);
 
     let ep1 = NodeInterface::new("r1", "GigabitEthernet0/0");
     let ep2 = NodeInterface::new("r2", "GigabitEthernet0/0");
@@ -180,7 +180,7 @@ fn access_to_trunk_mismatch_blocks_svi_l3_adjacency() {
 #[test]
 fn lag_bundling_and_svi_reachability_survive_single_member_failure() {
     let mut sw1_m1 = bundle_member_iface("GigabitEthernet0/1", "Port-Channel1");
-    sw1_m1.enabled = false; // First member is down.
+    sw1_m1.enabled = Some(false); // First member is down.
 
     let l1 = l1_bidir(&[
         ("sw1", "GigabitEthernet0/1", "sw2", "xe-0/0/1"),
@@ -238,7 +238,7 @@ fn lag_bundling_and_svi_reachability_survive_single_member_failure() {
         .interfaces
         .get_mut("Port-Channel1")
         .expect("po1")
-        .enabled = false;
+        .enabled = Some(false);
     let down_synth = NetworkSnapshot::new()
         .with_device("sw1", sw1_down)
         .with_device("sw2", snapshot.device("sw2").expect("sw2").clone())
@@ -262,7 +262,7 @@ fn inactive_vlan_blocks_switching_and_svi_attachment() {
         NeutralVlan {
             id: 10,
             name: Some("SUSPENDED".to_string()),
-            active: false,
+            active: Some(false),
             extensions: None,
         },
     );

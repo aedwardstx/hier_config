@@ -144,10 +144,9 @@ router ospf 1
     let db = parse_dev(Platform::CiscoIos, ios_b);
     assert_empty_residual(&da, "ios-a");
     assert!(
-        da.neutral
-            .defined_structures
-            .as_deref()
-            .is_some_and(|s| s.contains(&StructureId::new(StructureKind::BfdProfile, "FAST_BFD")))
+        hier_config_ir::StructureGraph::from_model(&da.neutral)
+            .defined
+            .contains(&StructureId::new(StructureKind::BfdProfile, "FAST_BFD"))
     );
     assert_neutral_roundtrip(&da, Platform::CiscoIos);
 
@@ -854,14 +853,14 @@ fn lv_232_sonic_config_db_port_speed_mtu_admin_status_and_description() {
 }"#;
     let dev = parse_frr_cumulus_sonic_config(sonic_json);
     let eth0 = &dev.interfaces["Ethernet0"];
-    assert!(eth0.enabled);
+    assert!(eth0.is_enabled());
     assert_eq!(eth0.mtu, Some(9100));
     assert_eq!(eth0.description(), Some("Spine-1 Uplink"));
     assert_eq!(
         eth0.eigrp().and_then(|e| e.bandwidth_kbps),
         Some(100_000_000)
     );
-    assert!(!dev.interfaces["Ethernet4"].enabled);
+    assert!(!dev.interfaces["Ethernet4"].is_enabled());
 }
 
 #[test]

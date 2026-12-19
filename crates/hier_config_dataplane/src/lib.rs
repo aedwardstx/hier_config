@@ -831,7 +831,7 @@ impl Dataplane {
             let mut ips = FxHashSet::default();
             for dev in self.inner.snapshot.devices().values() {
                 for iface in dev.neutral.interfaces.values() {
-                    if !iface.enabled {
+                    if !iface.is_enabled() {
                         continue;
                     }
                     for p in iface.ipv4_addresses() {

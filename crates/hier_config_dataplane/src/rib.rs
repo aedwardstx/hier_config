@@ -531,9 +531,10 @@ impl TrackEvaluator {
             return forced;
         }
         match &track.kind {
-            TrackKind::InterfaceLineProtocol { interface } => {
-                config.interfaces.get(interface).is_some_and(|i| i.enabled)
-            }
+            TrackKind::InterfaceLineProtocol { interface } => config
+                .interfaces
+                .get(interface)
+                .is_some_and(hier_config_ir::InterfaceConfig::is_enabled),
             TrackKind::IpRouteReachability { prefix, vrf } => {
                 let Some(rib) = ribs.get(vrf.as_deref().unwrap_or(DEFAULT_VRF)) else {
                     return false;
@@ -667,7 +668,7 @@ fn collect_connected_routes(
     per_vrf_connected: &mut BTreeMap<String, Vec<RibRoute>>,
 ) {
     for iface in config.interfaces.values() {
-        if !iface.enabled
+        if !iface.is_enabled()
             || iface.bundle_id.is_some()
             || matches!(
                 iface.switchport_mode(),
@@ -1074,7 +1075,12 @@ pub(crate) fn compute_device_ribs_with_dynamic_and_tracks(
 }
 
 fn static_to_rib_route(sr: &StaticRoute, config: &NeutralConfig) -> Option<RibRoute> {
-    let iface_up = |name: &str| config.interfaces.get(name).is_some_and(|i| i.enabled);
+    let iface_up = |name: &str| {
+        config
+            .interfaces
+            .get(name)
+            .is_some_and(hier_config_ir::InterfaceConfig::is_enabled)
+    };
     let next_hop = match &sr.next_hop {
         StaticRouteNextHop::Ip { address } => RibNextHop::Ip { address: *address },
         StaticRouteNextHop::Interface { interface } if iface_up(interface) => {

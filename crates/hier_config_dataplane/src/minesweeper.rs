@@ -576,7 +576,74 @@ impl BgpSessionContext {
     }
 }
 
-pub use hier_config_ir::PolicyVendorSemantics;
+/// Per-vendor read-modify-write evaluation override for multi-term BGP route policies
+/// (`continue`, `next term`, `call_policy`, and policy chains, #8853).
+///
+/// Per-statement [`hier_config_ir::TermFlow`] is the canonical vendor-neutral IR representation;
+/// this enum provides an explicit symbolic-evaluator override on [`PolicyEvalOptions`].
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum PolicyVendorSemantics {
+    /// Mutate-in-place / read-intermediate semantics (Junos `next term`, Cisco
+    /// IOS-XR RPL, FRR): subsequent `match` clauses and read-modify-write actions
+    /// observe mutations performed by earlier terms.
+    #[default]
+    ReadIntermediate,
+    /// Cisco IOS / Arista EOS / NX-OS `route-map ... continue` semantics:
+    /// subsequent `match` clauses evaluate against the **original** input route,
+    /// while write actions accumulate into the output route.
+    ReadOriginalMatches,
+    /// Full read-original semantics: both subsequent `match` clauses and
+    /// read-modify-write actions read from the original input route.
+    ReadOriginalAll,
+}
+
+impl PolicyVendorSemantics {
+    /// Junos `policy-statement` semantics (`ReadIntermediate`).
+    #[must_use]
+    pub const fn junos() -> Self {
+        Self::ReadIntermediate
+    }
+
+    /// Cisco IOS-XR RPL semantics (`ReadIntermediate`).
+    #[must_use]
+    pub const fn cisco_xr() -> Self {
+        Self::ReadIntermediate
+    }
+
+    /// Cisco IOS `route-map ... continue` semantics (`ReadOriginalMatches`).
+    #[must_use]
+    pub const fn cisco_ios() -> Self {
+        Self::ReadOriginalMatches
+    }
+
+    /// Arista EOS `route-map ... continue` semantics (`ReadOriginalMatches`).
+    #[must_use]
+    pub const fn arista_eos() -> Self {
+        Self::ReadOriginalMatches
+    }
+
+    /// Cisco NX-OS `route-map ... continue` semantics (`ReadOriginalMatches`).
+    #[must_use]
+    pub const fn cisco_nxos() -> Self {
+        Self::ReadOriginalMatches
+    }
+
+    /// Returns `true` if `match` clauses read the original input route rather than
+    /// intermediate mutations.
+    #[must_use]
+    pub const fn matches_read_original(self) -> bool {
+        matches!(self, Self::ReadOriginalMatches | Self::ReadOriginalAll)
+    }
+
+    /// Returns `true` if read-modify-write actions read the original input route
+    /// rather than intermediate mutations.
+    #[must_use]
+    pub const fn writes_read_original(self) -> bool {
+        matches!(self, Self::ReadOriginalAll)
+    }
+}
 
 /// Relative or absolute 32-bit unsigned integer attribute update for BGP
 /// `local-preference` and `MED` (saturating at `0` and `u32::MAX`).

@@ -142,7 +142,7 @@ fn mlag_orphan_port_detected_and_cleared_when_remediated() {
         .interfaces
         .get_mut("Ethernet10")
         .expect("eth10")
-        .bundle_id = Some("Port-Channel20".into());
+        .set_bundle_id("Port-Channel20");
     let snap_fixed = NetworkSnapshot::new().with_device("leaf1", leaf);
     assert!(
         issues_of(
@@ -208,6 +208,8 @@ fn fhrp_stp_trombone_detected_and_cleared_when_aligned() {
                 virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)),
                 priority: vrrp_prio,
                 preempt: true,
+                auth: None,
+                virtual_mac: None,
             });
         sw.neutral.interfaces.insert("Vlan20".to_string(), v20);
         sw

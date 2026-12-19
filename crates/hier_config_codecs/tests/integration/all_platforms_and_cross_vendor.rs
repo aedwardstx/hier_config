@@ -149,7 +149,7 @@ fn assert_tier1_model_preserved(expected: &NeutralConfig, actual: &NeutralConfig
             .interfaces
             .values()
             .any(|i| i.ingress_ipv4_acl() == Some("EDGE_IN")),
-        actual.interfaces.values().any(|i| !i.enabled),
+        actual.interfaces.values().any(|i| !i.is_enabled()),
     );
 }
 
@@ -464,7 +464,7 @@ ipv6 route ::/0 Eth1/1
 ";
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::CiscoNxos, raw);
     let m = &lowered.neutral;
-    assert!(!m.vlans().unwrap()[&20].active);
+    assert!(!m.vlans().unwrap()[&20].is_active());
     assert_eqs!(
         m.vlans().expect("vlans").len() => 2,
         m.vrfs["CUST_A"].route_distinguisher.as_deref() => Some("65001:100"),
@@ -543,7 +543,7 @@ router static
 ";
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::CiscoXr, raw);
     let m = &lowered.neutral;
-    assert!(!m.interfaces["Bundle-Ether10"].enabled);
+    assert!(!m.interfaces["Bundle-Ether10"].is_enabled());
     assert_eqs!(
         m.vrfs["TENANT_A"].description.as_deref() => Some("Tenant A VRF"),
         m.interfaces["GigabitEthernet0/0/0/0"].ipv4_addresses().len() => 2,
@@ -600,7 +600,7 @@ set system conntrack table-size 262144
     assert_eq!(m.vrfs["CUST"].description.as_deref(), Some("Customer VRF"));
     assert_eq!(m.interfaces["eth0"].mtu, Some(9000));
     assert_eq!(m.interfaces["eth0.100"].ipv4_addresses().len(), 1);
-    assert!(!m.interfaces["bond0"].enabled);
+    assert!(!m.interfaces["bond0"].is_enabled());
     assert_eq!(m.routing.static_routes.len(), 5);
     assert_eq!(ipv4_acl(m, "EDGE_V4").lines.len(), 2);
     assert_eq!(ipv6_acl(m, "EDGE_V6").lines.len(), 2);
@@ -661,7 +661,7 @@ end
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::FortinetFortios, raw);
     let m = &lowered.neutral;
     assert_all!(
-        !m.interfaces["lan2"].enabled,
+        !m.interfaces["lan2"].is_enabled(),
         m.routing
             .static_routes
             .iter()

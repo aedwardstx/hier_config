@@ -221,26 +221,11 @@ fn build_rich_snapshot() -> NetworkSnapshot {
             statements: vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
         },
     );
-    r1.defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv4Acl, "EDGE_IN"));
-    for (name, ctx, line) in [
-        (
-            "EDGE_IN",
-            "interface GigabitEthernet0/0 ingress_ipv4_acl",
-            "ip access-group EDGE_IN in",
-        ),
-        (
-            "MISSING_ACL",
-            "interface GigabitEthernet0/1 ingress_ipv4_acl",
-            "ip access-group MISSING_ACL in",
-        ),
-    ] {
-        r1.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::Ipv4Acl, name),
-            context: ctx.into(),
-            line_text: Some(line.into()),
-        });
-    }
+    r1.interfaces
+        .entry("GigabitEthernet0/1".to_string())
+        .or_insert_with(|| NeutralInterface::new("GigabitEthernet0/1"))
+        .security_mut()
+        .ingress_ipv4_acl = Some("MISSING_ACL".to_string());
 
     // BGP on r1
     let mut bgp1 = BgpProcess::new(65001);
@@ -346,7 +331,7 @@ fn build_rich_snapshot() -> NetworkSnapshot {
         Some(1500),
         v4(192, 0, 2, 2, 30),
     );
-    add_mtu_v4(&mut r2, "Ethernet1", Some(1400), v4(203, 0, 113, 2, 30)).enabled = false;
+    add_mtu_v4(&mut r2, "Ethernet1", Some(1400), v4(203, 0, 113, 2, 30)).enabled = Some(false);
     r2.security_mut().ipv4_acls.insert(
         "EDGE_IN".into(),
         IpAccessList {
@@ -1233,7 +1218,7 @@ fn ipsec_session_status_shutdown_and_non_ipsec_remote() {
         ("Tunnel3", Some("192.0.2.14"), Some("192.0.2.15"), true),
     ] {
         let mut t = tunnel_iface(name, src, dst, Some("P1"), None);
-        t.enabled = enabled;
+        t.enabled = Some(enabled);
         a.interfaces.insert(name.into(), t);
     }
 
@@ -1245,7 +1230,7 @@ fn ipsec_session_status_shutdown_and_non_ipsec_remote() {
         Some("P1"),
         None,
     );
-    b_down.enabled = false;
+    b_down.enabled = Some(false);
     b.interfaces.insert("Tunnel2".into(), b_down);
     let mut b_gre = tunnel_iface(
         "Tunnel3",

@@ -380,7 +380,7 @@ impl DecTableRef<'_> {
         };
         let snapshot = dataplane.snapshot();
         for dev in snapshot.devices().values() {
-            for iface in dev.neutral.interfaces.values().filter(|i| i.enabled) {
+            for iface in dev.neutral.interfaces.values().filter(|i| i.is_enabled()) {
                 mark_lists(iface.ipv4_addresses(), iface.ipv6_addresses());
             }
         }

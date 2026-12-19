@@ -32,10 +32,10 @@ interface Ethernet4
     let ir = lower_raw(Platform::AristaEos, cfg);
     let ifs = &ir.neutral.interfaces;
     assert_all!(
-        ifs["Ethernet1"].enabled,
-        ifs["Ethernet2"].enabled,
-        !ifs["Ethernet3"].enabled,
-        ifs["Ethernet4"].enabled,
+        ifs["Ethernet1"].is_enabled(),
+        ifs["Ethernet2"].is_enabled(),
+        !ifs["Ethernet3"].is_enabled(),
+        ifs["Ethernet4"].is_enabled(),
     );
     let (_, ir2) = render_and_relower(&ir, Platform::AristaEos);
     assert_eqs!(
@@ -146,16 +146,14 @@ router isis CORE
  fast-reroute per-prefix level-2 route-map RM_FRR
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
-    assert_refs(
-        &ir.neutral,
-        &[
-            (StructureKind::RoutePolicy, "RM_CONN"),
-            (StructureKind::RoutePolicy, "RM_BGP"),
-            (StructureKind::RoutePolicy, "RM_FRR"),
-        ],
-    );
-    assert!(!has_ref(
-        &ir.neutral,
+    for rm in ["RM_CONN", "RM_BGP", "RM_FRR"] {
+        assert!(
+            crate::common::has_dev_ref(&ir, StructureKind::RoutePolicy, rm),
+            "{rm}"
+        );
+    }
+    assert!(!crate::common::has_dev_ref(
+        &ir,
         StructureKind::RoutePolicy,
         "RM_UNUSED"
     ));
@@ -412,18 +410,8 @@ access-list vpn_in extended permit object ip any4 any4
         &model,
         &builtins.map(|b| (StructureKind::ServiceObjectGroup, b)),
     );
-    let undefined: Vec<&StructureId> = model
-        .structure_references
-        .iter()
-        .flat_map(|v| v.iter())
-        .map(|r| &r.target)
-        .filter(|t| {
-            !model
-                .defined_structures
-                .as_deref()
-                .is_some_and(|s| s.contains(t))
-        })
-        .collect();
+    let graph = hier_config_ir::StructureGraph::from_model(&model);
+    let undefined = graph.undefined_references();
     assert!(
         undefined.is_empty(),
         "undefined built-in refs: {undefined:?}"

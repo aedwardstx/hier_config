@@ -258,7 +258,7 @@ ip route 203.0.113.0/24 Null0 200
     let lowered = assert_lossless_roundtrip(Platform::CiscoNxos, raw);
     let sr = &lowered.neutral.routing.static_routes;
     let svi = &lowered.neutral.interfaces["Vlan100"];
-    let hsrp = svi.fhrp_groups()[0];
+    let hsrp = &svi.fhrp_groups()[0];
     assert!(hsrp.preempt);
     assert_eqs!(
         sr.len() => 2; sr[0].vrf => DEFAULT_VRF; sr[0].tag => Some(100); sr[0].admin_distance => Some(50);
@@ -382,7 +382,7 @@ interface vlan 10
         &m.interfaces["vlan 10"],
     );
     assert_all!(
-        lowered.residual.is_empty(); p1.enabled; !p2.enabled;
+        lowered.residual.is_empty(); p1.is_enabled(); !p2.is_enabled();
         lag1.allowed_vlans().is_some_and(|v| v.contains(&10) && v.contains(&20));
     );
     assert_eqs!(

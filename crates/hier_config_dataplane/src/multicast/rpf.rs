@@ -294,7 +294,7 @@ pub fn converge_mbgp_safi2(
     let mut node_ips: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
     for (dev_name, dev_cfg) in snapshot.devices() {
         for (if_name, iface) in &dev_cfg.neutral.interfaces {
-            if !iface.enabled {
+            if !iface.is_enabled() {
                 continue;
             }
             for ip in iface

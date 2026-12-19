@@ -439,7 +439,7 @@ impl ResiliencyScannerQuestion {
                 .collect();
 
             for iface in dev.neutral.interfaces.values() {
-                if !iface.enabled
+                if !iface.is_enabled()
                     || !matches!(
                         iface.switchport_mode(),
                         Some(SwitchportMode::Access | SwitchportMode::Trunk)
@@ -707,7 +707,7 @@ impl ResiliencyScannerQuestion {
             }
             let mut lag_members: BTreeMap<String, Vec<u64>> = BTreeMap::new();
             for iface in dev.neutral.interfaces.values() {
-                if !iface.enabled {
+                if !iface.is_enabled() {
                     continue;
                 }
                 if let Some(bundle) = iface.bundle_id() {
@@ -1546,9 +1546,9 @@ fn snapshot_with_link_down(
     let mut dev1 = snapshot.device(n1)?.clone();
     let mut dev2 = snapshot.device(n2)?.clone();
     let iface1 = dev1.neutral.interfaces.get_mut(if1)?;
-    iface1.enabled = false;
+    iface1.enabled = Some(false);
     let iface2 = dev2.neutral.interfaces.get_mut(if2)?;
-    iface2.enabled = false;
+    iface2.enabled = Some(false);
     Some(snapshot.clone().with_device(n1, dev1).with_device(n2, dev2))
 }
 
@@ -1581,7 +1581,7 @@ fn discover_default_probes(
                 .neutral
                 .interfaces
                 .values()
-                .filter(|i| i.enabled && !i.ipv4_addresses().is_empty())
+                .filter(|i| i.is_enabled() && !i.ipv4_addresses().is_empty())
                 .min_by_key(|i| (!is_loopback_interface_name(&i.name), i.name.clone()));
             if let Some(iface) = chosen
                 && let Some(p) = iface.ipv4_addresses().first()
@@ -1671,7 +1671,7 @@ fn check_ospf_timers(
     for ospf in &dev.neutral.routing.ospf_processes {
         let adv = ospf.advanced.as_deref();
         for iface in dev.neutral.interfaces.values() {
-            if !iface.enabled
+            if !iface.is_enabled()
                 || iface.bundle_id().is_some()
                 || is_loopback_interface_name(&iface.name)
             {
@@ -1791,7 +1791,7 @@ fn check_isis_timers(
         return;
     }
     for iface in dev.neutral.interfaces.values() {
-        if !iface.enabled || is_loopback_interface_name(&iface.name) {
+        if !iface.is_enabled() || is_loopback_interface_name(&iface.name) {
             continue;
         }
         let Some(isis_cfg) = iface.isis() else {
@@ -1975,7 +1975,7 @@ pub fn effective_interface_bandwidth_bps(iface: &NeutralInterface, model: &Neutr
         .interfaces
         .values()
         .filter(|m| {
-            m.enabled
+            m.is_enabled()
                 && m.bundle_id
                     .as_deref()
                     .is_some_and(|b| b.eq_ignore_ascii_case(&iface.name))
@@ -2033,7 +2033,7 @@ fn build_snapshot_ip_owners(snapshot: &NetworkSnapshot) -> BTreeMap<(String, IpA
     let mut owners = BTreeMap::new();
     for (name, dev) in snapshot.devices() {
         for iface in dev.neutral.interfaces.values() {
-            if !iface.enabled {
+            if !iface.is_enabled() {
                 continue;
             }
             let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
@@ -2082,7 +2082,7 @@ fn check_reciprocal_bgp_auth(
     let local_ips: BTreeSet<IpAddr> = model
         .interfaces
         .values()
-        .filter(|i| i.enabled && i.vrf().unwrap_or(DEFAULT_VRF) == session_vrf)
+        .filter(|i| i.is_enabled() && i.vrf().unwrap_or(DEFAULT_VRF) == session_vrf)
         .flat_map(|i| {
             i.ipv4_addresses()
                 .iter()
@@ -2150,7 +2150,7 @@ fn is_l3_routing_device(model: &NeutralConfig) -> bool {
         || !model.routing.eigrp_processes.is_empty()
         || !model.routing.static_routes.is_empty()
         || model.interfaces.values().any(|i| {
-            i.enabled && (!i.ipv4_addresses().is_empty() || !i.ipv6_addresses().is_empty())
+            i.is_enabled() && (!i.ipv4_addresses().is_empty() || !i.ipv6_addresses().is_empty())
         })
 }
 
@@ -2164,7 +2164,7 @@ fn has_control_plane_policy(model: &NeutralConfig, lineages: &[Vec<String>]) -> 
         return true;
     }
     let loopback_filtered = model.interfaces.values().any(|iface| {
-        iface.enabled
+        iface.is_enabled()
             && is_loopback_interface_name(&iface.name)
             && (iface.ingress_ipv4_acl().is_some() || iface.ingress_ipv6_acl().is_some())
     });
@@ -2267,7 +2267,7 @@ mod tests {
 
         let mut mlag_member = NeutralInterface::new("Ethernet1");
         mlag_member.l2_mut().mode = Some(SwitchportMode::Trunk);
-        mlag_member.bundle_id = Some("Port-Channel10".into());
+        mlag_member.set_bundle_id("Port-Channel10");
         leaf.neutral
             .interfaces
             .insert("Ethernet1".to_string(), mlag_member);
@@ -2321,6 +2321,8 @@ mod tests {
                     virtual_ip: v4_ip("10.10.0.1"),
                     priority: hsrp_prio,
                     preempt: true,
+                    auth: None,
+                    virtual_mac: None,
                 });
             sw
         };
@@ -2374,7 +2376,7 @@ mod tests {
         let mut r1 = dev("r1");
         for i in 1..=2 {
             let mut m = NeutralInterface::new(format!("TenGigabitEthernet0/{i}"));
-            m.bundle_id = Some("Port-Channel1".into());
+            m.set_bundle_id("Port-Channel1");
             m.protocols_mut().eigrp = Some(EigrpInterfaceConfig {
                 bandwidth_kbps: Some(10_000_000),
                 ..EigrpInterfaceConfig::default()

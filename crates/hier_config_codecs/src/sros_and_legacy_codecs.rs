@@ -17,7 +17,7 @@ use hier_config_ir::routing::{
 use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig, NeutralInterface, NeutralVlan,
     NeutralVrf, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement,
-    StaticRoute, StaticRouteNextHop, StructureId, StructureKind, StructureRef,
+    StaticRoute, StaticRouteNextHop, StructureKind,
 };
 
 use crate::frr_cumulus_codecs::tok_after;
@@ -176,17 +176,13 @@ impl SrosParseState {
         self.stack.truncate(saved);
     }
 
+    #[allow(clippy::unused_self)]
     fn record_ref(
-        &mut self,
-        kind: StructureKind,
-        name: impl Into<String>,
-        context: impl Into<String>,
+        &self,
+        _kind: StructureKind,
+        _name: impl Into<String>,
+        _context: impl Into<String>,
     ) {
-        self.neutral.structure_references_mut().push(StructureRef {
-            target: StructureId::new(kind, name),
-            context: context.into(),
-            line_text: None,
-        });
     }
 
     fn bgp_mut(&mut self, idx: usize) -> Option<&mut BgpProcess> {
@@ -198,9 +194,6 @@ impl SrosParseState {
     }
 
     fn ensure_vrf(&mut self, vrf_name: &str) -> &mut NeutralVrf {
-        self.neutral
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::Vrf, vrf_name));
         self.neutral
             .vrfs
             .entry(vrf_name.to_string())
@@ -220,9 +213,6 @@ impl SrosParseState {
             iface.name.clone_from(&new_key);
             self.neutral.interfaces.insert(new_key.clone(), iface);
         }
-        let defs = self.neutral.defined_structures_mut();
-        defs.remove(&StructureId::new(StructureKind::Interface, raw_name));
-        defs.insert(StructureId::new(StructureKind::Interface, &new_key));
         rekey_map(&mut self.pending_ipv4_addr, raw_name, &new_key);
         rekey_map(&mut self.pending_ipv4_plen, raw_name, &new_key);
         for (ifname, _) in &mut self.routed_vpls_bindings {
@@ -273,9 +263,6 @@ impl SrosParseState {
 
     fn ensure_interface(&mut self, name: &str, vrf: Option<&str>) -> &mut NeutralInterface {
         let key = self.resolve_interface_key(name, vrf);
-        self.neutral
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::Interface, &key));
         let iface = self
             .neutral
             .interfaces
@@ -453,13 +440,10 @@ impl SrosParseState {
                     .vlans
                     .entry(vid)
                     .or_insert_with(|| NeutralVlan::new(vid));
-                vlan.active = vpls.enabled;
+                vlan.active = Some(vpls.enabled);
                 if let Some(name) = &vpls.name {
                     vlan.name = Some(name.clone());
                 }
-                self.neutral
-                    .defined_structures_mut()
-                    .insert(StructureId::new(StructureKind::Vlan, vid.to_string()));
             }
             if let Some(name) = &vpls.name {
                 vpls_by_name.insert(name.clone(), vpls.id);
@@ -675,10 +659,12 @@ fn handle_sros_interface_line(state: &mut SrosParseState, ifname: &str, toks: &[
         }
         "admin-state" if toks.len() >= 2 => {
             let enabled = unquote(toks[1]).eq_ignore_ascii_case("enable");
-            state.ensure_interface(ifname, vrf_opt).enabled = enabled;
+            state.ensure_interface(ifname, vrf_opt).enabled = Some(enabled);
         }
-        "shutdown" if line == "shutdown" => state.ensure_interface(ifname, vrf_opt).enabled = false,
-        "no" if line == "no shutdown" => state.ensure_interface(ifname, vrf_opt).enabled = true,
+        "shutdown" if line == "shutdown" => {
+            state.ensure_interface(ifname, vrf_opt).enabled = Some(false);
+        }
+        "no" if line == "no shutdown" => state.ensure_interface(ifname, vrf_opt).enabled = None,
         _ => {}
     }
 }
@@ -2112,9 +2098,9 @@ pub fn parse_fastpath_config(input: &str) -> NeutralConfig {
                     iface.l3_mut().ipv4_addresses.push(pfx);
                 }
             } else if trimmed == "shutdown" {
-                iface.enabled = false;
+                iface.enabled = Some(false);
             } else if trimmed == "no shutdown" {
-                iface.enabled = true;
+                iface.enabled = None;
             }
         }
     }
@@ -2161,9 +2147,6 @@ fn get_policy_stmt_mut<'a>(
 
 fn ensure_sros_prefix_list<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut PrefixList {
     model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::PrefixList, name));
-    model
         .policy_mut()
         .prefix_lists
         .entry(name.to_string())
@@ -2174,9 +2157,6 @@ fn ensure_sros_prefix_list<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a 
 }
 
 fn ensure_sros_route_policy<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut RoutePolicy {
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::RoutePolicy, name));
     model
         .policy_mut()
         .route_policies

@@ -261,7 +261,12 @@ fn append_static_arp_neighbor_peers(
     let Some(rem_dev) = snapshot.device(&nbr.node) else {
         return;
     };
-    for rem_if in rem_dev.neutral.interfaces.values().filter(|i| i.enabled) {
+    for rem_if in rem_dev
+        .neutral
+        .interfaces
+        .values()
+        .filter(|i| i.is_enabled())
+    {
         let same_port = rem_if.name == nbr.interface
             || rem_if
                 .name
@@ -284,7 +289,7 @@ pub(crate) fn resolve_static_arp_target(
 ) -> Option<StaticArpResolution> {
     let device = dataplane.snapshot().device(node)?;
     let iface_cfg = device.neutral.interfaces.get(iface_name)?;
-    if !iface_cfg.enabled {
+    if !iface_cfg.is_enabled() {
         return None;
     }
     let entry = iface_cfg
@@ -303,7 +308,7 @@ pub(crate) fn resolve_static_arp_target(
                 .neutral
                 .interfaces
                 .get(*p)
-                .is_some_and(|i| !i.enabled)
+                .is_some_and(|i| !i.is_enabled())
         })
     {
         return None;
@@ -350,7 +355,7 @@ pub(crate) fn local_proxy_arp_edges<'a>(
                 .neutral
                 .interfaces
                 .get(&edge.node2.interface)?;
-            (peer_if.enabled && peer_if.local_proxy_arp()).then_some((edge, peer_if))
+            (peer_if.is_enabled() && peer_if.local_proxy_arp()).then_some((edge, peer_if))
         })
         .collect()
 }
@@ -788,7 +793,7 @@ impl<'a> TracerouteEngine<'a> {
         };
         let iface_primary_ip = |iface_name: &str| -> Option<IpAddr> {
             let iface = device.neutral.interfaces.get(iface_name)?;
-            iface.enabled.then(|| iface_first_ip(iface)).flatten()
+            iface.is_enabled().then(|| iface_first_ip(iface)).flatten()
         };
 
         // 1. Explicit start interface IP if starting on an interface.
@@ -806,7 +811,7 @@ impl<'a> TracerouteEngine<'a> {
         // 3. Enabled loopback interface IP in the same VRF.
         let mut fallback_ip: Option<IpAddr> = None;
         for iface in device.neutral.interfaces.values() {
-            if !iface.enabled || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
+            if !iface.is_enabled() || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
                 continue;
             }
             let Some(ip) = iface_first_ip(iface) else {
@@ -2782,7 +2787,7 @@ pub(crate) fn find_junos_protect_re_iface<'a>(
             } else {
                 iface.ingress_ipv4_acl().is_some()
             };
-            iface.enabled
+            iface.is_enabled()
                 && is_lo0
                 && ingress_iface != Some(iface.name.as_str())
                 && same_vrf

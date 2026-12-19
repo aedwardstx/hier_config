@@ -125,6 +125,10 @@ impl Ospfv3InterfaceConfig {
 }
 
 /// Activated MP-BGP IPv6 unicast neighbor entry inside [`BgpIpv6UnicastConfig`].
+///
+/// Mirrors the per-AF policy and session attributes of [`crate::BgpNeighbor`] so IPv4 and
+/// IPv6 unicast address families remain symmetric across vendors and dataplane evaluation.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BgpIpv6Neighbor {
     /// Peer IPv6 address (global unicast or `fe80::` link-local).
@@ -135,9 +139,54 @@ pub struct BgpIpv6Neighbor {
     /// Optional outbound route-policy / route-map name for IPv6 unicast.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_policy_out: Option<String>,
+    /// Optional ordered inbound policy chain for IPv6 unicast.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub import_policy_chain: Vec<String>,
+    /// Optional ordered outbound policy chain for IPv6 unicast.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub export_policy_chain: Vec<String>,
+    /// Optional inbound distribute-list ACL/prefix-list filter for IPv6 unicast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribute_list_in: Option<String>,
+    /// Optional outbound distribute-list ACL/prefix-list filter for IPv6 unicast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribute_list_out: Option<String>,
+    /// Optional inbound AS-path filter-list name for IPv6 unicast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_list_in: Option<String>,
+    /// Optional outbound AS-path filter-list name for IPv6 unicast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_list_out: Option<String>,
     /// Whether `next-hop-self` is enabled for IPv6 unicast advertisements to this peer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub next_hop_self: bool,
+    /// Whether this peer is an IPv6 unicast route-reflector client.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub route_reflector_client: bool,
+    /// Whether standard communities are sent for IPv6 unicast.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_community: bool,
+    /// Whether extended communities are sent for IPv6 unicast.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_extended_community: bool,
+    /// Whether inbound `soft-reconfiguration inbound` is enabled for IPv6 unicast.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub soft_reconfiguration_inbound: bool,
+    /// Whether `default-originate` (`::/0`) is enabled for IPv6 unicast.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_originate: bool,
+    /// Optional route-map conditioning IPv6 `default-originate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_originate_route_map: Option<String>,
+    /// Optional `allowas-in <count>` override for IPv6 unicast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowas_in: Option<u8>,
+    /// Optional default BGP weight override for IPv6 unicast routes from this peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u32>,
+    /// Whether `remove-private-as` is enabled for IPv6 unicast.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remove_private_as: bool,
 }
 
 impl BgpIpv6Neighbor {
@@ -148,8 +197,53 @@ impl BgpIpv6Neighbor {
             peer_ip,
             route_policy_in: None,
             route_policy_out: None,
+            import_policy_chain: Vec::new(),
+            export_policy_chain: Vec::new(),
+            distribute_list_in: None,
+            distribute_list_out: None,
+            filter_list_in: None,
+            filter_list_out: None,
             next_hop_self: false,
+            route_reflector_client: false,
+            send_community: false,
+            send_extended_community: false,
+            soft_reconfiguration_inbound: false,
+            default_originate: false,
+            default_originate_route_map: None,
+            allowas_in: None,
+            weight: None,
+            remove_private_as: false,
         }
+    }
+
+    /// Projects shared AF-level attributes from a unified [`crate::BgpNeighbor`] onto this
+    /// IPv6 unicast activation entry when `nbr.peer_ip` is an IPv6 address.
+    #[must_use]
+    pub fn from_bgp_neighbor(nbr: &crate::routing::BgpNeighbor) -> Option<Self> {
+        let std::net::IpAddr::V6(v6) = nbr.peer_ip else {
+            return None;
+        };
+        Some(Self {
+            peer_ip: v6,
+            route_policy_in: nbr.import_policy.clone(),
+            route_policy_out: nbr.export_policy.clone(),
+            import_policy_chain: nbr.import_policy_chain.clone(),
+            export_policy_chain: nbr.export_policy_chain.clone(),
+            distribute_list_in: nbr.distribute_list_in.clone(),
+            distribute_list_out: nbr.distribute_list_out.clone(),
+            filter_list_in: nbr.filter_list_in.clone(),
+            filter_list_out: nbr.filter_list_out.clone(),
+            next_hop_self: nbr.next_hop_self,
+            route_reflector_client: nbr.route_reflector_client,
+            send_community: nbr.send_community,
+            send_extended_community: nbr.send_extended_community,
+            soft_reconfiguration_inbound: nbr.soft_reconfiguration_inbound,
+            default_originate: nbr.default_originate,
+            default_originate_route_map: nbr.default_originate_route_map.clone(),
+            allowas_in: nbr.allowas_in,
+            weight: nbr.weight,
+            remove_private_as: nbr.remove_private_as,
+        })
     }
 }
 

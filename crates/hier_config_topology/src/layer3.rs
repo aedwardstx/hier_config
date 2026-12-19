@@ -83,7 +83,7 @@ impl Layer3Topology {
             d.neutral
                 .interfaces
                 .values()
-                .any(|i| i.enabled && i.tunnel.is_some())
+                .any(|i| i.is_enabled() && i.tunnel.is_some())
         });
         let tunnel_edges = if has_tunnels {
             synthesize_tunnel_edges(snapshot)
@@ -212,7 +212,7 @@ fn collect_subnet_buckets(snapshot: &NetworkSnapshot) -> HashMap<IpPrefix, Vec<L
         let explicit_vlans = snapshot.device_requires_explicit_vlan_definition(device_name, device);
         for iface in device.neutral.interfaces.values() {
             let has_ip = !iface.ipv4_addresses().is_empty() || !iface.ipv6_addresses().is_empty();
-            if !iface.enabled
+            if !iface.is_enabled()
                 || !has_ip
                 || iface.bundle_id.is_some()
                 || iface.tunnel.is_some()
@@ -457,7 +457,12 @@ fn synthesize_peer_interface_l3_edges(
         else {
             continue;
         };
-        for (iface_name, iface_a) in device.neutral.interfaces.iter().filter(|(_, i)| i.enabled) {
+        for (iface_name, iface_a) in device
+            .neutral
+            .interfaces
+            .iter()
+            .filter(|(_, i)| i.is_enabled())
+        {
             let Some(peer_name) = peers.get(iface_name).map(String::as_str) else {
                 continue;
             };
@@ -470,7 +475,7 @@ fn synthesize_peer_interface_l3_edges(
                 .neutral
                 .interfaces
                 .get(peer_name)
-                .filter(|i| i.enabled)
+                .filter(|i| i.is_enabled())
             else {
                 continue;
             };
@@ -569,7 +574,7 @@ fn resolve_routed_unnumbered_iface<'a>(
     ifname: &str,
 ) -> Option<&'a hier_config_ir::NeutralInterface> {
     let mut cur = model.interfaces.get(ifname)?;
-    if !cur.enabled {
+    if !cur.is_enabled() {
         return None;
     }
     for _ in 0..4 {
@@ -577,7 +582,7 @@ fn resolve_routed_unnumbered_iface<'a>(
             break;
         };
         cur = model.interfaces.get(bundle)?;
-        if !cur.enabled {
+        if !cur.is_enabled() {
             return None;
         }
     }
@@ -591,7 +596,7 @@ fn resolve_donor_ipv4(
     model
         .interfaces
         .get(iface.unnumbered_donor()?)
-        .filter(|d| d.enabled)
+        .filter(|d| d.is_enabled())
         .and_then(|d| d.ipv4_addresses().first())
         .map(|p| p.addr())
 }

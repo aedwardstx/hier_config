@@ -303,7 +303,7 @@ fn all_eleven_new_structure_kinds_roundtrip_through_defined_and_unused_questions
     let mut active_model = NeutralConfig::new();
     for (kind, label) in new_kinds {
         let id = StructureId::new(kind, format!("ORPHAN_{label}"));
-        full_model.defined_structures_mut().insert(id.clone());
+        full_model.dormant_structures_mut().insert(id.clone());
         active_model.dormant_structures_mut().insert(id);
     }
 

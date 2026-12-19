@@ -2127,7 +2127,7 @@ fn build_ip_owner_index(snapshot: &NetworkSnapshot) -> IpOwnerIndex {
     let mut index: IpOwnerIndex = FxHashMap::default();
     for (device_name, device) in snapshot.devices() {
         for iface in device.neutral.interfaces.values() {
-            if !iface.enabled
+            if !iface.is_enabled()
                 || iface.bundle_id.is_some()
                 || (iface.ipv4_addresses().is_empty() && iface.ipv6_addresses().is_empty())
             {
@@ -2156,7 +2156,7 @@ fn build_ip_owner_index(snapshot: &NetworkSnapshot) -> IpOwnerIndex {
         for bgp in &device.neutral.routing.bgp_processes {
             for ifname in bgp.interface_neighbors.keys() {
                 if let Some(iface) = device.neutral.interfaces.get(ifname)
-                    && iface.enabled
+                    && iface.is_enabled()
                 {
                     let vrf = iface.vrf().unwrap_or(DEFAULT_VRF).to_string();
                     let ll = IpAddr::V6(hier_config_topology::deterministic_link_local_ipv6(
@@ -3756,7 +3756,7 @@ const fn effective_bgp_med(med: u32, missing_as_worst: bool) -> u32 {
 
 fn is_local_active_interface_ip(config: &NeutralConfig, vrf: &str, ip: IpAddr) -> bool {
     config.interfaces.values().any(|iface| {
-        iface.enabled
+        iface.is_enabled()
             && iface.vrf().unwrap_or(DEFAULT_VRF) == vrf
             && match ip {
                 IpAddr::V4(v4) => iface.ipv4_addresses().iter().any(|p| p.addr() == v4),
@@ -4465,7 +4465,7 @@ fn materialize_bgp_interface_neighbors(
         let Some(local_if) = device_model.interfaces.get(ifname) else {
             continue;
         };
-        if !local_if.enabled {
+        if !local_if.is_enabled() {
             continue;
         }
         let local_ll = IpAddr::V6(hier_config_topology::deterministic_link_local_ipv6(
@@ -4474,7 +4474,7 @@ fn materialize_bgp_interface_neighbors(
         ));
         let mut member_ports: Vec<&str> = vec![ifname.as_str()];
         for cand in device_model.interfaces.values() {
-            if cand.enabled && cand.bundle_id() == Some(ifname.as_str()) {
+            if cand.is_enabled() && cand.bundle_id() == Some(ifname.as_str()) {
                 member_ports.push(cand.name.as_str());
             }
         }
@@ -4530,7 +4530,7 @@ fn materialize_bgp_interface_neighbors(
 
 fn resolve_routed_iface_name<'a>(model: &'a NeutralConfig, ifname: &'a str) -> Option<&'a str> {
     let mut cur = model.interfaces.get(ifname)?;
-    if !cur.enabled {
+    if !cur.is_enabled() {
         return None;
     }
     for _ in 0..4 {
@@ -4538,7 +4538,7 @@ fn resolve_routed_iface_name<'a>(model: &'a NeutralConfig, ifname: &'a str) -> O
             break;
         };
         cur = model.interfaces.get(bundle)?;
-        if !cur.enabled {
+        if !cur.is_enabled() {
             return None;
         }
     }
@@ -4556,7 +4556,7 @@ fn collect_peer_source_ips(
     if let Some(src_iface) = &peer_nbr.update_source {
         let mut ips = BTreeSet::new();
         if let Some(iface) = config.interfaces.get(src_iface)
-            && iface.enabled
+            && iface.is_enabled()
         {
             for p in iface.ipv4_addresses() {
                 ips.insert(IpAddr::V4(p.addr()));
@@ -4574,7 +4574,7 @@ fn collect_peer_source_ips(
 fn collect_device_vrf_ips(config: &NeutralConfig, vrf: &str) -> BTreeSet<IpAddr> {
     let mut ips = BTreeSet::new();
     for iface in config.interfaces.values() {
-        if !iface.enabled || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
+        if !iface.is_enabled() || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
             continue;
         }
         for p in iface.ipv4_addresses() {
@@ -5394,7 +5394,7 @@ impl BgpSessionEval<'_> {
             &self.peer_nbr.export_policy_chain,
         ) {
             for iface in self.peer_model.interfaces.values() {
-                if !iface.enabled || iface.vrf().unwrap_or(DEFAULT_VRF) != self.peer_vrf {
+                if !iface.is_enabled() || iface.vrf().unwrap_or(DEFAULT_VRF) != self.peer_vrf {
                     continue;
                 }
                 for addr in iface.ipv4_addresses() {
@@ -5476,7 +5476,7 @@ impl BgpSessionEval<'_> {
 
 fn ip_in_same_subnet(config: &NeutralConfig, vrf: &str, local_ip: IpAddr, peer_ip: IpAddr) -> bool {
     for iface in config.interfaces.values() {
-        if !iface.enabled || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
+        if !iface.is_enabled() || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
             continue;
         }
         match (local_ip, peer_ip) {
@@ -7466,7 +7466,7 @@ fn resolve_static_local_bgp_ip(
     }
     if let Some(src_iface) = &nbr.update_source
         && let Some(iface) = config.interfaces.get(src_iface)
-        && iface.enabled
+        && iface.is_enabled()
     {
         return match nbr.peer_ip {
             IpAddr::V4(_) => iface.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr())),
@@ -7474,7 +7474,7 @@ fn resolve_static_local_bgp_ip(
         };
     }
     for iface in config.interfaces.values() {
-        if !iface.enabled || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
+        if !iface.is_enabled() || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
             continue;
         }
         match nbr.peer_ip {
@@ -7539,7 +7539,7 @@ pub fn resolve_local_bgp_ip(
     }
     if let Some(src_iface) = &nbr.update_source
         && let Some(iface) = config.interfaces.get(src_iface)
-        && iface.enabled
+        && iface.is_enabled()
     {
         return match nbr.peer_ip {
             IpAddr::V4(_) => iface.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr())),
@@ -7550,7 +7550,7 @@ pub fn resolve_local_bgp_ip(
     // Check for an interface in the same subnet as peer_ip.
     let session_vrf = nbr.session_vrf.as_deref().unwrap_or(vrf);
     for iface in config.interfaces.values() {
-        if !iface.enabled || iface.vrf().unwrap_or(DEFAULT_VRF) != session_vrf {
+        if !iface.is_enabled() || iface.vrf().unwrap_or(DEFAULT_VRF) != session_vrf {
             continue;
         }
         match nbr.peer_ip {
@@ -7605,7 +7605,7 @@ pub fn effective_bgp_router_id(config: &NeutralConfig, bgp: &BgpProcess) -> Ipv4
     config
         .interfaces
         .values()
-        .filter(|i| i.enabled)
+        .filter(|i| i.is_enabled())
         .flat_map(|i| i.ipv4_addresses().iter().map(|p| p.addr()))
         .max()
         .unwrap_or(Ipv4Addr::UNSPECIFIED)
@@ -8379,7 +8379,7 @@ fn collect_device_vrf_names_direct(
 
 fn populate_direct_connected(config: &NeutralConfig, vrfs: &mut BTreeMap<String, DirectVrfRib>) {
     for iface in config.interfaces.values() {
-        if !iface.enabled || iface.bundle_id.is_some() {
+        if !iface.is_enabled() || iface.bundle_id.is_some() {
             continue;
         }
         if matches!(
@@ -8433,7 +8433,11 @@ fn populate_direct_static(config: &NeutralConfig, vrfs: &mut BTreeMap<String, Di
                 });
             }
             StaticRouteNextHop::Interface { interface } => {
-                if config.interfaces.get(interface).is_some_and(|i| i.enabled) {
+                if config
+                    .interfaces
+                    .get(interface)
+                    .is_some_and(hier_config_ir::InterfaceConfig::is_enabled)
+                {
                     let iface_ord = rib.intern_iface(interface);
                     rib.insert_direct(
                         prefix,
@@ -8451,7 +8455,11 @@ fn populate_direct_static(config: &NeutralConfig, vrfs: &mut BTreeMap<String, Di
                 }
             }
             StaticRouteNextHop::InterfaceAndIp { interface, address } => {
-                if config.interfaces.get(interface).is_some_and(|i| i.enabled) {
+                if config
+                    .interfaces
+                    .get(interface)
+                    .is_some_and(hier_config_ir::InterfaceConfig::is_enabled)
+                {
                     let iface_ord = rib.intern_iface(interface);
                     let neighbor = rib.intern_neighbor(*address);
                     rib.insert_direct(
@@ -9912,7 +9920,7 @@ mod direct_rib_parity_tests {
 
     fn make_iface(name: &str, ips: Vec<Ipv4Prefix>) -> NeutralInterface {
         let mut iface = NeutralInterface::new(name);
-        iface.enabled = true;
+        iface.enabled = None;
         iface.l3_mut().ipv4_addresses = ips;
         iface
     }

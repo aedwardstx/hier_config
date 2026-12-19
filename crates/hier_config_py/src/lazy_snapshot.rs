@@ -209,7 +209,7 @@ impl_lazy_snapshot_pymethods! {
             let guard = self.inner.lock().map_err(lock_err)?;
             let mapped = overrides
                 .into_iter()
-                .map(|(name, py_cfg)| (name, (*py_cfg.borrow(py).inner).clone()))
+                .map(|(name, py_cfg)| (name, (*py_cfg.borrow(py).to_device_config()).clone()))
                 .collect();
             Ok(Self { inner: Mutex::new(guard.fork_with_neutral_overrides(mapped)) })
         }

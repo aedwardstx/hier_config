@@ -71,6 +71,7 @@ const fn fhrp_protocol_name(protocol: FhrpProtocol) -> &'static str {
     match protocol {
         FhrpProtocol::Vrrp => "vrrp",
         FhrpProtocol::Hsrp => "hsrp",
+        FhrpProtocol::ActiveGateway => "active_gateway",
     }
 }
 
@@ -1140,6 +1141,8 @@ mod tests {
                     virtual_ip: v4_ip("192.0.2.1"),
                     priority: prio,
                     preempt: true,
+                    auth: None,
+                    virtual_mac: None,
                 });
             add_v4_iface(&mut m, "Loopback0", "198.51.100.1/32");
             NeutralDeviceConfig::from_model(m)

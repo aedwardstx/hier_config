@@ -226,7 +226,9 @@ interface Vlan10
         eth1.storm_control.get("broadcast").map(String::as_str) => Some("10"),
         vlan10.dhcp_helpers.len() => 1,
         vlan10.dhcp_helpers[0].source_interface.as_deref() => Some("Loopback0"),
-        vlan10.pim_local_interface.as_deref() => Some("Loopback0"),
+        m.multicast()
+            .and_then(|mc| mc.interfaces.get("Vlan10"))
+            .and_then(|i| i.pim_local_interface.as_deref()) => Some("Loopback0"),
     );
     assert!(
         m.multicast()
@@ -265,7 +267,12 @@ interface Vlan10
     let vlan = m.interfaces["Vlan10"].services().expect("Vlan10 services");
     assert_eqs!(
         eth.speed.as_deref() => Some("10000"),
-        eth.extra_kv.get("fex associate").map(String::as_str) => Some("101"),
+        lowered
+            .vendor_ext
+            .as_deref()
+            .and_then(|ve| ve.data().interface_extra_kv.get("Ethernet1/1"))
+            .and_then(|kv| kv.get("fex associate"))
+            .map(String::as_str) => Some("101"),
         vlan.dhcp_helpers.len() => 1,
         vlan.ip_redirects => Some(false),
         vlan.ipv6_redirects => Some(false),
@@ -306,16 +313,25 @@ interface lag 10
         .services()
         .expect("vlan 10 services");
     let lag10 = m.interfaces["lag 10"].services().expect("lag 10 services");
+    let vlan10_mc = m
+        .multicast()
+        .and_then(|mc| mc.interfaces.get("vlan 10"))
+        .expect("vlan 10 multicast");
+    let vlan10_ag = m.interfaces["vlan 10"]
+        .fhrp_groups()
+        .iter()
+        .find(|g| g.protocol == hier_config_ir::FhrpProtocol::ActiveGateway)
+        .expect("vlan 10 active-gateway");
     assert_all!(
-        vlan10.pim_sparse_mode,
-        vlan10.igmp_enabled,
+        vlan10_mc.pim_mode == Some(hier_config_ir::PimMode::Sparse),
+        vlan10_mc.igmp_enabled,
         lag10.loop_protect
     );
     assert_eqs!(
         m.stp().and_then(|s| s.vlan_hello_times.get(&10)) => Some(&2),
         vlan10.dhcp_helpers.len() => 1,
-        vlan10.active_gateway_ip => Some("192.0.2.254".parse().expect("v4")),
-        vlan10.active_gateway_mac.as_deref() => Some("00:00:5e:00:53:01"),
+        vlan10_ag.virtual_ip => "192.0.2.254".parse::<std::net::IpAddr>().expect("v4"),
+        vlan10_ag.virtual_mac.as_deref() => Some("00:00:5e:00:53:01"),
         lag10.loop_protect_vlans.as_deref() => Some("10-20"),
         lag10.qos_trust.as_deref() => Some("dscp"),
     );

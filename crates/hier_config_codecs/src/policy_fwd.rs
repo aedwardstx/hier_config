@@ -550,7 +550,7 @@ where
             "interface" => (None, Some(canonicalize_iface(tokens[7]))),
             _ => return false,
         };
-        let (rule_name, ref_kind, match_acl, match_route_map) = if tokens[4] == "list" {
+        let (rule_name, _ref_kind, match_acl, match_route_map) = if tokens[4] == "list" {
             let prefix = if pool_name.is_some() {
                 "nat_inside_pool"
             } else {
@@ -570,11 +570,6 @@ where
                 Some(src_name.to_string()),
             )
         };
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(ref_kind, src_name),
-            context: format!("nat_rule {rule_name}"),
-            line_text: Some(text.to_string()),
-        });
         model.security_mut().nat_rules.push(NatRule {
             name: rule_name,
             direction: NatDirection::Source,

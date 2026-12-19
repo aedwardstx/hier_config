@@ -703,7 +703,7 @@ fn extract_interface_features(model: &NeutralConfig, features: &mut BTreeMap<Str
         inc(features, format!("iface.role:{role}"));
         inc(features, format!("iface.vrf:{vrf}"));
         inc(features, format!("iface.role_vrf:{role}:{vrf}"));
-        inc_if(features, !iface.enabled, "iface.shutdown");
+        inc_if(features, !iface.is_enabled(), "iface.shutdown");
         for (pfx, val) in [
             ("iface.ingress_ipv4_acl", iface.ingress_ipv4_acl()),
             ("iface.egress_ipv4_acl", iface.egress_ipv4_acl()),
@@ -1078,6 +1078,8 @@ mod tests {
                 virtual_ip: IpAddr::V4(Ipv4Addr::new(10, site_idx, 10, 254)),
                 priority: 110,
                 preempt: true,
+                auth: None,
+                virtual_mac: None,
             });
 
         let mut ospf = OspfProcess::new("1");

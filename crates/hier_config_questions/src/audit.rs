@@ -109,7 +109,7 @@ impl EndpointSelector {
             Self::Interface(node, iface) => {
                 if let Some(dev) = snapshot.device(node)
                     && let Some(cfg) = dev.neutral.interfaces.get(iface)
-                    && cfg.enabled
+                    && cfg.is_enabled()
                 {
                     locs.insert(StartLocation::interface(node.clone(), iface.clone()));
                 } else if let Some(host) = snapshot.host(node)
@@ -1818,7 +1818,7 @@ fn collect_network_starts<F>(
 
     for (dev_name, device) in snapshot.devices() {
         for iface in device.neutral.interfaces.values() {
-            if !iface.enabled || iface.bundle_id().is_some() {
+            if !iface.is_enabled() || iface.bundle_id().is_some() {
                 continue;
             }
             if matches!(
@@ -1876,7 +1876,7 @@ fn collect_device_or_host_ips(
 ) {
     if let Some(dev) = snapshot.device(name) {
         for iface in dev.neutral.interfaces.values() {
-            if !iface.enabled || iface.bundle_id().is_some() {
+            if !iface.is_enabled() || iface.bundle_id().is_some() {
                 continue;
             }
             let iface_vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
@@ -1919,7 +1919,7 @@ fn collect_interface_ips(
 ) {
     if let Some(dev) = snapshot.device(node)
         && let Some(iface) = dev.neutral.interfaces.get(iface_name)
-        && iface.enabled
+        && iface.is_enabled()
     {
         push_host_prefixes(iface.ipv4_addresses(), iface.ipv6_addresses(), out);
     }

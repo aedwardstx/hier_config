@@ -255,7 +255,7 @@ fn compute_stp_port_info(
     }
     let iface = snapshot
         .interface(endpoint)
-        .filter(|i| i.enabled && is_switchport_l2(i))?;
+        .filter(|i| i.is_enabled() && is_switchport_l2(i))?;
     Some(iface.stp().map_or(
         (DEFAULT_STP_PORT_COST, DEFAULT_STP_PORT_PRIORITY, false),
         |s| {

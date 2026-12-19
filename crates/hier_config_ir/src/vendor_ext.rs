@@ -10,11 +10,34 @@
 
 use crate::firewall::CbacInspectGroup;
 use crate::linux_tc::{LinuxMangleRule, LinuxPolicyRule, LinuxTrafficControl};
-use crate::schema::{FabricRedundancyMode, VtpMode};
 use crate::vrf_leak::RibGroup;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+
+/// Junos SRX chassis cluster fabric redundancy mode (`set chassis fabric redundancy-mode ...`, #10400).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FabricRedundancyMode {
+    /// Active/backup redundancy mode (`redundant`, Junos SRX default).
+    Redundant,
+    /// Active/active increased-bandwidth fabric mode (`increased-bandwidth`).
+    IncreasedBandwidth,
+}
+
+/// VLAN Trunking Protocol (VTP) operating mode on Cisco/compatible switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VtpMode {
+    /// VTP server mode.
+    Server,
+    /// VTP client mode.
+    Client,
+    /// VTP transparent mode (only locally defined VLANs are forwarded).
+    Transparent,
+    /// VTP disabled/off.
+    Off,
+}
 
 /// Disposition classification when translating a Ring 2 vendor extension to another platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -120,6 +143,14 @@ pub struct PlatformExtensionData {
     /// Arista EOS Virtual ARP (VARP) global virtual-router MAC address (`ip virtual-router mac-address`, #7863).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub varp_virtual_router_mac: Option<String>,
+    /// Ring 2 per-interface vendor-specific non-secret CLI flags keyed by canonical interface name
+    /// (e.g. IOS `"negotiation auto"`, `"nmsp attachment suppress"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub interface_extra_flags: BTreeMap<String, BTreeSet<String>>,
+    /// Ring 2 per-interface vendor-specific non-secret key-value directives keyed by canonical interface name
+    /// (e.g. AOS-CX `"vsx-sync" -> "active-gateways policies"`, NX-OS `"fex associate" -> "101"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub interface_extra_kv: BTreeMap<String, BTreeMap<String, String>>,
     /// Linux policy-based routing rules (`ip rule`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linux_policy_rules: Vec<LinuxPolicyRule>,
@@ -154,6 +185,8 @@ impl PlatformExtensionData {
             && self.interface_filter_groups.is_empty()
             && self.interface_peers.is_empty()
             && self.varp_virtual_router_mac.is_none()
+            && self.interface_extra_flags.is_empty()
+            && self.interface_extra_kv.is_empty()
             && self.linux_policy_rules.is_empty()
             && self.linux_mangle_rules.is_empty()
             && self.linux_tc.is_empty()

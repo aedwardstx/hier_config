@@ -30,8 +30,8 @@ use hier_config_ir::{
     IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6AccessList, Ipv6AclLine, Ipv6Prefix,
     NeutralConfig, NeutralInterface, NeutralVlan, NeutralVrf, OspfArea, OspfProcess, PortRange,
     PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute,
-    StaticRouteNextHop, StructureId, StructureKind, StructureRef, SwitchportMode, TcpFlags,
-    format_ospf_area_dotted, parse_ospf_area,
+    StaticRouteNextHop, StructureKind, SwitchportMode, TcpFlags, format_ospf_area_dotted,
+    parse_ospf_area,
 };
 use serde_json::{Map, Value, json};
 
@@ -302,11 +302,7 @@ fn keyed_obj(key_name: &str, key_val: impl Into<Value>, cfg: Obj) -> Obj {
     obj
 }
 
-fn define_struct(model: &mut NeutralConfig, kind: StructureKind, name: impl Into<String>) {
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(kind, name));
-}
+fn define_struct(_model: &mut NeutralConfig, _kind: StructureKind, _name: impl Into<String>) {}
 
 fn parse_interface_ref(obj: &Obj) -> Option<String> {
     let ir = get_obj(obj, "interface-ref")?;
@@ -334,13 +330,7 @@ fn get_cfg_string_list(parent: &Obj, local_name: &str) -> Vec<String> {
     }
 }
 
-fn record_ref(model: &mut NeutralConfig, kind: StructureKind, name: &str, context: String) {
-    model.structure_references_mut().push(StructureRef {
-        target: StructureId::new(kind, name),
-        context,
-        line_text: None,
-    });
-}
+fn record_ref(_model: &mut NeutralConfig, _kind: StructureKind, _name: &str, _context: String) {}
 
 fn resolve_interface_name(base: &str, subif: Option<u32>) -> String {
     match subif {
@@ -442,7 +432,7 @@ fn parse_vlans(vlans_obj: &Obj, model: &mut NeutralConfig) -> Result<(), OpenCon
             NeutralVlan {
                 id,
                 name: get_cfg_str(obj, "name").map(str::to_string),
-                active,
+                active: Some(active),
                 extensions: None,
             },
         );
@@ -459,7 +449,14 @@ fn emit_vlans(model: &NeutralConfig) -> Option<Value> {
             let mut cfg = Obj::new();
             cfg.set("vlan-id", vlan.id);
             cfg.opt("name", vlan.name.as_deref());
-            cfg.set("status", if vlan.active { "ACTIVE" } else { "SUSPENDED" });
+            cfg.set(
+                "status",
+                if vlan.is_active() {
+                    "ACTIVE"
+                } else {
+                    "SUSPENDED"
+                },
+            );
             Value::Object(keyed_obj("vlan-id", vlan.id, cfg))
         })
         .collect();
@@ -483,7 +480,7 @@ fn parse_single_interface(obj: &Obj, model: &mut NeutralConfig) -> Result<(), Op
         .interfaces
         .remove(&name)
         .unwrap_or_else(|| NeutralInterface::new(name.clone()));
-    iface.enabled = enabled;
+    iface.enabled = Some(enabled);
     if let Some(desc) = get_cfg_str(obj, "description") {
         iface.set_description(desc.to_string());
     }
@@ -519,7 +516,7 @@ fn parse_single_interface(obj: &Obj, model: &mut NeutralConfig) -> Result<(), Op
                 .interfaces
                 .remove(&sub_name)
                 .unwrap_or_else(|| NeutralInterface::new(sub_name));
-            sub_iface.enabled = enabled && parse_interface_enabled(sub_obj);
+            sub_iface.enabled = Some(enabled && parse_interface_enabled(sub_obj));
             parse_subinterface_into(sub_obj, &mut sub_iface)?;
             subifs.push(sub_iface);
         }
@@ -549,7 +546,7 @@ fn parse_subinterface_into(
         iface.set_description(desc.to_string());
     }
     if get_cfg_bool(sub_obj, "enabled") == Some(false) {
-        iface.enabled = false;
+        iface.enabled = Some(false);
     }
     if let Some(vlan_obj) = get_obj(sub_obj, "vlan")
         && let Some(vid) = get_cfg_int::<u16>(vlan_obj, "vlan-id").or_else(|| {
@@ -765,7 +762,7 @@ fn emit_single_interface(iface: &NeutralInterface, children: &[(u32, &NeutralInt
     let mut cfg = Obj::new();
     cfg.set("name", iface.name.as_str());
     cfg.set("type", if_type);
-    cfg.set("enabled", iface.enabled);
+    cfg.set("enabled", iface.is_enabled());
     cfg.opt("description", iface.description.as_deref());
     cfg.opt("mtu", iface.mtu);
 
@@ -815,7 +812,7 @@ fn emit_subinterface(idx: u32, iface: &NeutralInterface, include_meta: bool) -> 
     let mut cfg = Obj::new();
     cfg.set("index", idx);
     if include_meta {
-        cfg.set("enabled", iface.enabled);
+        cfg.set("enabled", iface.is_enabled());
         cfg.opt("description", iface.description.as_deref());
     }
     let mut sub = keyed_obj("index", idx, cfg);

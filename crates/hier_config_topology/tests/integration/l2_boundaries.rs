@@ -412,7 +412,7 @@ fn is_l3_boundary_interface_classifies_all_interface_types() {
     let mut ipv6_only = NeutralInterface::new("Gi0/3");
     ipv6_only.l3_mut().ipv6_addresses.push(v6("2001:db8::1/64"));
     let mut shutdown_routed = routed_iface("Gi0/4", "10.0.0.5/30");
-    shutdown_routed.enabled = false;
+    shutdown_routed.enabled = Some(false);
     let mut lag_member = routed_iface("Gi0/5", "10.0.0.9/30");
     lag_member.set_bundle_id("Port-Channel1".to_string());
     let mut tunnel = NeutralInterface::new("Tunnel0");

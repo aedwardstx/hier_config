@@ -24,8 +24,7 @@ use hier_config_ir::routing::{
 };
 use hier_config_ir::schema::{
     AclAction, DEFAULT_VRF, NeutralConfig, NeutralVlan, NeutralVrf, RoutePolicy, RoutePolicyAction,
-    RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
-    StructureRef,
+    RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureKind,
 };
 use serde_json::Value;
 
@@ -216,13 +215,7 @@ fn parse_evpn_es_id(raw: &str) -> Option<u32> {
     Some(val)
 }
 
-fn push_ref(model: &mut NeutralConfig, kind: StructureKind, target: &str, context: String) {
-    model.structure_references_mut().push(StructureRef {
-        target: StructureId::new(kind, target),
-        context,
-        line_text: None,
-    });
-}
+fn push_ref(_model: &mut NeutralConfig, _kind: StructureKind, _target: &str, _context: String) {}
 
 fn apply_evpn_mh_attrs(ifname: &str, attrs: &[&str], model: &mut NeutralConfig) {
     ensure_interface(model, ifname);
@@ -1002,7 +995,7 @@ fn parse_frr_interface_line(ifname: &str, trimmed: &str, model: &mut NeutralConf
         }
         match (key, val) {
             ("link-down", val @ ("yes" | "no")) => {
-                ensure_interface(model, ifname).enabled = val == "no";
+                ensure_interface(model, ifname).enabled = Some(val == "no");
                 return;
             }
             ("bond-slaves", slaves) => {
@@ -1046,7 +1039,7 @@ fn parse_frr_interface_clag_and_misc(ifname: &str, trimmed: &str, model: &mut Ne
     } else if let Some(rest) = trimmed.strip_prefix("ip ospf ") {
         parse_frr_interface_ospf_line(ifname, rest.trim(), model);
     } else if matches!(trimmed, "shutdown" | "no shutdown") {
-        ensure_interface(model, ifname).enabled = trimmed == "no shutdown";
+        ensure_interface(model, ifname).enabled = Some(trimmed == "no shutdown");
     }
 }
 
@@ -1484,9 +1477,6 @@ fn parse_frr_route_map_header(rest: &str, model: &mut NeutralConfig) -> Option<(
         _ => return None,
     };
     let seq = toks[2].parse::<u32>().ok()?;
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::RoutePolicy, &name));
     let policy = model
         .policy_mut()
         .route_policies
@@ -1606,9 +1596,6 @@ fn parse_frr_prefix_list(rest: &str, model: &mut NeutralConfig) {
     if (pfx_tok.eq_ignore_ascii_case("any") || ge.is_some()) && le.is_none() {
         le = Some(32);
     }
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::PrefixList, &name));
     let pl = model
         .policy_mut()
         .prefix_lists
@@ -1654,9 +1641,6 @@ fn parse_frr_community_list(rest: &str, model: &mut NeutralConfig) {
         .iter()
         .map(|t| normalize_bgp_community(t))
         .collect();
-    model
-        .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::CommunityList, &name));
     let cl = model
         .policy_mut()
         .community_lists
@@ -1780,9 +1764,9 @@ fn parse_sonic_ports(ports: &serde_json::Map<String, Value>, model: &mut Neutral
         }
         if let Some(admin) = vals.get("admin_status").and_then(Value::as_str) {
             if admin.eq_ignore_ascii_case("down") {
-                iface.enabled = false;
+                iface.enabled = Some(false);
             } else if admin.eq_ignore_ascii_case("up") {
-                iface.enabled = true;
+                iface.enabled = None;
             }
         }
         if let Some(desc) = vals

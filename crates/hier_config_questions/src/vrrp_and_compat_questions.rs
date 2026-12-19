@@ -59,7 +59,7 @@ define_table_question! {
         let fhrp_active = &topology.ip_owners.fhrp_active;
         for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for iface in device.neutral.interfaces.values() {
-                if !matches_filter(&self.interfaces, &iface.name) || (self.exclude_shut_interfaces && !iface.enabled) {
+                if !matches_filter(&self.interfaces, &iface.name) || (self.exclude_shut_interfaces && !iface.is_enabled()) {
                     continue;
                 }
                 let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
@@ -69,7 +69,7 @@ define_table_question! {
                     {
                         continue;
                     }
-                    let is_active = iface.enabled && fhrp_active.iter().any(|o| {
+                    let is_active = iface.is_enabled() && fhrp_active.iter().any(|o| {
                         o.vrf == vrf && o.protocol == FhrpProtocol::Vrrp
                             && o.group_id == group.group_id && o.virtual_ip == group.virtual_ip
                             && o.active_node == *node && o.active_interface == iface.name

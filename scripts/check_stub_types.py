@@ -556,7 +556,83 @@ def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
     from hier_config.experimental.neutral import DeviceConfig, NeutralConfig
 
     rich_base = NeutralConfig(
-        hostname="probe-r1",
+        system={
+            "hostname": "probe-r1",
+            "device_role": "router",
+            "ip_forwarding": True,
+        },
+        vrfs={
+            "CORP": {
+                "name": "CORP",
+                "description": "Corp VRF",
+                "route_distinguisher": "65001:10",
+                "import_route_targets": ["65001:10"],
+                "export_route_targets": ["65001:10"],
+                "max_ecmp_paths": 8,
+                "ipv4_routing": True,
+                "ipv6_routing": True,
+            },
+        },
+        interfaces={
+            "Ethernet1": {
+                "name": "Ethernet1",
+                "description": "to-spine-01",
+                "enabled": True,
+                "mtu": 9214,
+                "bandwidth_kbps": 10000000,
+                "bundle_id": "Port-Channel1",
+                "l2": {
+                    "mode": "trunk",
+                    "access_vlan": 10,
+                    "native_vlan": 1,
+                    "allowed_vlans": [10, 20],
+                },
+                "l3": {
+                    "vrf": "CORP",
+                    "ipv4_addresses": ["10.1.0.1/31"],
+                    "ipv6_addresses": ["2001:db8::1/64"],
+                },
+                "security": {
+                    "ingress_ipv4_acl": "IN_V4",
+                    "egress_ipv4_acl": "OUT_V4",
+                    "ingress_ipv6_acl": "IN_V6",
+                    "egress_ipv6_acl": "OUT_V6",
+                    "pbr_policy": "PBR_1",
+                },
+            },
+        },
+        routing={
+            "bgp_processes": [
+                {
+                    "local_as": 65001,
+                    "vrf": "CORP",
+                    "router_id": "10.0.0.1",
+                    "maximum_paths": 4,
+                    "multipath_relax": True,
+                    "networks": ["10.10.0.0/24"],
+                    "neighbors": {
+                        "10.1.0.0": {"peer_ip": "10.1.0.0", "remote_as": 65002},
+                    },
+                },
+            ],
+            "ospf_processes": [
+                {
+                    "process_id": "1",
+                    "vrf": "CORP",
+                    "router_id": "10.0.0.1",
+                    "passive_interface_default": True,
+                    "passive_interfaces": ["Ethernet1"],
+                },
+            ],
+            "static_routes": [
+                {
+                    "vrf": "CORP",
+                    "prefix": "192.0.2.0/24",
+                    "next_hop": {"type": "ip", "address": "10.1.0.0"},
+                },
+            ],
+            "multicast": {"vrfs": {}, "interfaces": {}},
+        },
         policy={
             "prefix_lists": {
                 "PL1": {
@@ -586,6 +662,14 @@ def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
     rich_target = NeutralConfig(hostname="probe-r2")
     sdiff = rich_base.semantic_diff(rich_target)
     probes.setdefault("NeutralConfig", []).append(rich_base)
+    probes.setdefault("SystemView", []).append(rich_base.system)
+    probes.setdefault("VrfsView", []).append(rich_base.vrfs)
+    probes.setdefault("VrfView", []).append(rich_base.vrfs["CORP"])
+    probes.setdefault("InterfacesView", []).append(rich_base.interfaces)
+    probes.setdefault("InterfaceView", []).append(rich_base.interfaces["Ethernet1"])
+    probes.setdefault("RoutingView", []).append(rich_base.routing)
+    probes.setdefault("BgpProcessView", []).extend(rich_base.routing.bgp_processes)
+    probes.setdefault("OspfProcessView", []).extend(rich_base.routing.ospf_processes)
     probes.setdefault("SemanticDiff", []).append(sdiff)
     probes.setdefault("SemanticDiffEntry", []).extend(sdiff.entries)
     probes.setdefault("DeviceConfig", []).append(

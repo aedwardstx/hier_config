@@ -206,7 +206,7 @@ fn assert_eos_mixed_residuals_model(lowered: &NeutralDeviceConfig) {
     }
     let v4 = ipv4_acl(m, "INGRESS_V4");
     let res = lowered.residual.leaf_lineages();
-    assert!(!m.interfaces["Port-Channel1"].enabled);
+    assert!(!m.interfaces["Port-Channel1"].is_enabled());
     assert_eqs!(
         m.system.hostname.as_deref() => Some("eos-edge");
         m.interfaces["Ethernet2"].switchport_mode() => Some(SwitchportMode::Access);
@@ -285,7 +285,7 @@ set system services ssh root-login deny
 fn assert_junos_full_feature_model(lowered: &NeutralDeviceConfig) {
     let m = &lowered.neutral;
     let edge = ipv4_acl(m, "EDGE_IN");
-    assert_all!(m.vrfs.contains_key("CUST"); !m.interfaces["ge-0/0/2"].enabled);
+    assert_all!(m.vrfs.contains_key("CUST"); !m.interfaces["ge-0/0/2"].is_enabled());
     assert_eqs!(
         m.system.hostname.as_deref() => Some("junos-core"); m.vlans().expect("vlans").len() => 2;
         m.interfaces["ge-0/0/1"].bundle_id() => Some("ae0");

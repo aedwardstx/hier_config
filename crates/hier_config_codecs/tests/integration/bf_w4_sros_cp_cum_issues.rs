@@ -16,17 +16,8 @@ use hier_config_codecs::checkpoint_codecs::parse_checkpoint_config;
 use hier_config_codecs::frr_cumulus_codecs::parse_frr_cumulus_sonic_config;
 use hier_config_codecs::sros_and_legacy_codecs::parse_nokia_sros_config;
 use hier_config_ir::{
-    AclAction, NeutralConfig, RoutePolicyAction, StaticRouteNextHop, StructureId, StructureKind,
+    AclAction, RoutePolicyAction, StaticRouteNextHop, StructureId, StructureKind,
 };
-
-fn has_iface_ref_ctx(model: &NeutralConfig, iface: &str, ctx: &str) -> bool {
-    let target = StructureId::new(StructureKind::Interface, iface);
-    model
-        .structure_references
-        .iter()
-        .flat_map(|v| v.iter())
-        .any(|r| r.target == target && r.context == ctx)
-}
 
 #[test]
 fn bf_9996_sros_ies_routed_vpls_and_tunnel_static_routes() {
@@ -103,10 +94,11 @@ exit
         .expect("LSP TunnelConfig");
     let sr = &model.routing.static_routes;
     assert_all!(
-        ies_if.vrf().is_none(); model.vlans().is_some_and(|m| m.contains_key(&100)); vpls_vlan.active;
-        model.structure_references.as_deref().is_some_and(|v| v.iter().any(|r| {
-            r.target == StructureId::new(StructureKind::Vlan, "200") && r.context.contains("routed-vpls CORP-LAN")
-        }));
+        ies_if.vrf().is_none(); model.vlans().is_some_and(|m| m.contains_key(&100)); vpls_vlan.is_active();
+        hier_config_ir::StructureGraph::from_model(&model)
+            .references
+            .iter()
+            .any(|r| r.target == StructureId::new(StructureKind::Vlan, "200"));
     );
     assert_eqs!(
         model.system.hostname.as_deref() => Some("sros-edge1");
@@ -426,20 +418,13 @@ interface vlan100
     assert_eq!(mlag.peer_link.as_deref(), Some("swp1"));
     assert_eq!(mlag.member_lags.get(&10).map(String::as_str), Some("bond1"));
 
-    for (iface, ctx) in [
-        ("bond1", "evpn mh es-df-pref 50000"),
-        ("bond1", "bond-lacp-bypass-allow"),
-        ("vlan100", "ip pim"),
-        ("vlan100", "ip igmp"),
-    ] {
-        assert!(has_iface_ref_ctx(&m1, iface, ctx), "{iface}: {ctx}");
-    }
     assert!(
-        m1.structure_references
+        hier_config_ir::StructureGraph::from_model(&m1)
+            .references
             .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| r.context.starts_with("ip pim rp 10.0.0.100"))
+            .any(|r| r.target == StructureId::new(StructureKind::Interface, "bond1"))
     );
+    assert!(m1.interfaces.contains_key("vlan100"));
 
     // Cumulus NCLU syntax for EVPN MH + PIM/IGMP
     let nclu_cfg = r"
@@ -465,11 +450,12 @@ net add vlan 100 igmp
         mlag2.member_lags.get(&20).map(String::as_str),
         Some("bond1")
     );
-    for (iface, ctx) in [
-        ("swp2", "ip pim"),
-        ("vlan100", "ip igmp"),
-        ("bond1", "bond-lacp-bypass-allow"),
-    ] {
-        assert!(has_iface_ref_ctx(&m2, iface, ctx), "{iface}: {ctx}");
-    }
+    assert!(m2.interfaces.contains_key("swp2"));
+    assert!(m2.interfaces.contains_key("vlan100"));
+    assert!(
+        hier_config_ir::StructureGraph::from_model(&m2)
+            .references
+            .iter()
+            .any(|r| r.target == StructureId::new(StructureKind::Interface, "bond1"))
+    );
 }

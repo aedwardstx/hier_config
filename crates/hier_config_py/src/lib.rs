@@ -32,7 +32,11 @@ use child::PyHConfigChild;
 use children::{PyHConfigChildren, PyHConfigChildrenIter};
 use errors::{DuplicateChildError, HierConfigError, InvalidConfigError, UnmodeledResidualError};
 use lazy_snapshot::PyLazySnapshot;
-use neutral::{PyDeviceConfig, PyNeutralConfig, PySemanticDiff, PySemanticDiffEntry};
+use neutral::{
+    PyBgpProcessView, PyDeviceConfig, PyInterfaceView, PyInterfacesView, PyNeutralConfig,
+    PyOspfProcessView, PyRoutingView, PySemanticDiff, PySemanticDiffEntry, PySystemView, PyVrfView,
+    PyVrfsView,
+};
 use questions::{
     PyAnswerTable, PyAssertionResult, PyAuditFinding, PyAuditReport, PyFlow, PyNetworkAuditSuite,
     PyTrace,
@@ -223,6 +227,14 @@ fn _hier_config_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<comments::PyNodeComments>()?;
     m.add_class::<PyNeutralConfig>()?;
     m.add_class::<PyDeviceConfig>()?;
+    m.add_class::<PySystemView>()?;
+    m.add_class::<PyVrfView>()?;
+    m.add_class::<PyVrfsView>()?;
+    m.add_class::<PyInterfaceView>()?;
+    m.add_class::<PyInterfacesView>()?;
+    m.add_class::<PyBgpProcessView>()?;
+    m.add_class::<PyOspfProcessView>()?;
+    m.add_class::<PyRoutingView>()?;
     m.add_class::<PySemanticDiff>()?;
     m.add_class::<PySemanticDiffEntry>()?;
     m.add_class::<PyLazySnapshot>()?;

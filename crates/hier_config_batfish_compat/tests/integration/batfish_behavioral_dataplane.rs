@@ -1303,7 +1303,7 @@ fn test_17_track_interface_route_reachability_and_sla_override() {
     let mut r1 = dev("r1");
     add_iface(&mut r1, "Ethernet1/2", "10.2.0.1/24");
     add_iface(&mut r1, "Ethernet1/3", "10.3.0.1/24");
-    r1.interfaces.get_mut("Ethernet1/3").expect("e1/3").enabled = false;
+    r1.interfaces.get_mut("Ethernet1/3").expect("e1/3").enabled = Some(false);
 
     for (id, kind) in [
         (
