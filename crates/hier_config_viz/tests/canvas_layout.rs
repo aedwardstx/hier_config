@@ -343,3 +343,138 @@ fn every_node_populates_tier_reason_and_group_by_modes_reorganize_lanes() {
         assert!(g.nodes.iter().all(|n| !n.tier_label.is_empty()));
     }
 }
+
+#[test]
+fn custom_regex_cohort_grouping_merges_campus_without_fragmentation() {
+    use hier_config_viz::{LazyDeviceSummary, NodeKind, build_lazy_overview_graph};
+
+    let summaries = vec![
+        LazyDeviceSummary {
+            id: "ar-core-01".to_string(),
+            platform: Some("CISCO_IOS".to_string()),
+            site: "ar".to_string(),
+            role: "router".to_string(),
+        },
+        LazyDeviceSummary {
+            id: "ar-leaf-02".to_string(),
+            platform: Some("ARISTA_EOS".to_string()),
+            site: "ar".to_string(),
+            role: "switch".to_string(),
+        },
+        LazyDeviceSummary {
+            id: "ar-fw-03".to_string(),
+            platform: Some("FORTINET_FORTIOS".to_string()),
+            site: "ar".to_string(),
+            role: "firewall".to_string(),
+        },
+        LazyDeviceSummary {
+            id: "ny-core-01".to_string(),
+            platform: Some("CISCO_IOS".to_string()),
+            site: "ny".to_string(),
+            role: "router".to_string(),
+        },
+        LazyDeviceSummary {
+            id: "ny-leaf-02".to_string(),
+            platform: Some("ARISTA_EOS".to_string()),
+            site: "ny".to_string(),
+            role: "switch".to_string(),
+        },
+    ];
+
+    let g = build_lazy_overview_graph(
+        &summaries,
+        &GraphOptions {
+            cohort_regex: Some("^([a-z]{2,4})-".to_string()),
+            ..GraphOptions::default()
+        },
+    );
+    assert_eq!(
+        g.nodes.len(),
+        2,
+        "cohort_regex must merge all AR devices into 1 cohort and NY into 1 cohort"
+    );
+    let ar = g
+        .nodes
+        .iter()
+        .find(|n| n.id == "cohort:regex:ar")
+        .expect("ar cohort");
+    assert_eq!(ar.kind, NodeKind::FoldedCohort);
+    assert_eq!(ar.folded_count, 3);
+    let ny = g
+        .nodes
+        .iter()
+        .find(|n| n.id == "cohort:regex:ny")
+        .expect("ny cohort");
+    assert_eq!(ny.folded_count, 2);
+}
+
+#[test]
+fn large_1200_device_node_regex_and_expand_all_fast_layout_under_2s() {
+    use hier_config_ir::{NeutralConfig, NeutralDeviceConfig};
+    use hier_config_topology::NetworkSnapshot;
+    use hier_config_viz::build_visual_graph_from_snapshot;
+
+    let mut snap = NetworkSnapshot::new();
+    for i in 0..1_200_usize {
+        let prefix = match i {
+            0..300 => "ar",
+            300..600 => "ny",
+            600..900 => "sf",
+            _ => "dc",
+        };
+        let name = format!("{prefix}-dev-{i:04}");
+        let mut nc = NeutralConfig::default();
+        nc.system.hostname = Some(name.clone());
+        let dev = NeutralDeviceConfig::from_neutral(nc);
+        snap = snap.with_device(name, dev);
+    }
+
+    // 1. node_regex="^ar-" returns all 300 AR devices with NO 100-device refusal wall
+    let t0 = std::time::Instant::now();
+    let ar_graph = build_visual_graph_from_snapshot(
+        &snap,
+        &GraphOptions {
+            node_regex: Some("^ar-".to_string()),
+            ..GraphOptions::default()
+        },
+    );
+    let ar_elapsed = t0.elapsed();
+    assert_eq!(ar_graph.nodes.len(), 300);
+    assert!(!ar_graph.auto_folded);
+    assert!(!ar_graph.stats.truncated);
+    assert!(ar_graph.nodes.iter().all(|n| n.id.starts_with("ar-")));
+    assert!(
+        ar_graph
+            .nodes
+            .iter()
+            .all(|n| n.x.is_finite() && n.y.is_finite())
+    );
+    assert!(
+        ar_elapsed < std::time::Duration::from_secs(2),
+        "300-device regex graph took too long: {ar_elapsed:?}"
+    );
+
+    // 2. expand_all=true returns all 1,200 devices using the O(V+E) fast layout path in < 2s
+    let t1 = std::time::Instant::now();
+    let full_graph = build_visual_graph_from_snapshot(
+        &snap,
+        &GraphOptions {
+            expand_all: true,
+            ..GraphOptions::default()
+        },
+    );
+    let full_elapsed = t1.elapsed();
+    assert_eq!(full_graph.nodes.len(), 1_200);
+    assert!(!full_graph.auto_folded);
+    assert!(!full_graph.stats.truncated);
+    assert!(
+        full_graph
+            .nodes
+            .iter()
+            .all(|n| n.x.is_finite() && n.y.is_finite())
+    );
+    assert!(
+        full_elapsed < std::time::Duration::from_secs(2),
+        "1,200-device expand_all graph took too long: {full_elapsed:?}"
+    );
+}

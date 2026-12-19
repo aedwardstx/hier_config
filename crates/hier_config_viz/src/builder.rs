@@ -14,8 +14,9 @@ use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 
 use crate::model::{
     BundledLinkSummary, EdgeStatus, GraphOptions, GroupBy, LARGE_FLEET_FOLD_THRESHOLD,
-    LazyDeviceSummary, Lens, MAX_AUTO_FOLD_EDGES, MAX_AUTO_FOLD_NODES, NodeKind, VisualEdge,
-    VisualGraph, VisualGraphStats, VisualGroup, VisualNode, VizError,
+    LARGE_GRAPH_FAST_LAYOUT_THRESHOLD, LazyDeviceSummary, Lens, MAX_AUTO_FOLD_EDGES,
+    MAX_AUTO_FOLD_NODES, NodeKind, VisualEdge, VisualGraph, VisualGraphStats, VisualGroup,
+    VisualNode, VizError,
 };
 
 const BARYCENTER_TIER_LIMIT: usize = 60;
@@ -249,6 +250,51 @@ fn finalize_visual_graph(
     }
 }
 
+fn normalize_user_regex(pattern: &str) -> Option<String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("(?") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("(?i){trimmed}"))
+    }
+}
+
+/// Returns `true` when `device_id` matches the user-supplied `pattern` regex
+/// (case-insensitive unless explicit `(?...)` flags are provided).
+///
+/// Falls back to case-insensitive substring matching if `pattern` is incomplete/invalid
+/// regex syntax, and returns `true` for empty patterns.
+#[must_use]
+pub fn regex_matches_device(pattern: &str, device_id: &str) -> bool {
+    let Some(norm) = normalize_user_regex(pattern) else {
+        return true;
+    };
+    if let Some(re) = hier_config_core::regex_cache::regex(&norm) {
+        return re.is_match(device_id);
+    }
+    device_id
+        .to_ascii_lowercase()
+        .contains(&pattern.trim().to_ascii_lowercase())
+}
+
+/// Extracts a normalized custom cohort key from `device_id` using `cohort_regex`.
+///
+/// Uses capture group 1 when present (e.g. `^([a-z]{2,4})-` -> `"ar"`), falling back
+/// to the full match (group 0). Returns `None` if `cohort_regex` is empty, invalid,
+/// or does not match `device_id`.
+#[must_use]
+pub fn extract_cohort_key(cohort_regex: &str, device_id: &str) -> Option<String> {
+    let norm = normalize_user_regex(cohort_regex)?;
+    let re = hier_config_core::regex_cache::regex(&norm)?;
+    let caps = re.captures(device_id)?;
+    let m = caps.get(1).or_else(|| caps.get(0))?;
+    let key = m.as_str().trim().to_ascii_lowercase();
+    (!key.is_empty()).then_some(key)
+}
+
 /// Projects a [`Network`] into a deterministic [`VisualGraph`].
 ///
 /// # Errors
@@ -262,17 +308,31 @@ pub fn build_visual_graph(network: &Network, opts: &GraphOptions) -> Result<Visu
 }
 
 /// Projects an already-hydrated [`NetworkSnapshot`] into a deterministic [`VisualGraph`].
+#[allow(clippy::too_many_lines)]
 pub fn build_visual_graph_from_snapshot(
     snapshot: &NetworkSnapshot,
     opts: &GraphOptions,
 ) -> VisualGraph {
     let topology = snapshot.synthesize();
     let total_devices = snapshot.devices().len();
-    let auto_folded = total_devices > LARGE_FLEET_FOLD_THRESHOLD
-        && opts.coi_nodes.is_empty()
-        && opts.expand_cohort.is_none();
+    let node_regex = opts
+        .node_regex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cohort_regex = opts
+        .cohort_regex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_unfolded = opts.expand_all
+        || node_regex.is_some()
+        || !opts.coi_nodes.is_empty()
+        || opts.expand_cohort.is_some();
+    let auto_folded = !explicit_unfolded
+        && (total_devices > LARGE_FLEET_FOLD_THRESHOLD || cohort_regex.is_some());
 
-    let symmetry = if auto_folded {
+    let symmetry = if auto_folded || total_devices > LARGE_FLEET_FOLD_THRESHOLD {
         None
     } else {
         Some(SiteSymmetryQuestion::new().execute(snapshot))
@@ -289,9 +349,24 @@ pub fn build_visual_graph_from_snapshot(
     // Phase 2.2: Bundle parallel multi-edges sharing (canonical_pair, protocol) into ×N super-edges.
     bundle_parallel_edges(&mut edges);
 
+    // Optional custom regex device filter (e.g. `^ar-` to view all Arsenal campus devices together).
+    if let Some(pattern) = node_regex {
+        nodes.retain(|n| regex_matches_device(pattern, &n.id));
+        let kept: BTreeSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        edges.retain(|e| kept.contains(&e.source) && kept.contains(&e.target));
+        for group in &mut groups {
+            group.member_ids.retain(|m| kept.contains(m));
+        }
+        groups.retain(|g| !g.member_ids.is_empty());
+    }
+
     let mut folded_cohorts = 0_usize;
     if auto_folded {
-        folded_cohorts = apply_large_fleet_auto_folding(&mut nodes, &mut edges, &mut groups);
+        folded_cohorts = if let Some(cregex) = cohort_regex {
+            apply_custom_regex_cohort_folding(cregex, &mut nodes, &mut edges, &mut groups)
+        } else {
+            apply_large_fleet_auto_folding(&mut nodes, &mut edges, &mut groups)
+        };
     } else if opts.fold_symmetry
         && let Some(sym) = symmetry.as_ref()
     {
@@ -326,15 +401,13 @@ pub fn build_visual_graph_from_snapshot(
     });
     groups.sort_by(|a, b| a.id.cmp(&b.id));
 
-    let effective_max = if auto_folded {
-        MAX_AUTO_FOLD_NODES + MAX_AUTO_FOLD_EDGES
-    } else {
-        opts.max_elements
-    };
     let truncated = if auto_folded {
         apply_auto_fold_caps(&mut nodes, &mut edges)
+    } else if explicit_unfolded {
+        // Explicit regex filter, cohort expansion, CoI, or Show All Devices: never hit a 100-device wall!
+        false
     } else {
-        apply_element_cap(effective_max, &mut nodes, &mut edges)
+        apply_element_cap(opts.max_elements, &mut nodes, &mut edges)
     };
     let mlag_twins: Vec<(&str, &str)> = topology
         .mlag_pairs
@@ -371,17 +444,41 @@ pub fn build_lazy_overview_graph(
     opts: &GraphOptions,
 ) -> VisualGraph {
     let total_devices = devices.len();
+    let node_regex = opts
+        .node_regex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cohort_regex = opts
+        .cohort_regex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let mut cohorts: BTreeMap<CohortKey, Vec<&LazyDeviceSummary>> = BTreeMap::new();
     for dev in devices {
-        let plat_key = dev
-            .platform
-            .as_deref()
-            .unwrap_or("generic")
-            .to_ascii_lowercase();
-        cohorts
-            .entry((dev.site.clone(), dev.role.clone(), plat_key))
-            .or_default()
-            .push(dev);
+        if let Some(pat) = node_regex
+            && !regex_matches_device(pat, &dev.id)
+        {
+            continue;
+        }
+        if let Some(cregex) = cohort_regex {
+            let key = extract_cohort_key(cregex, &dev.id).unwrap_or_else(|| "other".to_string());
+            cohorts
+                .entry((key, "cohort".to_string(), "regex".to_string()))
+                .or_default()
+                .push(dev);
+        } else {
+            let plat_key = dev
+                .platform
+                .as_deref()
+                .unwrap_or("generic")
+                .to_ascii_lowercase();
+            cohorts
+                .entry((dev.site.clone(), dev.role.clone(), plat_key))
+                .or_default()
+                .push(dev);
+        }
     }
 
     let ranked = rank_cohorts(cohorts);
@@ -397,14 +494,23 @@ pub fn build_lazy_overview_graph(
 
     for ((site, role, plat_key), members) in ranked.iter().take(limit) {
         let count = members.len();
-        let cohort_id = format!("{site}:{role}:{plat_key}");
-        let (tier, tier_reason) = infer_lazy_device_tier(site, role);
+        let is_regex_cohort = cohort_regex.is_some();
+        let cohort_id = if is_regex_cohort {
+            format!("regex:{site}")
+        } else {
+            format!("{site}:{role}:{plat_key}")
+        };
+        let (tier, tier_reason) = if is_regex_cohort {
+            (3_u8, "Custom regex cohort group".to_string())
+        } else {
+            infer_lazy_device_tier(site, role)
+        };
         let sample_members: Vec<String> = members
             .iter()
             .take(MAX_COHORT_SAMPLE_MEMBERS)
             .map(|m| m.id.clone())
             .collect();
-        let metadata = kv_map([
+        let mut metadata = kv_map([
             ("cohort_id", cohort_id.clone()),
             ("site", site.clone()),
             ("role", role.clone()),
@@ -412,9 +518,17 @@ pub fn build_lazy_overview_graph(
             ("member_count", count.to_string()),
             ("hydration", "lazy".to_string()),
         ]);
+        if let Some(cregex) = cohort_regex {
+            metadata.insert("cohort_regex".to_string(), cregex.to_string());
+        }
+        let label = if is_regex_cohort {
+            format!("{site} (×{count})")
+        } else {
+            format!("{site} {role} (×{count})")
+        };
         nodes.push(make_cohort_node(
             format!("cohort:{cohort_id}"),
-            format!("{site} {role} (×{count})"),
+            label,
             members.first().and_then(|m| m.platform.clone()),
             role.clone(),
             tier,
@@ -1926,6 +2040,113 @@ fn infer_site_prefix(id: &str) -> String {
     "fleet".to_string()
 }
 
+fn apply_custom_regex_cohort_folding(
+    cohort_regex: &str,
+    nodes: &mut Vec<VisualNode>,
+    edges: &mut Vec<VisualEdge>,
+    groups: &mut [VisualGroup],
+) -> usize {
+    let mut buckets: BTreeMap<CohortKey, Vec<usize>> = BTreeMap::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.kind != NodeKind::Device {
+            continue;
+        }
+        let key = extract_cohort_key(cohort_regex, &node.id).unwrap_or_else(|| "other".to_string());
+        buckets
+            .entry((key, "cohort".to_string(), "regex".to_string()))
+            .or_default()
+            .push(idx);
+    }
+
+    let ranked = rank_cohorts(buckets);
+    let max_cohorts = MAX_AUTO_FOLD_NODES.saturating_sub(1);
+    let mut remap: BTreeMap<String, String> = BTreeMap::new();
+    let mut folded_nodes: Vec<VisualNode> = Vec::new();
+    let mut folded_count = 0_usize;
+
+    for ((site, _role, _plat), member_indices) in ranked.iter().take(max_cohorts) {
+        let count = member_indices.len();
+        let cohort_id = format!("regex:{site}");
+        let cohort_node_id = format!("cohort:{cohort_id}");
+        let mut total_unknowns = 0_usize;
+        let mut sample_members = Vec::with_capacity(count.min(MAX_COHORT_SAMPLE_MEMBERS));
+        let mut min_tier = 6_u8;
+        let mut platform = None;
+
+        for (i, &idx) in member_indices.iter().enumerate() {
+            let n = &nodes[idx];
+            if i == 0 {
+                platform.clone_from(&n.platform);
+            }
+            min_tier = min_tier.min(n.tier);
+            total_unknowns += n.unknown_count;
+            if sample_members.len() < MAX_COHORT_SAMPLE_MEMBERS {
+                sample_members.push(n.id.clone());
+            }
+            remap.insert(n.id.clone(), cohort_node_id.clone());
+        }
+
+        let metadata = kv_map([
+            ("cohort_id", cohort_id),
+            ("site", site.clone()),
+            ("cohort_regex", cohort_regex.to_string()),
+            ("member_count", count.to_string()),
+        ]);
+        folded_nodes.push(make_cohort_node(
+            cohort_node_id,
+            format!("{site} (×{count})"),
+            platform,
+            "cohort",
+            min_tier.min(4),
+            format!("Custom regex cohort ({cohort_regex} → {site})"),
+            Some(site.clone()),
+            total_unknowns,
+            None,
+            count,
+            sample_members,
+            metadata,
+        ));
+        folded_count += 1;
+    }
+
+    if ranked.len() > max_cohorts {
+        let mut tail_count = 0_usize;
+        let mut tail_unknowns = 0_usize;
+        let mut tail_samples = Vec::new();
+        for (_, member_indices) in ranked.iter().skip(max_cohorts) {
+            for &idx in member_indices {
+                let n = &nodes[idx];
+                tail_count += 1;
+                tail_unknowns += n.unknown_count;
+                if tail_samples.len() < MAX_COHORT_SAMPLE_MEMBERS {
+                    tail_samples.push(n.id.clone());
+                }
+                remap.insert(n.id.clone(), "cohort:other_fleet".to_string());
+            }
+        }
+        if tail_count > 0 {
+            folded_nodes.push(make_tail_cohort_node(
+                "Custom regex cohort tail",
+                tail_unknowns,
+                None,
+                tail_count,
+                tail_samples,
+                false,
+            ));
+            folded_count += 1;
+        }
+    }
+
+    if folded_count == 0 {
+        return 0;
+    }
+
+    nodes.retain(|n| !remap.contains_key(&n.id));
+    nodes.extend(folded_nodes);
+    remap_folded_edges_and_groups(&remap, edges, groups);
+    folded_count
+}
+
 #[allow(clippy::too_many_lines)]
 fn apply_large_fleet_auto_folding(
     nodes: &mut Vec<VisualNode>,
@@ -2694,6 +2915,89 @@ fn run_sugiyama_sweeps(
     }
 }
 
+/// Fast `O(V log V)` layered grid + pod-clustered layout for very large topologies
+/// (`nodes.len() > LARGE_GRAPH_FAST_LAYOUT_THRESHOLD`), skipping `O(V^2)` Sugiyama sweeps
+/// and dummy-vertex insertion so 1,000–4,600+ device topologies lay out in `< 10 ms`.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn assign_fast_large_graph_layout(nodes: &mut [VisualNode], groups: &mut Vec<VisualGroup>) {
+    let mut by_tier: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        by_tier.entry(node.tier).or_default().push(idx);
+    }
+
+    let col_spacing = 248.0_f64;
+    let subrow_spacing = 152.0_f64;
+    let row_spacing = 224.0_f64;
+    let left_margin = 160.0_f64;
+    let top_margin = 104.0_f64;
+
+    // Emit bounded pod group frames when multiple nodes in a tier share a site_pod.
+    let existing_group_ids: BTreeSet<String> = groups.iter().map(|g| g.id.clone()).collect();
+    let mut emitted_pods = 0_usize;
+    for (&tier, members) in &by_tier {
+        let mut by_pod: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for &idx in members {
+            if let Some(pod) = nodes[idx].site_pod.as_deref() {
+                by_pod.entry(pod).or_default().push(nodes[idx].id.clone());
+            }
+        }
+        for (pod, mut pod_members) in by_pod {
+            if pod_members.len() >= 2 && emitted_pods < 120 {
+                pod_members.sort();
+                let gid = format!("pod:{tier}:{pod}");
+                if !existing_group_ids.contains(&gid) {
+                    groups.push(VisualGroup {
+                        id: gid,
+                        label: format!("Pod: {pod}"),
+                        kind: "pod".to_string(),
+                        member_ids: pod_members,
+                    });
+                    emitted_pods += 1;
+                }
+            }
+        }
+    }
+
+    // Sort each tier deterministically by (site_pod, id) and arrange in an adaptive grid.
+    let mut rows: Vec<(u8, Vec<usize>)> = Vec::new();
+    for (tier, mut members) in by_tier {
+        members.sort_by(|&a, &b| {
+            nodes[a]
+                .site_pod
+                .cmp(&nodes[b].site_pod)
+                .then_with(|| nodes[a].id.cmp(&nodes[b].id))
+        });
+        let cols = ((members.len() as f64).sqrt().ceil() as usize).clamp(8, 32);
+        for chunk in members.chunks(cols) {
+            rows.push((tier, chunk.to_vec()));
+        }
+    }
+
+    let widest_row = rows.iter().map(|(_, r)| r.len()).max().unwrap_or(1);
+    let canvas_center_x = left_margin + ((widest_row.saturating_sub(1) as f64) * col_spacing) / 2.0;
+
+    let mut cur_y = top_margin;
+    for (r_idx, (tier, row)) in rows.iter().enumerate() {
+        if r_idx > 0 {
+            if *tier == rows[r_idx - 1].0 {
+                cur_y += subrow_spacing;
+            } else {
+                cur_y += row_spacing;
+            }
+        }
+        let row_width = (row.len().saturating_sub(1) as f64) * col_spacing;
+        let start_x = (canvas_center_x - row_width / 2.0).max(left_margin);
+        for (pos, &idx) in row.iter().enumerate() {
+            nodes[idx].x = start_x + (pos as f64) * col_spacing;
+            nodes[idx].y = cur_y;
+        }
+    }
+}
+
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn assign_deterministic_layout(
     nodes: &mut [VisualNode],
@@ -2702,6 +3006,11 @@ fn assign_deterministic_layout(
     mlag_pairs: &[(&str, &str)],
 ) {
     if nodes.is_empty() {
+        return;
+    }
+
+    if nodes.len() > LARGE_GRAPH_FAST_LAYOUT_THRESHOLD {
+        assign_fast_large_graph_layout(nodes, groups);
         return;
     }
 

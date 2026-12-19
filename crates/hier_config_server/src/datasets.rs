@@ -31,7 +31,9 @@ use hier_config_questions::{LazySnapshotStats, Network, StagedNetwork, detect_pl
 use hier_config_topology::{
     HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface, OperationalFactBundle,
 };
-use hier_config_viz::{LARGE_FLEET_FOLD_THRESHOLD, LazyDeviceSummary};
+use hier_config_viz::{
+    LARGE_FLEET_FOLD_THRESHOLD, LazyDeviceSummary, extract_cohort_key, regex_matches_device,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -441,21 +443,56 @@ impl LoadedDataset {
         selected.into_iter().collect()
     }
 
-    /// Returns up to `max_devices` member device names matching a folded `cohort_id`
-    /// (`"<site>:<role>:<platform>"` or `"other_fleet"`).
+    /// Returns all device names matching `pattern` regex (case-insensitive unless explicit
+    /// `(?...)` flags are provided) without hydrating any configs.
     #[must_use]
-    pub fn cohort_members(&self, cohort_id: &str, max_devices: usize) -> Vec<String> {
+    pub fn match_devices_regex(&self, pattern: &str) -> Vec<String> {
+        let trimmed = pattern.trim();
+        if trimmed.is_empty() {
+            return self.device_names();
+        }
+        self.device_names()
+            .into_iter()
+            .filter(|name| regex_matches_device(trimmed, name))
+            .collect()
+    }
+
+    /// Returns member device names matching a folded `cohort_id`
+    /// (`"<site>:<role>:<platform>"`, `"regex:<key>"`, or `"other_fleet"`).
+    ///
+    /// Pass `max_devices = None` to return all members without artificial caps.
+    #[must_use]
+    pub fn cohort_members(
+        &self,
+        cohort_id: &str,
+        cohort_regex: Option<&str>,
+        max_devices: Option<usize>,
+    ) -> Vec<String> {
         let mut out = Vec::new();
+        let regex_key = cohort_id.strip_prefix("regex:");
+        let cregex = cohort_regex.map(str::trim).filter(|s| !s.is_empty());
         for summary in self.lazy_device_summaries() {
-            let plat = summary
-                .platform
-                .as_deref()
-                .unwrap_or("generic")
-                .to_ascii_lowercase();
-            let cid = format!("{}:{}:{}", summary.site, summary.role, plat);
-            if cid == cohort_id || cohort_id == "other_fleet" {
+            let matched = if let Some(target_key) = regex_key {
+                if let Some(pat) = cregex {
+                    extract_cohort_key(pat, &summary.id).unwrap_or_else(|| "other".to_string())
+                        == target_key
+                } else {
+                    summary.site.eq_ignore_ascii_case(target_key)
+                }
+            } else {
+                let plat = summary
+                    .platform
+                    .as_deref()
+                    .unwrap_or("generic")
+                    .to_ascii_lowercase();
+                let cid = format!("{}:{}:{}", summary.site, summary.role, plat);
+                cid == cohort_id || cohort_id == "other_fleet"
+            };
+            if matched {
                 out.push(summary.id);
-                if out.len() >= max_devices {
+                if let Some(limit) = max_devices
+                    && out.len() >= limit
+                {
                     break;
                 }
             }

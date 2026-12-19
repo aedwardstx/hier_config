@@ -391,6 +391,14 @@ pub struct VisualGraphStats {
 /// automatically engages cohort folding to keep initial SVG & layout rendering sub-100ms.
 pub const LARGE_FLEET_FOLD_THRESHOLD: usize = 120;
 
+/// Node-count threshold above which the Studio UI switches from inline SSR SVG
+/// to the hardware-accelerated HTML5 `<canvas>` 2D renderer with compact JSON payloads.
+pub const CANVAS_RENDER_NODE_THRESHOLD: usize = 120;
+
+/// Node-count threshold above which [`crate::build_visual_graph_from_snapshot`]
+/// uses the fast `O(V + E)` layered grid/pod-clustered layout instead of Sugiyama sweeps.
+pub const LARGE_GRAPH_FAST_LAYOUT_THRESHOLD: usize = 200;
+
 /// Maximum visible cohort/device nodes emitted when large-fleet auto-folding is active.
 pub const MAX_AUTO_FOLD_NODES: usize = 100;
 
@@ -459,6 +467,17 @@ pub struct GraphOptions {
     pub fold_symmetry: bool,
     /// Optional cohort ID to pop open (unfold) when `fold_symmetry` is `true`.
     pub expand_cohort: Option<String>,
+    /// Optional regex filtering which devices appear on the topology canvas (e.g. `^ar-`).
+    /// When set, matching devices render together without forced large-fleet auto-folding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_regex: Option<String>,
+    /// Optional regex with capture group 1 (or full match fallback) grouping devices into
+    /// custom location/campus cohorts (e.g. `^([a-z]{2,4})-`) without role/platform fragmentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cohort_regex: Option<String>,
+    /// When `true`, bypasses large-fleet auto-folding and element caps to show all devices.
+    #[serde(default)]
+    pub expand_all: bool,
     /// Optional Cone-of-Influence seed node IDs; empty disables `CoI` pruning.
     pub coi_nodes: Vec<String>,
     /// Maximum hop radius around `coi_nodes` (default `2`).
@@ -475,6 +494,9 @@ impl Default for GraphOptions {
             include_mgmt: false,
             fold_symmetry: false,
             expand_cohort: None,
+            node_regex: None,
+            cohort_regex: None,
+            expand_all: false,
             coi_nodes: Vec::new(),
             coi_hops: 2,
             max_elements: 300,

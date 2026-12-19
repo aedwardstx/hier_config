@@ -45,6 +45,12 @@ pub struct GraphCacheKey {
     pub fold: bool,
     /// Optional expanded cohort identifier.
     pub expand_cohort: Option<String>,
+    /// Optional device regex filter (e.g. `^ar-`).
+    pub node_regex: Option<String>,
+    /// Optional custom cohort grouping regex (e.g. `^([a-z]{2,4})-`).
+    pub cohort_regex: Option<String>,
+    /// Whether large-fleet auto-folding is bypassed to show all devices.
+    pub expand_all: bool,
     /// Cone-of-Influence root device names.
     pub coi_nodes: Vec<String>,
     /// Cone-of-Influence hop radius.

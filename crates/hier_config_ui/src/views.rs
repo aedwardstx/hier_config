@@ -7,7 +7,7 @@ use hier_config_server::{
     Principal, QuestionResponse, SUPPORTED_QUESTIONS, SnapshotSummary, StageDiffResponse,
     StageRemediationResponse, TranslateDeviceResponse,
 };
-use hier_config_viz::{GroupBy, Lens, VisualGraph};
+use hier_config_viz::{CANVAS_RENDER_NODE_THRESHOLD, GroupBy, Lens, VisualGraph};
 use leptos::prelude::*;
 
 use crate::assets::{STUDIO_CSS, STUDIO_JS};
@@ -632,6 +632,11 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
                 "snapshot": active_id,
                 "tab": active_tab,
                 "lens": data.query.active_lens(),
+                "groupBy": data.query.active_group_by(),
+                "includeMgmt": data.query.include_mgmt.unwrap_or(false),
+                "nodeRegex": data.query.node_regex.as_deref().unwrap_or(""),
+                "cohortRegex": data.query.cohort_regex.as_deref().unwrap_or(""),
+                "expandAll": data.query.expand_all.unwrap_or(false),
                 "domain": data.query.active_domain(),
                 "readOnly": data.read_only,
                 "totalDevices": total_devices,
@@ -755,6 +760,7 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
 
             // Slide-over Device & Relationship Inspector Drawer
             <aside class="inspector-drawer" id="studio-inspector" data-testid="inspector-drawer" aria-label="Inspector Drawer">
+                <div class="panel-resize-handle panel-resize-x" data-testid="inspector-resize-handle" data-resize-key="inspector_w" data-resize-target="studio-inspector" data-resize-axis="x-left" data-resize-min="320" data-resize-max="920" data-resize-default="420" title="Drag to resize · Double-click to reset"></div>
                 <div class="drawer-header">
                     <div>
                         <h3 id="inspector-title" style="margin:0 0 6px 0;font-size:15px;">"Inspector"</h3>
@@ -771,6 +777,7 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
                 let path_display = diag_log_path.unwrap_or_else(|| "in-memory ring buffer".to_string());
                 Some(view! {
                     <aside class="inspector-drawer" id="studio-diag-drawer" data-testid="diag-drawer" aria-label="Diagnostics Drawer">
+                        <div class="panel-resize-handle panel-resize-x" data-testid="diag-resize-handle" data-resize-key="diag_w" data-resize-target="studio-diag-drawer" data-resize-axis="x-left" data-resize-min="320" data-resize-max="920" data-resize-default="420" title="Drag to resize · Double-click to reset"></div>
                         <div class="drawer-header">
                             <div>
                                 <h3 style="margin:0 0 6px 0;font-size:15px;">"Diagnostics Capture"</h3>
@@ -958,8 +965,17 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
     let include_mgmt = data.query.include_mgmt.unwrap_or(false);
     let coi = data.query.coi.clone().unwrap_or_default();
     let coi_hops = data.query.coi_hops.unwrap_or(2);
+    let node_regex = data.query.node_regex.clone().unwrap_or_default();
+    let cohort_regex = data.query.cohort_regex.clone().unwrap_or_default();
+    let expand_all = data.query.expand_all.unwrap_or(false);
     let graph = data.graph.as_ref();
-    let svg_markup = graph.map_or_else(String::new, VisualGraph::to_svg);
+    let visible_nodes_count = graph.map_or(0, |g| g.nodes.len());
+    let use_canvas_default = visible_nodes_count > CANVAS_RENDER_NODE_THRESHOLD;
+    let svg_markup = if use_canvas_default {
+        String::new()
+    } else {
+        graph.map_or_else(String::new, VisualGraph::to_svg)
+    };
     let edges = graph.map_or_else(Vec::new, |g| g.edges.clone());
     let hidden_mgmt_edges = graph.map_or(0, |g| g.stats.hidden_mgmt_edges);
     let visible_mgmt_edges = edges
@@ -990,7 +1006,6 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
     let (paged_devices, total_matched_devices, device_pages) =
         paginate_devices(&snap.devices, data.query.device_q.as_deref(), current_page);
     let auto_folded = graph.is_some_and(|g| g.auto_folded);
-    let visible_nodes_count = graph.map_or(0, |g| g.stats.visible_nodes);
     let total_snap_devices = snap.stats.total_devices.max(snap.devices.len());
     let total_edges = edges.len();
     let edge_pages = total_edges.div_ceil(UI_PAGE_SIZE).max(1);
@@ -1000,14 +1015,105 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
     let has_focus = data.query.has_focus();
     let reset_topo_href = data
         .query
-        .topology_href(&snap_id, &active_lens, effective_fold, false);
+        .topology_href(&snap_id, &active_lens, false, false);
     let mut mgmt_q = data.query.clone();
     mgmt_q.include_mgmt = Some(!include_mgmt);
     let mgmt_toggle_href = mgmt_q.topology_href(&snap_id, &active_lens, effective_fold, true);
+    let mut show_all_q = data.query.clone();
+    show_all_q.expand_all = Some(true);
+    show_all_q.fold = Some(false);
+    let show_all_href = show_all_q.topology_href(&snap_id, &active_lens, false, true);
     let snap_enc = url_encode(&snap_id);
-    let api_graph_prefix = format!(
-        "/api/v1/snapshots/{snap_enc}/graph?lens={active_lens}&group_by={active_group_by}&include_mgmt={include_mgmt}&fold={effective_fold}&format="
+    let mut api_graph_prefix = format!(
+        "/api/v1/snapshots/{snap_enc}/graph?lens={active_lens}&group_by={active_group_by}&include_mgmt={include_mgmt}&fold={effective_fold}"
     );
+    if !node_regex.trim().is_empty() {
+        api_graph_prefix.push_str("&node_regex=");
+        api_graph_prefix.push_str(&url_encode(node_regex.trim()));
+    }
+    if !cohort_regex.trim().is_empty() {
+        api_graph_prefix.push_str("&cohort_regex=");
+        api_graph_prefix.push_str(&url_encode(cohort_regex.trim()));
+    }
+    if expand_all {
+        api_graph_prefix.push_str("&expand_all=true");
+    }
+    api_graph_prefix.push_str("&format=");
+
+    let projection_form_view = view! {
+        <form id="topo-projection-form" data-testid="topology-projection-form" method="get" action="/" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+            <input type="hidden" name="snapshot" value=snap_id.clone()/>
+            <input type="hidden" name="tab" value="topology"/>
+            <input type="hidden" name="lens" value=active_lens.clone()/>
+            <input type="hidden" name="include_mgmt" value=include_mgmt.to_string()/>
+            <select name="group_by" aria-label="Group By" data-testid="group-by-select" title="Group swimlanes by">
+                {GroupBy::ALL.iter().map(|gb| {
+                    let slug = gb.as_str();
+                    let lbl = format!("Group: {}", gb.label());
+                    view! { <option value=slug selected=slug == active_group_by>{lbl}</option> }
+                }).collect_view()}
+            </select>
+            <input type="text" name="node_regex" id="topo-node-regex" data-testid="node-regex-input" value=node_regex placeholder="Filter regex (e.g. ^ar-)" title="Filter devices by regex (renders all matched devices together on canvas)" style="width:175px;"/>
+            <input type="text" name="cohort_regex" id="topo-cohort-regex" data-testid="cohort-regex-input" value=cohort_regex placeholder="Cohort regex (e.g. ^([^-]+)-)" title="Group devices into custom cohorts using capture group 1" style="width:195px;"/>
+            <button type="button" id="save-cohort-btn" data-testid="save-cohort-btn" class="btn-ghost btn-sm" title="Save current regex filter/cohort preset to browser storage">"+ Save Cohort"</button>
+            <label class="pill" style="cursor:pointer;" title="Show all devices on the hardware-accelerated canvas without auto-folding">
+                <input type="checkbox" name="expand_all" value="true" checked=expand_all data-testid="expand-all-toggle" style="margin:0;"/>
+                "Show All Devices"
+            </label>
+            <label class="pill" style="cursor:pointer;">
+                <input type="checkbox" name="fold" value="true" checked=effective_fold style="margin:0;"/>
+                "Symmetry Folding (×N)"
+            </label>
+            <input type="text" name="coi" list="topo-nodes" value=coi placeholder="CoI root device..." style="width:165px;"/>
+            <datalist id="topo-nodes">
+                {paged_devices.iter().map(|d| view! { <option value=d.clone()/> }).collect_view()}
+            </datalist>
+            <select name="coi_hops" aria-label="CoI Hops">
+                {(1_usize..=3).map(|h| {
+                    let lbl = if h == 1 { "1 hop".to_string() } else { format!("{h} hops") };
+                    view! { <option value=h.to_string() selected=coi_hops == h>{lbl}</option> }
+                }).collect_view()}
+            </select>
+            <button type="submit" class="btn-sm">"Apply Projection"</button>
+            {if has_focus {
+                Some(view! { <a class="btn btn-ghost btn-sm" data-testid="clear-focus-btn" href=reset_topo_href.clone()>"Clear Focus"</a> })
+            } else {
+                None
+            }}
+        </form>
+        <div id="saved-cohorts-bar" data-testid="saved-cohorts-bar" class="saved-cohorts-bar" style="display:none;"></div>
+    }
+    .into_any();
+
+    let canvas_stage_view = view! {
+        <div class="canvas-stage" id="viz-stage" data-render-mode=if use_canvas_default { "canvas" } else { "svg" } data-node-count=visible_nodes_count.to_string()>
+            <div class="canvas-toolbar" data-testid="canvas-toolbar">
+                <button type="button" id="viz-renderer-toggle" class="btn-ghost btn-sm" data-testid="renderer-toggle" title="Switch between interactive SVG and hardware-accelerated HTML5 Canvas 2D renderer">
+                    {if use_canvas_default { "Canvas (60fps)" } else { "SVG / Canvas" }}
+                </button>
+                <button type="button" id="viz-density-toggle" class="btn-ghost btn-sm" data-testid="density-toggle" title="Toggle Compact / Detailed Node & Interface Labels">"Detailed"</button>
+                <button type="button" id="viz-labels-toggle" class="btn-ghost btn-sm" data-testid="labels-toggle" title="Toggle Semantic-Zoom Auto / All Edge Labels">"Labels: Auto"</button>
+                <button type="button" id="viz-zoom-out" class="btn-ghost btn-sm" title="Zoom Out (-)">"−"</button>
+                <span id="viz-zoom-pct" class="mono muted" style="font-size:11.5px;min-width:40px;text-align:center;">"100%"</span>
+                <button type="button" id="viz-zoom-in" class="btn-ghost btn-sm" title="Zoom In (+)">"+"</button>
+                <button type="button" id="viz-fit" class="btn-ghost btn-sm" title="Fit to View (0)">"Fit"</button>
+                <button type="button" id="viz-reset" class="btn-ghost btn-sm" title="Reset Selection (Esc)">"Reset"</button>
+            </div>
+            <div id="viz-svg-host" inner_html=svg_markup style=if use_canvas_default { "width:100%;height:100%;display:none;" } else { "width:100%;height:100%;" }></div>
+            <canvas id="viz-canvas" class="viz-canvas" data-testid="viz-canvas" style=if use_canvas_default { "display:block;" } else { "display:none;" }></canvas>
+            <div class="canvas-legend">
+                {[("#38bdf8", "BGP"), ("#34d399", "OSPF"), ("#a78bfa", "IS-IS"), ("#60a5fa", "L3"), ("#f59e0b", "STP"), ("#c084fc", "VXLAN/EVPN"), ("#f87171", "Down/Problem")].into_iter().map(|(c, l)| view! {
+                    <span class="legend-item"><span class="legend-swatch" style=format!("background:{c};")></span>{l}</span>
+                }).collect_view()}
+                {[("dot dot-ok", "Proven"), ("dot dot-warn", "Conditional"), ("dot dot-err", "Unverifiable")].into_iter().map(|(c, l)| view! {
+                    <span class="legend-item"><span class=c></span>{l}</span>
+                }).collect_view()}
+            </div>
+            <div class="canvas-hint">"Two-finger scroll / drag: pan · Pinch / +/-: zoom · Click: inspect · ⌘K: search"</div>
+            <div class="panel-resize-handle panel-resize-y" data-testid="canvas-resize-handle" data-resize-key="canvas_h" data-resize-target="viz-stage" data-resize-axis="y-bottom" data-resize-min="340" data-resize-max="1200" data-resize-default="560" title="Drag to resize canvas height · Double-click to reset"></div>
+        </div>
+    }
+    .into_any();
 
     view! {
         <div class="topology-shell">
@@ -1028,39 +1134,7 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                     </div>
                 </div>
 
-                <form id="topo-projection-form" data-testid="topology-projection-form" method="get" action="/" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
-                    <input type="hidden" name="snapshot" value=snap_id.clone()/>
-                    <input type="hidden" name="tab" value="topology"/>
-                    <input type="hidden" name="lens" value=active_lens.clone()/>
-                    <input type="hidden" name="include_mgmt" value=include_mgmt.to_string()/>
-                    <select name="group_by" aria-label="Group By" data-testid="group-by-select" title="Group swimlanes by">
-                        {GroupBy::ALL.iter().map(|gb| {
-                            let slug = gb.as_str();
-                            let lbl = format!("Group: {}", gb.label());
-                            view! { <option value=slug selected=slug == active_group_by>{lbl}</option> }
-                        }).collect_view()}
-                    </select>
-                    <label class="pill" style="cursor:pointer;">
-                        <input type="checkbox" name="fold" value="true" checked=effective_fold style="margin:0;"/>
-                        "Symmetry Folding (×N)"
-                    </label>
-                    <input type="text" name="coi" list="topo-nodes" value=coi placeholder="CoI root device..." style="width:190px;"/>
-                    <datalist id="topo-nodes">
-                        {paged_devices.iter().map(|d| view! { <option value=d.clone()/> }).collect_view()}
-                    </datalist>
-                    <select name="coi_hops" aria-label="CoI Hops">
-                        {(1_usize..=3).map(|h| {
-                            let lbl = if h == 1 { "1 hop".to_string() } else { format!("{h} hops") };
-                            view! { <option value=h.to_string() selected=coi_hops == h>{lbl}</option> }
-                        }).collect_view()}
-                    </select>
-                    <button type="submit" class="btn-sm">"Apply Projection"</button>
-                    {if has_focus {
-                        Some(view! { <a class="btn btn-ghost btn-sm" data-testid="clear-focus-btn" href=reset_topo_href.clone()>"Clear Focus"</a> })
-                    } else {
-                        None
-                    }}
-                </form>
+                {projection_form_view}
 
                 {if proto_counts.is_empty() && mgmt_count == 0 {
                     if edges_empty {
@@ -1103,7 +1177,10 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                                         )}
                                     </div>
                                 </div>
-                                <span class="pill pill-accent mono">{format!("Auto-Folded · {} devs", format_count(total_snap_devices))}</span>
+                                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                                    <a class="btn btn-ghost btn-sm" data-testid="show-all-devices-btn" href=show_all_href>"Show All Devices"</a>
+                                    <span class="pill pill-accent mono">{format!("Auto-Folded · {} devs", format_count(total_snap_devices))}</span>
+                                </div>
                             </div>
                         </div>
                     })
@@ -1147,32 +1224,12 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                     None
                 }}
 
-                <div class="canvas-stage" id="viz-stage">
-                    <div class="canvas-toolbar" data-testid="canvas-toolbar">
-                        <button type="button" id="viz-density-toggle" class="btn-ghost btn-sm" data-testid="density-toggle" title="Toggle Compact / Detailed Node & Interface Labels">"Detailed"</button>
-                        <button type="button" id="viz-labels-toggle" class="btn-ghost btn-sm" data-testid="labels-toggle" title="Toggle Semantic-Zoom Auto / All Edge Labels">"Labels: Auto"</button>
-                        <button type="button" id="viz-zoom-out" class="btn-ghost btn-sm" title="Zoom Out (-)">"−"</button>
-                        <span id="viz-zoom-pct" class="mono muted" style="font-size:11.5px;min-width:40px;text-align:center;">"100%"</span>
-                        <button type="button" id="viz-zoom-in" class="btn-ghost btn-sm" title="Zoom In (+)">"+"</button>
-                        <button type="button" id="viz-fit" class="btn-ghost btn-sm" title="Fit to View (0)">"Fit"</button>
-                        <button type="button" id="viz-reset" class="btn-ghost btn-sm" title="Reset Selection (Esc)">"Reset"</button>
-                    </div>
-                    <div inner_html=svg_markup style="width:100%;height:100%;"></div>
-                    <div class="canvas-legend">
-                        {[("#38bdf8", "BGP"), ("#34d399", "OSPF"), ("#a78bfa", "IS-IS"), ("#60a5fa", "L3"), ("#f59e0b", "STP"), ("#c084fc", "VXLAN/EVPN"), ("#f87171", "Down/Problem")].into_iter().map(|(c, l)| view! {
-                            <span class="legend-item"><span class="legend-swatch" style=format!("background:{c};")></span>{l}</span>
-                        }).collect_view()}
-                        {[("dot dot-ok", "Proven"), ("dot dot-warn", "Conditional"), ("dot dot-err", "Unverifiable")].into_iter().map(|(c, l)| view! {
-                            <span class="legend-item"><span class=c></span>{l}</span>
-                        }).collect_view()}
-                    </div>
-                    <div class="canvas-hint">"Two-finger scroll / drag: pan · Pinch / +/-: zoom · Click: inspect · ⌘K: search"</div>
-                </div>
+                {canvas_stage_view}
 
                 <div id="flow-timeline-host" data-testid="hop-timeline-host"></div>
             </div>
 
-            <div class="grid-2">
+            <div class="grid-2 resizable-split-2" id="topo-bottom-split" data-split-key="topo_split_cols" data-split-default="1fr 1fr">
                 <div class="card">
                     <div class="card-header">
                         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -1258,7 +1315,10 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                 </div>
 
                 {if can_mutate {
-                    Some(render_whatif_card(&snap_id, &paged_devices, stage_result))
+                    Some(view! {
+                        <div class="panel-resize-handle panel-resize-col" data-testid="topo-split-resize" data-resize-grid="topo-bottom-split" data-resize-col="0" title="Drag to resize columns · Double-click to reset"></div>
+                        {render_whatif_card(&snap_id, &paged_devices, stage_result).into_any()}
+                    }.into_any())
                 } else {
                     None
                 }}
@@ -1485,7 +1545,7 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
             </form>
         </div>
 
-        <div class="grid-3-explorer">
+        <div class="grid-3-explorer resizable-split-3" id="explorer-split-grid" data-split-key="explorer_cols" data-split-default="1.2fr 1.15fr 0.9fr">
             <div class="card" data-testid="neutral-model-explorer">
                 <div class="card-header">
                     <h3>"1. NeutralConfig (10 Domains)"</h3>
@@ -1541,6 +1601,8 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
                 </details>
             </div>
 
+            <div class="panel-resize-handle panel-resize-col" data-testid="explorer-resize-1" data-resize-grid="explorer-split-grid" data-resize-col="0" title="Drag to resize panes · Double-click to reset"></div>
+
             <div class="card">
                 <div class="card-header">
                     <h3>"2. Source HConfig CLI"</h3>
@@ -1568,6 +1630,8 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
                     }
                 </pre>
             </div>
+
+            <div class="panel-resize-handle panel-resize-col" data-testid="explorer-resize-2" data-resize-grid="explorer-split-grid" data-resize-col="1" title="Drag to resize panes · Double-click to reset"></div>
 
             <div class="card">
                 <div class="card-header">

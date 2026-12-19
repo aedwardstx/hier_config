@@ -827,6 +827,9 @@ impl ApplicationService {
             include_mgmt: opts.include_mgmt,
             fold: opts.fold_symmetry,
             expand_cohort: opts.expand_cohort.clone(),
+            node_regex: opts.node_regex.clone(),
+            cohort_regex: opts.cohort_regex.clone(),
+            expand_all: opts.expand_all,
             coi_nodes: opts.coi_nodes.clone(),
             coi_hops: opts.coi_hops,
         };
@@ -835,30 +838,55 @@ impl ApplicationService {
         }
 
         let total_devices = ds.device_count();
-        let graph = if !ds.lazy_files.is_empty() && !opts.coi_nodes.is_empty() {
-            // Scoped CoI drill-down on a lazy repo: hydrate ONLY focused device + 1-2 hop neighbors.
-            let scoped_names = ds.expand_lazy_coi(&opts.coi_nodes, opts.coi_hops, 60);
-            let scoped_snap = ds.build_scoped_snapshot(&scoped_names)?;
-            let mut g = build_visual_graph_from_snapshot(&scoped_snap, opts);
-            g.stats.total_devices = total_devices;
-            g
-        } else if !ds.lazy_files.is_empty()
-            && total_devices > LARGE_FLEET_FOLD_THRESHOLD
-            && let Some(cohort_id) = opts.expand_cohort.as_deref()
-        {
-            // Cohort click drill-down on a large lazy fleet: hydrate ONLY that cohort (bounded).
-            let members = ds.cohort_members(cohort_id, 60);
-            let scoped_snap = ds.build_scoped_snapshot(&members)?;
+        let node_regex = opts
+            .node_regex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let graph = if !ds.lazy_files.is_empty() && node_regex.is_some() {
+            // Custom regex filter on a lazy fleet: hydrate ONLY matching devices in parallel (no 100-device cap).
+            let pat = node_regex.unwrap_or_default();
+            let matched = ds.match_devices_regex(pat);
+            let scoped_snap = ds.build_scoped_snapshot(&matched)?;
             let expanded_opts = GraphOptions {
-                expand_cohort: None,
+                expand_all: true,
                 fold_symmetry: false,
                 ..opts.clone()
             };
             let mut g = build_visual_graph_from_snapshot(&scoped_snap, &expanded_opts);
             g.stats.total_devices = total_devices;
             g
-        } else if !ds.lazy_files.is_empty() && total_devices > LARGE_FLEET_FOLD_THRESHOLD {
-            // Large lazy fleet overview: 0 devices hydrated, compact <= 100 cohort cards in < 10 ms!
+        } else if !ds.lazy_files.is_empty() && !opts.coi_nodes.is_empty() {
+            // Scoped CoI drill-down on a lazy repo: hydrate ONLY focused device + 1-2 hop neighbors.
+            let scoped_names = ds.expand_lazy_coi(&opts.coi_nodes, opts.coi_hops, 200);
+            let scoped_snap = ds.build_scoped_snapshot(&scoped_names)?;
+            let mut g = build_visual_graph_from_snapshot(&scoped_snap, opts);
+            g.stats.total_devices = total_devices;
+            g
+        } else if !ds.lazy_files.is_empty()
+            && let Some(cohort_id) = opts.expand_cohort.as_deref()
+        {
+            // Cohort click drill-down on a lazy fleet: hydrate ALL members of that cohort in parallel (no 100-device wall).
+            let members = ds.cohort_members(cohort_id, opts.cohort_regex.as_deref(), None);
+            let scoped_snap = ds.build_scoped_snapshot(&members)?;
+            let expanded_opts = GraphOptions {
+                expand_cohort: None,
+                expand_all: true,
+                fold_symmetry: false,
+                ..opts.clone()
+            };
+            let mut g = build_visual_graph_from_snapshot(&scoped_snap, &expanded_opts);
+            g.stats.total_devices = total_devices;
+            g
+        } else if !ds.lazy_files.is_empty()
+            && !opts.expand_all
+            && (total_devices > LARGE_FLEET_FOLD_THRESHOLD
+                || opts
+                    .cohort_regex
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()))
+        {
+            // Large lazy fleet overview (or custom regex cohorts): 0 devices hydrated, compact cohort cards in < 10 ms!
             let summaries = ds.lazy_device_summaries();
             build_lazy_overview_graph(&summaries, opts)
         } else {

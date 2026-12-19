@@ -110,10 +110,26 @@ button:active, .btn:active { transform: translateY(1px); }
 .lens-pill:hover, .nm-tab:hover { border-color: var(--accent); color: var(--text); }
 .lens-pill.active, .nm-tab.active { background: var(--accent-strong); border-color: var(--accent); color: #fff; font-weight: 600; }
 .lens-pill.active { box-shadow: 0 2px 10px rgba(2, 132, 199, 0.35); }
-.canvas-stage { position: relative; overflow: hidden; border-radius: var(--radius-md); border: 1px solid var(--border); background: #090e1a; min-height: 460px; height: 62vh; max-height: 760px; cursor: grab; user-select: none; }
+.canvas-stage { position: relative; overflow: hidden; border-radius: var(--radius-md); border: 1px solid var(--border); background: #090e1a; min-height: 340px; height: 62vh; max-height: 1200px; cursor: grab; user-select: none; }
 .canvas-stage.is-panning { cursor: grabbing; }
 [data-theme="light"] .canvas-stage { background: #f8fafc; }
-.canvas-stage svg.viz-svg { width: 100%; height: 100%; display: block; }
+.canvas-stage svg.viz-svg, .canvas-stage canvas.viz-canvas { width: 100%; height: 100%; display: block; }
+/* Resizable Panels & Split Handles */
+.resizable-split-2 { display: grid; grid-template-columns: minmax(260px, 1fr) 8px minmax(260px, 1fr); gap: 8px; align-items: stretch; }
+.resizable-split-3 { display: grid; grid-template-columns: minmax(280px, 1.2fr) 8px minmax(240px, 1.15fr) 8px minmax(220px, 0.9fr); gap: 8px; align-items: stretch; }
+.panel-resize-handle { position: relative; z-index: 20; transition: background 140ms ease; user-select: none; touch-action: none; }
+.panel-resize-handle:hover, .panel-resize-handle.is-dragging { background: rgba(56, 189, 248, 0.35); }
+.panel-resize-x { position: absolute; left: 0; top: 0; bottom: 0; width: 7px; cursor: ew-resize; }
+.panel-resize-y { position: absolute; left: 0; right: 0; bottom: 0; height: 8px; cursor: ns-resize; z-index: 22; }
+.panel-resize-col { width: 8px; cursor: col-resize; border-radius: 4px; background: rgba(148, 163, 184, 0.14); }
+.panel-resize-col::after { content: ""; position: absolute; left: 3px; top: 50%; transform: translateY(-50%); width: 2px; height: 32px; border-radius: 2px; background: var(--border-strong); }
+body.is-resizing { user-select: none !important; }
+/* Saved Custom Regex Cohorts Bar */
+.saved-cohorts-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px; padding: 6px 8px; border-radius: var(--radius-sm); background: var(--surface-2); border: 1px solid var(--border); font-size: 11.5px; }
+.saved-cohort-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border-strong); color: var(--text-2); cursor: pointer; font-family: var(--font-mono); font-size: 11px; }
+.saved-cohort-chip:hover { border-color: var(--accent); color: var(--text); }
+.saved-cohort-del { background: transparent; border: none; color: var(--muted); padding: 0 2px; font-size: 12px; cursor: pointer; line-height: 1; }
+.saved-cohort-del:hover { color: var(--err); background: transparent; }
 .canvas-stage.is-compact .viz-detail-only { display: none; }
 [data-theme="light"] .canvas-stage svg.viz-svg .viz-bg { fill: #f8fafc; }
 [data-theme="light"] .canvas-stage svg.viz-svg .viz-node-card, [data-theme="light"] .canvas-stage svg.viz-svg .viz-edge-pill, [data-theme="light"] .canvas-stage svg.viz-svg .viz-iface-badge rect { fill: #ffffff; }
@@ -220,7 +236,7 @@ tbody tr:hover { background: var(--accent-soft); }
 .cohort-card { padding: 12px 14px; margin-bottom: 10px; }
 .cohort-card.is-snowflake { border-color: rgba(245, 158, 11, 0.45); background: var(--warn-soft); }
 .empty-ok { display: flex; align-items: center; gap: 8px; padding: 12px 14px; border-radius: var(--radius-md); background: var(--ok-soft); border: 1px solid rgba(34, 197, 94, 0.35); color: var(--ok); font-weight: 600; font-size: 12.5px; }
-@media (max-width: 1120px) { .grid-3, .grid-3-explorer { grid-template-columns: 1fr; } }
+@media (max-width: 1120px) { .grid-3, .grid-3-explorer, .resizable-split-3, .resizable-split-2 { grid-template-columns: 1fr !important; } .panel-resize-col { display: none; } }
 /* Structured Value Renderer & Drill-Down UI */
 .sv-root, .sv-list { display: flex; flex-direction: column; gap: 6px; }
 .sv-chips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
@@ -301,7 +317,18 @@ pub const STUDIO_JS: &str = r##"
   const deviceModelCache = new Map();
   const relationshipsCache = new Map();
   const snapApi = (path) => `/api/v1/snapshots/${enc(meta.snapshot || '')}${path}`;
-  const topoHref = (extra) => `/?snapshot=${enc(meta.snapshot || '')}&tab=topology&lens=${enc(meta.lens || 'l3_routing')}&${extra}`;
+  const topoHref = (extra) => {
+    const base = [
+      `snapshot=${enc(meta.snapshot || '')}`,
+      'tab=topology',
+      `lens=${enc(meta.lens || 'l3_routing')}`,
+      meta.groupBy ? `group_by=${enc(meta.groupBy)}` : '',
+      meta.includeMgmt ? 'include_mgmt=true' : '',
+      meta.cohortRegex ? `cohort_regex=${enc(meta.cohortRegex)}` : '',
+      extra || '',
+    ].filter(Boolean);
+    return `/?${base.join('&')}`;
+  };
 
   const DOMAIN_DEFS = [
     ['system', 'System Identity'], ['vrfs', 'VRFs'], ['interfaces', 'Interfaces'],
@@ -1058,20 +1085,30 @@ pub const STUDIO_JS: &str = r##"
     }
   });
 
-  // Clean URL submission for Topology Projection form (preserves snapshot/lens/fold, omits empty coi)
+  // Clean URL submission for Topology Projection form (preserves all regex, cohort, group_by, mgmt & CoI params)
   $('topo-projection-form')?.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const form = ev.currentTarget;
     const params = new URLSearchParams();
     const snap = form.querySelector('[name="snapshot"]')?.value || meta.snapshot || '';
     const lens = form.querySelector('[name="lens"]')?.value || meta.lens || 'l3_routing';
+    const groupBy = form.querySelector('[name="group_by"]')?.value || '';
+    const includeMgmt = form.querySelector('[name="include_mgmt"]')?.value || '';
     const foldChecked = Boolean(form.querySelector('[name="fold"]')?.checked);
+    const expandAllChecked = Boolean(form.querySelector('[name="expand_all"]')?.checked);
+    const nodeRegex = (form.querySelector('[name="node_regex"]')?.value || '').trim();
+    const cohortRegex = (form.querySelector('[name="cohort_regex"]')?.value || '').trim();
     const coiVal = (form.querySelector('[name="coi"]')?.value || '').trim();
     const hopsVal = form.querySelector('[name="coi_hops"]')?.value || '2';
     if (snap) params.set('snapshot', snap);
     params.set('tab', 'topology');
     params.set('lens', lens);
+    if (groupBy) params.set('group_by', groupBy);
+    if (includeMgmt === 'true') params.set('include_mgmt', 'true');
     params.set('fold', String(foldChecked));
+    if (expandAllChecked) params.set('expand_all', 'true');
+    if (nodeRegex) params.set('node_regex', nodeRegex);
+    if (cohortRegex) params.set('cohort_regex', cohortRegex);
     if (coiVal) {
       params.set('coi', coiVal);
       params.set('coi_hops', hopsVal);
@@ -1213,6 +1250,7 @@ pub const STUDIO_JS: &str = r##"
     selectedNodeId = null; selectedEdgeId = null;
     clearHoverOverlay(); clearSpotlight();
     drawer?.classList.remove('is-open');
+    if (typeof window.__hcCanvasRedraw === 'function') window.__hcCanvasRedraw();
   };
   onClick('inspector-close', closeDrawer);
 
@@ -1543,6 +1581,545 @@ pub const STUDIO_JS: &str = r##"
     onClick('viz-fit', fitCanvas);
     onClick('viz-reset', () => { fitCanvas(); closeDrawer(); });
   }
+
+  // 2b. Hardware-Accelerated 60fps HTML5 <canvas> 2D Renderer (Auto-engaged > 120 nodes, toggleable <= 120)
+  (() => {
+    const canvasEl = $('viz-canvas');
+    const svgHost = $('viz-svg-host');
+    const toggleBtn = $('viz-renderer-toggle');
+    if (!stage || !canvasEl || !graph || !Array.isArray(graph.nodes)) return;
+
+    const ctx = canvasEl.getContext('2d');
+    if (!ctx) return;
+
+    let canvasActive = stage.dataset.renderMode === 'canvas' || !svg;
+    let cTx = 0, cTy = 0, cScale = 1;
+    let cCompact = readStore('hc-studio-density') === 'compact';
+    let cLabelsAll = readStore('hc-studio-labels') === 'all';
+    let hoveredNodeId = null, hoveredEdgeId = null;
+    let rafPending = false;
+    const hiddenProtos = new Set();
+
+    const NODE_W = 192, NODE_H = 58, CELL_SIZE = 260;
+    const nodeMap = new Map();
+    const adjMap = new Map();
+    const spatialGrid = new Map();
+    const gridKey = (cx, cy) => `${cx},${cy}`;
+
+    graph.nodes.forEach((n) => {
+      nodeMap.set(n.id, n);
+      adjMap.set(n.id, new Set([n.id]));
+      const cx = Math.floor(n.x / CELL_SIZE), cy = Math.floor(n.y / CELL_SIZE);
+      const k = gridKey(cx, cy);
+      if (!spatialGrid.has(k)) spatialGrid.set(k, []);
+      spatialGrid.get(k).push(n);
+    });
+    const resolvedEdges = [];
+    (graph.edges || []).forEach((e) => {
+      const s = nodeMap.get(e.source), t = nodeMap.get(e.target);
+      if (!s || !t) return;
+      adjMap.get(s.id)?.add(t.id);
+      adjMap.get(t.id)?.add(s.id);
+      resolvedEdges.push({ edge: e, s, t });
+    });
+
+    const protoColor = (proto, status) => {
+      if (status === 'down') return '#f87171';
+      if (status === 'degraded') return '#f59e0b';
+      if (status === 'blocked') return '#a855f7';
+      switch ((proto || '').toLowerCase()) {
+        case 'bgp': return '#38bdf8';
+        case 'ospf': return '#34d399';
+        case 'isis': return '#a78bfa';
+        case 'stp': return '#f59e0b';
+        case 'vxlan': case 'evpn': return '#c084fc';
+        case 'l1': return '#22c55e';
+        default: return '#60a5fa';
+      }
+    };
+    const verdictColor = (v) => v === 'unverifiable' ? '#ef4444' : v === 'conditional' ? '#f59e0b' : '#22c55e';
+
+    const resizeCanvas = () => {
+      const rect = stage.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(1, Math.floor(rect.width));
+      const h = Math.max(1, Math.floor(rect.height));
+      if (canvasEl.width !== Math.floor(w * dpr) || canvasEl.height !== Math.floor(h * dpr)) {
+        canvasEl.width = Math.floor(w * dpr);
+        canvasEl.height = Math.floor(h * dpr);
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      return { w, h };
+    };
+
+    const fitCanvas2D = () => {
+      const { w, h } = resizeCanvas();
+      if (!graph.nodes.length) { cTx = 0; cTy = 0; cScale = 1; scheduleDraw(); return; }
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      graph.nodes.forEach((n) => {
+        if (n.x < minX) minX = n.x;
+        if (n.x > maxX) maxX = n.x;
+        if (n.y < minY) minY = n.y;
+        if (n.y > maxY) maxY = n.y;
+      });
+      const bw = Math.max(240, (maxX - minX) + NODE_W + 120);
+      const bh = Math.max(180, (maxY - minY) + NODE_H + 120);
+      cScale = Math.max(0.05, Math.min(1.35, Math.min((w - 48) / bw, (h - 48) / bh)));
+      const midX = (minX + maxX) / 2, midY = (minY + maxY) / 2;
+      cTx = w / 2 - midX * cScale;
+      cTy = h / 2 - midY * cScale;
+      const zLabel = $('viz-zoom-pct');
+      if (zLabel && canvasActive) zLabel.textContent = `${Math.round(cScale * 100)}%`;
+      scheduleDraw();
+    };
+
+    const zoomCanvasAt = (factor, sx, sy) => {
+      const next = Math.min(3.5, Math.max(0.04, cScale * factor));
+      const ratio = next / cScale;
+      cTx = sx - (sx - cTx) * ratio;
+      cTy = sy - (sy - cTy) * ratio;
+      cScale = next;
+      const zLabel = $('viz-zoom-pct');
+      if (zLabel && canvasActive) zLabel.textContent = `${Math.round(cScale * 100)}%`;
+      scheduleDraw();
+    };
+
+    const screenToWorld = (sx, sy) => ({ wx: (sx - cTx) / cScale, wy: (sy - cTy) / cScale });
+
+    const hitTestNode = (wx, wy) => {
+      const cx = Math.floor(wx / CELL_SIZE), cy = Math.floor(wy / CELL_SIZE);
+      const hw = cScale < 0.25 ? Math.max(28, 12 / cScale) : NODE_W / 2;
+      const hh = cScale < 0.25 ? Math.max(28, 12 / cScale) : NODE_H / 2;
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const bucket = spatialGrid.get(gridKey(cx + dx, cy + dy));
+          if (!bucket) continue;
+          for (let i = bucket.length - 1; i >= 0; i--) {
+            const n = bucket[i];
+            if (Math.abs(wx - n.x) <= hw && Math.abs(wy - n.y) <= hh) return n;
+          }
+        }
+      }
+      return null;
+    };
+
+    const hitTestEdge = (wx, wy) => {
+      const tol = Math.max(6, 8 / cScale);
+      const tol2 = tol * tol;
+      let best = null, bestD2 = tol2;
+      for (let i = 0; i < resolvedEdges.length; i++) {
+        const { edge, s, t } = resolvedEdges[i];
+        if (hiddenProtos.has(edge.protocol)) continue;
+        const minX = Math.min(s.x, t.x) - tol, maxX = Math.max(s.x, t.x) + tol;
+        const minY = Math.min(s.y, t.y) - tol, maxY = Math.max(s.y, t.y) + tol;
+        if (wx < minX || wx > maxX || wy < minY || wy > maxY) continue;
+        const dx = t.x - s.x, dy = t.y - s.y;
+        const len2 = dx * dx + dy * dy || 1;
+        const u = Math.max(0, Math.min(1, ((wx - s.x) * dx + (wy - s.y) * dy) / len2));
+        const px = s.x + u * dx, py = s.y + u * dy;
+        const d2 = (wx - px) * (wx - px) + (wy - py) * (wy - py);
+        if (d2 < bestD2) { bestD2 = d2; best = edge; }
+      }
+      return best;
+    };
+
+    const draw = () => {
+      rafPending = false;
+      if (!canvasActive) return;
+      const { w, h } = resizeCanvas();
+      const isLight = document.documentElement.dataset.theme === 'light';
+      ctx.fillStyle = isLight ? '#f8fafc' : '#090e1a';
+      ctx.fillRect(0, 0, w, h);
+
+      const vMinX = -cTx / cScale - NODE_W;
+      const vMaxX = (w - cTx) / cScale + NODE_W;
+      const vMinY = -cTy / cScale - NODE_H;
+      const vMaxY = (h - cTy) / cScale + NODE_H;
+
+      const focusNodeId = selectedNodeId || hoveredNodeId;
+      const focusPeers = focusNodeId ? adjMap.get(focusNodeId) : null;
+      const focusEdgeObj = selectedEdgeId ? resolvedEdges.find((r) => r.edge.id === selectedEdgeId)
+        : hoveredEdgeId ? resolvedEdges.find((r) => r.edge.id === hoveredEdgeId) : null;
+      const hasSpotlight = Boolean(focusPeers || focusEdgeObj);
+
+      ctx.save();
+      ctx.translate(cTx, cTy);
+      ctx.scale(cScale, cScale);
+
+      // 1. Pod Group Frames (when zoomed in enough to read)
+      if (cScale >= 0.35 && Array.isArray(graph.groups)) {
+        ctx.lineWidth = 1.2 / cScale;
+        ctx.setLineDash([6 / cScale, 4 / cScale]);
+        graph.groups.forEach((gr) => {
+          if (gr.kind !== 'pod' || !gr.member_ids?.length) return;
+          let gx1 = Infinity, gy1 = Infinity, gx2 = -Infinity, gy2 = -Infinity;
+          gr.member_ids.forEach((mid) => {
+            const n = nodeMap.get(mid);
+            if (!n) return;
+            if (n.x < gx1) gx1 = n.x; if (n.x > gx2) gx2 = n.x;
+            if (n.y < gy1) gy1 = n.y; if (n.y > gy2) gy2 = n.y;
+          });
+          if (!isFinite(gx1) || gx2 + NODE_W < vMinX || gx1 - NODE_W > vMaxX || gy2 + NODE_H < vMinY || gy1 - NODE_H > vMaxY) return;
+          const pad = 18;
+          ctx.strokeStyle = isLight ? 'rgba(56,189,248,0.45)' : 'rgba(56,189,248,0.28)';
+          ctx.fillStyle = isLight ? 'rgba(56,189,248,0.04)' : 'rgba(56,189,248,0.05)';
+          ctx.fillRect(gx1 - NODE_W / 2 - pad, gy1 - NODE_H / 2 - pad, (gx2 - gx1) + NODE_W + pad * 2, (gy2 - gy1) + NODE_H + pad * 2);
+          ctx.strokeRect(gx1 - NODE_W / 2 - pad, gy1 - NODE_H / 2 - pad, (gx2 - gx1) + NODE_W + pad * 2, (gy2 - gy1) + NODE_H + pad * 2);
+        });
+        ctx.setLineDash([]);
+      }
+
+      // 2. Frustum-culled Edges
+      for (let i = 0; i < resolvedEdges.length; i++) {
+        const { edge, s, t } = resolvedEdges[i];
+        if (hiddenProtos.has(edge.protocol)) continue;
+        if (Math.max(s.x, t.x) < vMinX || Math.min(s.x, t.x) > vMaxX || Math.max(s.y, t.y) < vMinY || Math.min(s.y, t.y) > vMaxY) continue;
+        const lit = !hasSpotlight
+          || (focusPeers && (edge.source === focusNodeId || edge.target === focusNodeId))
+          || (focusEdgeObj && focusEdgeObj.edge.id === edge.id);
+        ctx.globalAlpha = lit ? (cScale < 0.25 ? 0.55 : 0.85) : 0.08;
+        ctx.strokeStyle = protoColor(edge.protocol, edge.status);
+        ctx.lineWidth = (lit && hasSpotlight ? 2.8 : (edge.bundle_count > 1 ? 2.0 : 1.3)) / Math.max(0.45, Math.min(1.5, cScale));
+        ctx.beginPath();
+        ctx.moveTo(s.x, s.y);
+        ctx.lineTo(t.x, t.y);
+        ctx.stroke();
+
+        // Edge labels at high zoom or spotlight
+        if (lit && (cLabelsAll || cScale >= 0.9 || (hasSpotlight && cScale >= 0.45)) && edge.label) {
+          const mx = (s.x + t.x) / 2, my = (s.y + t.y) / 2;
+          ctx.globalAlpha = 0.95;
+          ctx.font = '600 10px ui-monospace, SFMono-Regular, monospace';
+          const lbl = edge.bundle_count > 1 ? `${edge.label} ×${edge.bundle_count}` : edge.label;
+          const tw = ctx.measureText(lbl).width + 10;
+          ctx.fillStyle = isLight ? 'rgba(255,255,255,0.92)' : 'rgba(15,23,42,0.9)';
+          ctx.fillRect(mx - tw / 2, my - 8, tw, 16);
+          ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(lbl, mx, my);
+        }
+      }
+
+      // 3. Frustum-culled Nodes with 3-tier Semantic LoD
+      for (let i = 0; i < graph.nodes.length; i++) {
+        const n = graph.nodes[i];
+        if (n.x < vMinX || n.x > vMaxX || n.y < vMinY || n.y > vMaxY) continue;
+        const lit = !hasSpotlight
+          || (focusPeers && focusPeers.has(n.id))
+          || (focusEdgeObj && (focusEdgeObj.s.id === n.id || focusEdgeObj.t.id === n.id));
+        const isSel = n.id === selectedNodeId || n.id === hoveredNodeId;
+        ctx.globalAlpha = lit ? 1 : 0.18;
+
+        if (cScale < 0.25) {
+          // LoD 0: Crisp cluster dots for 1,000–4,600+ fleet overview at 60fps
+          const r = n.kind === 'folded_cohort' ? 24 : 14;
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+          ctx.fillStyle = isSel ? '#38bdf8' : (n.kind === 'folded_cohort' ? '#6366f1' : verdictColor(n.epistemic_verdict));
+          ctx.fill();
+          if (isSel) { ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 4; ctx.stroke(); }
+        } else if (cScale < 0.65 || cCompact) {
+          // LoD 1: Compact pill cards + hostname label
+          const bw = 172, bh = 36, bx = n.x - bw / 2, by = n.y - bh / 2;
+          ctx.fillStyle = isLight ? '#ffffff' : '#111827';
+          ctx.strokeStyle = isSel ? '#38bdf8' : (n.kind === 'folded_cohort' ? '#818cf8' : (isLight ? '#cbd5e1' : '#334155'));
+          ctx.lineWidth = isSel ? 2.6 : 1.4;
+          ctx.fillRect(bx, by, bw, bh);
+          ctx.strokeRect(bx, by, bw, bh);
+          ctx.fillStyle = verdictColor(n.epistemic_verdict);
+          ctx.fillRect(bx, by, 4, bh);
+          ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
+          ctx.font = '600 11.5px ui-monospace, SFMono-Regular, monospace';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          const shortLbl = n.label.length > 22 ? `${n.label.slice(0, 21)}…` : n.label;
+          ctx.fillText(shortLbl, bx + 11, n.y);
+        } else {
+          // LoD 2: Full detailed device cards with role/platform/verdict
+          const bx = n.x - NODE_W / 2, by = n.y - NODE_H / 2;
+          ctx.fillStyle = isLight ? '#ffffff' : '#0f172a';
+          ctx.strokeStyle = isSel ? '#38bdf8' : (n.is_snowflake ? '#f59e0b' : (n.kind === 'folded_cohort' ? '#818cf8' : (isLight ? '#cbd5e1' : '#334155')));
+          ctx.lineWidth = isSel ? 2.8 : 1.4;
+          ctx.fillRect(bx, by, NODE_W, NODE_H);
+          ctx.strokeRect(bx, by, NODE_W, NODE_H);
+          ctx.fillStyle = verdictColor(n.epistemic_verdict);
+          ctx.fillRect(bx, by, 5, NODE_H);
+          ctx.fillStyle = isLight ? '#0f172a' : '#f8fafc';
+          ctx.font = '600 12px ui-monospace, SFMono-Regular, monospace';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'top';
+          const title = n.label.length > 24 ? `${n.label.slice(0, 23)}…` : n.label;
+          ctx.fillText(title, bx + 12, by + 10);
+          ctx.fillStyle = isLight ? '#475569' : '#94a3b8';
+          ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, sans-serif';
+          const sub = [n.role, n.platform || '', n.tier_label || ''].filter(Boolean).join(' · ');
+          ctx.fillText(sub.length > 30 ? `${sub.slice(0, 29)}…` : sub, bx + 12, by + 30);
+        }
+      }
+      ctx.restore();
+    };
+
+    const scheduleDraw = () => {
+      if (!rafPending && canvasActive) {
+        rafPending = true;
+        requestAnimationFrame(draw);
+      }
+    };
+    window.__hcCanvasRedraw = scheduleDraw;
+
+    const setCanvasMode = (enabled) => {
+      canvasActive = enabled || !svg;
+      stage.dataset.renderMode = canvasActive ? 'canvas' : 'svg';
+      canvasEl.style.display = canvasActive ? 'block' : 'none';
+      if (svgHost) svgHost.style.display = canvasActive ? 'none' : 'block';
+      if (toggleBtn) toggleBtn.textContent = canvasActive ? 'Canvas (60fps)' : 'SVG / Canvas';
+      if (canvasActive) fitCanvas2D();
+    };
+
+    if (toggleBtn) {
+      toggleBtn.addEventListener('click', () => {
+        if (!svg) return;
+        setCanvasMode(!canvasActive);
+      });
+    }
+
+    // Pan, Trackpad Pinch-Zoom, Hover & Click on <canvas>
+    let cPanning = false, cMoved = false, cStartX = 0, cStartY = 0, cBaseTx = 0, cBaseTy = 0;
+    canvasEl.addEventListener('wheel', (ev) => {
+      if (!canvasActive) return;
+      ev.preventDefault();
+      const rect = canvasEl.getBoundingClientRect();
+      if (ev.ctrlKey) {
+        zoomCanvasAt(Math.exp(-ev.deltaY * 0.012), ev.clientX - rect.left, ev.clientY - rect.top);
+      } else if (!ev.metaKey) {
+        cTx -= ev.deltaX;
+        cTy -= ev.deltaY;
+        scheduleDraw();
+      }
+    }, { passive: false });
+
+    canvasEl.addEventListener('pointerdown', (ev) => {
+      if (!canvasActive) return;
+      cPanning = true; cMoved = false;
+      stage.classList.add('is-panning');
+      cStartX = ev.clientX; cStartY = ev.clientY; cBaseTx = cTx; cBaseTy = cTy;
+    });
+    window.addEventListener('pointermove', (ev) => {
+      if (!canvasActive) return;
+      if (cPanning) {
+        const dx = ev.clientX - cStartX, dy = ev.clientY - cStartY;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) cMoved = true;
+        cTx = cBaseTx + dx; cTy = cBaseTy + dy;
+        scheduleDraw();
+      } else if (ev.target === canvasEl) {
+        const rect = canvasEl.getBoundingClientRect();
+        const { wx, wy } = screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+        const n = hitTestNode(wx, wy);
+        const e = n ? null : hitTestEdge(wx, wy);
+        const nextN = n ? n.id : null, nextE = e ? e.id : null;
+        if (nextN !== hoveredNodeId || nextE !== hoveredEdgeId) {
+          hoveredNodeId = nextN; hoveredEdgeId = nextE;
+          canvasEl.style.cursor = (nextN || nextE) ? 'pointer' : 'grab';
+          scheduleDraw();
+        }
+      }
+    });
+    window.addEventListener('pointerup', () => {
+      if (!cPanning) return;
+      cPanning = false;
+      stage.classList.remove('is-panning');
+    });
+    canvasEl.addEventListener('click', (ev) => {
+      if (!canvasActive || cMoved) return;
+      const rect = canvasEl.getBoundingClientRect();
+      const { wx, wy } = screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+      const n = hitTestNode(wx, wy);
+      if (n) { openDeviceInspector(n.id); scheduleDraw(); return; }
+      const e = hitTestEdge(wx, wy);
+      if (e) { openEdgeInspector(e.id); scheduleDraw(); return; }
+      closeDrawer();
+    });
+
+    // Wire shared toolbar buttons & protocol chips when Canvas mode is active
+    onClick('viz-zoom-in', () => { if (canvasActive) { const r = stage.getBoundingClientRect(); zoomCanvasAt(1.22, r.width / 2, r.height / 2); } });
+    onClick('viz-zoom-out', () => { if (canvasActive) { const r = stage.getBoundingClientRect(); zoomCanvasAt(0.82, r.width / 2, r.height / 2); } });
+    onClick('viz-fit', () => { if (canvasActive) fitCanvas2D(); });
+    onClick('viz-reset', () => { if (canvasActive) { closeDrawer(); fitCanvas2D(); } });
+    onClick('viz-density-toggle', () => { cCompact = !cCompact; scheduleDraw(); });
+    onClick('viz-labels-toggle', () => { cLabelsAll = !cLabelsAll; scheduleDraw(); });
+    $$('[data-proto-toggle]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        const p = chip.getAttribute('data-proto-toggle');
+        if (!p) return;
+        if (chip.classList.contains('is-off')) hiddenProtos.add(p); else hiddenProtos.delete(p);
+        scheduleDraw();
+      });
+    });
+
+    if (typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(() => { if (canvasActive) scheduleDraw(); }).observe(stage);
+    }
+    if (canvasActive) setCanvasMode(true);
+  })();
+
+  // 2c. Saved Custom Regex Cohorts (localStorage preset chips)
+  (() => {
+    const bar = $('saved-cohorts-bar');
+    const saveBtn = $('save-cohort-btn');
+    const form = $('topo-projection-form');
+    if (!bar || !form) return;
+    const STORE_KEY = 'hc_saved_cohorts';
+    const loadSaved = () => {
+      try { const v = JSON.parse(readStore(STORE_KEY) || '[]'); return Array.isArray(v) ? v : []; }
+      catch { return []; }
+    };
+    const persist = (items) => writeStore(STORE_KEY, JSON.stringify(items.slice(0, 20)));
+    const renderBar = () => {
+      const items = loadSaved();
+      if (!items.length) { bar.style.display = 'none'; bar.innerHTML = ''; return; }
+      bar.style.display = 'flex';
+      bar.innerHTML = `<span class="muted" style="font-weight:600;">Saved Cohorts:</span>` +
+        items.map((it, idx) =>
+          `<span class="saved-cohort-chip" data-saved-idx="${idx}" title="Apply ${escapeHtml(it.node_regex || '')} ${escapeHtml(it.cohort_regex || '')}">${escapeHtml(it.label)}<button type="button" class="saved-cohort-del" data-del-idx="${idx}" aria-label="Delete cohort">×</button></span>`
+        ).join('');
+      $$('.saved-cohort-chip', bar).forEach((chip) => {
+        chip.addEventListener('click', (ev) => {
+          if (ev.target.closest('.saved-cohort-del')) return;
+          const it = loadSaved()[Number(chip.getAttribute('data-saved-idx'))];
+          if (!it) return;
+          const nr = form.querySelector('[name="node_regex"]');
+          const cr = form.querySelector('[name="cohort_regex"]');
+          if (nr) nr.value = it.node_regex || '';
+          if (cr) cr.value = it.cohort_regex || '';
+          form.requestSubmit();
+        });
+      });
+      $$('.saved-cohort-del', bar).forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          const idx = Number(btn.getAttribute('data-del-idx'));
+          const items = loadSaved();
+          items.splice(idx, 1);
+          persist(items);
+          renderBar();
+        });
+      });
+    };
+    saveBtn?.addEventListener('click', () => {
+      const nr = (form.querySelector('[name="node_regex"]')?.value || '').trim();
+      const cr = (form.querySelector('[name="cohort_regex"]')?.value || '').trim();
+      if (!nr && !cr) return;
+      const defaultLabel = nr || cr;
+      const label = (window.prompt('Cohort preset label:', defaultLabel) || defaultLabel).trim();
+      if (!label) return;
+      const items = loadSaved().filter((x) => x.label !== label);
+      items.unshift({ label, node_regex: nr, cohort_regex: cr });
+      persist(items);
+      renderBar();
+    });
+    renderBar();
+  })();
+
+  // 2d. Resizable UI Panels (Drawers, Canvas Stage, 2-Pane & 3-Pane Split Grids + localStorage + dblclick reset)
+  (() => {
+    const sizeKey = (k) => `hc_panel_size:${k}`;
+    // Restore and bind single-element x-left / y-bottom resize handles
+    $$('.panel-resize-handle[data-resize-target]').forEach((handle) => {
+      const key = handle.getAttribute('data-resize-key') || '';
+      const target = $(handle.getAttribute('data-resize-target') || '');
+      const axis = handle.getAttribute('data-resize-axis') || 'x-left';
+      const minV = Number(handle.getAttribute('data-resize-min') || 260);
+      const maxV = Number(handle.getAttribute('data-resize-max') || 1100);
+      const defV = Number(handle.getAttribute('data-resize-default') || 420);
+      if (!target) return;
+
+      const applyVal = (v) => {
+        const clamped = Math.max(minV, Math.min(maxV, Math.round(v)));
+        if (axis === 'x-left') target.style.width = `${clamped}px`;
+        else if (axis === 'y-bottom') { target.style.height = `${clamped}px`; target.style.maxHeight = `${maxV}px`; }
+        if (typeof window.__hcCanvasRedraw === 'function') window.__hcCanvasRedraw();
+      };
+      const saved = Number(readStore(sizeKey(key)));
+      if (saved && !Number.isNaN(saved)) applyVal(saved);
+
+      handle.addEventListener('dblclick', (ev) => {
+        ev.stopPropagation();
+        try { localStorage.removeItem(sizeKey(key)); } catch {}
+        applyVal(defV);
+      });
+      handle.addEventListener('pointerdown', (ev) => {
+        ev.preventDefault(); ev.stopPropagation();
+        handle.classList.add('is-dragging');
+        document.body.classList.add('is-resizing');
+        const startX = ev.clientX, startY = ev.clientY;
+        const rect = target.getBoundingClientRect();
+        const startSize = axis === 'x-left' ? rect.width : rect.height;
+        const onMove = (me) => {
+          const delta = axis === 'x-left' ? (startX - me.clientX) : (me.clientY - startY);
+          applyVal(startSize + delta);
+        };
+        const onUp = () => {
+          handle.classList.remove('is-dragging');
+          document.body.classList.remove('is-resizing');
+          const cur = axis === 'x-left' ? target.getBoundingClientRect().width : target.getBoundingClientRect().height;
+          if (key) writeStore(sizeKey(key), String(Math.round(cur)));
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+        };
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+      });
+    });
+
+    // Restore and bind multi-column CSS grid splitters (Explorer 3-pane & Topology 2-pane)
+    $$('[data-split-key]').forEach((grid) => {
+      const key = grid.getAttribute('data-split-key') || '';
+      const defTracks = grid.getAttribute('data-split-default') || '';
+      const savedTracks = readStore(sizeKey(key));
+      if (savedTracks) grid.style.gridTemplateColumns = savedTracks;
+      $$('.panel-resize-col[data-resize-grid]', grid).forEach((handle) => {
+        const colIdx = Number(handle.getAttribute('data-resize-col') || 0);
+        handle.addEventListener('dblclick', (ev) => {
+          ev.stopPropagation();
+          try { localStorage.removeItem(sizeKey(key)); } catch {}
+          grid.style.gridTemplateColumns = '';
+        });
+        handle.addEventListener('pointerdown', (ev) => {
+          ev.preventDefault(); ev.stopPropagation();
+          handle.classList.add('is-dragging');
+          document.body.classList.add('is-resizing');
+          const children = Array.from(grid.children).filter((el) => !el.classList.contains('panel-resize-col'));
+          const widths = children.map((el) => el.getBoundingClientRect().width);
+          const startX = ev.clientX;
+          const onMove = (me) => {
+            const dx = me.clientX - startX;
+            const next = widths.slice();
+            const minCol = 200;
+            const pairTotal = widths[colIdx] + widths[colIdx + 1];
+            const leftW = Math.max(minCol, Math.min(pairTotal - minCol, widths[colIdx] + dx));
+            next[colIdx] = leftW;
+            next[colIdx + 1] = pairTotal - leftW;
+            const totalW = next.reduce((a, b) => a + b, 0) || 1;
+            const frs = next.map((w) => `${(w / totalW * next.length).toFixed(3)}fr`);
+            grid.style.gridTemplateColumns = frs.join(' 8px ');
+          };
+          const onUp = () => {
+            handle.classList.remove('is-dragging');
+            document.body.classList.remove('is-resizing');
+            if (key && grid.style.gridTemplateColumns) writeStore(sizeKey(key), grid.style.gridTemplateColumns);
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+          };
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+        });
+      });
+      if (!savedTracks && defTracks && !grid.style.gridTemplateColumns) {
+        // Default CSS class handles initial columns cleanly
+      }
+    });
+  })();
 
   // 3. Animated Flow / Policy-Path Playback
   const renderFlowPlayback = (report) => {

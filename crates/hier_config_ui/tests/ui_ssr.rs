@@ -756,3 +756,150 @@ async fn ssr_topology_lens_pills_projection_form_and_clear_focus_route_cleanly()
     .await;
     assert_contains_none(&cleared_html, &["data-testid=\"clear-focus-btn\""]);
 }
+
+#[tokio::test]
+async fn ssr_resizable_panels_regex_cohorts_url_preservation_and_canvas_toggle() {
+    let app = make_ui_app(false, true);
+    let topo_html = get_ok(
+        &app,
+        "/?snapshot=scenario:bgp_session_mcdc&tab=topology&lens=l3_routing&node_regex=%5Ear-&cohort_regex=%5E%28%5Ba-z%5D%7B2%2C4%7D%29-&expand_all=true",
+    )
+    .await;
+    assert_contains_all(
+        &topo_html,
+        &[
+            // Resizable panels & localStorage persistence
+            "data-testid=\"inspector-resize-handle\"",
+            "data-testid=\"canvas-resize-handle\"",
+            "data-testid=\"topo-split-resize\"",
+            "hc_panel_size:",
+            "dblclick",
+            // Regex cohort controls & saved cohort presets
+            "data-testid=\"node-regex-input\"",
+            "data-testid=\"cohort-regex-input\"",
+            "data-testid=\"save-cohort-btn\"",
+            "data-testid=\"saved-cohorts-bar\"",
+            "data-testid=\"expand-all-toggle\"",
+            "hc_saved_cohorts",
+            // URL preservation across lens pills & mgmt links
+            "node_regex=%5Ear-",
+            "cohort_regex=%5E%28%5Ba-z%5D%7B2%2C4%7D%29-",
+            "expand_all=true",
+            // Canvas renderer toggle & element
+            "data-testid=\"renderer-toggle\"",
+            "data-testid=\"viz-canvas\"",
+        ],
+    );
+
+    let explorer_html = get_ok(&app, "/?snapshot=scenario:bgp_session_mcdc&tab=explorer").await;
+    assert_contains_all(
+        &explorer_html,
+        &[
+            "id=\"explorer-split-grid\"",
+            "data-testid=\"explorer-resize-1\"",
+            "data-testid=\"explorer-resize-2\"",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn ssr_large_regex_expand_over_120_devices_uses_canvas_and_skips_inline_svg() {
+    let repo_dir = std::env::temp_dir().join(format!(
+        "hc_ui_regex_260_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&repo_dir).expect("mkdir temp repo");
+    for i in 0..260_usize {
+        let name = if i < 160 {
+            format!("ar-rtr-{i:03}")
+        } else {
+            format!("ny-rtr-{i:03}")
+        };
+        let ddir = repo_dir.join(&name);
+        std::fs::create_dir_all(&ddir).expect("mkdir dev");
+        std::fs::write(
+            ddir.join("running-config"),
+            format!(
+                "hostname {name}\n!\ninterface Loopback0\n ip address 10.10.{}.{}/32\n!\n",
+                (i / 250) + 1,
+                (i % 250) + 1
+            ),
+        )
+        .expect("write cfg");
+    }
+
+    let ds = load_config_dir(
+        "repo:ui_regex_260",
+        &repo_dir,
+        Some("ui_regex_260".to_string()),
+    )
+    .expect("load 260-device repo");
+    let registry = Arc::new(SnapshotRegistry::new(None, None));
+    registry.insert(ds);
+    let app = build_app_router(Arc::new(AppState::new(
+        registry,
+        AuthConfig::default(),
+        false,
+    )));
+
+    // 1. Custom cohort_regex groups all 160 AR devices into 1 cohort and 100 NY devices into 1 cohort
+    let cohort_html = get_ok(
+        &app,
+        "/?snapshot=repo:ui_regex_260&tab=topology&cohort_regex=%5E%28%5Ba-z%5D%7B2%2C4%7D%29-",
+    )
+    .await;
+    assert_contains_all(
+        &cohort_html,
+        &[
+            "cohort:regex:ar",
+            "ar (×160)",
+            "cohort:regex:ny",
+            "ny (×100)",
+        ],
+    );
+
+    // 2. Expanding regex cohort (160 devices > 120) bypasses the 100-device wall & switches to <canvas>
+    let started = std::time::Instant::now();
+    let expanded_html = get_ok(
+        &app,
+        "/?snapshot=repo:ui_regex_260&tab=topology&expand_cohort=regex:ar&cohort_regex=%5E%28%5Ba-z%5D%7B2%2C4%7D%29-",
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_contains_all(
+        &expanded_html,
+        &[
+            "data-render-mode=\"canvas\"",
+            "data-node-count=\"160\"",
+            "data-testid=\"viz-canvas\"",
+            "Canvas (60fps)",
+            "ar-rtr-000",
+            "ar-rtr-159",
+        ],
+    );
+    assert_contains_none(&expanded_html, &["<svg class=\"viz-svg\""]);
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "Expanding 160-device regex cohort took too long: {elapsed:?}"
+    );
+
+    // 3. Direct node_regex=^ar- also renders all 160 AR devices in <canvas> mode
+    let regex_html = get_ok(
+        &app,
+        "/?snapshot=repo:ui_regex_260&tab=topology&node_regex=%5Ear-",
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&repo_dir);
+    assert_contains_all(
+        &regex_html,
+        &[
+            "data-render-mode=\"canvas\"",
+            "data-node-count=\"160\"",
+            "data-testid=\"viz-canvas\"",
+        ],
+    );
+    assert_contains_none(&regex_html, &["<svg class=\"viz-svg\""]);
+}
