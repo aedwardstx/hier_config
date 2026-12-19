@@ -2,25 +2,63 @@
 //! resolution (`effective_mtu`) across OSPF, IS-IS, Layer 3 edges,
 //! `InterfacePropertiesQuestion`, and `InterfaceMtuQuestion`.
 
-use crate::common::{row_bool, row_str, row_u64};
-use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, Tree};
+use crate::common::{parse_device, row_bool, row_str, row_u64};
+use hier_config_core::Platform;
 use hier_config_dataplane::Dataplane;
-use hier_config_ir::{EffectiveMtu, MtuSource, effective_mtu};
+use hier_config_ir::{DeviceConfig, EffectiveMtu, MtuSource, effective_mtu};
 use hier_config_questions::{
-    InterfaceMtuQuestion, InterfacePropertiesQuestion, IsisSessionCompatibilityQuestion,
-    Layer3EdgesQuestion, MtuComparator, OspfSessionCompatibilityQuestion,
+    AnswerTable, InterfaceMtuQuestion, InterfacePropertiesQuestion,
+    IsisSessionCompatibilityQuestion, Layer3EdgesQuestion, MtuComparator,
+    OspfSessionCompatibilityQuestion,
 };
 use hier_config_topology::NetworkSnapshot;
 
-fn parse_device(platform: Platform, cfg: &str) -> hier_config_ir::DeviceConfig {
-    let tree = Tree::from_str(platform, cfg).expect("parse vendor config");
-    lower_tree(&tree).expect("lower vendor config")
+fn assert_mtus(dev: &DeviceConfig, expected: &[(&str, u32, MtuSource)]) {
+    for &(iface, mtu, source) in expected {
+        assert_eq!(
+            effective_mtu(dev, iface),
+            EffectiveMtu::new(mtu, source),
+            "effective_mtu mismatch on {iface}"
+        );
+    }
+}
+
+fn dp_from_devices(devices: Vec<(&str, DeviceConfig)>) -> (NetworkSnapshot, Dataplane) {
+    let mut snap = NetworkSnapshot::new();
+    for (name, dev) in devices {
+        snap = snap.with_device(name, dev);
+    }
+    let dp = Dataplane::from_snapshot(&snap);
+    (snap, dp)
+}
+
+fn assert_compat_rows(tbl: &AnswerTable, expected_len: usize, status: &str, reason: Option<&str>) {
+    assert_eq!(tbl.len(), expected_len);
+    for row in tbl.rows() {
+        assert_eq!(row_str(row, "status"), Some(status));
+        if let Some(expected_reason) = reason {
+            assert_eq!(row_str(row, "reason"), Some(expected_reason));
+        }
+    }
+}
+
+fn eos_isis_cfg(
+    hostname: &str,
+    ip: &str,
+    net_id: &str,
+    defaults_mtu: Option<u32>,
+    iface_mtu: Option<u32>,
+) -> String {
+    let defaults = defaults_mtu.map_or_default(|m| format!("interface defaults\n   mtu {m}\n"));
+    let mtu = iface_mtu.map_or_default(|m| format!("   mtu {m}\n"));
+    format!(
+        "hostname {hostname}\n{defaults}interface Ethernet1\n   no switchport\n{mtu}   ip address {ip}\n   isis enable CORE\n   isis network point-to-point\nrouter isis CORE\n   net 49.0001.0000.0000.{net_id}.00\n   is-type level-2\n"
+    )
 }
 
 #[test]
 fn arista_eos_interface_defaults_prevents_false_ospf_and_l3_mtu_mismatch() {
-    let eos_a_cfg = "\
+    let eos_defaults_cfg = "\
 hostname eos-a
 interface defaults
    mtu 9214
@@ -33,7 +71,7 @@ interface Ethernet1
 router ospf 1
    router-id 10.255.0.1
 ";
-    let eos_b_cfg = "\
+    let eos_explicit_cfg = "\
 hostname eos-b
 interface Loopback0
    ip address 10.255.0.2/32
@@ -46,33 +84,27 @@ router ospf 1
    router-id 10.255.0.2
 ";
 
-    let dev_a = parse_device(Platform::AristaEos, eos_a_cfg);
-    let dev_b = parse_device(Platform::AristaEos, eos_b_cfg);
+    let dev_a = parse_device(Platform::AristaEos, eos_defaults_cfg);
+    let dev_b = parse_device(Platform::AristaEos, eos_explicit_cfg);
 
-    assert_eq!(
-        effective_mtu(&dev_a, "Ethernet1"),
-        EffectiveMtu::new(9214, MtuSource::DeviceDefault)
+    assert_mtus(
+        &dev_a,
+        &[
+            ("Ethernet1", 9214, MtuSource::DeviceDefault),
+            ("Loopback0", 65535, MtuSource::VendorDefault),
+        ],
     );
-    assert_eq!(
-        effective_mtu(&dev_a, "Loopback0"),
-        EffectiveMtu::new(65535, MtuSource::VendorDefault)
-    );
-    assert_eq!(
-        effective_mtu(&dev_b, "Ethernet1"),
-        EffectiveMtu::new(9214, MtuSource::Explicit)
-    );
+    assert_mtus(&dev_b, &[("Ethernet1", 9214, MtuSource::Explicit)]);
 
-    let snap = NetworkSnapshot::new()
-        .with_device("eos-a", dev_a)
-        .with_device("eos-b", dev_b);
-    let dp = Dataplane::from_snapshot(&snap);
+    let (snap, dp) = dp_from_devices(vec![("eos-a", dev_a), ("eos-b", dev_b)]);
 
     // No false OSPF IP MTU mismatch between implicit 9214 (interface defaults) and explicit 9214.
-    let ospf_tbl = OspfSessionCompatibilityQuestion::new().execute(&dp);
-    assert_eq!(ospf_tbl.len(), 2);
-    for row in ospf_tbl.rows() {
-        assert_eq!(row_str(row, "status"), Some("UNIQUE_MATCH"));
-    }
+    assert_compat_rows(
+        &OspfSessionCompatibilityQuestion::new().execute(&dp),
+        2,
+        "UNIQUE_MATCH",
+        None,
+    );
 
     // Layer 3 edges report resolved effective MTUs with mtu_mismatch == false.
     let l3_tbl = Layer3EdgesQuestion::new().execute_dataplane(&dp);
@@ -99,71 +131,36 @@ router ospf 1
 
 #[test]
 fn isis_session_compatibility_respects_effective_mtu_and_flags_real_mismatch() {
-    let isis_a_match = "\
-hostname isis-a
-interface defaults
-   mtu 9214
-interface Ethernet1
-   no switchport
-   ip address 10.1.0.1/30
-   isis enable CORE
-   isis network point-to-point
-router isis CORE
-   net 49.0001.0000.0000.0001.00
-   is-type level-2
-";
-    let isis_b_explicit_9214 = "\
-hostname isis-b
-interface Ethernet1
-   no switchport
-   mtu 9214
-   ip address 10.1.0.2/30
-   isis enable CORE
-   isis network point-to-point
-router isis CORE
-   net 49.0001.0000.0000.0002.00
-   is-type level-2
-";
-    let isis_b_default_1500 = "\
-hostname isis-b
-interface Ethernet1
-   no switchport
-   ip address 10.1.0.2/30
-   isis enable CORE
-   isis network point-to-point
-router isis CORE
-   net 49.0001.0000.0000.0002.00
-   is-type level-2
-";
+    let isis_a = eos_isis_cfg("isis-a", "10.1.0.1/30", "0001", Some(9214), None);
+    let isis_b_explicit = eos_isis_cfg("isis-b", "10.1.0.2/30", "0002", None, Some(9214));
+    let isis_b_default = eos_isis_cfg("isis-b", "10.1.0.2/30", "0002", None, None);
 
-    let snap_ok = NetworkSnapshot::new()
-        .with_device("isis-a", parse_device(Platform::AristaEos, isis_a_match))
-        .with_device(
+    let (_, dp_ok) = dp_from_devices(vec![
+        ("isis-a", parse_device(Platform::AristaEos, &isis_a)),
+        (
             "isis-b",
-            parse_device(Platform::AristaEos, isis_b_explicit_9214),
-        );
-    let dp_ok = Dataplane::from_snapshot(&snap_ok);
+            parse_device(Platform::AristaEos, &isis_b_explicit),
+        ),
+    ]);
     assert_eq!(dp_ok.isis_adjacencies().len(), 2);
-    let compat_ok = IsisSessionCompatibilityQuestion::new().execute(&dp_ok);
-    assert_eq!(compat_ok.len(), 2);
-    for row in compat_ok.rows() {
-        assert_eq!(row_str(row, "status"), Some("UNIQUE_MATCH"));
-    }
+    assert_compat_rows(
+        &IsisSessionCompatibilityQuestion::new().execute(&dp_ok),
+        2,
+        "UNIQUE_MATCH",
+        None,
+    );
 
-    let snap_bad = NetworkSnapshot::new()
-        .with_device("isis-a", parse_device(Platform::AristaEos, isis_a_match))
-        .with_device(
-            "isis-b",
-            parse_device(Platform::AristaEos, isis_b_default_1500),
-        );
-    let dp_bad = Dataplane::from_snapshot(&snap_bad);
+    let (_, dp_bad) = dp_from_devices(vec![
+        ("isis-a", parse_device(Platform::AristaEos, &isis_a)),
+        ("isis-b", parse_device(Platform::AristaEos, &isis_b_default)),
+    ]);
     assert!(dp_bad.isis_adjacencies().is_empty());
-    let compat_bad = IsisSessionCompatibilityQuestion::new().execute(&dp_bad);
-    assert_eq!(compat_bad.len(), 2);
-    for row in compat_bad.rows() {
-        assert_eq!(row_str(row, "status"), Some("INCOMPATIBLE"));
-        assert_eq!(row_str(row, "reason"), Some("IS-IS IP MTU mismatch"));
-    }
+    assert_compat_rows(
+        &IsisSessionCompatibilityQuestion::new().execute(&dp_bad),
+        2,
+        "INCOMPATIBLE",
+        Some("IS-IS IP MTU mismatch"),
+    );
 }
 
 #[test]
@@ -200,32 +197,28 @@ router ospf 1
     let dev1 = parse_device(Platform::CiscoIos, ios_r1_cfg);
     let dev2 = parse_device(Platform::CiscoIos, ios_r2_cfg);
 
-    // Subinterface inherits parent's explicit 9000 MTU.
-    assert_eq!(
-        effective_mtu(&dev1, "GigabitEthernet0/0.100"),
-        EffectiveMtu::new(9000, MtuSource::ParentInherited)
+    // Subinterface inherits parent's explicit 9000 MTU; physical resolves `system mtu`.
+    assert_mtus(
+        &dev1,
+        &[
+            ("GigabitEthernet0/0.100", 9000, MtuSource::ParentInherited),
+            ("GigabitEthernet0/1", 9000, MtuSource::DeviceDefault),
+        ],
     );
-    // Implicit physical interfaces resolve device-level `system mtu jumbo 9000` / `system mtu 1500`.
-    assert_eq!(
-        effective_mtu(&dev1, "GigabitEthernet0/1"),
-        EffectiveMtu::new(9000, MtuSource::DeviceDefault)
-    );
-    assert_eq!(
-        effective_mtu(&dev2, "GigabitEthernet0/1"),
-        EffectiveMtu::new(1500, MtuSource::DeviceDefault)
+    assert_mtus(
+        &dev2,
+        &[("GigabitEthernet0/1", 1500, MtuSource::DeviceDefault)],
     );
 
-    let snap = NetworkSnapshot::new()
-        .with_device("ios-r1", dev1)
-        .with_device("ios-r2", dev2);
-    let dp = Dataplane::from_snapshot(&snap);
+    let (snap, dp) = dp_from_devices(vec![("ios-r1", dev1), ("ios-r2", dev2)]);
 
     // OSPF on Gi0/0.100 is compatible (9000 inherited vs 9000 explicit).
-    let ospf_tbl = OspfSessionCompatibilityQuestion::new().execute(&dp);
-    assert_eq!(ospf_tbl.len(), 2);
-    for row in ospf_tbl.rows() {
-        assert_eq!(row_str(row, "status"), Some("UNIQUE_MATCH"));
-    }
+    assert_compat_rows(
+        &OspfSessionCompatibilityQuestion::new().execute(&dp),
+        2,
+        "UNIQUE_MATCH",
+        None,
+    );
 
     // L3 edge on Gi0/1 has a real MTU mismatch (9000 vs 1500), while Gi0/0.100 matches.
     let mismatches = dp.topology().layer3.mtu_mismatches(&snap);
@@ -261,17 +254,13 @@ interface Tunnel2
 
     let dev = parse_device(Platform::CiscoIos, ios_tun_cfg);
 
-    assert_eq!(
-        effective_mtu(&dev, "Tunnel0"),
-        EffectiveMtu::new(1476, MtuSource::TunnelEncapDefault)
-    );
-    assert_eq!(
-        effective_mtu(&dev, "Tunnel1"),
-        EffectiveMtu::new(1420, MtuSource::TunnelEncapDefault)
-    );
-    assert_eq!(
-        effective_mtu(&dev, "Tunnel2"),
-        EffectiveMtu::new(1360, MtuSource::Explicit)
+    assert_mtus(
+        &dev,
+        &[
+            ("Tunnel0", 1476, MtuSource::TunnelEncapDefault),
+            ("Tunnel1", 1420, MtuSource::TunnelEncapDefault),
+            ("Tunnel2", 1360, MtuSource::Explicit),
+        ],
     );
 
     let snap = NetworkSnapshot::new().with_device("tun-r1", dev);

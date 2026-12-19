@@ -253,6 +253,7 @@ vlan 10
 }
 
 #[test]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn arista_eos_evpn_vxlan_ebgp_multicast_banner_and_defaults_zero_residual() {
     let raw = "\
 hostname eos-synth-leaf
@@ -337,25 +338,13 @@ router bgp 65101
     );
     let lowered = assert_zero_residual_and_lossless(Platform::AristaEos, &preprocessed);
 
-    // Banner lowered cleanly into management identity.
     let login_banner = lowered
         .neutral
         .management
         .as_ref()
         .and_then(|m| m.identity.login_banner.as_deref())
         .expect("login banner");
-    assert!(login_banner.contains("Authorized access only."));
-    assert!(login_banner.ends_with("EOF"));
-
-    // VXLAN L2 & L3 VNIs including underlay multicast groups.
     let vnis = lowered.neutral.vxlan_vnis().expect("vxlan vnis");
-    assert_eq!(vnis[&10010].vlan, Some(10));
-    assert_eq!(vnis[&10010].multicast_group, Some(ip4(239, 1, 1, 10)));
-    assert!(vnis[&50001].is_l3);
-    assert_eq!(vnis[&50001].vrf.as_deref(), Some("TENANT"));
-    assert_eq!(vnis[&50001].multicast_group, Some(ip4(239, 1, 2, 1)));
-
-    // BGP maximum-routes, EVPN peer-group activation, and policy references.
     let default_bgp = lowered
         .neutral
         .routing
@@ -363,46 +352,28 @@ router bgp 65101
         .iter()
         .find(|p| p.vrf == "default")
         .expect("default bgp");
-    assert_eq!(
-        default_bgp.peer_groups["EVPN-OVERLAY"]
-            .maximum_prefix
-            .map(|m| m.limit),
-        Some(0)
+    let edge_mp = default_bgp.neighbors[&ip4(203, 0, 113, 6)]
+        .maximum_prefix
+        .expect("edge maximum-routes");
+    let pol = &lowered.neutral.policy;
+    assert_all!(
+        login_banner.contains("Authorized access only."),
+        login_banner.ends_with("EOF"),
+        vnis[&50001].is_l3,
+        pol.prefix_lists.contains_key("PL-UNDERLAY"),
+        pol.community_lists.contains_key("CL-TENANT"),
+        pol.route_policies.contains_key("RM-EVPN-IN"),
     );
-    assert_eq!(
-        default_bgp.peer_groups["UNDERLAY"]
-            .maximum_prefix
-            .map(|m| m.limit),
-        Some(256_000)
-    );
-    let edge_nbr = &default_bgp.neighbors[&ip4(203, 0, 113, 6)];
-    let edge_mp = edge_nbr.maximum_prefix.expect("edge maximum-routes");
-    assert_eq!(edge_mp.limit, 5);
-    assert_eq!(edge_mp.threshold_pct, Some(80));
-    assert_eq!(
-        default_bgp.neighbors[&ip4(198, 51, 100, 254)].activated,
-        Some(true)
-    );
-    assert!(
-        lowered
-            .neutral
-            .policy
-            .prefix_lists
-            .contains_key("PL-UNDERLAY")
-    );
-    assert!(
-        lowered
-            .neutral
-            .policy
-            .community_lists
-            .contains_key("CL-TENANT")
-    );
-    assert!(
-        lowered
-            .neutral
-            .policy
-            .route_policies
-            .contains_key("RM-EVPN-IN")
+    assert_eqs!(
+        vnis[&10010].vlan => Some(10),
+        vnis[&10010].multicast_group => Some(ip4(239, 1, 1, 10)),
+        vnis[&50001].vrf.as_deref() => Some("TENANT"),
+        vnis[&50001].multicast_group => Some(ip4(239, 1, 2, 1)),
+        default_bgp.peer_groups["EVPN-OVERLAY"].maximum_prefix.map(|m| m.limit) => Some(0),
+        default_bgp.peer_groups["UNDERLAY"].maximum_prefix.map(|m| m.limit) => Some(256_000),
+        edge_mp.limit => 5,
+        edge_mp.threshold_pct => Some(80),
+        default_bgp.neighbors[&ip4(198, 51, 100, 254)].activated => Some(true),
     );
     assert!(lowered.neutral.vlans().expect("vlans").contains_key(&10));
 }

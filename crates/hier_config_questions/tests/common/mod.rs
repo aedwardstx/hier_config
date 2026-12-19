@@ -186,29 +186,16 @@ pub(crate) fn static_route_v4_ad(
             address: IpAddr::V4(next_hop),
         },
         admin_distance,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
+        ..static_route_discard(DEFAULT_VRF, "0.0.0.0/0")
     }
 }
 
 pub(crate) fn static_route_ip(vrf: &str, prefix: &str, next_hop: &str) -> StaticRoute {
     StaticRoute {
-        vrf: vrf.to_string(),
-        prefix: ip_pfx(prefix),
         next_hop: StaticRouteNextHop::Ip {
             address: next_hop.parse().expect("valid next-hop IP"),
         },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
+        ..static_route_discard(vrf, prefix)
     }
 }
 
@@ -227,14 +214,10 @@ pub(crate) fn flow(src_ip: IpAddr, dst_ip: IpAddr) -> Flow {
 
 pub(crate) fn tcp_flow(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16) -> Flow {
     Flow {
-        src_ip: IpAddr::V4(src_ip),
-        dst_ip: IpAddr::V4(dst_ip),
         ip_protocol: 6,
         src_port,
         dst_port,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::default(),
+        ..flow(IpAddr::V4(src_ip), IpAddr::V4(dst_ip))
     }
 }
 
@@ -252,27 +235,21 @@ pub(crate) fn tcp_syn_flow(
 
 pub(crate) fn tcp_flow_str(src: &str, dst: &str, src_port: u16, dst_port: u16) -> Flow {
     Flow {
-        src_ip: src.parse().expect("valid src IP"),
-        dst_ip: dst.parse().expect("valid dst IP"),
         ip_protocol: 6,
         src_port,
         dst_port,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::default(),
+        ..flow(
+            src.parse().expect("valid src IP"),
+            dst.parse().expect("valid dst IP"),
+        )
     }
 }
 
 pub(crate) fn icmp_flow(src: Ipv4Addr, dst: Ipv4Addr) -> Flow {
     Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
         ip_protocol: 1,
-        src_port: 0,
-        dst_port: 0,
         icmp_type: 8,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::default(),
+        ..flow(IpAddr::V4(src), IpAddr::V4(dst))
     }
 }
 
