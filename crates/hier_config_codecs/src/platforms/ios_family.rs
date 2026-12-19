@@ -2684,8 +2684,9 @@ pub(crate) fn canonicalize_interface_name_by_table<'a>(
         return Cow::Borrowed(trimmed);
     };
     let (prefix, suffix) = trimmed.split_at(digit_idx);
+    let prefix_trimmed = prefix.trim_end();
     for &(abbr, canonical) in table {
-        if prefix.eq_ignore_ascii_case(abbr) {
+        if prefix_trimmed.eq_ignore_ascii_case(abbr) {
             return if prefix == canonical {
                 Cow::Borrowed(trimmed)
             } else {

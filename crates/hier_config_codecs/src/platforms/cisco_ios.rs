@@ -62,80 +62,45 @@ const MIN_VLAN_ID: u16 = 1;
 const MAX_VLAN_ID: u16 = 4094;
 const ACL_SEQ_STEP: u32 = 10;
 
+const IOS_IFACE_PREFIXES: &[(&str, &str)] = &[
+    ("fa", "FastEthernet"),
+    ("fast", "FastEthernet"),
+    ("fastethernet", "FastEthernet"),
+    ("gi", "GigabitEthernet"),
+    ("gig", "GigabitEthernet"),
+    ("gigabitethernet", "GigabitEthernet"),
+    ("te", "TenGigabitEthernet"),
+    ("ten", "TenGigabitEthernet"),
+    ("tengigabitethernet", "TenGigabitEthernet"),
+    ("twe", "TwentyFiveGigE"),
+    ("twentyfivegige", "TwentyFiveGigE"),
+    ("twentyfivegigabitethernet", "TwentyFiveGigE"),
+    ("fo", "FortyGigabitEthernet"),
+    ("forty", "FortyGigabitEthernet"),
+    ("fortygigabitethernet", "FortyGigabitEthernet"),
+    ("hu", "HundredGigE"),
+    ("hundred", "HundredGigE"),
+    ("hundredgige", "HundredGigE"),
+    ("hundredgigabitethernet", "HundredGigE"),
+    ("po", "Port-channel"),
+    ("port-channel", "Port-channel"),
+    ("portchannel", "Port-channel"),
+    ("lo", "Loopback"),
+    ("loopback", "Loopback"),
+    ("vl", "Vlan"),
+    ("vlan", "Vlan"),
+    ("tu", "Tunnel"),
+    ("tunnel", "Tunnel"),
+    ("e", "Ethernet"),
+    ("eth", "Ethernet"),
+    ("ethernet", "Ethernet"),
+    ("appgi", "AppGigabitEthernet"),
+    ("appgigabitethernet", "AppGigabitEthernet"),
+    ("null", "Null"),
+];
+
 fn canonicalize_interface_name_cow(raw: &str) -> Cow<'_, str> {
-    let trimmed = raw.trim();
-    let Some(digit_idx) = trimmed.find(|c: char| c.is_ascii_digit()) else {
-        return Cow::Borrowed(trimmed);
-    };
-    let (prefix, suffix) = trimmed.split_at(digit_idx);
-    let prefix_trimmed = prefix.trim_end();
-    let canonical_prefix = if prefix_trimmed.eq_ignore_ascii_case("fa")
-        || prefix_trimmed.eq_ignore_ascii_case("fast")
-        || prefix_trimmed.eq_ignore_ascii_case("fastethernet")
-    {
-        "FastEthernet"
-    } else if prefix_trimmed.eq_ignore_ascii_case("gi")
-        || prefix_trimmed.eq_ignore_ascii_case("gig")
-        || prefix_trimmed.eq_ignore_ascii_case("gigabitethernet")
-    {
-        "GigabitEthernet"
-    } else if prefix_trimmed.eq_ignore_ascii_case("te")
-        || prefix_trimmed.eq_ignore_ascii_case("ten")
-        || prefix_trimmed.eq_ignore_ascii_case("tengigabitethernet")
-    {
-        "TenGigabitEthernet"
-    } else if prefix_trimmed.eq_ignore_ascii_case("twe")
-        || prefix_trimmed.eq_ignore_ascii_case("twentyfivegige")
-        || prefix_trimmed.eq_ignore_ascii_case("twentyfivegigabitethernet")
-    {
-        "TwentyFiveGigE"
-    } else if prefix_trimmed.eq_ignore_ascii_case("fo")
-        || prefix_trimmed.eq_ignore_ascii_case("forty")
-        || prefix_trimmed.eq_ignore_ascii_case("fortygigabitethernet")
-    {
-        "FortyGigabitEthernet"
-    } else if prefix_trimmed.eq_ignore_ascii_case("hu")
-        || prefix_trimmed.eq_ignore_ascii_case("hundred")
-        || prefix_trimmed.eq_ignore_ascii_case("hundredgige")
-        || prefix_trimmed.eq_ignore_ascii_case("hundredgigabitethernet")
-    {
-        "HundredGigE"
-    } else if prefix_trimmed.eq_ignore_ascii_case("po")
-        || prefix_trimmed.eq_ignore_ascii_case("port-channel")
-        || prefix_trimmed.eq_ignore_ascii_case("portchannel")
-    {
-        "Port-channel"
-    } else if prefix_trimmed.eq_ignore_ascii_case("lo")
-        || prefix_trimmed.eq_ignore_ascii_case("loopback")
-    {
-        "Loopback"
-    } else if prefix_trimmed.eq_ignore_ascii_case("vl")
-        || prefix_trimmed.eq_ignore_ascii_case("vlan")
-    {
-        "Vlan"
-    } else if prefix_trimmed.eq_ignore_ascii_case("tu")
-        || prefix_trimmed.eq_ignore_ascii_case("tunnel")
-    {
-        "Tunnel"
-    } else if prefix_trimmed.eq_ignore_ascii_case("e")
-        || prefix_trimmed.eq_ignore_ascii_case("eth")
-        || prefix_trimmed.eq_ignore_ascii_case("ethernet")
-    {
-        "Ethernet"
-    } else if prefix_trimmed.eq_ignore_ascii_case("appgi")
-        || prefix_trimmed.eq_ignore_ascii_case("appgigabitethernet")
-    {
-        "AppGigabitEthernet"
-    } else if prefix_trimmed.eq_ignore_ascii_case("null") {
-        "Null"
-    } else {
-        return Cow::Borrowed(trimmed);
-    };
-    if prefix == canonical_prefix {
-        Cow::Borrowed(trimmed)
-    } else {
-        Cow::Owned(format!("{canonical_prefix}{suffix}"))
-    }
+    ios_family::canonicalize_interface_name_by_table(raw, IOS_IFACE_PREFIXES)
 }
 
 /// Expands abbreviated Cisco IOS interface names to canonical full names.

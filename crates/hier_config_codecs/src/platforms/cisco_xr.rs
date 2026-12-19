@@ -180,41 +180,30 @@ impl PlatformCodec for CiscoXrCodec {
     }
 }
 
+const XR_IFACE_PREFIXES: &[(&str, &str)] = &[
+    ("gigabitethernet", "GigabitEthernet"),
+    ("gi", "GigabitEthernet"),
+    ("tengige", "TenGigE"),
+    ("tengigabitethernet", "TenGigE"),
+    ("te", "TenGigE"),
+    ("twentyfivegige", "TwentyFiveGigE"),
+    ("tf", "TwentyFiveGigE"),
+    ("fortygige", "FortyGigE"),
+    ("fo", "FortyGigE"),
+    ("hundredgige", "HundredGigE"),
+    ("hu", "HundredGigE"),
+    ("bundle-ether", "Bundle-Ether"),
+    ("be", "Bundle-Ether"),
+    ("loopback", "Loopback"),
+    ("lo", "Loopback"),
+    ("mgmteth", "MgmtEth"),
+    ("null", "Null"),
+];
+
 /// Expands abbreviated Cisco IOS-XR interface names to canonical long form.
 #[must_use]
 pub fn canonicalize_xr_interface_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-
-    let prefixes: &[(&str, &str)] = &[
-        ("gigabitethernet", "GigabitEthernet"),
-        ("gi", "GigabitEthernet"),
-        ("tengige", "TenGigE"),
-        ("tengigabitethernet", "TenGigE"),
-        ("te", "TenGigE"),
-        ("twentyfivegige", "TwentyFiveGigE"),
-        ("tf", "TwentyFiveGigE"),
-        ("fortygige", "FortyGigE"),
-        ("fo", "FortyGigE"),
-        ("hundredgige", "HundredGigE"),
-        ("hu", "HundredGigE"),
-        ("bundle-ether", "Bundle-Ether"),
-        ("be", "Bundle-Ether"),
-        ("loopback", "Loopback"),
-        ("lo", "Loopback"),
-        ("mgmteth", "MgmtEth"),
-        ("null", "Null"),
-    ];
-
-    for (abbr, canonical) in prefixes {
-        if let Some(suffix) = lower.strip_prefix(abbr)
-            && suffix.starts_with(|c: char| c.is_ascii_digit())
-        {
-            return format!("{canonical}{suffix}");
-        }
-    }
-
-    trimmed.to_string()
+    ios_family::canonicalize_interface_name_by_table(raw, XR_IFACE_PREFIXES).into_owned()
 }
 
 fn canonicalize_interface_children(
