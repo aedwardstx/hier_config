@@ -22,7 +22,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use hier_config_ir::{
     AclAction, AclLine, IpAccessList, IpProtocol, Ipv4Prefix as IrIpv4Prefix, Ipv6AccessList,
     Ipv6AclLine, Ipv6Prefix as IrIpv6Prefix, NeutralConfig, PortRange as IrPortRange,
-    ServiceObjectEntry, TcpFlags as IrTcpFlags,
+    TcpFlags as IrTcpFlags,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -359,39 +359,25 @@ impl FddArena {
     #[inline]
     fn encode_acl_line<F: IpFamily>(&mut self, line: &F::AclLine) -> FddId {
         let mut acc = F::encode_family_fdd(self);
-        let proto = F::line_protocol(line);
-        if proto != IpProtocol::Any
-            && let Some(num) = protocol_number(proto)
-        {
-            let p = self.encode_interval(FddField::IpProtocol, u128::from(num), u128::from(num));
-            acc = self.and(acc, p);
-        }
         if let Some(dst) = F::line_dst_prefix(line) {
             let d = F::encode_prefix_fdd(self, FddField::DstIp, dst);
             acc = self.and(acc, d);
-        }
-        let dst_ports = F::line_dst_ports(line);
-        if !dst_ports.is_empty() {
-            let dp = self.encode_port_ranges(FddField::DstPort, dst_ports);
-            acc = self.and(acc, dp);
         }
         if let Some(src) = F::line_src_prefix(line) {
             let s = F::encode_prefix_fdd(self, FddField::SrcIp, src);
             acc = self.and(acc, s);
         }
-        let src_ports = F::line_src_ports(line);
-        if !src_ports.is_empty() {
-            let sp = self.encode_port_ranges(FddField::SrcPort, src_ports);
-            acc = self.and(acc, sp);
-        }
+        let l4 = self.encode_l4_fields(
+            F::line_protocol(line),
+            F::line_src_ports(line),
+            F::line_dst_ports(line),
+            F::line_icmp_type(line),
+            F::line_icmp_code(line),
+        );
+        acc = self.and(acc, l4);
         if let Some(flags) = F::line_tcp_flags(line) {
             let f = self.encode_tcp_flags_mask(flags);
             acc = self.and(acc, f);
-        }
-        let (icmp_type, icmp_code) = (F::line_icmp_type(line), F::line_icmp_code(line));
-        if icmp_type.is_some() || icmp_code.is_some() {
-            let ic = self.encode_icmp(icmp_type, icmp_code);
-            acc = self.and(acc, ic);
         }
         acc
     }
@@ -543,28 +529,30 @@ impl FddArena {
             return self.encode_ipv4_acl_line(line);
         }
 
-        let dst_fdd = match line.dst_object_group.as_deref() {
-            Some(group_name) => {
-                self.compile_network_object_group(config, group_name, FddField::DstIp, net_og_cache)
+        let mut encode_addr = |arena: &mut Self,
+                               og: Option<&'a str>,
+                               pfx: Option<IrIpv4Prefix>,
+                               field: FddField| {
+            match og {
+                Some(name) => arena.compile_network_object_group(config, name, field, net_og_cache),
+                None => pfx.map_or(FddId::TRUE, |p| arena.encode_ipv4_prefix(field, p)),
             }
-            None => match line.dst_prefix {
-                Some(p) => self.encode_ipv4_prefix(FddField::DstIp, p),
-                None => FddId::TRUE,
-            },
         };
+        let dst_fdd = encode_addr(
+            self,
+            line.dst_object_group.as_deref(),
+            line.dst_prefix,
+            FddField::DstIp,
+        );
         if dst_fdd.is_false() {
             return FddId::FALSE;
         }
-
-        let src_fdd = match line.src_object_group.as_deref() {
-            Some(group_name) => {
-                self.compile_network_object_group(config, group_name, FddField::SrcIp, net_og_cache)
-            }
-            None => match line.src_prefix {
-                Some(p) => self.encode_ipv4_prefix(FddField::SrcIp, p),
-                None => FddId::TRUE,
-            },
-        };
+        let src_fdd = encode_addr(
+            self,
+            line.src_object_group.as_deref(),
+            line.src_prefix,
+            FddField::SrcIp,
+        );
         if src_fdd.is_false() {
             return FddId::FALSE;
         }
@@ -605,7 +593,7 @@ impl FddArena {
         }
         let mut visited = FxHashSet::default();
         let mut prefixes = Vec::new();
-        collect_network_og_prefixes(config, name, &mut visited, &mut prefixes);
+        crate::acl::collect_network_og_prefixes(config, name, &mut visited, &mut prefixes);
         let id = self.encode_ipv4_prefix_set(field, &prefixes);
         cache.insert((name, field), id);
         id
@@ -622,7 +610,7 @@ impl FddArena {
         }
         let mut visited = FxHashSet::default();
         let mut entries = Vec::new();
-        collect_service_og_entries(config, name, &mut visited, &mut entries);
+        crate::acl::collect_service_og_entries(config, name, &mut visited, &mut entries);
         let entry_fdds: Vec<FddId> = entries
             .iter()
             .map(|e| {
@@ -649,9 +637,7 @@ impl FddArena {
         icmp_code: Option<u8>,
     ) -> FddId {
         let mut acc = FddId::TRUE;
-        if protocol != IpProtocol::Any
-            && let Some(num) = protocol_number(protocol)
-        {
+        if let Some(num) = protocol.to_number() {
             let p = self.encode_interval(FddField::IpProtocol, u128::from(num), u128::from(num));
             acc = self.and(acc, p);
         }
@@ -910,6 +896,11 @@ impl FddArena {
     fn apply_binary(&mut self, a: FddId, b: FddId, is_and: bool) -> FddId {
         let fa = self.nodes[a.index()].field;
         let fb = self.nodes[b.index()].field;
+        let (a, b, fa, fb) = if fb < fa {
+            (b, a, fb, fa)
+        } else {
+            (a, b, fa, fb)
+        };
         if fa < fb {
             let edges_a = self.nodes[a.index()].edges.clone();
             let out: Vec<IntervalEdge> = edges_a
@@ -925,22 +916,6 @@ impl FddArena {
                 })
                 .collect();
             return self.mk(fa, out);
-        }
-        if fb < fa {
-            let edges_b = self.nodes[b.index()].edges.clone();
-            let out: Vec<IntervalEdge> = edges_b
-                .into_iter()
-                .map(|e| IntervalEdge {
-                    lo: e.lo,
-                    hi: e.hi,
-                    child: if is_and {
-                        self.and(a, e.child)
-                    } else {
-                        self.or(a, e.child)
-                    },
-                })
-                .collect();
-            return self.mk(fb, out);
         }
 
         // Same field: linear two-pointer interval sweep.
@@ -1004,63 +979,5 @@ impl FddArena {
         self.nodes.push(node.clone());
         self.unique.insert(node, id);
         id
-    }
-}
-
-const fn protocol_number(proto: IpProtocol) -> Option<u8> {
-    match proto {
-        IpProtocol::Any => None,
-        IpProtocol::Icmp => Some(1),
-        IpProtocol::Igmp => Some(2),
-        IpProtocol::Tcp => Some(6),
-        IpProtocol::Udp => Some(17),
-        IpProtocol::Gre => Some(47),
-        IpProtocol::Esp => Some(50),
-        IpProtocol::Ah => Some(51),
-        IpProtocol::Icmpv6 => Some(58),
-        IpProtocol::Ospf => Some(89),
-        IpProtocol::Number(n) => Some(n),
-    }
-}
-
-fn collect_network_og_prefixes<'a>(
-    config: &'a NeutralConfig,
-    name: &'a str,
-    visited: &mut FxHashSet<&'a str>,
-    out: &mut Vec<IrIpv4Prefix>,
-) {
-    if !visited.insert(name) {
-        return;
-    }
-    if let Some(group) = config
-        .security
-        .as_deref()
-        .and_then(|s| s.network_object_groups.get(name))
-    {
-        out.extend_from_slice(&group.prefixes);
-        for nested in &group.nested_groups {
-            collect_network_og_prefixes(config, nested, visited, out);
-        }
-    }
-}
-
-fn collect_service_og_entries<'a>(
-    config: &'a NeutralConfig,
-    name: &'a str,
-    visited: &mut FxHashSet<&'a str>,
-    out: &mut Vec<&'a ServiceObjectEntry>,
-) {
-    if !visited.insert(name) {
-        return;
-    }
-    if let Some(group) = config
-        .security
-        .as_deref()
-        .and_then(|s| s.service_object_groups.get(name))
-    {
-        out.extend(group.entries.iter());
-        for nested in &group.nested_groups {
-            collect_service_og_entries(config, nested, visited, out);
-        }
     }
 }
