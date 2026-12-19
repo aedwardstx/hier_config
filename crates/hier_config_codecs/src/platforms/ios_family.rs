@@ -3420,7 +3420,7 @@ pub(crate) fn attach_pending_iface_ospf(
 pub(crate) fn parse_channel_group(text: &str) -> Option<u32> {
     let rest = text.strip_prefix("channel-group ")?;
     let tokens: Vec<&str> = rest.split_whitespace().collect();
-    if tokens.len() >= 3 && tokens[1] == "mode" {
+    if tokens.len() == 1 || (tokens.len() >= 3 && tokens[1] == "mode") {
         tokens[0].parse::<u32>().ok()
     } else {
         None

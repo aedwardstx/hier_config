@@ -1332,3 +1332,235 @@ set security ike gateway gw1 pre-shared-key ascii-text TopSecretKey123
         "secret-bearing Junos line must stay in Ring 3 residual, never Ring 2"
     );
 }
+
+#[test]
+fn ntb_residual_50_procurve_eos_ios_nxos_aoscx_roundtrip_zero_residual() {
+    // 1. HP ProCurve: policy user redirect, partial user-role stanzas, interface/vlan Ring 2.
+    let procurve_raw = r#"
+hostname "procurve-ntb-50"
+snmpv3 restricted-access
+aaa port-access mac-based 1 quiet-period 30
+power-over-ethernet pre-std-detect ports 1-2
+policy user "guest-policy"
+ 10 class ipv4 "allowall" action permit
+ 40 class ipv4 "web-traffic" action redirect captive-portal
+aaa authorization user-role name "guest-role"
+ vlan-id 60
+ vlan-id-tagged 70
+ captive-portal-profile "use-radius-vsa"
+ logoff-period 21600
+ reauth-period 3600
+vlan 10
+ name "MGMT"
+ ip address dhcp-bootp
+interface 1
+ name "Uplink"
+ dhcp-snooping trust
+ speed-duplex auto-1000
+"#;
+    let pc = assert_zero_residual_and_lossless(Platform::HpProcurve, procurve_raw);
+    assert!(
+        pc.neutral
+            .services
+            .as_deref()
+            .and_then(|s| s.nac_user_roles.get("guest-policy"))
+            .and_then(|r| r.policy.as_deref())
+            .is_some_and(|p| p.contains("action redirect captive-portal"))
+    );
+    let pc_ext = pc.vendor_ext.as_deref().expect("procurve vendor_ext");
+    assert!(
+        pc_ext
+            .data()
+            .stanzas
+            .get("aaa authorization user-role name \"guest-role\"")
+            .is_some_and(|lines| {
+                lines.iter().any(|l| l == "vlan-id-tagged 70")
+                    && lines
+                        .iter()
+                        .any(|l| l == "captive-portal-profile \"use-radius-vsa\"")
+                    && lines.iter().any(|l| l == "logoff-period 21600")
+            })
+    );
+
+    // 2. Arista EOS: multi-VLAN range + name, Ring 2 stanzas, partial interface/route-map/BGP.
+    let eos_raw = r"
+hostname eos-ntb-50
+no service interface inactive port-id allocation disabled
+logging vrf management host 192.0.2.50 514
+logging vrf management source-interface Management1
+snmp-server vrf management local-interface Management1
+ip tacacs vrf management source-interface Management1
+ntp local-interface vrf management Management1
+no spanning-tree vlan-id 4094
+hardware counter feature traffic-policy in
+queue-monitor length
+queue-monitor length tx-latency
+no ip routing
+spanning-tree mst 0 priority 4096
+vlan 10-11
+ name DummySVI
+router multicast
+ ipv4
+  software-forwarding kernel
+ ipv6
+  software-forwarding kernel
+router pim sparse-mode
+ ipv4
+  bfd
+router bfd
+ multihop interval 300 min-rx 300 multiplier 3
+dhcp relay
+ tunnel requests disabled
+queue-monitor
+ no shutdown
+interface Vlan10
+ ip address 192.0.2.1/24
+ no autostate
+interface Port-Channel4094
+ switchport mode trunk
+ switchport trunk group MLAG
+route-map RM-MLAG-IN permit 10
+ description Prefer local routes
+ set local-preference 200
+router bgp 65001
+ router-id 192.0.2.1
+ no bgp default ipv4-unicast
+ graceful-restart
+ graceful-restart restart-time 300
+";
+    let eos = assert_zero_residual_and_lossless(Platform::AristaEos, eos_raw);
+    let vlans = &eos.neutral.switching.as_deref().expect("switching").vlans;
+    assert_eq!(vlans[&10].name.as_deref(), Some("DummySVI"));
+    assert_eq!(vlans[&11].name.as_deref(), Some("DummySVI"));
+
+    // 3. Cisco IOS: call-home, transceiver, wsma, OS commands, partial interface stanzas.
+    let ios_raw = r"
+hostname ios-ntb-50
+boot-start-marker
+boot system switch all flash:packages.conf
+boot-end-marker
+no platform punt-keepalive disable-kernel-core
+no platform management port rate-limit-enabled
+no service dhcp
+no logging console
+logging console emergencies
+ip radius source-interface Loopback0
+ip http active-session-modules none
+ip http secure-active-session-modules none
+ip ssh dh min size 2048
+ip scp server enable
+radius-server dead-criteria time 20 tries 4
+radius-server attribute 11 default direction in
+memory free low-watermark processor 682660
+ntp access-group peer 96
+no errdisable detect cause gbic-invalid
+aaa authentication dot1x default group radius
+dot1x critical eapol
+authentication mac-move permit
+spanning-tree backbonefast
+spanning-tree uplinkfast
+spanning-tree portfast bpduguard default
+no device-tracking logging theft
+license boot level ipbasek9
+policy-map system-cpp-policy
+transceiver type all
+ monitoring
+wsma profile listener http
+ transport http
+call-home
+ contact-email-addr netops@example.net
+ profile CiscoTAC-1
+  active
+  destination transport-method http
+interface GigabitEthernet0/1
+ ip address 192.0.2.1 255.255.255.252
+ device-tracking
+ authentication control-direction in
+ speed nonegotiate
+ no ip proxy-arp
+ ip flow monitor NETFLOW_IN input
+ switchport nonegotiate
+ switchport protected
+ no negotiation auto
+ no ip route-cache
+";
+    let _ios = assert_zero_residual_and_lossless(Platform::CiscoIos, ios_raw);
+
+    // 4. Cisco NX-OS: bare channel-group, Ring 2 stanzas, partial interface/line/vpc/vlan.
+    let nxos_raw = r"
+hostname nxos-ntb-50
+ip as-path access-list AL_ONLY seq 10 permit ^65001_
+fex 101
+ pinning max-links 1
+slot 1
+ port 47-48 type fc
+monitor session 1
+ source interface Ethernet1/1 both
+flow exporter EXP1
+ description NetFlow Exporter
+ destination 192.0.2.50
+configure dual-stage
+ sleep instance 1 60
+vlan 10
+ name APP
+ fcoe vsan 2
+vlan configuration 10
+ ip igmp snooping querier 192.0.2.1
+vpc domain 1
+ peer-keepalive destination 192.0.2.2
+ delay restore 150
+line console
+ exec-timeout 15
+line vty
+ exec-timeout 60
+interface Ethernet1/1
+ channel-group 100
+ no lacp suspend-individual
+ no buffer-boost
+ fec off
+ duplex full
+ flowcontrol send on
+ udld disable
+ no lldp transmit
+ no lldp receive
+interface Vlan10
+ ip address 192.0.2.1/24
+ no autostate
+ no ip passive-interface eigrp 1
+ ip eigrp 1 bfd
+ hsrp use-bia
+";
+    let nx = assert_zero_residual_and_lossless(Platform::CiscoNxos, nxos_raw);
+    assert_eq!(
+        nx.neutral.interfaces["Ethernet1/1"].bundle_id(),
+        Some("port-channel100")
+    );
+
+    // 5. Aruba AOS-CX: interface ip dhcp partial stanza.
+    let aoscx_raw = r"
+hostname aoscx-ntb-50
+interface 1/1/1
+ no shutdown
+ ip dhcp
+";
+    let _aoscx = assert_zero_residual_and_lossless(Platform::ArubaAoscx, aoscx_raw);
+
+    // 6. Secret-token guard: secret-bearing lines must NEVER enter Ring 2 VendorExtension.
+    let ios_secret_raw = "\
+hostname ios-secret-guard
+call-home
+ contact-email-addr netops@example.net
+ password SuperSecretCallHomeKey
+";
+    let lowered_ios_secret = lower_raw(Platform::CiscoIos, ios_secret_raw);
+    assert!(
+        !lowered_ios_secret.residual.is_empty(),
+        "secret-bearing call-home stanza must stay in Ring 3 residual, never Ring 2"
+    );
+    assert!(
+        lowered_ios_secret
+            .vendor_ext
+            .as_deref()
+            .is_none_or(|ve| !ve.data().stanzas.contains_key("call-home"))
+    );
+}

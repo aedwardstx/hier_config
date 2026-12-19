@@ -621,6 +621,41 @@ fn lower_vrf_stanza(
     }
 }
 
+fn apply_eos_vlan_leaf(text: &str, vlan_ids: &[u16], model: &mut NeutralConfig) -> bool {
+    if let Some(name) = text.strip_prefix("name ") {
+        let name_str = name.trim().to_string();
+        for &vlan_id in vlan_ids {
+            if let Some(vlan) = model.switching_mut().vlans.get_mut(&vlan_id) {
+                vlan.name = Some(name_str.clone());
+            }
+        }
+        return true;
+    }
+    if matches!(text, "state suspend" | "state active") {
+        let active = text == "state active";
+        for &vlan_id in vlan_ids {
+            if let Some(vlan) = model.switching_mut().vlans.get_mut(&vlan_id) {
+                vlan.active = Some(active);
+            }
+        }
+        return true;
+    }
+    if let Some(tg_name) = text.strip_prefix("trunk group ").map(str::trim)
+        && !tg_name.is_empty()
+    {
+        for &vlan_id in vlan_ids {
+            if let Some(vlan) = model.switching_mut().vlans.get_mut(&vlan_id) {
+                let groups = &mut vlan.extensions_mut().trunk_groups;
+                if !groups.iter().any(|g| g == tg_name) {
+                    groups.push(tg_name.to_string());
+                }
+            }
+        }
+        return true;
+    }
+    false
+}
+
 fn lower_vlan_stanza(
     tree: &Tree,
     node_id: NodeId,
@@ -628,40 +663,40 @@ fn lower_vlan_stanza(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let Ok(vlan_id) = rest.parse::<u16>() else {
+    let vlan_ids: Vec<u16> = if let Ok(vlan_id) = rest.parse::<u16>() {
+        if vlan_id == 0 || vlan_id > 4094 {
+            return;
+        }
+        vec![vlan_id]
+    } else if (rest.contains(',') || rest.contains('-'))
+        && let Some(ids) = parse_vlan_list(rest)
+        && !ids.is_empty()
+    {
+        ids.into_iter().collect()
+    } else {
         return;
     };
-    if vlan_id == 0 || vlan_id > 4094 {
-        return;
+    for &vlan_id in &vlan_ids {
+        model
+            .switching_mut()
+            .vlans
+            .entry(vlan_id)
+            .or_insert_with(|| NeutralVlan::new(vlan_id));
     }
-    let vlan = model
-        .switching_mut()
-        .vlans
-        .entry(vlan_id)
-        .or_insert_with(|| NeutralVlan::new(vlan_id));
     if tree.arena[node_id].children.is_empty() {
         consumed.mark(node_id);
         return;
     }
+    let mut all_consumed = true;
     for (child_id, text, is_leaf) in ios_family::child_nodes(tree, node_id) {
-        if !is_leaf {
-            continue;
+        if is_leaf && apply_eos_vlan_leaf(text, &vlan_ids, model) {
+            consumed.mark(child_id);
+        } else {
+            all_consumed = false;
         }
-        if let Some(name) = text.strip_prefix("name ") {
-            vlan.name = Some(name.trim().to_string());
-            consumed.mark(child_id);
-        } else if matches!(text, "state suspend" | "state active") {
-            vlan.active = Some(text == "state active");
-            consumed.mark(child_id);
-        } else if let Some(tg_name) = text.strip_prefix("trunk group ").map(str::trim)
-            && !tg_name.is_empty()
-        {
-            let groups = &mut vlan.extensions_mut().trunk_groups;
-            if !groups.iter().any(|g| g == tg_name) {
-                groups.push(tg_name.to_string());
-            }
-            consumed.mark(child_id);
-        }
+    }
+    if all_consumed {
+        consumed.mark(node_id);
     }
 }
 
