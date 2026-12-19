@@ -391,6 +391,15 @@ impl ApplicationService {
             .collect())
     }
 
+    fn read_dataset(
+        &self,
+        principal: &Principal,
+        id: &str,
+    ) -> Result<Arc<crate::datasets::LoadedDataset>, ServerError> {
+        principal.require(Capability::ReadOnly)?;
+        self.registry.get(id)
+    }
+
     /// Returns detailed summary and preset queries for snapshot `id`.
     ///
     /// # Errors
@@ -401,8 +410,7 @@ impl ApplicationService {
         principal: &Principal,
         id: &str,
     ) -> Result<SnapshotSummary, ServerError> {
-        principal.require(Capability::ReadOnly)?;
-        let ds = self.registry.get(id)?;
+        let ds = self.read_dataset(principal, id)?;
         Ok(self.build_summary(&ds))
     }
 
@@ -416,9 +424,7 @@ impl ApplicationService {
         principal: &Principal,
         id: &str,
     ) -> Result<LazySnapshotStatsDto, ServerError> {
-        principal.require(Capability::ReadOnly)?;
-        let ds = self.registry.get(id)?;
-        Ok(ds.lazy_stats().into())
+        Ok(self.read_dataset(principal, id)?.lazy_stats().into())
     }
 
     /// Lists sorted device names in snapshot `id`.
@@ -431,9 +437,7 @@ impl ApplicationService {
         principal: &Principal,
         id: &str,
     ) -> Result<Vec<String>, ServerError> {
-        principal.require(Capability::ReadOnly)?;
-        let ds = self.registry.get(id)?;
-        Ok(ds.device_names())
+        Ok(self.read_dataset(principal, id)?.device_names())
     }
 
     /// Lists device names in snapshot `id` with optional substring search (`q`) and pagination.
@@ -501,13 +505,7 @@ impl ApplicationService {
             .unwrap_or_else(|| serde_json::json!({}));
         let vendor_ext = parsed.get("vendor_ext").cloned();
 
-        let residual_lines: Vec<String> = dev
-            .residual
-            .tree
-            .dump_simple(false)
-            .into_iter()
-            .map(|line: String| redact_secret_line(&line))
-            .collect();
+        let residual_lines = redacted_tree_lines(&dev.residual.tree);
 
         let source_cli_lines: Vec<String> = ds
             .read_raw_source(device_name)
@@ -520,8 +518,7 @@ impl ApplicationService {
         let unknowns_table = UnknownsLedgerQuestion::new()
             .with_nodes([device_name.to_string()])
             .execute(&scoped_snap);
-        let unknowns = serde_json::to_value(&unknowns_table)
-            .map_err(|err| ServerError::Internal(err.to_string()))?;
+        let unknowns = to_json_val(&unknowns_table)?;
 
         Ok(DeviceModelResponse {
             snapshot_id: snapshot_id.to_string(),
@@ -554,12 +551,7 @@ impl ApplicationService {
         let dev = ds.hydrate_single_device(device_name)?;
         let rendered = render_tree(&dev, target, RenderMode::AuditDropResidual)
             .map_err(|err| ServerError::BadRequest(format!("translation failed: {err}")))?;
-        let rendered_lines: Vec<String> = rendered
-            .tree
-            .dump_simple(false)
-            .into_iter()
-            .map(|line| redact_secret_line(&line))
-            .collect();
+        let rendered_lines = redacted_tree_lines(&rendered.tree);
         let warnings: Vec<String> = if rendered.dropped_residual.is_some() {
             vec![
                 "Unmodeled residual lines were dropped during cross-vendor translation".to_string(),
@@ -698,12 +690,9 @@ impl ApplicationService {
         Ok(TraceReportDto {
             accepted: report.accepted,
             epistemic_verdict: format_verdict(report.verdict).to_string(),
-            traces: serde_json::to_value(&report.traces)
-                .map_err(|err| ServerError::Internal(err.to_string()))?,
-            unknowns: serde_json::to_value(&report.unknowns)
-                .map_err(|err| ServerError::Internal(err.to_string()))?,
-            table: serde_json::to_value(&report.table)
-                .map_err(|err| ServerError::Internal(err.to_string()))?,
+            traces: to_json_val(&report.traces)?,
+            unknowns: to_json_val(&report.unknowns)?,
+            table: to_json_val(&report.table)?,
         })
     }
 
@@ -876,12 +865,9 @@ impl ApplicationService {
         Ok(FleetHealthResponse {
             snapshot_id: snapshot_id.to_string(),
             symmetry: symmetry_json,
-            resiliency_issues: serde_json::to_value(&resiliency)
-                .map_err(|err| ServerError::Internal(err.to_string()))?,
-            control_plane_findings: serde_json::to_value(&cp_sec)
-                .map_err(|err| ServerError::Internal(err.to_string()))?,
-            unknowns_summary: serde_json::to_value(&unknowns)
-                .map_err(|err| ServerError::Internal(err.to_string()))?,
+            resiliency_issues: to_json_val(&resiliency)?,
+            control_plane_findings: to_json_val(&cp_sec)?,
+            unknowns_summary: to_json_val(&unknowns)?,
             revision: self.registry.revision(),
         })
     }
@@ -1015,16 +1001,8 @@ impl ApplicationService {
                 .map_err(|err| ServerError::Internal(err.to_string()))?;
             devices.push(DeviceRemediationDto {
                 device: name,
-                remediation_lines: rem
-                    .dump_simple(false)
-                    .into_iter()
-                    .map(|l| redact_secret_line(&l))
-                    .collect(),
-                rollback_lines: rb
-                    .dump_simple(false)
-                    .into_iter()
-                    .map(|l| redact_secret_line(&l))
-                    .collect(),
+                remediation_lines: redacted_tree_lines(rem),
+                rollback_lines: redacted_tree_lines(rb),
             });
         }
 
@@ -1065,6 +1043,17 @@ impl ApplicationService {
     }
 }
 
+fn to_json_val<T: Serialize>(val: &T) -> Result<serde_json::Value, ServerError> {
+    serde_json::to_value(val).map_err(|err| ServerError::Internal(err.to_string()))
+}
+
+fn redacted_tree_lines(tree: &hier_config_core::Tree) -> Vec<String> {
+    tree.dump_simple(false)
+        .into_iter()
+        .map(|line| redact_secret_line(&line))
+        .collect()
+}
+
 const fn format_verdict(verdict: EpistemicVerdict) -> &'static str {
     match verdict {
         EpistemicVerdict::Proven => "proven",
@@ -1099,25 +1088,12 @@ fn build_packet(req: &TraceRequest) -> Result<Packet, ServerError> {
 }
 
 fn parse_platform_name(raw: &str) -> Result<Platform, ServerError> {
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "ARISTA_EOS" => Ok(Platform::AristaEos),
-        "ARUBA_AOSCX" => Ok(Platform::ArubaAoscx),
-        "CISCO_IOS" => Ok(Platform::CiscoIos),
-        "CISCO_NXOS" => Ok(Platform::CiscoNxos),
-        "CISCO_XR" => Ok(Platform::CiscoXr),
-        "FORTINET_FORTIOS" => Ok(Platform::FortinetFortios),
-        "GENERIC" => Ok(Platform::Generic),
-        "HP_COMWARE5" => Ok(Platform::HpComware5),
-        "HP_PROCURVE" => Ok(Platform::HpProcurve),
-        "HUAWEI_VRP" => Ok(Platform::HuaweiVrp),
-        "JUNIPER_JUNOS" => Ok(Platform::JuniperJunos),
-        "NOKIA_SRL" => Ok(Platform::NokiaSrl),
-        "RUCKUS_FASTIRON" => Ok(Platform::RuckusFastiron),
-        "VYOS" => Ok(Platform::Vyos),
-        other => Err(ServerError::BadRequest(format!(
-            "unsupported target platform '{other}'"
-        ))),
-    }
+    raw.trim().parse::<Platform>().map_err(|_| {
+        ServerError::BadRequest(format!(
+            "unsupported target platform '{}'",
+            raw.trim().to_ascii_uppercase()
+        ))
+    })
 }
 
 /// Parses a `Lens` from an optional query string parameter (defaulting to `Lens::L3Routing`).

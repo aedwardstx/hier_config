@@ -86,6 +86,33 @@ pub struct PaginationQuery {
     pub limit: Option<usize>,
 }
 
+impl PaginationQuery {
+    const fn is_active(&self) -> bool {
+        self.q.is_some() || self.offset.is_some() || self.limit.is_some()
+    }
+
+    fn apply<T>(&self, items: Vec<T>, matches: impl Fn(&T, &str) -> bool) -> Vec<T> {
+        if !self.is_active() {
+            return items;
+        }
+        let needle = self
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let mut out: Vec<T> = items
+            .into_iter()
+            .filter(|item| needle.as_deref().is_none_or(|n| matches(item, n)))
+            .skip(self.offset.unwrap_or(0))
+            .collect();
+        if let Some(limit) = self.limit {
+            out.truncate(limit);
+        }
+        out
+    }
+}
+
 /// Query parameters for `POST /api/v1/snapshots/{id}/audit`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AuditQuery {
@@ -271,6 +298,16 @@ async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
     Json(ApiDoc::openapi())
 }
 
+fn app_svc(state: &Arc<AppState>) -> ApplicationService {
+    ApplicationService::new(Arc::clone(&state.registry))
+}
+
+fn to_json_val<T: Serialize>(val: &T) -> Result<Json<serde_json::Value>, ServerError> {
+    serde_json::to_value(val)
+        .map(Json)
+        .map_err(|err| ServerError::Internal(err.to_string()))
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/datasets",
@@ -280,8 +317,7 @@ async fn list_datasets(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Vec<DatasetCatalogEntry>>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    Ok(Json(svc.list_datasets(&principal)?))
+    Ok(Json(app_svc(&state).list_datasets(&principal)?))
 }
 
 #[utoipa::path(
@@ -295,8 +331,7 @@ async fn load_dataset(
     Extension(principal): Extension<Principal>,
     Json(req): Json<LoadDatasetRequest>,
 ) -> Result<Json<SnapshotSummary>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    Ok(Json(svc.load_dataset(&principal, &req.id)?))
+    Ok(Json(app_svc(&state).load_dataset(&principal, &req.id)?))
 }
 
 #[utoipa::path(
@@ -310,9 +345,8 @@ async fn load_directory(
     Extension(principal): Extension<Principal>,
     Json(req): Json<LoadDirectoryRequest>,
 ) -> Result<Json<SnapshotSummary>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
     Ok(Json(
-        svc.load_directory(&principal, &req.path, req.id, req.name)?,
+        app_svc(&state).load_directory(&principal, &req.path, req.id, req.name)?,
     ))
 }
 
@@ -325,8 +359,7 @@ async fn list_snapshots(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Vec<SnapshotSummary>>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    Ok(Json(svc.list_snapshots(&principal)?))
+    Ok(Json(app_svc(&state).list_snapshots(&principal)?))
 }
 
 #[utoipa::path(
@@ -340,8 +373,7 @@ async fn get_snapshot_summary(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<SnapshotSummary>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    Ok(Json(svc.snapshot_summary(&principal, &id)?))
+    Ok(Json(app_svc(&state).snapshot_summary(&principal, &id)?))
 }
 
 #[utoipa::path(
@@ -355,8 +387,7 @@ async fn get_snapshot_stats(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<LazySnapshotStatsDto>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    Ok(Json(svc.lazy_stats(&principal, &id)?))
+    Ok(Json(app_svc(&state).lazy_stats(&principal, &id)?))
 }
 
 async fn snapshot_events_sse(
@@ -397,8 +428,8 @@ async fn list_devices(
     Path(id): Path<String>,
     Query(page): Query<PaginationQuery>,
 ) -> Result<Json<Vec<String>>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    if page.q.is_some() || page.offset.is_some() || page.limit.is_some() {
+    let svc = app_svc(&state);
+    if page.is_active() {
         Ok(Json(svc.list_devices_filtered(
             &principal,
             &id,
@@ -425,8 +456,9 @@ async fn get_device_model(
     Extension(principal): Extension<Principal>,
     Path((id, node)): Path<(String, String)>,
 ) -> Result<Json<DeviceModelResponse>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    Ok(Json(svc.get_device_model(&principal, &id, &node)?))
+    Ok(Json(
+        app_svc(&state).get_device_model(&principal, &id, &node)?,
+    ))
 }
 
 #[utoipa::path(
@@ -445,8 +477,9 @@ async fn translate_device(
     Path((id, node)): Path<(String, String)>,
     Json(req): Json<TranslateDeviceRequest>,
 ) -> Result<Json<TranslateDeviceResponse>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    Ok(Json(svc.translate_device(&principal, &id, &node, &req)?))
+    Ok(Json(
+        app_svc(&state).translate_device(&principal, &id, &node, &req)?,
+    ))
 }
 
 #[utoipa::path(
@@ -462,8 +495,7 @@ async fn run_question(
     Path(id): Path<String>,
     Json(req): Json<QuestionRequest>,
 ) -> Result<Json<QuestionResponse>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    Ok(Json(svc.run_question(&principal, &id, &req)?))
+    Ok(Json(app_svc(&state).run_question(&principal, &id, &req)?))
 }
 
 #[utoipa::path(
@@ -479,11 +511,7 @@ async fn trace_flow(
     Path(id): Path<String>,
     Json(req): Json<TraceRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    let report = svc.trace_flow(&principal, &id, &req)?;
-    let val =
-        serde_json::to_value(&report).map_err(|err| ServerError::Internal(err.to_string()))?;
-    Ok(Json(val))
+    to_json_val(&app_svc(&state).trace_flow(&principal, &id, &req)?)
 }
 
 #[utoipa::path(
@@ -499,11 +527,7 @@ async fn policy_path(
     Path(id): Path<String>,
     Json(req): Json<TraceRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    let report = svc.policy_path(&principal, &id, &req)?;
-    let val =
-        serde_json::to_value(&report).map_err(|err| ServerError::Internal(err.to_string()))?;
-    Ok(Json(val))
+    to_json_val(&app_svc(&state).policy_path(&principal, &id, &req)?)
 }
 
 #[utoipa::path(
@@ -549,33 +573,12 @@ async fn get_assertions(
     Path(id): Path<String>,
     Query(page): Query<PaginationQuery>,
 ) -> Result<Json<AssertionsResponse>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    let mut resp = svc.evaluate_assertions(&principal, &id, None)?;
-    if page.q.is_some() || page.offset.is_some() || page.limit.is_some() {
-        let needle = page
-            .q
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
-        let offset = page.offset.unwrap_or(0);
-        let mut items: Vec<_> = resp
-            .assertions
-            .into_iter()
-            .filter(|item| {
-                needle.as_deref().is_none_or(|n| {
-                    item.name.to_ascii_lowercase().contains(n)
-                        || item.category.to_ascii_lowercase().contains(n)
-                        || item.summary.to_ascii_lowercase().contains(n)
-                })
-            })
-            .skip(offset)
-            .collect();
-        if let Some(limit) = page.limit {
-            items.truncate(limit);
-        }
-        resp.assertions = items;
-    }
+    let mut resp = app_svc(&state).evaluate_assertions(&principal, &id, None)?;
+    resp.assertions = page.apply(resp.assertions, |item, n| {
+        item.name.to_ascii_lowercase().contains(n)
+            || item.category.to_ascii_lowercase().contains(n)
+            || item.summary.to_ascii_lowercase().contains(n)
+    });
     Ok(Json(resp))
 }
 
@@ -631,34 +634,13 @@ async fn get_relationships(
     Path(id): Path<String>,
     Query(page): Query<PaginationQuery>,
 ) -> Result<Json<RelationshipsResponse>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    let mut resp = svc.get_relationships(&principal, &id)?;
-    if page.q.is_some() || page.offset.is_some() || page.limit.is_some() {
-        let needle = page
-            .q
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_ascii_lowercase);
-        let offset = page.offset.unwrap_or(0);
-        let mut items: Vec<_> = resp
-            .relationships
-            .into_iter()
-            .filter(|rel| {
-                needle.as_deref().is_none_or(|n| {
-                    rel.source.to_ascii_lowercase().contains(n)
-                        || rel.target.to_ascii_lowercase().contains(n)
-                        || rel.kind.to_ascii_lowercase().contains(n)
-                        || rel.status.to_ascii_lowercase().contains(n)
-                })
-            })
-            .skip(offset)
-            .collect();
-        if let Some(limit) = page.limit {
-            items.truncate(limit);
-        }
-        resp.relationships = items;
-    }
+    let mut resp = app_svc(&state).get_relationships(&principal, &id)?;
+    resp.relationships = page.apply(resp.relationships, |rel, n| {
+        rel.source.to_ascii_lowercase().contains(n)
+            || rel.target.to_ascii_lowercase().contains(n)
+            || rel.kind.to_ascii_lowercase().contains(n)
+            || rel.status.to_ascii_lowercase().contains(n)
+    });
     Ok(Json(resp))
 }
 
@@ -734,8 +716,7 @@ async fn fleet_health(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<FleetHealthResponse>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    Ok(Json(svc.fleet_health(&principal, &id)?))
+    Ok(Json(app_svc(&state).fleet_health(&principal, &id)?))
 }
 
 #[utoipa::path(
@@ -751,9 +732,10 @@ async fn create_stage(
     Path(id): Path<String>,
     Json(req): Json<CreateStageRequest>,
 ) -> Result<(StatusCode, Json<StageCreatedResponse>), ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    let created = svc.create_stage(&principal, &id, &req)?;
-    Ok((StatusCode::CREATED, Json(created)))
+    Ok((
+        StatusCode::CREATED,
+        Json(app_svc(&state).create_stage(&principal, &id, &req)?),
+    ))
 }
 
 #[utoipa::path(
@@ -770,9 +752,8 @@ async fn stage_diff(
     Extension(principal): Extension<Principal>,
     Path((id, stage_id)): Path<(String, String)>,
 ) -> Result<Json<StageDiffResponse>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
     Ok(Json(
-        svc.stage_diff_reachability(&principal, &id, &stage_id)?,
+        app_svc(&state).stage_diff_reachability(&principal, &id, &stage_id)?,
     ))
 }
 
@@ -790,8 +771,9 @@ async fn stage_remediation(
     Extension(principal): Extension<Principal>,
     Path((id, stage_id)): Path<(String, String)>,
 ) -> Result<Json<StageRemediationResponse>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    Ok(Json(svc.stage_remediation(&principal, &id, &stage_id)?))
+    Ok(Json(
+        app_svc(&state).stage_remediation(&principal, &id, &stage_id)?,
+    ))
 }
 
 #[utoipa::path(
@@ -808,7 +790,6 @@ async fn delete_stage(
     Extension(principal): Extension<Principal>,
     Path((id, stage_id)): Path<(String, String)>,
 ) -> Result<StatusCode, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
-    svc.delete_stage(&principal, &id, &stage_id)?;
+    app_svc(&state).delete_stage(&principal, &id, &stage_id)?;
     Ok(StatusCode::NO_CONTENT)
 }

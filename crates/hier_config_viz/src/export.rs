@@ -179,20 +179,13 @@ impl VisualGraph {
             if node.is_snowflake {
                 label.push_str(" [SNOWFLAKE]");
             }
-            match node.kind {
-                NodeKind::FoldedCohort => {
-                    let _ = writeln!(out, "    {sid}[[\"{label}\"]]");
-                }
-                NodeKind::Host => {
-                    let _ = writeln!(out, "    {sid}([\"{label}\"])");
-                }
-                NodeKind::VirtualServer => {
-                    let _ = writeln!(out, "    {sid}{{\"{label}\"}}");
-                }
-                NodeKind::Device => {
-                    let _ = writeln!(out, "    {sid}[\"{label}\"]");
-                }
-            }
+            let (open, close) = match node.kind {
+                NodeKind::FoldedCohort => ("[[", "]]"),
+                NodeKind::Host => ("([", "])"),
+                NodeKind::VirtualServer => ("{", "}"),
+                NodeKind::Device => ("[", "]"),
+            };
+            let _ = writeln!(out, "    {sid}{open}\"{label}\"{close}");
         }
         for edge in &self.edges {
             let src = sanitize_id(&edge.source);
@@ -778,32 +771,37 @@ fn write_svg_node_badge(
     card_w: f64,
     card_h: f64,
 ) {
-    if node.folded_count > 1 {
-        let _ = writeln!(
-            out,
-            "        <rect x=\"{:.1}\" y=\"{:.1}\" width=\"30\" height=\"16\" rx=\"8\" fill=\"#0284c7\"/>",
-            rx + card_w - 36.0,
-            ry + card_h - 20.0
-        );
-        let _ = writeln!(
-            out,
-            "        <text x=\"{:.1}\" y=\"{:.1}\" fill=\"#ffffff\" font-family=\"ui-monospace,monospace\" font-size=\"9.5\" font-weight=\"700\" text-anchor=\"middle\">×{}</text>",
-            rx + card_w - 21.0,
-            ry + card_h - 9.0,
-            node.folded_count
-        );
+    let (badge_w, fill, font, size, y_off, text) = if node.folded_count > 1 {
+        (
+            30.0_f64,
+            "#0284c7",
+            "ui-monospace,monospace",
+            "9.5",
+            9.0_f64,
+            format!("×{}", node.folded_count),
+        )
     } else if node.is_snowflake {
-        let _ = writeln!(
-            out,
-            "        <rect x=\"{:.1}\" y=\"{:.1}\" width=\"22\" height=\"16\" rx=\"8\" fill=\"#d97706\"/>",
-            rx + card_w - 28.0,
-            ry + card_h - 20.0
-        );
-        let _ = writeln!(
-            out,
-            "        <text x=\"{:.1}\" y=\"{:.1}\" fill=\"#ffffff\" font-family=\"ui-sans-serif,sans-serif\" font-size=\"10\" font-weight=\"700\" text-anchor=\"middle\">❄</text>",
-            rx + card_w - 17.0,
-            ry + card_h - 8.5
-        );
-    }
+        (
+            22.0_f64,
+            "#d97706",
+            "ui-sans-serif,sans-serif",
+            "10",
+            8.5_f64,
+            "❄".to_string(),
+        )
+    } else {
+        return;
+    };
+    let bx = rx + card_w - badge_w - 6.0;
+    let by = ry + card_h - 20.0;
+    let _ = writeln!(
+        out,
+        "        <rect x=\"{bx:.1}\" y=\"{by:.1}\" width=\"{badge_w:.0}\" height=\"16\" rx=\"8\" fill=\"{fill}\"/>"
+    );
+    let _ = writeln!(
+        out,
+        "        <text x=\"{:.1}\" y=\"{:.1}\" fill=\"#ffffff\" font-family=\"{font}\" font-size=\"{size}\" font-weight=\"700\" text-anchor=\"middle\">{text}</text>",
+        bx + badge_w / 2.0,
+        ry + card_h - y_off
+    );
 }

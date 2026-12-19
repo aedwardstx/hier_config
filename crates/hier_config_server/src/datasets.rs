@@ -110,6 +110,21 @@ pub enum NetworkHolder {
     Staged(Arc<StagedNetwork>),
 }
 
+impl NetworkHolder {
+    fn from_overrides(
+        net: Network,
+        neutral_overrides: BTreeMap<String, NeutralDeviceConfig>,
+    ) -> Result<Self, ServerError> {
+        if neutral_overrides.is_empty() {
+            Ok(Self::Direct(Arc::new(net)))
+        } else {
+            net.stage_neutral(neutral_overrides)
+                .map(|s| Self::Staged(Arc::new(s)))
+                .map_err(|err| ServerError::BadRequest(err.to_string()))
+        }
+    }
+}
+
 impl Deref for NetworkHolder {
     type Target = Network;
 
@@ -174,6 +189,28 @@ pub struct LoadedDataset {
 }
 
 impl LoadedDataset {
+    fn new(id: String, kind: DatasetKind, name: String, network: NetworkHolder) -> Self {
+        Self {
+            id,
+            kind,
+            name,
+            description: None,
+            network,
+            preset_queries: Vec::new(),
+            scenario_checks: Vec::new(),
+            hosts: Vec::new(),
+            raw_sources: BTreeMap::new(),
+            lazy_files: BTreeMap::new(),
+            layer1_topology: None,
+            operational_facts: None,
+            load_duration_ms: 0,
+            source_path: None,
+            hydrated_lazy: Arc::new(RwLock::new(BTreeMap::new())),
+            snapshot_cache: Arc::new(OnceLock::new()),
+            dataplane_cache: Arc::new(OnceLock::new()),
+        }
+    }
+
     /// Returns the total number of registered devices in this dataset (`O(1)` for lazy repos).
     #[must_use]
     pub fn device_count(&self) -> usize {
@@ -535,44 +572,40 @@ fn hydrate_lazy_file_entry(
     })
 }
 
-fn hydrate_lazy_batch_parallel(
-    items: &[(String, LazyFileEntry)],
-) -> Vec<(String, NeutralDeviceConfig)> {
+fn run_parallel_chunks<T: Sync, R: Send>(items: &[T], f: impl Fn(&[T]) -> R + Sync) -> Vec<R> {
     if items.is_empty() {
         return Vec::new();
     }
-    let worker_count = std::thread::available_parallelism()
+    let workers = std::thread::available_parallelism()
         .map_or(4, std::num::NonZeroUsize::get)
         .clamp(1, 16)
         .min(items.len());
-    let chunk_size = items.len().div_ceil(worker_count);
-    let mut results = Vec::with_capacity(items.len());
-
+    let chunk_size = items.len().div_ceil(workers);
     std::thread::scope(|scope| {
         let handles: Vec<_> = items
             .chunks(chunk_size)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    let mut local = Vec::with_capacity(chunk.len());
-                    for (name, entry) in chunk {
-                        match hydrate_lazy_file_entry(name, entry) {
-                            Ok(dev) => local.push((name.clone(), dev)),
-                            Err(err) => {
-                                log_skipped_file(&entry.path, name, &err.to_string());
-                            }
-                        }
-                    }
-                    local
-                })
-            })
+            .map(|chunk| scope.spawn(|| f(chunk)))
             .collect();
-        for handle in handles {
-            if let Ok(local) = handle.join() {
-                results.extend(local);
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    })
+}
+
+fn hydrate_lazy_batch_parallel(
+    items: &[(String, LazyFileEntry)],
+) -> Vec<(String, NeutralDeviceConfig)> {
+    run_parallel_chunks(items, |chunk| {
+        let mut local = Vec::with_capacity(chunk.len());
+        for (name, entry) in chunk {
+            match hydrate_lazy_file_entry(name, entry) {
+                Ok(dev) => local.push((name.clone(), dev)),
+                Err(err) => log_skipped_file(&entry.path, name, &err.to_string()),
             }
         }
-    });
-    results
+        local
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Loads a standard snapshot directory (`configs/` or root + optional `layer1_topology.json`).
@@ -597,25 +630,16 @@ pub fn load_snapshot_dir(id: impl Into<String>, dir: &Path) -> Result<LoadedData
         .to_string();
     let load_duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    Ok(LoadedDataset {
+    let mut ds = LoadedDataset::new(
         id,
-        kind: DatasetKind::SnapshotDir,
+        DatasetKind::SnapshotDir,
         name,
-        description: Some(format!("Snapshot directory: {}", canon.display())),
-        network: NetworkHolder::Direct(Arc::new(network)),
-        preset_queries: Vec::new(),
-        scenario_checks: Vec::new(),
-        hosts: Vec::new(),
-        raw_sources: BTreeMap::new(),
-        lazy_files: BTreeMap::new(),
-        layer1_topology: None,
-        operational_facts: None,
-        load_duration_ms,
-        source_path: Some(canon),
-        hydrated_lazy: Arc::new(RwLock::new(BTreeMap::new())),
-        snapshot_cache: Arc::new(OnceLock::new()),
-        dataplane_cache: Arc::new(OnceLock::new()),
-    })
+        NetworkHolder::Direct(Arc::new(network)),
+    );
+    ds.description = Some(format!("Snapshot directory: {}", canon.display()));
+    ds.load_duration_ms = load_duration_ms;
+    ds.source_path = Some(canon);
+    Ok(ds)
 }
 
 fn is_config_cli_ext(path: &Path) -> bool {
@@ -794,34 +818,17 @@ pub fn load_example_dir(
         }
     }
 
-    let holder = if neutral_overrides.is_empty() {
-        NetworkHolder::Direct(Arc::new(net))
-    } else {
-        let staged = net
-            .stage_neutral(neutral_overrides)
-            .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-        NetworkHolder::Staged(Arc::new(staged))
-    };
-
-    Ok(LoadedDataset {
-        id: format!("example:{dir_name}"),
-        kind: DatasetKind::ExampleDir,
-        name: dir_name.to_string(),
-        description: Some(format!("Loaded example directory '{dir_name}'")),
-        network: holder,
-        preset_queries: Vec::new(),
-        scenario_checks: Vec::new(),
-        hosts: Vec::new(),
-        raw_sources,
-        lazy_files: BTreeMap::new(),
-        layer1_topology: None,
-        operational_facts: None,
-        load_duration_ms: 0,
-        source_path: Some(dir),
-        hydrated_lazy: Arc::new(RwLock::new(BTreeMap::new())),
-        snapshot_cache: Arc::new(OnceLock::new()),
-        dataplane_cache: Arc::new(OnceLock::new()),
-    })
+    let holder = NetworkHolder::from_overrides(net, neutral_overrides)?;
+    let mut ds = LoadedDataset::new(
+        format!("example:{dir_name}"),
+        DatasetKind::ExampleDir,
+        dir_name.to_string(),
+        holder,
+    );
+    ds.description = Some(format!("Loaded example directory '{dir_name}'"));
+    ds.raw_sources = raw_sources;
+    ds.source_path = Some(dir);
+    Ok(ds)
 }
 
 fn parse_neutral_json(text: &str, name: &str) -> Result<NeutralDeviceConfig, ServerError> {
@@ -947,22 +954,17 @@ struct ScenarioCheckDoc {
 fn parse_standard_platform(raw: &str) -> Option<Platform> {
     let norm = raw.trim().to_ascii_uppercase().replace('-', "_");
     match norm.as_str() {
-        "ARISTA_EOS" | "EOS" => Some(Platform::AristaEos),
-        "ARUBA_AOSCX" | "AOSCX" => Some(Platform::ArubaAoscx),
-        "CISCO_IOS" | "IOS" | "CISCO_IOSXE" | "IOSXE" => Some(Platform::CiscoIos),
-        "CISCO_NXOS" | "NXOS" => Some(Platform::CiscoNxos),
-        "CISCO_XR" | "IOSXR" | "IOS_XR" => Some(Platform::CiscoXr),
-        "FORTINET_FORTIOS" | "FORTIOS" => Some(Platform::FortinetFortios),
-        "GENERIC" => Some(Platform::Generic),
-        "HP_COMWARE5" | "COMWARE" | "COMWARE5" => Some(Platform::HpComware5),
-        "HP_PROCURVE" | "PROCURVE" => Some(Platform::HpProcurve),
-        "HUAWEI_VRP" | "VRP" => Some(Platform::HuaweiVrp),
-        "JUNIPER_JUNOS" | "JUNOS" => Some(Platform::JuniperJunos),
-        "NOKIA_SRL" | "SRL" | "SRLINUX" => Some(Platform::NokiaSrl),
-        "RUCKUS_FASTIRON" | "FASTIRON" => Some(Platform::RuckusFastiron),
-        "VYOS" => Some(Platform::Vyos),
-        _ => None,
+        "CISCO_IOSXE" | "IOSXE" => Some(Platform::CiscoIos),
+        "COMWARE" => Some(Platform::HpComware5),
+        "SRLINUX" => Some(Platform::NokiaSrl),
+        _ => norm.parse::<Platform>().ok(),
     }
+}
+
+fn parse_lb_codec(text: &str, f: fn(&str, &mut NeutralConfig)) -> NeutralDeviceConfig {
+    let mut neutral = NeutralConfig::default();
+    f(text, &mut neutral);
+    DeviceConfig::from_neutral(neutral)
 }
 
 fn parse_standalone_codec(
@@ -987,21 +989,9 @@ fn parse_standalone_codec(
             .map_err(|err| ServerError::BadRequest(format!("openconfig parse error: {err}"))),
         "NOKIA_SROS" | "SROS" => Ok(DeviceConfig::from_neutral(parse_nokia_sros_config(text))),
         "F5_TMSH" => Ok(DeviceConfig::from_neutral(parse_f5_tmsh_config(text))),
-        "F5_BIGIP" | "BIGIP" => {
-            let mut neutral = NeutralConfig::default();
-            parse_f5_bigip_lb(text, &mut neutral);
-            Ok(DeviceConfig::from_neutral(neutral))
-        }
-        "A10_SLB" | "A10_ACOS" | "A10" | "ACOS" => {
-            let mut neutral = NeutralConfig::default();
-            parse_a10_slb(text, &mut neutral);
-            Ok(DeviceConfig::from_neutral(neutral))
-        }
-        "HAPROXY" => {
-            let mut neutral = NeutralConfig::default();
-            parse_haproxy_lb(text, &mut neutral);
-            Ok(DeviceConfig::from_neutral(neutral))
-        }
+        "F5_BIGIP" | "BIGIP" => Ok(parse_lb_codec(text, parse_f5_bigip_lb)),
+        "A10_SLB" | "A10_ACOS" | "A10" | "ACOS" => Ok(parse_lb_codec(text, parse_a10_slb)),
+        "HAPROXY" => Ok(parse_lb_codec(text, parse_haproxy_lb)),
         "FASTPATH" => Ok(DeviceConfig::from_neutral(parse_fastpath_config(text))),
         "MRV" => Ok(DeviceConfig::from_neutral(parse_mrv_config(text))),
         "NEUTRAL_JSON" | "JSON" => parse_neutral_json(text, dev_name),
@@ -1086,32 +1076,66 @@ pub fn load_scenario_by_stem(
     load_scenario_file(&path)
 }
 
+fn load_cloud_provider<T, E: std::fmt::Display>(
+    snap: &mut NetworkSnapshot,
+    label: &str,
+    val: Option<&serde_json::Value>,
+    loader: fn(&mut NetworkSnapshot, &str) -> Result<T, E>,
+) -> Result<(), ServerError> {
+    let Some(v) = val else {
+        return Ok(());
+    };
+    let s = serde_json::to_string(v)
+        .map_err(|err| ServerError::BadRequest(format!("{label} json error: {err}")))?;
+    loader(snap, &s)
+        .map_err(|err| ServerError::BadRequest(format!("{label} cloud load error: {err}")))?;
+    Ok(())
+}
+
 fn load_cloud_into_neutrals(
     cloud: &ScenarioCloudDoc,
     neutral_overrides: &mut BTreeMap<String, NeutralDeviceConfig>,
 ) -> Result<(), ServerError> {
     let mut cloud_snap = NetworkSnapshot::new();
-    if let Some(aws) = &cloud.aws_json {
-        let s = serde_json::to_string(aws)
-            .map_err(|err| ServerError::BadRequest(format!("aws json error: {err}")))?;
-        load_aws_json_into_snapshot(&mut cloud_snap, &s)
-            .map_err(|err| ServerError::BadRequest(format!("aws cloud load error: {err}")))?;
-    }
-    if let Some(azure) = &cloud.azure_json {
-        let s = serde_json::to_string(azure)
-            .map_err(|err| ServerError::BadRequest(format!("azure json error: {err}")))?;
-        load_azure_json_into_snapshot(&mut cloud_snap, &s)
-            .map_err(|err| ServerError::BadRequest(format!("azure cloud load error: {err}")))?;
-    }
-    if let Some(gcp) = &cloud.gcp_json {
-        let s = serde_json::to_string(gcp)
-            .map_err(|err| ServerError::BadRequest(format!("gcp json error: {err}")))?;
-        load_gcp_json_into_snapshot(&mut cloud_snap, &s)
-            .map_err(|err| ServerError::BadRequest(format!("gcp cloud load error: {err}")))?;
-    }
+    load_cloud_provider(
+        &mut cloud_snap,
+        "aws",
+        cloud.aws_json.as_ref(),
+        load_aws_json_into_snapshot,
+    )?;
+    load_cloud_provider(
+        &mut cloud_snap,
+        "azure",
+        cloud.azure_json.as_ref(),
+        load_azure_json_into_snapshot,
+    )?;
+    load_cloud_provider(
+        &mut cloud_snap,
+        "gcp",
+        cloud.gcp_json.as_ref(),
+        load_gcp_json_into_snapshot,
+    )?;
     for (name, dev) in cloud_snap.devices() {
         neutral_overrides.insert(name.clone(), dev.clone());
     }
+    Ok(())
+}
+
+fn load_fw_mgr<T, E: std::fmt::Display>(
+    label: &str,
+    val: Option<&serde_json::Value>,
+    parse: fn(&str) -> Result<T, E>,
+    flatten: fn(&T) -> Result<BTreeMap<String, NeutralDeviceConfig>, String>,
+    out: &mut BTreeMap<String, NeutralDeviceConfig>,
+) -> Result<(), ServerError> {
+    let Some(v) = val else {
+        return Ok(());
+    };
+    let s = serde_json::to_string(v)
+        .map_err(|err| ServerError::BadRequest(format!("{label} json error: {err}")))?;
+    let parsed =
+        parse(&s).map_err(|err| ServerError::BadRequest(format!("{label} parse error: {err}")))?;
+    out.extend(flatten(&parsed).map_err(ServerError::BadRequest)?);
     Ok(())
 }
 
@@ -1119,23 +1143,20 @@ fn load_fw_manager_into_neutrals(
     fwm: &ScenarioFirewallManagerDoc,
     neutral_overrides: &mut BTreeMap<String, NeutralDeviceConfig>,
 ) -> Result<(), ServerError> {
-    if let Some(pan) = &fwm.panorama_json {
-        let s = serde_json::to_string(pan)
-            .map_err(|err| ServerError::BadRequest(format!("panorama json error: {err}")))?;
-        let export = parse_panorama_export_json(&s)
-            .map_err(|err| ServerError::BadRequest(format!("panorama parse error: {err}")))?;
-        let flattened = flatten_panorama_all(&export).map_err(ServerError::BadRequest)?;
-        neutral_overrides.extend(flattened);
-    }
-    if let Some(fmg) = &fwm.fortimanager_json {
-        let s = serde_json::to_string(fmg)
-            .map_err(|err| ServerError::BadRequest(format!("fortimanager json error: {err}")))?;
-        let adom = parse_fortimanager_adom_json(&s)
-            .map_err(|err| ServerError::BadRequest(format!("fortimanager parse error: {err}")))?;
-        let flattened = flatten_fortimanager_all(&adom).map_err(ServerError::BadRequest)?;
-        neutral_overrides.extend(flattened);
-    }
-    Ok(())
+    load_fw_mgr(
+        "panorama",
+        fwm.panorama_json.as_ref(),
+        parse_panorama_export_json,
+        flatten_panorama_all,
+        neutral_overrides,
+    )?;
+    load_fw_mgr(
+        "fortimanager",
+        fwm.fortimanager_json.as_ref(),
+        parse_fortimanager_adom_json,
+        flatten_fortimanager_all,
+        neutral_overrides,
+    )
 }
 
 /// Loads a declarative `schema_version: 1` JSON scenario file into a live [`LoadedDataset`].
@@ -1225,14 +1246,7 @@ pub fn load_scenario_file(path: &Path) -> Result<LoadedDataset, ServerError> {
         net = net.with_facts(facts);
     }
 
-    let holder = if neutral_overrides.is_empty() {
-        NetworkHolder::Direct(Arc::new(net))
-    } else {
-        let staged = net
-            .stage_neutral(neutral_overrides)
-            .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-        NetworkHolder::Staged(Arc::new(staged))
-    };
+    let holder = NetworkHolder::from_overrides(net, neutral_overrides)?;
 
     let hosts = doc
         .hosts
@@ -1277,25 +1291,19 @@ pub fn load_scenario_file(path: &Path) -> Result<LoadedDataset, ServerError> {
         });
     }
 
-    Ok(LoadedDataset {
-        id: format!("scenario:{stem}"),
-        kind: DatasetKind::DeclarativeScenario,
-        name: if doc.name.is_empty() { stem } else { doc.name },
-        description: doc.description,
-        network: holder,
-        preset_queries,
-        scenario_checks,
-        hosts,
-        raw_sources,
-        lazy_files: BTreeMap::new(),
-        layer1_topology: None,
-        operational_facts: None,
-        load_duration_ms: 0,
-        source_path: Some(canon),
-        hydrated_lazy: Arc::new(RwLock::new(BTreeMap::new())),
-        snapshot_cache: Arc::new(OnceLock::new()),
-        dataplane_cache: Arc::new(OnceLock::new()),
-    })
+    let mut ds = LoadedDataset::new(
+        format!("scenario:{stem}"),
+        DatasetKind::DeclarativeScenario,
+        if doc.name.is_empty() { stem } else { doc.name },
+        holder,
+    );
+    ds.description = doc.description;
+    ds.preset_queries = preset_queries;
+    ds.scenario_checks = scenario_checks;
+    ds.hosts = hosts;
+    ds.raw_sources = raw_sources;
+    ds.source_path = Some(canon);
+    Ok(ds)
 }
 
 // ---------------------------------------------------------------------------
@@ -1307,83 +1315,82 @@ const MAX_SCAN_DEPTH: usize = 12;
 const SNIFF_BYTES: usize = 4096;
 
 fn is_skipped_dir_name(name: &str) -> bool {
-    name.starts_with('.')
-        || matches!(
-            name,
-            "node_modules"
-                | "target"
-                | "__pycache__"
-                | ".git"
-                | ".venv"
-                | "venv"
-                | "dist"
-                | "build"
-        )
+    const SKIP_DIRS: &[&str] = &[
+        "node_modules",
+        "target",
+        "__pycache__",
+        ".git",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+    ];
+    name.starts_with('.') || SKIP_DIRS.contains(&name)
 }
 
 fn is_known_operational_fact_name(stem_lower: &str) -> bool {
+    const FACT_NAMES: &[&str] = &[
+        "interface_status",
+        "interfaces_status",
+        "show_interface_status",
+        "show_interfaces_status",
+        "lldp",
+        "lldp_neighbors",
+        "lldp_neighbor",
+        "show_lldp",
+        "show_lldp_neighbors",
+        "cdp",
+        "cdp_neighbors",
+        "cdp_neighbor",
+        "show_cdp",
+        "show_cdp_neighbors",
+        "arp",
+        "arp_table",
+        "ip_arp",
+        "show_arp",
+        "show_ip_arp",
+        "mac_table",
+        "mac_address_table",
+        "show_mac",
+        "show_mac_address_table",
+        "bgp_summary",
+        "bgp_neighbors",
+        "bgp_table",
+        "show_bgp",
+        "show_ip_bgp",
+        "ospf_neighbors",
+        "ospf_database",
+        "show_ospf",
+        "show_ip_ospf",
+        "isis_neighbors",
+        "isis_adjacencies",
+        "route_table",
+        "routing_table",
+        "show_ip_route",
+        "inventory",
+        "ansible_inventory",
+        "metadata",
+        "meta",
+        "facts",
+        "device_facts",
+        "ntb_facts",
+        "collectors",
+        "collector_metadata",
+        "snapshot_metadata",
+        "show_version",
+        "transceivers",
+        "optics",
+        "environment",
+        "sensors",
+        "syslog",
+        "tech_support",
+        "show_tech",
+        "layer1_topology",
+        "topology",
+        "manifest",
+    ];
     let norm = stem_lower.replace('-', "_");
-    matches!(
-        norm.as_str(),
-        "interface_status"
-            | "interfaces_status"
-            | "show_interface_status"
-            | "show_interfaces_status"
-            | "lldp"
-            | "lldp_neighbors"
-            | "lldp_neighbor"
-            | "show_lldp"
-            | "show_lldp_neighbors"
-            | "cdp"
-            | "cdp_neighbors"
-            | "cdp_neighbor"
-            | "show_cdp"
-            | "show_cdp_neighbors"
-            | "arp"
-            | "arp_table"
-            | "ip_arp"
-            | "show_arp"
-            | "show_ip_arp"
-            | "mac_table"
-            | "mac_address_table"
-            | "show_mac"
-            | "show_mac_address_table"
-            | "bgp_summary"
-            | "bgp_neighbors"
-            | "bgp_table"
-            | "show_bgp"
-            | "show_ip_bgp"
-            | "ospf_neighbors"
-            | "ospf_database"
-            | "show_ospf"
-            | "show_ip_ospf"
-            | "isis_neighbors"
-            | "isis_adjacencies"
-            | "route_table"
-            | "routing_table"
-            | "show_ip_route"
-            | "inventory"
-            | "ansible_inventory"
-            | "metadata"
-            | "meta"
-            | "facts"
-            | "device_facts"
-            | "ntb_facts"
-            | "collectors"
-            | "collector_metadata"
-            | "snapshot_metadata"
-            | "show_version"
-            | "transceivers"
-            | "optics"
-            | "environment"
-            | "sensors"
-            | "syslog"
-            | "tech_support"
-            | "show_tech"
-            | "layer1_topology"
-            | "topology"
-            | "manifest"
-    )
+    FACT_NAMES.contains(&norm.as_str())
 }
 
 fn is_non_config_extension(ext_lower: &str) -> bool {
@@ -1403,6 +1410,32 @@ fn is_non_config_extension(ext_lower: &str) -> bool {
 }
 
 fn is_known_non_config_file(path: &Path) -> bool {
+    const DOC_PREFIXES: &[&str] = &[
+        "readme",
+        "license",
+        "changelog",
+        "contributing",
+        "copying",
+        "notice",
+    ];
+    const BUILD_FILES: &[&str] = &[
+        "cargo.toml",
+        "cargo.lock",
+        "pyproject.toml",
+        "package.json",
+        "package-lock.json",
+        "poetry.lock",
+        "uv.lock",
+        "makefile",
+        "dockerfile",
+        "jenkinsfile",
+        "vagrantfile",
+        "procfile",
+        "gemfile",
+        "codeowners",
+        "requirements.txt",
+        "constraints.txt",
+    ];
     if is_metadata_json(path) {
         return true;
     }
@@ -1411,34 +1444,9 @@ fn is_known_non_config_file(path: &Path) -> bool {
             return true;
         }
         let lower = name.to_ascii_lowercase();
-        if lower.starts_with("readme")
-            || lower.starts_with("license")
-            || lower.starts_with("changelog")
-            || lower.starts_with("contributing")
-            || lower.starts_with("copying")
-            || lower.starts_with("notice")
+        if DOC_PREFIXES.iter().any(|p| lower.starts_with(p))
+            || BUILD_FILES.contains(&lower.as_str())
         {
-            return true;
-        }
-        if matches!(
-            lower.as_str(),
-            "cargo.toml"
-                | "cargo.lock"
-                | "pyproject.toml"
-                | "package.json"
-                | "package-lock.json"
-                | "poetry.lock"
-                | "uv.lock"
-                | "makefile"
-                | "dockerfile"
-                | "jenkinsfile"
-                | "vagrantfile"
-                | "procfile"
-                | "gemfile"
-                | "codeowners"
-                | "requirements.txt"
-                | "constraints.txt"
-        ) {
             return true;
         }
     }
@@ -1453,134 +1461,66 @@ fn is_known_non_config_file(path: &Path) -> bool {
 }
 
 fn is_preferred_config_ext(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|s| s.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some(
-            "cfg"
-                | "conf"
-                | "txt"
-                | "set"
-                | "ios"
-                | "eos"
-                | "nxos"
-                | "xr"
-                | "junos"
-                | "cli"
-                | "config"
-        )
-    )
+    const EXTS: &[&str] = &[
+        "cfg", "conf", "txt", "set", "ios", "eos", "nxos", "xr", "junos", "cli", "config",
+    ];
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| EXTS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 fn looks_like_non_config_sample(sample: &str) -> bool {
+    const YAML_TOKENS: &[&str] = &[
+        "!!python/",
+        "__dict__:",
+        "__state__:",
+        "!!binary",
+        "!!omap",
+        "!!set",
+    ];
+    const FRONTMATTER: &[&str] = &["---\n", "---\r", "--- ", "%YAML "];
+    const MARKUP_PREFIXES: &[&str] =
+        &["<?xml", "<!doctype html", "<html", "<head", "<body", "<!--"];
+
     let trimmed = sample.trim_start_matches('\u{feff}').trim_start();
-    if trimmed.is_empty() {
-        return true;
-    }
-
-    // Reject Python / YAML serialization dumps (e.g. PyYAML `!!python/object:...`, `__dict__:`).
-    if trimmed.contains("!!python/")
-        || trimmed.contains("__dict__:")
-        || trimmed.contains("__state__:")
-        || trimmed.contains("!!binary")
-        || trimmed.contains("!!omap")
-        || trimmed.contains("!!set")
+    if trimmed.is_empty()
+        || YAML_TOKENS.iter().any(|t| trimmed.contains(t))
+        || trimmed == "---"
+        || FRONTMATTER.iter().any(|p| trimmed.starts_with(p))
+        || trimmed.starts_with("#!/")
     {
         return true;
     }
-
-    // Reject YAML document frontmatter (`---`) or `%YAML` directives.
-    if trimmed == "---"
-        || trimmed.starts_with("---\n")
-        || trimmed.starts_with("---\r")
-        || trimmed.starts_with("--- ")
-        || trimmed.starts_with("%YAML ")
-    {
-        return true;
-    }
-
-    // Reject YAML sequence-of-mappings documents (e.g. `- duplex: ...`).
     if trimmed.starts_with("- ")
-        && (trimmed.contains(": ")
-            || trimmed.contains(":\n")
-            || trimmed.contains(":\r")
-            || trimmed.contains("!!"))
+        && [": ", ":\n", ":\r", "!!"]
+            .iter()
+            .any(|t| trimmed.contains(t))
     {
         return true;
     }
-
-    // Reject XML, HTML, and executable shell/script shebangs.
     let lower_prefix: String = trimmed
         .chars()
         .take(32)
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    lower_prefix.starts_with("<?xml")
-        || lower_prefix.starts_with("<!doctype html")
-        || lower_prefix.starts_with("<html")
-        || lower_prefix.starts_with("<head")
-        || lower_prefix.starts_with("<body")
-        || lower_prefix.starts_with("<!--")
-        || trimmed.starts_with("#!/")
-}
-
-fn sniff_is_candidate_config(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CONFIG_FILE_BYTES {
-        return false;
-    }
-    let Ok(mut file) = fs::File::open(path) else {
-        return false;
-    };
-    let mut buf = [0u8; SNIFF_BYTES];
-    let Ok(n) = file.read(&mut buf) else {
-        return false;
-    };
-    if n == 0 {
-        return false;
-    }
-    let sample = &buf[..n];
-    if sample
-        .iter()
-        .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0c)))
-    {
-        return false;
-    }
-    // Accept valid UTF-8 (allowing a partial trailing multi-byte sequence at buffer boundary).
-    let text = match std::str::from_utf8(sample) {
-        Ok(s) => s,
-        Err(err) if err.error_len().is_none() => {
-            std::str::from_utf8(&sample[..err.valid_up_to()]).unwrap_or("")
-        }
-        Err(_) => return false,
-    };
-    !looks_like_non_config_sample(text)
+    MARKUP_PREFIXES.iter().any(|p| lower_prefix.starts_with(p))
 }
 
 fn is_candidate_config_file(path: &Path, check_contents: bool) -> bool {
     if !path.is_file() || is_known_non_config_file(path) {
         return false;
     }
-    if is_preferred_config_ext(path) {
-        return !check_contents || sniff_is_candidate_config(path);
+    let known_or_extless = is_preferred_config_ext(path)
+        || path.extension().is_none()
+        || path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if known_or_extless {
+        !check_contents || read_sniff_sample(path).is_some()
+    } else {
+        check_contents && read_sniff_sample(path).is_some()
     }
-    if path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-    {
-        return !check_contents || sniff_is_candidate_config(path);
-    }
-    // Extensionless or other text files: verify UTF-8 + non-YAML/binary sniffing when checking
-    // contents, or accept extensionless files during fast directory discovery.
-    if path.extension().is_none() {
-        return !check_contents || sniff_is_candidate_config(path);
-    }
-    check_contents && sniff_is_candidate_config(path)
 }
 
 fn collect_config_files_recursive(
@@ -1849,6 +1789,46 @@ enum DetectedConfigKind {
     Json,
 }
 
+const STANDALONE_ANY: &[(&[&str], &str)] = &[
+    (
+        &[
+            "ltm virtual ",
+            "ltm pool ",
+            "ltm node ",
+            "net self ",
+            "sys global-settings",
+        ],
+        "F5_TMSH",
+    ),
+    (&["ASA Version "], "CISCO_ASA"),
+    (
+        &[
+            "set deviceconfig ",
+            "set rulebase ",
+            "set network interface ",
+        ],
+        "PALO_ALTO",
+    ),
+    (&["add access-rule "], "CHECKPOINT"),
+    (&["frr version ", "frr defaults ", "net add "], "FRR"),
+    (
+        &["slb server ", "slb service-group ", "slb virtual-server "],
+        "A10_ACOS",
+    ),
+    (&["echo \"System Configuration\""], "NOKIA_SROS"),
+    (
+        &["auto eth", "iface eth", "tc qdisc ", "ip route add "],
+        "LINUX",
+    ),
+];
+
+const STANDALONE_PAIRS: &[(&str, &str, &str)] = &[
+    ("nameif ", "security-level ", "CISCO_ASA"),
+    ("<config ", "<devices>", "PALO_ALTO"),
+    ("set interface ", "ipv4-address ", "CHECKPOINT"),
+    ("configure {", "router \"Base\"", "NOKIA_SROS"),
+];
+
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn detect_config_kind(path: &Path, text: &str) -> DetectedConfigKind {
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
@@ -1878,89 +1858,44 @@ fn detect_config_kind(path: &Path, text: &str) -> DetectedConfigKind {
     };
 
     // Content heuristics for standalone codecs
-    if sample.contains("ltm virtual ")
-        || sample.contains("ltm pool ")
-        || sample.contains("ltm node ")
-        || sample.contains("net self ")
-        || sample.contains("sys global-settings")
-    {
-        return DetectedConfigKind::Standalone("F5_TMSH");
+    for (needles, kind) in STANDALONE_ANY {
+        if needles.iter().any(|n| sample.contains(n)) {
+            return DetectedConfigKind::Standalone(kind);
+        }
     }
-    if sample.contains("ASA Version ")
-        || (sample.contains("nameif ") && sample.contains("security-level "))
-    {
-        return DetectedConfigKind::Standalone("CISCO_ASA");
-    }
-    if sample.contains("set deviceconfig ")
-        || sample.contains("set rulebase ")
-        || sample.contains("set network interface ")
-        || (sample.contains("<config ") && sample.contains("<devices>"))
-    {
-        return DetectedConfigKind::Standalone("PALO_ALTO");
-    }
-    if sample.contains("add access-rule ")
-        || (sample.contains("set interface ") && sample.contains("ipv4-address "))
-    {
-        return DetectedConfigKind::Standalone("CHECKPOINT");
-    }
-    if sample.contains("frr version ")
-        || sample.contains("frr defaults ")
-        || sample.contains("net add ")
-    {
-        return DetectedConfigKind::Standalone("FRR");
-    }
-    if sample.contains("slb server ")
-        || sample.contains("slb service-group ")
-        || sample.contains("slb virtual-server ")
-    {
-        return DetectedConfigKind::Standalone("A10_ACOS");
+    for (a, b, kind) in STANDALONE_PAIRS {
+        if sample.contains(a) && sample.contains(b) {
+            return DetectedConfigKind::Standalone(kind);
+        }
     }
     if (sample.contains("\nfrontend ") || sample.starts_with("frontend "))
         && (sample.contains("\nbackend ") || sample.contains("default_backend "))
     {
         return DetectedConfigKind::Standalone("HAPROXY");
     }
-    if sample.contains("echo \"System Configuration\"")
-        || (sample.contains("configure {") && sample.contains("router \"Base\""))
-    {
-        return DetectedConfigKind::Standalone("NOKIA_SROS");
-    }
-    if sample.contains("auto eth")
-        || sample.contains("iface eth")
-        || sample.contains("tc qdisc ")
-        || sample.contains("ip route add ")
-    {
-        return DetectedConfigKind::Standalone("LINUX");
-    }
 
     // Standard core platform detection + filename hints
-    let mut plat = detect_platform_from_text(sample);
-    plat = detect_platform_override(plat, sample);
-    if plat == Platform::Generic || plat == Platform::CiscoIos {
-        if lower_name.contains("junos") || lower_name.contains("juniper") {
-            plat = Platform::JuniperJunos;
-        } else if lower_name.contains("eos") || lower_name.contains("arista") {
-            plat = Platform::AristaEos;
-        } else if lower_name.contains("nxos") || lower_name.contains("nexus") {
-            plat = Platform::CiscoNxos;
-        } else if lower_name.contains("iosxr") || lower_name.contains("cisco_xr") {
-            plat = Platform::CiscoXr;
-        } else if lower_name.contains("fortios") || lower_name.contains("fortigate") {
-            plat = Platform::FortinetFortios;
-        } else if lower_name.contains("vyos") {
-            plat = Platform::Vyos;
-        } else if lower_name.contains("srl") {
-            plat = Platform::NokiaSrl;
-        } else if lower_name.contains("aoscx") || lower_name.contains("aruba") {
-            plat = Platform::ArubaAoscx;
-        } else if lower_name.contains("vrp") || lower_name.contains("huawei") {
-            plat = Platform::HuaweiVrp;
-        } else if lower_name.contains("comware") {
-            plat = Platform::HpComware5;
-        } else if lower_name.contains("procurve") {
-            plat = Platform::HpProcurve;
-        } else if lower_name.contains("fastiron") || lower_name.contains("ruckus") {
-            plat = Platform::RuckusFastiron;
+    let mut plat = detect_platform_override(detect_platform_from_text(sample), sample);
+    if matches!(plat, Platform::Generic | Platform::CiscoIos) {
+        const NAME_HINTS: &[(&[&str], Platform)] = &[
+            (&["junos", "juniper"], Platform::JuniperJunos),
+            (&["eos", "arista"], Platform::AristaEos),
+            (&["nxos", "nexus"], Platform::CiscoNxos),
+            (&["iosxr", "cisco_xr"], Platform::CiscoXr),
+            (&["fortios", "fortigate"], Platform::FortinetFortios),
+            (&["vyos"], Platform::Vyos),
+            (&["srl"], Platform::NokiaSrl),
+            (&["aoscx", "aruba"], Platform::ArubaAoscx),
+            (&["vrp", "huawei"], Platform::HuaweiVrp),
+            (&["comware"], Platform::HpComware5),
+            (&["procurve"], Platform::HpProcurve),
+            (&["fastiron", "ruckus"], Platform::RuckusFastiron),
+        ];
+        if let Some((_, hint)) = NAME_HINTS
+            .iter()
+            .find(|(keys, _)| keys.iter().any(|k| lower_name.contains(k)))
+        {
+            plat = *hint;
         }
     }
 
@@ -1995,36 +1930,22 @@ fn log_skipped_file(path: &Path, dev_name: &str, reason: &str) {
 const SMALL_DIR_EAGER_VALIDATE_LIMIT: usize = 64;
 
 fn infer_role_hint(name: &str) -> &'static str {
+    const ROLES: &[(&[&str], &str)] = &[
+        (&["fw", "asa", "pan", "fgt", "forti", "srx"], "firewall"),
+        (&["lb", "f5", "haproxy"], "load_balancer"),
+        (&["sw", "access", "leaf", "tor"], "switch"),
+        (
+            &[
+                "rtr", "router", "spine", "core", "edge", "border", "pe", "cr",
+            ],
+            "router",
+        ),
+    ];
     let lower = name.to_ascii_lowercase();
-    if lower.contains("fw")
-        || lower.contains("asa")
-        || lower.contains("pan")
-        || lower.contains("fgt")
-        || lower.contains("forti")
-        || lower.contains("srx")
-    {
-        "firewall"
-    } else if lower.contains("lb") || lower.contains("f5") || lower.contains("haproxy") {
-        "load_balancer"
-    } else if lower.contains("sw")
-        || lower.contains("access")
-        || lower.contains("leaf")
-        || lower.contains("tor")
-    {
-        "switch"
-    } else if lower.contains("rtr")
-        || lower.contains("router")
-        || lower.contains("spine")
-        || lower.contains("core")
-        || lower.contains("edge")
-        || lower.contains("border")
-        || lower.contains("pe")
-        || lower.contains("cr")
-    {
-        "router"
-    } else {
-        "device"
-    }
+    ROLES
+        .iter()
+        .find_map(|(keys, role)| keys.iter().any(|k| lower.contains(k)).then_some(*role))
+        .unwrap_or("device")
 }
 
 fn infer_site_hint(dev_name: &str, rel_parent: Option<&str>) -> String {
@@ -2115,10 +2036,17 @@ fn sample_might_be_neutral_or_openconfig_json(sample: &str) -> bool {
     HINTS.iter().any(|k| sample.contains(k))
 }
 
+fn path_stem_or<'a>(path: &'a Path, fallback: &'a str) -> &'a str {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(fallback)
+}
+
 fn sniff_single_candidate(path: &Path, eager_validate_core: bool) -> SniffedFileResult {
     let Some(sample) = read_sniff_sample(path) else {
         return SniffedFileResult::Skipped;
     };
+    let stem = path_stem_or(path, "device");
     match detect_config_kind(path, &sample) {
         DetectedConfigKind::Json => {
             if !sample_might_be_neutral_or_openconfig_json(&sample) {
@@ -2127,10 +2055,6 @@ fn sniff_single_candidate(path: &Path, eager_validate_core: bool) -> SniffedFile
             let Ok(text) = fs::read_to_string(path) else {
                 return SniffedFileResult::Skipped;
             };
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("device");
             let Some(dev_cfg) = parse_config_json_checked(stem, &text) else {
                 return SniffedFileResult::Skipped;
             };
@@ -2144,10 +2068,6 @@ fn sniff_single_candidate(path: &Path, eager_validate_core: bool) -> SniffedFile
             let Ok(text) = fs::read_to_string(path) else {
                 return SniffedFileResult::Skipped;
             };
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("device");
             match parse_standalone_codec(stem, plat_key, &text) {
                 Ok(neutral) => SniffedFileResult::PreLowered {
                     path: path.to_path_buf(),
@@ -2172,10 +2092,6 @@ fn sniff_single_candidate(path: &Path, eager_validate_core: bool) -> SniffedFile
                     return SniffedFileResult::Skipped;
                 }
                 if let Err(err) = Tree::from_str(plat, &text) {
-                    let stem = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("device");
                     log_skipped_file(path, stem, &err.to_string());
                     return SniffedFileResult::Skipped;
                 }
@@ -2192,41 +2108,22 @@ fn sniff_candidates_parallel(
     candidates: &[PathBuf],
     eager_validate_core: bool,
 ) -> (Vec<SniffedFileResult>, usize) {
-    if candidates.is_empty() {
-        return (Vec::new(), 0);
-    }
-    let worker_count = std::thread::available_parallelism()
-        .map_or(4, std::num::NonZeroUsize::get)
-        .clamp(1, 16)
-        .min(candidates.len());
-    let chunk_size = candidates.len().div_ceil(worker_count);
     let mut accepted = Vec::with_capacity(candidates.len());
     let mut skipped = 0_usize;
-
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = candidates
-            .chunks(chunk_size)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    let mut local_ok = Vec::with_capacity(chunk.len());
-                    let mut local_skip = 0_usize;
-                    for path in chunk {
-                        match sniff_single_candidate(path, eager_validate_core) {
-                            SniffedFileResult::Skipped => local_skip += 1,
-                            other => local_ok.push(other),
-                        }
-                    }
-                    (local_ok, local_skip)
-                })
-            })
-            .collect();
-        for handle in handles {
-            if let Ok((local_ok, local_skip)) = handle.join() {
-                accepted.extend(local_ok);
-                skipped += local_skip;
+    for (local_ok, local_skip) in run_parallel_chunks(candidates, |chunk| {
+        let mut ok = Vec::with_capacity(chunk.len());
+        let mut skip = 0_usize;
+        for path in chunk {
+            match sniff_single_candidate(path, eager_validate_core) {
+                SniffedFileResult::Skipped => skip += 1,
+                other => ok.push(other),
             }
         }
-    });
+        (ok, skip)
+    }) {
+        accepted.extend(local_ok);
+        skipped += local_skip;
+    }
     (accepted, skipped)
 }
 
@@ -2379,14 +2276,7 @@ pub fn load_config_dir(
     if let Some(facts) = &operational_facts {
         net = net.with_facts(facts.clone());
     }
-    let holder = if neutral_overrides.is_empty() {
-        NetworkHolder::Direct(Arc::new(net))
-    } else {
-        let staged = net
-            .stage_neutral(neutral_overrides)
-            .map_err(|err| ServerError::BadRequest(err.to_string()))?;
-        NetworkHolder::Staged(Arc::new(staged))
-    };
+    let holder = NetworkHolder::from_overrides(net, neutral_overrides)?;
 
     let name = name_override.unwrap_or_else(|| {
         canon
@@ -2397,23 +2287,13 @@ pub fn load_config_dir(
     });
     let load_duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    Ok(LoadedDataset {
-        id,
-        kind: DatasetKind::SnapshotDir,
-        name,
-        description: Some(format!("Config directory: {}", canon.display())),
-        network: holder,
-        preset_queries: Vec::new(),
-        scenario_checks: Vec::new(),
-        hosts: Vec::new(),
-        raw_sources,
-        lazy_files,
-        layer1_topology,
-        operational_facts,
-        load_duration_ms,
-        source_path: Some(canon),
-        hydrated_lazy: Arc::new(RwLock::new(BTreeMap::new())),
-        snapshot_cache: Arc::new(OnceLock::new()),
-        dataplane_cache: Arc::new(OnceLock::new()),
-    })
+    let mut ds = LoadedDataset::new(id, DatasetKind::SnapshotDir, name, holder);
+    ds.description = Some(format!("Config directory: {}", canon.display()));
+    ds.raw_sources = raw_sources;
+    ds.lazy_files = lazy_files;
+    ds.layer1_topology = layer1_topology;
+    ds.operational_facts = operational_facts;
+    ds.load_duration_ms = load_duration_ms;
+    ds.source_path = Some(canon);
+    Ok(ds)
 }

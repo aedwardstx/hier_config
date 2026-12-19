@@ -93,13 +93,127 @@ pub struct StudioPageData {
     pub banner: Option<String>,
 }
 
+pub(crate) fn extract_table_cells(table: &serde_json::Value) -> (Vec<String>, Vec<Vec<String>>) {
+    let cols: Vec<String> = table
+        .get("columns")
+        .and_then(serde_json::Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(|c| c.get("name").and_then(serde_json::Value::as_str))
+                .map(ToString::to_string)
+                .collect()
+        });
+    let rows = table
+        .get("rows")
+        .and_then(serde_json::Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .map(|row| {
+                    let obj = row.get("values").unwrap_or(row);
+                    cols.iter()
+                        .map(|c| {
+                            obj.get(c).map_or_else(String::new, |v| {
+                                v.as_str()
+                                    .map_or_else(|| v.to_string(), ToString::to_string)
+                            })
+                        })
+                        .collect()
+                })
+                .collect()
+        });
+    (cols, rows)
+}
+
+fn json_str<'a>(obj: &'a serde_json::Value, key: &str, default: &'a str) -> &'a str {
+    obj.get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(default)
+}
+
+fn json_pretty(val: &impl serde::Serialize, fallback: &str) -> String {
+    serde_json::to_string_pretty(val).unwrap_or_else(|_| fallback.to_string())
+}
+
+fn json_str_vec(obj: &serde_json::Value, key: &str) -> Vec<String> {
+    obj.get(key)
+        .and_then(serde_json::Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+}
+
+const fn status_color(count: usize, nonzero_style: &'static str) -> &'static str {
+    if count > 0 {
+        nonzero_style
+    } else {
+        "color:var(--ok);"
+    }
+}
+
+fn kpi_card(
+    label: &'static str,
+    value: String,
+    sub: &'static str,
+    id: Option<&'static str>,
+    style: &'static str,
+) -> impl IntoView + use<> {
+    view! {
+        <div class="kpi-card">
+            <div class="kpi-label">{label}</div>
+            <div class="kpi-value" id=id style=style>{value}</div>
+            <div class="kpi-sub">{sub}</div>
+        </div>
+    }
+}
+
+fn empty_card(
+    title: &'static str,
+    body: &'static str,
+    testid: Option<&'static str>,
+) -> impl IntoView + use<> {
+    view! { <div class="card" data-testid=testid><h2>{title}</h2><p class="muted">{body}</p></div> }
+}
+
+fn diff_box(
+    label: &'static str,
+    count: usize,
+    cls: &'static str,
+    style: &'static str,
+) -> impl IntoView + use<> {
+    view! { <div class=cls><div class="kpi-label">{label}</div><div class="kpi-value" style=style>{count}</div></div> }
+}
+
+fn finding_block(
+    title: &'static str,
+    count: usize,
+    empty_msg: &'static str,
+    json: String,
+    mb: bool,
+) -> impl IntoView + use<> {
+    let (ok_s, pre_s) = if mb {
+        (
+            "margin-bottom:14px;",
+            "max-height:220px;margin-bottom:14px;",
+        )
+    } else {
+        ("", "max-height:220px;")
+    };
+    view! {
+        <h4 class="muted" style="font-size:11.5px;text-transform:uppercase;margin:0 0 8px 0;">{title}</h4>
+        {if count == 0 {
+            view! { <div class="empty-ok" style=ok_s>{empty_msg}</div> }.into_any()
+        } else {
+            view! { <pre style=pre_s>{json}</pre> }.into_any()
+        }}
+    }
+}
+
 /// Safely escapes JSON for embedding inside `<script type="application/json">`.
 fn safe_script_json<T: serde::Serialize>(val: &T) -> String {
-    serde_json::to_string(val)
-        .unwrap_or_else(|_| "null".to_string())
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
+    escape_script_raw(&serde_json::to_string(val).unwrap_or_else(|_| "null".to_string()))
 }
 
 /// Escapes raw JSON string for safe embedding in `<script type="application/json">`.
@@ -162,41 +276,46 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
         format!("/?{}", q.to_query_string())
     };
 
-    let tab_explorer_href = tab_href("explorer");
-    let tab_workbench_href = tab_href("workbench");
-    let tab_topology_href = tab_href("topology");
-    let tab_assertions_href = tab_href("assertions");
-    let tab_health_href = tab_href("health");
-
     let loaded_opts = data.snapshots.clone();
     let catalog_for_modal = data.catalog.clone();
     let catalog_count = data.catalog.len();
     let banner = data.banner.clone();
     let read_only = data.read_only;
 
-    let meta_json = safe_script_json(&serde_json::json!({
-        "snapshot": active_id,
-        "tab": active_tab,
-        "lens": data.query.active_lens(),
-        "domain": data.query.active_domain(),
-        "readOnly": data.read_only,
-        "totalDevices": total_devices,
-        "largeFleet": is_large_fleet,
-    }));
-    let graph_json = data
-        .graph
-        .as_ref()
-        .map_or_else(|| "null".to_string(), safe_script_json);
-    let catalog_json = safe_script_json(&data.catalog);
-    let trace_json = data
-        .trace_summary
-        .as_deref()
-        .map_or_else(|| "null".to_string(), escape_script_raw);
-    let device_model_json = data
-        .device_model
-        .as_ref()
-        .map_or_else(|| "null".to_string(), safe_script_json);
-    let assertions_json = safe_script_json(&data.assertions);
+    let script_payloads: [(&'static str, String); 6] = [
+        (
+            "studio-meta-data",
+            safe_script_json(&serde_json::json!({
+                "snapshot": active_id,
+                "tab": active_tab,
+                "lens": data.query.active_lens(),
+                "domain": data.query.active_domain(),
+                "readOnly": data.read_only,
+                "totalDevices": total_devices,
+                "largeFleet": is_large_fleet,
+            })),
+        ),
+        (
+            "studio-graph-data",
+            data.graph
+                .as_ref()
+                .map_or_else(|| "null".to_string(), safe_script_json),
+        ),
+        ("studio-catalog-data", safe_script_json(&data.catalog)),
+        (
+            "studio-trace-data",
+            data.trace_summary
+                .as_deref()
+                .map_or_else(|| "null".to_string(), escape_script_raw),
+        ),
+        (
+            "studio-device-model-data",
+            data.device_model
+                .as_ref()
+                .map_or_else(|| "null".to_string(), safe_script_json),
+        ),
+        ("studio-assertions-data", safe_script_json(&data.assertions)),
+    ];
 
     view! {
         <head>
@@ -250,11 +369,16 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
 
             <nav class="studio-nav">
                 <div class="nav-tabs">
-                    <a href=tab_topology_href class=if active_tab == "topology" { "active" } else { "" }>"◎ Topology Canvas & What-If"</a>
-                    <a href=tab_explorer_href class=if active_tab == "explorer" { "active" } else { "" }>"▤ 3-Pane Provenance Explorer"</a>
-                    <a href=tab_workbench_href class=if active_tab == "workbench" { "active" } else { "" }>"⚡ Question Workbench"</a>
-                    <a href=tab_assertions_href class=if active_tab == "assertions" { "active" } else { "" } data-testid="nav-assertions-tab">"✓ Assertions"</a>
-                    <a href=tab_health_href class=if active_tab == "health" { "active" } else { "" }>"⛨ Fleet Health"</a>
+                    {[
+                        ("topology", "◎ Topology Canvas & What-If", None),
+                        ("explorer", "▤ 3-Pane Provenance Explorer", None),
+                        ("workbench", "⚡ Question Workbench", None),
+                        ("assertions", "✓ Assertions", Some("nav-assertions-tab")),
+                        ("health", "⛨ Fleet Health", None),
+                    ].into_iter().map(|(slug, label, tid)| {
+                        let cls = if active_tab == slug { "active" } else { "" };
+                        view! { <a href=tab_href(slug) class=cls data-testid=tid>{label}</a> }
+                    }).collect_view()}
                 </div>
                 {data.active_snapshot.as_ref().map(|s| view! {
                     <div class="muted mono" style="font-size:11.5px;white-space:nowrap;">
@@ -318,12 +442,9 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
             {render_dataset_modal(&catalog_for_modal, &active_tab, read_only)}
 
             // Embedded zero-round-trip JSON payloads + self-contained interactive JS engine
-            <script type="application/json" id="studio-meta-data" inner_html=meta_json></script>
-            <script type="application/json" id="studio-graph-data" inner_html=graph_json></script>
-            <script type="application/json" id="studio-catalog-data" inner_html=catalog_json></script>
-            <script type="application/json" id="studio-trace-data" inner_html=trace_json></script>
-            <script type="application/json" id="studio-device-model-data" inner_html=device_model_json></script>
-            <script type="application/json" id="studio-assertions-data" inner_html=assertions_json></script>
+            {script_payloads.into_iter().map(|(id, json)| view! {
+                <script type="application/json" id=id inner_html=json></script>
+            }).collect_view()}
             <script inner_html=STUDIO_JS></script>
         </body>
     }
@@ -343,10 +464,10 @@ fn render_dataset_modal(
                     <span class="muted">"⊞"</span>
                     <input type="text" id="studio-dataset-search" placeholder="Filter examples & native JSON scenarios..."/>
                     <div style="display:flex;gap:4px;">
-                        <button type="button" class="lens-pill active" data-ds-filter="all">"All"</button>
-                        <button type="button" class="lens-pill" data-ds-filter="example_dir">"Examples"</button>
-                        <button type="button" class="lens-pill" data-ds-filter="declarative_scenario">"Scenarios"</button>
-                        <button type="button" class="lens-pill" data-ds-filter="loaded">"Loaded"</button>
+                        {[("all", "All"), ("example_dir", "Examples"), ("declarative_scenario", "Scenarios"), ("loaded", "Loaded")].into_iter().map(|(slug, label)| {
+                            let cls = if slug == "all" { "lens-pill active" } else { "lens-pill" };
+                            view! { <button type="button" class=cls data-ds-filter=slug>{label}</button> }
+                        }).collect_view()}
                     </div>
                     <button type="button" id="studio-dataset-close" class="btn-ghost btn-sm">"✕"</button>
                 </div>
@@ -372,15 +493,10 @@ fn render_dataset_modal(
                 </div>
                 <div class="dataset-grid">
                     {items.into_iter().map(|entry| {
-                        let kind_slug = match entry.kind {
-                            DatasetKind::ExampleDir => "example_dir",
-                            DatasetKind::DeclarativeScenario => "declarative_scenario",
-                            DatasetKind::SnapshotDir => "snapshot_dir",
-                        };
-                        let kind_label = match entry.kind {
-                            DatasetKind::ExampleDir => "Example",
-                            DatasetKind::DeclarativeScenario => "Scenario",
-                            DatasetKind::SnapshotDir => "Snapshot",
+                        let (kind_slug, kind_label) = match entry.kind {
+                            DatasetKind::ExampleDir => ("example_dir", "Example"),
+                            DatasetKind::DeclarativeScenario => ("declarative_scenario", "Scenario"),
+                            DatasetKind::SnapshotDir => ("snapshot_dir", "Snapshot"),
                         };
                         let search_blob = format!(
                             "{} {} {}",
@@ -440,21 +556,16 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
     let fold = data.query.fold.unwrap_or(false);
     let coi = data.query.coi.clone().unwrap_or_default();
     let coi_hops = data.query.coi_hops.unwrap_or(2);
-    let svg_markup = data
-        .graph
-        .as_ref()
-        .map_or_else(String::new, VisualGraph::to_svg);
-    let edges = data
-        .graph
-        .as_ref()
-        .map_or_else(Vec::new, |g| g.edges.clone());
+    let graph = data.graph.as_ref();
+    let svg_markup = graph.map_or_else(String::new, VisualGraph::to_svg);
+    let edges = graph.map_or_else(Vec::new, |g| g.edges.clone());
     let mut proto_counts: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
     for edge in &edges {
         *proto_counts.entry(edge.protocol.clone()).or_default() += 1;
     }
     let edges_empty = edges.is_empty();
-    let stats_line = data.graph.as_ref().map_or_else(String::new, |g| {
+    let stats_line = graph.map_or_else(String::new, |g| {
         format!(
             "{} visible nodes · {} edges · {} cohorts · {} snowflakes",
             g.stats.visible_nodes,
@@ -466,21 +577,17 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
     let current_page = data.query.page.unwrap_or(1).max(1);
     let (paged_devices, total_matched_devices, device_pages) =
         paginate_devices(&snap.devices, data.query.device_q.as_deref(), current_page);
-    let auto_folded = data.graph.as_ref().is_some_and(|g| g.auto_folded);
-    let visible_nodes_count = data.graph.as_ref().map_or(0, |g| g.stats.visible_nodes);
+    let auto_folded = graph.is_some_and(|g| g.auto_folded);
+    let visible_nodes_count = graph.map_or(0, |g| g.stats.visible_nodes);
     let total_snap_devices = snap.stats.total_devices.max(snap.devices.len());
     let total_edges = edges.len();
     let edge_pages = total_edges.div_ceil(UI_PAGE_SIZE).max(1);
-    let edge_page = current_page.min(edge_pages);
-    let edge_start = (edge_page - 1) * UI_PAGE_SIZE;
+    let edge_start = (current_page.min(edge_pages) - 1) * UI_PAGE_SIZE;
     let stage_result = data.stage_result.clone();
-
-    let mermaid_href =
-        format!("/api/v1/snapshots/{snap_id}/graph?lens={active_lens}&fold={fold}&format=mermaid");
-    let dot_href =
-        format!("/api/v1/snapshots/{snap_id}/graph?lens={active_lens}&fold={fold}&format=dot");
-    let svg_href =
-        format!("/api/v1/snapshots/{snap_id}/graph?lens={active_lens}&fold={fold}&format=svg");
+    let base_topo_href =
+        format!("/?snapshot={snap_id}&tab=topology&lens={active_lens}&fold={fold}");
+    let api_graph_prefix =
+        format!("/api/v1/snapshots/{snap_id}/graph?lens={active_lens}&fold={fold}&format=");
 
     view! {
         <div class="topology-shell">
@@ -495,9 +602,9 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                     </div>
                     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                         <span class="pill mono">{stats_line}</span>
-                        <a class="pill" href=mermaid_href>"Mermaid"</a>
-                        <a class="pill" href=dot_href>"DOT"</a>
-                        <a class="pill" href=svg_href>"SVG"</a>
+                        {[("mermaid", "Mermaid"), ("dot", "DOT"), ("svg", "SVG")].into_iter().map(|(fmt, lbl)| {
+                            view! { <a class="pill" href=format!("{api_graph_prefix}{fmt}")>{lbl}</a> }
+                        }).collect_view()}
                     </div>
                 </div>
 
@@ -514,14 +621,14 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                         {paged_devices.iter().map(|d| view! { <option value=d.clone()/> }).collect_view()}
                     </datalist>
                     <select name="coi_hops" aria-label="CoI Hops">
-                        <option value="1" selected=coi_hops == 1>"1 hop"</option>
-                        <option value="2" selected=coi_hops == 2>"2 hops"</option>
-                        <option value="3" selected=coi_hops == 3>"3 hops"</option>
+                        {(1_usize..=3).map(|h| {
+                            let lbl = if h == 1 { "1 hop".to_string() } else { format!("{h} hops") };
+                            view! { <option value=h.to_string() selected=coi_hops == h>{lbl}</option> }
+                        }).collect_view()}
                     </select>
                     <button type="submit" class="btn-sm">"Apply Projection"</button>
                     {if data.query.coi.is_some() || data.query.expand_cohort.is_some() {
-                        let reset_href = format!("/?snapshot={snap_id}&tab=topology&lens={active_lens}&fold={fold}");
-                        Some(view! { <a class="btn btn-ghost btn-sm" href=reset_href>"Clear Focus"</a> })
+                        Some(view! { <a class="btn btn-ghost btn-sm" href=base_topo_href.clone()>"Clear Focus"</a> })
                     } else {
                         None
                     }}
@@ -620,16 +727,12 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                     </div>
                     <div inner_html=svg_markup style="width:100%;height:100%;"></div>
                     <div class="canvas-legend">
-                        <span class="legend-item"><span class="legend-swatch" style="background:#38bdf8;"></span>"BGP"</span>
-                        <span class="legend-item"><span class="legend-swatch" style="background:#34d399;"></span>"OSPF"</span>
-                        <span class="legend-item"><span class="legend-swatch" style="background:#a78bfa;"></span>"IS-IS"</span>
-                        <span class="legend-item"><span class="legend-swatch" style="background:#60a5fa;"></span>"L3"</span>
-                        <span class="legend-item"><span class="legend-swatch" style="background:#f59e0b;"></span>"STP"</span>
-                        <span class="legend-item"><span class="legend-swatch" style="background:#c084fc;"></span>"VXLAN/EVPN"</span>
-                        <span class="legend-item"><span class="legend-swatch" style="background:#f87171;"></span>"Down/Problem"</span>
-                        <span class="legend-item"><span class="dot dot-ok"></span>"Proven"</span>
-                        <span class="legend-item"><span class="dot dot-warn"></span>"Conditional"</span>
-                        <span class="legend-item"><span class="dot dot-err"></span>"Unverifiable"</span>
+                        {[("#38bdf8", "BGP"), ("#34d399", "OSPF"), ("#a78bfa", "IS-IS"), ("#60a5fa", "L3"), ("#f59e0b", "STP"), ("#c084fc", "VXLAN/EVPN"), ("#f87171", "Down/Problem")].into_iter().map(|(c, l)| view! {
+                            <span class="legend-item"><span class="legend-swatch" style=format!("background:{c};")></span>{l}</span>
+                        }).collect_view()}
+                        {[("dot dot-ok", "Proven"), ("dot dot-warn", "Conditional"), ("dot dot-err", "Unverifiable")].into_iter().map(|(c, l)| view! {
+                            <span class="legend-item"><span class=c></span>{l}</span>
+                        }).collect_view()}
                     </div>
                     <div class="canvas-hint">"Two-finger scroll / drag: pan · Pinch / +/-: zoom · Click: inspect · ⌘K: search"</div>
                 </div>
@@ -700,10 +803,8 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                         </table>
                     </div>
                     {if edge_pages > 1 || device_pages > 1 {
-                        let prev_page = current_page.saturating_sub(1).max(1);
-                        let next_page = (current_page + 1).min(edge_pages.max(device_pages));
-                        let prev_href = format!("/?snapshot={snap_id}&tab=topology&lens={active_lens}&fold={fold}&page={prev_page}");
-                        let next_href = format!("/?snapshot={snap_id}&tab=topology&lens={active_lens}&fold={fold}&page={next_page}");
+                        let prev_href = format!("{base_topo_href}&page={}", current_page.saturating_sub(1).max(1));
+                        let next_href = format!("{base_topo_href}&page={}", (current_page + 1).min(edge_pages.max(device_pages)));
                         Some(view! {
                             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;font-size:12px;" data-testid="topology-pagination">
                                 <span class="muted mono">
@@ -772,18 +873,9 @@ fn render_whatif_card(
                 view! {
                     <div data-testid="whatif-diff-summary">
                         <div class="diff-summary">
-                            <div class="diff-box">
-                                <div class="kpi-label">"Changed Flows"</div>
-                                <div class="kpi-value" style="font-size:20px;">{diff.changed_flow_count}</div>
-                            </div>
-                            <div class="diff-box is-reg">
-                                <div class="kpi-label">"Regressions"</div>
-                                <div class="kpi-value" style="font-size:20px;color:var(--err);">{diff.dropped_count}</div>
-                            </div>
-                            <div class="diff-box is-exp">
-                                <div class="kpi-label">"New Exposures"</div>
-                                <div class="kpi-value" style="font-size:20px;color:var(--ok);">{diff.added_count}</div>
-                            </div>
+                            {diff_box("Changed Flows", diff.changed_flow_count, "diff-box", "font-size:20px;")}
+                            {diff_box("Regressions", diff.dropped_count, "diff-box is-reg", "font-size:20px;color:var(--err);")}
+                            {diff_box("New Exposures", diff.added_count, "diff-box is-exp", "font-size:20px;color:var(--ok);")}
                         </div>
                         <pre>{rem_txt}</pre>
                     </div>
@@ -797,12 +889,16 @@ fn render_cli_line_view(idx: usize, line: &str) -> impl IntoView + use<> {
     let trimmed = line.trim_start();
     let cls = if trimmed.starts_with('!') || trimmed.starts_with('#') {
         "cli-comment"
-    } else if trimmed.starts_with("interface ")
-        || trimmed.starts_with("router ")
-        || trimmed.starts_with("vrf ")
-        || trimmed.starts_with("ip access-list")
-        || trimmed.starts_with("route-map ")
-        || trimmed.starts_with("set ")
+    } else if [
+        "interface ",
+        "router ",
+        "vrf ",
+        "ip access-list",
+        "route-map ",
+        "set ",
+    ]
+    .iter()
+    .any(|p| trimmed.starts_with(p))
     {
         "cli-kw"
     } else if trimmed.contains("shutdown") || trimmed.starts_with("deny ") {
@@ -855,61 +951,41 @@ fn domain_item_count(neutral: &serde_json::Value, slug: &str) -> usize {
 #[allow(clippy::too_many_lines)]
 fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
     let Some(snap) = &data.active_snapshot else {
-        return view! {
-            <div class="card">
-                <h2>"3-Pane Provenance Explorer"</h2>
-                <p class="muted">"Load a snapshot, example, or JSON scenario to inspect its 3-Ring model."</p>
-            </div>
-        }
+        return empty_card(
+            "3-Pane Provenance Explorer",
+            "Load a snapshot, example, or JSON scenario to inspect its 3-Ring model.",
+            None,
+        )
         .into_any();
     };
 
+    let dm = data.device_model.as_ref();
     let active_domain = data.query.active_domain().to_string();
-    let active_device = data
-        .device_model
-        .as_ref()
+    let active_device = dm
         .map(|m| m.device.clone())
         .or_else(|| snap.devices.first().cloned())
         .unwrap_or_default();
     let snap_id = snap.id.clone();
 
-    let active_domain_val = data
-        .device_model
-        .as_ref()
-        .and_then(|m| m.neutral.get(&active_domain));
+    let active_domain_val = dm.and_then(|m| m.neutral.get(&active_domain));
     let active_domain_empty = active_domain_val.is_none()
-        || data
-            .device_model
-            .as_ref()
-            .is_some_and(|m| domain_item_count(&m.neutral, &active_domain) == 0);
+        || dm.is_some_and(|m| domain_item_count(&m.neutral, &active_domain) == 0);
     let domain_json = active_domain_val.map_or_else(
         || format!("{{ /* no '{active_domain}' configuration on {active_device} */ }}"),
-        |val| serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".to_string()),
+        |val| json_pretty(val, "{}"),
     );
-    let vendor_ext_json = data
-        .device_model
-        .as_ref()
+    let vendor_ext_json = dm
         .and_then(|m| m.vendor_ext.as_ref())
-        .and_then(|v| serde_json::to_string_pretty(v).ok())
-        .unwrap_or_else(|| "None".to_string());
-    let cli_lines: Vec<String> = data
-        .device_model
-        .as_ref()
-        .map_or_else(Vec::new, |m| m.source_cli_lines.clone());
-    let residual_lines: Vec<String> = data
-        .device_model
-        .as_ref()
-        .map_or_else(Vec::new, |m| m.residual_lines.clone());
+        .map_or_else(|| "None".to_string(), |v| json_pretty(v, "None"));
+    let cli_lines = dm.map_or_else(Vec::new, |m| m.source_cli_lines.clone());
+    let residual_lines = dm.map_or_else(Vec::new, |m| m.residual_lines.clone());
     let residual_count = residual_lines.len();
     let residual_text = if residual_lines.is_empty() {
         "(zero unmodeled residual lines — 100% modeled)".to_string()
     } else {
         residual_lines.join("\n")
     };
-    let verdict = data
-        .device_model
-        .as_ref()
-        .map_or_else(|| "proven".to_string(), |m| m.epistemic_verdict.clone());
+    let verdict = dm.map_or_else(|| "proven".to_string(), |m| m.epistemic_verdict.clone());
     let verdict_cls = verdict_pill_class(&verdict);
     let translated_text = data.translation.as_ref().map(|t| {
         format!(
@@ -957,13 +1033,9 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
                 }}
                 <label class="muted">"Translate to"</label>
                 <select name="translate_to">
-                    <option value="">"-- none --"</option>
-                    <option value="ARISTA_EOS">"Arista EOS"</option>
-                    <option value="CISCO_IOS">"Cisco IOS"</option>
-                    <option value="CISCO_NXOS">"Cisco NX-OS"</option>
-                    <option value="CISCO_XR">"Cisco IOS-XR"</option>
-                    <option value="JUNIPER_JUNOS">"Juniper Junos"</option>
-                    <option value="VYOS">"VyOS"</option>
+                    {[("", "-- none --"), ("ARISTA_EOS", "Arista EOS"), ("CISCO_IOS", "Cisco IOS"), ("CISCO_NXOS", "Cisco NX-OS"), ("CISCO_XR", "Cisco IOS-XR"), ("JUNIPER_JUNOS", "Juniper Junos"), ("VYOS", "VyOS")].into_iter().map(|(val, label)| view! {
+                        <option value=val>{label}</option>
+                    }).collect_view()}
                 </select>
                 <button type="submit" class="btn-sm">"Inspect"</button>
                 <span class=verdict_cls>{format!("Epistemic: {verdict}")}</span>
@@ -1070,12 +1142,11 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
 #[allow(clippy::too_many_lines)]
 fn render_workbench_section(data: &StudioPageData) -> impl IntoView {
     let Some(snap) = &data.active_snapshot else {
-        return view! {
-            <div class="card">
-                <h2>"Schema-Driven Question Workbench"</h2>
-                <p class="muted">"Load a snapshot, example, or JSON scenario to run verification questions."</p>
-            </div>
-        }
+        return empty_card(
+            "Schema-Driven Question Workbench",
+            "Load a snapshot, example, or JSON scenario to run verification questions.",
+            None,
+        )
         .into_any();
     };
 
@@ -1194,63 +1265,31 @@ fn extract_answer_table(
     let Some(r) = resp else {
         return (Vec::new(), Vec::new(), "proven".to_string());
     };
-    let cols: Vec<String> = r
-        .table
-        .get("columns")
-        .and_then(serde_json::Value::as_array)
-        .map_or_default(|arr| {
-            arr.iter()
-                .filter_map(|c| c.get("name").and_then(serde_json::Value::as_str))
-                .map(ToString::to_string)
-                .collect()
-        });
-
-    let rows: Vec<Vec<String>> = r
-        .table
-        .get("rows")
-        .and_then(serde_json::Value::as_array)
-        .map_or_default(|arr| {
-            arr.iter()
-                .map(|row| {
-                    let obj = row.get("values").unwrap_or(row);
-                    cols.iter()
-                        .map(|c| {
-                            obj.get(c).map_or_else(String::new, |v| {
-                                v.as_str()
-                                    .map_or_else(|| v.to_string(), ToString::to_string)
-                            })
-                        })
-                        .collect()
-                })
-                .collect()
-        });
-
+    let (cols, rows) = extract_table_cells(&r.table);
     (cols, rows, r.epistemic_verdict.clone())
 }
 
 #[allow(clippy::too_many_lines)]
 fn render_health_section(data: &StudioPageData) -> impl IntoView {
     let Some(health) = &data.fleet_health else {
-        return view! {
-            <div class="card">
-                <h2>"Fleet Health Dashboard"</h2>
-                <p class="muted">"Load a snapshot to inspect Site Symmetry cohorts, Resiliency issues, Control-Plane Security, and Unknowns coverage."</p>
-            </div>
-        }
+        return empty_card(
+            "Fleet Health Dashboard",
+            "Load a snapshot to inspect Site Symmetry cohorts, Resiliency issues, Control-Plane Security, and Unknowns coverage.",
+            None,
+        )
         .into_any();
     };
 
     let total_devices = data.active_snapshot.as_ref().map_or(0, |s| s.devices.len());
-    let cohort_count = health
-        .symmetry
-        .get("cohorts")
-        .and_then(serde_json::Value::as_array)
-        .map_or(0, Vec::len);
-    let snowflake_count = health
-        .symmetry
-        .get("snowflakes")
-        .and_then(serde_json::Value::as_array)
-        .map_or(0, Vec::len);
+    let sym_arr = |k: &str| {
+        health
+            .symmetry
+            .get(k)
+            .and_then(serde_json::Value::as_array)
+            .map_or_default(Vec::as_slice)
+    };
+    let (cohorts_raw, snowflakes_raw) = (sym_arr("cohorts"), sym_arr("snowflakes"));
+    let (cohort_count, snowflake_count) = (cohorts_raw.len(), snowflakes_raw.len());
     let resiliency_count = health.resiliency_issues.as_array().map_or(0, Vec::len);
     let cp_count = health.control_plane_findings.as_array().map_or(0, Vec::len);
 
@@ -1258,122 +1297,18 @@ fn render_health_section(data: &StudioPageData) -> impl IntoView {
         .active_snapshot
         .as_ref()
         .map_or_else(String::new, |s| s.id.clone());
-    let cohorts_list: Vec<(String, String, Vec<String>)> = health
-        .symmetry
-        .get("cohorts")
-        .and_then(serde_json::Value::as_array)
-        .map_or_default(|arr| {
-            arr.iter()
-                .map(|c| {
-                    let id = c
-                        .get("cohort_id")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("cohort")
-                        .to_string();
-                    let canon = c
-                        .get("canonical_site")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or(&id)
-                        .to_string();
-                    let members = c
-                        .get("members")
-                        .and_then(serde_json::Value::as_array)
-                        .map_or_default(|m| {
-                            m.iter()
-                                .filter_map(serde_json::Value::as_str)
-                                .map(ToString::to_string)
-                                .collect()
-                        });
-                    (id, canon, members)
-                })
-                .collect()
-        });
-    let snowflakes_list: Vec<(String, Vec<String>, Vec<String>)> = health
-        .symmetry
-        .get("snowflakes")
-        .and_then(serde_json::Value::as_array)
-        .map_or_default(|arr| {
-            arr.iter()
-                .map(|sf| {
-                    let site = sf
-                        .get("site")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_string();
-                    let missing = sf
-                        .get("missing_features")
-                        .and_then(serde_json::Value::as_array)
-                        .map_or_default(|m| {
-                            m.iter()
-                                .filter_map(serde_json::Value::as_str)
-                                .map(ToString::to_string)
-                                .collect()
-                        });
-                    let extra = sf
-                        .get("extra_features")
-                        .and_then(serde_json::Value::as_array)
-                        .map_or_default(|m| {
-                            m.iter()
-                                .filter_map(serde_json::Value::as_str)
-                                .map(ToString::to_string)
-                                .collect()
-                        });
-                    (site, missing, extra)
-                })
-                .collect()
-        });
-
-    let cohorts_json =
-        serde_json::to_string_pretty(&health.symmetry).unwrap_or_else(|_| "{}".to_string());
-    let resiliency_json = serde_json::to_string_pretty(&health.resiliency_issues)
-        .unwrap_or_else(|_| "[]".to_string());
-    let cp_json = serde_json::to_string_pretty(&health.control_plane_findings)
-        .unwrap_or_else(|_| "[]".to_string());
+    let cohorts_json = json_pretty(&health.symmetry, "{}");
+    let resiliency_json = json_pretty(&health.resiliency_issues, "[]");
+    let cp_json = json_pretty(&health.control_plane_findings, "[]");
     let folded_canvas_href = format!("/?snapshot={snap_id}&tab=topology&fold=true");
-
-    let sf_style = if snowflake_count > 0 {
-        "color:var(--warn);"
-    } else {
-        "color:var(--ok);"
-    };
-    let res_style = if resiliency_count > 0 {
-        "color:var(--err);"
-    } else {
-        "color:var(--ok);"
-    };
-    let cp_style = if cp_count > 0 {
-        "color:var(--warn);"
-    } else {
-        "color:var(--ok);"
-    };
 
     view! {
         <div class="grid-kpi" data-testid="fleet-kpi-grid">
-            <div class="kpi-card">
-                <div class="kpi-label">"Fleet Devices"</div>
-                <div class="kpi-value">{total_devices}</div>
-                <div class="kpi-sub">"Active snapshot inventory"</div>
-            </div>
-            <div class="kpi-card">
-                <div class="kpi-label">"Symmetry Cohorts"</div>
-                <div class="kpi-value" style="color:var(--accent);">{cohort_count}</div>
-                <div class="kpi-sub">"Isomorphic site groups"</div>
-            </div>
-            <div class="kpi-card">
-                <div class="kpi-label">"Snowflakes"</div>
-                <div class="kpi-value" style=sf_style>{snowflake_count}</div>
-                <div class="kpi-sub">"Structural drift outliers"</div>
-            </div>
-            <div class="kpi-card">
-                <div class="kpi-label">"Resiliency Issues"</div>
-                <div class="kpi-value" style=res_style>{resiliency_count}</div>
-                <div class="kpi-sub">"SPOF & redundancy checks"</div>
-            </div>
-            <div class="kpi-card">
-                <div class="kpi-label">"Control-Plane Findings"</div>
-                <div class="kpi-value" style=cp_style>{cp_count}</div>
-                <div class="kpi-sub">"BGP / OSPF / Auth posture"</div>
-            </div>
+            {kpi_card("Fleet Devices", total_devices.to_string(), "Active snapshot inventory", None, "")}
+            {kpi_card("Symmetry Cohorts", cohort_count.to_string(), "Isomorphic site groups", None, "color:var(--accent);")}
+            {kpi_card("Snowflakes", snowflake_count.to_string(), "Structural drift outliers", None, status_color(snowflake_count, "color:var(--warn);"))}
+            {kpi_card("Resiliency Issues", resiliency_count.to_string(), "SPOF & redundancy checks", None, status_color(resiliency_count, "color:var(--err);"))}
+            {kpi_card("Control-Plane Findings", cp_count.to_string(), "BGP / OSPF / Auth posture", None, status_color(cp_count, "color:var(--warn);"))}
         </div>
 
         <div class="grid-2">
@@ -1385,7 +1320,10 @@ fn render_health_section(data: &StudioPageData) -> impl IntoView {
                         <a class="btn btn-ghost btn-sm" href=folded_canvas_href>"Open Folded Canvas"</a>
                     </div>
                 </div>
-                {cohorts_list.into_iter().map(|(cid, canon, members)| {
+                {cohorts_raw.iter().map(|c| {
+                    let cid = json_str(c, "cohort_id", "cohort").to_string();
+                    let canon = json_str(c, "canonical_site", &cid).to_string();
+                    let members = json_str_vec(c, "members");
                     let count = members.len();
                     view! {
                         <div class="cohort-card">
@@ -1399,17 +1337,22 @@ fn render_health_section(data: &StudioPageData) -> impl IntoView {
                         </div>
                     }
                 }).collect_view()}
-                {snowflakes_list.into_iter().map(|(site, missing, extra)| view! {
-                    <div class="cohort-card is-snowflake">
-                        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-                            <strong class="mono">{format!("❄ {site}")}</strong>
-                            <span class="pill pill-warn">"Snowflake"</span>
+                {snowflakes_raw.iter().map(|sf| {
+                    let site = json_str(sf, "site", "unknown").to_string();
+                    let missing = json_str_vec(sf, "missing_features");
+                    let extra = json_str_vec(sf, "extra_features");
+                    view! {
+                        <div class="cohort-card is-snowflake">
+                            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                                <strong class="mono">{format!("❄ {site}")}</strong>
+                                <span class="pill pill-warn">"Snowflake"</span>
+                            </div>
+                            <div class="mono" style="font-size:11.5px;">
+                                {missing.into_iter().map(|m| view! { <div style="color:var(--err);">{format!("- {m}")}</div> }).collect_view()}
+                                {extra.into_iter().map(|e| view! { <div style="color:var(--ok);">{format!("+ {e}")}</div> }).collect_view()}
+                            </div>
                         </div>
-                        <div class="mono" style="font-size:11.5px;">
-                            {missing.into_iter().map(|m| view! { <div style="color:var(--err);">{format!("- {m}")}</div> }).collect_view()}
-                            {extra.into_iter().map(|e| view! { <div style="color:var(--ok);">{format!("+ {e}")}</div> }).collect_view()}
-                        </div>
-                    </div>
+                    }
                 }).collect_view()}
                 <details style="margin-top:10px;">
                     <summary class="muted" style="cursor:pointer;font-size:12px;">"Raw Symmetry JSON"</summary>
@@ -1421,18 +1364,8 @@ fn render_health_section(data: &StudioPageData) -> impl IntoView {
                     <h3>"Resiliency Scanner & Control-Plane Security"</h3>
                     <span class="pill">{format!("{} total findings", resiliency_count + cp_count)}</span>
                 </div>
-                <h4 class="muted" style="font-size:11.5px;text-transform:uppercase;margin:0 0 8px 0;">"Resiliency Issues"</h4>
-                {if resiliency_count == 0 {
-                    view! { <div class="empty-ok" style="margin-bottom:14px;">"✓ Zero resiliency issues detected"</div> }.into_any()
-                } else {
-                    view! { <pre style="max-height:220px;margin-bottom:14px;">{resiliency_json}</pre> }.into_any()
-                }}
-                <h4 class="muted" style="font-size:11.5px;text-transform:uppercase;margin:0 0 8px 0;">"Control-Plane Posture"</h4>
-                {if cp_count == 0 {
-                    view! { <div class="empty-ok">"✓ Zero control-plane security findings"</div> }.into_any()
-                } else {
-                    view! { <pre style="max-height:220px;">{cp_json}</pre> }.into_any()
-                }}
+                {finding_block("Resiliency Issues", resiliency_count, "✓ Zero resiliency issues detected", resiliency_json, true)}
+                {finding_block("Control-Plane Posture", cp_count, "✓ Zero control-plane security findings", cp_json, false)}
             </div>
         </div>
     }
@@ -1442,12 +1375,11 @@ fn render_health_section(data: &StudioPageData) -> impl IntoView {
 #[allow(clippy::too_many_lines)]
 fn render_assertions_section(data: &StudioPageData) -> impl IntoView {
     let Some(snap) = &data.active_snapshot else {
-        return view! {
-            <div class="card" data-testid="assertions-view">
-                <h2>"Assertions (Pass / Fail)"</h2>
-                <p class="muted">"Load a snapshot, example, or JSON scenario to evaluate built-in, scenario, and custom audit assertions."</p>
-            </div>
-        }
+        return empty_card(
+            "Assertions (Pass / Fail)",
+            "Load a snapshot, example, or JSON scenario to evaluate built-in, scenario, and custom audit assertions.",
+            Some("assertions-view"),
+        )
         .into_any();
     };
 
@@ -1456,36 +1388,15 @@ fn render_assertions_section(data: &StudioPageData) -> impl IntoView {
     let passed_cnt = data.assertions.iter().filter(|a| a.passed).count();
     let failed_cnt = total.saturating_sub(passed_cnt);
     let pass_rate = (passed_cnt * 100).checked_div(total).unwrap_or(100);
-    let fail_style = if failed_cnt > 0 {
-        "color:var(--err);"
-    } else {
-        "color:var(--ok);"
-    };
     let items = data.assertions.clone();
 
     view! {
         <div data-testid="assertions-view" id="assertions-view" data-snapshot=snap_id>
             <div class="grid-kpi" data-testid="assertions-kpi-grid">
-                <div class="kpi-card">
-                    <div class="kpi-label">"Total Assertions"</div>
-                    <div class="kpi-value" id="assert-kpi-total">{total}</div>
-                    <div class="kpi-sub">"Built-in + scenario checks"</div>
-                </div>
-                <div class="kpi-card">
-                    <div class="kpi-label">"Passed"</div>
-                    <div class="kpi-value" id="assert-kpi-passed" style="color:var(--ok);">{passed_cnt}</div>
-                    <div class="kpi-sub">"Verified invariants"</div>
-                </div>
-                <div class="kpi-card">
-                    <div class="kpi-label">"Failed"</div>
-                    <div class="kpi-value" id="assert-kpi-failed" style=fail_style>{failed_cnt}</div>
-                    <div class="kpi-sub">"Floated to top for triage"</div>
-                </div>
-                <div class="kpi-card">
-                    <div class="kpi-label">"Pass Rate"</div>
-                    <div class="kpi-value" id="assert-kpi-rate" style="color:var(--accent);">{format!("{pass_rate}%")}</div>
-                    <div class="kpi-sub">"Snapshot compliance score"</div>
-                </div>
+                {kpi_card("Total Assertions", total.to_string(), "Built-in + scenario checks", Some("assert-kpi-total"), "")}
+                {kpi_card("Passed", passed_cnt.to_string(), "Verified invariants", Some("assert-kpi-passed"), "color:var(--ok);")}
+                {kpi_card("Failed", failed_cnt.to_string(), "Floated to top for triage", Some("assert-kpi-failed"), status_color(failed_cnt, "color:var(--err);"))}
+                {kpi_card("Pass Rate", format!("{pass_rate}%"), "Snapshot compliance score", Some("assert-kpi-rate"), "color:var(--accent);")}
             </div>
 
             <div class="card">
@@ -1495,13 +1406,10 @@ fn render_assertions_section(data: &StudioPageData) -> impl IntoView {
                         <span class="pill" id="assertions-source-pill">"Live + Built-In"</span>
                     </div>
                     <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-                        <button type="button" class="lens-pill active" data-assert-filter="all">"All"</button>
-                        <button type="button" class="lens-pill" data-assert-filter="failed">"Failed Only"</button>
-                        <button type="button" class="lens-pill" data-assert-filter="routing">"Routing"</button>
-                        <button type="button" class="lens-pill" data-assert-filter="security">"Security"</button>
-                        <button type="button" class="lens-pill" data-assert-filter="resiliency">"Resiliency"</button>
-                        <button type="button" class="lens-pill" data-assert-filter="hygiene">"Hygiene"</button>
-                        <button type="button" class="lens-pill" data-assert-filter="scenario">"Scenario"</button>
+                        {[("all", "All"), ("failed", "Failed Only"), ("routing", "Routing"), ("security", "Security"), ("resiliency", "Resiliency"), ("hygiene", "Hygiene"), ("scenario", "Scenario")].into_iter().map(|(slug, label)| {
+                            let cls = if slug == "all" { "lens-pill active" } else { "lens-pill" };
+                            view! { <button type="button" class=cls data-assert-filter=slug>{label}</button> }
+                        }).collect_view()}
                         <button type="button" class="btn-sm" id="assertions-rerun-btn">"↻ Re-run Assertions"</button>
                     </div>
                 </div>

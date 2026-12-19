@@ -33,8 +33,17 @@ pub struct RelationshipSecurityDto {
     pub zone_policies: Vec<String>,
 }
 
+impl RelationshipSecurityDto {
+    const fn is_empty(&self) -> bool {
+        self.ingress_acls.is_empty()
+            && self.egress_acls.is_empty()
+            && self.nat_rules.is_empty()
+            && self.zone_policies.is_empty()
+    }
+}
+
 /// Full structured metadata for a single network relationship / edge.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct RelationshipDetail {
     /// Stable deterministic edge identifier.
     pub id: String,
@@ -96,6 +105,19 @@ pub struct RelationshipDetail {
     /// Endpoint ingress/egress ACLs, NAT rules, and zone policies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security: Option<RelationshipSecurityDto>,
+}
+
+impl RelationshipDetail {
+    fn new(id: String, kind: &str, source: String, target: String, status: &str) -> Self {
+        Self {
+            id,
+            kind: kind.to_string(),
+            source,
+            target,
+            status: status.to_string(),
+            ..Self::default()
+        }
+    }
 }
 
 /// Response payload for `GET /api/v1/snapshots/{id}/relationships`.
@@ -214,6 +236,46 @@ fn collect_endpoint_security(
     }
 }
 
+fn apply_endpoint_iface(
+    rel: &mut RelationshipDetail,
+    iface: &NeutralInterface,
+    is_source: bool,
+    reasons: &mut Vec<String>,
+) {
+    let (side, node, ips, admin_up_slot) = if is_source {
+        (
+            "source",
+            rel.source.as_str(),
+            &mut rel.source_ips,
+            &mut rel.source_admin_up,
+        )
+    } else {
+        (
+            "target",
+            rel.target.as_str(),
+            &mut rel.target_ips,
+            &mut rel.target_admin_up,
+        )
+    };
+    if ips.is_empty() {
+        *ips = iface_ips(iface);
+    }
+    let admin_up = iface.enabled.unwrap_or(true);
+    *admin_up_slot = Some(admin_up);
+    if !admin_up {
+        rel.is_problem = true;
+        rel.status = "down".to_string();
+        reasons.push(format!(
+            "{side} interface {node}:{} is administratively down",
+            iface.name
+        ));
+    }
+    rel.vlans.extend(iface_vlans(iface));
+    if rel.lag.is_none() {
+        rel.lag = iface_lag(iface);
+    }
+}
+
 fn enrich_from_interfaces(snapshot: &NetworkSnapshot, rel: &mut RelationshipDetail) {
     let src_if = rel
         .source_interface
@@ -224,49 +286,13 @@ fn enrich_from_interfaces(snapshot: &NetworkSnapshot, rel: &mut RelationshipDeta
         .as_deref()
         .and_then(|ifn| snapshot.device(&rel.target)?.neutral.interfaces.get(ifn));
 
-    let mut reasons: Vec<String> = Vec::new();
-    if let Some(existing) = &rel.problem_reason {
-        reasons.push(existing.clone());
-    }
+    let mut reasons: Vec<String> = rel.problem_reason.iter().cloned().collect();
 
     if let Some(si) = src_if {
-        if rel.source_ips.is_empty() {
-            rel.source_ips = iface_ips(si);
-        }
-        let admin_up = si.enabled.unwrap_or(true);
-        rel.source_admin_up = Some(admin_up);
-        if !admin_up {
-            rel.is_problem = true;
-            rel.status = "down".to_string();
-            reasons.push(format!(
-                "source interface {}:{} is administratively down",
-                rel.source, si.name
-            ));
-        }
-        rel.vlans.extend(iface_vlans(si));
-        if rel.lag.is_none() {
-            rel.lag = iface_lag(si);
-        }
+        apply_endpoint_iface(rel, si, true, &mut reasons);
     }
-
     if let Some(di) = dst_if {
-        if rel.target_ips.is_empty() {
-            rel.target_ips = iface_ips(di);
-        }
-        let admin_up = di.enabled.unwrap_or(true);
-        rel.target_admin_up = Some(admin_up);
-        if !admin_up {
-            rel.is_problem = true;
-            rel.status = "down".to_string();
-            reasons.push(format!(
-                "target interface {}:{} is administratively down",
-                rel.target, di.name
-            ));
-        }
-        rel.vlans.extend(iface_vlans(di));
-        if rel.lag.is_none() {
-            rel.lag = iface_lag(di);
-        }
+        apply_endpoint_iface(rel, di, false, &mut reasons);
     }
 
     match (src_if.and_then(|i| i.mtu), dst_if.and_then(|i| i.mtu)) {
@@ -280,17 +306,17 @@ fn enrich_from_interfaces(snapshot: &NetworkSnapshot, rel: &mut RelationshipDeta
                 reasons.push(format!("MTU mismatch ({m1} vs {m2})"));
             }
         }
-        (Some(m), None) | (None, Some(m)) => {
-            rel.mtu = Some(m);
-        }
+        (Some(m), None) | (None, Some(m)) => rel.mtu = Some(m),
         (None, None) => {}
     }
 
-    // Deduplicate VLANs
-    let uniq_vlans: BTreeSet<String> = rel.vlans.drain(..).collect();
-    rel.vlans = uniq_vlans.into_iter().collect();
+    rel.vlans = rel
+        .vlans
+        .drain(..)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
 
-    // Collect security context from both endpoints
     let mut sec = RelationshipSecurityDto::default();
     collect_endpoint_security(
         snapshot,
@@ -304,14 +330,9 @@ fn enrich_from_interfaces(snapshot: &NetworkSnapshot, rel: &mut RelationshipDeta
         rel.target_interface.as_deref(),
         &mut sec,
     );
-    if !sec.ingress_acls.is_empty()
-        || !sec.egress_acls.is_empty()
-        || !sec.nat_rules.is_empty()
-        || !sec.zone_policies.is_empty()
-    {
+    if !sec.is_empty() {
         rel.security = Some(sec);
     }
-
     if !reasons.is_empty() {
         rel.problem_reason = Some(reasons.join("; "));
     }
@@ -321,8 +342,25 @@ fn row_str<'a>(row: &'a hier_config_questions::AnswerRow, key: &str) -> Option<&
     row.get(key).and_then(AnswerValue::as_str)
 }
 
+fn row_str_or<'a>(
+    row: &'a hier_config_questions::AnswerRow,
+    primary: &str,
+    fallback: &str,
+) -> Option<&'a str> {
+    row_str(row, primary).or_else(|| row_str(row, fallback))
+}
+
 fn row_u64(row: &hier_config_questions::AnswerRow, key: &str) -> Option<u64> {
     row.get(key).and_then(AnswerValue::as_u64)
+}
+
+fn push_enriched(
+    snapshot: &NetworkSnapshot,
+    rels: &mut Vec<RelationshipDetail>,
+    mut rel: RelationshipDetail,
+) {
+    enrich_from_interfaces(snapshot, &mut rel);
+    rels.push(rel);
 }
 
 /// Builds the full rich relationship list for `dataset`, sorted with `is_problem == true` FIRST.
@@ -357,11 +395,14 @@ pub fn build_relationships(
     }
 
     // 1. BGP relationships
-    let bgp_tbl = BgpSessionCompatibilityQuestion::new().execute(&dataplane);
-    for (idx, row) in bgp_tbl.rows().iter().enumerate() {
+    for (idx, row) in BgpSessionCompatibilityQuestion::new()
+        .execute(&dataplane)
+        .rows()
+        .iter()
+        .enumerate()
+    {
         let src = row_str(row, "node").unwrap_or("unknown").to_string();
-        let dst = row_str(row, "remote_node")
-            .or_else(|| row_str(row, "remote_ip"))
+        let dst = row_str_or(row, "remote_node", "remote_ip")
             .unwrap_or("unknown")
             .to_string();
         let local_ip = row_str(row, "local_ip").map(ToString::to_string);
@@ -370,52 +411,43 @@ pub fn build_relationships(
             .unwrap_or("UNKNOWN")
             .to_string();
         let is_compat = cfg_status.eq_ignore_ascii_case("UNIQUE_MATCH");
-        let mut rel = RelationshipDetail {
-            id: format!("bgp:{src}->{dst}:{idx}"),
-            kind: "bgp".to_string(),
-            source: src,
-            target: dst,
-            source_interface: row_str(row, "local_interface").map(ToString::to_string),
-            target_interface: row_str(row, "remote_interface").map(ToString::to_string),
-            source_ips: local_ip.clone().into_iter().collect(),
-            target_ips: remote_ip.clone().into_iter().collect(),
-            subnet: None,
-            mtu: None,
-            source_admin_up: None,
-            target_admin_up: None,
-            status: if is_compat {
-                "compatible".to_string()
+        let mut rel = RelationshipDetail::new(
+            format!("bgp:{src}->{dst}:{idx}"),
+            "bgp",
+            src,
+            dst,
+            if is_compat {
+                "compatible"
             } else {
-                "incompatible".to_string()
+                "incompatible"
             },
-            is_problem: !is_compat,
-            problem_reason: (!is_compat).then(|| format!("BGP session status: {cfg_status}")),
-            bgp: Some(json!({
-                "vrf": row_str(row, "vrf"),
-                "local_as": row_u64(row, "local_as"),
-                "remote_as": row_u64(row, "remote_as"),
-                "local_ip": local_ip,
-                "remote_ip": remote_ip,
-                "session_type": row_str(row, "session_type"),
-                "configured_status": cfg_status,
-            })),
-            ospf: None,
-            isis: None,
-            stp: None,
-            vlans: Vec::new(),
-            lag: None,
-            vxlan: None,
-            security: None,
-        };
-        enrich_from_interfaces(&snapshot, &mut rel);
-        rels.push(rel);
+        );
+        rel.source_interface = row_str(row, "local_interface").map(ToString::to_string);
+        rel.target_interface = row_str(row, "remote_interface").map(ToString::to_string);
+        rel.source_ips = local_ip.clone().into_iter().collect();
+        rel.target_ips = remote_ip.clone().into_iter().collect();
+        rel.is_problem = !is_compat;
+        rel.problem_reason = (!is_compat).then(|| format!("BGP session status: {cfg_status}"));
+        rel.bgp = Some(json!({
+            "vrf": row_str(row, "vrf"),
+            "local_as": row_u64(row, "local_as"),
+            "remote_as": row_u64(row, "remote_as"),
+            "local_ip": local_ip,
+            "remote_ip": remote_ip,
+            "session_type": row_str(row, "session_type"),
+            "configured_status": cfg_status,
+        }));
+        push_enriched(&snapshot, &mut rels, rel);
     }
 
     // 2. OSPF relationships
-    let ospf_tbl = OspfSessionCompatibilityQuestion::new().execute(&dataplane);
-    for (idx, row) in ospf_tbl.rows().iter().enumerate() {
-        let src = row_str(row, "node")
-            .or_else(|| row_str(row, "local_node"))
+    for (idx, row) in OspfSessionCompatibilityQuestion::new()
+        .execute(&dataplane)
+        .rows()
+        .iter()
+        .enumerate()
+    {
+        let src = row_str_or(row, "node", "local_node")
             .unwrap_or("unknown")
             .to_string();
         let dst = row_str(row, "remote_node").unwrap_or("unknown").to_string();
@@ -424,162 +456,107 @@ pub fn build_relationships(
             .to_string();
         let is_compat =
             st.eq_ignore_ascii_case("UNIQUE_MATCH") || st.eq_ignore_ascii_case("COMPATIBLE");
-        let mut rel = RelationshipDetail {
-            id: format!("ospf:{src}->{dst}:{idx}"),
-            kind: "ospf".to_string(),
-            source: src,
-            target: dst,
-            source_interface: row_str(row, "interface")
-                .or_else(|| row_str(row, "local_interface"))
-                .map(ToString::to_string),
-            target_interface: row_str(row, "remote_interface").map(ToString::to_string),
-            source_ips: row_str(row, "ip").map_or_default(|s| vec![s.to_string()]),
-            target_ips: row_str(row, "remote_ip").map_or_default(|s| vec![s.to_string()]),
-            subnet: None,
-            mtu: None,
-            source_admin_up: None,
-            target_admin_up: None,
-            status: if is_compat {
-                "compatible".to_string()
+        let mut rel = RelationshipDetail::new(
+            format!("ospf:{src}->{dst}:{idx}"),
+            "ospf",
+            src,
+            dst,
+            if is_compat {
+                "compatible"
             } else {
-                "incompatible".to_string()
+                "incompatible"
             },
-            is_problem: !is_compat,
-            problem_reason: (!is_compat).then(|| format!("OSPF session status: {st}")),
-            bgp: None,
-            ospf: Some(json!({
-                "vrf": row_str(row, "vrf"),
-                "area": row_str(row, "area"),
-                "remote_area": row_str(row, "remote_area"),
-                "session_status": st,
-            })),
-            isis: None,
-            stp: None,
-            vlans: Vec::new(),
-            lag: None,
-            vxlan: None,
-            security: None,
-        };
-        enrich_from_interfaces(&snapshot, &mut rel);
-        rels.push(rel);
+        );
+        rel.source_interface =
+            row_str_or(row, "interface", "local_interface").map(ToString::to_string);
+        rel.target_interface = row_str(row, "remote_interface").map(ToString::to_string);
+        rel.source_ips = row_str(row, "ip").map_or_default(|s| vec![s.to_string()]);
+        rel.target_ips = row_str(row, "remote_ip").map_or_default(|s| vec![s.to_string()]);
+        rel.is_problem = !is_compat;
+        rel.problem_reason = (!is_compat).then(|| format!("OSPF session status: {st}"));
+        rel.ospf = Some(json!({
+            "vrf": row_str(row, "vrf"),
+            "area": row_str(row, "area"),
+            "remote_area": row_str(row, "remote_area"),
+            "session_status": st,
+        }));
+        push_enriched(&snapshot, &mut rels, rel);
     }
 
     // 3. IS-IS relationships
-    let isis_tbl = IsisSessionCompatibilityQuestion::new().execute(&dataplane);
-    for (idx, row) in isis_tbl.rows().iter().enumerate() {
-        let src = row_str(row, "node")
-            .or_else(|| row_str(row, "local_node"))
+    for (idx, row) in IsisSessionCompatibilityQuestion::new()
+        .execute(&dataplane)
+        .rows()
+        .iter()
+        .enumerate()
+    {
+        let src = row_str_or(row, "node", "local_node")
             .unwrap_or("unknown")
             .to_string();
         let dst = row_str(row, "remote_node").unwrap_or("unknown").to_string();
         let st = row_str(row, "status").unwrap_or("UNKNOWN").to_string();
-        let is_compat = st.eq_ignore_ascii_case("COMPATIBLE")
-            || st.eq_ignore_ascii_case("UNIQUE_MATCH")
-            || st.eq_ignore_ascii_case("UP");
-        let mut rel = RelationshipDetail {
-            id: format!("isis:{src}->{dst}:{idx}"),
-            kind: "isis".to_string(),
-            source: src,
-            target: dst,
-            source_interface: row_str(row, "interface")
-                .or_else(|| row_str(row, "local_interface"))
-                .map(ToString::to_string),
-            target_interface: row_str(row, "remote_interface").map(ToString::to_string),
-            source_ips: Vec::new(),
-            target_ips: Vec::new(),
-            subnet: None,
-            mtu: None,
-            source_admin_up: None,
-            target_admin_up: None,
-            status: if is_compat {
-                "compatible".to_string()
+        let is_compat = ["COMPATIBLE", "UNIQUE_MATCH", "UP"]
+            .iter()
+            .any(|ok| st.eq_ignore_ascii_case(ok));
+        let mut rel = RelationshipDetail::new(
+            format!("isis:{src}->{dst}:{idx}"),
+            "isis",
+            src,
+            dst,
+            if is_compat {
+                "compatible"
             } else {
-                "incompatible".to_string()
+                "incompatible"
             },
-            is_problem: !is_compat,
-            problem_reason: (!is_compat).then(|| format!("IS-IS session status: {st}")),
-            bgp: None,
-            ospf: None,
-            isis: Some(json!({
-                "level": row_str(row, "level"),
-                "status": st,
-            })),
-            stp: None,
-            vlans: Vec::new(),
-            lag: None,
-            vxlan: None,
-            security: None,
-        };
-        enrich_from_interfaces(&snapshot, &mut rel);
-        rels.push(rel);
+        );
+        rel.source_interface =
+            row_str_or(row, "interface", "local_interface").map(ToString::to_string);
+        rel.target_interface = row_str(row, "remote_interface").map(ToString::to_string);
+        rel.is_problem = !is_compat;
+        rel.problem_reason = (!is_compat).then(|| format!("IS-IS session status: {st}"));
+        rel.isis = Some(json!({ "level": row_str(row, "level"), "status": st }));
+        push_enriched(&snapshot, &mut rels, rel);
     }
 
     // 4. Layer 3 edges
-    let l3_tbl = Layer3EdgesQuestion::new().execute(&snapshot);
-    for (idx, row) in l3_tbl.rows().iter().enumerate() {
-        let src = row_str(row, "node")
-            .or_else(|| row_str(row, "node1"))
+    for (idx, row) in Layer3EdgesQuestion::new()
+        .execute(&snapshot)
+        .rows()
+        .iter()
+        .enumerate()
+    {
+        let src = row_str_or(row, "node", "node1")
             .unwrap_or("unknown")
             .to_string();
-        let dst = row_str(row, "remote_node")
-            .or_else(|| row_str(row, "node2"))
+        let dst = row_str_or(row, "remote_node", "node2")
             .unwrap_or("unknown")
             .to_string();
-        let mut rel = RelationshipDetail {
-            id: format!("l3:{src}->{dst}:{idx}"),
-            kind: "l3".to_string(),
-            source: src,
-            target: dst,
-            source_interface: row_str(row, "interface")
-                .or_else(|| row_str(row, "interface1"))
-                .map(ToString::to_string),
-            target_interface: row_str(row, "remote_interface")
-                .or_else(|| row_str(row, "interface2"))
-                .map(ToString::to_string),
-            source_ips: row_str(row, "ips")
-                .or_else(|| row_str(row, "ip1"))
-                .map_or_default(|s| vec![s.to_string()]),
-            target_ips: row_str(row, "remote_ips")
-                .or_else(|| row_str(row, "ip2"))
-                .map_or_default(|s| vec![s.to_string()]),
-            subnet: row_str(row, "subnet").map(ToString::to_string),
-            mtu: None,
-            source_admin_up: None,
-            target_admin_up: None,
-            status: "up".to_string(),
-            is_problem: false,
-            problem_reason: None,
-            bgp: None,
-            ospf: None,
-            isis: None,
-            stp: None,
-            vlans: Vec::new(),
-            lag: None,
-            vxlan: None,
-            security: None,
-        };
-        enrich_from_interfaces(&snapshot, &mut rel);
-        rels.push(rel);
+        let mut rel =
+            RelationshipDetail::new(format!("l3:{src}->{dst}:{idx}"), "l3", src, dst, "up");
+        rel.source_interface = row_str_or(row, "interface", "interface1").map(ToString::to_string);
+        rel.target_interface =
+            row_str_or(row, "remote_interface", "interface2").map(ToString::to_string);
+        rel.source_ips = row_str_or(row, "ips", "ip1").map_or_default(|s| vec![s.to_string()]);
+        rel.target_ips =
+            row_str_or(row, "remote_ips", "ip2").map_or_default(|s| vec![s.to_string()]);
+        rel.subnet = row_str(row, "subnet").map(ToString::to_string);
+        push_enriched(&snapshot, &mut rels, rel);
     }
 
     // 5. Layer 2 edges (with STP role/state & VLAN enrichment)
-    let l2_tbl = EdgesQuestion::new(EdgeType::Layer2).execute_dataplane(&dataplane);
-    for (idx, row) in l2_tbl.rows().iter().enumerate() {
-        let src = row_str(row, "node")
-            .or_else(|| row_str(row, "node1"))
+    for (idx, row) in EdgesQuestion::new(EdgeType::Layer2)
+        .execute_dataplane(&dataplane)
+        .rows()
+        .iter()
+        .enumerate()
+    {
+        let src = row_str_or(row, "node", "node1")
             .unwrap_or("unknown")
             .to_string();
-        let dst = row_str(row, "remote_node")
-            .or_else(|| row_str(row, "node2"))
+        let dst = row_str_or(row, "remote_node", "node2")
             .unwrap_or("unknown")
             .to_string();
-        let src_if = row_str(row, "interface")
-            .or_else(|| row_str(row, "interface1"))
-            .map(ToString::to_string);
-        let dst_if = row_str(row, "remote_interface")
-            .or_else(|| row_str(row, "interface2"))
-            .map(ToString::to_string);
-
+        let src_if = row_str_or(row, "interface", "interface1").map(ToString::to_string);
         let stp_info = src_if
             .as_ref()
             .and_then(|ifn| stp_index.get(&(src.clone(), ifn.clone())))
@@ -591,74 +568,40 @@ pub fn build_relationships(
                     .is_some_and(|r| r.eq_ignore_ascii_case("blocked"))
             })
         });
-
-        let mut rel = RelationshipDetail {
-            id: format!("l2:{src}->{dst}:{idx}"),
-            kind: "l2".to_string(),
-            source: src,
-            target: dst,
-            source_interface: src_if,
-            target_interface: dst_if,
-            source_ips: Vec::new(),
-            target_ips: Vec::new(),
-            subnet: None,
-            mtu: None,
-            source_admin_up: None,
-            target_admin_up: None,
-            status: if is_stp_blocked {
-                "blocked".to_string()
-            } else {
-                "up".to_string()
-            },
-            is_problem: false,
-            problem_reason: None,
-            bgp: None,
-            ospf: None,
-            isis: None,
-            stp: stp_info.map(Value::Array),
-            vlans: Vec::new(),
-            lag: None,
-            vxlan: None,
-            security: None,
-        };
-        enrich_from_interfaces(&snapshot, &mut rel);
-        rels.push(rel);
+        let mut rel = RelationshipDetail::new(
+            format!("l2:{src}->{dst}:{idx}"),
+            "l2",
+            src,
+            dst,
+            if is_stp_blocked { "blocked" } else { "up" },
+        );
+        rel.source_interface = src_if;
+        rel.target_interface =
+            row_str_or(row, "remote_interface", "interface2").map(ToString::to_string);
+        rel.stp = stp_info.map(Value::Array);
+        push_enriched(&snapshot, &mut rels, rel);
     }
 
     // 6. VXLAN tunnel edges
-    let vxlan_tbl = VxlanEdgesQuestion::new().execute(&dataplane);
-    for (idx, row) in vxlan_tbl.rows().iter().enumerate() {
+    for (idx, row) in VxlanEdgesQuestion::new()
+        .execute(&dataplane)
+        .rows()
+        .iter()
+        .enumerate()
+    {
         let src = row_str(row, "node").unwrap_or("unknown").to_string();
         let dst = row_str(row, "remote_node").unwrap_or("unknown").to_string();
-        rels.push(RelationshipDetail {
-            id: format!("vxlan:{src}->{dst}:{idx}"),
-            kind: "vxlan".to_string(),
-            source: src,
-            target: dst,
-            source_interface: None,
-            target_interface: None,
-            source_ips: row_str(row, "vtep_address").map_or_default(|s| vec![s.to_string()]),
-            target_ips: row_str(row, "remote_vtep_address").map_or_default(|s| vec![s.to_string()]),
-            subnet: None,
-            mtu: None,
-            source_admin_up: None,
-            target_admin_up: None,
-            status: "up".to_string(),
-            is_problem: false,
-            problem_reason: None,
-            bgp: None,
-            ospf: None,
-            isis: None,
-            stp: None,
-            vlans: Vec::new(),
-            lag: None,
-            vxlan: Some(json!({
-                "vni": row_u64(row, "vni"),
-                "vtep_address": row_str(row, "vtep_address"),
-                "remote_vtep_address": row_str(row, "remote_vtep_address"),
-            })),
-            security: None,
-        });
+        let mut rel =
+            RelationshipDetail::new(format!("vxlan:{src}->{dst}:{idx}"), "vxlan", src, dst, "up");
+        rel.source_ips = row_str(row, "vtep_address").map_or_default(|s| vec![s.to_string()]);
+        rel.target_ips =
+            row_str(row, "remote_vtep_address").map_or_default(|s| vec![s.to_string()]);
+        rel.vxlan = Some(json!({
+            "vni": row_u64(row, "vni"),
+            "vtep_address": row_str(row, "vtep_address"),
+            "remote_vtep_address": row_str(row, "remote_vtep_address"),
+        }));
+        rels.push(rel);
     }
 
     // 7. Also surface any explicitly admin-down L3/L2 interfaces with configured IPs or descriptions
@@ -666,15 +609,15 @@ pub fn build_relationships(
     let covered_ifaces: BTreeSet<(String, String)> = rels
         .iter()
         .flat_map(|r| {
-            let a = r
-                .source_interface
+            r.source_interface
                 .as_ref()
-                .map(|i| (r.source.clone(), i.clone()));
-            let b = r
-                .target_interface
-                .as_ref()
-                .map(|i| (r.target.clone(), i.clone()));
-            a.into_iter().chain(b)
+                .map(|i| (r.source.clone(), i.clone()))
+                .into_iter()
+                .chain(
+                    r.target_interface
+                        .as_ref()
+                        .map(|i| (r.target.clone(), i.clone())),
+                )
         })
         .collect();
 
@@ -687,40 +630,26 @@ pub fn build_relationships(
                 if ips.is_empty() && iface.l2.is_none() {
                     continue;
                 }
-                let mut rel = RelationshipDetail {
-                    id: format!("down:{dev_name}:{if_name}"),
-                    kind: "l3".to_string(),
-                    source: dev_name.clone(),
-                    target: "unconnected".to_string(),
-                    source_interface: Some(if_name.clone()),
-                    target_interface: None,
-                    source_ips: ips,
-                    target_ips: Vec::new(),
-                    subnet: None,
-                    mtu: iface.mtu,
-                    source_admin_up: Some(false),
-                    target_admin_up: None,
-                    status: "down".to_string(),
-                    is_problem: true,
-                    problem_reason: Some(format!(
-                        "interface {dev_name}:{if_name} is administratively down"
-                    )),
-                    bgp: None,
-                    ospf: None,
-                    isis: None,
-                    stp: None,
-                    vlans: iface_vlans(iface),
-                    lag: iface_lag(iface),
-                    vxlan: None,
-                    security: None,
-                };
+                let mut rel = RelationshipDetail::new(
+                    format!("down:{dev_name}:{if_name}"),
+                    "l3",
+                    dev_name.clone(),
+                    "unconnected".to_string(),
+                    "down",
+                );
+                rel.source_interface = Some(if_name.clone());
+                rel.source_ips = ips;
+                rel.mtu = iface.mtu;
+                rel.source_admin_up = Some(false);
+                rel.is_problem = true;
+                rel.problem_reason = Some(format!(
+                    "interface {dev_name}:{if_name} is administratively down"
+                ));
+                rel.vlans = iface_vlans(iface);
+                rel.lag = iface_lag(iface);
                 let mut sec = RelationshipSecurityDto::default();
                 collect_endpoint_security(&snapshot, dev_name, Some(if_name), &mut sec);
-                if !sec.ingress_acls.is_empty()
-                    || !sec.egress_acls.is_empty()
-                    || !sec.nat_rules.is_empty()
-                    || !sec.zone_policies.is_empty()
-                {
+                if !sec.is_empty() {
                     rel.security = Some(sec);
                 }
                 rels.push(rel);
