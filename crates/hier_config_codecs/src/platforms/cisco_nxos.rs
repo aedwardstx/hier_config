@@ -61,6 +61,7 @@ impl PlatformCodec for CiscoNxosCodec {
         for child_id in root_children {
             canonicalize_nxos_root_node_in_place(&mut tree, child_id, &mut community_seq_counts);
         }
+        ios_family::expand_vlan_ranges_in_place(&mut tree)?;
 
         Ok(tree)
     }
@@ -68,13 +69,13 @@ impl PlatformCodec for CiscoNxosCodec {
     fn lower(
         &self,
         canonical_tree: &Tree,
-        _vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
+        vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
         consumed: &mut ConsumedNodes,
     ) -> Result<NeutralConfig, LowerError> {
         let mut model = NeutralConfig::new();
 
         for child_id in canonical_tree.arena[canonical_tree.root].children.iter() {
-            lower_nxos_root_node(canonical_tree, child_id, &mut model, consumed);
+            lower_nxos_root_node(canonical_tree, child_id, &mut model, vendor_ext, consumed);
         }
         ios_family::reconcile_evpn_vxlan(&mut model, IosDialect::CiscoNxos);
         lower_ios_eos_ospf_interface_network_types(
@@ -121,7 +122,7 @@ impl PlatformCodec for CiscoNxosCodec {
 
         ios_family::emit_vlans(&mut tree, model, IosDialect::CiscoNxos)?;
         emit_stp_global(&mut tree, model, false)?;
-        emit_vrfs_and_vrf_routes(&mut tree, model)?;
+        emit_vrfs_and_vrf_routes(&mut tree, model, vendor_ext)?;
         if let Some(acls) = model.ipv4_acls() {
             ios_family::emit_cidr_ipv4_acls(&mut tree, acls, IosDialect::CiscoNxos)?;
         }
@@ -159,7 +160,7 @@ impl PlatformCodec for CiscoNxosCodec {
             &model.routing.track_objects,
             IosDialect::CiscoNxos,
         )?;
-        emit_global_static_routes(&mut tree, &model.routing.static_routes)?;
+        emit_global_static_routes(&mut tree, &model.routing.static_routes, vendor_ext)?;
         emit_policy_fwd(&mut tree, model)?;
         crate::qos_codecs::emit_qos_policy_maps(&mut tree, model, false, false)?;
         crate::emit_platform_management_and_ext(self.platform(), model, vendor_ext, &mut tree)?;
@@ -524,6 +525,7 @@ fn lower_nxos_root_node(
     tree: &Tree,
     child_id: NodeId,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
     consumed: &mut ConsumedNodes,
 ) {
     let Some(node) = tree.get(child_id) else {
@@ -538,7 +540,7 @@ fn lower_nxos_root_node(
             consumed.mark(child_id);
         }
     } else if let Some(rest) = text.strip_prefix("vrf context ") {
-        lower_vrf_stanza(tree, child_id, rest.trim(), model, consumed);
+        lower_vrf_stanza(tree, child_id, rest.trim(), model, vendor_ext, consumed);
     } else if let Some(rest) = text.strip_prefix("vlan ") {
         lower_vlan_stanza(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("interface ") {
@@ -558,11 +560,15 @@ fn lower_nxos_root_node(
         // `delay restore`, etc.) are not stored on `MlagDomain`; keep them in residual
         // so `to_hconfig()` preserves them losslessly.
     } else if let Some(rest) = text.strip_prefix("ip route ") {
-        if node.is_leaf() && lower_static_route(false, DEFAULT_VRF, rest.trim(), text, model) {
+        if node.is_leaf()
+            && lower_static_route(false, DEFAULT_VRF, rest.trim(), text, model, vendor_ext)
+        {
             consumed.mark(child_id);
         }
     } else if let Some(rest) = text.strip_prefix("ipv6 route ") {
-        if node.is_leaf() && lower_static_route(true, DEFAULT_VRF, rest.trim(), text, model) {
+        if node.is_leaf()
+            && lower_static_route(true, DEFAULT_VRF, rest.trim(), text, model, vendor_ext)
+        {
             consumed.mark(child_id);
         }
     } else if let Some(rest) = text.strip_prefix("ip access-list ") {
@@ -700,6 +706,7 @@ fn lower_vrf_stanza(
     node_id: NodeId,
     vrf_name: &str,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
     consumed: &mut ConsumedNodes,
 ) {
     if vrf_name.is_empty() || vrf_name.contains(char::is_whitespace) {
@@ -746,11 +753,11 @@ fn lower_vrf_stanza(
             entry.vrf = Some(vrf_name.to_string());
             consumed.mark(child_id);
         } else if let Some(rest) = text.strip_prefix("ip route ") {
-            if lower_static_route(false, vrf_name, rest.trim(), text, model) {
+            if lower_static_route(false, vrf_name, rest.trim(), text, model, vendor_ext) {
                 consumed.mark(child_id);
             }
         } else if let Some(rest) = text.strip_prefix("ipv6 route ")
-            && lower_static_route(true, vrf_name, rest.trim(), text, model)
+            && lower_static_route(true, vrf_name, rest.trim(), text, model, vendor_ext)
         {
             consumed.mark(child_id);
         }
@@ -1204,6 +1211,7 @@ fn lower_static_route(
     rest: &str,
     _line_text: &str,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
 ) -> bool {
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     if tokens.len() < 2 {
@@ -1220,15 +1228,12 @@ fn lower_static_route(
         };
         IpPrefix::V4(p)
     };
-    let Some((next_hop, admin_distance, tag, track_id)) =
-        ios_family::parse_route_tail(&tokens[1..], IosDialect::CiscoNxos)
+    let Some((next_hop, admin_distance, tag, track_id, route_name)) =
+        ios_family::parse_route_tail_with_name(&tokens[1..], IosDialect::CiscoNxos)
     else {
         return false;
     };
-    if let StaticRouteNextHop::Interface { interface: _ }
-    | StaticRouteNextHop::InterfaceAndIp { .. } = next_hop
-    {}
-    model.routing.static_routes.push(StaticRoute {
+    let route = StaticRoute {
         vrf: vrf.to_string(),
         prefix,
         next_hop,
@@ -1239,7 +1244,21 @@ fn lower_static_route(
         color: None,
         color2: None,
         no_resolve: false,
-    });
+    };
+    if let Some(name) = route_name
+        && let Ok(base) = ios_family::format_cidr_static_route(&route, IosDialect::CiscoNxos)
+    {
+        vendor_ext
+            .get_or_insert_with(|| {
+                Box::new(hier_config_ir::VendorExtension::for_platform(
+                    Platform::CiscoNxos,
+                ))
+            })
+            .data_mut()
+            .extra_attributes
+            .insert(format!("static_route_name:{vrf}:{base}"), name);
+    }
+    model.routing.static_routes.push(route);
     true
 }
 
@@ -1247,7 +1266,11 @@ fn lower_static_route(
 // Emission helpers
 // ---------------------------------------------------------------------------
 
-fn emit_vrfs_and_vrf_routes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+fn emit_vrfs_and_vrf_routes(
+    tree: &mut Tree,
+    model: &NeutralConfig,
+    vendor_ext: Option<&hier_config_ir::VendorExtension>,
+) -> Result<(), RenderError> {
     let mut vrf_names: BTreeSet<String> = model.vrfs.keys().cloned().collect();
     vrf_names.extend(
         model
@@ -1287,9 +1310,21 @@ fn emit_vrfs_and_vrf_routes(tree: &mut Tree, model: &NeutralConfig) -> Result<()
             .iter()
             .filter(|r| r.vrf == vrf_name)
         {
+            let base = ios_family::format_cidr_static_route(route, IosDialect::CiscoNxos)?;
+            let route_name = vendor_ext
+                .and_then(|ext| {
+                    ext.data()
+                        .extra_attributes
+                        .get(&format!("static_route_name:{vrf_name}:{base}"))
+                })
+                .map(String::as_str);
             e.line(
                 node,
-                &ios_family::format_cidr_static_route(route, IosDialect::CiscoNxos)?,
+                &ios_family::format_cidr_static_route_with_name(
+                    route,
+                    IosDialect::CiscoNxos,
+                    route_name,
+                )?,
             )?;
         }
     }
@@ -1380,9 +1415,25 @@ fn emit_nxos_interface_services(
     Ok(())
 }
 
-fn emit_global_static_routes(tree: &mut Tree, routes: &[StaticRoute]) -> Result<(), RenderError> {
+fn emit_global_static_routes(
+    tree: &mut Tree,
+    routes: &[StaticRoute],
+    vendor_ext: Option<&hier_config_ir::VendorExtension>,
+) -> Result<(), RenderError> {
     for route in routes.iter().filter(|r| r.vrf == DEFAULT_VRF) {
-        let line = ios_family::format_cidr_static_route(route, IosDialect::CiscoNxos)?;
+        let base = ios_family::format_cidr_static_route(route, IosDialect::CiscoNxos)?;
+        let route_name = vendor_ext
+            .and_then(|ext| {
+                ext.data()
+                    .extra_attributes
+                    .get(&format!("static_route_name:{DEFAULT_VRF}:{base}"))
+            })
+            .map(String::as_str);
+        let line = ios_family::format_cidr_static_route_with_name(
+            route,
+            IosDialect::CiscoNxos,
+            route_name,
+        )?;
         ios_family::add_line_f(tree, tree.root, &line)?;
     }
     Ok(())

@@ -1628,3 +1628,319 @@ call-home
             .is_none_or(|ve| !ve.data().stanzas.contains_key("call-home"))
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn explicit_nine_families_lossless_roundtrip_zero_residual() {
+    // Arista EOS: all 9 explicit families combined in one synthetic config.
+    let eos_raw = "\
+hostname eos-nine-families
+no ip routing
+no ip routing vrf management
+vrf instance management
+vlan 10-12,30
+mlag configuration
+ domain-id MLAG_CORE
+ local-interface Vlan4094
+ peer-address 192.0.2.2
+ peer-address heartbeat 198.51.100.2 vrf management
+ peer-link Port-Channel1000
+ reload-delay mlag 300
+ reload-delay non-mlag 330
+ reload-delay mode lacp standby
+sflow sample 16384
+sflow source-interface Management1
+sflow vrf management destination 198.51.100.63 6343
+sflow polling-interval 30
+sflow run
+ntp local-interface vrf management Management1
+ip community-list regexp MY_REGEXP_COMM permit 64[7-8].*:[0-9][0-9]6
+ip route vrf management 0.0.0.0/0 198.51.100.1 name mgmt_default
+interface Ethernet1
+ switchport mode trunk
+ switchport trunk allowed vlan 10-12,30
+ sflow enable
+router multicast
+ ipv4
+  routing
+  software-forwarding sfe
+ ipv6
+  software-forwarding kernel
+router pim sparse-mode
+ ipv4
+  bfd
+  rp address 192.0.2.254
+";
+    let eos = assert_zero_residual_and_lossless(Platform::AristaEos, eos_raw);
+    let mlag = eos.neutral.mlag().expect("mlag");
+    assert_eq!(mlag.domain_id, "MLAG_CORE");
+    assert_eq!(mlag.peer_link.as_deref(), Some("Port-Channel1000"));
+    assert!(mlag.reload_delay_lacp_standby);
+    let vlans = eos.neutral.vlans().expect("vlans");
+    for vid in [10u16, 11, 12, 30] {
+        assert!(vlans.contains_key(&vid), "missing expanded vlan {vid}");
+    }
+    let sflow = mgmt(&eos.neutral)
+        .observability
+        .flow_exporters
+        .iter()
+        .find(|e| e.destination == "198.51.100.63")
+        .expect("sflow exporter");
+    assert_eq!(sflow.port, Some(6343));
+    assert_eq!(sflow.vrf.as_deref(), Some("management"));
+    assert_eq!(sflow.sampling_rate, Some(16384));
+    assert_eq!(sflow.source_iface.as_deref(), Some("Management1"));
+    assert_eq!(
+        eos.neutral.interfaces["Ethernet1"]
+            .services
+            .as_deref()
+            .and_then(|s| s.sflow_enabled),
+        Some(true)
+    );
+    assert_eq!(eos.neutral.vrfs["management"].ipv4_routing, Some(false));
+    let cl = eos
+        .neutral
+        .policy
+        .community_lists
+        .get("MY_REGEXP_COMM")
+        .expect("regexp community-list");
+    assert!(cl.expanded);
+    assert_eq!(cl.entries[0].communities, vec!["64[7-8].*:[0-9][0-9]6"]);
+    assert!(
+        eos.neutral
+            .routing
+            .static_routes
+            .iter()
+            .any(|r| r.vrf == "management")
+    );
+    assert!(eos.neutral.multicast().expect("multicast").vrfs["default"].enabled);
+
+    // Cisco IOS: VLAN ranges, `no ip routing`, `ip community-list regexp`,
+    // `ip route vrf ...` with quoted multi-word `name`, and `ntp local-interface`.
+    let ios_raw = "\
+hostname ios-nine-families
+no ip routing
+vrf definition management
+vlan 10-12,30
+ip community-list regexp IOS_REGEXP permit 64[7-8].*:[0-9][0-9]6
+ip route vrf management 0.0.0.0 0.0.0.0 198.51.100.1 name \"Building Services\"
+ntp local-interface Loopback0
+interface GigabitEthernet0/1
+ switchport mode trunk
+ switchport trunk allowed vlan 10-12,30
+";
+    let ios = assert_zero_residual_and_lossless(Platform::CiscoIos, ios_raw);
+    let ios_vlans = ios.neutral.vlans().expect("ios vlans");
+    for vid in [10u16, 11, 12, 30] {
+        assert!(ios_vlans.contains_key(&vid), "missing ios vlan {vid}");
+    }
+    assert!(
+        ios.neutral
+            .policy
+            .community_lists
+            .contains_key("IOS_REGEXP")
+    );
+    assert_eq!(ios.neutral.routing.static_routes.len(), 1);
+
+    // Cisco NX-OS: VLAN ranges + `ip route ... name <label>`.
+    let nxos_raw = "\
+hostname nxos-nine-families
+vlan 10-12,30
+vrf context management
+ ip route 0.0.0.0/0 198.51.100.1 name MGMT_GW
+ip route 198.51.100.0/25 192.0.2.7 name W2-DB
+interface Ethernet1/1
+ switchport mode trunk
+ switchport trunk allowed vlan 10-12,30
+";
+    let nxos = assert_zero_residual_and_lossless(Platform::CiscoNxos, nxos_raw);
+    assert_eq!(nxos.neutral.routing.static_routes.len(), 2);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ntb_wave4_pareto_families_and_secret_redaction_roundtrip() {
+    // 1. Cisco IOS: RADIUS server + CoA dynamic-author (secret redacted!), QoS, DHCP, NetFlow, leaves.
+    let ios_raw = "\
+hostname ios-w4-pareto
+no ip domain-lookup
+no vstack
+no ip bootp server
+ip http authentication local
+location admin-tag 740
+logging 198.51.100.51
+logging buffered informational
+logging rate-limit 10000
+logging trap debugging
+aaa authentication fail-message ^C ** Invalid Login ** ^C
+access-list 96 remark NTP inbound ACL
+radius server ISE-SYN-1
+ address ipv4 198.51.100.212 auth-port 1812 acct-port 1813
+ key 7 SYNTHETIC_RADIUS_KEY_01
+aaa server radius dynamic-author
+ client 198.51.100.21 server-key 7 SYNTHETIC_COA_KEY_02
+ port 3799
+ auth-type all
+ip dhcp excluded-address 192.0.2.1 192.0.2.10
+ip dhcp pool SYN_POOL
+ network 192.0.2.0 255.255.255.0
+ default-router 192.0.2.1
+ dns-server 198.51.100.53
+class-map match-all CM_SYN
+ match access-group 150
+policy-map PM_SYN
+ class CM_SYN
+  bandwidth remaining ratio 10
+  police 100000000 conform-action transmit exceed-action drop violate-action drop
+flow exporter FE_SYN
+ description Exporter for Netflow
+ destination 198.51.100.99
+ transport udp 2055
+flow monitor FM_SYN
+ exporter FE_SYN
+ cache timeout active 60
+flow record FR_SYN
+ match transport tcp source-port
+ collect timestamp sys-uptime first
+interface GigabitEthernet0/1
+ cdp enable
+ load-interval 30
+ duplex full
+ speed 100
+ auto qos trust
+ ip flow ingress
+ ip unnumbered Loopback1
+ standby 0 track 1 decrement 50
+interface GigabitEthernet0/2.906
+ encapsulation dot1Q 906 native
+control-plane
+line aux 0
+";
+    let ios = assert_zero_residual_and_lossless(Platform::CiscoIos, ios_raw);
+    assert_secrets_not_leaked(&ios, &["SYNTHETIC_RADIUS_KEY_01", "SYNTHETIC_COA_KEY_02"]);
+    let groups = &mgmt(&ios.neutral).aaa.server_groups;
+    assert!(groups.contains_key("radius-server:ISE-SYN-1"));
+    assert!(groups.contains_key("radius-dynamic-author"));
+
+    // 2. Arista EOS: interface defaults, BGP VRF/neighbor knobs, VXLAN VRF/MLAG, multiline banner.
+    let eos_raw = "\
+hostname eos-w4-pareto
+banner login
+############################################################################
+Authorized access only.
+############################################################################
+EOF
+platform sand lag hardware-only
+ip dhcp relay information option
+spanning-tree vlan-id 1-4094 priority 12288
+interface defaults
+ mtu 9214
+ ethernet
+  shutdown
+interface Ethernet1
+ no error-correction encoding
+interface Vxlan1
+ vxlan source-interface Loopback1
+ vxlan vlan 10 vni 10010
+ vxlan mlag source-interface Loopback1
+ vxlan virtual-router encapsulation mac-address mlag-system-id
+ vxlan vrf tenantA multicast group 225.100.1.1
+group bgp LEAF_PEERS
+ neighbor 192.0.2.25
+router bgp 65001
+ update wait-install
+ neighbor EVPN-PEERS peer group
+ neighbor EVPN-PEERS bfd
+ neighbor EVPN-PEERS maximum-routes 0 warning-limit 12000
+ address-family evpn
+  neighbor EVPN-PEERS activate
+ address-family ipv4
+  no neighbor EVPN-PEERS activate
+ vrf tenantA
+  update wait-install
+  evpn multicast
+";
+    let eos = assert_zero_residual_and_lossless(Platform::AristaEos, eos_raw);
+    assert!(
+        mgmt(&eos.neutral)
+            .identity
+            .login_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("Authorized access only.") && b.ends_with("EOF"))
+    );
+
+    // 3. Cisco NX-OS: errdisable, system qos, vpc domain, EEM, interface leaves, ntp source-interface.
+    let nxos_raw = "\
+hostname nxos-w4-pareto
+errdisable recovery cause udld
+boot nxos bootflash:/nxos64-cs.10.4.5.M.bin
+vtp domain SYN_VTP
+bfd interval 500 min_rx 500 multiplier 3
+ntp source-interface loopback0
+logging logfile messages 6
+logging monitor 7
+logging event link-status default
+ip tacacs source-interface mgmt0
+ip dhcp relay
+no ipv6 dhcp relay
+service dhcp
+system qos
+ service-policy type queuing input fcoe-default-in-policy
+vpc domain 10
+ peer-switch
+ ip arp synchronize
+interface Ethernet1/1
+ switchport monitor
+ no cdp enable
+ logging event port trunk-status
+ no logging event port link-status
+router bgp 65001
+ log-neighbor-changes
+event manager applet SYN_EEM
+ event track 1 state up
+ action 1.0 syslog msg ROUTE_UP
+";
+    let _nxos = assert_zero_residual_and_lossless(Platform::CiscoNxos, nxos_raw);
+
+    // 4. HP ProCurve: encrypted-password + tacacs encrypted-key (redacted!), snmpv3 engineid, PoE/CDP/fault-finder.
+    let procurve_raw = "\
+hostname \"procurve-w4-pareto\"
+include-credentials
+cdp mode pre-standard-voice
+lockout-mac 70b5e8-88bdbc
+module 1 type jl322a
+no ip ssh kex diffie-hellman-group14-sha1
+fault-finder broadcast-storm 1/1 action warn-and-disable 10 percent 5
+snmpv3 engineid \"00:00:00:0b:00:00:80:30:e0:dc:3d:0a\"
+tacacs-server encrypted-key \"SYNTHETIC_TACACS_ENC_KEY\"
+encrypted-password manager user-name \"neteng\" SYNTHETIC_MGR_HASH
+encrypted-password operator user-name \"techops\" SYNTHETIC_OPR_HASH
+interface 1/1
+ power-over-ethernet high
+";
+    let procurve = assert_zero_residual_and_lossless(Platform::HpProcurve, procurve_raw);
+    assert_secrets_not_leaked(
+        &procurve,
+        &[
+            "SYNTHETIC_TACACS_ENC_KEY",
+            "SYNTHETIC_MGR_HASH",
+            "SYNTHETIC_OPR_HASH",
+        ],
+    );
+
+    // 5. Aruba AOS-CX: lacp fallback, BFD timers, VSX keepalive, BGP peer-group.
+    let aoscx_raw = "\
+hostname aoscx-w4-pareto
+interface lag 1
+ lacp fallback
+interface 1/1/1
+ bfd min-transmit-interval 1000
+ bfd min-receive-interval 1000
+ bfd detect-multiplier 3
+vsx
+ keepalive peer 198.51.100.3 source 198.51.100.2 vrf VSX-Keepalive
+router bgp 65001
+ neighbor 192.0.2.132 peer-group CORE
+";
+    let _aoscx = assert_zero_residual_and_lossless(Platform::ArubaAoscx, aoscx_raw);
+}

@@ -103,10 +103,18 @@ router bgp 65001
         assert!(nbr.send_community && nbr.next_hop_self);
     }
 
-    // Unmodeled BGP knobs (`update wait-install`, `bfd`, `maximum-routes`) are
-    // preserved losslessly in residual rather than silently dropped.
+    // BGP knobs (`update wait-install`, `bfd`, `maximum-routes`) are modeled
+    // losslessly in Ring 2 (`VendorExtension::stanzas`) with zero residual.
+    assert!(residual_lines(&lowered).is_empty());
+    let stanzas = &lowered
+        .vendor_ext
+        .as_ref()
+        .expect("vendor_ext")
+        .data()
+        .stanzas;
+    let bgp_ext = stanzas.get("router bgp 65001").expect("router bgp stanza");
     assert_lines_contain_all(
-        &residual_lines(&lowered),
+        bgp_ext,
         &[
             "update wait-install",
             "neighbor SPINE bfd",
@@ -133,9 +141,17 @@ interface Ethernet1
         "interface defaults must not create a bogus NeutralInterface"
     );
     assert!(lowered.neutral.interfaces.contains_key("Ethernet1"));
-    let res = residual_lines(&lowered);
-    assert!(res.iter().any(|l| l.trim() == "interface defaults"));
-    assert!(res.iter().any(|l| l.trim() == "shutdown"));
+    assert!(residual_lines(&lowered).is_empty());
+    let stanzas = &lowered
+        .vendor_ext
+        .as_ref()
+        .expect("vendor_ext")
+        .data()
+        .stanzas;
+    let defaults = stanzas
+        .get("interface defaults")
+        .expect("interface defaults stanza");
+    assert!(defaults.iter().any(|l| l.trim() == "shutdown"));
 }
 
 #[test]

@@ -59,6 +59,7 @@ impl PlatformCodec for AristaEosCodec {
         for child_id in root_children {
             canonicalize_eos_root_node_in_place(&mut tree, child_id);
         }
+        ios_family::expand_vlan_ranges_in_place(&mut tree)?;
 
         Ok(tree)
     }
@@ -247,7 +248,7 @@ impl PlatformCodec for AristaEosCodec {
             &model.routing.track_objects,
             IosDialect::AristaEos,
         )?;
-        emit_static_routes(&mut tree, &model.routing.static_routes)?;
+        emit_static_routes(&mut tree, &model.routing.static_routes, vendor_ext)?;
         emit_policy_fwd(&mut tree, model)?;
         crate::qos_codecs::emit_qos_policy_maps(&mut tree, model, false, false)?;
         crate::emit_platform_management_and_ext(self.platform(), model, vendor_ext, &mut tree)?;
@@ -340,6 +341,28 @@ fn canonicalize_eos_root_node_in_place(tree: &mut Tree, child_id: NodeId) {
         canonicalize_isis_children_in_place(tree, child_id);
     } else if text.starts_with("router bgp ") {
         canonicalize_bgp_children_in_place(tree, child_id);
+    } else if let Some(rest) = text.strip_prefix("sflow vrf ")
+        && let Some(canonical) = canonicalize_eos_sflow_vrf(rest)
+    {
+        tree.set_text(child_id, &canonical);
+    }
+}
+
+fn canonicalize_eos_sflow_vrf(rest: &str) -> Option<String> {
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    if toks.len() >= 3 && toks[1].eq_ignore_ascii_case("destination") {
+        if let Some(port) = toks.get(3).filter(|p| p.parse::<u16>().is_ok()) {
+            Some(format!(
+                "sflow destination {} {port} vrf {}",
+                toks[2], toks[0]
+            ))
+        } else {
+            Some(format!("sflow destination {} vrf {}", toks[2], toks[0]))
+        }
+    } else if toks.len() == 3 && toks[1].eq_ignore_ascii_case("source-interface") {
+        Some(format!("sflow source-interface {}", toks[2]))
+    } else {
+        None
     }
 }
 
@@ -521,11 +544,11 @@ fn lower_eos_root_node(
     } else if text == "mlag configuration" {
         lower_eos_mlag_stanza(tree, child_id, model, consumed);
     } else if let Some(rest) = text.strip_prefix("ip route ") {
-        if node.is_leaf() && lower_static_route(false, rest.trim(), text, model) {
+        if node.is_leaf() && lower_static_route(false, rest.trim(), text, model, vendor_ext) {
             consumed.mark(child_id);
         }
     } else if let Some(rest) = text.strip_prefix("ipv6 route ") {
-        if node.is_leaf() && lower_static_route(true, rest.trim(), text, model) {
+        if node.is_leaf() && lower_static_route(true, rest.trim(), text, model, vendor_ext) {
             consumed.mark(child_id);
         }
     } else if text.starts_with("track ") {
@@ -825,7 +848,13 @@ fn lower_interface_leaf(
         || ios_family::lower_interface_services_leaf(text, iface, IosDialect::AristaEos)
 }
 
-fn lower_static_route(is_v6: bool, rest: &str, full_line: &str, model: &mut NeutralConfig) -> bool {
+fn lower_static_route(
+    is_v6: bool,
+    rest: &str,
+    full_line: &str,
+    model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
+) -> bool {
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     if tokens.len() < 2 {
         return false;
@@ -891,7 +920,8 @@ fn lower_static_route(is_v6: bool, rest: &str, full_line: &str, model: &mut Neut
         }
     };
 
-    let Some((admin_distance, tag, track_id)) = parse_route_suffix(&tokens[idx..]) else {
+    let Some((admin_distance, tag, track_id, route_name)) = parse_route_suffix(&tokens[idx..])
+    else {
         return false;
     };
 
@@ -905,7 +935,7 @@ fn lower_static_route(is_v6: bool, rest: &str, full_line: &str, model: &mut Neut
         );
     }
 
-    model.routing.static_routes.push(StaticRoute {
+    let route = StaticRoute {
         vrf,
         prefix,
         next_hop,
@@ -916,8 +946,30 @@ fn lower_static_route(is_v6: bool, rest: &str, full_line: &str, model: &mut Neut
         color: None,
         color2: None,
         no_resolve: false,
-    });
+    };
+    if let Some(name) = route_name {
+        store_eos_route_name(&route, name, vendor_ext);
+    }
+    model.routing.static_routes.push(route);
     true
+}
+
+fn store_eos_route_name(
+    route: &StaticRoute,
+    name: String,
+    vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
+) {
+    if let Ok(base) = ios_family::format_cidr_static_route(route, IosDialect::AristaEos) {
+        vendor_ext
+            .get_or_insert_with(|| {
+                Box::new(hier_config_ir::VendorExtension::for_platform(
+                    Platform::AristaEos,
+                ))
+            })
+            .data_mut()
+            .extra_attributes
+            .insert(format!("static_route_name:{base}"), name);
+    }
 }
 
 fn parse_eos_route_interface(tokens: &[&str], idx: &mut usize) -> String {
@@ -953,10 +1005,13 @@ fn parse_eos_route_interface(tokens: &[&str], idx: &mut usize) -> String {
     canonicalize_eos_interface_name(first)
 }
 
-fn parse_route_suffix(tokens: &[&str]) -> Option<(Option<u8>, Option<u32>, Option<u32>)> {
+type ParsedRouteSuffix = (Option<u8>, Option<u32>, Option<u32>, Option<String>);
+
+fn parse_route_suffix(tokens: &[&str]) -> Option<ParsedRouteSuffix> {
     let mut admin_distance = None;
     let mut tag = None;
     let mut track_id = None;
+    let mut route_name = None;
     let mut i = 0;
     while i < tokens.len() {
         if tokens[i] == "tag" {
@@ -967,9 +1022,10 @@ fn parse_route_suffix(tokens: &[&str]) -> Option<(Option<u8>, Option<u32>, Optio
             let val = tokens.get(i + 1)?.parse::<u32>().ok()?;
             track_id = Some(val);
             i += 2;
-        } else if tokens[i] == "name" {
-            let _label = tokens.get(i + 1)?;
-            i += 2;
+        } else if tokens[i] == "name" && route_name.is_none() {
+            let (name, used) = ios_family::parse_route_name_tokens(&tokens[i + 1..])?;
+            route_name = Some(name);
+            i += 1 + used;
         } else if let Ok(ad) = tokens[i].parse::<u8>()
             && admin_distance.is_none()
         {
@@ -979,7 +1035,7 @@ fn parse_route_suffix(tokens: &[&str]) -> Option<(Option<u8>, Option<u32>, Optio
             return None;
         }
     }
-    Some((admin_distance, tag, track_id))
+    Some((admin_distance, tag, track_id, route_name))
 }
 
 fn lower_acl_stanza(
@@ -1509,9 +1565,25 @@ fn emit_eos_interface_services(
     Ok(())
 }
 
-fn emit_static_routes(tree: &mut Tree, routes: &[StaticRoute]) -> Result<(), RenderError> {
+fn emit_static_routes(
+    tree: &mut Tree,
+    routes: &[StaticRoute],
+    vendor_ext: Option<&hier_config_ir::VendorExtension>,
+) -> Result<(), RenderError> {
     for route in routes {
-        let line = ios_family::format_cidr_static_route(route, IosDialect::AristaEos)?;
+        let base = ios_family::format_cidr_static_route(route, IosDialect::AristaEos)?;
+        let route_name = vendor_ext
+            .and_then(|ext| {
+                ext.data()
+                    .extra_attributes
+                    .get(&format!("static_route_name:{base}"))
+            })
+            .map(String::as_str);
+        let line = ios_family::format_cidr_static_route_with_name(
+            route,
+            IosDialect::AristaEos,
+            route_name,
+        )?;
         ios_family::add_line_f(tree, tree.root, &line)?;
     }
     Ok(())

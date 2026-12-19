@@ -693,11 +693,17 @@ fn lower_cisco_style_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
             ctx.m().identity.timezone = Some(r.trim().to_string());
             return true;
         }
-        if let Some(r) = line.strip_prefix("banner login ") {
+        if let Some(r) = line
+            .strip_prefix("banner login ")
+            .or_else(|| line.strip_prefix("banner login\n"))
+        {
             ctx.m().identity.login_banner = Some(r.trim().to_string());
             return true;
         }
-        if let Some(r) = line.strip_prefix("banner motd ") {
+        if let Some(r) = line
+            .strip_prefix("banner motd ")
+            .or_else(|| line.strip_prefix("banner motd\n"))
+        {
             ctx.m().identity.motd_banner = Some(r.trim().to_string());
             return true;
         }
@@ -707,7 +713,7 @@ fn lower_cisco_style_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
             if lower_cisco_ntp_server(&tokens[1..], line, ctx) {
                 return true;
             }
-            if ieq(tokens[1], "source") {
+            if ieq(tokens[1], "source") || ieq(tokens[1], "source-interface") {
                 ctx.m().time_and_naming.ntp_source_iface = Some(tokens[2].to_string());
                 return true;
             }
@@ -774,6 +780,36 @@ fn lower_cisco_style_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
             };
             let aaa = &mut ctx.m().aaa;
             (aaa.tacacs_global_key_type, aaa.tacacs_global_key) = (kt, Some(sec));
+            return true;
+        }
+        if tokens.len() >= 3 && ci(&tokens, &["tacacs-server", "encrypted-key"]) {
+            let sec = SecretValue::new(strip_quotes(&tokens[2..].join(" ")));
+            let aaa = &mut ctx.m().aaa;
+            aaa.tacacs_global_key_type = Some("encrypted-key".to_string());
+            aaa.tacacs_global_key = Some(sec);
+            return true;
+        }
+        if tokens.len() == 5
+            && ieq(tokens[0], "encrypted-password")
+            && (ieq(tokens[1], "manager") || ieq(tokens[1], "operator"))
+            && ieq(tokens[2], "user-name")
+        {
+            let uname = strip_quotes(tokens[3]);
+            ctx.m().aaa.local_users.insert(
+                uname.clone(),
+                LocalUser {
+                    username: uname,
+                    privilege: None,
+                    role: Some(tokens[1].to_ascii_lowercase()),
+                    secret: Some(SecretValue::new(tokens[4])),
+                    password_kind: Some("encrypted-password".to_string()),
+                    ..LocalUser::default()
+                },
+            );
+            return true;
+        }
+        if tokens.len() == 3 && ci(&tokens, &["snmpv3", "engineid"]) {
+            ctx.m().observability.snmp.engine_id = Some(strip_quotes(tokens[2]));
             return true;
         }
         if tokens.len() == 2 && ci(&tokens, &["password", "non-plaintext-sha256"]) {
@@ -1040,6 +1076,13 @@ fn lower_cisco_style_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
         }
 
         // Syslog
+        if tokens.len() == 2
+            && ieq(tokens[0], "logging")
+            && tokens[1].parse::<std::net::IpAddr>().is_ok()
+        {
+            ctx.syslog(tokens[1].to_string(), None, None, None, None, None);
+            return true;
+        }
         if tokens.len() >= 3 && ieq(tokens[0], "logging") {
             if ieq(tokens[1], "source-interface") {
                 ctx.m().observability.syslog_source_iface = Some(tokens[2].to_string());
@@ -1123,6 +1166,17 @@ fn lower_cisco_style_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
 
         // sFlow
         if tokens.len() >= 3 && ieq(tokens[0], "sflow") {
+            if ieq(tokens[1], "vrf") && tokens.len() >= 5 && ieq(tokens[3], "destination") {
+                let vrf = Some(tokens[2].to_string());
+                let dest = tokens[4].to_string();
+                let port = tokens
+                    .get(5)
+                    .and_then(|s| s.parse().ok())
+                    .or_else(|| kw_parse(&tokens, "port"));
+                ctx.vrf_ref(vrf.as_deref(), "sflow destination vrf", line);
+                ctx.sflow(format!("sflow-{dest}"), dest, port, vrf);
+                return true;
+            }
             if ieq(tokens[1], "destination") || ieq(tokens[1], "collector") {
                 let dest = tokens[2].to_string();
                 let port = tokens
@@ -1134,23 +1188,71 @@ fn lower_cisco_style_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
                 ctx.sflow(format!("sflow-{dest}"), dest, port, vrf);
                 return true;
             }
-            if ieq(tokens[1], "sample") {
-                if let Ok(rate) = tokens[2].parse()
-                    && let Some(e) = ctx.sflow_mut()
-                {
-                    e.sampling_rate = Some(rate);
-                }
+            if ieq(tokens[1], "sample")
+                && let Ok(rate) = tokens[2].parse()
+                && let Some(e) = ctx.sflow_mut()
+            {
+                e.sampling_rate = Some(rate);
                 return true;
             }
-            if ieq(tokens[1], "source-interface") {
-                if let Some(e) = ctx.sflow_mut() {
-                    e.source_iface = Some(tokens[2].to_string());
-                }
+            if ieq(tokens[1], "source-interface")
+                && let Some(e) = ctx.sflow_mut()
+            {
+                e.source_iface = Some(tokens[2].to_string());
+                return true;
+            }
+            if ieq(tokens[1], "vrf")
+                && tokens.len() >= 5
+                && ieq(tokens[3], "source-interface")
+                && let Some(e) = ctx.sflow_mut()
+            {
+                e.source_iface = Some(tokens[4].to_string());
                 return true;
             }
         }
         false
     });
+
+    // Second pass for `sflow sample` / `sflow [vrf <vrf>] source-interface` lines
+    // that appeared before `sflow destination` in the configuration.
+    let has_sflow = ctx.model.management.as_ref().is_some_and(|m| {
+        m.observability
+            .flow_exporters
+            .iter()
+            .any(|e| e.protocol == FlowExportProtocol::Sflow)
+    });
+    if has_sflow {
+        ctx.for_each_top(tree, |ctx, _top_id, node, line| {
+            if node.is_branch() {
+                return false;
+            }
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens.len() >= 3 && ieq(tokens[0], "sflow") {
+                if ieq(tokens[1], "sample")
+                    && let Ok(rate) = tokens[2].parse()
+                    && let Some(e) = ctx.sflow_mut()
+                {
+                    e.sampling_rate = Some(rate);
+                    return true;
+                }
+                if ieq(tokens[1], "source-interface")
+                    && let Some(e) = ctx.sflow_mut()
+                {
+                    e.source_iface = Some(tokens[2].to_string());
+                    return true;
+                }
+                if ieq(tokens[1], "vrf")
+                    && tokens.len() >= 5
+                    && ieq(tokens[3], "source-interface")
+                    && let Some(e) = ctx.sflow_mut()
+                {
+                    e.source_iface = Some(tokens[4].to_string());
+                    return true;
+                }
+            }
+            false
+        });
+    }
 }
 
 fn lower_cisco_snmp_server(tokens: &[&str], line: &str, ctx: &mut LowerCtx<'_>) -> bool {
@@ -1397,6 +1499,133 @@ fn lower_cisco_branch_stanza(
             let grp = ctx.aaa_group(&gkey, AaaGroupProtocol::TacacsPlus);
             grp.servers.clear();
             grp.servers.push(member);
+        }
+        return ok;
+    }
+
+    // 2c. `radius server <name>` (IOS-XE named RADIUS server block)
+    if tokens.len() >= 3 && ci(tokens, &["radius", "server"]) {
+        let srv_name = tokens[2];
+        let gkey = format!("radius-server:{srv_name}");
+        let mut member = AaaGroupMember::default();
+        let ok = ctx.walk(tree, top_id, |_, _, _, ctoks| {
+            if ctoks.len() >= 3
+                && ieq(ctoks[0], "address")
+                && (ieq(ctoks[1], "ipv4") || ieq(ctoks[1], "ipv6"))
+            {
+                member.host = ctoks[2].to_string();
+                let mut ti = 3;
+                while ti < ctoks.len() {
+                    match (ctoks[ti].to_ascii_lowercase().as_str(), ctoks.get(ti + 1)) {
+                        ("auth-port", Some(p)) if p.parse::<u16>().is_ok() => {
+                            member.port = p.parse().ok();
+                            ti += 2;
+                        }
+                        ("acct-port", Some(p)) if p.parse::<u16>().is_ok() => {
+                            member.time_windows.push(format!("acct-port:{p}"));
+                            ti += 2;
+                        }
+                        _ => return false,
+                    }
+                }
+            } else if ctoks.len() >= 2 && ieq(ctoks[0], "key") {
+                if ctoks.len() >= 3 && (is_secret_type_tok(ctoks[1], false) || ctoks[1] == "6") {
+                    member.key_type = Some(ctoks[1].to_string());
+                    member.key = Some(SecretValue::new(strip_quotes(&ctoks[2..].join(" "))));
+                } else {
+                    member.key = Some(SecretValue::new(strip_quotes(&ctoks[1..].join(" "))));
+                }
+            } else if ctoks.len() == 2 && ieq(ctoks[0], "timeout") {
+                let Ok(t) = ctoks[1].parse::<u32>() else {
+                    return false;
+                };
+                member.timeout_secs = Some(t);
+            } else if ctoks.len() == 2 && ieq(ctoks[0], "retransmit") {
+                let Ok(r) = ctoks[1].parse::<u32>() else {
+                    return false;
+                };
+                member.retransmit = Some(r);
+            } else {
+                return false;
+            }
+            true
+        });
+        if ok
+            || !member.host.is_empty()
+            || member.key.is_some()
+            || member.timeout_secs.is_some()
+            || member.retransmit.is_some()
+            || member.port.is_some()
+        {
+            let grp = ctx.aaa_group(&gkey, AaaGroupProtocol::Radius);
+            grp.servers.clear();
+            grp.servers.push(member);
+        }
+        return ok;
+    }
+
+    // 2d. `aaa server radius dynamic-author` (IOS-XE RADIUS CoA server block)
+    if tokens.len() == 4 && ci(tokens, &["aaa", "server", "radius", "dynamic-author"]) {
+        let mut members: Vec<AaaGroupMember> = Vec::new();
+        let mut coa_port: Option<u16> = None;
+        let mut auth_type: Option<String> = None;
+        let ok = ctx.walk(tree, top_id, |_, _, _, ctoks| {
+            if ctoks.len() >= 4 && ieq(ctoks[0], "client") {
+                let mut m = AaaGroupMember {
+                    host: ctoks[1].to_string(),
+                    dyn_authorization: true,
+                    ..AaaGroupMember::default()
+                };
+                let mut ti = 2;
+                while ti < ctoks.len() {
+                    if ieq(ctoks[ti], "vrf") && ti + 1 < ctoks.len() {
+                        m.time_windows.push(format!("vrf:{}", ctoks[ti + 1]));
+                        ti += 2;
+                    } else if ieq(ctoks[ti], "server-key") && ti + 1 < ctoks.len() {
+                        if ti + 2 < ctoks.len()
+                            && (is_secret_type_tok(ctoks[ti + 1], false) || ctoks[ti + 1] == "6")
+                        {
+                            m.key_type = Some(ctoks[ti + 1].to_string());
+                            m.key =
+                                Some(SecretValue::new(strip_quotes(&ctoks[ti + 2..].join(" "))));
+                        } else {
+                            m.key =
+                                Some(SecretValue::new(strip_quotes(&ctoks[ti + 1..].join(" "))));
+                        }
+                        ti = ctoks.len();
+                    } else {
+                        return false;
+                    }
+                }
+                members.push(m);
+            } else if ctoks.len() == 2 && ieq(ctoks[0], "port") {
+                let Ok(p) = ctoks[1].parse::<u16>() else {
+                    return false;
+                };
+                coa_port = Some(p);
+            } else if ctoks.len() == 2 && ieq(ctoks[0], "auth-type") {
+                auth_type = Some(ctoks[1].to_string());
+            } else {
+                return false;
+            }
+            true
+        });
+        if ok || !members.is_empty() || coa_port.is_some() || auth_type.is_some() {
+            if let Some(p) = coa_port {
+                if let Some(first) = members.first_mut() {
+                    first.port = Some(p);
+                } else {
+                    members.push(AaaGroupMember {
+                        host: String::new(),
+                        port: Some(p),
+                        dyn_authorization: true,
+                        ..AaaGroupMember::default()
+                    });
+                }
+            }
+            let grp = ctx.aaa_group("radius-dynamic-author", AaaGroupProtocol::Radius);
+            grp.source_iface = auth_type.map(|at| format!("auth-type:{at}"));
+            grp.servers = members;
         }
         return ok;
     }
@@ -1805,10 +2034,27 @@ fn emit_cisco_style_management(
     em.ros(&[
         (dom_kw, id.domain_name.as_deref()),
         ("clock timezone", id.timezone.as_deref()),
+    ])?;
+    for (kw, banner) in [
         ("banner login", id.login_banner.as_deref()),
         ("banner motd", id.motd_banner.as_deref()),
-        ("ntp source", tn.ntp_source_iface.as_deref()),
-    ])?;
+    ] {
+        if let Some(b) = banner {
+            if b.contains('\n') && b.ends_with("EOF") {
+                rf!(em, "{kw}\n{b}");
+            } else {
+                rf!(em, "{kw} {b}");
+            }
+        }
+    }
+    if let Some(src) = tn.ntp_source_iface.as_deref() {
+        let ntp_src_kw = if platform == Platform::CiscoNxos {
+            "ntp source-interface"
+        } else {
+            "ntp source"
+        };
+        rf!(em, "{ntp_src_kw} {src}");
+    }
     for dom in &id.domain_search {
         rf!(em, "{list_kw} {dom}");
     }
@@ -1833,7 +2079,8 @@ fn emit_cisco_style_management(
     em.ro("tacacs-server timeout", aaa.tacacs_timeout_secs)?;
     em.ro("tacacs-server deadtime", aaa.tacacs_deadtime_mins)?;
     if let Some(ref k) = aaa.tacacs_global_key {
-        match &aaa.tacacs_global_key_type {
+        match aaa.tacacs_global_key_type.as_deref() {
+            Some("encrypted-key") => rf!(em, "tacacs-server encrypted-key \"{}\"", k.reveal()),
             Some(kt) => rf!(em, "tacacs-server key {kt} {}", k.reveal()),
             None => rf!(em, "tacacs-server key {}", k.reveal()),
         };
@@ -1848,7 +2095,61 @@ fn emit_cisco_style_management(
             AaaGroupProtocol::Radius => "radius",
             AaaGroupProtocol::Ldap => "ldap",
         };
-        if let Some(srv_name) = grp.name.strip_prefix("tacacs-server:") {
+        if let Some(srv_name) = grp.name.strip_prefix("radius-server:") {
+            let sid = rf!(em, "radius server {srv_name}");
+            for srv in &grp.servers {
+                if !srv.host.is_empty() {
+                    let af = if srv.host.parse::<std::net::Ipv6Addr>().is_ok() {
+                        "ipv6"
+                    } else {
+                        "ipv4"
+                    };
+                    let mut addr = format!("address {af} {}", srv.host);
+                    push_kw(&mut addr, "auth-port", srv.port);
+                    for tw in &srv.time_windows {
+                        if let Some(ap) = tw.strip_prefix("acct-port:") {
+                            addr.push_str(&format!(" acct-port {ap}"));
+                        }
+                    }
+                    em.c(sid, &addr)?;
+                }
+                if let Some(ref k) = srv.key {
+                    match srv.key_type.as_deref() {
+                        Some(kt) => cf!(em, sid, "key {kt} {}", k.reveal()),
+                        None => cf!(em, sid, "key {}", k.reveal()),
+                    };
+                }
+                em.co(sid, "timeout", srv.timeout_secs)?;
+                em.co(sid, "retransmit", srv.retransmit)?;
+            }
+        } else if grp.name == "radius-dynamic-author" {
+            let sid = em.r("aaa server radius dynamic-author")?;
+            for srv in &grp.servers {
+                if !srv.host.is_empty() {
+                    let mut cmd = format!("client {}", srv.host);
+                    for tw in &srv.time_windows {
+                        if let Some(v) = tw.strip_prefix("vrf:") {
+                            cmd.push_str(&format!(" vrf {v}"));
+                        }
+                    }
+                    if let Some(ref k) = srv.key {
+                        match srv.key_type.as_deref() {
+                            Some(kt) => cmd.push_str(&format!(" server-key {kt} {}", k.reveal())),
+                            None => cmd.push_str(&format!(" server-key {}", k.reveal())),
+                        }
+                    }
+                    em.c(sid, &cmd)?;
+                }
+                em.co(sid, "port", srv.port)?;
+            }
+            if let Some(at) = grp
+                .source_iface
+                .as_deref()
+                .and_then(|s| s.strip_prefix("auth-type:"))
+            {
+                cf!(em, sid, "auth-type {at}");
+            }
+        } else if let Some(srv_name) = grp.name.strip_prefix("tacacs-server:") {
             let sid = rf!(em, "tacacs server {srv_name}");
             for srv in &grp.servers {
                 if !srv.host.is_empty() {
@@ -1977,7 +2278,17 @@ fn emit_cisco_style_management(
         }
     }
     for u in aaa.local_users.values() {
-        if platform == Platform::ArubaAoscx
+        if platform == Platform::HpProcurve
+            && u.password_kind.as_deref() == Some("encrypted-password")
+            && let (Some(role), Some(sec)) = (&u.role, &u.secret)
+        {
+            rf!(
+                em,
+                "encrypted-password {role} user-name \"{}\" {}",
+                u.username,
+                sec.reveal()
+            );
+        } else if platform == Platform::ArubaAoscx
             && let (Some(role), Some(pk), Some(sec)) = (&u.role, &u.password_kind, &u.secret)
             && pk.starts_with("password ")
         {
@@ -2104,10 +2415,16 @@ fn emit_cisco_style_management(
             "snmp-server snmpv3-only"
         })?;
     }
+    if let Some(eid) = snmp.engine_id.as_deref() {
+        if platform == Platform::HpProcurve {
+            rf!(em, "snmpv3 engineid \"{eid}\"");
+        } else {
+            rf!(em, "snmp-server engineID local {eid}");
+        }
+    }
     em.ros(&[
         ("snmp-server vrf", snmp.vrf.as_deref()),
         ("snmp-server listen", snmp.listen_mode.as_deref()),
-        ("snmp-server engineID local", snmp.engine_id.as_deref()),
         ("snmp-server location", snmp.location.as_deref()),
         ("snmp-server contact", snmp.contact.as_deref()),
         (

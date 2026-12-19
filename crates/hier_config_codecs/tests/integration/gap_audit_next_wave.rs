@@ -185,10 +185,19 @@ interface Ethernet1
         "interface defaults must never create a bogus NeutralInterface"
     );
     assert!(lowered.neutral.interfaces.contains_key("Ethernet1"));
+    assert!(residual_lines(&lowered).is_empty());
 
-    let res = residual_lines(&lowered);
-    for expected in ["interface defaults", "mtu 9214", "shutdown"] {
-        assert!(res.iter().any(|l| l.trim() == expected), "{expected}");
+    let stanzas = &lowered
+        .vendor_ext
+        .as_ref()
+        .expect("vendor_ext")
+        .data()
+        .stanzas;
+    let defaults = stanzas
+        .get("interface defaults")
+        .expect("interface defaults stanza");
+    for expected in ["mtu 9214", "shutdown"] {
+        assert!(defaults.iter().any(|l| l.trim() == expected), "{expected}");
     }
 }
 

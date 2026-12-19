@@ -199,6 +199,7 @@ impl PlatformCodec for CiscoIosCodec {
         for id in top_ids {
             canonicalize_top_node(&mut tree, id)?;
         }
+        ios_family::expand_vlan_ranges_in_place(&mut tree)?;
         Ok(tree)
     }
 
@@ -745,25 +746,58 @@ fn lower_vlan(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let Some(id) = ios_family::strip_parse::<u16>(tree.arena[vlan_id_node].text.as_ref(), "vlan ")
-        .filter(|id| (MIN_VLAN_ID..=MAX_VLAN_ID).contains(id))
-    else {
+    let Some(rest) = tree.arena[vlan_id_node].text.trim().strip_prefix("vlan ") else {
         return;
     };
-    consumed.mark(vlan_id_node);
-    let vlan = model
-        .switching_mut()
-        .vlans
-        .entry(id)
-        .or_insert_with(|| NeutralVlan::new(id));
+    let rest = rest.trim();
+    let vlan_ids: Vec<u16> = if let Ok(id) = rest.parse::<u16>() {
+        if !(MIN_VLAN_ID..=MAX_VLAN_ID).contains(&id) {
+            return;
+        }
+        vec![id]
+    } else if (rest.contains(',') || rest.contains('-'))
+        && let Some(ids) = parse_vlan_list(rest)
+        && !ids.is_empty()
+    {
+        ids.into_iter().collect()
+    } else {
+        return;
+    };
+    for &id in &vlan_ids {
+        model
+            .switching_mut()
+            .vlans
+            .entry(id)
+            .or_insert_with(|| NeutralVlan::new(id));
+    }
+    if tree.arena[vlan_id_node].children.is_empty() {
+        consumed.mark(vlan_id_node);
+        return;
+    }
+    let mut all_consumed = true;
     for (child_id, child, _) in ios_family::child_nodes(tree, vlan_id_node) {
         if let Some(name) = child.strip_prefix("name ") {
-            vlan.name = Some(name.trim().to_string());
+            let trimmed = name.trim().to_string();
+            for &id in &vlan_ids {
+                if let Some(v) = model.switching_mut().vlans.get_mut(&id) {
+                    v.name = Some(trimmed.clone());
+                }
+            }
             consumed.mark(child_id);
         } else if matches!(child, "shutdown" | "no shutdown") {
-            vlan.active = Some(child == "no shutdown");
+            let active = child == "no shutdown";
+            for &id in &vlan_ids {
+                if let Some(v) = model.switching_mut().vlans.get_mut(&id) {
+                    v.active = Some(active);
+                }
+            }
             consumed.mark(child_id);
+        } else {
+            all_consumed = false;
         }
+    }
+    if all_consumed {
+        consumed.mark(vlan_id_node);
     }
 }
 
@@ -1399,12 +1433,9 @@ fn parse_route_options(
                 idx += 2;
             }
             "name" if route_name.is_none() => {
-                let name = *tokens.get(idx + 1)?;
-                if name.is_empty() {
-                    return None;
-                }
-                route_name = Some(name.to_string());
-                idx += 2;
+                let (name, used) = ios_family::parse_route_name_tokens(&tokens[idx + 1..])?;
+                route_name = Some(name);
+                idx += 1 + used;
             }
             t if t.eq_ignore_ascii_case("permanent") => idx += 1,
             t if admin_distance.is_none() => {

@@ -84,6 +84,8 @@ fn collect_unconsumed_nested(
 ) -> bool {
     let prefix = "  ".repeat(depth);
     let mut all_consumed = true;
+    let mut leaves: Vec<String> = Vec::new();
+    let mut branches: Vec<(String, Vec<String>)> = Vec::new();
     for cid in tree.arena[parent_id].children.iter() {
         let Some(child) = tree.get(cid) else {
             continue;
@@ -94,8 +96,7 @@ fn collect_unconsumed_nested(
             let sub_all =
                 collect_unconsumed_nested(tree, cid, depth + 1, &mut sub_out, consumed, pred);
             if !sub_out.is_empty() && !text.is_empty() {
-                out.push(format!("{prefix}{text}"));
-                out.extend(sub_out);
+                branches.push((format!("{prefix}{text}"), sub_out));
             }
             if sub_all {
                 consumed.mark(cid);
@@ -108,11 +109,17 @@ fn collect_unconsumed_nested(
             && !line_has_malformed_token(text)
             && pred(text)
         {
-            out.push(format!("{prefix}{text}"));
+            leaves.push(format!("{prefix}{text}"));
             consumed.mark(cid);
         } else {
             all_consumed = false;
         }
+    }
+    branches.sort_by(|a, b| a.0.cmp(&b.0));
+    out.extend(leaves);
+    for (hdr, sub) in branches {
+        out.push(hdr);
+        out.extend(sub);
     }
     all_consumed
 }
@@ -346,7 +353,13 @@ fn is_safe_section_leaf(platform: Platform, header: &str, text: &str) -> bool {
                         | "no shutdown"
                 )
             } else if header == "mlag configuration" {
-                text.starts_with("reload-delay mlag ") || text.starts_with("reload-delay non-mlag ")
+                text.starts_with("reload-delay mlag ")
+                    || text.starts_with("reload-delay non-mlag ")
+                    || text.starts_with("peer-address heartbeat ")
+                    || text.starts_with("dual-primary ")
+                    || text.starts_with("heartbeat-interval ")
+                    || text.starts_with("trunk-group ")
+                    || matches!(text, "shutdown" | "no shutdown")
             } else if header.starts_with("interface ") {
                 text.starts_with("encapsulation dot1q vlan ")
                     || text.starts_with("ipv6 traffic-filter ")
@@ -362,6 +375,8 @@ fn is_safe_section_leaf(platform: Platform, header: &str, text: &str) -> bool {
                 text == "auto-recovery"
                     || text.starts_with("auto-recovery reload-delay ")
                     || text == "peer-gateway"
+                    || text == "peer-switch"
+                    || text == "ip arp synchronize"
                     || text.starts_with("role priority ")
                     || text.starts_with("system-priority ")
             } else if header.starts_with("router isis ") {
@@ -480,6 +495,10 @@ fn matches_safe_os_cmd(line: &str, prefixes: &[&str], exact: &[&str]) -> bool {
 const PROCURVE_PREFIXES: &[&str] = &[
     "no ip ssh cipher ",
     "no ip ssh mac ",
+    "no ip ssh kex ",
+    "fault-finder ",
+    "module ",
+    "lockout-mac ",
     "ip dns server-address priority ",
     "ip dns domain-name ",
     "ip default-gateway ",
@@ -521,6 +540,8 @@ const PROCURVE_EXACT: &[&str] = &[
     "aaa port-access authenticator eap-id-compliance",
     "dhcp-snooping",
     "snmpv3 restricted-access",
+    "cdp mode pre-standard-voice",
+    "include-credentials",
 ];
 const EOS_PREFIXES: &[&str] = &[
     "alias ",
@@ -537,16 +558,23 @@ const EOS_PREFIXES: &[&str] = &[
     "logging vrf ",
     "ip tacacs vrf ",
     "ip radius vrf ",
-    "ntp local-interface vrf ",
+    "ntp local-interface ",
     "service unsupported-transceiver ",
     "no service interface inactive ",
     "sflow extension ",
+    "sflow polling-interval ",
+    "sflow interface egress ",
+    "sflow sample ",
+    "sflow source-interface ",
     "ip domain lookup vrf ",
     "aaa authentication policy ",
     "no spanning-tree vlan-id ",
+    "spanning-tree vlan-id ",
     "hardware counter feature ",
     "queue-monitor length ",
     "spanning-tree mst ",
+    "platform sand ",
+    "ip dhcp relay ",
 ];
 const EOS_EXACT: &[&str] = &[
     "no aaa root",
@@ -568,12 +596,26 @@ const NXOS_PREFIXES: &[&str] = &[
     "clock summer-time ",
     "copp profile ",
     "logging level ",
+    "logging logfile ",
+    "logging monitor ",
+    "logging event link-status ",
     "ip as-path access-list ",
+    "errdisable recovery cause ",
+    "errdisable recovery interval ",
+    "boot nxos ",
+    "vtp domain ",
+    "bfd interval ",
+    "ip sla schedule ",
+    "ip tacacs source-interface ",
 ];
 const NXOS_EXACT: &[&str] = &[
     "aaa authentication login error-enable",
     "cfs eth distribute",
     "cfs ipv4 distribute",
+    "configure terminal",
+    "ip dhcp relay",
+    "no ipv6 dhcp relay",
+    "service dhcp",
     "ip domain-lookup",
     "no feature telnet",
     "nv overlay evpn",
@@ -613,6 +655,26 @@ const IOS_PREFIXES: &[&str] = &[
     "ip tacacs source-interface ",
     "ip tacacs vrf ",
     "ip sla ",
+    "aaa authentication fail-message ",
+    "ip http authentication ",
+    "location admin-tag ",
+    "ip dhcp excluded-address ",
+    "ip dhcp bootp ",
+    "no ip dhcp ",
+    "platform punt-keepalive ",
+    "platform management port ",
+    "platform qfp ",
+    "license udi ",
+    "multilink bundle-name ",
+    "logging buffered ",
+    "logging rate-limit ",
+    "logging trap ",
+    "vlan internal allocation ",
+    "security authentication failure ",
+    "snmp ifmib ifindex ",
+    "ip tftp source-interface ",
+    "no ip bootp ",
+    "ntp local-interface ",
 ];
 const IOS_EXACT: &[&str] = &[
     "aaa new-model",
@@ -628,6 +690,12 @@ const IOS_EXACT: &[&str] = &[
     "no ip http secure-server",
     "no ip subnet-zero",
     "no ip domain lookup",
+    "no ip domain-lookup",
+    "no ip routing",
+    "no vstack",
+    "control-plane",
+    "subscriber templating",
+    "line aux 0",
     "no logging console",
     "login on-success log",
     "ipv6 unicast-routing",
@@ -658,8 +726,8 @@ fn is_safe_os_cmd(platform: Platform, line: &str) -> bool {
         Platform::CiscoIos => {
             matches_safe_os_cmd(line, IOS_PREFIXES, IOS_EXACT)
                 || (!line_has_secret_token(line)
-                    && line.starts_with("switch ")
-                    && line.contains(" provision "))
+                    && ((line.starts_with("switch ") && line.contains(" provision "))
+                        || (line.starts_with("access-list ") && line.contains(" remark "))))
         }
         _ => false,
     }
@@ -947,15 +1015,35 @@ pub fn lower_platform_vendor_ext(
                     && line != "interface defaults"
                 {
                     ctx.lower_unconsumed(top_id, line, |t| {
-                        t == "no autostate" || t.starts_with("switchport trunk group ")
+                        matches!(t, "no autostate" | "no error-correction encoding")
+                            || t.starts_with("switchport trunk group ")
+                            || t.starts_with("vxlan vrf ")
+                            || t.starts_with("vxlan mlag ")
+                            || t.starts_with("vxlan virtual-router encapsulation ")
                     });
+                } else if node.is_branch() && line == "interface defaults" {
+                    if ctx.is_clean_subtree(top_id) {
+                        ctx.lower_stanza(top_id, line);
+                    }
                 } else if node.is_branch() && line.starts_with("route-map ") {
                     ctx.lower_unconsumed(top_id, line, |t| t.starts_with("description "));
                 } else if node.is_branch() && line.starts_with("router bgp ") {
-                    ctx.lower_unconsumed(top_id, line, |t| {
-                        matches!(t, "no bgp default ipv4-unicast" | "graceful-restart")
-                            || t.starts_with("graceful-restart restart-time ")
+                    ctx.lower_nested(top_id, line, |t| {
+                        matches!(
+                            t,
+                            "no bgp default ipv4-unicast"
+                                | "graceful-restart"
+                                | "update wait-install"
+                                | "evpn multicast"
+                        ) || t.starts_with("graceful-restart restart-time ")
+                            || (t.starts_with("neighbor ")
+                                && (t.ends_with(" bfd")
+                                    || t.contains(" maximum-routes ")
+                                    || t.ends_with(" activate")))
+                            || (t.starts_with("no neighbor ") && t.ends_with(" activate"))
                     });
+                } else if node.is_branch() && line == "management api gnmi" {
+                    ctx.lower_unconsumed(top_id, line, |t| t.starts_with("provider "));
                 } else if node.is_branch() && line == "router multicast" {
                     ctx.lower_nested(top_id, line, |t| t.starts_with("software-forwarding "));
                 } else if node.is_branch() && line == "router pim sparse-mode" {
@@ -990,6 +1078,7 @@ pub fn lower_platform_vendor_ext(
                             "management ssh" | "router bfd" | "dhcp relay" | "queue-monitor"
                         ) || line.starts_with("queue-monitor ")
                             || line.starts_with("monitor ")
+                            || line.starts_with("group bgp ")
                             || line.starts_with("ip access-list standard "))
                             && ctx.is_clean_subtree(top_id)))
                 {
@@ -1022,16 +1111,37 @@ pub fn lower_platform_vendor_ext(
                                 | "no lldp transmit"
                                 | "no lldp receive"
                                 | "hsrp use-bia"
+                                | "switchport monitor"
+                                | "no cdp enable"
+                                | "cdp enable"
+                                | "switchport mode NP"
+                                | "switchport mode F"
+                                | "switchport mode E"
                         ) || t.starts_with("fec ")
                             || t.starts_with("duplex ")
                             || t.starts_with("flowcontrol ")
+                            || t.starts_with("logging event port ")
+                            || t.starts_with("no logging event port ")
                             || t.starts_with("no ip passive-interface eigrp ")
                             || (t.starts_with("ip eigrp ") && t.ends_with(" bfd"))
                     });
                 } else if node.is_branch() && (line == "line vty" || line == "line console") {
                     ctx.lower_unconsumed(top_id, line, |t| t.starts_with("exec-timeout "));
                 } else if node.is_branch() && line.starts_with("vpc domain ") {
-                    ctx.lower_unconsumed(top_id, line, |t| t.starts_with("delay restore "));
+                    ctx.lower_unconsumed(top_id, line, |t| {
+                        t.starts_with("delay restore ")
+                            || matches!(t, "ip arp synchronize" | "peer-switch")
+                    });
+                } else if node.is_branch() && line.starts_with("router bgp ") {
+                    ctx.lower_unconsumed(top_id, line, |t| t == "log-neighbor-changes");
+                } else if node.is_branch() && line.starts_with("router eigrp ") {
+                    ctx.lower_unconsumed(top_id, line, |t| t == "bfd");
+                } else if node.is_branch() && line.starts_with("vrf context ") {
+                    ctx.lower_unconsumed(top_id, line, |t| t == "address-family ipv4 unicast");
+                } else if node.is_branch() && line.starts_with("track ") {
+                    ctx.lower_unconsumed(top_id, line, |t| t.starts_with("delay "));
+                } else if node.is_branch() && line.starts_with("route-map ") {
+                    ctx.lower_unconsumed(top_id, line, |t| t.starts_with("set metric "));
                 } else if node.is_branch() && line.starts_with("vlan configuration ") {
                     ctx.lower_unconsumed(top_id, line, |t| t.starts_with("ip igmp snooping "));
                 } else if node.is_branch() && line.starts_with("flow exporter ") {
@@ -1052,11 +1162,15 @@ pub fn lower_platform_vendor_ext(
                 } else if node.is_branch()
                     && (line == "vsan database"
                         || line.starts_with("vdc ")
-                        || ((line.starts_with("fex ")
+                        || ((line == "system qos"
+                            || line.starts_with("fex ")
                             || line.starts_with("slot ")
                             || line.starts_with("monitor session ")
                             || line.starts_with("flow monitor ")
                             || line.starts_with("flow record ")
+                            || line.starts_with("event manager applet ")
+                            || line.starts_with("class-map type ")
+                            || line.starts_with("ip sla ")
                             || line.starts_with("configure "))
                             && ctx.is_clean_subtree(top_id)))
                 {
@@ -1077,8 +1191,39 @@ pub fn lower_platform_vendor_ext(
                                 | "switchport protected"
                                 | "no negotiation auto"
                                 | "no ip route-cache"
+                                | "cdp enable"
+                                | "no cdp enable"
+                                | "duplex full"
+                                | "duplex half"
+                                | "duplex auto"
+                                | "auto qos trust"
+                                | "ip flow ingress"
+                                | "ip flow egress"
                         ) || t.starts_with("authentication control-direction ")
                             || t.starts_with("ip flow monitor ")
+                            || t.starts_with("load-interval ")
+                            || t.starts_with("speed ")
+                            || t.starts_with("ip unnumbered ")
+                            || (t.starts_with("encapsulation dot1Q ") && t.ends_with(" native"))
+                            || (t.starts_with("standby ") && t.contains(" track "))
+                    });
+                } else if node.is_branch() && line.starts_with("policy-map ") {
+                    ctx.lower_nested(top_id, line, |t| {
+                        t.starts_with("bandwidth remaining ")
+                            || (t.starts_with("police ") && t.contains(" conform-action "))
+                    });
+                } else if node.is_branch() && line.starts_with("flow exporter ") {
+                    ctx.lower_unconsumed(top_id, line, |t| t.starts_with("description "));
+                } else if node.is_branch() && line.starts_with("aaa group server ") {
+                    ctx.lower_unconsumed(top_id, line, |t| {
+                        t.starts_with("ip tacacs source-interface ")
+                            || t.starts_with("ip radius source-interface ")
+                    });
+                } else if node.is_branch() && line.starts_with("line vty ") {
+                    ctx.lower_unconsumed(top_id, line, |t| t.starts_with("length "));
+                } else if node.is_branch() && line.starts_with("crypto pki ") {
+                    ctx.lower_unconsumed(top_id, line, |t| {
+                        t.starts_with("hash ") || t.starts_with("enrollment ")
                     });
                 } else if ctx.consumed.is_consumed(top_id) {
                 } else if let Some(rest) = line.strip_prefix("service ") {
@@ -1103,7 +1248,12 @@ pub fn lower_platform_vendor_ext(
                             || line.starts_with("crypto isakmp policy ")
                             || line.starts_with("crypto ipsec profile ")
                             || line.starts_with("crypto isakmp profile ")
+                            || line.starts_with("crypto pki certificate chain ")
                             || line.starts_with("ip explicit-path name ")
+                            || line.starts_with("ip dhcp pool ")
+                            || line.starts_with("class-map ")
+                            || line.starts_with("flow monitor ")
+                            || line.starts_with("flow record ")
                             || line.starts_with("ip sla "))
                             && ctx.is_clean_subtree(top_id)))
                 {
@@ -1211,7 +1361,13 @@ pub fn lower_platform_vendor_ext(
                     });
                 } else if node.is_branch() && line.starts_with("interface ") {
                     ctx.lower_unconsumed(top_id, line, |t| {
-                        t == "dhcp-snooping trust" || t.starts_with("speed-duplex ")
+                        matches!(
+                            t,
+                            "dhcp-snooping trust"
+                                | "power-over-ethernet high"
+                                | "power-over-ethernet critical"
+                                | "power-over-ethernet low"
+                        ) || t.starts_with("speed-duplex ")
                     });
                 } else if node.is_branch() && line.starts_with("vlan ") {
                     ctx.lower_unconsumed(top_id, line, |t| t == "ip address dhcp-bootp");
@@ -1240,7 +1396,21 @@ pub fn lower_platform_vendor_ext(
                     && node.is_branch()
                     && line.starts_with("interface ")
                 {
-                    ctx.lower_unconsumed(top_id, line, |t| t == "ip dhcp");
+                    ctx.lower_unconsumed(top_id, line, |t| {
+                        matches!(t, "ip dhcp" | "lacp fallback")
+                            || t.starts_with("bfd min-transmit-interval ")
+                            || t.starts_with("bfd min-receive-interval ")
+                            || t.starts_with("bfd detect-multiplier ")
+                    });
+                } else if platform == Platform::ArubaAoscx && node.is_branch() && line == "vsx" {
+                    ctx.lower_unconsumed(top_id, line, |t| t.starts_with("keepalive peer "));
+                } else if platform == Platform::ArubaAoscx
+                    && node.is_branch()
+                    && line.starts_with("router bgp ")
+                {
+                    ctx.lower_unconsumed(top_id, line, |t| {
+                        t.starts_with("neighbor ") && t.contains(" peer-group ")
+                    });
                 } else if ctx.consumed.is_consumed(top_id) {
                 } else if platform == Platform::ArubaAoscx
                     && node.is_branch()

@@ -977,8 +977,7 @@ fn lower_comm_list_inner(
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     let (expanded, name, mut idx) = match tokens.as_slice() {
         ["standard", name, ..] => (false, *name, 2),
-        ["expanded", name, ..] => (true, *name, 2),
-        ["regexp", name, ..] if is_ext || dialect == IosDialect::AristaEos => (true, *name, 2),
+        ["expanded" | "regexp", name, ..] => (true, *name, 2),
         [name, "permit" | "deny", ..] if is_ext => {
             let expanded_num = dialect == IosDialect::CiscoIos
                 && name
@@ -2866,8 +2865,88 @@ pub(crate) fn emit_track_objects(
 /// Parsed tail of an NX-OS or IOS-XR static route: `(next_hop, ad, tag, track_id)`.
 pub(crate) type ParsedRouteTail = (StaticRouteNextHop, Option<u8>, Option<u32>, Option<u32>);
 
-/// Parses the next-hop + optional AD / `tag` / `track` tail of a static route.
-pub(crate) fn parse_route_tail(tokens: &[&str], dialect: IosDialect) -> Option<ParsedRouteTail> {
+/// Parsed tail of a static route including optional `name <label>` (possibly quoted).
+pub(crate) type ParsedRouteTailWithName = (
+    StaticRouteNextHop,
+    Option<u8>,
+    Option<u32>,
+    Option<u32>,
+    Option<String>,
+);
+
+/// Expands top-level `vlan <range>` nodes (e.g. `vlan 10-20,30`) into individual
+/// `vlan <id>` nodes in `tree` (copying any leaf children onto each expanded VLAN)
+/// so strict rendering round-trips with zero remediation diff.
+pub(crate) fn expand_vlan_ranges_in_place(
+    tree: &mut Tree,
+) -> Result<(), hier_config_ir::LowerError> {
+    let top_ids: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
+    for id in top_ids {
+        let Some(rest) = tree.arena[id]
+            .text
+            .trim()
+            .strip_prefix("vlan ")
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if !(rest.contains(',') || rest.contains('-')) {
+            continue;
+        }
+        let Some(ids) = parse_vlan_list(rest) else {
+            continue;
+        };
+        if ids.is_empty() {
+            continue;
+        }
+        let child_texts: Vec<String> = tree.arena[id]
+            .children
+            .iter()
+            .filter(|&cid| tree.arena[cid].children.is_empty())
+            .map(|cid| tree.arena[cid].text.to_string())
+            .collect();
+        if child_texts.len() != tree.arena[id].children.len() {
+            continue;
+        }
+        tree.delete_child(id);
+        for vid in ids {
+            let vnode = tree.add_child(tree.root, &format!("vlan {vid}"), false, false)?;
+            for ctext in &child_texts {
+                tree.add_child(vnode, ctext, false, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses a `name` argument from `tokens[idx..]` (supporting quoted multi-word names),
+/// returning `(name_text, tokens_consumed)`.
+pub(crate) fn parse_route_name_tokens(tokens: &[&str]) -> Option<(String, usize)> {
+    let first = *tokens.first()?;
+    if first.is_empty() {
+        return None;
+    }
+    if first.starts_with('"') {
+        if first.len() >= 2 && first.ends_with('"') {
+            return Some((first.to_string(), 1));
+        }
+        let mut parts = vec![first];
+        for (offset, tok) in tokens.iter().enumerate().skip(1) {
+            parts.push(*tok);
+            if tok.ends_with('"') {
+                return Some((parts.join(" "), offset + 1));
+            }
+        }
+        return None;
+    }
+    Some((first.to_string(), 1))
+}
+
+/// Parses the next-hop + optional AD / `tag` / `track` / `name` tail of a static route.
+pub(crate) fn parse_route_tail_with_name(
+    tokens: &[&str],
+    dialect: IosDialect,
+) -> Option<ParsedRouteTailWithName> {
     if tokens.is_empty() {
         return None;
     }
@@ -2902,6 +2981,7 @@ pub(crate) fn parse_route_tail(tokens: &[&str], dialect: IosDialect) -> Option<P
     let mut admin_distance = None;
     let mut tag = None;
     let mut track_id = None;
+    let mut route_name = None;
 
     while idx < tokens.len() {
         if tokens[idx] == "tag" && idx + 1 < tokens.len() {
@@ -2911,6 +2991,10 @@ pub(crate) fn parse_route_tail(tokens: &[&str], dialect: IosDialect) -> Option<P
         {
             track_id = Some(tokens[idx + 1].parse::<u32>().ok()?);
             idx += 2;
+        } else if tokens[idx] == "name" && route_name.is_none() && idx + 1 < tokens.len() {
+            let (name, used) = parse_route_name_tokens(&tokens[idx + 1..])?;
+            route_name = Some(name);
+            idx += 1 + used;
         } else if admin_distance.is_none()
             && let Ok(ad) = tokens[idx].parse::<u8>()
         {
@@ -2921,7 +3005,29 @@ pub(crate) fn parse_route_tail(tokens: &[&str], dialect: IosDialect) -> Option<P
         }
     }
 
-    Some((next_hop, admin_distance, tag, track_id))
+    Some((next_hop, admin_distance, tag, track_id, route_name))
+}
+
+/// Parses the next-hop + optional AD / `tag` / `track` tail of a static route.
+pub(crate) fn parse_route_tail(tokens: &[&str], dialect: IosDialect) -> Option<ParsedRouteTail> {
+    let (nh, ad, tag, track, name) = parse_route_tail_with_name(tokens, dialect)?;
+    if name.is_some() {
+        return None;
+    }
+    Some((nh, ad, tag, track))
+}
+
+/// Formats a static route line for EOS, NX-OS, IOS-XR, or Aruba AOS-CX with optional `name`.
+pub(crate) fn format_cidr_static_route_with_name(
+    route: &StaticRoute,
+    dialect: IosDialect,
+    route_name: Option<&str>,
+) -> Result<String, RenderError> {
+    let mut line = format_cidr_static_route(route, dialect)?;
+    if let Some(name) = route_name {
+        let _ = write!(line, " name {name}");
+    }
+    Ok(line)
 }
 
 /// Formats a static route line for EOS, NX-OS, IOS-XR, or Aruba AOS-CX.
