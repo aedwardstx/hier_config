@@ -891,7 +891,7 @@ impl ControlPlaneSecurityQuestion {
             for bgp in &dev.neutral.routing.bgp_processes {
                 for raw_nbr in bgp.neighbors.values() {
                     let nbr = bgp.effective_neighbor(raw_nbr);
-                    if !nbr.enabled {
+                    if !nbr.is_enabled() {
                         continue;
                     }
                     self.audit_bgp_neighbor_security(
@@ -1370,12 +1370,12 @@ impl RouteLeakSimulationQuestion {
                 .neighbors
                 .values()
                 .map(|n| bgp.effective_neighbor(n))
-                .find(|n| n.enabled && n.remote_as.is_some_and(|ras| ras != bgp.local_as))
+                .find(|n| n.is_enabled() && n.remote_as.is_some_and(|ras| ras != bgp.local_as))
                 .or_else(|| {
                     bgp.neighbors
                         .values()
                         .map(|n| bgp.effective_neighbor(n))
-                        .find(|n| n.enabled)
+                        .find(BgpNeighbor::is_enabled)
                 });
             if let Some(nbr) = chosen {
                 let asn = nbr.remote_as.unwrap_or(self.origin_as);
@@ -1742,7 +1742,7 @@ fn check_bgp_timers(
     for bgp in &dev.neutral.routing.bgp_processes {
         for raw_nbr in bgp.neighbors.values() {
             let nbr = bgp.effective_neighbor(raw_nbr);
-            if !nbr.enabled {
+            if !nbr.is_enabled() {
                 continue;
             }
             let peer_str = nbr.peer_ip.to_string();
@@ -2100,7 +2100,7 @@ fn check_reciprocal_bgp_auth(
         return;
     };
     let remote_nbr = remote_bgp.effective_neighbor(remote_raw_nbr);
-    if !remote_nbr.enabled {
+    if !remote_nbr.is_enabled() {
         return;
     }
     let remote_pw = effective_bgp_password(remote_bgp, &remote_nbr);

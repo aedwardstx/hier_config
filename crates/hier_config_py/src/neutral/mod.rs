@@ -21,9 +21,11 @@ pub(crate) use config::PyNeutralConfig;
 pub(crate) use device::PyDeviceConfig;
 pub(crate) use diff::{PySemanticDiff, PySemanticDiffEntry};
 pub(crate) use views::{
-    PyBgpProcessView, PyInterfaceView, PyInterfacesView, PyManagementView, PyOspfProcessView,
-    PyOverlaysView, PyPolicyView, PyRoutingView, PySecurityView, PyServicesView, PySwitchingView,
-    PySystemView, PyVrfView, PyVrfsView,
+    PyAclView, PyAclsView, PyBgpProcessView, PyInterfaceView, PyInterfacesView, PyManagementView,
+    PyOspfProcessView, PyOverlaysView, PyPolicyView, PyPrefixListView, PyPrefixListsView,
+    PyQosPolicyMapView, PyQosPolicyMapsView, PyRoutePoliciesView, PyRoutePolicyView, PyRoutingView,
+    PySecurityView, PyServicesView, PySwitchingView, PySystemView, PyVlanView, PyVlansView,
+    PyVrfView, PyVrfsView,
 };
 
 pub(crate) fn parse_platform_arg(platform_val: &Bound<'_, PyAny>) -> PyResult<Platform> {

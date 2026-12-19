@@ -595,6 +595,7 @@ pub(crate) const fn structure_kind_name(kind: StructureKind) -> &'static str {
         StructureKind::NacUserRole => "nac_user_role",
         StructureKind::RouteCondition => "route_condition",
         StructureKind::QosClassMap => "qos_class_map",
+        StructureKind::QosPolicyMap => "qos_policy_map",
         StructureKind::BfdProfile => "bfd_profile",
     }
 }

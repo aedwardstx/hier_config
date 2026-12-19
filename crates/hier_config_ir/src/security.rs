@@ -15,34 +15,66 @@ use std::sync::Arc;
 #[serde(deny_unknown_fields)]
 pub struct SecurityConfig {
     /// Configured IPv4 ACLs keyed by name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_btree_map"
+    )]
     pub ipv4_acls: BTreeMap<String, IpAccessList>,
     /// Configured IPv6 ACLs keyed by name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_btree_map"
+    )]
     pub ipv6_acls: BTreeMap<String, Ipv6AccessList>,
     /// Configured IPv4 network object-groups keyed by name (content-addressable via [`Arc`]).
-    #[serde(default, skip_serializing_if = "CatalogMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "CatalogMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_catalog_map"
+    )]
     pub network_object_groups: CatalogMap<NetworkObjectGroup>,
     /// Configured service object-groups keyed by name (content-addressable via [`Arc`]).
-    #[serde(default, skip_serializing_if = "CatalogMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "CatalogMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_catalog_map"
+    )]
     pub service_object_groups: CatalogMap<ServiceObjectGroup>,
     /// Configured NAT address pools keyed by name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_btree_map"
+    )]
     pub nat_pools: BTreeMap<String, NatPool>,
     /// Configured ordered NAT translation rules.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nat_rules: Vec<NatRule>,
     /// Named security zones keyed by canonical zone name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_btree_map"
+    )]
     pub security_zones: BTreeMap<String, SecurityZone>,
     /// Named firewall application/service groups keyed by group name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_btree_map"
+    )]
     pub application_groups: BTreeMap<String, ApplicationGroup>,
     /// Ordered zone-to-zone firewall policy rules (per-rule content-addressable via [`Arc`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zone_policies: Vec<Arc<ZonePolicyRule>>,
     /// Named L7 webfilter / URL-filter profiles keyed by profile name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_btree_map"
+    )]
     pub webfilter_profiles: BTreeMap<String, WebfilterProfile>,
     /// Device-level stateful firewall session tracking configuration.
     #[serde(default, skip_serializing_if = "FirewallSessionConfig::is_default")]

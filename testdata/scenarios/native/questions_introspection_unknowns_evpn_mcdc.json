@@ -608,7 +608,7 @@
         {
           "device": "leaf-1",
           "target": "logging buffered 65536\n",
-          "replacement": "logging buffered 65536\npolicy-map QOS_SHAPE\n  class class-default\n    shape average 100000000\nip nat inside source list 100 pool NAT_POOL\naccess-list custom-unmodeled permit ip any any\nrouter rip\n  version 2\ncustom-unknown-feature enable\n"
+          "replacement": "logging buffered 65536\npolicy-map QOS_SHAPE\n  class class-default\n    random-detect dscp-based\nip nat inside source list 100 pool NAT_POOL\naccess-list custom-unmodeled permit ip any any\nrouter rip\n  version 2\ncustom-unknown-feature enable\n"
         }
       ],
       "checks": [

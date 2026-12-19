@@ -198,7 +198,7 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
     // Administratively shutdown neighbor (must NOT appear in BgpEdgesQuestion).
     let mut nbr_shut = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 13, 2)));
     nbr_shut.remote_as = Some(65003);
-    nbr_shut.enabled = false;
+    nbr_shut.enabled = Some(false);
     r1_bgp.neighbors.insert(nbr_shut.peer_ip, nbr_shut);
     r1.routing.bgp_processes.push(r1_bgp);
 

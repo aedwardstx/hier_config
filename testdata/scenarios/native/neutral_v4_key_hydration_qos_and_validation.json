@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "name": "neutral_v4_key_hydration_qos_and_validation",
+  "description": "Exercises v4 graduation milestones: multi-vendor QoS policy-map lowering and lossless render_targets across IOS/EOS/NX-OS/XR, StructureGraph undefined QosPolicyMap detection, and LazySnapshot parity.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "ios-qos-1",
+      "platform": "CISCO_IOS",
+      "render_targets": ["ARISTA_EOS", "CISCO_NXOS", "CISCO_XR"],
+      "config": "hostname ios-qos-1\nclass-map match-all VOICE\n  match dscp ef\nclass-map match-any BULK\n  match dscp af21\npolicy-map WAN_OUT\n  class VOICE\n    priority 1000\n    police cir 2000000\n    set dscp ef\n    set cos 5\n  class BULK\n    bandwidth percent 30\n    shape average 50000000\n    queue-limit 256\n  class class-default\n    bandwidth 5000\ninterface GigabitEthernet0/0\n  ip address 10.10.0.1 255.255.255.252\n  service-policy output WAN_OUT\n  no shutdown\ninterface GigabitEthernet0/1\n  ip address 10.10.1.1 255.255.255.252\n  service-policy output MISSING_PMAP\n  no shutdown\n"
+    },
+    {
+      "name": "eos-qos-1",
+      "platform": "ARISTA_EOS",
+      "render_targets": ["CISCO_IOS", "CISCO_NXOS", "CISCO_XR"],
+      "config": "hostname eos-qos-1\npolicy-map WAN_OUT\n  class VOICE\n    priority 1000\n    set dscp ef\n  class class-default\n    bandwidth percent 50\ninterface Ethernet1\n  no switchport\n  ip address 10.10.0.2/30\n  service-policy output WAN_OUT\n  no shutdown\n"
+    }
+  ],
+  "checks": [
+    {
+      "question": "node_properties",
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "undefined_references",
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ]
+}

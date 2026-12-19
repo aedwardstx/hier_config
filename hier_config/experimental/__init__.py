@@ -15,6 +15,8 @@ or by setting the environment variable ``HIER_CONFIG_SILENCE_EXPERIMENTAL=1``.
 from __future__ import annotations
 
 from hier_config._hier_config_rust import (
+    AclsView,
+    AclView,
     AnswerTable,
     AssertionResult,
     AuditFinding,
@@ -32,6 +34,12 @@ from hier_config._hier_config_rust import (
     OspfProcessView,
     OverlaysView,
     PolicyView,
+    PrefixListsView,
+    PrefixListView,
+    QosPolicyMapsView,
+    QosPolicyMapView,
+    RoutePoliciesView,
+    RoutePolicyView,
     RoutingView,
     SecurityView,
     SemanticDiff,
@@ -41,6 +49,8 @@ from hier_config._hier_config_rust import (
     SystemView,
     Trace,
     UnmodeledResidualError,
+    VlansView,
+    VlanView,
     VrfsView,
     VrfView,
     assert_all_flows_accepted,
@@ -72,6 +82,8 @@ from hier_config.experimental.network_models import (
 )
 
 __all__ = (
+    "AclView",
+    "AclsView",
     "AnswerTable",
     "AssertionResult",
     "AuditFinding",
@@ -98,8 +110,14 @@ __all__ = (
     "Packet",
     "PolicyPathResult",
     "PolicyView",
+    "PrefixListView",
+    "PrefixListsView",
+    "QosPolicyMapView",
+    "QosPolicyMapsView",
     "QueryResult",
     "ReachabilityDiff",
+    "RoutePoliciesView",
+    "RoutePolicyView",
     "RouteRecord",
     "RoutingView",
     "SecurityView",
@@ -116,6 +134,8 @@ __all__ = (
     "Traffic",
     "UnmodeledResidualError",
     "Verdict",
+    "VlanView",
+    "VlansView",
     "VrfView",
     "VrfsView",
     "assert_all_flows_accepted",

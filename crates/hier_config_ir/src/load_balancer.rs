@@ -106,6 +106,7 @@ impl PoolMember {
 #[serde(deny_unknown_fields)]
 pub struct LoadBalancerPool {
     /// Canonical pool / service-group / backend name.
+    #[serde(default)]
     pub name: String,
     /// Ordered backend pool members.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -151,6 +152,7 @@ pub enum SnatMode {
 #[serde(deny_unknown_fields)]
 pub struct VirtualServer {
     /// Canonical virtual-server / frontend name.
+    #[serde(default)]
     pub name: String,
     /// VRF owning this virtual server (defaults to [`DEFAULT_VRF`]).
     #[serde(default = "default_vrf_name")]

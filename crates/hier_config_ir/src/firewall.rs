@@ -20,6 +20,7 @@ const fn default_permit() -> AclAction {
 #[serde(deny_unknown_fields)]
 pub struct SecurityZone {
     /// Canonical security zone name (e.g. `trust`, `untrust`, `dmz`).
+    #[serde(default)]
     pub name: String,
     /// Canonical member interface names belonging to this zone.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -286,6 +287,7 @@ impl ZonePolicyRule {
 #[serde(deny_unknown_fields)]
 pub struct ApplicationGroup {
     /// Canonical application group name.
+    #[serde(default)]
     pub name: String,
     /// Member application names or nested [`ApplicationGroup`] names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -427,6 +429,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct WebfilterProfile {
     /// Canonical profile name (e.g. `"corporate-web"`).
+    #[serde(default)]
     pub name: String,
     /// Optional vendor table ID (e.g. `FortiOS` `urlfilter-table` ID).
     #[serde(default, skip_serializing_if = "Option::is_none")]
