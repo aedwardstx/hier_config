@@ -113,7 +113,7 @@ impl SnapshotRegistry {
         }
     }
 
-    /// Configures multi-snapshot repository roots (`--repos-dir`) for lazy `repo:<subpath>`
+    /// Configures repository roots (`--repos-dir`) for lazy single-snapshot `repo:<dir_name>`
     /// catalog discovery and adds them to the directory sandbox allowlist.
     #[must_use]
     pub fn with_repos_dirs(mut self, repos_dirs: Vec<PathBuf>) -> Self {
@@ -225,7 +225,7 @@ impl SnapshotRegistry {
         out
     }
 
-    /// Loads a catalog dataset on demand (`example:<dir>`, `scenario:<stem>`, or `repo:<subpath>`).
+    /// Loads a catalog dataset on demand (`example:<dir>`, `scenario:<stem>`, or `repo:<dir_name>`).
     ///
     /// # Errors
     ///

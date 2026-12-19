@@ -70,8 +70,8 @@ pub struct ServerCli {
     #[arg(long = "config-dir")]
     pub config_dirs: Vec<PathBuf>,
 
-    /// One or more multi-snapshot repository root directories for lazy `repo:<subpath>` discovery
-    /// (e.g. `--repos-dir /path/to/ntb_artifacts/snapshots`).
+    /// One or more repository root directories discovered lazily as single giant `repo:<dir_name>`
+    /// snapshots (e.g. `--repos-dir /path/to/ntb_artifacts/snapshots`).
     #[arg(long = "repos-dir", env = "HIER_CONFIG_REPOS_DIR")]
     pub repos_dirs: Vec<PathBuf>,
 

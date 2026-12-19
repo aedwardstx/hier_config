@@ -549,6 +549,7 @@ async fn loads_f5_tmsh_and_every_native_scenario_platform_cleanly() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn loads_generic_config_directory_and_enforces_sandbox_and_repo_discovery() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let snap_a = tmp.path().join("site_alpha");
@@ -578,7 +579,13 @@ async fn loads_generic_config_directory_and_enforces_sandbox_and_repo_discovery(
         true,
     )));
 
-    // 1. Multi-subdirectory lazy repo discovery exposes repo:site_alpha in GET /api/v1/datasets
+    // 1. Single Giant Scenario Mode exposes the entire --repos-dir as ONE repo:<dir_name> entry
+    let repo_dir_name = tmp
+        .path()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .expect("tmp dir name");
+    let expected_repo_id = format!("repo:{repo_dir_name}");
     let cat_resp = app
         .clone()
         .oneshot(
@@ -591,14 +598,19 @@ async fn loads_generic_config_directory_and_enforces_sandbox_and_repo_discovery(
         .expect("resp");
     assert_eq!(cat_resp.status(), StatusCode::OK);
     let catalog = body_json(cat_resp).await;
-    assert!(
-        catalog
-            .as_array()
-            .expect("array")
-            .iter()
-            .any(|e| e["id"] == "repo:site_alpha" && e["kind"] == "snapshot_dir"),
-        "expected repo:site_alpha in catalog: {catalog}"
+    let repo_entries: Vec<&Value> = catalog
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter(|e| e["id"].as_str().is_some_and(|id| id.starts_with("repo:")))
+        .collect();
+    assert_eq!(
+        repo_entries.len(),
+        1,
+        "expected exactly ONE giant repo entry, got: {catalog}"
     );
+    assert_eq!(repo_entries[0]["id"], expected_repo_id);
+    assert_eq!(repo_entries[0]["kind"], "snapshot_dir");
 
     // 2. Load via POST /api/v1/datasets/load-directory
     let load_resp = app
@@ -909,4 +921,269 @@ async fn assertions_and_relationships_sort_failures_and_problems_first() {
             seen_healthy = true;
         }
     }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn repo_dir_loads_nested_configs_as_single_giant_snapshot_and_skips_interface_status_yaml() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_root = tmp.path().join("ntb_snapshots");
+
+    // Nested per-device `<device>/running-config` layout (like ntb_artifacts/snapshots)
+    let dev1_dir = repo_root.join("edge-rtr-01");
+    let dev2_dir = repo_root.join("edge-rtr-02");
+    std::fs::create_dir_all(&dev1_dir).expect("mkdir dev1");
+    std::fs::create_dir_all(&dev2_dir).expect("mkdir dev2");
+    std::fs::write(
+        dev1_dir.join("running-config"),
+        concat!(
+            "hostname edge-rtr-01\n",
+            "!\n",
+            "interface GigabitEthernet0/0\n",
+            " ip address 10.100.1.1 255.255.255.252\n",
+            " no shutdown\n",
+            "!\n",
+        ),
+    )
+    .expect("write edge-rtr-01");
+    std::fs::write(
+        dev2_dir.join("running-config"),
+        concat!(
+            "hostname edge-rtr-02\n",
+            "!\n",
+            "interface GigabitEthernet0/0\n",
+            " ip address 10.100.1.2 255.255.255.252\n",
+            " no shutdown\n",
+            "!\n",
+        ),
+    )
+    .expect("write edge-rtr-02");
+
+    // Exact PyYAML/Python-serialized `interface_status` fact file that previously crashed visualization
+    let pyyaml_fact = concat!(
+        "- duplex: !!python/object/apply:ntb_facts.collectors.interface_status.model.InterfacePhyDuplex\n",
+        "  - full\n",
+        "- !!python/object:ntb_facts.collectors.interface_status.model.PhyCapabilities\n",
+        "  __dict__:\n",
+        "    - !!python/object/apply:ntb_facts.collectors.interface_status.model.InterfacePhyDuplex\n",
+    );
+    std::fs::write(dev1_dir.join("interface_status"), pyyaml_fact).expect("write interface_status");
+    // Same PyYAML dump under an arbitrary extensionless filename to verify content sniffing
+    std::fs::write(dev2_dir.join("custom_collector_dump"), pyyaml_fact)
+        .expect("write custom_collector_dump");
+
+    // Additional nested subdirectories with duplicate filenames + non-config noise
+    let site_a = repo_root.join("site_a");
+    let site_b = repo_root.join("site_b");
+    let git_dir = repo_root.join(".git");
+    std::fs::create_dir_all(&site_a).expect("mkdir site_a");
+    std::fs::create_dir_all(&site_b).expect("mkdir site_b");
+    std::fs::create_dir_all(&git_dir).expect("mkdir .git");
+    std::fs::write(
+        site_a.join("spine1.cfg"),
+        "hostname site-a-spine1\n!\ninterface Ethernet1\n ip address 10.200.1.1 255.255.255.252\n no shutdown\n!\n",
+    )
+    .expect("write site_a/spine1");
+    std::fs::write(
+        site_b.join("spine1.cfg"),
+        "hostname site-b-spine1\n!\ninterface Ethernet1\n ip address 10.200.1.2 255.255.255.252\n no shutdown\n!\n",
+    )
+    .expect("write site_b/spine1");
+    std::fs::write(
+        site_b.join("leaf1.conf"),
+        "hostname leaf1\n!\ninterface GigabitEthernet0/1\n ip address 10.200.2.1 255.255.255.252\n no shutdown\n!\n",
+    )
+    .expect("write leaf1");
+
+    // Non-config files that must be skipped cleanly
+    std::fs::write(repo_root.join("README.md"), "# Snapshots\n").expect("write readme");
+    std::fs::write(repo_root.join("inventory.yml"), "---\nhosts:\n  - r1\n").expect("write yml");
+    std::fs::write(site_a.join("facts.xml"), "<?xml version=\"1.0\"?><root/>").expect("write xml");
+    std::fs::write(site_b.join("status.json"), r#"{"status": "healthy"}"#).expect("write json");
+    std::fs::write(
+        git_dir.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n",
+    )
+    .expect("write .git/config");
+
+    let registry =
+        Arc::new(SnapshotRegistry::new(None, None).with_repos_dirs(vec![repo_root.clone()]));
+    let app = build_router(Arc::new(AppState::new(
+        registry,
+        AuthConfig::default(),
+        false,
+    )));
+
+    // 1. GET /api/v1/datasets exposes ONE single giant snapshot `repo:ntb_snapshots`
+    let cat_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/datasets")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(cat_resp.status(), StatusCode::OK);
+    let catalog = body_json(cat_resp).await;
+    let entries = catalog.as_array().expect("catalog array");
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected exactly ONE giant repo snapshot in catalog, got: {catalog}"
+    );
+    assert_eq!(entries[0]["id"], "repo:ntb_snapshots");
+    assert_eq!(entries[0]["kind"], "snapshot_dir");
+
+    // 2. POST /api/v1/datasets/load loads ALL 5 valid devices into ONE lazy snapshot
+    let load_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/datasets/load")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "id": "repo:ntb_snapshots" })).expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(load_resp.status(), StatusCode::OK);
+    let summary = body_json(load_resp).await;
+    let mut devices: Vec<String> = summary["devices"]
+        .as_array()
+        .expect("devices")
+        .iter()
+        .map(|v| v.as_str().expect("str").to_string())
+        .collect();
+    devices.sort();
+    assert_eq!(
+        devices,
+        vec![
+            "edge-rtr-01",
+            "edge-rtr-02",
+            "leaf1",
+            "site_a/spine1",
+            "site_b/spine1",
+        ],
+        "unexpected device list: {summary}"
+    );
+    // Lazy hydration: devices are registered in LazySnapshot without eager lowering
+    assert_eq!(summary["stats"]["total_devices"], 5);
+    assert_eq!(summary["stats"]["hydrated_devices"], 0);
+
+    // 3. GET /api/v1/snapshots/repo:ntb_snapshots/graph succeeds cleanly with zero parse errors
+    let graph_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/snapshots/repo:ntb_snapshots/graph")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(graph_resp.status(), StatusCode::OK);
+    let graph_json = body_json(graph_resp).await;
+    assert!(
+        graph_json["nodes"].as_array().is_some_and(|n| n.len() >= 5),
+        "expected visual graph to contain all 5 devices: {graph_json}"
+    );
+}
+
+#[tokio::test]
+async fn corrupt_unparseable_stray_file_does_not_abort_snapshot_load() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let snap_dir = tmp.path().join("resilient_repo");
+    std::fs::create_dir_all(&snap_dir).expect("mkdir");
+
+    std::fs::write(
+        snap_dir.join("r1.cfg"),
+        "hostname r1\n!\ninterface GigabitEthernet0/0\n ip address 10.50.0.1 255.255.255.252\n no shutdown\n!\n",
+    )
+    .expect("write r1");
+    std::fs::write(
+        snap_dir.join("r2.cfg"),
+        "hostname r2\n!\ninterface GigabitEthernet0/0\n ip address 10.50.0.2 255.255.255.252\n no shutdown\n!\n",
+    )
+    .expect("write r2");
+
+    // Corrupt stray file that passes extension + content sniffing but fails Tree::from_str
+    // (duplicate section with children triggers DuplicateChild parse error).
+    let corrupt_cfg = concat!(
+        "section_alpha\n",
+        "  leaf_one\n",
+        "section_alpha\n",
+        "  leaf_two\n",
+    );
+    assert!(
+        hier_config_core::Tree::from_str(hier_config_core::Platform::Generic, corrupt_cfg).is_err(),
+        "test fixture must genuinely fail Tree::from_str"
+    );
+    std::fs::write(snap_dir.join("corrupt.cfg"), corrupt_cfg).expect("write corrupt");
+    // Unparseable JSON claiming to have a NeutralConfig key
+    std::fs::write(
+        snap_dir.join("broken.json"),
+        r#"{"system": "not-an-object"}"#,
+    )
+    .expect("write broken json");
+    // Invalid layer1_topology.json should warn and not abort loading
+    std::fs::write(snap_dir.join("layer1_topology.json"), "{ invalid json")
+        .expect("write invalid l1");
+
+    let registry = Arc::new(
+        SnapshotRegistry::new(None, None).with_allowed_roots(vec![tmp.path().to_path_buf()]),
+    );
+    let app = build_router(Arc::new(AppState::new(
+        registry,
+        AuthConfig::default(),
+        false,
+    )));
+
+    let load_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/datasets/load-directory")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "path": snap_dir.to_string_lossy(),
+                        "id": "dir:resilient_repo"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(load_resp.status(), StatusCode::OK);
+    let summary = body_json(load_resp).await;
+    let mut devices: Vec<String> = summary["devices"]
+        .as_array()
+        .expect("devices")
+        .iter()
+        .map(|v| v.as_str().expect("str").to_string())
+        .collect();
+    devices.sort();
+    assert_eq!(
+        devices,
+        vec!["r1", "r2"],
+        "corrupt/broken files must be skipped gracefully: {summary}"
+    );
+
+    // Graph visualization must succeed cleanly on the loaded valid devices
+    let graph_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/snapshots/dir:resilient_repo/graph")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(graph_resp.status(), StatusCode::OK);
 }
