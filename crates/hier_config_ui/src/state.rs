@@ -62,7 +62,7 @@ impl StudioQuery {
     /// Returns the active tab slug, defaulting to `"topology"`.
     pub fn active_tab(&self) -> &str {
         match self.tab.as_deref() {
-            Some("explorer" | "workbench" | "topology" | "health") => {
+            Some("explorer" | "workbench" | "topology" | "assertions" | "health") => {
                 self.tab.as_deref().unwrap_or("topology")
             }
             _ => "topology",
@@ -152,3 +152,24 @@ pub const NEUTRAL_DOMAINS: &[(&str, &str)] = &[
     ("services", "Services / VIP LB / QoS"),
     ("management", "Management Plane"),
 ];
+
+/// A single Pass / Fail assertion item displayed in the Assertions tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssertionItem {
+    /// Human-readable assertion name.
+    pub name: String,
+    /// Category slug (`routing`, `security`, `resiliency`, `hygiene`, `scenario`).
+    pub category: String,
+    /// `true` when the assertion passed.
+    pub passed: bool,
+    /// Severity level (`critical`, `high`, `medium`, `info`).
+    pub severity: String,
+    /// One-line summary of the outcome.
+    pub summary: String,
+    /// Detailed failure witness or evidence.
+    pub details: String,
+    /// Expected state description.
+    pub expected: String,
+    /// Observed actual state description.
+    pub actual: String,
+}

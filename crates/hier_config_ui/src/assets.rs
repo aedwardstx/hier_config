@@ -333,6 +333,7 @@ button:active, .btn:active { transform: translateY(1px); }
 
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .grid-3 { display: grid; grid-template-columns: 280px minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+.grid-3-explorer { display: grid; grid-template-columns: minmax(380px, 1.35fr) minmax(0, 1fr) minmax(0, 0.85fr); gap: 16px; }
 .grid-kpi { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-bottom: 16px; }
 
 .kpi-card {
@@ -411,6 +412,135 @@ button:active, .btn:active { transform: translateY(1px); }
 [data-theme="light"] .canvas-stage svg.viz-svg .viz-edge-pill { fill: #ffffff; }
 [data-theme="light"] .canvas-stage svg.viz-svg .viz-edge-label { fill: #1e293b; }
 [data-theme="light"] .canvas-stage svg.viz-svg .viz-tier-label { fill: #475569; }
+[data-theme="light"] .canvas-stage svg.viz-svg .viz-node-meta { fill: #0369a1; }
+[data-theme="light"] .canvas-stage svg.viz-svg .viz-node-proto { fill: #4f46e5; }
+[data-theme="light"] .canvas-stage svg.viz-svg .viz-epi-pill { fill: #f1f5f9; }
+[data-theme="light"] .canvas-stage svg.viz-svg .viz-iface-badge rect { fill: #ffffff; }
+[data-theme="light"] .canvas-stage svg.viz-svg .viz-iface-badge text { fill: #334155; }
+
+.canvas-stage.is-compact .viz-detail-only { display: none; }
+
+.epistemic-banner {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  border-left: 4px solid var(--accent);
+  margin-bottom: 10px;
+}
+
+.is-problem-row {
+  background: rgba(239, 68, 68, 0.08);
+}
+.is-problem-row:hover {
+  background: rgba(239, 68, 68, 0.16) !important;
+}
+
+.status-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  margin-bottom: 12px;
+  font-size: 12.5px;
+}
+.status-banner.is-ok { background: var(--ok-soft); border-color: rgba(34, 197, 94, 0.45); color: var(--ok); }
+.status-banner.is-err { background: var(--err-soft); border-color: rgba(239, 68, 68, 0.5); color: var(--err); }
+.status-banner.is-warn { background: var(--warn-soft); border-color: rgba(245, 158, 11, 0.5); color: var(--warn); }
+.status-banner.is-blocked { background: var(--purple-soft); border-color: rgba(167, 139, 250, 0.5); color: var(--purple); }
+
+/* Structured Neutral Model Explorer */
+.nm-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.nm-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  font-weight: 500;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: all 130ms ease;
+}
+.nm-tab:hover { border-color: var(--accent); color: var(--text); }
+.nm-tab.active {
+  background: var(--accent-strong);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.nm-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  margin-bottom: 8px;
+}
+.nm-card-title {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text);
+  margin-bottom: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.nm-empty {
+  padding: 18px 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border: 1px dashed var(--border-strong);
+  color: var(--muted);
+  font-size: 12.5px;
+  text-align: center;
+}
+.nm-wide-modal {
+  width: min(1140px, 96vw);
+  max-height: 86vh;
+}
+
+/* Assertions Checklist */
+.assertion-row {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--ok);
+}
+.assertion-row.is-fail {
+  border-left-color: var(--err);
+  background: rgba(239, 68, 68, 0.06);
+  border-color: rgba(239, 68, 68, 0.35);
+}
+.assertion-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.assertion-badge-pass { font-weight: 700; letter-spacing: 0.04em; }
+.assertion-badge-fail { font-weight: 700; letter-spacing: 0.04em; }
+
+/* Dataset Switcher Directory Loader */
+.dir-loader-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
 
 .viz-node { cursor: pointer; transition: opacity 160ms ease; }
 .viz-edge { cursor: pointer; transition: opacity 160ms ease; }
@@ -805,7 +935,7 @@ tbody tr:hover { background: var(--accent-soft); }
 }
 
 @media (max-width: 1120px) {
-  .grid-3 { grid-template-columns: 1fr; }
+  .grid-3, .grid-3-explorer { grid-template-columns: 1fr; }
 }
 @media (max-width: 900px) {
   .grid-2 { grid-template-columns: 1fr; }
@@ -853,6 +983,336 @@ pub const STUDIO_JS: &str = r##"
   const graph = loadJson('studio-graph-data');
   const catalog = loadJson('studio-catalog-data') || [];
   let traceData = loadJson('studio-trace-data');
+  const initialDeviceModel = loadJson('studio-device-model-data');
+  const deviceModelCache = new Map();
+  let relationshipsCache = null;
+
+  const DOMAIN_DEFS = [
+    ['system', 'System Identity'],
+    ['vrfs', 'VRFs'],
+    ['interfaces', 'Interfaces'],
+    ['routing', 'Routing (BGP/OSPF/IS-IS)'],
+    ['policy', 'Route Policies'],
+    ['switching', 'L2 / Switching / STP'],
+    ['security', 'Security / ACLs / NAT'],
+    ['overlays', 'Overlays / MPLS / SRv6'],
+    ['services', 'Services / VIP LB / QoS'],
+    ['management', 'Management Plane'],
+  ];
+
+  const formatRedacted = (val) => {
+    const s = String(val ?? '');
+    if (s.includes('<REDACTED>')) {
+      return `${escapeHtml(s.replace(/<REDACTED>/g, ''))}<span class="secret-badge">🔒 REDACTED</span>`;
+    }
+    return escapeHtml(s);
+  };
+
+  const domainCount = (neutral, slug) => {
+    const val = neutral && neutral[slug];
+    if (val === undefined || val === null) return 0;
+    if (Array.isArray(val)) return val.length;
+    if (typeof val === 'object') {
+      if (slug === 'vrfs' || slug === 'interfaces') return Object.keys(val).length;
+      return Object.values(val).reduce((acc, v) => {
+        if (v === null || v === undefined) return acc;
+        if (Array.isArray(v)) return acc + v.length;
+        if (typeof v === 'object') return acc + Object.keys(v).length;
+        return acc + 1;
+      }, 0);
+    }
+    return 1;
+  };
+
+  const renderKvCard = (title, entries, badge) => {
+    const rows = entries.filter(([, v]) => v !== undefined && v !== null && v !== '');
+    if (!rows.length) return '';
+    return `<div class="nm-card"><div class="nm-card-title"><span>${escapeHtml(title)}</span>${badge || ''}</div>` +
+      `<div class="kv-grid">` +
+      rows.map(([k, v]) => `<span class="kv-key">${escapeHtml(k)}</span><span class="kv-val">${formatRedacted(typeof v === 'object' ? JSON.stringify(v) : v)}</span>`).join('') +
+      `</div></div>`;
+  };
+
+  const renderNeutralDomainHtml = (neutral, domain, deviceName) => {
+    const data = neutral && neutral[domain];
+    if (!data || domainCount(neutral, domain) === 0) {
+      return `<div class="nm-empty">No <strong>${escapeHtml(domain)}</strong> configuration modeled on <span class="mono">${escapeHtml(deviceName || 'this device')}</span>.</div>`;
+    }
+
+    if (domain === 'system') {
+      const entries = Object.entries(data).map(([k, v]) => [k.replace(/_/g, ' '), v]);
+      return renderKvCard('System Identity', entries, '<span class="pill pill-accent">Ring 1</span>');
+    }
+
+    if (domain === 'vrfs') {
+      const vrfs = Object.entries(data);
+      return `<div class="table-wrap" style="max-height:360px;"><table><thead><tr><th>VRF</th><th>RD</th><th>Import RTs</th><th>Export RTs</th><th>Details</th></tr></thead><tbody>` +
+        vrfs.map(([name, v]) => {
+          const rd = v?.rd || v?.route_distinguisher || '—';
+          const imp = Array.isArray(v?.import_route_targets) ? v.import_route_targets.join(', ') : '—';
+          const exp = Array.isArray(v?.export_route_targets) ? v.export_route_targets.join(', ') : '—';
+          const extra = v?.description || (v?.leak_policy ? 'leak-policy' : '—');
+          return `<tr><td class="mono"><strong>${escapeHtml(name)}</strong></td><td class="mono">${escapeHtml(rd)}</td><td class="mono">${escapeHtml(imp)}</td><td class="mono">${escapeHtml(exp)}</td><td class="muted">${escapeHtml(extra)}</td></tr>`;
+        }).join('') + `</tbody></table></div>`;
+    }
+
+    if (domain === 'interfaces') {
+      const ifaces = Object.entries(data);
+      return `<div class="table-wrap" style="max-height:400px;"><table><thead><tr><th>Interface</th><th>Admin</th><th>VRF</th><th>IPv4 / IPv6</th><th>VLAN / Trunk</th><th>MTU</th><th>ACLs</th><th>Description</th></tr></thead><tbody>` +
+        ifaces.map(([name, iface]) => {
+          const up = iface?.enabled !== false;
+          const stPill = up ? '<span class="pill pill-ok">up</span>' : '<span class="pill pill-err">down</span>';
+          const vrf = iface?.l3?.vrf || 'default';
+          const ips = [...(iface?.l3?.ipv4_addresses || []), ...(iface?.l3?.ipv6_addresses || [])].join(', ') || '—';
+          const l2 = iface?.l2 || {};
+          const vlanParts = [];
+          if (l2.mode) vlanParts.push(l2.mode);
+          if (l2.access_vlan) vlanParts.push(`vlan ${l2.access_vlan}`);
+          if (l2.native_vlan) vlanParts.push(`native ${l2.native_vlan}`);
+          const sec = iface?.security || {};
+          const acls = [
+            sec.ingress_ipv4_acl ? `in:${sec.ingress_ipv4_acl}` : '',
+            sec.egress_ipv4_acl ? `out:${sec.egress_ipv4_acl}` : '',
+            sec.ingress_ipv6_acl ? `in6:${sec.ingress_ipv6_acl}` : '',
+            sec.egress_ipv6_acl ? `out6:${sec.egress_ipv6_acl}` : '',
+          ].filter(Boolean).join(', ') || '—';
+          return `<tr><td class="mono"><strong>${escapeHtml(name)}</strong></td><td>${stPill}</td><td class="mono">${escapeHtml(vrf)}</td><td class="mono">${escapeHtml(ips)}</td><td class="mono">${escapeHtml(vlanParts.join(' · ') || '—')}</td><td class="mono">${escapeHtml(iface?.mtu ?? '—')}</td><td class="mono">${escapeHtml(acls)}</td><td class="muted">${escapeHtml(iface?.description || '—')}</td></tr>`;
+        }).join('') + `</tbody></table></div>`;
+    }
+
+    if (domain === 'routing') {
+      let html = '';
+      const bgps = data.bgp_processes || [];
+      bgps.forEach((p) => {
+        const nbrs = Array.isArray(p.neighbors) ? p.neighbors : Object.values(p.neighbors || {});
+        html += `<div class="nm-card"><div class="nm-card-title"><span>BGP Process · AS ${escapeHtml(p.local_as)}</span><span class="pill pill-accent mono">${nbrs.length} neighbor(s)</span></div>` +
+          `<div class="kv-grid" style="margin-bottom:8px;">` +
+          `<span class="kv-key">Router ID</span><span class="kv-val">${escapeHtml(p.router_id || '—')}</span>` +
+          `<span class="kv-key">VRF</span><span class="kv-val">${escapeHtml(p.vrf || 'default')}</span>` +
+          `</div>` +
+          (nbrs.length ? `<div class="table-wrap" style="max-height:220px;"><table><thead><tr><th>Neighbor</th><th>Remote AS</th><th>Description</th><th>Policy / Auth</th></tr></thead><tbody>` +
+            nbrs.map((n) => {
+              const peerIp = n.peer_ip || n.ip || n.address || '—';
+              const ras = n.remote_as ?? '—';
+              const auth = n.md5_password || n.password ? '<span class="secret-badge">🔒 REDACTED</span>' : '';
+              const pol = [n.route_map_in ? `in:${n.route_map_in}` : '', n.route_map_out ? `out:${n.route_map_out}` : '', auth].filter(Boolean).join(' ');
+              return `<tr><td class="mono">${escapeHtml(peerIp)}</td><td class="mono">${escapeHtml(ras)}</td><td class="muted">${escapeHtml(n.description || '—')}</td><td class="mono">${pol || '—'}</td></tr>`;
+            }).join('') + `</tbody></table></div>` : '') + `</div>`;
+      });
+      const ospfs = data.ospf_processes || [];
+      ospfs.forEach((o) => {
+        const areas = Array.isArray(o.areas) ? o.areas : Object.entries(o.areas || {});
+        html += renderKvCard(`OSPF Process ${o.process_id ?? ''}`, [
+          ['Router ID', o.router_id || '—'],
+          ['VRF', o.vrf || 'default'],
+          ['Areas', areas.length],
+          ['Reference BW', o.reference_bandwidth_mbps ? `${o.reference_bandwidth_mbps} Mbps` : ''],
+        ], '<span class="pill pill-ok">OSPF</span>');
+      });
+      const isises = data.isis_processes || [];
+      isises.forEach((is) => {
+        html += renderKvCard(`IS-IS Process ${is.tag || is.name || ''}`, [
+          ['NET', is.net || (is.nets && is.nets.join(', ')) || '—'],
+          ['Level', is.level || '—'],
+          ['VRF', is.vrf || 'default'],
+        ], '<span class="pill pill-purple">IS-IS</span>');
+      });
+      const statics = data.static_routes || [];
+      if (statics.length) {
+        html += `<div class="nm-card"><div class="nm-card-title"><span>Static Routes</span><span class="pill mono">${statics.length}</span></div>` +
+          `<div class="table-wrap" style="max-height:200px;"><table><thead><tr><th>Prefix</th><th>Next-Hop / Interface</th><th>VRF</th><th>AD</th></tr></thead><tbody>` +
+          statics.slice(0, 60).map((r) => `<tr><td class="mono">${escapeHtml(r.prefix || r.network || '—')}</td><td class="mono">${escapeHtml(r.next_hop || r.next_hop_ip || r.next_hop_interface || '—')}</td><td class="mono">${escapeHtml(r.vrf || 'default')}</td><td class="mono">${escapeHtml(r.admin_distance ?? r.preference ?? '—')}</td></tr>`).join('') +
+          `</tbody></table></div></div>`;
+      }
+      if (!html) {
+        html = Object.entries(data).map(([k, v]) => renderKvCard(k.replace(/_/g, ' '), [[k, v]])).join('');
+      }
+      return html || `<div class="nm-empty">No routing entries modeled.</div>`;
+    }
+
+    if (domain === 'policy') {
+      let html = '';
+      for (const [key, title] of [
+        ['route_policies', 'Route Maps / Route Policies'],
+        ['prefix_lists', 'Prefix Lists'],
+        ['community_lists', 'Community Lists'],
+        ['as_path_lists', 'AS-Path Lists'],
+      ]) {
+        const bucket = data[key];
+        const entries = bucket ? (Array.isArray(bucket) ? bucket.map((v, i) => [v.name || `#${i + 1}`, v]) : Object.entries(bucket)) : [];
+        if (entries.length) {
+          html += `<div class="nm-card"><div class="nm-card-title"><span>${title}</span><span class="pill pill-accent mono">${entries.length}</span></div>` +
+            `<div style="display:flex;flex-wrap:wrap;gap:6px;">` +
+            entries.map(([name, obj]) => {
+              const cnt = Array.isArray(obj?.terms) ? obj.terms.length : Array.isArray(obj?.entries) ? obj.entries.length : Array.isArray(obj?.rules) ? obj.rules.length : null;
+              return `<span class="pill mono">${escapeHtml(name)}${cnt !== null ? ` (${cnt})` : ''}</span>`;
+            }).join('') + `</div></div>`;
+        }
+      }
+      return html || `<div class="nm-empty">No route policies configured on this device.</div>`;
+    }
+
+    if (domain === 'switching') {
+      let html = '';
+      const vlans = data.vlans ? Object.entries(data.vlans) : [];
+      if (vlans.length) {
+        html += `<div class="nm-card"><div class="nm-card-title"><span>VLANs</span><span class="pill pill-accent mono">${vlans.length}</span></div>` +
+          `<div class="table-wrap" style="max-height:200px;"><table><thead><tr><th>VLAN ID</th><th>Name</th><th>State</th></tr></thead><tbody>` +
+          vlans.map(([id, v]) => `<tr><td class="mono"><strong>${escapeHtml(id)}</strong></td><td class="mono">${escapeHtml(v?.name || '—')}</td><td><span class="pill pill-ok">${escapeHtml(v?.state || 'active')}</span></td></tr>`).join('') +
+          `</tbody></table></div></div>`;
+      }
+      if (data.stp) {
+        html += renderKvCard('Spanning Tree (STP)', Object.entries(data.stp).map(([k, v]) => [k.replace(/_/g, ' '), v]), '<span class="pill pill-warn">STP</span>');
+      }
+      if (data.mlag) {
+        html += renderKvCard('MLAG / vPC', Object.entries(data.mlag).map(([k, v]) => [k.replace(/_/g, ' '), v]), '<span class="pill pill-accent">MLAG</span>');
+      }
+      return html || `<div class="nm-empty">No switching configuration modeled.</div>`;
+    }
+
+    if (domain === 'security') {
+      let html = '';
+      for (const [key, title, badge] of [
+        ['ipv4_acls', 'IPv4 Access Control Lists', 'pill-accent'],
+        ['ipv6_acls', 'IPv6 Access Control Lists', 'pill-accent'],
+        ['security_zones', 'Security Zones', 'pill-purple'],
+        ['zone_policies', 'Zone Firewall Policies', 'pill-warn'],
+        ['nat_rules', 'NAT Rules', 'pill-ok'],
+      ]) {
+        const bucket = data[key];
+        const entries = bucket ? (Array.isArray(bucket) ? bucket.map((v, i) => [v.name || `Rule #${i + 1}`, v]) : Object.entries(bucket)) : [];
+        if (entries.length) {
+          html += `<div class="nm-card"><div class="nm-card-title"><span>${title}</span><span class="pill ${badge} mono">${entries.length}</span></div>` +
+            `<div style="display:flex;flex-wrap:wrap;gap:6px;">` +
+            entries.map(([name, obj]) => {
+              const cnt = Array.isArray(obj?.lines) ? obj.lines.length : Array.isArray(obj?.rules) ? obj.rules.length : Array.isArray(obj?.entries) ? obj.entries.length : null;
+              return `<span class="pill mono">${escapeHtml(name)}${cnt !== null ? ` (${cnt} rules)` : ''}</span>`;
+            }).join('') + `</div></div>`;
+        }
+      }
+      return html || `<div class="nm-empty">No security / ACL / NAT policies modeled.</div>`;
+    }
+
+    // Overlays, Services, Management (with automatic <REDACTED> badge rendering)
+    const cards = Object.entries(data).map(([k, v]) => {
+      if (v === null || v === undefined) return '';
+      if (Array.isArray(v) && !v.length) return '';
+      if (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length) return '';
+      const subEntries = (typeof v === 'object' && !Array.isArray(v))
+        ? Object.entries(v).map(([sk, sv]) => [sk.replace(/_/g, ' '), sv])
+        : [[k.replace(/_/g, ' '), Array.isArray(v) ? v.map((x) => typeof x === 'object' ? JSON.stringify(x) : x).join(', ') : v]];
+      return renderKvCard(k.replace(/_/g, ' ').toUpperCase(), subEntries);
+    }).filter(Boolean).join('');
+    return cards || `<div class="nm-empty">No ${escapeHtml(domain)} entries modeled.</div>`;
+  };
+
+  const mountNeutralModelExplorer = (containerEl, deviceModel, initialDomain) => {
+    if (!containerEl || !deviceModel) return;
+    const neutral = deviceModel.neutral || {};
+    let activeDom = initialDomain || 'interfaces';
+    if (domainCount(neutral, activeDom) === 0) {
+      const firstPopulated = DOMAIN_DEFS.find(([slug]) => domainCount(neutral, slug) > 0);
+      if (firstPopulated) activeDom = firstPopulated[0];
+    }
+    const renderInto = (dom) => {
+      activeDom = dom;
+      const rawObj = neutral[dom];
+      const rawStr = rawObj !== undefined
+        ? JSON.stringify(rawObj, null, 2)
+        : `{ /* no '${dom}' configuration on ${deviceModel.device} */ }`;
+      containerEl.innerHTML =
+        `<div class="nm-tabs" style="margin-bottom:12px;">` +
+        DOMAIN_DEFS.map(([slug, label]) => {
+          const cnt = domainCount(neutral, slug);
+          const act = slug === activeDom ? ' active' : '';
+          const cntCls = cnt > 0 ? 'pill pill-accent mono' : 'pill mono';
+          return `<button type="button" class="nm-tab${act}" data-nm-modal-tab="${slug}">${escapeHtml(label)} <span class="${cntCls}" style="padding:1px 6px;font-size:10px;">${cnt}</span></button>`;
+        }).join('') +
+        `</div>` +
+        `<div>${renderNeutralDomainHtml(neutral, activeDom, deviceModel.device)}</div>` +
+        `<details style="margin-top:12px;"><summary class="muted" style="cursor:pointer;font-size:12px;font-weight:600;">Raw JSON: ${escapeHtml(activeDom)}</summary>` +
+        `<pre style="max-height:280px;margin-top:6px;">${escapeHtml(rawStr)}</pre></details>` +
+        (deviceModel.residual_lines?.length
+          ? `<details style="margin-top:10px;"><summary class="muted" style="cursor:pointer;font-size:12px;font-weight:600;">ResidualConfig (${deviceModel.residual_lines.length} unmodeled lines)</summary><pre style="max-height:200px;margin-top:6px;">${escapeHtml(deviceModel.residual_lines.join('\n'))}</pre></details>`
+          : '');
+      containerEl.querySelectorAll('[data-nm-modal-tab]').forEach((btn) => {
+        btn.addEventListener('click', () => renderInto(btn.getAttribute('data-nm-modal-tab') || 'interfaces'));
+      });
+    };
+    renderInto(activeDom);
+  };
+
+  // Wire 3-Pane Provenance Explorer instant domain tab switching
+  const explorerHost = document.getElementById('explorer-neutral-host');
+  if (explorerHost && initialDeviceModel) {
+    const rawPre = document.getElementById('explorer-raw-json-pre');
+    const rawSummary = document.getElementById('explorer-raw-json-summary');
+    const hiddenDomInput = document.getElementById('explorer-domain-input');
+    const activateExplorerDomain = (slug, pushUrl) => {
+      const neutral = initialDeviceModel.neutral || {};
+      explorerHost.setAttribute('data-active-domain', slug);
+      explorerHost.innerHTML = renderNeutralDomainHtml(neutral, slug, initialDeviceModel.device);
+      if (rawSummary) rawSummary.textContent = `Raw JSON: ${slug}`;
+      if (rawPre) {
+        const val = neutral[slug];
+        rawPre.textContent = val !== undefined
+          ? JSON.stringify(val, null, 2)
+          : `{ /* no '${slug}' configuration on ${initialDeviceModel.device} */ }`;
+      }
+      if (hiddenDomInput) hiddenDomInput.value = slug;
+      document.querySelectorAll('#explorer-domain-tabs [data-domain-tab]').forEach((tabEl) => {
+        const isAct = tabEl.getAttribute('data-domain-tab') === slug;
+        tabEl.classList.toggle('active', isAct);
+        tabEl.setAttribute('aria-selected', isAct ? 'true' : 'false');
+      });
+      if (pushUrl && window.history && window.history.replaceState) {
+        const url = new URL(window.location.href);
+        url.searchParams.set('domain', slug);
+        window.history.replaceState({}, '', url.toString());
+      }
+    };
+    activateExplorerDomain(explorerHost.getAttribute('data-active-domain') || meta.domain || 'interfaces', false);
+    document.querySelectorAll('#explorer-domain-tabs [data-domain-tab]').forEach((tabEl) => {
+      tabEl.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        const slug = tabEl.getAttribute('data-domain-tab');
+        if (slug) activateExplorerDomain(slug, true);
+      });
+    });
+  }
+
+  // Wide Full Neutral Model Modal controls
+  const modelModal = document.getElementById('studio-model-modal');
+  const modelModalTitle = document.getElementById('model-modal-title');
+  const modelModalSub = document.getElementById('model-modal-sub');
+  const modelModalBody = document.getElementById('model-modal-body');
+  const closeModelModal = () => modelModal?.classList.remove('is-open');
+  document.getElementById('model-modal-close')?.addEventListener('click', closeModelModal);
+  modelModal?.addEventListener('click', (ev) => { if (ev.target === modelModal) closeModelModal(); });
+
+  const fetchDeviceModel = async (deviceId) => {
+    if (!meta.snapshot || !deviceId) return null;
+    if (deviceModelCache.has(deviceId)) return deviceModelCache.get(deviceId);
+    try {
+      const res = await fetch(`/api/v1/snapshots/${encodeURIComponent(meta.snapshot)}/devices/${encodeURIComponent(deviceId)}`);
+      if (!res.ok) return null;
+      const data = await res.json();
+      deviceModelCache.set(deviceId, data);
+      return data;
+    } catch { return null; }
+  };
+
+  const fetchRelationships = async () => {
+    if (!meta.snapshot) return [];
+    if (relationshipsCache !== null) return relationshipsCache;
+    try {
+      const res = await fetch(`/api/v1/snapshots/${encodeURIComponent(meta.snapshot)}/relationships`);
+      if (!res.ok) { relationshipsCache = []; return []; }
+      const payload = await res.json();
+      relationshipsCache = Array.isArray(payload) ? payload : (payload.relationships || []);
+      return relationshipsCache;
+    } catch { relationshipsCache = []; return []; }
+  };
 
   // 2. Interactive Topology Canvas (Pan, Zoom, Spotlight, Slide-Over Inspector, Hop Playback)
   const stage = document.getElementById('viz-stage');
@@ -947,9 +1407,30 @@ pub const STUDIO_JS: &str = r##"
     });
   };
 
+  const hoverOverlay = svg ? svg.querySelector('#viz-hover-overlay') : null;
+
+  const clearHoverOverlay = () => {
+    if (hoverOverlay) hoverOverlay.innerHTML = '';
+  };
+
+  const raiseEdgeToOverlay = (edgeId) => {
+    if (!svg || !hoverOverlay || !edgeId) return;
+    const edgeEl = svg.querySelector(`.viz-edge[data-edge-id="${CSS.escape(edgeId)}"]`);
+    if (!edgeEl) return;
+    const clone = edgeEl.cloneNode(true);
+    clone.removeAttribute('id');
+    clone.classList.add('is-lit');
+    clone.setAttribute('pointer-events', 'none');
+    const pathEl = clone.querySelector('.viz-edge-path');
+    if (pathEl) pathEl.setAttribute('stroke-width', '3.6');
+    hoverOverlay.innerHTML = '';
+    hoverOverlay.appendChild(clone);
+  };
+
   const closeDrawer = () => {
     selectedNodeId = null;
     selectedEdgeId = null;
+    clearHoverOverlay();
     clearSpotlight();
     drawer?.classList.remove('is-open');
   };
@@ -1043,10 +1524,16 @@ pub const STUDIO_JS: &str = r##"
 
     html += `<div class="drawer-section"><div class="drawer-section-title">Quick Actions</div>` +
       `<div style="display:flex;flex-wrap:wrap;gap:8px;">` +
-      (node.kind === 'device' ? `<a class="btn btn-sm" href="/?snapshot=${snapEnc}&tab=explorer&device=${devEnc}">Open in 3-Pane Explorer</a>` : '') +
+      (node.kind === 'device' ? `<button type="button" class="btn btn-sm" id="btn-expand-full-model">⊞ Expand Full Neutral Model</button>` : '') +
+      (node.kind === 'device' ? `<a class="btn btn-ghost btn-sm" href="/?snapshot=${snapEnc}&tab=explorer&device=${devEnc}">3-Pane Explorer</a>` : '') +
       `<a class="btn btn-ghost btn-sm" href="/?snapshot=${snapEnc}&tab=topology&lens=${lensEnc}&coi=${devEnc}&coi_hops=1">CoI 1-Hop</a>` +
       `<a class="btn btn-ghost btn-sm" href="/?snapshot=${snapEnc}&tab=topology&lens=${lensEnc}&coi=${devEnc}&coi_hops=2">CoI 2-Hop</a>` +
       `</div></div>`;
+
+    if (node.kind === 'device') {
+      html += `<div class="drawer-section"><div class="drawer-section-title">Structured Neutral Model</div>` +
+        `<div id="drawer-neutral-model-host" class="muted" style="font-size:12px;">Loading NeutralConfig model...</div></div>`;
+    }
 
     drawerBody.innerHTML = html;
     drawer.classList.add('is-open');
@@ -1057,6 +1544,38 @@ pub const STUDIO_JS: &str = r##"
         if (target) { focusNode(target); openDeviceInspector(target); }
       });
     });
+
+    if (node.kind === 'device') {
+      const openFullModel = (model) => {
+        if (!model || !modelModal || !modelModalBody) return;
+        if (modelModalTitle) modelModalTitle.textContent = `${node.label} — Full Neutral Model`;
+        if (modelModalSub) {
+          modelModalSub.innerHTML = [
+            `<span class="pill pill-accent">${escapeHtml(node.role)}</span>`,
+            node.platform ? `<span class="pill mono">${escapeHtml(node.platform)}</span>` : '',
+            `<span class="pill ${verdictCls}">Epistemic: ${escapeHtml(model.epistemic_verdict || node.epistemic_verdict)}</span>`,
+            `<span class="secret-badge">🔒 Redacted</span>`,
+          ].join(' ');
+        }
+        mountNeutralModelExplorer(modelModalBody, model, 'interfaces');
+        modelModal.classList.add('is-open');
+      };
+
+      document.getElementById('btn-expand-full-model')?.addEventListener('click', async () => {
+        const model = await fetchDeviceModel(node.id);
+        openFullModel(model);
+      });
+
+      fetchDeviceModel(node.id).then((model) => {
+        if (selectedNodeId !== node.id) return;
+        const host = document.getElementById('drawer-neutral-model-host');
+        if (!model) {
+          if (host) host.innerHTML = `<div class="nm-empty">Full model unavailable via API.</div>`;
+          return;
+        }
+        if (host) mountNeutralModelExplorer(host, model, 'interfaces');
+      });
+    }
   };
 
   const openEdgeInspector = (edgeId) => {
@@ -1066,78 +1585,187 @@ pub const STUDIO_JS: &str = r##"
     selectedEdgeId = edgeId;
     selectedNodeId = null;
     spotlightEdge(edgeId, true);
+    raiseEdgeToOverlay(edgeId);
 
-    const statusCls = edge.status === 'down' ? 'pill-err' : edge.status === 'degraded' || edge.status === 'blocked' ? 'pill-warn' : 'pill-ok';
+    const statusLower = String(edge.status || 'up').toLowerCase();
+    const statusCls = statusLower === 'down' ? 'pill-err'
+      : statusLower === 'degraded' ? 'pill-warn'
+      : statusLower === 'blocked' ? 'pill-purple' : 'pill-ok';
+    const bannerCls = statusLower === 'down' ? 'is-err'
+      : statusLower === 'degraded' ? 'is-warn'
+      : statusLower === 'blocked' ? 'is-blocked' : 'is-ok';
+
     if (drawerTitle) drawerTitle.textContent = `${edge.source} ↔ ${edge.target}`;
     if (drawerSub) {
       drawerSub.innerHTML = `<span class="pill pill-accent mono">${escapeHtml(edge.protocol.toUpperCase())}</span> ` +
         `<span class="pill ${statusCls}">${escapeHtml(edge.status)}</span>`;
     }
 
-    const m = edge.metadata || {};
-    const rows = [
-      ['Relationship', edge.label],
-      ['Source Interface', edge.source_iface || '—'],
-      ['Source IP', m.source_ip || m.local_ip || '—'],
-      ['Target Interface', edge.target_iface || '—'],
-      ['Target IP', m.target_ip || m.remote_ip || '—'],
-    ];
-    Object.entries(m).forEach(([k, v]) => {
-      if (!['source_ip', 'target_ip', 'local_ip', 'remote_ip'].includes(k)) {
-        rows.push([k.replace(/_/g, ' '), v]);
+    const renderEdgeContent = (richRel) => {
+      const m = edge.metadata || {};
+      const problemReason = richRel?.problem_reason || m.problem_reason || m.reason || '';
+      const srcIface = richRel?.source_interface || edge.source_iface || '—';
+      const dstIface = richRel?.target_interface || edge.target_iface || '—';
+      const srcIp = (richRel?.source_ips?.length ? richRel.source_ips.join(', ') : null) || m.source_ip || m.local_ip || '—';
+      const dstIp = (richRel?.target_ips?.length ? richRel.target_ips.join(', ') : null) || m.target_ip || m.remote_ip || '—';
+      const srcAdmin = richRel?.source_admin_up === false ? 'down' : (m.source_admin || 'up');
+      const dstAdmin = richRel?.target_admin_up === false ? 'down' : (m.target_admin || 'up');
+      const srcMtu = m.source_mtu || richRel?.mtu || '—';
+      const dstMtu = m.target_mtu || richRel?.mtu || '—';
+
+      const statusBannerTitle = statusLower === 'up'
+        ? '✓ Healthy / Compatible Relationship'
+        : `⚠ Unhealthy Relationship (${statusLower.toUpperCase()})`;
+      let html = `<div class="status-banner ${bannerCls}">` +
+        `<strong>${escapeHtml(statusBannerTitle)}</strong>` +
+        (problemReason ? `<span style="font-size:12px;">${escapeHtml(problemReason)}</span>` : `<span class="muted" style="font-size:11.5px;">${escapeHtml(edge.label)}</span>`) +
+        `</div>`;
+
+      html += `<div class="drawer-section"><div class="drawer-section-title">Endpoints</div>` +
+        `<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">` +
+        `<div class="nm-card" style="cursor:pointer;margin:0;" data-jump-node="${escapeHtml(edge.source)}">` +
+        `<div class="nm-card-title"><strong>${escapeHtml(edge.source)}</strong><span class="pill ${srcAdmin === 'down' ? 'pill-err' : 'pill-ok'}" style="padding:1px 6px;font-size:10px;">${escapeHtml(srcAdmin)}</span></div>` +
+        `<div class="mono muted" style="font-size:11px;">${escapeHtml(srcIface)}</div>` +
+        `<div class="mono" style="font-size:11px;margin-top:3px;">${escapeHtml(srcIp)}</div>` +
+        `<div class="muted mono" style="font-size:10.5px;margin-top:3px;">MTU: ${escapeHtml(srcMtu)}${m.source_vrf ? ` · VRF ${escapeHtml(m.source_vrf)}` : ''}</div>` +
+        (m.source_acls ? `<div class="muted mono" style="font-size:10px;margin-top:2px;">ACLs: ${escapeHtml(m.source_acls)}</div>` : '') +
+        `</div>` +
+        `<div class="nm-card" style="cursor:pointer;margin:0;" data-jump-node="${escapeHtml(edge.target)}">` +
+        `<div class="nm-card-title"><strong>${escapeHtml(edge.target)}</strong><span class="pill ${dstAdmin === 'down' ? 'pill-err' : 'pill-ok'}" style="padding:1px 6px;font-size:10px;">${escapeHtml(dstAdmin)}</span></div>` +
+        `<div class="mono muted" style="font-size:11px;">${escapeHtml(dstIface)}</div>` +
+        `<div class="mono" style="font-size:11px;margin-top:3px;">${escapeHtml(dstIp)}</div>` +
+        `<div class="muted mono" style="font-size:10.5px;margin-top:3px;">MTU: ${escapeHtml(dstMtu)}${m.target_vrf ? ` · VRF ${escapeHtml(m.target_vrf)}` : ''}</div>` +
+        (m.target_acls ? `<div class="muted mono" style="font-size:10px;margin-top:2px;">ACLs: ${escapeHtml(m.target_acls)}</div>` : '') +
+        `</div></div></div>`;
+
+      const protoRows = [];
+      if (richRel?.subnet) protoRows.push(['Shared Subnet', richRel.subnet]);
+      if (m.vrf) protoRows.push(['VRF', m.vrf]);
+      if (m.local_as || m.remote_as) protoRows.push(['BGP ASNs', `AS ${m.local_as || '?'} ↔ AS ${m.remote_as || '?'}`]);
+      if (m.area) protoRows.push(['OSPF Area', m.area]);
+      if (m.network_type) protoRows.push(['OSPF Network Type', m.network_type]);
+      if (m.cost) protoRows.push(['OSPF Cost', m.cost]);
+      if (m.level) protoRows.push(['IS-IS Level', m.level]);
+      if (m.metric) protoRows.push(['IS-IS Metric', m.metric]);
+      if (m.stp_state) protoRows.push(['STP State', m.stp_state]);
+      if (m.access_vlan) protoRows.push(['Access VLAN', m.access_vlan]);
+      if (m.native_vlan) protoRows.push(['Native VLAN', m.native_vlan]);
+      if (m.allowed_vlans) protoRows.push(['Allowed VLANs', m.allowed_vlans]);
+      if (richRel?.vlans?.length) protoRows.push(['VLANs', richRel.vlans.join(', ')]);
+      if (m.link_origin) protoRows.push(['Link Discovery', m.link_origin === 'explicit_l1' ? 'Explicit L1 Topology' : m.link_origin === 'inferred_l3' ? 'Inferred L3 Subnet' : m.link_origin]);
+      if (richRel?.bgp) Object.entries(richRel.bgp).forEach(([k, v]) => protoRows.push([`BGP ${k.replace(/_/g, ' ')}`, typeof v === 'object' ? JSON.stringify(v) : v]));
+      if (richRel?.ospf) Object.entries(richRel.ospf).forEach(([k, v]) => protoRows.push([`OSPF ${k.replace(/_/g, ' ')}`, typeof v === 'object' ? JSON.stringify(v) : v]));
+      if (richRel?.isis) Object.entries(richRel.isis).forEach(([k, v]) => protoRows.push([`IS-IS ${k.replace(/_/g, ' ')}`, typeof v === 'object' ? JSON.stringify(v) : v]));
+      if (richRel?.stp) Object.entries(richRel.stp).forEach(([k, v]) => protoRows.push([`STP ${k.replace(/_/g, ' ')}`, typeof v === 'object' ? JSON.stringify(v) : v]));
+      if (richRel?.vxlan) Object.entries(richRel.vxlan).forEach(([k, v]) => protoRows.push([`VXLAN ${k.replace(/_/g, ' ')}`, typeof v === 'object' ? JSON.stringify(v) : v]));
+      if (richRel?.security) {
+        const sec = richRel.security;
+        if (sec.ingress_acls?.length) protoRows.push(['Ingress ACLs', sec.ingress_acls.join(', ')]);
+        if (sec.egress_acls?.length) protoRows.push(['Egress ACLs', sec.egress_acls.join(', ')]);
+        if (sec.nat_rules?.length) protoRows.push(['NAT Rules', sec.nat_rules.join(', ')]);
+        if (sec.zone_policies?.length) protoRows.push(['Zone Policies', sec.zone_policies.join(', ')]);
       }
-    });
 
-    const srcIp = (m.source_ip || m.local_ip || '').split('/')[0];
-    const dstIp = (m.target_ip || m.remote_ip || '').split('/')[0];
-
-    drawerBody.innerHTML =
-      `<div class="drawer-section"><div class="drawer-section-title">Endpoints</div>` +
-      `<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">` +
-      `<div class="peer-item" data-jump-node="${escapeHtml(edge.source)}"><strong>${escapeHtml(edge.source)}</strong></div>` +
-      `<div class="peer-item" data-jump-node="${escapeHtml(edge.target)}"><strong>${escapeHtml(edge.target)}</strong></div>` +
-      `</div></div>` +
-      `<div class="drawer-section"><div class="drawer-section-title">Protocol &amp; Link Attributes</div>` +
-      `<div class="kv-grid">` +
-      rows.map(([k, v]) => `<span class="kv-key">${escapeHtml(k)}</span><span class="kv-val">${escapeHtml(v)}</span>`).join('') +
-      `</div></div>` +
-      `<div class="drawer-section"><div class="drawer-section-title">Flow Diagnostics</div>` +
-      `<button type="button" class="btn btn-sm" id="btn-trace-across-link">⚡ Trace Flow Across Link</button></div>`;
-
-    drawer.classList.add('is-open');
-
-    drawerBody.querySelectorAll('[data-jump-node]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const target = el.getAttribute('data-jump-node');
-        if (target) { focusNode(target); openDeviceInspector(target); }
+      Object.entries(m).forEach(([k, v]) => {
+        if (!['source_ip', 'target_ip', 'local_ip', 'remote_ip', 'source_mtu', 'target_mtu', 'source_admin', 'target_admin', 'source_vrf', 'target_vrf', 'source_acls', 'target_acls', 'vrf', 'local_as', 'remote_as', 'area', 'network_type', 'cost', 'level', 'metric', 'stp_state', 'access_vlan', 'native_vlan', 'allowed_vlans', 'link_origin', 'problem_reason'].includes(k)) {
+          protoRows.push([k.replace(/_/g, ' '), v]);
+        }
       });
-    });
 
-    document.getElementById('btn-trace-across-link')?.addEventListener('click', () => {
-      const form = document.getElementById('studio-trace-form');
-      if (!form) return;
-      const srcSel = form.querySelector('[name="trace_src_node"]');
-      const srcIn = form.querySelector('[name="trace_src_ip"]');
-      const dstIn = form.querySelector('[name="trace_dst_ip"]');
-      if (srcSel) srcSel.value = edge.source;
-      if (srcIn && srcIp) srcIn.value = srcIp;
-      if (dstIn && dstIp) dstIn.value = dstIp;
-      form.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      if (srcIp && dstIp) form.requestSubmit();
+      html += `<div class="drawer-section"><div class="drawer-section-title">Protocol & Link Attributes</div>` +
+        `<div class="kv-grid">` +
+        protoRows.map(([k, v]) => `<span class="kv-key">${escapeHtml(k)}</span><span class="kv-val">${formatRedacted(v)}</span>`).join('') +
+        `</div></div>` +
+        `<div class="drawer-section"><div class="drawer-section-title">Flow Diagnostics</div>` +
+        `<button type="button" class="btn btn-sm" id="btn-trace-across-link">⚡ Trace Flow Across Link</button></div>`;
+
+      drawerBody.innerHTML = html;
+      drawer.classList.add('is-open');
+
+      drawerBody.querySelectorAll('[data-jump-node]').forEach((el) => {
+        el.addEventListener('click', () => {
+          const target = el.getAttribute('data-jump-node');
+          if (target) { focusNode(target); openDeviceInspector(target); }
+        });
+      });
+
+      const traceSrcIp = String(srcIp).split(',')[0].split('/')[0].trim();
+      const traceDstIp = String(dstIp).split(',')[0].split('/')[0].trim();
+      document.getElementById('btn-trace-across-link')?.addEventListener('click', () => {
+        const form = document.getElementById('studio-trace-form');
+        if (!form) return;
+        const srcSel = form.querySelector('[name="trace_src_node"]');
+        const srcIn = form.querySelector('[name="trace_src_ip"]');
+        const dstIn = form.querySelector('[name="trace_dst_ip"]');
+        if (srcSel) srcSel.value = edge.source;
+        if (srcIn && traceSrcIp && traceSrcIp !== '—') srcIn.value = traceSrcIp;
+        if (dstIn && traceDstIp && traceDstIp !== '—') dstIn.value = traceDstIp;
+        form.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        if (traceSrcIp && traceDstIp && traceSrcIp !== '—' && traceDstIp !== '—') form.requestSubmit();
+      });
+    };
+
+    renderEdgeContent(null);
+    fetchRelationships().then((rels) => {
+      if (selectedEdgeId !== edgeId || !rels.length) return;
+      const match = rels.find((r) =>
+        r.id === edge.id ||
+        ((r.source === edge.source && r.target === edge.target) || (r.source === edge.target && r.target === edge.source)) &&
+        (!r.kind || r.kind.toLowerCase() === edge.protocol.toLowerCase())
+      );
+      if (match) renderEdgeContent(match);
     });
   };
 
   if (stage && svg && graph) {
     let panning = false, startX = 0, startY = 0, startTx = 0, startTy = 0;
 
+    // Mac trackpad gestures: plain two-finger scroll PANS; ctrlKey pinch ZOOMS
     stage.addEventListener('wheel', (ev) => {
       ev.preventDefault();
       const rect = stage.getBoundingClientRect();
       const vb = svg.viewBox.baseVal;
-      const cx = ((ev.clientX - rect.left) / rect.width) * vb.width;
-      const cy = ((ev.clientY - rect.top) / rect.height) * vb.height;
-      zoomAt(ev.deltaY < 0 ? 1.14 : 0.88, cx, cy);
+      if (ev.ctrlKey) {
+        const cx = ((ev.clientX - rect.left) / rect.width) * vb.width;
+        const cy = ((ev.clientY - rect.top) / rect.height) * vb.height;
+        const factor = Math.exp(-ev.deltaY * 0.012);
+        zoomAt(factor, cx, cy);
+      } else if (!ev.metaKey) {
+        const dx = (ev.deltaX / rect.width) * vb.width;
+        const dy = (ev.deltaY / rect.height) * vb.height;
+        tx -= dx;
+        ty -= dy;
+        updateTransform();
+      }
     }, { passive: false });
+
+    // Safari trackpad pinch gesture events
+    let gestureStartScale = 1;
+    stage.addEventListener('gesturestart', (ev) => {
+      ev.preventDefault();
+      gestureStartScale = scale;
+    });
+    stage.addEventListener('gesturechange', (ev) => {
+      ev.preventDefault();
+      const vb = svg.viewBox.baseVal;
+      const targetScale = Math.min(3.5, Math.max(0.32, gestureStartScale * (ev.scale || 1)));
+      zoomAt(targetScale / scale, vb.width / 2, vb.height / 2);
+    });
+
+    // Compact / Detailed density toggle
+    const DENSITY_KEY = 'hc-studio-density';
+    const densityBtn = document.getElementById('viz-density-toggle');
+    const applyDensity = (compact) => {
+      stage.classList.toggle('is-compact', compact);
+      if (densityBtn) densityBtn.textContent = compact ? 'Compact' : 'Detailed';
+    };
+    const savedDensity = (() => { try { return localStorage.getItem(DENSITY_KEY); } catch { return null; } })();
+    applyDensity(savedDensity === 'compact');
+    densityBtn?.addEventListener('click', () => {
+      const nextCompact = !stage.classList.contains('is-compact');
+      try { localStorage.setItem(DENSITY_KEY, nextCompact ? 'compact' : 'detailed'); } catch {}
+      applyDensity(nextCompact);
+    });
 
     stage.addEventListener('pointerdown', (ev) => {
       if (ev.target.closest('.viz-node, .viz-edge, .canvas-toolbar')) return;
@@ -1171,8 +1799,15 @@ pub const STUDIO_JS: &str = r##"
 
     svg.querySelectorAll('.viz-edge').forEach((eEl) => {
       const id = eEl.getAttribute('data-edge-id');
-      eEl.addEventListener('mouseenter', () => { if (!selectedNodeId && !selectedEdgeId && id) spotlightEdge(id, false); });
-      eEl.addEventListener('mouseleave', () => { if (!selectedNodeId && !selectedEdgeId) clearSpotlight(); });
+      eEl.addEventListener('mouseenter', () => {
+        if (id) raiseEdgeToOverlay(id);
+        if (!selectedNodeId && !selectedEdgeId && id) spotlightEdge(id, false);
+      });
+      eEl.addEventListener('mouseleave', () => {
+        if (selectedEdgeId) raiseEdgeToOverlay(selectedEdgeId);
+        else clearHoverOverlay();
+        if (!selectedNodeId && !selectedEdgeId) clearSpotlight();
+      });
       eEl.addEventListener('click', (ev) => { ev.stopPropagation(); if (id) openEdgeInspector(id); });
     });
 
@@ -1491,7 +2126,7 @@ pub const STUDIO_JS: &str = r##"
       ev.preventDefault(); openCmd(); return;
     }
     if (ev.key === 'Escape') {
-      closeCmd(); dsModal?.classList.remove('is-open'); closeDrawer(); return;
+      closeCmd(); closeModelModal(); dsModal?.classList.remove('is-open'); closeDrawer(); return;
     }
     if (inField) return;
     if (ev.key === '/') { ev.preventDefault(); openCmd(); }
@@ -1562,5 +2197,154 @@ pub const STUDIO_JS: &str = r##"
       line.style.display = !q || line.textContent.toLowerCase().includes(q) ? '' : 'none';
     });
   });
+
+  // 8. Dataset Switcher — Generic Local Config Directory Loader
+  const loadDirForm = document.getElementById('studio-load-dir-form');
+  if (loadDirForm) {
+    loadDirForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const pathInp = document.getElementById('studio-load-dir-path');
+      const nameInp = document.getElementById('studio-load-dir-name');
+      const statusEl = document.getElementById('studio-load-dir-status');
+      const path = (pathInp?.value || '').trim();
+      const name = (nameInp?.value || '').trim();
+      if (!path) return;
+      if (statusEl) statusEl.textContent = 'Loading directory...';
+      try {
+        const res = await fetch('/api/v1/datasets/load-directory', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(name ? { path, name } : { path })
+        });
+        if (!res.ok) {
+          const errText = await res.text();
+          throw new Error(errText || `HTTP ${res.status}`);
+        }
+        const summary = await res.json();
+        const targetId = summary.id || '';
+        window.location.href = `/?snapshot=${encodeURIComponent(targetId)}&tab=${encodeURIComponent(meta.tab || 'topology')}`;
+      } catch (err) {
+        if (statusEl) {
+          statusEl.style.color = 'var(--err)';
+          statusEl.textContent = `Load failed: ${err.message || err}`;
+        }
+      }
+    });
+  }
+
+  // 9. Assertions (Pass / Fail) Tab Interactivity
+  const assertionsView = document.getElementById('assertions-view');
+  if (assertionsView) {
+    let activeAssertFilter = 'all';
+    const applyAssertFilter = () => {
+      assertionsView.querySelectorAll('.assertion-row').forEach((row) => {
+        const cat = (row.getAttribute('data-assert-cat') || '').toLowerCase();
+        const passed = row.getAttribute('data-assert-passed') === 'true';
+        const show = activeAssertFilter === 'all'
+          || (activeAssertFilter === 'failed' ? !passed : cat === activeAssertFilter);
+        row.style.display = show ? '' : 'none';
+      });
+    };
+
+    assertionsView.querySelectorAll('[data-assert-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeAssertFilter = btn.getAttribute('data-assert-filter') || 'all';
+        assertionsView.querySelectorAll('[data-assert-filter]').forEach((b) => b.classList.toggle('active', b === btn));
+        applyAssertFilter();
+      });
+    });
+
+    const renderAssertionsPayload = (payload, sourceLabel) => {
+      const items = Array.isArray(payload?.assertions) ? payload.assertions.slice() : [];
+      items.sort((a, b) => Number(Boolean(a.passed)) - Number(Boolean(b.passed)));
+      const total = items.length;
+      const passedCnt = items.filter((a) => a.passed).length;
+      const failedCnt = total - passedCnt;
+      const rate = total === 0 ? 100 : Math.round((passedCnt * 100) / total);
+      const setText = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = String(v); };
+      setText('assert-kpi-total', total);
+      setText('assert-kpi-passed', passedCnt);
+      setText('assert-kpi-failed', failedCnt);
+      setText('assert-kpi-rate', `${rate}%`);
+      if (sourceLabel) setText('assertions-source-pill', sourceLabel);
+      const listEl = document.getElementById('assertions-list');
+      if (listEl) {
+        listEl.innerHTML = items.map((item) => {
+          const passed = Boolean(item.passed);
+          const rowCls = passed ? 'assertion-row is-pass' : 'assertion-row is-fail';
+          const badgeCls = passed ? 'pill pill-ok assertion-badge-pass' : 'pill pill-err assertion-badge-fail';
+          return `<div class="${rowCls}" data-assert-cat="${escapeHtml(item.category || 'hygiene')}" data-assert-passed="${passed}">` +
+            `<div class="assertion-row-head">` +
+            `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">` +
+            `<span class="${badgeCls}">${passed ? 'PASS' : 'FAIL'}</span>` +
+            `<strong style="font-size:13.5px;">${escapeHtml(item.name)}</strong>` +
+            `<span class="pill mono">${escapeHtml(item.category || 'general')}</span>` +
+            `<span class="pill">${escapeHtml(item.severity || 'info')}</span>` +
+            `</div><span class="muted" style="font-size:12px;">${escapeHtml(item.summary || '')}</span></div>` +
+            `<details class="assertion-details"${passed ? '' : ' open'}>` +
+            `<summary class="muted" style="cursor:pointer;font-size:11.5px;margin-top:6px;">Witness & Expected vs. Actual</summary>` +
+            `<div class="kv-grid" style="margin:8px 0;">` +
+            `<span class="kv-key">Expected</span><span class="kv-val">${escapeHtml(item.expected || '—')}</span>` +
+            `<span class="kv-key">Actual</span><span class="kv-val">${escapeHtml(item.actual || '—')}</span>` +
+            `</div><pre style="max-height:220px;">${escapeHtml(typeof item.details === 'string' ? item.details : JSON.stringify(item.details || {}, null, 2))}</pre>` +
+            `</details></div>`;
+        }).join('');
+        applyAssertFilter();
+      }
+    };
+
+    const loadServerAssertions = async () => {
+      if (!meta.snapshot) return;
+      try {
+        const res = await fetch(`/api/v1/snapshots/${encodeURIComponent(meta.snapshot)}/assertions`);
+        if (!res.ok) return;
+        const payload = await res.json();
+        if (payload && Array.isArray(payload.assertions)) {
+          renderAssertionsPayload(payload, 'Live Server API');
+        }
+      } catch {}
+    };
+
+    loadServerAssertions();
+    document.getElementById('assertions-rerun-btn')?.addEventListener('click', loadServerAssertions);
+
+    const customForm = document.getElementById('assertions-custom-form');
+    customForm?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (!meta.snapshot) return;
+      const txt = (document.getElementById('assertions-custom-json')?.value || '').trim();
+      const statusEl = document.getElementById('assertions-custom-status');
+      let parsed;
+      try {
+        parsed = txt ? JSON.parse(txt) : {};
+      } catch (e) {
+        if (statusEl) { statusEl.style.color = 'var(--err)'; statusEl.textContent = `Invalid JSON: ${e.message}`; }
+        return;
+      }
+      if (statusEl) { statusEl.style.color = 'var(--muted)'; statusEl.textContent = 'Running audit policy...'; }
+      try {
+        let res = await fetch(`/api/v1/snapshots/${encodeURIComponent(meta.snapshot)}/assertions/run`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ suite: parsed })
+        });
+        if (res.status === 404) {
+          res = await fetch(`/api/v1/snapshots/${encodeURIComponent(meta.snapshot)}/audit`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(parsed)
+          });
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const payload = await res.json();
+        if (Array.isArray(payload.assertions)) {
+          renderAssertionsPayload(payload, 'Custom Audit Policy');
+        }
+        if (statusEl) { statusEl.style.color = 'var(--ok)'; statusEl.textContent = `Evaluated successfully (${payload.passed ? 'ALL PASSED' : 'FAILURES DETECTED'})`; }
+      } catch (err) {
+        if (statusEl) { statusEl.style.color = 'var(--err)'; statusEl.textContent = `Evaluation failed: ${err.message || err}`; }
+      }
+    });
+  }
 })();
 "##;

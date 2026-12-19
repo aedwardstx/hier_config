@@ -255,4 +255,100 @@ mod tests {
         assert!(svg.contains("No visible nodes in this projection"));
         assert!(svg.contains("</svg>"));
     }
+
+    #[test]
+    fn down_and_degraded_relationships_float_to_top_of_edges_and_svg_z_order() {
+        let r1 = concat!(
+            "hostname core-r1\n",
+            "interface GigabitEthernet0/0\n",
+            "  ip address 10.0.0.1 255.255.255.252\n",
+            "  mtu 9000\n",
+            "interface GigabitEthernet0/1\n",
+            "  ip address 10.0.1.1 255.255.255.252\n",
+            "router bgp 65001\n",
+            "  bgp router-id 10.255.0.1\n",
+            "  neighbor 10.0.0.2 remote-as 65099\n",
+            "  neighbor 10.0.1.2 remote-as 65003\n",
+        );
+        let r2 = concat!(
+            "hostname leaf-r2\n",
+            "interface GigabitEthernet0/0\n",
+            "  ip address 10.0.0.2 255.255.255.252\n",
+            "  mtu 1500\n",
+            "router bgp 65002\n",
+            "  bgp router-id 10.255.0.2\n",
+            "  neighbor 10.0.0.1 remote-as 65001\n",
+        );
+        let r3 = concat!(
+            "hostname leaf-r3\n",
+            "interface GigabitEthernet0/1\n",
+            "  ip address 10.0.1.2 255.255.255.252\n",
+            "router bgp 65003\n",
+            "  bgp router-id 10.255.0.3\n",
+            "  neighbor 10.0.1.1 remote-as 65001\n",
+        );
+
+        let net = Network::from_typed_configs([
+            ("core-r1", (Platform::CiscoIos, r1.to_string())),
+            ("leaf-r2", (Platform::CiscoIos, r2.to_string())),
+            ("leaf-r3", (Platform::CiscoIos, r3.to_string())),
+        ]);
+        let graph = build_visual_graph(&net, &GraphOptions::default()).expect("l3 graph");
+
+        // Problem/degraded edges must sort FIRST in graph.edges
+        assert!(
+            graph.edges.first().is_some_and(|e| e.status.is_problem()),
+            "expected problem edge floated to index 0; got: {:?}",
+            graph
+                .edges
+                .iter()
+                .map(|e| (&e.id, e.status))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            graph
+                .edges
+                .first()
+                .is_some_and(|e| e.metadata.contains_key("problem_reason")),
+            "problem edge must carry problem_reason metadata"
+        );
+
+        // In SVG, hover overlay must sit AFTER nodes layer, and problem edges paint AFTER healthy edges
+        let svg = graph.to_svg();
+        let nodes_pos = svg.find("id=\"viz-nodes-layer\"").expect("nodes layer");
+        let overlay_pos = svg.find("id=\"viz-hover-overlay\"").expect("hover overlay");
+        assert!(
+            overlay_pos > nodes_pos,
+            "hover overlay must render above nodes layer"
+        );
+        let healthy_pos = svg.find("data-problem=\"false\"").expect("healthy edge");
+        let problem_pos = svg.find("data-problem=\"true\"").expect("problem edge");
+        assert!(
+            problem_pos > healthy_pos,
+            "problem edges must paint after healthy edges so they float to top of canvas z-order"
+        );
+        assert!(svg.contains("viz-detail-only"));
+        assert!(svg.contains("viz-epi-pill"));
+    }
+
+    #[test]
+    fn epistemic_trust_lens_distinguishes_explicit_links_and_modeled_pct() {
+        let net = sample_multi_site_network();
+        let opts = GraphOptions {
+            lens: Lens::EpistemicTrust,
+            ..GraphOptions::default()
+        };
+        let graph = build_visual_graph(&net, &opts).expect("epistemic graph");
+        for node in &graph.nodes {
+            assert!(
+                node.metadata.contains_key("modeled_pct"),
+                "node {} should expose modeled_pct",
+                node.id
+            );
+        }
+        let svg = graph.to_svg();
+        assert!(svg.contains("data-lens=\"epistemic_trust\""));
+        assert!(svg.contains("data-origin=\"explicit_l1\""));
+        assert!(svg.contains("100%"));
+    }
 }

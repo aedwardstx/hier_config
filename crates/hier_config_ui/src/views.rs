@@ -11,7 +11,7 @@ use hier_config_viz::{Lens, VisualGraph};
 use leptos::prelude::*;
 
 use crate::assets::{STUDIO_CSS, STUDIO_JS};
-use crate::state::{NEUTRAL_DOMAINS, StudioQuery};
+use crate::state::{AssertionItem, NEUTRAL_DOMAINS, StudioQuery};
 
 /// Complete view-model passed to the Leptos SSR root component.
 #[derive(Debug, Clone)]
@@ -42,6 +42,8 @@ pub struct StudioPageData {
     pub stage_result: Option<(StageDiffResponse, StageRemediationResponse)>,
     /// Fleet Health Dashboard aggregate (when on `health` tab).
     pub fleet_health: Option<FleetHealthResponse>,
+    /// Pass / Fail assertions evaluated for the `assertions` tab (failing first).
+    pub assertions: Vec<AssertionItem>,
     /// Optional user-facing status/error banner.
     pub banner: Option<String>,
 }
@@ -111,17 +113,20 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
     let tab_explorer_href = tab_href("explorer");
     let tab_workbench_href = tab_href("workbench");
     let tab_topology_href = tab_href("topology");
+    let tab_assertions_href = tab_href("assertions");
     let tab_health_href = tab_href("health");
 
     let loaded_opts = data.snapshots.clone();
     let catalog_for_modal = data.catalog.clone();
     let catalog_count = data.catalog.len();
     let banner = data.banner.clone();
+    let read_only = data.read_only;
 
     let meta_json = safe_script_json(&serde_json::json!({
         "snapshot": active_id,
         "tab": active_tab,
         "lens": data.query.active_lens(),
+        "domain": data.query.active_domain(),
         "readOnly": data.read_only,
     }));
     let graph_json = data
@@ -133,6 +138,11 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
         .trace_summary
         .as_deref()
         .map_or_else(|| "null".to_string(), escape_script_raw);
+    let device_model_json = data
+        .device_model
+        .as_ref()
+        .map_or_else(|| "null".to_string(), safe_script_json);
+    let assertions_json = safe_script_json(&data.assertions);
 
     view! {
         <head>
@@ -189,6 +199,7 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
                     <a href=tab_topology_href class=if active_tab == "topology" { "active" } else { "" }>"◎ Topology Canvas & What-If"</a>
                     <a href=tab_explorer_href class=if active_tab == "explorer" { "active" } else { "" }>"▤ 3-Pane Provenance Explorer"</a>
                     <a href=tab_workbench_href class=if active_tab == "workbench" { "active" } else { "" }>"⚡ Question Workbench"</a>
+                    <a href=tab_assertions_href class=if active_tab == "assertions" { "active" } else { "" } data-testid="nav-assertions-tab">"✓ Assertions"</a>
                     <a href=tab_health_href class=if active_tab == "health" { "active" } else { "" }>"⛨ Fleet Health"</a>
                 </div>
                 {data.active_snapshot.as_ref().map(|s| view! {
@@ -203,6 +214,7 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
                 {match active_tab.as_str() {
                     "explorer" => render_explorer_section(&data).into_any(),
                     "workbench" => render_workbench_section(&data).into_any(),
+                    "assertions" => render_assertions_section(&data).into_any(),
                     "health" => render_health_section(&data).into_any(),
                     _ => render_topology_section(&data, can_mutate).into_any(),
                 }}
@@ -234,14 +246,30 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
                 </div>
             </div>
 
+            // Wide Full Neutral Model Explorer Modal (opened from Topology Device Inspector)
+            <div class="modal-backdrop" id="studio-model-modal" data-testid="neutral-model-modal">
+                <div class="modal-panel nm-wide-modal" role="dialog" aria-label="Full Neutral Model Explorer">
+                    <div class="drawer-header">
+                        <div>
+                            <h3 id="model-modal-title" style="margin:0 0 4px 0;font-size:16px;">"Neutral Model Explorer"</h3>
+                            <div id="model-modal-sub" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+                        </div>
+                        <button type="button" id="model-modal-close" class="btn-ghost btn-sm" aria-label="Close Neutral Model Modal">"✕"</button>
+                    </div>
+                    <div id="model-modal-body" class="drawer-body"></div>
+                </div>
+            </div>
+
             // Dataset Switcher Modal
-            {render_dataset_modal(&catalog_for_modal, &active_tab)}
+            {render_dataset_modal(&catalog_for_modal, &active_tab, read_only)}
 
             // Embedded zero-round-trip JSON payloads + self-contained interactive JS engine
             <script type="application/json" id="studio-meta-data" inner_html=meta_json></script>
             <script type="application/json" id="studio-graph-data" inner_html=graph_json></script>
             <script type="application/json" id="studio-catalog-data" inner_html=catalog_json></script>
             <script type="application/json" id="studio-trace-data" inner_html=trace_json></script>
+            <script type="application/json" id="studio-device-model-data" inner_html=device_model_json></script>
+            <script type="application/json" id="studio-assertions-data" inner_html=assertions_json></script>
             <script inner_html=STUDIO_JS></script>
         </body>
     }
@@ -250,6 +278,7 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
 fn render_dataset_modal(
     catalog: &[DatasetCatalogEntry],
     active_tab: &str,
+    read_only: bool,
 ) -> impl IntoView + use<> {
     let tab = active_tab.to_string();
     let items = catalog.to_vec();
@@ -266,6 +295,26 @@ fn render_dataset_modal(
                         <button type="button" class="lens-pill" data-ds-filter="loaded">"Loaded"</button>
                     </div>
                     <button type="button" id="studio-dataset-close" class="btn-ghost btn-sm">"✕"</button>
+                </div>
+                <div class="dir-loader-bar" data-testid="load-directory-form">
+                    {if read_only {
+                        view! {
+                            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;">
+                                <span class="muted" style="font-size:12px;">"Load Local Config Directory is disabled in --read-only mode."</span>
+                                <span class="pill pill-ro">"READ-ONLY"</span>
+                            </div>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <form id="studio-load-dir-form" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;width:100%;">
+                                <span class="muted" style="font-size:11.5px;font-weight:600;white-space:nowrap;">"Load Local Config Directory:"</span>
+                                <input type="text" id="studio-load-dir-path" name="path" placeholder="/path/to/network/configs" style="flex:1;min-width:220px;" required/>
+                                <input type="text" id="studio-load-dir-name" name="name" placeholder="Optional snapshot name" style="width:180px;"/>
+                                <button type="submit" class="btn-sm" id="studio-load-dir-btn">"Load Directory"</button>
+                                <span id="studio-load-dir-status" class="muted" style="font-size:11.5px;"></span>
+                            </form>
+                        }.into_any()
+                    }}
                 </div>
                 <div class="dataset-grid">
                     {items.into_iter().map(|entry| {
@@ -419,7 +468,7 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                     if edges_empty {
                         Some(view! {
                             <div class="proto-filter-bar">
-                                <span class="pill pill-warn">"No edges in this semantic lens — try L3 / BGP &amp; IGP or L1 / Interfaces"</span>
+                                <span class="pill pill-warn">"No edges in this semantic lens — try L3 / BGP & IGP or L1 / Interfaces"</span>
                             </div>
                         }.into_any())
                     } else {
@@ -439,8 +488,45 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                     }.into_any())
                 }}
 
+                {if active_lens == "epistemic_trust" {
+                    let (proven_n, cond_n, unv_n) = data.graph.as_ref().map_or((0, 0, 0), |g| {
+                        g.nodes.iter().fold((0_usize, 0_usize, 0_usize), |(p, c, u), n| {
+                            match n.epistemic_verdict.as_str() {
+                                "unverifiable" => (p, c, u + 1),
+                                "conditional" => (p, c + 1, u),
+                                _ => (p + 1, c, u),
+                            }
+                        })
+                    });
+                    Some(view! {
+                        <div class="epistemic-banner" data-testid="epistemic-trust-banner">
+                            <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+                                <div style="max-width:780px;">
+                                    <div style="font-weight:650;font-size:13px;margin-bottom:4px;">"What is Epistemic Trust?"</div>
+                                    <div class="muted" style="font-size:12px;line-height:1.5;">
+                                        "Shows how completely each device's forwarding & control-plane config is modeled in NeutralConfig vs. unmodeled ResidualConfig — "
+                                        <strong style="color:var(--ok);">"Proven"</strong>" (emerald: 0 unmodeled forwarding lines), "
+                                        <strong style="color:var(--warn);">"Conditional"</strong>" (amber: partial residuals), "
+                                        <strong style="color:var(--err);">"Unverifiable"</strong>" (rose: critical unmodeled lines) — and distinguishes explicit L1 physical links (solid emerald) vs. inferred L3/VLAN links (dashed sky-blue)."
+                                    </div>
+                                </div>
+                                <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                                    <span class="pill pill-ok">{format!("Proven: {proven_n}")}</span>
+                                    <span class="pill pill-warn">{format!("Conditional: {cond_n}")}</span>
+                                    <span class="pill pill-err">{format!("Unverifiable: {unv_n}")}</span>
+                                    <span class="pill"><span class="legend-swatch" style="background:#22c55e;"></span>"Explicit L1"</span>
+                                    <span class="pill"><span class="legend-swatch" style="background:#38bdf8;border-bottom:2px dashed #38bdf8;height:0;"></span>"Inferred L3/VLAN"</span>
+                                </div>
+                            </div>
+                        </div>
+                    })
+                } else {
+                    None
+                }}
+
                 <div class="canvas-stage" id="viz-stage">
                     <div class="canvas-toolbar" data-testid="canvas-toolbar">
+                        <button type="button" id="viz-density-toggle" class="btn-ghost btn-sm" data-testid="density-toggle" title="Toggle Compact / Detailed Node & Interface Labels">"Detailed"</button>
                         <button type="button" id="viz-zoom-out" class="btn-ghost btn-sm" title="Zoom Out (-)">"−"</button>
                         <span id="viz-zoom-pct" class="mono muted" style="font-size:11.5px;min-width:40px;text-align:center;">"100%"</span>
                         <button type="button" id="viz-zoom-in" class="btn-ghost btn-sm" title="Zoom In (+)">"+"</button>
@@ -455,11 +541,12 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                         <span class="legend-item"><span class="legend-swatch" style="background:#60a5fa;"></span>"L3"</span>
                         <span class="legend-item"><span class="legend-swatch" style="background:#f59e0b;"></span>"STP"</span>
                         <span class="legend-item"><span class="legend-swatch" style="background:#c084fc;"></span>"VXLAN/EVPN"</span>
+                        <span class="legend-item"><span class="legend-swatch" style="background:#f87171;"></span>"Down/Problem"</span>
                         <span class="legend-item"><span class="dot dot-ok"></span>"Proven"</span>
                         <span class="legend-item"><span class="dot dot-warn"></span>"Conditional"</span>
                         <span class="legend-item"><span class="dot dot-err"></span>"Unverifiable"</span>
                     </div>
-                    <div class="canvas-hint">"Scroll: zoom · Drag: pan · Click: inspect · ⌘K: search"</div>
+                    <div class="canvas-hint">"Two-finger scroll / drag: pan · Pinch / +/-: zoom · Click: inspect · ⌘K: search"</div>
                 </div>
 
                 <div id="flow-timeline-host" data-testid="hop-timeline-host"></div>
@@ -468,7 +555,17 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
             <div class="grid-2">
                 <div class="card">
                     <div class="card-header">
-                        <h3>"Relationship Explorer &amp; Flow Playback"</h3>
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                            <h3>"Relationship Explorer & Flow Playback"</h3>
+                            {
+                                let problem_cnt = edges.iter().filter(|e| e.status.is_problem()).count();
+                                if problem_cnt > 0 {
+                                    Some(view! { <span class="pill pill-err" data-testid="problem-links-pill">{format!("⚠ {problem_cnt} problem link(s) floated first")}</span> })
+                                } else {
+                                    None
+                                }
+                            }
+                        </div>
                         <input type="text" data-table-filter="rel-table" placeholder="Filter links..." style="width:170px;"/>
                     </div>
                     <form id="studio-trace-form" method="get" action="/" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
@@ -494,15 +591,23 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                             </thead>
                             <tbody>
                                 {edges.into_iter().take(120).map(|e| {
+                                    let is_prob = e.status.is_problem();
+                                    let row_cls = if is_prob { "is-problem-row" } else { "" };
                                     let status_str = format!("{:?}", e.status).to_ascii_lowercase();
                                     let status_cls = verdict_pill_class(&status_str);
+                                    let reason = e.metadata.get("problem_reason").cloned().unwrap_or_default();
+                                    let detail_lbl = if reason.is_empty() {
+                                        e.label
+                                    } else {
+                                        format!("{} — {reason}", e.label)
+                                    };
                                     view! {
-                                        <tr data-edge-row=e.id>
+                                        <tr class=row_cls data-edge-row=e.id data-problem=if is_prob { "true" } else { "false" }>
                                             <td class="mono">{e.source}</td>
                                             <td class="mono">{e.target}</td>
                                             <td><span class="pill mono">{e.protocol.to_ascii_uppercase()}</span></td>
                                             <td><span class=status_cls>{status_str}</span></td>
-                                            <td class="mono muted">{e.label}</td>
+                                            <td class="mono muted">{detail_lbl}</td>
                                         </tr>
                                     }
                                 }).collect_view()}
@@ -543,8 +648,8 @@ fn render_whatif_card(
                         view! { <option value=val>{d}</option> }
                     }).collect_view()}
                 </select>
-                <textarea name="cli_patch" rows="4" class="mono" placeholder="interface GigabitEthernet0/0&#10;  shutdown"></textarea>
-                <button type="submit">"Simulate Change &amp; Compute Remediation"</button>
+                <textarea name="cli_patch" rows="4" class="mono" placeholder="interface GigabitEthernet0/0\n  shutdown"></textarea>
+                <button type="submit">"Simulate Change & Compute Remediation"</button>
             </form>
             {stage_result.map(|(diff, rem)| {
                 let rem_txt = rem.devices.iter().map(|d| {
@@ -614,6 +719,31 @@ fn render_cli_line_view(idx: usize, line: &str) -> impl IntoView + use<> {
     }
 }
 
+fn domain_item_count(neutral: &serde_json::Value, slug: &str) -> usize {
+    let Some(val) = neutral.get(slug) else {
+        return 0;
+    };
+    match val {
+        serde_json::Value::Null => 0,
+        serde_json::Value::Array(arr) => arr.len(),
+        serde_json::Value::Object(map) => {
+            if matches!(slug, "vrfs" | "interfaces") {
+                map.len()
+            } else {
+                map.values()
+                    .map(|v| match v {
+                        serde_json::Value::Array(a) => a.len(),
+                        serde_json::Value::Object(o) => o.len(),
+                        serde_json::Value::Null => 0,
+                        _ => 1,
+                    })
+                    .sum()
+            }
+        }
+        _ => 1,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
     let Some(snap) = &data.active_snapshot else {
@@ -635,12 +765,18 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
         .unwrap_or_default();
     let snap_id = snap.id.clone();
 
-    let domain_json = data.device_model.as_ref().map_or_else(
-        || "{}".to_string(),
-        |m| {
-            let val = m.neutral.get(&active_domain).unwrap_or(&m.neutral);
-            serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".to_string())
-        },
+    let active_domain_val = data
+        .device_model
+        .as_ref()
+        .and_then(|m| m.neutral.get(&active_domain));
+    let active_domain_empty = active_domain_val.is_none()
+        || data
+            .device_model
+            .as_ref()
+            .is_some_and(|m| domain_item_count(&m.neutral, &active_domain) == 0);
+    let domain_json = active_domain_val.map_or_else(
+        || format!("{{ /* no '{active_domain}' configuration on {active_device} */ }}"),
+        |val| serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".to_string()),
     );
     let vendor_ext_json = data
         .device_model
@@ -682,7 +818,7 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
             <form method="get" action="/" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                 <input type="hidden" name="snapshot" value=snap_id.clone()/>
                 <input type="hidden" name="tab" value="explorer"/>
-                <input type="hidden" name="domain" value=active_domain.clone()/>
+                <input type="hidden" name="domain" id="explorer-domain-input" value=active_domain.clone()/>
                 <label class="muted">"Device"</label>
                 <select name="device">
                     {devices.into_iter().map(|dev| {
@@ -707,22 +843,59 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
             </form>
         </div>
 
-        <div class="grid-3">
-            <div class="card">
+        <div class="grid-3-explorer">
+            <div class="card" data-testid="neutral-model-explorer">
                 <div class="card-header">
                     <h3>"1. NeutralConfig (10 Domains)"</h3>
                     <span class="secret-badge">"🔒 Redacted"</span>
                 </div>
-                <div style="display:flex;flex-direction:column;gap:4px;margin-bottom:12px;">
-                    {NEUTRAL_DOMAINS.iter().map(|(slug, label)| {
-                        let href = format!("/?snapshot={snap_id}&tab=explorer&device={active_device}&domain={slug}");
-                        let cls = if *slug == active_domain { "lens-pill active" } else { "lens-pill" };
-                        view! { <a href=href class=cls>{*label}</a> }
+                <div class="nm-tabs" id="explorer-domain-tabs" role="tablist" aria-label="NeutralConfig Domains">
+                    {NEUTRAL_DOMAINS.iter().map(|&(slug, label)| {
+                        let count = data
+                            .device_model
+                            .as_ref()
+                            .map_or(0, |m| domain_item_count(&m.neutral, slug));
+                        let q = StudioQuery {
+                            snapshot: Some(snap_id.clone()),
+                            tab: Some("explorer".to_string()),
+                            device: Some(active_device.clone()),
+                            domain: Some(slug.to_string()),
+                            ..StudioQuery::default()
+                        };
+                        let href = format!("/?{}", q.to_query_string());
+                        let is_act = slug == active_domain;
+                        let cls = if is_act { "nm-tab active" } else { "nm-tab" };
+                        let count_cls = if count > 0 { "pill pill-accent mono" } else { "pill mono" };
+                        view! {
+                            <a href=href class=cls data-domain-tab=slug role="tab" aria-selected=if is_act { "true" } else { "false" }>
+                                <span>{label}</span>
+                                <span class=count_cls style="padding:1px 6px;font-size:10.5px;">{count}</span>
+                            </a>
+                        }
                     }).collect_view()}
                 </div>
-                <details open>
-                    <summary class="muted" style="cursor:pointer;margin-bottom:6px;font-weight:600;">{format!("Domain JSON: {active_domain}")}</summary>
-                    <pre style="max-height:300px;">{domain_json}</pre>
+
+                <div id="explorer-neutral-host" data-active-domain=active_domain.clone() style="margin-top:12px;">
+                    {if active_domain_empty {
+                        view! {
+                            <div class="nm-empty">
+                                {format!("No '{active_domain}' configuration modeled on {active_device}.")}
+                            </div>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <div class="nm-ssr-fallback muted" style="font-size:12px;margin-bottom:8px;">
+                                {format!("Structured view for domain '{active_domain}' on {active_device}:")}
+                            </div>
+                        }.into_any()
+                    }}
+                </div>
+
+                <details style="margin-top:12px;" id="explorer-raw-json-details">
+                    <summary class="muted" style="cursor:pointer;margin-bottom:6px;font-weight:600;" id="explorer-raw-json-summary">
+                        {format!("Raw JSON: {active_domain}")}
+                    </summary>
+                    <pre id="explorer-raw-json-pre" style="max-height:320px;">{domain_json}</pre>
                 </details>
                 <details style="margin-top:10px;">
                     <summary class="muted" style="cursor:pointer;margin-bottom:6px;font-weight:600;">"Ring 2 VendorExtension (Redacted)"</summary>
@@ -745,7 +918,7 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
 
             <div class="card">
                 <div class="card-header">
-                    <h3>"3. ResidualConfig &amp; UnknownsLedger"</h3>
+                    <h3>"3. ResidualConfig & UnknownsLedger"</h3>
                     <span class=if residual_count == 0 { "pill pill-ok" } else { "pill pill-warn" }>
                         {format!("{residual_count} lines")}
                     </span>
@@ -1062,7 +1235,7 @@ fn render_health_section(data: &StudioPageData) -> impl IntoView {
             <div class="kpi-card">
                 <div class="kpi-label">"Resiliency Issues"</div>
                 <div class="kpi-value" style=res_style>{resiliency_count}</div>
-                <div class="kpi-sub">"SPOF &amp; redundancy checks"</div>
+                <div class="kpi-sub">"SPOF & redundancy checks"</div>
             </div>
             <div class="kpi-card">
                 <div class="kpi-label">"Control-Plane Findings"</div>
@@ -1074,7 +1247,7 @@ fn render_health_section(data: &StudioPageData) -> impl IntoView {
         <div class="grid-2">
             <div class="card">
                 <div class="card-header">
-                    <h3>"Site Symmetry &amp; Snowflakes"</h3>
+                    <h3>"Site Symmetry & Snowflakes"</h3>
                     <div style="display:flex;gap:6px;align-items:center;">
                         <span class="pill pill-accent">{format!("{cohort_count} cohorts · {snowflake_count} snowflakes")}</span>
                         <a class="btn btn-ghost btn-sm" href=folded_canvas_href>"Open Folded Canvas"</a>
@@ -1113,7 +1286,7 @@ fn render_health_section(data: &StudioPageData) -> impl IntoView {
             </div>
             <div class="card">
                 <div class="card-header">
-                    <h3>"Resiliency Scanner &amp; Control-Plane Security"</h3>
+                    <h3>"Resiliency Scanner & Control-Plane Security"</h3>
                     <span class="pill">{format!("{} total findings", resiliency_count + cp_count)}</span>
                 </div>
                 <h4 class="muted" style="font-size:11.5px;text-transform:uppercase;margin:0 0 8px 0;">"Resiliency Issues"</h4>
@@ -1128,6 +1301,123 @@ fn render_health_section(data: &StudioPageData) -> impl IntoView {
                 } else {
                     view! { <pre style="max-height:220px;">{cp_json}</pre> }.into_any()
                 }}
+            </div>
+        </div>
+    }
+    .into_any()
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_assertions_section(data: &StudioPageData) -> impl IntoView {
+    let Some(snap) = &data.active_snapshot else {
+        return view! {
+            <div class="card" data-testid="assertions-view">
+                <h2>"Assertions (Pass / Fail)"</h2>
+                <p class="muted">"Load a snapshot, example, or JSON scenario to evaluate built-in, scenario, and custom audit assertions."</p>
+            </div>
+        }
+        .into_any();
+    };
+
+    let snap_id = snap.id.clone();
+    let total = data.assertions.len();
+    let passed_cnt = data.assertions.iter().filter(|a| a.passed).count();
+    let failed_cnt = total.saturating_sub(passed_cnt);
+    let pass_rate = (passed_cnt * 100).checked_div(total).unwrap_or(100);
+    let fail_style = if failed_cnt > 0 {
+        "color:var(--err);"
+    } else {
+        "color:var(--ok);"
+    };
+    let items = data.assertions.clone();
+
+    view! {
+        <div data-testid="assertions-view" id="assertions-view" data-snapshot=snap_id>
+            <div class="grid-kpi" data-testid="assertions-kpi-grid">
+                <div class="kpi-card">
+                    <div class="kpi-label">"Total Assertions"</div>
+                    <div class="kpi-value" id="assert-kpi-total">{total}</div>
+                    <div class="kpi-sub">"Built-in + scenario checks"</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">"Passed"</div>
+                    <div class="kpi-value" id="assert-kpi-passed" style="color:var(--ok);">{passed_cnt}</div>
+                    <div class="kpi-sub">"Verified invariants"</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">"Failed"</div>
+                    <div class="kpi-value" id="assert-kpi-failed" style=fail_style>{failed_cnt}</div>
+                    <div class="kpi-sub">"Floated to top for triage"</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">"Pass Rate"</div>
+                    <div class="kpi-value" id="assert-kpi-rate" style="color:var(--accent);">{format!("{pass_rate}%")}</div>
+                    <div class="kpi-sub">"Snapshot compliance score"</div>
+                </div>
+            </div>
+
+            <div class="card">
+                <div class="card-header">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <h2>"Assertions Checklist (Pass / Fail)"</h2>
+                        <span class="pill" id="assertions-source-pill">"Live + Built-In"</span>
+                    </div>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                        <button type="button" class="lens-pill active" data-assert-filter="all">"All"</button>
+                        <button type="button" class="lens-pill" data-assert-filter="failed">"Failed Only"</button>
+                        <button type="button" class="lens-pill" data-assert-filter="routing">"Routing"</button>
+                        <button type="button" class="lens-pill" data-assert-filter="security">"Security"</button>
+                        <button type="button" class="lens-pill" data-assert-filter="resiliency">"Resiliency"</button>
+                        <button type="button" class="lens-pill" data-assert-filter="hygiene">"Hygiene"</button>
+                        <button type="button" class="lens-pill" data-assert-filter="scenario">"Scenario"</button>
+                        <button type="button" class="btn-sm" id="assertions-rerun-btn">"↻ Re-run Assertions"</button>
+                    </div>
+                </div>
+
+                <div id="assertions-list" data-testid="assertions-list" style="display:flex;flex-direction:column;gap:8px;">
+                    {items.into_iter().map(|item| {
+                        let row_cls = if item.passed { "assertion-row is-pass" } else { "assertion-row is-fail" };
+                        let badge_cls = if item.passed { "pill pill-ok assertion-badge-pass" } else { "pill pill-err assertion-badge-fail" };
+                        let badge_txt = if item.passed { "PASS" } else { "FAIL" };
+                        let cat = item.category.clone();
+                        let passed_attr = if item.passed { "true" } else { "false" };
+                        view! {
+                            <div class=row_cls data-assert-cat=cat data-assert-passed=passed_attr>
+                                <div class="assertion-row-head">
+                                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                                        <span class=badge_cls>{badge_txt}</span>
+                                        <strong style="font-size:13.5px;">{item.name}</strong>
+                                        <span class="pill mono">{item.category}</span>
+                                        <span class="pill">{item.severity}</span>
+                                    </div>
+                                    <span class="muted" style="font-size:12px;">{item.summary}</span>
+                                </div>
+                                <details class="assertion-details" open=!item.passed>
+                                    <summary class="muted" style="cursor:pointer;font-size:11.5px;margin-top:6px;">"Witness & Expected vs. Actual"</summary>
+                                    <div class="kv-grid" style="margin:8px 0;">
+                                        <span class="kv-key">"Expected"</span><span class="kv-val">{item.expected}</span>
+                                        <span class="kv-key">"Actual"</span><span class="kv-val">{item.actual}</span>
+                                    </div>
+                                    <pre style="max-height:220px;">{item.details}</pre>
+                                </details>
+                            </div>
+                        }
+                    }).collect_view()}
+                </div>
+            </div>
+
+            <div class="card">
+                <div class="card-header">
+                    <h3>"Run Custom JSON Audit Policy"</h3>
+                    <span class="pill pill-purple">"NetworkAuditSuite JSON"</span>
+                </div>
+                <form id="assertions-custom-form" style="display:flex;flex-direction:column;gap:8px;">
+                    <textarea id="assertions-custom-json" rows="5" class="mono" placeholder="{\"name\": \"custom-policy\", \"assertions\": []}"></textarea>
+                    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                        <button type="submit" class="btn-sm" id="assertions-custom-run-btn">"▶ Evaluate Custom Audit Policy"</button>
+                        <span id="assertions-custom-status" class="muted" style="font-size:12px;"></span>
+                    </div>
+                </form>
             </div>
         </div>
     }

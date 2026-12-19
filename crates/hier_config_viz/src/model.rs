@@ -149,6 +149,22 @@ impl EdgeStatus {
             Self::Unknown => "#94a3b8",
         }
     }
+
+    /// Returns `true` when this edge represents a down, degraded, or blocked relationship.
+    pub const fn is_problem(self) -> bool {
+        matches!(self, Self::Down | Self::Degraded | Self::Blocked)
+    }
+
+    /// Sort rank placing unhealthy/problem relationships first (`Down < Degraded < Blocked < Unknown < Up`).
+    pub const fn severity_rank(self) -> u8 {
+        match self {
+            Self::Down => 0,
+            Self::Degraded => 1,
+            Self::Blocked => 2,
+            Self::Unknown => 3,
+            Self::Up => 4,
+        }
+    }
 }
 
 /// A single rendered node in the [`VisualGraph`] scene IR.

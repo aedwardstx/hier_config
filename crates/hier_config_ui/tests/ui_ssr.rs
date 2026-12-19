@@ -241,3 +241,189 @@ async fn ssr_renders_all_tabs_redacts_secrets_and_hides_mutations_in_read_only()
         .expect("resp");
     assert_eq!(ro_stage.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn ssr_has_zero_double_escaped_html_entities_across_all_tabs() {
+    let app = build_app_router(make_ui_state(false));
+    for tab in ["topology", "explorer", "workbench", "assertions", "health"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/?snapshot=scenario:bgp_session_mcdc&tab={tab}&device=wan-edge-1"
+                    ))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK, "tab {tab} failed");
+        let html = body_text(resp).await;
+        assert!(
+            !html.contains("&amp;amp;"),
+            "double-escaped &amp;amp; found on tab {tab}"
+        );
+        assert!(
+            !html.contains("&amp;lt;") && !html.contains("&amp;gt;"),
+            "double-escaped angle bracket entity found on tab {tab}"
+        );
+        assert!(
+            !html.contains("&amp;#10;"),
+            "double-escaped newline entity found on tab {tab}"
+        );
+        if tab == "topology" {
+            assert!(
+                html.contains("Relationship Explorer &amp; Flow Playback"),
+                "expected properly escaped single &amp; in Relationship Explorer heading"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn ssr_explorer_domain_tabs_switch_cleanly_without_fallback_dump() {
+    let app = build_app_router(make_ui_state(false));
+
+    // Requesting routing domain shows routing data and all 10 domain tabs
+    let routing_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/?snapshot=scenario:bgp_session_mcdc&tab=explorer&device=wan-edge-1&domain=routing")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(routing_resp.status(), StatusCode::OK);
+    let routing_html = body_text(routing_resp).await;
+    assert!(routing_html.contains("id=\"studio-device-model-data\""));
+    assert!(routing_html.contains("data-testid=\"neutral-model-explorer\""));
+    for slug in [
+        "system",
+        "vrfs",
+        "interfaces",
+        "routing",
+        "policy",
+        "switching",
+        "security",
+        "overlays",
+        "services",
+        "management",
+    ] {
+        assert!(
+            routing_html.contains(&format!("data-domain-tab=\"{slug}\"")),
+            "missing domain tab {slug}"
+        );
+    }
+
+    // Requesting an unconfigured domain (e.g. overlays) renders honest empty state instead of dumping full NeutralConfig
+    let empty_dom_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/?snapshot=scenario:bgp_session_mcdc&tab=explorer&device=wan-edge-1&domain=overlays")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(empty_dom_resp.status(), StatusCode::OK);
+    let empty_dom_html = body_text(empty_dom_resp).await;
+    assert!(
+        empty_dom_html.contains("No &#x27;overlays&#x27; configuration modeled")
+            || empty_dom_html.contains("No 'overlays' configuration modeled")
+    );
+    assert!(empty_dom_html.contains("Raw JSON: overlays"));
+}
+
+#[tokio::test]
+async fn ssr_assertions_tab_renders_pass_fail_checklist_and_custom_audit() {
+    let app = build_app_router(make_ui_state(false));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/?snapshot=scenario:bgp_session_mcdc&tab=assertions")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_text(resp).await;
+    assert!(html.contains("data-testid=\"assertions-view\""));
+    assert!(html.contains("data-testid=\"assertions-kpi-grid\""));
+    assert!(html.contains("data-testid=\"assertions-list\""));
+    assert!(html.contains("data-assert-filter=\"failed\""));
+    assert!(html.contains("id=\"assertions-custom-form\""));
+    assert!(html.contains("PASS") || html.contains("FAIL"));
+
+    // If both failing and passing assertions exist, failing must appear BEFORE passing
+    if let (Some(fail_pos), Some(pass_pos)) = (
+        html.find("data-assert-passed=\"false\""),
+        html.find("data-assert-passed=\"true\""),
+    ) {
+        assert!(
+            fail_pos < pass_pos,
+            "failing assertions must be floated above passing assertions"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ssr_epistemic_trust_mac_gestures_hover_overlay_and_directory_loader() {
+    let rw_app = build_app_router(make_ui_state(false));
+    let resp = rw_app
+        .oneshot(
+            Request::builder()
+                .uri("/?snapshot=scenario:bgp_session_mcdc&tab=topology&lens=epistemic_trust")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_text(resp).await;
+
+    // Epistemic Trust plain-English banner & legend
+    assert!(html.contains("data-testid=\"epistemic-trust-banner\""));
+    assert!(html.contains("What is Epistemic Trust?"));
+    assert!(html.contains("NeutralConfig"));
+    assert!(html.contains("ResidualConfig"));
+    assert!(html.contains("Explicit L1"));
+    assert!(html.contains("Inferred L3/VLAN"));
+
+    // Canvas polish: density toggle, hover overlay, wide neutral model modal
+    assert!(html.contains("data-testid=\"density-toggle\""));
+    assert!(html.contains("data-testid=\"neutral-model-modal\""));
+    assert!(html.contains("id=\"viz-hover-overlay\""));
+    assert!(html.contains("raiseEdgeToOverlay"));
+
+    // Mac trackpad gestures: pinch (ctrlKey / gesturechange) zooms, plain wheel pans
+    assert!(html.contains("if (ev.ctrlKey)"));
+    assert!(html.contains("else if (!ev.metaKey)"));
+    assert!(html.contains("tx -= dx;"));
+    assert!(html.contains("ty -= dy;"));
+    assert!(html.contains("gesturestart"));
+    assert!(html.contains("gesturechange"));
+
+    // Generic directory loader in Dataset Switcher (RW mode)
+    assert!(html.contains("data-testid=\"load-directory-form\""));
+    assert!(html.contains("/api/v1/datasets/load-directory"));
+
+    // Read-only mode must disable local directory loader cleanly
+    let readonly_app = build_app_router(make_ui_state(true));
+    let ro_resp = readonly_app
+        .oneshot(
+            Request::builder()
+                .uri("/?snapshot=scenario:bgp_session_mcdc&tab=topology")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(ro_resp.status(), StatusCode::OK);
+    let ro_html = body_text(ro_resp).await;
+    assert!(ro_html.contains("Load Local Config Directory is disabled in --read-only mode."));
+    assert!(!ro_html.contains("id=\"studio-load-dir-form\""));
+}
