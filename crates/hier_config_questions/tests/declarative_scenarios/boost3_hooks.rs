@@ -7,6 +7,21 @@ use hier_config_questions::{
     LazySnapshot, Network, NetworkAuditSuite, NodeSelector, Packet, Traffic,
 };
 
+macro_rules! ok_arg {
+    ($o:expr, $arg:expr; $($m:ident),+ $(,)?) => {
+        $(let _ = $o.$m($arg).expect(stringify!($m));)+
+    };
+    ($o:expr; $($m:ident),+ $(,)?) => {
+        $(let _ = $o.$m().expect(stringify!($m));)+
+    };
+}
+
+macro_rules! expect_all {
+    ($($expr:expr => $msg:literal),+ $(,)?) => {
+        $(let _ = ($expr).expect($msg);)+
+    };
+}
+
 fn load_native_scenario(filename: &str) -> (PathBuf, DeclarativeScenario) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../testdata/scenarios/native")
@@ -32,7 +47,7 @@ fn build_snap(filename: &str) -> NetworkSnapshot {
 }
 
 #[test]
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+#[allow(clippy::too_many_lines)]
 fn boost3_network_and_lazy_snapshot_scenario_hooks() {
     let (_, scenario) = load_native_scenario("boost3_questions_audit_specifiers_mcdc.json");
     let raw_configs: Vec<(String, String)> = scenario
@@ -51,134 +66,76 @@ fn boost3_network_and_lazy_snapshot_scenario_hooks() {
     let r1 = net.device("r1");
     assert_eq!(r1.name(), "r1");
     assert!(!r1.is_hydrated());
-    let tree = r1.hconfig().expect("r1 hconfig");
-    assert_ne!(tree.dump_simple(false).len(), 0);
-
+    assert_ne!(
+        r1.hconfig().expect("r1 hconfig").dump_simple(false).len(),
+        0
+    );
     let _ = r1.interfaces().expect("r1 interfaces");
-    assert!(r1.is_hydrated());
-    assert!(!net.is_hydrated("sw2"));
-    let _ = r1.shadowed_rules().expect("r1 shadowed");
-    let _ = r1.unknowns_verdict().expect("r1 unknowns");
-    let _ = r1.bgp_sessions().expect("r1 bgp");
+    assert!(r1.is_hydrated() && !net.is_hydrated("sw2"));
+    ok_arg!(r1; shadowed_rules, unknowns_verdict, bgp_sessions);
     let _ = r1
         .lpm(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)), None)
         .expect("r1 lpm");
 
-    let _ = net.hygiene().node_properties("r1").expect("node_props");
-    let _ = net.hygiene().unused_structures("r1").expect("unused");
-    let _ = net
-        .hygiene()
-        .undefined_references("r1")
-        .expect("undef_refs");
-    let _ = net.hygiene().defined_structures("r1").expect("def_structs");
-    let _ = net.hygiene().management_posture("r1", false).expect("mgmt");
-    let _ = net.hygiene().telemetry_and_flow("r1").expect("telem");
-    let _ = net.hygiene().vendor_extensions("r1").expect("vext");
-    let _ = net.hygiene().unknowns("r1").expect("unknowns");
-    let _ = net.hygiene().unknowns_verdict("r1").expect("verdict");
-    let _ = net.hygiene().outliers().expect("outliers");
-
-    let _ = net.security().shadowed_rules("r*").expect("shadowed");
-    let _ = net.security().nat_rules("r1").expect("nat");
-    let _ = net.security().zone_policies("r1").expect("zone");
-    let _ = net.security().control_plane().expect("cp_sec");
-    let _ = net
-        .security()
-        .compare_filters("r1", "EDGE_IN", "UNUSED_ACL")
-        .expect("cmp_flt");
-    let _ = net
-        .security()
-        .test_filter(
-            "r1",
-            Some("EDGE_IN"),
-            Packet::tcp("10.0.0.1", "10.0.0.3", 443).expect("pkt"),
-        )
-        .expect("test_flt");
-    let _ = net
-        .security()
-        .search_filters("r1", Some("EDGE_IN"), AclAction::Permit, Traffic::tcp())
-        .expect("search_flt");
-
-    let _ = net.topology().ip_owners("r1").expect("ip_owners");
-    let _ = net.topology().interfaces("r1").expect("ifaces");
-    let _ = net.topology().stp(["sw1", "sw2"]).expect("stp");
-    let _ = net.topology().mlag(["sw1", "sw2"]).expect("mlag");
-    let _ = net.topology().vrrp_hsrp(["sw1", "sw2"]).expect("vrrp");
-    let _ = net.topology().ipsec_edges("r1").expect("ipsec");
-    let _ = net.topology().virtual_servers("r1").expect("vips");
-    let _ = net.topology().site_symmetry().expect("sym");
-    let _ = net.topology().resiliency().expect("resil");
-    let _ = net.topology().vxlan_edges().expect("vxlan");
-    let _ = net.topology().sdwan_paths().expect("sdwan");
-    let _ = net.topology().layer3_links(["r1", "r3"]).expect("l3_links");
-
-    let _ = net.routing().routes("r1").expect("routes");
-    let _ = net.routing().bgp_sessions("r1").expect("bgp_sess");
-    let _ = net.routing().ospf_sessions("r1").expect("ospf_sess");
-    let _ = net.routing().isis_sessions("r1").expect("isis_sess");
-    let _ = net.routing().isis_process_config("r1").expect("isis_proc");
-    let _ = net.routing().mpls_lfib("r1").expect("mpls_lfib");
-    let _ = net.routing().ti_lfa_backups("r1").expect("ti_lfa");
-    let _ = net.routing().mpls_te_tunnels("r1").expect("mpls_te");
-    let _ = net.routing().srv6_locators("r1").expect("srv6_loc");
-    let _ = net.routing().srv6_sid_table("r1").expect("srv6_sid");
-    let _ = net.routing().srv6_te_policies("r1").expect("srv6_te");
-    let _ = net.routing().srv6_ti_lfa_backups("r1").expect("srv6_lfa");
-    let _ = net.routing().multicast_rpf_audit("r1").expect("mcast_rpf");
-    let _ = net.routing().multicast_rp_status("r1").expect("mcast_rp");
-    let _ = net.routing().mvpn_pmsi_status("r1").expect("mvpn");
-    let _ = net.routing().evpn_multicast_smet("r1").expect("smet");
-    let _ = net.routing().loops().expect("loops");
-    let _ = net.routing().multipath().expect("mp");
-    let _ = net
-        .routing()
-        .multicast_tree("r1", "10.0.0.1", "239.1.1.1", None, None)
-        .expect("mtree");
-    let _ = net.routing().evpn_rib(Some("r1")).expect("evpn_rib");
-    let _ = net.routing().bgp_rib(Some("r1"), None).expect("bgp_rib");
-    let _ = net
-        .routing()
-        .prefix_tracer("192.168.100.0/24")
-        .expect("pfx_trace");
-    let _ = net
-        .routing()
-        .compare_route_policies("r1", "RM_EXPORT", "RM_EXPORT")
-        .expect("cmp_rp");
-    let _ = net.routing().eigrp_edges().expect("eigrp_edges");
-    let _ = net.routing().isis_edges(..).expect("isis_edges");
+    let (hyg, sec, topo, rtg) = (net.hygiene(), net.security(), net.topology(), net.routing());
+    let tcp_pkt = Packet::tcp("10.0.0.1", "10.0.0.3", 443).expect("tcp");
+    ok_arg!(hyg, "r1"; node_properties, unused_structures, undefined_references, defined_structures, telemetry_and_flow, vendor_extensions, unknowns, unknowns_verdict);
+    ok_arg!(sec, "r1"; nat_rules, zone_policies);
+    ok_arg!(topo, "r1"; ip_owners, interfaces, ipsec_edges, virtual_servers);
+    ok_arg!(topo, ["sw1", "sw2"]; stp, mlag, vrrp_hsrp);
+    ok_arg!(topo; site_symmetry, resiliency, vxlan_edges, sdwan_paths);
+    ok_arg!(rtg, "r1"; routes, bgp_sessions, ospf_sessions, isis_sessions, isis_process_config, mpls_lfib, ti_lfa_backups, mpls_te_tunnels, srv6_locators, srv6_sid_table, srv6_te_policies, srv6_ti_lfa_backups, multicast_rpf_audit, multicast_rp_status, mvpn_pmsi_status, evpn_multicast_smet);
+    ok_arg!(rtg; loops, multipath, eigrp_edges);
+    expect_all!(
+        hyg.management_posture("r1", false) => "mgmt",
+        hyg.outliers() => "outliers",
+        sec.shadowed_rules("r*") => "shadowed",
+        sec.control_plane() => "cp_sec",
+        sec.compare_filters("r1", "EDGE_IN", "UNUSED_ACL") => "cmp_flt",
+        sec.test_filter("r1", Some("EDGE_IN"), tcp_pkt) => "test_flt",
+        sec.search_filters("r1", Some("EDGE_IN"), AclAction::Permit, Traffic::tcp()) => "search_flt",
+        topo.layer3_links(["r1", "r3"]) => "l3_links",
+        rtg.multicast_tree("r1", "10.0.0.1", "239.1.1.1", None, None) => "mtree",
+        rtg.evpn_rib(Some("r1")) => "evpn_rib",
+        rtg.bgp_rib(Some("r1"), None) => "bgp_rib",
+        rtg.prefix_tracer("192.168.100.0/24") => "pfx_trace",
+        rtg.compare_route_policies("r1", "RM_EXPORT", "RM_EXPORT") => "cmp_rp",
+        rtg.isis_edges(..) => "isis_edges",
+    );
 
     // 2. Packet & Traffic builders + trace / reachability / policy_path / audit
-    let tcp_pkt = Packet::tcp("10.0.0.1", "10.0.0.3", 443).expect("tcp");
-    let _udp_pkt = Packet::udp("10.0.0.1", "10.0.0.3", 53).expect("udp");
-    let _icmp_pkt = Packet::icmp("10.0.0.1", "10.0.0.3").expect("icmp");
+    let _ = (
+        Packet::udp("10.0.0.1", "10.0.0.3", 53).expect("udp"),
+        Packet::icmp("10.0.0.1", "10.0.0.3").expect("icmp"),
+        Traffic::any().into_header_constraint(),
+        Traffic::udp()
+            .src("10.0.0.0/24")
+            .expect("src")
+            .dst("10.0.0.3/32")
+            .expect("dst")
+            .sport(12345)
+            .dport_range(50, 60)
+            .expect("dport_range")
+            .into_header_constraint(),
+        Traffic::icmp().into_header_constraint(),
+    );
 
     let tr = net.trace(("r1", "default"), tcp_pkt).expect("trace");
     assert_ne!(tr.traces.len(), 0);
-    let _ = tr.ensure_accepted();
-    let _ = r1.trace(Packet::icmp("10.0.0.1", "10.0.0.3").expect("icmp2"));
-
-    let _t_any = Traffic::any().into_header_constraint();
-    let _t_udp = Traffic::udp()
-        .src("10.0.0.0/24")
-        .expect("src")
-        .dst("10.0.0.3/32")
-        .expect("dst")
-        .sport(12345)
-        .dport_range(50, 60)
-        .expect("dport_range")
-        .into_header_constraint();
-    let _t_icmp = Traffic::icmp().into_header_constraint();
+    let _ = (
+        tr.ensure_accepted(),
+        r1.trace(Packet::icmp("10.0.0.1", "10.0.0.3").expect("icmp2")),
+    );
 
     let https = Traffic::tcp().dst("10.0.0.3/32").expect("dst").dport(443);
-    let _ = net
-        .reachability_from("r1", https.clone())
-        .expect("reach_from");
-    let _ = net.reachability(None, https.clone()).expect("reach_all");
-    let _ = net.policy_path("r1", tcp_pkt).expect("policy_path");
+    expect_all!(
+        net.reachability_from("r1", https.clone()) => "reach_from",
+        net.reachability(None, https.clone()) => "reach_all",
+        net.policy_path("r1", tcp_pkt) => "policy_path",
+    );
 
     let suite = NetworkAuditSuite::new().assert_bgp_adjacency("r1-r3-bgp", "r1", "r3", None);
-    let report = net.audit(&suite).expect("audit");
-    assert!(report.all_passed());
+    assert!(net.audit(&suite).expect("audit").all_passed());
 
     // 3. StagedNetwork: stage, stage_cli, stage_neutral, diff_reachability, remediations
     let staged_cli = net
@@ -186,79 +143,75 @@ fn boost3_network_and_lazy_snapshot_scenario_hooks() {
         .expect("stage_cli");
     let _ = staged_cli.audit(&suite).expect("staged audit");
     let diff = staged_cli.diff_reachability(https).expect("diff_reach");
-    let _ = diff.ensure_no_regressions();
-    let _ = diff.ensure_no_new_exposures();
-    let _ = staged_cli.remediations().expect("remediations");
-
-    let staged_full = net
-        .stage([("r3", raw_configs[1].1.clone())])
-        .expect("stage_full");
-    let _ = staged_full.candidate().stats();
-
-    let snap = net.preload().expect("preload");
-    if let Some(r1_dev) = snap.device("r1") {
-        let staged_neutral = net
+    let _ = (
+        diff.ensure_no_regressions(),
+        diff.ensure_no_new_exposures(),
+        staged_cli.remediations().expect("remediations"),
+        net.stage([("r3", raw_configs[1].1.clone())])
+            .expect("stage_full")
+            .candidate()
+            .stats(),
+    );
+    if let Some(r1_dev) = net.preload().expect("preload").device("r1") {
+        let _ = net
             .stage_neutral([("r1", r1_dev.clone())])
-            .expect("stage_neutral");
-        let _ = staged_neutral.candidate().stats();
+            .expect("stage_neutral")
+            .candidate()
+            .stats();
     }
 
-    // 4. Network::open, Network::from_files, Network::from_typed_configs, with_layer1/facts/mode
+    // 4. Network::open, Network::from_files, Network::from_typed_configs + LazySnapshot
     let dir = std::env::temp_dir().join(format!("hier_config_boost3_net_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let configs_dir = dir.join("configs");
     fs::create_dir_all(&configs_dir).expect("mkdir");
-    let mut file_paths = Vec::new();
-    for (name, cfg) in &raw_configs {
-        let p = configs_dir.join(format!("{name}.cfg"));
-        fs::write(&p, cfg).expect("write");
-        file_paths.push(p);
-    }
+    let file_paths: Vec<PathBuf> = raw_configs
+        .iter()
+        .map(|(name, cfg)| {
+            let p = configs_dir.join(format!("{name}.cfg"));
+            fs::write(&p, cfg).expect("write");
+            p
+        })
+        .collect();
     let opened = Network::open(&dir)
         .expect("open")
         .with_layer1(Layer1Topology::default())
         .with_facts(OperationalFactBundle::default())
         .with_lowering_mode(LoweringMode::ActiveOnly);
     assert_eq!(opened.stats().total_devices, raw_configs.len());
+    assert_eq!(
+        Network::from_files(&file_paths)
+            .expect("from_files")
+            .stats()
+            .total_devices,
+        raw_configs.len()
+    );
+    assert_eq!(
+        Network::from_typed_configs(vec![(
+            "r1",
+            (Platform::CiscoIos, raw_configs[0].1.as_str())
+        )])
+        .stats()
+        .total_devices,
+        1
+    );
 
-    let from_files = Network::from_files(&file_paths).expect("from_files");
-    assert_eq!(from_files.stats().total_devices, raw_configs.len());
-
-    let typed = Network::from_typed_configs(vec![(
-        "r1",
-        (Platform::CiscoIos, raw_configs[0].1.as_str()),
-    )]);
-    assert_eq!(typed.stats().total_devices, 1);
-
-    // 5. Direct LazySnapshot::from_dir & from_files & from_map
     let mut lazy = LazySnapshot::from_dir(&dir)
         .expect("lazy from_dir")
         .with_layer1_topology(Layer1Topology::default())
         .with_facts(OperationalFactBundle::default())
         .with_lowering_mode(LoweringMode::Full);
     let r1_only = vec!["r1".to_string()];
-    let _ = lazy.routes(&r1_only).expect("lazy routes");
-    let _ = lazy.bgp_rib(Some("r1"), None).expect("lazy bgp_rib");
-    let _ = lazy.interface_properties(&r1_only).expect("lazy ifaces");
-    let _ = lazy.node_properties(&r1_only).expect("lazy nodes");
-    let _ = lazy.unused_structures(&r1_only).expect("lazy unused");
-    let _ = lazy.undefined_references(&r1_only).expect("lazy undef");
-    let _ = lazy
-        .bgp_session_compatibility(&r1_only)
-        .expect("lazy bgp_compat");
-    let _ = lazy
-        .ospf_session_compatibility(&r1_only)
-        .expect("lazy ospf_compat");
-    let _ = lazy.ip_owners(&r1_only).expect("lazy ip_owners");
-    let _ = lazy.layer3_edges(&r1_only).expect("lazy l3");
-    let _ = lazy.management_posture(&r1_only, false).expect("lazy mgmt");
-    let _ = LazySnapshot::from_files(&file_paths).expect("lazy from_files");
-    let _ = NodeSelector::all();
-    let _ = fs::remove_dir_all(&dir);
+    ok_arg!(lazy, &r1_only; routes, interface_properties, node_properties, unused_structures, undefined_references, bgp_session_compatibility, ospf_session_compatibility, ip_owners, layer3_edges);
+    expect_all!(
+        lazy.bgp_rib(Some("r1"), None) => "lazy bgp_rib",
+        lazy.management_posture(&r1_only, false) => "lazy mgmt",
+        LazySnapshot::from_files(&file_paths) => "lazy from_files",
+    );
+    let _ = (NodeSelector::all(), fs::remove_dir_all(&dir));
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn boost3_srv6_bier_nftables_and_panorama_xml_hooks() {
     // 1. SRv6 trace_srv6 (normal + link-failure TI-LFA FRR on & off)
     let srv6_snap = build_snap("srv6_usid_flexalgo_l3vpn_tilfa_mcdc.json");
@@ -271,25 +224,13 @@ fn boost3_srv6_bier_nftables_and_panorama_xml_hooks() {
     let flow: Flow = Packet::tcp("192.168.10.1", "192.168.20.1", 443)
         .expect("flow")
         .into();
-    let _ = engine.trace_srv6(&start, flow, None, &[], false);
-    let _ = engine.trace_srv6(
-        &start,
-        flow,
-        None,
-        &[("PE1".to_string(), "GigabitEthernet0/0/0/0".to_string())],
-        true,
-    );
-    let _ = engine.trace_srv6(
-        &start,
-        flow,
-        None,
-        &[("PE1".to_string(), "GigabitEthernet0/0/0/0".to_string())],
-        false,
-    );
+    let failed = [("PE1".to_string(), "GigabitEthernet0/0/0/0".to_string())];
+    for (links, frr) in [(&[][..], false), (&failed[..], true), (&failed[..], false)] {
+        let _ = engine.trace_srv6(&start, flow, None, links, frr);
+    }
 
     // 2. BIER replicate_packet on boost3_multicast_mvpn_bier_mcdc.json
-    let mcast_snap = build_snap("boost3_multicast_mvpn_bier_mcdc.json");
-    let mcast_dp = Dataplane::from_snapshot(&mcast_snap);
+    let mcast_dp = Dataplane::from_snapshot(&build_snap("boost3_multicast_mvpn_bier_mcdc.json"));
     let _ = mcast_dp
         .multicast()
         .bier
@@ -297,11 +238,13 @@ fn boost3_srv6_bier_nftables_and_panorama_xml_hooks() {
 
     // 3. emit_nftables_ruleset + translate_device on boost3_codecs_sros_linux_mgmt_aaa_mcdc.json
     let linux_snap = build_snap("boost3_codecs_sros_linux_mgmt_aaa_mcdc.json");
+    let spec = MigrationSpec::new(Platform::AristaEos);
     for dev in linux_snap.devices().values() {
-        let _ = emit_nftables_ruleset(&dev.neutral);
-        let spec = MigrationSpec::new(Platform::AristaEos);
-        let _ = translate_device(dev, &spec, RenderMode::AuditDropResidual);
-        let _ = translate_device(dev, &spec, RenderMode::Strict);
+        let _ = (
+            emit_nftables_ruleset(&dev.neutral),
+            translate_device(dev, &spec, RenderMode::AuditDropResidual),
+            translate_device(dev, &spec, RenderMode::Strict),
+        );
     }
 
     // 4. Panorama XML export & HA pair flattening
@@ -330,22 +273,16 @@ fn boost3_srv6_bier_nftables_and_panorama_xml_hooks() {
     <pre-rulebase>
       <security><rules>
         <entry name="allow-web">
-          <from><member>trust</member></from>
-          <to><member>untrust</member></to>
-          <source><member>GRP_ALL</member></source>
-          <destination><member>any</member></destination>
-          <application><member>APP_WEB</member></application>
-          <service><member>SGRP_WEB</member></service>
-          <action>allow</action>
-          <log-end>yes</log-end>
+          <from><member>trust</member></from><to><member>untrust</member></to>
+          <source><member>GRP_ALL</member></source><destination><member>any</member></destination>
+          <application><member>APP_WEB</member></application><service><member>SGRP_WEB</member></service>
+          <action>allow</action><log-end>yes</log-end>
         </entry>
       </rules></security>
       <nat><rules>
         <entry name="snat-out">
-          <from><member>trust</member></from>
-          <to><member>untrust</member></to>
-          <source><member>NET_CORP</member></source>
-          <destination><member>any</member></destination>
+          <from><member>trust</member></from><to><member>untrust</member></to>
+          <source><member>NET_CORP</member></source><destination><member>any</member></destination>
           <source-translation><dynamic-ip-and-port><translated-address><member>HOST_WEB</member></translated-address></dynamic-ip-and-port></source-translation>
         </entry>
       </rules></nat>
@@ -353,12 +290,9 @@ fn boost3_srv6_bier_nftables_and_panorama_xml_hooks() {
     <post-rulebase>
       <security><rules>
         <entry name="deny-all">
-          <from><member>any</member></from>
-          <to><member>any</member></to>
-          <source><member>any</member></source>
-          <destination><member>any</member></destination>
-          <service><member>any</member></service>
-          <action>deny</action>
+          <from><member>any</member></from><to><member>any</member></to>
+          <source><member>any</member></source><destination><member>any</member></destination>
+          <service><member>any</member></service><action>deny</action>
         </entry>
       </rules></security>
     </post-rulebase>
@@ -370,12 +304,9 @@ fn boost3_srv6_bier_nftables_and_panorama_xml_hooks() {
         <pre-rulebase>
           <security><rules>
             <entry name="dg-allow-dns">
-              <from><member>trust</member></from>
-              <to><member>dmz</member></to>
-              <source><member>NET_CORP</member></source>
-              <destination><member>RANGE_DMZ</member></destination>
-              <service><member>SVC_DNS</member></service>
-              <action>allow</action>
+              <from><member>trust</member></from><to><member>dmz</member></to>
+              <source><member>NET_CORP</member></source><destination><member>RANGE_DMZ</member></destination>
+              <service><member>SVC_DNS</member></service><action>allow</action>
             </entry>
           </rules></security>
         </pre-rulebase>

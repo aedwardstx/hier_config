@@ -12,76 +12,72 @@ pub(crate) struct ResolvedDevice {
     pub(crate) generated_static_routes: Vec<GeneratedStaticRoutesSpec>,
 }
 
+fn expect_scen<T, E: std::fmt::Display>(res: Result<T, E>, label: &str, ctx: &str) -> T {
+    res.unwrap_or_else(|err| panic!("scenario '{label}': {ctx} failed: {err}"))
+}
+
+fn expect_dev<T, E: std::fmt::Display>(res: Result<T, E>, label: &str, dev: &str, ctx: &str) -> T {
+    res.unwrap_or_else(|err| panic!("scenario '{label}': {ctx} failed for '{dev}': {err}"))
+}
+
 pub(crate) fn resolve_device_configs(
     scenario_path: &Path,
     scenario: &DeclarativeScenario,
 ) -> Vec<ResolvedDevice> {
     let base_dir = scenario_path.parent().unwrap_or_else(|| Path::new("."));
+    let sname = scenario.name.as_str();
     scenario
         .devices
         .iter()
         .map(|dev| {
+            macro_rules! ok {
+                ($e:expr, $ctx:expr) => {
+                    expect_dev($e, sname, &dev.name, $ctx)
+                };
+            }
             let platform = parse_platform(&dev.platform);
             let text = match (&dev.config, &dev.config_file) {
                 (Some(inline), None) => inline.clone(),
                 (None, Some(rel_path)) => {
                     let full = base_dir.join(rel_path);
-                    fs::read_to_string(&full).unwrap_or_else(|err| {
-                        panic!(
-                            "scenario '{}': failed to read config_file '{}': {err}",
-                            scenario.name,
-                            full.display()
-                        )
-                    })
+                    expect_scen(
+                        fs::read_to_string(&full),
+                        sname,
+                        &format!("read config_file '{}'", full.display()),
+                    )
                 }
                 _ => panic!(
-                    "scenario '{}': device '{}' must specify exactly one of `config` or `config_file`",
-                    scenario.name, dev.name
+                    "scenario '{sname}': device '{}' must specify exactly one of `config` or `config_file`",
+                    dev.name
                 ),
             };
-            let transparent_bridges: Vec<TransparentBridgeChain> = dev
+            let transparent_bridges = dev
                 .transparent_bridges
                 .iter()
-                .map(|v| {
-                    serde_json::from_value(v.clone()).unwrap_or_else(|err| {
-                        panic!(
-                            "scenario '{}': invalid transparent_bridges entry on '{}': {err}",
-                            scenario.name, dev.name
-                        )
-                    })
-                })
+                .map(|v| ok!(serde_json::from_value(v.clone()), "transparent_bridges"))
                 .collect();
-            let sdwan_overlay: Option<SdWanOverlayConfig> = dev.sdwan_overlay.as_ref().map(|v| {
-                serde_json::from_value(v.clone()).unwrap_or_else(|err| {
-                    panic!(
-                        "scenario '{}': invalid sdwan_overlay on '{}': {err}",
-                        scenario.name, dev.name
-                    )
-                })
-            });
+            let sdwan_overlay = dev
+                .sdwan_overlay
+                .as_ref()
+                .map(|v| ok!(serde_json::from_value(v.clone()), "sdwan_overlay"));
             for cli in &dev.cli_outputs {
                 assert!(
                     !cli.command.trim().is_empty(),
-                    "scenario '{}': device '{}' has cli_outputs entry with empty command",
-                    scenario.name,
+                    "scenario '{sname}': device '{}' has cli_outputs entry with empty command",
                     dev.name
                 );
                 assert!(
                     matches!(cli.format.as_str(), "text" | "json"),
-                    "scenario '{}': device '{}' cli_outputs '{}' has unsupported format '{}'",
-                    scenario.name,
+                    "scenario '{sname}': device '{}' cli_outputs '{}' has unsupported format '{}'",
                     dev.name,
                     cli.command,
                     cli.format
                 );
                 if cli.format == "json" && !cli.truncated {
-                    let _: serde_json::Value =
-                        serde_json::from_str(&cli.output).unwrap_or_else(|err| {
-                            panic!(
-                                "scenario '{}': device '{}' cli_outputs '{}' invalid JSON: {err}",
-                                scenario.name, dev.name, cli.command
-                            )
-                        });
+                    let _: serde_json::Value = ok!(
+                        serde_json::from_str(&cli.output),
+                        &format!("cli_outputs '{}' JSON", cli.command)
+                    );
                 }
             }
             ResolvedDevice {
@@ -119,21 +115,24 @@ pub(crate) fn verify_strict_neutral_identical_emit(
         "scenario '{label}': device '{dev_name}' has non-empty residual under require_identical_neutral_emit=true: {:?}",
         neutral.residual
     );
-    let rendered = render_tree(neutral, platform, RenderMode::Strict).unwrap_or_else(|err| {
-        panic!("scenario '{label}': strict NeutralConfig render failed for '{dev_name}': {err}")
-    });
+    let rendered = expect_dev(
+        render_tree(neutral, platform, RenderMode::Strict),
+        label,
+        dev_name,
+        "strict NeutralConfig render",
+    );
     let emitted_text = rendered.tree.dump_simple(false).join("\n");
-    let input_lines = normalize_cli_lines(input_text);
-    let emitted_lines = normalize_cli_lines(&emitted_text);
     assert_eq!(
-        emitted_lines, input_lines,
+        normalize_cli_lines(&emitted_text),
+        normalize_cli_lines(input_text),
         "scenario '{label}': NeutralConfig-only emitted CLI differs from input CLI on '{dev_name}'.\n--- input ---\n{input_text}\n--- emitted ---\n{emitted_text}"
     );
-    let workflow = WorkflowRemediation::new(input_tree.clone(), rendered.tree)
-        .unwrap_or_else(|err| panic!("scenario '{label}': WorkflowRemediation failed: {err}"));
-    let remediation = workflow
-        .remediation_config()
-        .unwrap_or_else(|err| panic!("scenario '{label}': remediation_config failed: {err}"));
+    let workflow = expect_scen(
+        WorkflowRemediation::new(input_tree.clone(), rendered.tree),
+        label,
+        "WorkflowRemediation",
+    );
+    let remediation = expect_scen(workflow.remediation_config(), label, "remediation_config");
     assert!(
         remediation.is_empty(),
         "scenario '{label}': non-empty WorkflowRemediation diff for '{dev_name}':\n{}",
@@ -148,39 +147,37 @@ pub(crate) fn parse_standalone_device(
     text: &str,
 ) -> NeutralDeviceConfig {
     if platform == DevicePlatform::Linux {
-        return parse_linux_network_config(text).unwrap_or_else(|err| {
-            panic!("scenario '{label}': parse_linux_network_config failed for '{dev_name}': {err}")
-        });
+        return expect_dev(
+            parse_linux_network_config(text),
+            label,
+            dev_name,
+            "parse_linux_network_config",
+        );
     }
+    let with_lb = |f: fn(&str, &mut NeutralConfig)| {
+        let mut m = NeutralConfig::new();
+        f(text, &mut m);
+        m
+    };
     let model = match platform {
         DevicePlatform::CiscoAsa => parse_cisco_asa_config(text),
         DevicePlatform::PaloAlto => parse_palo_alto_config(text),
         DevicePlatform::CheckPoint => parse_checkpoint_config(text),
         DevicePlatform::FrrCumulusSonic => parse_frr_cumulus_sonic_config(text),
-        DevicePlatform::Linux => unreachable!(),
-        DevicePlatform::F5Bigip => {
-            let mut m = NeutralConfig::new();
-            parse_f5_bigip_lb(text, &mut m);
-            m
-        }
+        DevicePlatform::F5Bigip => with_lb(parse_f5_bigip_lb),
         DevicePlatform::F5Tmsh => parse_f5_tmsh_config(text),
-        DevicePlatform::A10Acos => {
-            let mut m = NeutralConfig::new();
-            parse_a10_slb(text, &mut m);
-            m
-        }
-        DevicePlatform::HaProxy => {
-            let mut m = NeutralConfig::new();
-            parse_haproxy_lb(text, &mut m);
-            m
-        }
+        DevicePlatform::A10Acos => with_lb(parse_a10_slb),
+        DevicePlatform::HaProxy => with_lb(parse_haproxy_lb),
         DevicePlatform::NokiaSros => parse_nokia_sros_config(text),
         DevicePlatform::Fastpath => parse_fastpath_config(text),
         DevicePlatform::Mrv => parse_mrv_config(text),
-        DevicePlatform::OpenConfig => parse_openconfig_json(dev_name, text).unwrap_or_else(|err| {
-            panic!("scenario '{label}': parse_openconfig_json failed for '{dev_name}': {err}")
-        }),
-        DevicePlatform::Core(_) => unreachable!("Core platform handled separately"),
+        DevicePlatform::OpenConfig => expect_dev(
+            parse_openconfig_json(dev_name, text),
+            label,
+            dev_name,
+            "parse_openconfig_json",
+        ),
+        DevicePlatform::Linux | DevicePlatform::Core(_) => unreachable!(),
     };
     NeutralDeviceConfig::from_model(model)
 }
@@ -188,50 +185,21 @@ pub(crate) fn parse_standalone_device(
 /// Exercises `Tree::dump()` / `from_dump()` round-trip and platform `ConfigView`
 /// accessors on a parsed core `Tree`.
 pub(crate) fn exercise_tree_view_and_dump(label: &str, dev_name: &str, tree: &Tree) {
-    let dump = tree.dump();
-    let reloaded = from_dump(tree.driver.clone(), &dump).unwrap_or_else(|err| {
-        panic!("scenario '{label}': from_dump failed for '{dev_name}': {err}")
-    });
+    let reloaded = expect_dev(
+        from_dump(tree.driver.clone(), &tree.dump()),
+        label,
+        dev_name,
+        "from_dump",
+    );
     assert_eq!(
         reloaded.dump_simple(false),
         tree.dump_simple(false),
         "scenario '{label}': dump/from_dump round-trip mismatch for '{dev_name}'"
     );
-
     if let Some(view) = config_view(tree) {
-        let _ = view.hostname();
-        let _ = view.ipv4_default_gw();
-        let _ = view.interface_names();
-        let _ = view.interface_names_mentioned();
-        let _ = view.vlan_ids();
-        let _ = view.vlans();
-        let _ = view.location();
-        let _ = view.module_numbers();
-        let _ = view.stack_members();
-        let _ = view.bundle_interface_views();
+        touch!(view; hostname, ipv4_default_gw, interface_names, interface_names_mentioned, vlan_ids, vlans, location, module_numbers, stack_members, bundle_interface_views);
         for iface in view.interface_views() {
-            let _ = iface.name();
-            let _ = iface.description();
-            let _ = iface.enabled();
-            let _ = iface.ipv4_interface();
-            let _ = iface.ipv4_interfaces();
-            let _ = iface.is_loopback();
-            let _ = iface.is_subinterface();
-            let _ = iface.is_svi();
-            let _ = iface.vrf();
-            let _ = iface.is_bundle();
-            let _ = iface.bundle_id();
-            let _ = iface.bundle_name();
-            let _ = iface.bundle_member_interfaces();
-            let _ = iface.dot1q_mode();
-            let _ = iface.native_vlan();
-            let _ = iface.tagged_vlans();
-            let _ = iface.tagged_all();
-            let _ = iface.has_nac();
-            let _ = iface.is_physical();
-            let _ = iface.duplex();
-            let _ = iface.speed();
-            let _ = iface.poe();
+            touch!(iface; name, description, enabled, ipv4_interface, ipv4_interfaces, is_loopback, is_subinterface, is_svi, vrf, is_bundle, bundle_id, bundle_name, bundle_member_interfaces, dot1q_mode, native_vlan, tagged_vlans, tagged_all, has_nac, is_physical, duplex, speed, poe);
         }
     }
 }
@@ -245,39 +213,28 @@ pub(crate) fn verify_perturbation_workflow_diff(
     base_tree: &Tree,
     pert_text: &str,
 ) {
-    let pert_tree = Tree::from_str(platform, pert_text).unwrap_or_else(|err| {
-        panic!("scenario '{label}': pert Tree::from_str failed for '{dev_name}': {err}")
-    });
-    let workflow =
-        WorkflowRemediation::new(base_tree.clone(), pert_tree.clone()).unwrap_or_else(|err| {
-            panic!("scenario '{label}': WorkflowRemediation::new failed for '{dev_name}': {err}")
-        });
-    let rem = workflow.remediation_config().unwrap_or_else(|err| {
-        panic!("scenario '{label}': remediation_config failed for '{dev_name}': {err}")
-    });
-    let rollback = workflow.rollback_config().unwrap_or_else(|err| {
-        panic!("scenario '{label}': rollback_config failed for '{dev_name}': {err}")
-    });
-    let future = base_tree.future(rem, true).unwrap_or_else(|err| {
-        panic!("scenario '{label}': future(remediation) failed for '{dev_name}': {err}")
-    });
-    let _diff = future.unified_diff(&pert_tree);
-    let _rolled_back = future.future(rollback, true).unwrap_or_else(|err| {
-        panic!("scenario '{label}': future(rollback) failed for '{dev_name}': {err}")
-    });
-    let _rem_text = workflow.remediation_text(&[], &[]).unwrap_or_else(|err| {
-        panic!("scenario '{label}': remediation_text failed for '{dev_name}': {err}")
-    });
-    let _roll_text = workflow.rollback_text(&[], &[]).unwrap_or_else(|err| {
-        panic!("scenario '{label}': rollback_text failed for '{dev_name}': {err}")
-    });
-    let _ = workflow.remediation_netconf_xml(None);
-    let _ = workflow.remediation_gnmi(None);
+    macro_rules! ok {
+        ($e:expr, $ctx:literal) => {
+            expect_dev($e, label, dev_name, $ctx)
+        };
+    }
+    let pert_tree = ok!(Tree::from_str(platform, pert_text), "pert Tree::from_str");
+    let wf = ok!(
+        WorkflowRemediation::new(base_tree.clone(), pert_tree.clone()),
+        "WorkflowRemediation::new"
+    );
+    let rem = ok!(wf.remediation_config(), "remediation_config");
+    let rollback = ok!(wf.rollback_config(), "rollback_config");
+    let future = ok!(base_tree.future(rem, true), "future(remediation)");
+    let _ = future.unified_diff(&pert_tree);
+    let _ = ok!(future.future(rollback, true), "future(rollback)");
+    let _ = ok!(wf.remediation_text(&[], &[]), "remediation_text");
+    let _ = ok!(wf.rollback_text(&[], &[]), "rollback_text");
+    let _ = (wf.remediation_netconf_xml(None), wf.remediation_gnmi(None));
 }
 
 /// Exercises JSON/XML round-trips, callbacks, tagging, and child manipulation
 /// once per modified base `Platform` device in a scenario.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn verify_base_device_workflow(
     label: &str,
     dev_name: &str,
@@ -286,205 +243,162 @@ pub(crate) fn verify_base_device_workflow(
     base_tree: &Tree,
 ) {
     static EXERCISED_PLATFORMS: OnceLock<Mutex<BTreeSet<usize>>> = OnceLock::new();
-    let should_run = EXERCISED_PLATFORMS
-        .get_or_init(|| Mutex::new(BTreeSet::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(platform as usize);
-    if !should_run {
+    if !lock_unpoison(EXERCISED_PLATFORMS.get_or_init(|| Mutex::new(BTreeSet::new())))
+        .insert(platform as usize)
+    {
         return;
     }
+    macro_rules! ok {
+        ($e:expr, $ctx:literal) => {
+            expect_dev($e, label, dev_name, $ctx)
+        };
+    }
     let json_text = to_json(base_tree, Some(2));
-    let _ = from_json(base_tree.driver.clone(), &json_text, None);
-    let _ = detect_structured_format(&json_text);
-    let _ = config_from_text(platform, base_text);
+    let _ = (
+        from_json(base_tree.driver.clone(), &json_text, None),
+        detect_structured_format(&json_text),
+        config_from_text(platform, base_text),
+    );
     if matches!(platform, Platform::JuniperJunos | Platform::Vyos) {
         let _ = convert_to_set_commands(base_text);
     }
     let cb_called = std::cell::Cell::new(false);
-    let _ = Tree::from_str_with_callbacks(
-        platform,
-        base_text,
-        [|_: &mut Tree| {
-            cb_called.set(true);
-        }],
-    );
+    let _ =
+        Tree::from_str_with_callbacks(platform, base_text, [|_: &mut Tree| cb_called.set(true)]);
     assert!(cb_called.get());
 
-    // Exercise Tree tagging, ordering, unused-object detection, and child manipulation.
     let mut tagged = base_tree.clone();
     let root = tagged.root;
-    let top_children: Vec<_> = tagged.arena[root].children.iter().collect();
-    if let Some(&first_child) = top_children.first() {
+    let first_child = tagged.arena[root].children.iter().next();
+    if let Some(first_child) = first_child {
         let first_text = tagged.arena[first_child].text.to_string();
         assert_eq!(
             tagged.get_child_by_text(root, &first_text),
             Some(first_child)
         );
-        assert!(tagged.depth(first_child) >= 1);
-        let _ = tagged.indentation(first_child);
-        assert!(!tagged.path(first_child).is_empty() && tagged.depth(first_child) >= 1);
-        let _ = tagged.cisco_style_text(first_child, TextStyle::WithoutComments, None);
-        let _ = tagged.cisco_style_text(first_child, TextStyle::WithComments, None);
-
-        let tag_rule = TagRule {
-            match_rules: vec![MatchRule::equals(first_text.as_str())],
-            apply_tags: BTreeSet::from(["audit".to_string()]),
-        };
-        tagged.apply_tag_rules(&[tag_rule]);
-        tagged.tags_add(root, &["staging"]);
-        assert!(tagged.tags(root).contains("audit"));
-        assert!(tagged.tags(root).contains("staging"));
+        assert!(tagged.depth(first_child) >= 1 && !tagged.path(first_child).is_empty());
+        let _ = (
+            tagged.indentation(first_child),
+            tagged.cisco_style_text(first_child, TextStyle::WithoutComments, None),
+            tagged.cisco_style_text(first_child, TextStyle::WithComments, None),
+        );
         let audit_set = BTreeSet::from(["audit".to_string()]);
-        let filtered = tagged.with_tags(&audit_set).unwrap_or_else(|err| {
-            panic!("scenario '{label}': with_tags failed for '{dev_name}': {err}")
-        });
-        assert!(!filtered.is_empty());
-        let _ = tagged.rendered_text_by_tags(&["audit"], &[]);
-        let _ = tagged.rendered_text_by_tags(&[], &["staging"]);
-        let _ = tagged.all_children_sorted_by_tags(root, &["audit"], &[]);
+        tagged.apply_tag_rules(&[TagRule {
+            match_rules: vec![MatchRule::equals(first_text.as_str())],
+            apply_tags: audit_set.clone(),
+        }]);
+        tagged.tags_add(root, &["staging"]);
+        assert!(tagged.tags(root).contains("audit") && tagged.tags(root).contains("staging"));
+        assert!(!ok!(tagged.with_tags(&audit_set), "with_tags").is_empty());
+        let _ = (
+            tagged.rendered_text_by_tags(&["audit"], &[]),
+            tagged.rendered_text_by_tags(&[], &["staging"]),
+            tagged.all_children_sorted_by_tags(root, &["audit"], &[]),
+        );
         tagged.tags_remove(root, &["staging"]);
         tagged.set_tags(first_child, BTreeSet::new());
         tagged.set_order_weight();
-        let _ = tagged.unused_objects();
-        let _ = tagged.all_children(root);
-        let _ = tagged.all_children_sorted(root);
+        let _ = (
+            tagged.unused_objects(),
+            tagged.all_children(root),
+            tagged.all_children_sorted(root),
+        );
         tagged.delete_child(first_child);
     }
 
-    // Exercise XML round-trip with attributes, nested elements, #text, and repeated keyed elements.
     let xml_doc = format!(
         "<config version=\"1.0\"><device name=\"{dev_name}\"><hostname>{dev_name}</hostname>\
          <interface><name>eth0</name><description>uplink &amp; core</description></interface>\
          <interface><name>eth1</name><description>peering</description></interface>\
          </device></config>"
     );
-    let xml_tree = from_xml(Driver::for_platform(platform), &xml_doc, None).unwrap_or_else(|err| {
-        panic!("scenario '{label}': from_xml failed for '{dev_name}': {err}")
-    });
-    let xml_rendered = to_xml(&xml_tree)
-        .unwrap_or_else(|err| panic!("scenario '{label}': to_xml failed for '{dev_name}': {err}"));
-    let xml_roundtrip = from_xml(Driver::for_platform(platform), &xml_rendered, None)
-        .unwrap_or_else(|err| {
-            panic!("scenario '{label}': from_xml round-trip failed for '{dev_name}': {err}")
-        });
-    assert_eq!(
-        xml_roundtrip.dump_simple(false),
-        xml_tree.dump_simple(false)
+    let xml_tree = ok!(
+        from_xml(Driver::for_platform(platform), &xml_doc, None),
+        "from_xml"
     );
+    let xml_rendered = ok!(to_xml(&xml_tree), "to_xml");
+    let xml_rt = ok!(
+        from_xml(Driver::for_platform(platform), &xml_rendered, None),
+        "from_xml round-trip"
+    );
+    assert_eq!(xml_rt.dump_simple(false), xml_tree.dump_simple(false));
     let _ = to_xml(base_tree);
 }
 
-pub(crate) fn verify_ipv4_acl_intern(
-    label: &str,
-    dev_name: &str,
-    store: &mut AclStore,
-    acl: &hier_config_ir::IpAccessList,
-) {
-    let c1 = store.intern_ipv4(acl);
-    let c2 = store.intern_ipv4(acl);
-    assert!(
-        Arc::ptr_eq(&c1, &c2),
-        "scenario '{label}': AclStore::intern_ipv4 not deterministic for '{dev_name}' ACL '{}'",
-        acl.name
-    );
-    let c3 = store.intern_arc_ipv4(&c1);
-    assert!(
-        Arc::ptr_eq(&c1, &c3),
-        "scenario '{label}': AclStore::intern_arc_ipv4 not deterministic for '{dev_name}' ACL '{}'",
-        acl.name
-    );
-    let dup_arc = Arc::new(hier_config_ir::CanonicalIpv4Acl::from_ip_access_list(acl));
-    assert!(Arc::ptr_eq(&c1, &store.intern_arc_ipv4(&dup_arc)));
-    assert!(Arc::ptr_eq(&c1, &store.intern_arc_ipv4(&dup_arc)));
-    assert_eq!(
-        c1.to_ip_access_list(),
-        *acl,
-        "scenario '{label}': CanonicalIpv4Acl round-trip mismatch for '{dev_name}' ACL '{}'",
-        acl.name
-    );
-    let matcher = c1.to_soa_matcher();
-    assert_eq!(matcher.len(), acl.lines.len());
-    let _ = matcher.first_match(
-        Ipv4Addr::new(10, 0, 0, 1).to_bits(),
-        Ipv4Addr::new(10, 0, 1, 1).to_bits(),
-        6,
-        54321,
-        443,
-    );
-}
-
-pub(crate) fn verify_ipv6_acl_intern(
-    label: &str,
-    dev_name: &str,
-    store: &mut AclStore,
-    acl: &hier_config_ir::Ipv6AccessList,
-) {
-    let c1 = store.intern_ipv6(acl);
-    let c2 = store.intern_ipv6(acl);
-    assert!(
-        Arc::ptr_eq(&c1, &c2),
-        "scenario '{label}': AclStore::intern_ipv6 not deterministic for '{dev_name}' ACL '{}'",
-        acl.name
-    );
-    let c3 = store.intern_arc_ipv6(&c1);
-    assert!(
-        Arc::ptr_eq(&c1, &c3),
-        "scenario '{label}': AclStore::intern_arc_ipv6 not deterministic for '{dev_name}' ACL '{}'",
-        acl.name
-    );
-    let dup_arc = Arc::new(hier_config_ir::CanonicalIpv6Acl::from_ipv6_access_list(acl));
-    assert!(Arc::ptr_eq(&c1, &store.intern_arc_ipv6(&dup_arc)));
-    assert!(Arc::ptr_eq(&c1, &store.intern_arc_ipv6(&dup_arc)));
-    assert_eq!(
-        c1.to_ipv6_access_list(),
-        *acl,
-        "scenario '{label}': CanonicalIpv6Acl round-trip mismatch for '{dev_name}' ACL '{}'",
-        acl.name
-    );
+macro_rules! verify_acl_intern {
+    ($label:expr, $dev:expr, $store:expr, $acl:expr, $intern:ident, $intern_arc:ident, $canon:path, $from_acl:ident, $to_acl:ident) => {{
+        let c1 = $store.$intern($acl);
+        assert!(Arc::ptr_eq(&c1, &$store.$intern($acl)));
+        assert!(Arc::ptr_eq(&c1, &$store.$intern_arc(&c1)));
+        let dup = Arc::new(<$canon>::$from_acl($acl));
+        assert!(Arc::ptr_eq(&c1, &$store.$intern_arc(&dup)));
+        assert!(Arc::ptr_eq(&c1, &$store.$intern_arc(&dup)));
+        assert_eq!(
+            c1.$to_acl(),
+            *$acl,
+            "scenario '{}': canonical ACL round-trip mismatch for '{}' ACL '{}'",
+            $label,
+            $dev,
+            $acl.name
+        );
+        c1
+    }};
 }
 
 /// Verifies deterministic `AclStore` interning, canonical reconstruction,
 /// `SoaIpv4AclMatcher` compilation, `FddArena` ACL compilation/evaluation,
-/// `BddArena::collect_garbage_since`, and `CatalogMap` / `SharedStrSet` / secret redaction
-/// across all ACLs and devices in `snapshot`.
+/// `BddArena::collect_garbage_since`, and `SnapshotAclCache` across all ACLs.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub(crate) fn verify_snapshot_acl_store(label: &str, snapshot: &NetworkSnapshot) {
-    let mut store = AclStore::new();
-    let mut fdd = FddArena::new();
-    let mut reach_arena = BddArena::new();
-    let mut v4_seen = 0usize;
-    let mut v6_seen = 0usize;
-    let mut bdd_gc_checked = false;
+    let (mut store, mut fdd, mut reach_arena) = (AclStore::new(), FddArena::new(), BddArena::new());
+    let (mut v4_seen, mut v6_seen, mut bdd_gc_checked) = (0usize, 0usize, false);
 
     for (dev_name, dev_cfg) in snapshot.devices() {
         for acl in dev_cfg.neutral.ipv4_acls_or_empty().values() {
             v4_seen += 1;
-            verify_ipv4_acl_intern(label, dev_name, &mut store, acl);
+            let c1 = verify_acl_intern!(
+                label,
+                dev_name,
+                store,
+                acl,
+                intern_ipv4,
+                intern_arc_ipv4,
+                hier_config_ir::CanonicalIpv4Acl,
+                from_ip_access_list,
+                to_ip_access_list
+            );
+            let matcher = c1.to_soa_matcher();
+            assert_eq!(matcher.len(), acl.lines.len());
+            let _ = matcher.first_match(
+                Ipv4Addr::new(10, 0, 0, 1).to_bits(),
+                Ipv4Addr::new(10, 0, 1, 1).to_bits(),
+                6,
+                54321,
+                443,
+            );
 
             let compiled = fdd.compile_ipv4_acl(acl);
             let compiled_cfg = fdd.compile_ipv4_acl_with_config(&dev_cfg.neutral, acl);
             let universe = fdd.encode_ipv4_only();
-            let restricted = fdd.compile_ipv4_acl_restricted(acl, universe);
             assert_eq!(
-                compiled.permit, restricted,
+                compiled.permit,
+                fdd.compile_ipv4_acl_restricted(acl, universe),
                 "scenario '{label}': FDD restricted IPv4 ACL mismatch on '{dev_name}' ACL '{}'",
                 acl.name
             );
             assert_eq!(compiled_cfg.effective_lines.len(), acl.lines.len());
             if let Some(witness) = fdd.sat_flow(compiled.permit) {
-                assert!(fdd.eval(compiled.permit, witness));
-                assert!(!fdd.eval(compiled.deny, witness));
+                assert!(fdd.eval(compiled.permit, witness) && !fdd.eval(compiled.deny, witness));
                 let _ = test_filter_with_config(&dev_cfg.neutral, acl, witness);
-                let canon = store.intern_ipv4(acl);
-                let soa = canon.to_soa_matcher();
-                let _ = test_soa_filter(&soa, witness);
+                let _ = test_soa_filter(&matcher, witness);
             }
             let _ = filter_line_reachability_with_config(&mut reach_arena, &dev_cfg.neutral, acl);
-            let _projected = fdd.exists_field(compiled.permit, FddField::SrcPort);
             let nat_pfx: Ipv4Prefix = "100.64.0.0/16".parse().expect("valid nat prefix");
-            let _rewritten = fdd.rewrite_ipv4_field(compiled.permit, FddField::SrcIp, nat_pfx);
-            let _ = fdd.node_count();
+            let _ = (
+                fdd.exists_field(compiled.permit, FddField::SrcPort),
+                fdd.rewrite_ipv4_field(compiled.permit, FddField::SrcIp, nat_pfx),
+                fdd.node_count(),
+            );
 
             if !bdd_gc_checked && !acl.lines.is_empty() {
                 bdd_gc_checked = true;
@@ -494,30 +408,42 @@ pub(crate) fn verify_snapshot_acl_store(label: &str, snapshot: &NetworkSnapshot)
                 let _ = compile_acl_to_bdds_with_config(&mut arena, &dev_cfg.neutral, acl)
                     .expect("compile_acl_to_bdds_with_config");
                 let pinned = arena.allocated_slots();
-                let scratch = arena
-                    .and(compiled_bdd.permit_bdd, compiled_bdd.deny_bdd)
-                    .expect("scratch bdd");
-                assert_eq!(scratch, BddArena::FALSE);
-                let _freed_since = arena.collect_garbage_since(pinned, &[compiled_bdd.permit_bdd]);
-                let _freed_all = arena.collect_garbage(&[compiled_bdd.permit_bdd]);
-                let _ = arena.fixed_leading_bits_u32(compiled_bdd.permit_bdd, 0, 16);
+                assert_eq!(
+                    arena
+                        .and(compiled_bdd.permit_bdd, compiled_bdd.deny_bdd)
+                        .expect("scratch bdd"),
+                    BddArena::FALSE
+                );
+                let _ = (
+                    arena.collect_garbage_since(pinned, &[compiled_bdd.permit_bdd]),
+                    arena.collect_garbage(&[compiled_bdd.permit_bdd]),
+                    arena.fixed_leading_bits_u32(compiled_bdd.permit_bdd, 0, 16),
+                );
             }
         }
         for acl in dev_cfg.neutral.ipv6_acls_or_empty().values() {
             v6_seen += 1;
-            verify_ipv6_acl_intern(label, dev_name, &mut store, acl);
-
+            let _ = verify_acl_intern!(
+                label,
+                dev_name,
+                store,
+                acl,
+                intern_ipv6,
+                intern_arc_ipv6,
+                hier_config_ir::CanonicalIpv6Acl,
+                from_ipv6_access_list,
+                to_ipv6_access_list
+            );
             let compiled = fdd.compile_ipv6_acl(acl);
             let universe = fdd.encode_ipv6_only();
-            let restricted = fdd.compile_ipv6_acl_restricted(acl, universe);
             assert_eq!(
-                compiled.permit, restricted,
+                compiled.permit,
+                fdd.compile_ipv6_acl_restricted(acl, universe),
                 "scenario '{label}': FDD restricted IPv6 ACL mismatch on '{dev_name}' ACL '{}'",
                 acl.name
             );
             if let Some(witness) = fdd.sat_flow(compiled.permit) {
-                assert!(fdd.eval(compiled.permit, witness));
-                assert!(!fdd.eval(compiled.deny, witness));
+                assert!(fdd.eval(compiled.permit, witness) && !fdd.eval(compiled.deny, witness));
                 let _ = test_ipv6_filter_with_config(&dev_cfg.neutral, acl, witness);
             }
             let _ =
@@ -529,8 +455,7 @@ pub(crate) fn verify_snapshot_acl_store(label: &str, snapshot: &NetworkSnapshot)
 
     let mut snap_cache = SnapshotAclCache::new();
     snap_cache.intern_devices(snapshot.devices());
-    let cache_stats = snap_cache.memory_stats();
-    assert_eq!(cache_stats.unique_acls, store.unique_count());
+    assert_eq!(snap_cache.memory_stats().unique_acls, store.unique_count());
     let _ = snap_cache.store();
     if let Some((dev_name, dev_cfg)) = snapshot.devices().iter().next() {
         if let Some(acl_name) = dev_cfg.neutral.ipv4_acls_or_empty().keys().next() {
@@ -540,14 +465,12 @@ pub(crate) fn verify_snapshot_acl_store(label: &str, snapshot: &NetworkSnapshot)
             assert!(snap_cache.get_ipv6(dev_name, acl_name).is_some());
         }
     }
-
     assert_eq!(
         store.unique_count(),
         store.unique_ipv4_count() + store.unique_ipv6_count()
     );
     if v4_seen > 0 {
-        assert!(store.unique_ipv4_count() > 0);
-        assert!(store.total_interned_bytes() > 0);
+        assert!(store.unique_ipv4_count() > 0 && store.total_interned_bytes() > 0);
     }
     if v6_seen > 0 {
         assert!(store.unique_ipv6_count() > 0);
@@ -555,9 +478,7 @@ pub(crate) fn verify_snapshot_acl_store(label: &str, snapshot: &NetworkSnapshot)
     let _ = store.unique_line_count();
 }
 
-/// Exercises `BmpFeedIngestor`, `BmpOracleDiff`, `PackedVpnTable`, `RouteDistinguisher`,
-/// `RouteTarget`, `HybridBitSet` (and `hier_config_simd` bitset ops), `CatalogMap`,
-/// `SharedStrSet`, and secret redaction on Schema v2 snapshots/dataplanes.
+/// Exercises `BmpFeedIngestor`, `BmpOracleDiff`, and `PackedVpnTable` on snapshots/dataplanes.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub(crate) fn verify_dataplane_and_ir_engines(
     label: &str,
@@ -567,145 +488,133 @@ pub(crate) fn verify_dataplane_and_ir_engines(
     let dp_stats = dataplane.memory_stats();
     assert!(dp_stats.unique_prefixes <= dp_stats.total_rib_routes + dp_stats.unique_prefixes);
 
-    // 1. BmpFeedIngestor + BmpOracleDiff on the first device with converged BGP routes.
     for dev_name in snapshot.devices().keys() {
-        if let Some(bgp_rib) = dataplane.bgp_routes(dev_name, "default")
-            && !bgp_rib.is_empty()
-        {
-            let mut ingestor = BmpFeedIngestor::new(BmpStoreConfig {
-                max_bmp_routes: 1024,
-                page_capacity: 2,
-                allow_multipath: true,
-            });
-            let mut sample_peer_prefix: Option<(IpAddr, IpPrefix)> = None;
-            for (&prefix, route) in bgp_rib {
-                let attrs = BgpPathAttrs {
-                    weight: route.weight,
-                    local_pref: route.local_preference,
-                    med: route.med,
-                    origin: route.origin,
-                    is_ebgp: route.is_ebgp,
-                    locally_originated: route.locally_originated,
-                    tag: route.tag,
-                    as_path: route.as_path.clone().into_boxed_slice(),
-                    confed_as_path: route.confed_as_path.clone().into_boxed_slice(),
-                    communities: Box::new([]),
-                    ext_communities: Box::new([]),
-                    aggregator: route.aggregator,
-                    color: route.color,
-                    color2: route.color2,
-                };
-                ingestor
-                    .ingest(route.peer_ip, prefix, attrs)
-                    .unwrap_or_else(|err| {
-                        panic!("scenario '{label}': BmpFeedIngestor::ingest failed: {err}")
-                    });
-                sample_peer_prefix.get_or_insert((route.peer_ip, prefix));
-            }
-            if let Some((peer_ip, prefix)) = sample_peer_prefix {
-                assert!(ingestor.lookup_peer_adj_rib_in(peer_ip, prefix).is_some());
-                let _ = ingestor.peer_adj_rib_in(peer_ip);
-            }
-            ingestor.flush();
-            if let Some((peer_ip, prefix)) = sample_peer_prefix {
-                assert!(ingestor.lookup_peer_adj_rib_in(peer_ip, prefix).is_some());
-                assert!(!ingestor.peer_adj_rib_in(peer_ip).is_empty());
-            }
-            let hot1 = ingestor.hot_loc_rib();
-            let hot2 = ingestor.hot_loc_rib();
-            assert_eq!(hot1.len(), hot2.len());
-            assert_eq!(ingestor.total_ingested_routes(), bgp_rib.len());
-            assert!(ingestor.peer_count() >= 1);
-            assert!(ingestor.hot_loc_rib_len() >= 1);
-            assert!(ingestor.adj_rib_in_bytes() > 0);
-            let _ = ingestor.segment_count();
-            let _ = ingestor.memory_stats();
-            let _ = ingestor.arena();
-
-            let live_rib = ingestor.to_bgp_loc_rib();
-            let diff = BmpOracleDiff::compare(bgp_rib, &live_rib);
-            let _ = diff.is_clean();
-            let _ = diff.total_discrepancies();
-
-            // Exercise all 3 BmpOracleDiff discrepancy buckets (ModelDiscrepancy, OperationalDrift, ExternalVariance).
-            let mut perturbed_live = bgp_rib.clone();
-            if let Some((&first_pfx, first_route)) = bgp_rib.iter().next() {
-                let mut lp_changed = first_route.clone();
-                lp_changed.local_preference = lp_changed.local_preference.wrapping_add(10);
-                perturbed_live.insert(first_pfx, lp_changed);
-
-                let extra_pfx: IpPrefix = "198.18.250.0/24".parse().expect("extra prefix");
-                let mut extra_route = first_route.clone();
-                extra_route.prefix = extra_pfx;
-                perturbed_live.insert(extra_pfx, extra_route);
-            }
-            let diff2 = BmpOracleDiff::compare(bgp_rib, &perturbed_live);
-            assert!(!diff2.is_clean());
-            assert!(diff2.total_discrepancies() >= 2);
-
-            let empty_live: BTreeMap<IpPrefix, BgpRoute> = BTreeMap::new();
-            let drift_diff = BmpOracleDiff::compare(bgp_rib, &empty_live);
-            assert!(!drift_diff.is_clean());
-            assert_eq!(drift_diff.operational_drift.len(), bgp_rib.len());
-
-            // Exercise RouteBudgetExceeded error & Display + allow_multipath=false.
-            let mut capped = BmpFeedIngestor::new(BmpStoreConfig {
-                max_bmp_routes: 1,
-                page_capacity: 1,
-                allow_multipath: false,
-            });
-            let pfx: IpPrefix = "203.0.113.0/24".parse().expect("test prefix");
-            let base_attrs = BgpPathAttrs {
-                weight: 0,
-                local_pref: 100,
-                med: 0,
-                origin: BgpOrigin::Igp,
-                is_ebgp: true,
-                locally_originated: false,
-                tag: None,
-                as_path: Box::new([65001]),
-                confed_as_path: Box::new([]),
+        let Some(bgp_rib) = dataplane.bgp_routes(dev_name, "default") else {
+            continue;
+        };
+        if bgp_rib.is_empty() {
+            continue;
+        }
+        let mut ingestor = BmpFeedIngestor::new(BmpStoreConfig {
+            max_bmp_routes: 1024,
+            page_capacity: 2,
+            allow_multipath: true,
+        });
+        let mut sample_peer_prefix = None;
+        for (&prefix, route) in bgp_rib {
+            let attrs = BgpPathAttrs {
+                weight: route.weight,
+                local_pref: route.local_preference,
+                med: route.med,
+                origin: route.origin,
+                is_ebgp: route.is_ebgp,
+                locally_originated: route.locally_originated,
+                tag: route.tag,
+                as_path: route.as_path.clone().into_boxed_slice(),
+                confed_as_path: route.confed_as_path.clone().into_boxed_slice(),
                 communities: Box::new([]),
                 ext_communities: Box::new([]),
-                aggregator: None,
-                color: None,
-                color2: None,
+                aggregator: route.aggregator,
+                color: route.color,
+                color2: route.color2,
             };
-            assert!(
-                capped
-                    .ingest(
-                        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-                        pfx,
-                        base_attrs.clone()
-                    )
-                    .is_ok()
+            expect_scen(
+                ingestor.ingest(route.peer_ip, prefix, attrs),
+                label,
+                "BmpFeedIngestor::ingest",
             );
-            let err = capped
-                .ingest(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), pfx, base_attrs)
-                .expect_err("second route must exceed max_bmp_routes=1");
-            assert_eq!(err, BmpStoreError::RouteBudgetExceeded { limit: 1 });
-            assert!(err.to_string().contains("limit: 1"));
-            break;
+            sample_peer_prefix.get_or_insert((route.peer_ip, prefix));
         }
+        if let Some((peer_ip, prefix)) = sample_peer_prefix {
+            assert!(ingestor.lookup_peer_adj_rib_in(peer_ip, prefix).is_some());
+            let _ = ingestor.peer_adj_rib_in(peer_ip);
+        }
+        ingestor.flush();
+        if let Some((peer_ip, prefix)) = sample_peer_prefix {
+            assert!(ingestor.lookup_peer_adj_rib_in(peer_ip, prefix).is_some());
+            assert!(!ingestor.peer_adj_rib_in(peer_ip).is_empty());
+        }
+        assert_eq!(ingestor.hot_loc_rib().len(), ingestor.hot_loc_rib().len());
+        assert_eq!(ingestor.total_ingested_routes(), bgp_rib.len());
+        assert!(
+            ingestor.peer_count() >= 1
+                && ingestor.hot_loc_rib_len() >= 1
+                && ingestor.adj_rib_in_bytes() > 0
+        );
+        touch!(ingestor; segment_count, memory_stats, arena);
+
+        let diff = BmpOracleDiff::compare(bgp_rib, &ingestor.to_bgp_loc_rib());
+        touch!(diff; is_clean, total_discrepancies);
+
+        let mut perturbed_live = bgp_rib.clone();
+        if let Some((&first_pfx, first_route)) = bgp_rib.iter().next() {
+            let mut lp_changed = first_route.clone();
+            lp_changed.local_preference = lp_changed.local_preference.wrapping_add(10);
+            perturbed_live.insert(first_pfx, lp_changed);
+            let extra_pfx: IpPrefix = "198.18.250.0/24".parse().expect("extra prefix");
+            let mut extra_route = first_route.clone();
+            extra_route.prefix = extra_pfx;
+            perturbed_live.insert(extra_pfx, extra_route);
+        }
+        let diff2 = BmpOracleDiff::compare(bgp_rib, &perturbed_live);
+        assert!(!diff2.is_clean() && diff2.total_discrepancies() >= 2);
+
+        let drift_diff = BmpOracleDiff::compare(bgp_rib, &BTreeMap::new());
+        assert!(!drift_diff.is_clean() && drift_diff.operational_drift.len() == bgp_rib.len());
+
+        let mut capped = BmpFeedIngestor::new(BmpStoreConfig {
+            max_bmp_routes: 1,
+            page_capacity: 1,
+            allow_multipath: false,
+        });
+        let pfx: IpPrefix = "203.0.113.0/24".parse().expect("test prefix");
+        let base_attrs = BgpPathAttrs {
+            weight: 0,
+            local_pref: 100,
+            med: 0,
+            origin: BgpOrigin::Igp,
+            is_ebgp: true,
+            locally_originated: false,
+            tag: None,
+            as_path: Box::new([65001]),
+            confed_as_path: Box::new([]),
+            communities: Box::new([]),
+            ext_communities: Box::new([]),
+            aggregator: None,
+            color: None,
+            color2: None,
+        };
+        assert!(
+            capped
+                .ingest(
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                    pfx,
+                    base_attrs.clone()
+                )
+                .is_ok()
+        );
+        let err = capped
+            .ingest(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), pfx, base_attrs)
+            .expect_err("second route must exceed max_bmp_routes=1");
+        assert_eq!(err, BmpStoreError::RouteBudgetExceeded { limit: 1 });
+        assert!(err.to_string().contains("limit: 1"));
+        break;
     }
 
-    // 2. PackedVpnTable + RouteDistinguisher + RouteTarget on EVPN scenarios.
     for evpn_rib in dataplane.evpn_ribs().values() {
         if !evpn_rib.type5_routes.is_empty() {
             let routes: Vec<_> = evpn_rib.type5_routes.iter().cloned().collect();
             let mut arena = RouteArena::new();
             let packed = PackedVpnTable::from_evpn_type5_routes(&routes, &mut arena);
             assert_eq!(packed.len(), routes.len());
-            assert!(!packed.is_empty());
-            assert!(packed.unique_rd_count() >= 1);
-            assert!(packed.memory_bytes() > 0);
+            assert!(
+                !packed.is_empty() && packed.unique_rd_count() >= 1 && packed.memory_bytes() > 0
+            );
             if let Some(rd0) = packed.entry_rd(0) {
-                let _ = rd0.to_string();
-                let _ = packed.entry_peer_and_next_hop(0);
+                let _ = (rd0.to_string(), packed.entry_peer_and_next_hop(0));
                 let hits = packed.lookup(rd0, routes[0].prefix, &arena);
                 assert!(!hits.is_empty() && hits[0].mpls_label() <= 0x000F_FFFF);
-                let _ = hits[0].mpls_label();
-                let _ = hits[0].inline_rd_index();
+                let _ = (hits[0].mpls_label(), hits[0].inline_rd_index());
             }
             break;
         }
@@ -742,6 +651,62 @@ pub(crate) fn build_snapshot_from_resolved(
     .0
 }
 
+fn append_generated_static_routes(
+    neutral: &mut NeutralDeviceConfig,
+    specs: &[GeneratedStaticRoutesSpec],
+) {
+    for spec in specs {
+        let vrf = spec
+            .vrf
+            .clone()
+            .unwrap_or_else(|| hier_config_ir::DEFAULT_VRF.to_string());
+        for i in 0..spec.count {
+            let prefix = match spec.base_ip {
+                IpAddr::V4(base) => {
+                    let step = 1u32 << (32u32.saturating_sub(u32::from(spec.prefix_len)));
+                    let addr = Ipv4Addr::from(
+                        u32::from(base)
+                            .wrapping_add(u32::try_from(i).expect("idx").wrapping_mul(step)),
+                    );
+                    IpPrefix::V4(Ipv4Prefix::new(addr, spec.prefix_len).expect("valid v4 prefix"))
+                }
+                IpAddr::V6(base) => {
+                    let step = 1u128 << (128u32.saturating_sub(u32::from(spec.prefix_len)));
+                    let addr = Ipv6Addr::from(
+                        u128::from(base).wrapping_add((i as u128).wrapping_mul(step)),
+                    );
+                    IpPrefix::V6(Ipv6Prefix::new(addr, spec.prefix_len).expect("valid v6 prefix"))
+                }
+            };
+            let mut route = hier_config_ir::StaticRoute::new(
+                prefix,
+                hier_config_ir::StaticRouteNextHop::Ip {
+                    address: spec.next_hop,
+                },
+            );
+            route.vrf.clone_from(&vrf);
+            neutral.neutral.routing.static_routes.push(route);
+        }
+    }
+}
+
+fn load_fwm_devices<T, E1: std::fmt::Display, E2: std::fmt::Display>(
+    snapshot: &mut NetworkSnapshot,
+    val: Option<&serde_json::Value>,
+    label: &str,
+    ctx: &str,
+    parse: fn(&str) -> Result<T, E1>,
+    flatten: fn(&T) -> Result<BTreeMap<String, NeutralDeviceConfig>, E2>,
+) {
+    if let Some(v) = val {
+        let raw = serde_json::to_string(v).expect(ctx);
+        let parsed = expect_scen(parse(&raw), label, ctx);
+        for (dev_name, cfg) in expect_scen(flatten(&parsed), label, ctx) {
+            *snapshot = std::mem::take(snapshot).with_device(dev_name, cfg);
+        }
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
     clippy::cognitive_complexity,
@@ -760,7 +725,7 @@ pub(crate) fn build_snapshot_with_cache(
 ) -> (NetworkSnapshot, Vec<NeutralDeviceConfig>, CachedTrees) {
     let mut snapshot = NetworkSnapshot::new();
     let mut lowered_neutrals = Vec::with_capacity(devices.len());
-    let mut parsed_trees: Vec<Option<(Platform, Tree)>> = if collect_trees {
+    let mut parsed_trees = if collect_trees {
         Vec::with_capacity(devices.len())
     } else {
         Vec::new()
@@ -772,8 +737,12 @@ pub(crate) fn build_snapshot_with_cache(
 
     let mut view_counts: BTreeMap<usize, usize> = BTreeMap::new();
     for (idx, dev) in devices.iter().enumerate() {
-        let dev_name = dev.name.as_str();
-        let text = dev.text.as_str();
+        let (dev_name, text) = (dev.name.as_str(), dev.text.as_str());
+        macro_rules! ok {
+            ($e:expr, $ctx:expr) => {
+                expect_dev($e, label, dev_name, $ctx)
+            };
+        }
         if let Some(base_cache) = cache
             && (lowering_mode == LoweringMode::ActiveOnly
                 || require_identical_emit == base_cache.base_require_identical_emit)
@@ -790,7 +759,7 @@ pub(crate) fn build_snapshot_with_cache(
             snapshot = snapshot.with_device(dev_name, cached.clone());
             continue;
         }
-        let mut collected_tree: Option<(Platform, Tree)> = None;
+        let mut collected_tree = None;
         let mut neutral = match dev.platform {
             DevicePlatform::Core(platform) => {
                 if lowering_mode == LoweringMode::ActiveOnly
@@ -798,103 +767,60 @@ pub(crate) fn build_snapshot_with_cache(
                         cached_trees.and_then(|trees| trees.get(idx))
                     && *cached_plat == platform
                 {
-                    lower_tree_with_opts(cached_tree, opts).unwrap_or_else(|err| {
-                        panic!("scenario '{label}': lower failed for '{dev_name}': {err}")
-                    })
+                    ok!(lower_tree_with_opts(cached_tree, opts), "lower")
                 } else {
-                    let effective_platform =
-                        if lowering_mode == LoweringMode::Full && !require_identical_emit {
-                            detect_platform_override(platform, text)
-                        } else {
-                            platform
-                        };
+                    let full_non_strict =
+                        lowering_mode == LoweringMode::Full && !require_identical_emit;
+                    let eff_plat = if full_non_strict {
+                        detect_platform_override(platform, text)
+                    } else {
+                        platform
+                    };
                     let preprocessed;
-                    let effective_text =
-                        if lowering_mode == LoweringMode::Full && !require_identical_emit {
-                            preprocessed = preprocess_config_text(effective_platform, text);
-                            preprocessed.as_str()
-                        } else {
-                            text
-                        };
-                    let tree =
-                        Tree::from_str(effective_platform, effective_text).unwrap_or_else(|err| {
-                            panic!("scenario '{label}': parse failed for '{dev_name}': {err}")
-                        });
+                    let eff_text = if full_non_strict {
+                        preprocessed = preprocess_config_text(eff_plat, text);
+                        preprocessed.as_str()
+                    } else {
+                        text
+                    };
+                    let tree = ok!(Tree::from_str(eff_plat, eff_text), "parse");
                     if lowering_mode == LoweringMode::Full {
-                        let seen = view_counts.entry(effective_platform as usize).or_insert(0);
+                        let seen = view_counts.entry(eff_plat as usize).or_insert(0);
                         *seen += 1;
                         if *seen <= 2 {
                             exercise_tree_view_and_dump(label, dev_name, &tree);
                         }
                     }
-                    let lowered = lower_tree_with_opts(&tree, opts).unwrap_or_else(|err| {
-                        panic!("scenario '{label}': lower failed for '{dev_name}': {err}")
-                    });
+                    let lowered = ok!(lower_tree_with_opts(&tree, opts), "lower");
                     if lowering_mode == LoweringMode::Full {
                         if require_identical_emit {
                             verify_strict_neutral_identical_emit(
-                                label,
-                                dev_name,
-                                effective_platform,
-                                effective_text,
-                                &tree,
-                                &lowered,
+                                label, dev_name, eff_plat, eff_text, &tree, &lowered,
                             );
                         } else if devices.len() <= 16
                             || !matches!(
                                 dev_name.split('-').next(),
                                 Some("stub" | "leaf" | "spine" | "branch")
                             )
-                            || *view_counts
-                                .get(&(effective_platform as usize))
-                                .unwrap_or(&0)
-                                <= 2
+                            || *view_counts.get(&(eff_plat as usize)).unwrap_or(&0) <= 2
                         {
-                            let rendered_strict =
-                                render_tree(&lowered, effective_platform, RenderMode::Strict)
-                                    .unwrap_or_else(|err| {
-                                        panic!(
-                                            "scenario '{label}': same-vendor Strict render failed for '{dev_name}': {err}"
-                                        )
-                                    });
-                            if !normalize_cli_lines(effective_text).is_empty() {
+                            let strict = ok!(
+                                render_tree(&lowered, eff_plat, RenderMode::Strict),
+                                "same-vendor Strict render"
+                            );
+                            if !normalize_cli_lines(eff_text).is_empty() {
                                 assert!(
-                                    !rendered_strict.tree.dump_simple(false).is_empty(),
+                                    !strict.tree.dump_simple(false).is_empty(),
                                     "scenario '{label}': same-vendor Strict render produced empty output for '{dev_name}'"
                                 );
                             }
-                            let _rendered_audit = render_tree(
-                                &lowered,
-                                effective_platform,
-                                RenderMode::AuditDropResidual,
-                            )
-                            .unwrap_or_else(|err| {
-                                panic!(
-                                    "scenario '{label}': same-vendor AuditDropResidual render failed for '{dev_name}': {err}"
-                                )
-                            });
-                        }
-                        for target_raw in &dev.render_targets {
-                            let DevicePlatform::Core(target_platform) = parse_platform(target_raw)
-                            else {
-                                panic!(
-                                    "scenario '{label}': render_target '{target_raw}' on '{dev_name}' must be a core Platform"
-                                );
-                            };
-                            let rendered = render_tree(
-                                &lowered,
-                                target_platform,
-                                RenderMode::AuditDropResidual,
-                            )
-                            .unwrap_or_else(|err| {
-                                panic!(
-                                    "scenario '{label}': cross-vendor render from '{dev_name}' to '{target_raw}' failed: {err}"
-                                )
-                            });
-                            let _ = rendered.tree.dump_simple(false);
+                            let _ = ok!(
+                                render_tree(&lowered, eff_plat, RenderMode::AuditDropResidual),
+                                "same-vendor AuditDropResidual render"
+                            );
                         }
                     }
-                    if collect_trees && effective_platform == platform && effective_text == text {
+                    if collect_trees && eff_plat == platform && eff_text == text {
                         collected_tree = Some((platform, tree));
                     }
                     lowered
@@ -920,22 +846,16 @@ pub(crate) fn build_snapshot_with_cache(
                             let _ = emit_linux_network_config(&neutral);
                         }
                         DevicePlatform::OpenConfig => {
-                            let emitted = emit_openconfig_json(&neutral.neutral).unwrap_or_else(|err| {
-                                panic!(
-                                    "scenario '{label}': emit_openconfig_json failed for '{dev_name}': {err}"
-                                )
-                            });
-                            let reparsed = parse_openconfig_json(dev_name, &emitted)
-                                .unwrap_or_else(|err| {
-                                    panic!(
-                                        "scenario '{label}': OpenConfig round-trip reparse failed for '{dev_name}': {err}"
-                                    )
-                                });
-                            let reemitted = emit_openconfig_json(&reparsed).unwrap_or_else(|err| {
-                                panic!(
-                                    "scenario '{label}': OpenConfig round-trip re-emit failed for '{dev_name}': {err}"
-                                )
-                            });
+                            let emitted = ok!(
+                                emit_openconfig_json(&neutral.neutral),
+                                "emit_openconfig_json"
+                            );
+                            let reparsed = ok!(
+                                parse_openconfig_json(dev_name, &emitted),
+                                "OpenConfig reparse"
+                            );
+                            let reemitted =
+                                ok!(emit_openconfig_json(&reparsed), "OpenConfig re-emit");
                             assert_eq!(
                                 emitted, reemitted,
                                 "scenario '{label}': OpenConfig JSON emit round-trip mismatch for '{dev_name}'"
@@ -943,26 +863,24 @@ pub(crate) fn build_snapshot_with_cache(
                         }
                         _ => {}
                     }
-                    for target_raw in &dev.render_targets {
-                        let DevicePlatform::Core(target_platform) = parse_platform(target_raw)
-                        else {
-                            panic!(
-                                "scenario '{label}': render_target '{target_raw}' on '{dev_name}' must be a core Platform"
-                            );
-                        };
-                        let rendered =
-                            render_tree(&neutral, target_platform, RenderMode::AuditDropResidual)
-                                .unwrap_or_else(|err| {
-                                    panic!(
-                                        "scenario '{label}': cross-vendor render from '{dev_name}' to '{target_raw}' failed: {err}"
-                                    )
-                                });
-                        let _ = rendered.tree.dump_simple(false);
-                    }
                 }
                 neutral
             }
         };
+        if lowering_mode == LoweringMode::Full {
+            for target_raw in &dev.render_targets {
+                let DevicePlatform::Core(target_platform) = parse_platform(target_raw) else {
+                    panic!(
+                        "scenario '{label}': render_target '{target_raw}' on '{dev_name}' must be a core Platform"
+                    );
+                };
+                let rendered = ok!(
+                    render_tree(&neutral, target_platform, RenderMode::AuditDropResidual),
+                    &format!("cross-vendor render to '{target_raw}'")
+                );
+                let _ = rendered.tree.dump_simple(false);
+            }
+        }
         if !dev.transparent_bridges.is_empty() {
             neutral
                 .neutral
@@ -973,53 +891,7 @@ pub(crate) fn build_snapshot_with_cache(
         if let Some(sdwan) = &dev.sdwan_overlay {
             neutral.neutral.overlays_mut().sdwan_overlay = Some(sdwan.clone());
         }
-        for spec in &dev.generated_static_routes {
-            let vrf = spec
-                .vrf
-                .clone()
-                .unwrap_or_else(|| hier_config_ir::DEFAULT_VRF.to_string());
-            for i in 0..spec.count {
-                let prefix = match spec.base_ip {
-                    IpAddr::V4(base) => {
-                        let step = 1u32 << (32u32.saturating_sub(u32::from(spec.prefix_len)));
-                        let idx_u32 = u32::try_from(i).expect("route index fits u32");
-                        let addr = Ipv4Addr::from(
-                            u32::from(base).wrapping_add(idx_u32.wrapping_mul(step)),
-                        );
-                        IpPrefix::V4(
-                            Ipv4Prefix::new(addr, spec.prefix_len).expect("valid v4 prefix"),
-                        )
-                    }
-                    IpAddr::V6(base) => {
-                        let step = 1u128 << (128u32.saturating_sub(u32::from(spec.prefix_len)));
-                        let addr = Ipv6Addr::from(
-                            u128::from(base).wrapping_add((i as u128).wrapping_mul(step)),
-                        );
-                        IpPrefix::V6(
-                            Ipv6Prefix::new(addr, spec.prefix_len).expect("valid v6 prefix"),
-                        )
-                    }
-                };
-                neutral
-                    .neutral
-                    .routing
-                    .static_routes
-                    .push(hier_config_ir::StaticRoute {
-                        vrf: vrf.clone(),
-                        prefix,
-                        next_hop: hier_config_ir::StaticRouteNextHop::Ip {
-                            address: spec.next_hop,
-                        },
-                        admin_distance: None,
-                        tag: None,
-                        track_id: None,
-                        as_path: Vec::new(),
-                        color: None,
-                        color2: None,
-                        no_resolve: false,
-                    });
-            }
-        }
+        append_generated_static_routes(&mut neutral, &dev.generated_static_routes);
         lowered_neutrals.push(neutral.clone());
         if collect_trees {
             parsed_trees.push(collected_tree);
@@ -1029,65 +901,77 @@ pub(crate) fn build_snapshot_with_cache(
 
     if !layer1_edges.is_empty() {
         let mut l1 = Layer1Topology::new();
-        for edge in layer1_edges {
+        for e in layer1_edges {
             l1.add_edge(Layer1Edge::new(
-                NodeInterface::new(&edge.node1, &edge.iface1),
-                NodeInterface::new(&edge.node2, &edge.iface2),
+                NodeInterface::new(&e.node1, &e.iface1),
+                NodeInterface::new(&e.node2, &e.iface2),
             ));
         }
         snapshot = snapshot.with_layer1(l1);
     }
 
     if let Some(cloud) = &scenario.cloud {
-        if let Some(aws) = &cloud.aws_json {
-            let raw = serde_json::to_string(aws).expect("serialize aws_json");
-            load_aws_json_into_snapshot(&mut snapshot, &raw)
-                .unwrap_or_else(|err| panic!("scenario '{label}': load_aws_json failed: {err}"));
+        fn load_cloud<T, E: std::fmt::Display>(
+            snap: &mut NetworkSnapshot,
+            val: Option<&serde_json::Value>,
+            label: &str,
+            ctx: &str,
+            loader: fn(&mut NetworkSnapshot, &str) -> Result<T, E>,
+        ) {
+            if let Some(v) = val {
+                let raw = serde_json::to_string(v).expect(ctx);
+                let _ = expect_scen(loader(snap, &raw), label, ctx);
+            }
         }
-        if let Some(azure) = &cloud.azure_json {
-            let raw = serde_json::to_string(azure).expect("serialize azure_json");
-            load_azure_json_into_snapshot(&mut snapshot, &raw)
-                .unwrap_or_else(|err| panic!("scenario '{label}': load_azure_json failed: {err}"));
-        }
-        if let Some(gcp) = &cloud.gcp_json {
-            let raw = serde_json::to_string(gcp).expect("serialize gcp_json");
-            load_gcp_json_into_snapshot(&mut snapshot, &raw)
-                .unwrap_or_else(|err| panic!("scenario '{label}': load_gcp_json failed: {err}"));
-        }
+        load_cloud(
+            &mut snapshot,
+            cloud.aws_json.as_ref(),
+            label,
+            "load_aws_json",
+            load_aws_json_into_snapshot,
+        );
+        load_cloud(
+            &mut snapshot,
+            cloud.azure_json.as_ref(),
+            label,
+            "load_azure_json",
+            load_azure_json_into_snapshot,
+        );
+        load_cloud(
+            &mut snapshot,
+            cloud.gcp_json.as_ref(),
+            label,
+            "load_gcp_json",
+            load_gcp_json_into_snapshot,
+        );
     }
 
     if let Some(fwm) = &scenario.firewall_manager {
-        if let Some(panorama) = &fwm.panorama_json {
-            let raw = serde_json::to_string(panorama).expect("serialize panorama_json");
-            let export = parse_panorama_export_json(&raw).unwrap_or_else(|err| {
-                panic!("scenario '{label}': parse_panorama_export_json failed: {err}")
-            });
-            let flattened = flatten_panorama_all(&export).unwrap_or_else(|err| {
-                panic!("scenario '{label}': flatten_panorama_all failed: {err}")
-            });
-            for (dev_name, cfg) in flattened {
-                snapshot = snapshot.with_device(dev_name, cfg);
-            }
-        }
-        if let Some(fmg) = &fwm.fortimanager_json {
-            let raw = serde_json::to_string(fmg).expect("serialize fortimanager_json");
-            let adom = parse_fortimanager_adom_json(&raw).unwrap_or_else(|err| {
-                panic!("scenario '{label}': parse_fortimanager_adom_json failed: {err}")
-            });
-            let flattened = flatten_fortimanager_all(&adom).unwrap_or_else(|err| {
-                panic!("scenario '{label}': flatten_fortimanager_all failed: {err}")
-            });
-            for (dev_name, cfg) in flattened {
-                snapshot = snapshot.with_device(dev_name, cfg);
-            }
-        }
+        load_fwm_devices(
+            &mut snapshot,
+            fwm.panorama_json.as_ref(),
+            label,
+            "panorama_json",
+            parse_panorama_export_json,
+            flatten_panorama_all,
+        );
+        load_fwm_devices(
+            &mut snapshot,
+            fwm.fortimanager_json.as_ref(),
+            label,
+            "fortimanager_json",
+            parse_fortimanager_adom_json,
+            flatten_fortimanager_all,
+        );
     }
 
     if let Some(isp_json) = &scenario.isp_configuration {
         let raw = serde_json::to_string(isp_json).expect("serialize isp_configuration");
-        let _summary = apply_isp_configuration_json(&mut snapshot, &raw).unwrap_or_else(|err| {
-            panic!("scenario '{label}': apply_isp_configuration_json failed: {err}")
-        });
+        let _ = expect_scen(
+            apply_isp_configuration_json(&mut snapshot, &raw),
+            label,
+            "apply_isp_configuration_json",
+        );
     }
 
     for announcement in &scenario.external_bgp_announcements {
@@ -1097,54 +981,47 @@ pub(crate) fn build_snapshot_with_cache(
     for host in &scenario.hosts {
         let mut ep = HostEndpoint::new(&host.name, &host.interface);
         for raw in &host.ipv4_addresses {
-            let pfx: Ipv4Prefix = raw
-                .parse()
-                .unwrap_or_else(|err| panic!("invalid host IPv4 '{raw}': {err}"));
-            ep = ep.with_ipv4(pfx);
+            ep = ep.with_ipv4(
+                raw.parse()
+                    .unwrap_or_else(|e| panic!("invalid host IPv4 '{raw}': {e}")),
+            );
         }
         for raw in &host.ipv6_addresses {
-            let pfx: Ipv6Prefix = raw
-                .parse()
-                .unwrap_or_else(|err| panic!("invalid host IPv6 '{raw}': {err}"));
-            ep = ep.with_ipv6(pfx);
+            ep = ep.with_ipv6(
+                raw.parse()
+                    .unwrap_or_else(|e| panic!("invalid host IPv6 '{raw}': {e}")),
+            );
         }
-        if let Some(gw) = host.gateway_ipv4 {
-            ep = ep.with_gateway_ipv4(gw);
-        }
-        if let Some(gw6) = host.gateway_ipv6 {
-            ep = ep.with_gateway_ipv6(gw6);
-        }
-        if let Some(vrf) = &host.vrf {
-            ep = ep.with_vrf(vrf);
-        }
+        opt_set!(ep, host.gateway_ipv4, with_gateway_ipv4);
+        opt_set!(ep, host.gateway_ipv6, with_gateway_ipv6);
+        opt_set!(ep, host.vrf.as_deref(), with_vrf);
         snapshot = snapshot.with_host(ep);
     }
 
     for (fqdn, raw_prefixes) in &scenario.fqdn_resolutions {
-        let prefixes: Vec<IpPrefix> = raw_prefixes
+        let prefixes = raw_prefixes
             .iter()
             .map(|p| {
-                p.parse::<IpPrefix>()
-                    .unwrap_or_else(|err| panic!("invalid FQDN prefix '{p}': {err}"))
+                p.parse()
+                    .unwrap_or_else(|e| panic!("invalid FQDN prefix '{p}': {e}"))
             })
             .collect();
         snapshot = snapshot.with_fqdn_resolution(fqdn, prefixes);
     }
 
     for (service, raw_eps) in &scenario.isdb_resolutions {
-        let eps: Vec<IsdbServiceEndpoint> = raw_eps
+        let eps = raw_eps
             .iter()
             .map(|ep| {
-                let prefix: IpPrefix = ep
+                let prefix = ep
                     .prefix
                     .parse()
-                    .unwrap_or_else(|err| panic!("invalid ISDB prefix '{}': {err}", ep.prefix));
-                let protocol = parse_protocol(&ep.protocol);
+                    .unwrap_or_else(|e| panic!("invalid ISDB prefix '{}': {e}", ep.prefix));
                 let dst_port = ep.dst_port.map(|(s, e)| {
                     PortRange::new(s, e)
                         .unwrap_or_else(|err| panic!("invalid ISDB port ({s}, {e}): {err}"))
                 });
-                IsdbServiceEndpoint::new(prefix, protocol, dst_port)
+                IsdbServiceEndpoint::new(prefix, parse_protocol(&ep.protocol), dst_port)
             })
             .collect();
         snapshot = snapshot.with_isdb_resolution(service, eps);
@@ -1164,13 +1041,7 @@ pub(crate) fn apply_perturbation(
     pert: &ScenarioPerturbation,
 ) -> (Vec<ResolvedDevice>, Vec<ScenarioLayer1Edge>) {
     let mut devices = base_devices.to_vec();
-    let mut replacements: Vec<&CliReplacement> = Vec::new();
-    if let Some(single) = &pert.replace_cli {
-        replacements.push(single);
-    }
-    replacements.extend(pert.replace_clis.iter());
-
-    for rep in replacements {
+    for rep in pert.replace_cli.iter().chain(pert.replace_clis.iter()) {
         let Some(dev) = devices.iter_mut().find(|d| d.name == rep.device) else {
             panic!(
                 "scenario '{scenario_name}' perturbation '{}': unknown device '{}'",
