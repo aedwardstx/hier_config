@@ -105,24 +105,7 @@ impl PyHConfig {
 
     pub fn get_default_driver(py: Python<'_>, platform: Platform) -> PyResult<Py<PyAny>> {
         let constructors = py.import("hier_config.constructors")?;
-        let plat_str = match platform {
-            Platform::AristaEos => "ARISTA_EOS",
-            Platform::ArubaAoscx => "ARUBA_AOSCX",
-            Platform::CiscoIos => "CISCO_IOS",
-            Platform::CiscoNxos => "CISCO_NXOS",
-            Platform::CiscoXr => "CISCO_XR",
-            Platform::FortinetFortios => "FORTINET_FORTIOS",
-            Platform::Generic => "GENERIC",
-            Platform::HpComware5 => "HP_COMWARE5",
-            Platform::HpProcurve => "HP_PROCURVE",
-            Platform::HuaweiVrp => "HUAWEI_VRP",
-            Platform::JuniperJunos => "JUNIPER_JUNOS",
-            Platform::NokiaSrl => "NOKIA_SRL",
-            Platform::RuckusFastiron => "RUCKUS_FASTIRON",
-            Platform::Vyos => "VYOS",
-        };
-        let models = py.import("hier_config.models")?;
-        let platform_enum = models.getattr("Platform")?.getattr(plat_str)?;
+        let platform_enum = crate::neutral::platform_to_py_enum(py, platform)?;
         let driver = constructors
             .getattr("get_hconfig_driver")?
             .call1((platform_enum,))?;
