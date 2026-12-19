@@ -7,6 +7,7 @@ pub mod assertions;
 pub mod auth;
 pub mod cli;
 pub mod datasets;
+pub mod diagnostics;
 pub mod error;
 pub mod http;
 pub mod mcp;
@@ -28,6 +29,13 @@ pub use datasets::{
     ScenarioCheckRecord, discover_examples, discover_repo_dirs, discover_scenarios,
     load_config_dir, load_example_dir, load_repo_subdir, load_scenario_by_stem, load_scenario_file,
     load_snapshot_dir,
+};
+pub use diagnostics::{
+    AgentDiagnosticsBundle, ClearDiagnosticsResponse, ClientDiagnosticRequest,
+    ClientDiagnosticResponse, DEFAULT_CLIENT_RATE_LIMIT_PER_MIN, DEFAULT_RING_CAPACITY,
+    DEFAULT_SLOW_REQUEST_MS, DiagnosticCategory, DiagnosticEvent, DiagnosticGroup, DiagnosticLevel,
+    DiagnosticsConfig, DiagnosticsSink, compute_fingerprint, default_diag_log_path,
+    redact_json_value, redact_text,
 };
 pub use error::{ErrorBody, ServerError};
 pub use http::{ApiDoc, LoadDirectoryRequest, build_router, build_router_with_ui};

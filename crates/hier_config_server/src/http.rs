@@ -2,10 +2,12 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Instant;
 
-use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::middleware;
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -20,8 +22,12 @@ use tower_http::cors::{Any, CorsLayer};
 use utoipa::{OpenApi, ToSchema};
 
 use crate::assertions::{AssertionItem, AssertionsResponse, RunAssertionsRequest};
-use crate::auth::{Principal, auth_and_audit_middleware};
+use crate::auth::{Capability, Principal, auth_and_audit_middleware};
 use crate::datasets::{DatasetCatalogEntry, DatasetKind, PresetQuery};
+use crate::diagnostics::{
+    AgentDiagnosticsBundle, ClearDiagnosticsResponse, ClientDiagnosticRequest,
+    ClientDiagnosticResponse, DiagnosticCategory, DiagnosticGroup, DiagnosticLevel,
+};
 use crate::error::{ErrorBody, ServerError};
 use crate::mcp::mcp_http_handler;
 use crate::registry::{AppState, ModelEvent};
@@ -152,6 +158,9 @@ pub struct AuditQuery {
         stage_diff,
         stage_remediation,
         delete_stage,
+        record_client_diagnostic,
+        get_diagnostics_bundle,
+        clear_diagnostics,
     ),
     components(schemas(
         ErrorBody,
@@ -183,6 +192,13 @@ pub struct AuditQuery {
         DeviceRemediationDto,
         StageRemediationResponse,
         ModelEvent,
+        DiagnosticLevel,
+        DiagnosticCategory,
+        ClientDiagnosticRequest,
+        ClientDiagnosticResponse,
+        ClearDiagnosticsResponse,
+        DiagnosticGroup,
+        AgentDiagnosticsBundle,
     ))
 )]
 pub struct ApiDoc;
@@ -243,7 +259,10 @@ pub fn build_router_with_ui(state: Arc<AppState>, ui_router: Router) -> Router {
         .route(
             "/api/v1/snapshots/{id}/stages/{stage_id}",
             delete(delete_stage),
-        );
+        )
+        .route("/api/v1/diagnostics/client", post(record_client_diagnostic))
+        .route("/api/v1/diagnostics/bundle", get(get_diagnostics_bundle))
+        .route("/api/v1/diagnostics/clear", post(clear_diagnostics));
 
     if state.enable_mcp {
         api = api.route("/mcp", post(mcp_http_handler));
@@ -256,8 +275,12 @@ pub fn build_router_with_ui(state: Arc<AppState>, ui_router: Router) -> Router {
         .with_state(Arc::clone(&state))
         .merge(ui_router)
         .layer(middleware::from_fn_with_state(
-            state,
+            Arc::clone(&state),
             auth_and_audit_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state,
+            diagnostics_capture_middleware,
         ))
         .layer(DefaultBodyLimit::max(max_body))
         .layer(CompressionLayer::new());
@@ -299,7 +322,90 @@ async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
 }
 
 fn app_svc(state: &Arc<AppState>) -> ApplicationService {
-    ApplicationService::new(Arc::clone(&state.registry))
+    ApplicationService::with_diagnostics(
+        Arc::clone(&state.registry),
+        Arc::clone(&state.diagnostics),
+    )
+}
+
+fn extract_snapshot_id(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/api/v1/snapshots/")?;
+    let id = rest.split('/').next()?;
+    (!id.is_empty()).then_some(id)
+}
+
+async fn diagnostics_capture_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !state.diagnostics.is_enabled() {
+        return next.run(req).await;
+    }
+
+    let started = Instant::now();
+    let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().map(ToString::to_string);
+    let snapshot_id = extract_snapshot_id(&path).map(ToString::to_string);
+
+    let mut response = next.run(req).await;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let status = response.status();
+
+    if status.is_client_error() || status.is_server_error() {
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, 8192).await.unwrap_or_default();
+        let snippet = String::from_utf8_lossy(&bytes).trim().to_string();
+        let level = if status.is_server_error() {
+            DiagnosticLevel::Error
+        } else {
+            DiagnosticLevel::Warn
+        };
+        let msg = if snippet.is_empty() {
+            format!("HTTP {} on {method} {path}", status.as_u16())
+        } else {
+            format!("HTTP {} on {method} {path}: {snippet}", status.as_u16())
+        };
+        state.diagnostics.record(
+            level,
+            DiagnosticCategory::HttpError,
+            Some(&path),
+            snapshot_id.as_deref(),
+            &msg,
+            &serde_json::json!({
+                "method": method,
+                "status": status.as_u16(),
+                "query": query,
+                "duration_ms": elapsed_ms,
+                "error_snippet": snippet,
+            }),
+        );
+        response = Response::from_parts(parts, Body::from(bytes));
+    }
+
+    let is_sse = path.ends_with("/events");
+    if !is_sse && elapsed_ms >= state.diagnostics.slow_request_ms() {
+        state.diagnostics.record(
+            DiagnosticLevel::Warn,
+            DiagnosticCategory::SlowRequest,
+            Some(&path),
+            snapshot_id.as_deref(),
+            &format!(
+                "Slow request {method} {path} took {elapsed_ms}ms (threshold {}ms)",
+                state.diagnostics.slow_request_ms()
+            ),
+            &serde_json::json!({
+                "method": method,
+                "status": status.as_u16(),
+                "query": query,
+                "duration_ms": elapsed_ms,
+                "threshold_ms": state.diagnostics.slow_request_ms(),
+            }),
+        );
+    }
+
+    response
 }
 
 fn to_json_val<T: Serialize>(val: &T) -> Result<Json<serde_json::Value>, ServerError> {
@@ -331,7 +437,32 @@ async fn load_dataset(
     Extension(principal): Extension<Principal>,
     Json(req): Json<LoadDatasetRequest>,
 ) -> Result<Json<SnapshotSummary>, ServerError> {
-    Ok(Json(app_svc(&state).load_dataset(&principal, &req.id)?))
+    match app_svc(&state).load_dataset(&principal, &req.id) {
+        Ok(summary) => {
+            if summary.devices.is_empty() {
+                state.diagnostics.record(
+                    DiagnosticLevel::Warn,
+                    DiagnosticCategory::ParseWarning,
+                    Some("/api/v1/datasets/load"),
+                    Some(&summary.id),
+                    &format!("Dataset '{}' loaded with 0 devices", summary.id),
+                    &serde_json::json!({ "dataset_id": req.id }),
+                );
+            }
+            Ok(Json(summary))
+        }
+        Err(err) => {
+            state.diagnostics.record(
+                DiagnosticLevel::Warn,
+                DiagnosticCategory::ParseWarning,
+                Some("/api/v1/datasets/load"),
+                Some(&req.id),
+                &format!("Failed to load dataset '{}': {err}", req.id),
+                &serde_json::json!({ "dataset_id": req.id, "code": err.code() }),
+            );
+            Err(err)
+        }
+    }
 }
 
 #[utoipa::path(
@@ -345,9 +476,32 @@ async fn load_directory(
     Extension(principal): Extension<Principal>,
     Json(req): Json<LoadDirectoryRequest>,
 ) -> Result<Json<SnapshotSummary>, ServerError> {
-    Ok(Json(
-        app_svc(&state).load_directory(&principal, &req.path, req.id, req.name)?,
-    ))
+    match app_svc(&state).load_directory(&principal, &req.path, req.id, req.name) {
+        Ok(summary) => {
+            if summary.devices.is_empty() {
+                state.diagnostics.record(
+                    DiagnosticLevel::Warn,
+                    DiagnosticCategory::ParseWarning,
+                    Some("/api/v1/datasets/load-directory"),
+                    Some(&summary.id),
+                    &format!("Directory '{}' loaded with 0 devices", req.path),
+                    &serde_json::json!({ "path": req.path }),
+                );
+            }
+            Ok(Json(summary))
+        }
+        Err(err) => {
+            state.diagnostics.record(
+                DiagnosticLevel::Warn,
+                DiagnosticCategory::ParseWarning,
+                Some("/api/v1/datasets/load-directory"),
+                None,
+                &format!("Failed to load directory '{}': {err}", req.path),
+                &serde_json::json!({ "path": req.path, "code": err.code() }),
+            );
+            Err(err)
+        }
+    }
 }
 
 #[utoipa::path(
@@ -395,7 +549,7 @@ async fn snapshot_events_sse(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ServerError> {
-    principal.require(crate::auth::Capability::ReadOnly)?;
+    principal.require(Capability::ReadOnly)?;
     let _ = state.registry.get(&id)?;
     let rx = state.registry.subscribe();
     let stream = BroadcastStream::new(rx).filter_map(move |msg| {
@@ -456,9 +610,33 @@ async fn get_device_model(
     Extension(principal): Extension<Principal>,
     Path((id, node)): Path<(String, String)>,
 ) -> Result<Json<DeviceModelResponse>, ServerError> {
-    Ok(Json(
-        app_svc(&state).get_device_model(&principal, &id, &node)?,
-    ))
+    let model = app_svc(&state).get_device_model(&principal, &id, &node)?;
+    if !model.residual_lines.is_empty() || model.epistemic_verdict != "proven" {
+        let sample_lines: Vec<&str> = model
+            .residual_lines
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect();
+        state.diagnostics.record(
+            DiagnosticLevel::Warn,
+            DiagnosticCategory::ResidualHotspot,
+            Some(&format!("/api/v1/snapshots/{id}/devices/{node}")),
+            Some(&id),
+            &format!(
+                "Device '{node}' has {} residual line(s) (epistemic verdict: {})",
+                model.residual_lines.len(),
+                model.epistemic_verdict
+            ),
+            &serde_json::json!({
+                "device": node,
+                "residual_line_count": model.residual_lines.len(),
+                "epistemic_verdict": model.epistemic_verdict,
+                "sample_residual_lines": sample_lines,
+            }),
+        );
+    }
+    Ok(Json(model))
 }
 
 #[utoipa::path(
@@ -477,9 +655,27 @@ async fn translate_device(
     Path((id, node)): Path<(String, String)>,
     Json(req): Json<TranslateDeviceRequest>,
 ) -> Result<Json<TranslateDeviceResponse>, ServerError> {
-    Ok(Json(
-        app_svc(&state).translate_device(&principal, &id, &node, &req)?,
-    ))
+    match app_svc(&state).translate_device(&principal, &id, &node, &req) {
+        Ok(resp) => Ok(Json(resp)),
+        Err(err) => {
+            state.diagnostics.record(
+                DiagnosticLevel::Warn,
+                DiagnosticCategory::ParseWarning,
+                Some(&format!("/api/v1/snapshots/{id}/devices/{node}/translate")),
+                Some(&id),
+                &format!(
+                    "Translation failed for '{node}' -> '{}': {err}",
+                    req.target_platform
+                ),
+                &serde_json::json!({
+                    "device": node,
+                    "target_platform": req.target_platform,
+                    "code": err.code(),
+                }),
+            );
+            Err(err)
+        }
+    }
 }
 
 #[utoipa::path(
@@ -495,7 +691,24 @@ async fn run_question(
     Path(id): Path<String>,
     Json(req): Json<QuestionRequest>,
 ) -> Result<Json<QuestionResponse>, ServerError> {
-    Ok(Json(app_svc(&state).run_question(&principal, &id, &req)?))
+    match app_svc(&state).run_question(&principal, &id, &req) {
+        Ok(resp) => Ok(Json(resp)),
+        Err(err) => {
+            state.diagnostics.record(
+                DiagnosticLevel::Error,
+                DiagnosticCategory::QuestionError,
+                Some(&format!("/api/v1/snapshots/{id}/questions")),
+                Some(&id),
+                &format!("Question '{}' failed: {err}", req.question),
+                &serde_json::json!({
+                    "question": req.question,
+                    "nodes": req.nodes,
+                    "code": err.code(),
+                }),
+            );
+            Err(err)
+        }
+    }
 }
 
 #[utoipa::path(
@@ -792,4 +1005,45 @@ async fn delete_stage(
 ) -> Result<StatusCode, ServerError> {
     app_svc(&state).delete_stage(&principal, &id, &stage_id)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/diagnostics/client",
+    request_body = ClientDiagnosticRequest,
+    responses((status = 200, description = "Sanitized browser diagnostic beacon accepted", body = ClientDiagnosticResponse))
+)]
+async fn record_client_diagnostic(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Json(req): Json<ClientDiagnosticRequest>,
+) -> Result<Json<ClientDiagnosticResponse>, ServerError> {
+    principal.require(Capability::ReadOnly)?;
+    Ok(Json(state.diagnostics.record_client(&req)))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/diagnostics/bundle",
+    responses((status = 200, description = "Deduplicated Pareto-ranked JSON + Markdown agent diagnostics bundle", body = AgentDiagnosticsBundle))
+)]
+async fn get_diagnostics_bundle(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<AgentDiagnosticsBundle>, ServerError> {
+    principal.require(Capability::ReadOnly)?;
+    Ok(Json(state.diagnostics.agent_bundle()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/diagnostics/clear",
+    responses((status = 200, description = "Diagnostics ring buffer cleared", body = ClearDiagnosticsResponse))
+)]
+async fn clear_diagnostics(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<ClearDiagnosticsResponse>, ServerError> {
+    principal.require(Capability::ReadOnly)?;
+    Ok(Json(state.diagnostics.clear()))
 }

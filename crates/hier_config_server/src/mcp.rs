@@ -80,7 +80,10 @@ pub async fn mcp_http_handler(
     Extension(principal): Extension<Principal>,
     Json(req): Json<JsonRpcRequest>,
 ) -> Json<JsonRpcResponse> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
+    let svc = ApplicationService::with_diagnostics(
+        Arc::clone(&state.registry),
+        Arc::clone(&state.diagnostics),
+    );
     Json(handle_mcp_request(&svc, &principal, &req))
 }
 
@@ -90,7 +93,10 @@ pub async fn mcp_http_handler(
 ///
 /// Returns [`io::Error`] if reading stdin or writing stdout fails.
 pub fn run_mcp_stdio(state: &Arc<AppState>, principal: &Principal) -> io::Result<()> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
+    let svc = ApplicationService::with_diagnostics(
+        Arc::clone(&state.registry),
+        Arc::clone(&state.diagnostics),
+    );
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -249,6 +255,12 @@ fn list_mcp_tools(principal: &Principal) -> Vec<Value> {
                 "fold": { "type": "boolean" },
                 "format": { "type": "string" }
             }),
+        ),
+        tool_def(
+            "get_diagnostics_bundle",
+            "Return the sanitized, deduplicated Pareto-ranked diagnostics & warning capture bundle (JSON + Markdown + JSONL file path).",
+            &[],
+            json!({}),
         ),
     ];
 
@@ -431,6 +443,10 @@ fn execute_mcp_tool(
                 "json" => to_pretty_json(&graph),
                 _ => Ok(graph.to_mermaid()),
             }
+        }
+        "get_diagnostics_bundle" => {
+            principal.require(Capability::ReadOnly)?;
+            to_pretty_json(&svc.diagnostics().agent_bundle())
         }
         "create_whatif_stage" => {
             let cli_patches = args

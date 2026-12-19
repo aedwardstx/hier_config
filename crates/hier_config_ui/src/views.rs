@@ -65,6 +65,12 @@ pub struct StudioPageData {
     pub principal: Principal,
     /// Global `--read-only` flag.
     pub read_only: bool,
+    /// Whether `--diag-mode` / `--diag-log` diagnostics capture is active.
+    pub diag_enabled: bool,
+    /// Current count of captured diagnostic events in the ring buffer.
+    pub diag_count: usize,
+    /// Sanitized JSONL log file path on disk, if configured.
+    pub diag_log_path: Option<String>,
     /// URL query state.
     pub query: StudioQuery,
     /// All currently loaded snapshots.
@@ -281,6 +287,9 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
     let catalog_count = data.catalog.len();
     let banner = data.banner.clone();
     let read_only = data.read_only;
+    let diag_enabled = data.diag_enabled;
+    let diag_count = data.diag_count;
+    let diag_log_path = data.diag_log_path.clone();
 
     let script_payloads: [(&'static str, String); 6] = [
         (
@@ -293,6 +302,9 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
                 "readOnly": data.read_only,
                 "totalDevices": total_devices,
                 "largeFleet": is_large_fleet,
+                "diagEnabled": diag_enabled,
+                "diagCount": diag_count,
+                "diagLogPath": diag_log_path,
             })),
         ),
         (
@@ -357,6 +369,15 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
 
                 <div class="header-right">
                     <span class="pill mono" data-testid="lazy-stats-pill">{hydration_pill}</span>
+                    {if diag_enabled {
+                        Some(view! {
+                            <button type="button" id="studio-diag-trigger" class="pill pill-warn mono" style="cursor:pointer;" data-testid="diag-status-pill">
+                                {format!("Diag ({diag_count})")}
+                            </button>
+                        })
+                    } else {
+                        None
+                    }}
                     {if data.read_only {
                         Some(view! { <span class="pill pill-ro" data-testid="read-only-badge">"READ-ONLY"</span> })
                     } else {
@@ -411,6 +432,34 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
                     <p class="muted">"Click any device node or relationship edge on the canvas to inspect its protocol state, peers, and provenance."</p>
                 </div>
             </aside>
+
+            {if diag_enabled {
+                let path_display = diag_log_path.unwrap_or_else(|| "in-memory ring buffer".to_string());
+                Some(view! {
+                    <aside class="inspector-drawer" id="studio-diag-drawer" data-testid="diag-drawer" aria-label="Diagnostics Drawer">
+                        <div class="drawer-header">
+                            <div>
+                                <h3 style="margin:0 0 6px 0;font-size:15px;">"Diagnostics Capture"</h3>
+                                <div class="muted mono" id="diag-log-path" style="font-size:11px;word-break:break-all;">{path_display}</div>
+                            </div>
+                            <button type="button" id="diag-close" class="btn-ghost btn-sm" aria-label="Close Diagnostics">"✕"</button>
+                        </div>
+                        <div class="drawer-body">
+                            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
+                                <button type="button" id="diag-copy-prompt-btn" class="btn btn-sm" data-testid="diag-copy-prompt-btn">"Copy Agent Prompt"</button>
+                                <button type="button" id="diag-refresh-btn" class="btn-ghost btn-sm">"Refresh"</button>
+                                <button type="button" id="diag-clear-btn" class="btn-ghost btn-sm">"Clear"</button>
+                            </div>
+                            <div id="diag-copy-status" class="muted" style="font-size:11.5px;margin-bottom:10px;"></div>
+                            <div id="diag-drawer-body">
+                                <p class="muted">"Loading diagnostics bundle..."</p>
+                            </div>
+                        </div>
+                    </aside>
+                })
+            } else {
+                None
+            }}
 
             // Global Command Palette Modal (⌘K / /)
             <div class="modal-backdrop" id="studio-cmd-modal" data-testid="command-palette">

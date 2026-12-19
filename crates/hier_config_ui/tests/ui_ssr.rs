@@ -419,3 +419,43 @@ async fn ssr_large_1000_device_repo_renders_auto_folded_banner_hydration_pill_an
         "SSR rendering of 1,000-device repo took too long: {elapsed:?}"
     );
 }
+
+#[tokio::test]
+async fn ssr_renders_diagnostics_pill_and_drawer_only_when_enabled() {
+    let disabled_app = make_ui_app(false, false);
+    let disabled_html = get_ok(&disabled_app, "/").await;
+    assert_contains_none(
+        &disabled_html,
+        &[
+            "data-testid=\"diag-status-pill\"",
+            "data-testid=\"diag-drawer\"",
+        ],
+    );
+
+    let registry = Arc::new(SnapshotRegistry::new(None, None));
+    let sink = Arc::new(hier_config_server::DiagnosticsSink::new(
+        hier_config_server::DiagnosticsConfig {
+            enabled: true,
+            log_path: Some(PathBuf::from("/tmp/hier_config_ui_diag_ssr_test.jsonl")),
+            ring_capacity: 16,
+            slow_request_ms: 500,
+            client_rate_limit_per_min: 60,
+        },
+    ));
+    let enabled_app = build_app_router(Arc::new(
+        AppState::new(registry, AuthConfig::default(), false).with_diagnostics(sink),
+    ));
+    let enabled_html = get_ok(&enabled_app, "/").await;
+    let _ = std::fs::remove_file("/tmp/hier_config_ui_diag_ssr_test.jsonl");
+    assert_contains_all(
+        &enabled_html,
+        &[
+            "data-testid=\"diag-status-pill\"",
+            "Diag (0)",
+            "data-testid=\"diag-drawer\"",
+            "data-testid=\"diag-copy-prompt-btn\"",
+            "Copy Agent Prompt",
+            "/tmp/hier_config_ui_diag_ssr_test.jsonl",
+        ],
+    );
+}

@@ -19,6 +19,7 @@ use crate::datasets::{
     DatasetCatalogEntry, LoadedDataset, discover_examples, discover_repo_dirs, discover_scenarios,
     load_config_dir, load_example_dir, load_repo_subdir, load_scenario_by_stem,
 };
+use crate::diagnostics::DiagnosticsSink;
 use crate::error::ServerError;
 use crate::relationships::RelationshipsResponse;
 use crate::sandbox::resolve_allowed_directory;
@@ -523,16 +524,26 @@ pub struct AppState {
     pub enable_mcp: bool,
     /// Maximum HTTP request body size in bytes (default 4 MiB).
     pub max_body_bytes: usize,
+    /// Structured diagnostics & warning capture sink (`--diag-mode` / `--diag-log`).
+    pub diagnostics: Arc<DiagnosticsSink>,
 }
 
 impl AppState {
-    /// Creates a new [`AppState`] with sensible defaults (`4 MiB` body limit).
-    pub const fn new(registry: Arc<SnapshotRegistry>, auth: AuthConfig, enable_mcp: bool) -> Self {
+    /// Creates a new [`AppState`] with sensible defaults (`4 MiB` body limit, diagnostics disabled).
+    pub fn new(registry: Arc<SnapshotRegistry>, auth: AuthConfig, enable_mcp: bool) -> Self {
         Self {
             registry,
             auth,
             enable_mcp,
             max_body_bytes: 4 * 1024 * 1024,
+            diagnostics: Arc::new(DiagnosticsSink::disabled()),
         }
+    }
+
+    /// Attaches a configured [`DiagnosticsSink`] to this [`AppState`].
+    #[must_use]
+    pub fn with_diagnostics(mut self, diagnostics: Arc<DiagnosticsSink>) -> Self {
+        self.diagnostics = diagnostics;
+        self
     }
 }

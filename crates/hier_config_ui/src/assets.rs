@@ -1305,5 +1305,157 @@ pub const STUDIO_JS: &str = r##"
       } catch (err) { setStatus('var(--err)', `Evaluation failed: ${err.message || err}`); }
     });
   }
+
+  /* Diagnostics Capture Mode: browser error beacon + Diag (N) drawer + Copy Agent Prompt */
+  if (meta.diagEnabled) {
+    const rawFetch = window.fetch.bind(window);
+    const diagTrigger = $('studio-diag-trigger');
+    const diagDrawer = $('studio-diag-drawer');
+    const diagBody = $('diag-drawer-body');
+    const diagPathEl = $('diag-log-path');
+    const diagCopyStatus = $('diag-copy-status');
+    let latestBundle = null;
+
+    const updateDiagPill = (count) => {
+      if (diagTrigger) diagTrigger.textContent = `Diag (${count})`;
+    };
+
+    const sendClientDiag = (payload) => {
+      try {
+        rawFetch('/api/v1/diagnostics/client', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            route: location.pathname + location.search,
+            snapshot_id: meta.snapshot || null,
+            ...payload,
+          }),
+          keepalive: true,
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => { if (data && typeof data.total_events === 'number') updateDiagPill(data.total_events); })
+          .catch(() => {});
+      } catch {}
+    };
+
+    window.addEventListener('error', (ev) => {
+      sendClientDiag({
+        level: 'error',
+        kind: 'window_error',
+        message: ev.message || 'Uncaught window error',
+        source: ev.filename || null,
+        line: ev.lineno || null,
+        column: ev.colno || null,
+        stack: ev.error?.stack ? String(ev.error.stack).slice(0, 512) : null,
+      });
+    });
+
+    window.addEventListener('unhandledrejection', (ev) => {
+      const reason = ev.reason;
+      const msg = reason instanceof Error ? reason.message : String(reason || 'Unhandled promise rejection');
+      sendClientDiag({
+        level: 'error',
+        kind: 'unhandledrejection',
+        message: msg,
+        stack: reason instanceof Error && reason.stack ? String(reason.stack).slice(0, 512) : null,
+      });
+    });
+
+    window.fetch = async (...args) => {
+      const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
+      const isDiagBeacon = reqUrl.includes('/api/v1/diagnostics/client');
+      try {
+        const res = await rawFetch(...args);
+        if (!isDiagBeacon && !res.ok) {
+          sendClientDiag({
+            level: res.status >= 500 ? 'error' : 'warn',
+            kind: 'fetch_error',
+            route: reqUrl,
+            status: res.status,
+            message: `fetch ${reqUrl} failed with HTTP ${res.status}`,
+          });
+        }
+        return res;
+      } catch (err) {
+        if (!isDiagBeacon) {
+          sendClientDiag({
+            level: 'error',
+            kind: 'fetch_error',
+            route: reqUrl,
+            message: `fetch ${reqUrl} network error: ${err?.message || err}`,
+          });
+        }
+        throw err;
+      }
+    };
+
+    const renderDiagBundle = (bundle) => {
+      latestBundle = bundle;
+      updateDiagPill(bundle.total_events || 0);
+      if (diagPathEl && bundle.log_path) diagPathEl.textContent = bundle.log_path;
+      if (!diagBody) return;
+      const cats = Object.entries(bundle.category_counts || {})
+        .map(([k, v]) => pill(`${k}: ${v}`, 'mono')).join(' ');
+      const groups = Array.isArray(bundle.groups) ? bundle.groups : [];
+      if (!groups.length) {
+        diagBody.innerHTML = `<div class="empty-ok">No warnings or errors captured in this session.</div>`;
+        return;
+      }
+      const rowsHtml = groups.map((g) => {
+        const lvlCls = g.level === 'error' ? 'pill-err' : 'pill-warn';
+        const eps = (g.suggested_entrypoints || []).map((p) => `<code>${escapeHtml(p)}</code>`).join(', ');
+        return `<div class="nm-card"><div class="nm-card-title">` +
+          `<span>#${g.rank} ${pill(`${g.count}×`, 'mono')} ${pill(g.level, lvlCls)} ${pill(g.category, 'mono')}</span>` +
+          `</div><div class="mono" style="font-size:11.5px;margin-bottom:4px;word-break:break-word;">${escapeHtml(g.sample_message)}</div>` +
+          `<div class="muted" style="font-size:11px;">Route: <code>${escapeHtml(g.sample_route || '-')}</code>${eps ? ` • Fix: ${eps}` : ''}</div></div>`;
+      }).join('');
+      diagBody.innerHTML =
+        (cats ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;">${cats}</div>` : '') +
+        rowsHtml;
+    };
+
+    const refreshDiagBundle = async () => {
+      try {
+        const res = await rawFetch('/api/v1/diagnostics/bundle');
+        if (!res.ok) return;
+        renderDiagBundle(await res.json());
+      } catch {}
+    };
+
+    onClick('studio-diag-trigger', () => {
+      if (diagDrawer) {
+        diagDrawer.classList.add('is-open');
+        refreshDiagBundle();
+      }
+    });
+    onClick('diag-close', () => diagDrawer?.classList.remove('is-open'));
+    onClick('diag-refresh-btn', refreshDiagBundle);
+    onClick('diag-clear-btn', async () => {
+      try {
+        await rawFetch('/api/v1/diagnostics/clear', { method: 'POST' });
+        if (diagCopyStatus) diagCopyStatus.textContent = 'Diagnostics buffer cleared.';
+        refreshDiagBundle();
+      } catch {}
+    });
+    onClick('diag-copy-prompt-btn', async () => {
+      if (!latestBundle) await refreshDiagBundle();
+      const promptText = latestBundle?.markdown || 'No diagnostics captured.';
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(promptText);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = promptText;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+        }
+        if (diagCopyStatus) diagCopyStatus.textContent = 'Copied sanitized Agent Prompt (Markdown + JSONL path) to clipboard.';
+      } catch {
+        if (diagCopyStatus) diagCopyStatus.textContent = 'Clipboard unavailable — fetch GET /api/v1/diagnostics/bundle directly.';
+      }
+    });
+  }
 })();
 "##;

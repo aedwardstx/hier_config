@@ -65,7 +65,10 @@ async fn studio_page_handler(
     Extension(principal): Extension<Principal>,
     Query(query): Query<StudioQuery>,
 ) -> Result<Html<String>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
+    let svc = ApplicationService::with_diagnostics(
+        Arc::clone(&state.registry),
+        Arc::clone(&state.diagnostics),
+    );
     let data = build_page_data(&svc, &principal, state.auth.read_only, query, None, None)?;
     Ok(Html(render_studio_html(data)))
 }
@@ -94,7 +97,10 @@ async fn stage_form_handler(
     Extension(principal): Extension<Principal>,
     Form(form): Form<StageForm>,
 ) -> Result<Html<String>, ServerError> {
-    let svc = ApplicationService::new(Arc::clone(&state.registry));
+    let svc = ApplicationService::with_diagnostics(
+        Arc::clone(&state.registry),
+        Arc::clone(&state.diagnostics),
+    );
     let mut cli_patches = BTreeMap::new();
     cli_patches.insert(form.device, form.cli_patch);
     let created = svc.create_stage(
@@ -310,9 +316,13 @@ fn build_page_data(
         None
     };
 
+    let diag = svc.diagnostics();
     Ok(StudioPageData {
         principal: principal.clone(),
         read_only,
+        diag_enabled: diag.is_enabled(),
+        diag_count: diag.event_count(),
+        diag_log_path: diag.log_path().map(|p| p.display().to_string()),
         query,
         snapshots,
         catalog,

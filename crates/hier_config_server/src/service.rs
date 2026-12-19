@@ -21,6 +21,7 @@ use utoipa::ToSchema;
 use crate::assertions::{AssertionsResponse, evaluate_assertions};
 use crate::auth::{Capability, Principal};
 use crate::datasets::{DatasetCatalogEntry, DatasetKind, PresetQuery};
+use crate::diagnostics::DiagnosticsSink;
 use crate::error::ServerError;
 use crate::questions::{dispatch_question, expand_node_patterns};
 use crate::registry::{GraphCacheKey, SnapshotRegistry};
@@ -318,12 +319,32 @@ pub struct StageRemediationResponse {
 #[derive(Debug, Clone)]
 pub struct ApplicationService {
     registry: Arc<SnapshotRegistry>,
+    diagnostics: Arc<DiagnosticsSink>,
 }
 
 impl ApplicationService {
-    /// Creates a new [`ApplicationService`] backed by `registry`.
-    pub const fn new(registry: Arc<SnapshotRegistry>) -> Self {
-        Self { registry }
+    /// Creates a new [`ApplicationService`] backed by `registry` with diagnostics disabled.
+    pub fn new(registry: Arc<SnapshotRegistry>) -> Self {
+        Self {
+            registry,
+            diagnostics: Arc::new(DiagnosticsSink::disabled()),
+        }
+    }
+
+    /// Creates a new [`ApplicationService`] backed by `registry` and a live [`DiagnosticsSink`].
+    pub const fn with_diagnostics(
+        registry: Arc<SnapshotRegistry>,
+        diagnostics: Arc<DiagnosticsSink>,
+    ) -> Self {
+        Self {
+            registry,
+            diagnostics,
+        }
+    }
+
+    /// Returns the attached [`DiagnosticsSink`].
+    pub fn diagnostics(&self) -> &DiagnosticsSink {
+        &self.diagnostics
     }
 
     /// Lists all discoverable `examples/` and `testdata/scenarios/native/*.json` datasets.
