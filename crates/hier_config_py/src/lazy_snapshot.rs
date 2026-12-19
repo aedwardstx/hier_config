@@ -137,7 +137,7 @@ impl PyLazySnapshot {
         let mut mapped = BTreeMap::new();
         for (name, py_cfg) in overrides {
             let borrowed = py_cfg.borrow(py);
-            mapped.insert(name, (*borrowed.inner).clone());
+            mapped.insert(name, (*borrowed.to_device_config()).clone());
         }
         let forked = guard.fork_with_neutral_overrides(mapped);
         Ok(Self {

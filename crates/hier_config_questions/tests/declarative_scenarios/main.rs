@@ -1908,6 +1908,77 @@ ntp server 192.0.2.11
         .expect("lower Linux config via registry");
     assert!(!linux_dev.neutral.interfaces.is_empty());
 
+    // Wave B cohesion: AOS-CX multicast/active-gateway/vendor_ext, NX-OS HSRP auth/FEX, IOS extra flags, EOS PIM local-interface.
+    let aoscx_pid = PlatformId::parse("aruba_aoscx");
+    let aoscx_raw = "\
+hostname aoscx-sw1
+interface vlan 10
+ ip mtu 1500
+ ip address 192.0.2.1/24
+ ip helper-address 198.51.100.67
+ ip pim-sparse enable
+ ip igmp enable
+ active-gateway ip 192.0.2.254
+ active-gateway ip mac 00:00:5e:00:53:01
+ vsx-sync active-gateways policies
+interface lag 10
+ no routing
+ loop-protect
+ loop-protect vlan 10-20
+ qos trust dscp
+";
+    let aoscx_dev = registry
+        .lower_text(&aoscx_pid, aoscx_raw, LoweringOptions::default())
+        .expect("lower AOS-CX");
+    let aoscx_out = registry
+        .emit_text(&aoscx_pid, &aoscx_dev, RenderMode::Strict)
+        .expect("emit AOS-CX");
+    assert!(aoscx_out.contains("active-gateway ip 192.0.2.254"));
+    assert!(aoscx_out.contains("ip pim-sparse enable"));
+
+    let nxos_pid = PlatformId::parse("cisco_nxos");
+    let nxos_raw = "\
+hostname nxos-sw1
+interface Ethernet1/1
+ speed 10000
+ switchport mode fex-fabric
+ fex associate 101
+ bind interface Ethernet1/2
+ logging event port link-status
+interface Vlan10
+ ip address 192.0.2.1/24
+ hsrp version 2
+ hsrp 10
+  preempt
+  priority 110
+  ip 192.0.2.254
+  authentication text s3cr3t
+";
+    let nxos_dev = registry
+        .lower_text(&nxos_pid, nxos_raw, LoweringOptions::default())
+        .expect("lower NX-OS");
+    let nxos_out = registry
+        .emit_text(&nxos_pid, &nxos_dev, RenderMode::Strict)
+        .expect("emit NX-OS");
+    assert!(nxos_out.contains("fex associate 101"));
+    assert!(nxos_out.contains("authentication text s3cr3t"));
+
+    let ios_pid = PlatformId::parse("cisco_ios");
+    let ios_raw = "\
+hostname ios-sw1
+interface GigabitEthernet1/0/1
+ switchport
+ negotiation auto
+ nmsp attachment suppress
+";
+    let ios_dev = registry
+        .lower_text(&ios_pid, ios_raw, LoweringOptions::default())
+        .expect("lower IOS");
+    let ios_out = registry
+        .emit_text(&ios_pid, &ios_dev, RenderMode::Strict)
+        .expect("emit IOS");
+    assert!(ios_out.contains("nmsp attachment suppress"));
+
     // Extended parse-only codec returns UnsupportedOperation on emit_text.
     let asa_pid = PlatformId::parse("cisco_asa");
     assert!(

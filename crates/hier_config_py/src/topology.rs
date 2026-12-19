@@ -492,7 +492,8 @@ impl PyNetworkSnapshot {
     ) -> PyResult<()> {
         let mut guard = self.inner.write_py()?;
         let snap = Arc::make_mut(&mut *guard);
-        let updated = std::mem::take(snap).with_device(name, (*neutral_config.inner).clone());
+        let updated =
+            std::mem::take(snap).with_device(name, (*neutral_config.to_device_config()).clone());
         *snap = updated;
         drop(guard);
         self.invalidate_cache()

@@ -127,7 +127,7 @@ impl PyDeviceConfig {
         #[gen_stub(override_type(type_repr="NeutralConfig", imports=()))] neutral: &PyNeutralConfig,
     ) -> Self {
         Self {
-            inner: Arc::new(DeviceConfig::from_model(neutral.inner.neutral.clone())),
+            inner: Arc::new(DeviceConfig::from_model((*neutral.neutral).clone())),
         }
     }
 
@@ -156,9 +156,7 @@ impl PyDeviceConfig {
     #[getter]
     #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
     fn neutral(&self) -> PyNeutralConfig {
-        PyNeutralConfig {
-            inner: Arc::new(DeviceConfig::from_model(self.inner.neutral.clone())),
-        }
+        PyNeutralConfig::from_neutral_model(self.inner.neutral.clone())
     }
 
     /// Typed Ring 2 vendor extensions serialized as a `dict`, or `None` when absent.

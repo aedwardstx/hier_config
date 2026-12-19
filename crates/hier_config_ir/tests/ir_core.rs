@@ -2377,3 +2377,76 @@ fn wave_b_cohesion_fhrp_auth_redaction_and_ipv4_ipv6_symmetry() {
     assert!(converted.send_community);
     assert_eq!(converted.weight, Some(200));
 }
+
+#[test]
+fn wave_c_fluent_builders_and_deep_json_schema_refs() {
+    use hier_config_ir::{BgpNeighbor, BgpProcess, DeviceRole, InterfaceConfig};
+
+    let cfg = NeutralConfig::new()
+        .with_hostname("leaf-01")
+        .with_device_role(DeviceRole::L2Switch)
+        .with_ip_forwarding(true)
+        .with_vrf(
+            NeutralVrf::new("CORP")
+                .with_description("Corporate VRF")
+                .with_route_distinguisher("65001:10")
+                .with_import_route_target("65001:10")
+                .with_export_route_target("65001:10")
+                .with_max_ecmp_paths(8),
+        )
+        .with_interface(
+            InterfaceConfig::new("Ethernet1")
+                .with_description("to-spine-01")
+                .with_enabled(true)
+                .with_mtu(9214)
+                .with_vrf("CORP")
+                .with_ipv4_address("10.1.0.1/31".parse().expect("v4"))
+                .with_ingress_ipv4_acl("EDGE_IN"),
+        )
+        .with_bgp_process(
+            BgpProcess::new(65001)
+                .with_vrf("CORP")
+                .with_router_id(Ipv4Addr::new(10, 0, 0, 1))
+                .with_neighbor(BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 0))))
+                .with_maximum_paths(4),
+        )
+        .with_vlan(NeutralVlan::new(100));
+
+    assert_eq!(cfg.hostname(), Some("leaf-01"));
+    assert_eq!(
+        cfg.vrfs["CORP"].route_distinguisher.as_deref(),
+        Some("65001:10")
+    );
+    assert_eq!(cfg.interfaces["Ethernet1"].mtu, Some(9214));
+    assert_eq!(cfg.interfaces["Ethernet1"].vrf(), Some("CORP"));
+    assert_eq!(cfg.routing.bgp_processes.len(), 1);
+    assert_eq!(cfg.routing.bgp_processes[0].maximum_paths, Some(4));
+    assert!(cfg.vlans().is_some_and(|v| v.contains_key(&100)));
+
+    // Verify all $refs in NEUTRAL_CONFIG_SCHEMA_V1 resolve to defined $defs entries.
+    let schema: serde_json::Value =
+        serde_json::from_str(NeutralConfig::json_schema()).expect("valid JSON schema");
+    let defs = schema["$defs"].as_object().expect("$defs object");
+    assert!(defs.len() >= 50, "expected >= 50 $defs, got {}", defs.len());
+
+    fn check_refs(val: &serde_json::Value, defs: &serde_json::Map<String, serde_json::Value>) {
+        match val {
+            serde_json::Value::Object(map) => {
+                if let Some(r) = map.get("$ref").and_then(serde_json::Value::as_str) {
+                    let target = r.strip_prefix("#/$defs/").expect("local $defs ref");
+                    assert!(defs.contains_key(target), "dangling $ref: {r}");
+                }
+                for child in map.values() {
+                    check_refs(child, defs);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for child in arr {
+                    check_refs(child, defs);
+                }
+            }
+            _ => {}
+        }
+    }
+    check_refs(&schema, defs);
+}

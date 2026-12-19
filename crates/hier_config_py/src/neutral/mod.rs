@@ -4,6 +4,7 @@
 pub(crate) mod config;
 pub(crate) mod device;
 pub(crate) mod diff;
+pub(crate) mod views;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -19,6 +20,10 @@ use serde_json::{Map, Number, Value};
 pub(crate) use config::PyNeutralConfig;
 pub(crate) use device::PyDeviceConfig;
 pub(crate) use diff::{PySemanticDiff, PySemanticDiffEntry};
+pub(crate) use views::{
+    PyBgpProcessView, PyInterfaceView, PyInterfacesView, PyOspfProcessView, PyRoutingView,
+    PySystemView, PyVrfView, PyVrfsView,
+};
 
 pub(crate) fn parse_platform_arg(platform_val: &Bound<'_, PyAny>) -> PyResult<Platform> {
     if let Ok(val) = platform_val.getattr("value")

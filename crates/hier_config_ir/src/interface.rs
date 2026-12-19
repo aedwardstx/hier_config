@@ -339,6 +339,103 @@ impl InterfaceConfig {
         self.bundle_id = Some(Box::new(bundle.into()));
     }
 
+    /// Sets the interface description (fluent builder).
+    #[must_use]
+    pub fn with_description(mut self, desc: impl Into<String>) -> Self {
+        self.set_description(desc);
+        self
+    }
+
+    /// Sets the administrative enabled state (fluent builder).
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = Some(enabled);
+        self
+    }
+
+    /// Sets the interface MTU in bytes (fluent builder).
+    #[must_use]
+    pub const fn with_mtu(mut self, mtu: u32) -> Self {
+        self.mtu = Some(mtu);
+        self
+    }
+
+    /// Sets the interface bandwidth in kbps (fluent builder).
+    #[must_use]
+    pub const fn with_bandwidth_kbps(mut self, kbps: u64) -> Self {
+        self.bandwidth_kbps = Some(kbps);
+        self
+    }
+
+    /// Sets the parent LAG/bundle interface name (fluent builder).
+    #[must_use]
+    pub fn with_bundle_id(mut self, bundle: impl Into<String>) -> Self {
+        self.set_bundle_id(bundle);
+        self
+    }
+
+    /// Binds this interface to `vrf` (fluent builder).
+    #[must_use]
+    pub fn with_vrf(mut self, vrf: impl Into<String>) -> Self {
+        self.l3_mut().vrf = Some(vrf.into());
+        self
+    }
+
+    /// Appends an IPv4 interface address if not already present (fluent builder).
+    #[must_use]
+    pub fn with_ipv4_address(mut self, addr: Ipv4Prefix) -> Self {
+        let addrs = &mut self.l3_mut().ipv4_addresses;
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+        self
+    }
+
+    /// Appends an IPv6 interface address if not already present (fluent builder).
+    #[must_use]
+    pub fn with_ipv6_address(mut self, addr: Ipv6Prefix) -> Self {
+        let addrs = &mut self.l3_mut().ipv6_addresses;
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+        self
+    }
+
+    /// Sets the L2/L3 switchport mode (fluent builder).
+    #[must_use]
+    pub fn with_switchport_mode(mut self, mode: SwitchportMode) -> Self {
+        self.l2_mut().mode = Some(mode);
+        self
+    }
+
+    /// Sets the access VLAN ID (fluent builder).
+    #[must_use]
+    pub fn with_access_vlan(mut self, vlan: u16) -> Self {
+        self.l2_mut().access_vlan = Some(vlan);
+        self
+    }
+
+    /// Sets the trunk native VLAN ID (fluent builder).
+    #[must_use]
+    pub fn with_native_vlan(mut self, vlan: u16) -> Self {
+        self.l2_mut().native_vlan = Some(vlan);
+        self
+    }
+
+    /// Sets the ingress IPv4 ACL name (fluent builder).
+    #[must_use]
+    pub fn with_ingress_ipv4_acl(mut self, acl: impl Into<String>) -> Self {
+        self.security_mut().ingress_ipv4_acl = Some(acl.into());
+        self
+    }
+
+    /// Sets the egress IPv4 ACL name (fluent builder).
+    #[must_use]
+    pub fn with_egress_ipv4_acl(mut self, acl: impl Into<String>) -> Self {
+        self.security_mut().egress_ipv4_acl = Some(acl.into());
+        self
+    }
+
     /// Returns a mutable reference to [`SwitchportConfig`], allocating on demand.
     pub fn l2_mut(&mut self) -> &mut SwitchportConfig {
         self.l2

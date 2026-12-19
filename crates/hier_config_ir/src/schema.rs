@@ -76,6 +76,57 @@ pub struct NeutralVrf {
 pub type VrfConfig = NeutralVrf;
 
 impl NeutralVrf {
+    /// Creates a new [`NeutralVrf`] with the given canonical name.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            description: None,
+            route_distinguisher: None,
+            import_route_targets: BTreeSet::new(),
+            export_route_targets: BTreeSet::new(),
+            max_ecmp_paths: None,
+            ipv4_routing: None,
+            ipv6_routing: None,
+            leak_policy: None,
+        }
+    }
+
+    /// Sets the VRF description (fluent builder).
+    #[must_use]
+    pub fn with_description(mut self, desc: impl Into<String>) -> Self {
+        self.description = Some(desc.into());
+        self
+    }
+
+    /// Sets the BGP route distinguisher (fluent builder).
+    #[must_use]
+    pub fn with_route_distinguisher(mut self, rd: impl Into<String>) -> Self {
+        self.route_distinguisher = Some(rd.into());
+        self
+    }
+
+    /// Inserts an import route target (fluent builder).
+    #[must_use]
+    pub fn with_import_route_target(mut self, rt: impl Into<String>) -> Self {
+        self.import_route_targets.insert(rt.into());
+        self
+    }
+
+    /// Inserts an export route target (fluent builder).
+    #[must_use]
+    pub fn with_export_route_target(mut self, rt: impl Into<String>) -> Self {
+        self.export_route_targets.insert(rt.into());
+        self
+    }
+
+    /// Sets the maximum ECMP paths for this VRF (fluent builder).
+    #[must_use]
+    pub const fn with_max_ecmp_paths(mut self, paths: u32) -> Self {
+        self.max_ecmp_paths = Some(paths);
+        self
+    }
+
     /// Returns a mutable reference to this VRF's [`VrfLeakConfig`], allocating on demand.
     pub fn leak_policy_mut(&mut self) -> &mut VrfLeakConfig {
         let name = self.name.clone();
@@ -925,6 +976,69 @@ impl NeutralConfig {
     /// Sets the device hostname.
     pub fn set_hostname(&mut self, hostname: impl Into<String>) {
         self.system.hostname = Some(hostname.into());
+    }
+
+    /// Sets the device hostname (fluent builder).
+    #[must_use]
+    pub fn with_hostname(mut self, hostname: impl Into<String>) -> Self {
+        self.set_hostname(hostname);
+        self
+    }
+
+    /// Sets the optional device role (fluent builder).
+    #[must_use]
+    pub const fn with_device_role(mut self, role: crate::DeviceRole) -> Self {
+        self.system.device_role = Some(role);
+        self
+    }
+
+    /// Sets global IP forwarding state (fluent builder).
+    #[must_use]
+    pub const fn with_ip_forwarding(mut self, enabled: bool) -> Self {
+        self.system.ip_forwarding = Some(enabled);
+        self
+    }
+
+    /// Inserts or replaces a VRF definition keyed by `vrf.name` (fluent builder).
+    #[must_use]
+    pub fn with_vrf(mut self, vrf: NeutralVrf) -> Self {
+        self.vrfs.insert(vrf.name.clone(), vrf);
+        self
+    }
+
+    /// Inserts or replaces an interface definition keyed by `iface.name` (fluent builder).
+    #[must_use]
+    pub fn with_interface(mut self, iface: InterfaceConfig) -> Self {
+        self.interfaces.insert(iface.name.clone(), iface);
+        self
+    }
+
+    /// Appends a BGP process to the routing domain (fluent builder).
+    #[must_use]
+    pub fn with_bgp_process(mut self, bgp: crate::routing::BgpProcess) -> Self {
+        self.routing.bgp_processes.push(bgp);
+        self
+    }
+
+    /// Appends an OSPF process to the routing domain (fluent builder).
+    #[must_use]
+    pub fn with_ospf_process(mut self, ospf: crate::routing::OspfProcess) -> Self {
+        self.routing.ospf_processes.push(ospf);
+        self
+    }
+
+    /// Appends a static route to the routing domain (fluent builder).
+    #[must_use]
+    pub fn with_static_route(mut self, route: StaticRoute) -> Self {
+        self.routing.static_routes.push(route);
+        self
+    }
+
+    /// Inserts or replaces a VLAN in the switching domain (fluent builder).
+    #[must_use]
+    pub fn with_vlan(mut self, vlan: NeutralVlan) -> Self {
+        self.switching_mut().vlans.insert(vlan.id, vlan);
+        self
     }
 
     /// Returns a mutable reference to this device's [`PolicyCatalog`], copy-on-write cloning the `Arc` on demand.

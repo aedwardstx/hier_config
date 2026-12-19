@@ -1295,6 +1295,43 @@ impl BgpProcess {
         }
     }
 
+    /// Sets the VRF name for this BGP process (fluent builder).
+    #[must_use]
+    pub fn with_vrf(mut self, vrf: impl Into<String>) -> Self {
+        self.vrf = vrf.into();
+        self
+    }
+
+    /// Sets the BGP router ID (fluent builder).
+    #[must_use]
+    pub const fn with_router_id(mut self, router_id: Ipv4Addr) -> Self {
+        self.router_id = Some(router_id);
+        self
+    }
+
+    /// Inserts or replaces a BGP neighbor keyed by `neighbor.peer_ip` (fluent builder).
+    #[must_use]
+    pub fn with_neighbor(mut self, neighbor: BgpNeighbor) -> Self {
+        self.neighbors.insert(neighbor.peer_ip, neighbor);
+        self
+    }
+
+    /// Appends an advertised network prefix if not already present (fluent builder).
+    #[must_use]
+    pub fn with_network(mut self, prefix: IpPrefix) -> Self {
+        if !self.networks.contains(&prefix) {
+            self.networks.push(prefix);
+        }
+        self
+    }
+
+    /// Sets the ECMP `maximum-paths` limit (fluent builder).
+    #[must_use]
+    pub const fn with_maximum_paths(mut self, paths: u32) -> Self {
+        self.maximum_paths = Some(paths);
+        self
+    }
+
     /// Merges peer-group defaults into all concrete neighbors referencing a
     /// group in [`Self::peer_groups`].
     pub fn resolve_peer_group_inheritance(&mut self) {

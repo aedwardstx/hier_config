@@ -1,7 +1,10 @@
 //! `PyO3` bindings for frozen Ring 1 [`hier_config_ir::NeutralConfig`].
 //!
-//! Zero Pydantic dependencies: `from_dict` and keyword construction validate
-//! directly in Rust via `serde` with path-qualified `ValueError` messages.
+//! Pure Ring 1 constructors (`NeutralConfig(...)`, `from_dict()`, `merge()`,
+//! `DeviceConfig.neutral`) allocate only `Arc<NeutralConfig>` with zero
+//! residual/tree overhead, and domain properties (`system`, `vrfs`, `interfaces`,
+//! `routing`) return O(1) `Arc`-backed frozen lazy views without `serde_json`
+//! round-tripping.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -22,6 +25,7 @@ use crate::root::{PyHConfig, create_py_hconfig};
 use crate::tree::PyRwLockExt;
 
 use super::diff::PySemanticDiff;
+use super::views::{PyInterfacesView, PyRoutingView, PySystemView, PyVrfsView};
 use super::{
     json_to_py_any, parse_platform_arg, parse_platform_id_arg, platform_to_py_enum, py_any_to_json,
     translate_device_to_py_dict,
@@ -36,7 +40,8 @@ fn serialize_domain_to_py<T: serde::Serialize>(py: Python<'_>, value: &T) -> PyR
 /// Vendor-neutral intermediate representation of a network device configuration.
 ///
 /// Supports zero-Pydantic construction via keyword arguments or `from_dict()`,
-/// hierarchical AVD-style deep-merging (`merge()`), vendor-independent
+/// O(1) `Arc`-backed frozen lazy domain views (`interfaces`, `vrfs`, `system`,
+/// `routing`), hierarchical AVD-style deep-merging (`merge()`), vendor-independent
 /// `semantic_diff()`, derived structure hygiene (`undefined_references()` /
 /// `unused_structures()`), Draft 2020-12 `json_schema()`, and bidirectional
 /// vendor codec lowering/rendering.
@@ -48,13 +53,42 @@ fn serialize_domain_to_py<T: serde::Serialize>(py: Python<'_>, value: &T) -> PyR
 )]
 #[derive(Debug)]
 pub struct PyNeutralConfig {
-    pub(crate) inner: Arc<DeviceConfig>,
+    pub(crate) neutral: Arc<NeutralConfig>,
+    pub(crate) device: Option<Arc<DeviceConfig>>,
+}
+
+impl PyNeutralConfig {
+    /// Wraps a pure Ring 1 [`NeutralConfig`] with zero residual or `Tree` allocation.
+    pub(crate) fn from_neutral_model(model: NeutralConfig) -> Self {
+        Self {
+            neutral: Arc::new(model),
+            device: None,
+        }
+    }
+
+    /// Wraps a 3-Ring [`DeviceConfig`] returned by vendor lowering entry points.
+    pub(crate) fn from_device_config(device: DeviceConfig) -> Self {
+        let neutral = Arc::new(device.neutral.clone());
+        Self {
+            neutral,
+            device: Some(Arc::new(device)),
+        }
+    }
+
+    /// Returns a 3-Ring [`DeviceConfig`] `Arc`, constructing a residual-free
+    /// envelope on demand for pure Ring 1 instances.
+    pub(crate) fn to_device_config(&self) -> Arc<DeviceConfig> {
+        self.device.as_ref().map_or_else(
+            || Arc::new(DeviceConfig::from_model((*self.neutral).clone())),
+            Arc::clone,
+        )
+    }
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyNeutralConfig {
-    /// Constructs a `NeutralConfig` from optional keyword domain dictionaries.
+    /// Constructs a pure Ring 1 `NeutralConfig` from optional keyword domain dictionaries.
     ///
     /// Validated directly in Rust via `serde` with zero Pydantic overhead.
     #[new]
@@ -120,12 +154,10 @@ impl PyNeutralConfig {
         let model: NeutralConfig = serde_json::from_value(Value::Object(root)).map_err(|err| {
             PyValueError::new_err(format!("NeutralConfig validation error: {err}"))
         })?;
-        Ok(Self {
-            inner: Arc::new(DeviceConfig::from_model(model)),
-        })
+        Ok(Self::from_neutral_model(model))
     }
 
-    /// Constructs and validates a `NeutralConfig` from a plain Python `dict` in Rust.
+    /// Constructs and validates a pure Ring 1 `NeutralConfig` from a plain Python `dict` in Rust.
     ///
     /// Zero Pydantic overhead; invalid fields or IP prefixes raise `ValueError`.
     #[classmethod]
@@ -142,9 +174,7 @@ impl PyNeutralConfig {
         let model: NeutralConfig = serde_json::from_value(json_val).map_err(|err| {
             PyValueError::new_err(format!("NeutralConfig.from_dict validation error: {err}"))
         })?;
-        Ok(Self {
-            inner: Arc::new(DeviceConfig::from_model(model)),
-        })
+        Ok(Self::from_neutral_model(model))
     }
 
     /// Serializes this `NeutralConfig` (Ring 1 intent) to a plain Python `dict`.
@@ -158,7 +188,7 @@ impl PyNeutralConfig {
         #[gen_stub(override_type(type_repr="bool", imports=()))] include_secrets: bool,
     ) -> PyResult<Py<PyAny>> {
         let json_val = serialize_with_secrets(include_secrets, || {
-            serde_json::to_value(&self.inner.neutral)
+            serde_json::to_value(self.neutral.as_ref())
         })
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
         json_to_py_any(py, &json_val)
@@ -201,12 +231,9 @@ impl PyNeutralConfig {
             }
         };
         let merged = self
-            .inner
             .neutral
-            .merge_with_opts(&overlay.inner.neutral, MergeOptions::with_list_policy(lp));
-        Ok(Self {
-            inner: Arc::new(DeviceConfig::from_model(merged)),
-        })
+            .merge_with_opts(&overlay.neutral, MergeOptions::with_list_policy(lp));
+        Ok(Self::from_neutral_model(merged))
     }
 
     /// Computes a deterministic, vendor-independent `SemanticDiff` from `self` to `other`.
@@ -219,16 +246,18 @@ impl PyNeutralConfig {
     ) -> PySemanticDiff {
         PySemanticDiff {
             inner: self
-                .inner
                 .neutral
-                .semantic_diff_with_options(&other.inner.neutral, include_secrets),
+                .semantic_diff_with_options(&other.neutral, include_secrets),
         }
     }
 
     /// Returns undefined structure references derived directly from `StructureGraph`.
     #[gen_stub(override_return_type(type_repr="list[dict[str, str]]", imports=()))]
     fn undefined_references(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        let graph = StructureGraph::from_device(&self.inner);
+        let graph = self.device.as_deref().map_or_else(
+            || StructureGraph::from_model(&self.neutral),
+            StructureGraph::from_device,
+        );
         let list = PyList::empty(py);
         for sref in graph.undefined_references() {
             let d = PyDict::new(py);
@@ -247,9 +276,12 @@ impl PyNeutralConfig {
     /// Returns unused structure definitions derived directly from `StructureGraph`.
     #[gen_stub(override_return_type(type_repr="list[dict[str, str]]", imports=()))]
     fn unused_structures(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
-        let graph = StructureGraph::from_device(&self.inner);
+        let graph = self.device.as_deref().map_or_else(
+            || StructureGraph::from_model(&self.neutral),
+            StructureGraph::from_device,
+        );
         let list = PyList::empty(py);
-        for sid in graph.unused_structures(self.inner.neutral.dormant_structures.as_deref()) {
+        for sid in graph.unused_structures(self.neutral.dormant_structures.as_deref()) {
             let d = PyDict::new(py);
             let kind = serde_json::to_value(sid.kind)
                 .ok()
@@ -291,9 +323,7 @@ impl PyNeutralConfig {
         if !retain_residual && let Some(plat) = device.residual.source_platform {
             device.residual = hier_config_ir::ResidualConfig::empty_for_platform(plat);
         }
-        Ok(Self {
-            inner: Arc::new(device),
-        })
+        Ok(Self::from_device_config(device))
     }
 
     /// Lowers a vendor `HConfig` into a vendor-neutral `NeutralConfig`.
@@ -332,9 +362,7 @@ impl PyNeutralConfig {
                     .map_err(lower_err_to_py)
             }
         })?;
-        Ok(Self {
-            inner: Arc::new(device),
-        })
+        Ok(Self::from_device_config(device))
     }
 
     /// Normalizes benign repeated sections, redaction placeholders, and
@@ -367,6 +395,11 @@ impl PyNeutralConfig {
     }
 
     /// Parses a Linux networking snippet (`ip`, `iptables-save`, `nftables`, `tc`).
+    ///
+    /// Routes through the unified `CodecRegistry` (`"linux"`). For other extended
+    /// platforms (`"palo_alto"`, `"cisco_asa"`, `"checkpoint"`, `"frr"`,
+    /// `"nokia_sros"`, `"fastpath"`, `"mrv"`, `"f5_tmsh"`, `"openconfig"`), use
+    /// `DeviceConfig.from_text(platform, text)`.
     #[classmethod]
     #[pyo3(signature = (text))]
     #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
@@ -379,148 +412,10 @@ impl PyNeutralConfig {
         let device = py
             .detach(move || hier_config_codecs::parse_linux_network_config(&owned))
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
-        Ok(Self {
-            inner: Arc::new(device),
-        })
+        Ok(Self::from_device_config(device))
     }
 
-    /// Parses a Palo Alto Networks PAN-OS / Strata Cloud Manager config.
-    #[classmethod]
-    #[pyo3(signature = (text))]
-    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
-    fn from_palo_alto_text(
-        cls: &Bound<'_, PyType>,
-        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
-    ) -> Self {
-        let owned = text.to_owned();
-        let model = cls
-            .py()
-            .detach(move || hier_config_codecs::parse_palo_alto_config(&owned));
-        Self {
-            inner: Arc::new(DeviceConfig::from_model(model)),
-        }
-    }
-
-    /// Parses a Cisco ASA configuration.
-    #[classmethod]
-    #[pyo3(signature = (text))]
-    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
-    fn from_cisco_asa_text(
-        cls: &Bound<'_, PyType>,
-        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
-    ) -> Self {
-        let owned = text.to_owned();
-        let model = cls
-            .py()
-            .detach(move || hier_config_codecs::parse_cisco_asa_config(&owned));
-        Self {
-            inner: Arc::new(DeviceConfig::from_model(model)),
-        }
-    }
-
-    /// Parses a Check Point Gaia CLI or Management JSON configuration.
-    #[classmethod]
-    #[pyo3(signature = (text))]
-    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
-    fn from_checkpoint_text(
-        cls: &Bound<'_, PyType>,
-        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
-    ) -> Self {
-        let owned = text.to_owned();
-        let model = cls
-            .py()
-            .detach(move || hier_config_codecs::parse_checkpoint_config(&owned));
-        Self {
-            inner: Arc::new(DeviceConfig::from_model(model)),
-        }
-    }
-
-    /// Parses an FRR, Cumulus Linux, or `SONiC` configuration.
-    #[classmethod]
-    #[pyo3(signature = (text))]
-    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
-    fn from_frr_text(
-        cls: &Bound<'_, PyType>,
-        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
-    ) -> Self {
-        let owned = text.to_owned();
-        let model = cls
-            .py()
-            .detach(move || hier_config_codecs::parse_frr_cumulus_sonic_config(&owned));
-        Self {
-            inner: Arc::new(DeviceConfig::from_model(model)),
-        }
-    }
-
-    /// Parses a Nokia SR OS configuration.
-    #[classmethod]
-    #[pyo3(signature = (text))]
-    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
-    fn from_nokia_sros_text(
-        cls: &Bound<'_, PyType>,
-        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
-    ) -> Self {
-        let owned = text.to_owned();
-        let model = cls
-            .py()
-            .detach(move || hier_config_codecs::parse_nokia_sros_config(&owned));
-        Self {
-            inner: Arc::new(DeviceConfig::from_model(model)),
-        }
-    }
-
-    /// Parses a Broadcom FASTPATH configuration.
-    #[classmethod]
-    #[pyo3(signature = (text))]
-    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
-    fn from_fastpath_text(
-        cls: &Bound<'_, PyType>,
-        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
-    ) -> Self {
-        let owned = text.to_owned();
-        let model = cls
-            .py()
-            .detach(move || hier_config_codecs::parse_fastpath_config(&owned));
-        Self {
-            inner: Arc::new(DeviceConfig::from_model(model)),
-        }
-    }
-
-    /// Parses an MRV `OptiSwitch` configuration.
-    #[classmethod]
-    #[pyo3(signature = (text))]
-    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
-    fn from_mrv_text(
-        cls: &Bound<'_, PyType>,
-        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
-    ) -> Self {
-        let owned = text.to_owned();
-        let model = cls
-            .py()
-            .detach(move || hier_config_codecs::parse_mrv_config(&owned));
-        Self {
-            inner: Arc::new(DeviceConfig::from_model(model)),
-        }
-    }
-
-    /// Parses an F5 BIG-IP `tmsh` configuration.
-    #[classmethod]
-    #[pyo3(signature = (text))]
-    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
-    fn from_f5_tmsh_text(
-        cls: &Bound<'_, PyType>,
-        #[gen_stub(override_type(type_repr="str", imports=()))] text: &str,
-    ) -> Self {
-        let owned = text.to_owned();
-        let model = cls
-            .py()
-            .detach(move || hier_config_codecs::parse_f5_tmsh_config(&owned));
-        Self {
-            inner: Arc::new(DeviceConfig::from_model(model)),
-        }
-    }
-
-    /// Deserializes a `NeutralConfig` from JSON.
+    /// Deserializes a `NeutralConfig` from JSON (accepts bare Ring 1 JSON or 3-Ring envelope).
     #[classmethod]
     #[pyo3(signature = (json_str))]
     #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
@@ -530,15 +425,14 @@ impl PyNeutralConfig {
     ) -> PyResult<Self> {
         let py = cls.py();
         let owned = json_str.to_owned();
-        let device = py.detach(move || {
-            serde_json::from_str::<DeviceConfig>(&owned).or_else(|_| {
-                serde_json::from_str::<NeutralConfig>(&owned).map(DeviceConfig::from_model)
-            })
+        let parsed = py.detach(move || {
+            if let Ok(device) = serde_json::from_str::<DeviceConfig>(&owned) {
+                Ok(Self::from_device_config(device))
+            } else {
+                serde_json::from_str::<NeutralConfig>(&owned).map(Self::from_neutral_model)
+            }
         });
-        let device = device.map_err(|err| PyValueError::new_err(err.to_string()))?;
-        Ok(Self {
-            inner: Arc::new(device),
-        })
+        parsed.map_err(|err| PyValueError::new_err(err.to_string()))
     }
 
     /// Renders this neutral configuration into a target vendor `HConfig`.
@@ -557,7 +451,7 @@ impl PyNeutralConfig {
         } else {
             RenderMode::AuditDropResidual
         };
-        let inner = Arc::clone(&self.inner);
+        let inner = self.to_device_config();
         let output = py.detach(move || {
             hier_config_codecs::render_tree(&inner, target, mode).map_err(render_err_to_py)
         })?;
@@ -575,7 +469,7 @@ impl PyNeutralConfig {
         platform: &Bound<'_, PyAny>,
     ) -> PyResult<(Py<PyHConfig>, Option<Py<PyHConfig>>)> {
         let target = parse_platform_arg(platform)?;
-        let inner = Arc::clone(&self.inner);
+        let inner = self.to_device_config();
         let output = py.detach(move || {
             hier_config_codecs::render_tree(&inner, target, RenderMode::AuditDropResidual)
                 .map_err(render_err_to_py)
@@ -609,7 +503,7 @@ impl PyNeutralConfig {
         } else {
             RenderMode::AuditDropResidual
         };
-        let inner = Arc::clone(&self.inner);
+        let inner = self.to_device_config();
         py.detach(move || hier_config_codecs::device_to_text(&inner, platform_id, mode))
             .map_err(|err| PyValueError::new_err(err.to_string()))
     }
@@ -618,7 +512,10 @@ impl PyNeutralConfig {
     #[getter]
     #[gen_stub(override_return_type(type_repr="HConfig", imports=()))]
     fn residual_config(&self, py: Python<'_>) -> PyResult<Py<PyHConfig>> {
-        let res_tree = (*self.inner.residual.tree).clone();
+        let res_tree = self.device.as_deref().map_or_else(
+            || hier_config_core::Tree::for_platform(Platform::Generic),
+            |d| (*d.residual.tree).clone(),
+        );
         let res_platform = res_tree.driver.platform;
         let driver_obj = PyHConfig::get_default_driver(py, res_platform)?;
         create_py_hconfig(py, res_tree, res_platform, driver_obj)
@@ -628,16 +525,18 @@ impl PyNeutralConfig {
     #[getter]
     #[gen_stub(override_return_type(type_repr="bool", imports=()))]
     fn has_residuals(&self) -> bool {
-        !self.inner.residual.is_empty()
+        self.device
+            .as_deref()
+            .is_some_and(|d| !d.residual.is_empty())
     }
 
     /// The source `Platform` from which this configuration was lowered, if any.
     #[getter]
     #[gen_stub(override_return_type(type_repr="hier_config.models.Platform | None", imports=("hier_config.models")))]
     fn source_platform(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        self.inner
-            .residual
-            .source_platform
+        self.device
+            .as_deref()
+            .and_then(|d| d.residual.source_platform)
             .map(|plat| platform_to_py_enum(py, plat))
             .transpose()
     }
@@ -646,49 +545,57 @@ impl PyNeutralConfig {
     #[getter]
     #[gen_stub(override_return_type(type_repr="str | None", imports=()))]
     fn hostname(&self) -> Option<String> {
-        self.inner.neutral.system.hostname.clone()
+        self.neutral.system.hostname.clone()
     }
 
-    /// Core device system identity domain (`dict`).
+    /// O(1) frozen lazy view over core device system identity (`SystemView`).
     #[getter]
-    #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
-    fn system(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        serialize_domain_to_py(py, &self.inner.neutral.system)
+    #[gen_stub(override_return_type(type_repr="SystemView", imports=()))]
+    fn system(&self) -> PySystemView {
+        PySystemView {
+            neutral: Arc::clone(&self.neutral),
+        }
     }
 
-    /// Defined VRF instances keyed by canonical VRF name (`dict`).
+    /// O(1) frozen lazy mapping view over VRF instances (`VrfsView`).
     #[getter]
-    #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
-    fn vrfs(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        serialize_domain_to_py(py, &self.inner.neutral.vrfs)
+    #[gen_stub(override_return_type(type_repr="VrfsView", imports=()))]
+    fn vrfs(&self) -> PyVrfsView {
+        PyVrfsView {
+            neutral: Arc::clone(&self.neutral),
+        }
     }
 
-    /// Configured interfaces keyed by canonical interface name (`dict`).
+    /// O(1) frozen lazy mapping view over configured interfaces (`InterfacesView`).
     #[getter]
-    #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
-    fn interfaces(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        serialize_domain_to_py(py, &self.inner.neutral.interfaces)
+    #[gen_stub(override_return_type(type_repr="InterfacesView", imports=()))]
+    fn interfaces(&self) -> PyInterfacesView {
+        PyInterfacesView {
+            neutral: Arc::clone(&self.neutral),
+        }
     }
 
-    /// Routing protocol domain (`dict`).
+    /// O(1) frozen lazy view over the routing protocol domain (`RoutingView`).
     #[getter]
-    #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
-    fn routing(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        serialize_domain_to_py(py, self.inner.neutral.routing.as_ref())
+    #[gen_stub(override_return_type(type_repr="RoutingView", imports=()))]
+    fn routing(&self) -> PyRoutingView {
+        PyRoutingView {
+            neutral: Arc::clone(&self.neutral),
+        }
     }
 
     /// Routing policy catalog (`dict`).
     #[getter]
     #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
     fn policy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        serialize_domain_to_py(py, self.inner.neutral.policy.as_ref())
+        serialize_domain_to_py(py, self.neutral.policy.as_ref())
     }
 
     /// Optional Layer 2 switching domain (`dict | None`).
     #[getter]
     #[gen_stub(override_return_type(type_repr="dict[str, object] | None", imports=()))]
     fn switching(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match self.inner.neutral.switching.as_deref() {
+        match self.neutral.switching.as_deref() {
             Some(s) => serialize_domain_to_py(py, s),
             None => Ok(py.None()),
         }
@@ -698,7 +605,7 @@ impl PyNeutralConfig {
     #[getter]
     #[gen_stub(override_return_type(type_repr="dict[str, object] | None", imports=()))]
     fn security(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match self.inner.neutral.security.as_deref() {
+        match self.neutral.security.as_deref() {
             Some(s) => serialize_domain_to_py(py, s),
             None => Ok(py.None()),
         }
@@ -708,7 +615,7 @@ impl PyNeutralConfig {
     #[getter]
     #[gen_stub(override_return_type(type_repr="dict[str, object] | None", imports=()))]
     fn overlays(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match self.inner.neutral.overlays.as_deref() {
+        match self.neutral.overlays.as_deref() {
             Some(o) => serialize_domain_to_py(py, o),
             None => Ok(py.None()),
         }
@@ -718,7 +625,7 @@ impl PyNeutralConfig {
     #[getter]
     #[gen_stub(override_return_type(type_repr="dict[str, object] | None", imports=()))]
     fn services(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match self.inner.neutral.services.as_deref() {
+        match self.neutral.services.as_deref() {
             Some(s) => serialize_domain_to_py(py, s),
             None => Ok(py.None()),
         }
@@ -728,7 +635,7 @@ impl PyNeutralConfig {
     #[getter]
     #[gen_stub(override_return_type(type_repr="dict[str, object] | None", imports=()))]
     fn management(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match self.inner.neutral.management.as_deref() {
+        match self.neutral.management.as_deref() {
             Some(m) => serialize_domain_to_py(py, m),
             None => Ok(py.None()),
         }
@@ -738,13 +645,13 @@ impl PyNeutralConfig {
     #[getter]
     #[gen_stub(override_return_type(type_repr="dict[str, object] | None", imports=()))]
     fn custom(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match self.inner.neutral.custom.as_deref() {
+        match self.neutral.custom.as_deref() {
             Some(c) => serialize_domain_to_py(py, c),
             None => Ok(py.None()),
         }
     }
 
-    /// Serializes this neutral configuration envelope to JSON.
+    /// Serializes this neutral configuration to JSON (secrets redacted by default).
     #[pyo3(signature = (*, include_secrets = false))]
     #[gen_stub(override_return_type(type_repr="str", imports=()))]
     fn to_json(
@@ -752,12 +659,22 @@ impl PyNeutralConfig {
         py: Python<'_>,
         #[gen_stub(override_type(type_repr="bool", imports=()))] include_secrets: bool,
     ) -> PyResult<String> {
-        let inner = Arc::clone(&self.inner);
-        py.detach(move || {
-            inner
-                .to_json(include_secrets)
+        if let Some(dev) = &self.device {
+            let inner = Arc::clone(dev);
+            py.detach(move || {
+                inner
+                    .to_json(include_secrets)
+                    .map_err(|err| PyValueError::new_err(err.to_string()))
+            })
+        } else {
+            let neutral = Arc::clone(&self.neutral);
+            py.detach(move || {
+                serialize_with_secrets(include_secrets, || {
+                    serde_json::to_string_pretty(neutral.as_ref())
+                })
                 .map_err(|err| PyValueError::new_err(err.to_string()))
-        })
+            })
+        }
     }
 
     /// Translates this vendor-neutral device configuration to `target_platform`.
@@ -777,7 +694,7 @@ impl PyNeutralConfig {
     ) -> PyResult<Py<PyDict>> {
         translate_device_to_py_dict(
             py,
-            Arc::clone(&self.inner),
+            self.to_device_config(),
             target_platform,
             interface_map,
             vrf_map,
@@ -792,21 +709,20 @@ impl PyNeutralConfig {
     ) -> bool {
         other
             .extract::<PyRef<'_, Self>>()
-            .is_ok_and(|o| self.inner.neutral == o.inner.neutral)
+            .is_ok_and(|o| Arc::ptr_eq(&self.neutral, &o.neutral) || self.neutral == o.neutral)
     }
 
     #[gen_stub(override_return_type(type_repr="str", imports=()))]
     fn __repr__(&self) -> String {
-        let host = self.inner.neutral.hostname();
+        let host = self.neutral.hostname();
         let platform = self
-            .inner
-            .residual
-            .source_platform
-            .as_ref()
+            .device
+            .as_deref()
+            .and_then(|d| d.residual.source_platform.as_ref())
             .map(Platform::as_str);
         format!(
             "NeutralConfig(hostname={host:?}, source_platform={platform:?}, has_residuals={})",
-            !self.inner.residual.is_empty(),
+            self.has_residuals(),
         )
     }
 }

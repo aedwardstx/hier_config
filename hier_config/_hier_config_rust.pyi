@@ -20,6 +20,7 @@ __all__ = [
     "AssertionResult",
     "AuditFinding",
     "AuditReport",
+    "BgpProcessView",
     "ConfigViewInterface",
     "DeviceConfig",
     "DuplicateChildError",
@@ -31,16 +32,23 @@ __all__ = [
     "HConfigChildrenIter",
     "HConfigView",
     "HierConfigError",
+    "InterfaceView",
+    "InterfacesView",
     "InvalidConfigError",
     "LazySnapshot",
     "NetworkAuditSuite",
     "NetworkSnapshot",
     "NeutralConfig",
     "NodeComments",
+    "OspfProcessView",
+    "RoutingView",
     "SemanticDiff",
     "SemanticDiffEntry",
+    "SystemView",
     "Trace",
     "UnmodeledResidualError",
+    "VrfView",
+    "VrfsView",
     "WorkflowRemediation",
     "__version__",
     "assert_all_flows_accepted",
@@ -202,6 +210,27 @@ class AuditReport:
         """
     def __len__(self) -> int: ...
     def __bool__(self) -> bool: ...
+
+@typing.final
+class BgpProcessView:
+    r"""
+    Frozen O(1) view over a single `BgpProcess` entry.
+    """
+    @property
+    def local_as(self) -> int: ...
+    @property
+    def vrf(self) -> str: ...
+    @property
+    def router_id(self) -> str | None: ...
+    @property
+    def maximum_paths(self) -> int | None: ...
+    @property
+    def multipath_relax(self) -> bool: ...
+    @property
+    def neighbor_ips(self) -> list[str]: ...
+    @property
+    def networks(self) -> list[str]: ...
+    def to_dict(self) -> dict[str, object]: ...
 
 class ConfigViewInterface:
     r"""
@@ -948,6 +977,77 @@ class HierConfigError(builtins.Exception):
     r"""
     Base exception for hierarchical configuration errors.
     """
+
+@typing.final
+class InterfaceView:
+    r"""
+    Frozen O(1) view over a single `InterfaceConfig` entry.
+    """
+    @property
+    def name(self) -> str: ...
+    @property
+    def description(self) -> str | None: ...
+    @property
+    def enabled(self) -> bool | None: ...
+    @property
+    def is_enabled(self) -> bool: ...
+    @property
+    def mtu(self) -> int | None: ...
+    @property
+    def bandwidth_kbps(self) -> int | None: ...
+    @property
+    def bundle_id(self) -> str | None: ...
+    @property
+    def vrf(self) -> str | None: ...
+    @property
+    def ipv4_addresses(self) -> list[str]: ...
+    @property
+    def ipv6_addresses(self) -> list[str]: ...
+    @property
+    def switchport_mode(self) -> str | None: ...
+    @property
+    def access_vlan(self) -> int | None: ...
+    @property
+    def native_vlan(self) -> int | None: ...
+    @property
+    def allowed_vlans(self) -> list[int]: ...
+    @property
+    def ingress_ipv4_acl(self) -> str | None: ...
+    @property
+    def egress_ipv4_acl(self) -> str | None: ...
+    @property
+    def ingress_ipv6_acl(self) -> str | None: ...
+    @property
+    def egress_ipv6_acl(self) -> str | None: ...
+    @property
+    def pbr_policy(self) -> str | None: ...
+    def to_dict(self) -> dict[str, object]:
+        r"""
+        Materializes this interface as a plain Python `dict`.
+        """
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class InterfacesView:
+    r"""
+    Frozen O(1) mapping view over `NeutralConfig.interfaces`.
+    """
+    def __len__(self) -> int: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __getitem__(self, key: builtins.str, /) -> InterfaceView: ...
+    def get(
+        self, key: builtins.str, default: object = None
+    ) -> InterfaceView | object: ...
+    def keys(self) -> list[str]: ...
+    def values(self) -> list[InterfaceView]: ...
+    def items(self) -> list[tuple[str, InterfaceView]]: ...
+    def __iter__(self) -> collections.abc.Iterator[str]: ...
+    def to_dict(self) -> dict[str, object]:
+        r"""
+        Materializes all interfaces as a plain Python `dict[str, dict[str, object]]`.
+        """
+    def __eq__(self, other: object, /) -> bool: ...
 
 @typing.final
 class LazySnapshot:
@@ -2146,7 +2246,8 @@ class NeutralConfig:
     Vendor-neutral intermediate representation of a network device configuration.
 
     Supports zero-Pydantic construction via keyword arguments or `from_dict()`,
-    hierarchical AVD-style deep-merging (`merge()`), vendor-independent
+    O(1) `Arc`-backed frozen lazy domain views (`interfaces`, `vrfs`, `system`,
+    `routing`), hierarchical AVD-style deep-merging (`merge()`), vendor-independent
     `semantic_diff()`, derived structure hygiene (`undefined_references()` /
     `unused_structures()`), Draft 2020-12 `json_schema()`, and bidirectional
     vendor codec lowering/rendering.
@@ -2172,24 +2273,24 @@ class NeutralConfig:
         The device hostname, if configured.
         """
     @property
-    def system(self) -> dict[str, object]:
+    def system(self) -> SystemView:
         r"""
-        Core device system identity domain (`dict`).
+        O(1) frozen lazy view over core device system identity (`SystemView`).
         """
     @property
-    def vrfs(self) -> dict[str, object]:
+    def vrfs(self) -> VrfsView:
         r"""
-        Defined VRF instances keyed by canonical VRF name (`dict`).
+        O(1) frozen lazy mapping view over VRF instances (`VrfsView`).
         """
     @property
-    def interfaces(self) -> dict[str, object]:
+    def interfaces(self) -> InterfacesView:
         r"""
-        Configured interfaces keyed by canonical interface name (`dict`).
+        O(1) frozen lazy mapping view over configured interfaces (`InterfacesView`).
         """
     @property
-    def routing(self) -> dict[str, object]:
+    def routing(self) -> RoutingView:
         r"""
-        Routing protocol domain (`dict`).
+        O(1) frozen lazy view over the routing protocol domain (`RoutingView`).
         """
     @property
     def policy(self) -> dict[str, object]:
@@ -2243,14 +2344,14 @@ class NeutralConfig:
         custom: dict[str, object] | None = None,
     ) -> NeutralConfig:
         r"""
-        Constructs a `NeutralConfig` from optional keyword domain dictionaries.
+        Constructs a pure Ring 1 `NeutralConfig` from optional keyword domain dictionaries.
 
         Validated directly in Rust via `serde` with zero Pydantic overhead.
         """
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> NeutralConfig:
         r"""
-        Constructs and validates a `NeutralConfig` from a plain Python `dict` in Rust.
+        Constructs and validates a pure Ring 1 `NeutralConfig` from a plain Python `dict` in Rust.
 
         Zero Pydantic overhead; invalid fields or IP prefixes raise `ValueError`.
         """
@@ -2332,51 +2433,16 @@ class NeutralConfig:
     def from_linux_text(cls, text: str) -> NeutralConfig:
         r"""
         Parses a Linux networking snippet (`ip`, `iptables-save`, `nftables`, `tc`).
-        """
-    @classmethod
-    def from_palo_alto_text(cls, text: str) -> NeutralConfig:
-        r"""
-        Parses a Palo Alto Networks PAN-OS / Strata Cloud Manager config.
-        """
-    @classmethod
-    def from_cisco_asa_text(cls, text: str) -> NeutralConfig:
-        r"""
-        Parses a Cisco ASA configuration.
-        """
-    @classmethod
-    def from_checkpoint_text(cls, text: str) -> NeutralConfig:
-        r"""
-        Parses a Check Point Gaia CLI or Management JSON configuration.
-        """
-    @classmethod
-    def from_frr_text(cls, text: str) -> NeutralConfig:
-        r"""
-        Parses an FRR, Cumulus Linux, or `SONiC` configuration.
-        """
-    @classmethod
-    def from_nokia_sros_text(cls, text: str) -> NeutralConfig:
-        r"""
-        Parses a Nokia SR OS configuration.
-        """
-    @classmethod
-    def from_fastpath_text(cls, text: str) -> NeutralConfig:
-        r"""
-        Parses a Broadcom FASTPATH configuration.
-        """
-    @classmethod
-    def from_mrv_text(cls, text: str) -> NeutralConfig:
-        r"""
-        Parses an MRV `OptiSwitch` configuration.
-        """
-    @classmethod
-    def from_f5_tmsh_text(cls, text: str) -> NeutralConfig:
-        r"""
-        Parses an F5 BIG-IP `tmsh` configuration.
+
+        Routes through the unified `CodecRegistry` (`"linux"`). For other extended
+        platforms (`"palo_alto"`, `"cisco_asa"`, `"checkpoint"`, `"frr"`,
+        `"nokia_sros"`, `"fastpath"`, `"mrv"`, `"f5_tmsh"`, `"openconfig"`), use
+        `DeviceConfig.from_text(platform, text)`.
         """
     @classmethod
     def from_json(cls, json_str: str) -> NeutralConfig:
         r"""
-        Deserializes a `NeutralConfig` from JSON.
+        Deserializes a `NeutralConfig` from JSON (accepts bare Ring 1 JSON or 3-Ring envelope).
         """
     def to_hconfig(
         self, platform: hier_config.models.Platform | str, *, strict: bool = True
@@ -2398,7 +2464,7 @@ class NeutralConfig:
         """
     def to_json(self, *, include_secrets: bool = False) -> str:
         r"""
-        Serializes this neutral configuration envelope to JSON.
+        Serializes this neutral configuration to JSON (secrets redacted by default).
         """
     def translate_to(
         self,
@@ -2519,6 +2585,43 @@ class NodeComments:
     ) -> builtins.bool: ...
 
 @typing.final
+class OspfProcessView:
+    r"""
+    Frozen O(1) view over a single `OspfProcess` entry.
+    """
+    @property
+    def process_id(self) -> str: ...
+    @property
+    def vrf(self) -> str: ...
+    @property
+    def router_id(self) -> str | None: ...
+    @property
+    def passive_default(self) -> bool: ...
+    @property
+    def passive_interfaces(self) -> list[str]: ...
+    def to_dict(self) -> dict[str, object]: ...
+
+@typing.final
+class RoutingView:
+    r"""
+    Frozen O(1) view over `NeutralConfig.routing`.
+    """
+    @property
+    def bgp_processes(self) -> list[BgpProcessView]: ...
+    @property
+    def ospf_processes(self) -> list[OspfProcessView]: ...
+    @property
+    def static_route_count(self) -> int: ...
+    @property
+    def has_multicast(self) -> bool: ...
+    def to_dict(self) -> dict[str, object]:
+        r"""
+        Materializes the entire routing domain as a plain Python `dict`.
+        """
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
 class SemanticDiff:
     r"""
     Structured, vendor-independent semantic diff between two `NeutralConfig` objects.
@@ -2580,6 +2683,26 @@ class SemanticDiffEntry:
         """
 
 @typing.final
+class SystemView:
+    r"""
+    Frozen O(1) view over `NeutralConfig.system`.
+    """
+    @property
+    def hostname(self) -> str | None: ...
+    @property
+    def device_role(self) -> str | None: ...
+    @property
+    def ip_forwarding(self) -> bool | None: ...
+    def to_dict(self) -> dict[str, object]:
+        r"""
+        Materializes this system identity domain as a plain Python `dict`.
+        """
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def get(self, key: builtins.str, default: object = None) -> object: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
 class Trace:
     r"""
     Single-path packet trace returned by `NetworkSnapshot.traceroute()`.
@@ -2613,6 +2736,53 @@ class Trace:
         r"""
         Serializes this trace (including detailed hop steps) to JSON.
         """
+
+@typing.final
+class VrfView:
+    r"""
+    Frozen O(1) view over a single `NeutralVrf` entry.
+    """
+    @property
+    def name(self) -> str: ...
+    @property
+    def description(self) -> str | None: ...
+    @property
+    def route_distinguisher(self) -> str | None: ...
+    @property
+    def import_route_targets(self) -> list[str]: ...
+    @property
+    def export_route_targets(self) -> list[str]: ...
+    @property
+    def max_ecmp_paths(self) -> int | None: ...
+    @property
+    def ipv4_routing(self) -> bool | None: ...
+    @property
+    def ipv6_routing(self) -> bool | None: ...
+    def to_dict(self) -> dict[str, object]:
+        r"""
+        Materializes this VRF as a plain Python `dict`.
+        """
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class VrfsView:
+    r"""
+    Frozen O(1) mapping view over `NeutralConfig.vrfs`.
+    """
+    def __len__(self) -> int: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __getitem__(self, key: builtins.str, /) -> VrfView: ...
+    def get(self, key: builtins.str, default: object = None) -> VrfView | object: ...
+    def keys(self) -> list[str]: ...
+    def values(self) -> list[VrfView]: ...
+    def items(self) -> list[tuple[str, VrfView]]: ...
+    def __iter__(self) -> collections.abc.Iterator[str]: ...
+    def to_dict(self) -> dict[str, object]:
+        r"""
+        Materializes all VRFs as a plain Python `dict[str, dict[str, object]]`.
+        """
+    def __eq__(self, other: object, /) -> bool: ...
 
 class WorkflowRemediation:
     r"""
