@@ -1279,6 +1279,15 @@ pub struct BgpProcess {
     /// Optional `SRv6` service SID allocation mode (`per-vrf` / `per-ce`, RFC 9252).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub srv6_alloc_mode: Option<crate::srv6::Srv6BgpAllocMode>,
+    /// Whether BGP delays advertising routes to peers until initial convergence (`update wait-for-convergence`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_wait_for_convergence: bool,
+    /// Whether BGP delays advertising routes to peers until they are installed in the RIB/FIB (`update wait-install`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_wait_install: bool,
+    /// Optional BGP initial update delay timer in seconds (`bgp update-delay <seconds>` on Cisco IOS-XR).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_delay_seconds: Option<u32>,
 }
 
 impl BgpProcess {

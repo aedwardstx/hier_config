@@ -104,10 +104,12 @@ router bgp 65001
         assert!(nbr.send_community && nbr.next_hop_self);
     }
 
-    // BGP `maximum-routes` is modeled in Ring 1 (`BgpMaximumPrefix`), while EOS
-    // `update wait-install` and `neighbor <pg> bfd` are captured in Ring 2
-    // `VendorExtension` stanzas with zero residual.
+    // BGP `maximum-routes` (`BgpMaximumPrefix`) and `update wait-install`
+    // (`BgpProcess.update_wait_install`) are modeled in Ring 1, while EOS
+    // `neighbor <pg> bfd` is captured in Ring 2 `VendorExtension` stanzas
+    // with zero residual.
     assert_eq!(pg.maximum_prefix.map(|m| m.limit), Some(12000));
+    assert!(bgp.update_wait_install);
     assert!(lowered.residual.is_empty());
     let bgp_ext = &lowered
         .vendor_ext
@@ -115,7 +117,11 @@ router bgp 65001
         .expect("vendor_ext")
         .data()
         .stanzas["router bgp 65001"];
-    assert_lines_contain_all(bgp_ext, &["update wait-install", "neighbor SPINE bfd"]);
+    assert_lines_contain_all(bgp_ext, &["neighbor SPINE bfd"]);
+    assert!(
+        !bgp_ext.iter().any(|l| l.trim() == "update wait-install"),
+        "update wait-install must be promoted to Ring 1, not Ring 2: {bgp_ext:?}"
+    );
 }
 
 #[test]
