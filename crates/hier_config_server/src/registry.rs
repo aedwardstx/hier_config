@@ -14,10 +14,11 @@ use utoipa::ToSchema;
 
 use crate::auth::AuthConfig;
 use crate::datasets::{
-    DatasetCatalogEntry, LoadedDataset, discover_examples, discover_scenarios, load_example_dir,
-    load_scenario_by_stem,
+    DatasetCatalogEntry, LoadedDataset, discover_examples, discover_repo_dirs, discover_scenarios,
+    load_config_dir, load_example_dir, load_repo_subdir, load_scenario_by_stem,
 };
 use crate::error::ServerError;
+use crate::sandbox::resolve_allowed_directory;
 
 /// Default TTL for ephemeral in-memory `StagedNetwork` sessions (30 minutes).
 pub const DEFAULT_STAGE_TTL: Duration = Duration::from_mins(30);
@@ -76,6 +77,8 @@ pub struct SnapshotRegistry {
     stages: RwLock<BTreeMap<String, StageSession>>,
     examples_dir: Option<PathBuf>,
     scenarios_dir: Option<PathBuf>,
+    repos_dirs: Vec<PathBuf>,
+    allowed_roots: Vec<PathBuf>,
     stage_ttl: Duration,
     revision: AtomicU64,
     stage_seq: AtomicU64,
@@ -92,16 +95,47 @@ impl SnapshotRegistry {
     /// Creates a new [`SnapshotRegistry`] with optional `examples/` and `scenarios/` roots.
     pub fn new(examples_dir: Option<PathBuf>, scenarios_dir: Option<PathBuf>) -> Self {
         let (events, _) = broadcast::channel(128);
+        let mut allowed_roots = Vec::new();
+        if let Some(ex) = &examples_dir {
+            allowed_roots.push(ex.clone());
+        }
         Self {
             snapshots: RwLock::new(BTreeMap::new()),
             stages: RwLock::new(BTreeMap::new()),
             examples_dir,
             scenarios_dir,
+            repos_dirs: Vec::new(),
+            allowed_roots,
             stage_ttl: DEFAULT_STAGE_TTL,
             revision: AtomicU64::new(1),
             stage_seq: AtomicU64::new(1),
             events,
         }
+    }
+
+    /// Configures multi-snapshot repository roots (`--repos-dir`) for lazy `repo:<subpath>`
+    /// catalog discovery and adds them to the directory sandbox allowlist.
+    #[must_use]
+    pub fn with_repos_dirs(mut self, repos_dirs: Vec<PathBuf>) -> Self {
+        for dir in &repos_dirs {
+            if !self.allowed_roots.contains(dir) {
+                self.allowed_roots.push(dir.clone());
+            }
+        }
+        self.repos_dirs = repos_dirs;
+        self
+    }
+
+    /// Adds explicit sandboxed root directories (`--allow-root`) permitted for
+    /// `POST /api/v1/datasets/load-directory`.
+    #[must_use]
+    pub fn with_allowed_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        for dir in roots {
+            if !self.allowed_roots.contains(&dir) {
+                self.allowed_roots.push(dir);
+            }
+        }
+        self
     }
 
     /// Configures a custom TTL for ephemeral `StagedNetwork` sessions.
@@ -182,13 +216,16 @@ impl SnapshotRegistry {
         {
             out.extend(entries);
         }
+        if !self.repos_dirs.is_empty() {
+            out.extend(discover_repo_dirs(&self.repos_dirs));
+        }
         for entry in &mut out {
             entry.loaded = loaded_ids.contains(&entry.id);
         }
         out
     }
 
-    /// Loads a catalog dataset on demand (`example:<dir>` or `scenario:<stem>`).
+    /// Loads a catalog dataset on demand (`example:<dir>`, `scenario:<stem>`, or `repo:<subpath>`).
     ///
     /// # Errors
     ///
@@ -216,9 +253,37 @@ impl SnapshotRegistry {
             let ds = load_scenario_by_stem(root, stem)?;
             return Ok(self.insert(ds));
         }
+        if let Some(rel_path) = dataset_id.strip_prefix("repo:") {
+            let ds = load_repo_subdir(&self.repos_dirs, rel_path)?;
+            return Ok(self.insert(ds));
+        }
         Err(ServerError::BadRequest(format!(
-            "dataset ID '{dataset_id}' must start with 'example:' or 'scenario:'"
+            "dataset ID '{dataset_id}' must start with 'example:', 'scenario:', or 'repo:'"
         )))
+    }
+
+    /// Loads an arbitrary local config directory validated against the configured
+    /// sandbox allowlist (`--allow-root`, `--repos-dir`, `--config-dir`, `--examples-dir`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::PathSandboxViolation`] if the path escapes allowed roots,
+    /// or [`ServerError`] on missing directory / parse failure.
+    pub fn load_directory(
+        &self,
+        requested_path: &str,
+        id_override: Option<String>,
+        name_override: Option<String>,
+    ) -> Result<Arc<LoadedDataset>, ServerError> {
+        let dir = resolve_allowed_directory(&self.allowed_roots, requested_path)?;
+        let default_name = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("config-dir")
+            .to_string();
+        let id = id_override.unwrap_or_else(|| format!("dir:{default_name}"));
+        let ds = load_config_dir(id, &dir, name_override)?;
+        Ok(self.insert(ds))
     }
 
     /// Evicts expired ephemeral stage sessions.

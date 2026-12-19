@@ -168,11 +168,47 @@ fn list_mcp_tools(principal: &Principal) -> Vec<Value> {
         }),
         json!({
             "name": "load_dataset",
-            "description": "Load an example:<dir> or scenario:<stem> dataset into the active SnapshotRegistry.",
+            "description": "Load an example:<dir>, scenario:<stem>, or repo:<subpath> dataset into the active SnapshotRegistry.",
             "inputSchema": {
                 "type": "object",
                 "required": ["id"],
                 "properties": { "id": { "type": "string" } }
+            }
+        }),
+        json!({
+            "name": "load_directory",
+            "description": "Load any sandbox-allowed local directory of network configs with automatic per-file platform detection.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "name": { "type": "string" },
+                    "id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "evaluate_assertions",
+            "description": "Evaluate built-in fleet health & hygiene assertions, scenario checks, and optional custom audit suite (failures sorted first).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["snapshot_id"],
+                "properties": {
+                    "snapshot_id": { "type": "string" },
+                    "suite": { "type": "object" }
+                }
+            }
+        }),
+        json!({
+            "name": "list_relationships",
+            "description": "List rich network relationships (BGP, OSPF, IS-IS, L3, L2, STP, VLANs, LAG, VXLAN, ACL/NAT/zone security) with down/mismatched sorted first.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["snapshot_id"],
+                "properties": {
+                    "snapshot_id": { "type": "string" }
+                }
             }
         }),
         json!({
@@ -388,6 +424,30 @@ fn execute_mcp_tool(
             let ds_id = required_str(args, "id")?;
             let summary = svc.load_dataset(principal, ds_id)?;
             serde_json::to_string_pretty(&summary).map_err(|e| ServerError::Internal(e.to_string()))
+        }
+        "load_directory" => {
+            let path = required_str(args, "path")?;
+            let display_name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let summary = svc.load_directory(principal, path, id, display_name)?;
+            serde_json::to_string_pretty(&summary).map_err(|e| ServerError::Internal(e.to_string()))
+        }
+        "evaluate_assertions" => {
+            let sid = required_str(args, "snapshot_id")?;
+            let suite = args.get("suite").filter(|v| !v.is_null());
+            let resp = svc.evaluate_assertions(principal, sid, suite)?;
+            serde_json::to_string_pretty(&resp).map_err(|e| ServerError::Internal(e.to_string()))
+        }
+        "list_relationships" => {
+            let sid = required_str(args, "snapshot_id")?;
+            let resp = svc.get_relationships(principal, sid)?;
+            serde_json::to_string_pretty(&resp).map_err(|e| ServerError::Internal(e.to_string()))
         }
         "snapshot_summary" => {
             let sid = required_str(args, "snapshot_id")?;

@@ -504,3 +504,409 @@ async fn read_only_mode_blocks_mutating_rest_and_mcp_write_tools() {
         "write tools must be hidden under --read-only"
     );
 }
+
+#[tokio::test]
+async fn loads_f5_tmsh_and_every_native_scenario_platform_cleanly() {
+    let app = build_router(make_state(AuthConfig::default(), false));
+
+    // Load a multi-vendor scenario containing F5_TMSH, A10_ACOS, NOKIA_SROS, FRR, LINUX
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/datasets/load")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "id": "scenario:sros_linux_frr_f5_a10_w4_mcdc" }))
+                        .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let summary = body_json(resp).await;
+    assert!(
+        !summary["devices"].as_array().expect("devices").is_empty(),
+        "F5_TMSH scenario must load devices cleanly"
+    );
+
+    // Verify EVERY single testdata/scenarios/native/*.json loads with zero unsupported platform errors
+    let scenarios_dir = workspace_root().join("testdata/scenarios/native");
+    let entries = hier_config_server::discover_scenarios(&scenarios_dir).expect("discover");
+    assert_ne!(entries.len(), 0);
+    for entry in &entries {
+        let stem = entry.id.strip_prefix("scenario:").expect("scenario prefix");
+        let res = hier_config_server::load_scenario_by_stem(&scenarios_dir, stem);
+        assert!(
+            res.is_ok(),
+            "scenario '{}' failed to load: {:?}",
+            entry.id,
+            res.err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn loads_generic_config_directory_and_enforces_sandbox_and_repo_discovery() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let snap_a = tmp.path().join("site_alpha");
+    std::fs::create_dir_all(&snap_a).expect("mkdir");
+    std::fs::write(
+        snap_a.join("r1.cfg"),
+        "hostname r1\n!\ninterface GigabitEthernet0/0\n ip address 10.10.1.1 255.255.255.252\n no shutdown\n!\n",
+    )
+    .expect("write r1");
+    std::fs::write(
+        snap_a.join("r2.conf"),
+        "hostname r2\n!\ninterface GigabitEthernet0/0\n ip address 10.10.1.2 255.255.255.252\n no shutdown\n!\n",
+    )
+    .expect("write r2");
+    // Hidden and binary files must be skipped cleanly
+    std::fs::write(snap_a.join(".hidden"), "ignored").expect("write hidden");
+    std::fs::write(snap_a.join("binary.dat"), [0u8, 1, 2, 3, 0, 255]).expect("write bin");
+
+    let registry = Arc::new(
+        SnapshotRegistry::new(None, None)
+            .with_repos_dirs(vec![tmp.path().to_path_buf()])
+            .with_allowed_roots(vec![tmp.path().to_path_buf()]),
+    );
+    let app = build_router(Arc::new(AppState::new(
+        registry,
+        AuthConfig::default(),
+        true,
+    )));
+
+    // 1. Multi-subdirectory lazy repo discovery exposes repo:site_alpha in GET /api/v1/datasets
+    let cat_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/datasets")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(cat_resp.status(), StatusCode::OK);
+    let catalog = body_json(cat_resp).await;
+    assert!(
+        catalog
+            .as_array()
+            .expect("array")
+            .iter()
+            .any(|e| e["id"] == "repo:site_alpha" && e["kind"] == "snapshot_dir"),
+        "expected repo:site_alpha in catalog: {catalog}"
+    );
+
+    // 2. Load via POST /api/v1/datasets/load-directory
+    let load_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/datasets/load-directory")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "path": snap_a.to_string_lossy(),
+                        "name": "Alpha Site"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(load_resp.status(), StatusCode::OK);
+    let summary = body_json(load_resp).await;
+    assert_eq!(summary["name"], "Alpha Site");
+    assert_eq!(summary["kind"], "snapshot_dir");
+    let devs = summary["devices"].as_array().expect("devices");
+    assert!(devs.iter().any(|d| d == "r1"));
+    assert!(devs.iter().any(|d| d == "r2"));
+
+    // 3. Path traversal / outside allowlist rejected with 403 FORBIDDEN
+    let escape_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/datasets/load-directory")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "path": "../etc" })).expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(escape_resp.status(), StatusCode::FORBIDDEN);
+
+    let outside_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/datasets/load-directory")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "path": "/tmp" })).expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(outside_resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn runs_resolve_filter_specifier_and_reachability_with_node_glob() {
+    let app = build_router(make_state(AuthConfig::default(), false));
+
+    let load = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/datasets/load")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "id": "scenario:bgp_session_mcdc" }))
+                        .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(load.status(), StatusCode::OK);
+
+    // 1. resolve_filter_specifier must execute without unsupported question error
+    let spec_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/snapshots/scenario:bgp_session_mcdc/questions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "question": "resolve_filter_specifier",
+                        "params": { "filters": "/.*/" }
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(spec_resp.status(), StatusCode::OK);
+    let spec_json = body_json(spec_resp).await;
+    assert_eq!(spec_json["question"], "resolve_filter_specifier");
+
+    // 2. reachability with node glob (`wan-edge-*`) must expand and return matching flows
+    let reach_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/snapshots/scenario:bgp_session_mcdc/questions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "question": "reachability",
+                        "nodes": ["wan-edge-*"]
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(reach_resp.status(), StatusCode::OK);
+    let reach_json = body_json(reach_resp).await;
+    assert_eq!(reach_json["question"], "reachability");
+    assert!(
+        reach_json["row_count"].as_u64().unwrap_or(0) > 0,
+        "reachability with node glob 'wan-edge-*' must return matching flows: {reach_json}"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn assertions_and_relationships_sort_failures_and_problems_first() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let snap_dir = tmp.path().join("problem_net");
+    std::fs::create_dir_all(&snap_dir).expect("mkdir");
+
+    // r1 and r2 have an active L3 link, a shutdown interface, and an incompatible BGP AS mismatch,
+    // plus an undefined ACL reference on r1 so both /assertions and /relationships have failures/problems!
+    std::fs::write(
+        snap_dir.join("r1.cfg"),
+        concat!(
+            "hostname r1\n",
+            "!\n",
+            "interface GigabitEthernet0/0\n",
+            " ip address 10.0.12.1 255.255.255.252\n",
+            " ip access-group MISSING_ACL in\n",
+            " no shutdown\n",
+            "!\n",
+            "interface GigabitEthernet0/1\n",
+            " ip address 10.0.99.1 255.255.255.252\n",
+            " shutdown\n",
+            "!\n",
+            "router bgp 65001\n",
+            " neighbor 10.0.12.2 remote-as 65999\n",
+            "!\n",
+        ),
+    )
+    .expect("write r1");
+    std::fs::write(
+        snap_dir.join("r2.cfg"),
+        concat!(
+            "hostname r2\n",
+            "!\n",
+            "interface GigabitEthernet0/0\n",
+            " ip address 10.0.12.2 255.255.255.252\n",
+            " no shutdown\n",
+            "!\n",
+            "router bgp 65002\n",
+            " neighbor 10.0.12.1 remote-as 65001\n",
+            "!\n",
+        ),
+    )
+    .expect("write r2");
+
+    let registry = Arc::new(
+        SnapshotRegistry::new(None, None).with_allowed_roots(vec![tmp.path().to_path_buf()]),
+    );
+    let app = build_router(Arc::new(AppState::new(
+        registry,
+        AuthConfig::default(),
+        false,
+    )));
+
+    // Load directory
+    let load_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/datasets/load-directory")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "path": snap_dir.to_string_lossy(),
+                        "id": "dir:problem_net"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(load_resp.status(), StatusCode::OK);
+
+    // 1. GET /api/v1/snapshots/dir:problem_net/assertions -> failing assertions MUST come first
+    let assert_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/snapshots/dir:problem_net/assertions")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(assert_resp.status(), StatusCode::OK);
+    let assert_json = body_json(assert_resp).await;
+    assert_eq!(assert_json["passed"], false);
+    assert!(
+        assert_json["failed_count"].as_u64().unwrap_or(0) >= 1,
+        "expected at least 1 failing assertion: {assert_json}"
+    );
+    assert!(
+        assert_json["passed_count"].as_u64().unwrap_or(0) >= 1,
+        "expected at least 1 passing assertion so sorting is verified: {assert_json}"
+    );
+    let items = assert_json["assertions"].as_array().expect("assertions");
+    assert_ne!(items.len(), 0);
+    // Every failed assertion must precede every passed assertion
+    let mut seen_pass = false;
+    for item in items {
+        let passed = item["passed"].as_bool().expect("passed bool");
+        if passed {
+            seen_pass = true;
+        } else {
+            assert!(
+                !seen_pass,
+                "failing assertion '{}' appeared after a passing assertion: {assert_json}",
+                item["name"]
+            );
+        }
+    }
+
+    // 2. POST /api/v1/snapshots/dir:problem_net/assertions/run with custom audit suite
+    let run_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/snapshots/dir:problem_net/assertions/run")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "suite": {
+                            "assertions": [
+                                { "name": "custom_no_loops", "type": "no_forwarding_loops" }
+                            ]
+                        }
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(run_resp.status(), StatusCode::OK);
+    let run_json = body_json(run_resp).await;
+    assert!(
+        run_json["assertions"]
+            .as_array()
+            .expect("assertions")
+            .iter()
+            .any(|a| a["name"] == "custom_no_loops" && a["category"] == "custom")
+    );
+
+    // 3. GET /api/v1/snapshots/dir:problem_net/relationships -> problem/down links MUST come first
+    let rel_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/snapshots/dir:problem_net/relationships")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(rel_resp.status(), StatusCode::OK);
+    let rel_json = body_json(rel_resp).await;
+    assert!(rel_json["problem_count"].as_u64().unwrap_or(0) >= 1);
+    let rels = rel_json["relationships"].as_array().expect("relationships");
+    assert_ne!(rels.len(), 0);
+    let mut seen_healthy = false;
+    for r in rels {
+        let is_problem = r["is_problem"].as_bool().expect("is_problem bool");
+        if is_problem {
+            assert!(
+                !seen_healthy,
+                "problem relationship '{}' appeared after a healthy relationship: {rel_json}",
+                r["id"]
+            );
+            assert!(
+                r["problem_reason"].as_str().is_some_and(|s| !s.is_empty()),
+                "problem relationship must include problem_reason"
+            );
+        } else {
+            seen_healthy = true;
+        }
+    }
+}

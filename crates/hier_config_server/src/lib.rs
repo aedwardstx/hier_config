@@ -3,37 +3,44 @@
 
 #![forbid(unsafe_code)]
 
+pub mod assertions;
 pub mod auth;
 pub mod cli;
 pub mod datasets;
 pub mod error;
 pub mod http;
 pub mod mcp;
+pub mod questions;
 pub mod registry;
+pub mod relationships;
 pub mod sandbox;
 pub mod sarif;
 pub mod service;
 
+pub use assertions::{AssertionItem, AssertionsResponse, RunAssertionsRequest};
 pub use auth::{
     AuthConfig, AuthMode, Capability, Principal, authenticate_headers, hash_bearer_token,
     validate_bind_addr,
 };
 pub use cli::{AuthModeArg, ServerCli, ServerCommand};
 pub use datasets::{
-    DatasetCatalogEntry, DatasetKind, LoadedDataset, NetworkHolder, PresetQuery, discover_examples,
-    discover_scenarios, load_example_dir, load_scenario_by_stem, load_scenario_file,
+    DatasetCatalogEntry, DatasetKind, LoadedDataset, NetworkHolder, PresetQuery,
+    ScenarioCheckRecord, discover_examples, discover_repo_dirs, discover_scenarios,
+    load_config_dir, load_example_dir, load_repo_subdir, load_scenario_by_stem, load_scenario_file,
     load_snapshot_dir,
 };
 pub use error::{ErrorBody, ServerError};
-pub use http::{ApiDoc, build_router, build_router_with_ui};
+pub use http::{ApiDoc, LoadDirectoryRequest, build_router, build_router_with_ui};
 pub use mcp::{JsonRpcRequest, JsonRpcResponse, handle_mcp_request, run_mcp_stdio};
+pub use questions::{SUPPORTED_QUESTIONS, expand_node_patterns};
 pub use registry::{AppState, DEFAULT_STAGE_TTL, ModelEvent, SnapshotRegistry, StageSession};
-pub use sandbox::resolve_sandboxed_path;
+pub use relationships::{RelationshipDetail, RelationshipSecurityDto, RelationshipsResponse};
+pub use sandbox::{resolve_allowed_directory, resolve_sandboxed_path};
 pub use sarif::audit_report_to_sarif;
 pub use service::{
     ApplicationService, AuditSuiteResponse, CreateStageRequest, DeviceModelResponse,
     DeviceRemediationDto, FleetHealthResponse, FlowChangeDto, LazySnapshotStatsDto,
-    QuestionRequest, QuestionResponse, SUPPORTED_QUESTIONS, SnapshotSummary, StageCreatedResponse,
-    StageDiffResponse, StageRemediationResponse, TraceReportDto, TraceRequest,
-    TranslateDeviceRequest, TranslateDeviceResponse, parse_lens_param,
+    QuestionRequest, QuestionResponse, SnapshotSummary, StageCreatedResponse, StageDiffResponse,
+    StageRemediationResponse, TraceReportDto, TraceRequest, TranslateDeviceRequest,
+    TranslateDeviceResponse, parse_lens_param,
 };

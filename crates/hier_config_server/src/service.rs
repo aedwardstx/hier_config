@@ -7,17 +7,20 @@ use hier_config_codecs::render_tree;
 use hier_config_core::Platform;
 use hier_config_ir::{NeutralConfig, RenderMode, redact_secret_line};
 use hier_config_questions::{
-    AnswerTable, AuditReport, EpistemicVerdict, HeaderConstraint, LazySnapshotStats,
-    NetworkAuditSuite, NodeTarget, Packet, PolicyPathReport,
+    AuditReport, EpistemicVerdict, HeaderConstraint, LazySnapshotStats, NetworkAuditSuite,
+    NodeTarget, Packet, PolicyPathReport,
 };
 use hier_config_viz::{GraphOptions, Lens, VisualGraph, build_visual_graph};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use crate::assertions::{AssertionsResponse, evaluate_assertions};
 use crate::auth::{Capability, Principal};
 use crate::datasets::{DatasetCatalogEntry, DatasetKind, PresetQuery};
 use crate::error::ServerError;
+use crate::questions::{dispatch_question, expand_node_patterns};
 use crate::registry::SnapshotRegistry;
+use crate::relationships::{RelationshipsResponse, build_relationships};
 use crate::sarif::audit_report_to_sarif;
 
 /// Summary of a loaded snapshot returned by `list_snapshots` and `snapshot_summary`.
@@ -329,7 +332,7 @@ impl ApplicationService {
         Ok(self.registry.list_catalog())
     }
 
-    /// Loads a catalog dataset on demand (`example:<dir>` or `scenario:<stem>`).
+    /// Loads a catalog dataset on demand (`example:<dir>`, `scenario:<stem>`, or `repo:<subpath>`).
     ///
     /// # Errors
     ///
@@ -341,6 +344,25 @@ impl ApplicationService {
     ) -> Result<SnapshotSummary, ServerError> {
         principal.require(Capability::ReadOnly)?;
         let ds = self.registry.load_catalog_dataset(dataset_id)?;
+        Ok(self.build_summary(&ds))
+    }
+
+    /// Loads a generic local config directory validated against the configured sandbox allowlist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] on insufficient permissions, sandbox violation, or parse failure.
+    pub fn load_directory(
+        &self,
+        principal: &Principal,
+        path: &str,
+        id_override: Option<String>,
+        name_override: Option<String>,
+    ) -> Result<SnapshotSummary, ServerError> {
+        principal.require(Capability::ReadOnly)?;
+        let ds = self
+            .registry
+            .load_directory(path, id_override, name_override)?;
         Ok(self.build_summary(&ds))
     }
 
@@ -551,14 +573,21 @@ impl ApplicationService {
         principal.require(Capability::ReadOnly)?;
         let ds = self.registry.get(snapshot_id)?;
         let net = &*ds.network;
-        let nodes = req.nodes.clone();
-        let table = dispatch_question(net, &req.question, &nodes, &req.params)?;
+        let table = dispatch_question(&ds, &req.question, &req.nodes, &req.params)?;
         let row_count = table.rows().len();
         let table_json =
             serde_json::to_value(&table).map_err(|err| ServerError::Internal(err.to_string()))?;
+        let expanded_nodes = if req.nodes.is_empty() {
+            Vec::new()
+        } else {
+            ds.snapshot().map_or_else(
+                |_| req.nodes.clone(),
+                |snap| expand_node_patterns(&snap, &req.nodes),
+            )
+        };
         let verdict = net
             .hygiene()
-            .unknowns_verdict(nodes)
+            .unknowns_verdict(expanded_nodes)
             .unwrap_or(EpistemicVerdict::Proven);
 
         Ok(QuestionResponse {
@@ -569,6 +598,41 @@ impl ApplicationService {
             stats: net.stats().into(),
             revision: self.registry.revision(),
         })
+    }
+
+    /// Evaluates structured pass/fail assertions (built-in fleet health & hygiene,
+    /// scenario-defined checks, and optional custom `NetworkAuditSuite` JSON) with
+    /// failing assertions sorted FIRST.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] if snapshot is missing or custom suite JSON is invalid.
+    pub fn evaluate_assertions(
+        &self,
+        principal: &Principal,
+        snapshot_id: &str,
+        custom_suite: Option<&serde_json::Value>,
+    ) -> Result<AssertionsResponse, ServerError> {
+        principal.require(Capability::ReadOnly)?;
+        let ds = self.registry.get(snapshot_id)?;
+        evaluate_assertions(&ds, custom_suite, self.registry.revision())
+    }
+
+    /// Returns rich relationship details (L3, BGP, OSPF, IS-IS, L2, STP, VLANs, LAG,
+    /// VXLAN, and endpoint ACL/NAT/zone security policies) with down/mismatched
+    /// relationships sorted FIRST.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] if snapshot is missing or hydration fails.
+    pub fn get_relationships(
+        &self,
+        principal: &Principal,
+        snapshot_id: &str,
+    ) -> Result<RelationshipsResponse, ServerError> {
+        principal.require(Capability::ReadOnly)?;
+        let ds = self.registry.get(snapshot_id)?;
+        build_relationships(&ds, self.registry.revision())
     }
 
     /// Traces a concrete packet through snapshot `snapshot_id`.
@@ -971,134 +1035,6 @@ fn parse_platform_name(raw: &str) -> Result<Platform, ServerError> {
             "unsupported target platform '{other}'"
         ))),
     }
-}
-
-/// Lists all supported question names for UI autocomplete and MCP tool schemas.
-pub const SUPPORTED_QUESTIONS: &[&str] = &[
-    "routes",
-    "bgp_session_compatibility",
-    "ospf_session_compatibility",
-    "isis_session_compatibility",
-    "isis_edges",
-    "isis_process_config",
-    "bgp_rib",
-    "evpn_rib",
-    "eigrp_edges",
-    "detect_loops",
-    "multipath_consistency",
-    "mpls_lfib",
-    "ti_lfa_backups",
-    "mpls_te_tunnels",
-    "srv6_locators",
-    "srv6_sid_table",
-    "srv6_te_policies",
-    "srv6_ti_lfa_backups",
-    "multicast_rpf_audit",
-    "multicast_rp_status",
-    "mvpn_pmsi_status",
-    "evpn_multicast_smet",
-    "filter_line_reachability",
-    "nat_rules",
-    "zone_policies",
-    "layer3_edges",
-    "interface_properties",
-    "stp_topology",
-    "ip_owners",
-    "mlag_properties",
-    "vrrp_hsrp_properties",
-    "ipsec_edges",
-    "virtual_servers",
-    "vxlan_edges",
-    "sdwan_paths",
-    "unused_structures",
-    "undefined_references",
-    "defined_structures",
-    "unknowns_ledger",
-    "node_properties",
-    "outliers",
-    "management_posture",
-    "telemetry_and_flow",
-    "vendor_extensions",
-    "reachability",
-];
-
-fn dispatch_question(
-    net: &hier_config_questions::Network,
-    question: &str,
-    nodes: &[String],
-    params: &serde_json::Value,
-) -> Result<AnswerTable, ServerError> {
-    let q = question.trim().to_ascii_lowercase();
-    let res = match q.as_str() {
-        "routes" => net.routing().routes(nodes),
-        "bgp_session_compatibility" | "bgp_sessions" => net.routing().bgp_sessions(nodes),
-        "ospf_session_compatibility" | "ospf_sessions" => net.routing().ospf_sessions(nodes),
-        "isis_session_compatibility" | "isis_sessions" => net.routing().isis_sessions(nodes),
-        "isis_edges" => net.routing().isis_edges(nodes),
-        "isis_process_config" => net.routing().isis_process_config(nodes),
-        "bgp_rib" => {
-            let node = params.get("node").and_then(serde_json::Value::as_str);
-            let vrf = params.get("vrf").and_then(serde_json::Value::as_str);
-            net.routing().bgp_rib(node, vrf)
-        }
-        "evpn_rib" => {
-            let node = params.get("node").and_then(serde_json::Value::as_str);
-            net.routing().evpn_rib(node)
-        }
-        "eigrp_edges" => net.routing().eigrp_edges(),
-        "detect_loops" | "loops" => net.routing().loops(),
-        "multipath_consistency" | "multipath" => net.routing().multipath(),
-        "mpls_lfib" => net.routing().mpls_lfib(nodes),
-        "ti_lfa_backups" => net.routing().ti_lfa_backups(nodes),
-        "mpls_te_tunnels" => net.routing().mpls_te_tunnels(nodes),
-        "srv6_locators" => net.routing().srv6_locators(nodes),
-        "srv6_sid_table" => net.routing().srv6_sid_table(nodes),
-        "srv6_te_policies" => net.routing().srv6_te_policies(nodes),
-        "srv6_ti_lfa_backups" => net.routing().srv6_ti_lfa_backups(nodes),
-        "multicast_rpf_audit" => net.routing().multicast_rpf_audit(nodes),
-        "multicast_rp_status" => net.routing().multicast_rp_status(nodes),
-        "mvpn_pmsi_status" => net.routing().mvpn_pmsi_status(nodes),
-        "evpn_multicast_smet" => net.routing().evpn_multicast_smet(nodes),
-        "filter_line_reachability" | "shadowed_rules" => net.security().shadowed_rules(nodes),
-        "nat_rules" => net.security().nat_rules(nodes),
-        "zone_policies" => net.security().zone_policies(nodes),
-        "layer3_edges" | "l3_edges" => net.topology().layer3_edges(nodes),
-        "interface_properties" | "interfaces" => net.topology().interfaces(nodes),
-        "stp_topology" | "stp" => net.topology().stp(nodes),
-        "ip_owners" => net.topology().ip_owners(nodes),
-        "mlag_properties" | "mlag" => net.topology().mlag(nodes),
-        "vrrp_hsrp_properties" | "vrrp_hsrp" => net.topology().vrrp_hsrp(nodes),
-        "ipsec_edges" => net.topology().ipsec_edges(nodes),
-        "virtual_servers" => net.topology().virtual_servers(nodes),
-        "vxlan_edges" => net.topology().vxlan_edges(),
-        "sdwan_paths" => net.topology().sdwan_paths(),
-        "unused_structures" => net.hygiene().unused_structures(nodes),
-        "undefined_references" => net.hygiene().undefined_references(nodes),
-        "defined_structures" => net.hygiene().defined_structures(nodes),
-        "unknowns_ledger" | "unknowns" => net.hygiene().unknowns(nodes),
-        "node_properties" => net.hygiene().node_properties(nodes),
-        "outliers" => net.hygiene().outliers(),
-        "management_posture" => {
-            let failures_only = params
-                .get("failures_only")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            net.hygiene().management_posture(nodes, failures_only)
-        }
-        "telemetry_and_flow" => net.hygiene().telemetry_and_flow(nodes),
-        "vendor_extensions" => net.hygiene().vendor_extensions(nodes),
-        "reachability" => {
-            let start = params.get("start").and_then(serde_json::Value::as_str);
-            net.reachability(start, HeaderConstraint::default())
-        }
-        other => {
-            return Err(ServerError::BadRequest(format!(
-                "unsupported question '{other}'; supported: {}",
-                SUPPORTED_QUESTIONS.join(", ")
-            )));
-        }
-    };
-    res.map_err(|err| ServerError::BadRequest(err.to_string()))
 }
 
 /// Parses a `Lens` from an optional query string parameter (defaulting to `Lens::L3Routing`).
