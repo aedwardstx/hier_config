@@ -320,7 +320,7 @@ pub const STUDIO_JS: &str = r##"
   let traceData = loadJson('studio-trace-data');
   const initialDeviceModel = loadJson('studio-device-model-data');
   const deviceModelCache = new Map();
-  let relationshipsCache = null;
+  const relationshipsCache = new Map();
   const snapApi = (path) => `/api/v1/snapshots/${enc(meta.snapshot || '')}${path}`;
   const topoHref = (extra) => `/?snapshot=${enc(meta.snapshot || '')}&tab=topology&lens=${enc(meta.lens || 'l3_routing')}&${extra}`;
 
@@ -1123,15 +1123,19 @@ pub const STUDIO_JS: &str = r##"
     } catch { return null; }
   };
 
-  const fetchRelationships = async () => {
+  const fetchRelationships = async (scopeQuery) => {
     if (!meta.snapshot) return [];
-    if (relationshipsCache !== null) return relationshipsCache;
+    const key = meta.largeFleet && scopeQuery ? String(scopeQuery) : '__all__';
+    if (relationshipsCache.has(key)) return relationshipsCache.get(key);
     try {
-      const res = await fetch(snapApi('/relationships'));
-      if (!res.ok) return (relationshipsCache = []);
+      const suffix = key === '__all__' ? '/relationships' : `/relationships?q=${enc(key)}&limit=50`;
+      const res = await fetch(snapApi(suffix));
+      if (!res.ok) { relationshipsCache.set(key, []); return []; }
       const payload = await res.json();
-      return (relationshipsCache = Array.isArray(payload) ? payload : (payload.relationships || []));
-    } catch { return (relationshipsCache = []); }
+      const rows = Array.isArray(payload) ? payload : (payload.relationships || []);
+      relationshipsCache.set(key, rows);
+      return rows;
+    } catch { relationshipsCache.set(key, []); return []; }
   };
 
   // 2. Interactive Topology Canvas (Pan, Zoom, Spotlight, Slide-Over Inspector, Hop Playback)
@@ -1426,7 +1430,7 @@ pub const STUDIO_JS: &str = r##"
     };
 
     renderEdgeContent(null);
-    fetchRelationships().then((rels) => {
+    fetchRelationships(edge.source).then((rels) => {
       if (selectedEdgeId !== edgeId || !rels.length) return;
       const match = rels.find((r) =>
         r.id === edge.id ||
@@ -1861,7 +1865,10 @@ pub const STUDIO_JS: &str = r##"
         if (Array.isArray(payload?.assertions)) renderAssertionsPayload(payload, 'Live Server API');
       } catch {}
     };
-    loadServerAssertions();
+    const ssrAssertions = readJson('studio-assertions-data', []);
+    if (!Array.isArray(ssrAssertions) || ssrAssertions.length === 0) {
+      loadServerAssertions();
+    }
     onClick('assertions-rerun-btn', loadServerAssertions);
 
     $('assertions-custom-form')?.addEventListener('submit', async (ev) => {

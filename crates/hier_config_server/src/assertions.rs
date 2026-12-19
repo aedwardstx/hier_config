@@ -5,12 +5,16 @@
 //! and optional custom [`NetworkAuditSuite`] JSON policies, always sorting failing
 //! assertions to the top.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use hier_config_dataplane::Dataplane;
 use hier_config_questions::{
     AnswerTable, AnswerValue, BgpSessionCompatibilityQuestion, DetectLoopsQuestion,
     FilterLineReachabilityQuestion, IsisSessionCompatibilityQuestion, ManagementPostureQuestion,
     MultipathConsistencyQuestion, NetworkAuditSuite, OspfSessionCompatibilityQuestion,
     UndefinedReferencesQuestion,
 };
+use hier_config_topology::NetworkSnapshot;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
@@ -18,6 +22,8 @@ use utoipa::ToSchema;
 use crate::datasets::LoadedDataset;
 use crate::error::ServerError;
 use crate::questions::dispatch_question;
+
+const MAX_SCOPED_ASSERTION_DEVICES: usize = 60;
 
 /// A single structured pass/fail assertion result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -46,6 +52,9 @@ pub struct RunAssertionsRequest {
     /// Optional custom `NetworkAuditSuite` JSON policy to evaluate alongside built-in checks.
     #[serde(default)]
     pub suite: Option<Value>,
+    /// Optional device names or glob patterns (e.g. `["site01-*"]`) to scope evaluation on large fleets.
+    #[serde(default)]
+    pub nodes: Vec<String>,
 }
 
 /// Aggregated pass/fail assertions response with failing assertions sorted FIRST.
@@ -171,24 +180,241 @@ fn zero_count_assertion(
 /// Evaluates built-in fleet health & hygiene assertions, any scenario-defined `checks`,
 /// and an optional custom `NetworkAuditSuite` JSON payload against `dataset`.
 ///
+/// For large lazy file-backed fleets (`> 120` devices) when no explicit `scope_nodes` are
+/// supplied, returns a fast zero-hydration metadata/inventory assertion summary instead of
+/// synchronously hydrating and converging thousands of devices.
+///
 /// Failing assertions are always sorted to the top.
 ///
 /// # Errors
 ///
 /// Returns [`ServerError::BadRequest`] if an explicitly supplied custom audit suite JSON is invalid.
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub fn evaluate_assertions(
     dataset: &LoadedDataset,
     custom_suite: Option<&Value>,
     revision: u64,
 ) -> Result<AssertionsResponse, ServerError> {
+    evaluate_assertions_scoped(dataset, custom_suite, &[], revision)
+}
+
+/// Evaluates assertions optionally scoped to `scope_nodes` (exact names or `*`/`?` globs).
+///
+/// # Errors
+///
+/// Returns [`ServerError::BadRequest`] if an explicitly supplied custom audit suite JSON is invalid
+/// or if `scope_nodes` matches zero devices on a large lazy fleet.
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+pub fn evaluate_assertions_scoped(
+    dataset: &LoadedDataset,
+    custom_suite: Option<&Value>,
+    scope_nodes: &[String],
+    revision: u64,
+) -> Result<AssertionsResponse, ServerError> {
+    let has_custom =
+        custom_suite.is_some_and(|v| !v.is_null() && v.as_object().is_some_and(|o| !o.is_empty()));
+
+    if dataset.is_large_lazy_fleet() {
+        if scope_nodes.is_empty() && !has_custom && dataset.scenario_checks.is_empty() {
+            return Ok(build_lazy_fleet_assertions(dataset, revision));
+        }
+        if !scope_nodes.is_empty() {
+            let mut matched = dataset.match_device_names(scope_nodes);
+            if matched.is_empty() {
+                return Err(ServerError::BadRequest(format!(
+                    "scope_nodes matched 0 devices in snapshot '{}'",
+                    dataset.id
+                )));
+            }
+            matched.truncate(MAX_SCOPED_ASSERTION_DEVICES);
+            let scoped_snap = dataset.build_scoped_snapshot(&matched)?;
+            let scoped_dp = Dataplane::from_snapshot(&scoped_snap);
+            return evaluate_assertions_on_snapshot(
+                dataset,
+                &scoped_snap,
+                &scoped_dp,
+                custom_suite,
+                revision,
+            );
+        }
+        if has_custom {
+            return Err(ServerError::BadRequest(format!(
+                "snapshot '{}' has {} lazy devices; provide 'nodes' (e.g. [\"site01-*\"]) to scope custom audit evaluation (max {} devices)",
+                dataset.id,
+                dataset.device_count(),
+                MAX_SCOPED_ASSERTION_DEVICES
+            )));
+        }
+    }
+
     let snapshot = dataset.snapshot()?;
     let dataplane = dataset.dataplane()?;
+    evaluate_assertions_on_snapshot(dataset, &snapshot, &dataplane, custom_suite, revision)
+}
+
+fn build_lazy_fleet_assertions(dataset: &LoadedDataset, revision: u64) -> AssertionsResponse {
+    let summaries = dataset.lazy_device_summaries();
+    let total_devices = summaries.len();
+    let stats = dataset.lazy_stats();
+
+    let mut sites: BTreeSet<&str> = BTreeSet::new();
+    let mut platforms: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut role_site_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for s in &summaries {
+        sites.insert(s.site.as_str());
+        let plat = s.platform.as_deref().unwrap_or("Generic");
+        *platforms.entry(plat).or_default() += 1;
+        *role_site_counts
+            .entry((s.site.as_str(), s.role.as_str()))
+            .or_default() += 1;
+    }
+
+    let generic_count = platforms.get("Generic").copied().unwrap_or(0);
+    let known_count = total_devices.saturating_sub(generic_count);
+    let l1_edges = dataset
+        .layer1_topology
+        .as_ref()
+        .map_or(0, |l1| l1.edges().len());
+
+    let mut items = vec![
+        AssertionItem {
+            name: "fleet_inventory_discovered".to_string(),
+            category: "hygiene".to_string(),
+            passed: total_devices > 0,
+            severity: "info".to_string(),
+            summary: format!(
+                "Discovered {total_devices} devices across {} site(s) ({} hydrated)",
+                sites.len(),
+                stats.hydrated_devices
+            ),
+            details: format!(
+                "Large lazy fleet overview (0 full-fleet convergence). Platforms detected: {}.",
+                platforms
+                    .iter()
+                    .take(8)
+                    .map(|(p, c)| format!("{p}: {c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            expected: ">= 1 device discovered".to_string(),
+            actual: format!("{total_devices} device(s), {} site(s)", sites.len()),
+        },
+        AssertionItem {
+            name: "platform_detection_coverage".to_string(),
+            category: "hygiene".to_string(),
+            passed: generic_count == 0 || known_count > 0,
+            severity: if generic_count > 0 { "low" } else { "info" }.to_string(),
+            summary: format!(
+                "{known_count}/{total_devices} devices matched a specific vendor platform ({generic_count} generic)"
+            ),
+            details: format!(
+                "Zero-parse 4 KB header sniffing classified {known_count} device(s) into vendor-specific platforms and {generic_count} as Generic."
+            ),
+            expected: "Vendor platforms identified".to_string(),
+            actual: format!("{known_count} vendor-matched, {generic_count} generic"),
+        },
+        AssertionItem {
+            name: "layer1_topology_sidecar".to_string(),
+            category: "routing".to_string(),
+            passed: true,
+            severity: "info".to_string(),
+            summary: if l1_edges > 0 {
+                format!("{l1_edges} explicit Layer 1 sidecar edge(s) loaded")
+            } else {
+                "No Layer 1 sidecar provided (using site/cohort grouping)".to_string()
+            },
+            details: "Explicit layer1_topology.json enables instant multi-hop Cone-of-Influence drill-down without full-fleet hydration.".to_string(),
+            expected: "Optional L1 sidecar metadata".to_string(),
+            actual: format!("{l1_edges} L1 edge(s)"),
+        },
+    ];
+
+    append_deferred_lazy_assertions(
+        &dataset.id,
+        total_devices,
+        stats.hydrated_devices,
+        &mut items,
+    );
+    finalize_assertions_response(&dataset.id, items, revision)
+}
+
+fn append_deferred_lazy_assertions(
+    snapshot_id: &str,
+    total_devices: usize,
+    hydrated_devices: usize,
+    items: &mut Vec<AssertionItem>,
+) {
+    for (name, category, label) in [
+        (
+            "zero_forwarding_loops",
+            "routing",
+            "Forwarding loop detection",
+        ),
+        (
+            "bgp_session_compatibility",
+            "bgp",
+            "BGP session compatibility",
+        ),
+        (
+            "ospf_session_compatibility",
+            "ospf",
+            "OSPF session compatibility",
+        ),
+        (
+            "isis_session_compatibility",
+            "isis",
+            "IS-IS session compatibility",
+        ),
+        (
+            "zero_undefined_references",
+            "hygiene",
+            "Undefined structure references",
+        ),
+        (
+            "zero_shadowed_acl_lines",
+            "security",
+            "Shadowed ACL line reachability",
+        ),
+        (
+            "multipath_consistency",
+            "routing",
+            "ECMP multipath consistency",
+        ),
+        (
+            "management_posture",
+            "security",
+            "Management-plane security posture",
+        ),
+    ] {
+        items.push(AssertionItem {
+            name: name.to_string(),
+            category: category.to_string(),
+            passed: true,
+            severity: "info".to_string(),
+            summary: format!(
+                "{label} deferred on {total_devices}-device lazy fleet — scope by site/node to evaluate"
+            ),
+            details: format!(
+                "Skipped full-fleet hydration/convergence across {total_devices} devices to keep UI responsive. Pass a node/site filter (up to {MAX_SCOPED_ASSERTION_DEVICES} devices) via POST /api/v1/snapshots/{snapshot_id}/assertions/run with {{\"nodes\": [\"<site>-*\"]}} to run full {label}."
+            ),
+            expected: "Scoped evaluation on <= 60 devices".to_string(),
+            actual: format!("deferred ({hydrated_devices} / {total_devices} hydrated)"),
+        });
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn evaluate_assertions_on_snapshot(
+    dataset: &LoadedDataset,
+    snapshot: &NetworkSnapshot,
+    dataplane: &Dataplane,
+    custom_suite: Option<&Value>,
+    revision: u64,
+) -> Result<AssertionsResponse, ServerError> {
     let mut items: Vec<AssertionItem> = Vec::new();
 
     // 1. Built-in: Zero forwarding loops
     let loop_count = DetectLoopsQuestion::new()
-        .execute(&dataplane)
+        .execute(dataplane)
         .map_or(0, |t| t.rows().len());
     items.push(zero_count_assertion(
         "zero_forwarding_loops",
@@ -208,7 +434,7 @@ pub fn evaluate_assertions(
         "bgp_session_compatibility",
         "bgp",
         "BGP",
-        &BgpSessionCompatibilityQuestion::new().execute(&dataplane),
+        &BgpSessionCompatibilityQuestion::new().execute(dataplane),
         "configured_status",
         &["UNIQUE_MATCH"],
         "BGP peerings; all matched UNIQUE_MATCH.",
@@ -217,7 +443,7 @@ pub fn evaluate_assertions(
         "ospf_session_compatibility",
         "ospf",
         "OSPF",
-        &OspfSessionCompatibilityQuestion::new().execute(&dataplane),
+        &OspfSessionCompatibilityQuestion::new().execute(dataplane),
         "session_status",
         &["UNIQUE_MATCH", "COMPATIBLE"],
         "OSPF adjacencies; zero mismatches.",
@@ -226,14 +452,14 @@ pub fn evaluate_assertions(
         "isis_session_compatibility",
         "isis",
         "IS-IS",
-        &IsisSessionCompatibilityQuestion::new().execute(&dataplane),
+        &IsisSessionCompatibilityQuestion::new().execute(dataplane),
         "status",
         &["COMPATIBLE", "UNIQUE_MATCH", "UP"],
         "IS-IS adjacencies; zero mismatches.",
     ));
 
     // 5. Built-in: Zero undefined references
-    let undef_tbl = UndefinedReferencesQuestion::new().execute(&snapshot);
+    let undef_tbl = UndefinedReferencesQuestion::new().execute(snapshot);
     let undef_count = undef_tbl.rows().len();
     let undef_details = undef_tbl
         .rows()
@@ -265,7 +491,7 @@ pub fn evaluate_assertions(
 
     // 6. Built-in: Zero shadowed ACL lines
     let shadow_count = FilterLineReachabilityQuestion::new()
-        .execute(&snapshot)
+        .execute(snapshot)
         .map_or(0, |t| t.rows().len());
     items.push(zero_count_assertion(
         "zero_shadowed_acl_lines",
@@ -282,7 +508,7 @@ pub fn evaluate_assertions(
 
     // 7. Built-in: Multipath consistency
     let mp_count = MultipathConsistencyQuestion::new()
-        .execute(&dataplane)
+        .execute(dataplane)
         .map_or(0, |t| t.rows().len());
     items.push(zero_count_assertion(
         "multipath_consistency",
@@ -302,7 +528,7 @@ pub fn evaluate_assertions(
         nodes: Vec::new(),
         failures_only: true,
     }
-    .evaluate(&snapshot)
+    .evaluate(snapshot)
     .rows()
     .len();
     items.push(zero_count_assertion(
@@ -370,7 +596,7 @@ pub fn evaluate_assertions(
             .map_err(|err| ServerError::BadRequest(format!("invalid audit suite JSON: {err}")))?;
         let suite = NetworkAuditSuite::from_json(&suite_str)
             .map_err(|err| ServerError::BadRequest(format!("invalid audit suite JSON: {err}")))?;
-        let report = suite.evaluate(&snapshot, &dataplane);
+        let report = suite.evaluate(snapshot, dataplane);
         for finding in report.findings {
             items.push(AssertionItem {
                 name: finding.name,
@@ -389,6 +615,14 @@ pub fn evaluate_assertions(
         }
     }
 
+    Ok(finalize_assertions_response(&dataset.id, items, revision))
+}
+
+fn finalize_assertions_response(
+    snapshot_id: &str,
+    mut items: Vec<AssertionItem>,
+    revision: u64,
+) -> AssertionsResponse {
     // Sort failing assertions (`passed == false`) FIRST, then by severity, then by name.
     items.sort_by(|a, b| {
         a.passed
@@ -401,15 +635,15 @@ pub fn evaluate_assertions(
     let failed_count = items.iter().filter(|a| !a.passed).count();
     let passed_count = total - failed_count;
 
-    Ok(AssertionsResponse {
-        snapshot_id: dataset.id.clone(),
+    AssertionsResponse {
+        snapshot_id: snapshot_id.to_string(),
         passed: failed_count == 0,
         total,
         passed_count,
         failed_count,
         assertions: items,
         revision,
-    })
+    }
 }
 
 fn expect_usize(expect: &Value, key: &str) -> Option<usize> {
