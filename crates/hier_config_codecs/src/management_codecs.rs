@@ -17,7 +17,9 @@
 //! - Observability (`syslog`, `SNMPv2c`/`SNMPv3` USM, `NetFlow`/`IPFIX`/`sFlow`, streaming telemetry)
 //! - Control-Plane Policing (`CoPP` service-policies & host-protect ACLs)
 
-use hier_config_core::{NodeId, Platform, Tree};
+use std::fmt::Display;
+
+use hier_config_core::{Node, NodeId, Platform, Tree};
 use hier_config_ir::{
     AaaGroupMember, AaaGroupProtocol, AaaLoginMethodList, AaaMethodList, AaaServerGroup,
     ConsumedNodes, DnsServerEntry, FlowExportProtocol, FlowExporterConfig, LineAccessConfig,
@@ -28,60 +30,9 @@ use hier_config_ir::{
     TelemetrySensorGroup, TelemetrySubscription, TlsSslProfile,
 };
 
-/// Registers a [`StructureRef`] on `model` if `name` is non-empty and not `"default"`.
-/// Always redacts secret-bearing tokens from `line_text` so credentials never leak via JSON.
-fn record_ref(
-    model: &mut NeutralConfig,
-    kind: StructureKind,
-    name: &str,
-    context: &str,
-    line: &str,
-) {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
-        return;
-    }
-    let redacted = redact_mgmt_ref_line(line);
-    let target = StructureId::new(kind, trimmed);
-    if model.structure_references.as_deref().is_some_and(|refs| {
-        refs.iter().any(|r| {
-            r.target == target
-                && (r.line_text.as_deref() == Some(redacted.as_str())
-                    || r.line_text.as_deref() == Some(line))
-        })
-    }) {
-        return;
-    }
-    model.structure_references_mut().push(StructureRef {
-        target,
-        context: context.to_string(),
-        line_text: Some(redacted),
-    });
-}
-
-fn redact_mgmt_ref_line(line: &str) -> String {
-    let base = hier_config_ir::redact_secret_line(line);
-    let tokens: Vec<&str> = base.split_whitespace().collect();
-    if tokens.len() < 4 {
-        return base;
-    }
-    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = tokens[i];
-        out.push(tok.to_string());
-        if (tok.eq_ignore_ascii_case("auth") || tok.eq_ignore_ascii_case("priv"))
-            && i + 2 < tokens.len()
-        {
-            out.push(tokens[i + 1].to_string());
-            out.push("<REDACTED>".to_string());
-            i += 3;
-            continue;
-        }
-        i += 1;
-    }
-    out.join(" ")
-}
+// ---------------------------------------------------------------------------
+// Public Dispatch
+// ---------------------------------------------------------------------------
 
 /// Lowers Ring 1b management-plane stanzas from `tree` into `model.management`,
 /// marking all consumed nodes in `consumed`.
@@ -91,6 +42,7 @@ pub fn lower_platform_management(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
+    let mut ctx = LowerCtx { model, consumed };
     match platform {
         Platform::CiscoIos
         | Platform::CiscoXr
@@ -99,14 +51,12 @@ pub fn lower_platform_management(
         | Platform::ArubaAoscx
         | Platform::RuckusFastiron
         | Platform::HpProcurve
-        | Platform::Generic => lower_cisco_style_management(tree, model, consumed),
-        Platform::JuniperJunos => lower_junos_management(tree, model, consumed),
-        Platform::HuaweiVrp | Platform::HpComware5 => {
-            lower_vrp_comware_management(tree, model, consumed);
-        }
-        Platform::FortinetFortios => lower_fortios_management(tree, model, consumed),
-        Platform::NokiaSrl => lower_srl_management(tree, model, consumed),
-        Platform::Vyos => lower_vyos_management(tree, model, consumed),
+        | Platform::Generic => lower_cisco_style_management(tree, &mut ctx),
+        Platform::JuniperJunos => lower_junos_management(tree, &mut ctx),
+        Platform::HuaweiVrp | Platform::HpComware5 => lower_vrp_comware_management(tree, &mut ctx),
+        Platform::FortinetFortios => lower_fortios_management(tree, &mut ctx),
+        Platform::NokiaSrl => lower_srl_management(tree, &mut ctx),
+        Platform::Vyos => lower_vyos_management(tree, &mut ctx),
     }
 }
 
@@ -125,6 +75,7 @@ pub fn emit_platform_management(
     if mgmt.is_empty() {
         return Ok(());
     }
+    let mut em = Em(tree);
     match platform {
         Platform::CiscoIos
         | Platform::CiscoXr
@@ -133,26 +84,366 @@ pub fn emit_platform_management(
         | Platform::ArubaAoscx
         | Platform::RuckusFastiron
         | Platform::HpProcurve
-        | Platform::Generic => emit_cisco_style_management(platform, mgmt, tree),
-        Platform::JuniperJunos => emit_junos_management(mgmt, tree),
-        Platform::HuaweiVrp | Platform::HpComware5 => {
-            emit_vrp_comware_management(platform, mgmt, tree)
-        }
-        Platform::FortinetFortios => emit_fortios_management(mgmt, tree),
-        Platform::NokiaSrl => emit_srl_management(mgmt, tree),
-        Platform::Vyos => emit_vyos_management(mgmt, tree),
+        | Platform::Generic => emit_cisco_style_management(platform, mgmt, &mut em),
+        Platform::JuniperJunos => emit_junos_management(mgmt, &mut em),
+        Platform::HuaweiVrp | Platform::HpComware5 => emit_vrp_comware_management(mgmt, &mut em),
+        Platform::FortinetFortios => emit_fortios_management(mgmt, &mut em),
+        Platform::NokiaSrl => emit_srl_management(mgmt, &mut em),
+        Platform::Vyos => emit_vyos_management(mgmt, &mut em),
     }
 }
 
-fn find_kw_value<'a>(tokens: &'a [&'a str], kw: &str) -> Option<&'a str> {
+// ---------------------------------------------------------------------------
+// Shared Lowering Context, Emitter, and Token/Redaction Helpers
+// ---------------------------------------------------------------------------
+
+struct LowerCtx<'a> {
+    model: &'a mut NeutralConfig,
+    consumed: &'a mut ConsumedNodes,
+}
+
+impl LowerCtx<'_> {
+    fn m(&mut self) -> &mut ManagementConfig {
+        self.model.management_mut()
+    }
+
+    fn mark(&mut self, id: NodeId) {
+        self.consumed.mark(id);
+    }
+
+    fn record_ref(&mut self, kind: StructureKind, name: &str, context: &str, line: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            return;
+        }
+        let redacted = redact_mgmt_ref_line(line);
+        let target = StructureId::new(kind, trimmed);
+        if self
+            .model
+            .structure_references
+            .as_deref()
+            .is_some_and(|refs| {
+                refs.iter().any(|r| {
+                    r.target == target
+                        && (r.line_text.as_deref() == Some(redacted.as_str())
+                            || r.line_text.as_deref() == Some(line))
+                })
+            })
+        {
+            return;
+        }
+        self.model.structure_references_mut().push(StructureRef {
+            target,
+            context: context.to_string(),
+            line_text: Some(redacted),
+        });
+    }
+
+    fn vrf_ref(&mut self, vrf: Option<&str>, context: &str, line: &str) {
+        if let Some(v) = vrf {
+            self.record_ref(StructureKind::Vrf, v, context, line);
+        }
+    }
+
+    fn acl_ref(&mut self, acl: Option<&str>, context: &str, line: &str) {
+        if let Some(a) = acl {
+            self.record_ref(StructureKind::Ipv4Acl, a, context, line);
+        }
+    }
+
+    fn aaa_group(&mut self, name: &str, protocol: AaaGroupProtocol) -> &mut AaaServerGroup {
+        self.m()
+            .aaa
+            .server_groups
+            .entry(name.to_string())
+            .or_insert_with(|| AaaServerGroup {
+                name: name.to_string(),
+                protocol,
+                vrf: None,
+                source_iface: None,
+                servers: Vec::new(),
+            })
+    }
+
+    fn ssh(&mut self, default_ver: Option<u8>) -> &mut SshServiceConfig {
+        self.m().access.ssh.get_or_insert_with(|| SshServiceConfig {
+            enabled: true,
+            version: default_ver,
+            ..SshServiceConfig::default()
+        })
+    }
+
+    fn user(&mut self, username: String) -> &mut LocalUser {
+        self.m()
+            .aaa
+            .local_users
+            .entry(username.clone())
+            .or_insert_with(|| LocalUser {
+                username,
+                ..LocalUser::default()
+            })
+    }
+
+    fn snmp_user(&mut self, username: &str, default_group: &str) -> &mut SnmpV3User {
+        let users = &mut self.m().observability.snmp.v3_users;
+        if let Some(pos) = users.iter().position(|u| u.username == username) {
+            return &mut users[pos];
+        }
+        users.push(SnmpV3User {
+            username: username.to_string(),
+            group: default_group.to_string(),
+            ..SnmpV3User::default()
+        });
+        users.last_mut().expect("just pushed")
+    }
+
+    fn pki(&mut self) -> &mut PkiConfig {
+        self.m()
+            .pki
+            .get_or_insert_with(|| Box::new(PkiConfig::default()))
+    }
+
+    fn ntp(&mut self, entry: NtpServerEntry) {
+        let list = &mut self.m().time_and_naming.ntp_servers;
+        if !list.contains(&entry) {
+            list.push(entry);
+        }
+    }
+
+    fn dns(&mut self, address: String, vrf: Option<String>) {
+        let entry = DnsServerEntry {
+            address,
+            vrf,
+            source_iface: None,
+        };
+        let list = &mut self.m().time_and_naming.dns_servers;
+        if !list.contains(&entry) {
+            list.push(entry);
+        }
+    }
+
+    fn syslog(&mut self, entry: SyslogTarget) {
+        let list = &mut self.m().observability.syslog_hosts;
+        if !list.contains(&entry) {
+            list.push(entry);
+        }
+    }
+
+    fn push_api(&mut self, entry: ManagementApiConfig) {
+        let apis = &mut self.m().access.apis;
+        if let Some(existing) = apis
+            .iter_mut()
+            .find(|a| a.kind == entry.kind && a.vrf == entry.vrf)
+        {
+            *existing = entry;
+        } else {
+            apis.push(entry);
+        }
+    }
+
+    fn api(
+        &mut self,
+        kind: ManagementApiKind,
+        port: Option<u16>,
+        vrf: Option<String>,
+        tls_profile: Option<String>,
+    ) {
+        self.push_api(ManagementApiConfig {
+            kind,
+            enabled: true,
+            port,
+            vrf,
+            tls_profile,
+            acl: None,
+        });
+    }
+
+    fn sflow(&mut self, name: String, destination: String, port: Option<u16>, vrf: Option<String>) {
+        self.m()
+            .observability
+            .flow_exporters
+            .push(FlowExporterConfig {
+                name,
+                protocol: FlowExportProtocol::Sflow,
+                destination,
+                port,
+                vrf,
+                source_iface: None,
+                sampling_rate: None,
+            });
+    }
+
+    fn walk(
+        &mut self,
+        tree: &Tree,
+        parent: NodeId,
+        mut f: impl FnMut(&mut Self, NodeId, &str, &[&str]) -> bool,
+    ) -> bool {
+        let mut all_ok = true;
+        for cid in tree.arena[parent].children.iter() {
+            let ctext = tree.arena[cid].text.trim();
+            let ctoks: Vec<&str> = ctext.split_whitespace().collect();
+            if f(self, cid, ctext, &ctoks) {
+                self.consumed.mark(cid);
+            } else {
+                all_ok = false;
+            }
+        }
+        all_ok
+    }
+}
+
+struct Em<'a>(&'a mut Tree);
+
+impl Em<'_> {
+    fn r(&mut self, text: &str) -> Result<NodeId, RenderError> {
+        Ok(self.0.add_child(self.0.root, text, false, false)?)
+    }
+    fn c(&mut self, p: NodeId, text: &str) -> Result<NodeId, RenderError> {
+        Ok(self.0.add_child(p, text, false, false)?)
+    }
+    fn ro(&mut self, k: &str, v: Option<&str>) -> Result<(), RenderError> {
+        if let Some(v) = v {
+            self.r(&format!("{k} {v}"))?;
+        }
+        Ok(())
+    }
+    fn co(&mut self, p: NodeId, k: &str, v: Option<&str>) -> Result<(), RenderError> {
+        if let Some(v) = v {
+            self.c(p, &format!("{k} {v}"))?;
+        }
+        Ok(())
+    }
+    fn rd<T: Display>(&mut self, k: &str, v: Option<T>) -> Result<(), RenderError> {
+        if let Some(v) = v {
+            self.r(&format!("{k} {v}"))?;
+        }
+        Ok(())
+    }
+    fn cd<T: Display>(&mut self, p: NodeId, k: &str, v: Option<T>) -> Result<(), RenderError> {
+        if let Some(v) = v {
+            self.c(p, &format!("{k} {v}"))?;
+        }
+        Ok(())
+    }
+    fn rq(&mut self, k: &str, v: Option<&str>) -> Result<(), RenderError> {
+        if let Some(v) = v {
+            self.r(&format!("{k} \"{v}\""))?;
+        }
+        Ok(())
+    }
+    fn cq(&mut self, p: NodeId, k: &str, v: Option<&str>) -> Result<(), RenderError> {
+        if let Some(v) = v {
+            self.c(p, &format!("{k} \"{v}\""))?;
+        }
+        Ok(())
+    }
+    fn rjq(&mut self, k: &str, v: Option<&str>) -> Result<(), RenderError> {
+        if let Some(v) = v {
+            self.r(&format!("{k} {}", junos_quote(v)))?;
+        }
+        Ok(())
+    }
+    fn cl(&mut self, p: NodeId, k: &str, items: &[String]) -> Result<(), RenderError> {
+        if !items.is_empty() {
+            self.c(p, &format!("{k} {}", items.join(" ")))?;
+        }
+        Ok(())
+    }
+}
+
+fn unconsumed_top<'a>(
+    tree: &'a Tree,
+    consumed: &ConsumedNodes,
+) -> Vec<(NodeId, &'a Node, &'a str)> {
+    tree.arena[tree.root]
+        .children
+        .iter()
+        .filter(|&id| !consumed.is_consumed(id))
+        .filter_map(|id| {
+            let node = tree.get(id)?;
+            let line = node.text.trim();
+            (!line.is_empty()).then_some((id, node, line))
+        })
+        .collect()
+}
+
+fn redact_mgmt_ref_line(line: &str) -> String {
+    let base = hier_config_ir::redact_secret_line(line);
+    let tokens: Vec<&str> = base.split_whitespace().collect();
+    if tokens.len() < 4 {
+        return base;
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        out.push(tokens[i].to_string());
+        if (tokens[i].eq_ignore_ascii_case("auth") || tokens[i].eq_ignore_ascii_case("priv"))
+            && i + 2 < tokens.len()
+        {
+            out.push(tokens[i + 1].to_string());
+            out.push("<REDACTED>".to_string());
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    out.join(" ")
+}
+
+fn kw<'a>(tokens: &'a [&'a str], key: &str) -> Option<&'a str> {
     tokens
         .iter()
-        .position(|t| t.eq_ignore_ascii_case(kw))
-        .and_then(|idx| tokens.get(idx + 1).copied())
+        .position(|t| t.eq_ignore_ascii_case(key))
+        .and_then(|i| tokens.get(i + 1).copied())
+}
+
+fn kw_any<'a>(tokens: &'a [&'a str], keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| kw(tokens, k))
+}
+
+fn kw_u16(tokens: &[&str], key: &str) -> Option<u16> {
+    kw(tokens, key).and_then(|s| s.parse().ok())
+}
+
+fn kw_u32(tokens: &[&str], key: &str) -> Option<u32> {
+    kw(tokens, key).and_then(|s| s.parse().ok())
+}
+
+fn strip_any<'a>(s: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    prefixes.iter().find_map(|p| s.strip_prefix(p))
+}
+
+fn ci(tokens: &[&str], prefix: &[&str]) -> bool {
+    tokens.len() >= prefix.len()
+        && tokens
+            .iter()
+            .zip(prefix)
+            .all(|(t, p)| t.eq_ignore_ascii_case(p))
 }
 
 fn strip_quotes(s: &str) -> String {
     s.trim().trim_matches('"').trim_matches('\'').to_string()
+}
+
+fn junos_quote(s: &str) -> String {
+    if s.contains(' ') {
+        format!("\"{s}\"")
+    } else {
+        s.to_string()
+    }
+}
+
+fn push_unique(vec: &mut Vec<String>, val: String) {
+    if !vec.contains(&val) {
+        vec.push(val);
+    }
+}
+
+fn push_kw<T: Display>(cmd: &mut String, key: &str, val: Option<T>) {
+    if let Some(v) = val {
+        cmd.push_str(&format!(" {key} {v}"));
+    }
 }
 
 fn parse_snmp_sec_level(tok: &str) -> SnmpV3SecurityLevel {
@@ -165,59 +456,25 @@ fn parse_snmp_sec_level(tok: &str) -> SnmpV3SecurityLevel {
     }
 }
 
-const fn sec_level_cisco_str(level: SnmpV3SecurityLevel) -> &'static str {
-    match level {
-        SnmpV3SecurityLevel::NoAuthNoPriv => "noauth",
-        SnmpV3SecurityLevel::AuthNoPriv => "auth",
-        SnmpV3SecurityLevel::AuthPriv => "priv",
+const fn sec_level_str(level: SnmpV3SecurityLevel, cisco: bool, vrp: bool) -> &'static str {
+    match (level, cisco, vrp) {
+        (SnmpV3SecurityLevel::AuthPriv, true, _) => "priv",
+        (SnmpV3SecurityLevel::AuthNoPriv, true, _) => "auth",
+        (SnmpV3SecurityLevel::NoAuthNoPriv, true, _) => "noauth",
+        (SnmpV3SecurityLevel::AuthPriv, false, _) => "privacy",
+        (SnmpV3SecurityLevel::AuthNoPriv, false, _) => "authentication",
+        (SnmpV3SecurityLevel::NoAuthNoPriv, false, true) => "noauthentication",
+        (SnmpV3SecurityLevel::NoAuthNoPriv, false, false) => "none",
     }
 }
 
-fn upsert_aaa_group<'a>(
-    mgmt: &'a mut ManagementConfig,
-    name: &str,
-    protocol: AaaGroupProtocol,
-) -> &'a mut AaaServerGroup {
-    mgmt.aaa
-        .server_groups
-        .entry(name.to_string())
-        .or_insert_with(|| AaaServerGroup {
-            name: name.to_string(),
-            protocol,
-            vrf: None,
-            source_iface: None,
-            servers: Vec::new(),
-        })
-}
-
-fn push_unique_ntp(mgmt: &mut ManagementConfig, entry: NtpServerEntry) {
-    if !mgmt.time_and_naming.ntp_servers.contains(&entry) {
-        mgmt.time_and_naming.ntp_servers.push(entry);
-    }
-}
-
-fn push_unique_dns(mgmt: &mut ManagementConfig, entry: DnsServerEntry) {
-    if !mgmt.time_and_naming.dns_servers.contains(&entry) {
-        mgmt.time_and_naming.dns_servers.push(entry);
-    }
-}
-
-fn push_unique_syslog(mgmt: &mut ManagementConfig, entry: SyslogTarget) {
-    if !mgmt.observability.syslog_hosts.contains(&entry) {
-        mgmt.observability.syslog_hosts.push(entry);
-    }
-}
-
-fn push_unique_api(mgmt: &mut ManagementConfig, entry: ManagementApiConfig) {
-    if let Some(existing) = mgmt
-        .access
-        .apis
-        .iter_mut()
-        .find(|a| a.kind == entry.kind && a.vrf == entry.vrf)
-    {
-        *existing = entry;
+const fn parse_aaa_proto(tok: &str) -> Option<AaaGroupProtocol> {
+    if tok.eq_ignore_ascii_case("tacacs+") || tok.eq_ignore_ascii_case("tacacs") {
+        Some(AaaGroupProtocol::TacacsPlus)
+    } else if tok.eq_ignore_ascii_case("radius") {
+        Some(AaaGroupProtocol::Radius)
     } else {
-        mgmt.access.apis.push(entry);
+        None
     }
 }
 
@@ -225,148 +482,115 @@ fn push_unique_api(mgmt: &mut ManagementConfig, entry: ManagementApiConfig) {
 // Family 1: Cisco-style CLI (IOS, XR, NX-OS, EOS, AOS-CX, FastIron, ProCurve, Generic)
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_lines)]
-fn lower_cisco_style_management(
-    tree: &Tree,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
-    let top_ids: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
-    for top_id in top_ids {
-        if consumed.is_consumed(top_id) {
-            continue;
-        }
-        let Some(node) = tree.get(top_id) else {
-            continue;
-        };
-        let line = node.text.trim();
-        if line.is_empty() {
-            continue;
-        }
+fn lower_cisco_ntp_server(tokens: &[&str], line: &str, ctx: &mut LowerCtx<'_>) -> bool {
+    if tokens.len() < 2 || !tokens[0].eq_ignore_ascii_case("server") {
+        return false;
+    }
+    let vrf = kw_any(tokens, &["vrf", "use-vrf"]).map(str::to_string);
+    let addr = if tokens[1].eq_ignore_ascii_case("vrf") && tokens.len() >= 4 {
+        tokens[3]
+    } else {
+        tokens[1]
+    };
+    ctx.vrf_ref(vrf.as_deref(), "ntp server vrf", line);
+    ctx.ntp(NtpServerEntry {
+        address: addr.to_string(),
+        vrf,
+        source_iface: kw(tokens, "source").map(str::to_string),
+        prefer: tokens.iter().any(|t| t.eq_ignore_ascii_case("prefer")),
+        key_id: kw_u32(tokens, "key"),
+    });
+    true
+}
+
+fn lower_cisco_style_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
+    for (top_id, node, line) in unconsumed_top(tree, ctx.consumed) {
         let tokens: Vec<&str> = line.split_whitespace().collect();
         if tokens.is_empty() {
             continue;
         }
-
-        // Branch stanzas first
         if node.is_branch() {
-            if lower_cisco_branch_stanza(tree, top_id, line, &tokens, model, consumed) {
-                continue;
-            }
-            // Some platforms put `ntp`, `grpc`, `telemetry model-driven` as branches.
+            lower_cisco_branch_stanza(tree, top_id, line, &tokens, ctx);
             continue;
         }
 
-        // --- System Identity ---
-        if let Some(rest) = line
-            .strip_prefix("ip domain-name ")
-            .or_else(|| line.strip_prefix("ip domain name "))
-            .or_else(|| line.strip_prefix("domain name "))
-            .or_else(|| line.strip_prefix("domain-name "))
-            .or_else(|| line.strip_prefix("dns domain-name "))
-            .or_else(|| line.strip_prefix("dns domain "))
-        {
-            model.management_mut().identity.domain_name = Some(rest.trim().to_string());
-            consumed.mark(top_id);
+        // Identity
+        if let Some(r) = strip_any(
+            line,
+            &[
+                "ip domain-name ",
+                "ip domain name ",
+                "domain name ",
+                "domain-name ",
+                "dns domain-name ",
+                "dns domain ",
+            ],
+        ) {
+            ctx.m().identity.domain_name = Some(r.trim().to_string());
+            ctx.mark(top_id);
             continue;
         }
-        if let Some(rest) = line
-            .strip_prefix("ip domain-list ")
-            .or_else(|| line.strip_prefix("ip domain list "))
-            .or_else(|| line.strip_prefix("domain list "))
-            .or_else(|| line.strip_prefix("dns domain-list "))
-        {
-            let dom = rest.trim().to_string();
-            let list = &mut model.management_mut().identity.domain_search;
-            if !list.contains(&dom) {
-                list.push(dom);
-            }
-            consumed.mark(top_id);
+        if let Some(r) = strip_any(
+            line,
+            &[
+                "ip domain-list ",
+                "ip domain list ",
+                "domain list ",
+                "dns domain-list ",
+            ],
+        ) {
+            push_unique(&mut ctx.m().identity.domain_search, r.trim().to_string());
+            ctx.mark(top_id);
             continue;
         }
-        if let Some(rest) = line.strip_prefix("clock timezone ") {
-            model.management_mut().identity.timezone = Some(rest.trim().to_string());
-            consumed.mark(top_id);
+        if let Some(r) = line.strip_prefix("clock timezone ") {
+            ctx.m().identity.timezone = Some(r.trim().to_string());
+            ctx.mark(top_id);
             continue;
         }
-        if let Some(rest) = line.strip_prefix("banner login ") {
-            model.management_mut().identity.login_banner = Some(rest.trim().to_string());
-            consumed.mark(top_id);
+        if let Some(r) = line.strip_prefix("banner login ") {
+            ctx.m().identity.login_banner = Some(r.trim().to_string());
+            ctx.mark(top_id);
             continue;
         }
-        if let Some(rest) = line.strip_prefix("banner motd ") {
-            model.management_mut().identity.motd_banner = Some(rest.trim().to_string());
-            consumed.mark(top_id);
+        if let Some(r) = line.strip_prefix("banner motd ") {
+            ctx.m().identity.motd_banner = Some(r.trim().to_string());
+            ctx.mark(top_id);
             continue;
         }
 
-        // --- Time & Naming (NTP / DNS) ---
+        // NTP / DNS
         if tokens.len() >= 3
             && tokens[0].eq_ignore_ascii_case("ntp")
-            && tokens[1].eq_ignore_ascii_case("server")
+            && lower_cisco_ntp_server(&tokens[1..], line, ctx)
         {
-            let vrf = find_kw_value(&tokens, "vrf")
-                .or_else(|| find_kw_value(&tokens, "use-vrf"))
-                .map(str::to_string);
-            let source_iface = find_kw_value(&tokens, "source").map(str::to_string);
-            let key_id = find_kw_value(&tokens, "key").and_then(|s| s.parse::<u32>().ok());
-            let prefer = tokens.iter().any(|t| t.eq_ignore_ascii_case("prefer"));
-            // Address is either tokens[2] or tokens[4] when `vrf <vrf> <addr>` is used.
-            let addr = if tokens[2].eq_ignore_ascii_case("vrf") && tokens.len() >= 5 {
-                tokens[4]
-            } else {
-                tokens[2]
-            };
-            if let Some(ref v) = vrf {
-                record_ref(model, StructureKind::Vrf, v, "ntp server vrf", line);
-            }
-            push_unique_ntp(
-                model.management_mut(),
-                NtpServerEntry {
-                    address: addr.to_string(),
-                    vrf,
-                    source_iface,
-                    prefer,
-                    key_id,
-                },
-            );
-            consumed.mark(top_id);
+            ctx.mark(top_id);
             continue;
         }
-        if tokens.len() >= 3
-            && tokens[0].eq_ignore_ascii_case("ntp")
-            && tokens[1].eq_ignore_ascii_case("source")
-        {
-            model.management_mut().time_and_naming.ntp_source_iface = Some(tokens[2].to_string());
-            consumed.mark(top_id);
+        if tokens.len() >= 3 && ci(&tokens, &["ntp", "source"]) {
+            ctx.m().time_and_naming.ntp_source_iface = Some(tokens[2].to_string());
+            ctx.mark(top_id);
             continue;
         }
         if tokens.len() >= 5
-            && tokens[0].eq_ignore_ascii_case("ntp")
-            && tokens[1].eq_ignore_ascii_case("authentication-key")
+            && ci(&tokens, &["ntp", "authentication-key"])
             && let Ok(key_id) = tokens[2].parse::<u32>()
         {
-            let secret_tok = tokens.last().copied().unwrap_or_default();
-            model
-                .management_mut()
+            let sec = tokens.last().copied().unwrap_or_default();
+            ctx.m()
                 .time_and_naming
                 .ntp_keys
-                .insert(key_id, SecretValue::new(secret_tok));
-            consumed.mark(top_id);
+                .insert(key_id, SecretValue::new(sec));
+            ctx.mark(top_id);
             continue;
         }
         if tokens.len() >= 3
-            && ((tokens[0].eq_ignore_ascii_case("ip")
-                && tokens[1].eq_ignore_ascii_case("name-server"))
-                || (tokens[0].eq_ignore_ascii_case("domain")
-                    && tokens[1].eq_ignore_ascii_case("name-server"))
-                || (tokens[0].eq_ignore_ascii_case("dns")
-                    && tokens[1].eq_ignore_ascii_case("name-server")))
+            && (ci(&tokens, &["ip", "name-server"])
+                || ci(&tokens, &["domain", "name-server"])
+                || ci(&tokens, &["dns", "name-server"]))
         {
-            let vrf = find_kw_value(&tokens, "vrf").map(str::to_string);
-            if let Some(ref v) = vrf {
-                record_ref(model, StructureKind::Vrf, v, "dns name-server vrf", line);
-            }
+            let vrf = kw(&tokens, "vrf").map(str::to_string);
+            ctx.vrf_ref(vrf.as_deref(), "dns name-server vrf", line);
             let start = if tokens[2].eq_ignore_ascii_case("vrf") && tokens.len() >= 5 {
                 4
             } else {
@@ -376,198 +600,144 @@ fn lower_cisco_style_management(
                 if addr.eq_ignore_ascii_case("vrf") {
                     break;
                 }
-                push_unique_dns(
-                    model.management_mut(),
-                    DnsServerEntry {
-                        address: addr.to_string(),
-                        vrf: vrf.clone(),
-                        source_iface: None,
-                    },
-                );
+                ctx.dns(addr.to_string(), vrf.clone());
             }
-            consumed.mark(top_id);
+            ctx.mark(top_id);
             continue;
         }
 
-        // --- AAA (TACACS+, RADIUS, method lists, local users) ---
+        // AAA
         if tokens.len() == 3
-            && tokens[0].eq_ignore_ascii_case("tacacs-server")
-            && tokens[1].eq_ignore_ascii_case("timeout")
-            && let Ok(secs) = tokens[2].parse::<u32>()
+            && let Ok(val) = tokens[2].parse::<u32>()
         {
-            model.management_mut().aaa.tacacs_timeout_secs = Some(secs);
-            consumed.mark(top_id);
-            continue;
+            let slot = if ci(&tokens, &["tacacs-server", "timeout"]) {
+                Some(&mut ctx.m().aaa.tacacs_timeout_secs)
+            } else if ci(&tokens, &["tacacs-server", "deadtime"]) {
+                Some(&mut ctx.m().aaa.tacacs_deadtime_mins)
+            } else if ci(&tokens, &["radius-server", "timeout"]) {
+                Some(&mut ctx.m().aaa.radius_timeout_secs)
+            } else if ci(&tokens, &["radius-server", "deadtime"]) {
+                Some(&mut ctx.m().aaa.radius_deadtime_mins)
+            } else {
+                None
+            };
+            if let Some(s) = slot {
+                *s = Some(val);
+                ctx.mark(top_id);
+                continue;
+            }
         }
-        if tokens.len() == 3
-            && tokens[0].eq_ignore_ascii_case("tacacs-server")
-            && tokens[1].eq_ignore_ascii_case("deadtime")
-            && let Ok(mins) = tokens[2].parse::<u32>()
-        {
-            model.management_mut().aaa.tacacs_deadtime_mins = Some(mins);
-            consumed.mark(top_id);
-            continue;
-        }
-        if tokens.len() >= 3
-            && tokens[0].eq_ignore_ascii_case("tacacs-server")
-            && tokens[1].eq_ignore_ascii_case("key")
-        {
+        if tokens.len() >= 3 && ci(&tokens, &["tacacs-server", "key"]) {
             let (kt, sec) = if tokens.len() == 4
-                && (tokens[2] == "0"
-                    || tokens[2] == "7"
-                    || tokens[2].eq_ignore_ascii_case("ciphertext")
-                    || tokens[2].eq_ignore_ascii_case("plaintext"))
-            {
+                && matches!(
+                    tokens[2].to_ascii_lowercase().as_str(),
+                    "0" | "7" | "ciphertext" | "plaintext"
+                ) {
                 (Some(tokens[2].to_string()), SecretValue::new(tokens[3]))
             } else if tokens.len() == 3 {
                 (None, SecretValue::new(tokens[2]))
             } else {
                 (None, SecretValue::new(tokens[2..].join(" ")))
             };
-            let aaa = &mut model.management_mut().aaa;
+            let aaa = &mut ctx.m().aaa;
             aaa.tacacs_global_key_type = kt;
             aaa.tacacs_global_key = Some(sec);
-            consumed.mark(top_id);
+            ctx.mark(top_id);
             continue;
         }
-        if tokens.len() == 3
-            && tokens[0].eq_ignore_ascii_case("radius-server")
-            && tokens[1].eq_ignore_ascii_case("timeout")
-            && let Ok(secs) = tokens[2].parse::<u32>()
-        {
-            model.management_mut().aaa.radius_timeout_secs = Some(secs);
-            consumed.mark(top_id);
-            continue;
-        }
-        if tokens.len() == 3
-            && tokens[0].eq_ignore_ascii_case("radius-server")
-            && tokens[1].eq_ignore_ascii_case("deadtime")
-            && let Ok(mins) = tokens[2].parse::<u32>()
-        {
-            model.management_mut().aaa.radius_deadtime_mins = Some(mins);
-            consumed.mark(top_id);
-            continue;
-        }
-        if tokens.len() == 2
-            && tokens[0].eq_ignore_ascii_case("password")
-            && tokens[1].eq_ignore_ascii_case("non-plaintext-sha256")
-        {
-            model.management_mut().aaa.password_policy = Some(tokens[1].to_string());
-            consumed.mark(top_id);
+        if tokens.len() == 2 && ci(&tokens, &["password", "non-plaintext-sha256"]) {
+            ctx.m().aaa.password_policy = Some(tokens[1].to_string());
+            ctx.mark(top_id);
             continue;
         }
         if tokens.len() == 6
-            && tokens[0].eq_ignore_ascii_case("aaa")
-            && tokens[1].eq_ignore_ascii_case("server-group")
+            && ci(&tokens, &["aaa", "server-group"])
             && tokens[4].eq_ignore_ascii_case("host")
+            && let Some(proto) = parse_aaa_proto(tokens[2])
         {
-            let proto = if tokens[2].eq_ignore_ascii_case("radius") {
-                Some(AaaGroupProtocol::Radius)
-            } else if tokens[2].eq_ignore_ascii_case("tacacs")
-                || tokens[2].eq_ignore_ascii_case("tacacs+")
-            {
-                Some(AaaGroupProtocol::TacacsPlus)
-            } else {
-                None
-            };
-            if let Some(proto) = proto {
-                let group_name = strip_quotes(tokens[3]);
-                let host = tokens[5].to_string();
-                let grp = upsert_aaa_group(model.management_mut(), &group_name, proto);
-                if !grp.servers.iter().any(|s| s.host == host) {
-                    grp.servers.push(AaaGroupMember {
-                        host,
-                        ..AaaGroupMember::default()
-                    });
-                }
-                consumed.mark(top_id);
-                continue;
+            let host = tokens[5].to_string();
+            let grp = ctx.aaa_group(&strip_quotes(tokens[3]), proto);
+            if !grp.servers.iter().any(|s| s.host == host) {
+                grp.servers.push(AaaGroupMember {
+                    host,
+                    ..AaaGroupMember::default()
+                });
             }
+            ctx.mark(top_id);
+            continue;
         }
         if tokens.len() == 5
-            && tokens[0].eq_ignore_ascii_case("aaa")
-            && tokens[1].eq_ignore_ascii_case("group")
-            && tokens[2].eq_ignore_ascii_case("server")
+            && ci(&tokens, &["aaa", "group", "server"])
+            && let Some(proto) = parse_aaa_proto(tokens[3])
         {
-            let proto = if tokens[3].eq_ignore_ascii_case("tacacs+")
-                || tokens[3].eq_ignore_ascii_case("tacacs")
-            {
-                Some(AaaGroupProtocol::TacacsPlus)
-            } else if tokens[3].eq_ignore_ascii_case("radius") {
-                Some(AaaGroupProtocol::Radius)
-            } else {
-                None
-            };
-            if let Some(proto) = proto {
-                upsert_aaa_group(model.management_mut(), tokens[4], proto);
-                consumed.mark(top_id);
-                continue;
-            }
+            ctx.aaa_group(tokens[4], proto);
+            ctx.mark(top_id);
+            continue;
         }
         if tokens.len() >= 3
-            && (tokens[0].eq_ignore_ascii_case("tacacs-server")
-                || tokens[0].eq_ignore_ascii_case("radius-server"))
-            && tokens[1].eq_ignore_ascii_case("host")
+            && (ci(&tokens, &["tacacs-server", "host"]) || ci(&tokens, &["radius-server", "host"]))
         {
-            let proto = if tokens[0].eq_ignore_ascii_case("tacacs-server") {
-                AaaGroupProtocol::TacacsPlus
+            let is_tacacs = tokens[0].eq_ignore_ascii_case("tacacs-server");
+            let (proto, gname) = if is_tacacs {
+                (AaaGroupProtocol::TacacsPlus, "tacacs+")
             } else {
-                AaaGroupProtocol::Radius
-            };
-            let group_name = if proto == AaaGroupProtocol::TacacsPlus {
-                "tacacs+"
-            } else {
-                "radius"
+                (AaaGroupProtocol::Radius, "radius")
             };
             let host = tokens[2].to_string();
-            let mut vrf: Option<String> = None;
-            let mut key: Option<SecretValue> = None;
-            let mut key_type: Option<String> = None;
-            let mut timeout_secs: Option<u32> = None;
-            let mut retransmit: Option<u32> = None;
-            let mut port: Option<u16> = None;
-            let mut dyn_authorization = false;
-            let mut time_windows: Vec<String> = Vec::new();
-            let mut all_known = true;
-            let mut ti = 3;
+            let (mut vrf, mut key, mut key_type) = (None, None, None);
+            let (mut timeout_secs, mut retransmit, mut port) = (None, None, None);
+            let (mut dyn_authorization, mut time_windows, mut all_known, mut ti) =
+                (false, Vec::new(), true, 3);
             while ti < tokens.len() {
-                if tokens[ti].eq_ignore_ascii_case("vrf") && ti + 1 < tokens.len() {
-                    vrf = Some(tokens[ti + 1].to_string());
-                    ti += 2;
-                } else if tokens[ti].eq_ignore_ascii_case("timeout") && ti + 1 < tokens.len() {
-                    timeout_secs = tokens[ti + 1].parse::<u32>().ok();
-                    ti += 2;
-                } else if tokens[ti].eq_ignore_ascii_case("retransmit") && ti + 1 < tokens.len() {
-                    retransmit = tokens[ti + 1].parse::<u32>().ok();
-                    ti += 2;
-                } else if tokens[ti].eq_ignore_ascii_case("auth-port") && ti + 1 < tokens.len() {
-                    port = tokens[ti + 1].parse::<u16>().ok();
-                    ti += 2;
-                } else if tokens[ti].eq_ignore_ascii_case("encrypted-key") && ti + 1 < tokens.len()
+                let (t, next) = (tokens[ti], tokens.get(ti + 1).copied());
+                if t.eq_ignore_ascii_case("vrf")
+                    && let Some(v) = next
                 {
-                    key = Some(SecretValue::new(strip_quotes(tokens[ti + 1])));
+                    vrf = Some(v.to_string());
+                    ti += 2;
+                } else if t.eq_ignore_ascii_case("timeout")
+                    && let Some(v) = next
+                {
+                    timeout_secs = v.parse().ok();
+                    ti += 2;
+                } else if t.eq_ignore_ascii_case("retransmit")
+                    && let Some(v) = next
+                {
+                    retransmit = v.parse().ok();
+                    ti += 2;
+                } else if t.eq_ignore_ascii_case("auth-port")
+                    && let Some(v) = next
+                {
+                    port = v.parse().ok();
+                    ti += 2;
+                } else if t.eq_ignore_ascii_case("encrypted-key")
+                    && let Some(v) = next
+                {
+                    key = Some(SecretValue::new(strip_quotes(v)));
                     key_type = Some("encrypted-key".to_string());
                     ti += 2;
-                } else if tokens[ti].eq_ignore_ascii_case("key") && ti + 1 < tokens.len() {
-                    let next = tokens[ti + 1];
-                    if (next == "0"
-                        || next == "7"
-                        || next.eq_ignore_ascii_case("ciphertext")
-                        || next.eq_ignore_ascii_case("plaintext"))
-                        && ti + 2 < tokens.len()
+                } else if t.eq_ignore_ascii_case("key")
+                    && let Some(v) = next
+                {
+                    if matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "0" | "7" | "ciphertext" | "plaintext"
+                    ) && let Some(&k2) = tokens.get(ti + 2)
                     {
-                        key_type = Some(next.to_string());
-                        key = Some(SecretValue::new(strip_quotes(tokens[ti + 2])));
+                        key_type = Some(v.to_string());
+                        key = Some(SecretValue::new(strip_quotes(k2)));
                         ti += 3;
                     } else {
-                        key = Some(SecretValue::new(strip_quotes(next)));
+                        key = Some(SecretValue::new(strip_quotes(v)));
                         ti += 2;
                     }
-                } else if tokens[ti].eq_ignore_ascii_case("dyn-authorization") {
+                } else if t.eq_ignore_ascii_case("dyn-authorization") {
                     dyn_authorization = true;
                     ti += 1;
-                } else if tokens[ti].eq_ignore_ascii_case("time-window") && ti + 1 < tokens.len() {
-                    time_windows.push(tokens[ti + 1].to_string());
+                } else if t.eq_ignore_ascii_case("time-window")
+                    && let Some(v) = next
+                {
+                    time_windows.push(v.to_string());
                     ti += 2;
                 } else {
                     all_known = false;
@@ -577,34 +747,30 @@ fn lower_cisco_style_management(
             if !all_known {
                 continue;
             }
-            if let Some(ref v) = vrf {
-                record_ref(model, StructureKind::Vrf, v, "aaa server host vrf", line);
-            }
-            let grp = upsert_aaa_group(model.management_mut(), group_name, proto);
+            ctx.vrf_ref(vrf.as_deref(), "aaa server host vrf", line);
+            let grp = ctx.aaa_group(gname, proto);
             if grp.vrf.is_none() {
                 grp.vrf = vrf;
             }
-            if let Some(existing) = grp.servers.iter_mut().find(|s| s.host == host) {
+            if let Some(ex) = grp.servers.iter_mut().find(|s| s.host == host) {
                 if port.is_some() {
-                    existing.port = port;
+                    ex.port = port;
                 }
                 if key.is_some() {
-                    existing.key = key;
-                    existing.key_type = key_type;
+                    ex.key = key;
+                    ex.key_type = key_type;
                 }
                 if timeout_secs.is_some() {
-                    existing.timeout_secs = timeout_secs;
+                    ex.timeout_secs = timeout_secs;
                 }
                 if retransmit.is_some() {
-                    existing.retransmit = retransmit;
+                    ex.retransmit = retransmit;
                 }
                 if dyn_authorization {
-                    existing.dyn_authorization = true;
+                    ex.dyn_authorization = true;
                 }
                 for tw in time_windows {
-                    if !existing.time_windows.contains(&tw) {
-                        existing.time_windows.push(tw);
-                    }
+                    push_unique(&mut ex.time_windows, tw);
                 }
             } else {
                 grp.servers.push(AaaGroupMember {
@@ -619,70 +785,46 @@ fn lower_cisco_style_management(
                     priority: None,
                 });
             }
-            consumed.mark(top_id);
+            ctx.mark(top_id);
             continue;
         }
         if tokens.len() >= 5
-            && tokens[0].eq_ignore_ascii_case("aaa")
-            && tokens[1].eq_ignore_ascii_case("authentication")
-            && tokens[2].eq_ignore_ascii_case("enable")
+            && (ci(&tokens, &["aaa", "authentication", "enable"])
+                || ci(&tokens, &["aaa", "authentication", "login"]))
         {
-            model
-                .management_mut()
-                .aaa
-                .enable_lists
-                .push(AaaLoginMethodList {
-                    list_name: tokens[3].to_string(),
-                    methods: tokens[4..].iter().map(|t| (*t).to_string()).collect(),
-                    source_line: Some(line.to_string()),
-                });
-            consumed.mark(top_id);
-            continue;
-        }
-        if tokens.len() >= 5
-            && tokens[0].eq_ignore_ascii_case("aaa")
-            && (tokens[1].eq_ignore_ascii_case("authorization")
-                || tokens[1].eq_ignore_ascii_case("accounting"))
-        {
-            let is_authz = tokens[1].eq_ignore_ascii_case("authorization");
-            let scope = tokens[2].to_string();
-            let name = tokens[3].to_string();
-            let methods: Vec<String> = tokens[4..].iter().map(|t| (*t).to_string()).collect();
-            let entry = AaaMethodList {
-                scope,
-                name,
-                methods,
+            let entry = AaaLoginMethodList {
+                list_name: tokens[3].to_string(),
+                methods: tokens[4..].iter().map(|t| (*t).to_string()).collect(),
+                source_line: Some(line.to_string()),
             };
-            if is_authz {
-                model.management_mut().aaa.authorization_lists.push(entry);
+            if tokens[2].eq_ignore_ascii_case("enable") {
+                ctx.m().aaa.enable_lists.push(entry);
             } else {
-                model.management_mut().aaa.accounting_lists.push(entry);
+                ctx.m().aaa.login_lists.push(entry);
             }
-            consumed.mark(top_id);
+            ctx.mark(top_id);
             continue;
         }
         if tokens.len() >= 5
-            && tokens[0].eq_ignore_ascii_case("aaa")
-            && tokens[1].eq_ignore_ascii_case("authentication")
-            && tokens[2].eq_ignore_ascii_case("login")
+            && (ci(&tokens, &["aaa", "authorization"]) || ci(&tokens, &["aaa", "accounting"]))
         {
-            model
-                .management_mut()
-                .aaa
-                .login_lists
-                .push(AaaLoginMethodList {
-                    list_name: tokens[3].to_string(),
-                    methods: tokens[4..].iter().map(|t| (*t).to_string()).collect(),
-                    source_line: Some(line.to_string()),
-                });
-            consumed.mark(top_id);
+            let entry = AaaMethodList {
+                scope: tokens[2].to_string(),
+                name: tokens[3].to_string(),
+                methods: tokens[4..].iter().map(|t| (*t).to_string()).collect(),
+            };
+            if tokens[1].eq_ignore_ascii_case("authorization") {
+                ctx.m().aaa.authorization_lists.push(entry);
+            } else {
+                ctx.m().aaa.accounting_lists.push(entry);
+            }
+            ctx.mark(top_id);
             continue;
         }
         if tokens.len() >= 3 && tokens[0].eq_ignore_ascii_case("username") {
-            let username = tokens[1].to_string();
-            let privilege = find_kw_value(&tokens, "privilege").and_then(|s| s.parse::<u8>().ok());
-            let role = find_kw_value(&tokens, "role").map(str::to_string);
-            let mut password_kind: Option<String> = None;
+            let privilege = kw(&tokens, "privilege").and_then(|s| s.parse::<u8>().ok());
+            let role = kw(&tokens, "role").map(str::to_string);
+            let mut password_kind = None;
             let secret =
                 if let Some(pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("secret")) {
                     let mut end = pos + 1;
@@ -693,48 +835,35 @@ fn lower_cisco_style_management(
                         end += 1;
                     }
                     let tail = &tokens[pos + 1..end];
-                    if tail.is_empty() {
-                        None
-                    } else {
-                        Some(SecretValue::new(tail.join(" ")))
-                    }
+                    (!tail.is_empty()).then(|| SecretValue::new(tail.join(" ")))
                 } else if let Some(pos) = tokens
                     .iter()
                     .position(|t| t.eq_ignore_ascii_case("password"))
                 {
-                    let next = tokens.get(pos + 1).copied();
-                    if let Some(kind_tok) = next
-                        && (kind_tok == "0"
-                            || kind_tok == "5"
-                            || kind_tok == "7"
-                            || kind_tok.eq_ignore_ascii_case("ciphertext")
-                            || kind_tok.eq_ignore_ascii_case("plaintext"))
-                        && let Some(&hash_tok) = tokens.get(pos + 2)
-                    {
-                        password_kind = Some(format!("password {kind_tok}"));
-                        Some(SecretValue::new(hash_tok))
-                    } else if let Some(hash_tok) = next {
-                        password_kind = Some("password".to_string());
-                        Some(SecretValue::new(hash_tok))
-                    } else {
-                        None
+                    match (tokens.get(pos + 1).copied(), tokens.get(pos + 2).copied()) {
+                        (Some(k), Some(h))
+                            if matches!(
+                                k.to_ascii_lowercase().as_str(),
+                                "0" | "5" | "7" | "ciphertext" | "plaintext"
+                            ) =>
+                        {
+                            password_kind = Some(format!("password {k}"));
+                            Some(SecretValue::new(h))
+                        }
+                        (Some(h), _) => {
+                            password_kind = Some("password".to_string());
+                            Some(SecretValue::new(h))
+                        }
+                        _ => None,
                     }
                 } else {
                     None
                 };
-            let ssh_key = find_kw_value(&tokens, "sshkey").map(str::to_string);
+            let ssh_key = kw(&tokens, "sshkey").map(str::to_string);
             if secret.is_none() && ssh_key.is_none() && role.is_none() && privilege.is_none() {
                 continue;
             }
-            let user = model
-                .management_mut()
-                .aaa
-                .local_users
-                .entry(username.clone())
-                .or_insert_with(|| LocalUser {
-                    username,
-                    ..LocalUser::default()
-                });
+            let user = ctx.user(tokens[1].to_string());
             if privilege.is_some() {
                 user.privilege = privilege;
             }
@@ -745,77 +874,44 @@ fn lower_cisco_style_management(
                 user.secret = secret;
                 user.password_kind = password_kind;
             }
-            if let Some(k) = ssh_key
-                && !user.ssh_keys.contains(&k)
-            {
-                user.ssh_keys.push(k);
+            if let Some(k) = ssh_key {
+                push_unique(&mut user.ssh_keys, k);
             }
-            consumed.mark(top_id);
+            ctx.mark(top_id);
             continue;
         }
-        // AOS-CX: `user <name> group <role> password ciphertext|plaintext <hash>`
         if tokens.len() == 7
             && tokens[0].eq_ignore_ascii_case("user")
             && tokens[2].eq_ignore_ascii_case("group")
             && tokens[4].eq_ignore_ascii_case("password")
         {
-            let username = tokens[1].to_string();
-            let role = Some(tokens[3].to_string());
-            let password_kind = Some(format!("password {}", tokens[5]));
-            let secret = Some(SecretValue::new(tokens[6]));
-            let user = model
-                .management_mut()
-                .aaa
-                .local_users
-                .entry(username.clone())
-                .or_insert_with(|| LocalUser {
-                    username,
-                    ..LocalUser::default()
-                });
-            user.role = role;
-            user.password_kind = password_kind;
-            user.secret = secret;
-            consumed.mark(top_id);
+            let user = ctx.user(tokens[1].to_string());
+            user.role = Some(tokens[3].to_string());
+            user.password_kind = Some(format!("password {}", tokens[5]));
+            user.secret = Some(SecretValue::new(tokens[6]));
+            ctx.mark(top_id);
             continue;
         }
 
-        // --- Access Services (SSH, Telnet, Web, & Programmatic APIs) ---
-        if tokens.len() == 3
-            && tokens[0].eq_ignore_ascii_case("ip")
-            && tokens[1].eq_ignore_ascii_case("ssh")
-            && tokens[2].eq_ignore_ascii_case("filetransfer")
-        {
-            let ssh = model
-                .management_mut()
-                .access
-                .ssh
-                .get_or_insert_with(|| SshServiceConfig {
-                    enabled: true,
-                    ..SshServiceConfig::default()
-                });
-            ssh.filetransfer = true;
-            consumed.mark(top_id);
+        // Access Services
+        if tokens.len() == 3 && ci(&tokens, &["ip", "ssh", "filetransfer"]) {
+            ctx.ssh(None).filetransfer = true;
+            ctx.mark(top_id);
             continue;
         }
-        if tokens.len() == 3
-            && tokens[0].eq_ignore_ascii_case("telnet-server")
-            && tokens[1].eq_ignore_ascii_case("listen")
-        {
-            model.management_mut().access.telnet_listen_mode = Some(tokens[2].to_string());
-            consumed.mark(top_id);
+        if tokens.len() == 3 && ci(&tokens, &["telnet-server", "listen"]) {
+            ctx.m().access.telnet_listen_mode = Some(tokens[2].to_string());
+            ctx.mark(top_id);
             continue;
         }
-        if tokens.len() == 3
-            && tokens[0].eq_ignore_ascii_case("web-management")
-            && tokens[1].eq_ignore_ascii_case("listen")
-        {
-            model.management_mut().access.web_listen_mode = Some(tokens[2].to_string());
-            consumed.mark(top_id);
+        if tokens.len() == 3 && ci(&tokens, &["web-management", "listen"]) {
+            ctx.m().access.web_listen_mode = Some(tokens[2].to_string());
+            ctx.mark(top_id);
             continue;
         }
         if line.eq_ignore_ascii_case("web-management ssl") {
-            model.management_mut().access.web_ssl = true;
-            consumed.mark(top_id);
+            ctx.m().access.web_ssl = true;
+            ctx.mark(top_id);
             continue;
         }
         if tokens.len() == 2
@@ -827,624 +923,408 @@ fn lower_cisco_style_management(
                 ..LineAccessConfig::default()
             };
             if tokens[1].eq_ignore_ascii_case("vty") {
-                model.management_mut().access.vty_lines.push(cfg);
+                ctx.m().access.vty_lines.push(cfg);
             } else {
-                model.management_mut().access.console = Some(cfg);
+                ctx.m().access.console = Some(cfg);
             }
-            consumed.mark(top_id);
+            ctx.mark(top_id);
             continue;
         }
-        if tokens.len() >= 4
-            && tokens[0].eq_ignore_ascii_case("ip")
-            && tokens[1].eq_ignore_ascii_case("ssh")
-        {
-            let ssh = model
-                .management_mut()
-                .access
-                .ssh
-                .get_or_insert_with(|| SshServiceConfig {
-                    enabled: true,
-                    ..SshServiceConfig::default()
-                });
-            if tokens[2].eq_ignore_ascii_case("version") {
-                ssh.version = tokens[3].parse::<u8>().ok();
-                consumed.mark(top_id);
-                continue;
-            }
-            if tokens[2].eq_ignore_ascii_case("source-interface") {
-                ssh.source_iface = Some(tokens[3].to_string());
-                consumed.mark(top_id);
-                continue;
-            }
-            if tokens[2].eq_ignore_ascii_case("time-out") {
-                ssh.idle_timeout_secs = tokens[3].parse::<u32>().ok();
-                consumed.mark(top_id);
-                continue;
-            }
-            if tokens[2].eq_ignore_ascii_case("listen") {
-                ssh.listen_mode = Some(tokens[3].to_string());
-                consumed.mark(top_id);
-                continue;
-            }
-            if tokens[2].eq_ignore_ascii_case("authentication-retries") {
-                ssh.auth_retries = tokens[3].parse::<u8>().ok();
-                consumed.mark(top_id);
+        if tokens.len() >= 4 && ci(&tokens, &["ip", "ssh"]) {
+            let ssh = ctx.ssh(None);
+            let ok = match tokens[2].to_ascii_lowercase().as_str() {
+                "version" => {
+                    ssh.version = tokens[3].parse().ok();
+                    true
+                }
+                "source-interface" => {
+                    ssh.source_iface = Some(tokens[3].to_string());
+                    true
+                }
+                "time-out" => {
+                    ssh.idle_timeout_secs = tokens[3].parse().ok();
+                    true
+                }
+                "listen" => {
+                    ssh.listen_mode = Some(tokens[3].to_string());
+                    true
+                }
+                "authentication-retries" => {
+                    ssh.auth_retries = tokens[3].parse().ok();
+                    true
+                }
+                _ => false,
+            };
+            if ok {
+                ctx.mark(top_id);
                 continue;
             }
         }
-        if tokens.len() >= 3
-            && tokens[0].eq_ignore_ascii_case("ssh")
-            && tokens[1].eq_ignore_ascii_case("server")
-        {
-            let ssh = model
-                .management_mut()
-                .access
-                .ssh
-                .get_or_insert_with(|| SshServiceConfig {
-                    enabled: true,
-                    ..SshServiceConfig::default()
-                });
+        if tokens.len() >= 3 && ci(&tokens, &["ssh", "server"]) {
             if tokens[2].eq_ignore_ascii_case("v2") {
-                ssh.version = Some(2);
-                consumed.mark(top_id);
+                ctx.ssh(None).version = Some(2);
+                ctx.mark(top_id);
                 continue;
             }
             if tokens[2].eq_ignore_ascii_case("vrf") && tokens.len() >= 4 {
-                let vrf_name = tokens[3].to_string();
-                let acl = find_kw_value(&tokens, "ipv4")
-                    .or_else(|| find_kw_value(&tokens, "access-list"))
-                    .map(str::to_string);
-                ssh.vrf = Some(vrf_name.clone());
-                if let Some(ref a) = acl {
-                    ssh.acl_ipv4 = Some(a.clone());
+                let vrf = tokens[3].to_string();
+                let acl = kw_any(&tokens, &["ipv4", "access-list"]).map(str::to_string);
+                {
+                    let ssh = ctx.ssh(None);
+                    ssh.vrf = Some(vrf.clone());
+                    if acl.is_some() {
+                        ssh.acl_ipv4.clone_from(&acl);
+                    }
                 }
-                record_ref(model, StructureKind::Vrf, &vrf_name, "ssh server vrf", line);
-                if let Some(ref a) = acl {
-                    record_ref(model, StructureKind::Ipv4Acl, a, "ssh server acl", line);
-                }
-                consumed.mark(top_id);
+                ctx.record_ref(StructureKind::Vrf, &vrf, "ssh server vrf", line);
+                ctx.acl_ref(acl.as_deref(), "ssh server acl", line);
+                ctx.mark(top_id);
                 continue;
             }
         }
         if line.eq_ignore_ascii_case("netconf-yang")
             || line.eq_ignore_ascii_case("netconf-yang agent ssh")
         {
-            push_unique_api(
-                model.management_mut(),
-                ManagementApiConfig {
-                    kind: ManagementApiKind::Netconf,
-                    enabled: true,
-                    port: Some(830),
-                    vrf: None,
-                    tls_profile: None,
-                    acl: None,
-                },
-            );
-            consumed.mark(top_id);
+            ctx.api(ManagementApiKind::Netconf, Some(830), None, None);
+            ctx.mark(top_id);
             continue;
         }
         if line.eq_ignore_ascii_case("restconf") {
-            push_unique_api(
-                model.management_mut(),
-                ManagementApiConfig {
-                    kind: ManagementApiKind::Restconf,
-                    enabled: true,
-                    port: Some(443),
-                    vrf: None,
-                    tls_profile: None,
-                    acl: None,
-                },
-            );
-            consumed.mark(top_id);
+            ctx.api(ManagementApiKind::Restconf, Some(443), None, None);
+            ctx.mark(top_id);
             continue;
         }
         if line.eq_ignore_ascii_case("ip http server") {
-            push_unique_api(
-                model.management_mut(),
-                ManagementApiConfig {
-                    kind: ManagementApiKind::Http,
-                    enabled: true,
-                    port: Some(80),
-                    vrf: None,
-                    tls_profile: None,
-                    acl: None,
-                },
-            );
-            consumed.mark(top_id);
+            ctx.api(ManagementApiKind::Http, Some(80), None, None);
+            ctx.mark(top_id);
             continue;
         }
         if line.eq_ignore_ascii_case("ip http secure-server")
             || line.starts_with("https-server vrf ")
         {
-            let vrf = find_kw_value(&tokens, "vrf").map(str::to_string);
-            if let Some(ref v) = vrf {
-                record_ref(model, StructureKind::Vrf, v, "https-server vrf", line);
-            }
-            push_unique_api(
-                model.management_mut(),
-                ManagementApiConfig {
-                    kind: ManagementApiKind::Https,
-                    enabled: true,
-                    port: Some(443),
-                    vrf,
-                    tls_profile: None,
-                    acl: None,
-                },
-            );
-            consumed.mark(top_id);
+            let vrf = kw(&tokens, "vrf").map(str::to_string);
+            ctx.vrf_ref(vrf.as_deref(), "https-server vrf", line);
+            ctx.api(ManagementApiKind::Https, Some(443), vrf, None);
+            ctx.mark(top_id);
             continue;
         }
 
-        // --- Observability: Syslog ---
-        if tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case("logging") {
-            if tokens[1].eq_ignore_ascii_case("source-interface") && tokens.len() >= 3 {
-                model.management_mut().observability.syslog_source_iface =
-                    Some(tokens[2].to_string());
-                consumed.mark(top_id);
+        // Syslog
+        if tokens.len() >= 3 && tokens[0].eq_ignore_ascii_case("logging") {
+            if tokens[1].eq_ignore_ascii_case("source-interface") {
+                ctx.m().observability.syslog_source_iface = Some(tokens[2].to_string());
+                ctx.mark(top_id);
                 continue;
             }
             if tokens[1].eq_ignore_ascii_case("buffered")
-                && tokens.len() >= 3
-                && let Ok(bytes) = tokens[2].parse::<u32>()
+                && let Ok(b) = tokens[2].parse()
             {
-                model.management_mut().observability.syslog_buffer_bytes = Some(bytes);
-                consumed.mark(top_id);
+                ctx.m().observability.syslog_buffer_bytes = Some(b);
+                ctx.mark(top_id);
                 continue;
             }
-            if tokens[1].eq_ignore_ascii_case("host") && tokens.len() >= 3 {
-                let vrf = find_kw_value(&tokens, "vrf")
-                    .or_else(|| find_kw_value(&tokens, "use-vrf"))
-                    .map(str::to_string);
-                let host = if tokens[2].eq_ignore_ascii_case("vrf") && tokens.len() >= 5 {
+            if tokens[1].eq_ignore_ascii_case("host") || tokens[1].eq_ignore_ascii_case("server") {
+                let is_host = tokens[1].eq_ignore_ascii_case("host");
+                let vrf = kw_any(&tokens, &["vrf", "use-vrf"]).map(str::to_string);
+                let host = if is_host && tokens[2].eq_ignore_ascii_case("vrf") && tokens.len() >= 5
+                {
                     tokens[4]
                 } else {
                     tokens[2]
                 };
-                let transport = find_kw_value(&tokens, "transport")
-                    .or_else(|| find_kw_value(&tokens, "protocol"))
-                    .map(str::to_string);
-                let port = find_kw_value(&tokens, "port").and_then(|s| s.parse::<u16>().ok());
-                let min_severity = find_kw_value(&tokens, "severity").map(str::to_string);
-                if let Some(ref v) = vrf {
-                    record_ref(model, StructureKind::Vrf, v, "logging host vrf", line);
-                }
-                push_unique_syslog(
-                    model.management_mut(),
-                    SyslogTarget {
-                        host: host.to_string(),
-                        vrf,
-                        transport,
-                        port,
-                        facility: None,
-                        min_severity,
-                        source_iface: None,
+                ctx.vrf_ref(
+                    vrf.as_deref(),
+                    if is_host {
+                        "logging host vrf"
+                    } else {
+                        "logging server vrf"
                     },
+                    line,
                 );
-                consumed.mark(top_id);
-                continue;
-            }
-            if tokens[1].eq_ignore_ascii_case("server") && tokens.len() >= 3 {
-                let host = tokens[2];
-                let vrf = find_kw_value(&tokens, "use-vrf")
-                    .or_else(|| find_kw_value(&tokens, "vrf"))
-                    .map(str::to_string);
-                if let Some(ref v) = vrf {
-                    record_ref(model, StructureKind::Vrf, v, "logging server vrf", line);
-                }
-                push_unique_syslog(
-                    model.management_mut(),
-                    SyslogTarget {
-                        host: host.to_string(),
-                        vrf,
-                        transport: None,
-                        port: find_kw_value(&tokens, "port").and_then(|s| s.parse::<u16>().ok()),
-                        facility: find_kw_value(&tokens, "facility").map(str::to_string),
-                        min_severity: None,
-                        source_iface: None,
-                    },
-                );
-                consumed.mark(top_id);
+                ctx.syslog(SyslogTarget {
+                    host: host.to_string(),
+                    vrf,
+                    transport: is_host
+                        .then(|| kw_any(&tokens, &["transport", "protocol"]).map(str::to_string))
+                        .flatten(),
+                    port: kw_u16(&tokens, "port"),
+                    facility: (!is_host)
+                        .then(|| kw(&tokens, "facility").map(str::to_string))
+                        .flatten(),
+                    min_severity: is_host
+                        .then(|| kw(&tokens, "severity").map(str::to_string))
+                        .flatten(),
+                    source_iface: None,
+                });
+                ctx.mark(top_id);
                 continue;
             }
         }
 
-        // --- Observability: SNMP (v2c + v3 USM) ---
+        // SNMP & PKI application
         if line.eq_ignore_ascii_case("snmpv3 enable") {
-            model.management_mut().observability.snmp.v3_enabled = true;
-            consumed.mark(top_id);
+            ctx.m().observability.snmp.v3_enabled = true;
+            ctx.mark(top_id);
             continue;
         }
         if line.eq_ignore_ascii_case("snmpv3 only")
             || line.eq_ignore_ascii_case("snmp-server snmpv3-only")
         {
-            model.management_mut().observability.snmp.v3_only = true;
-            consumed.mark(top_id);
+            ctx.m().observability.snmp.v3_only = true;
+            ctx.mark(top_id);
             continue;
         }
-        // ProCurve: `snmpv3 user "<user>"` or AOS-CX: `snmpv3 user <user> auth <p> auth-pass ciphertext <k> [priv <p> priv-pass ciphertext <k>]`
-        if tokens.len() >= 3
-            && tokens[0].eq_ignore_ascii_case("snmpv3")
-            && tokens[1].eq_ignore_ascii_case("user")
-        {
-            let username = strip_quotes(tokens[2]);
-            let mut auth_protocol: Option<String> = None;
-            let mut auth_secret: Option<SecretValue> = None;
-            let mut priv_protocol: Option<String> = None;
-            let mut priv_secret: Option<SecretValue> = None;
-            let mut supported = true;
-            let mut ti = 3;
+        if tokens.len() >= 3 && ci(&tokens, &["snmpv3", "user"]) {
+            let (mut ap, mut ak, mut pp, mut pk, mut ok, mut ti) =
+                (None, None, None, None, true, 3);
             while ti < tokens.len() {
                 if tokens[ti].eq_ignore_ascii_case("auth") && ti + 1 < tokens.len() {
-                    auth_protocol = Some(tokens[ti + 1].to_ascii_lowercase());
+                    ap = Some(tokens[ti + 1].to_ascii_lowercase());
                     ti += 2;
                     if tokens
                         .get(ti)
                         .is_some_and(|t| t.eq_ignore_ascii_case("auth-pass"))
                         && ti + 2 < tokens.len()
                     {
-                        auth_secret = Some(SecretValue::new(tokens[ti + 2]));
+                        ak = Some(SecretValue::new(tokens[ti + 2]));
                         ti += 3;
                     } else if ti < tokens.len() && !tokens[ti].eq_ignore_ascii_case("priv") {
-                        auth_secret = Some(SecretValue::new(tokens[ti]));
+                        ak = Some(SecretValue::new(tokens[ti]));
                         ti += 1;
                     }
                 } else if tokens[ti].eq_ignore_ascii_case("priv") && ti + 1 < tokens.len() {
-                    priv_protocol = Some(tokens[ti + 1].to_ascii_lowercase());
+                    pp = Some(tokens[ti + 1].to_ascii_lowercase());
                     ti += 2;
                     if tokens
                         .get(ti)
                         .is_some_and(|t| t.eq_ignore_ascii_case("priv-pass"))
                         && ti + 2 < tokens.len()
                     {
-                        priv_secret = Some(SecretValue::new(tokens[ti + 2]));
+                        pk = Some(SecretValue::new(tokens[ti + 2]));
                         ti += 3;
                     } else if ti < tokens.len() {
-                        priv_secret = Some(SecretValue::new(tokens[ti]));
+                        pk = Some(SecretValue::new(tokens[ti]));
                         ti += 1;
                     }
                 } else {
-                    supported = false;
+                    ok = false;
                     break;
                 }
             }
-            if supported {
-                let users = &mut model.management_mut().observability.snmp.v3_users;
-                if let Some(existing) = users.iter_mut().find(|u| u.username == username) {
-                    if auth_protocol.is_some() {
-                        existing.auth_protocol = auth_protocol;
-                    }
-                    if auth_secret.is_some() {
-                        existing.auth_secret = auth_secret;
-                    }
-                    if priv_protocol.is_some() {
-                        existing.priv_protocol = priv_protocol;
-                    }
-                    if priv_secret.is_some() {
-                        existing.priv_secret = priv_secret;
-                    }
-                } else {
-                    users.push(SnmpV3User {
-                        username,
-                        group: String::new(),
-                        auth_protocol,
-                        auth_secret,
-                        priv_protocol,
-                        priv_secret,
-                        acl: None,
-                        localized_key: false,
-                    });
+            if ok {
+                let u = ctx.snmp_user(&strip_quotes(tokens[2]), "");
+                if ap.is_some() {
+                    u.auth_protocol = ap;
                 }
-                consumed.mark(top_id);
+                if ak.is_some() {
+                    u.auth_secret = ak;
+                }
+                if pp.is_some() {
+                    u.priv_protocol = pp;
+                }
+                if pk.is_some() {
+                    u.priv_secret = pk;
+                }
+                ctx.mark(top_id);
                 continue;
             }
         }
-        // ProCurve: `snmpv3 group <group> user "<user>" sec-model ver3`
         if tokens.len() >= 5
-            && tokens[0].eq_ignore_ascii_case("snmpv3")
-            && tokens[1].eq_ignore_ascii_case("group")
+            && ci(&tokens, &["snmpv3", "group"])
             && tokens[3].eq_ignore_ascii_case("user")
         {
-            let group = tokens[2].to_string();
-            let username = strip_quotes(tokens[4]);
-            let users = &mut model.management_mut().observability.snmp.v3_users;
-            if let Some(existing) = users.iter_mut().find(|u| u.username == username) {
-                existing.group = group;
-            } else {
-                users.push(SnmpV3User {
-                    username,
-                    group,
-                    ..SnmpV3User::default()
-                });
-            }
-            consumed.mark(top_id);
+            ctx.snmp_user(&strip_quotes(tokens[4]), "").group = tokens[2].to_string();
+            ctx.mark(top_id);
             continue;
         }
-        // AOS-CX: `crypto pki application <rest>`
         if let Some(rest) = line.strip_prefix("crypto pki application ") {
-            let pki = model
-                .management_mut()
-                .pki
-                .get_or_insert_with(|| Box::new(PkiConfig::default()));
-            let app = rest.trim().to_string();
-            if !pki.applications.contains(&app) {
-                pki.applications.push(app);
-            }
-            consumed.mark(top_id);
+            push_unique(&mut ctx.pki().applications, rest.trim().to_string());
+            ctx.mark(top_id);
             continue;
         }
         if tokens.len() >= 3 && tokens[0].eq_ignore_ascii_case("snmp-server") {
-            if tokens.len() == 3 && tokens[1].eq_ignore_ascii_case("vrf") {
-                let vrf = tokens[2].to_string();
-                record_ref(model, StructureKind::Vrf, &vrf, "snmp-server vrf", line);
-                model.management_mut().observability.snmp.vrf = Some(vrf);
-                consumed.mark(top_id);
-                continue;
-            }
-            if tokens.len() == 3 && tokens[1].eq_ignore_ascii_case("listen") {
-                model.management_mut().observability.snmp.listen_mode = Some(tokens[2].to_string());
-                consumed.mark(top_id);
-                continue;
-            }
-            if tokens.len() == 4
-                && tokens[1].eq_ignore_ascii_case("engineID")
-                && tokens[2].eq_ignore_ascii_case("local")
-            {
-                model.management_mut().observability.snmp.engine_id = Some(tokens[3].to_string());
-                consumed.mark(top_id);
-                continue;
-            }
-            if tokens[1].eq_ignore_ascii_case("location") {
-                model.management_mut().observability.snmp.location = Some(tokens[2..].join(" "));
-                consumed.mark(top_id);
-                continue;
-            }
-            if tokens[1].eq_ignore_ascii_case("contact") {
-                model.management_mut().observability.snmp.contact = Some(tokens[2..].join(" "));
-                consumed.mark(top_id);
-                continue;
-            }
-            if tokens[1].eq_ignore_ascii_case("source-interface") {
-                if let Some(&iface) = tokens.last() {
-                    model.management_mut().observability.snmp.source_iface =
-                        Some(iface.to_string());
-                    consumed.mark(top_id);
-                    continue;
-                }
-            }
-            if tokens[1].eq_ignore_ascii_case("community") {
-                let comm = tokens[2];
-                let mode = tokens
-                    .get(3)
-                    .map_or_else(|| "ro".to_string(), |m| m.to_ascii_lowercase());
-                let acl = tokens.get(4).map(|a| (*a).to_string());
-                if let Some(ref a) = acl {
-                    record_ref(model, StructureKind::Ipv4Acl, a, "snmp community acl", line);
-                }
-                model
-                    .management_mut()
-                    .observability
-                    .snmp
-                    .communities
-                    .push(SnmpCommunity {
-                        community: SecretValue::new(comm),
-                        access_mode: mode,
-                        client_filter: acl,
-                    });
-                consumed.mark(top_id);
-                continue;
-            }
-            if tokens[1].eq_ignore_ascii_case("view") && tokens.len() >= 5 {
-                let name = tokens[2].to_string();
-                let oid_subtree = tokens[3].to_string();
-                let included = !tokens[4].eq_ignore_ascii_case("excluded");
-                model
-                    .management_mut()
-                    .observability
-                    .snmp
-                    .v3_views
-                    .push(SnmpV3View {
-                        name,
-                        oid_subtree,
-                        included,
-                    });
-                consumed.mark(top_id);
-                continue;
-            }
-            if tokens[1].eq_ignore_ascii_case("group") && tokens.len() >= 5 {
-                let name = tokens[2].to_string();
-                let sec_tok = if tokens[3].eq_ignore_ascii_case("v3") {
-                    tokens[4]
-                } else {
-                    tokens[3]
-                };
-                let security_level = parse_snmp_sec_level(sec_tok);
-                let read_view = find_kw_value(&tokens, "read").map(str::to_string);
-                let write_view = find_kw_value(&tokens, "write").map(str::to_string);
-                let acl = find_kw_value(&tokens, "access").map(str::to_string);
-                if let Some(ref a) = acl {
-                    record_ref(
-                        model,
-                        StructureKind::Ipv4Acl,
-                        a,
-                        "snmp-server group acl",
-                        line,
-                    );
-                }
-                model
-                    .management_mut()
-                    .observability
-                    .snmp
-                    .v3_groups
-                    .push(SnmpV3Group {
-                        name,
-                        security_level,
-                        read_view,
-                        write_view,
-                        acl,
-                    });
-                consumed.mark(top_id);
-                continue;
-            }
-            if tokens[1].eq_ignore_ascii_case("user") && tokens.len() >= 4 {
-                let username = tokens[2].to_string();
-                let group = tokens[3].to_string();
-                let localized_key = tokens
-                    .iter()
-                    .any(|t| t.eq_ignore_ascii_case("localizedkey"));
-                let (auth_protocol, auth_secret) = tokens
-                    .iter()
-                    .position(|t| t.eq_ignore_ascii_case("auth"))
-                    .map_or((None, None), |pos| {
-                        let proto = tokens.get(pos + 1).map(|s| (*s).to_ascii_lowercase());
-                        let sec = tokens.get(pos + 2).map(|s| SecretValue::new(*s));
-                        (proto, sec)
-                    });
-                let (priv_protocol, priv_secret) = tokens
-                    .iter()
-                    .position(|t| t.eq_ignore_ascii_case("priv"))
-                    .map_or((None, None), |pos| {
-                        let proto = tokens.get(pos + 1).map(|s| (*s).to_ascii_lowercase());
-                        // Handle both `priv aes 128 <key>` and `priv aes128 <key>`.
-                        let (full_proto, sec_idx) = if let (Some(p), Some(&next)) =
-                            (proto.as_deref(), tokens.get(pos + 2))
-                            && p == "aes"
-                            && (next == "128" || next == "192" || next == "256")
-                        {
-                            (Some(format!("aes{next}")), pos + 3)
-                        } else {
-                            (proto, pos + 2)
-                        };
-                        let sec = tokens.get(sec_idx).map(|s| SecretValue::new(*s));
-                        (full_proto, sec)
-                    });
-                let acl = find_kw_value(&tokens, "access").map(str::to_string);
-                if let Some(ref a) = acl {
-                    record_ref(
-                        model,
-                        StructureKind::Ipv4Acl,
-                        a,
-                        "snmp-server user acl",
-                        line,
-                    );
-                }
-                model
-                    .management_mut()
-                    .observability
-                    .snmp
-                    .v3_users
-                    .push(SnmpV3User {
-                        username,
-                        group,
-                        auth_protocol,
-                        auth_secret,
-                        priv_protocol,
-                        priv_secret,
-                        acl,
-                        localized_key,
-                    });
-                consumed.mark(top_id);
-                continue;
-            }
-            if tokens[1].eq_ignore_ascii_case("host") && tokens.len() >= 4 {
-                let host = tokens[2].to_string();
-                let vrf = find_kw_value(&tokens, "vrf")
-                    .or_else(|| find_kw_value(&tokens, "use-vrf"))
-                    .map(str::to_string);
-                let version = find_kw_value(&tokens, "version")
-                    .unwrap_or("2c")
-                    .to_string();
-                let credential = tokens.last().map(|s| SecretValue::new(*s));
-                if let Some(ref v) = vrf {
-                    record_ref(model, StructureKind::Vrf, v, "snmp-server host vrf", line);
-                }
-                model
-                    .management_mut()
-                    .observability
-                    .snmp
-                    .trap_hosts
-                    .push(SnmpTrapHost {
-                        host,
-                        version,
-                        vrf,
-                        credential,
-                    });
-                consumed.mark(top_id);
+            if lower_cisco_snmp_server(&tokens, line, ctx) {
+                ctx.mark(top_id);
                 continue;
             }
         }
 
-        // --- Observability: sFlow top-level lines (EOS / AOS-CX / FastIron / ProCurve) ---
+        // sFlow
         if tokens.len() >= 3 && tokens[0].eq_ignore_ascii_case("sflow") {
-            if (tokens[1].eq_ignore_ascii_case("destination")
-                || tokens[1].eq_ignore_ascii_case("collector"))
-                && tokens.len() >= 3
+            if tokens[1].eq_ignore_ascii_case("destination")
+                || tokens[1].eq_ignore_ascii_case("collector")
             {
                 let dest = tokens[2].to_string();
                 let port = tokens
                     .get(3)
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .or_else(|| find_kw_value(&tokens, "port").and_then(|s| s.parse::<u16>().ok()));
-                let vrf = find_kw_value(&tokens, "vrf").map(str::to_string);
-                if let Some(ref v) = vrf {
-                    record_ref(model, StructureKind::Vrf, v, "sflow destination vrf", line);
-                }
-                model
-                    .management_mut()
-                    .observability
-                    .flow_exporters
-                    .push(FlowExporterConfig {
-                        name: format!("sflow-{dest}"),
-                        protocol: FlowExportProtocol::Sflow,
-                        destination: dest,
-                        port,
-                        vrf,
-                        source_iface: None,
-                        sampling_rate: None,
-                    });
-                consumed.mark(top_id);
-                continue;
-            }
-            if tokens[1].eq_ignore_ascii_case("sample") && tokens.len() >= 3 {
-                if let Ok(rate) = tokens[2].parse::<u32>()
-                    && let Some(exp) = model
-                        .management_mut()
+                    .and_then(|s| s.parse().ok())
+                    .or_else(|| kw_u16(&tokens, "port"));
+                let vrf = kw(&tokens, "vrf").map(str::to_string);
+                ctx.vrf_ref(vrf.as_deref(), "sflow destination vrf", line);
+                ctx.sflow(format!("sflow-{dest}"), dest, port, vrf);
+                ctx.mark(top_id);
+            } else if tokens[1].eq_ignore_ascii_case("sample") {
+                if let Ok(rate) = tokens[2].parse()
+                    && let Some(e) = ctx
+                        .m()
                         .observability
                         .flow_exporters
                         .iter_mut()
                         .find(|e| e.protocol == FlowExportProtocol::Sflow)
                 {
-                    exp.sampling_rate = Some(rate);
+                    e.sampling_rate = Some(rate);
                 }
-                consumed.mark(top_id);
-                continue;
-            }
-            if tokens[1].eq_ignore_ascii_case("source-interface") && tokens.len() >= 3 {
-                if let Some(exp) = model
-                    .management_mut()
+                ctx.mark(top_id);
+            } else if tokens[1].eq_ignore_ascii_case("source-interface") {
+                if let Some(e) = ctx
+                    .m()
                     .observability
                     .flow_exporters
                     .iter_mut()
                     .find(|e| e.protocol == FlowExportProtocol::Sflow)
                 {
-                    exp.source_iface = Some(tokens[2].to_string());
+                    e.source_iface = Some(tokens[2].to_string());
                 }
-                consumed.mark(top_id);
-                continue;
+                ctx.mark(top_id);
             }
         }
     }
 }
 
-#[allow(clippy::too_many_lines)]
+fn lower_cisco_snmp_server(tokens: &[&str], line: &str, ctx: &mut LowerCtx<'_>) -> bool {
+    match tokens[1].to_ascii_lowercase().as_str() {
+        "vrf" if tokens.len() == 3 => {
+            ctx.record_ref(StructureKind::Vrf, tokens[2], "snmp-server vrf", line);
+            ctx.m().observability.snmp.vrf = Some(tokens[2].to_string());
+            true
+        }
+        "listen" if tokens.len() == 3 => {
+            ctx.m().observability.snmp.listen_mode = Some(tokens[2].to_string());
+            true
+        }
+        "engineid" if tokens.len() == 4 && tokens[2].eq_ignore_ascii_case("local") => {
+            ctx.m().observability.snmp.engine_id = Some(tokens[3].to_string());
+            true
+        }
+        "location" => {
+            ctx.m().observability.snmp.location = Some(tokens[2..].join(" "));
+            true
+        }
+        "contact" => {
+            ctx.m().observability.snmp.contact = Some(tokens[2..].join(" "));
+            true
+        }
+        "source-interface" => {
+            if let Some(&iface) = tokens.last() {
+                ctx.m().observability.snmp.source_iface = Some(iface.to_string());
+                true
+            } else {
+                false
+            }
+        }
+        "community" => {
+            let mode = tokens
+                .get(3)
+                .map_or_else(|| "ro".to_string(), |m| m.to_ascii_lowercase());
+            let acl = tokens.get(4).map(|a| (*a).to_string());
+            ctx.acl_ref(acl.as_deref(), "snmp community acl", line);
+            ctx.m().observability.snmp.communities.push(SnmpCommunity {
+                community: SecretValue::new(tokens[2]),
+                access_mode: mode,
+                client_filter: acl,
+            });
+            true
+        }
+        "view" if tokens.len() >= 5 => {
+            ctx.m().observability.snmp.v3_views.push(SnmpV3View {
+                name: tokens[2].to_string(),
+                oid_subtree: tokens[3].to_string(),
+                included: !tokens[4].eq_ignore_ascii_case("excluded"),
+            });
+            true
+        }
+        "group" if tokens.len() >= 5 => {
+            let sec_tok = if tokens[3].eq_ignore_ascii_case("v3") {
+                tokens[4]
+            } else {
+                tokens[3]
+            };
+            let acl = kw(tokens, "access").map(str::to_string);
+            ctx.acl_ref(acl.as_deref(), "snmp-server group acl", line);
+            ctx.m().observability.snmp.v3_groups.push(SnmpV3Group {
+                name: tokens[2].to_string(),
+                security_level: parse_snmp_sec_level(sec_tok),
+                read_view: kw(tokens, "read").map(str::to_string),
+                write_view: kw(tokens, "write").map(str::to_string),
+                acl,
+            });
+            true
+        }
+        "user" if tokens.len() >= 4 => {
+            let (auth_protocol, auth_secret) = tokens
+                .iter()
+                .position(|t| t.eq_ignore_ascii_case("auth"))
+                .map_or((None, None), |p| {
+                    (
+                        tokens.get(p + 1).map(|s| s.to_ascii_lowercase()),
+                        tokens.get(p + 2).map(|s| SecretValue::new(*s)),
+                    )
+                });
+            let (priv_protocol, priv_secret) = tokens
+                .iter()
+                .position(|t| t.eq_ignore_ascii_case("priv"))
+                .map_or((None, None), |p| {
+                    let proto = tokens.get(p + 1).map(|s| s.to_ascii_lowercase());
+                    let (fp, idx) = if let (Some(pr), Some(&nx)) =
+                        (proto.as_deref(), tokens.get(p + 2))
+                        && pr == "aes"
+                        && matches!(nx, "128" | "192" | "256")
+                    {
+                        (Some(format!("aes{nx}")), p + 3)
+                    } else {
+                        (proto, p + 2)
+                    };
+                    (fp, tokens.get(idx).map(|s| SecretValue::new(*s)))
+                });
+            let acl = kw(tokens, "access").map(str::to_string);
+            ctx.acl_ref(acl.as_deref(), "snmp-server user acl", line);
+            ctx.m().observability.snmp.v3_users.push(SnmpV3User {
+                username: tokens[2].to_string(),
+                group: tokens[3].to_string(),
+                auth_protocol,
+                auth_secret,
+                priv_protocol,
+                priv_secret,
+                acl,
+                localized_key: tokens
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case("localizedkey")),
+            });
+            true
+        }
+        "host" if tokens.len() >= 4 => {
+            let vrf = kw_any(tokens, &["vrf", "use-vrf"]).map(str::to_string);
+            ctx.vrf_ref(vrf.as_deref(), "snmp-server host vrf", line);
+            ctx.m().observability.snmp.trap_hosts.push(SnmpTrapHost {
+                host: tokens[2].to_string(),
+                version: kw(tokens, "version").unwrap_or("2c").to_string(),
+                vrf,
+                credential: tokens.last().map(|s| SecretValue::new(*s)),
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
 fn lower_cisco_branch_stanza(
     tree: &Tree,
     top_id: NodeId,
     line: &str,
     tokens: &[&str],
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) -> bool {
-    // 1. `line vty <range>` / `line con <range>` / `line console <range>` / `line aux <range>`
+    ctx: &mut LowerCtx<'_>,
+) {
+    // 1. `line vty|con|console|aux <range>`
     if tokens.len() >= 3 && tokens[0].eq_ignore_ascii_case("line") {
         let is_vty = tokens[1].eq_ignore_ascii_case("vty") || tokens[1].eq_ignore_ascii_case("aux");
         let is_con =
@@ -1454,62 +1334,37 @@ fn lower_cisco_branch_stanza(
                 name: tokens[1..].join(" "),
                 ..LineAccessConfig::default()
             };
-            let mut all_consumed = true;
-            for cid in tree.arena[top_id].children.iter() {
-                let ctext = tree.arena[cid].text.trim();
-                let ctoks: Vec<&str> = ctext.split_whitespace().collect();
-                if ctoks.len() >= 3
-                    && ctoks[0].eq_ignore_ascii_case("transport")
-                    && ctoks[1].eq_ignore_ascii_case("input")
-                {
-                    cfg.transport_input = ctoks[2..]
-                        .iter()
-                        .map(|s| (*s).to_ascii_lowercase())
-                        .collect();
-                    consumed.mark(cid);
-                } else if ctoks.len() >= 3
-                    && ctoks[0].eq_ignore_ascii_case("transport")
-                    && ctoks[1].eq_ignore_ascii_case("output")
-                {
-                    cfg.transport_output = ctoks[2..]
-                        .iter()
-                        .map(|s| (*s).to_ascii_lowercase())
-                        .collect();
-                    consumed.mark(cid);
+            let ok = ctx.walk(tree, top_id, |ctx, _, ctext, ctoks| {
+                if ctoks.len() >= 3 && ci(ctoks, &["transport", "input"]) {
+                    cfg.transport_input =
+                        ctoks[2..].iter().map(|s| s.to_ascii_lowercase()).collect();
+                    true
+                } else if ctoks.len() >= 3 && ci(ctoks, &["transport", "output"]) {
+                    cfg.transport_output =
+                        ctoks[2..].iter().map(|s| s.to_ascii_lowercase()).collect();
+                    true
                 } else if ctext.eq_ignore_ascii_case("logging synchronous") {
                     cfg.logging_synchronous = true;
-                    consumed.mark(cid);
+                    true
                 } else if ctoks.len() == 2
                     && ctoks[0].eq_ignore_ascii_case("stopbits")
-                    && let Ok(sb) = ctoks[1].parse::<u8>()
+                    && let Ok(sb) = ctoks[1].parse()
                 {
                     cfg.stopbits = Some(sb);
-                    consumed.mark(cid);
+                    true
                 } else if ctoks.len() >= 3 && ctoks[0].eq_ignore_ascii_case("access-class") {
                     cfg.acl_in_v4 = Some(ctoks[1].to_string());
                     if ctoks.iter().any(|t| t.eq_ignore_ascii_case("vrf-also")) {
                         cfg.vrf = Some("vrf-also".to_string());
                     }
-                    record_ref(
-                        model,
-                        StructureKind::Ipv4Acl,
-                        ctoks[1],
-                        "line access-class",
-                        ctext,
-                    );
-                    consumed.mark(cid);
-                } else if ctoks.len() >= 4
-                    && ctoks[0].eq_ignore_ascii_case("ipv6")
-                    && ctoks[1].eq_ignore_ascii_case("access-class")
-                {
+                    ctx.record_ref(StructureKind::Ipv4Acl, ctoks[1], "line access-class", ctext);
+                    true
+                } else if ctoks.len() >= 4 && ci(ctoks, &["ipv6", "access-class"]) {
                     cfg.acl_in_v6 = Some(ctoks[2].to_string());
-                    consumed.mark(cid);
-                } else if ctoks.len() >= 3
-                    && ctoks[0].eq_ignore_ascii_case("login")
-                    && ctoks[1].eq_ignore_ascii_case("authentication")
-                {
+                    true
+                } else if ctoks.len() >= 3 && ci(ctoks, &["login", "authentication"]) {
                     cfg.login_authentication = Some(ctoks[2].to_string());
-                    consumed.mark(cid);
+                    true
                 } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("exec-timeout") {
                     let mins = ctoks[1].parse::<u32>().unwrap_or(0);
                     let secs = ctoks
@@ -1517,159 +1372,102 @@ fn lower_cisco_branch_stanza(
                         .and_then(|s| s.parse::<u32>().ok())
                         .unwrap_or(0);
                     cfg.exec_timeout_secs = Some(mins.saturating_mul(60).saturating_add(secs));
-                    consumed.mark(cid);
+                    true
                 } else {
-                    all_consumed = false;
+                    false
                 }
-            }
+            });
             if is_vty {
-                model.management_mut().access.vty_lines.push(cfg);
+                ctx.m().access.vty_lines.push(cfg);
             } else {
-                model.management_mut().access.console = Some(cfg);
+                ctx.m().access.console = Some(cfg);
             }
-            if all_consumed {
-                consumed.mark(top_id);
+            if ok {
+                ctx.mark(top_id);
             }
-            return true;
+            return;
         }
     }
 
     // 2. `aaa group server tacacs+|tacacs|radius <name>`
-    if tokens.len() >= 5
-        && tokens[0].eq_ignore_ascii_case("aaa")
-        && tokens[1].eq_ignore_ascii_case("group")
-        && tokens[2].eq_ignore_ascii_case("server")
-    {
-        let proto = if tokens[3].eq_ignore_ascii_case("tacacs+")
-            || tokens[3].eq_ignore_ascii_case("tacacs")
-        {
-            AaaGroupProtocol::TacacsPlus
-        } else if tokens[3].eq_ignore_ascii_case("radius") {
-            AaaGroupProtocol::Radius
-        } else {
-            return false;
+    if tokens.len() >= 5 && ci(tokens, &["aaa", "group", "server"]) {
+        let Some(proto) = parse_aaa_proto(tokens[3]) else {
+            return;
         };
-        let group_name = tokens[4].to_string();
-        let mut vrf_refs = Vec::new();
-        let mut all_consumed = true;
-        let grp = upsert_aaa_group(model.management_mut(), &group_name, proto);
-        for cid in tree.arena[top_id].children.iter() {
-            let ctext = tree.arena[cid].text.trim();
-            let ctoks: Vec<&str> = ctext.split_whitespace().collect();
+        let gname = tokens[4].to_string();
+        ctx.aaa_group(&gname, proto);
+        let ok = ctx.walk(tree, top_id, |ctx, _, ctext, ctoks| {
             if ctoks.len() >= 2
                 && (ctoks[0].eq_ignore_ascii_case("server")
                     || ctoks[0].eq_ignore_ascii_case("server-private"))
             {
                 let host = ctoks[1].to_string();
-                let vrf = find_kw_value(&ctoks, "vrf").map(str::to_string);
-                let key = find_kw_value(&ctoks, "key").map(SecretValue::new);
-                let priority =
-                    find_kw_value(&ctoks, "priority").and_then(|s| s.parse::<u32>().ok());
-                if let Some(ref v) = vrf {
-                    grp.vrf = Some(v.clone());
-                    vrf_refs.push((v.clone(), ctext.to_string()));
+                let vrf = kw(ctoks, "vrf").map(str::to_string);
+                ctx.vrf_ref(vrf.as_deref(), "aaa group server vrf", ctext);
+                let grp = ctx.aaa_group(&gname, proto);
+                if vrf.is_some() {
+                    grp.vrf = vrf;
                 }
                 if !grp.servers.iter().any(|s| s.host == host) {
                     grp.servers.push(AaaGroupMember {
                         host,
-                        key,
-                        priority,
+                        key: kw(ctoks, "key").map(SecretValue::new),
+                        priority: kw_u32(ctoks, "priority"),
                         ..AaaGroupMember::default()
                     });
                 }
-                consumed.mark(cid);
-            } else if ctoks.len() >= 3
-                && ctoks[0].eq_ignore_ascii_case("ip")
-                && ctoks[1].eq_ignore_ascii_case("vrf")
-                && ctoks[2].eq_ignore_ascii_case("forwarding")
-                && ctoks.len() >= 4
-            {
-                grp.vrf = Some(ctoks[3].to_string());
-                vrf_refs.push((ctoks[3].to_string(), ctext.to_string()));
-                consumed.mark(cid);
+                true
+            } else if ctoks.len() >= 4 && ci(ctoks, &["ip", "vrf", "forwarding"]) {
+                ctx.aaa_group(&gname, proto).vrf = Some(ctoks[3].to_string());
+                ctx.record_ref(StructureKind::Vrf, ctoks[3], "aaa group server vrf", ctext);
+                true
             } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("use-vrf") {
-                grp.vrf = Some(ctoks[1].to_string());
-                vrf_refs.push((ctoks[1].to_string(), ctext.to_string()));
-                consumed.mark(cid);
+                ctx.aaa_group(&gname, proto).vrf = Some(ctoks[1].to_string());
+                ctx.record_ref(StructureKind::Vrf, ctoks[1], "aaa group server vrf", ctext);
+                true
             } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("source-interface") {
-                grp.source_iface = Some(ctoks[1].to_string());
-                consumed.mark(cid);
+                ctx.aaa_group(&gname, proto).source_iface = Some(ctoks[1].to_string());
+                true
             } else {
-                all_consumed = false;
+                false
             }
+        });
+        if ok {
+            ctx.mark(top_id);
         }
-        for (v, ctext) in vrf_refs {
-            record_ref(
-                model,
-                StructureKind::Vrf,
-                &v,
-                "aaa group server vrf",
-                &ctext,
-            );
-        }
-        if all_consumed {
-            consumed.mark(top_id);
-        }
-        return true;
+        return;
     }
 
     // 3. `control-plane` (CoPP)
     if line.eq_ignore_ascii_case("control-plane") {
-        let mut all_consumed = true;
-        let mut acl_refs = Vec::new();
-        for cid in tree.arena[top_id].children.iter() {
-            let ctext = tree.arena[cid].text.trim();
-            let ctoks: Vec<&str> = ctext.split_whitespace().collect();
-            if ctoks.len() >= 3 && ctoks[0].eq_ignore_ascii_case("service-policy") {
-                if ctoks[1].eq_ignore_ascii_case("input") {
-                    model.management_mut().copp.service_policy_in = Some(ctoks[2].to_string());
-                    consumed.mark(cid);
-                } else if ctoks[1].eq_ignore_ascii_case("output") {
-                    model.management_mut().copp.service_policy_out = Some(ctoks[2].to_string());
-                    consumed.mark(cid);
-                } else {
-                    all_consumed = false;
-                }
-            } else if ctoks.len() >= 4
-                && ctoks[0].eq_ignore_ascii_case("ip")
-                && ctoks[1].eq_ignore_ascii_case("access-group")
-            {
-                model.management_mut().copp.host_protect_acl_v4 = Some(ctoks[2].to_string());
-                acl_refs.push((ctoks[2].to_string(), ctext.to_string()));
-                consumed.mark(cid);
-            } else if ctoks.len() >= 4
-                && ctoks[0].eq_ignore_ascii_case("ipv6")
-                && ctoks[1].eq_ignore_ascii_case("access-group")
-            {
-                model.management_mut().copp.host_protect_acl_v6 = Some(ctoks[2].to_string());
-                consumed.mark(cid);
+        let ok = ctx.walk(tree, top_id, |ctx, _, ctext, ctoks| {
+            if ctoks.len() >= 3 && ci(ctoks, &["service-policy", "input"]) {
+                ctx.m().copp.service_policy_in = Some(ctoks[2].to_string());
+                true
+            } else if ctoks.len() >= 3 && ci(ctoks, &["service-policy", "output"]) {
+                ctx.m().copp.service_policy_out = Some(ctoks[2].to_string());
+                true
+            } else if ctoks.len() >= 4 && ci(ctoks, &["ip", "access-group"]) {
+                ctx.m().copp.host_protect_acl_v4 = Some(ctoks[2].to_string());
+                ctx.record_ref(StructureKind::Ipv4Acl, ctoks[2], "control-plane acl", ctext);
+                true
+            } else if ctoks.len() >= 4 && ci(ctoks, &["ipv6", "access-group"]) {
+                ctx.m().copp.host_protect_acl_v6 = Some(ctoks[2].to_string());
+                true
             } else {
-                all_consumed = false;
+                false
             }
+        });
+        if ok {
+            ctx.mark(top_id);
         }
-        for (a, ctext) in acl_refs {
-            record_ref(
-                model,
-                StructureKind::Ipv4Acl,
-                &a,
-                "control-plane acl",
-                &ctext,
-            );
-        }
-        if all_consumed {
-            consumed.mark(top_id);
-        }
-        return true;
+        return;
     }
 
-    // 4. `flow exporter <name>` (IOS / NX-OS / XR NetFlow/IPFIX)
-    if tokens.len() >= 3
-        && tokens[0].eq_ignore_ascii_case("flow")
-        && tokens[1].eq_ignore_ascii_case("exporter")
-    {
-        let name = tokens[2].to_string();
+    // 4. `flow exporter <name>`
+    if tokens.len() >= 3 && ci(tokens, &["flow", "exporter"]) {
         let mut exp = FlowExporterConfig {
-            name,
+            name: tokens[2].to_string(),
             protocol: FlowExportProtocol::NetFlowV9,
             destination: String::new(),
             port: None,
@@ -1677,58 +1475,44 @@ fn lower_cisco_branch_stanza(
             source_iface: None,
             sampling_rate: None,
         };
-        let mut all_consumed = true;
-        for cid in tree.arena[top_id].children.iter() {
-            let ctext = tree.arena[cid].text.trim();
-            let ctoks: Vec<&str> = ctext.split_whitespace().collect();
+        let ok = ctx.walk(tree, top_id, |_, _, _, ctoks| {
             if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("destination") {
                 exp.destination = ctoks[1].to_string();
-                if let Some(v) =
-                    find_kw_value(&ctoks, "vrf").or_else(|| find_kw_value(&ctoks, "use-vrf"))
-                {
+                if let Some(v) = kw_any(ctoks, &["vrf", "use-vrf"]) {
                     exp.vrf = Some(v.to_string());
                 }
-                consumed.mark(cid);
-            } else if ctoks.len() >= 3
-                && ctoks[0].eq_ignore_ascii_case("transport")
-                && ctoks[1].eq_ignore_ascii_case("udp")
-            {
-                exp.port = ctoks[2].parse::<u16>().ok();
-                consumed.mark(cid);
+                true
+            } else if ctoks.len() >= 3 && ci(ctoks, &["transport", "udp"]) {
+                exp.port = ctoks[2].parse().ok();
+                true
             } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("source") {
                 exp.source_iface = Some(ctoks[1].to_string());
-                consumed.mark(cid);
+                true
             } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("export-protocol") {
-                if ctoks[1].eq_ignore_ascii_case("ipfix") {
-                    exp.protocol = FlowExportProtocol::Ipfix;
+                exp.protocol = if ctoks[1].eq_ignore_ascii_case("ipfix") {
+                    FlowExportProtocol::Ipfix
                 } else {
-                    exp.protocol = FlowExportProtocol::NetFlowV9;
-                }
-                consumed.mark(cid);
+                    FlowExportProtocol::NetFlowV9
+                };
+                true
             } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("version") {
                 if ctoks[1] == "10" {
                     exp.protocol = FlowExportProtocol::Ipfix;
                 }
-                consumed.mark(cid);
+                true
             } else {
-                all_consumed = false;
+                false
             }
+        });
+        ctx.vrf_ref(exp.vrf.as_deref(), "flow exporter vrf", line);
+        ctx.m().observability.flow_exporters.push(exp);
+        if ok {
+            ctx.mark(top_id);
         }
-        if let Some(ref v) = exp.vrf {
-            record_ref(model, StructureKind::Vrf, v, "flow exporter vrf", line);
-        }
-        model
-            .management_mut()
-            .observability
-            .flow_exporters
-            .push(exp);
-        if all_consumed {
-            consumed.mark(top_id);
-        }
-        return true;
+        return;
     }
 
-    // 5. `management api gnmi` / `management api http-commands` / `grpc`
+    // 5. `management api gnmi` / `grpc` / `management api http-commands`
     if line.eq_ignore_ascii_case("management api gnmi") || line.eq_ignore_ascii_case("grpc") {
         let mut api = ManagementApiConfig {
             kind: ManagementApiKind::Gnmi,
@@ -1738,62 +1522,41 @@ fn lower_cisco_branch_stanza(
             tls_profile: None,
             acl: None,
         };
-        let mut all_consumed = true;
-        for cid in tree.arena[top_id].children.iter() {
-            let ctext = tree.arena[cid].text.trim();
-            let ctoks: Vec<&str> = ctext.split_whitespace().collect();
+        let ok = ctx.walk(tree, top_id, |ctx, cid, ctext, ctoks| {
             if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("port") {
-                api.port = ctoks[1].parse::<u16>().ok();
-                consumed.mark(cid);
+                api.port = ctoks[1].parse().ok();
+                true
             } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("vrf") {
                 api.vrf = Some(ctoks[1].to_string());
-                consumed.mark(cid);
-            } else if ctoks.len() >= 3
-                && ctoks[0].eq_ignore_ascii_case("transport")
-                && ctoks[1].eq_ignore_ascii_case("grpc")
-            {
-                // EOS `transport grpc default` sub-stanza
-                for gcid in tree.arena[cid].children.iter() {
-                    let gtext = tree.arena[gcid].text.trim();
-                    let gtoks: Vec<&str> = gtext.split_whitespace().collect();
+                true
+            } else if ctoks.len() >= 3 && ci(ctoks, &["transport", "grpc"]) {
+                ctx.walk(tree, cid, |_, _, _, gtoks| {
                     if gtoks.len() >= 2 && gtoks[0].eq_ignore_ascii_case("vrf") {
                         api.vrf = Some(gtoks[1].to_string());
-                        consumed.mark(gcid);
+                        true
                     } else if gtoks.len() >= 2 && gtoks[0].eq_ignore_ascii_case("port") {
-                        api.port = gtoks[1].parse::<u16>().ok();
-                        consumed.mark(gcid);
-                    } else if gtoks.len() >= 3
-                        && gtoks[0].eq_ignore_ascii_case("ssl")
-                        && gtoks[1].eq_ignore_ascii_case("profile")
-                    {
+                        api.port = gtoks[1].parse().ok();
+                        true
+                    } else if gtoks.len() >= 3 && ci(gtoks, &["ssl", "profile"]) {
                         api.tls_profile = Some(gtoks[2].to_string());
-                        consumed.mark(gcid);
+                        true
                     } else {
-                        all_consumed = false;
+                        false
                     }
-                }
-                if all_consumed {
-                    consumed.mark(cid);
-                }
-            } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("tls-cipher")
-                || ctext.eq_ignore_ascii_case("no shutdown")
-                || ctext.eq_ignore_ascii_case("tls")
-            {
-                consumed.mark(cid);
+                })
             } else {
-                all_consumed = false;
+                (ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("tls-cipher"))
+                    || ctext.eq_ignore_ascii_case("no shutdown")
+                    || ctext.eq_ignore_ascii_case("tls")
             }
+        });
+        ctx.vrf_ref(api.vrf.as_deref(), "gnmi api vrf", line);
+        ctx.push_api(api);
+        if ok {
+            ctx.mark(top_id);
         }
-        if let Some(ref v) = api.vrf {
-            record_ref(model, StructureKind::Vrf, v, "gnmi api vrf", line);
-        }
-        push_unique_api(model.management_mut(), api);
-        if all_consumed {
-            consumed.mark(top_id);
-        }
-        return true;
+        return;
     }
-
     if line.eq_ignore_ascii_case("management api http-commands") {
         let mut api = ManagementApiConfig {
             kind: ManagementApiKind::Https,
@@ -1803,594 +1566,382 @@ fn lower_cisco_branch_stanza(
             tls_profile: None,
             acl: None,
         };
-        let mut all_consumed = true;
-        for cid in tree.arena[top_id].children.iter() {
-            let ctext = tree.arena[cid].text.trim();
-            let ctoks: Vec<&str> = ctext.split_whitespace().collect();
+        let ok = ctx.walk(tree, top_id, |ctx, cid, ctext, ctoks| {
             if ctext.eq_ignore_ascii_case("no shutdown") {
                 api.enabled = true;
-                consumed.mark(cid);
+                true
             } else if ctext.eq_ignore_ascii_case("shutdown") {
                 api.enabled = false;
-                consumed.mark(cid);
+                true
             } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("vrf") {
                 api.vrf = Some(ctoks[1].to_string());
                 for gcid in tree.arena[cid].children.iter() {
-                    consumed.mark(gcid);
+                    ctx.mark(gcid);
                 }
-                consumed.mark(cid);
+                true
             } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("protocol") {
                 if ctoks[1].eq_ignore_ascii_case("http") {
                     api.kind = ManagementApiKind::Http;
                 }
-                consumed.mark(cid);
+                true
             } else {
-                all_consumed = false;
+                false
             }
+        });
+        ctx.vrf_ref(api.vrf.as_deref(), "http-commands vrf", line);
+        ctx.push_api(api);
+        if ok {
+            ctx.mark(top_id);
         }
-        if let Some(ref v) = api.vrf {
-            record_ref(model, StructureKind::Vrf, v, "http-commands vrf", line);
-        }
-        push_unique_api(model.management_mut(), api);
-        if all_consumed {
-            consumed.mark(top_id);
-        }
-        return true;
+        return;
     }
 
-    // 6. `telemetry model-driven` (IOS-XR)
+    // 6. `telemetry model-driven`
     if line.eq_ignore_ascii_case("telemetry model-driven") {
-        let mut all_consumed = true;
-        for cid in tree.arena[top_id].children.iter() {
-            let ctext = tree.arena[cid].text.trim();
-            let ctoks: Vec<&str> = ctext.split_whitespace().collect();
+        let ok = ctx.walk(tree, top_id, |ctx, cid, _, ctoks| {
             if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("subscription") {
-                let sub_name = ctoks[1].to_string();
-                let mut sensor_paths = Vec::new();
-                let mut destination = None;
-                let mut interval = None;
-                for gcid in tree.arena[cid].children.iter() {
-                    let gtext = tree.arena[gcid].text.trim();
-                    let gtoks: Vec<&str> = gtext.split_whitespace().collect();
-                    if let Some(ms) =
-                        find_kw_value(&gtoks, "sample-interval").and_then(|s| s.parse::<u64>().ok())
-                    {
+                let (mut paths, mut dest, mut interval) = (Vec::new(), None, None);
+                ctx.walk(tree, cid, |_, _, _, g| {
+                    if let Some(ms) = kw(g, "sample-interval").and_then(|s| s.parse().ok()) {
                         interval = Some(ms);
                     }
-                    if gtoks.len() >= 2 && gtoks[0].eq_ignore_ascii_case("sensor-path") {
-                        sensor_paths.push(gtoks[1].to_string());
+                    if g.len() >= 2 && g[0].eq_ignore_ascii_case("sensor-path") {
+                        paths.push(g[1].to_string());
                     }
-                    if gtoks.len() >= 2 && gtoks[0].eq_ignore_ascii_case("destination") {
-                        destination = Some(gtoks[1].to_string());
+                    if g.len() >= 2 && g[0].eq_ignore_ascii_case("destination") {
+                        dest = Some(g[1].to_string());
                     }
-                    consumed.mark(gcid);
-                }
-                model
-                    .management_mut()
+                    true
+                });
+                ctx.m()
                     .observability
                     .telemetry_subscriptions
                     .push(TelemetrySubscription {
-                        name: sub_name,
-                        sensor_paths,
-                        destination,
+                        name: ctoks[1].to_string(),
+                        sensor_paths: paths,
+                        destination: dest,
                         vrf: None,
                         sample_interval_ms: interval,
                         encoding: Some("gpbkv".to_string()),
                     });
-                consumed.mark(cid);
+                true
             } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("sensor-group") {
                 let mut sg = TelemetrySensorGroup {
                     name: ctoks[1].to_string(),
                     sensor_paths: Vec::new(),
                 };
-                let mut sg_all = true;
-                for gcid in tree.arena[cid].children.iter() {
-                    let gtext = tree.arena[gcid].text.trim();
-                    let gtoks: Vec<&str> = gtext.split_whitespace().collect();
-                    if gtoks.len() >= 2 && gtoks[0].eq_ignore_ascii_case("sensor-path") {
-                        sg.sensor_paths.push(gtoks[1..].join(" "));
-                        consumed.mark(gcid);
+                let ok = ctx.walk(tree, cid, |_, _, _, g| {
+                    if g.len() >= 2 && g[0].eq_ignore_ascii_case("sensor-path") {
+                        sg.sensor_paths.push(g[1..].join(" "));
+                        true
                     } else {
-                        sg_all = false;
-                        all_consumed = false;
+                        false
                     }
-                }
-                model
-                    .management_mut()
-                    .observability
-                    .telemetry_sensor_groups
-                    .push(sg);
-                if sg_all {
-                    consumed.mark(cid);
-                }
+                });
+                ctx.m().observability.telemetry_sensor_groups.push(sg);
+                ok
             } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("destination-group") {
                 let mut dg = TelemetryDestinationGroup {
                     name: ctoks[1].to_string(),
                     ..TelemetryDestinationGroup::default()
                 };
-                let mut dg_all = true;
-                for gcid in tree.arena[cid].children.iter() {
-                    let gtext = tree.arena[gcid].text.trim();
-                    let gtoks: Vec<&str> = gtext.split_whitespace().collect();
-                    if gtoks.len() >= 3 && gtoks[0].eq_ignore_ascii_case("address-family") {
-                        dg.address_family = Some(gtoks[1].to_ascii_lowercase());
-                        dg.address = Some(gtoks[2].to_string());
-                        dg.port = find_kw_value(&gtoks, "port").and_then(|s| s.parse::<u16>().ok());
-                        let mut af_all = true;
-                        for af_cid in tree.arena[gcid].children.iter() {
-                            let af_line = tree.arena[af_cid].text.trim();
-                            let af_toks: Vec<&str> = af_line.split_whitespace().collect();
-                            if af_toks.len() >= 2 && af_toks[0].eq_ignore_ascii_case("encoding") {
-                                dg.encoding = Some(af_toks[1].to_string());
-                                consumed.mark(af_cid);
-                            } else if af_toks.len() >= 2
-                                && af_toks[0].eq_ignore_ascii_case("protocol")
-                            {
-                                dg.protocol = Some(af_toks[1..].join(" "));
-                                consumed.mark(af_cid);
+                let ok = ctx.walk(tree, cid, |ctx, gcid, _, g| {
+                    if g.len() >= 3 && g[0].eq_ignore_ascii_case("address-family") {
+                        dg.address_family = Some(g[1].to_ascii_lowercase());
+                        dg.address = Some(g[2].to_string());
+                        dg.port = kw_u16(g, "port");
+                        ctx.walk(tree, gcid, |_, _, _, af| {
+                            if af.len() >= 2 && af[0].eq_ignore_ascii_case("encoding") {
+                                dg.encoding = Some(af[1].to_string());
+                                true
+                            } else if af.len() >= 2 && af[0].eq_ignore_ascii_case("protocol") {
+                                dg.protocol = Some(af[1..].join(" "));
+                                true
                             } else {
-                                af_all = false;
-                                dg_all = false;
-                                all_consumed = false;
+                                false
                             }
-                        }
-                        if af_all {
-                            consumed.mark(gcid);
-                        }
+                        })
                     } else {
-                        dg_all = false;
-                        all_consumed = false;
+                        false
                     }
-                }
-                model
-                    .management_mut()
-                    .observability
-                    .telemetry_destination_groups
-                    .push(dg);
-                if dg_all {
-                    consumed.mark(cid);
-                }
-            } else {
-                all_consumed = false;
-            }
-        }
-        if all_consumed {
-            consumed.mark(top_id);
-        }
-        return true;
-    }
-
-    // 7. `ntp` branch stanza (IOS-XR / FastIron)
-    if line.eq_ignore_ascii_case("ntp") {
-        let mut all_consumed = true;
-        let mut any_server = false;
-        for cid in tree.arena[top_id].children.iter() {
-            let ctext = tree.arena[cid].text.trim();
-            let ctoks: Vec<&str> = ctext.split_whitespace().collect();
-            if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("server") {
-                let vrf = find_kw_value(&ctoks, "vrf").map(str::to_string);
-                let source_iface = find_kw_value(&ctoks, "source").map(str::to_string);
-                let key_id = find_kw_value(&ctoks, "key").and_then(|s| s.parse::<u32>().ok());
-                let prefer = ctoks.iter().any(|t| t.eq_ignore_ascii_case("prefer"));
-                let addr = if ctoks[1].eq_ignore_ascii_case("vrf") && ctoks.len() >= 4 {
-                    ctoks[3]
-                } else {
-                    ctoks[1]
-                };
-                if let Some(ref v) = vrf {
-                    record_ref(model, StructureKind::Vrf, v, "ntp server vrf", ctext);
-                }
-                push_unique_ntp(
-                    model.management_mut(),
-                    NtpServerEntry {
-                        address: addr.to_string(),
-                        vrf,
-                        source_iface,
-                        prefer,
-                        key_id,
-                    },
-                );
-                any_server = true;
-                consumed.mark(cid);
-            } else {
-                all_consumed = false;
-            }
-        }
-        if any_server {
-            model.management_mut().time_and_naming.ntp_block_syntax = true;
-        }
-        if all_consumed {
-            consumed.mark(top_id);
-        }
-        return true;
-    }
-
-    // 8. `management ssh` (Arista EOS)
-    if line.eq_ignore_ascii_case("management ssh") {
-        let mut all_consumed = true;
-        let mut vrf_refs = Vec::new();
-        {
-            let ssh = model
-                .management_mut()
-                .access
-                .ssh
-                .get_or_insert_with(|| SshServiceConfig {
-                    enabled: true,
-                    ..SshServiceConfig::default()
                 });
-            for cid in tree.arena[top_id].children.iter() {
-                let ctext = tree.arena[cid].text.trim();
-                let ctoks: Vec<&str> = ctext.split_whitespace().collect();
-                if ctoks.len() == 2
-                    && ctoks[0].eq_ignore_ascii_case("idle-timeout")
-                    && let Ok(t) = ctoks[1].parse::<u32>()
-                {
-                    ssh.idle_timeout_secs = Some(t);
-                    consumed.mark(cid);
-                } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("key-exchange") {
-                    ssh.kex = ctoks[1..].iter().map(|s| (*s).to_string()).collect();
-                    consumed.mark(cid);
-                } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("mac") {
-                    ssh.macs = ctoks[1..].iter().map(|s| (*s).to_string()).collect();
-                    consumed.mark(cid);
-                } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("cipher") {
-                    ssh.ciphers = ctoks[1..].iter().map(|s| (*s).to_string()).collect();
-                    consumed.mark(cid);
-                } else if ctext.eq_ignore_ascii_case("shutdown") {
-                    ssh.enabled = false;
-                    consumed.mark(cid);
-                } else if ctext.eq_ignore_ascii_case("no shutdown") {
-                    ssh.enabled = true;
-                    consumed.mark(cid);
-                } else if ctoks.len() == 2 && ctoks[0].eq_ignore_ascii_case("vrf") {
-                    let vname = ctoks[1].to_string();
-                    let mut v_enabled = true;
-                    let mut v_all = true;
-                    for gcid in tree.arena[cid].children.iter() {
-                        let gtext = tree.arena[gcid].text.trim();
-                        if gtext.eq_ignore_ascii_case("no shutdown") {
-                            v_enabled = true;
-                            consumed.mark(gcid);
-                        } else if gtext.eq_ignore_ascii_case("shutdown") {
-                            v_enabled = false;
-                            consumed.mark(gcid);
-                        } else {
-                            v_all = false;
-                            all_consumed = false;
-                        }
-                    }
-                    vrf_refs.push((vname.clone(), ctext.to_string()));
-                    if !ssh.vrf_overrides.iter().any(|(v, _)| v == &vname) {
-                        ssh.vrf_overrides.push((vname, v_enabled));
-                    }
-                    if v_all {
-                        consumed.mark(cid);
-                    }
-                } else {
-                    all_consumed = false;
-                }
+                ctx.m().observability.telemetry_destination_groups.push(dg);
+                ok
+            } else {
+                false
             }
+        });
+        if ok {
+            ctx.mark(top_id);
         }
-        for (v, ctext) in vrf_refs {
-            record_ref(model, StructureKind::Vrf, &v, "management ssh vrf", &ctext);
-        }
-        if all_consumed {
-            consumed.mark(top_id);
-        }
-        return true;
+        return;
     }
 
-    // 9. `management security` (Arista EOS TLS/SSL profiles)
-    if line.eq_ignore_ascii_case("management security") {
-        let mut all_consumed = true;
-        let mut profiles: Vec<TlsSslProfile> = Vec::new();
-        for cid in tree.arena[top_id].children.iter() {
-            let ctext = tree.arena[cid].text.trim();
-            let ctoks: Vec<&str> = ctext.split_whitespace().collect();
-            if ctoks.len() >= 3
-                && ctoks[0].eq_ignore_ascii_case("ssl")
-                && ctoks[1].eq_ignore_ascii_case("profile")
+    // 7. `ntp` branch stanza
+    if line.eq_ignore_ascii_case("ntp") {
+        let mut any = false;
+        let ok = ctx.walk(tree, top_id, |ctx, _, ctext, ctoks| {
+            let hit = lower_cisco_ntp_server(ctoks, ctext, ctx);
+            any |= hit;
+            hit
+        });
+        if any {
+            ctx.m().time_and_naming.ntp_block_syntax = true;
+        }
+        if ok {
+            ctx.mark(top_id);
+        }
+        return;
+    }
+
+    // 8. `management ssh` (EOS)
+    if line.eq_ignore_ascii_case("management ssh") {
+        ctx.ssh(None);
+        let ok = ctx.walk(tree, top_id, |ctx, cid, ctext, ctoks| {
+            if ctoks.len() == 2
+                && ctoks[0].eq_ignore_ascii_case("idle-timeout")
+                && let Ok(t) = ctoks[1].parse()
             {
+                ctx.ssh(None).idle_timeout_secs = Some(t);
+                true
+            } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("key-exchange") {
+                ctx.ssh(None).kex = ctoks[1..].iter().map(|s| (*s).to_string()).collect();
+                true
+            } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("mac") {
+                ctx.ssh(None).macs = ctoks[1..].iter().map(|s| (*s).to_string()).collect();
+                true
+            } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("cipher") {
+                ctx.ssh(None).ciphers = ctoks[1..].iter().map(|s| (*s).to_string()).collect();
+                true
+            } else if ctext.eq_ignore_ascii_case("shutdown") {
+                ctx.ssh(None).enabled = false;
+                true
+            } else if ctext.eq_ignore_ascii_case("no shutdown") {
+                ctx.ssh(None).enabled = true;
+                true
+            } else if ctoks.len() == 2 && ctoks[0].eq_ignore_ascii_case("vrf") {
+                let vname = ctoks[1].to_string();
+                let mut ven = true;
+                let vok = ctx.walk(tree, cid, |_, _, gtext, _| {
+                    if gtext.eq_ignore_ascii_case("no shutdown") {
+                        ven = true;
+                        true
+                    } else if gtext.eq_ignore_ascii_case("shutdown") {
+                        ven = false;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                ctx.record_ref(StructureKind::Vrf, &vname, "management ssh vrf", ctext);
+                let ov = &mut ctx.ssh(None).vrf_overrides;
+                if !ov.iter().any(|(v, _)| v == &vname) {
+                    ov.push((vname, ven));
+                }
+                vok
+            } else {
+                false
+            }
+        });
+        if ok {
+            ctx.mark(top_id);
+        }
+        return;
+    }
+
+    // 9. `management security` (EOS TLS/SSL profiles)
+    if line.eq_ignore_ascii_case("management security") {
+        let mut profiles = Vec::new();
+        let ok = ctx.walk(tree, top_id, |ctx, cid, _, ctoks| {
+            if ctoks.len() >= 3 && ci(ctoks, &["ssl", "profile"]) {
                 let mut prof = TlsSslProfile {
                     name: ctoks[2].to_string(),
                     ..TlsSslProfile::default()
                 };
-                let mut p_all = true;
-                for gcid in tree.arena[cid].children.iter() {
-                    let gtext = tree.arena[gcid].text.trim();
-                    let gtoks: Vec<&str> = gtext.split_whitespace().collect();
-                    if gtoks.len() >= 3
-                        && gtoks[0].eq_ignore_ascii_case("tls")
-                        && gtoks[1].eq_ignore_ascii_case("versions")
+                let ok = ctx.walk(tree, cid, |_, _, _, g| {
+                    if g.len() >= 3 && ci(g, &["tls", "versions"]) {
+                        prof.tls_versions = g[2..].iter().map(|s| (*s).to_string()).collect();
+                        true
+                    } else if g.len() >= 2 && g[0].eq_ignore_ascii_case("cipher-list") {
+                        prof.cipher_list = Some(g[1..].join(" "));
+                        true
+                    } else if g.len() >= 4
+                        && g[0].eq_ignore_ascii_case("certificate")
+                        && g[2].eq_ignore_ascii_case("key")
                     {
-                        prof.tls_versions = gtoks[2..].iter().map(|s| (*s).to_string()).collect();
-                        consumed.mark(gcid);
-                    } else if gtoks.len() >= 2 && gtoks[0].eq_ignore_ascii_case("cipher-list") {
-                        prof.cipher_list = Some(gtoks[1..].join(" "));
-                        consumed.mark(gcid);
-                    } else if gtoks.len() >= 4
-                        && gtoks[0].eq_ignore_ascii_case("certificate")
-                        && gtoks[2].eq_ignore_ascii_case("key")
-                    {
-                        prof.certificate = Some(gtoks[1].to_string());
-                        prof.key_file = Some(gtoks[3].to_string());
-                        consumed.mark(gcid);
+                        prof.certificate = Some(g[1].to_string());
+                        prof.key_file = Some(g[3].to_string());
+                        true
                     } else {
-                        p_all = false;
-                        all_consumed = false;
+                        false
                     }
-                }
+                });
                 profiles.push(prof);
-                if p_all {
-                    consumed.mark(cid);
-                }
+                ok
             } else {
-                all_consumed = false;
+                false
             }
-        }
+        });
         if !profiles.is_empty() {
-            let pki = model
-                .management_mut()
-                .pki
-                .get_or_insert_with(|| Box::new(PkiConfig::default()));
-            pki.ssl_profiles.extend(profiles);
+            ctx.pki().ssl_profiles.extend(profiles);
         }
-        if all_consumed {
-            consumed.mark(top_id);
+        if ok {
+            ctx.mark(top_id);
         }
-        return true;
+        return;
     }
 
-    // 10. `crypto pki trustpoint|ta-profile|certificate chain` (IOS / AOS-CX)
-    if tokens.len() >= 4
-        && tokens[0].eq_ignore_ascii_case("crypto")
-        && tokens[1].eq_ignore_ascii_case("pki")
-    {
+    // 10. `crypto pki trustpoint|ta-profile|certificate chain`
+    if tokens.len() >= 4 && ci(tokens, &["crypto", "pki"]) {
         let (kind, name) = if tokens[2].eq_ignore_ascii_case("trustpoint") {
             ("trustpoint", tokens[3..].join(" "))
         } else if tokens[2].eq_ignore_ascii_case("ta-profile") {
             ("ta-profile", tokens[3..].join(" "))
-        } else if tokens.len() >= 5
-            && tokens[2].eq_ignore_ascii_case("certificate")
-            && tokens[3].eq_ignore_ascii_case("chain")
-        {
+        } else if tokens.len() >= 5 && ci(&tokens[2..], &["certificate", "chain"]) {
             ("certificate-chain", tokens[4..].join(" "))
         } else {
-            return false;
+            return;
         };
         let mut tp = PkiTrustpoint {
             name,
             kind: kind.to_string(),
             ..PkiTrustpoint::default()
         };
-        let mut all_consumed = true;
-        let mut vrf_ref: Option<(String, String)> = None;
-        for cid in tree.arena[top_id].children.iter() {
-            let ctext = tree.arena[cid].text.trim();
-            let ctoks: Vec<&str> = ctext.split_whitespace().collect();
+        let ok = ctx.walk(tree, top_id, |ctx, cid, ctext, ctoks| {
             if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("enrollment") {
                 tp.enrollment = Some(ctoks[1..].join(" "));
-                consumed.mark(cid);
+                true
             } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("subject-name") {
                 tp.subject_name = Some(ctoks[1..].join(" "));
-                consumed.mark(cid);
+                true
             } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("revocation-check") {
                 tp.revocation_check = Some(ctoks[1..].join(" "));
-                consumed.mark(cid);
+                true
             } else if ctoks.len() >= 2 && ctoks[0].eq_ignore_ascii_case("rsakeypair") {
                 tp.rsakeypair = Some(ctoks[1..].join(" "));
-                consumed.mark(cid);
-            } else if ctoks.len() >= 3
-                && ctoks[0].eq_ignore_ascii_case("ocsp")
-                && ctoks[1].eq_ignore_ascii_case("enforcement-level")
-            {
+                true
+            } else if ctoks.len() >= 3 && ci(ctoks, &["ocsp", "enforcement-level"]) {
                 tp.ocsp_enforcement = Some(ctoks[2].to_string());
-                consumed.mark(cid);
-            } else if ctoks.len() >= 3
-                && ctoks[0].eq_ignore_ascii_case("ocsp")
-                && ctoks[1].eq_ignore_ascii_case("vrf")
-            {
+                true
+            } else if ctoks.len() >= 3 && ci(ctoks, &["ocsp", "vrf"]) {
                 tp.ocsp_vrf = Some(ctoks[2].to_string());
-                vrf_ref = Some((ctoks[2].to_string(), ctext.to_string()));
-                consumed.mark(cid);
+                ctx.record_ref(StructureKind::Vrf, ctoks[2], "crypto pki ocsp vrf", ctext);
+                true
             } else if ctext.eq_ignore_ascii_case("ta-certificate")
                 || ctext.starts_with("certificate ca ")
                 || ctext.starts_with("certificate self-signed ")
             {
-                // Public CA / TA certificate block (never private keys).
-                let has_private = tree.arena[cid].children.iter().any(|gcid| {
+                let has_priv = tree.arena[cid].children.iter().any(|gcid| {
                     let gt = tree.arena[gcid].text.to_ascii_lowercase();
                     gt.contains("private key")
                         || gt.contains("password")
                         || gt.contains("passphrase")
                 });
-                if has_private {
-                    all_consumed = false;
-                } else {
-                    tp.certificate_lines.push(ctext.to_string());
-                    for gcid in tree.arena[cid].children.iter() {
-                        let gtext = tree.arena[gcid].text.trim();
-                        tp.certificate_lines.push(format!("  {gtext}"));
-                        consumed.mark(gcid);
-                    }
-                    consumed.mark(cid);
+                if has_priv {
+                    return false;
                 }
+                tp.certificate_lines.push(ctext.to_string());
+                for gcid in tree.arena[cid].children.iter() {
+                    tp.certificate_lines
+                        .push(format!("  {}", tree.arena[gcid].text.trim()));
+                    ctx.mark(gcid);
+                }
+                true
             } else {
-                all_consumed = false;
+                false
             }
+        });
+        ctx.pki().trustpoints.push(tp);
+        if ok {
+            ctx.mark(top_id);
         }
-        if let Some((v, ctext)) = vrf_ref {
-            record_ref(model, StructureKind::Vrf, &v, "crypto pki ocsp vrf", &ctext);
-        }
-        let pki = model
-            .management_mut()
-            .pki
-            .get_or_insert_with(|| Box::new(PkiConfig::default()));
-        pki.trustpoints.push(tp);
-        if all_consumed {
-            consumed.mark(top_id);
-        }
-        return true;
     }
-
-    false
 }
 
-#[allow(clippy::too_many_lines)]
+fn emit_cisco_ntp_line(platform: Platform, block: bool, ntp: &NtpServerEntry) -> String {
+    let mut cmd = String::from(if block { "server" } else { "ntp server" });
+    if !block && platform == Platform::CiscoNxos {
+        cmd.push_str(&format!(" {}", ntp.address));
+        push_kw(&mut cmd, "use-vrf", ntp.vrf.as_deref());
+    } else {
+        push_kw(&mut cmd, "vrf", ntp.vrf.as_deref());
+        cmd.push_str(&format!(" {}", ntp.address));
+    }
+    if ntp.prefer {
+        cmd.push_str(" prefer");
+    }
+    push_kw(&mut cmd, "key", ntp.key_id);
+    push_kw(&mut cmd, "source", ntp.source_iface.as_deref());
+    cmd
+}
+
 fn emit_cisco_style_management(
     platform: Platform,
     mgmt: &ManagementConfig,
-    tree: &mut Tree,
+    em: &mut Em<'_>,
 ) -> Result<(), RenderError> {
-    // Identity
-    if let Some(ref dom) = mgmt.identity.domain_name {
-        let cmd = match platform {
-            Platform::CiscoXr => format!("domain name {dom}"),
-            _ => format!("ip domain-name {dom}"),
-        };
-        tree.add_child(tree.root, &cmd, false, false)?;
+    let (id, tn, aaa, acc, obs) = (
+        &mgmt.identity,
+        &mgmt.time_and_naming,
+        &mgmt.aaa,
+        &mgmt.access,
+        &mgmt.observability,
+    );
+    let (dom_kw, list_kw, dns_kw) = if platform == Platform::CiscoXr {
+        ("domain name", "domain list", "domain name-server")
+    } else {
+        ("ip domain-name", "ip domain-list", "ip name-server")
+    };
+    em.ro(dom_kw, id.domain_name.as_deref())?;
+    for dom in &id.domain_search {
+        em.r(&format!("{list_kw} {dom}"))?;
     }
-    for dom in &mgmt.identity.domain_search {
-        let cmd = match platform {
-            Platform::CiscoXr => format!("domain list {dom}"),
-            _ => format!("ip domain-list {dom}"),
-        };
-        tree.add_child(tree.root, &cmd, false, false)?;
-    }
-    if let Some(ref tz) = mgmt.identity.timezone {
-        tree.add_child(tree.root, &format!("clock timezone {tz}"), false, false)?;
-    }
-    if let Some(ref b) = mgmt.identity.login_banner {
-        tree.add_child(tree.root, &format!("banner login {b}"), false, false)?;
-    }
-    if let Some(ref b) = mgmt.identity.motd_banner {
-        tree.add_child(tree.root, &format!("banner motd {b}"), false, false)?;
-    }
+    em.ro("clock timezone", id.timezone.as_deref())?;
+    em.ro("banner login", id.login_banner.as_deref())?;
+    em.ro("banner motd", id.motd_banner.as_deref())?;
 
     // Time & Naming
-    if let Some(ref src) = mgmt.time_and_naming.ntp_source_iface {
-        tree.add_child(tree.root, &format!("ntp source {src}"), false, false)?;
+    em.ro("ntp source", tn.ntp_source_iface.as_deref())?;
+    for (kid, sec) in &tn.ntp_keys {
+        em.r(&format!(
+            "ntp authentication-key {kid} md5 {}",
+            sec.reveal()
+        ))?;
     }
-    for (key_id, secret) in &mgmt.time_and_naming.ntp_keys {
-        tree.add_child(
-            tree.root,
-            &format!("ntp authentication-key {key_id} md5 {}", secret.reveal()),
-            false,
-            false,
-        )?;
+    let block_ntp = tn.ntp_block_syntax && !tn.ntp_servers.is_empty();
+    let ntp_parent = if block_ntp { em.r("ntp")? } else { em.0.root };
+    for ntp in &tn.ntp_servers {
+        em.c(ntp_parent, &emit_cisco_ntp_line(platform, block_ntp, ntp))?;
     }
-    if mgmt.time_and_naming.ntp_block_syntax && !mgmt.time_and_naming.ntp_servers.is_empty() {
-        let nid = tree.add_child(tree.root, "ntp", false, false)?;
-        for ntp in &mgmt.time_and_naming.ntp_servers {
-            let mut cmd = String::from("server");
-            if let Some(ref v) = ntp.vrf {
-                cmd.push_str(&format!(" vrf {v}"));
-            }
-            cmd.push_str(&format!(" {}", ntp.address));
-            if ntp.prefer {
-                cmd.push_str(" prefer");
-            }
-            if let Some(kid) = ntp.key_id {
-                cmd.push_str(&format!(" key {kid}"));
-            }
-            if let Some(ref src) = ntp.source_iface {
-                cmd.push_str(&format!(" source {src}"));
-            }
-            tree.add_child(nid, &cmd, false, false)?;
-        }
-    } else {
-        for ntp in &mgmt.time_and_naming.ntp_servers {
-            let mut cmd = String::from("ntp server");
-            if platform == Platform::CiscoNxos {
-                cmd.push_str(&format!(" {}", ntp.address));
-                if let Some(ref v) = ntp.vrf {
-                    cmd.push_str(&format!(" use-vrf {v}"));
-                }
-            } else {
-                if let Some(ref v) = ntp.vrf {
-                    cmd.push_str(&format!(" vrf {v}"));
-                }
-                cmd.push_str(&format!(" {}", ntp.address));
-            }
-            if ntp.prefer {
-                cmd.push_str(" prefer");
-            }
-            if let Some(kid) = ntp.key_id {
-                cmd.push_str(&format!(" key {kid}"));
-            }
-            if let Some(ref src) = ntp.source_iface {
-                cmd.push_str(&format!(" source {src}"));
-            }
-            tree.add_child(tree.root, &cmd, false, false)?;
-        }
-    }
-    for dns in &mgmt.time_and_naming.dns_servers {
-        let cmd = match (&dns.vrf, platform) {
-            (Some(v), Platform::CiscoXr) => format!("domain name-server vrf {v} {}", dns.address),
-            (None, Platform::CiscoXr) => format!("domain name-server {}", dns.address),
-            (Some(v), _) => format!("ip name-server vrf {v} {}", dns.address),
-            (None, _) => format!("ip name-server {}", dns.address),
-        };
-        tree.add_child(tree.root, &cmd, false, false)?;
+    for dns in &tn.dns_servers {
+        let mut cmd = String::from(dns_kw);
+        push_kw(&mut cmd, "vrf", dns.vrf.as_deref());
+        cmd.push_str(&format!(" {}", dns.address));
+        em.r(&cmd)?;
     }
 
     // AAA
-    if let Some(t) = mgmt.aaa.tacacs_timeout_secs {
-        tree.add_child(
-            tree.root,
-            &format!("tacacs-server timeout {t}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(d) = mgmt.aaa.tacacs_deadtime_mins {
-        tree.add_child(
-            tree.root,
-            &format!("tacacs-server deadtime {d}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(ref k) = mgmt.aaa.tacacs_global_key {
-        let cmd = match &mgmt.aaa.tacacs_global_key_type {
+    em.rd("tacacs-server timeout", aaa.tacacs_timeout_secs)?;
+    em.rd("tacacs-server deadtime", aaa.tacacs_deadtime_mins)?;
+    if let Some(ref k) = aaa.tacacs_global_key {
+        let cmd = match &aaa.tacacs_global_key_type {
             Some(kt) => format!("tacacs-server key {kt} {}", k.reveal()),
             None => format!("tacacs-server key {}", k.reveal()),
         };
-        tree.add_child(tree.root, &cmd, false, false)?;
+        em.r(&cmd)?;
     }
-    if let Some(t) = mgmt.aaa.radius_timeout_secs {
-        tree.add_child(
-            tree.root,
-            &format!("radius-server timeout {t}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(d) = mgmt.aaa.radius_deadtime_mins {
-        tree.add_child(
-            tree.root,
-            &format!("radius-server deadtime {d}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(ref pol) = mgmt.aaa.password_policy {
-        tree.add_child(tree.root, &format!("password {pol}"), false, false)?;
-    }
-    for grp in mgmt.aaa.server_groups.values() {
+    em.rd("radius-server timeout", aaa.radius_timeout_secs)?;
+    em.rd("radius-server deadtime", aaa.radius_deadtime_mins)?;
+    em.ro("password", aaa.password_policy.as_deref())?;
+    for grp in aaa.server_groups.values() {
         let proto_str = match grp.protocol {
-            AaaGroupProtocol::TacacsPlus => {
-                if platform == Platform::ArubaAoscx {
-                    "tacacs"
-                } else {
-                    "tacacs+"
-                }
-            }
+            AaaGroupProtocol::TacacsPlus if platform == Platform::ArubaAoscx => "tacacs",
+            AaaGroupProtocol::TacacsPlus => "tacacs+",
             AaaGroupProtocol::Radius => "radius",
             AaaGroupProtocol::Ldap => "ldap",
         };
         if grp.name == "tacacs+" || grp.name == "radius" {
-            let prefix = if grp.protocol == AaaGroupProtocol::TacacsPlus {
+            let pfx = if grp.protocol == AaaGroupProtocol::TacacsPlus {
                 "tacacs-server host"
             } else {
                 "radius-server host"
@@ -2399,651 +1950,389 @@ fn emit_cisco_style_management(
                 if platform == Platform::HpProcurve {
                     if let Some(ref k) = srv.key {
                         let line = if srv.key_type.as_deref() == Some("encrypted-key") {
-                            format!("{prefix} {} encrypted-key \"{}\"", srv.host, k.reveal())
+                            format!("{pfx} {} encrypted-key \"{}\"", srv.host, k.reveal())
                         } else {
-                            format!("{prefix} {} key {}", srv.host, k.reveal())
+                            format!("{pfx} {} key {}", srv.host, k.reveal())
                         };
-                        tree.add_child(tree.root, &line, false, false)?;
+                        em.r(&line)?;
                     }
                     if srv.dyn_authorization {
-                        tree.add_child(
-                            tree.root,
-                            &format!("{prefix} {} dyn-authorization", srv.host),
-                            false,
-                            false,
-                        )?;
+                        em.r(&format!("{pfx} {} dyn-authorization", srv.host))?;
                     }
                     for tw in &srv.time_windows {
-                        tree.add_child(
-                            tree.root,
-                            &format!("{prefix} {} time-window {tw}", srv.host),
-                            false,
-                            false,
-                        )?;
+                        em.r(&format!("{pfx} {} time-window {tw}", srv.host))?;
                     }
                     if srv.key.is_none() && !srv.dyn_authorization && srv.time_windows.is_empty() {
-                        let mut cmd = format!("{prefix} {}", srv.host);
-                        if let Some(t) = srv.timeout_secs {
-                            cmd.push_str(&format!(" timeout {t}"));
-                        }
-                        if let Some(r) = srv.retransmit {
-                            cmd.push_str(&format!(" retransmit {r}"));
-                        }
-                        tree.add_child(tree.root, &cmd, false, false)?;
+                        let mut cmd = format!("{pfx} {}", srv.host);
+                        push_kw(&mut cmd, "timeout", srv.timeout_secs);
+                        push_kw(&mut cmd, "retransmit", srv.retransmit);
+                        em.r(&cmd)?;
                     }
                 } else {
-                    let mut cmd = format!("{prefix} {}", srv.host);
-                    if let Some(ref v) = grp.vrf {
-                        cmd.push_str(&format!(" vrf {v}"));
-                    }
-                    if let Some(p) = srv.port {
-                        cmd.push_str(&format!(" auth-port {p}"));
-                    }
+                    let mut cmd = format!("{pfx} {}", srv.host);
+                    push_kw(&mut cmd, "vrf", grp.vrf.as_deref());
+                    push_kw(&mut cmd, "auth-port", srv.port);
                     if let Some(ref k) = srv.key {
                         match srv.key_type.as_deref() {
                             Some("encrypted-key") => {
                                 cmd.push_str(&format!(" encrypted-key \"{}\"", k.reveal()));
                             }
-                            Some(kt) => {
-                                cmd.push_str(&format!(" key {kt} {}", k.reveal()));
-                            }
-                            None => {
-                                cmd.push_str(&format!(" key {}", k.reveal()));
-                            }
+                            Some(kt) => cmd.push_str(&format!(" key {kt} {}", k.reveal())),
+                            None => cmd.push_str(&format!(" key {}", k.reveal())),
                         }
                     }
-                    if let Some(t) = srv.timeout_secs {
-                        cmd.push_str(&format!(" timeout {t}"));
-                    }
-                    if let Some(r) = srv.retransmit {
-                        cmd.push_str(&format!(" retransmit {r}"));
-                    }
+                    push_kw(&mut cmd, "timeout", srv.timeout_secs);
+                    push_kw(&mut cmd, "retransmit", srv.retransmit);
                     if srv.dyn_authorization {
                         cmd.push_str(" dyn-authorization");
                     }
                     for tw in &srv.time_windows {
                         cmd.push_str(&format!(" time-window {tw}"));
                     }
-                    tree.add_child(tree.root, &cmd, false, false)?;
+                    em.r(&cmd)?;
                 }
             }
         } else if platform == Platform::HpProcurve {
-            let p_str = if grp.protocol == AaaGroupProtocol::TacacsPlus {
+            let ps = if grp.protocol == AaaGroupProtocol::TacacsPlus {
                 "tacacs"
             } else {
                 "radius"
             };
             for srv in &grp.servers {
-                tree.add_child(
-                    tree.root,
-                    &format!(
-                        "aaa server-group {p_str} \"{}\" host {}",
-                        grp.name, srv.host
-                    ),
-                    false,
-                    false,
-                )?;
+                em.r(&format!(
+                    "aaa server-group {ps} \"{}\" host {}",
+                    grp.name, srv.host
+                ))?;
             }
         } else {
-            let hdr = format!("aaa group server {proto_str} {}", grp.name);
-            let gid = tree.add_child(tree.root, &hdr, false, false)?;
-            if platform == Platform::AristaEos {
-                if let Some(ref src) = grp.source_iface {
-                    tree.add_child(gid, &format!("source-interface {src}"), false, false)?;
+            let gid = em.r(&format!("aaa group server {proto_str} {}", grp.name))?;
+            if platform != Platform::AristaEos {
+                em.co(gid, "ip vrf forwarding", grp.vrf.as_deref())?;
+            }
+            em.co(gid, "source-interface", grp.source_iface.as_deref())?;
+            for srv in &grp.servers {
+                let mut line = format!("server {}", srv.host);
+                if platform == Platform::AristaEos {
+                    push_kw(&mut line, "vrf", grp.vrf.as_deref());
                 }
-                for srv in &grp.servers {
-                    let mut line = format!("server {}", srv.host);
-                    if let Some(ref v) = grp.vrf {
-                        line.push_str(&format!(" vrf {v}"));
-                    }
-                    if let Some(p) = srv.priority {
-                        line.push_str(&format!(" priority {p}"));
-                    }
-                    if let Some(ref k) = srv.key {
-                        line.push_str(&format!(" key {}", k.reveal()));
-                    }
-                    tree.add_child(gid, &line, false, false)?;
+                push_kw(&mut line, "priority", srv.priority);
+                if let Some(ref k) = srv.key {
+                    line.push_str(&format!(" key {}", k.reveal()));
                 }
-            } else {
-                if let Some(ref v) = grp.vrf {
-                    tree.add_child(gid, &format!("ip vrf forwarding {v}"), false, false)?;
-                }
-                if let Some(ref src) = grp.source_iface {
-                    tree.add_child(gid, &format!("source-interface {src}"), false, false)?;
-                }
-                for srv in &grp.servers {
-                    let mut line = format!("server {}", srv.host);
-                    if let Some(p) = srv.priority {
-                        line.push_str(&format!(" priority {p}"));
-                    }
-                    if let Some(ref k) = srv.key {
-                        line.push_str(&format!(" key {}", k.reveal()));
-                    }
-                    tree.add_child(gid, &line, false, false)?;
-                }
+                em.c(gid, &line)?;
             }
         }
     }
-    for list in &mgmt.aaa.login_lists {
-        if !list.methods.is_empty() {
-            let line = format!(
-                "aaa authentication login {} {}",
-                list.list_name,
-                list.methods.join(" ")
-            );
-            tree.add_child(tree.root, &line, false, false)?;
+    for (kw, lists) in [("login", &aaa.login_lists), ("enable", &aaa.enable_lists)] {
+        for l in lists.iter().filter(|l| !l.methods.is_empty()) {
+            em.r(&format!(
+                "aaa authentication {kw} {} {}",
+                l.list_name,
+                l.methods.join(" ")
+            ))?;
         }
     }
-    for list in &mgmt.aaa.enable_lists {
-        if !list.methods.is_empty() {
-            let line = format!(
-                "aaa authentication enable {} {}",
-                list.list_name,
-                list.methods.join(" ")
-            );
-            tree.add_child(tree.root, &line, false, false)?;
+    for (kw, lists) in [
+        ("authorization", &aaa.authorization_lists),
+        ("accounting", &aaa.accounting_lists),
+    ] {
+        for l in lists {
+            em.r(&format!(
+                "aaa {kw} {} {} {}",
+                l.scope,
+                l.name,
+                l.methods.join(" ")
+            ))?;
         }
     }
-    for list in &mgmt.aaa.authorization_lists {
-        let line = format!(
-            "aaa authorization {} {} {}",
-            list.scope,
-            list.name,
-            list.methods.join(" ")
-        );
-        tree.add_child(tree.root, &line, false, false)?;
-    }
-    for list in &mgmt.aaa.accounting_lists {
-        let line = format!(
-            "aaa accounting {} {} {}",
-            list.scope,
-            list.name,
-            list.methods.join(" ")
-        );
-        tree.add_child(tree.root, &line, false, false)?;
-    }
-    for user in mgmt.aaa.local_users.values() {
+    for u in aaa.local_users.values() {
         if platform == Platform::ArubaAoscx
-            && let (Some(role), Some(pk), Some(sec)) =
-                (&user.role, &user.password_kind, &user.secret)
+            && let (Some(role), Some(pk), Some(sec)) = (&u.role, &u.password_kind, &u.secret)
             && pk.starts_with("password ")
         {
-            tree.add_child(
-                tree.root,
-                &format!("user {} group {role} {pk} {}", user.username, sec.reveal()),
-                false,
-                false,
-            )?;
+            em.r(&format!(
+                "user {} group {role} {pk} {}",
+                u.username,
+                sec.reveal()
+            ))?;
         } else {
-            let mut cmd = format!("username {}", user.username);
-            if let Some(p) = user.privilege {
-                cmd.push_str(&format!(" privilege {p}"));
-            }
-            if let Some(ref r) = user.role {
-                cmd.push_str(&format!(" role {r}"));
-            }
-            if let Some(ref sec) = user.secret {
-                let kind = user.password_kind.as_deref().unwrap_or("secret");
+            let mut cmd = format!("username {}", u.username);
+            push_kw(&mut cmd, "privilege", u.privilege);
+            push_kw(&mut cmd, "role", u.role.as_deref());
+            if let Some(ref sec) = u.secret {
+                let kind = u.password_kind.as_deref().unwrap_or("secret");
                 cmd.push_str(&format!(" {kind} {}", sec.reveal()));
             }
-            tree.add_child(tree.root, &cmd, false, false)?;
+            em.r(&cmd)?;
         }
-        for k in &user.ssh_keys {
-            tree.add_child(
-                tree.root,
-                &format!("username {} sshkey {k}", user.username),
-                false,
-                false,
-            )?;
+        for k in &u.ssh_keys {
+            em.r(&format!("username {} sshkey {k}", u.username))?;
         }
     }
 
     // Access Services
-    if let Some(ref ssh) = mgmt.access.ssh {
-        let use_eos_mgmt_ssh = platform == Platform::AristaEos
+    if let Some(ref ssh) = acc.ssh {
+        let eos_ssh = platform == Platform::AristaEos
             && (!ssh.kex.is_empty()
                 || !ssh.macs.is_empty()
                 || !ssh.ciphers.is_empty()
                 || !ssh.vrf_overrides.is_empty()
                 || !ssh.enabled
                 || ssh.idle_timeout_secs.is_some());
-        if use_eos_mgmt_ssh {
-            let sid = tree.add_child(tree.root, "management ssh", false, false)?;
-            if let Some(t) = ssh.idle_timeout_secs {
-                tree.add_child(sid, &format!("idle-timeout {t}"), false, false)?;
-            }
-            if !ssh.kex.is_empty() {
-                tree.add_child(
-                    sid,
-                    &format!("key-exchange {}", ssh.kex.join(" ")),
-                    false,
-                    false,
-                )?;
-            }
-            if !ssh.macs.is_empty() {
-                tree.add_child(sid, &format!("mac {}", ssh.macs.join(" ")), false, false)?;
-            }
-            if !ssh.ciphers.is_empty() {
-                tree.add_child(
-                    sid,
-                    &format!("cipher {}", ssh.ciphers.join(" ")),
-                    false,
-                    false,
-                )?;
-            }
+        if eos_ssh {
+            let sid = em.r("management ssh")?;
+            em.cd(sid, "idle-timeout", ssh.idle_timeout_secs)?;
+            em.cl(sid, "key-exchange", &ssh.kex)?;
+            em.cl(sid, "mac", &ssh.macs)?;
+            em.cl(sid, "cipher", &ssh.ciphers)?;
             if !ssh.enabled {
-                tree.add_child(sid, "shutdown", false, false)?;
+                em.c(sid, "shutdown")?;
             }
-            for (vname, venabled) in &ssh.vrf_overrides {
-                let vid = tree.add_child(sid, &format!("vrf {vname}"), false, false)?;
-                let state = if *venabled { "no shutdown" } else { "shutdown" };
-                tree.add_child(vid, state, false, false)?;
+            for (vname, ven) in &ssh.vrf_overrides {
+                let vid = em.c(sid, &format!("vrf {vname}"))?;
+                em.c(vid, if *ven { "no shutdown" } else { "shutdown" })?;
             }
         }
         if let Some(v) = ssh.version {
-            let cmd = if platform == Platform::CiscoXr && v == 2 {
-                "ssh server v2".to_string()
+            if platform == Platform::CiscoXr && v == 2 {
+                em.r("ssh server v2")?;
             } else {
-                format!("ip ssh version {v}")
-            };
-            tree.add_child(tree.root, &cmd, false, false)?;
+                em.r(&format!("ip ssh version {v}"))?;
+            }
         }
-        if let Some(ref src) = ssh.source_iface {
-            tree.add_child(
-                tree.root,
-                &format!("ip ssh source-interface {src}"),
-                false,
-                false,
-            )?;
+        em.ro("ip ssh source-interface", ssh.source_iface.as_deref())?;
+        if !eos_ssh {
+            em.rd("ip ssh time-out", ssh.idle_timeout_secs)?;
         }
-        if !use_eos_mgmt_ssh && let Some(t) = ssh.idle_timeout_secs {
-            tree.add_child(tree.root, &format!("ip ssh time-out {t}"), false, false)?;
-        }
-        if let Some(r) = ssh.auth_retries {
-            tree.add_child(
-                tree.root,
-                &format!("ip ssh authentication-retries {r}"),
-                false,
-                false,
-            )?;
-        }
-        if let Some(ref lm) = ssh.listen_mode {
-            tree.add_child(tree.root, &format!("ip ssh listen {lm}"), false, false)?;
-        }
+        em.rd("ip ssh authentication-retries", ssh.auth_retries)?;
+        em.ro("ip ssh listen", ssh.listen_mode.as_deref())?;
         if ssh.filetransfer {
-            tree.add_child(tree.root, "ip ssh filetransfer", false, false)?;
+            em.r("ip ssh filetransfer")?;
         }
         if let Some(ref vrf) = ssh.vrf {
             let mut cmd = format!("ssh server vrf {vrf}");
-            if let Some(ref acl) = ssh.acl_ipv4 {
-                cmd.push_str(&format!(" ipv4 {acl}"));
-            }
-            tree.add_child(tree.root, &cmd, false, false)?;
+            push_kw(&mut cmd, "ipv4", ssh.acl_ipv4.as_deref());
+            em.r(&cmd)?;
         }
     }
-    if let Some(ref lm) = mgmt.access.telnet_listen_mode {
-        tree.add_child(
-            tree.root,
-            &format!("telnet-server listen {lm}"),
-            false,
-            false,
-        )?;
+    em.ro("telnet-server listen", acc.telnet_listen_mode.as_deref())?;
+    em.ro("web-management listen", acc.web_listen_mode.as_deref())?;
+    if acc.web_ssl {
+        em.r("web-management ssl")?;
     }
-    if let Some(ref lm) = mgmt.access.web_listen_mode {
-        tree.add_child(
-            tree.root,
-            &format!("web-management listen {lm}"),
-            false,
-            false,
-        )?;
+    for l in &acc.vty_lines {
+        emit_cisco_line(em, l)?;
     }
-    if mgmt.access.web_ssl {
-        tree.add_child(tree.root, "web-management ssl", false, false)?;
+    if let Some(ref con) = acc.console {
+        emit_cisco_line(em, con)?;
     }
-    for line_cfg in &mgmt.access.vty_lines {
-        emit_cisco_line(tree, line_cfg)?;
-    }
-    if let Some(ref con) = mgmt.access.console {
-        emit_cisco_line(tree, con)?;
-    }
-    for api in &mgmt.access.apis {
-        if !api.enabled {
-            continue;
-        }
+    for api in acc.apis.iter().filter(|a| a.enabled) {
         match api.kind {
             ManagementApiKind::Netconf => {
-                tree.add_child(tree.root, "netconf-yang", false, false)?;
+                em.r("netconf-yang")?;
             }
             ManagementApiKind::Restconf => {
-                tree.add_child(tree.root, "restconf", false, false)?;
+                em.r("restconf")?;
             }
             ManagementApiKind::Http => {
-                tree.add_child(tree.root, "ip http server", false, false)?;
+                em.r("ip http server")?;
             }
             ManagementApiKind::Https => {
                 if let Some(ref v) = api.vrf {
-                    tree.add_child(tree.root, &format!("https-server vrf {v}"), false, false)?;
+                    em.r(&format!("https-server vrf {v}"))?;
                 } else {
-                    tree.add_child(tree.root, "ip http secure-server", false, false)?;
+                    em.r("ip http secure-server")?;
                 }
             }
             ManagementApiKind::Gnmi => {
-                let gid = tree.add_child(tree.root, "management api gnmi", false, false)?;
-                if let Some(p) = api.port {
-                    tree.add_child(gid, &format!("port {p}"), false, false)?;
-                }
-                if let Some(ref v) = api.vrf {
-                    tree.add_child(gid, &format!("vrf {v}"), false, false)?;
-                }
+                let gid = em.r("management api gnmi")?;
+                em.cd(gid, "port", api.port)?;
+                em.co(gid, "vrf", api.vrf.as_deref())?;
             }
         }
     }
 
-    // Observability: Syslog
-    if let Some(bytes) = mgmt.observability.syslog_buffer_bytes {
-        tree.add_child(
-            tree.root,
-            &format!("logging buffered {bytes}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(ref src) = mgmt.observability.syslog_source_iface {
-        tree.add_child(
-            tree.root,
-            &format!("logging source-interface {src}"),
-            false,
-            false,
-        )?;
-    }
-    for host in &mgmt.observability.syslog_hosts {
+    // Syslog
+    em.rd("logging buffered", obs.syslog_buffer_bytes)?;
+    em.ro(
+        "logging source-interface",
+        obs.syslog_source_iface.as_deref(),
+    )?;
+    for h in &obs.syslog_hosts {
         let mut cmd = String::from("logging host");
-        if let Some(ref v) = host.vrf {
-            cmd.push_str(&format!(" vrf {v}"));
-        }
-        cmd.push_str(&format!(" {}", host.host));
-        if let Some(ref tr) = host.transport {
-            cmd.push_str(&format!(" transport {tr}"));
-        }
-        if let Some(p) = host.port {
-            cmd.push_str(&format!(" port {p}"));
-        }
-        tree.add_child(tree.root, &cmd, false, false)?;
+        push_kw(&mut cmd, "vrf", h.vrf.as_deref());
+        cmd.push_str(&format!(" {}", h.host));
+        push_kw(&mut cmd, "transport", h.transport.as_deref());
+        push_kw(&mut cmd, "port", h.port);
+        em.r(&cmd)?;
     }
 
-    // Observability: SNMP
-    let snmp = &mgmt.observability.snmp;
+    // SNMP
+    let snmp = &obs.snmp;
     if snmp.v3_enabled {
-        tree.add_child(tree.root, "snmpv3 enable", false, false)?;
+        em.r("snmpv3 enable")?;
     }
     if snmp.v3_only {
-        let cmd = if platform == Platform::HpProcurve {
+        em.r(if platform == Platform::HpProcurve {
             "snmpv3 only"
         } else {
             "snmp-server snmpv3-only"
+        })?;
+    }
+    em.ro("snmp-server vrf", snmp.vrf.as_deref())?;
+    em.ro("snmp-server listen", snmp.listen_mode.as_deref())?;
+    em.ro("snmp-server engineID local", snmp.engine_id.as_deref())?;
+    em.ro("snmp-server location", snmp.location.as_deref())?;
+    em.ro("snmp-server contact", snmp.contact.as_deref())?;
+    em.ro(
+        "snmp-server source-interface traps",
+        snmp.source_iface.as_deref(),
+    )?;
+    for c in &snmp.communities {
+        let rw = c.access_mode.eq_ignore_ascii_case("rw");
+        let mode = match (platform == Platform::RuckusFastiron, rw) {
+            (true, true) => "rw",
+            (true, false) => "ro",
+            (false, true) => "RW",
+            (false, false) => "RO",
         };
-        tree.add_child(tree.root, cmd, false, false)?;
-    }
-    if let Some(ref vrf) = snmp.vrf {
-        tree.add_child(tree.root, &format!("snmp-server vrf {vrf}"), false, false)?;
-    }
-    if let Some(ref lm) = snmp.listen_mode {
-        tree.add_child(tree.root, &format!("snmp-server listen {lm}"), false, false)?;
-    }
-    if let Some(ref eid) = snmp.engine_id {
-        tree.add_child(
-            tree.root,
-            &format!("snmp-server engineID local {eid}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(ref loc) = snmp.location {
-        tree.add_child(
-            tree.root,
-            &format!("snmp-server location {loc}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(ref c) = snmp.contact {
-        tree.add_child(tree.root, &format!("snmp-server contact {c}"), false, false)?;
-    }
-    if let Some(ref src) = snmp.source_iface {
-        tree.add_child(
-            tree.root,
-            &format!("snmp-server source-interface traps {src}"),
-            false,
-            false,
-        )?;
-    }
-    for comm in &snmp.communities {
-        let mode = if platform == Platform::RuckusFastiron {
-            if comm.access_mode.eq_ignore_ascii_case("rw") {
-                "rw"
-            } else {
-                "ro"
-            }
-        } else if comm.access_mode.eq_ignore_ascii_case("rw") {
-            "RW"
-        } else {
-            "RO"
-        };
-        let cmd = match (&comm.client_filter, platform) {
-            (Some(acl), _) => {
-                format!(
-                    "snmp-server community {} {mode} {acl}",
-                    comm.community.reveal()
-                )
-            }
+        let cmd = match (&c.client_filter, platform) {
+            (Some(acl), _) => format!(
+                "snmp-server community {} {mode} {acl}",
+                c.community.reveal()
+            ),
             (None, Platform::ArubaAoscx) if mode == "RO" => {
-                format!("snmp-server community {}", comm.community.reveal())
+                format!("snmp-server community {}", c.community.reveal())
             }
-            (None, _) => format!("snmp-server community {} {mode}", comm.community.reveal()),
+            (None, _) => format!("snmp-server community {} {mode}", c.community.reveal()),
         };
-        tree.add_child(tree.root, &cmd, false, false)?;
+        em.r(&cmd)?;
     }
-    for view in &snmp.v3_views {
-        let inc = if view.included {
-            "included"
-        } else {
-            "excluded"
-        };
-        tree.add_child(
-            tree.root,
-            &format!("snmp-server view {} {} {inc}", view.name, view.oid_subtree),
-            false,
-            false,
-        )?;
+    for v in &snmp.v3_views {
+        let inc = if v.included { "included" } else { "excluded" };
+        em.r(&format!(
+            "snmp-server view {} {} {inc}",
+            v.name, v.oid_subtree
+        ))?;
     }
-    for grp in &snmp.v3_groups {
+    for g in &snmp.v3_groups {
         let mut cmd = format!(
             "snmp-server group {} v3 {}",
-            grp.name,
-            sec_level_cisco_str(grp.security_level)
+            g.name,
+            sec_level_str(g.security_level, true, false)
         );
-        if let Some(ref rv) = grp.read_view {
-            cmd.push_str(&format!(" read {rv}"));
-        }
-        if let Some(ref wv) = grp.write_view {
-            cmd.push_str(&format!(" write {wv}"));
-        }
-        if let Some(ref acl) = grp.acl {
-            cmd.push_str(&format!(" access {acl}"));
-        }
-        tree.add_child(tree.root, &cmd, false, false)?;
+        push_kw(&mut cmd, "read", g.read_view.as_deref());
+        push_kw(&mut cmd, "write", g.write_view.as_deref());
+        push_kw(&mut cmd, "access", g.acl.as_deref());
+        em.r(&cmd)?;
     }
-    for user in &snmp.v3_users {
-        if platform == Platform::HpProcurve
-            && user.auth_protocol.is_none()
-            && user.priv_protocol.is_none()
-            && user.acl.is_none()
-        {
-            tree.add_child(
-                tree.root,
-                &format!("snmpv3 user \"{}\"", user.username),
-                false,
-                false,
-            )?;
-            if !user.group.is_empty() {
-                tree.add_child(
-                    tree.root,
-                    &format!(
-                        "snmpv3 group {} user \"{}\" sec-model ver3",
-                        user.group, user.username
-                    ),
-                    false,
-                    false,
-                )?;
+    for u in &snmp.v3_users {
+        let no_creds = u.auth_protocol.is_none() && u.priv_protocol.is_none() && u.acl.is_none();
+        if platform == Platform::HpProcurve && no_creds {
+            em.r(&format!("snmpv3 user \"{}\"", u.username))?;
+            if !u.group.is_empty() {
+                em.r(&format!(
+                    "snmpv3 group {} user \"{}\" sec-model ver3",
+                    u.group, u.username
+                ))?;
             }
-        } else if platform == Platform::ArubaAoscx && user.group.is_empty() {
-            let mut cmd = format!("snmpv3 user {}", user.username);
-            if let (Some(ap), Some(ak)) = (&user.auth_protocol, &user.auth_secret) {
+        } else if platform == Platform::ArubaAoscx && u.group.is_empty() {
+            let mut cmd = format!("snmpv3 user {}", u.username);
+            if let (Some(ap), Some(ak)) = (&u.auth_protocol, &u.auth_secret) {
                 cmd.push_str(&format!(" auth {ap} auth-pass ciphertext {}", ak.reveal()));
             }
-            if let (Some(pp), Some(pk)) = (&user.priv_protocol, &user.priv_secret) {
+            if let (Some(pp), Some(pk)) = (&u.priv_protocol, &u.priv_secret) {
                 cmd.push_str(&format!(" priv {pp} priv-pass ciphertext {}", pk.reveal()));
             }
-            tree.add_child(tree.root, &cmd, false, false)?;
-        } else if platform == Platform::CiscoNxos
-            && user.auth_protocol.is_none()
-            && user.priv_protocol.is_none()
-            && user.acl.is_none()
-            && !user.localized_key
-        {
-            tree.add_child(
-                tree.root,
-                &format!("snmp-server user {} {}", user.username, user.group),
-                false,
-                false,
-            )?;
+            em.r(&cmd)?;
+        } else if platform == Platform::CiscoNxos && no_creds && !u.localized_key {
+            em.r(&format!("snmp-server user {} {}", u.username, u.group))?;
         } else {
-            let mut cmd = format!("snmp-server user {} {} v3", user.username, user.group);
-            if let (Some(ap), Some(ak)) = (&user.auth_protocol, &user.auth_secret) {
+            let mut cmd = format!("snmp-server user {} {} v3", u.username, u.group);
+            if let (Some(ap), Some(ak)) = (&u.auth_protocol, &u.auth_secret) {
                 cmd.push_str(&format!(" auth {ap} {}", ak.reveal()));
             }
-            if let (Some(pp), Some(pk)) = (&user.priv_protocol, &user.priv_secret) {
+            if let (Some(pp), Some(pk)) = (&u.priv_protocol, &u.priv_secret) {
                 cmd.push_str(&format!(" priv {pp} {}", pk.reveal()));
             }
-            if let Some(ref acl) = user.acl {
-                cmd.push_str(&format!(" access {acl}"));
-            }
-            if user.localized_key {
+            push_kw(&mut cmd, "access", u.acl.as_deref());
+            if u.localized_key {
                 cmd.push_str(" localizedkey");
             }
-            tree.add_child(tree.root, &cmd, false, false)?;
+            em.r(&cmd)?;
         }
     }
-    for trap in &snmp.trap_hosts {
-        let mut cmd = format!("snmp-server host {}", trap.host);
-        if let Some(ref v) = trap.vrf {
-            cmd.push_str(&format!(" vrf {v}"));
+    for t in &snmp.trap_hosts {
+        let mut cmd = format!("snmp-server host {}", t.host);
+        push_kw(&mut cmd, "vrf", t.vrf.as_deref());
+        cmd.push_str(&format!(" version {}", t.version));
+        if let Some(ref c) = t.credential {
+            cmd.push_str(&format!(" {}", c.reveal()));
         }
-        cmd.push_str(&format!(" version {}", trap.version));
-        if let Some(ref cred) = trap.credential {
-            cmd.push_str(&format!(" {}", cred.reveal()));
-        }
-        tree.add_child(tree.root, &cmd, false, false)?;
+        em.r(&cmd)?;
     }
 
-    // Observability: Flow exporters & Telemetry
-    for exp in &mgmt.observability.flow_exporters {
+    // Flow exporters & Telemetry
+    for exp in &obs.flow_exporters {
         if exp.protocol == FlowExportProtocol::Sflow {
             let mut cmd = format!("sflow destination {}", exp.destination);
             if let Some(p) = exp.port {
                 cmd.push_str(&format!(" {p}"));
             }
-            if let Some(ref v) = exp.vrf {
-                cmd.push_str(&format!(" vrf {v}"));
-            }
-            tree.add_child(tree.root, &cmd, false, false)?;
-            if let Some(rate) = exp.sampling_rate {
-                tree.add_child(tree.root, &format!("sflow sample {rate}"), false, false)?;
-            }
-            if let Some(ref src) = exp.source_iface {
-                tree.add_child(
-                    tree.root,
-                    &format!("sflow source-interface {src}"),
-                    false,
-                    false,
-                )?;
-            }
+            push_kw(&mut cmd, "vrf", exp.vrf.as_deref());
+            em.r(&cmd)?;
+            em.rd("sflow sample", exp.sampling_rate)?;
+            em.ro("sflow source-interface", exp.source_iface.as_deref())?;
         } else {
-            let eid = tree.add_child(
-                tree.root,
-                &format!("flow exporter {}", exp.name),
-                false,
-                false,
-            )?;
+            let eid = em.r(&format!("flow exporter {}", exp.name))?;
             let mut dest = format!("destination {}", exp.destination);
-            if let Some(ref v) = exp.vrf {
-                dest.push_str(&format!(" vrf {v}"));
-            }
-            tree.add_child(eid, &dest, false, false)?;
-            if let Some(p) = exp.port {
-                tree.add_child(eid, &format!("transport udp {p}"), false, false)?;
-            }
-            if let Some(ref src) = exp.source_iface {
-                tree.add_child(eid, &format!("source {src}"), false, false)?;
-            }
-            let proto = match exp.protocol {
-                FlowExportProtocol::Ipfix => "ipfix",
-                FlowExportProtocol::NetFlowV9 | FlowExportProtocol::Sflow => "netflow-v9",
+            push_kw(&mut dest, "vrf", exp.vrf.as_deref());
+            em.c(eid, &dest)?;
+            em.cd(eid, "transport udp", exp.port)?;
+            em.co(eid, "source", exp.source_iface.as_deref())?;
+            let proto = if exp.protocol == FlowExportProtocol::Ipfix {
+                "ipfix"
+            } else {
+                "netflow-v9"
             };
-            tree.add_child(eid, &format!("export-protocol {proto}"), false, false)?;
+            em.c(eid, &format!("export-protocol {proto}"))?;
         }
     }
-    if !mgmt.observability.telemetry_subscriptions.is_empty()
-        || !mgmt.observability.telemetry_sensor_groups.is_empty()
-        || !mgmt.observability.telemetry_destination_groups.is_empty()
+    if !obs.telemetry_subscriptions.is_empty()
+        || !obs.telemetry_sensor_groups.is_empty()
+        || !obs.telemetry_destination_groups.is_empty()
     {
-        let tid = tree.add_child(tree.root, "telemetry model-driven", false, false)?;
-        for dg in &mgmt.observability.telemetry_destination_groups {
-            let dgid =
-                tree.add_child(tid, &format!("destination-group {}", dg.name), false, false)?;
+        let tid = em.r("telemetry model-driven")?;
+        for dg in &obs.telemetry_destination_groups {
+            let dgid = em.c(tid, &format!("destination-group {}", dg.name))?;
             if let (Some(af), Some(addr)) = (&dg.address_family, &dg.address) {
                 let mut af_line = format!("address-family {af} {addr}");
-                if let Some(p) = dg.port {
-                    af_line.push_str(&format!(" port {p}"));
-                }
-                let afid = tree.add_child(dgid, &af_line, false, false)?;
-                if let Some(ref enc) = dg.encoding {
-                    tree.add_child(afid, &format!("encoding {enc}"), false, false)?;
-                }
-                if let Some(ref proto) = dg.protocol {
-                    tree.add_child(afid, &format!("protocol {proto}"), false, false)?;
-                }
+                push_kw(&mut af_line, "port", dg.port);
+                let afid = em.c(dgid, &af_line)?;
+                em.co(afid, "encoding", dg.encoding.as_deref())?;
+                em.co(afid, "protocol", dg.protocol.as_deref())?;
             }
         }
-        for sg in &mgmt.observability.telemetry_sensor_groups {
-            let sgid = tree.add_child(tid, &format!("sensor-group {}", sg.name), false, false)?;
-            for path in &sg.sensor_paths {
-                tree.add_child(sgid, &format!("sensor-path {path}"), false, false)?;
+        for sg in &obs.telemetry_sensor_groups {
+            let sgid = em.c(tid, &format!("sensor-group {}", sg.name))?;
+            for p in &sg.sensor_paths {
+                em.c(sgid, &format!("sensor-path {p}"))?;
             }
         }
-        for sub in &mgmt.observability.telemetry_subscriptions {
-            let sid = tree.add_child(tid, &format!("subscription {}", sub.name), false, false)?;
-            if let Some(ms) = sub.sample_interval_ms {
-                tree.add_child(sid, &format!("sample-interval {ms}"), false, false)?;
+        for sub in &obs.telemetry_subscriptions {
+            let sid = em.c(tid, &format!("subscription {}", sub.name))?;
+            em.cd(sid, "sample-interval", sub.sample_interval_ms)?;
+            for p in &sub.sensor_paths {
+                em.c(sid, &format!("sensor-path {p}"))?;
             }
-            for path in &sub.sensor_paths {
-                tree.add_child(sid, &format!("sensor-path {path}"), false, false)?;
-            }
-            if let Some(ref d) = sub.destination {
-                tree.add_child(sid, &format!("destination {d}"), false, false)?;
-            }
+            em.co(sid, "destination", sub.destination.as_deref())?;
         }
     }
 
-    // PKI / TLS Trust Stores
+    // PKI / TLS
     if let Some(ref pki) = mgmt.pki {
         for app in &pki.applications {
-            tree.add_child(
-                tree.root,
-                &format!("crypto pki application {app}"),
-                false,
-                false,
-            )?;
+            em.r(&format!("crypto pki application {app}"))?;
         }
         for tp in &pki.trustpoints {
             let hdr = match tp.kind.as_str() {
@@ -3051,59 +2340,34 @@ fn emit_cisco_style_management(
                 "certificate-chain" => format!("crypto pki certificate chain {}", tp.name),
                 _ => format!("crypto pki trustpoint {}", tp.name),
             };
-            let tpid = tree.add_child(tree.root, &hdr, false, false)?;
-            if let Some(ref enr) = tp.enrollment {
-                tree.add_child(tpid, &format!("enrollment {enr}"), false, false)?;
-            }
-            if let Some(ref sn) = tp.subject_name {
-                tree.add_child(tpid, &format!("subject-name {sn}"), false, false)?;
-            }
-            if let Some(ref rc) = tp.revocation_check {
-                tree.add_child(tpid, &format!("revocation-check {rc}"), false, false)?;
-            }
-            if let Some(ref rsa) = tp.rsakeypair {
-                tree.add_child(tpid, &format!("rsakeypair {rsa}"), false, false)?;
-            }
-            if let Some(ref ocsp) = tp.ocsp_enforcement {
-                tree.add_child(
-                    tpid,
-                    &format!("ocsp enforcement-level {ocsp}"),
-                    false,
-                    false,
-                )?;
-            }
-            if let Some(ref vrf) = tp.ocsp_vrf {
-                tree.add_child(tpid, &format!("ocsp vrf {vrf}"), false, false)?;
-            }
-            let mut cert_parent: Option<NodeId> = None;
-            for cline in &tp.certificate_lines {
-                if let Some(stripped) = cline.strip_prefix("  ") {
-                    let parent = cert_parent.unwrap_or(tpid);
-                    tree.add_child(parent, stripped, false, false)?;
+            let tpid = em.r(&hdr)?;
+            em.co(tpid, "enrollment", tp.enrollment.as_deref())?;
+            em.co(tpid, "subject-name", tp.subject_name.as_deref())?;
+            em.co(tpid, "revocation-check", tp.revocation_check.as_deref())?;
+            em.co(tpid, "rsakeypair", tp.rsakeypair.as_deref())?;
+            em.co(
+                tpid,
+                "ocsp enforcement-level",
+                tp.ocsp_enforcement.as_deref(),
+            )?;
+            em.co(tpid, "ocsp vrf", tp.ocsp_vrf.as_deref())?;
+            let mut cert_p = None;
+            for cl in &tp.certificate_lines {
+                if let Some(s) = cl.strip_prefix("  ") {
+                    em.c(cert_p.unwrap_or(tpid), s)?;
                 } else {
-                    let cid = tree.add_child(tpid, cline, false, false)?;
-                    cert_parent = Some(cid);
+                    cert_p = Some(em.c(tpid, cl)?);
                 }
             }
         }
         if !pki.ssl_profiles.is_empty() {
-            let msid = tree.add_child(tree.root, "management security", false, false)?;
+            let msid = em.r("management security")?;
             for prof in &pki.ssl_profiles {
-                let pid =
-                    tree.add_child(msid, &format!("ssl profile {}", prof.name), false, false)?;
-                if !prof.tls_versions.is_empty() {
-                    tree.add_child(
-                        pid,
-                        &format!("tls versions {}", prof.tls_versions.join(" ")),
-                        false,
-                        false,
-                    )?;
-                }
-                if let Some(ref cl) = prof.cipher_list {
-                    tree.add_child(pid, &format!("cipher-list {cl}"), false, false)?;
-                }
+                let pid = em.c(msid, &format!("ssl profile {}", prof.name))?;
+                em.cl(pid, "tls versions", &prof.tls_versions)?;
+                em.co(pid, "cipher-list", prof.cipher_list.as_deref())?;
                 if let (Some(cert), Some(key)) = (&prof.certificate, &prof.key_file) {
-                    tree.add_child(pid, &format!("certificate {cert} key {key}"), false, false)?;
+                    em.c(pid, &format!("certificate {cert} key {key}"))?;
                 }
             }
         }
@@ -3116,66 +2380,53 @@ fn emit_cisco_style_management(
         || copp.host_protect_acl_v4.is_some()
         || copp.host_protect_acl_v6.is_some()
     {
-        let cid = tree.add_child(tree.root, "control-plane", false, false)?;
-        if let Some(ref p) = copp.service_policy_in {
-            tree.add_child(cid, &format!("service-policy input {p}"), false, false)?;
-        }
-        if let Some(ref p) = copp.service_policy_out {
-            tree.add_child(cid, &format!("service-policy output {p}"), false, false)?;
-        }
+        let cid = em.r("control-plane")?;
+        em.co(
+            cid,
+            "service-policy input",
+            copp.service_policy_in.as_deref(),
+        )?;
+        em.co(
+            cid,
+            "service-policy output",
+            copp.service_policy_out.as_deref(),
+        )?;
         if let Some(ref a) = copp.host_protect_acl_v4 {
-            tree.add_child(cid, &format!("ip access-group {a} in"), false, false)?;
+            em.c(cid, &format!("ip access-group {a} in"))?;
         }
         if let Some(ref a) = copp.host_protect_acl_v6 {
-            tree.add_child(cid, &format!("ipv6 access-group {a} in"), false, false)?;
+            em.c(cid, &format!("ipv6 access-group {a} in"))?;
         }
     }
-
     Ok(())
 }
 
-fn emit_cisco_line(tree: &mut Tree, line_cfg: &LineAccessConfig) -> Result<(), RenderError> {
-    let lid = tree.add_child(tree.root, &format!("line {}", line_cfg.name), false, false)?;
-    if !line_cfg.transport_input.is_empty() {
-        tree.add_child(
-            lid,
-            &format!("transport input {}", line_cfg.transport_input.join(" ")),
-            false,
-            false,
-        )?;
+fn emit_cisco_line(em: &mut Em<'_>, l: &LineAccessConfig) -> Result<(), RenderError> {
+    let lid = em.r(&format!("line {}", l.name))?;
+    em.cl(lid, "transport input", &l.transport_input)?;
+    em.cl(lid, "transport output", &l.transport_output)?;
+    if l.logging_synchronous {
+        em.c(lid, "logging synchronous")?;
     }
-    if !line_cfg.transport_output.is_empty() {
-        tree.add_child(
-            lid,
-            &format!("transport output {}", line_cfg.transport_output.join(" ")),
-            false,
-            false,
-        )?;
-    }
-    if line_cfg.logging_synchronous {
-        tree.add_child(lid, "logging synchronous", false, false)?;
-    }
-    if let Some(sb) = line_cfg.stopbits {
-        tree.add_child(lid, &format!("stopbits {sb}"), false, false)?;
-    }
-    if let Some(ref acl) = line_cfg.acl_in_v4 {
-        let cmd = if line_cfg.vrf.as_deref() == Some("vrf-also") {
-            format!("access-class {acl} in vrf-also")
+    em.cd(lid, "stopbits", l.stopbits)?;
+    if let Some(ref acl) = l.acl_in_v4 {
+        let sfx = if l.vrf.as_deref() == Some("vrf-also") {
+            " vrf-also"
         } else {
-            format!("access-class {acl} in")
+            ""
         };
-        tree.add_child(lid, &cmd, false, false)?;
+        em.c(lid, &format!("access-class {acl} in{sfx}"))?;
     }
-    if let Some(ref acl6) = line_cfg.acl_in_v6 {
-        tree.add_child(lid, &format!("ipv6 access-class {acl6} in"), false, false)?;
+    if let Some(ref acl6) = l.acl_in_v6 {
+        em.c(lid, &format!("ipv6 access-class {acl6} in"))?;
     }
-    if let Some(ref auth) = line_cfg.login_authentication {
-        tree.add_child(lid, &format!("login authentication {auth}"), false, false)?;
-    }
-    if let Some(secs) = line_cfg.exec_timeout_secs {
-        let mins = secs / 60;
-        let rem = secs % 60;
-        tree.add_child(lid, &format!("exec-timeout {mins} {rem}"), false, false)?;
+    em.co(
+        lid,
+        "login authentication",
+        l.login_authentication.as_deref(),
+    )?;
+    if let Some(secs) = l.exec_timeout_secs {
+        em.c(lid, &format!("exec-timeout {} {}", secs / 60, secs % 60))?;
     }
     Ok(())
 }
@@ -3184,148 +2435,100 @@ fn emit_cisco_line(tree: &mut Tree, line_cfg: &LineAccessConfig) -> Result<(), R
 // Family 2: Juniper Junos (`set ...`)
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_lines)]
-fn lower_junos_management(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
-    let top_ids: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
-    for top_id in top_ids {
-        if consumed.is_consumed(top_id) {
-            continue;
-        }
-        let Some(node) = tree.get(top_id) else {
-            continue;
-        };
-        let line = node.text.trim();
+fn lower_junos_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
+    for (top_id, _, line) in unconsumed_top(tree, ctx.consumed) {
         let body = line.strip_prefix("set ").unwrap_or(line);
-        let tokens: Vec<&str> = body.split_whitespace().collect();
-        if tokens.len() < 2 {
+        let t: Vec<&str> = body.split_whitespace().collect();
+        if t.len() < 2 {
             continue;
         }
-
-        if tokens[0] == "system" {
-            match tokens[1] {
-                "domain-name" if tokens.len() >= 3 => {
-                    model.management_mut().identity.domain_name = Some(tokens[2].to_string());
-                    consumed.mark(top_id);
+        if t[0] == "system" {
+            match t[1] {
+                "domain-name" if t.len() >= 3 => {
+                    ctx.m().identity.domain_name = Some(t[2].to_string());
+                    ctx.mark(top_id);
                 }
-                "domain-search" if tokens.len() >= 3 => {
-                    let dom = tokens[2].to_string();
-                    let list = &mut model.management_mut().identity.domain_search;
-                    if !list.contains(&dom) {
-                        list.push(dom);
-                    }
-                    consumed.mark(top_id);
+                "domain-search" if t.len() >= 3 => {
+                    push_unique(&mut ctx.m().identity.domain_search, t[2].to_string());
+                    ctx.mark(top_id);
                 }
-                "time-zone" if tokens.len() >= 3 => {
-                    model.management_mut().identity.timezone = Some(tokens[2..].join(" "));
-                    consumed.mark(top_id);
+                "time-zone" if t.len() >= 3 => {
+                    ctx.m().identity.timezone = Some(t[2..].join(" "));
+                    ctx.mark(top_id);
                 }
-                "login" if tokens.len() >= 4 && tokens[2] == "message" => {
-                    model.management_mut().identity.login_banner =
-                        Some(strip_quotes(&tokens[3..].join(" ")));
-                    consumed.mark(top_id);
+                "login" if t.len() >= 4 && t[2] == "message" => {
+                    ctx.m().identity.login_banner = Some(strip_quotes(&t[3..].join(" ")));
+                    ctx.mark(top_id);
                 }
-                "login" if tokens.len() >= 4 && tokens[2] == "announcement" => {
-                    model.management_mut().identity.motd_banner =
-                        Some(strip_quotes(&tokens[3..].join(" ")));
-                    consumed.mark(top_id);
+                "login" if t.len() >= 4 && t[2] == "announcement" => {
+                    ctx.m().identity.motd_banner = Some(strip_quotes(&t[3..].join(" ")));
+                    ctx.mark(top_id);
                 }
-                "login" if tokens.len() >= 5 && tokens[2] == "user" => {
-                    let uname = tokens[3].to_string();
-                    let user = model
-                        .management_mut()
-                        .aaa
-                        .local_users
-                        .entry(uname.clone())
-                        .or_insert_with(|| LocalUser {
-                            username: uname,
-                            ..LocalUser::default()
-                        });
-                    if tokens[4] == "class" && tokens.len() >= 6 {
-                        user.role = Some(tokens[5].to_string());
-                        consumed.mark(top_id);
-                    } else if tokens[4] == "authentication" && tokens.len() >= 7 {
-                        if tokens[5] == "encrypted-password" {
-                            user.secret = Some(SecretValue::new(strip_quotes(tokens[6])));
-                            consumed.mark(top_id);
-                        } else if tokens[5].starts_with("ssh-") {
-                            user.ssh_keys.push(strip_quotes(&tokens[6..].join(" ")));
-                            consumed.mark(top_id);
+                "login" if t.len() >= 5 && t[2] == "user" => {
+                    let u = ctx.user(t[3].to_string());
+                    if t[4] == "class" && t.len() >= 6 {
+                        u.role = Some(t[5].to_string());
+                        ctx.mark(top_id);
+                    } else if t[4] == "authentication" && t.len() >= 7 {
+                        if t[5] == "encrypted-password" {
+                            u.secret = Some(SecretValue::new(strip_quotes(t[6])));
+                            ctx.mark(top_id);
+                        } else if t[5].starts_with("ssh-") {
+                            u.ssh_keys.push(strip_quotes(&t[6..].join(" ")));
+                            ctx.mark(top_id);
                         }
                     }
                 }
-                "ntp" if tokens.len() >= 4 && tokens[2] == "server" => {
-                    let addr = tokens[3].to_string();
-                    let vrf = find_kw_value(&tokens, "routing-instance").map(str::to_string);
-                    let key_id = find_kw_value(&tokens, "key").and_then(|s| s.parse::<u32>().ok());
-                    let prefer = tokens.contains(&"prefer");
-                    if let Some(ref v) = vrf {
-                        record_ref(model, StructureKind::Vrf, v, "junos ntp server vrf", line);
-                    }
-                    push_unique_ntp(
-                        model.management_mut(),
-                        NtpServerEntry {
-                            address: addr,
-                            vrf,
-                            source_iface: None,
-                            prefer,
-                            key_id,
-                        },
-                    );
-                    consumed.mark(top_id);
+                "ntp" if t.len() >= 4 && t[2] == "server" => {
+                    let vrf = kw(&t, "routing-instance").map(str::to_string);
+                    ctx.vrf_ref(vrf.as_deref(), "junos ntp server vrf", line);
+                    ctx.ntp(NtpServerEntry {
+                        address: t[3].to_string(),
+                        vrf,
+                        source_iface: None,
+                        prefer: t.contains(&"prefer"),
+                        key_id: kw_u32(&t, "key"),
+                    });
+                    ctx.mark(top_id);
                 }
-                "ntp" if tokens.len() >= 4 && tokens[2] == "source-address" => {
-                    model.management_mut().time_and_naming.ntp_source_iface =
-                        Some(tokens[3].to_string());
-                    consumed.mark(top_id);
+                "ntp" if t.len() >= 4 && t[2] == "source-address" => {
+                    ctx.m().time_and_naming.ntp_source_iface = Some(t[3].to_string());
+                    ctx.mark(top_id);
                 }
-                "ntp" if tokens.len() >= 6 && tokens[2] == "authentication-key" => {
-                    if let Ok(kid) = tokens[3].parse::<u32>()
-                        && let Some(val) = find_kw_value(&tokens, "value")
+                "ntp" if t.len() >= 6 && t[2] == "authentication-key" => {
+                    if let Ok(kid) = t[3].parse::<u32>()
+                        && let Some(val) = kw(&t, "value")
                     {
-                        model
-                            .management_mut()
+                        ctx.m()
                             .time_and_naming
                             .ntp_keys
                             .insert(kid, SecretValue::new(strip_quotes(val)));
-                        consumed.mark(top_id);
+                        ctx.mark(top_id);
                     }
                 }
-                "name-server" if tokens.len() >= 3 => {
-                    let addr = tokens[2].to_string();
-                    let vrf = find_kw_value(&tokens, "routing-instance").map(str::to_string);
-                    if let Some(ref v) = vrf {
-                        record_ref(model, StructureKind::Vrf, v, "junos dns vrf", line);
-                    }
-                    push_unique_dns(
-                        model.management_mut(),
-                        DnsServerEntry {
-                            address: addr,
-                            vrf,
-                            source_iface: None,
-                        },
-                    );
-                    consumed.mark(top_id);
+                "name-server" if t.len() >= 3 => {
+                    let vrf = kw(&t, "routing-instance").map(str::to_string);
+                    ctx.vrf_ref(vrf.as_deref(), "junos dns vrf", line);
+                    ctx.dns(t[2].to_string(), vrf);
+                    ctx.mark(top_id);
                 }
-                "tacplus-server" | "radius-server" if tokens.len() >= 3 => {
-                    let proto = if tokens[1] == "tacplus-server" {
+                "tacplus-server" | "radius-server" if t.len() >= 3 => {
+                    let proto = if t[1] == "tacplus-server" {
                         AaaGroupProtocol::TacacsPlus
                     } else {
                         AaaGroupProtocol::Radius
                     };
-                    let host = tokens[2].to_string();
-                    let vrf = find_kw_value(&tokens, "routing-instance").map(str::to_string);
-                    let key =
-                        find_kw_value(&tokens, "secret").map(|s| SecretValue::new(strip_quotes(s)));
-                    if let Some(ref v) = vrf {
-                        record_ref(model, StructureKind::Vrf, v, "junos aaa server vrf", line);
-                    }
-                    let grp = upsert_aaa_group(model.management_mut(), tokens[1], proto);
+                    let host = t[2].to_string();
+                    let vrf = kw(&t, "routing-instance").map(str::to_string);
+                    let key = kw(&t, "secret").map(|s| SecretValue::new(strip_quotes(s)));
+                    ctx.vrf_ref(vrf.as_deref(), "junos aaa server vrf", line);
+                    let grp = ctx.aaa_group(t[1], proto);
                     if grp.vrf.is_none() {
                         grp.vrf = vrf;
                     }
-                    if let Some(existing) = grp.servers.iter_mut().find(|s| s.host == host) {
+                    if let Some(ex) = grp.servers.iter_mut().find(|s| s.host == host) {
                         if key.is_some() {
-                            existing.key = key;
+                            ex.key = key;
                         }
                     } else {
                         grp.servers.push(AaaGroupMember {
@@ -3334,527 +2537,287 @@ fn lower_junos_management(tree: &Tree, model: &mut NeutralConfig, consumed: &mut
                             ..AaaGroupMember::default()
                         });
                     }
-                    consumed.mark(top_id);
+                    ctx.mark(top_id);
                 }
-                "services" if tokens.len() >= 3 => match tokens[2] {
-                    "ssh" => {
-                        if tokens.len() >= 5 && tokens[3] == "protocol-version" {
-                            let ssh = model.management_mut().access.ssh.get_or_insert_with(|| {
-                                SshServiceConfig {
-                                    enabled: true,
-                                    ..SshServiceConfig::default()
-                                }
-                            });
-                            ssh.version = if tokens[4].contains('2') {
-                                Some(2)
-                            } else {
-                                Some(1)
-                            };
-                            consumed.mark(top_id);
-                        }
+                "services" if t.len() >= 3 => match t[2] {
+                    "ssh" if t.len() >= 5 && t[3] == "protocol-version" => {
+                        ctx.ssh(None).version = Some(if t[4].contains('2') { 2 } else { 1 });
+                        ctx.mark(top_id);
                     }
                     "netconf" => {
-                        push_unique_api(
-                            model.management_mut(),
-                            ManagementApiConfig {
-                                kind: ManagementApiKind::Netconf,
-                                enabled: true,
-                                port: Some(830),
-                                vrf: None,
-                                tls_profile: None,
-                                acl: None,
-                            },
-                        );
-                        consumed.mark(top_id);
+                        ctx.api(ManagementApiKind::Netconf, Some(830), None, None);
+                        ctx.mark(top_id);
                     }
                     "rest" => {
-                        let port =
-                            find_kw_value(&tokens, "port").and_then(|s| s.parse::<u16>().ok());
-                        push_unique_api(
-                            model.management_mut(),
-                            ManagementApiConfig {
-                                kind: ManagementApiKind::Restconf,
-                                enabled: true,
-                                port: port.or(Some(443)),
-                                vrf: None,
-                                tls_profile: None,
-                                acl: None,
-                            },
+                        ctx.api(
+                            ManagementApiKind::Restconf,
+                            kw_u16(&t, "port").or(Some(443)),
+                            None,
+                            None,
                         );
-                        consumed.mark(top_id);
+                        ctx.mark(top_id);
                     }
                     "extension-service" => {
-                        let port =
-                            find_kw_value(&tokens, "port").and_then(|s| s.parse::<u16>().ok());
-                        push_unique_api(
-                            model.management_mut(),
-                            ManagementApiConfig {
-                                kind: ManagementApiKind::Gnmi,
-                                enabled: true,
-                                port: port.or(Some(50051)),
-                                vrf: None,
-                                tls_profile: None,
-                                acl: None,
-                            },
+                        ctx.api(
+                            ManagementApiKind::Gnmi,
+                            kw_u16(&t, "port").or(Some(50051)),
+                            None,
+                            None,
                         );
-                        consumed.mark(top_id);
+                        ctx.mark(top_id);
                     }
                     _ => {}
                 },
-                "syslog" if tokens.len() >= 4 && tokens[2] == "host" => {
-                    let host = tokens[3].to_string();
-                    let vrf = find_kw_value(&tokens, "routing-instance").map(str::to_string);
-                    let sev = tokens.get(5).map(|s| (*s).to_string());
-                    if let Some(ref v) = vrf {
-                        record_ref(model, StructureKind::Vrf, v, "junos syslog vrf", line);
-                    }
-                    push_unique_syslog(
-                        model.management_mut(),
-                        SyslogTarget {
-                            host,
-                            vrf,
-                            transport: None,
-                            port: None,
-                            facility: tokens.get(4).map(|s| (*s).to_string()),
-                            min_severity: sev,
-                            source_iface: None,
-                        },
-                    );
-                    consumed.mark(top_id);
+                "syslog" if t.len() >= 4 && t[2] == "host" => {
+                    let vrf = kw(&t, "routing-instance").map(str::to_string);
+                    ctx.vrf_ref(vrf.as_deref(), "junos syslog vrf", line);
+                    ctx.syslog(SyslogTarget {
+                        host: t[3].to_string(),
+                        vrf,
+                        transport: None,
+                        port: None,
+                        facility: t.get(4).map(|s| (*s).to_string()),
+                        min_severity: t.get(5).map(|s| (*s).to_string()),
+                        source_iface: None,
+                    });
+                    ctx.mark(top_id);
                 }
-                "syslog" if tokens.len() >= 4 && tokens[2] == "source-address" => {
-                    model.management_mut().observability.syslog_source_iface =
-                        Some(tokens[3].to_string());
-                    consumed.mark(top_id);
+                "syslog" if t.len() >= 4 && t[2] == "source-address" => {
+                    ctx.m().observability.syslog_source_iface = Some(t[3].to_string());
+                    ctx.mark(top_id);
                 }
                 _ => {}
             }
-        } else if tokens[0] == "snmp" {
-            match tokens[1] {
-                "location" if tokens.len() >= 3 => {
-                    model.management_mut().observability.snmp.location =
-                        Some(strip_quotes(&tokens[2..].join(" ")));
-                    consumed.mark(top_id);
+        } else if t[0] == "snmp" {
+            match t[1] {
+                "location" if t.len() >= 3 => {
+                    ctx.m().observability.snmp.location = Some(strip_quotes(&t[2..].join(" ")));
+                    ctx.mark(top_id);
                 }
-                "contact" if tokens.len() >= 3 => {
-                    model.management_mut().observability.snmp.contact =
-                        Some(strip_quotes(&tokens[2..].join(" ")));
-                    consumed.mark(top_id);
+                "contact" if t.len() >= 3 => {
+                    ctx.m().observability.snmp.contact = Some(strip_quotes(&t[2..].join(" ")));
+                    ctx.mark(top_id);
                 }
-                "view" if tokens.len() >= 5 && tokens[3] == "oid" => {
-                    let included = tokens.get(5).is_none_or(|t| !t.starts_with("exclude"));
-                    model
-                        .management_mut()
-                        .observability
-                        .snmp
-                        .v3_views
-                        .push(SnmpV3View {
-                            name: tokens[2].to_string(),
-                            oid_subtree: tokens[4].to_string(),
-                            included,
-                        });
-                    consumed.mark(top_id);
+                "view" if t.len() >= 5 && t[3] == "oid" => {
+                    ctx.m().observability.snmp.v3_views.push(SnmpV3View {
+                        name: t[2].to_string(),
+                        oid_subtree: t[4].to_string(),
+                        included: t.get(5).is_none_or(|x| !x.starts_with("exclude")),
+                    });
+                    ctx.mark(top_id);
                 }
-                "v3" if tokens.len() >= 7 && tokens[2] == "usm" => {
-                    if let Some(uname) = find_kw_value(&tokens, "user") {
-                        let snmp = &mut model.management_mut().observability.snmp;
-                        let user = if let Some(u) =
-                            snmp.v3_users.iter_mut().find(|u| u.username == uname)
-                        {
-                            u
-                        } else {
-                            snmp.v3_users.push(SnmpV3User {
-                                username: uname.to_string(),
-                                group: "default".to_string(),
-                                ..SnmpV3User::default()
-                            });
-                            snmp.v3_users.last_mut().expect("just pushed")
-                        };
-                        if let Some(ak) = find_kw_value(&tokens, "authentication-key") {
-                            user.auth_protocol = Some("sha".to_string());
-                            user.auth_secret = Some(SecretValue::new(strip_quotes(ak)));
+                "v3" if t.len() >= 7 && t[2] == "usm" => {
+                    if let Some(uname) = kw(&t, "user") {
+                        let u = ctx.snmp_user(uname, "default");
+                        if let Some(ak) = kw(&t, "authentication-key") {
+                            u.auth_protocol = Some("sha".to_string());
+                            u.auth_secret = Some(SecretValue::new(strip_quotes(ak)));
                         }
-                        if let Some(pk) = find_kw_value(&tokens, "privacy-key") {
-                            user.priv_protocol = Some("aes128".to_string());
-                            user.priv_secret = Some(SecretValue::new(strip_quotes(pk)));
+                        if let Some(pk) = kw(&t, "privacy-key") {
+                            u.priv_protocol = Some("aes128".to_string());
+                            u.priv_secret = Some(SecretValue::new(strip_quotes(pk)));
                         }
-                        consumed.mark(top_id);
+                        ctx.mark(top_id);
                     }
                 }
-                "v3" if tokens.len() >= 6 && tokens[2] == "vacm" => {
-                    if let (Some(uname), Some(grp)) = (
-                        find_kw_value(&tokens, "security-name"),
-                        find_kw_value(&tokens, "group"),
-                    ) {
-                        let snmp = &mut model.management_mut().observability.snmp;
-                        if let Some(u) = snmp.v3_users.iter_mut().find(|u| u.username == uname) {
-                            u.group = grp.to_string();
-                        }
-                        consumed.mark(top_id);
-                    } else if let Some(grp) = find_kw_value(&tokens, "group") {
-                        let sec = find_kw_value(&tokens, "security-level")
-                            .map_or(SnmpV3SecurityLevel::AuthPriv, parse_snmp_sec_level);
-                        let rv = find_kw_value(&tokens, "read-view").map(str::to_string);
-                        model
-                            .management_mut()
+                "v3" if t.len() >= 6 && t[2] == "vacm" => {
+                    if let (Some(uname), Some(grp)) = (kw(&t, "security-name"), kw(&t, "group")) {
+                        if let Some(u) = ctx
+                            .m()
                             .observability
                             .snmp
-                            .v3_groups
-                            .push(SnmpV3Group {
-                                name: grp.to_string(),
-                                security_level: sec,
-                                read_view: rv,
-                                write_view: None,
-                                acl: None,
-                            });
-                        consumed.mark(top_id);
+                            .v3_users
+                            .iter_mut()
+                            .find(|u| u.username == uname)
+                        {
+                            u.group = grp.to_string();
+                        }
+                        ctx.mark(top_id);
+                    } else if let Some(grp) = kw(&t, "group") {
+                        ctx.m().observability.snmp.v3_groups.push(SnmpV3Group {
+                            name: grp.to_string(),
+                            security_level: kw(&t, "security-level")
+                                .map_or(SnmpV3SecurityLevel::AuthPriv, parse_snmp_sec_level),
+                            read_view: kw(&t, "read-view").map(str::to_string),
+                            write_view: None,
+                            acl: None,
+                        });
+                        ctx.mark(top_id);
                     }
                 }
-                "trap-group" if tokens.len() >= 5 && tokens[3] == "targets" => {
-                    model
-                        .management_mut()
-                        .observability
-                        .snmp
-                        .trap_hosts
-                        .push(SnmpTrapHost {
-                            host: tokens[4].to_string(),
-                            version: "2c".to_string(),
-                            vrf: None,
-                            credential: Some(SecretValue::new(tokens[2])),
-                        });
-                    consumed.mark(top_id);
+                "trap-group" if t.len() >= 5 && t[3] == "targets" => {
+                    ctx.m().observability.snmp.trap_hosts.push(SnmpTrapHost {
+                        host: t[4].to_string(),
+                        version: "2c".to_string(),
+                        vrf: None,
+                        credential: Some(SecretValue::new(t[2])),
+                    });
+                    ctx.mark(top_id);
                 }
                 _ => {}
             }
-        } else if tokens[0] == "protocols" && tokens[1] == "sflow" && tokens.len() >= 4 {
-            if tokens[2] == "collector" {
-                let dest = tokens[3].to_string();
-                let port = find_kw_value(&tokens, "udp-port").and_then(|s| s.parse::<u16>().ok());
-                model
-                    .management_mut()
-                    .observability
-                    .flow_exporters
-                    .push(FlowExporterConfig {
-                        name: format!("sflow-{dest}"),
-                        protocol: FlowExportProtocol::Sflow,
-                        destination: dest,
-                        port,
-                        vrf: None,
-                        source_iface: None,
-                        sampling_rate: None,
-                    });
-                consumed.mark(top_id);
-            }
+        } else if t[0] == "protocols" && t[1] == "sflow" && t.len() >= 4 && t[2] == "collector" {
+            let dest = t[3].to_string();
+            ctx.sflow(format!("sflow-{dest}"), dest, kw_u16(&t, "udp-port"), None);
+            ctx.mark(top_id);
         }
     }
 }
 
-fn junos_quote(s: &str) -> String {
-    if s.contains(' ') {
-        format!("\"{s}\"")
-    } else {
-        s.to_string()
+fn emit_junos_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(), RenderError> {
+    let (id, tn, obs, snmp) = (
+        &mgmt.identity,
+        &mgmt.time_and_naming,
+        &mgmt.observability,
+        &mgmt.observability.snmp,
+    );
+    em.ro("set system domain-name", id.domain_name.as_deref())?;
+    for dom in &id.domain_search {
+        em.r(&format!("set system domain-search {dom}"))?;
     }
-}
-
-#[allow(clippy::too_many_lines)]
-fn emit_junos_management(mgmt: &ManagementConfig, tree: &mut Tree) -> Result<(), RenderError> {
-    if let Some(ref dom) = mgmt.identity.domain_name {
-        tree.add_child(
-            tree.root,
-            &format!("set system domain-name {dom}"),
-            false,
-            false,
-        )?;
+    em.ro("set system time-zone", id.timezone.as_deref())?;
+    em.rq("set system login message", id.login_banner.as_deref())?;
+    em.rq("set system login announcement", id.motd_banner.as_deref())?;
+    em.ro(
+        "set system ntp source-address",
+        tn.ntp_source_iface.as_deref(),
+    )?;
+    for (kid, sec) in &tn.ntp_keys {
+        em.r(&format!(
+            "set system ntp authentication-key {kid} type md5 value \"{}\"",
+            sec.reveal()
+        ))?;
     }
-    for dom in &mgmt.identity.domain_search {
-        tree.add_child(
-            tree.root,
-            &format!("set system domain-search {dom}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(ref tz) = mgmt.identity.timezone {
-        tree.add_child(
-            tree.root,
-            &format!("set system time-zone {tz}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(ref b) = mgmt.identity.login_banner {
-        tree.add_child(
-            tree.root,
-            &format!("set system login message \"{b}\""),
-            false,
-            false,
-        )?;
-    }
-    if let Some(ref b) = mgmt.identity.motd_banner {
-        tree.add_child(
-            tree.root,
-            &format!("set system login announcement \"{b}\""),
-            false,
-            false,
-        )?;
-    }
-    if let Some(ref src) = mgmt.time_and_naming.ntp_source_iface {
-        tree.add_child(
-            tree.root,
-            &format!("set system ntp source-address {src}"),
-            false,
-            false,
-        )?;
-    }
-    for (kid, secret) in &mgmt.time_and_naming.ntp_keys {
-        tree.add_child(
-            tree.root,
-            &format!(
-                "set system ntp authentication-key {kid} type md5 value \"{}\"",
-                secret.reveal()
-            ),
-            false,
-            false,
-        )?;
-    }
-    for ntp in &mgmt.time_and_naming.ntp_servers {
+    for ntp in &tn.ntp_servers {
         let mut cmd = format!("set system ntp server {}", ntp.address);
         if ntp.prefer {
             cmd.push_str(" prefer");
         }
-        if let Some(kid) = ntp.key_id {
-            cmd.push_str(&format!(" key {kid}"));
-        }
-        if let Some(ref v) = ntp.vrf {
-            cmd.push_str(&format!(" routing-instance {v}"));
-        }
-        tree.add_child(tree.root, &cmd, false, false)?;
+        push_kw(&mut cmd, "key", ntp.key_id);
+        push_kw(&mut cmd, "routing-instance", ntp.vrf.as_deref());
+        em.r(&cmd)?;
     }
-    for dns in &mgmt.time_and_naming.dns_servers {
+    for dns in &tn.dns_servers {
         let mut cmd = format!("set system name-server {}", dns.address);
-        if let Some(ref v) = dns.vrf {
-            cmd.push_str(&format!(" routing-instance {v}"));
-        }
-        tree.add_child(tree.root, &cmd, false, false)?;
+        push_kw(&mut cmd, "routing-instance", dns.vrf.as_deref());
+        em.r(&cmd)?;
     }
     for grp in mgmt.aaa.server_groups.values() {
-        let kw = if grp.protocol == AaaGroupProtocol::Radius {
+        let k = if grp.protocol == AaaGroupProtocol::Radius {
             "radius-server"
         } else {
             "tacplus-server"
         };
         for srv in &grp.servers {
-            let mut cmd = format!("set system {kw} {}", srv.host);
-            if let Some(ref k) = srv.key {
-                cmd.push_str(&format!(" secret {}", junos_quote(k.reveal())));
+            let mut cmd = format!("set system {k} {}", srv.host);
+            if let Some(ref s) = srv.key {
+                cmd.push_str(&format!(" secret {}", junos_quote(s.reveal())));
             }
-            if let Some(ref v) = grp.vrf {
-                cmd.push_str(&format!(" routing-instance {v}"));
-            }
-            tree.add_child(tree.root, &cmd, false, false)?;
+            push_kw(&mut cmd, "routing-instance", grp.vrf.as_deref());
+            em.r(&cmd)?;
         }
     }
-    for user in mgmt.aaa.local_users.values() {
-        if let Some(ref r) = user.role {
-            tree.add_child(
-                tree.root,
-                &format!("set system login user {} class {r}", user.username),
-                false,
-                false,
-            )?;
+    for u in mgmt.aaa.local_users.values() {
+        if let Some(ref r) = u.role {
+            em.r(&format!("set system login user {} class {r}", u.username))?;
         }
-        if let Some(ref s) = user.secret {
-            tree.add_child(
-                tree.root,
-                &format!(
-                    "set system login user {} authentication encrypted-password {}",
-                    user.username,
-                    junos_quote(s.reveal())
-                ),
-                false,
-                false,
-            )?;
+        if let Some(ref s) = u.secret {
+            em.r(&format!(
+                "set system login user {} authentication encrypted-password {}",
+                u.username,
+                junos_quote(s.reveal())
+            ))?;
         }
-        for k in &user.ssh_keys {
-            tree.add_child(
-                tree.root,
-                &format!(
-                    "set system login user {} authentication ssh-rsa \"{k}\"",
-                    user.username
-                ),
-                false,
-                false,
-            )?;
+        for k in &u.ssh_keys {
+            em.r(&format!(
+                "set system login user {} authentication ssh-rsa \"{k}\"",
+                u.username
+            ))?;
         }
     }
-    if let Some(ref ssh) = mgmt.access.ssh
-        && let Some(v) = ssh.version
-    {
-        tree.add_child(
-            tree.root,
-            &format!("set system services ssh protocol-version v{v}"),
-            false,
-            false,
-        )?;
+    if let Some(v) = mgmt.access.ssh.as_ref().and_then(|s| s.version) {
+        em.r(&format!("set system services ssh protocol-version v{v}"))?;
     }
-    for api in &mgmt.access.apis {
-        if !api.enabled {
-            continue;
-        }
-        match api.kind {
-            ManagementApiKind::Netconf => {
-                tree.add_child(tree.root, "set system services netconf ssh", false, false)?;
-            }
-            ManagementApiKind::Restconf | ManagementApiKind::Https => {
-                let p = api.port.unwrap_or(443);
-                tree.add_child(
-                    tree.root,
-                    &format!("set system services rest https port {p}"),
-                    false,
-                    false,
-                )?;
-            }
-            ManagementApiKind::Gnmi => {
-                let p = api.port.unwrap_or(50051);
-                tree.add_child(
-                    tree.root,
-                    &format!(
-                        "set system services extension-service request-response grpc ssl port {p}"
-                    ),
-                    false,
-                    false,
-                )?;
-            }
-            ManagementApiKind::Http => {
-                let p = api.port.unwrap_or(80);
-                tree.add_child(
-                    tree.root,
-                    &format!("set system services rest http port {p}"),
-                    false,
-                    false,
-                )?;
-            }
-        }
-    }
-    if let Some(ref src) = mgmt.observability.syslog_source_iface {
-        tree.add_child(
-            tree.root,
-            &format!("set system syslog source-address {src}"),
-            false,
-            false,
-        )?;
-    }
-    for host in &mgmt.observability.syslog_hosts {
-        let fac = host.facility.as_deref().unwrap_or("any");
-        let sev = host.min_severity.as_deref().unwrap_or("info");
-        let mut cmd = format!("set system syslog host {} {fac} {sev}", host.host);
-        if let Some(ref v) = host.vrf {
-            cmd.push_str(&format!(" routing-instance {v}"));
-        }
-        tree.add_child(tree.root, &cmd, false, false)?;
-    }
-    let snmp = &mgmt.observability.snmp;
-    if let Some(ref loc) = snmp.location {
-        tree.add_child(
-            tree.root,
-            &format!("set snmp location {}", junos_quote(loc)),
-            false,
-            false,
-        )?;
-    }
-    if let Some(ref c) = snmp.contact {
-        tree.add_child(
-            tree.root,
-            &format!("set snmp contact {}", junos_quote(c)),
-            false,
-            false,
-        )?;
-    }
-    for view in &snmp.v3_views {
-        let inc = if view.included { "include" } else { "exclude" };
-        tree.add_child(
-            tree.root,
-            &format!("set snmp view {} oid {} {inc}", view.name, view.oid_subtree),
-            false,
-            false,
-        )?;
-    }
-    for user in &snmp.v3_users {
-        if let Some(ref ak) = user.auth_secret {
-            tree.add_child(
-                tree.root,
-                &format!(
-                    "set snmp v3 usm local-engine user {} authentication-sha authentication-key {}",
-                    user.username,
-                    junos_quote(ak.reveal())
-                ),
-                false,
-                false,
-            )?;
-        }
-        if let Some(ref pk) = user.priv_secret {
-            tree.add_child(
-                tree.root,
-                &format!(
-                    "set snmp v3 usm local-engine user {} privacy-aes128 privacy-key {}",
-                    user.username,
-                    junos_quote(pk.reveal())
-                ),
-                false,
-                false,
-            )?;
-        }
-        tree.add_child(
-            tree.root,
-            &format!(
-                "set snmp v3 vacm security-to-group security-model usm security-name {} group {}",
-                user.username, user.group
+    for api in mgmt.access.apis.iter().filter(|a| a.enabled) {
+        let cmd = match api.kind {
+            ManagementApiKind::Netconf => "set system services netconf ssh".to_string(),
+            ManagementApiKind::Restconf | ManagementApiKind::Https => format!(
+                "set system services rest https port {}",
+                api.port.unwrap_or(443)
             ),
-            false,
-            false,
-        )?;
-    }
-    for grp in &snmp.v3_groups {
-        let sec = match grp.security_level {
-            SnmpV3SecurityLevel::AuthPriv => "privacy",
-            SnmpV3SecurityLevel::AuthNoPriv => "authentication",
-            SnmpV3SecurityLevel::NoAuthNoPriv => "none",
+            ManagementApiKind::Gnmi => format!(
+                "set system services extension-service request-response grpc ssl port {}",
+                api.port.unwrap_or(50051)
+            ),
+            ManagementApiKind::Http => format!(
+                "set system services rest http port {}",
+                api.port.unwrap_or(80)
+            ),
         };
-        let rv = grp.read_view.as_deref().unwrap_or("all");
-        tree.add_child(
-            tree.root,
-            &format!(
-                "set snmp v3 vacm access group {} default-context-prefix security-model usm security-level {sec} read-view {rv}",
-                grp.name
-            ),
-            false,
-            false,
-        )?;
+        em.r(&cmd)?;
     }
-    for trap in &snmp.trap_hosts {
-        let grp = trap
-            .credential
-            .as_ref()
-            .map_or("default", SecretValue::reveal);
-        tree.add_child(
-            tree.root,
-            &format!("set snmp trap-group {grp} targets {}", trap.host),
-            false,
-            false,
-        )?;
+    em.ro(
+        "set system syslog source-address",
+        obs.syslog_source_iface.as_deref(),
+    )?;
+    for h in &obs.syslog_hosts {
+        let mut cmd = format!(
+            "set system syslog host {} {} {}",
+            h.host,
+            h.facility.as_deref().unwrap_or("any"),
+            h.min_severity.as_deref().unwrap_or("info")
+        );
+        push_kw(&mut cmd, "routing-instance", h.vrf.as_deref());
+        em.r(&cmd)?;
     }
-    for exp in &mgmt.observability.flow_exporters {
-        let p = exp.port.unwrap_or(6343);
-        tree.add_child(
-            tree.root,
-            &format!(
-                "set protocols sflow collector {} udp-port {p}",
-                exp.destination
-            ),
-            false,
-            false,
-        )?;
+    em.rjq("set snmp location", snmp.location.as_deref())?;
+    em.rjq("set snmp contact", snmp.contact.as_deref())?;
+    for v in &snmp.v3_views {
+        let inc = if v.included { "include" } else { "exclude" };
+        em.r(&format!(
+            "set snmp view {} oid {} {inc}",
+            v.name, v.oid_subtree
+        ))?;
+    }
+    for u in &snmp.v3_users {
+        if let Some(ref ak) = u.auth_secret {
+            em.r(&format!(
+                "set snmp v3 usm local-engine user {} authentication-sha authentication-key {}",
+                u.username,
+                junos_quote(ak.reveal())
+            ))?;
+        }
+        if let Some(ref pk) = u.priv_secret {
+            em.r(&format!(
+                "set snmp v3 usm local-engine user {} privacy-aes128 privacy-key {}",
+                u.username,
+                junos_quote(pk.reveal())
+            ))?;
+        }
+        em.r(&format!(
+            "set snmp v3 vacm security-to-group security-model usm security-name {} group {}",
+            u.username, u.group
+        ))?;
+    }
+    for g in &snmp.v3_groups {
+        em.r(&format!(
+            "set snmp v3 vacm access group {} default-context-prefix security-model usm security-level {} read-view {}",
+            g.name, sec_level_str(g.security_level, false, false), g.read_view.as_deref().unwrap_or("all")
+        ))?;
+    }
+    for t in &snmp.trap_hosts {
+        em.r(&format!(
+            "set snmp trap-group {} targets {}",
+            t.credential.as_ref().map_or("default", SecretValue::reveal),
+            t.host
+        ))?;
+    }
+    for exp in &obs.flow_exporters {
+        em.r(&format!(
+            "set protocols sflow collector {} udp-port {}",
+            exp.destination,
+            exp.port.unwrap_or(6343)
+        ))?;
     }
     Ok(())
 }
@@ -3863,72 +2826,50 @@ fn emit_junos_management(mgmt: &ManagementConfig, tree: &mut Tree) -> Result<(),
 // Family 3: Huawei VRP & HP Comware 5
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_lines)]
-fn lower_vrp_comware_management(
-    tree: &Tree,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
-    let top_ids: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
-    for top_id in top_ids {
-        if consumed.is_consumed(top_id) {
+fn lower_vrp_comware_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
+    for (top_id, node, line) in unconsumed_top(tree, ctx.consumed) {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        if t.len() < 2 {
             continue;
         }
-        let Some(node) = tree.get(top_id) else {
-            continue;
-        };
-        let line = node.text.trim();
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        if tokens.len() < 2 {
-            continue;
-        }
-
         if node.is_branch() {
-            if tokens[0] == "user-interface" && tokens[1] == "vty" {
+            if t[0] == "user-interface" && t[1] == "vty" {
                 let mut cfg = LineAccessConfig {
-                    name: tokens[1..].join(" "),
+                    name: t[1..].join(" "),
                     ..LineAccessConfig::default()
                 };
-                let mut all_ok = true;
-                for cid in tree.arena[top_id].children.iter() {
-                    let ctext = tree.arena[cid].text.trim();
-                    let ctoks: Vec<&str> = ctext.split_whitespace().collect();
-                    if ctoks.len() >= 3 && ctoks[0] == "protocol" && ctoks[1] == "inbound" {
-                        cfg.transport_input = vec![ctoks[2].to_ascii_lowercase()];
-                        consumed.mark(cid);
-                    } else if ctoks.len() >= 3 && ctoks[0] == "acl" {
-                        cfg.acl_in_v4 = Some(ctoks[1].to_string());
-                        record_ref(model, StructureKind::Ipv4Acl, ctoks[1], "vty acl", ctext);
-                        consumed.mark(cid);
-                    } else if ctoks.len() >= 2 && ctoks[0] == "authentication-mode" {
-                        cfg.login_authentication = Some(ctoks[1].to_string());
-                        consumed.mark(cid);
+                let ok = ctx.walk(tree, top_id, |ctx, _, ctext, c| {
+                    if c.len() >= 3 && c[0] == "protocol" && c[1] == "inbound" {
+                        cfg.transport_input = vec![c[2].to_ascii_lowercase()];
+                        true
+                    } else if c.len() >= 3 && c[0] == "acl" {
+                        cfg.acl_in_v4 = Some(c[1].to_string());
+                        ctx.record_ref(StructureKind::Ipv4Acl, c[1], "vty acl", ctext);
+                        true
+                    } else if c.len() >= 2 && c[0] == "authentication-mode" {
+                        cfg.login_authentication = Some(c[1].to_string());
+                        true
                     } else {
-                        all_ok = false;
+                        false
                     }
+                });
+                ctx.m().access.vty_lines.push(cfg);
+                if ok {
+                    ctx.mark(top_id);
                 }
-                model.management_mut().access.vty_lines.push(cfg);
-                if all_ok {
-                    consumed.mark(top_id);
-                }
-                continue;
-            }
-            if (tokens[0] == "hwtacacs-template" || tokens[0] == "hwtacacs") && tokens.len() >= 2 {
-                let gname = tokens.last().copied().unwrap_or("tacacs").to_string();
-                let grp =
-                    upsert_aaa_group(model.management_mut(), &gname, AaaGroupProtocol::TacacsPlus);
-                let mut all_ok = true;
-                for cid in tree.arena[top_id].children.iter() {
-                    let ctext = tree.arena[cid].text.trim();
-                    let ctoks: Vec<&str> = ctext.split_whitespace().collect();
-                    if ctoks.len() >= 3 && ctoks[1].contains("shared-key") {
+            } else if t[0] == "hwtacacs-template" || t[0] == "hwtacacs" {
+                let gname = t.last().copied().unwrap_or("tacacs").to_string();
+                ctx.aaa_group(&gname, AaaGroupProtocol::TacacsPlus);
+                let ok = ctx.walk(tree, top_id, |ctx, _, _, c| {
+                    let grp = ctx.aaa_group(&gname, AaaGroupProtocol::TacacsPlus);
+                    if c.len() >= 3 && c[1].contains("shared-key") {
                         if let Some(last) = grp.servers.last_mut() {
-                            last.key = ctoks.last().map(|s| SecretValue::new(*s));
+                            last.key = c.last().map(|s| SecretValue::new(*s));
                         }
-                        consumed.mark(cid);
-                    } else if ctoks.len() >= 3
-                        && (ctoks[0] == "hwtacacs-server" || ctoks[0] == "primary")
-                        && let Some(&host) = ctoks.get(2)
+                        true
+                    } else if c.len() >= 3
+                        && (c[0] == "hwtacacs-server" || c[0] == "primary")
+                        && let Some(&host) = c.get(2)
                     {
                         if !grp.servers.iter().any(|s| s.host == host) {
                             grp.servers.push(AaaGroupMember {
@@ -3936,385 +2877,255 @@ fn lower_vrp_comware_management(
                                 ..AaaGroupMember::default()
                             });
                         }
-                        consumed.mark(cid);
+                        true
                     } else {
-                        all_ok = false;
+                        false
                     }
+                });
+                if ok {
+                    ctx.mark(top_id);
                 }
-                if all_ok {
-                    consumed.mark(top_id);
-                }
-                continue;
             }
             continue;
         }
-
-        if tokens[0] == "dns" && tokens[1] == "domain" && tokens.len() >= 3 {
-            model.management_mut().identity.domain_name = Some(tokens[2].to_string());
-            consumed.mark(top_id);
-        } else if tokens[0] == "dns" && tokens[1] == "server" && tokens.len() >= 3 {
-            push_unique_dns(
-                model.management_mut(),
-                DnsServerEntry {
-                    address: tokens[2].to_string(),
-                    vrf: find_kw_value(&tokens, "vpn-instance").map(str::to_string),
-                    source_iface: None,
-                },
-            );
-            consumed.mark(top_id);
-        } else if tokens[0] == "clock" && tokens[1] == "timezone" && tokens.len() >= 3 {
-            model.management_mut().identity.timezone = Some(tokens[2..].join(" "));
-            consumed.mark(top_id);
-        } else if tokens[0] == "header" && tokens[1] == "login" && tokens.len() >= 4 {
-            model.management_mut().identity.login_banner = Some(tokens[3..].join(" "));
-            consumed.mark(top_id);
-        } else if tokens[0] == "ntp-service" && tokens[1] == "unicast-server" && tokens.len() >= 3 {
-            let vrf = find_kw_value(&tokens, "vpn-instance").map(str::to_string);
-            let src = find_kw_value(&tokens, "source-interface").map(str::to_string);
-            if let Some(ref v) = vrf {
-                record_ref(model, StructureKind::Vrf, v, "ntp-service vrf", line);
-            }
-            push_unique_ntp(
-                model.management_mut(),
-                NtpServerEntry {
-                    address: tokens[2].to_string(),
-                    vrf,
-                    source_iface: src,
-                    prefer: tokens.contains(&"preference"),
-                    key_id: find_kw_value(&tokens, "authentication-keyid")
-                        .and_then(|s| s.parse::<u32>().ok()),
-                },
-            );
-            consumed.mark(top_id);
-        } else if tokens[0] == "stelnet" || (tokens[0] == "ssh" && tokens[1] == "server") {
-            let ssh = model
-                .management_mut()
-                .access
-                .ssh
-                .get_or_insert_with(|| SshServiceConfig {
-                    enabled: true,
-                    version: Some(2),
-                    ..SshServiceConfig::default()
-                });
+        if t[0] == "dns" && t[1] == "domain" && t.len() >= 3 {
+            ctx.m().identity.domain_name = Some(t[2].to_string());
+            ctx.mark(top_id);
+        } else if t[0] == "dns" && t[1] == "server" && t.len() >= 3 {
+            ctx.dns(t[2].to_string(), kw(&t, "vpn-instance").map(str::to_string));
+            ctx.mark(top_id);
+        } else if t[0] == "clock" && t[1] == "timezone" && t.len() >= 3 {
+            ctx.m().identity.timezone = Some(t[2..].join(" "));
+            ctx.mark(top_id);
+        } else if t[0] == "header" && t[1] == "login" && t.len() >= 4 {
+            ctx.m().identity.login_banner = Some(t[3..].join(" "));
+            ctx.mark(top_id);
+        } else if t[0] == "ntp-service" && t[1] == "unicast-server" && t.len() >= 3 {
+            let vrf = kw(&t, "vpn-instance").map(str::to_string);
+            ctx.vrf_ref(vrf.as_deref(), "ntp-service vrf", line);
+            ctx.ntp(NtpServerEntry {
+                address: t[2].to_string(),
+                vrf,
+                source_iface: kw(&t, "source-interface").map(str::to_string),
+                prefer: t.contains(&"preference"),
+                key_id: kw_u32(&t, "authentication-keyid"),
+            });
+            ctx.mark(top_id);
+        } else if t[0] == "stelnet" || (t[0] == "ssh" && t[1] == "server") {
+            let ssh = ctx.ssh(Some(2));
             ssh.enabled = true;
-            if let Some(src) = find_kw_value(&tokens, "-i") {
+            if let Some(src) = kw(&t, "-i") {
                 ssh.source_iface = Some(src.to_string());
             }
-            consumed.mark(top_id);
-        } else if tokens[0] == "snetconf" || tokens[0] == "netconf" {
-            push_unique_api(
-                model.management_mut(),
-                ManagementApiConfig {
-                    kind: ManagementApiKind::Netconf,
-                    enabled: true,
-                    port: Some(830),
-                    vrf: None,
-                    tls_profile: None,
-                    acl: None,
-                },
-            );
-            consumed.mark(top_id);
-        } else if tokens[0] == "info-center" && tokens[1] == "loghost" && tokens.len() >= 3 {
-            let vrf = find_kw_value(&tokens, "vpn-instance").map(str::to_string);
-            if let Some(ref v) = vrf {
-                record_ref(
-                    model,
-                    StructureKind::Vrf,
-                    v,
-                    "info-center loghost vrf",
-                    line,
-                );
-            }
-            push_unique_syslog(
-                model.management_mut(),
-                SyslogTarget {
-                    host: tokens[2].to_string(),
-                    vrf,
-                    transport: None,
-                    port: None,
-                    facility: find_kw_value(&tokens, "facility").map(str::to_string),
-                    min_severity: None,
-                    source_iface: None,
-                },
-            );
-            consumed.mark(top_id);
-        } else if tokens[0] == "snmp-agent" {
-            if tokens[1] == "sys-info" && tokens.len() >= 4 {
-                if tokens[2] == "location" {
-                    model.management_mut().observability.snmp.location =
-                        Some(tokens[3..].join(" "));
-                    consumed.mark(top_id);
-                } else if tokens[2] == "contact" {
-                    model.management_mut().observability.snmp.contact = Some(tokens[3..].join(" "));
-                    consumed.mark(top_id);
+            ctx.mark(top_id);
+        } else if t[0] == "snetconf" || t[0] == "netconf" {
+            ctx.api(ManagementApiKind::Netconf, Some(830), None, None);
+            ctx.mark(top_id);
+        } else if t[0] == "info-center" && t[1] == "loghost" && t.len() >= 3 {
+            let vrf = kw(&t, "vpn-instance").map(str::to_string);
+            ctx.vrf_ref(vrf.as_deref(), "info-center loghost vrf", line);
+            ctx.syslog(SyslogTarget {
+                host: t[2].to_string(),
+                vrf,
+                transport: None,
+                port: None,
+                facility: kw(&t, "facility").map(str::to_string),
+                min_severity: None,
+                source_iface: None,
+            });
+            ctx.mark(top_id);
+        } else if t[0] == "snmp-agent" {
+            match t[1] {
+                "sys-info" if t.len() >= 4 && t[2] == "location" => {
+                    ctx.m().observability.snmp.location = Some(t[3..].join(" "));
+                    ctx.mark(top_id);
                 }
-            } else if tokens[1] == "community" && tokens.len() >= 4 {
-                let mode = if tokens[2] == "write" { "rw" } else { "ro" };
-                let acl = find_kw_value(&tokens, "acl").map(str::to_string);
-                model
-                    .management_mut()
-                    .observability
-                    .snmp
-                    .communities
-                    .push(SnmpCommunity {
-                        community: SecretValue::new(tokens[3]),
-                        access_mode: mode.to_string(),
-                        client_filter: acl,
+                "sys-info" if t.len() >= 4 && t[2] == "contact" => {
+                    ctx.m().observability.snmp.contact = Some(t[3..].join(" "));
+                    ctx.mark(top_id);
+                }
+                "community" if t.len() >= 4 => {
+                    ctx.m().observability.snmp.communities.push(SnmpCommunity {
+                        community: SecretValue::new(t[3]),
+                        access_mode: if t[2] == "write" { "rw" } else { "ro" }.to_string(),
+                        client_filter: kw(&t, "acl").map(str::to_string),
                     });
-                consumed.mark(top_id);
-            } else if tokens[1] == "mib-view" && tokens.len() >= 5 {
-                model
-                    .management_mut()
-                    .observability
-                    .snmp
-                    .v3_views
-                    .push(SnmpV3View {
-                        name: tokens[3].to_string(),
-                        oid_subtree: tokens[4].to_string(),
-                        included: tokens[2] != "excluded",
+                    ctx.mark(top_id);
+                }
+                "mib-view" if t.len() >= 5 => {
+                    ctx.m().observability.snmp.v3_views.push(SnmpV3View {
+                        name: t[3].to_string(),
+                        oid_subtree: t[4].to_string(),
+                        included: t[2] != "excluded",
                     });
-                consumed.mark(top_id);
-            } else if tokens[1] == "group" && tokens.len() >= 5 {
-                model
-                    .management_mut()
-                    .observability
-                    .snmp
-                    .v3_groups
-                    .push(SnmpV3Group {
-                        name: tokens[3].to_string(),
-                        security_level: parse_snmp_sec_level(tokens[4]),
-                        read_view: find_kw_value(&tokens, "read-view").map(str::to_string),
-                        write_view: find_kw_value(&tokens, "write-view").map(str::to_string),
-                        acl: find_kw_value(&tokens, "acl").map(str::to_string),
+                    ctx.mark(top_id);
+                }
+                "group" if t.len() >= 5 => {
+                    ctx.m().observability.snmp.v3_groups.push(SnmpV3Group {
+                        name: t[3].to_string(),
+                        security_level: parse_snmp_sec_level(t[4]),
+                        read_view: kw(&t, "read-view").map(str::to_string),
+                        write_view: kw(&t, "write-view").map(str::to_string),
+                        acl: kw(&t, "acl").map(str::to_string),
                     });
-                consumed.mark(top_id);
-            } else if tokens[1] == "usm-user" && tokens.len() >= 5 {
-                let auth_proto = find_kw_value(&tokens, "authentication-mode").map(str::to_string);
-                let auth_sec = tokens
-                    .iter()
-                    .position(|t| *t == "authentication-mode")
-                    .and_then(|p| tokens.get(p + 2))
-                    .map(|s| SecretValue::new(*s));
-                let priv_proto = find_kw_value(&tokens, "privacy-mode").map(str::to_string);
-                let priv_sec = tokens
-                    .iter()
-                    .position(|t| *t == "privacy-mode")
-                    .and_then(|p| tokens.get(p + 2))
-                    .map(|s| SecretValue::new(*s));
-                model
-                    .management_mut()
-                    .observability
-                    .snmp
-                    .v3_users
-                    .push(SnmpV3User {
-                        username: tokens[3].to_string(),
-                        group: tokens[4].to_string(),
-                        auth_protocol: auth_proto,
-                        auth_secret: auth_sec,
-                        priv_protocol: priv_proto,
-                        priv_secret: priv_sec,
+                    ctx.mark(top_id);
+                }
+                "usm-user" if t.len() >= 5 => {
+                    let pair = |k: &str| {
+                        (
+                            kw(&t, k).map(str::to_string),
+                            t.iter()
+                                .position(|x| *x == k)
+                                .and_then(|p| t.get(p + 2))
+                                .map(|s| SecretValue::new(*s)),
+                        )
+                    };
+                    let (auth_protocol, auth_secret) = pair("authentication-mode");
+                    let (priv_protocol, priv_secret) = pair("privacy-mode");
+                    ctx.m().observability.snmp.v3_users.push(SnmpV3User {
+                        username: t[3].to_string(),
+                        group: t[4].to_string(),
+                        auth_protocol,
+                        auth_secret,
+                        priv_protocol,
+                        priv_secret,
                         ..SnmpV3User::default()
                     });
-                consumed.mark(top_id);
+                    ctx.mark(top_id);
+                }
+                _ => {}
             }
-        } else if tokens[0] == "sflow" && tokens[1] == "collector" && tokens.len() >= 5 {
-            if let Some(ip) = find_kw_value(&tokens, "ip") {
-                model
-                    .management_mut()
-                    .observability
-                    .flow_exporters
-                    .push(FlowExporterConfig {
-                        name: format!("sflow-{ip}"),
-                        protocol: FlowExportProtocol::Sflow,
-                        destination: ip.to_string(),
-                        port: find_kw_value(&tokens, "port").and_then(|s| s.parse::<u16>().ok()),
-                        vrf: None,
-                        source_iface: None,
-                        sampling_rate: None,
-                    });
-                consumed.mark(top_id);
+        } else if t[0] == "sflow" && t[1] == "collector" && t.len() >= 5 {
+            if let Some(ip) = kw(&t, "ip") {
+                ctx.sflow(
+                    format!("sflow-{ip}"),
+                    ip.to_string(),
+                    kw_u16(&t, "port"),
+                    None,
+                );
+                ctx.mark(top_id);
             }
-        } else if tokens[0] == "cpu-defend" && tokens[1] == "policy" && tokens.len() >= 3 {
-            model.management_mut().copp.service_policy_in = Some(tokens[2].to_string());
-            consumed.mark(top_id);
+        } else if t[0] == "cpu-defend" && t[1] == "policy" && t.len() >= 3 {
+            ctx.m().copp.service_policy_in = Some(t[2].to_string());
+            ctx.mark(top_id);
         }
     }
 }
 
 fn emit_vrp_comware_management(
-    _platform: Platform,
     mgmt: &ManagementConfig,
-    tree: &mut Tree,
+    em: &mut Em<'_>,
 ) -> Result<(), RenderError> {
-    if let Some(ref dom) = mgmt.identity.domain_name {
-        tree.add_child(tree.root, &format!("dns domain {dom}"), false, false)?;
-    }
-    if let Some(ref tz) = mgmt.identity.timezone {
-        tree.add_child(tree.root, &format!("clock timezone {tz}"), false, false)?;
-    }
-    if let Some(ref b) = mgmt.identity.login_banner {
-        tree.add_child(
-            tree.root,
-            &format!("header login information {b}"),
-            false,
-            false,
-        )?;
-    }
-    for dns in &mgmt.time_and_naming.dns_servers {
+    let (id, tn, obs, snmp) = (
+        &mgmt.identity,
+        &mgmt.time_and_naming,
+        &mgmt.observability,
+        &mgmt.observability.snmp,
+    );
+    em.ro("dns domain", id.domain_name.as_deref())?;
+    em.ro("clock timezone", id.timezone.as_deref())?;
+    em.ro("header login information", id.login_banner.as_deref())?;
+    for dns in &tn.dns_servers {
         let mut cmd = format!("dns server {}", dns.address);
-        if let Some(ref v) = dns.vrf {
-            cmd.push_str(&format!(" vpn-instance {v}"));
-        }
-        tree.add_child(tree.root, &cmd, false, false)?;
+        push_kw(&mut cmd, "vpn-instance", dns.vrf.as_deref());
+        em.r(&cmd)?;
     }
-    for ntp in &mgmt.time_and_naming.ntp_servers {
+    for ntp in &tn.ntp_servers {
         let mut cmd = format!("ntp-service unicast-server {}", ntp.address);
-        if let Some(ref v) = ntp.vrf {
-            cmd.push_str(&format!(" vpn-instance {v}"));
-        }
-        if let Some(ref src) = ntp.source_iface {
-            cmd.push_str(&format!(" source-interface {src}"));
-        }
-        tree.add_child(tree.root, &cmd, false, false)?;
+        push_kw(&mut cmd, "vpn-instance", ntp.vrf.as_deref());
+        push_kw(&mut cmd, "source-interface", ntp.source_iface.as_deref());
+        em.r(&cmd)?;
     }
     for grp in mgmt.aaa.server_groups.values() {
-        let gid = tree.add_child(
-            tree.root,
-            &format!("hwtacacs-template {}", grp.name),
-            false,
-            false,
-        )?;
+        let gid = em.r(&format!("hwtacacs-template {}", grp.name))?;
         for srv in &grp.servers {
-            tree.add_child(
+            em.c(gid, &format!("hwtacacs-server authentication {}", srv.host))?;
+            em.co(
                 gid,
-                &format!("hwtacacs-server authentication {}", srv.host),
-                false,
-                false,
+                "hwtacacs-server shared-key",
+                srv.key.as_ref().map(SecretValue::reveal),
             )?;
-            if let Some(ref k) = srv.key {
-                tree.add_child(
-                    gid,
-                    &format!("hwtacacs-server shared-key {}", k.reveal()),
-                    false,
-                    false,
-                )?;
-            }
         }
     }
     if mgmt.access.ssh.is_some() {
-        tree.add_child(tree.root, "stelnet server enable", false, false)?;
+        em.r("stelnet server enable")?;
     }
     for vty in &mgmt.access.vty_lines {
-        let vid = tree.add_child(
-            tree.root,
-            &format!("user-interface {}", vty.name),
-            false,
-            false,
+        let vid = em.r(&format!("user-interface {}", vty.name))?;
+        em.co(
+            vid,
+            "protocol inbound",
+            vty.transport_input.first().map(String::as_str),
         )?;
-        if let Some(proto) = vty.transport_input.first() {
-            tree.add_child(vid, &format!("protocol inbound {proto}"), false, false)?;
-        }
         if let Some(ref a) = vty.acl_in_v4 {
-            tree.add_child(vid, &format!("acl {a} inbound"), false, false)?;
+            em.c(vid, &format!("acl {a} inbound"))?;
         }
-        if let Some(ref auth) = vty.login_authentication {
-            tree.add_child(vid, &format!("authentication-mode {auth}"), false, false)?;
-        }
-    }
-    for api in &mgmt.access.apis {
-        if api.enabled && api.kind == ManagementApiKind::Netconf {
-            tree.add_child(tree.root, "snetconf server enable", false, false)?;
-        }
-    }
-    for host in &mgmt.observability.syslog_hosts {
-        let mut cmd = format!("info-center loghost {}", host.host);
-        if let Some(ref v) = host.vrf {
-            cmd.push_str(&format!(" vpn-instance {v}"));
-        }
-        tree.add_child(tree.root, &cmd, false, false)?;
-    }
-    let snmp = &mgmt.observability.snmp;
-    if let Some(ref loc) = snmp.location {
-        tree.add_child(
-            tree.root,
-            &format!("snmp-agent sys-info location {loc}"),
-            false,
-            false,
+        em.co(
+            vid,
+            "authentication-mode",
+            vty.login_authentication.as_deref(),
         )?;
     }
-    if let Some(ref c) = snmp.contact {
-        tree.add_child(
-            tree.root,
-            &format!("snmp-agent sys-info contact {c}"),
-            false,
-            false,
-        )?;
+    for _ in mgmt
+        .access
+        .apis
+        .iter()
+        .filter(|a| a.enabled && a.kind == ManagementApiKind::Netconf)
+    {
+        em.r("snetconf server enable")?;
     }
-    for comm in &snmp.communities {
-        let rw = if comm.access_mode.eq_ignore_ascii_case("rw") {
+    for h in &obs.syslog_hosts {
+        let mut cmd = format!("info-center loghost {}", h.host);
+        push_kw(&mut cmd, "vpn-instance", h.vrf.as_deref());
+        em.r(&cmd)?;
+    }
+    em.ro("snmp-agent sys-info location", snmp.location.as_deref())?;
+    em.ro("snmp-agent sys-info contact", snmp.contact.as_deref())?;
+    for c in &snmp.communities {
+        let rw = if c.access_mode.eq_ignore_ascii_case("rw") {
             "write"
         } else {
             "read"
         };
-        let mut cmd = format!("snmp-agent community {rw} {}", comm.community.reveal());
-        if let Some(ref acl) = comm.client_filter {
-            cmd.push_str(&format!(" acl {acl}"));
-        }
-        tree.add_child(tree.root, &cmd, false, false)?;
+        let mut cmd = format!("snmp-agent community {rw} {}", c.community.reveal());
+        push_kw(&mut cmd, "acl", c.client_filter.as_deref());
+        em.r(&cmd)?;
     }
-    for view in &snmp.v3_views {
-        let inc = if view.included {
-            "included"
-        } else {
-            "excluded"
-        };
-        tree.add_child(
-            tree.root,
-            &format!(
-                "snmp-agent mib-view {inc} {} {}",
-                view.name, view.oid_subtree
-            ),
-            false,
-            false,
-        )?;
+    for v in &snmp.v3_views {
+        let inc = if v.included { "included" } else { "excluded" };
+        em.r(&format!(
+            "snmp-agent mib-view {inc} {} {}",
+            v.name, v.oid_subtree
+        ))?;
     }
-    for grp in &snmp.v3_groups {
-        let sec = match grp.security_level {
-            SnmpV3SecurityLevel::AuthPriv => "privacy",
-            SnmpV3SecurityLevel::AuthNoPriv => "authentication",
-            SnmpV3SecurityLevel::NoAuthNoPriv => "noauthentication",
-        };
-        let mut cmd = format!("snmp-agent group v3 {} {sec}", grp.name);
-        if let Some(ref rv) = grp.read_view {
-            cmd.push_str(&format!(" read-view {rv}"));
-        }
-        if let Some(ref a) = grp.acl {
-            cmd.push_str(&format!(" acl {a}"));
-        }
-        tree.add_child(tree.root, &cmd, false, false)?;
+    for g in &snmp.v3_groups {
+        let mut cmd = format!(
+            "snmp-agent group v3 {} {}",
+            g.name,
+            sec_level_str(g.security_level, false, true)
+        );
+        push_kw(&mut cmd, "read-view", g.read_view.as_deref());
+        push_kw(&mut cmd, "acl", g.acl.as_deref());
+        em.r(&cmd)?;
     }
-    for user in &snmp.v3_users {
-        let mut cmd = format!("snmp-agent usm-user v3 {} {}", user.username, user.group);
-        if let (Some(ap), Some(ak)) = (&user.auth_protocol, &user.auth_secret) {
+    for u in &snmp.v3_users {
+        let mut cmd = format!("snmp-agent usm-user v3 {} {}", u.username, u.group);
+        if let (Some(ap), Some(ak)) = (&u.auth_protocol, &u.auth_secret) {
             cmd.push_str(&format!(" authentication-mode {ap} {}", ak.reveal()));
         }
-        if let (Some(pp), Some(pk)) = (&user.priv_protocol, &user.priv_secret) {
+        if let (Some(pp), Some(pk)) = (&u.priv_protocol, &u.priv_secret) {
             cmd.push_str(&format!(" privacy-mode {pp} {}", pk.reveal()));
         }
-        tree.add_child(tree.root, &cmd, false, false)?;
+        em.r(&cmd)?;
     }
-    for exp in &mgmt.observability.flow_exporters {
-        let p = exp.port.unwrap_or(6343);
-        tree.add_child(
-            tree.root,
-            &format!("sflow collector 1 ip {} port {p}", exp.destination),
-            false,
-            false,
-        )?;
+    for exp in &obs.flow_exporters {
+        em.r(&format!(
+            "sflow collector 1 ip {} port {}",
+            exp.destination,
+            exp.port.unwrap_or(6343)
+        ))?;
     }
-    if let Some(ref p) = mgmt.copp.service_policy_in {
-        tree.add_child(tree.root, &format!("cpu-defend policy {p}"), false, false)?;
-    }
+    em.ro("cpu-defend policy", mgmt.copp.service_policy_in.as_deref())?;
     Ok(())
 }
 
@@ -4322,114 +3133,84 @@ fn emit_vrp_comware_management(
 // Family 4: Fortinet FortiOS
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_lines)]
-fn lower_fortios_management(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
-    let top_ids: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
-    for top_id in top_ids {
-        if consumed.is_consumed(top_id) {
-            continue;
-        }
-        let Some(node) = tree.get(top_id) else {
-            continue;
-        };
-        let header = node.text.trim();
-        if header == "config system dns" {
-            let mut all_ok = true;
-            for cid in tree.arena[top_id].children.iter() {
-                let ctext = tree.arena[cid].text.trim();
-                let ctoks: Vec<&str> = ctext.split_whitespace().collect();
-                if ctoks.len() >= 3 && ctoks[0] == "set" {
-                    if ctoks[1] == "primary" || ctoks[1] == "secondary" {
-                        push_unique_dns(
-                            model.management_mut(),
-                            DnsServerEntry {
-                                address: strip_quotes(ctoks[2]),
-                                vrf: None,
-                                source_iface: None,
-                            },
-                        );
-                        consumed.mark(cid);
-                    } else if ctoks[1] == "domain" {
-                        model.management_mut().identity.domain_name = Some(strip_quotes(ctoks[2]));
-                        consumed.mark(cid);
-                    } else {
-                        all_ok = false;
+fn lower_fortios_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
+    for (top_id, _, header) in unconsumed_top(tree, ctx.consumed) {
+        match header {
+            "config system dns" => {
+                let ok = ctx.walk(tree, top_id, |ctx, _, _, c| {
+                    if c.len() >= 3 && c[0] == "set" {
+                        if c[1] == "primary" || c[1] == "secondary" {
+                            ctx.dns(strip_quotes(c[2]), None);
+                            return true;
+                        }
+                        if c[1] == "domain" {
+                            ctx.m().identity.domain_name = Some(strip_quotes(c[2]));
+                            return true;
+                        }
                     }
-                } else {
-                    all_ok = false;
+                    false
+                });
+                if ok {
+                    ctx.mark(top_id);
                 }
             }
-            if all_ok {
-                consumed.mark(top_id);
-            }
-        } else if header == "config system ntp" {
-            let mut all_ok = true;
-            let mut ntpsync_id: Option<NodeId> = None;
-            let mut found_server = false;
-            for cid in tree.arena[top_id].children.iter() {
-                let ctext = tree.arena[cid].text.trim();
-                if ctext == "config ntpserver" {
-                    for eid in tree.arena[cid].children.iter() {
-                        for sid in tree.arena[eid].children.iter() {
-                            let stext = tree.arena[sid].text.trim();
-                            if let Some(srv) = stext.strip_prefix("set server ") {
-                                push_unique_ntp(
-                                    model.management_mut(),
-                                    NtpServerEntry {
+            "config system ntp" => {
+                let (mut all_ok, mut ntpsync_id, mut found) = (true, None, false);
+                for cid in tree.arena[top_id].children.iter() {
+                    let ctext = tree.arena[cid].text.trim();
+                    if ctext == "config ntpserver" {
+                        for eid in tree.arena[cid].children.iter() {
+                            for sid in tree.arena[eid].children.iter() {
+                                if let Some(srv) =
+                                    tree.arena[sid].text.trim().strip_prefix("set server ")
+                                {
+                                    ctx.ntp(NtpServerEntry {
                                         address: strip_quotes(srv),
                                         vrf: None,
                                         source_iface: None,
                                         prefer: false,
                                         key_id: None,
-                                    },
-                                );
-                                found_server = true;
+                                    });
+                                    found = true;
+                                }
+                                ctx.mark(sid);
                             }
-                            consumed.mark(sid);
+                            ctx.mark(eid);
                         }
-                        consumed.mark(eid);
+                        ctx.mark(cid);
+                    } else if ctext == "set ntpsync enable" {
+                        ntpsync_id = Some(cid);
+                    } else {
+                        all_ok = false;
                     }
-                    consumed.mark(cid);
-                } else if ctext == "set ntpsync enable" {
-                    ntpsync_id = Some(cid);
-                } else {
-                    all_ok = false;
+                }
+                if found {
+                    if let Some(id) = ntpsync_id {
+                        ctx.mark(id);
+                    }
+                    if all_ok {
+                        ctx.mark(top_id);
+                    }
                 }
             }
-            if found_server {
-                if let Some(id) = ntpsync_id {
-                    consumed.mark(id);
-                }
-                if all_ok {
-                    consumed.mark(top_id);
-                }
-            }
-        } else if header == "config log syslogd setting" {
-            let mut host = None;
-            let mut port = None;
-            let mut facility = None;
-            let mut all_ok = true;
-            for cid in tree.arena[top_id].children.iter() {
-                let ctext = tree.arena[cid].text.trim();
-                if let Some(v) = ctext.strip_prefix("set server ") {
-                    host = Some(strip_quotes(v));
-                    consumed.mark(cid);
-                } else if let Some(v) = ctext.strip_prefix("set port ") {
-                    port = v.trim().parse::<u16>().ok();
-                    consumed.mark(cid);
-                } else if let Some(v) = ctext.strip_prefix("set facility ") {
-                    facility = Some(strip_quotes(v));
-                    consumed.mark(cid);
-                } else if ctext.starts_with("set status ") {
-                    consumed.mark(cid);
-                } else {
-                    all_ok = false;
-                }
-            }
-            if let Some(h) = host {
-                push_unique_syslog(
-                    model.management_mut(),
-                    SyslogTarget {
+            "config log syslogd setting" => {
+                let (mut host, mut port, mut facility) = (None, None, None);
+                let ok = ctx.walk(tree, top_id, |_, _, ctext, _| {
+                    if let Some(v) = ctext.strip_prefix("set server ") {
+                        host = Some(strip_quotes(v));
+                        true
+                    } else if let Some(v) = ctext.strip_prefix("set port ") {
+                        port = v.trim().parse().ok();
+                        true
+                    } else if let Some(v) = ctext.strip_prefix("set facility ") {
+                        facility = Some(strip_quotes(v));
+                        true
+                    } else {
+                        ctext.starts_with("set status ")
+                    }
+                });
+                if let Some(h) = host {
+                    ctx.syslog(SyslogTarget {
                         host: h,
                         vrf: None,
                         transport: None,
@@ -4437,215 +3218,195 @@ fn lower_fortios_management(tree: &Tree, model: &mut NeutralConfig, consumed: &m
                         facility,
                         min_severity: None,
                         source_iface: None,
-                    },
-                );
-            }
-            if all_ok {
-                consumed.mark(top_id);
-            }
-        } else if header == "config system snmp sysinfo" {
-            let mut all_ok = true;
-            for cid in tree.arena[top_id].children.iter() {
-                let ctext = tree.arena[cid].text.trim();
-                if let Some(v) = ctext.strip_prefix("set location ") {
-                    model.management_mut().observability.snmp.location = Some(strip_quotes(v));
-                    consumed.mark(cid);
-                } else if let Some(v) = ctext.strip_prefix("set contact-info ") {
-                    model.management_mut().observability.snmp.contact = Some(strip_quotes(v));
-                    consumed.mark(cid);
-                } else if ctext.starts_with("set status ") {
-                    consumed.mark(cid);
-                } else {
-                    all_ok = false;
+                    });
+                }
+                if ok {
+                    ctx.mark(top_id);
                 }
             }
-            if all_ok {
-                consumed.mark(top_id);
-            }
-        } else if header == "config system snmp user" {
-            for eid in tree.arena[top_id].children.iter() {
-                let etext = tree.arena[eid].text.trim();
-                let uname = strip_quotes(etext.strip_prefix("edit ").unwrap_or(etext));
-                let mut auth_proto = None;
-                let mut auth_sec = None;
-                let mut priv_proto = None;
-                let mut priv_sec = None;
-                for sid in tree.arena[eid].children.iter() {
-                    let stext = tree.arena[sid].text.trim();
-                    if let Some(v) = stext.strip_prefix("set auth-proto ") {
-                        auth_proto = Some(strip_quotes(v));
-                    } else if let Some(v) = stext.strip_prefix("set auth-pwd ") {
-                        auth_sec = Some(SecretValue::new(strip_quotes(v)));
-                    } else if let Some(v) = stext.strip_prefix("set priv-proto ") {
-                        priv_proto = Some(strip_quotes(v));
-                    } else if let Some(v) = stext.strip_prefix("set priv-pwd ") {
-                        priv_sec = Some(SecretValue::new(strip_quotes(v)));
+            "config system snmp sysinfo" => {
+                let ok = ctx.walk(tree, top_id, |ctx, _, ctext, _| {
+                    if let Some(v) = ctext.strip_prefix("set location ") {
+                        ctx.m().observability.snmp.location = Some(strip_quotes(v));
+                        true
+                    } else if let Some(v) = ctext.strip_prefix("set contact-info ") {
+                        ctx.m().observability.snmp.contact = Some(strip_quotes(v));
+                        true
+                    } else {
+                        ctext.starts_with("set status ")
                     }
-                    consumed.mark(sid);
+                });
+                if ok {
+                    ctx.mark(top_id);
                 }
-                model
-                    .management_mut()
-                    .observability
-                    .snmp
-                    .v3_users
-                    .push(SnmpV3User {
+            }
+            "config system snmp user" => {
+                for eid in tree.arena[top_id].children.iter() {
+                    let et = tree.arena[eid].text.trim();
+                    let uname = strip_quotes(et.strip_prefix("edit ").unwrap_or(et));
+                    let (mut ap, mut ak, mut pp, mut pk) = (None, None, None, None);
+                    for sid in tree.arena[eid].children.iter() {
+                        let st = tree.arena[sid].text.trim();
+                        if let Some(v) = st.strip_prefix("set auth-proto ") {
+                            ap = Some(strip_quotes(v));
+                        } else if let Some(v) = st.strip_prefix("set auth-pwd ") {
+                            ak = Some(SecretValue::new(strip_quotes(v)));
+                        } else if let Some(v) = st.strip_prefix("set priv-proto ") {
+                            pp = Some(strip_quotes(v));
+                        } else if let Some(v) = st.strip_prefix("set priv-pwd ") {
+                            pk = Some(SecretValue::new(strip_quotes(v)));
+                        }
+                        ctx.mark(sid);
+                    }
+                    ctx.m().observability.snmp.v3_users.push(SnmpV3User {
                         username: uname,
                         group: "snmpv3".to_string(),
-                        auth_protocol: auth_proto,
-                        auth_secret: auth_sec,
-                        priv_protocol: priv_proto,
-                        priv_secret: priv_sec,
+                        auth_protocol: ap,
+                        auth_secret: ak,
+                        priv_protocol: pp,
+                        priv_secret: pk,
                         ..SnmpV3User::default()
                     });
-                consumed.mark(eid);
+                    ctx.mark(eid);
+                }
+                ctx.mark(top_id);
             }
-            consumed.mark(top_id);
-        } else if header == "config system admin" {
-            for eid in tree.arena[top_id].children.iter() {
-                let etext = tree.arena[eid].text.trim();
-                let uname = strip_quotes(etext.strip_prefix("edit ").unwrap_or(etext));
-                let mut role = None;
-                let mut secret = None;
-                for sid in tree.arena[eid].children.iter() {
-                    let stext = tree.arena[sid].text.trim();
-                    if let Some(v) = stext.strip_prefix("set accprofile ") {
-                        role = Some(strip_quotes(v));
-                    } else if let Some(v) = stext.strip_prefix("set password ") {
-                        secret = Some(SecretValue::new(strip_quotes(v)));
+            "config system admin" => {
+                for eid in tree.arena[top_id].children.iter() {
+                    let et = tree.arena[eid].text.trim();
+                    let uname = strip_quotes(et.strip_prefix("edit ").unwrap_or(et));
+                    let (mut role, mut secret) = (None, None);
+                    for sid in tree.arena[eid].children.iter() {
+                        let st = tree.arena[sid].text.trim();
+                        if let Some(v) = st.strip_prefix("set accprofile ") {
+                            role = Some(strip_quotes(v));
+                        } else if let Some(v) = st.strip_prefix("set password ") {
+                            secret = Some(SecretValue::new(strip_quotes(v)));
+                        }
+                        ctx.mark(sid);
                     }
-                    consumed.mark(sid);
+                    ctx.m().aaa.local_users.insert(
+                        uname.clone(),
+                        LocalUser {
+                            username: uname,
+                            role,
+                            secret,
+                            ..LocalUser::default()
+                        },
+                    );
+                    ctx.mark(eid);
                 }
-                model.management_mut().aaa.local_users.insert(
-                    uname.clone(),
-                    LocalUser {
-                        username: uname,
-                        role,
-                        secret,
-                        ..LocalUser::default()
-                    },
-                );
-                consumed.mark(eid);
+                ctx.mark(top_id);
             }
-            consumed.mark(top_id);
-        } else if header == "config system netflow" || header == "config system sflow" {
-            let proto = if header == "config system sflow" {
-                FlowExportProtocol::Sflow
-            } else {
-                FlowExportProtocol::NetFlowV9
-            };
-            let mut dest = None;
-            let mut port = None;
-            for cid in tree.arena[top_id].children.iter() {
-                let ctext = tree.arena[cid].text.trim();
-                if let Some(v) = ctext.strip_prefix("set collector-ip ") {
-                    dest = Some(strip_quotes(v));
-                } else if let Some(v) = ctext.strip_prefix("set collector-port ") {
-                    port = v.trim().parse::<u16>().ok();
+            "config system netflow" | "config system sflow" => {
+                let proto = if header == "config system sflow" {
+                    FlowExportProtocol::Sflow
+                } else {
+                    FlowExportProtocol::NetFlowV9
+                };
+                let (mut dest, mut port) = (None, None);
+                for cid in tree.arena[top_id].children.iter() {
+                    let ct = tree.arena[cid].text.trim();
+                    if let Some(v) = ct.strip_prefix("set collector-ip ") {
+                        dest = Some(strip_quotes(v));
+                    } else if let Some(v) = ct.strip_prefix("set collector-port ") {
+                        port = v.trim().parse().ok();
+                    }
+                    ctx.mark(cid);
                 }
-                consumed.mark(cid);
+                if let Some(d) = dest {
+                    ctx.m()
+                        .observability
+                        .flow_exporters
+                        .push(FlowExporterConfig {
+                            name: format!("forti-{d}"),
+                            protocol: proto,
+                            destination: d,
+                            port,
+                            vrf: None,
+                            source_iface: None,
+                            sampling_rate: None,
+                        });
+                }
+                ctx.mark(top_id);
             }
-            if let Some(d) = dest {
-                model
-                    .management_mut()
-                    .observability
-                    .flow_exporters
-                    .push(FlowExporterConfig {
-                        name: format!("forti-{d}"),
-                        protocol: proto,
-                        destination: d,
-                        port,
-                        vrf: None,
-                        source_iface: None,
-                        sampling_rate: None,
-                    });
-            }
-            consumed.mark(top_id);
+            _ => {}
         }
     }
 }
 
-fn emit_fortios_management(mgmt: &ManagementConfig, tree: &mut Tree) -> Result<(), RenderError> {
+fn emit_fortios_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(), RenderError> {
     if mgmt.identity.domain_name.is_some() || !mgmt.time_and_naming.dns_servers.is_empty() {
-        let did = tree.add_child(tree.root, "config system dns", false, false)?;
-        if let Some(ref dom) = mgmt.identity.domain_name {
-            tree.add_child(did, &format!("set domain \"{dom}\""), false, false)?;
-        }
-        if let Some(first) = mgmt.time_and_naming.dns_servers.first() {
-            tree.add_child(did, &format!("set primary {}", first.address), false, false)?;
-        }
-        if let Some(second) = mgmt.time_and_naming.dns_servers.get(1) {
-            tree.add_child(
-                did,
-                &format!("set secondary {}", second.address),
-                false,
-                false,
-            )?;
-        }
+        let did = em.r("config system dns")?;
+        em.cq(did, "set domain", mgmt.identity.domain_name.as_deref())?;
+        em.co(
+            did,
+            "set primary",
+            mgmt.time_and_naming
+                .dns_servers
+                .first()
+                .map(|d| d.address.as_str()),
+        )?;
+        em.co(
+            did,
+            "set secondary",
+            mgmt.time_and_naming
+                .dns_servers
+                .get(1)
+                .map(|d| d.address.as_str()),
+        )?;
     }
     if !mgmt.time_and_naming.ntp_servers.is_empty() {
-        let nid = tree.add_child(tree.root, "config system ntp", false, false)?;
-        tree.add_child(nid, "set ntpsync enable", false, false)?;
-        let sid = tree.add_child(nid, "config ntpserver", false, false)?;
-        for (idx, ntp) in mgmt.time_and_naming.ntp_servers.iter().enumerate() {
-            let eid = tree.add_child(sid, &format!("edit {}", idx + 1), false, false)?;
-            tree.add_child(
-                eid,
-                &format!("set server \"{}\"", ntp.address),
-                false,
-                false,
-            )?;
+        let nid = em.r("config system ntp")?;
+        em.c(nid, "set ntpsync enable")?;
+        let sid = em.c(nid, "config ntpserver")?;
+        for (i, ntp) in mgmt.time_and_naming.ntp_servers.iter().enumerate() {
+            let eid = em.c(sid, &format!("edit {}", i + 1))?;
+            em.c(eid, &format!("set server \"{}\"", ntp.address))?;
         }
     }
     if !mgmt.aaa.local_users.is_empty() {
-        let aid = tree.add_child(tree.root, "config system admin", false, false)?;
-        for user in mgmt.aaa.local_users.values() {
-            let eid = tree.add_child(aid, &format!("edit \"{}\"", user.username), false, false)?;
-            if let Some(ref r) = user.role {
-                tree.add_child(eid, &format!("set accprofile \"{r}\""), false, false)?;
-            }
-            if let Some(ref s) = user.secret {
-                tree.add_child(eid, &format!("set password {}", s.reveal()), false, false)?;
-            }
+        let aid = em.r("config system admin")?;
+        for u in mgmt.aaa.local_users.values() {
+            let eid = em.c(aid, &format!("edit \"{}\"", u.username))?;
+            em.cq(eid, "set accprofile", u.role.as_deref())?;
+            em.co(
+                eid,
+                "set password",
+                u.secret.as_ref().map(SecretValue::reveal),
+            )?;
         }
     }
-    if let Some(host) = mgmt.observability.syslog_hosts.first() {
-        let lid = tree.add_child(tree.root, "config log syslogd setting", false, false)?;
-        tree.add_child(lid, "set status enable", false, false)?;
-        tree.add_child(lid, &format!("set server \"{}\"", host.host), false, false)?;
-        if let Some(p) = host.port {
-            tree.add_child(lid, &format!("set port {p}"), false, false)?;
-        }
-        if let Some(ref f) = host.facility {
-            tree.add_child(lid, &format!("set facility {f}"), false, false)?;
-        }
+    if let Some(h) = mgmt.observability.syslog_hosts.first() {
+        let lid = em.r("config log syslogd setting")?;
+        em.c(lid, "set status enable")?;
+        em.c(lid, &format!("set server \"{}\"", h.host))?;
+        em.cd(lid, "set port", h.port)?;
+        em.co(lid, "set facility", h.facility.as_deref())?;
     }
     let snmp = &mgmt.observability.snmp;
     if snmp.location.is_some() || snmp.contact.is_some() {
-        let sid = tree.add_child(tree.root, "config system snmp sysinfo", false, false)?;
-        tree.add_child(sid, "set status enable", false, false)?;
-        if let Some(ref loc) = snmp.location {
-            tree.add_child(sid, &format!("set location \"{loc}\""), false, false)?;
-        }
-        if let Some(ref c) = snmp.contact {
-            tree.add_child(sid, &format!("set contact-info \"{c}\""), false, false)?;
-        }
+        let sid = em.r("config system snmp sysinfo")?;
+        em.c(sid, "set status enable")?;
+        em.cq(sid, "set location", snmp.location.as_deref())?;
+        em.cq(sid, "set contact-info", snmp.contact.as_deref())?;
     }
     if !snmp.v3_users.is_empty() {
-        let uid = tree.add_child(tree.root, "config system snmp user", false, false)?;
-        for user in &snmp.v3_users {
-            let eid = tree.add_child(uid, &format!("edit \"{}\"", user.username), false, false)?;
-            if let Some(ref ap) = user.auth_protocol {
-                tree.add_child(eid, &format!("set auth-proto {ap}"), false, false)?;
-            }
-            if let Some(ref ak) = user.auth_secret {
-                tree.add_child(eid, &format!("set auth-pwd {}", ak.reveal()), false, false)?;
-            }
-            if let Some(ref pp) = user.priv_protocol {
-                tree.add_child(eid, &format!("set priv-proto {pp}"), false, false)?;
-            }
-            if let Some(ref pk) = user.priv_secret {
-                tree.add_child(eid, &format!("set priv-pwd {}", pk.reveal()), false, false)?;
-            }
+        let uid = em.r("config system snmp user")?;
+        for u in &snmp.v3_users {
+            let eid = em.c(uid, &format!("edit \"{}\"", u.username))?;
+            em.co(eid, "set auth-proto", u.auth_protocol.as_deref())?;
+            em.co(
+                eid,
+                "set auth-pwd",
+                u.auth_secret.as_ref().map(SecretValue::reveal),
+            )?;
+            em.co(eid, "set priv-proto", u.priv_protocol.as_deref())?;
+            em.co(
+                eid,
+                "set priv-pwd",
+                u.priv_secret.as_ref().map(SecretValue::reveal),
+            )?;
         }
     }
     for exp in &mgmt.observability.flow_exporters {
@@ -4654,16 +3415,9 @@ fn emit_fortios_management(mgmt: &ManagementConfig, tree: &mut Tree) -> Result<(
         } else {
             "config system netflow"
         };
-        let fid = tree.add_child(tree.root, hdr, false, false)?;
-        tree.add_child(
-            fid,
-            &format!("set collector-ip {}", exp.destination),
-            false,
-            false,
-        )?;
-        if let Some(p) = exp.port {
-            tree.add_child(fid, &format!("set collector-port {p}"), false, false)?;
-        }
+        let fid = em.r(hdr)?;
+        em.c(fid, &format!("set collector-ip {}", exp.destination))?;
+        em.cd(fid, "set collector-port", exp.port)?;
     }
     Ok(())
 }
@@ -4672,324 +3426,206 @@ fn emit_fortios_management(mgmt: &ManagementConfig, tree: &mut Tree) -> Result<(
 // Family 5: Nokia SR Linux (`set / system ...`)
 // ---------------------------------------------------------------------------
 
-fn lower_srl_management(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
-    let top_ids: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
-    for top_id in top_ids {
-        if consumed.is_consumed(top_id) {
-            continue;
-        }
-        let Some(node) = tree.get(top_id) else {
-            continue;
-        };
-        let line = node.text.trim();
+fn lower_srl_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
+    for (top_id, _, line) in unconsumed_top(tree, ctx.consumed) {
         let body = line
             .strip_prefix("set / ")
             .or_else(|| line.strip_prefix("set /"))
             .unwrap_or(line);
-        let tokens: Vec<&str> = body.split_whitespace().collect();
-        if tokens.len() < 3 {
+        let t: Vec<&str> = body.split_whitespace().collect();
+        if t.len() < 3 {
             continue;
         }
-        if tokens[0] == "system" {
-            match tokens[1] {
-                "clock" if tokens[2] == "timezone" && tokens.len() >= 4 => {
-                    model.management_mut().identity.timezone = Some(tokens[3].to_string());
-                    consumed.mark(top_id);
+        if t[0] == "system" {
+            let vrf = kw(&t, "network-instance").map(str::to_string);
+            match t[1] {
+                "clock" if t[2] == "timezone" && t.len() >= 4 => {
+                    ctx.m().identity.timezone = Some(t[3].to_string());
+                    ctx.mark(top_id);
                 }
-                "banner" if tokens[2] == "login-banner" && tokens.len() >= 4 => {
-                    model.management_mut().identity.login_banner =
-                        Some(strip_quotes(&tokens[3..].join(" ")));
-                    consumed.mark(top_id);
+                "banner" if t[2] == "login-banner" && t.len() >= 4 => {
+                    ctx.m().identity.login_banner = Some(strip_quotes(&t[3..].join(" ")));
+                    ctx.mark(top_id);
                 }
                 "dns" => {
-                    let vrf = find_kw_value(&tokens, "network-instance").map(str::to_string);
-                    if let Some(ref v) = vrf {
-                        record_ref(
-                            model,
-                            StructureKind::Vrf,
-                            v,
-                            "srl dns network-instance",
-                            line,
-                        );
-                    }
-                    if let Some(pos) = tokens.iter().position(|t| *t == "server-list") {
-                        for tok in &tokens[pos + 1..] {
-                            let clean = tok.trim_matches(|c| c == '[' || c == ']' || c == ',');
-                            if !clean.is_empty() {
-                                push_unique_dns(
-                                    model.management_mut(),
-                                    DnsServerEntry {
-                                        address: clean.to_string(),
-                                        vrf: vrf.clone(),
-                                        source_iface: None,
-                                    },
-                                );
-                            }
+                    ctx.vrf_ref(vrf.as_deref(), "srl dns network-instance", line);
+                    let items = |k: &str| {
+                        t.iter().position(|x| *x == k).map(|pos| {
+                            t[pos + 1..]
+                                .iter()
+                                .map(|x| x.trim_matches(|c| matches!(c, '[' | ']' | ',')))
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                        })
+                    };
+                    if let Some(xs) = items("server-list") {
+                        for clean in xs {
+                            ctx.dns(clean.to_string(), vrf.clone());
                         }
-                        consumed.mark(top_id);
-                    } else if let Some(pos) = tokens.iter().position(|t| *t == "search-list") {
-                        for tok in &tokens[pos + 1..] {
-                            let clean = tok.trim_matches(|c| c == '[' || c == ']' || c == ',');
-                            if !clean.is_empty() {
-                                model.management_mut().identity.domain_name =
-                                    Some(clean.to_string());
-                            }
+                        ctx.mark(top_id);
+                    } else if let Some(xs) = items("search-list") {
+                        for clean in xs {
+                            ctx.m().identity.domain_name = Some(clean.to_string());
                         }
-                        consumed.mark(top_id);
+                        ctx.mark(top_id);
                     }
                 }
                 "ntp" => {
-                    let vrf = find_kw_value(&tokens, "network-instance").map(str::to_string);
-                    if let Some(ref v) = vrf {
-                        record_ref(
-                            model,
-                            StructureKind::Vrf,
-                            v,
-                            "srl ntp network-instance",
-                            line,
-                        );
-                    }
-                    if let Some(addr) = find_kw_value(&tokens, "server") {
-                        push_unique_ntp(
-                            model.management_mut(),
-                            NtpServerEntry {
-                                address: addr.to_string(),
-                                vrf,
-                                source_iface: None,
-                                prefer: tokens.contains(&"prefer"),
-                                key_id: None,
-                            },
-                        );
-                        consumed.mark(top_id);
+                    ctx.vrf_ref(vrf.as_deref(), "srl ntp network-instance", line);
+                    if let Some(addr) = kw(&t, "server") {
+                        ctx.ntp(NtpServerEntry {
+                            address: addr.to_string(),
+                            vrf,
+                            source_iface: None,
+                            prefer: t.contains(&"prefer"),
+                            key_id: None,
+                        });
+                        ctx.mark(top_id);
                     }
                 }
                 "ssh-server" => {
-                    let vrf = find_kw_value(&tokens, "network-instance").map(str::to_string);
-                    if let Some(ref v) = vrf {
-                        record_ref(model, StructureKind::Vrf, v, "srl ssh-server vrf", line);
-                    }
-                    let ssh =
-                        model
-                            .management_mut()
-                            .access
-                            .ssh
-                            .get_or_insert_with(|| SshServiceConfig {
-                                enabled: true,
-                                version: Some(2),
-                                ..SshServiceConfig::default()
-                            });
+                    ctx.vrf_ref(vrf.as_deref(), "srl ssh-server vrf", line);
+                    let ssh = ctx.ssh(Some(2));
                     if vrf.is_some() {
                         ssh.vrf = vrf;
                     }
-                    consumed.mark(top_id);
+                    ctx.mark(top_id);
                 }
                 "gnmi-server" => {
-                    let vrf = find_kw_value(&tokens, "network-instance").map(str::to_string);
-                    let port = find_kw_value(&tokens, "port").and_then(|s| s.parse::<u16>().ok());
-                    let tls = find_kw_value(&tokens, "tls-profile").map(str::to_string);
-                    if let Some(ref v) = vrf {
-                        record_ref(model, StructureKind::Vrf, v, "srl gnmi-server vrf", line);
-                    }
-                    push_unique_api(
-                        model.management_mut(),
-                        ManagementApiConfig {
-                            kind: ManagementApiKind::Gnmi,
-                            enabled: true,
-                            port: port.or(Some(57400)),
-                            vrf,
-                            tls_profile: tls,
-                            acl: None,
-                        },
+                    ctx.vrf_ref(vrf.as_deref(), "srl gnmi-server vrf", line);
+                    ctx.api(
+                        ManagementApiKind::Gnmi,
+                        kw_u16(&t, "port").or(Some(57400)),
+                        vrf,
+                        kw(&t, "tls-profile").map(str::to_string),
                     );
-                    consumed.mark(top_id);
+                    ctx.mark(top_id);
                 }
                 "logging" => {
-                    let vrf = find_kw_value(&tokens, "network-instance").map(str::to_string);
-                    if let Some(host) = find_kw_value(&tokens, "remote-server") {
-                        if let Some(ref v) = vrf {
-                            record_ref(model, StructureKind::Vrf, v, "srl logging vrf", line);
-                        }
-                        push_unique_syslog(
-                            model.management_mut(),
-                            SyslogTarget {
-                                host: host.to_string(),
-                                vrf,
-                                transport: find_kw_value(&tokens, "transport").map(str::to_string),
-                                port: find_kw_value(&tokens, "remote-port")
-                                    .and_then(|s| s.parse::<u16>().ok()),
-                                facility: None,
-                                min_severity: None,
-                                source_iface: None,
-                            },
-                        );
-                        consumed.mark(top_id);
+                    if let Some(host) = kw(&t, "remote-server") {
+                        ctx.vrf_ref(vrf.as_deref(), "srl logging vrf", line);
+                        ctx.syslog(SyslogTarget {
+                            host: host.to_string(),
+                            vrf,
+                            transport: kw(&t, "transport").map(str::to_string),
+                            port: kw_u16(&t, "remote-port"),
+                            facility: None,
+                            min_severity: None,
+                            source_iface: None,
+                        });
+                        ctx.mark(top_id);
                     }
                 }
                 "sflow" => {
-                    if let Some(addr) = find_kw_value(&tokens, "collector-address") {
-                        let vrf = find_kw_value(&tokens, "network-instance").map(str::to_string);
-                        if let Some(ref v) = vrf {
-                            record_ref(model, StructureKind::Vrf, v, "srl sflow vrf", line);
-                        }
-                        model.management_mut().observability.flow_exporters.push(
-                            FlowExporterConfig {
-                                name: format!("sflow-{addr}"),
-                                protocol: FlowExportProtocol::Sflow,
-                                destination: addr.to_string(),
-                                port: find_kw_value(&tokens, "port")
-                                    .and_then(|s| s.parse::<u16>().ok()),
-                                vrf,
-                                source_iface: None,
-                                sampling_rate: None,
-                            },
+                    if let Some(addr) = kw(&t, "collector-address") {
+                        ctx.vrf_ref(vrf.as_deref(), "srl sflow vrf", line);
+                        ctx.sflow(
+                            format!("sflow-{addr}"),
+                            addr.to_string(),
+                            kw_u16(&t, "port"),
+                            vrf,
                         );
-                        consumed.mark(top_id);
+                        ctx.mark(top_id);
                     }
                 }
                 "snmp" => {
-                    if let Some(loc) = find_kw_value(&tokens, "location") {
-                        model.management_mut().observability.snmp.location =
-                            Some(strip_quotes(loc));
-                        consumed.mark(top_id);
-                    } else if let Some(c) = find_kw_value(&tokens, "contact") {
-                        model.management_mut().observability.snmp.contact = Some(strip_quotes(c));
-                        consumed.mark(top_id);
+                    if let Some(loc) = kw(&t, "location") {
+                        ctx.m().observability.snmp.location = Some(strip_quotes(loc));
+                        ctx.mark(top_id);
+                    } else if let Some(c) = kw(&t, "contact") {
+                        ctx.m().observability.snmp.contact = Some(strip_quotes(c));
+                        ctx.mark(top_id);
                     }
                 }
                 _ => {}
             }
-        } else if tokens[0] == "acl" && tokens[1] == "cpm-filter" {
-            if let Some(acl) = find_kw_value(&tokens, "ipv4-filter") {
-                model.management_mut().copp.host_protect_acl_v4 = Some(acl.to_string());
-                record_ref(model, StructureKind::Ipv4Acl, acl, "srl cpm-filter", line);
-                consumed.mark(top_id);
-            }
+        } else if t[0] == "acl"
+            && t[1] == "cpm-filter"
+            && let Some(acl) = kw(&t, "ipv4-filter")
+        {
+            ctx.m().copp.host_protect_acl_v4 = Some(acl.to_string());
+            ctx.record_ref(StructureKind::Ipv4Acl, acl, "srl cpm-filter", line);
+            ctx.mark(top_id);
         }
     }
 }
 
-fn emit_srl_management(mgmt: &ManagementConfig, tree: &mut Tree) -> Result<(), RenderError> {
-    if let Some(ref tz) = mgmt.identity.timezone {
-        tree.add_child(
-            tree.root,
-            &format!("set / system clock timezone {tz}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(ref b) = mgmt.identity.login_banner {
-        tree.add_child(
-            tree.root,
-            &format!("set / system banner login-banner \"{b}\""),
-            false,
-            false,
-        )?;
-    }
+fn emit_srl_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(), RenderError> {
+    em.ro(
+        "set / system clock timezone",
+        mgmt.identity.timezone.as_deref(),
+    )?;
+    em.rq(
+        "set / system banner login-banner",
+        mgmt.identity.login_banner.as_deref(),
+    )?;
     if let Some(ref dom) = mgmt.identity.domain_name {
-        tree.add_child(
-            tree.root,
-            &format!("set / system dns search-list [ {dom} ]"),
-            false,
-            false,
-        )?;
+        em.r(&format!("set / system dns search-list [ {dom} ]"))?;
     }
     for dns in &mgmt.time_and_naming.dns_servers {
-        let vrf = dns.vrf.as_deref().unwrap_or("default");
-        tree.add_child(
-            tree.root,
-            &format!(
-                "set / system dns network-instance {vrf} server-list [ {} ]",
-                dns.address
-            ),
-            false,
-            false,
-        )?;
+        em.r(&format!(
+            "set / system dns network-instance {} server-list [ {} ]",
+            dns.vrf.as_deref().unwrap_or("default"),
+            dns.address
+        ))?;
     }
     for ntp in &mgmt.time_and_naming.ntp_servers {
-        let vrf = ntp.vrf.as_deref().unwrap_or("default");
-        tree.add_child(
-            tree.root,
-            &format!(
-                "set / system ntp network-instance {vrf} server {}",
-                ntp.address
-            ),
-            false,
-            false,
-        )?;
+        em.r(&format!(
+            "set / system ntp network-instance {} server {}",
+            ntp.vrf.as_deref().unwrap_or("default"),
+            ntp.address
+        ))?;
     }
     if let Some(ref ssh) = mgmt.access.ssh {
-        let vrf = ssh.vrf.as_deref().unwrap_or("default");
-        tree.add_child(
-            tree.root,
-            &format!("set / system ssh-server mgmt network-instance {vrf} admin-state enable"),
-            false,
-            false,
-        )?;
+        em.r(&format!(
+            "set / system ssh-server mgmt network-instance {} admin-state enable",
+            ssh.vrf.as_deref().unwrap_or("default")
+        ))?;
     }
-    for api in &mgmt.access.apis {
-        if api.enabled && api.kind == ManagementApiKind::Gnmi {
-            let vrf = api.vrf.as_deref().unwrap_or("default");
-            let mut cmd =
-                format!("set / system gnmi-server network-instance {vrf} admin-state enable");
-            if let Some(p) = api.port {
-                cmd.push_str(&format!(" port {p}"));
-            }
-            if let Some(ref tls) = api.tls_profile {
-                cmd.push_str(&format!(" tls-profile {tls}"));
-            }
-            tree.add_child(tree.root, &cmd, false, false)?;
-        }
-    }
-    for host in &mgmt.observability.syslog_hosts {
-        let vrf = host.vrf.as_deref().unwrap_or("default");
+    for api in mgmt
+        .access
+        .apis
+        .iter()
+        .filter(|a| a.enabled && a.kind == ManagementApiKind::Gnmi)
+    {
         let mut cmd = format!(
-            "set / system logging network-instance {vrf} remote-server {}",
-            host.host
+            "set / system gnmi-server network-instance {} admin-state enable",
+            api.vrf.as_deref().unwrap_or("default")
         );
-        if let Some(p) = host.port {
-            cmd.push_str(&format!(" remote-port {p}"));
-        }
-        tree.add_child(tree.root, &cmd, false, false)?;
+        push_kw(&mut cmd, "port", api.port);
+        push_kw(&mut cmd, "tls-profile", api.tls_profile.as_deref());
+        em.r(&cmd)?;
     }
-    let snmp = &mgmt.observability.snmp;
-    if let Some(ref loc) = snmp.location {
-        tree.add_child(
-            tree.root,
-            &format!("set / system snmp location \"{loc}\""),
-            false,
-            false,
-        )?;
+    for h in &mgmt.observability.syslog_hosts {
+        let mut cmd = format!(
+            "set / system logging network-instance {} remote-server {}",
+            h.vrf.as_deref().unwrap_or("default"),
+            h.host
+        );
+        push_kw(&mut cmd, "remote-port", h.port);
+        em.r(&cmd)?;
     }
-    if let Some(ref c) = snmp.contact {
-        tree.add_child(
-            tree.root,
-            &format!("set / system snmp contact \"{c}\""),
-            false,
-            false,
-        )?;
-    }
+    em.rq(
+        "set / system snmp location",
+        mgmt.observability.snmp.location.as_deref(),
+    )?;
+    em.rq(
+        "set / system snmp contact",
+        mgmt.observability.snmp.contact.as_deref(),
+    )?;
     for (idx, exp) in mgmt.observability.flow_exporters.iter().enumerate() {
-        let vrf = exp.vrf.as_deref().unwrap_or("mgmt");
-        let p = exp.port.unwrap_or(6343);
-        tree.add_child(
-            tree.root,
-            &format!(
-                "set / system sflow collector {} collector-address {} port {p} network-instance {vrf}",
-                idx + 1,
-                exp.destination
-            ),
-            false,
-            false,
-        )?;
+        em.r(&format!(
+            "set / system sflow collector {} collector-address {} port {} network-instance {}",
+            idx + 1,
+            exp.destination,
+            exp.port.unwrap_or(6343),
+            exp.vrf.as_deref().unwrap_or("mgmt")
+        ))?;
     }
-    if let Some(ref acl) = mgmt.copp.host_protect_acl_v4 {
-        tree.add_child(
-            tree.root,
-            &format!("set / acl cpm-filter ipv4-filter {acl}"),
-            false,
-            false,
-        )?;
-    }
+    em.ro(
+        "set / acl cpm-filter ipv4-filter",
+        mgmt.copp.host_protect_acl_v4.as_deref(),
+    )?;
     Ok(())
 }
 
@@ -4997,290 +3633,180 @@ fn emit_srl_management(mgmt: &ManagementConfig, tree: &mut Tree) -> Result<(), R
 // Family 6: VyOS (`set system ...` / `set service ...`)
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_lines)]
-fn lower_vyos_management(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
-    let top_ids: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
-    for top_id in top_ids {
-        if consumed.is_consumed(top_id) {
+fn lower_vyos_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
+    for (top_id, _, line) in unconsumed_top(tree, ctx.consumed) {
+        let t: Vec<&str> = line
+            .strip_prefix("set ")
+            .unwrap_or(line)
+            .split_whitespace()
+            .collect();
+        if t.len() < 3 {
             continue;
         }
-        let Some(node) = tree.get(top_id) else {
-            continue;
-        };
-        let line = node.text.trim();
-        let body = line.strip_prefix("set ").unwrap_or(line);
-        let tokens: Vec<&str> = body.split_whitespace().collect();
-        if tokens.len() < 3 {
-            continue;
-        }
-
-        if tokens[0] == "system" {
-            match tokens[1] {
+        if t[0] == "system" {
+            match t[1] {
                 "domain-name" => {
-                    model.management_mut().identity.domain_name = Some(strip_quotes(tokens[2]));
-                    consumed.mark(top_id);
+                    ctx.m().identity.domain_name = Some(strip_quotes(t[2]));
+                    ctx.mark(top_id);
                 }
                 "time-zone" => {
-                    model.management_mut().identity.timezone = Some(strip_quotes(tokens[2]));
-                    consumed.mark(top_id);
+                    ctx.m().identity.timezone = Some(strip_quotes(t[2]));
+                    ctx.mark(top_id);
                 }
-                "ntp" if tokens[2] == "server" && tokens.len() >= 4 => {
-                    push_unique_ntp(
-                        model.management_mut(),
-                        NtpServerEntry {
-                            address: strip_quotes(tokens[3]),
-                            vrf: find_kw_value(&tokens, "vrf").map(str::to_string),
-                            source_iface: None,
-                            prefer: tokens.contains(&"prefer"),
-                            key_id: None,
-                        },
-                    );
-                    consumed.mark(top_id);
+                "ntp" if t[2] == "server" && t.len() >= 4 => {
+                    ctx.ntp(NtpServerEntry {
+                        address: strip_quotes(t[3]),
+                        vrf: kw(&t, "vrf").map(str::to_string),
+                        source_iface: None,
+                        prefer: t.contains(&"prefer"),
+                        key_id: None,
+                    });
+                    ctx.mark(top_id);
                 }
                 "name-server" => {
-                    push_unique_dns(
-                        model.management_mut(),
-                        DnsServerEntry {
-                            address: strip_quotes(tokens[2]),
-                            vrf: None,
-                            source_iface: None,
-                        },
-                    );
-                    consumed.mark(top_id);
+                    ctx.dns(strip_quotes(t[2]), None);
+                    ctx.mark(top_id);
                 }
-                "login" if tokens[2] == "banner" && tokens.len() >= 5 => {
-                    model.management_mut().identity.login_banner =
-                        Some(strip_quotes(&tokens[4..].join(" ")));
-                    consumed.mark(top_id);
+                "login" if t[2] == "banner" && t.len() >= 5 => {
+                    ctx.m().identity.login_banner = Some(strip_quotes(&t[4..].join(" ")));
+                    ctx.mark(top_id);
                 }
-                "login" if tokens[2] == "user" && tokens.len() >= 6 => {
-                    let uname = strip_quotes(tokens[3]);
-                    let user = model
-                        .management_mut()
-                        .aaa
-                        .local_users
-                        .entry(uname.clone())
-                        .or_insert_with(|| LocalUser {
-                            username: uname,
-                            ..LocalUser::default()
-                        });
-                    if let Some(pwd) = find_kw_value(&tokens, "encrypted-password") {
-                        user.secret = Some(SecretValue::new(strip_quotes(pwd)));
-                        consumed.mark(top_id);
+                "login" if t[2] == "user" && t.len() >= 6 => {
+                    let u = ctx.user(strip_quotes(t[3]));
+                    if let Some(pwd) = kw(&t, "encrypted-password") {
+                        u.secret = Some(SecretValue::new(strip_quotes(pwd)));
+                        ctx.mark(top_id);
                     }
                 }
-                "syslog" if tokens[2] == "host" && tokens.len() >= 4 => {
-                    push_unique_syslog(
-                        model.management_mut(),
-                        SyslogTarget {
-                            host: strip_quotes(tokens[3]),
-                            vrf: None,
-                            transport: None,
-                            port: None,
-                            facility: find_kw_value(&tokens, "facility").map(str::to_string),
-                            min_severity: find_kw_value(&tokens, "level").map(str::to_string),
-                            source_iface: None,
-                        },
-                    );
-                    consumed.mark(top_id);
+                "syslog" if t[2] == "host" && t.len() >= 4 => {
+                    ctx.syslog(SyslogTarget {
+                        host: strip_quotes(t[3]),
+                        vrf: None,
+                        transport: None,
+                        port: None,
+                        facility: kw(&t, "facility").map(str::to_string),
+                        min_severity: kw(&t, "level").map(str::to_string),
+                        source_iface: None,
+                    });
+                    ctx.mark(top_id);
                 }
-                "sflow" if tokens[2] == "server" && tokens.len() >= 4 => {
-                    let dest = strip_quotes(tokens[3]);
-                    model
-                        .management_mut()
-                        .observability
-                        .flow_exporters
-                        .push(FlowExporterConfig {
-                            name: format!("sflow-{dest}"),
-                            protocol: FlowExportProtocol::Sflow,
-                            destination: dest,
-                            port: find_kw_value(&tokens, "port")
-                                .and_then(|s| s.parse::<u16>().ok()),
-                            vrf: None,
-                            source_iface: None,
-                            sampling_rate: None,
-                        });
-                    consumed.mark(top_id);
+                "sflow" if t[2] == "server" && t.len() >= 4 => {
+                    let dest = strip_quotes(t[3]);
+                    ctx.sflow(format!("sflow-{dest}"), dest, kw_u16(&t, "port"), None);
+                    ctx.mark(top_id);
                 }
                 _ => {}
             }
-        } else if tokens[0] == "service" {
-            match tokens[1] {
+        } else if t[0] == "service" {
+            match t[1] {
                 "ssh" => {
-                    let ssh =
-                        model
-                            .management_mut()
-                            .access
-                            .ssh
-                            .get_or_insert_with(|| SshServiceConfig {
-                                enabled: true,
-                                version: Some(2),
-                                ..SshServiceConfig::default()
-                            });
-                    if let Some(v) = find_kw_value(&tokens, "vrf") {
+                    let vrf = kw(&t, "vrf");
+                    let ssh = ctx.ssh(Some(2));
+                    if let Some(v) = vrf {
                         ssh.vrf = Some(strip_quotes(v));
-                        record_ref(model, StructureKind::Vrf, v, "vyos ssh vrf", line);
+                        ctx.record_ref(StructureKind::Vrf, v, "vyos ssh vrf", line);
                     }
-                    consumed.mark(top_id);
+                    ctx.mark(top_id);
                 }
                 "https" => {
-                    push_unique_api(
-                        model.management_mut(),
-                        ManagementApiConfig {
-                            kind: ManagementApiKind::Https,
-                            enabled: true,
-                            port: find_kw_value(&tokens, "port")
-                                .and_then(|s| s.parse::<u16>().ok())
-                                .or(Some(443)),
-                            vrf: find_kw_value(&tokens, "vrf").map(strip_quotes),
-                            tls_profile: None,
-                            acl: None,
-                        },
+                    ctx.api(
+                        ManagementApiKind::Https,
+                        kw_u16(&t, "port").or(Some(443)),
+                        kw(&t, "vrf").map(strip_quotes),
+                        None,
                     );
-                    consumed.mark(top_id);
+                    ctx.mark(top_id);
                 }
-                "snmp" => {
-                    if tokens[2] == "location" && tokens.len() >= 4 {
-                        model.management_mut().observability.snmp.location =
-                            Some(strip_quotes(&tokens[3..].join(" ")));
-                        consumed.mark(top_id);
-                    } else if tokens[2] == "contact" && tokens.len() >= 4 {
-                        model.management_mut().observability.snmp.contact =
-                            Some(strip_quotes(&tokens[3..].join(" ")));
-                        consumed.mark(top_id);
-                    } else if tokens[2] == "community" && tokens.len() >= 4 {
-                        let comm = strip_quotes(tokens[3]);
-                        let mode = find_kw_value(&tokens, "authorization")
-                            .map_or_else(|| "ro".to_string(), strip_quotes);
-                        model
-                            .management_mut()
-                            .observability
-                            .snmp
-                            .communities
-                            .push(SnmpCommunity {
-                                community: SecretValue::new(comm),
-                                access_mode: mode,
-                                client_filter: None,
-                            });
-                        consumed.mark(top_id);
-                    } else if tokens[2] == "v3" && tokens.len() >= 6 {
-                        if tokens[3] == "view" {
-                            model
-                                .management_mut()
-                                .observability
-                                .snmp
-                                .v3_views
-                                .push(SnmpV3View {
-                                    name: strip_quotes(tokens[4]),
-                                    oid_subtree: find_kw_value(&tokens, "oid")
-                                        .map_or_else(|| "1".to_string(), strip_quotes),
-                                    included: true,
-                                });
-                            consumed.mark(top_id);
-                        } else if tokens[3] == "group" {
-                            model
-                                .management_mut()
-                                .observability
-                                .snmp
-                                .v3_groups
-                                .push(SnmpV3Group {
-                                    name: strip_quotes(tokens[4]),
-                                    security_level: SnmpV3SecurityLevel::AuthPriv,
-                                    read_view: find_kw_value(&tokens, "view").map(strip_quotes),
-                                    write_view: None,
-                                    acl: None,
-                                });
-                            consumed.mark(top_id);
-                        } else if tokens[3] == "user" {
-                            let uname = strip_quotes(tokens[4]);
-                            let snmp = &mut model.management_mut().observability.snmp;
-                            let user = if let Some(u) =
-                                snmp.v3_users.iter_mut().find(|u| u.username == uname)
-                            {
-                                u
-                            } else {
-                                snmp.v3_users.push(SnmpV3User {
-                                    username: uname,
-                                    group: "default".to_string(),
-                                    ..SnmpV3User::default()
-                                });
-                                snmp.v3_users.last_mut().expect("just pushed")
-                            };
-                            if tokens[5] == "auth"
-                                && let Some(pwd) = find_kw_value(&tokens, "encrypted-password")
-                            {
-                                user.auth_protocol = Some("sha".to_string());
-                                user.auth_secret = Some(SecretValue::new(strip_quotes(pwd)));
-                            } else if tokens[5] == "privacy"
-                                && let Some(pwd) = find_kw_value(&tokens, "encrypted-password")
-                            {
-                                user.priv_protocol = Some("aes128".to_string());
-                                user.priv_secret = Some(SecretValue::new(strip_quotes(pwd)));
-                            } else if tokens[5] == "group" && tokens.len() >= 7 {
-                                user.group = strip_quotes(tokens[6]);
-                            }
-                            consumed.mark(top_id);
-                        }
+                "snmp" => match t[2] {
+                    "location" if t.len() >= 4 => {
+                        ctx.m().observability.snmp.location = Some(strip_quotes(&t[3..].join(" ")));
+                        ctx.mark(top_id);
                     }
-                }
+                    "contact" if t.len() >= 4 => {
+                        ctx.m().observability.snmp.contact = Some(strip_quotes(&t[3..].join(" ")));
+                        ctx.mark(top_id);
+                    }
+                    "community" if t.len() >= 4 => {
+                        ctx.m().observability.snmp.communities.push(SnmpCommunity {
+                            community: SecretValue::new(strip_quotes(t[3])),
+                            access_mode: kw(&t, "authorization")
+                                .map_or_else(|| "ro".to_string(), strip_quotes),
+                            client_filter: None,
+                        });
+                        ctx.mark(top_id);
+                    }
+                    "v3" if t.len() >= 6 => match t[3] {
+                        "view" => {
+                            ctx.m().observability.snmp.v3_views.push(SnmpV3View {
+                                name: strip_quotes(t[4]),
+                                oid_subtree: kw(&t, "oid")
+                                    .map_or_else(|| "1".to_string(), strip_quotes),
+                                included: true,
+                            });
+                            ctx.mark(top_id);
+                        }
+                        "group" => {
+                            ctx.m().observability.snmp.v3_groups.push(SnmpV3Group {
+                                name: strip_quotes(t[4]),
+                                security_level: SnmpV3SecurityLevel::AuthPriv,
+                                read_view: kw(&t, "view").map(strip_quotes),
+                                write_view: None,
+                                acl: None,
+                            });
+                            ctx.mark(top_id);
+                        }
+                        "user" => {
+                            let u = ctx.snmp_user(&strip_quotes(t[4]), "default");
+                            if t[5] == "auth"
+                                && let Some(pwd) = kw(&t, "encrypted-password")
+                            {
+                                u.auth_protocol = Some("sha".to_string());
+                                u.auth_secret = Some(SecretValue::new(strip_quotes(pwd)));
+                            } else if t[5] == "privacy"
+                                && let Some(pwd) = kw(&t, "encrypted-password")
+                            {
+                                u.priv_protocol = Some("aes128".to_string());
+                                u.priv_secret = Some(SecretValue::new(strip_quotes(pwd)));
+                            } else if t[5] == "group" && t.len() >= 7 {
+                                u.group = strip_quotes(t[6]);
+                            }
+                            ctx.mark(top_id);
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                },
                 _ => {}
             }
         }
     }
 }
 
-fn emit_vyos_management(mgmt: &ManagementConfig, tree: &mut Tree) -> Result<(), RenderError> {
-    if let Some(ref dom) = mgmt.identity.domain_name {
-        tree.add_child(
-            tree.root,
-            &format!("set system domain-name {}", junos_quote(dom)),
-            false,
-            false,
-        )?;
-    }
-    if let Some(ref tz) = mgmt.identity.timezone {
-        tree.add_child(
-            tree.root,
-            &format!("set system time-zone {}", junos_quote(tz)),
-            false,
-            false,
-        )?;
-    }
-    if let Some(ref b) = mgmt.identity.login_banner {
-        tree.add_child(
-            tree.root,
-            &format!("set system login banner pre-login {}", junos_quote(b)),
-            false,
-            false,
-        )?;
-    }
+fn emit_vyos_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(), RenderError> {
+    let snmp = &mgmt.observability.snmp;
+    em.rjq(
+        "set system domain-name",
+        mgmt.identity.domain_name.as_deref(),
+    )?;
+    em.rjq("set system time-zone", mgmt.identity.timezone.as_deref())?;
+    em.rjq(
+        "set system login banner pre-login",
+        mgmt.identity.login_banner.as_deref(),
+    )?;
     for ntp in &mgmt.time_and_naming.ntp_servers {
-        let mut cmd = format!("set system ntp server {}", ntp.address);
-        if ntp.prefer {
-            cmd.push_str(" prefer");
-        }
-        tree.add_child(tree.root, &cmd, false, false)?;
+        let sfx = if ntp.prefer { " prefer" } else { "" };
+        em.r(&format!("set system ntp server {}{sfx}", ntp.address))?;
     }
     for dns in &mgmt.time_and_naming.dns_servers {
-        tree.add_child(
-            tree.root,
-            &format!("set system name-server {}", dns.address),
-            false,
-            false,
-        )?;
+        em.r(&format!("set system name-server {}", dns.address))?;
     }
-    for user in mgmt.aaa.local_users.values() {
-        if let Some(ref sec) = user.secret {
-            tree.add_child(
-                tree.root,
-                &format!(
-                    "set system login user {} authentication encrypted-password {}",
-                    user.username,
-                    junos_quote(sec.reveal())
-                ),
-                false,
-                false,
-            )?;
+    for u in mgmt.aaa.local_users.values() {
+        if let Some(ref sec) = u.secret {
+            em.r(&format!(
+                "set system login user {} authentication encrypted-password {}",
+                u.username,
+                junos_quote(sec.reveal())
+            ))?;
         }
     }
     if let Some(ref ssh) = mgmt.access.ssh {
@@ -5288,124 +3814,75 @@ fn emit_vyos_management(mgmt: &ManagementConfig, tree: &mut Tree) -> Result<(), 
             Some(v) => format!("set service ssh vrf {v}"),
             None => "set service ssh port 22".to_string(),
         };
-        tree.add_child(tree.root, &cmd, false, false)?;
+        em.r(&cmd)?;
     }
-    for api in &mgmt.access.apis {
-        if api.enabled && api.kind == ManagementApiKind::Https {
-            let p = api.port.unwrap_or(443);
-            tree.add_child(
-                tree.root,
-                &format!("set service https port {p}"),
-                false,
-                false,
-            )?;
+    for api in mgmt
+        .access
+        .apis
+        .iter()
+        .filter(|a| a.enabled && a.kind == ManagementApiKind::Https)
+    {
+        em.r(&format!(
+            "set service https port {}",
+            api.port.unwrap_or(443)
+        ))?;
+    }
+    for h in &mgmt.observability.syslog_hosts {
+        em.r(&format!(
+            "set system syslog host {} facility {} level {}",
+            h.host,
+            h.facility.as_deref().unwrap_or("all"),
+            h.min_severity.as_deref().unwrap_or("info")
+        ))?;
+    }
+    em.rjq("set service snmp location", snmp.location.as_deref())?;
+    em.rjq("set service snmp contact", snmp.contact.as_deref())?;
+    for c in &snmp.communities {
+        em.r(&format!(
+            "set service snmp community {} authorization {}",
+            c.community.reveal(),
+            c.access_mode
+        ))?;
+    }
+    for v in &snmp.v3_views {
+        em.r(&format!(
+            "set service snmp v3 view {} oid {}",
+            v.name, v.oid_subtree
+        ))?;
+    }
+    for g in &snmp.v3_groups {
+        em.r(&format!(
+            "set service snmp v3 group {} view {}",
+            g.name,
+            g.read_view.as_deref().unwrap_or("all")
+        ))?;
+    }
+    for u in &snmp.v3_users {
+        em.r(&format!(
+            "set service snmp v3 user {} group {}",
+            u.username, u.group
+        ))?;
+        if let Some(ref ak) = u.auth_secret {
+            em.r(&format!(
+                "set service snmp v3 user {} auth encrypted-password {}",
+                u.username,
+                junos_quote(ak.reveal())
+            ))?;
         }
-    }
-    for host in &mgmt.observability.syslog_hosts {
-        let fac = host.facility.as_deref().unwrap_or("all");
-        let sev = host.min_severity.as_deref().unwrap_or("info");
-        tree.add_child(
-            tree.root,
-            &format!(
-                "set system syslog host {} facility {fac} level {sev}",
-                host.host
-            ),
-            false,
-            false,
-        )?;
-    }
-    let snmp = &mgmt.observability.snmp;
-    if let Some(ref loc) = snmp.location {
-        tree.add_child(
-            tree.root,
-            &format!("set service snmp location {}", junos_quote(loc)),
-            false,
-            false,
-        )?;
-    }
-    if let Some(ref c) = snmp.contact {
-        tree.add_child(
-            tree.root,
-            &format!("set service snmp contact {}", junos_quote(c)),
-            false,
-            false,
-        )?;
-    }
-    for comm in &snmp.communities {
-        tree.add_child(
-            tree.root,
-            &format!(
-                "set service snmp community {} authorization {}",
-                comm.community.reveal(),
-                comm.access_mode
-            ),
-            false,
-            false,
-        )?;
-    }
-    for view in &snmp.v3_views {
-        tree.add_child(
-            tree.root,
-            &format!(
-                "set service snmp v3 view {} oid {}",
-                view.name, view.oid_subtree
-            ),
-            false,
-            false,
-        )?;
-    }
-    for grp in &snmp.v3_groups {
-        let rv = grp.read_view.as_deref().unwrap_or("all");
-        tree.add_child(
-            tree.root,
-            &format!("set service snmp v3 group {} view {rv}", grp.name),
-            false,
-            false,
-        )?;
-    }
-    for user in &snmp.v3_users {
-        tree.add_child(
-            tree.root,
-            &format!(
-                "set service snmp v3 user {} group {}",
-                user.username, user.group
-            ),
-            false,
-            false,
-        )?;
-        if let Some(ref ak) = user.auth_secret {
-            tree.add_child(
-                tree.root,
-                &format!(
-                    "set service snmp v3 user {} auth encrypted-password {}",
-                    user.username,
-                    junos_quote(ak.reveal())
-                ),
-                false,
-                false,
-            )?;
-        }
-        if let Some(ref pk) = user.priv_secret {
-            tree.add_child(
-                tree.root,
-                &format!(
-                    "set service snmp v3 user {} privacy encrypted-password {}",
-                    user.username,
-                    junos_quote(pk.reveal())
-                ),
-                false,
-                false,
-            )?;
+        if let Some(ref pk) = u.priv_secret {
+            em.r(&format!(
+                "set service snmp v3 user {} privacy encrypted-password {}",
+                u.username,
+                junos_quote(pk.reveal())
+            ))?;
         }
     }
     for exp in &mgmt.observability.flow_exporters {
-        let p = exp.port.unwrap_or(6343);
-        tree.add_child(
-            tree.root,
-            &format!("set system sflow server {} port {p}", exp.destination),
-            false,
-            false,
-        )?;
+        em.r(&format!(
+            "set system sflow server {} port {}",
+            exp.destination,
+            exp.port.unwrap_or(6343)
+        ))?;
     }
     Ok(())
 }
