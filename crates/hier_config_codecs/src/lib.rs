@@ -47,8 +47,8 @@ pub fn emit_platform_management_and_ext(
     tree: &mut Tree,
 ) -> Result<(), RenderError> {
     management_codecs::emit_platform_management(platform, model, tree)?;
-    vendor_ext_codecs::emit_platform_vendor_ext(platform, vendor_ext, tree)?;
     multicast_codecs::emit_platform_multicast(platform, model, tree)?;
+    vendor_ext_codecs::emit_platform_vendor_ext(platform, vendor_ext, tree)?;
     Ok(())
 }
 
@@ -71,16 +71,16 @@ macro_rules! impl_management_and_vendor_ext_hooks {
                 model,
                 consumed,
             );
-            $crate::vendor_ext_codecs::lower_platform_vendor_ext(
-                platform,
-                canonical_tree,
-                vendor_ext,
-                consumed,
-            );
             $crate::multicast_codecs::lower_platform_multicast(
                 platform,
                 canonical_tree,
                 model,
+                consumed,
+            );
+            $crate::vendor_ext_codecs::lower_platform_vendor_ext(
+                platform,
+                canonical_tree,
+                vendor_ext,
                 consumed,
             );
             Ok(())

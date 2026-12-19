@@ -1239,7 +1239,8 @@ fn parse_procurve_policy_user_line(line: &str, default_seq: u32) -> Option<(u32,
         .skip(idx + 3)
         .find(|(_, tok)| tok.eq_ignore_ascii_case("action"))
         .map(|(pos, _)| pos)?;
-    if action_pos + 1 >= tokens.len() || action_pos + 2 != tokens.len() {
+    let action_tokens = tokens.get(action_pos + 1..)?;
+    if action_tokens.is_empty() {
         return None;
     }
     let cls_raw = tokens[idx + 2..action_pos].join(" ");
@@ -1247,10 +1248,15 @@ fn parse_procurve_policy_user_line(line: &str, default_seq: u32) -> Option<(u32,
     if cls.is_empty() {
         return None;
     }
-    let action = tokens[action_pos + 1].to_ascii_lowercase();
-    if action != "permit" && action != "deny" {
-        return None;
-    }
+    let action = match action_tokens {
+        [act] if act.eq_ignore_ascii_case("permit") || act.eq_ignore_ascii_case("deny") => {
+            act.to_ascii_lowercase()
+        }
+        [act, target] if act.eq_ignore_ascii_case("redirect") && !target.is_empty() => {
+            format!("redirect {}", target.to_ascii_lowercase())
+        }
+        _ => return None,
+    };
     Some((seq, format!("{seq} class {family} {cls} action {action}")))
 }
 
