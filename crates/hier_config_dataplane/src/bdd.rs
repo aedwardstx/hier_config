@@ -359,6 +359,39 @@ impl BddArena {
         }
     }
 
+    fn fixed_leading_bits_inner(
+        &self,
+        id: BddId,
+        start_var: BddVar,
+        max_bits: u8,
+        mut on_one: impl FnMut(u8),
+    ) -> Option<u8> {
+        if id.is_false() {
+            return None;
+        }
+        let mut curr = id;
+        let mut len = 0u8;
+        for bit in 0..max_bits {
+            let Some((var, low, high)) = self.node(curr) else {
+                break;
+            };
+            if var != start_var.saturating_add(u16::from(bit)) {
+                break;
+            }
+            if low.is_false() {
+                on_one(bit);
+                curr = high;
+                len += 1;
+            } else if high.is_false() {
+                curr = low;
+                len += 1;
+            } else {
+                break;
+            }
+        }
+        Some(len)
+    }
+
     /// Walks a contiguous MSB-first range of variables `start_var..start_var + width`
     /// starting at `id` and extracts the longest leading prefix of variables whose values
     /// are uniquely fixed across every satisfying assignment of `id`.
@@ -372,32 +405,10 @@ impl BddArena {
         start_var: BddVar,
         width: u8,
     ) -> Option<(u32, u8)> {
-        if id.is_false() {
-            return None;
-        }
-        let max_bits = width.min(32);
-        let mut curr = id;
         let mut bits = 0u32;
-        let mut len = 0u8;
-        for bit in 0..max_bits {
-            let Some((var, low, high)) = self.node(curr) else {
-                break;
-            };
-            let expected = start_var.saturating_add(u16::from(bit));
-            if var != expected {
-                break;
-            }
-            if low.is_false() {
-                bits |= 1u32 << (31 - bit);
-                curr = high;
-                len += 1;
-            } else if high.is_false() {
-                curr = low;
-                len += 1;
-            } else {
-                break;
-            }
-        }
+        let len = self.fixed_leading_bits_inner(id, start_var, width.min(32), |bit| {
+            bits |= 1u32 << (31 - bit);
+        })?;
         Some((bits, len))
     }
 
@@ -414,32 +425,10 @@ impl BddArena {
         start_var: BddVar,
         width: u8,
     ) -> Option<(u128, u8)> {
-        if id.is_false() {
-            return None;
-        }
-        let max_bits = width.min(128);
-        let mut curr = id;
         let mut bits = 0u128;
-        let mut len = 0u8;
-        for bit in 0..max_bits {
-            let Some((var, low, high)) = self.node(curr) else {
-                break;
-            };
-            let expected = start_var.saturating_add(u16::from(bit));
-            if var != expected {
-                break;
-            }
-            if low.is_false() {
-                bits |= 1u128 << (127 - bit);
-                curr = high;
-                len += 1;
-            } else if high.is_false() {
-                curr = low;
-                len += 1;
-            } else {
-                break;
-            }
-        }
+        let len = self.fixed_leading_bits_inner(id, start_var, width.min(128), |bit| {
+            bits |= 1u128 << (127 - bit);
+        })?;
         Some((bits, len))
     }
 
@@ -496,19 +485,26 @@ impl BddArena {
         Ok(id.negate())
     }
 
+    #[inline]
+    const fn and_terminal(a: BddId, b: BddId) -> Option<BddId> {
+        if a.0 == 0 || b.0 == 0 || (a.0 ^ b.0) == 1 {
+            Some(BddId::FALSE)
+        } else if a.0 == 1 {
+            Some(b)
+        } else if b.0 == 1 || a.0 == b.0 {
+            Some(a)
+        } else {
+            None
+        }
+    }
+
     /// Returns the logical conjunction `a && b`.
     ///
     /// # Errors
     /// Returns [`BddLimitError`] if allocating new nodes would exceed `max_nodes`.
     pub fn and(&mut self, a: BddId, b: BddId) -> Result<BddId, BddLimitError> {
-        if a.0 == 0 || b.0 == 0 || (a.0 ^ b.0) == 1 {
-            return Ok(BddId::FALSE);
-        }
-        if a.0 == 1 {
-            return Ok(b);
-        }
-        if b.0 == 1 || a.0 == b.0 {
-            return Ok(a);
+        if let Some(term) = Self::and_terminal(a, b) {
+            return Ok(term);
         }
         let (ka, kb) = if a.0 <= b.0 { (a, b) } else { (b, a) };
         let h = hash_pair(ka, kb);
@@ -519,54 +515,35 @@ impl BddArena {
         }
         let na = self.nodes[(a.0 >> 1) as usize];
         let nb = self.nodes[(b.0 >> 1) as usize];
+        let unpack = |id: BddId, n: BddNode| {
+            if (id.0 & 1) != 0 {
+                (BddId(n.low.0 ^ 1), BddId(n.high.0 ^ 1))
+            } else {
+                (n.low, n.high)
+            }
+        };
         let (top, a_lo, a_hi, b_lo, b_hi) = match na.var.cmp(&nb.var) {
             std::cmp::Ordering::Less => {
-                let (al, ah) = if (a.0 & 1) != 0 {
-                    (BddId(na.low.0 ^ 1), BddId(na.high.0 ^ 1))
-                } else {
-                    (na.low, na.high)
-                };
+                let (al, ah) = unpack(a, na);
                 (na.var, al, ah, b, b)
             }
             std::cmp::Ordering::Greater => {
-                let (bl, bh) = if (b.0 & 1) != 0 {
-                    (BddId(nb.low.0 ^ 1), BddId(nb.high.0 ^ 1))
-                } else {
-                    (nb.low, nb.high)
-                };
+                let (bl, bh) = unpack(b, nb);
                 (nb.var, a, a, bl, bh)
             }
             std::cmp::Ordering::Equal => {
-                let (al, ah) = if (a.0 & 1) != 0 {
-                    (BddId(na.low.0 ^ 1), BddId(na.high.0 ^ 1))
-                } else {
-                    (na.low, na.high)
-                };
-                let (bl, bh) = if (b.0 & 1) != 0 {
-                    (BddId(nb.low.0 ^ 1), BddId(nb.high.0 ^ 1))
-                } else {
-                    (nb.low, nb.high)
-                };
+                let (al, ah) = unpack(a, na);
+                let (bl, bh) = unpack(b, nb);
                 (na.var, al, ah, bl, bh)
             }
         };
-        let low = if a_lo.0 == 0 || b_lo.0 == 0 || (a_lo.0 ^ b_lo.0) == 1 {
-            BddId::FALSE
-        } else if a_lo.0 == 1 {
-            b_lo
-        } else if b_lo.0 == 1 || a_lo.0 == b_lo.0 {
-            a_lo
-        } else {
-            self.and(a_lo, b_lo)?
+        let low = match Self::and_terminal(a_lo, b_lo) {
+            Some(term) => term,
+            None => self.and(a_lo, b_lo)?,
         };
-        let high = if a_hi.0 == 0 || b_hi.0 == 0 || (a_hi.0 ^ b_hi.0) == 1 {
-            BddId::FALSE
-        } else if a_hi.0 == 1 {
-            b_hi
-        } else if b_hi.0 == 1 || a_hi.0 == b_hi.0 {
-            a_hi
-        } else {
-            self.and(a_hi, b_hi)?
+        let high = match Self::and_terminal(a_hi, b_hi) {
+            Some(term) => term,
+            None => self.and(a_hi, b_hi)?,
         };
         let res = self.mk(top, low, high)?;
         let write_slot = h & (self.and_cache.len() - 1);

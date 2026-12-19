@@ -5,7 +5,7 @@
 //! constraints (including strict pruning of links without `delay_us` when `metric_type == "delay"`),
 //! and computes per-`(router, algo_id)` constrained shortest paths and ECMP next-hops.
 
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use hier_config_ir::{IsisFlexAlgo, TeMetricType};
@@ -190,27 +190,6 @@ fn parse_fad_metric(metric: Option<&str>) -> TeMetricType {
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct SpfState {
-    cost: u64,
-    node: String,
-}
-
-impl Ord for SpfState {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .cost
-            .cmp(&self.cost)
-            .then_with(|| other.node.cmp(&self.node))
-    }
-}
-
-impl PartialOrd for SpfState {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 fn compute_algo_spf_all(
     ted: &TrafficEngineeringDb,
     participants: &BTreeSet<String>,
@@ -263,15 +242,12 @@ fn compute_single_source_spf(
 ) -> BTreeMap<String, FlexAlgoSpfEntry> {
     let mut dist: BTreeMap<String, u64> = BTreeMap::new();
     let mut first_hops: BTreeMap<String, Vec<FlexAlgoNextHop>> = BTreeMap::new();
-    let mut heap = BinaryHeap::new();
+    let mut heap: BinaryHeap<Reverse<(u64, String)>> = BinaryHeap::new();
 
     dist.insert(source.to_string(), 0);
-    heap.push(SpfState {
-        cost: 0,
-        node: source.to_string(),
-    });
+    heap.push(Reverse((0, source.to_string())));
 
-    while let Some(SpfState { cost, node }) = heap.pop() {
+    while let Some(Reverse((cost, node))) = heap.pop() {
         if dist.get(&node).is_some_and(|&best| cost > best) {
             continue;
         }
@@ -302,32 +278,18 @@ fn compute_single_source_spf(
                 parent_hops.clone()
             };
 
-            match dist.get(&link.to).copied() {
-                None => {
-                    dist.insert(link.to.clone(), next_cost);
-                    first_hops.insert(link.to.clone(), candidate_hops);
-                    heap.push(SpfState {
-                        cost: next_cost,
-                        node: link.to.clone(),
-                    });
-                }
-                Some(best) if next_cost < best => {
-                    dist.insert(link.to.clone(), next_cost);
-                    first_hops.insert(link.to.clone(), candidate_hops);
-                    heap.push(SpfState {
-                        cost: next_cost,
-                        node: link.to.clone(),
-                    });
-                }
-                Some(best) if next_cost == best => {
-                    let entry = first_hops.entry(link.to.clone()).or_default();
-                    for nh in candidate_hops {
-                        if !entry.contains(&nh) {
-                            entry.push(nh);
-                        }
+            let prev = dist.get(&link.to).copied();
+            if prev.is_none_or(|best| next_cost < best) {
+                dist.insert(link.to.clone(), next_cost);
+                first_hops.insert(link.to.clone(), candidate_hops);
+                heap.push(Reverse((next_cost, link.to.clone())));
+            } else if prev == Some(next_cost) {
+                let entry = first_hops.entry(link.to.clone()).or_default();
+                for nh in candidate_hops {
+                    if !entry.contains(&nh) {
+                        entry.push(nh);
                     }
                 }
-                Some(_) => {}
             }
         }
     }
@@ -384,24 +346,8 @@ mod tests {
         ]);
 
         let mut ted = TrafficEngineeringDb::default();
-        let mk = |from: &str, to: &str, igp: u32, delay: Option<u32>| TedLink {
-            from: from.into(),
-            from_iface: format!("to-{to}"),
-            to: to.into(),
-            to_iface: format!("to-{from}"),
-            from_ip: None,
-            to_ip: None,
-            igp_metric: igp,
-            te_metric: igp,
-            delay_us: delay,
-            affinities: BTreeSet::new(),
-            srlgs: BTreeSet::new(),
-            max_reservable_bw_kbps: None,
-            unreserved_bw_kbps: [u64::MAX; 8],
-            mpls_enabled: true,
-            rsvp_enabled: false,
-            ldp_enabled: false,
-            is_broadcast: false,
+        let mk = |from: &str, to: &str, igp: u32, delay: Option<u32>| {
+            super::super::cspf::test_ted_link(from, &format!("to-{to}"), to, igp, delay)
         };
         // R1->R3 direct has IGP=10 but NO delay_us (must be pruned by delay Flex-Algo 128!)
         // R1->R2->R3 has delay 300+400=700

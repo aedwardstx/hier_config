@@ -9,7 +9,7 @@
 //! - Maximum SID Depth (`MSD`) compliance checks, and
 //! - Exact pre-convergence loop-freedom verification against frozen remote LFIBs.
 
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use hier_config_ir::{TeMetricType, TiLfaConfig};
@@ -44,11 +44,11 @@ pub enum TiLfaSid {
 /// Failure resource set $X$ avoided during TI-LFA computation.
 #[derive(Debug, Clone, Default)]
 #[allow(clippy::struct_field_names)]
-struct FailureSet {
-    failed_nodes: BTreeSet<String>,
+pub(crate) struct FailureSet {
+    pub(crate) failed_nodes: BTreeSet<String>,
     /// Undirected failed link endpoints `(u, v)` (both directions stored for fast lookup).
-    failed_edges: BTreeSet<(String, String)>,
-    failed_srlgs: BTreeSet<String>,
+    pub(crate) failed_edges: BTreeSet<(String, String)>,
+    pub(crate) failed_srlgs: BTreeSet<String>,
 }
 
 impl FailureSet {
@@ -195,7 +195,9 @@ pub fn compute_ti_lfa_backups(
     }
 }
 
-fn collect_ti_lfa_configs(snapshot: &NetworkSnapshot) -> BTreeMap<(String, String), TiLfaConfig> {
+pub(crate) fn collect_ti_lfa_configs(
+    snapshot: &NetworkSnapshot,
+) -> BTreeMap<(String, String), TiLfaConfig> {
     let mut out = BTreeMap::new();
     for (hostname, dev_cfg) in snapshot.devices() {
         let dev = &dev_cfg.neutral;
@@ -278,10 +280,11 @@ fn compute_single_tilfa_backup(
             primary_srlgs,
             protection,
         );
-        let mut req = CspfRequest::simple(plr, dest, metric_type);
-        req.affinity_exclude_any.clone_from(&exclude_aff);
-        req.affinity_include_any.clone_from(&include_any_aff);
-        req.affinity_include_all.clone_from(&include_all_aff);
+        let mut req = CspfRequest::simple(plr, dest, metric_type).with_affinities(
+            &exclude_aff,
+            &include_any_aff,
+            &include_all_aff,
+        );
         req.exclude_nodes.clone_from(&fail.failed_nodes);
         req.exclude_srlgs.clone_from(&fail.failed_srlgs);
         req.exclude_links
@@ -370,7 +373,7 @@ fn algo_constraints(
     }
 }
 
-fn build_failure_set(
+pub(crate) fn build_failure_set(
     plr: &str,
     _protected_iface: &str,
     protected_neighbor: &str,
@@ -395,32 +398,11 @@ fn build_failure_set(
     fail
 }
 
-#[derive(Eq, PartialEq)]
-struct DagState {
-    cost: u64,
-    node: String,
-}
-
-impl Ord for DagState {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .cost
-            .cmp(&self.cost)
-            .then_with(|| other.node.cmp(&self.node))
-    }
-}
-
-impl PartialOrd for DagState {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 /// Computes the ECMP-safe shortest-path DAG reachability in pre-convergence graph `G`:
 /// returns `true` iff `target` is reachable from `origin` AND **no** equal-cost shortest path
 /// from `origin` to `target` in `G` traverses any node/edge/SRLG in `fail`.
 #[allow(clippy::too_many_arguments)]
-fn all_shortest_paths_avoid_failure(
+pub(crate) fn all_shortest_paths_avoid_failure(
     origin: &str,
     target: &str,
     metric_type: TeMetricType,
@@ -439,14 +421,11 @@ fn all_shortest_paths_avoid_failure(
 
     // Track `(best_cost, tainted_by_failure)` where `tainted = true` if ANY ECMP shortest path hits `fail`.
     let mut dist: BTreeMap<String, (u64, bool)> = BTreeMap::new();
-    let mut heap = BinaryHeap::new();
+    let mut heap: BinaryHeap<Reverse<(u64, String)>> = BinaryHeap::new();
     dist.insert(origin.to_string(), (0, false));
-    heap.push(DagState {
-        cost: 0,
-        node: origin.to_string(),
-    });
+    heap.push(Reverse((0, origin.to_string())));
 
-    while let Some(DagState { cost, node }) = heap.pop() {
+    while let Some(Reverse((cost, node))) = heap.pop() {
         let Some(&(best, node_tainted)) = dist.get(&node) else {
             continue;
         };
@@ -465,32 +444,18 @@ fn all_shortest_paths_avoid_failure(
             };
             let next_cost = cost.saturating_add(w);
             let edge_tainted = node_tainted || fail.hits_edge(&link.from, &link.to, &link.srlgs);
-            match dist.get(&link.to).copied() {
-                None => {
-                    dist.insert(link.to.clone(), (next_cost, edge_tainted));
-                    heap.push(DagState {
-                        cost: next_cost,
-                        node: link.to.clone(),
-                    });
+            let prev = dist.get(&link.to).copied();
+            if prev.is_none_or(|(pc, _)| next_cost < pc) {
+                dist.insert(link.to.clone(), (next_cost, edge_tainted));
+                heap.push(Reverse((next_cost, link.to.clone())));
+            } else if let Some((prev_cost, prev_tainted)) = prev
+                && next_cost == prev_cost
+            {
+                let merged = prev_tainted || edge_tainted;
+                if merged != prev_tainted {
+                    dist.insert(link.to.clone(), (prev_cost, merged));
+                    heap.push(Reverse((prev_cost, link.to.clone())));
                 }
-                Some((prev_cost, _)) if next_cost < prev_cost => {
-                    dist.insert(link.to.clone(), (next_cost, edge_tainted));
-                    heap.push(DagState {
-                        cost: next_cost,
-                        node: link.to.clone(),
-                    });
-                }
-                Some((prev_cost, prev_tainted)) if next_cost == prev_cost => {
-                    let merged = prev_tainted || edge_tainted;
-                    if merged != prev_tainted {
-                        dist.insert(link.to.clone(), (prev_cost, merged));
-                        heap.push(DagState {
-                            cost: prev_cost,
-                            node: link.to.clone(),
-                        });
-                    }
-                }
-                Some(_) => {}
             }
         }
     }
@@ -621,46 +586,41 @@ fn materialize_repair_action(
         None
     };
 
+    let egress_iface = first_hop.from_iface.clone();
+    let next_hop_ip = first_hop.next_hop_ip;
+    let next_hop_node = Some(first_hop.to.clone());
     let action = match (repair_labels.is_empty(), dest_label_at_anchor) {
         (true, None) => NhlfeAction::PopForward {
-            egress_iface: first_hop.from_iface.clone(),
-            next_hop_ip: first_hop.next_hop_ip,
-            next_hop_node: Some(first_hop.to.clone()),
+            egress_iface,
+            next_hop_ip,
+            next_hop_node,
         },
-        (true, Some(swap_label)) => NhlfeAction::Swap {
-            out_label: swap_label,
-            egress_iface: first_hop.from_iface.clone(),
-            next_hop_ip: first_hop.next_hop_ip,
-            next_hop_node: Some(first_hop.to.clone()),
+        (true, Some(out_label)) => NhlfeAction::Swap {
+            out_label,
+            egress_iface,
+            next_hop_ip,
+            next_hop_node,
         },
         (false, Some(swap_label)) => NhlfeAction::SwapAndPush {
             swap_label,
             push_labels: repair_labels.clone(),
-            egress_iface: first_hop.from_iface.clone(),
-            next_hop_ip: first_hop.next_hop_ip,
-            next_hop_node: Some(first_hop.to.clone()),
+            egress_iface,
+            next_hop_ip,
+            next_hop_node,
         },
-        (false, None) => {
-            // Repair stack terminates directly at `dest` (q == k).
-            if repair_labels.len() == 1 {
-                NhlfeAction::Swap {
-                    out_label: repair_labels[0],
-                    egress_iface: first_hop.from_iface.clone(),
-                    next_hop_ip: first_hop.next_hop_ip,
-                    next_hop_node: Some(first_hop.to.clone()),
-                }
-            } else {
-                let last = repair_labels[repair_labels.len() - 1];
-                let head = repair_labels[..repair_labels.len() - 1].to_vec();
-                NhlfeAction::SwapAndPush {
-                    swap_label: last,
-                    push_labels: head,
-                    egress_iface: first_hop.from_iface.clone(),
-                    next_hop_ip: first_hop.next_hop_ip,
-                    next_hop_node: Some(first_hop.to.clone()),
-                }
-            }
-        }
+        (false, None) if repair_labels.len() == 1 => NhlfeAction::Swap {
+            out_label: repair_labels[0],
+            egress_iface,
+            next_hop_ip,
+            next_hop_node,
+        },
+        (false, None) => NhlfeAction::SwapAndPush {
+            swap_label: repair_labels[repair_labels.len() - 1],
+            push_labels: repair_labels[..repair_labels.len() - 1].to_vec(),
+            egress_iface,
+            next_hop_ip,
+            next_hop_node,
+        },
     };
 
     (repair_labels, action)
@@ -716,69 +676,49 @@ fn verify_tilfa_loop_free(
         let Some(nhlfe) = entry.primary.first() else {
             return false;
         };
-        match nhlfe {
+        let (egress_iface, next_hop_node) = match nhlfe {
             NhlfeAction::PopAndLookup { .. } => return cur == dest,
             NhlfeAction::PopForward {
                 egress_iface,
                 next_hop_node,
                 ..
-            } => {
-                let Some(next) = next_hop_node else {
-                    return false;
-                };
-                if edge_hits_failure(&cur, egress_iface, next, fail, ted) {
-                    return false;
-                }
-                cur.clone_from(next);
             }
-            NhlfeAction::Swap {
-                out_label,
+            | NhlfeAction::Swap {
                 egress_iface,
                 next_hop_node,
                 ..
-            } => {
-                let Some(next) = next_hop_node else {
-                    return false;
-                };
-                if edge_hits_failure(&cur, egress_iface, next, fail, ted) {
-                    return false;
-                }
-                stack.push(*out_label);
-                cur.clone_from(next);
             }
-            NhlfeAction::Push {
-                labels,
+            | NhlfeAction::Push {
                 egress_iface,
                 next_hop_node,
                 ..
-            } => {
-                let Some(next) = next_hop_node else {
-                    return false;
-                };
-                if edge_hits_failure(&cur, egress_iface, next, fail, ted) {
-                    return false;
-                }
-                stack.extend(labels.iter().rev().copied());
-                cur.clone_from(next);
             }
+            | NhlfeAction::SwapAndPush {
+                egress_iface,
+                next_hop_node,
+                ..
+            } => (egress_iface, next_hop_node),
+        };
+        let Some(next) = next_hop_node else {
+            return false;
+        };
+        if edge_hits_failure(&cur, egress_iface, next, fail, ted) {
+            return false;
+        }
+        match nhlfe {
+            NhlfeAction::Swap { out_label, .. } => stack.push(*out_label),
+            NhlfeAction::Push { labels, .. } => stack.extend(labels.iter().rev().copied()),
             NhlfeAction::SwapAndPush {
                 swap_label,
                 push_labels,
-                egress_iface,
-                next_hop_node,
                 ..
             } => {
-                let Some(next) = next_hop_node else {
-                    return false;
-                };
-                if edge_hits_failure(&cur, egress_iface, next, fail, ted) {
-                    return false;
-                }
                 stack.push(*swap_label);
                 stack.extend(push_labels.iter().rev().copied());
-                cur.clone_from(next);
             }
+            NhlfeAction::PopForward { .. } | NhlfeAction::PopAndLookup { .. } => {}
         }
+        cur.clone_from(next);
     }
     false
 }
@@ -811,12 +751,8 @@ fn edge_hits_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mpls::cspf::TedLink;
-    use crate::mpls::sr_mpls::compute_sr_mpls_tables;
-    use hier_config_ir::{
-        Ipv4Prefix, IsisInterfaceConfig, IsisProcess, LabelBlock, NeutralConfig,
-        NeutralDeviceConfig, NeutralInterface, SrPrefixSid,
-    };
+    use crate::mpls::sr_mpls::{compute_sr_mpls_tables, test_sr_router};
+    use hier_config_ir::{NeutralDeviceConfig, NeutralInterface};
 
     fn mk_node(
         name: &str,
@@ -826,13 +762,9 @@ mod tests {
         enable_tilfa: bool,
         node_prot: bool,
     ) -> (String, NeutralDeviceConfig) {
-        let mut cfg = NeutralConfig::new();
-        cfg.system.hostname = Some(name.into());
-        let mut proc = IsisProcess::new("CORE");
-        proc.sr_mpls_enabled = true;
-        proc.srgb = Some(LabelBlock::new(srgb.0, srgb.1));
+        let (n, mut dev) = test_sr_router(name, ip, srgb, sid, false);
         if enable_tilfa {
-            proc.ti_lfa = Some(TiLfaConfig {
+            dev.neutral.routing.isis_processes[0].ti_lfa = Some(TiLfaConfig {
                 enabled: true,
                 node_protection: node_prot,
                 srlg_protection: false,
@@ -840,46 +772,12 @@ mod tests {
                 tiebreakers: Vec::new(),
             });
         }
-        cfg.routing.isis_processes.push(proc);
-
-        let mut lo = NeutralInterface::new("Loopback0");
-        lo.l3_mut()
-            .ipv4_addresses
-            .push(Ipv4Prefix::new(std::net::Ipv4Addr::from(ip), 32).expect("v4"));
-        let mut ic = IsisInterfaceConfig::new(Some("CORE".into()));
-        ic.prefix_sids.push(SrPrefixSid {
-            value: sid,
-            is_absolute: false,
-            algorithm: None,
-            explicit_null: false,
-            no_php: false,
-            n_flag_clear: false,
-            strict_spf: false,
-        });
-        lo.protocols_mut().isis = Some(ic);
-        cfg.interfaces.insert("Loopback0".into(), lo);
-        (name.into(), NeutralDeviceConfig::from_model(cfg))
+        (n, dev)
     }
 
     fn add_bidir(ted: &mut TrafficEngineeringDb, a: &str, b: &str, cost_ab: u32, cost_ba: u32) {
-        let mk = |from: &str, to: &str, cost: u32| TedLink {
-            from: from.into(),
-            from_iface: format!("to-{to}"),
-            to: to.into(),
-            to_iface: format!("to-{from}"),
-            from_ip: None,
-            to_ip: None,
-            igp_metric: cost,
-            te_metric: cost,
-            delay_us: Some(100),
-            affinities: BTreeSet::new(),
-            srlgs: BTreeSet::new(),
-            max_reservable_bw_kbps: None,
-            unreserved_bw_kbps: [u64::MAX; 8],
-            mpls_enabled: true,
-            rsvp_enabled: false,
-            ldp_enabled: false,
-            is_broadcast: false,
+        let mk = |from: &str, to: &str, cost: u32| {
+            crate::mpls::cspf::test_ted_link(from, &format!("to-{to}"), to, cost, Some(100))
         };
         ted.links_by_node
             .entry(a.into())

@@ -93,89 +93,71 @@ impl fmt::Display for HeaderError {
 
 impl Error for HeaderError {}
 
-/// Canonical IPv4 CIDR prefix with host bits masked to zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Ipv4Prefix {
-    addr: Ipv4Addr,
-    prefix_len: u8,
-}
-
-impl Ipv4Prefix {
-    /// Constructs a canonical IPv4 prefix, masking host bits to zero.
-    ///
-    /// # Errors
-    /// Returns [`HeaderError::InvalidPrefixLength`] if `prefix_len > 32`.
-    pub const fn new(addr: Ipv4Addr, prefix_len: u8) -> Result<Self, HeaderError> {
-        if prefix_len > 32 {
-            return Err(HeaderError::InvalidPrefixLength {
-                prefix_len,
-                max: 32,
-            });
+macro_rules! define_ip_prefix {
+    ($name:ident, $addr:ty, $max:literal, $mask_fn:ident, $doc:literal, $new_doc:literal, $len_doc:literal) => {
+        #[doc = $doc]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name {
+            addr: $addr,
+            prefix_len: u8,
         }
-        let masked = addr.to_bits() & ipv4_mask(prefix_len);
-        Ok(Self {
-            addr: Ipv4Addr::from_bits(masked),
-            prefix_len,
-        })
-    }
 
-    /// Returns the masked network address.
-    pub const fn addr(self) -> Ipv4Addr {
-        self.addr
-    }
+        impl $name {
+            #[doc = $new_doc]
+            ///
+            /// # Errors
+            /// Returns [`HeaderError::InvalidPrefixLength`] if `prefix_len` exceeds the family width.
+            pub const fn new(addr: $addr, prefix_len: u8) -> Result<Self, HeaderError> {
+                if prefix_len > $max {
+                    return Err(HeaderError::InvalidPrefixLength {
+                        prefix_len,
+                        max: $max,
+                    });
+                }
+                let masked = addr.to_bits() & $mask_fn(prefix_len);
+                Ok(Self {
+                    addr: <$addr>::from_bits(masked),
+                    prefix_len,
+                })
+            }
 
-    /// Returns the prefix length in bits (`0..=32`).
-    pub const fn prefix_len(self) -> u8 {
-        self.prefix_len
-    }
+            /// Returns the masked network address.
+            pub const fn addr(self) -> $addr {
+                self.addr
+            }
 
-    /// Returns `true` if `ip` belongs to this prefix.
-    pub const fn contains(self, ip: Ipv4Addr) -> bool {
-        (ip.to_bits() & ipv4_mask(self.prefix_len)) == self.addr.to_bits()
-    }
-}
+            #[doc = $len_doc]
+            pub const fn prefix_len(self) -> u8 {
+                self.prefix_len
+            }
 
-/// Canonical IPv6 CIDR prefix with host bits masked to zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Ipv6Prefix {
-    addr: Ipv6Addr,
-    prefix_len: u8,
-}
-
-impl Ipv6Prefix {
-    /// Constructs a canonical IPv6 prefix, masking host bits to zero.
-    ///
-    /// # Errors
-    /// Returns [`HeaderError::InvalidPrefixLength`] if `prefix_len > 128`.
-    pub const fn new(addr: Ipv6Addr, prefix_len: u8) -> Result<Self, HeaderError> {
-        if prefix_len > 128 {
-            return Err(HeaderError::InvalidPrefixLength {
-                prefix_len,
-                max: 128,
-            });
+            /// Returns `true` if `ip` belongs to this prefix.
+            pub const fn contains(self, ip: $addr) -> bool {
+                (ip.to_bits() & $mask_fn(self.prefix_len)) == self.addr.to_bits()
+            }
         }
-        let masked = addr.to_bits() & ipv6_mask(prefix_len);
-        Ok(Self {
-            addr: Ipv6Addr::from_bits(masked),
-            prefix_len,
-        })
-    }
-
-    /// Returns the masked network address.
-    pub const fn addr(self) -> Ipv6Addr {
-        self.addr
-    }
-
-    /// Returns the prefix length in bits (`0..=128`).
-    pub const fn prefix_len(self) -> u8 {
-        self.prefix_len
-    }
-
-    /// Returns `true` if `ip` belongs to this prefix.
-    pub const fn contains(self, ip: Ipv6Addr) -> bool {
-        (ip.to_bits() & ipv6_mask(self.prefix_len)) == self.addr.to_bits()
-    }
+    };
 }
+
+define_ip_prefix!(
+    Ipv4Prefix,
+    Ipv4Addr,
+    32,
+    ipv4_mask,
+    "Canonical IPv4 CIDR prefix with host bits masked to zero.",
+    "Constructs a canonical IPv4 prefix, masking host bits to zero.",
+    "Returns the prefix length in bits (`0..=32`)."
+);
+
+define_ip_prefix!(
+    Ipv6Prefix,
+    Ipv6Addr,
+    128,
+    ipv6_mask,
+    "Canonical IPv6 CIDR prefix with host bits masked to zero.",
+    "Constructs a canonical IPv6 prefix, masking host bits to zero.",
+    "Returns the prefix length in bits (`0..=128`)."
+);
 
 /// Family-tagged IP CIDR prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -515,7 +497,7 @@ impl HeaderSpace {
     /// # Errors
     /// Returns [`BddLimitError`] if the arena node limit is exceeded.
     pub fn encode_ip_protocol(arena: &mut BddArena, protocol: u8) -> Result<BddId, BddLimitError> {
-        encode_u8_eq(arena, &Self::ip_protocol_vars(), protocol)
+        encode_uint_eq(arena, &Self::ip_protocol_vars(), u16::from(protocol))
     }
 
     /// Encodes an inclusive source L4 port range predicate.
@@ -526,7 +508,13 @@ impl HeaderSpace {
         arena: &mut BddArena,
         range: PortRange,
     ) -> Result<BddId, BddLimitError> {
-        encode_u16_range(arena, &Self::src_port_vars(), range)
+        encode_uint_range(
+            arena,
+            &Self::src_port_vars(),
+            range.start(),
+            range.end(),
+            u16::MAX,
+        )
     }
 
     /// Encodes an inclusive destination L4 port range predicate.
@@ -537,7 +525,13 @@ impl HeaderSpace {
         arena: &mut BddArena,
         range: PortRange,
     ) -> Result<BddId, BddLimitError> {
-        encode_u16_range(arena, &Self::dst_port_vars(), range)
+        encode_uint_range(
+            arena,
+            &Self::dst_port_vars(),
+            range.start(),
+            range.end(),
+            u16::MAX,
+        )
     }
 
     /// Encodes an exact `ICMP`/`ICMPv6` type predicate.
@@ -545,7 +539,7 @@ impl HeaderSpace {
     /// # Errors
     /// Returns [`BddLimitError`] if the arena node limit is exceeded.
     pub fn encode_icmp_type(arena: &mut BddArena, icmp_type: u8) -> Result<BddId, BddLimitError> {
-        encode_u8_eq(arena, &Self::icmp_type_vars(), icmp_type)
+        encode_uint_eq(arena, &Self::icmp_type_vars(), u16::from(icmp_type))
     }
 
     /// Encodes an exact `ICMP`/`ICMPv6` code predicate.
@@ -553,7 +547,7 @@ impl HeaderSpace {
     /// # Errors
     /// Returns [`BddLimitError`] if the arena node limit is exceeded.
     pub fn encode_icmp_code(arena: &mut BddArena, icmp_code: u8) -> Result<BddId, BddLimitError> {
-        encode_u8_eq(arena, &Self::icmp_code_vars(), icmp_code)
+        encode_uint_eq(arena, &Self::icmp_code_vars(), u16::from(icmp_code))
     }
 
     /// Encodes a masked TCP flags predicate.
@@ -586,13 +580,7 @@ impl HeaderSpace {
         if dscp > 63 {
             return Ok(BddId::FALSE);
         }
-        let vars = Self::dscp_vars();
-        let mut acc = BddId::TRUE;
-        for (i, &var) in vars.iter().enumerate().rev() {
-            let bit = ((dscp >> (5 - i)) & 1) != 0;
-            acc = arena.conj_var_above(var, bit, acc)?;
-        }
-        Ok(acc)
+        encode_uint_eq(arena, &Self::dscp_vars(), u16::from(dscp))
     }
 
     /// Encodes a [`TtlMatch`] range predicate (with optional negation) over `ttl_vars()`.
@@ -607,16 +595,13 @@ impl HeaderSpace {
                 BddId::FALSE
             });
         }
-        let vars = Self::ttl_vars();
-        let in_range = if ttl.start == 0 && ttl.end == u8::MAX {
-            BddId::TRUE
-        } else if ttl.start == ttl.end {
-            encode_u8_eq(arena, &vars, ttl.start)?
-        } else {
-            let ge = encode_u8_ge(arena, &vars, ttl.start)?;
-            let le = encode_u8_le(arena, &vars, ttl.end)?;
-            arena.and(ge, le)?
-        };
+        let in_range = encode_uint_range(
+            arena,
+            &Self::ttl_vars(),
+            u16::from(ttl.start),
+            u16::from(ttl.end),
+            u16::from(u8::MAX),
+        )?;
         Ok(if ttl.negated {
             in_range.negate()
         } else {
@@ -775,117 +760,54 @@ fn encode_ip_prefix<F: IpFamily>(
     arena.conj_var_above(VAR_IP_VERSION, F::IS_V6, acc)
 }
 
-fn encode_u8_eq(
+fn encode_uint_eq(
     arena: &mut BddArena,
-    vars: &[BddVar; 8],
-    value: u8,
-) -> Result<BddId, BddLimitError> {
-    let mut acc = BddId::TRUE;
-    for (i, &var) in vars.iter().enumerate().rev() {
-        let bit = ((value >> (7 - i)) & 1) != 0;
-        acc = arena.conj_var_above(var, bit, acc)?;
-    }
-    Ok(acc)
-}
-
-fn encode_u8_ge(
-    arena: &mut BddArena,
-    vars: &[BddVar; 8],
-    bound: u8,
-) -> Result<BddId, BddLimitError> {
-    let mut acc = BddId::TRUE;
-    for (i, &var) in vars.iter().enumerate().rev() {
-        let bit = ((bound >> (7 - i)) & 1) != 0;
-        let v = arena.var(var)?;
-        acc = if bit {
-            arena.and(v, acc)?
-        } else {
-            arena.or(v, acc)?
-        };
-    }
-    Ok(acc)
-}
-
-fn encode_u8_le(
-    arena: &mut BddArena,
-    vars: &[BddVar; 8],
-    bound: u8,
-) -> Result<BddId, BddLimitError> {
-    let mut acc = BddId::TRUE;
-    for (i, &var) in vars.iter().enumerate().rev() {
-        let bit = ((bound >> (7 - i)) & 1) != 0;
-        let not_v = arena.literal(var, false)?;
-        acc = if bit {
-            arena.or(not_v, acc)?
-        } else {
-            arena.and(not_v, acc)?
-        };
-    }
-    Ok(acc)
-}
-
-fn encode_u16_eq(
-    arena: &mut BddArena,
-    vars: &[BddVar; 16],
+    vars: &[BddVar],
     value: u16,
 ) -> Result<BddId, BddLimitError> {
+    let top = vars.len() - 1;
     let mut acc = BddId::TRUE;
     for (i, &var) in vars.iter().enumerate().rev() {
-        let bit = ((value >> (15 - i)) & 1) != 0;
+        let bit = ((value >> (top - i)) & 1) != 0;
         acc = arena.conj_var_above(var, bit, acc)?;
     }
     Ok(acc)
 }
 
-fn encode_u16_ge(
+fn encode_uint_cmp<const IS_GE: bool>(
     arena: &mut BddArena,
-    vars: &[BddVar; 16],
+    vars: &[BddVar],
     bound: u16,
 ) -> Result<BddId, BddLimitError> {
+    let top = vars.len() - 1;
     let mut acc = BddId::TRUE;
     for (i, &var) in vars.iter().enumerate().rev() {
-        let bit = ((bound >> (15 - i)) & 1) != 0;
-        let v = arena.var(var)?;
-        acc = if bit {
-            arena.and(v, acc)?
+        let bit = ((bound >> (top - i)) & 1) != 0;
+        let lit = arena.literal(var, IS_GE)?;
+        acc = if bit == IS_GE {
+            arena.and(lit, acc)?
         } else {
-            arena.or(v, acc)?
+            arena.or(lit, acc)?
         };
     }
     Ok(acc)
 }
 
-fn encode_u16_le(
+fn encode_uint_range(
     arena: &mut BddArena,
-    vars: &[BddVar; 16],
-    bound: u16,
+    vars: &[BddVar],
+    start: u16,
+    end: u16,
+    max: u16,
 ) -> Result<BddId, BddLimitError> {
-    let mut acc = BddId::TRUE;
-    for (i, &var) in vars.iter().enumerate().rev() {
-        let bit = ((bound >> (15 - i)) & 1) != 0;
-        let not_v = arena.literal(var, false)?;
-        acc = if bit {
-            arena.or(not_v, acc)?
-        } else {
-            arena.and(not_v, acc)?
-        };
-    }
-    Ok(acc)
-}
-
-fn encode_u16_range(
-    arena: &mut BddArena,
-    vars: &[BddVar; 16],
-    range: PortRange,
-) -> Result<BddId, BddLimitError> {
-    if range.start() == 0 && range.end() == u16::MAX {
+    if start == 0 && end == max {
         return Ok(BddId::TRUE);
     }
-    if range.start() == range.end() {
-        return encode_u16_eq(arena, vars, range.start());
+    if start == end {
+        return encode_uint_eq(arena, vars, start);
     }
-    let ge = encode_u16_ge(arena, vars, range.start())?;
-    let le = encode_u16_le(arena, vars, range.end())?;
+    let ge = encode_uint_cmp::<true>(arena, vars, start)?;
+    let le = encode_uint_cmp::<false>(arena, vars, end)?;
     arena.and(ge, le)
 }
 

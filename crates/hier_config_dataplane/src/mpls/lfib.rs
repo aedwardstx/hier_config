@@ -156,6 +156,51 @@ impl NhlfeAction {
             Self::PopAndLookup { .. } => None,
         }
     }
+
+    pub(crate) fn swap_to(out_label: u32, target: &impl NhlfeTarget) -> Self {
+        let (egress_iface, next_hop_ip, next_hop_node) = target.nhlfe_target();
+        Self::Swap {
+            out_label,
+            egress_iface: egress_iface.to_string(),
+            next_hop_ip,
+            next_hop_node: Some(next_hop_node.to_string()),
+        }
+    }
+
+    pub(crate) fn push_to(labels: Vec<u32>, target: &impl NhlfeTarget) -> Self {
+        let (egress_iface, next_hop_ip, next_hop_node) = target.nhlfe_target();
+        Self::Push {
+            labels,
+            egress_iface: egress_iface.to_string(),
+            next_hop_ip,
+            next_hop_node: Some(next_hop_node.to_string()),
+        }
+    }
+
+    pub(crate) fn pop_to(target: &impl NhlfeTarget) -> Self {
+        let (egress_iface, next_hop_ip, next_hop_node) = target.nhlfe_target();
+        Self::PopForward {
+            egress_iface: egress_iface.to_string(),
+            next_hop_ip,
+            next_hop_node: Some(next_hop_node.to_string()),
+        }
+    }
+}
+
+pub(crate) trait NhlfeTarget {
+    fn nhlfe_target(&self) -> (&str, Option<IpAddr>, &str);
+}
+
+impl NhlfeTarget for super::flex_algo::FlexAlgoNextHop {
+    fn nhlfe_target(&self) -> (&str, Option<IpAddr>, &str) {
+        (&self.egress_iface, self.next_hop_ip, &self.next_hop_node)
+    }
+}
+
+impl NhlfeTarget for super::cspf::CspfHop {
+    fn nhlfe_target(&self) -> (&str, Option<IpAddr>, &str) {
+        (&self.from_iface, self.next_hop_ip, &self.to)
+    }
 }
 
 /// TI-LFA protection level achieved for a backup path (RFC 9855).
@@ -224,6 +269,25 @@ pub struct LfibEntry {
     pub backup_frr: Vec<FrRerouteEntry>,
 }
 
+impl LfibEntry {
+    pub(crate) fn new(
+        in_label: u32,
+        fec: impl Into<String>,
+        protocol: MplsProtocol,
+        algorithm: u8,
+        primary: Vec<NhlfeAction>,
+    ) -> Self {
+        Self {
+            in_label,
+            fec: fec.into(),
+            protocol,
+            algorithm,
+            primary,
+            backup_frr: Vec::new(),
+        }
+    }
+}
+
 /// Single entry in a router's FEC-to-NHLFE (FTN) table for IP-to-MPLS label imposition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FtnEntry {
@@ -241,6 +305,25 @@ pub struct FtnEntry {
     pub primary: Vec<NhlfeAction>,
     /// Pre-computed TI-LFA / FRR backup actions.
     pub backup_frr: Vec<FrRerouteEntry>,
+}
+
+impl FtnEntry {
+    pub(crate) fn default_vrf(
+        prefix: IpPrefix,
+        protocol: MplsProtocol,
+        color: Option<u32>,
+        primary: Vec<NhlfeAction>,
+    ) -> Self {
+        Self {
+            prefix,
+            vrf: "default".to_string(),
+            protocol,
+            algorithm: 0,
+            color,
+            primary,
+            backup_frr: Vec::new(),
+        }
+    }
 }
 
 /// Per-device MPLS Label Forwarding Information Base (LFIB).
@@ -275,29 +358,9 @@ impl MplsFtn {
     /// Prefers an exact color match when `color.is_some()`, then falls back to uncolored transport.
     #[must_use]
     pub fn lookup(&self, vrf: &str, ip: IpAddr, color: Option<u32>) -> Option<&FtnEntry> {
-        let mut best: Option<(&FtnEntry, u8, bool)> = None;
-        for entry in &self.entries {
-            if entry.vrf != vrf {
-                continue;
-            }
-            if !prefix_matches_ip(&entry.prefix, ip) {
-                continue;
-            }
-            let color_match = match (color, entry.color) {
-                (Some(req_c), Some(ent_c)) if req_c == ent_c => true,
-                (_, None) => false,
-                _ => continue,
-            };
-            let plen = entry.prefix.prefix_len();
-            let is_better = match best {
-                None => true,
-                Some((_, best_plen, best_color)) => (color_match, plen) > (best_color, best_plen),
-            };
-            if is_better {
-                best = Some((entry, plen, color_match));
-            }
-        }
-        best.map(|(e, _, _)| e)
+        lookup_colored_prefix(&self.entries, vrf, ip, color, |e| {
+            (&e.vrf, e.prefix, e.color)
+        })
     }
 
     /// Inserts or replaces an FTN entry for `(vrf, prefix, color)`.
@@ -312,6 +375,34 @@ impl MplsFtn {
             self.entries.push(entry);
         }
     }
+}
+
+pub(crate) fn lookup_colored_prefix<'a, T>(
+    entries: &'a [T],
+    vrf: &str,
+    ip: IpAddr,
+    color: Option<u32>,
+    fields: impl Fn(&T) -> (&str, IpPrefix, Option<u32>),
+) -> Option<&'a T> {
+    let mut best: Option<(&T, u8, bool)> = None;
+    for entry in entries {
+        let (entry_vrf, prefix, entry_color) = fields(entry);
+        if entry_vrf != vrf || !prefix_matches_ip(&prefix, ip) {
+            continue;
+        }
+        let color_match = match (color, entry_color) {
+            (Some(req_c), Some(ent_c)) if req_c == ent_c => true,
+            (_, None) => false,
+            _ => continue,
+        };
+        let plen = prefix.prefix_len();
+        if best
+            .is_none_or(|(_, best_plen, best_color)| (color_match, plen) > (best_color, best_plen))
+        {
+            best = Some((entry, plen, color_match));
+        }
+    }
+    best.map(|(e, _, _)| e)
 }
 
 const fn prefix_matches_ip(prefix: &IpPrefix, ip: IpAddr) -> bool {

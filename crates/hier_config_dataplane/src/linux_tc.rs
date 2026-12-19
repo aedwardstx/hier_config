@@ -5,12 +5,13 @@
 use std::net::IpAddr;
 
 use hier_config_ir::{
-    DEFAULT_VRF, IpPrefix, IpProtocol, LinuxRuleAction, NatDirection, TcAction, TcClass,
-    TcDirection, TcFilter, TcMatch, TcQdisc, TcQdiscKind,
+    DEFAULT_VRF, LinuxRuleAction, NatDirection, TcAction, TcClass, TcDirection, TcFilter, TcMatch,
+    TcQdisc, TcQdiscKind,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::Dataplane;
+use crate::firewall::ip_prefix_contains;
 use crate::header_space::Flow;
 
 /// Default IPv4/IPv6 initial packet TTL / hop-limit when [`PacketMeta::ttl`] is `None`.
@@ -148,7 +149,8 @@ pub const fn tc_match_flow(matcher: &TcMatch, flow: Flow, meta: PacketMeta) -> b
         return false;
     }
     if let Some(proto) = matcher.protocol
-        && !protocol_matches(proto, flow.ip_protocol)
+        && let Some(num) = proto.to_number()
+        && flow.ip_protocol != num
     {
         return false;
     }
@@ -269,25 +271,16 @@ fn apply_tc_nat_action(
     translated_ip: IpAddr,
     outcome: &mut TcFilterOutcome,
 ) {
-    match direction {
-        NatDirection::Source => {
-            if outcome.flow.src_ip.is_ipv4() == translated_ip.is_ipv4() {
-                let orig = outcome.flow.src_ip;
-                outcome.flow.src_ip = translated_ip;
-                outcome
-                    .nat_transforms
-                    .push((direction, orig, translated_ip));
-            }
-        }
-        NatDirection::Destination => {
-            if outcome.flow.dst_ip.is_ipv4() == translated_ip.is_ipv4() {
-                let orig = outcome.flow.dst_ip;
-                outcome.flow.dst_ip = translated_ip;
-                outcome
-                    .nat_transforms
-                    .push((direction, orig, translated_ip));
-            }
-        }
+    let target = match direction {
+        NatDirection::Source => &mut outcome.flow.src_ip,
+        NatDirection::Destination => &mut outcome.flow.dst_ip,
+    };
+    if target.is_ipv4() == translated_ip.is_ipv4() {
+        let orig = *target;
+        *target = translated_ip;
+        outcome
+            .nat_transforms
+            .push((direction, orig, translated_ip));
     }
 }
 
@@ -497,29 +490,5 @@ pub fn canonical_linux_table(table: &str) -> &str {
     match table {
         "main" | "default" => DEFAULT_VRF,
         other => other,
-    }
-}
-
-const fn ip_prefix_contains(prefix: IpPrefix, ip: IpAddr) -> bool {
-    match (prefix, ip) {
-        (IpPrefix::V4(p), IpAddr::V4(a)) => p.contains(a),
-        (IpPrefix::V6(p), IpAddr::V6(a)) => p.contains(a),
-        _ => false,
-    }
-}
-
-const fn protocol_matches(proto: IpProtocol, ip_proto: u8) -> bool {
-    match proto {
-        IpProtocol::Any => true,
-        IpProtocol::Icmp => ip_proto == 1,
-        IpProtocol::Igmp => ip_proto == 2,
-        IpProtocol::Tcp => ip_proto == 6,
-        IpProtocol::Udp => ip_proto == 17,
-        IpProtocol::Gre => ip_proto == 47,
-        IpProtocol::Esp => ip_proto == 50,
-        IpProtocol::Ah => ip_proto == 51,
-        IpProtocol::Icmpv6 => ip_proto == 58,
-        IpProtocol::Ospf => ip_proto == 89,
-        IpProtocol::Number(n) => ip_proto == n,
     }
 }

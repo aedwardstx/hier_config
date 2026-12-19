@@ -5,8 +5,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use hier_config_ir::{
-    AclAction, DEFAULT_VRF, IpPrefix, LinkSlaMetrics, SdWanOverlayConfig, SdWanPathPolicy,
-    SdWanSlaClass,
+    AclAction, DEFAULT_VRF, LinkSlaMetrics, SdWanOverlayConfig, SdWanPathPolicy, SdWanSlaClass,
 };
 use hier_config_topology::{InlineNfvHop, SdWanOverlayEdge};
 use serde::{Deserialize, Serialize};
@@ -16,7 +15,7 @@ use crate::acl::{compile_acl_to_bdds, compile_ipv6_acl_to_bdds, test_filter, tes
 use crate::bdd::{BddArena, BddId, BddLimitError};
 use crate::firewall::{
     compile_zone_policy_to_bdds_with_resolutions, evaluate_zone_transition_with_context,
-    interface_security_zone,
+    interface_security_zone, ip_prefix_contains,
 };
 use crate::header_space::{Flow, HeaderSpace};
 use crate::nat_pbr::expand_object_groups;
@@ -44,6 +43,20 @@ pub fn eval_concrete_inline_nfv_chain(
 ) -> InlineNfvEvalResult {
     let mut hops = Vec::with_capacity(chain.len());
 
+    let finish_denied =
+        |mut out_hops: Vec<TraceHop>, node: &str, mut steps: Vec<TraceHopStep>, step| {
+            steps.push(step);
+            out_hops.push(TraceHop {
+                node: node.to_string(),
+                vrf: DEFAULT_VRF.to_string(),
+                steps,
+            });
+            InlineNfvEvalResult {
+                hops: out_hops,
+                permitted: false,
+            }
+        };
+
     for nfv_hop in chain {
         let mut steps = vec![TraceHopStep::EnteredInterface {
             interface: nfv_hop.ingress_iface.clone(),
@@ -52,19 +65,15 @@ pub fn eval_concrete_inline_nfv_chain(
         if let Some(acl_name) = &nfv_hop.inline_acl {
             match eval_nfv_hop_acl(dataplane, &nfv_hop.node, acl_name, flow) {
                 Some((AclAction::Deny, matched_line)) => {
-                    steps.push(TraceHopStep::DeniedByIngressAcl {
-                        acl_name: acl_name.clone(),
-                        matched_line,
-                    });
-                    hops.push(TraceHop {
-                        node: nfv_hop.node.clone(),
-                        vrf: DEFAULT_VRF.to_string(),
-                        steps,
-                    });
-                    return InlineNfvEvalResult {
+                    return finish_denied(
                         hops,
-                        permitted: false,
-                    };
+                        &nfv_hop.node,
+                        steps,
+                        TraceHopStep::DeniedByIngressAcl {
+                            acl_name: acl_name.clone(),
+                            matched_line,
+                        },
+                    );
                 }
                 Some((AclAction::Permit, matched_line)) => {
                     steps.push(TraceHopStep::PermittedByIngressAcl {
@@ -73,19 +82,15 @@ pub fn eval_concrete_inline_nfv_chain(
                     });
                 }
                 None if !nfv_hop.fail_open => {
-                    steps.push(TraceHopStep::DeniedByIngressAcl {
-                        acl_name: acl_name.clone(),
-                        matched_line: None,
-                    });
-                    hops.push(TraceHop {
-                        node: nfv_hop.node.clone(),
-                        vrf: DEFAULT_VRF.to_string(),
-                        steps,
-                    });
-                    return InlineNfvEvalResult {
+                    return finish_denied(
                         hops,
-                        permitted: false,
-                    };
+                        &nfv_hop.node,
+                        steps,
+                        TraceHopStep::DeniedByIngressAcl {
+                            acl_name: acl_name.clone(),
+                            matched_line: None,
+                        },
+                    );
                 }
                 None => {}
             }
@@ -104,20 +109,16 @@ pub fn eval_concrete_inline_nfv_chain(
             )
         {
             if decision.action == AclAction::Deny {
-                steps.push(TraceHopStep::DeniedByZonePolicy {
-                    src_zone: decision.src_zone,
-                    dst_zone: decision.dst_zone,
-                    rule_name: decision.rule_name,
-                });
-                hops.push(TraceHop {
-                    node: nfv_hop.node.clone(),
-                    vrf: DEFAULT_VRF.to_string(),
-                    steps,
-                });
-                return InlineNfvEvalResult {
+                return finish_denied(
                     hops,
-                    permitted: false,
-                };
+                    &nfv_hop.node,
+                    steps,
+                    TraceHopStep::DeniedByZonePolicy {
+                        src_zone: decision.src_zone,
+                        dst_zone: decision.dst_zone,
+                        rule_name: decision.rule_name,
+                    },
+                );
             }
             steps.push(TraceHopStep::PermittedByZonePolicy {
                 src_zone: decision.src_zone,
@@ -197,9 +198,9 @@ pub fn apply_symbolic_inline_nfv_chain(
             let v6_in = arena.and(remaining, ipv6_only)?;
 
             let (v4_perm, v4_deny) =
-                apply_symbolic_nfv_v4_acl(arena, dataplane, nfv_hop, acl_name, v4_in)?;
+                apply_symbolic_nfv_acl(arena, dataplane, nfv_hop, acl_name, v4_in, false)?;
             let (v6_perm, v6_deny) =
-                apply_symbolic_nfv_v6_acl(arena, dataplane, nfv_hop, acl_name, v6_in)?;
+                apply_symbolic_nfv_acl(arena, dataplane, nfv_hop, acl_name, v6_in, true)?;
 
             remaining = arena.or(v4_perm, v6_perm)?;
             let hop_denied = arena.or(v4_deny, v6_deny)?;
@@ -235,66 +236,42 @@ pub fn apply_symbolic_inline_nfv_chain(
     Ok((remaining, total_denied))
 }
 
-fn apply_symbolic_nfv_v4_acl(
+fn apply_symbolic_nfv_acl(
     arena: &mut BddArena,
     dataplane: &Dataplane,
     nfv_hop: &InlineNfvHop,
     acl_name: &str,
-    v4_in: BddId,
+    fam_in: BddId,
+    is_v6: bool,
 ) -> Result<(BddId, BddId), BddLimitError> {
-    if v4_in.is_false() {
+    if fam_in.is_false() {
         return Ok((BddId::FALSE, BddId::FALSE));
     }
+    let fallback = || {
+        if nfv_hop.fail_open {
+            (fam_in, BddId::FALSE)
+        } else {
+            (BddId::FALSE, fam_in)
+        }
+    };
     let Some(device) = dataplane.snapshot().device(&nfv_hop.node) else {
-        return Ok(if nfv_hop.fail_open {
-            (v4_in, BddId::FALSE)
-        } else {
-            (BddId::FALSE, v4_in)
-        });
+        return Ok(fallback());
     };
-    let Some(acl) = device.neutral.ipv4_acls().and_then(|m| m.get(acl_name)) else {
-        return Ok(if nfv_hop.fail_open {
-            (v4_in, BddId::FALSE)
-        } else {
-            (BddId::FALSE, v4_in)
-        });
+    let compiled = if is_v6 {
+        let Some(acl) = device.neutral.ipv6_acls().and_then(|m| m.get(acl_name)) else {
+            return Ok(fallback());
+        };
+        compile_ipv6_acl_to_bdds(arena, acl)?
+    } else {
+        let Some(acl) = device.neutral.ipv4_acls().and_then(|m| m.get(acl_name)) else {
+            return Ok(fallback());
+        };
+        let expanded = expand_object_groups(&device.neutral, acl);
+        compile_acl_to_bdds(arena, &expanded)?
     };
-    let expanded = expand_object_groups(&device.neutral, acl);
-    let compiled = compile_acl_to_bdds(arena, &expanded)?;
     Ok((
-        arena.and(v4_in, compiled.permit_bdd)?,
-        arena.and(v4_in, compiled.deny_bdd)?,
-    ))
-}
-
-fn apply_symbolic_nfv_v6_acl(
-    arena: &mut BddArena,
-    dataplane: &Dataplane,
-    nfv_hop: &InlineNfvHop,
-    acl_name: &str,
-    v6_in: BddId,
-) -> Result<(BddId, BddId), BddLimitError> {
-    if v6_in.is_false() {
-        return Ok((BddId::FALSE, BddId::FALSE));
-    }
-    let Some(device) = dataplane.snapshot().device(&nfv_hop.node) else {
-        return Ok(if nfv_hop.fail_open {
-            (v6_in, BddId::FALSE)
-        } else {
-            (BddId::FALSE, v6_in)
-        });
-    };
-    let Some(acl) = device.neutral.ipv6_acls().and_then(|m| m.get(acl_name)) else {
-        return Ok(if nfv_hop.fail_open {
-            (v6_in, BddId::FALSE)
-        } else {
-            (BddId::FALSE, v6_in)
-        });
-    };
-    let compiled = compile_ipv6_acl_to_bdds(arena, acl)?;
-    Ok((
-        arena.and(v6_in, compiled.permit_bdd)?,
-        arena.and(v6_in, compiled.deny_bdd)?,
+        arena.and(fam_in, compiled.permit_bdd)?,
+        arena.and(fam_in, compiled.deny_bdd)?,
     ))
 }
 
@@ -412,7 +389,7 @@ impl SlaEvaluator {
             let dscp_ok = policy.match_dscp.is_none_or(|d| Some(d) == dscp);
             let prefix_ok = policy
                 .match_dst_prefix
-                .is_none_or(|p| prefix_contains_ip(p, dst_ip));
+                .is_none_or(|p| ip_prefix_contains(p, dst_ip));
             dscp_ok && prefix_ok
         })
     }
@@ -477,45 +454,29 @@ impl SlaEvaluator {
             (ok, observed)
         };
 
-        // 1. Preferred colors meeting SLA.
-        for color in &policy.preferred_colors {
-            if let Some(edge) = edge_for_color(color) {
-                let (ok, metrics) = is_compliant(color);
-                if ok {
-                    return Some(build_selection(
-                        src_node, dst_node, policy, edge, true, false, metrics,
-                    ));
+        let color_groups = [
+            (&policy.preferred_colors, false),
+            (&policy.backup_colors, true),
+        ];
+        // 1-2. Preferred, then backup colors meeting SLA; 3. Best-effort fallback.
+        for require_sla in [true, false] {
+            for (colors, used_backup) in color_groups {
+                for color in colors {
+                    if let Some(edge) = edge_for_color(color) {
+                        let (ok, metrics) = is_compliant(color);
+                        if !require_sla || ok {
+                            return Some(build_selection(
+                                src_node,
+                                dst_node,
+                                policy,
+                                edge,
+                                ok,
+                                used_backup,
+                                metrics,
+                            ));
+                        }
+                    }
                 }
-            }
-        }
-
-        // 2. Backup colors meeting SLA.
-        for color in &policy.backup_colors {
-            if let Some(edge) = edge_for_color(color) {
-                let (ok, metrics) = is_compliant(color);
-                if ok {
-                    return Some(build_selection(
-                        src_node, dst_node, policy, edge, true, true, metrics,
-                    ));
-                }
-            }
-        }
-
-        // 3. Best-effort fallback when all preferred & backup colors violate SLA.
-        for color in &policy.preferred_colors {
-            if let Some(edge) = edge_for_color(color) {
-                let (ok, metrics) = is_compliant(color);
-                return Some(build_selection(
-                    src_node, dst_node, policy, edge, ok, false, metrics,
-                ));
-            }
-        }
-        for color in &policy.backup_colors {
-            if let Some(edge) = edge_for_color(color) {
-                let (ok, metrics) = is_compliant(color);
-                return Some(build_selection(
-                    src_node, dst_node, policy, edge, ok, true, metrics,
-                ));
             }
         }
 
@@ -546,13 +507,5 @@ fn build_selection(
         sla_compliant,
         used_backup,
         metrics,
-    }
-}
-
-const fn prefix_contains_ip(prefix: IpPrefix, ip: IpAddr) -> bool {
-    match (prefix, ip) {
-        (IpPrefix::V4(p4), IpAddr::V4(v4)) => p4.contains(v4),
-        (IpPrefix::V6(p6), IpAddr::V6(v6)) => p6.contains(v6),
-        _ => false,
     }
 }
