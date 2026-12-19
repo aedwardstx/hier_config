@@ -426,20 +426,24 @@ impl FddArena {
     }
 
     #[inline]
-    fn compile_acl<F: IpFamily>(&mut self, acl: &F::Acl) -> CompiledFddAcl {
-        let family = F::encode_family_fdd(self);
-        let lines = F::acl_lines(acl);
+    fn compile_acl_lines<'a, L>(
+        &mut self,
+        family: FddId,
+        lines: &'a [L],
+        action_of: impl Fn(&L) -> AclAction,
+        mut encode_line: impl FnMut(&mut Self, &'a L) -> FddId,
+    ) -> CompiledFddAcl {
         let mut covered = FddId::FALSE;
         let mut permit = FddId::FALSE;
         let mut deny = FddId::FALSE;
         let mut effective_lines = Vec::with_capacity(lines.len());
         for line in lines {
-            let raw = self.encode_acl_line::<F>(line);
+            let raw = encode_line(self, line);
             let effective = self.diff(raw, covered);
             effective_lines.push(effective);
             if !effective.is_false() {
                 covered = self.or(covered, effective);
-                match F::line_action(line) {
+                match action_of(line) {
                     AclAction::Permit => permit = self.or(permit, effective),
                     AclAction::Deny => deny = self.or(deny, effective),
                 }
@@ -452,6 +456,17 @@ impl FddArena {
             deny,
             effective_lines,
         }
+    }
+
+    #[inline]
+    fn compile_acl<F: IpFamily>(&mut self, acl: &F::Acl) -> CompiledFddAcl {
+        let family = F::encode_family_fdd(self);
+        self.compile_acl_lines(
+            family,
+            F::acl_lines(acl),
+            F::line_action,
+            Self::encode_acl_line::<F>,
+        )
     }
 
     /// Compiles an IPv4 [`IpAccessList`] restricted to `universe`, returning the
@@ -497,37 +512,20 @@ impl FddArena {
         let ipv4 = self.encode_ipv4_only();
         let mut net_og_cache: FxHashMap<(&str, FddField), FddId> = FxHashMap::default();
         let mut svc_og_cache: FxHashMap<&str, FddId> = FxHashMap::default();
-        let mut covered = FddId::FALSE;
-        let mut permit = FddId::FALSE;
-        let mut deny = FddId::FALSE;
-        let mut effective_lines = Vec::with_capacity(acl.lines.len());
-
-        for line in &acl.lines {
-            let raw = self.encode_ipv4_acl_line_with_config(
-                config,
-                line,
-                ipv4,
-                &mut net_og_cache,
-                &mut svc_og_cache,
-            );
-            let effective = self.diff(raw, covered);
-            effective_lines.push(effective);
-            if !effective.is_false() {
-                covered = self.or(covered, effective);
-                match line.action {
-                    AclAction::Permit => permit = self.or(permit, effective),
-                    AclAction::Deny => deny = self.or(deny, effective),
-                }
-            }
-        }
-
-        let implicit_deny = self.diff(ipv4, covered);
-        deny = self.or(deny, implicit_deny);
-        CompiledFddAcl {
-            permit,
-            deny,
-            effective_lines,
-        }
+        self.compile_acl_lines(
+            ipv4,
+            &acl.lines,
+            |line| line.action,
+            |arena, line| {
+                arena.encode_ipv4_acl_line_with_config(
+                    config,
+                    line,
+                    ipv4,
+                    &mut net_og_cache,
+                    &mut svc_og_cache,
+                )
+            },
+        )
     }
 
     fn encode_ipv4_acl_line_with_config<'a>(
