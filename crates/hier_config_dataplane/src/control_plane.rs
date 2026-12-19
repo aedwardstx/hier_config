@@ -10,14 +10,14 @@
 //!   status and any oscillating nodes in [`DataplaneReport`]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use hier_config_ir::routing::evaluate_redistribution_policy_with_interface;
 use hier_config_ir::{
     BgpNeighbor, BgpOrigin, BgpProcess, CrossVrfRouteProvenance, DEFAULT_VRF, IpPrefix, Ipv4Prefix,
-    Ipv6Prefix, IsisLevel, NeutralConfig, RoutePolicy, RoutePolicyAction, RoutePolicyContext,
+    IsisLevel, NeutralConfig, RoutePolicy, RoutePolicyAction, RoutePolicyContext,
     StaticRouteNextHop, SwitchportMode, TrackKind, acl_matches_route_prefix,
     evaluate_route_policy_full, evaluate_route_policy_full_with_interface, is_private_as,
     prefix_list_matches,
@@ -7147,38 +7147,6 @@ pub(crate) fn decode_packed_rib_next_hop(
     }
 }
 
-fn lpm_v6_with_masks<T>(
-    v6: Ipv6Addr,
-    v6_masks: [u64; 3],
-    mut lookup: impl FnMut(IpPrefix) -> Option<T>,
-) -> Option<(IpPrefix, T)> {
-    if v6_masks == [0; 3] {
-        return None;
-    }
-    let ip_bits = v6.to_bits();
-    for word_idx in (0..3).rev() {
-        let mut mask = v6_masks[word_idx];
-        while mask != 0 {
-            let bit = mask.ilog2();
-            mask &= !(1u64 << bit);
-            let len = u8::try_from(word_idx * 64 + bit as usize).unwrap_or_else(|_| unreachable!());
-            let net_bits = if len == 0 {
-                0
-            } else {
-                ip_bits & (!0u128 << (128 - len))
-            };
-            let prefix = IpPrefix::V6(
-                Ipv6Prefix::new(Ipv6Addr::from_bits(net_bits), len)
-                    .unwrap_or_else(|_| unreachable!()),
-            );
-            if let Some(hit) = lookup(prefix) {
-                return Some((prefix, hit));
-            }
-        }
-    }
-    None
-}
-
 /// Zero-unpack longest-prefix match over a [`PackedVrfRib`] backed by [`RouteArena`],
 /// using [`PrefixArena::v4_len_mask`] / `v6_len_mask` and 8-lane SIMD prefix masking
 /// to probe only active prefix lengths.
@@ -7223,10 +7191,12 @@ pub(crate) fn longest_prefix_match_packed<'a>(
             }
             None
         }
-        IpAddr::V6(v6) => lpm_v6_with_masks(v6, route_arena.prefixes.v6_len_mask(), |prefix| {
-            let hits = packed.lookup_prefix(prefix, route_arena);
-            (!hits.is_empty()).then_some(hits)
-        }),
+        IpAddr::V6(_) => {
+            crate::rib::lpm_by_len_masks(ip, 0, route_arena.prefixes.v6_len_mask(), |prefix| {
+                let hits = packed.lookup_prefix(prefix, route_arena);
+                (!hits.is_empty()).then_some(hits)
+            })
+        }
     }
 }
 
@@ -7937,50 +7907,22 @@ impl DirectVrfRib {
         }
     }
 
-    fn record_prefix_mask(prefix: IpPrefix, v4_mask: &mut u64, v6_mask: &mut [u64; 3]) {
-        match prefix {
-            IpPrefix::V4(p) => *v4_mask |= 1u64 << u32::from(p.prefix_len()),
-            IpPrefix::V6(p) => {
-                let len = usize::from(p.prefix_len());
-                v6_mask[len / 64] |= 1u64 << (len % 64);
-            }
-        }
-    }
-
     fn rebuild_len_masks(&mut self) {
         self.v4_len_mask = 0;
         self.v6_len_mask = [0; 3];
         for &prefix in self.routes.keys() {
-            Self::record_prefix_mask(prefix, &mut self.v4_len_mask, &mut self.v6_len_mask);
+            crate::rib::record_prefix_len_mask(
+                prefix,
+                &mut self.v4_len_mask,
+                &mut self.v6_len_mask,
+            );
         }
     }
 
     fn longest_prefix_match(&self, ip: IpAddr) -> Option<(IpPrefix, &CompactBucket)> {
-        match ip {
-            IpAddr::V4(v4) if self.v4_len_mask != 0 => {
-                let ip_bits = v4.to_bits();
-                let mut mask = self.v4_len_mask;
-                while mask != 0 {
-                    let len = u8::try_from(mask.ilog2()).unwrap_or_else(|_| unreachable!());
-                    mask &= !(1u64 << u32::from(len));
-                    let net_bits = if len == 0 {
-                        0
-                    } else {
-                        ip_bits & (!0u32 << (32 - len))
-                    };
-                    let prefix = IpPrefix::V4(
-                        Ipv4Prefix::new(Ipv4Addr::from_bits(net_bits), len)
-                            .unwrap_or_else(|_| unreachable!()),
-                    );
-                    if let Some(bucket) = self.routes.get(&prefix) {
-                        return Some((prefix, bucket));
-                    }
-                }
-                None
-            }
-            IpAddr::V6(v6) => lpm_v6_with_masks(v6, self.v6_len_mask, |p| self.routes.get(&p)),
-            IpAddr::V4(_) => None,
-        }
+        crate::rib::lpm_by_len_masks(ip, self.v4_len_mask, self.v6_len_mask, |p| {
+            self.routes.get(&p)
+        })
     }
 
     fn can_resolve_candidate(&self, cand: CompactCandidate) -> bool {
@@ -8108,7 +8050,11 @@ impl DirectVrfRib {
                 let inserted_new = !self.routes.contains_key(&prefix);
                 self.routes.insert(prefix, bucket);
                 if inserted_new {
-                    Self::record_prefix_mask(prefix, &mut self.v4_len_mask, &mut self.v6_len_mask);
+                    crate::rib::record_prefix_len_mask(
+                        prefix,
+                        &mut self.v4_len_mask,
+                        &mut self.v6_len_mask,
+                    );
                 }
             } else if self.routes.remove(&prefix).is_some() {
                 masks_dirty = true;
@@ -9947,8 +9893,8 @@ fn try_build_device_stub_template_ribs(
 mod direct_rib_parity_tests {
     use super::*;
     use hier_config_ir::{
-        BgpAggregate, NeutralDeviceConfig, NeutralInterface, OspfProcess, ResidualConfig,
-        StaticRoute,
+        BgpAggregate, Ipv6Prefix, NeutralDeviceConfig, NeutralInterface, OspfProcess,
+        ResidualConfig, StaticRoute,
     };
     use hier_config_topology::NetworkSnapshot;
 
