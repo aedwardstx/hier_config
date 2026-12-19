@@ -77,6 +77,37 @@ pub(crate) fn parse_bgp_maximum_prefix(tokens: &[&str]) -> Option<BgpMaximumPref
     Some(mp)
 }
 
+/// Parses Arista EOS `maximum-routes <limit> [warning-limit <val> [percent]] [warning-only]`
+/// tokens (after the `maximum-routes` keyword), allowing `limit == 0` (unlimited in EOS).
+#[must_use]
+pub(crate) fn parse_eos_bgp_maximum_routes(tokens: &[&str]) -> Option<BgpMaximumPrefix> {
+    let (&limit_s, mut rest) = tokens.split_first()?;
+    let limit = limit_s.parse::<u32>().ok()?;
+    let mut mp = BgpMaximumPrefix::new(limit);
+    while !rest.is_empty() {
+        match rest {
+            ["warning-only", tail @ ..] => {
+                mp.warning_only = true;
+                rest = tail;
+            }
+            ["warning-limit", val_s, "percent", tail @ ..] => {
+                let pct = val_s
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&p| (1..=100).contains(&p))?;
+                mp.threshold_pct = Some(pct);
+                rest = tail;
+            }
+            ["warning-limit", val_s, tail @ ..] => {
+                let _count = val_s.parse::<u32>().ok()?;
+                rest = tail;
+            }
+            _ => return None,
+        }
+    }
+    Some(mp)
+}
+
 /// Formats a [`BgpMaximumPrefix`] as a canonical IOS / EOS / NX-OS / XR
 /// `maximum-prefix ...` command (without the leading `neighbor <peer>` prefix).
 #[must_use]
@@ -2075,6 +2106,12 @@ macro_rules! apply_bgp_peer_common {
                     true
                 })
             }
+            ["maximum-routes", rest @ ..] if $dialect == IosDialect::AristaEos => {
+                crate::platforms::ios_family::parse_eos_bgp_maximum_routes(rest).is_some_and(|mp| {
+                    $peer.maximum_prefix = Some(mp);
+                    true
+                })
+            }
             ["remove-private-as" | "remove-private-AS", rest @ ..] => {
                 if $dialect == IosDialect::AristaEos {
                     if rest.is_empty() {
@@ -2280,7 +2317,21 @@ macro_rules! emit_bgp_peer_body {
         if let Some(mp) = $peer.maximum_prefix
             && pg_opt.and_then(|g| g.maximum_prefix) != Some(mp)
         {
-            emit_n(&crate::platforms::ios_family::format_bgp_maximum_prefix(mp))?;
+            if is_eos && mp.limit == 0 {
+                let mut out = String::from("maximum-routes 0");
+                if let Some(pct) = mp.threshold_pct {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut out,
+                        format_args!(" warning-limit {pct} percent"),
+                    );
+                }
+                if mp.warning_only {
+                    out.push_str(" warning-only");
+                }
+                emit_n(&out)?;
+            } else {
+                emit_n(&crate::platforms::ios_family::format_bgp_maximum_prefix(mp))?;
+            }
         }
         if is_eos
             && $is_neighbor

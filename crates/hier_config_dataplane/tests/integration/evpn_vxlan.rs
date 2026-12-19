@@ -6,12 +6,14 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_dataplane::{Dataplane, EVPN_ADMIN_DISTANCE, RibNextHop, RouteProtocol};
 use hier_config_ir::{
-    DEFAULT_VRF, EvpnType2Route, NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVrf,
+    DEFAULT_VRF, EvpnType2Route, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
     SwitchportMode, VxlanVniConfig,
 };
 use hier_config_topology::NetworkSnapshot;
 
-use crate::common::{dataplane_from_models, from_model, ip_pfx, ip4, static_ip, v4_pfx};
+use crate::common::{
+    dataplane_from_models, from_model, ip4, rib_has_vrf, rib_routes_vrf, static_ip, v4_pfx, vpn_vrf,
+};
 
 fn routed_iface(name: &str, ipv4: &str, vrf: Option<&str>) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
@@ -43,13 +45,7 @@ fn build_leaf(
     let vtep_str = loopback_ip.split('/').next().expect("ip");
     cfg.vrfs.insert(
         "TENANT_A".to_string(),
-        NeutralVrf {
-            name: "TENANT_A".to_string(),
-            route_distinguisher: Some(format!("{vtep_str}:50001")),
-            import_route_targets: BTreeSet::from([l3_rt.to_string()]),
-            export_route_targets: BTreeSet::from([l3_rt.to_string()]),
-            ..NeutralVrf::default()
-        },
+        vpn_vrf("TENANT_A", &format!("{vtep_str}:50001"), l3_rt),
     );
 
     for (name, ip, vrf) in [
@@ -153,10 +149,7 @@ fn evpn_type2_type3_and_type5_symmetric_irb_converge_across_vteps() {
     assert!(flood.contains(&ip4(192, 0, 2, 12)));
 
     // Check EVPN Type-5 symmetric IRB installation into leaf1 TENANT_A VRF RIB.
-    let leaf1_vrf = dp.vrf_rib("leaf1", "TENANT_A").expect("leaf1 TENANT_A RIB");
-    let routes = leaf1_vrf
-        .routes_for_prefix(ip_pfx("203.0.113.128/25"))
-        .expect("EVPN Type-5 route installed in TENANT_A");
+    let routes = rib_routes_vrf(&dp, "leaf1", "TENANT_A", "203.0.113.128/25");
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].protocol, RouteProtocol::EvpnType5);
     assert_eq!(routes[0].admin_distance, EVPN_ADMIN_DISTANCE);
@@ -173,12 +166,7 @@ fn evpn_type2_type3_and_type5_symmetric_irb_converge_across_vteps() {
 #[test]
 fn evpn_rt_mismatch_blocks_route_import() {
     let dp = leaf_pair_dp("65001:99999", "65001:88888", None);
-    let leaf1_vrf = dp.vrf_rib("leaf1", "TENANT_A").expect("leaf1 TENANT_A RIB");
-    assert!(
-        leaf1_vrf
-            .routes_for_prefix(ip_pfx("203.0.113.128/25"))
-            .is_none()
-    );
+    assert!(!rib_has_vrf(&dp, "leaf1", "TENANT_A", "203.0.113.128/25"));
 }
 
 fn build_l2_vtep_snapshot(

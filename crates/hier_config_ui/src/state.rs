@@ -61,6 +61,15 @@ pub struct StudioQuery {
     /// Optional cohort ID to pop open when `fold=true`.
     #[serde(default)]
     pub expand_cohort: Option<String>,
+    /// Optional custom regex device filter (e.g. `^ar-`).
+    #[serde(default)]
+    pub node_regex: Option<String>,
+    /// Optional custom regex cohort grouping pattern (e.g. `^([a-z]{2,4})-`).
+    #[serde(default)]
+    pub cohort_regex: Option<String>,
+    /// When `true`, bypasses large-fleet auto-folding to show all devices on the canvas.
+    #[serde(default, deserialize_with = "deserialize_opt_from_str")]
+    pub expand_all: Option<bool>,
     /// Optional Cone-of-Influence root device.
     #[serde(default)]
     pub coi: Option<String>,
@@ -119,18 +128,27 @@ impl StudioQuery {
             .unwrap_or("architectural_layer")
     }
 
-    /// Returns `true` when a non-empty `CoI` root or expanded cohort focus is active.
+    /// Returns `true` when a non-empty `CoI` root, expanded cohort, regex filter, or `expand_all` focus is active.
     pub fn has_focus(&self) -> bool {
         self.coi.as_deref().is_some_and(|s| !s.trim().is_empty())
             || self
                 .expand_cohort
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .node_regex
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .cohort_regex
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.expand_all.unwrap_or(false)
     }
 
     /// Builds a properly URL-encoded Topology route preserving `snapshot`, `tab=topology`,
     /// `lens`, `group_by`, `include_mgmt`, `fold`, and optionally active focus
-    /// (`coi`, `coi_hops`, `expand_cohort`).
+    /// (`coi`, `coi_hops`, `expand_cohort`, `node_regex`, `cohort_regex`, `expand_all`).
     pub fn topology_href(
         &self,
         snapshot_id: &str,
@@ -148,6 +166,15 @@ impl StudioQuery {
         let expand_cohort = preserve_focus
             .then(|| trimmed(&self.expand_cohort))
             .flatten();
+        let node_regex = preserve_focus.then(|| trimmed(&self.node_regex)).flatten();
+        let cohort_regex = preserve_focus
+            .then(|| trimmed(&self.cohort_regex))
+            .flatten();
+        let expand_all = if preserve_focus {
+            self.expand_all.filter(|&v| v)
+        } else {
+            None
+        };
         let q = Self {
             snapshot: Some(snapshot_id.to_string()),
             tab: Some("topology".to_string()),
@@ -158,6 +185,9 @@ impl StudioQuery {
             coi_hops: coi.as_ref().and(self.coi_hops),
             coi,
             expand_cohort,
+            node_regex,
+            cohort_regex,
+            expand_all,
             ..Self::default()
         };
         format!("/?{}", q.to_query_string())
@@ -165,7 +195,7 @@ impl StudioQuery {
 
     /// Encodes this query state into a deterministic URL query string (without leading `?`).
     pub fn to_query_string(&self) -> String {
-        let fields: [(&str, Option<String>); 16] = [
+        let fields: [(&str, Option<String>); 19] = [
             ("snapshot", self.snapshot.clone()),
             ("tab", self.tab.clone()),
             ("device", self.device.clone()),
@@ -178,6 +208,9 @@ impl StudioQuery {
             ("include_mgmt", self.include_mgmt.map(|v| v.to_string())),
             ("fold", self.fold.map(|v| v.to_string())),
             ("expand_cohort", self.expand_cohort.clone()),
+            ("node_regex", self.node_regex.clone()),
+            ("cohort_regex", self.cohort_regex.clone()),
+            ("expand_all", self.expand_all.map(|v| v.to_string())),
             ("coi", self.coi.clone()),
             ("coi_hops", self.coi_hops.map(|v| v.to_string())),
             ("page", self.page.map(|v| v.to_string())),

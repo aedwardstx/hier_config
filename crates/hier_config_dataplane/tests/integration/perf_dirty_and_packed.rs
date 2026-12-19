@@ -17,7 +17,8 @@ use hier_config_ir::{BgpOrigin, DEFAULT_VRF, StaticRouteNextHop};
 use hier_config_topology::NetworkSnapshot;
 
 use crate::common::{
-    from_model, ip4, model_with_ifaces, parse_device, static_route, v4_cidr as v4_prefix,
+    from_model, ip4, model_with_ifaces, parse_device, static_discard, static_route,
+    v4_cidr as v4_prefix,
 };
 
 fn eos_ebgp_node(
@@ -168,11 +169,7 @@ fn parallel_initial_ribs_match_serial_across_32_devices() {
             },
         );
         sr1.tag = Some(u32::from(i));
-        let sr2 = static_route(
-            DEFAULT_VRF,
-            &format!("198.51.100.{}/30", i.wrapping_mul(4)),
-            StaticRouteNextHop::Discard,
-        );
+        let sr2 = static_discard(DEFAULT_VRF, &format!("198.51.100.{}/30", i.wrapping_mul(4)));
         cfg.routing.static_routes.extend([sr1, sr2]);
         snap = snap.with_device(name, from_model(cfg));
     }

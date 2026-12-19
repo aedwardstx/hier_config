@@ -1317,19 +1317,14 @@ impl MulticastConfig {
         }
         let mut push_bgp_nbr =
             |family: &str, ip: IpAddr, pin: &Option<String>, pout: &Option<String>| {
-                if let Some(pol) = pin {
-                    push(
-                        StructureKind::RoutePolicy,
-                        pol,
-                        format!("bgp {family} neighbor {ip} in"),
-                    );
-                }
-                if let Some(pol) = pout {
-                    push(
-                        StructureKind::RoutePolicy,
-                        pol,
-                        format!("bgp {family} neighbor {ip} out"),
-                    );
+                for (pol, dir) in [(pin, "in"), (pout, "out")] {
+                    if let Some(pol) = pol {
+                        push(
+                            StructureKind::RoutePolicy,
+                            pol,
+                            format!("bgp {family} neighbor {ip} {dir}"),
+                        );
+                    }
                 }
             };
         if let Some(mbgp) = &self.mbgp {

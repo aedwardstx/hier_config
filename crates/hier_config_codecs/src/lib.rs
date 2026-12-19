@@ -26,6 +26,7 @@ pub mod nac_codecs;
 pub mod openconfig_codecs;
 pub mod ospf_vrf_codecs;
 pub mod palo_alto_codecs;
+pub mod platform_detect;
 pub mod platforms;
 pub mod policy_fwd;
 pub mod preprocess;
@@ -124,6 +125,11 @@ pub use openconfig_codecs::{
     OpenConfigError, emit_openconfig_json, parse_openconfig_json, parse_openconfig_json_into,
 };
 pub use palo_alto_codecs::{emit_palo_alto_set, parse_palo_alto_config};
+pub use platform_detect::{
+    BEST_FIT_SHORTLIST, BestFitDetection, DetectionConfidence, HIGH_RESIDUAL_RATIO_THRESHOLD,
+    PlatformDetection, detect_platform_best_fit, detect_platform_from_text,
+    detect_platform_with_confidence,
+};
 pub use platforms::{
     ARISTA_EOS_CODEC, ARUBA_AOSCX_CODEC, AristaEosCodec, ArubaAoscxCodec, CISCO_IOS_CODEC,
     CISCO_NXOS_CODEC, CISCO_XR_CODEC, CiscoIosCodec, CiscoNxosCodec, CiscoXrCodec,

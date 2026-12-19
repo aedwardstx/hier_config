@@ -17,10 +17,11 @@ use hier_config_ir::{
 use hier_config_topology::{ExternalBgpAnnouncement, NetworkSnapshot};
 
 use crate::common::{
-    add_as_path_list, add_iface, add_pl, add_vrf, add_vrf_iface, bgp_has, bgp_has_vrf, bgp_nbr_mut,
-    bgp_node, bgp_route, dataplane_from_devices, insert_permit_policy, insert_policy, ip_pfx, ip4,
-    make_bgp_device, make_bgp_neighbor_comm, make_device, make_eigrp, make_ospf, make_policy,
-    rib_has, rib_routes, rp_stmt, set_confed, set_export_policy, static_discard, static_ip, v4a,
+    add_as_path_list, add_iface, add_pl, add_vrf, add_vrf_iface, assert_rib_proto_ad, bgp_has,
+    bgp_has_vrf, bgp_nbr_mut, bgp_node, bgp_route, dataplane_from_devices, insert_permit_policy,
+    insert_policy, ip_pfx, ip4, make_bgp_device, make_bgp_neighbor_comm, make_device, make_eigrp,
+    make_ospf, make_policy, rib_has, rib_routes, rp_stmt, set_confed, set_export_policy,
+    static_discard, static_ip, v4a,
 };
 
 fn bgp_dev(
@@ -34,16 +35,12 @@ fn bgp_dev(
     make_bgp_device(name, ifaces, asn, rid, networks, neighbors, true)
 }
 
-fn leaf(n: &str, a: u32, r: u8, l: &str) -> NeutralDeviceConfig {
+fn node(n: &str, a: u32, r: u8, l: &str) -> NeutralDeviceConfig {
     bgp_node(n, a, r, l, None, true)
 }
 
 fn src(n: &str, a: u32, r: u8, l: &str, lo: &str) -> NeutralDeviceConfig {
     bgp_node(n, a, r, l, Some(lo), true)
-}
-
-fn hub(n: &str, a: u32, r: u8, links: &str) -> NeutralDeviceConfig {
-    bgp_node(n, a, r, links, None, true)
 }
 
 fn ext_bgp_ann(
@@ -81,29 +78,22 @@ fn eigrp_leaf(name: &str, link: &str, lo: &str, asn: u32, nets: &[&str]) -> Neut
 }
 
 fn ebgp_ibgp_pair() -> (NeutralDeviceConfig, NeutralDeviceConfig) {
-    let r_ext = bgp_dev(
-        "r_ext",
-        &[
-            ("GigabitEthernet0/0", "10.0.1.2/30"),
-            ("Loopback0", "198.51.100.1/24"),
-        ],
-        65_002,
-        v4a(10, 0, 0, 1),
-        &["198.51.100.0/24"],
-        &[(ip4(10, 0, 1, 1), 65_001)],
-    );
-    let r_ibgp = bgp_dev(
-        "r_ibgp",
-        &[
-            ("GigabitEthernet0/0", "10.0.2.2/30"),
-            ("Loopback0", "198.51.101.1/24"),
-        ],
-        65_001,
-        v4a(10, 0, 0, 2),
-        &["198.51.101.0/24"],
-        &[(ip4(10, 0, 2, 1), 65_001)],
-    );
-    (r_ext, r_ibgp)
+    (
+        src(
+            "r_ext",
+            65_002,
+            1,
+            "10.0.1.2/30:10.0.1.1@65001",
+            "198.51.100.1/24",
+        ),
+        src(
+            "r_ibgp",
+            65_001,
+            2,
+            "10.0.2.2/30:10.0.2.1@65001",
+            "198.51.101.1/24",
+        ),
+    )
 }
 
 #[test]
@@ -118,7 +108,7 @@ fn bgp_rejects_routes_whose_next_hop_is_local_active_interface_ip() {
     set_export_policy(&mut r1, ip4(10, 0, 12, 2), "SET_NH_TO_R2", |s| {
         s.set_next_hop = Some(ip4(2, 2, 2, 2));
     });
-    let mut r2 = leaf("r2", 65_002, 2, "10.0.12.2/30:10.0.12.1@65001");
+    let mut r2 = node("r2", 65_002, 2, "10.0.12.2/30:10.0.12.1@65001");
     add_iface(&mut r2, "Loopback0", "2.2.2.2/32");
     let snap = NetworkSnapshot::new()
         .with_device("r1", r1)
@@ -270,11 +260,11 @@ fn bgp_enforces_rfc1997_well_known_community_suppression() {
     bgp_src.redistribute_connected = true;
     bgp_src.redistribute_connected_policy = Some("TAG_COMM".to_string());
 
-    let mut r_ibgp = leaf("r_ibgp", 65_001, 2, "10.0.12.2/30:10.0.12.1@65001");
+    let mut r_ibgp = node("r_ibgp", 65_001, 2, "10.0.12.2/30:10.0.12.1@65001");
     set_confed(&mut r_ibgp, 65_000, &[65_002]);
-    let mut r_confed = leaf("r_confed", 65_002, 3, "10.0.13.2/30:10.0.13.1@65001");
+    let mut r_confed = node("r_confed", 65_002, 3, "10.0.13.2/30:10.0.13.1@65001");
     set_confed(&mut r_confed, 65_000, &[65_001]);
-    let r_ext = leaf("r_ext", 65_100, 4, "10.0.14.2/30:10.0.14.1@65000");
+    let r_ext = node("r_ext", 65_100, 4, "10.0.14.2/30:10.0.14.1@65000");
 
     let dp = dataplane_from_devices([
         ("r_src", r_src),
@@ -317,7 +307,7 @@ fn bgp_confederation_routes_classified_as_internal_ibgp() {
     set_confed(&mut r1, 65_000, &[65_002]);
     bgp_nbr_mut(&mut r1, ip4(10, 0, 12, 2)).default_originate = true;
 
-    let mut r2 = hub(
+    let mut r2 = node(
         "r2",
         65_002,
         2,
@@ -326,16 +316,13 @@ fn bgp_confederation_routes_classified_as_internal_ibgp() {
     set_confed(&mut r2, 65_000, &[65_001]);
     bgp_nbr_mut(&mut r2, ip4(10, 0, 23, 2)).next_hop_self = true;
 
-    let mut r3 = leaf("r3", 65_002, 3, "10.0.23.2/30:10.0.23.1@65002");
+    let mut r3 = node("r3", 65_002, 3, "10.0.23.2/30:10.0.23.1@65002");
     set_confed(&mut r3, 65_000, &[65_001]);
 
     let dp = dataplane_from_devices([("r1", r1), ("r2", r2), ("r3", r3)]);
     for pfx in ["192.0.2.1/32", "0.0.0.0/0"] {
-        let routes = rib_routes(&dp, "r2", pfx);
-        assert_eq!(
-            (routes.len(), routes[0].protocol, routes[0].admin_distance),
-            (1, RouteProtocol::Ibgp, 200)
-        );
+        assert_eq!(rib_routes(&dp, "r2", pfx).len(), 1);
+        assert_rib_proto_ad(&dp, "r2", pfx, RouteProtocol::Ibgp, 200);
     }
     let r3_host = rib_routes(&dp, "r3", "192.0.2.1/32");
     assert_eq!(
@@ -347,7 +334,7 @@ fn bgp_confederation_routes_classified_as_internal_ibgp() {
 #[test]
 fn bgp_ebgp_and_ibgp_multipath_limits_are_independent() {
     let build = |mp_ebgp: Option<u32>, mp_ibgp: Option<u32>| {
-        let mut r_dst = hub(
+        let mut r_dst = node(
             "r_dst",
             65_001,
             1,
@@ -380,17 +367,12 @@ fn bgp_ebgp_and_ibgp_multipath_limits_are_independent() {
 
 #[test]
 fn bgp_custom_admin_distances_applied_in_main_rib() {
-    let mut r1 = bgp_dev(
+    let mut r1 = src(
         "r1",
-        &[
-            ("GigabitEthernet0/0", "10.0.12.1/30"),
-            ("GigabitEthernet0/1", "10.0.13.1/30"),
-            ("Loopback0", "10.10.1.1/24"),
-        ],
         65_001,
-        v4a(1, 1, 1, 1),
-        &["10.10.1.0/24"],
-        &[(ip4(10, 0, 12, 2), 65_002), (ip4(10, 0, 13, 2), 65_001)],
+        1,
+        "10.0.12.1/30:10.0.12.2@65002;10.0.13.1/30:10.0.13.2@65001",
+        "10.10.1.1/24",
     );
     let b1 = &mut r1.neutral.routing.bgp_processes[0];
     b1.distance_ebgp = Some(35);
@@ -460,7 +442,7 @@ fn bgp_maxas_limit_rejects_excessive_as_path_length() {
     r1.neutral.routing.bgp_processes[0].redistribute_connected_policy =
         Some("PREPEND_LONG".to_string());
 
-    let mut r2 = leaf("r2", 65_002, 2, "10.0.12.2/30:10.0.12.1@65001");
+    let mut r2 = node("r2", 65_002, 2, "10.0.12.2/30:10.0.12.1@65001");
     r2.neutral.routing.bgp_processes[0].maxas_limit = Some(2);
     let dp = dataplane_from_devices([("r1", r1), ("r2", r2)]);
     assert!(!bgp_has(&dp, "r2", "198.51.100.0/24"));
@@ -470,7 +452,7 @@ fn bgp_maxas_limit_rejects_excessive_as_path_length() {
 #[test]
 fn bgp_bestpath_med_missing_as_worst_prefers_explicit_med_over_missing() {
     let run = |missing_as_worst: bool| {
-        let mut r_dst = hub(
+        let mut r_dst = node(
             "r_dst",
             65_001,
             1,
@@ -503,7 +485,7 @@ fn bgp_bestpath_med_missing_as_worst_prefers_explicit_med_over_missing() {
 
 #[test]
 fn bgp_final_tie_breakers_lowest_router_id_then_lowest_peer_ip() {
-    let r_dst = hub(
+    let r_dst = node(
         "r_dst",
         65_001,
         1,
@@ -534,22 +516,19 @@ fn bgp_final_tie_breakers_lowest_router_id_then_lowest_peer_ip() {
         (v4a(2, 2, 2, 2), ip4(10, 0, 2, 2))
     );
 
-    let r_a = hub(
+    let r_a = node(
         "r_a",
         65_001,
         1,
         "10.1.1.1/30:10.1.1.2@65002;10.1.2.1/30:10.1.2.2@65002",
     );
-    let mut r_b = hub(
+    let r_b = src(
         "r_b",
         65_002,
         5,
         "10.1.1.2/30:10.1.1.1@65001;10.1.2.2/30:10.1.2.1@65001",
+        "198.51.102.1/24",
     );
-    add_iface(&mut r_b, "Loopback0", "198.51.102.1/24");
-    r_b.neutral.routing.bgp_processes[0]
-        .networks
-        .push(ip_pfx("198.51.102.0/24"));
     let dp2 = dataplane_from_devices([("r_a", r_a), ("r_b", r_b)]);
     let best2 = bgp_route(&dp2, "r_a", "198.51.102.0/24");
     assert_eq!(
@@ -713,7 +692,7 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
     b_bgp.redistribute_static = true;
     b_bgp.redistribute_static_policy = Some("PREPEND_65001".to_string());
 
-    let r_peer = leaf("r_peer", 65_002, 4, "10.0.3.2/30:10.0.3.1@65001");
+    let r_peer = node("r_peer", 65_002, 4, "10.0.3.2/30:10.0.3.1@65001");
 
     let dp = dataplane_from_devices([
         ("r_asbr", r_asbr),
@@ -805,7 +784,7 @@ fn bgp_remove_private_as_all_and_replace_as() {
         s.set_as_path_prepend = vec![400];
     });
 
-    let mut r_mid = hub(
+    let mut r_mid = node(
         "r_mid",
         100,
         2,
@@ -824,8 +803,8 @@ fn bgp_remove_private_as_all_and_replace_as() {
     n_rep.remove_private_as_all = true;
     n_rep.remove_private_as_replace_as = true;
 
-    let r_dst_all = leaf("r_dst_all", 200, 3, "10.0.2.2/30:10.0.2.1@100");
-    let r_dst_rep = leaf("r_dst_rep", 300, 4, "10.0.3.2/30:10.0.3.1@100");
+    let r_dst_all = node("r_dst_all", 200, 3, "10.0.2.2/30:10.0.2.1@100");
+    let r_dst_rep = node("r_dst_rep", 300, 4, "10.0.3.2/30:10.0.3.1@100");
     let dp = dataplane_from_devices([
         ("r_orig", r_orig),
         ("r_mid", r_mid),
@@ -865,7 +844,7 @@ fn bgp_filter_list_default_lp_replace_all_and_match_interfaces() {
     b1.redistribute_connected_policy = Some("ONLY_LO1".to_string());
     bgp_nbr_mut(&mut r1, ip4(10, 0, 12, 2)).filter_list_out = Some("LOCAL_ONLY".to_string());
 
-    let mut r2 = leaf("r2", 65_002, 2, "10.0.12.2/30:10.0.12.1@65001");
+    let mut r2 = node("r2", 65_002, 2, "10.0.12.2/30:10.0.12.1@65001");
     add_as_path_list(&mut r2.neutral, "FROM_65001", "^65001$");
     r2.neutral.routing.bgp_processes[0].default_local_preference = Some(150);
     bgp_nbr_mut(&mut r2, ip4(10, 0, 12, 1)).filter_list_in = Some("FROM_65001".to_string());
@@ -1050,9 +1029,13 @@ fn eigrp_combined_multi_asn_redistribute_eigrp_and_redistribute_bgp() {
         );
     }
 
-    let ebgp_ext = rib_routes(&dp_off, "r_eigrp", "198.51.100.0/24");
-    assert_eq!(ebgp_ext[0].protocol, RouteProtocol::EigrpExternal);
-    assert_eq!(ebgp_ext[0].admin_distance, 170);
+    assert_rib_proto_ad(
+        &dp_off,
+        "r_eigrp",
+        "198.51.100.0/24",
+        RouteProtocol::EigrpExternal,
+        170,
+    );
     assert!(
         !rib_has(&dp_off, "r_eigrp", "198.51.101.0/24"),
         "iBGP route must stay blocked when bgp.redistribute_internal is false"
@@ -1061,8 +1044,6 @@ fn eigrp_combined_multi_asn_redistribute_eigrp_and_redistribute_bgp() {
     // Case 2: bgp.redistribute_internal = true
     let dp_on = run(true);
     for pfx in ["198.51.100.0/24", "198.51.101.0/24"] {
-        let routes = rib_routes(&dp_on, "r_eigrp", pfx);
-        assert_eq!(routes[0].protocol, RouteProtocol::EigrpExternal);
-        assert_eq!(routes[0].admin_distance, 170);
+        assert_rib_proto_ad(&dp_on, "r_eigrp", pfx, RouteProtocol::EigrpExternal, 170);
     }
 }

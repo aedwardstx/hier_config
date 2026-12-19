@@ -2,15 +2,18 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::auth::{AuthConfig, AuthMode, Capability, hash_bearer_token};
-use crate::datasets::{load_config_dir, load_scenario_file, load_snapshot_dir};
+use crate::datasets::{
+    build_inventory_for_dir, load_config_dir_with_inventory, load_scenario_file, load_snapshot_dir,
+};
 use crate::diagnostics::{DEFAULT_SLOW_REQUEST_MS, DiagnosticsConfig, DiagnosticsSink};
 use crate::error::ServerError;
+use crate::inventory::{DeviceInventory, InventoryBuildResponse};
 use crate::registry::{AppState, SnapshotRegistry};
 
 /// Built-in authentication mode selector for CLI flags.
@@ -79,6 +82,17 @@ pub struct ServerCli {
     /// Explicit directory allowlist roots for `POST /api/v1/datasets/load-directory`.
     #[arg(long = "allow-root", env = "HIER_CONFIG_ALLOW_ROOT")]
     pub allow_roots: Vec<PathBuf>,
+
+    /// Optional user device inventory JSON file (`--inventory <PATH>`) giving highest-precedence
+    /// platform, site, and role overrides across loaded config directories and repositories.
+    #[arg(long = "inventory", env = "HIER_CONFIG_INVENTORY")]
+    pub inventory: Option<PathBuf>,
+
+    /// Run parallel signature + best-fit trial-load detection across configured `--config-dir` /
+    /// `--repos-dir` / `--snapshot` roots, write the resulting `inventory.json` to `<OUT_PATH>`,
+    /// and exit without starting the HTTP server.
+    #[arg(long = "build-inventory")]
+    pub build_inventory: Option<PathBuf>,
 
     /// Authentication mode (`none`, `proxy-headers`, `bearer-token`).
     #[arg(long, value_enum, default_value_t = AuthModeArg::None, env = "HIER_CONFIG_AUTH")]
@@ -179,13 +193,19 @@ impl ServerCli {
             cors_allow_origin: self.cors_allow_origin.clone(),
         };
 
+        let user_inventory = match &self.inventory {
+            Some(path) => Some(DeviceInventory::from_file(path)?),
+            None => None,
+        };
+
         let mut allowed_roots = self.allow_roots.clone();
         allowed_roots.extend(self.config_dirs.iter().cloned());
 
         let registry = Arc::new(
             SnapshotRegistry::new(self.examples_dir.clone(), self.scenarios_dir.clone())
                 .with_repos_dirs(self.repos_dirs.clone())
-                .with_allowed_roots(allowed_roots),
+                .with_allowed_roots(allowed_roots)
+                .with_inventory(user_inventory.clone()),
         );
 
         for (idx, spec) in self.snapshots.iter().enumerate() {
@@ -202,7 +222,12 @@ impl ServerCli {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .map_or_else(|| format!("config-dir-{}", idx + 1), ToString::to_string);
-            let ds = load_config_dir(format!("dir:{label}"), cfg_dir, Some(label))?;
+            let ds = load_config_dir_with_inventory(
+                format!("dir:{label}"),
+                cfg_dir,
+                Some(label),
+                user_inventory.as_ref(),
+            )?;
             registry.insert(ds);
         }
 
@@ -218,5 +243,64 @@ impl ServerCli {
         Ok(Arc::new(
             AppState::new(registry, auth, self.enable_mcp).with_diagnostics(diagnostics),
         ))
+    }
+
+    /// Executes `--build-inventory <out_path>` across all configured `--config-dir`,
+    /// `--repos-dir`, and `--snapshot` directories, writing the combined `inventory.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] if no directories were specified or scanning/writing fails.
+    pub fn run_build_inventory(
+        &self,
+        out_path: &Path,
+    ) -> Result<InventoryBuildResponse, ServerError> {
+        let existing = match &self.inventory {
+            Some(path) => Some(DeviceInventory::from_file(path)?),
+            None => None,
+        };
+
+        let mut roots: Vec<PathBuf> = Vec::new();
+        roots.extend(self.config_dirs.iter().cloned());
+        roots.extend(self.repos_dirs.iter().cloned());
+        for spec in &self.snapshots {
+            let path_str = spec.split_once('=').map_or(spec.as_str(), |(_, v)| v);
+            roots.push(PathBuf::from(path_str));
+        }
+
+        if roots.is_empty() {
+            return Err(ServerError::BadRequest(
+                "--build-inventory requires at least one --config-dir, --repos-dir, or --snapshot"
+                    .to_string(),
+            ));
+        }
+
+        let mut combined = DeviceInventory::default();
+        let mut platform_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut trial_load_count = 0_usize;
+
+        for root in &roots {
+            let built = build_inventory_for_dir(root, existing.as_ref(), false)?;
+            trial_load_count += built.trial_load_count;
+            for (plat, count) in built.platform_counts {
+                *platform_counts.entry(plat).or_insert(0) += count;
+            }
+            for (name, entry) in built.inventory.devices {
+                combined.devices.insert(name, entry);
+            }
+        }
+        if let Some(ex) = existing {
+            combined.rules = ex.rules;
+            combined.default_platform = ex.default_platform;
+        }
+
+        combined.write_to_file(out_path)?;
+        Ok(InventoryBuildResponse {
+            total_devices: combined.devices.len(),
+            trial_load_count,
+            platform_counts,
+            written_path: Some(out_path.display().to_string()),
+            inventory: combined,
+        })
     }
 }

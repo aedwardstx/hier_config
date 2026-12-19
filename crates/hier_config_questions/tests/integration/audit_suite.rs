@@ -1,7 +1,6 @@
 //! Comprehensive integration tests for the declarative Network Audit & Assertion DSL
 //! ([`NetworkAuditSuite`], [`NetworkAssertion`], [`EndpointSelector`], [`AuditReport`]).
 
-use hier_config_core::Platform;
 use hier_config_dataplane::{Dataplane, FlowDisposition, PortRange};
 use hier_config_ir::{IpPrefix, IsisLevel};
 use hier_config_questions::{
@@ -9,14 +8,10 @@ use hier_config_questions::{
 };
 use hier_config_topology::NetworkSnapshot;
 
-use crate::common::{host_v4, parse_device};
+use crate::common::{host_v4, parse_eos as eos};
 
 fn net_sel(cidr: &str) -> EndpointSelector {
     EndpointSelector::parse_network(cidr).expect("cidr")
-}
-
-fn eos(cfg: &str) -> hier_config_ir::NeutralDeviceConfig {
-    parse_device(Platform::AristaEos, cfg)
 }
 
 fn eos_snap<'a>(devs: impl IntoIterator<Item = (&'a str, &'a str)>) -> NetworkSnapshot {
@@ -221,13 +216,11 @@ fn network_cannot_reach_passes_when_isolated_and_fails_with_counterexample_on_le
 fn bgp_ospf_l3_and_no_protocol_adjacency_assertions() {
     let r1 = "hostname r1\ninterface Ethernet1\n no switchport\n ip address 192.0.2.1/30\n ip ospf area 0.0.0.0\ninterface Ethernet2\n no switchport\n ip address 192.0.2.5/30\n ip ospf area 0.0.0.0\ninterface Ethernet3\n no switchport\n ip address 192.0.2.9/30\n ip ospf area 0.0.0.0\nrouter ospf 1\n router-id 198.51.100.1\n passive-interface Ethernet3\nrouter bgp 65001\n router-id 198.51.100.1\n neighbor 192.0.2.2 remote-as 65002\n neighbor 192.0.2.6 remote-as 65999\n";
     let mk_peer = |idx: u8, ip: &str, area: u8, bgp: Option<(u32, &str)>| {
-        let b = bgp
-            .map(|(asn, n)| {
-                format!(
-                    "router bgp {asn}\n router-id 198.51.100.{idx}\n neighbor {n} remote-as 65001\n"
-                )
-            })
-            .unwrap_or_default();
+        let b = bgp.map_or_else(String::new, |(asn, n)| {
+            format!(
+                "router bgp {asn}\n router-id 198.51.100.{idx}\n neighbor {n} remote-as 65001\n"
+            )
+        });
         format!(
             "hostname r{idx}\ninterface Ethernet1\n no switchport\n ip address {ip}\n ip ospf area 0.0.0.{area}\nrouter ospf 1\n router-id 198.51.100.{idx}\n{b}"
         )
@@ -481,16 +474,15 @@ fn endpoint_selectors_and_error_edge_cases() {
         )
         .evaluate(&snap, &dp);
 
-    assert!(report.finding("vrf_to_r2_iface").expect("f").passed);
-    assert!(report.finding("iface_to_host_z").expect("f").passed);
-    assert!(!report.finding("missing_src").expect("f").passed);
-    assert!(!report.finding("missing_dst").expect("f").passed);
-    assert!(
-        !report
-            .finding("missing_src_cannot_reach")
-            .expect("f")
-            .passed
-    );
+    for (name, exp) in [
+        ("vrf_to_r2_iface", true),
+        ("iface_to_host_z", true),
+        ("missing_src", false),
+        ("missing_dst", false),
+        ("missing_src_cannot_reach", false),
+    ] {
+        assert_eq!(report.finding(name).expect(name).passed, exp, "{name}");
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -558,7 +550,7 @@ fn build_isis_audit_snapshot() -> NetworkSnapshot {
         let cfg = format!(
             "hostname {name}\ninterface Ethernet1\n no switchport\n ip address {ip}\n isis enable CORE\n{circuit}router isis CORE\n net 49.{area}.0000.0000.000{idx}.00\n is-type {is_type}\n"
         );
-        snap = snap.with_device(name, parse_device(Platform::AristaEos, &cfg));
+        snap = snap.with_device(name, eos(&cfg));
     }
     snap
 }

@@ -10,11 +10,13 @@ pub mod model;
 
 pub use builder::{
     build_lazy_overview_graph, build_visual_graph, build_visual_graph_from_snapshot,
+    extract_cohort_key, regex_matches_device,
 };
 pub use model::{
-    BundledLinkSummary, EdgeStatus, GraphOptions, GroupBy, LARGE_FLEET_FOLD_THRESHOLD,
-    LazyDeviceSummary, Lens, MAX_AUTO_FOLD_EDGES, MAX_AUTO_FOLD_NODES, NodeKind, VisualEdge,
-    VisualGraph, VisualGraphStats, VisualGroup, VisualNode, VizError,
+    BundledLinkSummary, CANVAS_RENDER_NODE_THRESHOLD, EdgeStatus, GraphOptions, GroupBy,
+    LARGE_FLEET_FOLD_THRESHOLD, LARGE_GRAPH_FAST_LAYOUT_THRESHOLD, LazyDeviceSummary, Lens,
+    MAX_AUTO_FOLD_EDGES, MAX_AUTO_FOLD_NODES, NodeKind, VisualEdge, VisualGraph, VisualGraphStats,
+    VisualGroup, VisualNode, VizError,
 };
 
 #[cfg(test)]

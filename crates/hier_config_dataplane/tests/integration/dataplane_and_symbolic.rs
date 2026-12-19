@@ -19,17 +19,18 @@ use hier_config_topology::{HostEndpoint, NetworkSnapshot};
 use proptest::prelude::*;
 
 use crate::common::{
-    bdd_dst_port, bdd_dst_v4, bdd_proto, dataplane_from_models, empty_acl_line,
-    empty_ipv6_acl_line, flow_with, host_v4, insert_acl, insert_vrf, ip4, make_iface_dual,
-    model_with_ifaces, rib_has, router_v4, static_ip, static_ip_addr, static_route, v4_pfx,
-    v4a as v4, v6_addr, v6_pfx,
+    assert_witnesses_reproduce, attach_acl, bdd_dst_port, bdd_dst_v4, bdd_proto,
+    dataplane_from_models, empty_acl_line, empty_ipv6_acl_line, eval_bdd, flow_with, host_v4,
+    insert_acl, insert_vrf, ip4, make_iface_dual, model_with_ifaces, rib_has, router_v4,
+    static_discard, static_iface, static_ip, static_ip_addr, static_route,
+    tcp_port_line as base_tcp_port, v4_pfx, v4a as v4, v6_addr, v6_pfx,
 };
 
 fn s_ip(pfx: &str, a: u8, b: u8, c: u8, d: u8) -> hier_config_ir::StaticRoute {
     static_ip(DEFAULT_VRF, pfx, v4(a, b, c, d))
 }
 
-const fn make_v4_flow(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, sp: u16, dp: u16) -> Flow {
+const fn v4_f(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, sp: u16, dp: u16) -> Flow {
     flow_with(
         IpAddr::V4(src),
         IpAddr::V4(dst),
@@ -40,7 +41,7 @@ const fn make_v4_flow(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, sp: u16, dp: u16)
     )
 }
 
-const fn make_v6_flow(src: Ipv6Addr, dst: Ipv6Addr, proto: u8, sp: u16, dp: u16) -> Flow {
+const fn v6_f(src: Ipv6Addr, dst: Ipv6Addr, proto: u8, sp: u16, dp: u16) -> Flow {
     flow_with(
         IpAddr::V6(src),
         IpAddr::V6(dst),
@@ -51,20 +52,20 @@ const fn make_v6_flow(src: Ipv6Addr, dst: Ipv6Addr, proto: u8, sp: u16, dp: u16)
     )
 }
 
-fn tcp_port_line(name: Option<&str>, seq: u32, action: AclAction, port: u16) -> AclLine {
-    let mut l = empty_acl_line(action);
-    l.name = name.map(ToString::to_string);
-    l.sequence = Some(seq);
-    l.protocol = IpProtocol::Tcp;
-    l.dst_ports = vec![IrPortRange::single(port)];
-    l
+fn tcp_line(name: Option<&str>, seq: u32, action: AclAction, port: u16) -> AclLine {
+    AclLine {
+        name: name.map(ToString::to_string),
+        sequence: Some(seq),
+        ..base_tcp_port(action, port)
+    }
 }
 
 fn permit_all_line(seq: u32) -> AclLine {
-    let mut l = empty_acl_line(AclAction::Permit);
-    l.name = Some("permit-all".to_string());
-    l.sequence = Some(seq);
-    l
+    AclLine {
+        name: Some("permit-all".to_string()),
+        sequence: Some(seq),
+        ..empty_acl_line(AclAction::Permit)
+    }
 }
 
 fn build_r1() -> NeutralConfig {
@@ -74,37 +75,26 @@ fn build_r1() -> NeutralConfig {
         "Gi0/0".into(),
         make_iface_dual("Gi0/0", &["10.0.12.1/30"], &["2001:db8:12::1/64"]),
     );
-    for v in ["red", "blue"] {
-        insert_vrf(&mut r1, v);
+    for (ifn, vrf) in [("Gi0/2", "red"), ("Gi0/3", "blue")] {
+        insert_vrf(&mut r1, vrf);
+        r1.interfaces.get_mut(ifn).expect(ifn).l3_mut().vrf = Some(vrf.into());
     }
-    r1.interfaces.get_mut("Gi0/2").expect("Gi0/2").l3_mut().vrf = Some("red".into());
-    r1.interfaces.get_mut("Gi0/3").expect("Gi0/3").l3_mut().vrf = Some("blue".into());
     r1.interfaces.get_mut("Gi0/8").expect("Gi0/8").enabled = Some(false);
     r1.interfaces.get_mut("Gi0/7").expect("Gi0/7").l2_mut().mode = Some(SwitchportMode::Access);
 
-    let mut high_ad_backup = static_route(DEFAULT_VRF, "10.4.4.4/32", StaticRouteNextHop::Discard);
-    high_ad_backup.admin_distance = Some(200);
-    let sr_if = |p, i: &str| {
-        static_route(
-            DEFAULT_VRF,
-            p,
-            StaticRouteNextHop::Interface {
-                interface: i.into(),
-            },
-        )
-    };
-
+    let mut high_ad = static_discard(DEFAULT_VRF, "10.4.4.4/32");
+    high_ad.admin_distance = Some(200);
     r1.routing.static_routes.extend([
         s_ip("10.4.4.4/32", 10, 0, 12, 2),
         s_ip("10.4.4.4/32", 10, 0, 13, 2),
-        high_ad_backup,
+        high_ad,
         static_ip_addr(
             DEFAULT_VRF,
             "2001:db8:4::4/128",
             IpAddr::V6(v6_addr("2001:db8:12::2")),
         ),
         s_ip("10.40.0.0/24", 10, 0, 12, 2),
-        static_route(DEFAULT_VRF, "192.0.2.0/24", StaticRouteNextHop::Discard),
+        static_discard(DEFAULT_VRF, "192.0.2.0/24"),
         static_route(
             DEFAULT_VRF,
             "198.51.100.0/24",
@@ -113,8 +103,8 @@ fn build_r1() -> NeutralConfig {
                 address: ip4(10, 0, 12, 99),
             },
         ),
-        sr_if("203.0.113.0/24", "Gi0/9"),
-        sr_if("10.88.0.0/24", "Gi0/8"),
+        static_iface(DEFAULT_VRF, "203.0.113.0/24", "Gi0/9"),
+        static_iface(DEFAULT_VRF, "10.88.0.0/24", "Gi0/8"),
         s_ip("172.16.99.0/24", 10, 0, 12, 2),
         static_route(
             "red",
@@ -130,18 +120,20 @@ fn build_r1() -> NeutralConfig {
 fn build_r2() -> NeutralConfig {
     let mut r2 = NeutralConfig::new();
     r2.system.hostname = Some("r2".into());
-    let mut gi0 = make_iface_dual("Gi0/0", &["10.0.12.2/30"], &["2001:db8:12::2/64"]);
-    gi0.security_mut().ingress_ipv4_acl = Some("BLOCK_TELNET".into());
-    r2.interfaces.insert("Gi0/0".into(), gi0);
-    r2.interfaces.insert(
-        "Gi0/1".into(),
-        make_iface_dual("Gi0/1", &["10.0.24.1/30"], &["2001:db8:24::1/64"]),
-    );
-    insert_acl(
+    for (n, v4s, v6s) in [
+        ("Gi0/0", "10.0.12.2/30", "2001:db8:12::2/64"),
+        ("Gi0/1", "10.0.24.1/30", "2001:db8:24::1/64"),
+    ] {
+        r2.interfaces
+            .insert(n.into(), make_iface_dual(n, &[v4s], &[v6s]));
+    }
+    attach_acl(
         &mut r2,
+        "Gi0/0",
         "BLOCK_TELNET",
+        true,
         vec![
-            tcp_port_line(Some("deny-telnet"), 10, AclAction::Deny, 23),
+            tcp_line(Some("deny-telnet"), 10, AclAction::Deny, 23),
             permit_all_line(20),
         ],
     );
@@ -164,34 +156,25 @@ fn build_r3() -> NeutralConfig {
         "Gi0/0=10.0.13.2/30; Gi0/1=10.0.34.1/30",
         &[("10.4.4.4/32", "10.0.34.2")],
     );
-    r3.interfaces
-        .get_mut("Gi0/1")
-        .expect("Gi0/1")
-        .security_mut()
-        .egress_ipv4_acl = Some("ONLY_HTTPS".into());
-    insert_acl(
+    attach_acl(
         &mut r3,
+        "Gi0/1",
         "ONLY_HTTPS",
-        vec![tcp_port_line(
-            Some("permit-https"),
-            10,
-            AclAction::Permit,
-            443,
-        )],
+        false,
+        vec![tcp_line(Some("permit-https"), 10, AclAction::Permit, 443)],
     );
     r3
 }
 
 fn build_r4() -> NeutralConfig {
     let mut r4 = router_v4("r4", "Gi0/1=10.0.34.2/30; Gi0/2=10.40.0.1/24", &[]);
-    r4.interfaces.insert(
-        "Gi0/0".into(),
-        make_iface_dual("Gi0/0", &["10.0.24.2/30"], &["2001:db8:24::2/64"]),
-    );
-    r4.interfaces.insert(
-        "Loopback0".into(),
-        make_iface_dual("Loopback0", &["10.4.4.4/32"], &["2001:db8:4::4/128"]),
-    );
+    for (n, v4s, v6s) in [
+        ("Gi0/0", "10.0.24.2/30", "2001:db8:24::2/64"),
+        ("Loopback0", "10.4.4.4/32", "2001:db8:4::4/128"),
+    ] {
+        r4.interfaces
+            .insert(n.into(), make_iface_dual(n, &[v4s], &[v6s]));
+    }
     r4
 }
 
@@ -201,17 +184,16 @@ fn build_rich_multi_router_snapshot() -> NetworkSnapshot {
         .with_device("r2", NeutralDeviceConfig::from_model(build_r2()))
         .with_device("r3", NeutralDeviceConfig::from_model(build_r3()))
         .with_device("r4", NeutralDeviceConfig::from_model(build_r4()))
-        .with_host(host_v4("h1", "10.40.0.10/24", Ipv4Addr::new(10, 40, 0, 1)))
+        .with_host(host_v4("h1", "10.40.0.10/24", v4(10, 40, 0, 1)))
 }
 
 #[test]
 fn ecmp_splits_and_acl_dispositions() {
     let dp = Dataplane::from_snapshot(&build_rich_multi_router_snapshot());
     let start = StartLocation::node_vrf("r1", DEFAULT_VRF);
-    let src = Ipv4Addr::new(10, 0, 12, 1);
-    let dst = Ipv4Addr::new(10, 4, 4, 4);
+    let (src, dst) = (v4(10, 0, 12, 1), v4(10, 4, 4, 4));
 
-    let https_traces = dp.traceroute(&start, make_v4_flow(src, dst, 6, 50000, 443));
+    let https_traces = dp.traceroute(&start, v4_f(src, dst, 6, 50000, 443));
     assert_eq!(https_traces.len(), 2);
     assert!(
         https_traces
@@ -225,7 +207,7 @@ fn ecmp_splits_and_acl_dispositions() {
         (23, [FlowDisposition::DeniedIn, FlowDisposition::DeniedOut]),
     ] {
         let disps: BTreeSet<_> = dp
-            .traceroute(&start, make_v4_flow(src, dst, 6, 50000, port))
+            .traceroute(&start, v4_f(src, dst, 6, 50000, port))
             .into_iter()
             .map(|t| t.disposition)
             .collect();
@@ -237,7 +219,7 @@ fn ecmp_splits_and_acl_dispositions() {
 fn concrete_flow_dispositions() {
     let dp = Dataplane::from_snapshot(&build_rich_multi_router_snapshot());
     let start = StartLocation::node_vrf("r1", DEFAULT_VRF);
-    let cases = [
+    for (dst, expected) in [
         (v4(192, 0, 2, 10), FlowDisposition::NullRouted),
         (v4(198, 51, 100, 5), FlowDisposition::NeighborUnreachable),
         (v4(203, 0, 113, 7), FlowDisposition::ExitsNetwork),
@@ -245,10 +227,11 @@ fn concrete_flow_dispositions() {
         (v4(10, 88, 0, 5), FlowDisposition::NoRoute),
         (v4(10, 40, 0, 99), FlowDisposition::DeliveredToSubnet),
         (v4(10, 40, 0, 10), FlowDisposition::Accepted),
-    ];
-    for (dst, expected) in cases {
-        let flow = make_v4_flow(v4(10, 0, 12, 1), dst, 6, 1234, 80);
-        assert_eq!(dp.traceroute(&start, flow)[0].disposition, expected);
+    ] {
+        assert_eq!(
+            dp.traceroute(&start, v4_f(v4(10, 0, 12, 1), dst, 6, 1234, 80))[0].disposition,
+            expected
+        );
     }
 }
 
@@ -256,13 +239,7 @@ fn concrete_flow_dispositions() {
 fn vrf_isolation_ipv6_and_insufficient_info() {
     let dp = Dataplane::from_snapshot(&build_rich_multi_router_snapshot());
     let start = StartLocation::node_vrf("r1", DEFAULT_VRF);
-    let to_r4 = make_v4_flow(
-        Ipv4Addr::new(10, 50, 0, 1),
-        Ipv4Addr::new(10, 4, 4, 4),
-        6,
-        50000,
-        443,
-    );
+    let to_r4 = v4_f(v4(10, 50, 0, 1), v4(10, 4, 4, 4), 6, 50000, 443);
 
     assert_eq!(
         dp.traceroute(&StartLocation::node_vrf("r1", "blue"), to_r4)[0].disposition,
@@ -273,16 +250,18 @@ fn vrf_isolation_ipv6_and_insufficient_info() {
             .iter()
             .all(|t| t.disposition == FlowDisposition::Accepted)
     );
-
-    let v6_flow = make_v6_flow(
-        v6_addr("2001:db8:12::1"),
-        v6_addr("2001:db8:4::4"),
-        6,
-        12345,
-        443,
-    );
     assert_eq!(
-        dp.traceroute(&start, v6_flow)[0].disposition,
+        dp.traceroute(
+            &start,
+            v6_f(
+                v6_addr("2001:db8:12::1"),
+                v6_addr("2001:db8:4::4"),
+                6,
+                12345,
+                443
+            )
+        )[0]
+        .disposition,
         FlowDisposition::Accepted
     );
 
@@ -310,11 +289,10 @@ fn vrf_isolation_ipv6_and_insufficient_info() {
         );
     }
 
-    let capped = TracerouteEngine::new(&dp)
-        .with_max_hops(1)
-        .trace(&start, to_r4);
     assert!(
-        capped
+        TracerouteEngine::new(&dp)
+            .with_max_hops(1)
+            .trace(&start, to_r4)
             .iter()
             .all(|t| t.disposition == FlowDisposition::Loop)
     );
@@ -358,25 +336,26 @@ fn recursive_static_routes_and_cycle_guard() {
 
 #[test]
 fn ipv4_acl_evaluation_and_shadowed_lines() {
-    let mut l0 = empty_acl_line(AclAction::Permit);
-    l0.name = Some("permit-10-8".to_string());
-    l0.sequence = Some(10);
-    l0.protocol = IpProtocol::Tcp;
-    l0.src_prefix = Some(v4_pfx("10.0.0.0/8"));
-    l0.dst_ports = vec![IrPortRange::new(80, 443).expect("range")];
-    l0.tcp_flags = Some(IrTcpFlags::require_all(IrTcpFlags::SYN));
-
-    let mut l1 = tcp_port_line(Some("shadowed-http"), 20, AclAction::Deny, 80);
+    let l0 = AclLine {
+        name: Some("permit-10-8".to_string()),
+        sequence: Some(10),
+        protocol: IpProtocol::Tcp,
+        src_prefix: Some(v4_pfx("10.0.0.0/8")),
+        dst_ports: vec![IrPortRange::new(80, 443).expect("range")],
+        tcp_flags: Some(IrTcpFlags::require_all(IrTcpFlags::SYN)),
+        ..empty_acl_line(AclAction::Permit)
+    };
+    let mut l1 = tcp_line(Some("shadowed-http"), 20, AclAction::Deny, 80);
     l1.src_prefix = Some(v4_pfx("10.1.0.0/16"));
     l1.tcp_flags = Some(IrTcpFlags::require_all(IrTcpFlags::SYN));
-
-    let mut l2 = empty_acl_line(AclAction::Permit);
-    l2.name = Some("permit-ping".to_string());
-    l2.sequence = Some(30);
-    l2.protocol = IpProtocol::Icmp;
-    l2.icmp_type = Some(8);
-    l2.icmp_code = Some(0);
-
+    let l2 = AclLine {
+        name: Some("permit-ping".to_string()),
+        sequence: Some(30),
+        protocol: IpProtocol::Icmp,
+        icmp_type: Some(8),
+        icmp_code: Some(0),
+        ..empty_acl_line(AclAction::Permit)
+    };
     let acl = IpAccessList {
         name: "TEST_SHADOW".to_string(),
         lines: vec![l0, l1, l2],
@@ -385,54 +364,67 @@ fn ipv4_acl_evaluation_and_shadowed_lines() {
     let mut arena = BddArena::new();
     let shadowed = filter_line_reachability(&mut arena, &acl).expect("bdd");
     assert_eq!(shadowed.len(), 1);
-    assert_eq!(shadowed[0].line_index, 1);
-    assert_eq!(shadowed[0].line_name.as_deref(), Some("shadowed-http"));
-    assert_eq!(shadowed[0].blocking_lines, vec![0]);
-    assert!(!shadowed[0].independently_unmatchable);
+    assert_eq!(
+        (
+            shadowed[0].line_index,
+            shadowed[0].line_name.as_deref(),
+            shadowed[0].blocking_lines.as_slice(),
+            shadowed[0].independently_unmatchable
+        ),
+        (1, Some("shadowed-http"), &[0][..], false)
+    );
 
     let compiled = compile_acl_to_bdds(&mut arena, &acl).expect("compile");
-    let mut tcp_syn = make_v4_flow(v4(10, 1, 2, 3), v4(192, 0, 2, 1), 6, 12345, 80);
+    let mut tcp_syn = v4_f(v4(10, 1, 2, 3), v4(192, 0, 2, 1), 6, 12345, 80);
     tcp_syn.tcp_flags = TcpFlags::from_bits(TcpFlags::SYN);
-    assert_eq!(test_filter(&acl, tcp_syn).matched_line, Some(0));
-    assert!(HeaderSpace::eval_flow(&arena, compiled.permit_bdd, tcp_syn));
-
-    let mut ping = make_v4_flow(v4(192, 168, 1, 1), v4(192, 0, 2, 1), 1, 0, 0);
+    let mut ping = v4_f(v4(192, 168, 1, 1), v4(192, 0, 2, 1), 1, 0, 0);
     ping.icmp_type = 8;
-    assert_eq!(test_filter(&acl, ping).matched_line, Some(2));
-    assert!(HeaderSpace::eval_flow(&arena, compiled.permit_bdd, ping));
-
-    let unmatched = make_v4_flow(v4(192, 168, 1, 1), v4(192, 0, 2, 1), 17, 1000, 53);
-    assert_eq!(test_filter(&acl, unmatched).matched_line, None);
-    assert!(HeaderSpace::eval_flow(&arena, compiled.deny_bdd, unmatched));
+    let unmatched = v4_f(v4(192, 168, 1, 1), v4(192, 0, 2, 1), 17, 1000, 53);
+    for (flow, line, bdd) in [
+        (tcp_syn, Some(0), compiled.permit_bdd),
+        (ping, Some(2), compiled.permit_bdd),
+        (unmatched, None, compiled.deny_bdd),
+    ] {
+        assert_eq!(test_filter(&acl, flow).matched_line, line);
+        assert!(eval_bdd(&arena, bdd, flow));
+    }
 }
 
 #[test]
 fn ipv6_acl_evaluation_and_shadowed_lines() {
-    let mut l0 = empty_ipv6_acl_line(AclAction::Permit);
-    l0.name = Some("allow-all-v6".to_string());
-    l0.sequence = Some(10);
-    l0.src_prefix = Some(v6_pfx("2001:db8::/32"));
-
-    let mut l1 = empty_ipv6_acl_line(AclAction::Deny);
-    l1.name = Some("shadowed-v6".to_string());
-    l1.sequence = Some(20);
-    l1.protocol = IpProtocol::Tcp;
-    l1.src_prefix = Some(v6_pfx("2001:db8:1::/48"));
-    l1.dst_ports = vec![IrPortRange::single(443)];
-
     let acl6 = Ipv6AccessList {
         name: "V6_FILTER".to_string(),
-        lines: vec![l0, l1],
+        lines: vec![
+            Ipv6AclLine {
+                name: Some("allow-all-v6".to_string()),
+                sequence: Some(10),
+                src_prefix: Some(v6_pfx("2001:db8::/32")),
+                ..empty_ipv6_acl_line(AclAction::Permit)
+            },
+            Ipv6AclLine {
+                name: Some("shadowed-v6".to_string()),
+                sequence: Some(20),
+                protocol: IpProtocol::Tcp,
+                src_prefix: Some(v6_pfx("2001:db8:1::/48")),
+                dst_ports: vec![IrPortRange::single(443)],
+                ..empty_ipv6_acl_line(AclAction::Deny)
+            },
+        ],
     };
 
     let mut arena = BddArena::new();
     let shadowed6 = ipv6_filter_line_reachability(&mut arena, &acl6).expect("bdd6");
     assert_eq!(shadowed6.len(), 1);
-    assert_eq!(shadowed6[0].line_index, 1);
-    assert_eq!(shadowed6[0].blocking_lines, vec![0]);
+    assert_eq!(
+        (
+            shadowed6[0].line_index,
+            shadowed6[0].blocking_lines.as_slice()
+        ),
+        (1, &[0][..])
+    );
 
     let compiled6 = compile_ipv6_acl_to_bdds(&mut arena, &acl6).expect("compile6");
-    let v6_ok = make_v6_flow(
+    let v6_ok = v6_f(
         v6_addr("2001:db8:1::1"),
         v6_addr("2001:db8:2::2"),
         6,
@@ -440,15 +432,8 @@ fn ipv6_acl_evaluation_and_shadowed_lines() {
         443,
     );
     assert_eq!(test_ipv6_filter(&acl6, v6_ok).action, AclAction::Permit);
-    assert!(HeaderSpace::eval_flow(&arena, compiled6.permit_bdd, v6_ok));
-
-    let v4_flow = make_v4_flow(
-        Ipv4Addr::new(192, 168, 1, 1),
-        Ipv4Addr::new(192, 0, 2, 1),
-        17,
-        1000,
-        53,
-    );
+    assert!(eval_bdd(&arena, compiled6.permit_bdd, v6_ok));
+    let v4_flow = v4_f(v4(192, 168, 1, 1), v4(192, 0, 2, 1), 17, 1000, 53);
     assert_eq!(test_ipv6_filter(&acl6, v4_flow).action, AclAction::Deny);
 }
 
@@ -462,7 +447,6 @@ fn symbolic_all_packets_reachability_witnesses() {
         .reachability(&mut arena, &start, BddId::TRUE)
         .expect("reachability");
     let witnesses = reach.witnesses(&arena);
-
     for expected in [
         FlowDisposition::Accepted,
         FlowDisposition::DeliveredToSubnet,
@@ -476,13 +460,7 @@ fn symbolic_all_packets_reachability_witnesses() {
     ] {
         assert!(witnesses.contains_key(&expected), "missing {expected:?}");
     }
-    for (expected_disp, witness_flow) in &witnesses {
-        let traces = ref_dp.traceroute(&start, *witness_flow);
-        assert!(
-            traces.iter().any(|t| t.disposition == *expected_disp),
-            "witness {witness_flow:?} for {expected_disp:?} produced {traces:?}"
-        );
-    }
+    assert_witnesses_reproduce(&ref_dp, &start, &arena, &reach);
 }
 
 #[test]
@@ -495,7 +473,7 @@ fn two_snapshot_differential_reachability() {
         &mut r2_cand.neutral,
         "BLOCK_TELNET",
         vec![
-            tcp_port_line(Some("deny-https"), 10, AclAction::Deny, 443),
+            tcp_line(Some("deny-https"), 10, AclAction::Deny, 443),
             permit_all_line(20),
         ],
     );
@@ -504,27 +482,20 @@ fn two_snapshot_differential_reachability() {
     let mut arena = BddArena::new();
     let start = StartLocation::node_vrf("r1", DEFAULT_VRF);
     let dst_r4 = bdd_dst_v4(&mut arena, "10.4.4.4/32");
+    let diff_fn = |a: &mut BddArena, base: &Dataplane, cand: &Dataplane| {
+        SymbolicReachabilityEngine::differential_reachability(
+            a,
+            base,
+            cand,
+            &start,
+            dst_r4,
+            &[FlowDisposition::Accepted],
+        )
+        .expect("diff")
+    };
+    assert!(!diff_fn(&mut arena, &ref_dp, &ref_dp).has_differences());
 
-    let no_diff = SymbolicReachabilityEngine::differential_reachability(
-        &mut arena,
-        &ref_dp,
-        &ref_dp,
-        &start,
-        dst_r4,
-        &[FlowDisposition::Accepted],
-    )
-    .expect("diff");
-    assert!(!no_diff.has_differences());
-
-    let diff = SymbolicReachabilityEngine::differential_reachability(
-        &mut arena,
-        &ref_dp,
-        &cand_dp,
-        &start,
-        dst_r4,
-        &[FlowDisposition::Accepted],
-    )
-    .expect("diff");
+    let diff = diff_fn(&mut arena, &ref_dp, &cand_dp);
     assert!(diff.has_differences());
     let inc = diff
         .increased_witness(&arena)
@@ -566,46 +537,41 @@ fn host_endpoint_acls_and_ipv6_egress() {
     let mut host = HostEndpoint::new("h1", "eth0")
         .with_ipv4(v4_pfx("10.10.0.2/24"))
         .with_ipv6(v6_pfx("2001:db8:10::2/64"))
-        .with_gateway_ipv4(Ipv4Addr::new(10, 10, 0, 1))
+        .with_gateway_ipv4(v4(10, 10, 0, 1))
         .with_gateway_ipv6(v6_addr("2001:db8:10::1"));
     host.ingress_ipv4_acl = Some(IpAccessList {
         name: "HOST_IN".to_string(),
-        lines: vec![tcp_port_line(None, 10, AclAction::Permit, 22)],
+        lines: vec![tcp_line(None, 10, AclAction::Permit, 22)],
     });
-    let mut v6_line: Ipv6AclLine = empty_ipv6_acl_line(AclAction::Permit);
-    v6_line.sequence = Some(10);
-    v6_line.protocol = IpProtocol::Tcp;
-    v6_line.dst_ports = vec![IrPortRange::single(443)];
     host.ingress_ipv6_acl = Some(Ipv6AccessList {
         name: "HOST_IN_V6".to_string(),
-        lines: vec![v6_line],
+        lines: vec![Ipv6AclLine {
+            sequence: Some(10),
+            protocol: IpProtocol::Tcp,
+            dst_ports: vec![IrPortRange::single(443)],
+            ..empty_ipv6_acl_line(AclAction::Permit)
+        }],
     });
 
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_host(host);
-    let dp = Dataplane::from_snapshot(&snap);
+    let dp = Dataplane::from_snapshot(
+        &NetworkSnapshot::new()
+            .with_device("r1", NeutralDeviceConfig::from_model(r1))
+            .with_host(host),
+    );
     let start = StartLocation::node_vrf("r1", DEFAULT_VRF);
 
-    let src6 = v6_addr("2001:db8:10::1");
-    let dst6 = v6_addr("2001:db8:10::2");
+    let (src6, dst6) = (v6_addr("2001:db8:10::1"), v6_addr("2001:db8:10::2"));
     for (flow, expected) in [
         (
-            make_v4_flow(v4(10, 10, 0, 1), v4(10, 10, 0, 2), 6, 40000, 22),
+            v4_f(v4(10, 10, 0, 1), v4(10, 10, 0, 2), 6, 40000, 22),
             FlowDisposition::Accepted,
         ),
         (
-            make_v4_flow(v4(10, 10, 0, 1), v4(10, 10, 0, 2), 6, 40000, 80),
+            v4_f(v4(10, 10, 0, 1), v4(10, 10, 0, 2), 6, 40000, 80),
             FlowDisposition::DeniedIn,
         ),
-        (
-            make_v6_flow(src6, dst6, 6, 40000, 443),
-            FlowDisposition::Accepted,
-        ),
-        (
-            make_v6_flow(src6, dst6, 6, 40000, 80),
-            FlowDisposition::DeniedIn,
-        ),
+        (v6_f(src6, dst6, 6, 40000, 443), FlowDisposition::Accepted),
+        (v6_f(src6, dst6, 6, 40000, 80), FlowDisposition::DeniedIn),
     ] {
         assert_eq!(dp.traceroute(&start, flow)[0].disposition, expected);
     }
@@ -614,13 +580,7 @@ fn host_endpoint_acls_and_ipv6_egress() {
     let reach = SymbolicReachabilityEngine::new(&dp)
         .reachability(&mut arena, &start, BddId::TRUE)
         .expect("reach");
-    for (disp, witness) in reach.witnesses(&arena) {
-        assert!(
-            dp.traceroute(&start, witness)
-                .iter()
-                .any(|t| t.disposition == disp)
-        );
-    }
+    assert_witnesses_reproduce(&dp, &start, &arena, &reach);
 }
 
 fn arb_interesting_v4_dst() -> impl Strategy<Value = Ipv4Addr> {

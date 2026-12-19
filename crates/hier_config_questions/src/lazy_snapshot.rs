@@ -1809,31 +1809,10 @@ fn read_source_text(
     }
 }
 
-/// Fast platform heuristic matching `hier_config` RANCID/syntax headers.
+/// Fast platform heuristic delegating to the unified detector in `hier_config_codecs`.
 #[must_use]
 pub fn detect_platform_from_text(text: &str) -> Platform {
-    for line in text.lines().take(8) {
-        let lower = line.trim().to_ascii_lowercase();
-        if lower.contains("rancid-content-type: arista") {
-            return Platform::AristaEos;
-        }
-        if lower.contains("rancid-content-type: fortios") || lower == "config system global" {
-            return Platform::FortinetFortios;
-        }
-        if lower.contains("rancid-content-type: cisco-nx")
-            || lower.starts_with("!command: show running-config")
-            || lower.starts_with("feature ")
-        {
-            return Platform::CiscoNxos;
-        }
-        if lower.contains("rancid-content-type: cisco-xr") {
-            return Platform::CiscoXr;
-        }
-        if lower.contains("rancid-content-type: juniper") || lower.starts_with("set system ") {
-            return Platform::JuniperJunos;
-        }
-    }
-    Platform::CiscoIos
+    hier_config_codecs::detect_platform_from_text(text)
 }
 
 /// Zero-AST fast token scan extracting IPv4 and IPv6 addresses and non-default

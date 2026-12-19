@@ -21,9 +21,7 @@ fn build_reachability_question(
 ) {
     let mut q = ReachabilityQuestion::new().with_headers(headers);
     let start_opt = param_str(p, "start_node").map(|_| parse_start_location(p));
-    if let Some(start) = &start_opt {
-        q = q.with_start_location(start.clone());
-    }
+    opt_set!(q, start_opt.clone(), with_start_location);
     let actions: Vec<FlowDisposition> = param_str_list(p, "actions")
         .iter()
         .map(|s| parse_disposition(s))
@@ -48,11 +46,20 @@ fn build_reachability_question(
     (q, start_opt, actions_empty, max_hops_opt, ignore_filters)
 }
 
-fn param_u16_or(p: &serde_json::Value, key: &str, default: u16) -> u16 {
-    p.get(key)
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|n| u16::try_from(n).ok())
-        .unwrap_or(default)
+fn assert_epistemic_verdict(
+    scenario_name: &str,
+    question: &str,
+    ledger: &UnknownsLedger,
+    expect: &CheckExpectation,
+) {
+    if let Some(exp_verdict) = &expect.verdict {
+        assert_eq!(
+            ledger.verdict,
+            parse_verdict(exp_verdict),
+            "scenario '{scenario_name}' [{question}]: verdict mismatch; entries={:?}",
+            ledger.entries
+        );
+    }
 }
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
@@ -72,37 +79,43 @@ pub(crate) fn run_routing_check(
             let mut q = SearchRoutePoliciesQuestion::new(input, action);
             opt_list!(q, nodes, with_nodes);
             opt_list!(q, param_str_list(p, "policies"), with_policies);
-            if let Some(out) = parse_bgp_route_constraints(p, "output_constraints") {
-                q = q.with_output_constraints(out);
-            }
-            if let Some(viol) = parse_bgp_route_constraints(p, "violated_output_constraints") {
-                q = q.with_violated_output_constraints(viol);
-            }
+            opt_set!(
+                q,
+                parse_bgp_route_constraints(p, "output_constraints"),
+                with_output_constraints
+            );
+            opt_set!(
+                q,
+                parse_bgp_route_constraints(p, "violated_output_constraints"),
+                with_violated_output_constraints
+            );
             q.execute(snapshot)
         }
         "compare_route_policies" => {
-            let policy_a =
-                param_str(p, "policy_a").expect("compare_route_policies requires policy_a");
-            let policy_b =
-                param_str(p, "policy_b").expect("compare_route_policies requires policy_b");
-            let mut q = CompareRoutePoliciesQuestion::new(policy_a, policy_b);
+            let a = param_str(p, "policy_a").expect("compare_route_policies requires policy_a");
+            let b = param_str(p, "policy_b").expect("compare_route_policies requires policy_b");
+            let mut q = CompareRoutePoliciesQuestion::new(a, b);
             opt_list!(q, nodes, with_nodes);
-            if let Some(input) = parse_bgp_route_constraints(p, "input_constraints") {
-                q = q.with_input_constraints(input);
-            }
+            opt_set!(
+                q,
+                parse_bgp_route_constraints(p, "input_constraints"),
+                with_input_constraints
+            );
             q.execute(snapshot)
         }
         "compare_peer_group_policies" => {
-            let peer_group_a = param_str(p, "peer_group_a")
+            let a = param_str(p, "peer_group_a")
                 .expect("compare_peer_group_policies requires peer_group_a");
-            let peer_group_b = param_str(p, "peer_group_b")
+            let b = param_str(p, "peer_group_b")
                 .expect("compare_peer_group_policies requires peer_group_b");
             let dir = parse_route_policy_direction(param_str(p, "direction").unwrap_or("in"));
-            let mut q = ComparePeerGroupPoliciesQuestion::new(peer_group_a, peer_group_b, dir);
+            let mut q = ComparePeerGroupPoliciesQuestion::new(a, b, dir);
             opt_list!(q, nodes, with_nodes);
-            if let Some(input) = parse_bgp_route_constraints(p, "input_constraints") {
-                q = q.with_input_constraints(input);
-            }
+            opt_set!(
+                q,
+                parse_bgp_route_constraints(p, "input_constraints"),
+                with_input_constraints
+            );
             q.execute(snapshot)
         }
         "transfer_bdd_validation" => {
@@ -110,19 +123,17 @@ pub(crate) fn run_routing_check(
             opt_list!(q, nodes, with_nodes);
             opt_list!(q, param_str_list(p, "policies"), with_policies);
             opt_set!(q, param_bool(p, "retain_all_paths"), with_retain_all_paths);
-            if let Some(seed) = p.get("seed").and_then(serde_json::Value::as_u64) {
-                q = q.with_seed(seed);
-            }
+            opt_set!(q, param_u64(p, "seed"), with_seed);
             q.execute(snapshot)
         }
-        "isis_process_config" => exec_nodes!(IsisProcessConfigQuestion::new(), nodes, dataplane),
-        "mpls_lfib" => exec_nodes!(MplsLfibQuestion::new(), nodes, dataplane),
-        "ti_lfa_backups" => exec_nodes!(TiLfaBackupsQuestion::new(), nodes, dataplane),
-        "mpls_te_tunnels" => exec_nodes!(MplsTeTunnelsQuestion::new(), nodes, dataplane),
-        "srv6_locators" => exec_nodes!(Srv6LocatorsQuestion::new(), nodes, dataplane),
-        "srv6_sid_table" => exec_nodes!(Srv6SidTableQuestion::new(), nodes, dataplane),
-        "srv6_te_policies" => exec_nodes!(Srv6TePoliciesQuestion::new(), nodes, dataplane),
-        "srv6_ti_lfa_backups" => exec_nodes!(Srv6TiLfaBackupsQuestion::new(), nodes, dataplane),
+        "isis_process_config" => exec_nodes!(IsisProcessConfigQuestion, nodes, dataplane),
+        "mpls_lfib" => exec_nodes!(MplsLfibQuestion, nodes, dataplane),
+        "ti_lfa_backups" => exec_nodes!(TiLfaBackupsQuestion, nodes, dataplane),
+        "mpls_te_tunnels" => exec_nodes!(MplsTeTunnelsQuestion, nodes, dataplane),
+        "srv6_locators" => exec_nodes!(Srv6LocatorsQuestion, nodes, dataplane),
+        "srv6_sid_table" => exec_nodes!(Srv6SidTableQuestion, nodes, dataplane),
+        "srv6_te_policies" => exec_nodes!(Srv6TePoliciesQuestion, nodes, dataplane),
+        "srv6_ti_lfa_backups" => exec_nodes!(Srv6TiLfaBackupsQuestion, nodes, dataplane),
         "multicast_tree" => {
             let start_node = param_str(p, "start_node").unwrap_or_default();
             let source: IpAddr = param_str(p, "source")
@@ -136,44 +147,36 @@ pub(crate) fn run_routing_check(
             let mut q = MulticastTreeQuestion::new(start_node, source, group);
             opt_set!(q, param_str(p, "vrf"), with_vrf);
             if let Some(phase_s) = param_str(p, "phase") {
-                let phase = match phase_s {
+                q = q.with_phase(match phase_s {
                     "rpt" | "shared" => hier_config_dataplane::MulticastPhase::SharedTree,
                     "both" => hier_config_dataplane::MulticastPhase::Both,
                     _ => hier_config_dataplane::MulticastPhase::ShortestPathTree,
-                };
-                q = q.with_phase(phase);
+                });
             }
             q.execute(dataplane)
         }
-        "multicast_rpf_audit" => exec_nodes!(MulticastRpfAuditQuestion::new(), nodes, dataplane),
-        "multicast_rp_status" => exec_nodes!(MulticastRpStatusQuestion::new(), nodes, dataplane),
-        "mvpn_pmsi_status" => exec_nodes!(MvpnPmsiStatusQuestion::new(), nodes, dataplane),
-        "evpn_multicast_smet" => exec_nodes!(EvpnMulticastSmetQuestion::new(), nodes, dataplane),
-        "management_posture" => {
-            let failures_only = param_bool(p, "failures_only").unwrap_or(false);
-            let q = ManagementPostureQuestion {
-                nodes,
-                failures_only,
-            };
-            q.evaluate(snapshot)
+        "multicast_rpf_audit" => exec_nodes!(MulticastRpfAuditQuestion, nodes, dataplane),
+        "multicast_rp_status" => exec_nodes!(MulticastRpStatusQuestion, nodes, dataplane),
+        "mvpn_pmsi_status" => exec_nodes!(MvpnPmsiStatusQuestion, nodes, dataplane),
+        "evpn_multicast_smet" => exec_nodes!(EvpnMulticastSmetQuestion, nodes, dataplane),
+        "management_posture" => ManagementPostureQuestion {
+            nodes,
+            failures_only: param_bool(p, "failures_only").unwrap_or(false),
         }
-        "telemetry_and_flow" => {
-            let q = TelemetryAndFlowQuestion { nodes };
-            q.evaluate(snapshot)
-        }
-        "vendor_extensions" => {
-            let q = VendorExtensionsQuestion { nodes };
-            q.evaluate(snapshot)
-        }
+        .evaluate(snapshot),
+        "telemetry_and_flow" => TelemetryAndFlowQuestion { nodes }.evaluate(snapshot),
+        "vendor_extensions" => VendorExtensionsQuestion { nodes }.evaluate(snapshot),
         "test_route_policies" => {
-            let ctx = parse_route_policy_context(p);
             let dir = parse_route_policy_direction(param_str(p, "direction").unwrap_or("in"));
-            let mut q = TestRoutePoliciesQuestion::new(ctx).with_direction(dir);
-            opt_list!(q, nodes, with_nodes);
-            opt_list!(q, param_str_list(p, "policies"), with_policies);
-            q.execute(snapshot)
+            exec_nodes_list!(
+                TestRoutePoliciesQuestion::new(parse_route_policy_context(p)).with_direction(dir),
+                nodes,
+                param_str_list(p, "policies"),
+                with_policies,
+                snapshot
+            )
         }
-        "ip_owners" => exec_nodes_list!(IpOwnersQuestion::new(), nodes, vrfs, with_vrfs, dataplane),
+        "ip_owners" => exec_nodes_list!(IpOwnersQuestion, nodes, vrfs, with_vrfs, dataplane),
         "lpm_routes" => {
             let ip: IpAddr = param_str(p, "ip")
                 .expect("lpm_routes requires ip")
@@ -207,45 +210,41 @@ pub(crate) fn run_routing_check(
             )
         }
         "bgp_edges" => exec_nodes_list!(
-            BgpEdgesQuestion::new(),
+            BgpEdgesQuestion,
             nodes,
             param_str_list(p, "remote_nodes"),
             with_remote_nodes,
             dataplane
         ),
         "ospf_edges" => exec_nodes_list!(
-            OspfEdgesQuestion::new(),
+            OspfEdgesQuestion,
             nodes,
             param_str_list(p, "remote_nodes"),
             with_remote_nodes,
             dataplane
         ),
-        "eigrp_edges" => exec_nodes!(EigrpEdgesQuestion::new(), nodes, dataplane),
-        "isis_edges" => exec_nodes!(IsisEdgesQuestion::new(), nodes, dataplane),
+        "eigrp_edges" => exec_nodes!(EigrpEdgesQuestion, nodes, dataplane),
+        "isis_edges" => exec_nodes!(IsisEdgesQuestion, nodes, dataplane),
         "isis_session_compatibility" => {
-            exec_nodes!(IsisSessionCompatibilityQuestion::new(), nodes, dataplane)
+            exec_nodes!(IsisSessionCompatibilityQuestion, nodes, dataplane)
         }
         "bgp_session_status" => exec_nodes_list!(
-            BgpSessionStatusQuestion::new(),
+            BgpSessionStatusQuestion,
             nodes,
             param_str_list(p, "status"),
             with_status,
             dataplane
         ),
-        "bgp_peer_configuration" => {
-            exec_nodes!(BgpPeerConfigurationQuestion::new(), nodes, snapshot)
-        }
+        "bgp_peer_configuration" => exec_nodes!(BgpPeerConfigurationQuestion, nodes, snapshot),
         "bgp_process_configuration" => {
-            exec_nodes!(BgpProcessConfigurationQuestion::new(), nodes, snapshot)
+            exec_nodes!(BgpProcessConfigurationQuestion, nodes, snapshot)
         }
         "ospf_process_configuration" => {
-            exec_nodes!(OspfProcessConfigurationQuestion::new(), nodes, snapshot)
+            exec_nodes!(OspfProcessConfigurationQuestion, nodes, snapshot)
         }
-        "ospf_area_configuration" => {
-            exec_nodes!(OspfAreaConfigurationQuestion::new(), nodes, snapshot)
-        }
+        "ospf_area_configuration" => exec_nodes!(OspfAreaConfigurationQuestion, nodes, snapshot),
         "ospf_interface_configuration" => {
-            exec_nodes!(OspfInterfaceConfigurationQuestion::new(), nodes, snapshot)
+            exec_nodes!(OspfInterfaceConfigurationQuestion, nodes, snapshot)
         }
         _ => return false,
     };
@@ -255,24 +254,35 @@ pub(crate) fn run_routing_check(
 
 fn parse_witness_flow_from_answer_value(val: &AnswerValue) -> Option<Flow> {
     let map = val.as_map()?;
-    let src_ip: IpAddr = map.get("src_ip")?.as_str()?.parse().ok()?;
-    let dst_ip: IpAddr = map.get("dst_ip")?.as_str()?.parse().ok()?;
-    let ip_protocol = u8::try_from(map.get("ip_protocol")?.as_u64()?).ok()?;
-    let src_port = u16::try_from(map.get("src_port")?.as_u64()?).ok()?;
-    let dst_port = u16::try_from(map.get("dst_port")?.as_u64()?).ok()?;
-    let icmp_type = u8::try_from(map.get("icmp_type")?.as_u64()?).ok()?;
-    let icmp_code = u8::try_from(map.get("icmp_code")?.as_u64()?).ok()?;
-    let tcp_flags_bits = u8::try_from(map.get("tcp_flags")?.as_u64()?).ok()?;
+    let u = |k| map.get(k)?.as_u64();
     Some(Flow {
-        src_ip,
-        dst_ip,
-        ip_protocol,
-        src_port,
-        dst_port,
-        icmp_type,
-        icmp_code,
-        tcp_flags: TcpFlags::from_bits(tcp_flags_bits),
+        src_ip: map.get("src_ip")?.as_str()?.parse().ok()?,
+        dst_ip: map.get("dst_ip")?.as_str()?.parse().ok()?,
+        ip_protocol: u8::try_from(u("ip_protocol")?).ok()?,
+        src_port: u16::try_from(u("src_port")?).ok()?,
+        dst_port: u16::try_from(u("dst_port")?).ok()?,
+        icmp_type: u8::try_from(u("icmp_type")?).ok()?,
+        icmp_code: u8::try_from(u("icmp_code")?).ok()?,
+        tcp_flags: TcpFlags::from_bits(u8::try_from(u("tcp_flags")?).ok()?),
     })
+}
+
+fn assert_witness_matches_concrete(
+    scenario_name: &str,
+    tracer: &TracerouteEngine<'_>,
+    start: &StartLocation,
+    disp: FlowDisposition,
+    witness_flow: Flow,
+) {
+    let concrete_traces = tracer.trace(start, witness_flow);
+    assert!(
+        concrete_traces.iter().any(|t| t.disposition == disp),
+        "scenario '{scenario_name}' [reachability witness replay]: symbolic disposition {disp:?} for flow {witness_flow:?} did not match concrete traces {:?}",
+        concrete_traces
+            .iter()
+            .map(|t| t.disposition)
+            .collect::<Vec<_>>()
+    );
 }
 
 fn replay_reachability_witnesses_from_table(
@@ -293,15 +303,12 @@ fn replay_reachability_witnesses_from_table(
         else {
             return false;
         };
-        let disp = parse_disposition(disp_str);
-        let concrete_traces = tracer.trace(start, witness_flow);
-        assert!(
-            concrete_traces.iter().any(|t| t.disposition == disp),
-            "scenario '{scenario_name}' [reachability witness replay]: symbolic disposition {disp:?} for flow {witness_flow:?} did not match concrete traces {:?}",
-            concrete_traces
-                .iter()
-                .map(|t| t.disposition)
-                .collect::<Vec<_>>()
+        assert_witness_matches_concrete(
+            scenario_name,
+            &tracer,
+            start,
+            parse_disposition(disp_str),
+            witness_flow,
         );
         replayed_any = true;
     }
@@ -383,14 +390,7 @@ pub(crate) fn run_check(
                 .expect("filter_line_reachability execute")
         }
         "search_filters" => {
-            let action = if param_str(p, "action")
-                .unwrap_or("permit")
-                .eq_ignore_ascii_case("deny")
-            {
-                AclAction::Deny
-            } else {
-                AclAction::Permit
-            };
+            let action = parse_acl_action(param_str(p, "action").unwrap_or("permit"));
             let mut q = SearchFiltersQuestion::new(action).with_headers(parse_header_constraint(p));
             opt_list!(q, param_str_list(p, "nodes"), with_nodes);
             opt_list!(q, param_str_list(p, "filters"), with_filters);
@@ -457,14 +457,12 @@ pub(crate) fn run_check(
                         .expect("symbolic reachability witness replay");
                     let tracer = TracerouteEngine::new(dataplane);
                     for (disp, witness_flow) in sym.witnesses(&arena) {
-                        let concrete_traces = tracer.trace(&start, witness_flow);
-                        assert!(
-                            concrete_traces.iter().any(|t| t.disposition == disp),
-                            "scenario '{scenario_name}' [reachability witness replay]: symbolic disposition {disp:?} for flow {witness_flow:?} did not match concrete traces {:?}",
-                            concrete_traces
-                                .iter()
-                                .map(|t| t.disposition)
-                                .collect::<Vec<_>>()
+                        assert_witness_matches_concrete(
+                            scenario_name,
+                            &tracer,
+                            &start,
+                            disp,
+                            witness_flow,
                         );
                     }
                 }
@@ -476,14 +474,12 @@ pub(crate) fn run_check(
             let (table, ledger) = q
                 .execute_with_epistemic(dataplane)
                 .expect("reachability_epistemic execute");
-            if let Some(exp_verdict) = &check.expect.verdict {
-                assert_eq!(
-                    ledger.verdict,
-                    parse_verdict(exp_verdict),
-                    "scenario '{scenario_name}' [reachability_epistemic]: verdict mismatch; entries={:?}",
-                    ledger.entries
-                );
-            }
+            assert_epistemic_verdict(
+                scenario_name,
+                "reachability_epistemic",
+                &ledger,
+                &check.expect,
+            );
             table
         }
         "traceroute_question" => {
@@ -501,8 +497,8 @@ pub(crate) fn run_check(
                     src_ip,
                     dst_ip,
                     proto,
-                    param_u16_or(p, "src_port", 49152),
-                    param_u16_or(p, "dst_port", 80),
+                    param_int::<u16>(p, "src_port").unwrap_or(49152),
+                    param_int::<u16>(p, "dst_port").unwrap_or(80),
                 )
             } else {
                 TracerouteQuestion::new(start, parse_flow_from_params(p))
@@ -512,15 +508,8 @@ pub(crate) fn run_check(
             }
             opt_set!(q, param_usize(p, "max_hops"), with_max_hops);
             let (table, ledger) = q.execute_with_epistemic(dataplane);
-            let _verdict_info = q.epistemic_verdict_for_trace(dataplane);
-            if let Some(exp_verdict) = &check.expect.verdict {
-                assert_eq!(
-                    ledger.verdict,
-                    parse_verdict(exp_verdict),
-                    "scenario '{scenario_name}' [traceroute_question]: verdict mismatch; entries={:?}",
-                    ledger.entries
-                );
-            }
+            let _ = q.epistemic_verdict_for_trace(dataplane);
+            assert_epistemic_verdict(scenario_name, "traceroute_question", &ledger, &check.expect);
             table
         }
         "traceroute" => {
@@ -550,14 +539,7 @@ pub(crate) fn run_check(
         }
         "unknowns_ledger" => {
             let ledger = UnknownsLedger::for_snapshot(snapshot);
-            if let Some(exp_verdict) = &check.expect.verdict {
-                assert_eq!(
-                    ledger.verdict,
-                    parse_verdict(exp_verdict),
-                    "scenario '{scenario_name}' [unknowns_ledger]: verdict mismatch; entries={:?}",
-                    ledger.entries
-                );
-            }
+            assert_epistemic_verdict(scenario_name, "unknowns_ledger", &ledger, &check.expect);
             for lineage in &check.expect.contains_lineages {
                 assert!(
                     ledger.entries.iter().any(|e| &e.lineage == lineage),
@@ -593,32 +575,25 @@ pub(crate) fn run_check(
 
 pub(crate) fn parse_start_location(params: &serde_json::Value) -> StartLocation {
     let node = param_str(params, "start_node").expect("start_node required");
-    if let Some(iface) = param_str(params, "start_interface") {
-        StartLocation::interface(node, iface)
-    } else {
-        let vrf = param_str(params, "start_vrf").unwrap_or("default");
-        StartLocation::node_vrf(node, vrf)
-    }
+    param_str(params, "start_interface").map_or_else(
+        || StartLocation::node_vrf(node, param_str(params, "start_vrf").unwrap_or("default")),
+        |iface| StartLocation::interface(node, iface),
+    )
 }
 
 pub(crate) fn parse_flow_from_params(params: &serde_json::Value) -> Flow {
-    let src_ip: IpAddr = param_str(params, "src_ip")
-        .unwrap_or("192.0.2.1")
-        .parse()
-        .expect("valid src_ip");
-    let dst_ip: IpAddr = param_str(params, "dst_ip")
-        .unwrap_or("198.51.100.1")
-        .parse()
-        .expect("valid dst_ip");
-    let ip_protocol = param_str(params, "ip_protocol").map_or(6, parse_proto_num);
-    let src_port = param_u16_or(params, "src_port", 54321);
-    let dst_port = param_u16_or(params, "dst_port", 443);
     Flow {
-        src_ip,
-        dst_ip,
-        ip_protocol,
-        src_port,
-        dst_port,
+        src_ip: param_str(params, "src_ip")
+            .unwrap_or("192.0.2.1")
+            .parse()
+            .expect("valid src_ip"),
+        dst_ip: param_str(params, "dst_ip")
+            .unwrap_or("198.51.100.1")
+            .parse()
+            .expect("valid dst_ip"),
+        ip_protocol: param_str(params, "ip_protocol").map_or(6, parse_proto_num),
+        src_port: param_int::<u16>(params, "src_port").unwrap_or(54321),
+        dst_port: param_int::<u16>(params, "dst_port").unwrap_or(443),
         icmp_type: 0,
         icmp_code: 0,
         tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
@@ -629,10 +604,9 @@ pub(crate) fn is_scenario_json_file(path: &Path) -> bool {
     let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    if file_name == "manifest.json" || file_name.ends_with(".override.json") {
-        return false;
-    }
-    path.extension().and_then(|e| e.to_str()) == Some("json")
+    file_name != "manifest.json"
+        && !file_name.ends_with(".override.json")
+        && path.extension().and_then(|e| e.to_str()) == Some("json")
 }
 
 pub(crate) fn collect_scenario_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -641,7 +615,6 @@ pub(crate) fn collect_scenario_files(dir: &Path, out: &mut Vec<PathBuf>) {
         .filter_map(|e| e.ok().map(|entry| entry.path()))
         .collect();
     entries.sort();
-
     for path in entries {
         if path.is_dir() {
             collect_scenario_files(&path, out);
@@ -653,8 +626,6 @@ pub(crate) fn collect_scenario_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Returns true for self-contained invariant suites that build their own internal
 /// fixtures and do not depend on `[fast]` / `[fork]` dataplane differences.
-/// Running these on `[ref]` only preserves 100% of assertions and coverage while
-/// avoiding redundant 2x-3x execution.
 pub(crate) fn is_self_contained_check(question: &str) -> bool {
     matches!(
         question,
@@ -676,11 +647,9 @@ pub(crate) fn is_self_contained_check(question: &str) -> bool {
     )
 }
 
-/// Priority weight for LPT (Longest Processing Time first) scheduling so the
-/// heaviest scenarios start at t=0 and never sit at the tail.
+/// Priority weight for LPT (Longest Processing Time first) scheduling.
 pub(crate) fn scenario_lpt_priority(path: &Path) -> u64 {
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    match stem {
+    match path.file_stem().and_then(|s| s.to_str()).unwrap_or("") {
         "dataplane_control_fib_minesweeper_deep_mcdc" => 10_000_000,
         "dataplane_nat_pbr_fw_bdd_simd_mcdc" => 9_000_000,
         "dataplane_ctrl_fib_arena_rib_w3_mcdc" => 8_000_000,

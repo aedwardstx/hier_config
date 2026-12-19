@@ -2,7 +2,7 @@
 //! `UnknownsLedger` / parse warnings and `< 1 ms` structure hygiene equivalence
 //! between `LoweringMode::Full` and `LoweringMode::ActiveOnly`.
 
-use crate::common::{row_str, row_u64, snap_from_models};
+use crate::common::{add_ipv4_acl, has_row, row_str, row_u64, snap_from_models};
 use hier_config_codecs::codec_for_platform;
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{
@@ -57,9 +57,7 @@ fn has_lineage(ledger: &UnknownsLedger, needle: &str) -> bool {
 fn build_device_with_dormant_acl_residual(
     extra_interface_line: Option<&str>,
 ) -> NeutralDeviceConfig {
-    let extra_ln = extra_interface_line
-        .map(|e| format!(" {e}\n"))
-        .unwrap_or_default();
+    let extra_ln = extra_interface_line.map_or_default(|e| format!(" {e}\n"));
     let cfg = format!(
         "hostname edge-1\ninterface GigabitEthernet0/0\n ip address 192.0.2.1 255.255.255.0\n ip access-group ACTIVE_IN in\n no shutdown\n{extra_ln}ip access-list extended ACTIVE_IN\n permit tcp any any eq 443\n deny ip any any\nip access-list extended ORPHAN_ACL\n permit ip 198.51.100.0 0.0.0.255 any\n deny ip any any\n"
     );
@@ -218,18 +216,14 @@ fn unused_and_defined_structures_match_full_vs_active_only_with_and_without_resi
     let def_active_no_res = DefinedStructuresQuestion::new().execute(&snap_active_no_res);
     assert_eq!(def_active_res, def_full);
     assert_eq!(def_active_no_res, def_full);
-    assert!(
-        def_active_no_res
-            .rows()
-            .iter()
-            .any(|r| r.get("structure_name").and_then(|v| v.as_str()) == Some("ORPHAN_ACL"))
-    );
-    assert!(
-        def_active_no_res
-            .rows()
-            .iter()
-            .any(|r| r.get("structure_name").and_then(|v| v.as_str()) == Some("ACTIVE_IN"))
-    );
+    assert!(has_row(
+        &def_active_no_res,
+        &[("structure_name", "ORPHAN_ACL")]
+    ));
+    assert!(has_row(
+        &def_active_no_res,
+        &[("structure_name", "ACTIVE_IN")]
+    ));
 
     // 2. UnusedStructuresQuestion returns exact identical rows for ACLs across all three modes.
     let unused_acl_full = UnusedStructuresQuestion::new()
@@ -245,9 +239,7 @@ fn unused_and_defined_structures_match_full_vs_active_only_with_and_without_resi
     assert_eq!(unused_acl_active_no_res, unused_acl_full);
     assert_eq!(unused_acl_active_no_res.rows().len(), 1);
     assert_eq!(
-        unused_acl_active_no_res.rows()[0]
-            .get("structure_name")
-            .and_then(|v| v.as_str()),
+        row_str(&unused_acl_active_no_res.rows()[0], "structure_name"),
         Some("ORPHAN_ACL")
     );
 
@@ -323,7 +315,7 @@ fn all_eleven_new_structure_kinds_roundtrip_through_defined_and_unused_questions
 
 #[test]
 fn programmatic_neutral_config_structure_hygiene_via_derived_structure_graph() {
-    use hier_config_ir::{InterfaceConfig, IpAccessList};
+    use hier_config_ir::InterfaceConfig;
     use hier_config_questions::UndefinedReferencesQuestion;
 
     // 1. Purely programmatic NeutralConfig (no parser call): interface references "EDGE_IN".
@@ -341,13 +333,7 @@ fn programmatic_neutral_config_structure_hygiene_via_derived_structure_graph() {
     // 2. Define "EDGE_IN" plus an unreferenced "ORPHAN_ACL": UndefinedReferences clears and
     //    UnusedStructuresQuestion reports "ORPHAN_ACL".
     for name in ["EDGE_IN", "ORPHAN_ACL"] {
-        model.security_mut().ipv4_acls.insert(
-            name.to_string(),
-            IpAccessList {
-                name: name.to_string(),
-                lines: Vec::new(),
-            },
-        );
+        add_ipv4_acl(&mut model, name, Vec::new());
     }
     let snap_hygiene = snap_from_models([("prog-r1", model)]);
     assert_eq!(
@@ -361,5 +347,96 @@ fn programmatic_neutral_config_structure_hygiene_via_derived_structure_graph() {
     assert_eq!(
         row_str(&unused.rows()[0], "structure_name"),
         Some("ORPHAN_ACL")
+    );
+}
+
+#[test]
+fn arista_eos_evpn_vxlan_ebgp_leaf_verifies_proven_and_converges_dataplane() {
+    let raw = "\
+hostname eos-evpn-leaf-01
+ip dhcp relay information option
+sflow interface egress enable default
+interface defaults
+ mtu 9214
+ ethernet
+  shutdown
+banner login
+Authorized users only.
+EOF
+vlan 10
+ name CORP_DATA
+vrf instance TENANT
+ip routing vrf TENANT
+ip prefix-list PL-UNDERLAY
+ seq 10 permit 198.51.100.0/24 le 32
+route-map RM-EVPN-IN permit 10
+ match ip address prefix-list PL-UNDERLAY
+interface Loopback0
+ ip address 198.51.100.1/32
+interface Loopback1
+ ip address 198.51.100.2/32
+interface Port-Channel1
+ bfd per-link
+ switchport mode trunk
+ switchport trunk allowed vlan 10
+interface Vlan10
+ vrf TENANT
+ ip address virtual 192.0.2.1/24
+interface Vxlan1
+ description LEAF01_VTEP
+ vxlan source-interface Loopback0
+ vxlan mlag source-interface Loopback1
+ vxlan virtual-router encapsulation mac-address mlag-system-id
+ vxlan udp-port 4789
+ vxlan vlan 10 vni 10010
+ vxlan vrf TENANT vni 50001
+ vxlan vrf TENANT multicast group 239.1.2.1
+router bgp 65101
+ router-id 198.51.100.1
+ update wait-install
+ neighbor EVPN-OVERLAY peer group
+ neighbor EVPN-OVERLAY remote-as 65100
+ neighbor EVPN-OVERLAY update-source Loopback0
+ neighbor EVPN-OVERLAY next-hop-unchanged
+ neighbor EVPN-OVERLAY bfd
+ neighbor EVPN-OVERLAY maximum-routes 0 warning-limit 12000
+ neighbor 198.51.100.254 peer group EVPN-OVERLAY
+ neighbor 203.0.113.2 remote-as 65200
+ neighbor 203.0.113.2 bfd
+ neighbor 203.0.113.2 route-map RM-EVPN-IN in
+ neighbor 203.0.113.2 maximum-routes 5 warning-limit 80 percent
+ address-family evpn
+  neighbor EVPN-OVERLAY activate
+ address-family ipv4
+  no neighbor EVPN-OVERLAY activate
+ vrf TENANT
+  rd 198.51.100.1:50001
+  route-target import evpn 65101:50001
+  route-target export evpn 65101:50001
+  evpn multicast
+  update wait-install
+  redistribute connected
+";
+    let pre = hier_config_codecs::preprocess_config_text(Platform::AristaEos, raw);
+    let tree = Tree::from_str(Platform::AristaEos, &pre).expect("parse EOS leaf");
+    let dev = hier_config_codecs::lower_tree_with_opts(&tree, LoweringOptions::full())
+        .expect("lower EOS leaf");
+    assert!(
+        dev.residual.is_empty(),
+        "expected zero residual on synthetic EOS leaf"
+    );
+
+    let snap = NetworkSnapshot::new().with_device("eos-evpn-leaf-01".to_string(), dev);
+    let ledger = UnknownsLedger::for_snapshot(&snap);
+    assert_eq!(ledger.verdict, EpistemicVerdict::Proven);
+    assert_eq!(ledger.benign_count, 0);
+    assert_eq!(ledger.affecting_count, 0);
+    assert_eq!(ledger.critical_count, 0);
+
+    let dp = hier_config_dataplane::Dataplane::from_snapshot(&snap);
+    assert!(
+        dp.vrf_rib("eos-evpn-leaf-01", "TENANT")
+            .is_some_and(|rib| !rib.is_empty()),
+        "expected converged TENANT VRF RIB on EOS EVPN leaf"
     );
 }

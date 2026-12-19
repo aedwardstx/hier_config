@@ -30,6 +30,10 @@ use crate::diagnostics::{
     DiagnosticsSink,
 };
 use crate::error::{ErrorBody, ServerError};
+use crate::inventory::{
+    BuildInventoryRequest, DEFAULT_INVENTORY_FILENAME, DeviceInventory, InventoryBuildResponse,
+    InventoryDeviceEntry, InventoryRule,
+};
 use crate::mcp::mcp_http_handler;
 use crate::registry::{AppState, ModelEvent};
 use crate::relationships::{RelationshipDetail, RelationshipSecurityDto, RelationshipsResponse};
@@ -76,6 +80,13 @@ pub struct GraphQuery {
     pub fold: bool,
     /// Optional cohort ID to pop open when `fold=true`.
     pub expand_cohort: Option<String>,
+    /// Optional regex filtering which devices appear on the topology canvas (e.g. `^ar-`).
+    pub node_regex: Option<String>,
+    /// Optional regex with capture group 1 grouping devices into custom cohorts (e.g. `^([a-z]{2,4})-`).
+    pub cohort_regex: Option<String>,
+    /// Bypass large-fleet auto-folding to show all devices on the canvas.
+    #[serde(default)]
+    pub expand_all: bool,
     /// Optional comma-separated Cone-of-Influence seed nodes.
     pub coi: Option<String>,
     /// Optional `CoI` hop radius (default `2`).
@@ -160,6 +171,8 @@ pub struct AuditQuery {
         get_relationships,
         get_graph,
         fleet_health,
+        get_snapshot_inventory,
+        build_snapshot_inventory,
         create_stage,
         stage_diff,
         stage_remediation,
@@ -191,6 +204,11 @@ pub struct AuditQuery {
         RelationshipDetail,
         RelationshipsResponse,
         FleetHealthResponse,
+        DeviceInventory,
+        InventoryDeviceEntry,
+        InventoryRule,
+        BuildInventoryRequest,
+        InventoryBuildResponse,
         CreateStageRequest,
         StageCreatedResponse,
         StageDiffResponse,
@@ -253,6 +271,14 @@ pub fn build_router_with_ui(state: Arc<AppState>, ui_router: Router) -> Router {
         )
         .route("/api/v1/snapshots/{id}/graph", get(get_graph))
         .route("/api/v1/snapshots/{id}/health", get(fleet_health))
+        .route(
+            "/api/v1/snapshots/{id}/inventory",
+            get(get_snapshot_inventory),
+        )
+        .route(
+            "/api/v1/snapshots/{id}/inventory/build",
+            post(build_snapshot_inventory),
+        )
         .route("/api/v1/snapshots/{id}/stages", post(create_stage))
         .route(
             "/api/v1/snapshots/{id}/stages/{stage_id}/diff",
@@ -933,6 +959,9 @@ async fn get_graph(
         include_mgmt: query.include_mgmt,
         fold_symmetry: query.fold,
         expand_cohort: query.expand_cohort,
+        node_regex: query.node_regex.clone(),
+        cohort_regex: query.cohort_regex.clone(),
+        expand_all: query.expand_all,
         coi_nodes,
         coi_hops: query.coi_hops.unwrap_or(2),
         max_elements: 300,
@@ -940,12 +969,15 @@ async fn get_graph(
     let svc = state.service();
     let graph = run_blocking(move || svc.get_graph(&principal, &id, &opts)).await?;
     let etag = format!(
-        "\"rev-{}-{}-{}-{}-{}\"",
+        "\"rev-{}-{}-{}-{}-{}-{}-{}-{}\"",
         state.registry.revision(),
         lens.as_str(),
         group_by.as_str(),
         query.include_mgmt,
-        query.fold
+        query.fold,
+        query.expand_all,
+        query.node_regex.as_deref().unwrap_or(""),
+        query.cohort_regex.as_deref().unwrap_or(""),
     );
 
     let mut response = match query.format.as_deref().unwrap_or("json") {
@@ -984,6 +1016,70 @@ async fn fleet_health(
     Path(id): Path<String>,
 ) -> Result<Json<FleetHealthResponse>, ServerError> {
     blocking_json(&state, move |svc| svc.fleet_health(&principal, &id)).await
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/snapshots/{id}/inventory",
+    params(("id" = String, Path, description = "Snapshot ID")),
+    responses((status = 200, description = "Effective device platform/site/role inventory", body = DeviceInventory))
+)]
+async fn get_snapshot_inventory(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<DeviceInventory>, ServerError> {
+    let registry = Arc::clone(&state.registry);
+    blocking_json(&state, move |_svc| {
+        principal.require(Capability::ReadOnly)?;
+        let ds = registry.get(&id)?;
+        Ok(ds.export_inventory())
+    })
+    .await
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/snapshots/{id}/inventory/build",
+    params(("id" = String, Path, description = "Snapshot ID")),
+    request_body = BuildInventoryRequest,
+    responses((status = 200, description = "Auto-constructed best-fit device inventory", body = InventoryBuildResponse))
+)]
+async fn build_snapshot_inventory(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+    body: Option<Json<BuildInventoryRequest>>,
+) -> Result<Json<InventoryBuildResponse>, ServerError> {
+    let req = body.map_or_else(BuildInventoryRequest::default, |Json(r)| r);
+    let read_only = state.auth.read_only;
+    let registry = Arc::clone(&state.registry);
+    blocking_json(&state, move |_svc| {
+        if req.write_sidecar {
+            if read_only {
+                return Err(ServerError::Forbidden(
+                    "server is running in --read-only mode".to_string(),
+                ));
+            }
+            principal.require(Capability::Mutate)?;
+        } else {
+            principal.require(Capability::ReadOnly)?;
+        }
+        let ds = registry.get(&id)?;
+        let mut resp = ds.build_inventory(req.force_trial_load)?;
+        if req.write_sidecar {
+            let Some(source_dir) = ds.source_path.as_ref().filter(|p| p.is_dir()) else {
+                return Err(ServerError::BadRequest(format!(
+                    "snapshot '{id}' has no writable source directory for inventory.json"
+                )));
+            };
+            let out_path = source_dir.join(DEFAULT_INVENTORY_FILENAME);
+            resp.inventory.write_to_file(&out_path)?;
+            resp.written_path = Some(out_path.display().to_string());
+        }
+        Ok(resp)
+    })
+    .await
 }
 
 #[utoipa::path(

@@ -24,9 +24,38 @@ use proptest::prelude::*;
 
 use crate::common::{
     bdd_and_all, bdd_dst_port, bdd_dst_v4, bdd_proto, bdd_src_v4, dataplane_from_configs,
-    dataplane_from_devices, empty_acl_line, empty_ipv6_acl_line, flow_with, hs_v6, parse_device,
-    v4_addr, v4_pfx, v6_addr, v6_pfx,
+    dataplane_from_devices, empty_acl_line, empty_ipv6_acl_line, eval_bdd, flow_with, hs_v6,
+    ios_ospf, parse_device, v4_addr, v4_pfx, v6_addr, v6_pfx,
 };
+
+fn assert_factored_matches_sym_and_trace(
+    dp: &Dataplane,
+    start: &StartLocation,
+    factored: &hier_config_dataplane::FactoredReachabilityResult,
+    sym: &hier_config_dataplane::ReachabilityResult,
+    expected_disps: &[FlowDisposition],
+    require_v6: bool,
+) {
+    assert_eq!(
+        factored.witnesses.keys().copied().collect::<Vec<_>>(),
+        sym.dispositions().keys().copied().collect::<Vec<_>>(),
+    );
+    for d in expected_disps {
+        assert!(factored.witnesses.contains_key(d), "missing {d:?}");
+    }
+    let trace_engine = TracerouteEngine::new(dp);
+    for (&disp, &w) in &factored.witnesses {
+        if require_v6 {
+            assert!(w.src_ip.is_ipv6() && w.dst_ip.is_ipv6());
+        }
+        assert!(
+            trace_engine
+                .trace(start, w)
+                .iter()
+                .any(|t| t.disposition == disp)
+        );
+    }
+}
 
 #[test]
 fn bdd_arena_mark_and_sweep_gc_reclaims_dead_intermediate_nodes() {
@@ -55,7 +84,7 @@ fn bdd_arena_mark_and_sweep_gc_reclaims_dead_intermediate_nodes() {
             443,
             TcpFlags::NONE,
         );
-        assert_eq!(HeaderSpace::eval_flow(&arena, combined, f), want);
+        assert_eq!(eval_bdd(&arena, combined, f), want);
     }
 }
 
@@ -127,10 +156,7 @@ fn fdd_matches_bdd_and_test_filter_on_complex_acl_and_nat_rewrite() {
             TcpFlags::NONE,
         );
         let fdd_perm = fdd.eval(compiled_fdd.permit, flow);
-        assert_eq!(
-            fdd_perm,
-            HeaderSpace::eval_flow(&bdd, bdd_acl.permit_bdd, flow)
-        );
+        assert_eq!(fdd_perm, eval_bdd(&bdd, bdd_acl.permit_bdd, flow));
         assert_eq!(
             fdd_perm,
             test_filter(&acl, flow).action == AclAction::Permit
@@ -179,50 +205,43 @@ fn branch_predicate_overlay_refines_without_mutating_shared_base_basis() {
 
 #[test]
 fn factored_dec_policy_ap_engine_matches_bdd_and_traceroute_on_multi_hop_fabric() {
-    let r1_cfg = "\
-hostname r1
-interface Loopback0
- ip address 10.255.0.1 255.255.255.255
-interface GigabitEthernet0/0
- ip address 10.0.12.1 255.255.255.252
- no shutdown
-router ospf 1
- router-id 10.255.0.1
- network 10.255.0.1 0.0.0.0 area 0
- network 10.0.12.0 0.0.0.3 area 0
-";
-    let r2_cfg = "\
-hostname r2
-ip access-list extended EDGE_IN
- permit tcp 10.255.0.0 0.0.255.255 any eq 443
- deny ip any any
-interface GigabitEthernet0/0
- ip address 10.0.12.2 255.255.255.252
- ip access-group EDGE_IN in
- no shutdown
-interface GigabitEthernet0/1
- ip address 172.20.1.1 255.255.255.0
- no shutdown
-router ospf 1
- router-id 10.255.0.2
- network 10.0.12.0 0.0.0.3 area 0
- network 172.20.1.0 0.0.0.255 area 0
-";
-
-    let dp = dataplane_from_configs(Platform::CiscoIos, [("r1", r1_cfg), ("r2", r2_cfg)]);
+    let r1_cfg = ios_ospf(
+        "r1",
+        "10.255.0.1",
+        "Lo0 10.255.0.1/32@0; Gi0/0 10.0.12.1/30@0",
+        "",
+    );
+    let r2_cfg = format!(
+        "{}ip access-list extended EDGE_IN\n permit tcp 10.255.0.0 0.0.255.255 any eq 443\n deny ip any any\n",
+        ios_ospf(
+            "r2",
+            "10.255.0.2",
+            "Gi0/0 10.0.12.2/30@0; Gi0/1 172.20.1.1/24@0",
+            "",
+        )
+        .replacen(
+            "interface GigabitEthernet0/0\n",
+            "interface GigabitEthernet0/0\n ip access-group EDGE_IN in\n",
+            1,
+        )
+    );
+    let dp = dataplane_from_configs(
+        Platform::CiscoIos,
+        [("r1", r1_cfg.as_str()), ("r2", r2_cfg.as_str())],
+    );
     assert!(FactoredReachabilityEngine::is_eligible(&dp));
     assert!(DecTable::from_dataplane(&dp).len() >= 4);
 
     let start = StartLocation::node_vrf("r1", DEFAULT_VRF);
     let mut fdd = FddArena::new();
-    let v4 = fdd.encode_ipv4_only();
-    let src = fdd.encode_ipv4_prefix(FddField::SrcIp, v4_pfx("10.255.0.1/32"));
-    let proto = fdd.encode_interval(FddField::IpProtocol, 6, 6);
-    let dport = fdd.encode_interval(FddField::DstPort, 443, 443);
-    let h1 = fdd.and(v4, src);
-    let h2 = fdd.and(h1, proto);
-    let header_fdd = fdd.and(h2, dport);
-
+    let mut header_fdd = fdd.encode_ipv4_only();
+    for term in [
+        fdd.encode_ipv4_prefix(FddField::SrcIp, v4_pfx("10.255.0.1/32")),
+        fdd.encode_interval(FddField::IpProtocol, 6, 6),
+        fdd.encode_interval(FddField::DstPort, 443, 443),
+    ] {
+        header_fdd = fdd.and(header_fdd, term);
+    }
     let factored = FactoredReachabilityEngine::new(&dp).reachability(&start, fdd, header_fdd);
 
     let mut bdd = BddArena::new();
@@ -230,28 +249,17 @@ router ospf 1
     let b_proto = bdd_proto(&mut bdd, 6);
     let b_dport = bdd_dst_port(&mut bdd, 443);
     let bdd_header = bdd_and_all(&mut bdd, &[b_src, b_proto, b_dport]);
-
     let sym = SymbolicReachabilityEngine::new(&dp)
         .reachability(&mut bdd, &start, bdd_header)
         .expect("sym");
-    let trace_engine = TracerouteEngine::new(&dp);
-    assert_eq!(
-        factored.witnesses.keys().copied().collect::<Vec<_>>(),
-        sym.dispositions().keys().copied().collect::<Vec<_>>(),
+    assert_factored_matches_sym_and_trace(
+        &dp,
+        &start,
+        &factored,
+        &sym,
+        &[FlowDisposition::DeliveredToSubnet],
+        false,
     );
-    assert!(
-        factored
-            .witnesses
-            .contains_key(&FlowDisposition::DeliveredToSubnet)
-    );
-    for (&disp, &w) in &factored.witnesses {
-        assert!(
-            trace_engine
-                .trace(&start, w)
-                .iter()
-                .any(|t| t.disposition == disp)
-        );
-    }
     let _ = FddId::FALSE;
 }
 
@@ -547,31 +555,18 @@ fn factored_reachability_v6_matches_bdd_and_traceroute_with_acls_and_routes() {
     let sym = SymbolicReachabilityEngine::new(&dp)
         .reachability(&mut bdd, &start, bdd_header)
         .expect("sym");
-    let trace_engine = TracerouteEngine::new(&dp);
-
-    assert_eq!(
-        factored.witnesses.keys().copied().collect::<Vec<_>>(),
-        sym.dispositions().keys().copied().collect::<Vec<_>>(),
+    assert_factored_matches_sym_and_trace(
+        &dp,
+        &start,
+        &factored,
+        &sym,
+        &[
+            FlowDisposition::Accepted,
+            FlowDisposition::DeliveredToSubnet,
+            FlowDisposition::DeniedIn,
+            FlowDisposition::NullRouted,
+            FlowDisposition::NoRoute,
+        ],
+        true,
     );
-    for expected_disp in [
-        FlowDisposition::Accepted,
-        FlowDisposition::DeliveredToSubnet,
-        FlowDisposition::DeniedIn,
-        FlowDisposition::NullRouted,
-        FlowDisposition::NoRoute,
-    ] {
-        assert!(
-            factored.witnesses.contains_key(&expected_disp),
-            "missing {expected_disp:?}"
-        );
-    }
-    for (&disp, &w) in &factored.witnesses {
-        assert!(w.src_ip.is_ipv6() && w.dst_ip.is_ipv6());
-        assert!(
-            trace_engine
-                .trace(&start, w)
-                .iter()
-                .any(|t| t.disposition == disp)
-        );
-    }
 }

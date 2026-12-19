@@ -11,7 +11,7 @@ use hier_config_dataplane::minesweeper::{
 };
 use hier_config_ir::{BgpPeerGroup, BgpProcess, NeutralConfig, RoutePolicyAction};
 
-use crate::common::{insert_permit_policy, insert_policy, rp_stmt};
+use crate::common::{brc, insert_permit_policy, insert_policy, rp_stmt};
 
 fn search_permit(
     cfg: &NeutralConfig,
@@ -19,14 +19,7 @@ fn search_permit(
     out: Option<&BgpRouteConstraints>,
     opts: &PolicyEvalOptions,
 ) -> Option<hier_config_dataplane::RoutePolicyWitness> {
-    search_route_policy_with_options(
-        cfg,
-        policy,
-        &BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
-        out,
-        opts,
-    )
+    search_route_policy_with_options(cfg, policy, &brc(), RoutePolicyAction::Permit, out, opts)
 }
 
 fn find_violation(
@@ -71,8 +64,8 @@ fn issue_10108_auto_as_outbound_resolves_local_as_and_proves_output_prefix() {
             .with_local_as(65_010)
             .with_remote_as(65_200),
     );
-    let any = BgpRouteConstraints::new();
-    let out_c = BgpRouteConstraints::new().with_as_path_prefix(vec![65_010]);
+    let any = brc();
+    let out_c = brc().with_as_path_prefix(vec![65_010]);
     let w = search_permit(&cfg, "OUT_PREPEND_AUTO", Some(&out_c), &opts).expect("local_as 65010");
     assert_eq!(
         w.output_route.expect("out").as_path.first().copied(),
@@ -153,8 +146,8 @@ fn issue_8853_junos_read_intermediate_vs_cisco_ios_read_original_matches() {
     let junos_opts = PolicyEvalOptions::new().with_vendor_semantics(PolicyVendorSemantics::junos());
     let cisco_opts =
         PolicyEvalOptions::new().with_vendor_semantics(PolicyVendorSemantics::cisco_ios());
-    let any = BgpRouteConstraints::new();
-    let lp_250 = BgpRouteConstraints::new().with_local_preference(250..=250);
+    let any = brc();
+    let lp_250 = brc().with_local_preference(250..=250);
 
     assert!(
         find_violation(
@@ -233,7 +226,7 @@ fn issue_8853_read_original_all_vs_read_intermediate_additive_communities_and_me
         .clone()
         .with_vendor_semantics(PolicyVendorSemantics::ReadIntermediate);
     let orig_opts = base_opts.with_vendor_semantics(PolicyVendorSemantics::ReadOriginalAll);
-    let input = BgpRouteConstraints::new()
+    let input = brc()
         .with_med(10..=10)
         .with_forbidden_community("65000:100");
 
@@ -263,8 +256,7 @@ fn issue_8853_read_original_all_vs_read_intermediate_additive_communities_and_me
 fn issue_8173_as_path_prepend_long_regex_prefix_and_upper_bound_violation() {
     let cfg = prepend_cfg("PREPEND_2X", vec![65_001, 65_001]);
 
-    let out_re =
-        BgpRouteConstraints::new().with_as_path_regex("^65001 65001 65002 65003 65004 65005$");
+    let out_re = brc().with_as_path_regex("^65001 65001 65002 65003 65004 65005$");
     let w_re = search_permit(&cfg, "PREPEND_2X", Some(&out_re), &PolicyEvalOptions::new())
         .expect("must synthesize 4-ASN suffix");
     assert_eq!(
@@ -276,11 +268,11 @@ fn issue_8173_as_path_prepend_long_regex_prefix_and_upper_bound_violation() {
         vec![65_001, 65_001, 65_002, 65_003, 65_004, 65_005]
     );
 
-    let any = BgpRouteConstraints::new();
-    let pfx = BgpRouteConstraints::new().with_as_path_prefix(vec![65_001, 65_001]);
+    let any = brc();
+    let pfx = brc().with_as_path_prefix(vec![65_001, 65_001]);
     assert!(find_violation(&cfg, "PREPEND_2X", any.clone(), pfx, None).is_none());
 
-    let len_c = BgpRouteConstraints::new().with_as_path_length(0..=5);
+    let len_c = brc().with_as_path_length(0..=5);
     let len_v = find_violation(&cfg, "PREPEND_2X", any, len_c, None).expect("len >= 4");
     assert!(len_v.output_route.expect("out").as_path.len() >= 6);
 }
@@ -300,7 +292,7 @@ fn issue_8173_as_path_prepend_last_as_vs_literal_and_replace_all() {
     );
     let opts_lit = PolicyEvalOptions::new();
 
-    let any = BgpRouteConstraints::new();
+    let any = brc();
     let diff = cmp_opts(&cfg, "POL_LAST_AS", "POL_LIT", &any, &opts_last, &opts_lit)
         .expect("last-as prepend must diverge");
     assert_ne!(
@@ -308,7 +300,7 @@ fn issue_8173_as_path_prepend_last_as_vs_literal_and_replace_all() {
         diff.output_b.expect("b").as_path
     );
 
-    let constrained = BgpRouteConstraints::new().with_as_path_regex("^65001$");
+    let constrained = brc().with_as_path_regex("^65001$");
     assert!(
         cmp_opts(
             &cfg,
@@ -337,9 +329,7 @@ fn issue_8172_relative_local_pref_and_med_preimage_and_unsat() {
             .with_med_op(Uint32Op::Subtract(20)),
     );
 
-    let out_target = BgpRouteConstraints::new()
-        .with_local_preference(200..=210)
-        .with_med(30..=40);
+    let out_target = brc().with_local_preference(200..=210).with_med(30..=40);
     let w = search_permit(&cfg, "REL_ARITH", Some(&out_target), &opts)
         .expect("must synthesize input LP/MED");
     let out = w.output_route.expect("out");
@@ -347,15 +337,15 @@ fn issue_8172_relative_local_pref_and_med_preimage_and_unsat() {
     assert_eq!(out.med, w.input_route.med - 20);
     assert!((200..=210).contains(&out.local_preference) && (30..=40).contains(&out.med));
 
-    let impossible = BgpRouteConstraints::new().with_local_preference(0..=49);
+    let impossible = brc().with_local_preference(0..=49);
     assert!(search_permit(&cfg, "REL_ARITH", Some(&impossible), &opts).is_none());
 
     assert!(
         find_violation(
             &cfg,
             "REL_ARITH",
-            BgpRouteConstraints::new().with_local_preference(100..=200),
-            BgpRouteConstraints::new().with_local_preference(150..=250),
+            brc().with_local_preference(100..=200),
+            brc().with_local_preference(150..=250),
             Some(opts),
         )
         .is_none()
@@ -385,7 +375,7 @@ fn issue_8172_relative_arithmetic_composition_and_saturation_boundary() {
             (("ONE_STEP".to_string(), 0), med_op(Uint32Op::Add(30))),
         ]),
     };
-    let any = BgpRouteConstraints::new();
+    let any = brc();
     assert!(cmp_opts(&cfg, "TWO_STEP", "ONE_STEP", &any, &opts_sum, &opts_sum).is_none());
 
     let opts_add_sub = PolicyEvalOptions::new()
@@ -394,7 +384,7 @@ fn issue_8172_relative_arithmetic_composition_and_saturation_boundary() {
     let opts_add_5 =
         PolicyEvalOptions::new().with_statement_extension("ONE_STEP", 0, med_op(Uint32Op::Add(5)));
 
-    let safe = BgpRouteConstraints::new().with_med(0..=1_000);
+    let safe = brc().with_med(0..=1_000);
     assert!(
         cmp_opts(
             &cfg,

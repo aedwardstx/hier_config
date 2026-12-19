@@ -2494,6 +2494,7 @@ class VxlanVniConfigDict(TypedDict, total=False):
     vtep_ip: str
     udp_port: int
     flood_vteps: list[str]
+    multicast_group: str
     route_distinguisher: str
     import_rts: list[str]
     export_rts: list[str]

@@ -21,7 +21,7 @@ use utoipa::ToSchema;
 use crate::datasets::LoadedDataset;
 use crate::error::ServerError;
 
-const MAX_SCOPED_REL_DEVICES: usize = 60;
+const MAX_SCOPED_REL_DEVICES: usize = 16;
 const MAX_LAZY_L1_EDGES: usize = 500;
 
 /// Ingress/egress ACL, NAT, and zone security context attached to a relationship's endpoints.
@@ -454,7 +454,7 @@ pub fn build_relationships_scoped(
     if dataset.is_large_lazy_fleet() {
         let trimmed = query.map(str::trim).filter(|s| !s.is_empty());
         if let Some(q) = trimmed {
-            let seeds = dataset.match_devices_substring(q, 25);
+            let seeds = dataset.match_devices_substring(q, 12);
             if seeds.is_empty() {
                 return Ok(RelationshipsResponse {
                     snapshot_id: dataset.id.clone(),

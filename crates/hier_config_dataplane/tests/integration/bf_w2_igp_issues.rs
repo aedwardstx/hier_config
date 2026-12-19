@@ -21,7 +21,7 @@ use hier_config_dataplane::{Dataplane, OSPF_MAX_METRIC_COST, RouteProtocol};
 use hier_config_ir::{
     BgpProcess, DEFAULT_VRF, EigrpInterfaceConfig, EigrpKValues, EigrpRedistributeEntry,
     EigrpSeedMetric, NeutralConfig, OspfAdvancedConfig, RipProcess, RoutePolicyAction,
-    RoutePolicyStatement, StaticRouteNextHop, TunnelConfig,
+    RoutePolicyStatement, TunnelConfig,
 };
 use hier_config_topology::NetworkSnapshot;
 
@@ -29,7 +29,7 @@ use crate::common::{
     assert_rib_proto, assert_rib_proto_metric, dataplane_from_devices, dataplane_from_models,
     from_model, insert_policy, insert_prefix_list, ip_pfx, make_bgp_neighbor, make_eigrp,
     make_iface, make_ospf, model_with_ifaces, parse_device, pl_entry, render_platform, rib_has,
-    rib_routes, router_v4, static_route, v4_addr, v4_pfx as v4,
+    rib_routes, router_v4, static_discard, v4_addr, v4_pfx as v4,
 };
 
 fn snapshot_from_models<'a>(
@@ -151,10 +151,7 @@ fn bf_8313_bidirectional_eigrp_to_bgp_and_ibgp_to_eigrp_redistribution() {
     };
 
     let dp_enabled = build_dp(true);
-    assert_eq!(
-        rib_routes(&dp_enabled, "r3", "10.10.0.0/24")[0].protocol,
-        RouteProtocol::Ibgp
-    );
+    assert_rib_proto(&dp_enabled, "r3", "10.10.0.0/24", RouteProtocol::Ibgp);
 
     let r1_from_ibgp = rib_routes(&dp_enabled, "r1", "10.30.0.0/24");
     assert_eq!(r1_from_ibgp[0].protocol, RouteProtocol::EigrpExternal);
@@ -262,11 +259,9 @@ fn bf_7280_and_936_rip_network_matching_and_default_metric_redistribution() {
         "Gig0/0".into(),
         make_iface("Gig0/0", &["10.1.12.1/30", "172.16.5.1/24"]),
     );
-    r1.routing.static_routes.push(static_route(
-        DEFAULT_VRF,
-        "198.51.100.0/24",
-        StaticRouteNextHop::Discard,
-    ));
+    r1.routing
+        .static_routes
+        .push(static_discard(DEFAULT_VRF, "198.51.100.0/24"));
 
     let mut rip1 = RipProcess::new();
     rip1.networks.push(v4("10.0.0.0/8"));
@@ -451,10 +446,7 @@ fn bf_4090_eigrp_adjacency_and_routes_over_gre_ipsec_tunnel() {
     );
 
     let dp = Dataplane::from_snapshot(&snap);
-    assert_eq!(
-        rib_routes(&dp, "r2", "10.100.1.0/24")[0].protocol,
-        RouteProtocol::EigrpInternal
-    );
+    assert_rib_proto(&dp, "r2", "10.100.1.0/24", RouteProtocol::EigrpInternal);
 }
 
 // #2070: EIGRP route-map match metric [external] <val> [+- dev] & source-protocol

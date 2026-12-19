@@ -2039,11 +2039,14 @@ fn emit_cisco_style_management(
         ("banner login", id.login_banner.as_deref()),
         ("banner motd", id.motd_banner.as_deref()),
     ] {
-        if let Some(b) = banner {
-            if b.contains('\n') && b.ends_with("EOF") {
-                rf!(em, "{kw}\n{b}");
+        if let Some(val) = banner {
+            if platform == Platform::AristaEos
+                && val.contains('\n')
+                && val.trim_end().ends_with("EOF")
+            {
+                em.r(&format!("{kw}\n{val}"))?;
             } else {
-                rf!(em, "{kw} {b}");
+                em.r(&format!("{kw} {val}"))?;
             }
         }
     }

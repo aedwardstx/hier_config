@@ -117,9 +117,9 @@ fn collect_unconsumed_nested(
     }
     branches.sort_by(|a, b| a.0.cmp(&b.0));
     out.extend(leaves);
-    for (hdr, sub) in branches {
+    for (hdr, sub_out) in branches {
         out.push(hdr);
-        out.extend(sub);
+        out.extend(sub_out);
     }
     all_consumed
 }
@@ -563,7 +563,7 @@ const EOS_PREFIXES: &[&str] = &[
     "no service interface inactive ",
     "sflow extension ",
     "sflow polling-interval ",
-    "sflow interface egress ",
+    "sflow interface ",
     "sflow sample ",
     "sflow source-interface ",
     "ip domain lookup vrf ",
@@ -1014,12 +1014,18 @@ pub fn lower_platform_vendor_ext(
                     && line.starts_with("interface ")
                     && line != "interface defaults"
                 {
+                    let is_vxlan = line.starts_with("interface Vxlan");
                     ctx.lower_unconsumed(top_id, line, |t| {
-                        matches!(t, "no autostate" | "no error-correction encoding")
-                            || t.starts_with("switchport trunk group ")
-                            || t.starts_with("vxlan vrf ")
-                            || t.starts_with("vxlan mlag ")
-                            || t.starts_with("vxlan virtual-router encapsulation ")
+                        matches!(
+                            t,
+                            "no autostate" | "bfd per-link" | "no error-correction encoding"
+                        ) || t.starts_with("switchport trunk group ")
+                            || (is_vxlan
+                                && (t.starts_with("description ")
+                                    || t.starts_with("vxlan mlag source-interface ")
+                                    || t.starts_with(
+                                        "vxlan virtual-router encapsulation mac-address ",
+                                    )))
                     });
                 } else if node.is_branch() && line == "interface defaults" {
                     if ctx.is_clean_subtree(top_id) {
@@ -1039,6 +1045,7 @@ pub fn lower_platform_vendor_ext(
                             || (t.starts_with("neighbor ")
                                 && (t.ends_with(" bfd")
                                     || t.contains(" maximum-routes ")
+                                    || t.ends_with(" next-hop-unchanged")
                                     || t.ends_with(" activate")))
                             || (t.starts_with("no neighbor ") && t.ends_with(" activate"))
                     });
@@ -1075,7 +1082,11 @@ pub fn lower_platform_vendor_ext(
                         || line == "system l1"
                         || ((matches!(
                             line,
-                            "management ssh" | "router bfd" | "dhcp relay" | "queue-monitor"
+                            "interface defaults"
+                                | "management ssh"
+                                | "router bfd"
+                                | "dhcp relay"
+                                | "queue-monitor"
                         ) || line.starts_with("queue-monitor ")
                             || line.starts_with("monitor ")
                             || line.starts_with("group bgp ")

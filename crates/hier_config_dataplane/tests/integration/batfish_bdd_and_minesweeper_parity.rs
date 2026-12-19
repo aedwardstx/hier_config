@@ -5,30 +5,29 @@
 //! symbolic/concrete equivalence against `TracerouteEngine` and `evaluate_route_policy_full`.
 
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use hier_config_dataplane::{
-    BddArena, BddId, BgpRouteConstraints, Dataplane, Flow, FlowDisposition, HeaderSpace,
-    PrefixSpaceConstraint, ResolvedPbrAction, RoutePolicyDirection, SearchRoutePolicyQuery,
-    StartLocation, SymbolicReachabilityEngine, TraceHopStep, TracerouteEngine, build_return_flow,
-    compare_peer_group_policies, compare_route_policies, partition_symbolic_nat,
-    partition_symbolic_pbr, symbolic_preimage_ipv4, symbolic_rewrite_ipv4,
+    BddArena, BddId, Dataplane, Flow, FlowDisposition, HeaderSpace, PrefixSpaceConstraint,
+    ResolvedPbrAction, RoutePolicyDirection, StartLocation, SymbolicReachabilityEngine,
+    TraceHopStep, TracerouteEngine, build_return_flow, compare_peer_group_policies,
+    compare_route_policies, partition_symbolic_nat, partition_symbolic_pbr, symbolic_preimage_ipv4,
+    symbolic_rewrite_ipv4,
 };
 use hier_config_ir::{
-    AclAction, AclLine, BgpOrigin, BgpPeerGroup, BgpProcess, DEFAULT_VRF, IpProtocol, NatDirection,
-    NatKind, NeutralConfig, PbrEntry, PbrPolicy, PortRange as IrPortRange, RoutePolicyAction,
-    RoutePolicyStatement, StaticRouteNextHop, ZonePolicyRule, evaluate_route_policy_full,
-    matches_as_path_regex,
+    AclAction, BgpOrigin, BgpPeerGroup, BgpProcess, DEFAULT_VRF, IpProtocol, NatDirection, NatKind,
+    NeutralConfig, PbrPolicy, PortRange as IrPortRange, RoutePolicyAction, RoutePolicyStatement,
+    StaticRouteNextHop, ZonePolicyRule, matches_as_path_regex,
 };
 
 use crate::common::{
     add_as_path_list, add_pl, add_zones, attach_acl, bdd_and, bdd_and_all, bdd_dst_port,
-    bdd_dst_v4, bdd_or, bdd_proto, bdd_src_v4, dataplane_from_models, deny_rp, empty_acl_line,
-    fw_two_hosts, insert_acl, insert_community_list, insert_permit_policy, insert_policy,
-    insert_prefix_list, insert_vrf, ip_pfx, make_nat_rule, model_with_ifaces, permit_rp, pl_entry,
-    router_v4, rp_stmt, static_discard, static_iface, static_ip, static_route, tcp_flow_v4, v4_pfx,
-    v4a,
+    bdd_dst_v4, bdd_or, bdd_proto, bdd_src_v4, brc, dataplane_from_models, deny_rp, empty_acl_line,
+    eval_rp, fw_two_hosts, insert_acl, insert_community_list, insert_permit_policy, insert_policy,
+    insert_prefix_list, insert_vrf, ip_pfx, make_nat_rule, model_with_ifaces, pbr_entry, permit_rp,
+    pl_entry, proto_port_line, router_v4, rp_stmt, src_acl_line, static_discard, static_iface,
+    static_ip, static_route, sym_reach, tcp_flow_v4, tcp_port_line, v4_pfx, v4a, violated_rp,
 };
 
 fn check_witness(
@@ -49,36 +48,16 @@ fn check_witness(
     witness
 }
 
-fn tcp_dst_port_acl_line(action: AclAction, port: u16) -> AclLine {
-    let mut line = empty_acl_line(action);
-    line.protocol = IpProtocol::Tcp;
-    line.dst_ports = vec![IrPortRange::single(port)];
-    line
-}
-
-fn permit_proto_port_lines(proto: IpProtocol, dst_port: Option<u16>) -> Vec<AclLine> {
-    let mut line = empty_acl_line(AclAction::Permit);
-    line.protocol = proto;
-    if let Some(p) = dst_port {
-        line.dst_ports = vec![IrPortRange::single(p)];
+fn check_witnesses(
+    dp: &Dataplane,
+    start: &StartLocation,
+    arena: &BddArena,
+    reach: &hier_config_dataplane::ReachabilityResult,
+    disps: &[FlowDisposition],
+) {
+    for &d in disps {
+        check_witness(dp, start, arena, reach, d);
     }
-    vec![line]
-}
-
-fn eval_policy(
-    cfg: &NeutralConfig,
-    name: &str,
-    ctx: &mut hier_config_ir::RoutePolicyContext,
-) -> bool {
-    evaluate_route_policy_full(
-        &cfg.policy.route_policies[name],
-        ctx,
-        &cfg.policy.prefix_lists,
-        &cfg.policy.community_lists,
-        &cfg.policy.as_path_lists,
-        cfg.ipv4_acls_or_empty(),
-        &cfg.policy.route_policies,
-    )
 }
 
 // PART A: Batfish BDD Reachability Parity (`bddreachability/*Test.java`)
@@ -107,7 +86,7 @@ fn build_multi_hop_ecmp_dp() -> Dataplane {
 
     let deny_telnet = || {
         vec![
-            tcp_dst_port_acl_line(AclAction::Deny, 23),
+            tcp_port_line(AclAction::Deny, 23),
             empty_acl_line(AclAction::Permit),
         ]
     };
@@ -135,22 +114,24 @@ fn build_multi_hop_ecmp_dp() -> Dataplane {
 #[test]
 fn bdd_reachability_multi_hop_acl_vrf_ecmp_witness_exactness() {
     let dp = build_multi_hop_ecmp_dp();
-    let sym = SymbolicReachabilityEngine::new(&dp);
-
     let start = StartLocation::node_vrf("r1", "tenant");
     let mut arena = BddArena::new();
     let query = bdd_src_v4(&mut arena, "192.0.2.0/24");
-    let reach = sym.reachability(&mut arena, &start, query).expect("reach");
+    let reach = sym_reach(&dp, &mut arena, &start, query);
 
-    for disp in [
-        FlowDisposition::Accepted,
-        FlowDisposition::DeniedIn,
-        FlowDisposition::DeniedOut,
-        FlowDisposition::NullRouted,
-        FlowDisposition::NoRoute,
-    ] {
-        check_witness(&dp, &start, &arena, &reach, disp);
-    }
+    check_witnesses(
+        &dp,
+        &start,
+        &arena,
+        &reach,
+        &[
+            FlowDisposition::Accepted,
+            FlowDisposition::DeniedIn,
+            FlowDisposition::DeniedOut,
+            FlowDisposition::NullRouted,
+            FlowDisposition::NoRoute,
+        ],
+    );
 
     let dst_r4 = bdd_dst_v4(&mut arena, "198.51.100.10/32");
     let tcp = bdd_proto(&mut arena, 6);
@@ -172,11 +153,10 @@ fn assert_single_arp_disposition(
     others: &[FlowDisposition],
 ) {
     let dp = dataplane_from_models([("node1", n1)]);
-    let sym = SymbolicReachabilityEngine::new(&dp);
     let start = StartLocation::node_vrf("node1", DEFAULT_VRF);
     let mut arena = BddArena::new();
     let query = bdd_dst_v4(&mut arena, dst_prefix);
-    let reach = sym.reachability(&mut arena, &start, query).expect("reach");
+    let reach = sym_reach(&dp, &mut arena, &start, query);
 
     assert_eq!(reach.bdd_for(expected), query);
     for &other in others {
@@ -224,15 +204,24 @@ fn bdd_reachability_arp_failure_dispositions_disjoint_and_exact() {
 /// Ported from `BDDReachabilityAnalysisArpFailureDispositionsTest.java::dstInSubnet_dstOwned`.
 #[test]
 fn bdd_reachability_arp_failure_dst_in_subnet_owned_elsewhere_is_neighbor_unreachable() {
-    let n1 = model_with_ifaces("node1", &[("iface1", "192.0.2.1/30")]);
-    let n2 = model_with_ifaces("node2", &[("Loopback0", "192.0.2.2/32")]);
-    let dp = dataplane_from_models([("node1", n1), ("node2", n2)]);
-    let sym = SymbolicReachabilityEngine::new(&dp);
-    let start = StartLocation::node_vrf("node1", DEFAULT_VRF);
+    let dp = dataplane_from_models([
+        (
+            "node1",
+            model_with_ifaces("node1", &[("iface1", "192.0.2.1/30")]),
+        ),
+        (
+            "node2",
+            model_with_ifaces("node2", &[("Loopback0", "192.0.2.2/32")]),
+        ),
+    ]);
     let mut arena = BddArena::new();
     let query = bdd_dst_v4(&mut arena, "192.0.2.2/32");
-    let reach = sym.reachability(&mut arena, &start, query).expect("reach");
-
+    let reach = sym_reach(
+        &dp,
+        &mut arena,
+        &StartLocation::node_vrf("node1", DEFAULT_VRF),
+        query,
+    );
     assert_eq!(reach.bdd_for(FlowDisposition::NeighborUnreachable), query);
 }
 
@@ -264,16 +253,13 @@ fn bdd_reachability_stateful_firewall_session_return_traffic() {
         "198.51.100.1",
     );
 
-    let sym = SymbolicReachabilityEngine::new(&dp);
     let start_client = StartLocation::node_vrf("client", DEFAULT_VRF);
     let mut arena = BddArena::new();
     let src_c = bdd_src_v4(&mut arena, "192.0.2.10/32");
     let dst_s = bdd_dst_v4(&mut arena, "198.51.100.10/32");
     let tcp = bdd_proto(&mut arena, 6);
     let all_tcp = bdd_and_all(&mut arena, &[src_c, dst_s, tcp]);
-    let reach = sym
-        .reachability(&mut arena, &start_client, all_tcp)
-        .expect("reach");
+    let reach = sym_reach(&dp, &mut arena, &start_client, all_tcp);
 
     let p443 = bdd_dst_port(&mut arena, 443);
     let p80 = bdd_dst_port(&mut arena, 80);
@@ -422,14 +408,12 @@ fn build_snat_acl_models() -> (NeutralConfig, NeutralConfig) {
         Some("203.0.113.10/32"),
     ));
     let mut dst = router_v4("dst", "Gi0/0=10.0.12.2/30;Loopback0=198.51.100.10/32", &[]);
-    let mut permit_natted = empty_acl_line(AclAction::Permit);
-    permit_natted.src_prefix = Some(v4_pfx("203.0.113.10/32"));
     attach_acl(
         &mut dst,
         "Gi0/0",
         "ALLOW_NATTED_ONLY",
         true,
-        vec![permit_natted],
+        vec![src_acl_line(AclAction::Permit, "203.0.113.10/32")],
     );
     (nat_gw, dst)
 }
@@ -470,11 +454,10 @@ fn bdd_reverse_flow_nat_symbolic_preimage_pullback() {
     assert_eq!(unmatched, upper_half);
 
     let dp = dataplane_from_models([("nat_gw", nat_gw), ("dst", dst)]);
-    let sym = SymbolicReachabilityEngine::new(&dp);
     let start = StartLocation::node_vrf("nat_gw", DEFAULT_VRF);
     let dst_10 = bdd_dst_v4(&mut arena, "198.51.100.10/32");
     let query = arena.and(all_src, dst_10).expect("query");
-    let reach = sym.reachability(&mut arena, &start, query).expect("reach");
+    let reach = sym_reach(&dp, &mut arena, &start, query);
 
     let lower_half = bdd_src_v4(&mut arena, "192.0.2.0/25");
     assert_eq!(
@@ -485,20 +468,20 @@ fn bdd_reverse_flow_nat_symbolic_preimage_pullback() {
         reach.bdd_for(FlowDisposition::DeniedIn),
         bdd_and(&mut arena, upper_half, dst_10)
     );
-
-    for disp in [FlowDisposition::Accepted, FlowDisposition::DeniedIn] {
-        check_witness(&dp, &start, &arena, &reach, disp);
-    }
+    check_witnesses(
+        &dp,
+        &start,
+        &arena,
+        &reach,
+        &[FlowDisposition::Accepted, FlowDisposition::DeniedIn],
+    );
 }
 
 fn build_pbr_steering_dp() -> Dataplane {
-    let mut r1 = model_with_ifaces(
+    let mut r1 = router_v4(
         "r1",
-        &[
-            ("Gi0/0", "192.0.2.1/24"),
-            ("Gi0/1", "10.0.12.1/30"),
-            ("Gi0/2", "10.0.13.1/30"),
-        ],
+        "Gi0/0=192.0.2.1/24;Gi0/1=10.0.12.1/30;Gi0/2=10.0.13.1/30",
+        &[],
     );
     insert_vrf(&mut r1, "vrf_web");
     r1.interfaces
@@ -508,71 +491,53 @@ fn build_pbr_steering_dp() -> Dataplane {
         .pbr_policy = Some("STEER_POLICY".to_string());
     r1.interfaces.get_mut("Gi0/1").expect("Gi0/1").l3_mut().vrf = Some("vrf_web".to_string());
 
-    insert_acl(
-        &mut r1,
-        "ACL_HTTP",
-        permit_proto_port_lines(IpProtocol::Tcp, Some(80)),
-    );
-    insert_acl(
-        &mut r1,
-        "ACL_HTTPS",
-        permit_proto_port_lines(IpProtocol::Tcp, Some(443)),
-    );
-    insert_acl(
-        &mut r1,
-        "ACL_UDP",
-        permit_proto_port_lines(IpProtocol::Udp, None),
-    );
+    for (name, proto, port) in [
+        ("ACL_HTTP", IpProtocol::Tcp, Some(80)),
+        ("ACL_HTTPS", IpProtocol::Tcp, Some(443)),
+        ("ACL_UDP", IpProtocol::Udp, None),
+    ] {
+        insert_acl(
+            &mut r1,
+            name,
+            vec![proto_port_line(AclAction::Permit, proto, port)],
+        );
+    }
 
     r1.overlays_mut().pbr_policies.insert(
         "STEER_POLICY".to_string(),
         PbrPolicy {
             name: "STEER_POLICY".to_string(),
             entries: vec![
-                PbrEntry {
-                    sequence: Some(10),
-                    match_acl: Some("ACL_HTTP".to_string()),
-                    set_next_hop: None,
-                    set_next_vrf: Some("vrf_web".to_string()),
-                    drop: false,
-                },
-                PbrEntry {
-                    sequence: Some(20),
-                    match_acl: Some("ACL_HTTPS".to_string()),
-                    set_next_hop: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 13, 2))),
-                    set_next_vrf: None,
-                    drop: false,
-                },
-                PbrEntry {
-                    sequence: Some(30),
-                    match_acl: Some("ACL_UDP".to_string()),
-                    set_next_hop: None,
-                    set_next_vrf: None,
-                    drop: true,
-                },
+                pbr_entry(10, "ACL_HTTP", None, Some("vrf_web"), false),
+                pbr_entry(
+                    20,
+                    "ACL_HTTPS",
+                    Some(IpAddr::V4(v4a(10, 0, 13, 2))),
+                    None,
+                    false,
+                ),
+                pbr_entry(30, "ACL_UDP", None, None, true),
             ],
         },
     );
-    r1.routing.static_routes.push(static_ip(
-        "vrf_web",
-        "198.51.100.10/32",
-        Ipv4Addr::new(10, 0, 12, 2),
-    ));
+    r1.routing
+        .static_routes
+        .push(static_ip("vrf_web", "198.51.100.10/32", v4a(10, 0, 12, 2)));
 
-    let mut r_web = model_with_ifaces(
+    let mut r_web = router_v4(
         "r_web",
-        &[("Gi0/0", "10.0.12.2/30"), ("Loopback0", "198.51.100.10/32")],
+        "Gi0/0=10.0.12.2/30;Loopback0=198.51.100.10/32",
+        &[],
     );
     insert_vrf(&mut r_web, "vrf_web");
     for iface in r_web.interfaces.values_mut() {
         iface.l3_mut().vrf = Some("vrf_web".to_string());
     }
-
-    let r_tls = model_with_ifaces(
+    let r_tls = router_v4(
         "r_tls",
-        &[("Gi0/0", "10.0.13.2/30"), ("Loopback0", "198.51.100.10/32")],
+        "Gi0/0=10.0.13.2/30;Loopback0=198.51.100.10/32",
+        &[],
     );
-
     dataplane_from_models([("r1", r1), ("r_web", r_web), ("r_tls", r_tls)])
 }
 
@@ -593,17 +558,15 @@ fn bdd_packet_policy_symbolic_pbr_steering_and_fallthrough() {
     assert_eq!(branches[2].0, ResolvedPbrAction::Drop);
     assert_ne!(fallback, BddId::FALSE);
 
-    let sym = SymbolicReachabilityEngine::new(&dp);
     let start = StartLocation::interface("r1", "Gi0/0");
-    let reach = sym
-        .reachability(&mut arena, &start, base_bdd)
-        .expect("reach");
+    let reach = sym_reach(&dp, &mut arena, &start, base_bdd);
 
-    let tcp = bdd_proto(&mut arena, 6);
-    let udp = bdd_proto(&mut arena, 17);
-    let p80 = bdd_dst_port(&mut arena, 80);
-    let p443 = bdd_dst_port(&mut arena, 443);
-    let p22 = bdd_dst_port(&mut arena, 22);
+    let (tcp, udp) = (bdd_proto(&mut arena, 6), bdd_proto(&mut arena, 17));
+    let (p80, p443, p22) = (
+        bdd_dst_port(&mut arena, 80),
+        bdd_dst_port(&mut arena, 443),
+        bdd_dst_port(&mut arena, 22),
+    );
     let web_bdd = bdd_and_all(&mut arena, &[base_bdd, tcp, p80]);
     let tls_bdd = bdd_and_all(&mut arena, &[base_bdd, tcp, p443]);
     let udp_bdd = bdd_and(&mut arena, base_bdd, udp);
@@ -616,14 +579,17 @@ fn bdd_packet_policy_symbolic_pbr_steering_and_fallthrough() {
     assert_eq!(reach.bdd_for(FlowDisposition::NullRouted), udp_bdd);
     let no_route = reach.bdd_for(FlowDisposition::NoRoute);
     assert_eq!(bdd_and(&mut arena, no_route, ssh_bdd), ssh_bdd);
-
-    for disp in [
-        FlowDisposition::Accepted,
-        FlowDisposition::NullRouted,
-        FlowDisposition::NoRoute,
-    ] {
-        check_witness(&dp, &start, &arena, &reach, disp);
-    }
+    check_witnesses(
+        &dp,
+        &start,
+        &arena,
+        &reach,
+        &[
+            FlowDisposition::Accepted,
+            FlowDisposition::NullRouted,
+            FlowDisposition::NoRoute,
+        ],
+    );
 }
 
 #[test]
@@ -727,7 +693,7 @@ fn bdd_multipath_inconsistency_ecmp_permit_vs_deny() {
         "DENY_HTTPS",
         true,
         vec![
-            tcp_dst_port_acl_line(AclAction::Deny, 443),
+            tcp_port_line(AclAction::Deny, 443),
             empty_acl_line(AclAction::Permit),
         ],
     );
@@ -738,11 +704,10 @@ fn bdd_multipath_inconsistency_ecmp_permit_vs_deny() {
     );
 
     let dp = dataplane_from_models([("src", src), ("mid1", mid1), ("mid2", mid2), ("dst", dst)]);
-    let sym = SymbolicReachabilityEngine::new(&dp);
     let start = StartLocation::node_vrf("src", DEFAULT_VRF);
     let mut arena = BddArena::new();
     let query = bdd_dst_v4(&mut arena, "198.51.100.10/32");
-    let reach = sym.reachability(&mut arena, &start, query).expect("reach");
+    let reach = sym_reach(&dp, &mut arena, &start, query);
     let inconsistent = bdd_and(
         &mut arena,
         reach.bdd_for(FlowDisposition::Accepted),
@@ -776,7 +741,7 @@ fn bdd_differential_reachability_acl_regression_and_fix() {
             "Gi0/0",
             "WEB_ACL",
             true,
-            vec![tcp_dst_port_acl_line(AclAction::Permit, allow_port)],
+            vec![tcp_port_line(AclAction::Permit, allow_port)],
         );
         dataplane_from_models([("r1", r1), ("r2", r2)])
     };
@@ -824,100 +789,69 @@ fn bdd_differential_reachability_acl_regression_and_fix() {
 
 // PART B: Batfish Minesweeper BGP Route-Policy Parity (`minesweeper/*Test.java`)
 
-/// Ported from `SearchRoutePoliciesAnswererTest.java`:
-/// `testPermitAll`, `testDenyNone`, `testInputAPrefix`, and `testOutputAPrefix`.
 #[test]
 fn minesweeper_search_permit_all_and_deny_none() {
     let mut cfg = NeutralConfig::default();
-    insert_policy(
-        &mut cfg,
-        "PERMIT_ALL",
-        vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
-    );
-    let any = BgpRouteConstraints::new();
+    insert_permit_policy(&mut cfg, "PERMIT_ALL", |_| {});
+    let any = brc();
 
-    // 1. PermitAll -> finds witness with zero differences
     let w = permit_rp(&cfg, "PERMIT_ALL", &any, None).expect("permit-all witness");
     assert_eq!(w.action, RoutePolicyAction::Permit);
     assert_eq!(w.differences, Vec::<String>::new());
     assert_eq!(w.output_route.as_ref(), Some(&w.input_route));
-
-    // 2. DenyNone -> UNSAT
     assert!(deny_rp(&cfg, "PERMIT_ALL", &any).is_none());
 
-    // 3. Input exact prefix constraint 192.0.2.1/32
     let pfx = ip_pfx("192.0.2.1/32");
-    let exact = BgpRouteConstraints::new().with_prefix(PrefixSpaceConstraint::exact(pfx));
-    let w_in = permit_rp(&cfg, "PERMIT_ALL", &exact, None).expect("input prefix witness");
-    assert_eq!(w_in.input_route.prefix, pfx);
-    assert_eq!(w_in.output_route.as_ref().expect("out").prefix, pfx);
-
-    // 4. Output exact prefix constraint 192.0.2.1/32 with unconstrained input
-    let w_out = permit_rp(&cfg, "PERMIT_ALL", &any, Some(&exact)).expect("output prefix witness");
-    assert_eq!(w_out.input_route.prefix, pfx);
-    assert_eq!(w_out.output_route.as_ref().expect("out").prefix, pfx);
+    let exact = brc().with_prefix(PrefixSpaceConstraint::exact(pfx));
+    for (inp, out) in [(&exact, None), (&any, Some(&exact))] {
+        let wp = permit_rp(&cfg, "PERMIT_ALL", inp, out).expect("prefix witness");
+        assert_eq!(
+            (wp.input_route.prefix, wp.output_route.expect("out").prefix),
+            (pfx, pfx)
+        );
+    }
 }
 
-/// Ported from `SearchRoutePoliciesAnswererTest.java`:
-/// Prefix-list range (`192.0.2.0/24 ge 25 le 28`) + local-pref / MED / tag set clauses,
-/// permit & deny witness extraction, and `with_violated_output` compliance proof.
 #[test]
 fn minesweeper_search_prefix_range_and_mutation_clauses() {
     let mut cfg = NeutralConfig::default();
     add_pl(&mut cfg, "CUST_RANGE", "192.0.2.0/24", Some((25, 28)));
-    let stmt = rp_stmt(RoutePolicyAction::Permit, |s| {
+    insert_permit_policy(&mut cfg, "CUST_IN", |s| {
         s.sequence = Some(10);
         s.match_prefix_lists = vec!["CUST_RANGE".into()];
         s.set_local_preference = Some(250);
         s.set_metric = Some(50);
         s.set_tag = Some(4200);
     });
-    insert_policy(&mut cfg, "CUST_IN", vec![stmt]);
 
-    // 1. Permit witness must be inside 192.0.2.0/24 with len in 25..=28 and carry mutations
-    let permit_w = permit_rp(&cfg, "CUST_IN", &BgpRouteConstraints::new(), None).expect("permit");
+    let permit_w = permit_rp(&cfg, "CUST_IN", &brc(), None).expect("permit");
     let range = PrefixSpaceConstraint::with_range(ip_pfx("192.0.2.0/24"), 25..=28);
     assert!(range.matches(permit_w.input_route.prefix));
     let out = permit_w.output_route.as_ref().expect("output");
     assert_eq!((out.local_preference, out.med, out.tag), (250, 50, 4200));
 
-    // Independent concrete verification
     let mut ctx = permit_w.input_route.to_policy_context();
-    assert!(eval_policy(&cfg, "CUST_IN", &mut ctx));
+    assert!(eval_rp(&cfg, "CUST_IN", &mut ctx));
     assert_eq!(
         (ctx.local_preference, ctx.metric, ctx.tag),
         (250, 50, Some(4200))
     );
 
-    // 2. Deny witness within 192.0.2.0/24 subtree (e.g. /24 or /29..32)
-    let subtree = BgpRouteConstraints::new()
-        .with_prefix(PrefixSpaceConstraint::subtree(ip_pfx("192.0.2.0/24")));
+    let subtree = brc().with_prefix(PrefixSpaceConstraint::subtree(ip_pfx("192.0.2.0/24")));
     let deny_w = deny_rp(&cfg, "CUST_IN", &subtree).expect("deny witness");
     assert_eq!(deny_w.action, RoutePolicyAction::Deny);
     assert!(!range.matches(deny_w.input_route.prefix));
 
-    // 3. Output compliance proof: no permitted route violates LP == 250 && MED == 50 && tag == 4200
-    let required_out = BgpRouteConstraints::new()
+    let req = brc()
         .with_local_preference(250..=250)
         .with_med(50..=50)
         .with_tag(4200..=4200);
-    let violation = SearchRoutePolicyQuery::new(
-        "CUST_IN",
-        BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
-    )
-    .with_violated_output(required_out)
-    .execute(&cfg);
-    assert!(violation.is_none());
+    assert!(violated_rp(&cfg, "CUST_IN", brc(), req).is_none());
 }
 
-/// Ported from `AsPathRegexAtomicPredicatesTest.java` & `SymbolicAsPathRegexTest.java`:
-/// Verifies Cisco/EOS/Junos AS-path regex semantics (`^$`, `^65001_`, `_65100_`, `65001$`)
-/// and UNSAT detection on contradictory AS-path constraints.
 #[test]
 fn minesweeper_search_as_path_regex_patterns() {
     let mut cfg = NeutralConfig::default();
-
     for (policy_name, regex) in [
         ("MATCH_EMPTY", "^$"),
         ("MATCH_FIRST_65001", "^65001_"),
@@ -929,27 +863,23 @@ fn minesweeper_search_as_path_regex_patterns() {
         insert_permit_policy(&mut cfg, policy_name, |s| {
             s.match_as_path_lists = vec![acl_name];
         });
-
-        let w = permit_rp(&cfg, policy_name, &BgpRouteConstraints::new(), None)
+        let w = permit_rp(&cfg, policy_name, &brc(), None)
             .unwrap_or_else(|| panic!("expected witness for {policy_name} ({regex})"));
-
-        assert!(
-            matches_as_path_regex(regex, &w.input_route.as_path),
-            "witness as_path {:?} did not match {regex}",
-            w.input_route.as_path
-        );
+        assert!(matches_as_path_regex(regex, &w.input_route.as_path));
         let mut ctx = w.input_route.to_policy_context();
-        assert!(eval_policy(&cfg, policy_name, &mut ctx));
+        assert!(eval_rp(&cfg, policy_name, &mut ctx));
     }
-
-    // Contradiction: requiring empty AS-path (^$) as input cannot satisfy ^65001_
-    let empty_only = BgpRouteConstraints::new().with_as_path_regex("^$");
-    assert!(permit_rp(&cfg, "MATCH_FIRST_65001", &empty_only, None).is_none());
+    assert!(
+        permit_rp(
+            &cfg,
+            "MATCH_FIRST_65001",
+            &brc().with_as_path_regex("^$"),
+            None
+        )
+        .is_none()
+    );
 }
 
-/// Ported from `AsPathRegexAtomicPredicatesTest.java::testPrependAPs` & `TransferBDDTest.java`:
-/// Verifies `set_as_path_prepend` mutates output `as_path` and interacts with output
-/// `as_path_length` constraints.
 #[test]
 fn minesweeper_search_as_path_prepend_and_length_bounds() {
     let mut cfg = NeutralConfig::default();
@@ -957,65 +887,60 @@ fn minesweeper_search_as_path_prepend_and_length_bounds() {
         s.set_as_path_prepend = vec![65000, 65000];
     });
 
-    // Input length 1..=2 -> output length is always 3..=4, so output length >= 5 is UNSAT
-    let input = BgpRouteConstraints::new().with_as_path_length(1..=2);
-    let out_too_long = BgpRouteConstraints::new().with_as_path_length(5..=10);
-    assert!(permit_rp(&cfg, "PREPEND_TWICE", &input, Some(&out_too_long)).is_none());
-
-    // Output length 3..=4 is SAT and output starts with [65000, 65000]
-    let out_expected = BgpRouteConstraints::new().with_as_path_length(3..=4);
-    let w = permit_rp(&cfg, "PREPEND_TWICE", &input, Some(&out_expected)).expect("prepend");
+    let input = brc().with_as_path_length(1..=2);
+    assert!(
+        permit_rp(
+            &cfg,
+            "PREPEND_TWICE",
+            &input,
+            Some(&brc().with_as_path_length(5..=10))
+        )
+        .is_none()
+    );
+    let w = permit_rp(
+        &cfg,
+        "PREPEND_TWICE",
+        &input,
+        Some(&brc().with_as_path_length(3..=4)),
+    )
+    .expect("prepend");
     let out = w.output_route.as_ref().expect("out");
     assert_eq!(&out.as_path[..2], &[65000, 65000]);
     assert_eq!(out.as_path.len(), w.input_route.as_path.len() + 2);
 }
 
-/// Ported from `CommunitySetExprToBDDTest.java` & `SetCommunitiesVisitorTest.java`:
-/// Verifies community match, add (union), delete (difference), and set (overwrite)
-/// semantics in `search_route_policy`.
 #[test]
 fn minesweeper_community_add_delete_overwrite_and_match() {
     let mut cfg = NeutralConfig::default();
     insert_community_list(&mut cfg, "INTERNAL", &["65000:100"]);
-
-    // Policy 1: add 65000:200, delete INTERNAL (65000:100)
     insert_permit_policy(&mut cfg, "ADD_AND_STRIP", |s| {
         s.add_communities = vec!["65000:200".into()];
         s.delete_communities = vec!["INTERNAL".into()];
     });
 
-    // Even when input requires 65000:100, output NEVER contains 65000:100
-    let in_with_internal = BgpRouteConstraints::new().with_required_community("65000:100");
-    let out_leaked = BgpRouteConstraints::new().with_required_community("65000:100");
-    assert!(permit_rp(&cfg, "ADD_AND_STRIP", &in_with_internal, Some(&out_leaked)).is_none());
-
-    // Output ALWAYS contains 65000:200 and NOT 65000:100
-    let out_clean = BgpRouteConstraints::new()
+    let c100 = brc().with_required_community("65000:100");
+    assert!(permit_rp(&cfg, "ADD_AND_STRIP", &c100, Some(&c100)).is_none());
+    let clean = brc()
         .with_required_community("65000:200")
         .with_forbidden_community("65000:100");
-    let w1 = permit_rp(&cfg, "ADD_AND_STRIP", &in_with_internal, Some(&out_clean)).expect("clean");
-    let out1 = w1.output_route.as_ref().expect("out1");
-    assert!(out1.communities.contains("65000:200"));
-    assert!(!out1.communities.contains("65000:100"));
+    let out1 = permit_rp(&cfg, "ADD_AND_STRIP", &c100, Some(&clean))
+        .expect("clean")
+        .output_route
+        .expect("out1");
+    assert!(out1.communities.contains("65000:200") && !out1.communities.contains("65000:100"));
 
-    // Policy 2: overwrite (set_communities) replaces existing community 65000:999 with 65000:1
     insert_permit_policy(&mut cfg, "OVERWRITE_COMM", |s| {
         s.set_communities = vec!["65000:1".into()];
     });
-
-    let in_999 = BgpRouteConstraints::new().with_required_community("65000:999");
-    let out_999 = BgpRouteConstraints::new().with_required_community("65000:999");
-    assert!(permit_rp(&cfg, "OVERWRITE_COMM", &in_999, Some(&out_999)).is_none());
-    let w2 = permit_rp(&cfg, "OVERWRITE_COMM", &in_999, None).expect("overwrite witness");
+    let c999 = brc().with_required_community("65000:999");
+    assert!(permit_rp(&cfg, "OVERWRITE_COMM", &c999, Some(&c999)).is_none());
+    let w2 = permit_rp(&cfg, "OVERWRITE_COMM", &c999, None).expect("overwrite witness");
     assert_eq!(
-        w2.output_route.as_ref().expect("out2").communities,
+        w2.output_route.expect("out2").communities,
         BTreeSet::from(["65000:1".to_string()])
     );
 }
 
-/// Ported from `CompareRoutePoliciesAnswererTest.java`:
-/// `testBothPermit`, `testPermitDeny`, `testPermitDenyDeadCode`, and semantic equivalence
-/// across refactored prefix-lists (`192.0.2.0/32 + 192.0.2.1/32` vs `192.0.2.0/31 ge 32 le 32`).
 #[test]
 fn minesweeper_compare_equivalent_policies_and_action_diff() {
     let mut cfg = NeutralConfig::default();
@@ -1028,14 +953,13 @@ fn minesweeper_compare_equivalent_policies_and_action_diff() {
         ],
     );
     add_pl(&mut cfg, "SLASH31_HOSTS", "192.0.2.0/31", Some((32, 32)));
-    insert_permit_policy(&mut cfg, "REF_EQUIV_A", |s| {
-        s.match_prefix_lists = vec!["TWO_HOSTS".into()];
-    });
-    insert_permit_policy(&mut cfg, "REF_EQUIV_B", |s| {
-        s.match_prefix_lists = vec!["SLASH31_HOSTS".into()];
-    });
+    for (pol, pl) in [
+        ("REF_EQUIV_A", "TWO_HOSTS"),
+        ("REF_EQUIV_B", "SLASH31_HOSTS"),
+    ] {
+        insert_permit_policy(&mut cfg, pol, |s| s.match_prefix_lists = vec![pl.into()]);
+    }
     insert_permit_policy(&mut cfg, "ALWAYS_PERMIT", |_| {});
-    // Dead code after unconditional deny (matches Batfish `testPermitDenyDeadCode`)
     insert_policy(
         &mut cfg,
         "DENY_THEN_DEAD_PERMIT",
@@ -1045,82 +969,52 @@ fn minesweeper_compare_equivalent_policies_and_action_diff() {
         ],
     );
 
-    let any = BgpRouteConstraints::new();
-    // 1. Semantically equivalent refactored prefix lists -> None
+    let any = brc();
     assert!(compare_route_policies(&cfg, "REF_EQUIV_A", "REF_EQUIV_B", &any).is_none());
-
-    // 2. Action difference with dead code -> Some(diff)
     let diff = compare_route_policies(&cfg, "DENY_THEN_DEAD_PERMIT", "ALWAYS_PERMIT", &any)
-        .expect("action diff witness");
-    assert_eq!(diff.action_a, RoutePolicyAction::Deny);
-    assert_eq!(diff.action_b, RoutePolicyAction::Permit);
-    assert!(diff.output_a.is_none());
-    assert!(diff.output_b.is_some());
+        .expect("action diff");
+    assert_eq!(
+        (diff.action_a, diff.action_b),
+        (RoutePolicyAction::Deny, RoutePolicyAction::Permit)
+    );
+    assert!(diff.output_a.is_none() && diff.output_b.is_some());
 }
 
-/// Ported from `CompareRoutePoliciesAnswererTest.java`:
-/// `testLocalPrefDifference` and `testSetTagDifference` — both policies permit,
-/// but mutate attributes differently; counterexample witness pinpoints the exact diff.
 #[test]
 fn minesweeper_compare_attribute_mutation_differences() {
     let mut cfg = NeutralConfig::default();
-
     for (name, lp) in [("LP_200", 200), ("LP_100", 100)] {
         insert_permit_policy(&mut cfg, name, |s| s.set_local_preference = Some(lp));
     }
-    let any = BgpRouteConstraints::new();
-    let lp_diff =
-        compare_route_policies(&cfg, "LP_200", "LP_100", &any).expect("local_pref diff witness");
-    assert_eq!(
-        (lp_diff.action_a, lp_diff.action_b),
-        (RoutePolicyAction::Permit, RoutePolicyAction::Permit)
-    );
-    assert_eq!(lp_diff.output_a.as_ref().expect("a").local_preference, 200);
-    assert_eq!(lp_diff.output_b.as_ref().expect("b").local_preference, 100);
-    assert!(
-        lp_diff
-            .differences
-            .iter()
-            .any(|d| d.contains("local_preference")),
-        "expected local_preference in {:?}",
-        lp_diff.differences
-    );
-
     for (name, tag) in [("TAG_0", 0), ("TAG_1", 1)] {
         insert_permit_policy(&mut cfg, name, |s| s.set_tag = Some(tag));
     }
-    let tag_diff = compare_route_policies(&cfg, "TAG_0", "TAG_1", &any).expect("tag diff witness");
-    assert_eq!(
-        (tag_diff.action_a, tag_diff.action_b),
-        (RoutePolicyAction::Permit, RoutePolicyAction::Permit)
-    );
-    assert_eq!(tag_diff.output_a.as_ref().expect("a").tag, 0);
-    assert_eq!(tag_diff.output_b.as_ref().expect("b").tag, 1);
-    assert!(
-        tag_diff.differences.iter().any(|d| d.contains("tag")),
-        "expected tag in {:?}",
-        tag_diff.differences
-    );
+    let any = brc();
+    let check_diff = |a, b, field: &str| {
+        let d = compare_route_policies(&cfg, a, b, &any).expect("diff witness");
+        assert_eq!(
+            (d.action_a, d.action_b),
+            (RoutePolicyAction::Permit, RoutePolicyAction::Permit)
+        );
+        assert!(d.differences.iter().any(|s| s.contains(field)));
+        (d.output_a.expect("a"), d.output_b.expect("b"))
+    };
+    let (lp_a, lp_b) = check_diff("LP_200", "LP_100", "local_preference");
+    assert_eq!((lp_a.local_preference, lp_b.local_preference), (200, 100));
+    let (tag_a, tag_b) = check_diff("TAG_0", "TAG_1", "tag");
+    assert_eq!((tag_a.tag, tag_b.tag), (0, 1));
 }
 
-/// Ported from `TransferBDDTest.java`:
-/// Chained `route-map` with `continue_seq` and `call_policy`, verifying cumulative
-/// attribute mutations across clauses and subsequent `Deny` short-circuiting.
 #[test]
 fn minesweeper_transfer_bdd_chained_call_and_continue_semantics() {
     let mut cfg = NeutralConfig::default();
     insert_community_list(&mut cfg, "BLACKHOLE", &["65000:666"]);
-
-    // Sub-policy called from seq 20
     insert_permit_policy(&mut cfg, "SUB_ENRICH", |s| {
         s.sequence = Some(10);
         s.set_tag = Some(999);
         s.set_metric = Some(25);
         s.set_origin = Some(BgpOrigin::Incomplete);
     });
-
-    // Main policy: seq 10 (LP=200, add 65000:10, continue 20) -> seq 20 (call SUB_ENRICH, continue 30)
-    // -> seq 30 (deny BLACKHOLE) -> seq 40 (permit rest)
     insert_policy(
         &mut cfg,
         "CHAINED_IN",
@@ -1144,60 +1038,55 @@ fn minesweeper_transfer_bdd_chained_call_and_continue_semantics() {
         ],
     );
 
-    // 1. Permitted witness carries ALL cumulative mutations from seq 10 + SUB_ENRICH
-    let w = permit_rp(&cfg, "CHAINED_IN", &BgpRouteConstraints::new(), None).expect("chained");
-    let out = w.output_route.as_ref().expect("out");
+    let out = permit_rp(&cfg, "CHAINED_IN", &brc(), None)
+        .expect("chained")
+        .output_route
+        .expect("out");
     assert_eq!(
         (out.local_preference, out.tag, out.med, out.origin),
         (200, 999, 25, BgpOrigin::Incomplete)
     );
-    assert!(out.communities.contains("65000:10"));
-    assert!(!out.communities.contains("65000:666"));
+    assert!(out.communities.contains("65000:10") && !out.communities.contains("65000:666"));
 
-    // 2. Routes carrying 65000:666 are NEVER permitted even though seq 10 & 20 matched first
-    let bh_input = BgpRouteConstraints::new().with_required_community("65000:666");
-    assert!(permit_rp(&cfg, "CHAINED_IN", &bh_input, None).is_none());
-    let bh_deny = deny_rp(&cfg, "CHAINED_IN", &bh_input).expect("blackhole deny witness");
-    assert_eq!(bh_deny.action, RoutePolicyAction::Deny);
+    let bh_in = brc().with_required_community("65000:666");
+    assert!(permit_rp(&cfg, "CHAINED_IN", &bh_in, None).is_none());
+    assert_eq!(
+        deny_rp(&cfg, "CHAINED_IN", &bh_in).expect("bh deny").action,
+        RoutePolicyAction::Deny
+    );
 }
 
-/// Ported from `TransferBDDTest.java`:
-/// Implicit default-deny at end of policy and negated predicates (`match_not_prefix_lists`,
-/// `match_not_communities`).
 #[test]
 fn minesweeper_transfer_bdd_default_deny_and_negated_match() {
     let mut cfg = NeutralConfig::default();
     add_pl(&mut cfg, "PRIVATE", "192.0.2.0/24", Some((24, 32)));
     insert_community_list(&mut cfg, "NO_EXPORT", &["65535:65281"]);
-    let stmt = rp_stmt(RoutePolicyAction::Permit, |s| {
+    insert_permit_policy(&mut cfg, "SAFE_EXPORT", |s| {
         s.match_not_prefix_lists = vec!["PRIVATE".into()];
         s.match_not_communities = vec!["NO_EXPORT".into()];
     });
-    insert_policy(&mut cfg, "SAFE_EXPORT", vec![stmt]);
 
-    // 1. PRIVATE prefix -> implicit default deny (Permit is UNSAT)
-    let priv_in = BgpRouteConstraints::new()
-        .with_prefix(PrefixSpaceConstraint::subtree(ip_pfx("192.0.2.0/24")));
+    let priv_in = brc().with_prefix(PrefixSpaceConstraint::subtree(ip_pfx("192.0.2.0/24")));
     assert!(permit_rp(&cfg, "SAFE_EXPORT", &priv_in, None).is_none());
     assert!(deny_rp(&cfg, "SAFE_EXPORT", &priv_in).is_some());
 
-    // 2. Non-PRIVATE prefix WITH NO_EXPORT -> implicit default deny (Permit is UNSAT)
-    let no_exp_in = BgpRouteConstraints::new()
-        .with_prefix(PrefixSpaceConstraint::exact(ip_pfx("198.51.100.0/24")))
+    let pub_pfx = PrefixSpaceConstraint::exact(ip_pfx("198.51.100.0/24"));
+    let no_exp = brc()
+        .with_prefix(pub_pfx)
         .with_required_community("65535:65281");
-    assert!(permit_rp(&cfg, "SAFE_EXPORT", &no_exp_in, None).is_none());
+    assert!(permit_rp(&cfg, "SAFE_EXPORT", &no_exp, None).is_none());
 
-    // 3. Non-PRIVATE prefix WITHOUT NO_EXPORT -> Permitted
-    let public_in = BgpRouteConstraints::new()
-        .with_prefix(PrefixSpaceConstraint::exact(ip_pfx("198.51.100.0/24")))
+    let public_in = brc()
+        .with_prefix(pub_pfx)
         .with_forbidden_community("65535:65281");
-    let w = permit_rp(&cfg, "SAFE_EXPORT", &public_in, None).expect("public permitted witness");
-    assert_eq!(w.action, RoutePolicyAction::Permit);
+    assert_eq!(
+        permit_rp(&cfg, "SAFE_EXPORT", &public_in, None)
+            .expect("public")
+            .action,
+        RoutePolicyAction::Permit
+    );
 }
 
-/// Ported from `CompareRoutePoliciesAnswererTest.java` (peer-group & direction comparison):
-/// Compares two BGP peer groups where inbound policies are equivalent (`None`) while
-/// outbound policies diverge on MED mutation (`Some(diff)`).
 #[test]
 fn minesweeper_compare_peer_group_policies_in_and_out() {
     let mut cfg = NeutralConfig::default();
@@ -1205,30 +1094,27 @@ fn minesweeper_compare_peer_group_policies_in_and_out() {
     for (name, med) in [("OUT_PRIMARY", 10), ("OUT_BACKUP", 20)] {
         insert_permit_policy(&mut cfg, name, |s| s.set_metric = Some(med));
     }
-
     let mut bgp = BgpProcess::new(65000);
     for (pg_name, exp) in [("TRANSIT_A", "OUT_PRIMARY"), ("TRANSIT_B", "OUT_BACKUP")] {
         let mut pg = BgpPeerGroup::new(pg_name);
-        pg.import_policy = Some("IN_COMMON".to_string());
-        pg.export_policy = Some(exp.to_string());
-        bgp.peer_groups.insert(pg_name.to_string(), pg);
+        pg.import_policy = Some("IN_COMMON".into());
+        pg.export_policy = Some(exp.into());
+        bgp.peer_groups.insert(pg_name.into(), pg);
     }
     cfg.routing.bgp_processes.push(bgp);
 
-    // Inbound policies are identical -> None
     assert!(
         compare_peer_group_policies(&cfg, "TRANSIT_A", "TRANSIT_B", RoutePolicyDirection::In)
             .is_none()
     );
-
-    // Outbound policies differ on MED (10 vs 20) -> Some(diff)
-    let out_diff =
-        compare_peer_group_policies(&cfg, "TRANSIT_A", "TRANSIT_B", RoutePolicyDirection::Out)
-            .expect("outbound MED diff");
+    let d = compare_peer_group_policies(&cfg, "TRANSIT_A", "TRANSIT_B", RoutePolicyDirection::Out)
+        .expect("med diff");
     assert_eq!(
-        (out_diff.action_a, out_diff.action_b),
+        (d.action_a, d.action_b),
         (RoutePolicyAction::Permit, RoutePolicyAction::Permit)
     );
-    assert_eq!(out_diff.output_a.as_ref().expect("a").med, 10);
-    assert_eq!(out_diff.output_b.as_ref().expect("b").med, 20);
+    assert_eq!(
+        (d.output_a.expect("a").med, d.output_b.expect("b").med),
+        (10, 20)
+    );
 }

@@ -72,6 +72,33 @@ const fn ipv6_prefixes_overlap(a: Ipv6Prefix, b: Ipv6Prefix) -> bool {
     a.contains(b.network()) || b.contains(a.network())
 }
 
+fn validate_overlapping_vrf_subnets<P: Copy + std::fmt::Display>(
+    family: &str,
+    field: &str,
+    by_vrf: &BTreeMap<&str, Vec<(&str, bool, P)>>,
+    overlaps: fn(P, P) -> bool,
+    diags: &mut Vec<IrDiagnostic>,
+) {
+    for (vrf, entries) in by_vrf {
+        for (i, &(if_a, en_a, p_a)) in entries.iter().enumerate() {
+            for &(if_b, en_b, p_b) in entries.iter().skip(i + 1) {
+                if if_a != if_b && overlaps(p_a, p_b) {
+                    let path = format!("interfaces.{if_a}.l3.{field}");
+                    let msg = format!(
+                        "{family} subnet {p_a} on '{if_a}' overlaps with {p_b} on '{if_b}' in VRF '{vrf}'"
+                    );
+                    let diag = if en_a && en_b {
+                        IrDiagnostic::error("overlapping_subnet", path, msg)
+                    } else {
+                        IrDiagnostic::warning("overlapping_subnet_shutdown", path, msg)
+                    };
+                    diags.push(diag);
+                }
+            }
+        }
+    }
+}
+
 fn validate_acl_lines_dscp<'a>(
     domain_path: &str,
     acl_name: &str,
@@ -144,48 +171,31 @@ impl NeutralConfig {
 
         for (name, iface) in &self.interfaces {
             if let Some(l2) = iface.l2.as_deref() {
-                if let Some(vid) = l2.access_vlan {
-                    if !is_valid_vlan_id(vid) {
-                        diags.push(IrDiagnostic::error(
-                            "invalid_vlan_id",
-                            format!("interfaces.{name}.l2.access_vlan"),
-                            format!("access VLAN {vid} is outside the valid range 1..=4094"),
-                        ));
-                    } else if self
-                        .switching
-                        .as_deref()
-                        .and_then(|sw| sw.vlans.get(&vid))
-                        .is_some_and(|v| v.active == Some(false))
-                    {
-                        diags.push(IrDiagnostic::warning(
-                            "suspended_vlan_assigned",
-                            format!("interfaces.{name}.l2.access_vlan"),
-                            format!(
-                                "interface '{name}' assigns suspended VLAN {vid} as access_vlan"
-                            ),
-                        ));
-                    }
-                }
-                if let Some(vid) = l2.native_vlan {
-                    if !is_valid_vlan_id(vid) {
-                        diags.push(IrDiagnostic::error(
-                            "invalid_vlan_id",
-                            format!("interfaces.{name}.l2.native_vlan"),
-                            format!("native VLAN {vid} is outside the valid range 1..=4094"),
-                        ));
-                    } else if self
-                        .switching
-                        .as_deref()
-                        .and_then(|sw| sw.vlans.get(&vid))
-                        .is_some_and(|v| v.active == Some(false))
-                    {
-                        diags.push(IrDiagnostic::warning(
-                            "suspended_vlan_assigned",
-                            format!("interfaces.{name}.l2.native_vlan"),
-                            format!(
-                                "interface '{name}' assigns suspended VLAN {vid} as native_vlan"
-                            ),
-                        ));
+                for (field, label, vid) in [
+                    ("access_vlan", "access", l2.access_vlan),
+                    ("native_vlan", "native", l2.native_vlan),
+                ] {
+                    if let Some(vid) = vid {
+                        if !is_valid_vlan_id(vid) {
+                            diags.push(IrDiagnostic::error(
+                                "invalid_vlan_id",
+                                format!("interfaces.{name}.l2.{field}"),
+                                format!("{label} VLAN {vid} is outside the valid range 1..=4094"),
+                            ));
+                        } else if self
+                            .switching
+                            .as_deref()
+                            .and_then(|sw| sw.vlans.get(&vid))
+                            .is_some_and(|v| v.active == Some(false))
+                        {
+                            diags.push(IrDiagnostic::warning(
+                                "suspended_vlan_assigned",
+                                format!("interfaces.{name}.l2.{field}"),
+                                format!(
+                                    "interface '{name}' assigns suspended VLAN {vid} as {field}"
+                                ),
+                            ));
+                        }
                     }
                 }
             }
@@ -385,49 +395,20 @@ impl NeutralConfig {
             }
         }
 
-        for (vrf, entries) in &v4_by_vrf {
-            for (i, &(if_a, en_a, p_a)) in entries.iter().enumerate() {
-                for &(if_b, en_b, p_b) in entries.iter().skip(i + 1) {
-                    if if_a != if_b && ipv4_prefixes_overlap(p_a, p_b) {
-                        let path = format!("interfaces.{if_a}.l3.ipv4_addresses");
-                        let msg = format!(
-                            "IPv4 subnet {p_a} on '{if_a}' overlaps with {p_b} on '{if_b}' in VRF '{vrf}'"
-                        );
-                        if en_a && en_b {
-                            diags.push(IrDiagnostic::error("overlapping_subnet", path, msg));
-                        } else {
-                            diags.push(IrDiagnostic::warning(
-                                "overlapping_subnet_shutdown",
-                                path,
-                                msg,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        for (vrf, entries) in &v6_by_vrf {
-            for (i, &(if_a, en_a, p_a)) in entries.iter().enumerate() {
-                for &(if_b, en_b, p_b) in entries.iter().skip(i + 1) {
-                    if if_a != if_b && ipv6_prefixes_overlap(p_a, p_b) {
-                        let path = format!("interfaces.{if_a}.l3.ipv6_addresses");
-                        let msg = format!(
-                            "IPv6 subnet {p_a} on '{if_a}' overlaps with {p_b} on '{if_b}' in VRF '{vrf}'"
-                        );
-                        if en_a && en_b {
-                            diags.push(IrDiagnostic::error("overlapping_subnet", path, msg));
-                        } else {
-                            diags.push(IrDiagnostic::warning(
-                                "overlapping_subnet_shutdown",
-                                path,
-                                msg,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
+        validate_overlapping_vrf_subnets(
+            "IPv4",
+            "ipv4_addresses",
+            &v4_by_vrf,
+            ipv4_prefixes_overlap,
+            diags,
+        );
+        validate_overlapping_vrf_subnets(
+            "IPv6",
+            "ipv6_addresses",
+            &v6_by_vrf,
+            ipv6_prefixes_overlap,
+            diags,
+        );
     }
 
     fn validate_routing(&self, diags: &mut Vec<IrDiagnostic>) {

@@ -446,30 +446,6 @@ impl InterfaceConfig {
         self
     }
 
-    /// Returns a mutable reference to [`SwitchportConfig`], allocating on demand.
-    pub fn l2_mut(&mut self) -> &mut SwitchportConfig {
-        self.l2
-            .get_or_insert_with(|| Box::new(SwitchportConfig::default()))
-    }
-
-    /// Returns a mutable reference to [`Layer3InterfaceConfig`], allocating on demand.
-    pub fn l3_mut(&mut self) -> &mut Layer3InterfaceConfig {
-        self.l3
-            .get_or_insert_with(|| Box::new(Layer3InterfaceConfig::default()))
-    }
-
-    /// Returns a mutable reference to [`InterfaceSecurityConfig`], allocating on demand.
-    pub fn security_mut(&mut self) -> &mut InterfaceSecurityConfig {
-        self.security
-            .get_or_insert_with(|| Box::new(InterfaceSecurityConfig::default()))
-    }
-
-    /// Returns a mutable reference to [`InterfaceProtocols`], allocating on demand.
-    pub fn protocols_mut(&mut self) -> &mut InterfaceProtocols {
-        self.protocols
-            .get_or_insert_with(|| Box::new(InterfaceProtocols::default()))
-    }
-
     /// Returns a mutable reference to this interface's [`MplsInterfaceConfig`], allocating on demand.
     pub fn mpls_mut(&mut self) -> &mut MplsInterfaceConfig {
         self.protocols_mut()
@@ -483,96 +459,6 @@ impl InterfaceConfig {
         self.services.as_deref()
     }
 
-    /// Returns a mutable reference to this interface's [`crate::schema::InterfaceServicesConfig`], allocating on demand.
-    pub fn services_mut(&mut self) -> &mut crate::schema::InterfaceServicesConfig {
-        self.services
-            .get_or_insert_with(|| Box::new(crate::schema::InterfaceServicesConfig::default()))
-    }
-
-    // ---- Borrowing getters across cold-boxed sub-structs ----
-
-    /// Returns the configured VRF name (`None` = default/global VRF).
-    #[must_use]
-    pub fn vrf(&self) -> Option<&str> {
-        self.l3.as_deref().and_then(|l3| l3.vrf.as_deref())
-    }
-
-    /// Returns the configured IPv4 prefixes on this interface.
-    #[must_use]
-    pub fn ipv4_addresses(&self) -> &[Ipv4Prefix] {
-        self.l3
-            .as_deref()
-            .map_or(&[], |l3| l3.ipv4_addresses.as_slice())
-    }
-
-    /// Returns the configured IPv6 prefixes on this interface.
-    #[must_use]
-    pub fn ipv6_addresses(&self) -> &[Ipv6Prefix] {
-        self.l3
-            .as_deref()
-            .map_or(&[], |l3| l3.ipv6_addresses.as_slice())
-    }
-
-    /// Returns the IPv4 unnumbered donor interface name, if set.
-    #[must_use]
-    pub fn unnumbered_donor(&self) -> Option<&str> {
-        self.l3
-            .as_deref()
-            .and_then(|l3| l3.unnumbered_donor.as_deref())
-    }
-
-    /// Returns whether explicit IPv4 forwarding is enabled on this interface.
-    #[must_use]
-    pub fn ipv4_forwarding_enabled(&self) -> bool {
-        self.l3
-            .as_deref()
-            .is_some_and(|l3| l3.ipv4_forwarding_enabled)
-    }
-
-    /// Returns the configured uRPF mode, if any.
-    #[must_use]
-    pub fn urpf_mode(&self) -> Option<UrpfMode> {
-        self.l3.as_deref().and_then(|l3| l3.urpf_mode)
-    }
-
-    /// Returns whether uRPF `allow-default` is enabled.
-    #[must_use]
-    pub fn urpf_allow_default(&self) -> bool {
-        self.l3.as_deref().is_some_and(|l3| l3.urpf_allow_default)
-    }
-
-    /// Returns whether local proxy ARP is enabled.
-    #[must_use]
-    pub fn local_proxy_arp(&self) -> bool {
-        self.l3.as_deref().is_some_and(|l3| l3.local_proxy_arp)
-    }
-
-    /// Returns the configured static ARP entries on this interface.
-    #[must_use]
-    pub fn static_arp_entries(&self) -> &[StaticArpEntry] {
-        self.l3
-            .as_deref()
-            .map_or(&[], |l3| l3.static_arp_entries.as_slice())
-    }
-
-    /// Returns the L2 switchport mode, if set.
-    #[must_use]
-    pub fn switchport_mode(&self) -> Option<SwitchportMode> {
-        self.l2.as_deref().and_then(|l2| l2.mode)
-    }
-
-    /// Returns the L2 access VLAN ID, if set.
-    #[must_use]
-    pub fn access_vlan(&self) -> Option<u16> {
-        self.l2.as_deref().and_then(|l2| l2.access_vlan)
-    }
-
-    /// Returns the L2 trunk native VLAN ID, if set.
-    #[must_use]
-    pub fn native_vlan(&self) -> Option<u16> {
-        self.l2.as_deref().and_then(|l2| l2.native_vlan)
-    }
-
     /// Returns the L2 trunk allowed VLANs, if any.
     #[must_use]
     pub fn allowed_vlans(&self) -> Option<&VlanSet> {
@@ -582,116 +468,10 @@ impl InterfaceConfig {
             .filter(|v| !v.is_empty())
     }
 
-    /// Returns the L2 VLAN tag rewrite action, if set.
-    #[must_use]
-    pub fn vlan_rewrite(&self) -> Option<&VlanRewrite> {
-        self.l2.as_deref().and_then(|l2| l2.vlan_rewrite.as_ref())
-    }
-
-    /// Returns the inbound IPv4 ACL name, if set.
-    #[must_use]
-    pub fn ingress_ipv4_acl(&self) -> Option<&str> {
-        self.security
-            .as_deref()
-            .and_then(|s| s.ingress_ipv4_acl.as_deref())
-    }
-
-    /// Returns the outbound IPv4 ACL name, if set.
-    #[must_use]
-    pub fn egress_ipv4_acl(&self) -> Option<&str> {
-        self.security
-            .as_deref()
-            .and_then(|s| s.egress_ipv4_acl.as_deref())
-    }
-
-    /// Returns the inbound IPv6 ACL name, if set.
-    #[must_use]
-    pub fn ingress_ipv6_acl(&self) -> Option<&str> {
-        self.security
-            .as_deref()
-            .and_then(|s| s.ingress_ipv6_acl.as_deref())
-    }
-
-    /// Returns the outbound IPv6 ACL name, if set.
-    #[must_use]
-    pub fn egress_ipv6_acl(&self) -> Option<&str> {
-        self.security
-            .as_deref()
-            .and_then(|s| s.egress_ipv6_acl.as_deref())
-    }
-
-    /// Returns the ingress PBR policy name, if set.
-    #[must_use]
-    pub fn pbr_policy(&self) -> Option<&str> {
-        self.security
-            .as_deref()
-            .and_then(|s| s.pbr_policy.as_deref())
-    }
-
-    /// Returns the IS-IS per-interface configuration, if set.
-    #[must_use]
-    pub fn isis(&self) -> Option<&IsisInterfaceConfig> {
-        self.protocols.as_deref().and_then(|p| p.isis.as_ref())
-    }
-
-    /// Returns the EIGRP per-interface configuration, if set.
-    #[must_use]
-    pub fn eigrp(&self) -> Option<&EigrpInterfaceConfig> {
-        self.protocols.as_deref().and_then(|p| p.eigrp.as_ref())
-    }
-
-    /// Returns the `OSPFv3` per-interface configuration, if set.
-    #[must_use]
-    pub fn ospfv3(&self) -> Option<&Ospfv3InterfaceConfig> {
-        self.protocols.as_deref().and_then(|p| p.ospfv3.as_ref())
-    }
-
     /// Returns the MPLS per-interface configuration, if set.
     #[must_use]
     pub fn mpls(&self) -> Option<&MplsInterfaceConfig> {
         self.protocols.as_deref().and_then(|p| p.mpls.as_deref())
-    }
-
-    /// Returns the BFD per-interface configuration, if set.
-    #[must_use]
-    pub fn bfd(&self) -> Option<&InterfaceBfdConfig> {
-        self.protocols.as_deref().and_then(|p| p.bfd.as_ref())
-    }
-
-    /// Returns the FHRP (VRRP/HSRP) groups configured on this interface.
-    #[must_use]
-    pub fn fhrp_groups(&self) -> &[FirstHopRedundancyGroup] {
-        self.protocols
-            .as_deref()
-            .map_or(&[], |p| p.fhrp_groups.as_slice())
-    }
-
-    /// Returns the STP per-interface configuration, if set.
-    #[must_use]
-    pub fn stp(&self) -> Option<&StpInterfaceConfig> {
-        self.protocols.as_deref().and_then(|p| p.stp.as_ref())
-    }
-
-    /// Returns the NAC policy on this interface, if set.
-    #[must_use]
-    pub fn nac_policy(&self) -> Option<&SwitchportNacPolicy> {
-        self.protocols
-            .as_deref()
-            .and_then(|p| p.nac_policy.as_ref())
-    }
-
-    /// Returns the EVPN ESI configuration on this interface, if set.
-    #[must_use]
-    pub fn evpn_esi(&self) -> Option<&EvpnEsiConfig> {
-        self.protocols.as_deref().and_then(|p| p.evpn_esi.as_ref())
-    }
-
-    /// Returns the SNMP link-status trap setting on this interface, if set.
-    #[must_use]
-    pub fn snmp_trap_link_status(&self) -> Option<bool> {
-        self.protocols
-            .as_deref()
-            .and_then(|p| p.snmp_trap_link_status)
     }
 
     /// Drops empty cold-boxed sub-structs and shrinks internal vector capacities.
@@ -721,4 +501,118 @@ impl InterfaceConfig {
             }
         }
     }
+}
+
+macro_rules! impl_iface_box_mut {
+    ($($(#[$doc:meta])* $fn_name:ident ($field:ident : $ty:ty);)*) => {
+        impl InterfaceConfig {
+            $(
+                $(#[$doc])*
+                pub fn $fn_name(&mut self) -> &mut $ty {
+                    self.$field.get_or_insert_with(|| Box::new(<$ty>::default()))
+                }
+            )*
+        }
+    };
+}
+
+macro_rules! impl_iface_getters {
+    ($(
+        $(#[$doc:meta])*
+        $kind:ident $fn_name:ident : $sub:ident . $field:ident -> $ret:ty;
+    )*) => {
+        impl InterfaceConfig {
+            $(impl_iface_getters!(@one $(#[$doc])* $kind $fn_name : $sub . $field -> $ret);)*
+        }
+    };
+    (@one $(#[$doc:meta])* str $fn_name:ident : $sub:ident . $field:ident -> $ret:ty) => {
+        $(#[$doc])* #[must_use]
+        pub fn $fn_name(&self) -> $ret { self.$sub.as_deref().and_then(|s| s.$field.as_deref()) }
+    };
+    (@one $(#[$doc:meta])* copy $fn_name:ident : $sub:ident . $field:ident -> $ret:ty) => {
+        $(#[$doc])* #[must_use]
+        pub fn $fn_name(&self) -> $ret { self.$sub.as_deref().and_then(|s| s.$field) }
+    };
+    (@one $(#[$doc:meta])* ref $fn_name:ident : $sub:ident . $field:ident -> $ret:ty) => {
+        $(#[$doc])* #[must_use]
+        pub fn $fn_name(&self) -> $ret { self.$sub.as_deref().and_then(|s| s.$field.as_ref()) }
+    };
+    (@one $(#[$doc:meta])* bool $fn_name:ident : $sub:ident . $field:ident -> $ret:ty) => {
+        $(#[$doc])* #[must_use]
+        pub fn $fn_name(&self) -> $ret { self.$sub.as_deref().is_some_and(|s| s.$field) }
+    };
+    (@one $(#[$doc:meta])* slice $fn_name:ident : $sub:ident . $field:ident -> $ret:ty) => {
+        $(#[$doc])* #[must_use]
+        pub fn $fn_name(&self) -> $ret { self.$sub.as_deref().map_or(&[], |s| s.$field.as_slice()) }
+    };
+}
+
+impl_iface_box_mut! {
+    /// Returns a mutable reference to [`SwitchportConfig`], allocating on demand.
+    l2_mut(l2: SwitchportConfig);
+    /// Returns a mutable reference to [`Layer3InterfaceConfig`], allocating on demand.
+    l3_mut(l3: Layer3InterfaceConfig);
+    /// Returns a mutable reference to [`InterfaceSecurityConfig`], allocating on demand.
+    security_mut(security: InterfaceSecurityConfig);
+    /// Returns a mutable reference to [`InterfaceProtocols`], allocating on demand.
+    protocols_mut(protocols: InterfaceProtocols);
+    /// Returns a mutable reference to this interface's [`crate::schema::InterfaceServicesConfig`], allocating on demand.
+    services_mut(services: crate::schema::InterfaceServicesConfig);
+}
+
+impl_iface_getters! {
+    /// Returns the configured VRF name (`None` = default/global VRF).
+    str vrf: l3.vrf -> Option<&str>;
+    /// Returns the configured IPv4 prefixes on this interface.
+    slice ipv4_addresses: l3.ipv4_addresses -> &[Ipv4Prefix];
+    /// Returns the configured IPv6 prefixes on this interface.
+    slice ipv6_addresses: l3.ipv6_addresses -> &[Ipv6Prefix];
+    /// Returns the IPv4 unnumbered donor interface name, if set.
+    str unnumbered_donor: l3.unnumbered_donor -> Option<&str>;
+    /// Returns whether explicit IPv4 forwarding is enabled on this interface.
+    bool ipv4_forwarding_enabled: l3.ipv4_forwarding_enabled -> bool;
+    /// Returns the configured uRPF mode, if any.
+    copy urpf_mode: l3.urpf_mode -> Option<UrpfMode>;
+    /// Returns whether uRPF `allow-default` is enabled.
+    bool urpf_allow_default: l3.urpf_allow_default -> bool;
+    /// Returns whether local proxy ARP is enabled.
+    bool local_proxy_arp: l3.local_proxy_arp -> bool;
+    /// Returns the configured static ARP entries on this interface.
+    slice static_arp_entries: l3.static_arp_entries -> &[StaticArpEntry];
+    /// Returns the L2 switchport mode, if set.
+    copy switchport_mode: l2.mode -> Option<SwitchportMode>;
+    /// Returns the L2 access VLAN ID, if set.
+    copy access_vlan: l2.access_vlan -> Option<u16>;
+    /// Returns the L2 trunk native VLAN ID, if set.
+    copy native_vlan: l2.native_vlan -> Option<u16>;
+    /// Returns the L2 VLAN tag rewrite action, if set.
+    ref vlan_rewrite: l2.vlan_rewrite -> Option<&VlanRewrite>;
+    /// Returns the inbound IPv4 ACL name, if set.
+    str ingress_ipv4_acl: security.ingress_ipv4_acl -> Option<&str>;
+    /// Returns the outbound IPv4 ACL name, if set.
+    str egress_ipv4_acl: security.egress_ipv4_acl -> Option<&str>;
+    /// Returns the inbound IPv6 ACL name, if set.
+    str ingress_ipv6_acl: security.ingress_ipv6_acl -> Option<&str>;
+    /// Returns the outbound IPv6 ACL name, if set.
+    str egress_ipv6_acl: security.egress_ipv6_acl -> Option<&str>;
+    /// Returns the ingress PBR policy name, if set.
+    str pbr_policy: security.pbr_policy -> Option<&str>;
+    /// Returns the IS-IS per-interface configuration, if set.
+    ref isis: protocols.isis -> Option<&IsisInterfaceConfig>;
+    /// Returns the EIGRP per-interface configuration, if set.
+    ref eigrp: protocols.eigrp -> Option<&EigrpInterfaceConfig>;
+    /// Returns the `OSPFv3` per-interface configuration, if set.
+    ref ospfv3: protocols.ospfv3 -> Option<&Ospfv3InterfaceConfig>;
+    /// Returns the BFD per-interface configuration, if set.
+    ref bfd: protocols.bfd -> Option<&InterfaceBfdConfig>;
+    /// Returns the FHRP (VRRP/HSRP) groups configured on this interface.
+    slice fhrp_groups: protocols.fhrp_groups -> &[FirstHopRedundancyGroup];
+    /// Returns the STP per-interface configuration, if set.
+    ref stp: protocols.stp -> Option<&StpInterfaceConfig>;
+    /// Returns the NAC policy on this interface, if set.
+    ref nac_policy: protocols.nac_policy -> Option<&SwitchportNacPolicy>;
+    /// Returns the EVPN ESI configuration on this interface, if set.
+    ref evpn_esi: protocols.evpn_esi -> Option<&EvpnEsiConfig>;
+    /// Returns the SNMP link-status trap setting on this interface, if set.
+    copy snmp_trap_link_status: protocols.snmp_trap_link_status -> Option<bool>;
 }

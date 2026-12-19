@@ -4,15 +4,15 @@
 //! (`RouteLeakSimulationQuestion`).
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use hier_config_core::Platform;
 use hier_config_dataplane::{Dataplane, StartLocation};
 use hier_config_ir::{
     AclAction, DeviceRole, EigrpInterfaceConfig, FhrpProtocol, FirstHopRedundancyGroup, IpPrefix,
-    Ipv4Prefix, MlagDomain, NeutralDeviceConfig, NeutralInterface, SecurityZone, StaticRoute,
-    StpConfig, SwitchportMode, ZonePolicyRule,
+    Ipv4Prefix, MlagDomain, NeutralDeviceConfig, NeutralInterface, StaticRoute, StpConfig,
+    SwitchportMode, ZonePolicyRule,
 };
 use hier_config_questions::{
     ControlPlaneSecurityKind, ControlPlaneSecurityQuestion, RecoverySloPolicy, ResiliencyIssueKind,
@@ -22,20 +22,12 @@ use hier_config_questions::{
 use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
 
 use crate::common::{
-    add_v4, host_v4, iface_v4, named_config, parse_device, static_route_v4_ad, svec,
-    tcp_syn_flow as tcp_flow, v4 as ipv4,
+    add_v4, add_v4_many, add_zone, host_v4, iface_v4, named_config, parse_eos as eos,
+    parse_ios as ios, static_route_v4_ad, svec, tcp_syn_flow as tcp_flow, v4 as ipv4,
 };
 
 fn make_dev(hostname: &str) -> NeutralDeviceConfig {
     NeutralDeviceConfig::from_model(named_config(hostname))
-}
-
-fn eos(cfg: &str) -> NeutralDeviceConfig {
-    parse_device(Platform::AristaEos, cfg)
-}
-
-fn ios(cfg: &str) -> NeutralDeviceConfig {
-    parse_device(Platform::CiscoIos, cfg)
 }
 
 fn with_ab_hosts(snap: NetworkSnapshot) -> NetworkSnapshot {
@@ -58,14 +50,6 @@ fn issues_of(
         .collect()
 }
 
-fn make_zone(name: &str, ifaces: &[&str]) -> SecurityZone {
-    SecurityZone {
-        name: name.to_string(),
-        interfaces: ifaces.iter().map(|s| (*s).to_string()).collect(),
-        intra_zone_action: AclAction::Permit,
-    }
-}
-
 fn tracked_route(prefix: Ipv4Prefix, nh: Ipv4Addr, ad: u8, track_id: u32) -> StaticRoute {
     StaticRoute {
         track_id: Some(track_id),
@@ -78,9 +62,7 @@ fn spof_bridge_detection_and_table_rendering() {
     let mk_r = |h: &str, ifs: &[(&str, &str)]| {
         let mut s = format!("hostname {h}\n");
         for (i, ip) in ifs {
-            s.push_str(&format!(
-                "interface {i}\n no switchport\n ip address {ip}\n"
-            ));
+            let _ = write!(s, "interface {i}\n no switchport\n ip address {ip}\n");
         }
         eos(&s)
     };
@@ -162,7 +144,7 @@ interface Ethernet1
  ip address 192.0.2.1/30
 ip route 198.51.100.0/24 192.0.2.2
 ";
-    let mut dev = parse_device(Platform::AristaEos, raw_untracked);
+    let mut dev = eos(raw_untracked);
     let snap_broken = NetworkSnapshot::new().with_device("edge1", dev.clone());
     assert_eq!(
         issues_of(
@@ -263,13 +245,14 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
     //   - reverse on r-right loses its primary route via 10.2.3.1 (AD 10) and fails over to fw-b (10.2.2.1, AD 20),
     //     where fw-b has NO session for the return packet -> stateful drop + asymmetric firewall bypass!
     let mut r_left = make_dev("r-left");
-    for (n, c) in [
-        ("Ethernet0", "192.0.2.1/24"),
-        ("Ethernet1", "10.1.1.1/30"),
-        ("Ethernet2", "10.1.2.1/30"),
-    ] {
-        add_v4(&mut r_left.neutral, n, c);
-    }
+    add_v4_many(
+        &mut r_left.neutral,
+        &[
+            ("Ethernet0", "192.0.2.1/24"),
+            ("Ethernet1", "10.1.1.1/30"),
+            ("Ethernet2", "10.1.2.1/30"),
+        ],
+    );
     r_left.neutral.routing.static_routes.extend([
         tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 1, 1, 2), 10, 1),
         tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 1, 2, 2), 20, 2),
@@ -285,17 +268,9 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
         |name: &str, ifaces: &[(&str, &str)], untrust_ifs: &[&str], routes: [StaticRoute; 2]| {
             let mut fw = make_dev(name);
             fw.neutral.system.device_role = Some(DeviceRole::Firewall);
-            for &(n, c) in ifaces {
-                add_v4(&mut fw.neutral, n, c);
-            }
-            fw.neutral
-                .security_mut()
-                .security_zones
-                .insert("trust".to_string(), make_zone("trust", &["Ethernet1"]));
-            fw.neutral
-                .security_mut()
-                .security_zones
-                .insert("untrust".to_string(), make_zone("untrust", untrust_ifs));
+            add_v4_many(&mut fw.neutral, ifaces);
+            add_zone(&mut fw.neutral, "trust", &["Ethernet1"]);
+            add_zone(&mut fw.neutral, "untrust", untrust_ifs);
             fw.neutral
                 .security_mut()
                 .zone_policies
@@ -327,14 +302,15 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
     );
 
     let mut r_right = make_dev("r-right");
-    for (n, c) in [
-        ("Ethernet0", "198.51.100.1/24"),
-        ("Ethernet1", "10.2.1.2/30"),
-        ("Ethernet2", "10.2.2.2/30"),
-        ("Ethernet3", "10.2.3.2/30"),
-    ] {
-        add_v4(&mut r_right.neutral, n, c);
-    }
+    add_v4_many(
+        &mut r_right.neutral,
+        &[
+            ("Ethernet0", "198.51.100.1/24"),
+            ("Ethernet1", "10.2.1.2/30"),
+            ("Ethernet2", "10.2.2.2/30"),
+            ("Ethernet3", "10.2.3.2/30"),
+        ],
+    );
     r_right.neutral.routing.static_routes.extend([
         tracked_route(ipv4(192, 0, 2, 0, 24), Ipv4Addr::new(10, 2, 3, 1), 10, 1),
         tracked_route(ipv4(192, 0, 2, 0, 24), Ipv4Addr::new(10, 2, 2, 1), 20, 2),
@@ -361,12 +337,10 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
             flow,
         ))
         .execute(&dp);
-    let asym: Vec<_> = issues
-        .iter()
-        .filter(|i| i.kind == ResiliencyIssueKind::AsymmetricStatefulFailover)
-        .collect();
     assert!(
-        !asym.is_empty(),
+        issues
+            .iter()
+            .any(|i| i.kind == ResiliencyIssueKind::AsymmetricStatefulFailover),
         "expected AsymmetricStatefulFailover when fw-a return link fails: {issues:?}"
     );
 }
@@ -429,13 +403,14 @@ fn post_failover_capacity_violation_detects_10g_to_100m_backup_failover() {
     ]);
 
     let mut r2 = make_dev("r2");
-    for (n, c) in [
-        ("TenGigabitEthernet0/1", "10.0.1.2/30"),
-        ("FastEthernet0/1", "10.0.2.2/30"),
-        ("Ethernet0", "198.51.100.1/24"),
-    ] {
-        add_v4(&mut r2.neutral, n, c);
-    }
+    add_v4_many(
+        &mut r2.neutral,
+        &[
+            ("TenGigabitEthernet0/1", "10.0.1.2/30"),
+            ("FastEthernet0/1", "10.0.2.2/30"),
+            ("Ethernet0", "198.51.100.1/24"),
+        ],
+    );
 
     let snap = with_ab_hosts(
         NetworkSnapshot::new()
@@ -458,12 +433,10 @@ fn post_failover_capacity_violation_detects_10g_to_100m_backup_failover() {
             flow,
         ))
         .execute(&dp);
-    let cap: Vec<_> = issues
-        .iter()
-        .filter(|i| i.kind == ResiliencyIssueKind::PostFailoverCapacityViolation)
-        .collect();
     assert!(
-        !cap.is_empty(),
+        issues
+            .iter()
+            .any(|i| i.kind == ResiliencyIssueKind::PostFailoverCapacityViolation),
         "10G->100M failover should violate 1 Gbps threshold: {issues:?}"
     );
 }

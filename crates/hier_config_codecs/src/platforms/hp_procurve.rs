@@ -1761,4 +1761,116 @@ mod tests {
             .expect("audit to ios");
         assert!(ios_rendered.dropped_residual.is_some());
     }
+
+    #[test]
+    fn stacked_procurve_zero_residual_roundtrip() {
+        let cfg = r#"Running configuration:
+; hpStack_WC Configuration Editor; Created on release #WC.16.11.0013
+; Ver #14:01.02.03:04
+stacking
+   member 1 type "JL322A" mac-address 00005e-005301
+   member 1 priority 255
+   member 2 type "JL322A" mac-address 00005e-005302
+   member 2 priority 254
+   exit
+hostname "SYNTH-MDF-SW01"
+class ipv4 "DNS"
+     10 match udp 0.0.0.0 255.255.255.255 0.0.0.0 255.255.255.255 eq 53
+   exit
+policy user "allowall"
+     10 class ipv4 "DNS" action permit
+   exit
+trunk 1/45,2/45 trk1 trunk
+trunk 1/24-1/25 trk10 lacp
+logging 198.51.100.20 udp 514
+radius-server host 198.51.100.10 encrypted-key "placeholder-radius-hash"
+tacacs-server host 198.51.100.11 encrypted-key "placeholder-tacacs-hash"
+timesync ntp
+ntp unicast
+ntp server 198.51.100.19
+ntp enable
+ip default-gateway 192.0.2.1
+interface 1/1
+   name "UPLINK_CORE"
+   exit
+interface 1/2
+   disable
+   name "UNUSED_PORT"
+   no power-over-ethernet
+   exit
+vlan 1
+   name "DEFAULT_VLAN"
+   no untagged 1/2,Trk1,Trk10
+   untagged 1/1
+   no ip address
+   ipv6 enable
+   ipv6 address dhcp full
+   exit
+vlan 10
+   name "DATA_VLAN"
+   untagged 1/2
+   tagged 1/1,Trk1,Trk10
+   ip address 192.0.2.30 255.255.255.0
+   exit
+spanning-tree
+spanning-tree Trk1 priority 1
+spanning-tree Trk10 priority 4
+spanning-tree mode rapid-pvst
+spanning-tree vlan 1 priority 1
+spanning-tree vlan 10 priority 1
+spanning-tree bpdu-protection-timeout 300
+device-profile name "ap"
+   untagged-vlan 10
+   tagged-vlan 1,10
+   exit
+"#;
+        assert_eq!(crate::detect_platform_from_text(cfg), Platform::HpProcurve);
+        let tree = Tree::from_str(Platform::HpProcurve, cfg).expect("parse stacked procurve");
+        let lowered = lower_tree(&tree).expect("lower stacked procurve");
+        assert!(
+            lowered.residual.is_empty(),
+            "expected zero residual, got: {:?}",
+            lowered.residual.tree.dump_simple(false)
+        );
+        assert_eq!(
+            lowered.neutral.system.hostname.as_deref(),
+            Some("SYNTH-MDF-SW01")
+        );
+        assert_eq!(
+            lowered
+                .neutral
+                .vlans()
+                .map_or(0, std::collections::BTreeMap::len),
+            2
+        );
+        assert_eq!(lowered.neutral.interfaces["1/45"].bundle_id(), Some("trk1"));
+        assert_eq!(
+            lowered.neutral.interfaces["1/24"].bundle_id(),
+            Some("trk10")
+        );
+        assert!(!lowered.neutral.interfaces["1/2"].is_enabled());
+        assert_eq!(
+            lowered.neutral.stp().map(|s| s.mode),
+            Some(StpMode::RapidPvst)
+        );
+        assert_eq!(
+            lowered.neutral.stp().map(|s| s.vlan_priorities.len()),
+            Some(2)
+        );
+
+        let rendered =
+            render_tree(&lowered, Platform::HpProcurve, RenderMode::Strict).expect("render strict");
+        let reparsed = lower_tree(&rendered.tree).expect("re-lower");
+        assert_eq!(
+            reparsed.neutral.system.hostname,
+            lowered.neutral.system.hostname
+        );
+        assert_eq!(
+            reparsed
+                .neutral
+                .vlans()
+                .map_or(0, std::collections::BTreeMap::len),
+            2
+        );
+    }
 }

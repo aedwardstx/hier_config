@@ -14,9 +14,10 @@ use hier_config_dataplane::{
     Dataplane, Flow, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix, TcpFlags,
 };
 use hier_config_ir::{
-    AclAction, AclLine, DEFAULT_VRF, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6AclLine, Ipv6Prefix,
-    NatDirection, NatKind, NatRule, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
-    PrefixList, PrefixListEntry, ResidualConfig, StaticRoute, StaticRouteNextHop, SwitchportMode,
+    AclAction, AclLine, BgpNeighbor, BgpProcess, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol,
+    Ipv4Prefix, Ipv6AccessList, Ipv6AclLine, Ipv6Prefix, NatDirection, NatKind, NatRule,
+    NeutralConfig, NeutralDeviceConfig, NeutralInterface, PrefixList, PrefixListEntry,
+    ResidualConfig, SecurityZone, StaticRoute, StaticRouteNextHop, SwitchportMode,
 };
 use hier_config_questions::{AnswerRow, AnswerTable, AnswerValue};
 use hier_config_topology::{HostEndpoint, NetworkSnapshot};
@@ -484,4 +485,90 @@ pub(crate) fn add_v4(cfg: &mut NeutralConfig, name: &str, cidr: &str) {
 
 pub(crate) fn svec(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
+}
+
+pub(crate) fn parse_eos(raw: &str) -> NeutralDeviceConfig {
+    parse_device(Platform::AristaEos, raw)
+}
+
+pub(crate) fn add_v4_many(cfg: &mut NeutralConfig, ifaces: &[(&str, &str)]) {
+    for &(name, cidr) in ifaces {
+        add_v4(cfg, name, cidr);
+    }
+}
+
+pub(crate) fn add_ipv4_acl(cfg: &mut NeutralConfig, name: &str, lines: Vec<AclLine>) {
+    cfg.security_mut().ipv4_acls.insert(
+        name.to_string(),
+        IpAccessList {
+            name: name.to_string(),
+            lines,
+        },
+    );
+}
+
+pub(crate) fn add_ipv6_acl(cfg: &mut NeutralConfig, name: &str, lines: Vec<Ipv6AclLine>) {
+    cfg.security_mut().ipv6_acls.insert(
+        name.to_string(),
+        Ipv6AccessList {
+            name: name.to_string(),
+            lines,
+        },
+    );
+}
+
+pub(crate) fn add_zone(cfg: &mut NeutralConfig, name: &str, ifaces: &[&str]) {
+    let mut z = SecurityZone::new(name);
+    for &i in ifaces {
+        z = z.with_interface(i);
+    }
+    cfg.security_mut().security_zones.insert(name.into(), z);
+}
+
+pub(crate) fn add_bgp_peer<'a>(
+    bgp: &'a mut BgpProcess,
+    peer_ip: &str,
+    remote_as: u32,
+) -> &'a mut BgpNeighbor {
+    let ip: IpAddr = peer_ip.parse().expect("valid peer IP");
+    let mut n = BgpNeighbor::new(ip);
+    n.remote_as = Some(remote_as);
+    bgp.neighbors.entry(ip).or_insert(n)
+}
+
+pub(crate) fn col_names(table: &AnswerTable) -> Vec<&str> {
+    table.columns().iter().map(|c| c.name.as_str()).collect()
+}
+
+pub(crate) fn find_row2<'a>(
+    table: &'a AnswerTable,
+    c1: &str,
+    v1: &str,
+    c2: &str,
+    v2: &str,
+) -> &'a AnswerRow {
+    table
+        .rows()
+        .iter()
+        .find(|r| row_str(r, c1) == Some(v1) && row_str(r, c2) == Some(v2))
+        .unwrap_or_else(|| panic!("expected row with {c1}=={v1:?} and {c2}=={v2:?}"))
+}
+
+pub(crate) fn has_row(table: &AnswerTable, preds: &[(&str, &str)]) -> bool {
+    table
+        .rows()
+        .iter()
+        .any(|r| preds.iter().all(|&(c, v)| row_str(r, c) == Some(v)))
+}
+
+pub(crate) fn assert_row_strs(row: &AnswerRow, expected: &[(&str, &str)]) {
+    for &(col, val) in expected {
+        assert_eq!(row_str(row, col), Some(val), "col {col}");
+    }
+}
+
+pub(crate) fn assert_row_vals(row: &AnswerRow, expected: &[(&str, AnswerValue)]) {
+    for (col, val) in expected {
+        assert_eq!(row.get(col), Some(val), "col {col}");
+    }
 }

@@ -17,25 +17,32 @@ use hier_config_cloud::{
     load_aws_json_into_snapshot, load_azure_json_into_snapshot, load_gcp_json_into_snapshot,
 };
 use hier_config_codecs::{
-    detect_platform_override, flatten_fortimanager_all, flatten_panorama_all, lower_tree_with_opts,
-    parse_a10_slb, parse_checkpoint_config, parse_cisco_asa_config, parse_f5_bigip_lb,
-    parse_f5_tmsh_config, parse_fastpath_config, parse_fortimanager_adom_json,
-    parse_frr_cumulus_sonic_config, parse_haproxy_lb, parse_linux_network_config, parse_mrv_config,
-    parse_nokia_sros_config, parse_openconfig_json, parse_palo_alto_config,
-    parse_panorama_export_json,
+    DetectionConfidence, HIGH_RESIDUAL_RATIO_THRESHOLD, detect_platform_best_fit,
+    detect_platform_override, detect_platform_with_confidence, flatten_fortimanager_all,
+    flatten_panorama_all, lower_tree_with_opts, parse_a10_slb, parse_checkpoint_config,
+    parse_cisco_asa_config, parse_f5_bigip_lb, parse_f5_tmsh_config, parse_fastpath_config,
+    parse_fortimanager_adom_json, parse_frr_cumulus_sonic_config, parse_haproxy_lb,
+    parse_linux_network_config, parse_mrv_config, parse_nokia_sros_config, parse_openconfig_json,
+    parse_palo_alto_config, parse_panorama_export_json, preprocess_config_text,
 };
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::Dataplane;
 use hier_config_ir::{DeviceConfig, LoweringOptions, NeutralConfig, NeutralDeviceConfig};
-use hier_config_questions::{LazySnapshotStats, Network, StagedNetwork, detect_platform_from_text};
+use hier_config_questions::{LazySnapshotStats, Network, StagedNetwork};
 use hier_config_topology::{
     HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface, OperationalFactBundle,
 };
-use hier_config_viz::{LARGE_FLEET_FOLD_THRESHOLD, LazyDeviceSummary};
+use hier_config_viz::{
+    LARGE_FLEET_FOLD_THRESHOLD, LazyDeviceSummary, extract_cohort_key, regex_matches_device,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::error::ServerError;
+use crate::inventory::{
+    DeviceInventory, InventoryBuildResponse, InventoryDeviceEntry, classify_device_for_inventory,
+    platform_canonical_name,
+};
 use crate::sandbox::resolve_sandboxed_path;
 
 /// Source category of a loaded or discoverable dataset.
@@ -141,12 +148,14 @@ impl Deref for NetworkHolder {
 pub struct LazyFileEntry {
     /// Canonical path to the configuration file on disk.
     pub path: PathBuf,
-    /// Detected core platform from the 4 KB sniff sample + filename hints.
+    /// Detected core platform from inventory, 4 KB sniff sample, or filename hints.
     pub platform: Platform,
-    /// Inferred site/group key (from parent directory or hostname prefix).
+    /// Inferred or inventory-supplied site/group key.
     pub site: String,
-    /// Inferred device role hint (`"router"`, `"switch"`, `"firewall"`, `"load_balancer"`, `"device"`).
-    pub role: &'static str,
+    /// Inferred or inventory-supplied device role (`"router"`, `"switch"`, etc.).
+    pub role: String,
+    /// `true` when `platform` came from an explicit user or sidecar `inventory.json`.
+    pub inventory_pinned: bool,
 }
 
 /// A live loaded snapshot stored in [`crate::registry::SnapshotRegistry`].
@@ -327,7 +336,7 @@ impl LoadedDataset {
                 id: id.clone(),
                 platform: Some(format!("{:?}", entry.platform)),
                 site: entry.site.clone(),
-                role: entry.role.to_string(),
+                role: entry.role.clone(),
             })
             .collect();
         for name in self.network.device_names() {
@@ -422,14 +431,30 @@ impl LoadedDataset {
             expand_l1_coi_bfs(l1, &valid, max_hops, max_devices, &mut selected, &mut queue);
         }
 
-        // 2. If no L1 sidecar expanded the seed, include immediate same-site peers (bounded).
+        // 2. If no L1 sidecar expanded the seed, include a bounded set of same-site peers
+        // (preferring already-hydrated peers first to avoid cold disk/parse overhead).
         if selected.len() <= seeds.len() && !self.lazy_files.is_empty() {
+            let fallback_cap = max_devices.min(12);
             let seed_sites: BTreeSet<String> = selected
                 .iter()
                 .filter_map(|s| self.lazy_files.get(s).map(|e| e.site.clone()))
                 .collect();
+            if let Ok(guard) = self.hydrated_lazy.read() {
+                for name in guard.keys() {
+                    if selected.len() >= fallback_cap {
+                        break;
+                    }
+                    if self
+                        .lazy_files
+                        .get(name)
+                        .is_some_and(|entry| seed_sites.contains(&entry.site))
+                    {
+                        selected.insert(name.clone());
+                    }
+                }
+            }
             for (name, entry) in &self.lazy_files {
-                if selected.len() >= max_devices {
+                if selected.len() >= fallback_cap {
                     break;
                 }
                 if seed_sites.contains(&entry.site) {
@@ -441,22 +466,70 @@ impl LoadedDataset {
         selected.into_iter().collect()
     }
 
-    /// Returns up to `max_devices` member device names matching a folded `cohort_id`
-    /// (`"<site>:<role>:<platform>"` or `"other_fleet"`).
+    /// Returns all device names matching `pattern` regex (case-insensitive unless explicit
+    /// `(?...)` flags are provided) without hydrating any configs.
     #[must_use]
-    pub fn cohort_members(&self, cohort_id: &str, max_devices: usize) -> Vec<String> {
-        let mut out = Vec::new();
-        for summary in self.lazy_device_summaries() {
-            let plat = summary
-                .platform
-                .as_deref()
-                .unwrap_or("generic")
-                .to_ascii_lowercase();
-            let cid = format!("{}:{}:{}", summary.site, summary.role, plat);
-            if cid == cohort_id || cohort_id == "other_fleet" {
-                out.push(summary.id);
-                if out.len() >= max_devices {
+    pub fn match_devices_regex(&self, pattern: &str) -> Vec<String> {
+        let trimmed = pattern.trim();
+        if trimmed.is_empty() {
+            return self.device_names();
+        }
+        self.device_names()
+            .into_iter()
+            .filter(|name| regex_matches_device(trimmed, name))
+            .collect()
+    }
+
+    /// Returns member device names matching a folded `cohort_id`
+    /// (`"<site>:<role>:<platform>"`, `"regex:<key>"`, or `"other_fleet"`),
+    /// scanning `lazy_files` directly without allocating 4,600+ summary structs.
+    ///
+    /// Pass `max_devices = None` to return all members without artificial caps.
+    #[must_use]
+    pub fn cohort_members(
+        &self,
+        cohort_id: &str,
+        cohort_regex: Option<&str>,
+        max_devices: Option<usize>,
+    ) -> Vec<String> {
+        let cap = max_devices.unwrap_or(usize::MAX);
+        let mut out = Vec::with_capacity(cap.min(64));
+        let is_other = cohort_id == "other_fleet";
+        let regex_key = cohort_id.strip_prefix("regex:");
+        let cregex = cohort_regex.map(str::trim).filter(|s| !s.is_empty());
+
+        let matches_entry = |id: &str, site: &str, role: &str, plat: Option<Platform>| -> bool {
+            if let Some(target_key) = regex_key {
+                if let Some(pat) = cregex {
+                    extract_cohort_key(pat, id).unwrap_or_else(|| "other".to_string()) == target_key
+                } else {
+                    site.eq_ignore_ascii_case(target_key)
+                }
+            } else {
+                is_other || matches_cohort_id(cohort_id, site, role, plat)
+            }
+        };
+
+        for (id, entry) in &self.lazy_files {
+            if out.len() >= cap {
+                break;
+            }
+            if matches_entry(id, &entry.site, &entry.role, Some(entry.platform)) {
+                out.push(id.clone());
+            }
+        }
+        if out.len() < cap && self.network.stats().total_devices > 0 {
+            for name in self.network.device_names() {
+                if out.len() >= cap {
                     break;
+                }
+                if self.lazy_files.contains_key(&name) {
+                    continue;
+                }
+                let site = infer_site_hint(&name, None);
+                let role = infer_role_hint(&name);
+                if matches_entry(&name, &site, role, None) {
+                    out.push(name);
                 }
             }
         }
@@ -570,6 +643,21 @@ impl LoadedDataset {
     }
 }
 
+fn matches_cohort_id(cohort_id: &str, site: &str, role: &str, platform: Option<Platform>) -> bool {
+    let mut parts = cohort_id.splitn(3, ':');
+    let (Some(c_site), Some(c_role), Some(c_plat)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if c_site != site || c_role != role {
+        return false;
+    }
+    match platform {
+        Some(p) => format!("{p:?}").eq_ignore_ascii_case(c_plat),
+        None => c_plat.eq_ignore_ascii_case("generic"),
+    }
+}
+
 fn expand_l1_coi_bfs(
     l1: &Layer1Topology,
     valid: &BTreeSet<String>,
@@ -615,7 +703,64 @@ fn hydrate_lazy_file_entry(
             entry.path.display()
         ))
     })?;
-    let tree = Tree::from_str(entry.platform, &text).map_err(|err| {
+    let preprocessed = preprocess_config_text(entry.platform, &text);
+    let initial = Tree::from_str(entry.platform, &preprocessed)
+        .ok()
+        .and_then(|tree| lower_tree_with_opts(&tree, LoweringOptions::default()).ok());
+
+    if !entry.inventory_pinned {
+        let should_try_best_fit = match &initial {
+            None => true,
+            Some(dev) => {
+                let effective = preprocessed
+                    .lines()
+                    .filter(|l| {
+                        let t = l.trim();
+                        !t.is_empty()
+                            && !t.starts_with('!')
+                            && !t.starts_with(';')
+                            && !t.starts_with('#')
+                            && !t.eq_ignore_ascii_case("exit")
+                    })
+                    .count()
+                    .max(1);
+                let res_leaves = dev
+                    .residual
+                    .tree
+                    .arena
+                    .iter()
+                    .filter(|(_, n)| n.parent.is_some() && n.is_leaf())
+                    .count();
+                #[allow(clippy::cast_precision_loss)]
+                let ratio = res_leaves as f64 / effective as f64;
+                ratio > HIGH_RESIDUAL_RATIO_THRESHOLD
+            }
+        };
+        if should_try_best_fit {
+            let best = detect_platform_best_fit(&text, Some(entry.platform));
+            if best.platform != entry.platform {
+                tracing::info!(
+                    device = %dev_name,
+                    from = ?entry.platform,
+                    to = ?best.platform,
+                    residual_ratio = best.residual_ratio,
+                    "best-fit trial-load rescued misdetected device platform during hydration"
+                );
+                let best_pre = preprocess_config_text(best.platform, &text);
+                if let Ok(tree) = Tree::from_str(best.platform, &best_pre)
+                    && let Ok(dev) = lower_tree_with_opts(&tree, LoweringOptions::default())
+                {
+                    return Ok(dev);
+                }
+            }
+        }
+    }
+
+    if let Some(dev) = initial {
+        return Ok(dev);
+    }
+
+    let tree = Tree::from_str(entry.platform, &preprocessed).map_err(|err| {
         ServerError::BadRequest(format!("failed to parse device '{dev_name}': {err}"))
     })?;
     lower_tree_with_opts(&tree, LoweringOptions::default()).map_err(|err| {
@@ -718,7 +863,13 @@ fn is_config_cli_ext(path: &Path) -> bool {
 fn is_metadata_json(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(|s| s.to_str()),
-        Some("layer1_topology.json" | "topology.json" | "facts.json" | "manifest.json")
+        Some(
+            "layer1_topology.json"
+                | "topology.json"
+                | "facts.json"
+                | "manifest.json"
+                | "inventory.json",
+        )
     )
 }
 
@@ -1541,8 +1692,8 @@ fn looks_like_non_config_sample(sample: &str) -> bool {
     MARKUP_PREFIXES.iter().any(|p| lower_prefix.starts_with(p))
 }
 
-fn is_candidate_config_file(path: &Path, check_contents: bool) -> bool {
-    if !path.is_file() || is_known_non_config_file(path) {
+fn is_candidate_config_path(path: &Path, check_contents: bool) -> bool {
+    if is_known_non_config_file(path) {
         return false;
     }
     let known_or_extless = is_preferred_config_ext(path)
@@ -1567,27 +1718,91 @@ fn collect_config_files_recursive(
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
 
-    for path in paths {
-        if path.is_dir() {
-            if let Some(name) = path.file_name().and_then(|s| s.to_str())
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let is_dir = if ft.is_symlink() {
+            path.is_dir()
+        } else {
+            ft.is_dir()
+        };
+        if is_dir {
+            if let Some(name) = entry.file_name().to_str()
                 && is_skipped_dir_name(name)
             {
                 continue;
             }
             collect_config_files_recursive(&path, depth + 1, check_contents, out);
-        } else if is_candidate_config_file(&path, check_contents) {
-            out.push(path);
+        } else {
+            let is_file = if ft.is_symlink() {
+                path.is_file()
+            } else {
+                ft.is_file()
+            };
+            if is_file && is_candidate_config_path(&path, check_contents) {
+                out.push(path);
+            }
         }
     }
 }
 
-fn count_dir_config_files_fast(dir: &Path) -> usize {
-    let mut files = Vec::new();
-    collect_config_files_recursive(dir, 0, false, &mut files);
-    files.len()
+fn collect_config_files_parallel(dir: &Path, check_contents: bool) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut top_files = Vec::new();
+    let mut top_dirs = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let is_dir = if ft.is_symlink() {
+            path.is_dir()
+        } else {
+            ft.is_dir()
+        };
+        if is_dir {
+            if let Some(name) = entry.file_name().to_str()
+                && is_skipped_dir_name(name)
+            {
+                continue;
+            }
+            top_dirs.push(path);
+        } else {
+            let is_file = if ft.is_symlink() {
+                path.is_file()
+            } else {
+                ft.is_file()
+            };
+            if is_file && is_candidate_config_path(&path, check_contents) {
+                top_files.push(path);
+            }
+        }
+    }
+
+    if top_dirs.len() >= 4 {
+        for chunk_files in run_parallel_chunks(&top_dirs, |dirs| {
+            let mut local = Vec::new();
+            for sub in dirs {
+                collect_config_files_recursive(sub, 1, check_contents, &mut local);
+            }
+            local
+        }) {
+            top_files.extend(chunk_files);
+        }
+    } else {
+        for sub in &top_dirs {
+            collect_config_files_recursive(sub, 1, check_contents, &mut top_files);
+        }
+    }
+
+    top_files.sort();
+    top_files
 }
 
 fn assign_repo_root_keys(repos_roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
@@ -1610,23 +1825,23 @@ fn assign_repo_root_keys(repos_roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// Discovers each configured `--repos-dir` root as **ONE single giant snapshot/scenario**
-/// (`repo:<dir_name>`) without reading or parsing config files at startup.
-///
-/// All config files discovered recursively within a `--repos-dir` belong to that single
-/// snapshot rather than splitting every subdirectory into a separate micro-snapshot.
-#[must_use]
-pub fn discover_repo_dirs(repos_roots: &[PathBuf]) -> Vec<DatasetCatalogEntry> {
+pub(crate) fn discover_repo_dirs_with_files(
+    repos_roots: &[PathBuf],
+) -> (Vec<DatasetCatalogEntry>, BTreeMap<PathBuf, Vec<PathBuf>>) {
     let mut catalog = Vec::new();
+    let mut files_by_root = BTreeMap::new();
 
     for (repo_key, root) in assign_repo_root_keys(repos_roots) {
         if !root.is_dir() {
             continue;
         }
-        let count = count_dir_config_files_fast(&root);
+        let canon = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let files = collect_config_files_parallel(&canon, false);
+        let count = files.len();
         if count == 0 {
             continue;
         }
+        files_by_root.insert(canon, files);
         catalog.push(DatasetCatalogEntry {
             id: format!("repo:{repo_key}"),
             kind: DatasetKind::SnapshotDir,
@@ -1641,7 +1856,17 @@ pub fn discover_repo_dirs(repos_roots: &[PathBuf]) -> Vec<DatasetCatalogEntry> {
     }
 
     catalog.sort_by(|a, b| a.id.cmp(&b.id));
-    catalog
+    (catalog, files_by_root)
+}
+
+/// Discovers each configured `--repos-dir` root as **ONE single giant snapshot/scenario**
+/// (`repo:<dir_name>`) without reading or parsing config files at startup.
+///
+/// All config files discovered recursively within a `--repos-dir` belong to that single
+/// snapshot rather than splitting every subdirectory into a separate micro-snapshot.
+#[must_use]
+pub fn discover_repo_dirs(repos_roots: &[PathBuf]) -> Vec<DatasetCatalogEntry> {
+    discover_repo_dirs_with_files(repos_roots).0
 }
 
 /// Loads a `repo:<dir_name>` (or explicit sandboxed `repo:<subpath>`) directory from
@@ -1655,6 +1880,30 @@ pub fn load_repo_subdir(
     repos_roots: &[PathBuf],
     rel_path: &str,
 ) -> Result<LoadedDataset, ServerError> {
+    load_repo_subdir_with_cache(repos_roots, rel_path, None, None)
+}
+
+/// Loads a `repo:<rel_path>` dataset with an optional explicit user [`DeviceInventory`]
+/// giving highest-precedence platform/site/role overrides.
+///
+/// # Errors
+///
+/// Returns [`ServerError`] on sandbox violation, missing directory, or if no valid config
+/// files can be loaded.
+pub fn load_repo_subdir_with_inventory(
+    repos_roots: &[PathBuf],
+    rel_path: &str,
+    user_inventory: Option<&DeviceInventory>,
+) -> Result<LoadedDataset, ServerError> {
+    load_repo_subdir_with_cache(repos_roots, rel_path, None, user_inventory)
+}
+
+pub(crate) fn load_repo_subdir_with_cache(
+    repos_roots: &[PathBuf],
+    rel_path: &str,
+    cached_files: Option<&BTreeMap<PathBuf, Vec<PathBuf>>>,
+    user_inventory: Option<&DeviceInventory>,
+) -> Result<LoadedDataset, ServerError> {
     if repos_roots.is_empty() {
         return Err(ServerError::BadRequest(
             "repositories directory not configured (--repos-dir)".to_string(),
@@ -1664,10 +1913,16 @@ pub fn load_repo_subdir(
     // Single Giant Scenario Mode: `repo:<dir_name>` loads the entire matching `--repos-dir` root.
     for (repo_key, root) in assign_repo_root_keys(repos_roots) {
         if repo_key == rel_path && root.is_dir() {
-            return load_config_dir(
+            let prediscovered = cached_files.and_then(|map| {
+                let canon = fs::canonicalize(&root).ok()?;
+                map.get(&canon).cloned()
+            });
+            return load_config_dir_with_candidates(
                 format!("repo:{rel_path}"),
                 &root,
                 Some(rel_path.to_string()),
+                prediscovered,
+                user_inventory,
             );
         }
     }
@@ -1677,10 +1932,13 @@ pub fn load_repo_subdir(
     for root in repos_roots {
         match resolve_sandboxed_path(root, Path::new(rel_path)) {
             Ok(dir) => {
-                return load_config_dir(
+                let prediscovered = cached_files.and_then(|map| map.get(&dir).cloned());
+                return load_config_dir_with_candidates(
                     format!("repo:{rel_path}"),
                     &dir,
                     Some(rel_path.to_string()),
+                    prediscovered,
+                    user_inventory,
                 );
             }
             Err(ServerError::PathSandboxViolation(msg)) => {
@@ -1875,9 +2133,12 @@ fn detect_config_kind(path: &Path, text: &str) -> DetectedConfigKind {
         return DetectedConfigKind::Standalone("HAPROXY");
     }
 
-    // Standard core platform detection + filename hints
-    let mut plat = detect_platform_override(detect_platform_from_text(sample), sample);
-    if matches!(plat, Platform::Generic | Platform::CiscoIos) {
+    // Standard core platform detection + filename hints (only on low-confidence fallback)
+    let fast = detect_platform_with_confidence(sample);
+    let mut plat = detect_platform_override(fast.platform, sample);
+    if fast.confidence == DetectionConfidence::Low
+        && matches!(plat, Platform::Generic | Platform::CiscoIos)
+    {
         const NAME_HINTS: &[(&[&str], Platform)] = &[
             (&["junos", "juniper"], Platform::JuniperJunos),
             (&["eos", "arista"], Platform::AristaEos),
@@ -1967,11 +2228,11 @@ fn infer_site_hint(dev_name: &str, rel_parent: Option<&str>) -> String {
 }
 
 fn read_sniff_sample(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
+    let mut file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CONFIG_FILE_BYTES {
         return None;
     }
-    let mut file = fs::File::open(path).ok()?;
     let mut buf = [0u8; SNIFF_BYTES];
     let n = file.read(&mut buf).ok()?;
     if n == 0 {
@@ -2153,6 +2414,35 @@ pub fn load_config_dir(
     dir: &Path,
     name_override: Option<String>,
 ) -> Result<LoadedDataset, ServerError> {
+    load_config_dir_with_candidates(id, dir, name_override, None, None)
+}
+
+/// Loads a local directory of network configuration files as a single lazy snapshot,
+/// applying highest-precedence platform/site/role overrides from `user_inventory`
+/// (if provided) and an auto-detected `<dir>/inventory.json` sidecar (if present).
+///
+/// # Errors
+///
+/// Returns [`ServerError`] if `dir` does not exist, is not a directory, or contains no
+/// loadable configuration files.
+#[allow(clippy::too_many_lines)]
+pub fn load_config_dir_with_inventory(
+    id: impl Into<String>,
+    dir: &Path,
+    name_override: Option<String>,
+    user_inventory: Option<&DeviceInventory>,
+) -> Result<LoadedDataset, ServerError> {
+    load_config_dir_with_candidates(id, dir, name_override, None, user_inventory)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn load_config_dir_with_candidates(
+    id: impl Into<String>,
+    dir: &Path,
+    name_override: Option<String>,
+    prediscovered_candidates: Option<Vec<PathBuf>>,
+    user_inventory: Option<&DeviceInventory>,
+) -> Result<LoadedDataset, ServerError> {
     let started = Instant::now();
     let id = id.into();
     let canon = fs::canonicalize(dir).map_err(|err| {
@@ -2168,9 +2458,18 @@ pub fn load_config_dir(
         )));
     }
 
-    // Step 1: Fast metadata-only recursive walk (zero file opens).
-    let mut candidate_paths = Vec::new();
-    collect_config_files_recursive(&canon, 0, false, &mut candidate_paths);
+    // Load optional `<dir>/inventory.json` sidecar and overlay explicit `--inventory` on top.
+    let sidecar_inv = DeviceInventory::load_sidecar(&canon);
+    let effective_inventory: Option<DeviceInventory> = match (user_inventory, sidecar_inv) {
+        (Some(u), Some(s)) => Some(u.clone().with_fallback(s)),
+        (Some(u), None) => Some(u.clone()),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    };
+
+    // Step 1: Fast parallel metadata-only recursive walk (or reuse cached catalog scan).
+    let candidate_paths =
+        prediscovered_candidates.unwrap_or_else(|| collect_config_files_parallel(&canon, false));
     if candidate_paths.is_empty() {
         return Err(ServerError::BadRequest(format!(
             "directory '{}' contains no loadable config files",
@@ -2210,15 +2509,30 @@ pub fn load_config_dir(
                     .ok()
                     .and_then(Path::parent)
                     .map(normalize_rel_path);
-                let site = infer_site_hint(&dev_name, rel_parent.as_deref());
-                let role = infer_role_hint(&dev_name);
+                let mut resolved_platform = platform;
+                let mut site = infer_site_hint(&dev_name, rel_parent.as_deref());
+                let mut role = infer_role_hint(&dev_name).to_string();
+                let mut inventory_pinned = false;
+                if let Some(inv) = &effective_inventory
+                    && let Some(matched) = inv.resolve(&dev_name)
+                {
+                    resolved_platform = matched.platform;
+                    if let Some(s) = matched.site {
+                        site = s;
+                    }
+                    if let Some(r) = matched.role {
+                        role = r;
+                    }
+                    inventory_pinned = true;
+                }
                 lazy_files.insert(
                     dev_name,
                     LazyFileEntry {
                         path,
-                        platform,
+                        platform: resolved_platform,
                         site,
                         role,
+                        inventory_pinned,
                     },
                 );
             }
@@ -2263,4 +2577,171 @@ pub fn load_config_dir(
     ds.load_duration_ms = load_duration_ms;
     ds.source_path = Some(canon);
     Ok(ds)
+}
+
+/// Runs parallel signature + best-fit trial-load platform detection across all
+/// discovered configuration files in `dir` and returns the constructed
+/// [`InventoryBuildResponse`].
+///
+/// # Errors
+///
+/// Returns [`ServerError`] if `dir` cannot be read or contains no loadable configs.
+pub fn build_inventory_for_dir(
+    dir: &Path,
+    existing: Option<&DeviceInventory>,
+    force_trial_load: bool,
+) -> Result<InventoryBuildResponse, ServerError> {
+    let ds = load_config_dir_with_inventory("inventory-build", dir, None, existing)?;
+    ds.build_inventory(force_trial_load)
+}
+
+impl LoadedDataset {
+    /// Exports the snapshot's current effective device platform/site/role mapping
+    /// as a [`DeviceInventory`].
+    #[must_use]
+    pub fn export_inventory(&self) -> DeviceInventory {
+        let mut devices = BTreeMap::new();
+        for (name, entry) in &self.lazy_files {
+            devices.insert(
+                name.clone(),
+                InventoryDeviceEntry {
+                    platform: platform_canonical_name(entry.platform).to_string(),
+                    site: Some(entry.site.clone()),
+                    role: Some(entry.role.clone()),
+                    confidence: Some(
+                        if entry.inventory_pinned {
+                            "user"
+                        } else {
+                            "auto"
+                        }
+                        .to_string(),
+                    ),
+                    residual_ratio: None,
+                    reason: None,
+                },
+            );
+        }
+        for (name, (plat_opt, _)) in &self.raw_sources {
+            if !devices.contains_key(name) {
+                let plat = plat_opt.unwrap_or(Platform::Generic);
+                devices.insert(
+                    name.clone(),
+                    InventoryDeviceEntry {
+                        platform: platform_canonical_name(plat).to_string(),
+                        site: None,
+                        role: Some(infer_role_hint(name).to_string()),
+                        confidence: Some("auto".to_string()),
+                        residual_ratio: None,
+                        reason: None,
+                    },
+                );
+            }
+        }
+        DeviceInventory {
+            schema_version: 1,
+            default_platform: None,
+            devices,
+            rules: Vec::new(),
+        }
+    }
+
+    /// Runs parallel signature + best-fit trial-load classification across all
+    /// devices in this snapshot, returning an [`InventoryBuildResponse`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] if no devices can be classified.
+    pub fn build_inventory(
+        &self,
+        force_trial_load: bool,
+    ) -> Result<InventoryBuildResponse, ServerError> {
+        struct BuildItem {
+            name: String,
+            path: Option<PathBuf>,
+            hint_plat: Option<Platform>,
+            site: String,
+            role: String,
+            pinned: bool,
+        }
+        let items: Vec<BuildItem> = if self.lazy_files.is_empty() {
+            self.device_names()
+                .into_iter()
+                .map(|name| {
+                    let hint_plat = self.raw_sources.get(&name).and_then(|(p, _)| *p);
+                    let site = infer_site_hint(&name, None);
+                    let role = infer_role_hint(&name).to_string();
+                    BuildItem {
+                        name,
+                        path: None,
+                        hint_plat,
+                        site,
+                        role,
+                        pinned: false,
+                    }
+                })
+                .collect()
+        } else {
+            self.lazy_files
+                .iter()
+                .map(|(name, entry)| BuildItem {
+                    name: name.clone(),
+                    path: Some(entry.path.clone()),
+                    hint_plat: Some(entry.platform),
+                    site: entry.site.clone(),
+                    role: entry.role.clone(),
+                    pinned: entry.inventory_pinned,
+                })
+                .collect()
+        };
+
+        let chunk_results = run_parallel_chunks(&items, |chunk| {
+            let mut local = Vec::with_capacity(chunk.len());
+            for item in chunk {
+                let text_opt = if let Some(p) = &item.path {
+                    fs::read_to_string(p).ok()
+                } else {
+                    self.read_raw_source(&item.name)
+                };
+                let Some(text) = text_opt else {
+                    continue;
+                };
+                let hint = if item.pinned { item.hint_plat } else { None };
+                let (entry, used_trial) = classify_device_for_inventory(
+                    &text,
+                    hint,
+                    Some(item.site.clone()),
+                    Some(item.role.clone()),
+                    force_trial_load,
+                );
+                local.push((item.name.clone(), entry, used_trial));
+            }
+            local
+        });
+
+        let mut devices = BTreeMap::new();
+        let mut platform_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut trial_load_count = 0_usize;
+        for chunk in chunk_results {
+            for (name, entry, used_trial) in chunk {
+                if used_trial {
+                    trial_load_count += 1;
+                }
+                *platform_counts.entry(entry.platform.clone()).or_insert(0) += 1;
+                devices.insert(name, entry);
+            }
+        }
+
+        Ok(InventoryBuildResponse {
+            total_devices: devices.len(),
+            trial_load_count,
+            platform_counts,
+            written_path: None,
+            inventory: DeviceInventory {
+                schema_version: 1,
+                default_platform: None,
+                devices,
+                rules: Vec::new(),
+            },
+        })
+    }
 }

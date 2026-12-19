@@ -758,6 +758,153 @@ async fn ssr_topology_lens_pills_projection_form_and_clear_focus_route_cleanly()
 }
 
 #[tokio::test]
+async fn ssr_resizable_panels_regex_cohorts_url_preservation_and_canvas_toggle() {
+    let app = make_ui_app(false, true);
+    let topo_html = get_ok(
+        &app,
+        "/?snapshot=scenario:bgp_session_mcdc&tab=topology&lens=l3_routing&node_regex=%5Ear-&cohort_regex=%5E%28%5Ba-z%5D%7B2%2C4%7D%29-&expand_all=true",
+    )
+    .await;
+    assert_contains_all(
+        &topo_html,
+        &[
+            // Resizable panels & localStorage persistence
+            "data-testid=\"inspector-resize-handle\"",
+            "data-testid=\"canvas-resize-handle\"",
+            "data-testid=\"topo-split-resize\"",
+            "hc_panel_size:",
+            "dblclick",
+            // Regex cohort controls & saved cohort presets
+            "data-testid=\"node-regex-input\"",
+            "data-testid=\"cohort-regex-input\"",
+            "data-testid=\"save-cohort-btn\"",
+            "data-testid=\"saved-cohorts-bar\"",
+            "data-testid=\"expand-all-toggle\"",
+            "hc_saved_cohorts",
+            // URL preservation across lens pills & mgmt links
+            "node_regex=%5Ear-",
+            "cohort_regex=%5E%28%5Ba-z%5D%7B2%2C4%7D%29-",
+            "expand_all=true",
+            // Canvas renderer toggle & element
+            "data-testid=\"renderer-toggle\"",
+            "data-testid=\"viz-canvas\"",
+        ],
+    );
+
+    let explorer_html = get_ok(&app, "/?snapshot=scenario:bgp_session_mcdc&tab=explorer").await;
+    assert_contains_all(
+        &explorer_html,
+        &[
+            "id=\"explorer-split-grid\"",
+            "data-testid=\"explorer-resize-1\"",
+            "data-testid=\"explorer-resize-2\"",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn ssr_large_regex_expand_over_120_devices_uses_canvas_and_skips_inline_svg() {
+    let repo_dir = std::env::temp_dir().join(format!(
+        "hc_ui_regex_260_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&repo_dir).expect("mkdir temp repo");
+    for i in 0..260_usize {
+        let name = if i < 160 {
+            format!("ar-rtr-{i:03}")
+        } else {
+            format!("ny-rtr-{i:03}")
+        };
+        let ddir = repo_dir.join(&name);
+        std::fs::create_dir_all(&ddir).expect("mkdir dev");
+        std::fs::write(
+            ddir.join("running-config"),
+            format!(
+                "hostname {name}\n!\ninterface Loopback0\n ip address 10.10.{}.{}/32\n!\n",
+                (i / 250) + 1,
+                (i % 250) + 1
+            ),
+        )
+        .expect("write cfg");
+    }
+
+    let ds = load_config_dir(
+        "repo:ui_regex_260",
+        &repo_dir,
+        Some("ui_regex_260".to_string()),
+    )
+    .expect("load 260-device repo");
+    let registry = Arc::new(SnapshotRegistry::new(None, None));
+    registry.insert(ds);
+    let app = build_app_router(Arc::new(AppState::new(
+        registry,
+        AuthConfig::default(),
+        false,
+    )));
+
+    // 1. Custom cohort_regex groups all 160 AR devices into 1 cohort and 100 NY devices into 1 cohort
+    let cohort_html = get_ok(
+        &app,
+        "/?snapshot=repo:ui_regex_260&tab=topology&cohort_regex=%5E%28%5Ba-z%5D%7B2%2C4%7D%29-",
+    )
+    .await;
+    assert_contains_all(
+        &cohort_html,
+        &[
+            "cohort:regex:ar",
+            "ar (×160)",
+            "cohort:regex:ny",
+            "ny (×100)",
+        ],
+    );
+
+    // 2. Expanding regex cohort (160 devices > 120) bypasses the 100-device wall & switches to <canvas>
+    let started = std::time::Instant::now();
+    let expanded_html = get_ok(
+        &app,
+        "/?snapshot=repo:ui_regex_260&tab=topology&expand_cohort=regex:ar&cohort_regex=%5E%28%5Ba-z%5D%7B2%2C4%7D%29-",
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_contains_all(
+        &expanded_html,
+        &[
+            "data-render-mode=\"canvas\"",
+            "data-node-count=\"160\"",
+            "data-testid=\"viz-canvas\"",
+            "Canvas (60fps)",
+            "ar-rtr-000",
+            "ar-rtr-159",
+        ],
+    );
+    assert_contains_none(&expanded_html, &["<svg class=\"viz-svg\""]);
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "Expanding 160-device regex cohort took too long: {elapsed:?}"
+    );
+
+    // 3. Direct node_regex=^ar- also renders all 160 AR devices in <canvas> mode
+    let regex_html = get_ok(
+        &app,
+        "/?snapshot=repo:ui_regex_260&tab=topology&node_regex=%5Ear-",
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&repo_dir);
+    assert_contains_all(
+        &regex_html,
+        &[
+            "data-render-mode=\"canvas\"",
+            "data-node-count=\"160\"",
+            "data-testid=\"viz-canvas\"",
+        ],
+    );
+    assert_contains_none(&regex_html, &["<svg class=\"viz-svg\""]);
+}
+
+#[tokio::test]
 async fn ssr_switching_summarizes_stp_vlan_priorities_and_exposes_vlan_interface_drilldown() {
     let repo_dir =
         std::env::temp_dir().join(format!("hier_config_ui_vlan_stp_{}", std::process::id()));
@@ -860,6 +1007,133 @@ interface GigabitEthernet0/2
             "Trunk Allowed VLAN Ports",
             "Other / Tunnel / QinQ Ports",
         ],
+    );
+
+    let _ = std::fs::remove_dir_all(&repo_dir);
+}
+
+fn create_synthetic_1500_repo(prefix: &str) -> PathBuf {
+    let repo_dir = std::env::temp_dir().join(format!("{prefix}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo_dir);
+    std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    for i in 0..1_500_usize {
+        let site = format!("site{:02}", i % 50);
+        let role = if i % 3 == 0 { "rtr" } else { "sw" };
+        let name = format!("{site}-{role}-{i:04}");
+        let ddir = repo_dir.join(&name);
+        std::fs::create_dir_all(&ddir).expect("mkdir dev");
+        std::fs::write(
+            ddir.join("running-config"),
+            format!(
+                "hostname {name}\n!\ninterface Loopback0\n ip address 10.10.{}.{}/32\n!\ninterface Ethernet1\n ip address 10.20.{}.{}/31\n!\n",
+                (i / 250) + 1,
+                i % 250,
+                (i / 120) + 1,
+                (i % 120) * 2
+            ),
+        )
+        .expect("write cfg");
+    }
+    repo_dir
+}
+
+#[tokio::test]
+async fn perf_regression_1500_device_ssr_and_load_dataset_within_budget() {
+    let repo_dir = create_synthetic_1500_repo("hier_config_ui_perf_1500");
+
+    let registry =
+        Arc::new(SnapshotRegistry::new(None, None).with_repos_dirs(vec![repo_dir.clone()]));
+    let app = build_app_router(Arc::new(AppState::new(
+        registry,
+        AuthConfig::default(),
+        false,
+    )));
+
+    // 1. Initial GET / populates catalog + repo_files_cache.
+    let _ = get_ok(&app, "/").await;
+
+    // 2. POST /ui/load-dataset loads 1,500-device repo reusing cached scan + parallel 4 KB sniff.
+    let t_load = std::time::Instant::now();
+    let status = post_form_status(
+        &app,
+        "/ui/load-dataset",
+        &format!(
+            "dataset_id=repo:{}&tab=topology",
+            repo_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .expect("dir name")
+        ),
+    )
+    .await;
+    let load_ms = t_load.elapsed().as_millis();
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(
+        load_ms < 1_500,
+        "POST /ui/load-dataset on 1,500-device repo took {load_ms}ms (budget < 1500ms)"
+    );
+
+    let snap_id = format!(
+        "repo:{}",
+        repo_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("dir name")
+    );
+
+    // 3. Warm GET / on folded topology stays well under 200 ms.
+    let topo_uri = format!("/?snapshot={snap_id}&tab=topology&lens=l3_routing&fold=true");
+    let _ = get_ok(&app, &topo_uri).await;
+    let t_topo_warm = std::time::Instant::now();
+    let topo_html = get_ok(&app, &topo_uri).await;
+    let topo_warm_ms = t_topo_warm.elapsed().as_millis();
+    assert_contains_all(&topo_html, &["data-testid=\"large-fleet-banner\""]);
+    assert!(
+        topo_warm_ms < 200,
+        "warm GET / (topology) on 1,500-device repo took {topo_warm_ms}ms (budget < 200ms)"
+    );
+
+    // 4. Warm GET / on explorer tab hits device_model_cache and stays well under 200 ms.
+    let exp_uri = format!("/?snapshot={snap_id}&tab=explorer&device=site00-rtr-0000");
+    let _ = get_ok(&app, &exp_uri).await;
+    let t_exp_warm = std::time::Instant::now();
+    let exp_html = get_ok(&app, &exp_uri).await;
+    let exp_warm_ms = t_exp_warm.elapsed().as_millis();
+    assert_contains_all(&exp_html, &["site00-rtr-0000", "Loopback0"]);
+    assert!(
+        exp_warm_ms < 200,
+        "warm GET / (explorer) on 1,500-device repo took {exp_warm_ms}ms (budget < 200ms)"
+    );
+
+    // 5. Warm GET / on expanded cohort stays well under 200 ms.
+    let cohort_uri = format!(
+        "/?snapshot={snap_id}&tab=topology&lens=l3_routing&fold=true&expand_cohort=site00:router:ciscoios"
+    );
+    let _ = get_ok(&app, &cohort_uri).await;
+    let t_cohort_warm = std::time::Instant::now();
+    let _ = get_ok(&app, &cohort_uri).await;
+    let cohort_warm_ms = t_cohort_warm.elapsed().as_millis();
+    assert!(
+        cohort_warm_ms < 200,
+        "warm GET / (expand_cohort) on 1,500-device repo took {cohort_warm_ms}ms (budget < 200ms)"
+    );
+
+    // 6. Scoped GET .../relationships?q=... stays fast (< 300ms cold, < 50ms warm).
+    let rel_uri = format!("/api/v1/snapshots/{snap_id}/relationships?q=site00-rtr-0000&limit=50");
+    let t_rel_cold = std::time::Instant::now();
+    let _ = get_ok(&app, &rel_uri).await;
+    let rel_cold_ms = t_rel_cold.elapsed().as_millis();
+    assert!(
+        rel_cold_ms < 300,
+        "cold scoped GET .../relationships took {rel_cold_ms}ms (budget < 300ms)"
+    );
+
+    let t_rel_warm = std::time::Instant::now();
+    let _ = get_ok(&app, &rel_uri).await;
+    let rel_warm_ms = t_rel_warm.elapsed().as_millis();
+    assert!(
+        rel_warm_ms < 50,
+        "warm scoped GET .../relationships took {rel_warm_ms}ms (budget < 50ms)"
     );
 
     let _ = std::fs::remove_dir_all(&repo_dir);

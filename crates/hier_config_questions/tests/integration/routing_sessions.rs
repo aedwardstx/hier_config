@@ -1,7 +1,8 @@
 //! Integration tests for [`BgpSessionCompatibilityQuestion`],
 //! [`OspfSessionCompatibilityQuestion`], and dynamic [`RoutesQuestion`] output.
 
-use hier_config_core::Platform;
+use std::fmt::Write as _;
+
 use hier_config_dataplane::{Dataplane, RouteProtocol};
 use hier_config_questions::{
     BgpSessionCompatibilityQuestion, BgpSessionStatus, OspfSessionCompatibilityQuestion,
@@ -9,7 +10,7 @@ use hier_config_questions::{
 };
 use hier_config_topology::NetworkSnapshot;
 
-use crate::common::{parse_device, row_str, svec};
+use crate::common::{find_row, has_row, parse_eos, parse_ios, row_str, svec};
 
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -23,15 +24,16 @@ fn bgp_session_compatibility_detects_unique_match_no_remote_as_and_mismatches() 
     //   - 192.0.2.99 -> nonexistent peer IP -> INCOMPATIBLE
     let mut r1 = String::from("hostname r1\n");
     for (idx, oct) in [(1, 12), (2, 13), (3, 14), (4, 15), (5, 16)] {
-        r1.push_str(&format!(
+        let _ = write!(
+            r1,
             "interface Ethernet{idx}\n no switchport\n ip address 10.0.{oct}.1/30\n"
-        ));
+        );
     }
     r1.push_str(
         "router bgp 65001\n router-id 10.0.0.1\n neighbor 10.0.12.2 remote-as 65002\n neighbor 10.0.12.2 password 0 SharedKey\n neighbor 10.0.13.2 remote-as 65003\n neighbor 10.0.13.2 password 0 OnlyOnR1\n neighbor 10.0.14.2 remote-as 65999\n neighbor 10.0.15.2 description IncompletePeer\n neighbor 10.0.16.2 remote-as 65006\n neighbor 10.0.16.2 shutdown\n neighbor 192.0.2.99 remote-as 65099\n",
     );
 
-    let mut snap = NetworkSnapshot::new().with_device("r1", parse_device(Platform::AristaEos, &r1));
+    let mut snap = NetworkSnapshot::new().with_device("r1", parse_eos(&r1));
     for (idx, oct, asn, pw) in [
         (
             2u8,
@@ -46,12 +48,12 @@ fn bgp_session_compatibility_detects_unique_match_no_remote_as_and_mismatches() 
         let cfg = format!(
             "hostname {name}\ninterface Ethernet1\n no switchport\n ip address 10.0.{oct}.2/30\nrouter bgp {asn}\n router-id 10.0.0.{idx}\n neighbor 10.0.{oct}.1 remote-as 65001\n{pw}"
         );
-        snap = snap.with_device(name, parse_device(Platform::AristaEos, &cfg));
+        snap = snap.with_device(name, parse_eos(&cfg));
     }
 
     let dp = Dataplane::from_snapshot(&snap);
     let table = BgpSessionCompatibilityQuestion::new()
-        .with_nodes(vec!["r1".to_string()])
+        .with_nodes(svec(&["r1"]))
         .execute(&dp);
 
     assert_eq!(table.question(), "bgp_session_compatibility");
@@ -65,12 +67,11 @@ fn bgp_session_compatibility_detects_unique_match_no_remote_as_and_mismatches() 
         ("10.0.16.2", BgpSessionStatus::Incompatible),
         ("192.0.2.99", BgpSessionStatus::Incompatible),
     ] {
-        let status = table
-            .rows()
-            .iter()
-            .find(|r| r.get("remote_ip").and_then(|v| v.as_str()) == Some(peer))
-            .and_then(|r| r.get("status").and_then(|v| v.as_str()));
-        assert_eq!(status, Some(expected.as_str()), "peer {peer}");
+        assert_eq!(
+            row_str(find_row(&table, "remote_ip", peer), "status"),
+            Some(expected.as_str()),
+            "peer {peer}"
+        );
     }
 }
 
@@ -106,17 +107,17 @@ router bgp 65002
 ";
 
     let snap = NetworkSnapshot::new()
-        .with_device("r1", parse_device(Platform::AristaEos, r1))
-        .with_device("r2", parse_device(Platform::AristaEos, r2));
+        .with_device("r1", parse_eos(r1))
+        .with_device("r2", parse_eos(r2));
 
     let dp = Dataplane::from_snapshot(&snap);
     let table = BgpSessionCompatibilityQuestion::new()
-        .with_nodes(vec!["r1".to_string()])
+        .with_nodes(svec(&["r1"]))
         .execute(&dp);
 
     for row in table.rows() {
         assert_eq!(
-            row.get("status").and_then(|v| v.as_str()),
+            row_str(row, "status"),
             Some(BgpSessionStatus::Incompatible.as_str()),
             "expected INCOMPATIBLE for row: {row:?}"
         );
@@ -183,10 +184,10 @@ interface Ethernet1
 ";
 
     let snap = NetworkSnapshot::new()
-        .with_device("r1", parse_device(Platform::CiscoIos, r1))
-        .with_device("r2", parse_device(Platform::AristaEos, r2))
-        .with_device("r3", parse_device(Platform::AristaEos, r3))
-        .with_device("r4", parse_device(Platform::AristaEos, r4));
+        .with_device("r1", parse_ios(r1))
+        .with_device("r2", parse_eos(r2))
+        .with_device("r3", parse_eos(r3))
+        .with_device("r4", parse_eos(r4));
 
     let dp = Dataplane::from_snapshot(&snap);
     let table = OspfSessionCompatibilityQuestion::new()
@@ -202,12 +203,11 @@ interface Ethernet1
         ("GigabitEthernet0/2", OspfSessionStatus::Incompatible),
         ("Loopback0", OspfSessionStatus::Passive),
     ] {
-        let actual = table
-            .rows()
-            .iter()
-            .find(|r| row_str(r, "interface") == Some(iface))
-            .and_then(|r| row_str(r, "status"));
-        assert_eq!(actual, Some(expected.as_str()), "{iface}");
+        assert_eq!(
+            row_str(find_row(&table, "interface", iface), "status"),
+            Some(expected.as_str()),
+            "{iface}"
+        );
     }
 
     // RoutesQuestion should report the OSPF-learned 10.255.0.2/32 route on r1.
@@ -215,7 +215,8 @@ interface Ethernet1
         .with_nodes(svec(&["r1"]))
         .with_protocols(vec![RouteProtocol::Ospf])
         .execute(&dp);
-    assert!(routes_table.rows().iter().any(|r| {
-        row_str(r, "network") == Some("10.255.0.2/32") && row_str(r, "protocol") == Some("ospf")
-    }));
+    assert!(has_row(
+        &routes_table,
+        &[("network", "10.255.0.2/32"), ("protocol", "ospf")]
+    ));
 }

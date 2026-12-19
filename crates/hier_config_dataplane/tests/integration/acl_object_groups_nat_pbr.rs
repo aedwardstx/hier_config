@@ -3,35 +3,26 @@
 //! - Static 1:1, static prefix, dynamic pool, and interface-overload SNAT & DNAT
 //! - Ingress Policy-Based Routing (next-hop override, next-VRF steering, drop, FIB fallback)
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use hier_config_dataplane::{
-    BddArena, Dataplane, Flow, FlowDisposition, HeaderSpace, StartLocation,
-    SymbolicReachabilityEngine, TraceHopStep, TracerouteEngine, compile_acl_to_bdds_with_config,
-    expand_object_groups, filter_line_reachability_with_config, test_filter_with_config,
+    BddArena, Dataplane, Flow, FlowDisposition, HeaderSpace, StartLocation, TraceHopStep,
+    TracerouteEngine, compile_acl_to_bdds_with_config, expand_object_groups,
+    filter_line_reachability_with_config, test_filter_with_config,
 };
 use hier_config_ir::{
     AclAction, DEFAULT_VRF, IpAccessList, IpProtocol, NatDirection, NatKind, NatPool,
-    NetworkObjectGroup, NeutralConfig, PbrEntry, PbrPolicy, PortRange as IrPortRange,
-    ServiceObjectEntry, ServiceObjectGroup, StaticRouteNextHop,
+    NetworkObjectGroup, NeutralConfig, PbrPolicy, PortRange as IrPortRange, ServiceObjectEntry,
+    ServiceObjectGroup, StaticRouteNextHop,
 };
 
 use crate::common::{
     assert_witnesses_reproduce, attach_acl, bdd_and, bdd_dst_port, bdd_dst_v4, bdd_or, bdd_proto,
-    bdd_src_v4, dataplane_from_models, empty_acl_line, insert_acl, insert_vrf, ip4, make_nat_rule,
-    model_with_ifaces, router_v4, static_ip, static_route, tcp_flow_v4, v4_pfx, v4a,
+    bdd_src_v4, dataplane_from_models, empty_acl_line, eval_bdd, insert_acl, insert_vrf, ip4,
+    make_nat_rule, model_with_ifaces, pbr_entry, router_v4, src_acl_line, static_ip, static_route,
+    sym_reach, tcp_flow_v4, tcp_port_line, v4_pfx, v4a,
 };
-
-fn pbr_entry(seq: u32, acl: &str, nh: Option<IpAddr>, vrf: Option<&str>, drop: bool) -> PbrEntry {
-    PbrEntry {
-        sequence: Some(seq),
-        match_acl: Some(acl.to_string()),
-        set_next_hop: nh,
-        set_next_vrf: vrf.map(str::to_string),
-        drop,
-    }
-}
 
 const fn tcp_flow(src: Ipv4Addr, dst: Ipv4Addr, dst_port: u16) -> Flow {
     tcp_flow_v4(src, dst, 49152, dst_port)
@@ -140,8 +131,8 @@ fn nested_and_cyclic_object_group_acl_permit_deny_shadowing() {
 
     let mut arena = BddArena::new();
     let compiled = compile_acl_to_bdds_with_config(&mut arena, &cfg, &acl).expect("compile bdd");
-    assert!(HeaderSpace::eval_flow(&arena, compiled.permit_bdd, f_ok));
-    assert!(HeaderSpace::eval_flow(&arena, compiled.deny_bdd, f_deny));
+    assert!(eval_bdd(&arena, compiled.permit_bdd, f_ok));
+    assert!(eval_bdd(&arena, compiled.deny_bdd, f_deny));
 
     let shadowed =
         filter_line_reachability_with_config(&mut arena, &cfg, &acl).expect("reachability");
@@ -160,9 +151,11 @@ fn build_nat_dataplane() -> Dataplane {
         "Gi0/0=192.0.2.1/24; Gi0/1=198.51.100.1/30",
         &[("203.0.113.0/24", "198.51.100.2")],
     );
-    let mut nat_acl = empty_acl_line(AclAction::Permit);
-    nat_acl.src_prefix = Some(v4_pfx("192.0.2.64/26"));
-    insert_acl(&mut r_nat, "DYN_NAT_ACL", vec![nat_acl]);
+    insert_acl(
+        &mut r_nat,
+        "DYN_NAT_ACL",
+        vec![src_acl_line(AclAction::Permit, "192.0.2.64/26")],
+    );
     r_nat.security_mut().nat_pools.insert(
         "PUB_POOL".into(),
         NatPool {
@@ -211,11 +204,7 @@ fn build_nat_dataplane() -> Dataplane {
     let mut r_dst = router_v4("r_dst", "Gi0/0=198.51.100.2/30; Lo0=203.0.113.100/32", &[]);
     let allow_lines = ["198.51.100.50/32", "198.51.100.142/32", "198.51.100.10/32"]
         .into_iter()
-        .map(|s| {
-            let mut l = empty_acl_line(AclAction::Permit);
-            l.src_prefix = Some(v4_pfx(s));
-            l
-        })
+        .map(|s| src_acl_line(AclAction::Permit, s))
         .collect();
     attach_acl(&mut r_dst, "Gi0/0", "ALLOW_NATTED", true, allow_lines);
     dataplane_from_models([("r_nat", r_nat), ("r_dst", r_dst)])
@@ -276,9 +265,7 @@ fn static_and_dynamic_snat_dnat_symbolic_reachability_equivalence() {
     let dst_vip = bdd_dst_v4(&mut arena, "203.0.113.200/32");
     let query = arena.and(src_all, dst_vip).expect("and");
 
-    let res = SymbolicReachabilityEngine::new(&dp)
-        .reachability(&mut arena, &start, query)
-        .expect("sym");
+    let res = sym_reach(&dp, &mut arena, &start, query);
     let accepted = res.bdd_for(FlowDisposition::Accepted);
     let denied = res.bdd_for(FlowDisposition::DeniedIn);
 
@@ -291,17 +278,17 @@ fn static_and_dynamic_snat_dnat_symbolic_reachability_equivalence() {
         assert_eq!(engine.trace(&start, w)[0].disposition, disp);
     }
 
-    let vip = Ipv4Addr::new(203, 0, 113, 200);
+    let vip = v4a(203, 0, 113, 200);
     for (src_last, bdd) in [
         (10, accepted),
         (142, accepted),
         (143, denied),
         (70, accepted),
     ] {
-        assert!(HeaderSpace::eval_flow(
+        assert!(eval_bdd(
             &arena,
             bdd,
-            tcp_flow(Ipv4Addr::new(192, 0, 2, src_last), vip, 443)
+            tcp_flow(v4a(192, 0, 2, src_last), vip, 443)
         ));
     }
 }
@@ -331,10 +318,7 @@ fn build_pbr_dataplane() -> Dataplane {
         ("MATCH_HTTPS", 443),
         ("MATCH_UNREACH", 8080),
     ] {
-        let mut line = empty_acl_line(AclAction::Permit);
-        line.protocol = IpProtocol::Tcp;
-        line.dst_ports = vec![IrPortRange::single(port)];
-        insert_acl(&mut r1, name, vec![line]);
+        insert_acl(&mut r1, name, vec![tcp_port_line(AclAction::Permit, port)]);
     }
     r1.overlays_mut().pbr_policies.insert(
         "PBR_POLICY".into(),
@@ -413,9 +397,7 @@ fn pbr_next_hop_vrf_drop_and_fallback_concrete_symbolic_equivalence() {
     let tcp_bdd = bdd_proto(&mut arena, 6);
     let query = bdd_and(&mut arena, dst_bdd, tcp_bdd);
 
-    let res = SymbolicReachabilityEngine::new(&dp)
-        .reachability(&mut arena, &start, query)
-        .expect("sym");
+    let res = sym_reach(&dp, &mut arena, &start, query);
     let (p80, p443, p23) = (
         bdd_dst_port(&mut arena, 80),
         bdd_dst_port(&mut arena, 443),

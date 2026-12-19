@@ -18,12 +18,11 @@ use hier_config_dataplane::{
     TraceHopStep,
 };
 use hier_config_ir::{
-    AclAction, AclLine, AsPathAccessList, AsPathAccessListEntry, BgpNeighbor, BgpProcess,
-    CommunityList, CommunityListEntry, DEFAULT_VRF, IpAccessList, IpPrefix as IrIpPrefix,
-    IpProtocol, Ipv4Prefix as IrIpv4Prefix, NeutralDeviceConfig, NeutralInterface,
-    PortRange as IrPortRange, PrefixList, ResidualConfig, RoutePolicy, RoutePolicyAction,
-    RoutePolicyStatement, StructureId, StructureKind, StructureRef, TcpFlags as IrTcpFlags,
-    TunnelConfig,
+    AclAction, AclLine, AsPathAccessList, AsPathAccessListEntry, BgpProcess, CommunityList,
+    CommunityListEntry, DEFAULT_VRF, IpPrefix as IrIpPrefix, IpProtocol,
+    Ipv4Prefix as IrIpv4Prefix, NeutralDeviceConfig, NeutralInterface, PortRange as IrPortRange,
+    PrefixList, ResidualConfig, RoutePolicy, RoutePolicyAction, RoutePolicyStatement,
+    TcpFlags as IrTcpFlags, TunnelConfig,
 };
 use hier_config_questions::{
     AnswerValue, BgpPeerConfigurationQuestion, BgpRibQuestion, BidirectionalTracerouteQuestion,
@@ -37,9 +36,9 @@ use hier_config_topology::{
 };
 
 use crate::common::{
-    add_v4, col_strs, find_row, flow, host_v4, hs_v4, iface_v4, ipv4_line, named_config,
-    parse_device, permit_pl, row_bool, row_str, snap_from_models, static_route_v4, svec, tcp_flow,
-    v4,
+    add_bgp_peer, add_ipv4_acl, add_v4, assert_row_strs, col_strs, find_row, find_row2, flow,
+    host_v4, hs_v4, iface_v4, ipv4_line, named_config, parse_device, permit_pl, row_bool, row_str,
+    snap_from_models, static_route_v4, svec, tcp_flow, v4,
 };
 
 fn add_acl_iface(cfg: &mut hier_config_ir::NeutralConfig, name: &str, cidr: &str, acl: &str) {
@@ -68,26 +67,24 @@ fn bf_5147_destination_reachability_allowlist_complement() {
     let mut r2 = named_config("r2");
     add_acl_iface(&mut r2, "GigabitEthernet0/0", "10.0.0.2/30", "PROTECT_APP");
     add_v4(&mut r2, "Loopback0", "10.20.0.10/32");
-    r2.security_mut().ipv4_acls.insert(
-        "PROTECT_APP".into(),
-        IpAccessList {
-            name: "PROTECT_APP".into(),
-            lines: vec![
-                AclLine {
-                    sequence: Some(10),
-                    name: Some("allow-https".into()),
-                    src_prefix: Some(v4(10, 10, 0, 0, 24)),
-                    dst_prefix: Some(v4(10, 20, 0, 10, 32)),
-                    dst_ports: vec![IrPortRange::single(443)],
-                    ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
-                },
-                AclLine {
-                    sequence: Some(20),
-                    name: Some("deny-all".into()),
-                    ..ipv4_line(AclAction::Deny, IpProtocol::Any)
-                },
-            ],
-        },
+    add_ipv4_acl(
+        &mut r2,
+        "PROTECT_APP",
+        vec![
+            AclLine {
+                sequence: Some(10),
+                name: Some("allow-https".into()),
+                src_prefix: Some(v4(10, 10, 0, 0, 24)),
+                dst_prefix: Some(v4(10, 20, 0, 10, 32)),
+                dst_ports: vec![IrPortRange::single(443)],
+                ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
+            },
+            AclLine {
+                sequence: Some(20),
+                name: Some("deny-all".into()),
+                ..ipv4_line(AclAction::Deny, IpProtocol::Any)
+            },
+        ],
     );
 
     let l1 = Layer1Topology::new().with_edge(Layer1Edge::new(
@@ -301,18 +298,16 @@ fn bf_5829_interface_properties_exposes_interface_type() {
 #[test]
 fn bf_5053_test_filters_port_without_protocol_diagnostics() {
     let mut model = named_config("r1");
-    model.security_mut().ipv4_acls.insert(
-        "ALLOW_ALL".to_string(),
-        IpAccessList {
-            name: "ALLOW_ALL".to_string(),
-            lines: vec![AclLine {
-                sequence: Some(10),
-                name: Some("permit-any".to_string()),
-                ..ipv4_line(AclAction::Permit, IpProtocol::Any)
-            }],
-        },
+    add_ipv4_acl(
+        &mut model,
+        "ALLOW_ALL",
+        vec![AclLine {
+            sequence: Some(10),
+            name: Some("permit-any".to_string()),
+            ..ipv4_line(AclAction::Permit, IpProtocol::Any)
+        }],
     );
-    let snap = NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(model));
+    let snap = snap_from_models([("r1", model)]);
 
     // Port specified with ip_protocol=0 (unconstrained / non-port-bearing).
     let bad_flow = Flow {
@@ -378,38 +373,24 @@ fn bf_4187_bgp_rib_best_path_indicator_with_ecmp() {
     bgp1.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
     bgp1.maximum_paths = Some(2);
     for ip_oct in [12, 13] {
-        let mut n = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, ip_oct, 2)));
-        n.remote_as = Some(65002);
-        bgp1.neighbors.insert(n.peer_ip, n);
+        add_bgp_peer(&mut bgp1, &format!("10.0.{ip_oct}.2"), 65002);
     }
     r1.routing.bgp_processes.push(bgp1);
 
-    let make_peer = |name: &str, link_cidr: &str, rid: Ipv4Addr, peer_ip: Ipv4Addr| {
+    let make_peer = |name: &str, link_cidr: &str, rid: Ipv4Addr, peer_ip: &str| {
         let mut cfg = named_config(name);
         add_v4(&mut cfg, "GigabitEthernet0/0", link_cidr);
         add_v4(&mut cfg, "Loopback0", "10.99.0.1/24");
         let mut bgp = BgpProcess::new(65002);
         bgp.router_id = Some(rid);
         bgp.networks.push(IrIpPrefix::V4(v4(10, 99, 0, 0, 24)));
-        let mut nbr = BgpNeighbor::new(IpAddr::V4(peer_ip));
-        nbr.remote_as = Some(65001);
-        bgp.neighbors.insert(nbr.peer_ip, nbr);
+        add_bgp_peer(&mut bgp, peer_ip, 65001);
         cfg.routing.bgp_processes.push(bgp);
         cfg
     };
 
-    let r2 = make_peer(
-        "r2",
-        "10.0.12.2/30",
-        Ipv4Addr::new(2, 2, 2, 2),
-        Ipv4Addr::new(10, 0, 12, 1),
-    );
-    let r3 = make_peer(
-        "r3",
-        "10.0.13.2/30",
-        Ipv4Addr::new(3, 3, 3, 3),
-        Ipv4Addr::new(10, 0, 13, 1),
-    );
+    let r2 = make_peer("r2", "10.0.12.2/30", Ipv4Addr::new(2, 2, 2, 2), "10.0.12.1");
+    let r3 = make_peer("r3", "10.0.13.2/30", Ipv4Addr::new(3, 3, 3, 3), "10.0.13.1");
 
     let l1 = Layer1Topology::new()
         .with_edge(Layer1Edge::new(
@@ -420,11 +401,7 @@ fn bf_4187_bgp_rib_best_path_indicator_with_ecmp() {
             NodeInterface::new("r1", "GigabitEthernet0/1"),
             NodeInterface::new("r3", "GigabitEthernet0/0"),
         ));
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2))
-        .with_device("r3", NeutralDeviceConfig::from_model(r3))
-        .with_layer1(l1);
+    let snap = snap_from_models([("r1", r1), ("r2", r2), ("r3", r3)]).with_layer1(l1);
     let dp = Dataplane::from_snapshot(&snap);
 
     let rib = BgpRibQuestion::new()
@@ -500,13 +477,7 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
             }],
         },
     );
-    model.security_mut().ipv4_acls.insert(
-        "ACL_DEF".into(),
-        IpAccessList {
-            name: "ACL_DEF".into(),
-            lines: Vec::new(),
-        },
-    );
+    add_ipv4_acl(&mut model, "ACL_DEF", Vec::new());
 
     // RoutePolicy referencing defined + undefined structures of all 4 types plus literal communities.
     let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
@@ -582,24 +553,19 @@ fn bf_2646_bgp_peer_configuration_local_interface_only_when_explicit() {
     add_v4(&mut model, "GigabitEthernet0/0", "10.0.0.1/30");
 
     let mut bgp = BgpProcess::new(65001);
-    let mut explicit_nbr = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2)));
-    explicit_nbr.remote_as = Some(65001);
-    explicit_nbr.update_source = Some("Loopback0".to_string());
-    bgp.neighbors.insert(explicit_nbr.peer_ip, explicit_nbr);
-
-    let mut inferred_nbr = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
-    inferred_nbr.remote_as = Some(65002);
-    bgp.neighbors.insert(inferred_nbr.peer_ip, inferred_nbr);
+    add_bgp_peer(&mut bgp, "2.2.2.2", 65001).update_source = Some("Loopback0".to_string());
+    add_bgp_peer(&mut bgp, "10.0.0.2", 65002);
 
     model.routing.bgp_processes.push(bgp);
-    let snap = NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(model));
+    let snap = snap_from_models([("r1", model)]);
 
     let table = BgpPeerConfigurationQuestion::new().execute(&snap);
     assert_eq!(table.len(), 2);
 
-    let explicit_row = find_row(&table, "remote_ip", "2.2.2.2");
-    assert_eq!(row_str(explicit_row, "local_interface"), Some("Loopback0"));
-    assert_eq!(row_str(explicit_row, "local_ip"), Some("1.1.1.1"));
+    assert_row_strs(
+        find_row(&table, "remote_ip", "2.2.2.2"),
+        &[("local_interface", "Loopback0"), ("local_ip", "1.1.1.1")],
+    );
 
     let inferred_row = find_row(&table, "remote_ip", "10.0.0.2");
     assert_eq!(row_str(inferred_row, "local_ip"), Some("10.0.0.1"));
@@ -675,29 +641,25 @@ fn audit_question_wiring_for_8904_7884_5233_and_2292() {
     add_acl_iface(&mut fw, "eth1", "10.0.2.1/24", "ESTABLISHED_ONLY");
     add_v4(&mut fw, "Loopback0", "192.0.2.1/32");
 
-    fw.security_mut().ipv4_acls.insert(
-        "ALLOW_TCP".to_string(),
-        IpAccessList {
-            name: "ALLOW_TCP".to_string(),
-            lines: vec![AclLine {
-                sequence: Some(10),
-                name: Some("allow-443".to_string()),
-                dst_ports: vec![IrPortRange::single(443)],
-                ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
-            }],
-        },
+    add_ipv4_acl(
+        &mut fw,
+        "ALLOW_TCP",
+        vec![AclLine {
+            sequence: Some(10),
+            name: Some("allow-443".to_string()),
+            dst_ports: vec![IrPortRange::single(443)],
+            ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
+        }],
     );
-    fw.security_mut().ipv4_acls.insert(
-        "ESTABLISHED_ONLY".to_string(),
-        IpAccessList {
-            name: "ESTABLISHED_ONLY".to_string(),
-            lines: vec![AclLine {
-                sequence: Some(10),
-                name: Some("allow-ack".to_string()),
-                tcp_flags: Some(IrTcpFlags::require_all(TcpFlags::ACK)),
-                ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
-            }],
-        },
+    add_ipv4_acl(
+        &mut fw,
+        "ESTABLISHED_ONLY",
+        vec![AclLine {
+            sequence: Some(10),
+            name: Some("allow-ack".to_string()),
+            tcp_flags: Some(IrTcpFlags::require_all(TcpFlags::ACK)),
+            ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
+        }],
     );
 
     let snap = NetworkSnapshot::new()
@@ -827,30 +789,22 @@ set interfaces reth0 unit 0 family inet address 10.0.0.1/24
         .with_device("srx-inc", dev_inc);
     let table = InterfacePropertiesQuestion::new().execute(&snap);
 
-    let find_row = |node: &str, iface: &str| {
-        table
-            .rows()
-            .iter()
-            .find(|r| row_str(r, "node") == Some(node) && row_str(r, "interface") == Some(iface))
-            .unwrap_or_else(|| panic!("missing row ({node}, {iface})"))
-    };
-
-    let reth_red = find_row("srx-red", "reth0");
+    let reth_red = find_row2(&table, "node", "srx-red", "interface", "reth0");
     assert_eq!(row_str(reth_red, "interface_type"), Some("lag"));
     assert_eq!(
         reth_red.get("bandwidth").and_then(AnswerValue::as_i64),
         Some(1_000_000)
     );
     assert_eq!(row_bool(reth_red, "snmp_trap_link_status"), Some(false));
-    let ge7_red = find_row("srx-red", "ge-7/0/0");
+    let ge7_red = find_row2(&table, "node", "srx-red", "interface", "ge-7/0/0");
     assert_eq!(row_bool(ge7_red, "snmp_trap_link_status"), Some(true));
 
-    let reth_inc = find_row("srx-inc", "reth0");
+    let reth_inc = find_row2(&table, "node", "srx-inc", "interface", "reth0");
     assert_eq!(
         reth_inc.get("bandwidth").and_then(AnswerValue::as_i64),
         Some(2_000_000)
     );
 
-    let ge0_red = find_row("srx-red", "ge-0/0/0");
+    let ge0_red = find_row2(&table, "node", "srx-red", "interface", "ge-0/0/0");
     assert_eq!(row_bool(ge0_red, "snmp_trap_link_status"), Some(false));
 }

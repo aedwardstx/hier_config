@@ -1,6 +1,7 @@
 //! Interactive Leptos SSR Studio UI mounted at `/` on `hier_config_server`.
 
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 
 #[cfg(feature = "ssr")]
 pub mod assets;

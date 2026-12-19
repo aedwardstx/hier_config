@@ -10,6 +10,7 @@ pub mod datasets;
 pub mod diagnostics;
 pub mod error;
 pub mod http;
+pub mod inventory;
 pub mod mcp;
 pub mod questions;
 pub mod registry;
@@ -26,8 +27,9 @@ pub use auth::{
 pub use cli::{AuthModeArg, ServerCli, ServerCommand};
 pub use datasets::{
     DatasetCatalogEntry, DatasetKind, LoadedDataset, NetworkHolder, PresetQuery,
-    ScenarioCheckRecord, discover_examples, discover_repo_dirs, discover_scenarios,
-    load_config_dir, load_example_dir, load_repo_subdir, load_scenario_by_stem, load_scenario_file,
+    ScenarioCheckRecord, build_inventory_for_dir, discover_examples, discover_repo_dirs,
+    discover_scenarios, load_config_dir, load_config_dir_with_inventory, load_example_dir,
+    load_repo_subdir, load_repo_subdir_with_inventory, load_scenario_by_stem, load_scenario_file,
     load_snapshot_dir,
 };
 pub use diagnostics::{
@@ -39,6 +41,11 @@ pub use diagnostics::{
 };
 pub use error::{ErrorBody, ServerError};
 pub use http::{ApiDoc, LoadDirectoryRequest, build_router, build_router_with_ui};
+pub use inventory::{
+    BuildInventoryRequest, DEFAULT_INVENTORY_FILENAME, DeviceInventory, InventoryBuildResponse,
+    InventoryDeviceEntry, InventoryRule, ResolvedInventoryMatch, classify_device_for_inventory,
+    glob_matches_ci, parse_inventory_platform, platform_canonical_name,
+};
 pub use mcp::{JsonRpcRequest, JsonRpcResponse, handle_mcp_request, run_mcp_stdio};
 pub use questions::{SUPPORTED_QUESTIONS, expand_node_patterns};
 pub use registry::{AppState, DEFAULT_STAGE_TTL, ModelEvent, SnapshotRegistry, StageSession};

@@ -5,29 +5,21 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use crate::common::{
-    add_v4, host_v4, nat_rule, row_str, snap_from_models, static_route_v4_ad,
-    tcp_syn_flow as tcp_syn, v4,
+    add_v4, add_v4_many, add_zone, assert_row_strs, find_row, host_v4, nat_rule, snap_from_models,
+    static_route_v4_ad, tcp_syn_flow as tcp_syn, v4,
 };
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{Dataplane, FlowDisposition, StartLocation};
 use hier_config_ir::{
     AclAction, ConsumedNodes, IpPrefix, IpProtocol, Ipv4Prefix, NatDirection, NatKind, NatRule,
-    NeutralConfig, NeutralDeviceConfig, PortRange, ResidualConfig, SecurityZone, StaticRoute,
-    StaticRouteNextHop, ZonePolicyRule,
+    NeutralConfig, NeutralDeviceConfig, PortRange, ResidualConfig, StaticRoute, StaticRouteNextHop,
+    ZonePolicyRule,
 };
 use hier_config_questions::{EpistemicVerdict, PolicyHopAction, PolicyPathQuestion};
 use hier_config_topology::NetworkSnapshot;
 
 fn static_route_v4(prefix: Ipv4Prefix, next_hop: Ipv4Addr) -> StaticRoute {
     static_route_v4_ad(prefix, next_hop, Some(1))
-}
-
-fn add_zone(cfg: &mut NeutralConfig, name: &str, ifaces: &[&str]) {
-    let mut z = SecurityZone::new(name);
-    for &i in ifaces {
-        z = z.with_interface(i);
-    }
-    cfg.security_mut().security_zones.insert(name.into(), z);
 }
 
 fn with_client_server(snap: NetworkSnapshot) -> NetworkSnapshot {
@@ -192,13 +184,14 @@ fn multihop_zone_firewall_and_nat_boundary_tracks_pre_and_post_nat_tuples() {
 /// single-device minimal enforcement cut set.
 fn build_ecmp_diamond(edge_is_firewall: bool, asymmetric_return: bool) -> NetworkSnapshot {
     let mut r_edge = NeutralConfig::new();
-    for (n, c) in [
-        ("eth0", "192.0.2.1/24"),
-        ("eth1", "10.1.0.1/24"),
-        ("eth2", "10.2.0.1/24"),
-    ] {
-        add_v4(&mut r_edge, n, c);
-    }
+    add_v4_many(
+        &mut r_edge,
+        &[
+            ("eth0", "192.0.2.1/24"),
+            ("eth1", "10.1.0.1/24"),
+            ("eth2", "10.2.0.1/24"),
+        ],
+    );
     r_edge.routing.static_routes.extend([
         static_route_v4(v4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 1, 0, 2)),
         static_route_v4(v4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 2, 0, 2)),
@@ -240,13 +233,14 @@ fn build_ecmp_diamond(edge_is_firewall: bool, asymmetric_return: bool) -> Networ
         make_fw(2, 12, "fw2-allow-https"),
     );
     let mut r_core = NeutralConfig::new();
-    for (n, c) in [
-        ("eth0", "10.11.0.2/24"),
-        ("eth1", "10.12.0.2/24"),
-        ("eth2", "198.51.100.1/24"),
-    ] {
-        add_v4(&mut r_core, n, c);
-    }
+    add_v4_many(
+        &mut r_core,
+        &[
+            ("eth0", "10.11.0.2/24"),
+            ("eth1", "10.12.0.2/24"),
+            ("eth2", "198.51.100.1/24"),
+        ],
+    );
     if asymmetric_return {
         r_core.routing.static_routes.push(static_route_v4(
             v4(192, 0, 2, 0, 24),
@@ -332,20 +326,21 @@ fn stateful_asymmetric_return_path_detection() {
     );
 
     // Symmetric: single forward path via fw1, return path also traverses fw1 -> no asymmetry risk.
-    let snap_sym = build_ecmp_diamond(false, false);
-    let dp_sym = Dataplane::from_snapshot(&snap_sym);
-    let report_sym = PolicyPathQuestion::new(StartLocation::node_vrf("client", "default"), flow)
-        .with_bidirectional(true)
-        .execute(&dp_sym);
+    let balanced_snap = build_ecmp_diamond(false, false);
+    let balanced_dp = Dataplane::from_snapshot(&balanced_snap);
+    let balanced_report =
+        PolicyPathQuestion::new(StartLocation::node_vrf("client", "default"), flow)
+            .with_bidirectional(true)
+            .execute(&balanced_dp);
 
-    assert!(!report_sym.asymmetric_return_risk);
-    assert!(report_sym.bypassed_stateful_firewalls.is_empty());
-    assert_eq!(report_sym.reverse_paths.len(), 1);
+    assert!(!balanced_report.asymmetric_return_risk);
+    assert!(balanced_report.bypassed_stateful_firewalls.is_empty());
+    assert_eq!(balanced_report.reverse_paths.len(), 1);
     assert_eq!(
-        report_sym.reverse_paths[0].disposition,
+        balanced_report.reverse_paths[0].disposition,
         FlowDisposition::Accepted
     );
-    let rev_fw1 = report_sym.reverse_paths[0]
+    let rev_fw1 = balanced_report.reverse_paths[0]
         .hops
         .iter()
         .find(|h| h.device == "fw1")
@@ -411,15 +406,15 @@ fn denied_and_blackholed_paths_render_answer_table_and_epistemic_verdict() {
 
     let table = q_denied.execute_table(&dp);
     assert_eq!(table.question(), "policy_path");
-    let fw_row = table
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "device") == Some("fw1"))
-        .expect("fw1 row in AnswerTable");
-    assert_eq!(row_str(fw_row, "disposition"), Some("denied_out"));
-    assert_eq!(row_str(fw_row, "matched_policy"), Some("deny-ssh"));
-    assert_eq!(row_str(fw_row, "policy_action"), Some("deny"));
-    assert_eq!(row_str(fw_row, "epistemic_verdict"), Some("conditional"));
+    assert_row_strs(
+        find_row(&table, "device", "fw1"),
+        &[
+            ("disposition", "denied_out"),
+            ("matched_policy", "deny-ssh"),
+            ("policy_action", "deny"),
+            ("epistemic_verdict", "conditional"),
+        ],
+    );
 
     // 2. Blackholed / NoRoute to unrouted destination.
     let blackhole_flow = tcp_syn(
