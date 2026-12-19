@@ -2576,7 +2576,7 @@ pub const STUDIO_JS: &str = r##"
         }).join('')
     );
 
-    if (ifaces.length) {
+    if (ifaces.length && node.kind !== 'device') {
       html += section('Interfaces &amp; Addressing',
         `<div class="mono" style="font-size:11.5px;display:flex;flex-direction:column;gap:4px;">` +
         ifaces.map((line) => `<div style="padding:3px 6px;border-radius:4px;background:var(--surface-2);">${escapeHtml(line)}</div>`).join('') + `</div>`
