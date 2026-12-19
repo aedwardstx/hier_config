@@ -220,14 +220,14 @@ impl SnapshotRegistry {
         if let Ok(mut g) = self.graph_cache.write() {
             g.retain(|k, _| k.snapshot_id != snapshot_id);
         }
-        if let Ok(mut r) = self.relationships_cache.write() {
-            r.retain(|(id, _), _| id != snapshot_id);
-        }
-        if let Ok(mut a) = self.assertions_cache.write() {
-            a.retain(|(id, _), _| id != snapshot_id);
-        }
-        if let Ok(mut h) = self.fleet_health_cache.write() {
-            h.retain(|(id, _), _| id != snapshot_id);
+        Self::clear_rev_cache(&self.relationships_cache, snapshot_id);
+        Self::clear_rev_cache(&self.assertions_cache, snapshot_id);
+        Self::clear_rev_cache(&self.fleet_health_cache, snapshot_id);
+    }
+
+    fn clear_rev_cache<T>(cache: &RwLock<BTreeMap<(String, u64), Arc<T>>>, snapshot_id: &str) {
+        if let Ok(mut guard) = cache.write() {
+            guard.retain(|(id, _), _| id != snapshot_id);
         }
     }
 
@@ -404,31 +404,28 @@ impl SnapshotRegistry {
         &self,
         dataset_id: &str,
     ) -> Result<Arc<LoadedDataset>, ServerError> {
-        if let Some(dir_name) = dataset_id.strip_prefix("example:") {
+        let ds = if let Some(dir_name) = dataset_id.strip_prefix("example:") {
             let root = self.examples_dir.as_ref().ok_or_else(|| {
                 ServerError::BadRequest(
                     "examples directory not configured (--examples-dir)".to_string(),
                 )
             })?;
-            let ds = load_example_dir(root, dir_name)?;
-            return Ok(self.insert(ds));
-        }
-        if let Some(stem) = dataset_id.strip_prefix("scenario:") {
+            load_example_dir(root, dir_name)?
+        } else if let Some(stem) = dataset_id.strip_prefix("scenario:") {
             let root = self.scenarios_dir.as_ref().ok_or_else(|| {
                 ServerError::BadRequest(
                     "scenarios directory not configured (--scenarios-dir)".to_string(),
                 )
             })?;
-            let ds = load_scenario_by_stem(root, stem)?;
-            return Ok(self.insert(ds));
-        }
-        if let Some(rel_path) = dataset_id.strip_prefix("repo:") {
-            let ds = load_repo_subdir(&self.repos_dirs, rel_path)?;
-            return Ok(self.insert(ds));
-        }
-        Err(ServerError::BadRequest(format!(
-            "dataset ID '{dataset_id}' must start with 'example:', 'scenario:', or 'repo:'"
-        )))
+            load_scenario_by_stem(root, stem)?
+        } else if let Some(rel_path) = dataset_id.strip_prefix("repo:") {
+            load_repo_subdir(&self.repos_dirs, rel_path)?
+        } else {
+            return Err(ServerError::BadRequest(format!(
+                "dataset ID '{dataset_id}' must start with 'example:', 'scenario:', or 'repo:'"
+            )));
+        };
+        Ok(self.insert(ds))
     }
 
     /// Loads an arbitrary local config directory validated against the configured
@@ -463,6 +460,25 @@ impl SnapshotRegistry {
         }
     }
 
+    fn stage_lock_err() -> ServerError {
+        ServerError::Internal("stage registry lock poisoned".to_string())
+    }
+
+    fn stage_not_found(snapshot_id: &str, stage_id: &str) -> ServerError {
+        ServerError::NotFound(format!(
+            "stage '{stage_id}' not found for snapshot '{snapshot_id}'"
+        ))
+    }
+
+    fn emit_stage_updated(&self, snapshot_id: String, stage_id: String) {
+        let revision = self.bump_revision();
+        let _ = self.events.send(ModelEvent::StageUpdated {
+            snapshot_id,
+            stage_id,
+            revision,
+        });
+    }
+
     /// Stores a new ephemeral [`StagedNetwork`] session and emits `StageUpdated`.
     ///
     /// # Errors
@@ -484,19 +500,11 @@ impl SnapshotRegistry {
             scope_nodes,
             expires_at: Instant::now() + self.stage_ttl,
         };
-        let mut guard = self
-            .stages
+        self.stages
             .write()
-            .map_err(|_| ServerError::Internal("stage registry lock poisoned".to_string()))?;
-        guard.insert(stage_id.clone(), session.clone());
-        drop(guard);
-
-        let rev = self.bump_revision();
-        let _ = self.events.send(ModelEvent::StageUpdated {
-            snapshot_id,
-            stage_id,
-            revision: rev,
-        });
+            .map_err(|_| Self::stage_lock_err())?
+            .insert(stage_id.clone(), session.clone());
+        self.emit_stage_updated(snapshot_id, stage_id);
         Ok(session)
     }
 
@@ -511,19 +519,13 @@ impl SnapshotRegistry {
         stage_id: &str,
     ) -> Result<StageSession, ServerError> {
         self.evict_expired_stages();
-        let guard = self
-            .stages
+        self.stages
             .read()
-            .map_err(|_| ServerError::Internal("stage registry lock poisoned".to_string()))?;
-        guard
+            .map_err(|_| Self::stage_lock_err())?
             .get(stage_id)
             .filter(|s| s.snapshot_id == snapshot_id)
             .cloned()
-            .ok_or_else(|| {
-                ServerError::NotFound(format!(
-                    "stage '{stage_id}' not found for snapshot '{snapshot_id}'"
-                ))
-            })
+            .ok_or_else(|| Self::stage_not_found(snapshot_id, stage_id))
     }
 
     /// Deletes an ephemeral stage session.
@@ -532,10 +534,7 @@ impl SnapshotRegistry {
     ///
     /// Returns [`ServerError::NotFound`] if missing.
     pub fn remove_stage(&self, snapshot_id: &str, stage_id: &str) -> Result<(), ServerError> {
-        let mut guard = self
-            .stages
-            .write()
-            .map_err(|_| ServerError::Internal("stage registry lock poisoned".to_string()))?;
+        let mut guard = self.stages.write().map_err(|_| Self::stage_lock_err())?;
         let removed = guard
             .get(stage_id)
             .is_some_and(|s| s.snapshot_id == snapshot_id)
@@ -544,16 +543,9 @@ impl SnapshotRegistry {
         drop(guard);
 
         if removed.is_none() {
-            return Err(ServerError::NotFound(format!(
-                "stage '{stage_id}' not found for snapshot '{snapshot_id}'"
-            )));
+            return Err(Self::stage_not_found(snapshot_id, stage_id));
         }
-        let rev = self.bump_revision();
-        let _ = self.events.send(ModelEvent::StageUpdated {
-            snapshot_id: snapshot_id.to_string(),
-            stage_id: stage_id.to_string(),
-            revision: rev,
-        });
+        self.emit_stage_updated(snapshot_id.to_string(), stage_id.to_string());
         Ok(())
     }
 }
@@ -590,5 +582,12 @@ impl AppState {
     pub fn with_diagnostics(mut self, diagnostics: Arc<DiagnosticsSink>) -> Self {
         self.diagnostics = diagnostics;
         self
+    }
+
+    pub(crate) fn service(&self) -> crate::service::ApplicationService {
+        crate::service::ApplicationService::with_diagnostics(
+            Arc::clone(&self.registry),
+            Arc::clone(&self.diagnostics),
+        )
     }
 }

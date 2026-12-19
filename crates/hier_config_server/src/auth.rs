@@ -2,7 +2,7 @@
 //! guard, and structured `tracing` audit middleware.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -158,11 +158,8 @@ fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
 ///
 /// Returns [`ServerError::InsecureBind`] when binding non-loopback without auth.
 pub fn validate_bind_addr(addr: SocketAddr, auth: &AuthConfig) -> Result<(), ServerError> {
-    let is_loopback = match addr.ip() {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => v6.is_loopback(),
-    };
-    if !is_loopback && matches!(auth.mode, AuthMode::None) && !auth.allow_insecure_bind {
+    if !addr.ip().is_loopback() && matches!(auth.mode, AuthMode::None) && !auth.allow_insecure_bind
+    {
         return Err(ServerError::InsecureBind(format!(
             "refusing to bind to non-loopback address {addr} with auth=none; \
              configure --auth proxy-headers / --auth bearer-token or pass --allow-insecure-bind"
@@ -274,10 +271,10 @@ fn classify_surface(path: &str) -> &'static str {
     }
 }
 
-fn extract_snapshot_from_path(path: &str) -> Option<&str> {
+pub(crate) fn extract_snapshot_from_path(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("/api/v1/snapshots/")?;
     let id = rest.split('/').next()?;
-    if id.is_empty() { None } else { Some(id) }
+    (!id.is_empty()).then_some(id)
 }
 
 /// Unified Axum middleware authenticating every request into a [`Principal`]

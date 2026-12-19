@@ -29,7 +29,7 @@ pub fn audit_report_to_sarif(snapshot_id: &str, report: &AuditReport) -> Value {
                 | hier_config_questions::EpistemicVerdict::Conditional => "error",
             };
             results.push(json!({
-                "ruleId": format!("hier-config/audit/{}", finding.name),
+                "ruleId": rule_id,
                 "level": level,
                 "message": {
                     "text": finding.summary

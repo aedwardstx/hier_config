@@ -520,14 +520,7 @@ impl BatfishSnapshotLoader {
 
         for entry_path in collect_sorted_entries(&confined_dir)? {
             let confined_file = self.confine_path(canonical_root, &entry_path)?;
-            if !confined_file.is_file() {
-                continue;
-            }
-            let is_json = entry_path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-            if !is_json {
+            if !confined_file.is_file() || !crate::has_ext(&entry_path, "json") {
                 continue;
             }
 
@@ -1264,16 +1257,16 @@ fn resolve_device_name(device: &NeutralDeviceConfig, fallback: String, lowercase
         })
 }
 
-fn load_single_config_task(task: &ConfigLoadTask) -> Result<LoadedConfigItem, SnapshotLoadError> {
-    let bytes = fs::read(&task.confined_file)
-        .map_err(|err| SnapshotLoadError::io(&task.confined_file, err))?;
+fn read_utf8_bytes(path: &Path) -> Result<(String, u64), SnapshotLoadError> {
+    let bytes = fs::read(path).map_err(|err| SnapshotLoadError::io(path, err))?;
     let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    let raw_text = String::from_utf8(bytes).map_err(|err| {
-        SnapshotLoadError::io(
-            &task.confined_file,
-            format!("file is not valid UTF-8: {err}"),
-        )
-    })?;
+    let text = String::from_utf8(bytes)
+        .map_err(|err| SnapshotLoadError::io(path, format!("file is not valid UTF-8: {err}")))?;
+    Ok((text, actual_len))
+}
+
+fn load_single_config_task(task: &ConfigLoadTask) -> Result<LoadedConfigItem, SnapshotLoadError> {
+    let (raw_text, actual_len) = read_utf8_bytes(&task.confined_file)?;
 
     let file_name = task
         .entry_path
@@ -1336,12 +1329,7 @@ fn load_single_config_task(task: &ConfigLoadTask) -> Result<LoadedConfigItem, Sn
 }
 
 fn collect_sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, SnapshotLoadError> {
-    let mut paths = Vec::new();
-    for entry in fs::read_dir(dir).map_err(|err| SnapshotLoadError::io(dir, err))? {
-        paths.push(entry.map_err(|err| SnapshotLoadError::io(dir, err))?.path());
-    }
-    paths.sort();
-    Ok(paths)
+    crate::sorted_dir_entries(dir).map_err(|err| SnapshotLoadError::io(dir, err))
 }
 
 const fn check_budget(
@@ -1395,25 +1383,19 @@ impl BudgetTracker {
         let meta = fs::metadata(path).map_err(|err| SnapshotLoadError::io(path, err))?;
         let _ = self.check(meta.len())?;
 
-        let bytes = fs::read(path).map_err(|err| SnapshotLoadError::io(path, err))?;
-        let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let (next_files, actual_bytes) = self.check(actual_len)?;
-
-        let text = String::from_utf8(bytes).map_err(|err| {
-            SnapshotLoadError::io(path, format!("file is not valid UTF-8: {err}"))
-        })?;
-        self.files_loaded = next_files;
-        self.bytes_loaded = actual_bytes;
+        let (text, actual_len) = read_utf8_bytes(path)?;
+        self.record_loaded_file(actual_len)?;
         Ok(text)
     }
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BatfishHostFile {
     hostname: String,
-    #[serde(default, rename = "hostInterfaces")]
+    #[serde(default)]
     host_interfaces: BTreeMap<String, BatfishHostInterface>,
-    #[serde(default, rename = "iptablesFile")]
+    #[serde(default)]
     iptables_file: Option<String>,
     #[serde(default)]
     vrf: Option<String>,
@@ -1530,28 +1512,10 @@ pub fn parse_iptables_filter_table(text: &str) -> BTreeMap<String, IpAccessList>
     out
 }
 
-const fn base_acl_line(name: String, action: AclAction) -> AclLine {
-    AclLine {
-        name: Some(name),
-        sequence: None,
-        action,
-        protocol: IpProtocol::Any,
-        src_prefix: None,
-        dst_prefix: None,
-        src_ports: Vec::new(),
-        dst_ports: Vec::new(),
-        tcp_flags: None,
-        icmp_type: None,
-        icmp_code: None,
-        log: false,
-        src_object_group: None,
-        dst_object_group: None,
-        service_object_group: None,
-        dscps: Vec::new(),
-        ttl: None,
-        tracked: false,
-        interface_match: None,
-    }
+fn base_acl_line(name: String, action: AclAction) -> AclLine {
+    let mut line = AclLine::new(action);
+    line.name = Some(name);
+    line
 }
 
 fn parse_iptables_action(token: &str) -> Option<AclAction> {
@@ -1640,9 +1604,9 @@ struct BatfishLayer1Edge {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BatfishLayer1Node {
     hostname: String,
-    #[serde(rename = "interfaceName")]
     interface_name: String,
 }
 
@@ -1653,27 +1617,26 @@ struct BatfishBgpAnnouncementsFile {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BatfishBgpAnnouncement {
     #[serde(default, rename = "type")]
     announcement_type: Option<String>,
     network: String,
-    #[serde(rename = "nextHopIp")]
     next_hop_ip: String,
-    #[serde(default, rename = "srcIp")]
+    #[serde(default)]
     src_ip: Option<String>,
-    #[serde(rename = "dstNode")]
     dst_node: String,
-    #[serde(default, rename = "dstVrf")]
+    #[serde(default)]
     dst_vrf: Option<String>,
-    #[serde(default, rename = "originType")]
+    #[serde(default)]
     origin_type: Option<String>,
-    #[serde(default, rename = "localPreference")]
+    #[serde(default)]
     local_preference: u32,
     #[serde(default)]
     med: u32,
-    #[serde(default, rename = "originatorIp")]
+    #[serde(default)]
     originator_ip: Option<String>,
-    #[serde(default, rename = "asPath")]
+    #[serde(default)]
     as_path: Vec<Value>,
     #[serde(default)]
     communities: Vec<Value>,
@@ -1764,8 +1727,9 @@ fn build_external_bgp_announcement(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BatfishRuntimeDataFile {
-    #[serde(default, rename = "runtimeData")]
+    #[serde(default)]
     runtime_data: BTreeMap<String, BatfishNodeRuntimeData>,
 }
 
@@ -1776,8 +1740,9 @@ struct BatfishNodeRuntimeData {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BatfishInterfaceRuntimeData {
-    #[serde(default, rename = "lineUp")]
+    #[serde(default)]
     line_up: Option<bool>,
 }
 

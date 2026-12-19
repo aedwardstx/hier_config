@@ -80,11 +80,7 @@ pub async fn mcp_http_handler(
     Extension(principal): Extension<Principal>,
     Json(req): Json<JsonRpcRequest>,
 ) -> Json<JsonRpcResponse> {
-    let svc = ApplicationService::with_diagnostics(
-        Arc::clone(&state.registry),
-        Arc::clone(&state.diagnostics),
-    );
-    Json(handle_mcp_request(&svc, &principal, &req))
+    Json(handle_mcp_request(&state.service(), &principal, &req))
 }
 
 /// Runs the newline-delimited JSON-RPC 2.0 MCP loop on stdin/stdout for local IDEs.
@@ -93,10 +89,7 @@ pub async fn mcp_http_handler(
 ///
 /// Returns [`io::Error`] if reading stdin or writing stdout fails.
 pub fn run_mcp_stdio(state: &Arc<AppState>, principal: &Principal) -> io::Result<()> {
-    let svc = ApplicationService::with_diagnostics(
-        Arc::clone(&state.registry),
-        Arc::clone(&state.diagnostics),
-    );
+    let svc = state.service();
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 

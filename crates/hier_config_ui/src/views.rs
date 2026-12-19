@@ -104,15 +104,10 @@ pub struct StudioPageData {
     pub banner: Option<String>,
 }
 
-pub(crate) fn extract_table_cells(table: &serde_json::Value) -> (Vec<String>, Vec<Vec<String>>) {
-    let (cols, rows, _) = extract_table_cells_limited(table, None);
-    (cols, rows)
-}
-
-fn extract_table_cells_limited(
+fn extract_table_raw(
     table: &serde_json::Value,
     limit: Option<usize>,
-) -> (Vec<String>, Vec<Vec<String>>, usize) {
+) -> (Vec<String>, Vec<Vec<serde_json::Value>>, usize) {
     let cols: Vec<String> = table
         .get("columns")
         .and_then(serde_json::Value::as_array)
@@ -134,16 +129,28 @@ fn extract_table_cells_limited(
         .map(|row| {
             let obj = row.get("values").unwrap_or(row);
             cols.iter()
-                .map(|c| {
-                    obj.get(c).map_or_else(String::new, |v| {
-                        v.as_str()
-                            .map_or_else(|| v.to_string(), ToString::to_string)
-                    })
-                })
+                .map(|c| obj.get(c).cloned().unwrap_or(serde_json::Value::Null))
                 .collect()
         })
         .collect();
     (cols, rows, total_rows)
+}
+
+pub(crate) fn extract_table_cells(table: &serde_json::Value) -> (Vec<String>, Vec<Vec<String>>) {
+    let (cols, raw_rows, _) = extract_table_raw(table, None);
+    let rows = raw_rows
+        .into_iter()
+        .map(|r| {
+            r.into_iter()
+                .map(|v| match v {
+                    serde_json::Value::Null => String::new(),
+                    serde_json::Value::String(s) => s,
+                    other => other.to_string(),
+                })
+                .collect()
+        })
+        .collect();
+    (cols, rows)
 }
 
 fn json_str<'a>(obj: &'a serde_json::Value, key: &str, default: &'a str) -> &'a str {
@@ -265,10 +272,28 @@ fn humanize_key(k: &str) -> String {
     k.replace('_', " ")
 }
 
+fn push_kv_row(out: &mut String, key: &str, val_html: &str) {
+    use std::fmt::Write as _;
+    let _ = write!(
+        out,
+        "<span class=\"kv-key\">{}</span><span class=\"kv-val\">{val_html}</span>",
+        escape_html(&humanize_key(key))
+    );
+}
+
+fn raw_json_details_html(label: &str, raw_json: &str) -> String {
+    format!(
+        "<details class=\"sv-raw-toggle\"><summary class=\"muted\" style=\"cursor:pointer;font-size:11.5px;margin-top:6px;\">Raw JSON: {}</summary><pre style=\"max-height:220px;margin-top:6px;\">{}</pre></details>",
+        escape_html(label),
+        escape_html(raw_json)
+    )
+}
+
 fn render_object_item_html(
     map: &serde_json::Map<String, serde_json::Value>,
     depth: usize,
 ) -> String {
+    use std::fmt::Write as _;
     const PRIMARY_KEYS: &[&str] = &[
         "address",
         "host",
@@ -300,54 +325,44 @@ fn render_object_item_html(
         .filter(|s| !s.trim().is_empty());
 
     let mut out = String::from("<div class=\"sv-item\">");
-    if let Some((_, ref pval)) = primary {
-        out.push_str("<div class=\"sv-item-head\"><span class=\"mono\"><strong>");
-        out.push_str(&format_redacted_html(pval));
-        out.push_str("</strong></span>");
-        for (k, v) in map {
-            if primary_key == Some(k.as_str()) || k == "source_line" || v.is_null() {
-                continue;
-            }
-            if is_primitive_json(v) {
-                let txt = v
-                    .as_str()
-                    .map_or_else(|| v.to_string(), ToString::to_string);
-                if txt.is_empty() {
-                    continue;
-                }
-                out.push_str("<span class=\"pill mono\">");
-                out.push_str(&escape_html(&humanize_key(k)));
-                out.push_str(": ");
-                out.push_str(&format_redacted_html(&txt));
-                out.push_str("</span>");
-            }
-        }
-        out.push_str("</div>");
-    }
-
     let mut nested = String::new();
+    let mut head_pills = String::new();
     for (k, v) in map {
         if primary_key == Some(k.as_str()) || k == "source_line" || v.is_null() {
             continue;
         }
         if primary.is_some() && is_primitive_json(v) {
-            continue;
+            let txt = v
+                .as_str()
+                .map_or_else(|| v.to_string(), ToString::to_string);
+            if !txt.is_empty() {
+                let _ = write!(
+                    head_pills,
+                    "<span class=\"pill mono\">{}: {}</span>",
+                    escape_html(&humanize_key(k)),
+                    format_redacted_html(&txt)
+                );
+            }
+        } else {
+            push_kv_row(&mut nested, k, &render_structured_value(v, depth + 1));
         }
-        nested.push_str("<span class=\"kv-key\">");
-        nested.push_str(&escape_html(&humanize_key(k)));
-        nested.push_str("</span><span class=\"kv-val\">");
-        nested.push_str(&render_structured_value(v, depth + 1));
-        nested.push_str("</span>");
+    }
+    if let Some((_, ref pval)) = primary {
+        let _ = write!(
+            out,
+            "<div class=\"sv-item-head\"><span class=\"mono\"><strong>{}</strong></span>{head_pills}</div>",
+            format_redacted_html(pval)
+        );
     }
     if !nested.is_empty() {
-        out.push_str("<div class=\"sv-kv\">");
-        out.push_str(&nested);
-        out.push_str("</div>");
+        let _ = write!(out, "<div class=\"sv-kv\">{nested}</div>");
     }
     if let Some(src) = source_line {
-        out.push_str("<div class=\"sv-source-line mono\">");
-        out.push_str(&format_redacted_html(src));
-        out.push_str("</div>");
+        let _ = write!(
+            out,
+            "<div class=\"sv-source-line mono\">{}</div>",
+            format_redacted_html(src)
+        );
     }
     out.push_str("</div>");
     out
@@ -386,6 +401,7 @@ pub(crate) fn render_structured_value(val: &serde_json::Value, depth: usize) -> 
             }
         }
         serde_json::Value::Array(arr) => {
+            use std::fmt::Write as _;
             if arr.is_empty() {
                 return "<span class=\"muted\">—</span>".to_string();
             }
@@ -395,9 +411,11 @@ pub(crate) fn render_structured_value(val: &serde_json::Value, depth: usize) -> 
                     let txt = item
                         .as_str()
                         .map_or_else(|| item.to_string(), ToString::to_string);
-                    out.push_str("<span class=\"pill mono\">");
-                    out.push_str(&format_redacted_html(&txt));
-                    out.push_str("</span>");
+                    let _ = write!(
+                        out,
+                        "<span class=\"pill mono\">{}</span>",
+                        format_redacted_html(&txt)
+                    );
                 }
                 out.push_str("</div>");
                 return out;
@@ -407,13 +425,14 @@ pub(crate) fn render_structured_value(val: &serde_json::Value, depth: usize) -> 
                 if let serde_json::Value::Object(map) = item {
                     out.push_str(&render_object_item_html(map, depth));
                 } else {
-                    out.push_str("<div class=\"sv-item\">");
-                    out.push_str(&render_structured_value(item, depth + 1));
-                    out.push_str("</div>");
+                    let _ = write!(
+                        out,
+                        "<div class=\"sv-item\">{}</div>",
+                        render_structured_value(item, depth + 1)
+                    );
                 }
             }
             if arr.len() > 100 {
-                use std::fmt::Write as _;
                 let _ = write!(
                     out,
                     "<span class=\"muted\" style=\"font-size:11px;\">… and {} more item(s)</span>",
@@ -424,17 +443,14 @@ pub(crate) fn render_structured_value(val: &serde_json::Value, depth: usize) -> 
             out
         }
         serde_json::Value::Object(map) => {
+            use std::fmt::Write as _;
             if map.is_empty() {
                 return "<span class=\"muted\">—</span>".to_string();
             }
-            let all_objects = map.values().all(serde_json::Value::is_object);
-            if all_objects {
+            if map.values().all(serde_json::Value::is_object) {
                 let mut out = String::from("<div class=\"sv-list\">");
                 for (k, v) in map {
-                    out.push_str("<div class=\"sv-subcard\"><div class=\"sv-subcard-head\"><strong class=\"mono\">");
-                    out.push_str(&escape_html(k));
-                    out.push_str("</strong></div>");
-                    if let serde_json::Value::Object(inner) = v {
+                    let body = if let serde_json::Value::Object(inner) = v {
                         let mut filtered = inner.clone();
                         if filtered
                             .get("name")
@@ -443,38 +459,30 @@ pub(crate) fn render_structured_value(val: &serde_json::Value, depth: usize) -> 
                         {
                             filtered.remove("name");
                         }
-                        out.push_str(&render_structured_value(
-                            &serde_json::Value::Object(filtered),
-                            depth + 1,
-                        ));
+                        render_structured_value(&serde_json::Value::Object(filtered), depth + 1)
                     } else {
-                        out.push_str(&render_structured_value(v, depth + 1));
-                    }
-                    out.push_str("</div>");
+                        render_structured_value(v, depth + 1)
+                    };
+                    let _ = write!(
+                        out,
+                        "<div class=\"sv-subcard\"><div class=\"sv-subcard-head\"><strong class=\"mono\">{}</strong></div>{body}</div>",
+                        escape_html(k)
+                    );
                 }
                 out.push_str("</div>");
                 return out;
             }
             let mut out = String::from("<div class=\"sv-kv\">");
             for (k, v) in map {
-                if v.is_null() {
-                    continue;
+                let is_empty_col = match v {
+                    serde_json::Value::Null => true,
+                    serde_json::Value::Array(a) => a.is_empty(),
+                    serde_json::Value::Object(m) => m.is_empty(),
+                    _ => false,
+                };
+                if !is_empty_col {
+                    push_kv_row(&mut out, k, &render_structured_value(v, depth + 1));
                 }
-                if let serde_json::Value::Array(a) = v
-                    && a.is_empty()
-                {
-                    continue;
-                }
-                if let serde_json::Value::Object(m) = v
-                    && m.is_empty()
-                {
-                    continue;
-                }
-                out.push_str("<span class=\"kv-key\">");
-                out.push_str(&escape_html(&humanize_key(k)));
-                out.push_str("</span><span class=\"kv-val\">");
-                out.push_str(&render_structured_value(v, depth + 1));
-                out.push_str("</span>");
             }
             out.push_str("</div>");
             out
@@ -494,9 +502,8 @@ fn render_json_or_text_details(raw: &str, raw_label: &str) -> String {
         let structured = render_structured_value(&parsed, 0);
         let bounded = json_pretty_bounded(&parsed, trimmed, MAX_SSR_JSON_PREVIEW_BYTES);
         return format!(
-            "<div class=\"sv-root\">{structured}</div><details class=\"sv-raw-toggle\"><summary class=\"muted\" style=\"cursor:pointer;font-size:11.5px;margin-top:6px;\">Raw JSON: {}</summary><pre style=\"max-height:220px;margin-top:6px;\">{}</pre></details>",
-            escape_html(raw_label),
-            escape_html(&bounded)
+            "<div class=\"sv-root\">{structured}</div>{}",
+            raw_json_details_html(raw_label, &bounded)
         );
     }
     let bounded_json = json_pretty_bounded(
@@ -505,10 +512,9 @@ fn render_json_or_text_details(raw: &str, raw_label: &str) -> String {
         MAX_SSR_JSON_PREVIEW_BYTES,
     );
     format!(
-        "<div class=\"sv-root\"><div class=\"mono\" style=\"font-size:12px;white-space:pre-wrap;\">{}</div></div><details class=\"sv-raw-toggle\"><summary class=\"muted\" style=\"cursor:pointer;font-size:11.5px;margin-top:6px;\">Raw JSON: {}</summary><pre style=\"max-height:220px;margin-top:6px;\">{}</pre></details>",
+        "<div class=\"sv-root\"><div class=\"mono\" style=\"font-size:12px;white-space:pre-wrap;\">{}</div></div>{}",
         format_redacted_html(trimmed),
-        escape_html(raw_label),
-        escape_html(&bounded_json)
+        raw_json_details_html(raw_label, &bounded_json)
     )
 }
 
@@ -524,16 +530,15 @@ fn finding_block(
     let body_html = if count == 0 {
         String::new()
     } else {
-        let structured = render_structured_value(val, 0);
-        let raw_json = json_pretty(val, "[]");
         format!(
-            "<div class=\"sv-root\"{}>{structured}<details class=\"sv-raw-toggle\"><summary class=\"muted\" style=\"cursor:pointer;font-size:11.5px;margin-top:6px;\">Raw JSON: {raw_slug}</summary><pre style=\"max-height:220px;margin-top:6px;\">{}</pre></details></div>",
+            "<div class=\"sv-root\"{}>{}{}</div>",
             if mb {
                 " style=\"margin-bottom:14px;\""
             } else {
                 ""
             },
-            escape_html(&raw_json)
+            render_structured_value(val, 0),
+            raw_json_details_html(raw_slug, &json_pretty(val, "[]")),
         )
     };
     view! {
@@ -1404,19 +1409,16 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
     let active_domain_ssr_html = active_domain_val
         .filter(|_| !active_domain_empty)
         .map_or_default(|v| render_structured_value(v, 0));
-    let vendor_ext_html = dm
-        .and_then(|m| m.vendor_ext.as_ref())
-        .map_or_else(
-            || "<div class=\"muted\" style=\"font-size:12px;\">None</div>".to_string(),
-            |v| {
-                let structured = render_structured_value(v, 0);
-                let raw = json_pretty(v, "None");
-                format!(
-                    "<div class=\"sv-root\">{structured}</div><details class=\"sv-raw-toggle\"><summary class=\"muted\" style=\"cursor:pointer;font-size:11.5px;margin-top:6px;\">Raw JSON: vendor_ext</summary><pre style=\"max-height:220px;margin-top:6px;\">{}</pre></details>",
-                    escape_html(&raw)
-                )
-            },
-        );
+    let vendor_ext_html = dm.and_then(|m| m.vendor_ext.as_ref()).map_or_else(
+        || "<div class=\"muted\" style=\"font-size:12px;\">None</div>".to_string(),
+        |v| {
+            format!(
+                "<div class=\"sv-root\">{}</div>{}",
+                render_structured_value(v, 0),
+                raw_json_details_html("vendor_ext", &json_pretty(v, "None"))
+            )
+        },
+    );
     let cli_lines = dm.map_or_else(Vec::new, |m| m.source_cli_lines.clone());
     let residual_lines = dm.map_or_else(Vec::new, |m| m.residual_lines.clone());
     let residual_count = residual_lines.len();
@@ -1744,32 +1746,7 @@ fn extract_answer_table_values(
     let Some(r) = resp else {
         return (Vec::new(), Vec::new(), 0, "proven".to_string());
     };
-    let cols: Vec<String> = r
-        .table
-        .get("columns")
-        .and_then(serde_json::Value::as_array)
-        .map_or_default(|arr| {
-            arr.iter()
-                .filter_map(|c| c.get("name").and_then(serde_json::Value::as_str))
-                .map(ToString::to_string)
-                .collect()
-        });
-    let raw_rows = r
-        .table
-        .get("rows")
-        .and_then(serde_json::Value::as_array)
-        .map_or_default(Vec::as_slice);
-    let total_rows = raw_rows.len();
-    let rows = raw_rows
-        .iter()
-        .take(250)
-        .map(|row| {
-            let obj = row.get("values").unwrap_or(row);
-            cols.iter()
-                .map(|c| obj.get(c).cloned().unwrap_or(serde_json::Value::Null))
-                .collect()
-        })
-        .collect();
+    let (cols, rows, total_rows) = extract_table_raw(&r.table, Some(250));
     (cols, rows, total_rows, r.epistemic_verdict.clone())
 }
 

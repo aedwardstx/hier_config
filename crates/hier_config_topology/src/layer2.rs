@@ -156,10 +156,10 @@ impl EndpointInterner {
     }
 
     fn intern_ref(&mut self, ep: &NodeInterface) -> u32 {
-        if let Some(&id) = self.ids.get(ep) {
-            return id;
-        }
-        self.intern(ep.clone())
+        self.ids
+            .get(ep)
+            .copied()
+            .unwrap_or_else(|| self.intern(ep.clone()))
     }
 
     fn get(&self, id: u32) -> &NodeInterface {
@@ -441,10 +441,7 @@ impl Layer2Topology {
     }
 
     fn endpoint_id(&self, ep: &NodeInterface) -> Option<u32> {
-        self.endpoints
-            .binary_search(ep)
-            .ok()
-            .and_then(|idx| u32::try_from(idx).ok())
+        self.endpoint_id_parts(&ep.node, &ep.interface)
     }
 
     fn endpoint_id_parts(&self, node: &str, interface: &str) -> Option<u32> {
@@ -864,20 +861,49 @@ pub fn effective_switchport_settings(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PortFraming {
+    Untagged,
+    Access {
+        vlan: u16,
+    },
+    Trunk {
+        native_vlan: Option<u16>,
+        tagged_vlans: BTreeSet<u16>,
+    },
+}
+
+impl PortFraming {
+    fn contains_vlan(&self, vlan_id: u16) -> bool {
+        match self {
+            Self::Access { vlan } => *vlan == vlan_id,
+            Self::Trunk {
+                native_vlan,
+                tagged_vlans,
+            } => *native_vlan == Some(vlan_id) || tagged_vlans.contains(&vlan_id),
+            Self::Untagged => false,
+        }
+    }
+
+    fn into_vlans(self) -> Vec<u16> {
+        match self {
+            Self::Access { vlan } => vec![vlan],
+            Self::Trunk {
+                native_vlan,
+                tagged_vlans,
+            } => native_vlan.into_iter().chain(tagged_vlans).collect(),
+            Self::Untagged => Vec::new(),
+        }
+    }
+}
+
 fn switchport_carries_vlan(
     snapshot: &NetworkSnapshot,
     device_name: &str,
     iface: &NeutralInterface,
     vlan_id: u16,
 ) -> bool {
-    match interface_framing(snapshot, device_name, iface) {
-        Some(PortFraming::Access { vlan }) => vlan == vlan_id,
-        Some(PortFraming::Trunk {
-            native_vlan,
-            tagged_vlans,
-        }) => native_vlan == Some(vlan_id) || tagged_vlans.contains(&vlan_id),
-        Some(PortFraming::Untagged) | None => false,
-    }
+    interface_framing(snapshot, device_name, iface).is_some_and(|f| f.contains_vlan(vlan_id))
 }
 
 /// Computes SVI operational status for standard (`1..=1005`) and extended (`1006..=4094`) VLANs.
@@ -933,18 +959,6 @@ pub fn parse_svi_vlan(interface_name: &str) -> Option<u16> {
         .filter(|v| (1..=4094).contains(v))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PortFraming {
-    Untagged,
-    Access {
-        vlan: u16,
-    },
-    Trunk {
-        native_vlan: Option<u16>,
-        tagged_vlans: BTreeSet<u16>,
-    },
-}
-
 fn resolve_logical_interface(
     snapshot: &NetworkSnapshot,
     physical: &NodeInterface,
@@ -959,34 +973,38 @@ fn resolve_logical_interface(
         let Some(bundle_name) = cur_iface.bundle_id() else {
             break;
         };
-        let (resolved_name, bundle_iface) = snapshot.resolve_interface(&NodeInterface::new(
-            physical.node.clone(),
-            bundle_name.to_string(),
-        ))?;
+        let (resolved_name, bundle_iface) =
+            snapshot.resolve_interface(&NodeInterface::new(&physical.node, bundle_name))?;
         if !bundle_iface.is_enabled() {
             return None;
         }
-        cur_name = resolved_name;
-        cur_iface = bundle_iface;
+        (cur_name, cur_iface) = (resolved_name, bundle_iface);
     }
-    Some(NodeInterface::new(
-        physical.node.clone(),
-        cur_name.to_string(),
-    ))
+    Some(NodeInterface::new(&physical.node, cur_name))
+}
+
+fn dot1q_or_untagged(
+    snapshot: &NetworkSnapshot,
+    device_name: &str,
+    iface_name: &str,
+) -> PortFraming {
+    let tagged_vlans = dot1q_subinterface_vlans(snapshot, device_name, iface_name);
+    if tagged_vlans.is_empty() {
+        PortFraming::Untagged
+    } else {
+        PortFraming::Trunk {
+            native_vlan: None,
+            tagged_vlans,
+        }
+    }
 }
 
 fn port_framing(snapshot: &NetworkSnapshot, endpoint: &NodeInterface) -> Option<PortFraming> {
     let Some(iface) = snapshot.interface(endpoint) else {
-        let tagged_vlans = dot1q_subinterface_vlans(snapshot, &endpoint.node, &endpoint.interface);
-        if !tagged_vlans.is_empty() {
-            return Some(PortFraming::Trunk {
-                native_vlan: None,
-                tagged_vlans,
-            });
-        }
-        return snapshot
-            .is_interface_enabled(endpoint)
-            .then_some(PortFraming::Untagged);
+        let framing = dot1q_or_untagged(snapshot, &endpoint.node, &endpoint.interface);
+        return (!matches!(framing, PortFraming::Untagged)
+            || snapshot.is_interface_enabled(endpoint))
+        .then_some(framing);
     };
     if !iface.is_enabled() {
         return None;
@@ -1096,9 +1114,7 @@ fn interface_framing(
     device_name: &str,
     iface: &NeutralInterface,
 ) -> Option<PortFraming> {
-    let device = snapshot.device(device_name);
-    let explicit_vlans =
-        device.is_some_and(|d| snapshot.device_requires_explicit_vlan_definition(device_name, d));
+    let (device, explicit_vlans) = snapshot.device_and_explicit_vlans(device_name);
     interface_framing_with_device(snapshot, device_name, device, explicit_vlans, iface)
 }
 
@@ -1111,19 +1127,13 @@ fn interface_framing_with_device(
 ) -> Option<PortFraming> {
     match iface.switchport_mode() {
         None | Some(SwitchportMode::Routed) => {
-            let tagged_vlans = dot1q_subinterface_vlans(snapshot, device_name, &iface.name);
-            if !tagged_vlans.is_empty() {
-                return Some(PortFraming::Trunk {
-                    native_vlan: None,
-                    tagged_vlans,
-                });
-            }
-            Some(PortFraming::Untagged)
+            Some(dot1q_or_untagged(snapshot, device_name, &iface.name))
         }
         Some(SwitchportMode::Access | SwitchportMode::Dot1qTunnel) => {
             let vlan = iface.access_vlan().unwrap_or(1);
-            let active = device.is_none_or(|d| device_vlan_is_active(d, explicit_vlans, vlan));
-            active.then_some(PortFraming::Access { vlan })
+            device
+                .is_none_or(|d| device_vlan_is_active(d, explicit_vlans, vlan))
+                .then_some(PortFraming::Access { vlan })
         }
         Some(SwitchportMode::Trunk) => {
             let (native_vlan, tagged_vlans) = resolve_trunk_framing(device, explicit_vlans, iface);
@@ -1159,16 +1169,14 @@ impl IntraDeviceRegistrar<'_> {
         // and must never bridge into the device's L2 switchport VLAN table.
         let sub_ep = self
             .interner
-            .intern(NodeInterface::new(device_name, iface.name.as_str()));
+            .intern(NodeInterface::new(device_name, &iface.name));
         let sub_node = CompactL2Node(sub_ep, Some(sub_vlan));
         self.uf.ensure(sub_node);
         let bind_parent = match self
             .snapshot
             .resolve_interface(&NodeInterface::new(device_name, parent))
         {
-            Some((name, p_iface)) => {
-                (p_iface.is_enabled() && p_iface.bundle_id.is_none()).then_some(name)
-            }
+            Some((name, p)) => (p.is_enabled() && p.bundle_id.is_none()).then_some(name),
             None => Some(parent),
         };
         if let Some(parent_name) = bind_parent {
@@ -1180,48 +1188,24 @@ impl IntraDeviceRegistrar<'_> {
         }
     }
 
-    fn register_vlan_member(
-        &mut self,
-        ep: u32,
-        vlan: u16,
-        vlan_members: &mut BTreeMap<u16, Vec<CompactL2Node>>,
-    ) {
-        let node = CompactL2Node(ep, Some(vlan));
-        self.uf.ensure(node);
-        vlan_members.entry(vlan).or_default().push(node);
-    }
-
-    fn register_switchport_vlans(
+    fn register_vlans(
         &mut self,
         device_name: &str,
-        device: &hier_config_ir::NeutralDeviceConfig,
-        explicit_vlans: bool,
-        iface: &NeutralInterface,
+        iface_name: &str,
+        vlans: impl IntoIterator<Item = u16>,
         vlan_members: &mut BTreeMap<u16, Vec<CompactL2Node>>,
     ) {
-        let framing = interface_framing_with_device(
-            self.snapshot,
-            device_name,
-            Some(device),
-            explicit_vlans,
-            iface,
-        );
-        let vlans: Vec<u16> = match framing {
-            Some(PortFraming::Access { vlan }) => vec![vlan],
-            Some(PortFraming::Trunk {
-                native_vlan,
-                tagged_vlans,
-            }) => native_vlan.into_iter().chain(tagged_vlans).collect(),
-            Some(PortFraming::Untagged) | None => return,
-        };
-        if vlans.is_empty() {
+        let mut iter = vlans.into_iter().peekable();
+        if iter.peek().is_none() {
             return;
         }
         let ep = self
             .interner
-            .intern(NodeInterface::new(device_name, iface.name.as_str()));
-        for vlan in vlans {
-            self.register_vlan_member(ep, vlan, vlan_members);
+            .intern(NodeInterface::new(device_name, iface_name));
+        for vlan in iter {
+            let node = CompactL2Node(ep, Some(vlan));
+            self.uf.ensure(node);
+            vlan_members.entry(vlan).or_default().push(node);
         }
     }
 }
@@ -1240,27 +1224,28 @@ fn register_intra_device_vlans(
         let mut vlan_members: BTreeMap<u16, Vec<CompactL2Node>> = BTreeMap::new();
         let explicit_vlans = snapshot.device_requires_explicit_vlan_definition(device_name, device);
 
-        for iface in device.neutral.interfaces.values() {
-            if !iface.is_enabled() || iface.bundle_id.is_some() {
-                continue;
-            }
+        for iface in device
+            .neutral
+            .interfaces
+            .values()
+            .filter(|i| i.is_enabled() && i.bundle_id.is_none())
+        {
             if let Some(svi_vlan) = parse_svi_vlan(&iface.name) {
                 if device_vlan_is_active(device, explicit_vlans, svi_vlan) {
-                    let ep = reg
-                        .interner
-                        .intern(NodeInterface::new(device_name, iface.name.as_str()));
-                    reg.register_vlan_member(ep, svi_vlan, &mut vlan_members);
+                    reg.register_vlans(device_name, &iface.name, [svi_vlan], &mut vlan_members);
                 }
             } else if let Some((parent, sub_vlan)) = parse_dot1q_subinterface(iface) {
                 reg.register_dot1q_subinterface(device_name, iface, parent, sub_vlan);
             } else if is_switchport_l2(iface) {
-                reg.register_switchport_vlans(
+                let vlans = interface_framing_with_device(
+                    reg.snapshot,
                     device_name,
-                    device,
+                    Some(device),
                     explicit_vlans,
                     iface,
-                    &mut vlan_members,
-                );
+                )
+                .map_or_else(Vec::new, PortFraming::into_vlans);
+                reg.register_vlans(device_name, &iface.name, vlans, &mut vlan_members);
             }
         }
 

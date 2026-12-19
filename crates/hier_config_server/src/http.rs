@@ -22,11 +22,12 @@ use tower_http::cors::{Any, CorsLayer};
 use utoipa::{OpenApi, ToSchema};
 
 use crate::assertions::{AssertionItem, AssertionsResponse, RunAssertionsRequest};
-use crate::auth::{Capability, Principal, auth_and_audit_middleware};
+use crate::auth::{Capability, Principal, auth_and_audit_middleware, extract_snapshot_from_path};
 use crate::datasets::{DatasetCatalogEntry, DatasetKind, PresetQuery};
 use crate::diagnostics::{
     AgentDiagnosticsBundle, ClearDiagnosticsResponse, ClientDiagnosticRequest,
     ClientDiagnosticResponse, DiagnosticCategory, DiagnosticGroup, DiagnosticLevel,
+    DiagnosticsSink,
 };
 use crate::error::{ErrorBody, ServerError};
 use crate::mcp::mcp_http_handler;
@@ -37,7 +38,7 @@ use crate::service::{
     DeviceRemediationDto, FleetHealthResponse, FlowChangeDto, LazySnapshotStatsDto,
     QuestionRequest, QuestionResponse, SnapshotSummary, StageCreatedResponse, StageDiffResponse,
     StageRemediationResponse, TraceRequest, TranslateDeviceRequest, TranslateDeviceResponse,
-    parse_group_by_param, parse_lens_param,
+    parse_group_by_param, parse_lens_param, to_json_val,
 };
 
 /// Request body for `POST /api/v1/datasets/load`.
@@ -326,19 +327,6 @@ async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
     Json(ApiDoc::openapi())
 }
 
-fn app_svc(state: &Arc<AppState>) -> ApplicationService {
-    ApplicationService::with_diagnostics(
-        Arc::clone(&state.registry),
-        Arc::clone(&state.diagnostics),
-    )
-}
-
-fn extract_snapshot_id(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix("/api/v1/snapshots/")?;
-    let id = rest.split('/').next()?;
-    (!id.is_empty()).then_some(id)
-}
-
 async fn diagnostics_capture_middleware(
     State(state): State<Arc<AppState>>,
     req: Request,
@@ -352,7 +340,7 @@ async fn diagnostics_capture_middleware(
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(ToString::to_string);
-    let snapshot_id = extract_snapshot_id(&path).map(ToString::to_string);
+    let snapshot_id = extract_snapshot_from_path(&path).map(ToString::to_string);
 
     let mut response = next.run(req).await;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -423,10 +411,60 @@ where
         .map_err(|err| ServerError::Internal(format!("blocking task failed: {err}")))?
 }
 
-fn to_json_val<T: Serialize>(val: &T) -> Result<Json<serde_json::Value>, ServerError> {
-    serde_json::to_value(val)
-        .map(Json)
-        .map_err(|err| ServerError::Internal(err.to_string()))
+async fn blocking_json<T, F>(state: &Arc<AppState>, f: F) -> Result<Json<T>, ServerError>
+where
+    T: Send + 'static,
+    F: FnOnce(ApplicationService) -> Result<T, ServerError> + Send + 'static,
+{
+    let svc = state.service();
+    Ok(Json(run_blocking(move || f(svc)).await?))
+}
+
+fn finish_load_with_diag(
+    diagnostics: &DiagnosticsSink,
+    route: &str,
+    err_snapshot: Option<&str>,
+    noun: &str,
+    field_key: &str,
+    field_val: &str,
+    res: Result<SnapshotSummary, ServerError>,
+) -> Result<Json<SnapshotSummary>, ServerError> {
+    match res {
+        Ok(summary) => {
+            if summary.devices.is_empty() {
+                diagnostics.record(
+                    DiagnosticLevel::Warn,
+                    DiagnosticCategory::ParseWarning,
+                    Some(route),
+                    Some(&summary.id),
+                    &format!(
+                        "{noun} '{}' loaded with 0 devices",
+                        if err_snapshot.is_some() {
+                            &summary.id
+                        } else {
+                            field_val
+                        }
+                    ),
+                    &serde_json::json!({ field_key: field_val }),
+                );
+            }
+            Ok(Json(summary))
+        }
+        Err(err) => {
+            diagnostics.record(
+                DiagnosticLevel::Warn,
+                DiagnosticCategory::ParseWarning,
+                Some(route),
+                err_snapshot,
+                &format!(
+                    "Failed to load {} '{field_val}': {err}",
+                    noun.to_ascii_lowercase()
+                ),
+                &serde_json::json!({ field_key: field_val, "code": err.code() }),
+            );
+            Err(err)
+        }
+    }
 }
 
 #[utoipa::path(
@@ -438,7 +476,7 @@ async fn list_datasets(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Vec<DatasetCatalogEntry>>, ServerError> {
-    Ok(Json(app_svc(&state).list_datasets(&principal)?))
+    Ok(Json(state.service().list_datasets(&principal)?))
 }
 
 #[utoipa::path(
@@ -452,34 +490,18 @@ async fn load_dataset(
     Extension(principal): Extension<Principal>,
     Json(req): Json<LoadDatasetRequest>,
 ) -> Result<Json<SnapshotSummary>, ServerError> {
-    let svc = app_svc(&state);
+    let svc = state.service();
     let dataset_id = req.id.clone();
-    match run_blocking(move || svc.load_dataset(&principal, &req.id)).await {
-        Ok(summary) => {
-            if summary.devices.is_empty() {
-                state.diagnostics.record(
-                    DiagnosticLevel::Warn,
-                    DiagnosticCategory::ParseWarning,
-                    Some("/api/v1/datasets/load"),
-                    Some(&summary.id),
-                    &format!("Dataset '{}' loaded with 0 devices", summary.id),
-                    &serde_json::json!({ "dataset_id": dataset_id }),
-                );
-            }
-            Ok(Json(summary))
-        }
-        Err(err) => {
-            state.diagnostics.record(
-                DiagnosticLevel::Warn,
-                DiagnosticCategory::ParseWarning,
-                Some("/api/v1/datasets/load"),
-                Some(&dataset_id),
-                &format!("Failed to load dataset '{dataset_id}': {err}"),
-                &serde_json::json!({ "dataset_id": dataset_id, "code": err.code() }),
-            );
-            Err(err)
-        }
-    }
+    let res = run_blocking(move || svc.load_dataset(&principal, &req.id)).await;
+    finish_load_with_diag(
+        &state.diagnostics,
+        "/api/v1/datasets/load",
+        Some(&dataset_id),
+        "Dataset",
+        "dataset_id",
+        &dataset_id,
+        res,
+    )
 }
 
 #[utoipa::path(
@@ -493,34 +515,19 @@ async fn load_directory(
     Extension(principal): Extension<Principal>,
     Json(req): Json<LoadDirectoryRequest>,
 ) -> Result<Json<SnapshotSummary>, ServerError> {
-    let svc = app_svc(&state);
+    let svc = state.service();
     let req_path = req.path.clone();
-    match run_blocking(move || svc.load_directory(&principal, &req.path, req.id, req.name)).await {
-        Ok(summary) => {
-            if summary.devices.is_empty() {
-                state.diagnostics.record(
-                    DiagnosticLevel::Warn,
-                    DiagnosticCategory::ParseWarning,
-                    Some("/api/v1/datasets/load-directory"),
-                    Some(&summary.id),
-                    &format!("Directory '{req_path}' loaded with 0 devices"),
-                    &serde_json::json!({ "path": req_path }),
-                );
-            }
-            Ok(Json(summary))
-        }
-        Err(err) => {
-            state.diagnostics.record(
-                DiagnosticLevel::Warn,
-                DiagnosticCategory::ParseWarning,
-                Some("/api/v1/datasets/load-directory"),
-                None,
-                &format!("Failed to load directory '{req_path}': {err}"),
-                &serde_json::json!({ "path": req_path, "code": err.code() }),
-            );
-            Err(err)
-        }
-    }
+    let res =
+        run_blocking(move || svc.load_directory(&principal, &req.path, req.id, req.name)).await;
+    finish_load_with_diag(
+        &state.diagnostics,
+        "/api/v1/datasets/load-directory",
+        None,
+        "Directory",
+        "path",
+        &req_path,
+        res,
+    )
 }
 
 #[utoipa::path(
@@ -532,7 +539,7 @@ async fn list_snapshots(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Vec<SnapshotSummary>>, ServerError> {
-    Ok(Json(app_svc(&state).list_snapshots(&principal)?))
+    Ok(Json(state.service().list_snapshots(&principal)?))
 }
 
 #[utoipa::path(
@@ -546,7 +553,7 @@ async fn get_snapshot_summary(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<SnapshotSummary>, ServerError> {
-    Ok(Json(app_svc(&state).snapshot_summary(&principal, &id)?))
+    Ok(Json(state.service().snapshot_summary(&principal, &id)?))
 }
 
 #[utoipa::path(
@@ -560,7 +567,7 @@ async fn get_snapshot_stats(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<LazySnapshotStatsDto>, ServerError> {
-    Ok(Json(app_svc(&state).lazy_stats(&principal, &id)?))
+    Ok(Json(state.service().lazy_stats(&principal, &id)?))
 }
 
 async fn snapshot_events_sse(
@@ -601,7 +608,7 @@ async fn list_devices(
     Path(id): Path<String>,
     Query(page): Query<PaginationQuery>,
 ) -> Result<Json<Vec<String>>, ServerError> {
-    let svc = app_svc(&state);
+    let svc = state.service();
     if page.is_active() {
         Ok(Json(svc.list_devices_filtered(
             &principal,
@@ -629,7 +636,7 @@ async fn get_device_model(
     Extension(principal): Extension<Principal>,
     Path((id, node)): Path<(String, String)>,
 ) -> Result<Json<DeviceModelResponse>, ServerError> {
-    let svc = app_svc(&state);
+    let svc = state.service();
     let diag_id = id.clone();
     let diag_node = node.clone();
     let model = run_blocking(move || svc.get_device_model(&principal, &id, &node)).await?;
@@ -677,7 +684,7 @@ async fn translate_device(
     Path((id, node)): Path<(String, String)>,
     Json(req): Json<TranslateDeviceRequest>,
 ) -> Result<Json<TranslateDeviceResponse>, ServerError> {
-    let svc = app_svc(&state);
+    let svc = state.service();
     let diag_id = id.clone();
     let diag_node = node.clone();
     let target_platform = req.target_platform.clone();
@@ -716,7 +723,7 @@ async fn run_question(
     Path(id): Path<String>,
     Json(req): Json<QuestionRequest>,
 ) -> Result<Json<QuestionResponse>, ServerError> {
-    let svc = app_svc(&state);
+    let svc = state.service();
     let diag_id = id.clone();
     let q_name = req.question.clone();
     let q_nodes = req.nodes.clone();
@@ -753,9 +760,10 @@ async fn trace_flow(
     Path(id): Path<String>,
     Json(req): Json<TraceRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let svc = app_svc(&state);
-    let report = run_blocking(move || svc.trace_flow(&principal, &id, &req)).await?;
-    to_json_val(&report)
+    blocking_json(&state, move |svc| {
+        to_json_val(&svc.trace_flow(&principal, &id, &req)?)
+    })
+    .await
 }
 
 #[utoipa::path(
@@ -771,9 +779,10 @@ async fn policy_path(
     Path(id): Path<String>,
     Json(req): Json<TraceRequest>,
 ) -> Result<Json<serde_json::Value>, ServerError> {
-    let svc = app_svc(&state);
-    let report = run_blocking(move || svc.policy_path(&principal, &id, &req)).await?;
-    to_json_val(&report)
+    blocking_json(&state, move |svc| {
+        to_json_val(&svc.policy_path(&principal, &id, &req)?)
+    })
+    .await
 }
 
 #[utoipa::path(
@@ -790,7 +799,7 @@ async fn run_audit_suite(
     headers: HeaderMap,
     body: String,
 ) -> Result<Response, ServerError> {
-    let svc = app_svc(&state);
+    let svc = state.service();
     let resp = run_blocking(move || svc.run_audit_suite(&principal, &id, &body)).await?;
     let wants_sarif = query.format.as_deref() == Some("sarif")
         || headers
@@ -819,7 +828,7 @@ async fn get_assertions(
     Path(id): Path<String>,
     Query(page): Query<PaginationQuery>,
 ) -> Result<Json<AssertionsResponse>, ServerError> {
-    let svc = app_svc(&state);
+    let svc = state.service();
     let mut resp = run_blocking(move || svc.evaluate_assertions(&principal, &id, None)).await?;
     resp.assertions = page.apply(resp.assertions, |item, n| {
         item.name.to_ascii_lowercase().contains(n)
@@ -842,7 +851,6 @@ async fn run_assertions(
     Path(id): Path<String>,
     body: String,
 ) -> Result<Json<AssertionsResponse>, ServerError> {
-    let svc = app_svc(&state);
     let trimmed = body.trim();
     let (custom_suite, scope_nodes) = if trimmed.is_empty() || trimmed == "{}" {
         (None, Vec::new())
@@ -859,25 +867,17 @@ async fn run_assertions(
                     .map(ToString::to_string)
                     .collect()
             });
-        let suite = if let Some(inner) = val.get("suite") {
-            if inner.is_null() {
-                None
-            } else {
-                Some(inner.clone())
-            }
-        } else if val.get("assertions").is_some() {
-            Some(val)
-        } else {
-            None
-        };
+        let suite = val
+            .get("suite")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .or_else(|| val.get("assertions").is_some().then_some(val));
         (suite, nodes)
     };
-    Ok(Json(
-        run_blocking(move || {
-            svc.evaluate_assertions_scoped(&principal, &id, custom_suite.as_ref(), &scope_nodes)
-        })
-        .await?,
-    ))
+    blocking_json(&state, move |svc| {
+        svc.evaluate_assertions_scoped(&principal, &id, custom_suite.as_ref(), &scope_nodes)
+    })
+    .await
 }
 
 #[utoipa::path(
@@ -892,7 +892,7 @@ async fn get_relationships(
     Path(id): Path<String>,
     Query(page): Query<PaginationQuery>,
 ) -> Result<Json<RelationshipsResponse>, ServerError> {
-    let svc = app_svc(&state);
+    let svc = state.service();
     let scope_q = page.q.clone();
     let mut resp =
         run_blocking(move || svc.get_relationships_scoped(&principal, &id, scope_q.as_deref()))
@@ -937,7 +937,7 @@ async fn get_graph(
         coi_hops: query.coi_hops.unwrap_or(2),
         max_elements: 300,
     };
-    let svc = app_svc(&state);
+    let svc = state.service();
     let graph = run_blocking(move || svc.get_graph(&principal, &id, &opts)).await?;
     let etag = format!(
         "\"rev-{}-{}-{}-{}-{}\"",
@@ -983,10 +983,7 @@ async fn fleet_health(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<Json<FleetHealthResponse>, ServerError> {
-    let svc = app_svc(&state);
-    Ok(Json(
-        run_blocking(move || svc.fleet_health(&principal, &id)).await?,
-    ))
+    blocking_json(&state, move |svc| svc.fleet_health(&principal, &id)).await
 }
 
 #[utoipa::path(
@@ -1002,9 +999,8 @@ async fn create_stage(
     Path(id): Path<String>,
     Json(req): Json<CreateStageRequest>,
 ) -> Result<(StatusCode, Json<StageCreatedResponse>), ServerError> {
-    let svc = app_svc(&state);
-    let created = run_blocking(move || svc.create_stage(&principal, &id, &req)).await?;
-    Ok((StatusCode::CREATED, Json(created)))
+    let created = blocking_json(&state, move |svc| svc.create_stage(&principal, &id, &req)).await?;
+    Ok((StatusCode::CREATED, created))
 }
 
 #[utoipa::path(
@@ -1021,10 +1017,10 @@ async fn stage_diff(
     Extension(principal): Extension<Principal>,
     Path((id, stage_id)): Path<(String, String)>,
 ) -> Result<Json<StageDiffResponse>, ServerError> {
-    let svc = app_svc(&state);
-    Ok(Json(
-        run_blocking(move || svc.stage_diff_reachability(&principal, &id, &stage_id)).await?,
-    ))
+    blocking_json(&state, move |svc| {
+        svc.stage_diff_reachability(&principal, &id, &stage_id)
+    })
+    .await
 }
 
 #[utoipa::path(
@@ -1041,10 +1037,10 @@ async fn stage_remediation(
     Extension(principal): Extension<Principal>,
     Path((id, stage_id)): Path<(String, String)>,
 ) -> Result<Json<StageRemediationResponse>, ServerError> {
-    let svc = app_svc(&state);
-    Ok(Json(
-        run_blocking(move || svc.stage_remediation(&principal, &id, &stage_id)).await?,
-    ))
+    blocking_json(&state, move |svc| {
+        svc.stage_remediation(&principal, &id, &stage_id)
+    })
+    .await
 }
 
 #[utoipa::path(
@@ -1061,7 +1057,7 @@ async fn delete_stage(
     Extension(principal): Extension<Principal>,
     Path((id, stage_id)): Path<(String, String)>,
 ) -> Result<StatusCode, ServerError> {
-    app_svc(&state).delete_stage(&principal, &id, &stage_id)?;
+    state.service().delete_stage(&principal, &id, &stage_id)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

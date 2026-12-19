@@ -122,15 +122,15 @@ impl SnapshotAclCache {
     pub fn intern_devices(&mut self, devices: &BTreeMap<String, NeutralDeviceConfig>) {
         for (device_name, device) in devices {
             if let Some(sec) = device.neutral.security.as_deref() {
-                for (acl_name, acl) in &sec.ipv4_acls {
+                for (name, acl) in &sec.ipv4_acls {
                     let arc = self.store.intern_ipv4(acl);
                     self.ipv4_bindings
-                        .insert((device_name.clone(), acl_name.clone()), arc);
+                        .insert((device_name.clone(), name.clone()), arc);
                 }
-                for (acl_name, acl) in &sec.ipv6_acls {
+                for (name, acl) in &sec.ipv6_acls {
                     let arc = self.store.intern_ipv6(acl);
                     self.ipv6_bindings
-                        .insert((device_name.clone(), acl_name.clone()), arc);
+                        .insert((device_name.clone(), name.clone()), arc);
                 }
             }
         }
@@ -558,44 +558,32 @@ impl FleetPolicyStore {
         rule: &Arc<ZonePolicyRule>,
     ) -> Arc<ZonePolicyRule> {
         let hash = hash_zone_policy_rule(rule);
-        if let Some(bucket) = self.zone_policy_rules.get(&hash)
-            && let Some(existing) = bucket.iter().find(|candidate| ***candidate == **rule)
+        if let Some(existing) = self
+            .zone_policy_rules
+            .get(&hash)
+            .and_then(|b| b.iter().find(|c| ***c == **rule))
         {
             return Arc::clone(existing);
         }
 
-        let interned = [
-            self.intern_str_set(&rule.src_zones),
-            self.intern_str_set(&rule.dst_zones),
-            self.intern_str_set(&rule.applications),
-            self.intern_str_set(&rule.src_object_groups),
-            self.intern_str_set(&rule.dst_object_groups),
-        ];
-        let orig = [
-            &rule.src_zones,
-            &rule.dst_zones,
-            &rule.applications,
-            &rule.src_object_groups,
-            &rule.dst_object_groups,
-        ];
-        let fresh = if interned.iter().zip(orig).all(|(a, b)| a.ptr_eq(b)) {
-            Arc::clone(rule)
-        } else {
-            let [
-                src_zones,
-                dst_zones,
-                applications,
-                src_object_groups,
-                dst_object_groups,
-            ] = interned;
-            let mut cloned = (**rule).clone();
-            cloned.src_zones = src_zones;
-            cloned.dst_zones = dst_zones;
-            cloned.applications = applications;
-            cloned.src_object_groups = src_object_groups;
-            cloned.dst_object_groups = dst_object_groups;
-            Arc::new(cloned)
-        };
+        let mut fresh = Arc::clone(rule);
+        macro_rules! intern_fields {
+            ($($field:ident),+) => {
+                $(
+                    let interned = self.intern_str_set(&rule.$field);
+                    if !interned.ptr_eq(&rule.$field) {
+                        Arc::make_mut(&mut fresh).$field = interned;
+                    }
+                )+
+            };
+        }
+        intern_fields!(
+            src_zones,
+            dst_zones,
+            applications,
+            src_object_groups,
+            dst_object_groups
+        );
 
         self.unique_zone_policy_sets += 1;
         self.interned_policy_bytes += zone_policy_rule_bytes(&fresh);
@@ -611,8 +599,12 @@ impl FleetPolicyStore {
         &mut self,
         catalog: &Arc<PolicyCatalog>,
     ) -> Arc<PolicyCatalog> {
-        let hash = hash128_serialize(catalog.as_ref());
-        intern_arc_in_bucket(&mut self.policy_catalogs, hash, catalog).0
+        intern_arc_in_bucket(
+            &mut self.policy_catalogs,
+            hash128_serialize(catalog.as_ref()),
+            catalog,
+        )
+        .0
     }
 
     /// Interns an [`Arc<ManagementConfig>`] by 128-bit content hash, returning a shared handle.
@@ -620,8 +612,12 @@ impl FleetPolicyStore {
         &mut self,
         mgmt: &Arc<ManagementConfig>,
     ) -> Arc<ManagementConfig> {
-        let hash = hash128_serialize(mgmt.as_ref());
-        intern_arc_in_bucket(&mut self.management_configs, hash, mgmt).0
+        intern_arc_in_bucket(
+            &mut self.management_configs,
+            hash128_serialize(mgmt.as_ref()),
+            mgmt,
+        )
+        .0
     }
 
     /// Replaces all object groups, service groups, zone policy rules, `PolicyCatalog`,

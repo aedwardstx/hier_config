@@ -194,16 +194,16 @@ fn collect_endpoint_security(
         return;
     };
     if let Some(isec) = &iface.security {
-        if let Some(acl) = &isec.ingress_ipv4_acl {
+        for acl in [&isec.ingress_ipv4_acl, &isec.ingress_ipv6_acl]
+            .into_iter()
+            .flatten()
+        {
             sec.ingress_acls.push(format!("{node}:{if_name}:{acl}"));
         }
-        if let Some(acl) = &isec.egress_ipv4_acl {
-            sec.egress_acls.push(format!("{node}:{if_name}:{acl}"));
-        }
-        if let Some(acl) = &isec.ingress_ipv6_acl {
-            sec.ingress_acls.push(format!("{node}:{if_name}:{acl}"));
-        }
-        if let Some(acl) = &isec.egress_ipv6_acl {
+        for acl in [&isec.egress_ipv4_acl, &isec.egress_ipv6_acl]
+            .into_iter()
+            .flatten()
+        {
             sec.egress_acls.push(format!("{node}:{if_name}:{acl}"));
         }
     }
@@ -367,6 +367,64 @@ fn push_enriched(
     rels.push(rel);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_session_rel(
+    kind: &str,
+    proto_label: &str,
+    idx: usize,
+    src: &str,
+    dst: &str,
+    src_iface: Option<&str>,
+    dst_iface: Option<&str>,
+    src_addr: Option<&str>,
+    dst_addr: Option<&str>,
+    raw_status: &str,
+    ok_statuses: &[&str],
+) -> RelationshipDetail {
+    let is_compat = ok_statuses
+        .iter()
+        .any(|ok| raw_status.eq_ignore_ascii_case(ok));
+    let mut rel = RelationshipDetail::new(
+        format!("{kind}:{src}->{dst}:{idx}"),
+        kind,
+        src.to_string(),
+        dst.to_string(),
+        if is_compat {
+            "compatible"
+        } else {
+            "incompatible"
+        },
+    );
+    rel.source_interface = src_iface.map(ToString::to_string);
+    rel.target_interface = dst_iface.map(ToString::to_string);
+    rel.source_ips = src_addr.map_or_default(|s| vec![s.to_string()]);
+    rel.target_ips = dst_addr.map_or_default(|s| vec![s.to_string()]);
+    rel.is_problem = !is_compat;
+    rel.problem_reason =
+        (!is_compat).then(|| format!("{proto_label} session status: {raw_status}"));
+    rel
+}
+
+fn build_edge_rel(
+    kind: &str,
+    idx: usize,
+    row: &hier_config_questions::AnswerRow,
+    status: &str,
+) -> RelationshipDetail {
+    let src = row_str_or(row, "node", "node1")
+        .unwrap_or("unknown")
+        .to_string();
+    let dst = row_str_or(row, "remote_node", "node2")
+        .unwrap_or("unknown")
+        .to_string();
+    let mut rel =
+        RelationshipDetail::new(format!("{kind}:{src}->{dst}:{idx}"), kind, src, dst, status);
+    rel.source_interface = row_str_or(row, "interface", "interface1").map(ToString::to_string);
+    rel.target_interface =
+        row_str_or(row, "remote_interface", "interface2").map(ToString::to_string);
+    rel
+}
+
 /// Builds the full rich relationship list for `dataset`, sorted with `is_problem == true` FIRST.
 ///
 /// For large lazy file-backed fleets (`> 120` devices) when unscoped, returns zero-hydration
@@ -488,33 +546,22 @@ fn build_relationships_on_snapshot(
         .iter()
         .enumerate()
     {
-        let src = row_str(row, "node").unwrap_or("unknown").to_string();
-        let dst = row_str_or(row, "remote_node", "remote_ip")
-            .unwrap_or("unknown")
-            .to_string();
-        let local_ip = row_str(row, "local_ip").map(ToString::to_string);
-        let remote_ip = row_str(row, "remote_ip").map(ToString::to_string);
-        let cfg_status = row_str(row, "configured_status")
-            .unwrap_or("UNKNOWN")
-            .to_string();
-        let is_compat = cfg_status.eq_ignore_ascii_case("UNIQUE_MATCH");
-        let mut rel = RelationshipDetail::new(
-            format!("bgp:{src}->{dst}:{idx}"),
+        let local_ip = row_str(row, "local_ip");
+        let remote_ip = row_str(row, "remote_ip");
+        let cfg_status = row_str(row, "configured_status").unwrap_or("UNKNOWN");
+        let mut rel = build_session_rel(
             "bgp",
-            src,
-            dst,
-            if is_compat {
-                "compatible"
-            } else {
-                "incompatible"
-            },
+            "BGP",
+            idx,
+            row_str(row, "node").unwrap_or("unknown"),
+            row_str_or(row, "remote_node", "remote_ip").unwrap_or("unknown"),
+            row_str(row, "local_interface"),
+            row_str(row, "remote_interface"),
+            local_ip,
+            remote_ip,
+            cfg_status,
+            &["UNIQUE_MATCH"],
         );
-        rel.source_interface = row_str(row, "local_interface").map(ToString::to_string);
-        rel.target_interface = row_str(row, "remote_interface").map(ToString::to_string);
-        rel.source_ips = local_ip.clone().into_iter().collect();
-        rel.target_ips = remote_ip.clone().into_iter().collect();
-        rel.is_problem = !is_compat;
-        rel.problem_reason = (!is_compat).then(|| format!("BGP session status: {cfg_status}"));
         rel.bgp = Some(json!({
             "vrf": row_str(row, "vrf"),
             "local_as": row_u64(row, "local_as"),
@@ -534,33 +581,20 @@ fn build_relationships_on_snapshot(
         .iter()
         .enumerate()
     {
-        let src = row_str_or(row, "node", "local_node")
-            .unwrap_or("unknown")
-            .to_string();
-        let dst = row_str(row, "remote_node").unwrap_or("unknown").to_string();
-        let st = row_str(row, "session_status")
-            .unwrap_or("UNKNOWN")
-            .to_string();
-        let is_compat =
-            st.eq_ignore_ascii_case("UNIQUE_MATCH") || st.eq_ignore_ascii_case("COMPATIBLE");
-        let mut rel = RelationshipDetail::new(
-            format!("ospf:{src}->{dst}:{idx}"),
+        let st = row_str(row, "session_status").unwrap_or("UNKNOWN");
+        let mut rel = build_session_rel(
             "ospf",
-            src,
-            dst,
-            if is_compat {
-                "compatible"
-            } else {
-                "incompatible"
-            },
+            "OSPF",
+            idx,
+            row_str_or(row, "node", "local_node").unwrap_or("unknown"),
+            row_str(row, "remote_node").unwrap_or("unknown"),
+            row_str_or(row, "interface", "local_interface"),
+            row_str(row, "remote_interface"),
+            row_str(row, "ip"),
+            row_str(row, "remote_ip"),
+            st,
+            &["UNIQUE_MATCH", "COMPATIBLE"],
         );
-        rel.source_interface =
-            row_str_or(row, "interface", "local_interface").map(ToString::to_string);
-        rel.target_interface = row_str(row, "remote_interface").map(ToString::to_string);
-        rel.source_ips = row_str(row, "ip").map_or_default(|s| vec![s.to_string()]);
-        rel.target_ips = row_str(row, "remote_ip").map_or_default(|s| vec![s.to_string()]);
-        rel.is_problem = !is_compat;
-        rel.problem_reason = (!is_compat).then(|| format!("OSPF session status: {st}"));
         rel.ospf = Some(json!({
             "vrf": row_str(row, "vrf"),
             "area": row_str(row, "area"),
@@ -577,30 +611,20 @@ fn build_relationships_on_snapshot(
         .iter()
         .enumerate()
     {
-        let src = row_str_or(row, "node", "local_node")
-            .unwrap_or("unknown")
-            .to_string();
-        let dst = row_str(row, "remote_node").unwrap_or("unknown").to_string();
-        let st = row_str(row, "status").unwrap_or("UNKNOWN").to_string();
-        let is_compat = ["COMPATIBLE", "UNIQUE_MATCH", "UP"]
-            .iter()
-            .any(|ok| st.eq_ignore_ascii_case(ok));
-        let mut rel = RelationshipDetail::new(
-            format!("isis:{src}->{dst}:{idx}"),
+        let st = row_str(row, "status").unwrap_or("UNKNOWN");
+        let mut rel = build_session_rel(
             "isis",
-            src,
-            dst,
-            if is_compat {
-                "compatible"
-            } else {
-                "incompatible"
-            },
+            "IS-IS",
+            idx,
+            row_str_or(row, "node", "local_node").unwrap_or("unknown"),
+            row_str(row, "remote_node").unwrap_or("unknown"),
+            row_str_or(row, "interface", "local_interface"),
+            row_str(row, "remote_interface"),
+            None,
+            None,
+            st,
+            &["COMPATIBLE", "UNIQUE_MATCH", "UP"],
         );
-        rel.source_interface =
-            row_str_or(row, "interface", "local_interface").map(ToString::to_string);
-        rel.target_interface = row_str(row, "remote_interface").map(ToString::to_string);
-        rel.is_problem = !is_compat;
-        rel.problem_reason = (!is_compat).then(|| format!("IS-IS session status: {st}"));
         rel.isis = Some(json!({ "level": row_str(row, "level"), "status": st }));
         push_enriched(snapshot, &mut rels, rel);
     }
@@ -612,17 +636,7 @@ fn build_relationships_on_snapshot(
         .iter()
         .enumerate()
     {
-        let src = row_str_or(row, "node", "node1")
-            .unwrap_or("unknown")
-            .to_string();
-        let dst = row_str_or(row, "remote_node", "node2")
-            .unwrap_or("unknown")
-            .to_string();
-        let mut rel =
-            RelationshipDetail::new(format!("l3:{src}->{dst}:{idx}"), "l3", src, dst, "up");
-        rel.source_interface = row_str_or(row, "interface", "interface1").map(ToString::to_string);
-        rel.target_interface =
-            row_str_or(row, "remote_interface", "interface2").map(ToString::to_string);
+        let mut rel = build_edge_rel("l3", idx, row, "up");
         rel.source_ips = row_str_or(row, "ips", "ip1").map_or_default(|s| vec![s.to_string()]);
         rel.target_ips =
             row_str_or(row, "remote_ips", "ip2").map_or_default(|s| vec![s.to_string()]);
@@ -637,34 +651,21 @@ fn build_relationships_on_snapshot(
         .iter()
         .enumerate()
     {
-        let src = row_str_or(row, "node", "node1")
-            .unwrap_or("unknown")
-            .to_string();
-        let dst = row_str_or(row, "remote_node", "node2")
-            .unwrap_or("unknown")
-            .to_string();
-        let src_if = row_str_or(row, "interface", "interface1").map(ToString::to_string);
-        let stp_info = src_if
+        let mut rel = build_edge_rel("l2", idx, row, "up");
+        let stp_info = rel
+            .source_interface
             .as_ref()
-            .and_then(|ifn| stp_index.get(&(src.clone(), ifn.clone())))
+            .and_then(|ifn| stp_index.get(&(rel.source.clone(), ifn.clone())))
             .cloned();
-        let is_stp_blocked = stp_info.as_ref().is_some_and(|entries| {
+        if stp_info.as_ref().is_some_and(|entries| {
             entries.iter().any(|e| {
                 e.get("port_role")
                     .and_then(Value::as_str)
                     .is_some_and(|r| r.eq_ignore_ascii_case("blocked"))
             })
-        });
-        let mut rel = RelationshipDetail::new(
-            format!("l2:{src}->{dst}:{idx}"),
-            "l2",
-            src,
-            dst,
-            if is_stp_blocked { "blocked" } else { "up" },
-        );
-        rel.source_interface = src_if;
-        rel.target_interface =
-            row_str_or(row, "remote_interface", "interface2").map(ToString::to_string);
+        }) {
+            rel.status = "blocked".to_string();
+        }
         rel.stp = stp_info.map(Value::Array);
         push_enriched(snapshot, &mut rels, rel);
     }
@@ -726,20 +727,7 @@ fn build_relationships_on_snapshot(
                 );
                 rel.source_interface = Some(if_name.clone());
                 rel.source_ips = ips;
-                rel.mtu = iface.mtu;
-                rel.source_admin_up = Some(false);
-                rel.is_problem = true;
-                rel.problem_reason = Some(format!(
-                    "interface {dev_name}:{if_name} is administratively down"
-                ));
-                rel.vlans = iface_vlans(iface);
-                rel.lag = iface_lag(iface);
-                let mut sec = RelationshipSecurityDto::default();
-                collect_endpoint_security(snapshot, dev_name, Some(if_name), &mut sec);
-                if !sec.is_empty() {
-                    rel.security = Some(sec);
-                }
-                rels.push(rel);
+                push_enriched(snapshot, &mut rels, rel);
             }
         }
     }

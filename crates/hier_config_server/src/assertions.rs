@@ -197,6 +197,10 @@ pub fn evaluate_assertions(
     evaluate_assertions_scoped(dataset, custom_suite, &[], revision)
 }
 
+fn nonempty_suite(custom_suite: Option<&Value>) -> Option<&Value> {
+    custom_suite.filter(|v| !v.is_null() && v.as_object().is_some_and(|o| !o.is_empty()))
+}
+
 /// Evaluates assertions optionally scoped to `scope_nodes` (exact names or `*`/`?` globs).
 ///
 /// # Errors
@@ -210,8 +214,7 @@ pub fn evaluate_assertions_scoped(
     scope_nodes: &[String],
     revision: u64,
 ) -> Result<AssertionsResponse, ServerError> {
-    let has_custom =
-        custom_suite.is_some_and(|v| !v.is_null() && v.as_object().is_some_and(|o| !o.is_empty()));
+    let has_custom = nonempty_suite(custom_suite).is_some();
 
     if dataset.is_large_lazy_fleet() {
         if scope_nodes.is_empty() && !has_custom && dataset.scenario_checks.is_empty() {
@@ -588,10 +591,7 @@ fn evaluate_assertions_on_snapshot(
     }
 
     // 10. Optional custom NetworkAuditSuite JSON policy
-    if let Some(suite_val) = custom_suite
-        && !suite_val.is_null()
-        && suite_val.as_object().is_some_and(|o| !o.is_empty())
-    {
+    if let Some(suite_val) = nonempty_suite(custom_suite) {
         let suite_str = serde_json::to_string(suite_val)
             .map_err(|err| ServerError::BadRequest(format!("invalid audit suite JSON: {err}")))?;
         let suite = NetworkAuditSuite::from_json(&suite_str)
