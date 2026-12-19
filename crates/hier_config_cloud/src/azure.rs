@@ -4,6 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
+use crate::cloud_common::{
+    acl_any, acl_rule, add_p2p_iface as add_azure_p2p_iface,
+    add_p2p_iface_with_plen as add_azure_p2p_iface_with_plen, flush_l1_edges, insert_ipv4_acl,
+    nh_v4, parse_cloud_proto, parse_port_range_token, push_l1_edge,
+    push_unique_static_route as push_unique_azure_route, register_cloud_device, static_route_v4,
+    static_route_v4_ip,
+};
 use hier_config_ir::load_balancer::{
     LbAlgorithm, LoadBalancerPool, PoolMember, SnatMode, VirtualServer,
 };
@@ -11,12 +18,10 @@ use hier_config_ir::policy_fwd::{PbrEntry, PbrPolicy};
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, PortRange};
 use hier_config_ir::routing::{BgpNeighbor, BgpProcess};
 use hier_config_ir::schema::{
-    AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig, NeutralDeviceConfig,
-    NeutralInterface, StaticRoute, StaticRouteNextHop,
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig, NeutralInterface,
+    StaticRouteNextHop,
 };
-use hier_config_topology::{
-    HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
-};
+use hier_config_topology::{HostEndpoint, Layer1Edge, NetworkSnapshot, NodeInterface};
 use serde::{Deserialize, Serialize};
 
 /// Top-level Azure JSON snapshot.
@@ -442,26 +447,18 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
         fw_m.interfaces.insert(fw.subnet_name.clone(), iface);
 
         if let Ok(default_pfx) = "0.0.0.0/0".parse::<Ipv4Prefix>() {
-            fw_m.routing.static_routes.push(StaticRoute {
-                vrf: DEFAULT_VRF.to_string(),
-                prefix: IpPrefix::V4(default_pfx),
-                next_hop: StaticRouteNextHop::Ip {
-                    address: IpAddr::V4(gw_ip),
-                },
-                admin_distance: None,
-                tag: None,
-                track_id: None,
-                as_path: Vec::new(),
-                color: None,
-                color2: None,
-                no_resolve: false,
-            });
+            fw_m.routing
+                .static_routes
+                .push(static_route_v4_ip(default_pfx, gw_ip));
         }
 
-        extra_l1.push(Layer1Edge::new(
-            NodeInterface::new(fw.name.clone(), fw.subnet_name.clone()),
-            NodeInterface::new(fw.vnet_name.clone(), fw.subnet_name.clone()),
-        ));
+        push_l1_edge(
+            &mut extra_l1,
+            fw.name.clone(),
+            fw.subnet_name.clone(),
+            fw.vnet_name.clone(),
+            fw.subnet_name.clone(),
+        );
         fw_by_ip.insert(
             priv_ip,
             (
@@ -499,33 +496,9 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                 {
                     if let Some(model) = vnet_models.get_mut(&vnet.name) {
                         let acl_name = format!("pbr-udr-{}-{}-{idx}", vnet.name, sub.name);
-                        model.security_mut().ipv4_acls.insert(
-                            acl_name.clone(),
-                            IpAccessList {
-                                name: acl_name.clone(),
-                                lines: vec![AclLine {
-                                    name: None,
-                                    sequence: Some(10),
-                                    action: AclAction::Permit,
-                                    protocol: IpProtocol::Any,
-                                    src_prefix: None,
-                                    dst_prefix: Some(dst),
-                                    src_ports: Vec::new(),
-                                    dst_ports: Vec::new(),
-                                    tcp_flags: None,
-                                    icmp_type: None,
-                                    icmp_code: None,
-                                    log: false,
-                                    src_object_group: None,
-                                    dst_object_group: None,
-                                    service_object_group: None,
-                                    dscps: Vec::new(),
-                                    ttl: None,
-                                    tracked: false,
-                                    interface_match: None,
-                                }],
-                            },
-                        );
+                        let mut line = acl_any(AclAction::Permit, Some(10));
+                        line.dst_prefix = Some(dst);
+                        insert_ipv4_acl(model, acl_name.clone(), vec![line]);
                         let seq = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
                         same_vnet_pbr_entries.push(PbrEntry {
                             sequence: Some(seq.saturating_mul(10)),
@@ -564,37 +537,28 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                                         iface.security_mut().ingress_ipv4_acl.clone_from(acl_opt);
                                     }
                                 }
-                                extra_l1.push(Layer1Edge::new(
-                                    NodeInterface::new(vnet.name.clone(), spoke_iface),
-                                    NodeInterface::new(fw_name.clone(), fw_iface),
-                                ));
+                                push_l1_edge(
+                                    &mut extra_l1,
+                                    vnet.name.clone(),
+                                    spoke_iface,
+                                    fw_name.clone(),
+                                    fw_iface,
+                                );
                                 fw_ip
                             });
-                        StaticRouteNextHop::Ip {
-                            address: IpAddr::V4(fw_peer_ip),
-                        }
+                        nh_v4(fw_peer_ip)
                     } else {
-                        StaticRouteNextHop::Ip {
-                            address: IpAddr::V4(ip),
-                        }
+                        nh_v4(ip)
                     }
                 } else {
                     continue;
                 };
 
                 if let Some(model) = vnet_models.get_mut(&vnet.name) {
-                    model.routing.static_routes.push(StaticRoute {
-                        vrf: DEFAULT_VRF.to_string(),
-                        prefix: IpPrefix::V4(dst),
-                        next_hop,
-                        admin_distance: None,
-                        tag: None,
-                        track_id: None,
-                        as_path: Vec::new(),
-                        color: None,
-                        color2: None,
-                        no_resolve: false,
-                    });
+                    model
+                        .routing
+                        .static_routes
+                        .push(static_route_v4(dst, next_hop));
                 }
             }
 
@@ -680,14 +644,10 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
     );
 
     for (name, model) in vnet_models {
-        snapshot
-            .devices_mut()
-            .insert(name, NeutralDeviceConfig::from_model(model));
+        register_cloud_device(snapshot, name, model);
     }
     for (name, model) in fw_models {
-        snapshot
-            .devices_mut()
-            .insert(name, NeutralDeviceConfig::from_model(model));
+        register_cloud_device(snapshot, name, model);
     }
 
     for vm in &az.vms {
@@ -705,16 +665,7 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
         }
     }
 
-    if !extra_l1.is_empty() {
-        let mut l1 = snapshot
-            .raw_layer1()
-            .cloned()
-            .unwrap_or_else(Layer1Topology::new);
-        for e in extra_l1 {
-            l1.add_edge(e);
-        }
-        *snapshot = std::mem::take(snapshot).with_layer1(l1);
-    }
+    flush_l1_edges(snapshot, extra_l1);
 }
 
 const fn alloc_azure_p2p(counter: &mut u8) -> (Ipv4Addr, Ipv4Addr) {
@@ -724,18 +675,6 @@ const fn alloc_azure_p2p(counter: &mut u8) -> (Ipv4Addr, Ipv4Addr) {
         Ipv4Addr::new(169, 254, 64_u8.saturating_add(idx), 0),
         Ipv4Addr::new(169, 254, 64_u8.saturating_add(idx), 1),
     )
-}
-
-fn add_azure_p2p_iface(model: &mut NeutralConfig, name: &str, ip: Ipv4Addr) {
-    add_azure_p2p_iface_with_plen(model, name, ip, 31);
-}
-
-fn add_azure_p2p_iface_with_plen(model: &mut NeutralConfig, name: &str, ip: Ipv4Addr, plen: u8) {
-    let mut iface = NeutralInterface::new(name);
-    if let Ok(pfx) = Ipv4Prefix::new(ip, plen) {
-        iface.l3_mut().ipv4_addresses.push(pfx);
-    }
-    model.interfaces.insert(name.to_string(), iface);
 }
 
 fn lower_azure_express_route_circuits(
@@ -784,13 +723,7 @@ fn lower_azure_express_route_circuits(
 
             if let Some(prefixes) = vnet_prefixes.get(&circuit.vnet_name) {
                 for &v_pfx in prefixes {
-                    push_unique_azure_route(
-                        &mut gw_m,
-                        v_pfx,
-                        StaticRouteNextHop::Ip {
-                            address: IpAddr::V4(vnet_ip),
-                        },
-                    );
+                    push_unique_azure_route(&mut gw_m, v_pfx, nh_v4(vnet_ip));
                     bgp.networks.push(IpPrefix::V4(v_pfx));
                 }
             }
@@ -839,36 +772,7 @@ fn lower_azure_express_route_circuits(
         }
 
         gw_m.routing.bgp_processes.push(bgp);
-        snapshot
-            .devices_mut()
-            .insert(gw_name, NeutralDeviceConfig::from_model(gw_m));
-    }
-}
-
-fn push_unique_azure_route(
-    model: &mut NeutralConfig,
-    pfx: Ipv4Prefix,
-    next_hop: StaticRouteNextHop,
-) {
-    let target = IpPrefix::V4(pfx);
-    if !model
-        .routing
-        .static_routes
-        .iter()
-        .any(|r| r.vrf == DEFAULT_VRF && r.prefix == target && r.next_hop == next_hop)
-    {
-        model.routing.static_routes.push(StaticRoute {
-            vrf: DEFAULT_VRF.to_string(),
-            prefix: target,
-            next_hop,
-            admin_distance: None,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
+        register_cloud_device(snapshot, gw_name, gw_m);
     }
 }
 
@@ -925,10 +829,7 @@ fn lower_azure_vnet_peerings(
             }
             peering_next_hop.insert((a.clone(), b.clone()), ip_b);
             peering_next_hop.insert((b.clone(), a.clone()), ip_a);
-            extra_l1.push(Layer1Edge::new(
-                NodeInterface::new(a.clone(), iface_a),
-                NodeInterface::new(b.clone(), iface_b),
-            ));
+            push_l1_edge(extra_l1, a.clone(), iface_a, b.clone(), iface_b);
         }
 
         // Direct (non-transitive) address-prefix exchange between peered VNets.
@@ -960,13 +861,7 @@ fn exchange_peering_prefixes(
         && let Some(local_m) = vnet_models.get_mut(local_vnet)
     {
         for &pfx in remote_pfxs {
-            push_unique_azure_route(
-                local_m,
-                pfx,
-                StaticRouteNextHop::Ip {
-                    address: IpAddr::V4(nh),
-                },
-            );
+            push_unique_azure_route(local_m, pfx, nh_v4(nh));
         }
     }
 }
@@ -1005,13 +900,7 @@ fn apply_azure_gateway_transit(
             for other in other_hub_peers {
                 if let Some(other_pfxs) = vnet_prefixes.get(&other) {
                     for &pfx in other_pfxs {
-                        push_unique_azure_route(
-                            local_m,
-                            pfx,
-                            StaticRouteNextHop::Ip {
-                                address: IpAddr::V4(nh_hub),
-                            },
-                        );
+                        push_unique_azure_route(local_m, pfx, nh_v4(nh_hub));
                     }
                 }
             }
@@ -1088,27 +977,15 @@ fn lower_azure_firewall_acl(fw: &AzureFirewall) -> IpAccessList {
 
         for &src_prefix in &srcs {
             for &dst_prefix in &dsts {
-                lines.push(AclLine {
-                    name: Some(rule.name.clone()),
-                    sequence: Some(rule.priority),
+                lines.push(acl_rule(
+                    Some(rule.name.clone()),
+                    Some(rule.priority),
                     action,
                     protocol,
                     src_prefix,
                     dst_prefix,
-                    src_ports: Vec::new(),
-                    dst_ports: dst_ports.clone(),
-                    tcp_flags: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    log: false,
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
-                });
+                    dst_ports.clone(),
+                ));
             }
         }
     }
@@ -1151,57 +1028,29 @@ fn lower_nsg_rule(rule: &AzureNsgRule) -> AclLine {
     } else {
         AclAction::Deny
     };
-    let protocol = match rule.protocol.to_ascii_lowercase().as_str() {
-        "tcp" => IpProtocol::Tcp,
-        "udp" => IpProtocol::Udp,
-        "icmp" => IpProtocol::Icmp,
-        _ => IpProtocol::Any,
-    };
-    let src_prefix = if rule.source_address_prefix == "*" {
-        None
+    let protocol = parse_cloud_proto(&rule.protocol);
+    let src_prefix = (rule.source_address_prefix != "*")
+        .then(|| rule.source_address_prefix.parse::<Ipv4Prefix>().ok())
+        .flatten();
+    let dst_prefix = (rule.destination_address_prefix != "*")
+        .then(|| rule.destination_address_prefix.parse::<Ipv4Prefix>().ok())
+        .flatten();
+    let dst_ports = if rule.destination_port_range == "*" {
+        Vec::new()
     } else {
-        rule.source_address_prefix.parse::<Ipv4Prefix>().ok()
+        parse_port_range_token(&rule.destination_port_range)
+            .into_iter()
+            .collect()
     };
-    let dst_prefix = if rule.destination_address_prefix == "*" {
-        None
-    } else {
-        rule.destination_address_prefix.parse::<Ipv4Prefix>().ok()
-    };
-    let mut dst_ports = Vec::new();
-    if rule.destination_port_range != "*" {
-        if let Some((a, b)) = rule.destination_port_range.split_once('-') {
-            if let (Ok(s), Ok(e)) = (a.parse::<u16>(), b.parse::<u16>())
-                && let Ok(range) = PortRange::new(s, e)
-            {
-                dst_ports.push(range);
-            }
-        } else if let Ok(p) = rule.destination_port_range.parse::<u16>()
-            && let Ok(range) = PortRange::new(p, p)
-        {
-            dst_ports.push(range);
-        }
-    }
-    AclLine {
-        name: Some(rule.name.clone()),
-        sequence: Some(rule.priority),
+    acl_rule(
+        Some(rule.name.clone()),
+        Some(rule.priority),
         action,
         protocol,
         src_prefix,
         dst_prefix,
-        src_ports: Vec::new(),
         dst_ports,
-        tcp_flags: None,
-        icmp_type: None,
-        icmp_code: None,
-        log: false,
-        src_object_group: None,
-        dst_object_group: None,
-        service_object_group: None,
-        dscps: Vec::new(),
-        ttl: None,
-        tracked: false,
-        interface_match: None,
-    }
+    )
 }
 
 #[cfg(test)]

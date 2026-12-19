@@ -5,29 +5,24 @@
 //! - `proptest` algebraic round-trip laws
 //! - Differential parity against `hier_config_core::config_view`
 
+use crate::common::{
+    assert_config_view_base_parity, assert_lossless_roundtrip, assert_lossless_tree_roundtrip,
+    assert_password_redacted, assert_zero_residual, has_def, has_ref, ip_pfx, ip4, ipv4_acl,
+    ipv6_acl, repo_root, tree_lines, v4_pfx, v6_pfx,
+};
 use hier_config_codecs::platforms::cisco_ios::{canonicalize_interface_name, canonicalize_l4_port};
 use hier_config_codecs::{CISCO_IOS_CODEC, codec_for_platform, lower_tree, render_tree};
 use hier_config_core::{InterfaceDot1qMode, Platform, Tree, config_view};
 use hier_config_ir::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix,
     Ipv6AccessList, Ipv6AclLine, Ipv6Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
-    NeutralVlan, NeutralVrf, PlatformCodec, PortRange, REDACTION_PLACEHOLDER, RenderError,
-    RenderMode, SecretValue, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
-    SwitchportMode, TcpFlags,
+    NeutralVlan, NeutralVrf, PlatformCodec, PortRange, RenderError, RenderMode, SecretValue,
+    StaticRoute, StaticRouteNextHop, StructureId, StructureKind, SwitchportMode, TcpFlags,
 };
 use proptest::prelude::*;
 use std::collections::BTreeSet;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::PathBuf;
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root")
-        .to_path_buf()
-}
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 fn load_ios_fixture(rel_path: &str) -> Tree {
     let full = repo_root().join(rel_path);
@@ -37,32 +32,7 @@ fn load_ios_fixture(rel_path: &str) -> Tree {
 }
 
 fn assert_lossless_ios_roundtrip(source: &Tree) -> NeutralDeviceConfig {
-    let canonical = CISCO_IOS_CODEC
-        .canonicalize_tree(source)
-        .expect("canonicalize source");
-    let lowered = lower_tree(source).expect("lower source");
-    let rendered =
-        render_tree(&lowered, Platform::CiscoIos, RenderMode::Strict).expect("render same-vendor");
-    assert!(rendered.dropped_residual.is_none());
-
-    let remediation = canonical
-        .config_to_get_to(&rendered.tree)
-        .expect("compute remediation");
-    let rem_lines = remediation.lines(remediation.root, false);
-    assert!(
-        rem_lines.is_empty(),
-        "expected zero remediation lines between canonicalized source and rendered tree, got:\n{}\n--- canonical ---\n{}\n--- rendered ---\n{}",
-        rem_lines.join("\n"),
-        canonical.lines(canonical.root, false).join("\n"),
-        rendered.tree.lines(rendered.tree.root, false).join("\n"),
-    );
-
-    let re_lowered = lower_tree(&rendered.tree).expect("re-lower rendered");
-    assert_eq!(
-        re_lowered.neutral, lowered.neutral,
-        "lower(render(lower(source))) must equal lower(source)"
-    );
-    lowered
+    assert_lossless_tree_roundtrip(Platform::CiscoIos, source)
 }
 
 #[test]
@@ -148,8 +118,7 @@ interface Gi0/1
  no shutdown
 !
 ";
-    let source = Tree::from_str(Platform::CiscoIos, raw).expect("parse IOS config");
-    let lowered = assert_lossless_ios_roundtrip(&source);
+    let lowered = assert_lossless_roundtrip(Platform::CiscoIos, raw);
 
     assert_eq!(lowered.neutral.system.hostname.as_deref(), Some("edge-r1"));
     assert!(
@@ -197,15 +166,12 @@ fn fixture_static_l3_r1_ios_roundtrips_losslessly() {
 
     assert_eq!(lowered.neutral.system.hostname.as_deref(), Some("r1-ios"));
     assert_eq!(lowered.neutral.interfaces.len(), 3);
-    assert!(lowered.residual.is_empty(), "all lines in r1-ios modeled");
+    assert_zero_residual(&lowered, "r1-ios");
 
     let g0 = &lowered.neutral.interfaces["GigabitEthernet0/0"];
     assert_eq!(g0.description.as_deref(), Some("Access segment to host1"));
-    assert_eq!(g0.ipv4_addresses(), vec!["192.0.2.1/26".parse().unwrap()]);
-    assert_eq!(
-        g0.ipv6_addresses(),
-        vec!["2001:db8:1::1/64".parse().unwrap()]
-    );
+    assert_eq!(g0.ipv4_addresses(), vec![v4_pfx("192.0.2.1/26")]);
+    assert_eq!(g0.ipv6_addresses(), vec![v6_pfx("2001:db8:1::1/64")]);
     assert!(g0.enabled);
 
     assert_eq!(lowered.neutral.routing.static_routes.len(), 4);
@@ -224,16 +190,13 @@ fn fixture_acl_shadowing_fw1_ios_roundtrips_losslessly() {
 }
 
 fn assert_fw1_acls(model: &NeutralConfig) {
-    let std_mgmt = &model.ipv4_acls().unwrap()["STD_MGMT"];
+    let std_mgmt = ipv4_acl(model, "STD_MGMT");
     assert_eq!(std_mgmt.lines.len(), 3);
     assert_eq!(std_mgmt.lines[0].action, AclAction::Permit);
-    assert_eq!(
-        std_mgmt.lines[1].src_prefix,
-        Some("192.0.2.10/32".parse().unwrap())
-    );
+    assert_eq!(std_mgmt.lines[1].src_prefix, Some(v4_pfx("192.0.2.10/32")));
     assert_eq!(std_mgmt.lines[2].src_prefix, None);
 
-    let ext = &model.ipv4_acls().unwrap()["EXT_EDGE_IN"];
+    let ext = ipv4_acl(model, "EXT_EDGE_IN");
     assert_eq!(ext.lines.len(), 5);
     assert_eq!(ext.lines[0].dst_ports, vec![PortRange::single(443)]);
     assert_eq!(
@@ -242,7 +205,7 @@ fn assert_fw1_acls(model: &NeutralConfig) {
     );
     assert_eq!(ext.lines[3].protocol, IpProtocol::Icmp);
 
-    let v6 = &model.ipv6_acls().unwrap()["V6_EDGE_IN"];
+    let v6 = ipv6_acl(model, "V6_EDGE_IN");
     assert_eq!(v6.lines.len(), 3);
     assert_eq!(v6.lines[0].dst_ports, vec![PortRange::single(443)]);
 }
@@ -252,19 +215,8 @@ fn assert_fw1_interfaces_and_refs(model: &NeutralConfig) {
     assert_eq!(g0.ingress_ipv4_acl(), Some("EXT_EDGE_IN"));
     assert_eq!(g0.ingress_ipv6_acl(), Some("V6_EDGE_IN"));
 
-    assert!(
-        model
-            .defined_structures
-            .as_deref()
-            .is_some_and(|s| s.contains(&StructureId::new(StructureKind::Ipv4Acl, "EXT_EDGE_IN")))
-    );
-    assert!(
-        model
-            .structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| r.target == StructureId::new(StructureKind::Ipv4Acl, "EXT_EDGE_IN"))
-    );
+    assert!(has_def(model, StructureKind::Ipv4Acl, "EXT_EDGE_IN"));
+    assert!(has_ref(model, StructureKind::Ipv4Acl, "EXT_EDGE_IN"));
 }
 
 #[test]
@@ -367,22 +319,12 @@ ipv6 route 2001:db8:dead::/48 Null0
 ipv6 route 2001:db8:aa::/48 Gi0/1 2001:db8:1::3
 ipv6 route 2001:db8:bb::/48 Tu0
 ";
-    let source = Tree::from_str(Platform::CiscoIos, raw).expect("parse comprehensive IOS");
-    let lowered = assert_lossless_ios_roundtrip(&source);
+    let lowered = assert_lossless_roundtrip(Platform::CiscoIos, raw);
 
-    assert!(lowered.residual.is_empty());
-    assert_comprehensive_secrets(&lowered);
+    assert_zero_residual(&lowered, "comprehensive IOS");
+    assert_password_redacted(&lowered, "$1$abc$hashed");
+    assert_password_redacted(&lowered, "0822455D0A16");
     assert_comprehensive_vrf_vlan_and_acl(&lowered.neutral);
-}
-
-fn assert_comprehensive_secrets(lowered: &NeutralDeviceConfig) {
-    let redacted_json = lowered.to_json(false).expect("redacted json");
-    assert!(!redacted_json.contains("$1$abc$hashed"));
-    assert!(!redacted_json.contains("0822455D0A16"));
-    assert!(redacted_json.contains(REDACTION_PLACEHOLDER));
-
-    let revealed_json = lowered.to_json(true).expect("revealed json");
-    assert!(revealed_json.contains("$1$abc$hashed"));
 }
 
 fn assert_comprehensive_vrf_vlan_and_acl(model: &NeutralConfig) {
@@ -421,7 +363,7 @@ fn emit_rejects_unsupported_next_vrf_static_route() {
     let mut model = NeutralConfig::new();
     model.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
-        prefix: "10.0.0.0/8".parse().unwrap(),
+        prefix: ip_pfx("10.0.0.0/8"),
         next_hop: StaticRouteNextHop::NextVrf {
             vrf: "OTHER".to_string(),
         },
@@ -444,6 +386,7 @@ fn emit_rejects_unsupported_next_vrf_static_route() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn differential_parity_with_config_view_on_ios_overlapping_fields() {
     let raw = "\
 hostname Dist-Switch-01
@@ -514,11 +457,7 @@ interface Vlan10
     let lowered = assert_lossless_ios_roundtrip(&tree);
     let model = &lowered.neutral;
 
-    // 1. Hostname parity (ConfigView lowercases IOS hostnames).
-    assert_eq!(
-        model.system.hostname.as_deref().map(str::to_lowercase),
-        view.hostname()
-    );
+    assert_config_view_base_parity(model, &view);
 
     // 2. Explicit VLAN parity (IDs and names).
     for v in view.vlans() {
@@ -536,80 +475,26 @@ interface Vlan10
         assert_eq!(neutral_vlan.name, view_vlan.name);
     }
 
-    // 3. Per-interface parity: description, enabled, vrf, ipv4_interfaces, dot1q_mode, bundle_id.
+    // 3. IOS-specific interface parity: numeric bundle_id and dot1q_mode.
     for iv in view.interface_views() {
-        let iface = model
-            .interfaces
-            .get(iv.name())
-            .unwrap_or_else(|| panic!("interface {} missing from NeutralConfig", iv.name()));
-        assert_interface_view_parity(iface, &iv);
+        let iface = &model.interfaces[iv.name()];
+        let neutral_bundle_num = iface
+            .bundle_id
+            .as_deref()
+            .and_then(|b| b.strip_prefix("Port-channel"));
+        assert_eq!(
+            neutral_bundle_num,
+            iv.bundle_id().as_deref(),
+            "bundle_id mismatch on {}",
+            iv.name()
+        );
+        assert_eq!(
+            derive_dot1q_mode_from_neutral(iface),
+            iv.dot1q_mode(),
+            "dot1q_mode mismatch on {}",
+            iv.name()
+        );
     }
-}
-
-fn assert_interface_view_parity(
-    iface: &NeutralInterface,
-    iv: &hier_config_core::InterfaceView<'_>,
-) {
-    assert_eq!(
-        iface.description.as_deref().unwrap_or(""),
-        iv.description(),
-        "description mismatch on {}",
-        iv.name()
-    );
-    assert_eq!(
-        iface.enabled,
-        iv.enabled(),
-        "enabled mismatch on {}",
-        iv.name()
-    );
-    assert_eq!(
-        iface.vrf().unwrap_or(""),
-        iv.vrf(),
-        "vrf mismatch on {}",
-        iv.name()
-    );
-
-    let neutral_v4: Vec<(Ipv4Addr, u8)> = iface
-        .ipv4_addresses()
-        .iter()
-        .map(|p| (p.addr(), p.prefix_len()))
-        .collect();
-    let view_v4: Vec<(Ipv4Addr, u8)> = iv
-        .ipv4_interfaces()
-        .into_iter()
-        .map(|ip| (ip.address, ip.prefix_len))
-        .collect();
-    assert_eq!(
-        neutral_v4,
-        view_v4,
-        "ipv4_interfaces mismatch on {}",
-        iv.name()
-    );
-
-    assert_eq!(
-        iface.bundle_id(),
-        iv.bundle_name().as_deref(),
-        "bundle_name mismatch on {}",
-        iv.name()
-    );
-    let neutral_bundle_num = iface
-        .bundle_id
-        .as_deref()
-        .and_then(|b| b.strip_prefix("Port-channel"));
-    assert_eq!(
-        neutral_bundle_num,
-        iv.bundle_id().as_deref(),
-        "bundle_id mismatch on {}",
-        iv.name()
-    );
-
-    let expected_dot1q = derive_dot1q_mode_from_neutral(iface);
-    assert_eq!(
-        expected_dot1q,
-        iv.dot1q_mode(),
-        "dot1q_mode mismatch on {}",
-        iv.name()
-    );
 }
 
 fn derive_dot1q_mode_from_neutral(iface: &NeutralInterface) -> Option<InterfaceDot1qMode> {
@@ -649,9 +534,7 @@ fn derive_dot1q_mode_from_neutral(iface: &NeutralInterface) -> Option<InterfaceD
     Some(InterfaceDot1qMode::Access)
 }
 
-// ---------------------------------------------------------------------------
 // Proptest algebraic round-trip property suite
-// ---------------------------------------------------------------------------
 
 fn arb_hostname() -> impl Strategy<Value = String> {
     "[a-z][a-z0-9-]{1,12}"
@@ -809,7 +692,7 @@ fn build_arb_neutral_config(
         vrf: DEFAULT_VRF.to_string(),
         prefix: IpPrefix::V4(v4.canonical()),
         next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            address: ip4(192, 0, 2, 1),
         },
         admin_distance: Some(10),
         tag: Some(u32::from(vlan_id)),
@@ -833,46 +716,16 @@ fn populate_arb_acls(model: &mut NeutralConfig, v4: Ipv4Prefix, v6: Ipv6Prefix, 
             name: acl_name.clone(),
             lines: vec![
                 AclLine {
-                    name: None,
                     sequence: Some(10),
-                    action: AclAction::Permit,
                     protocol: IpProtocol::Tcp,
                     src_prefix: Some(v4.canonical()),
-                    dst_prefix: None,
-                    src_ports: Vec::new(),
                     dst_ports: vec![PortRange::single(dst_port)],
-                    tcp_flags: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    log: false,
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
+                    ..AclLine::new(AclAction::Permit)
                 },
                 AclLine {
-                    name: None,
                     sequence: Some(20),
-                    action: AclAction::Deny,
-                    protocol: IpProtocol::Any,
-                    src_prefix: None,
-                    dst_prefix: None,
-                    src_ports: Vec::new(),
-                    dst_ports: Vec::new(),
-                    tcp_flags: None,
-                    icmp_type: None,
-                    icmp_code: None,
                     log: true,
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
+                    ..AclLine::new(AclAction::Deny)
                 },
             ],
         },
@@ -887,25 +740,10 @@ fn populate_arb_acls(model: &mut NeutralConfig, v4: Ipv4Prefix, v6: Ipv6Prefix, 
         Ipv6AccessList {
             name: v6_acl_name.clone(),
             lines: vec![Ipv6AclLine {
-                name: None,
-                sequence: None,
-                action: AclAction::Permit,
                 protocol: IpProtocol::Tcp,
                 src_prefix: Some(v6.canonical()),
-                dst_prefix: None,
-                src_ports: Vec::new(),
                 dst_ports: vec![PortRange::single(dst_port)],
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
+                ..Ipv6AclLine::new(AclAction::Permit)
             }],
         },
     );
@@ -928,7 +766,7 @@ proptest! {
         prop_assert!(
             rem.is_empty(),
             "remediation not empty: {:?}",
-            rem.lines(rem.root, false)
+            tree_lines(&rem)
         );
         let re_lowered = lower_tree(&rendered.tree).expect("re-lower");
         prop_assert_eq!(re_lowered.neutral, lowered.neutral);

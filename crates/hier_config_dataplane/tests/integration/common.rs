@@ -1,0 +1,682 @@
+//! Shared test helpers for `hier_config_dataplane` integration tests.
+
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
+
+use hier_config_codecs::{lower_tree, render_tree};
+use hier_config_core::{Platform, Tree};
+use hier_config_dataplane::{
+    BddArena, BddId, BgpRoute, Dataplane, Flow, FlowDisposition, HeaderSpace,
+    Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix, PortRange as HsPortRange, RibRoute,
+    StartLocation, TcpFlags, Trace, TracerouteEngine,
+};
+use hier_config_ir::{
+    AclAction, AclLine, AsPathAccessList, AsPathAccessListEntry, BgpNeighbor, BgpProcess,
+    CommunityList, CommunityListEntry, DEFAULT_VRF, EigrpNetwork, EigrpProcess, IpAccessList,
+    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6AclLine, Ipv6Prefix, NatDirection, NatKind, NatRule,
+    NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVrf, OspfArea, OspfNetwork,
+    OspfProcess, PrefixList, PrefixListEntry, RenderMode, ResidualConfig, RoutePolicy,
+    RoutePolicyStatement, SecurityZone, StaticRoute, StaticRouteNextHop,
+};
+use hier_config_topology::{HostEndpoint, NetworkSnapshot};
+
+// ---------------------------------------------------------------------------
+// IP & Prefix Parsing
+// ---------------------------------------------------------------------------
+
+pub(crate) fn v4_pfx(s: &str) -> Ipv4Prefix {
+    s.parse().expect("valid IPv4 prefix")
+}
+
+pub(crate) fn v6_pfx(s: &str) -> Ipv6Prefix {
+    s.parse().expect("valid IPv6 prefix")
+}
+
+pub(crate) fn ip_pfx(s: &str) -> IpPrefix {
+    s.parse().expect("valid IP prefix")
+}
+
+pub(crate) fn v4_cidr(a: u8, b: u8, c: u8, d: u8, len: u8) -> IpPrefix {
+    IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), len).expect("valid IPv4 prefix"))
+}
+
+pub(crate) fn v6_cidr(addr: Ipv6Addr, len: u8) -> IpPrefix {
+    IpPrefix::V6(Ipv6Prefix::new(addr, len).expect("valid IPv6 prefix"))
+}
+
+pub(crate) const fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+}
+
+pub(crate) fn hs_v4(s: &str) -> HsIpv4Prefix {
+    let p = v4_pfx(s);
+    HsIpv4Prefix::new(p.addr(), p.prefix_len()).expect("valid HeaderSpace IPv4 prefix")
+}
+
+pub(crate) fn hs_v6(s: &str) -> HsIpv6Prefix {
+    let p = v6_pfx(s);
+    HsIpv6Prefix::new(p.addr(), p.prefix_len()).expect("valid HeaderSpace IPv6 prefix")
+}
+
+pub(crate) fn v4_addr(s: &str) -> Ipv4Addr {
+    s.parse().expect("valid IPv4 address")
+}
+
+pub(crate) fn v6_addr(s: &str) -> Ipv6Addr {
+    s.parse().expect("valid IPv6 address")
+}
+
+// ---------------------------------------------------------------------------
+// Flow Constructors
+// ---------------------------------------------------------------------------
+
+pub(crate) const fn flow_with(
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    ip_protocol: u8,
+    src_port: u16,
+    dst_port: u16,
+    tcp_flags: TcpFlags,
+) -> Flow {
+    Flow {
+        src_ip,
+        dst_ip,
+        ip_protocol,
+        src_port,
+        dst_port,
+        icmp_type: 0,
+        icmp_code: 0,
+        tcp_flags,
+    }
+}
+
+pub(crate) const fn tcp_flow_v4(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16) -> Flow {
+    tcp_flow_ip(IpAddr::V4(src), IpAddr::V4(dst), sp, dp)
+}
+
+pub(crate) const fn tcp_flow_ip(src: IpAddr, dst: IpAddr, sp: u16, dp: u16) -> Flow {
+    flow_with(src, dst, 6, sp, dp, TcpFlags::from_bits(TcpFlags::SYN))
+}
+
+pub(crate) const fn udp_flow_v4(src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16) -> Flow {
+    udp_flow_ip(IpAddr::V4(src), IpAddr::V4(dst), sp, dp)
+}
+
+pub(crate) const fn udp_flow_ip(src: IpAddr, dst: IpAddr, sp: u16, dp: u16) -> Flow {
+    flow_with(src, dst, 17, sp, dp, TcpFlags::NONE)
+}
+
+pub(crate) const fn icmp_flow_v4(src: Ipv4Addr, dst: Ipv4Addr) -> Flow {
+    let mut f = flow_with(IpAddr::V4(src), IpAddr::V4(dst), 1, 0, 0, TcpFlags::NONE);
+    f.icmp_type = 8;
+    f
+}
+
+pub(crate) const fn flow_v4(src: Ipv4Addr, dst: Ipv4Addr, ip_protocol: u8) -> Flow {
+    flow_with(
+        IpAddr::V4(src),
+        IpAddr::V4(dst),
+        ip_protocol,
+        0,
+        0,
+        TcpFlags::NONE,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Device, Interface, Route, ACL, BGP & IGP Builders
+// ---------------------------------------------------------------------------
+
+pub(crate) fn from_model(model: NeutralConfig) -> NeutralDeviceConfig {
+    NeutralDeviceConfig::new(model, ResidualConfig::default())
+}
+
+pub(crate) fn make_device(hostname: &str) -> NeutralDeviceConfig {
+    from_model(model_with_ifaces(hostname, &[]))
+}
+
+pub(crate) fn model_with_ifaces(name: &str, ifaces: &[(&str, &str)]) -> NeutralConfig {
+    let mut cfg = NeutralConfig::new();
+    cfg.system.hostname = Some(name.to_string());
+    for &(if_name, cidr) in ifaces {
+        let mut iface = NeutralInterface::new(if_name);
+        match ip_pfx(cidr) {
+            IpPrefix::V4(v4) => iface.l3_mut().ipv4_addresses.push(v4),
+            IpPrefix::V6(v6) => iface.l3_mut().ipv6_addresses.push(v6),
+        }
+        cfg.interfaces.insert(if_name.to_string(), iface);
+    }
+    cfg
+}
+
+pub(crate) fn make_iface(name: &str, v4_addrs: &[&str]) -> NeutralInterface {
+    make_iface_dual(name, v4_addrs, &[])
+}
+
+pub(crate) fn make_iface_dual(name: &str, v4: &[&str], v6: &[&str]) -> NeutralInterface {
+    let mut iface = NeutralInterface::new(name);
+    iface
+        .l3_mut()
+        .ipv4_addresses
+        .extend(v4.iter().map(|s| v4_pfx(s)));
+    iface
+        .l3_mut()
+        .ipv6_addresses
+        .extend(v6.iter().map(|s| v6_pfx(s)));
+    iface
+}
+
+pub(crate) fn add_iface(dev: &mut NeutralDeviceConfig, name: &str, cidr: &str) {
+    let mut iface = NeutralInterface::new(name);
+    match ip_pfx(cidr) {
+        IpPrefix::V4(v4) => iface.l3_mut().ipv4_addresses.push(v4),
+        IpPrefix::V6(v6) => iface.l3_mut().ipv6_addresses.push(v6),
+    }
+    dev.neutral.interfaces.insert(name.to_string(), iface);
+}
+
+pub(crate) fn insert_vrf(cfg: &mut NeutralConfig, name: &str) {
+    cfg.vrfs.insert(
+        name.to_string(),
+        NeutralVrf {
+            name: name.to_string(),
+            ..NeutralVrf::default()
+        },
+    );
+}
+
+pub(crate) fn add_vrf(dev: &mut NeutralDeviceConfig, name: &str) {
+    insert_vrf(&mut dev.neutral, name);
+}
+
+pub(crate) fn add_vrf_iface(dev: &mut NeutralDeviceConfig, name: &str, vrf: &str, cidr: &str) {
+    add_iface(dev, name, cidr);
+    dev.neutral
+        .interfaces
+        .get_mut(name)
+        .expect("iface")
+        .l3_mut()
+        .vrf = Some(vrf.to_string());
+}
+
+pub(crate) fn static_route(vrf: &str, prefix: &str, next_hop: StaticRouteNextHop) -> StaticRoute {
+    StaticRoute {
+        vrf: vrf.to_string(),
+        prefix: ip_pfx(prefix),
+        next_hop,
+        admin_distance: None,
+        tag: None,
+        track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
+        no_resolve: false,
+    }
+}
+
+pub(crate) fn static_ip(vrf: &str, prefix: &str, nh: Ipv4Addr) -> StaticRoute {
+    static_ip_addr(vrf, prefix, IpAddr::V4(nh))
+}
+
+pub(crate) fn static_ip_addr(vrf: &str, prefix: &str, address: IpAddr) -> StaticRoute {
+    static_route(vrf, prefix, StaticRouteNextHop::Ip { address })
+}
+
+pub(crate) const fn empty_acl_line(action: AclAction) -> AclLine {
+    AclLine {
+        name: None,
+        sequence: None,
+        action,
+        protocol: IpProtocol::Any,
+        src_prefix: None,
+        dst_prefix: None,
+        src_ports: Vec::new(),
+        dst_ports: Vec::new(),
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
+        log: false,
+        src_object_group: None,
+        dst_object_group: None,
+        service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
+    }
+}
+
+pub(crate) const fn empty_ipv6_acl_line(action: AclAction) -> Ipv6AclLine {
+    Ipv6AclLine {
+        name: None,
+        sequence: None,
+        action,
+        protocol: IpProtocol::Any,
+        src_prefix: None,
+        dst_prefix: None,
+        src_ports: Vec::new(),
+        dst_ports: Vec::new(),
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
+        log: false,
+        src_object_group: None,
+        dst_object_group: None,
+        service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
+    }
+}
+
+pub(crate) fn insert_acl(cfg: &mut NeutralConfig, name: &str, lines: Vec<AclLine>) {
+    cfg.security_mut().ipv4_acls.insert(
+        name.to_string(),
+        IpAccessList {
+            name: name.to_string(),
+            lines,
+        },
+    );
+}
+
+pub(crate) const fn make_bgp_neighbor(peer: IpAddr, remote_as: u32) -> BgpNeighbor {
+    let mut nbr = BgpNeighbor::new(peer);
+    nbr.remote_as = Some(remote_as);
+    nbr
+}
+
+pub(crate) const fn make_bgp_neighbor_comm(peer: IpAddr, remote_as: u32) -> BgpNeighbor {
+    let mut nbr = make_bgp_neighbor(peer, remote_as);
+    nbr.send_community = true;
+    nbr
+}
+
+pub(crate) fn make_bgp_device(
+    hostname: &str,
+    ifaces: &[(&str, &str)],
+    local_as: u32,
+    router_id: Ipv4Addr,
+    networks: &[&str],
+    neighbors: &[(IpAddr, u32)],
+    send_community: bool,
+) -> NeutralDeviceConfig {
+    let mut dev = from_model(model_with_ifaces(hostname, ifaces));
+    let mut bgp = BgpProcess::new(local_as);
+    bgp.router_id = Some(router_id);
+    bgp.networks.extend(networks.iter().map(|n| ip_pfx(n)));
+    for &(ip, asn) in neighbors {
+        let nbr = if send_community {
+            make_bgp_neighbor_comm(ip, asn)
+        } else {
+            make_bgp_neighbor(ip, asn)
+        };
+        bgp.neighbors.insert(ip, nbr);
+    }
+    dev.neutral.routing.bgp_processes.push(bgp);
+    dev
+}
+
+pub(crate) fn make_eigrp(asn: u32, networks: &[&str]) -> EigrpProcess {
+    let mut e = EigrpProcess::new(asn);
+    e.networks
+        .extend(networks.iter().map(|n| EigrpNetwork::new(v4_pfx(n))));
+    e
+}
+
+pub(crate) fn make_ospf(rid: Ipv4Addr, areas: &[u32], networks: &[(&str, u32)]) -> OspfProcess {
+    let mut o = OspfProcess::new("1");
+    o.router_id = Some(rid);
+    for &id in areas {
+        o.areas.insert(
+            id,
+            OspfArea {
+                id,
+                stub: false,
+                nssa: false,
+            },
+        );
+    }
+    for &(p, area) in networks {
+        o.networks.push(OspfNetwork {
+            prefix: v4_pfx(p),
+            area,
+        });
+    }
+    o
+}
+
+pub(crate) fn make_policy(name: &str, statements: Vec<RoutePolicyStatement>) -> RoutePolicy {
+    RoutePolicy {
+        name: name.to_string(),
+        statements,
+    }
+}
+
+pub(crate) fn insert_policy(cfg: &mut NeutralConfig, name: &str, stmts: Vec<RoutePolicyStatement>) {
+    cfg.policy_mut()
+        .route_policies
+        .insert(name.to_string(), make_policy(name, stmts));
+}
+
+pub(crate) fn pl_entry(seq: u32, prefix: &str, range: Option<(u8, u8)>) -> PrefixListEntry {
+    PrefixListEntry {
+        sequence: Some(seq),
+        action: AclAction::Permit,
+        prefix: ip_pfx(prefix),
+        min_prefix_len: range.map(|(lo, _)| lo),
+        max_prefix_len: range.map(|(_, hi)| hi),
+    }
+}
+
+pub(crate) fn insert_prefix_list(
+    cfg: &mut NeutralConfig,
+    name: &str,
+    entries: Vec<PrefixListEntry>,
+) {
+    cfg.policy_mut().prefix_lists.insert(
+        name.to_string(),
+        PrefixList {
+            name: name.to_string(),
+            entries,
+        },
+    );
+}
+
+pub(crate) fn make_prefix_list(name: &str, prefix: &str) -> PrefixList {
+    PrefixList {
+        name: name.to_string(),
+        entries: vec![pl_entry(10, prefix, None)],
+    }
+}
+
+pub(crate) fn insert_community_list(cfg: &mut NeutralConfig, name: &str, communities: &[&str]) {
+    cfg.policy_mut().community_lists.insert(
+        name.to_string(),
+        CommunityList {
+            name: name.to_string(),
+            expanded: false,
+            entries: vec![CommunityListEntry {
+                action: AclAction::Permit,
+                communities: communities.iter().map(|s| (*s).to_string()).collect(),
+            }],
+        },
+    );
+}
+
+pub(crate) fn dataplane_from_models<'a>(
+    devices: impl IntoIterator<Item = (&'a str, NeutralConfig)>,
+) -> Dataplane {
+    dataplane_from_devices(devices.into_iter().map(|(n, c)| (n, from_model(c))))
+}
+
+pub(crate) fn dataplane_from_devices<'a>(
+    devices: impl IntoIterator<Item = (&'a str, NeutralDeviceConfig)>,
+) -> Dataplane {
+    let mut snap = NetworkSnapshot::new();
+    for (name, dev) in devices {
+        snap = snap.with_device(name, dev);
+    }
+    Dataplane::from_snapshot(&snap)
+}
+
+// ---------------------------------------------------------------------------
+// Parsing & Round-trip Helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn parse_device(platform: Platform, raw: &str) -> NeutralDeviceConfig {
+    let tree = Tree::from_str(platform, raw).expect("parse vendor config");
+    lower_tree(&tree).expect("lower vendor config")
+}
+
+pub(crate) fn render_platform(dev: &NeutralDeviceConfig, platform: Platform) -> String {
+    let out = render_tree(dev, platform, RenderMode::Strict).expect("render strict");
+    out.tree.lines(out.tree.root, false).join("\n")
+}
+
+pub(crate) fn has_no_residual(dev: &NeutralDeviceConfig) -> bool {
+    dev.residual
+        .tree
+        .lines(dev.residual.tree.root, false)
+        .is_empty()
+}
+
+pub(crate) fn lower_and_roundtrip(platform: Platform, raw: &str) -> NeutralDeviceConfig {
+    let dev = parse_device(platform, raw);
+    assert!(
+        has_no_residual(&dev),
+        "expected zero residual nodes for {platform:?}, got: {:?}",
+        dev.residual.tree.lines(dev.residual.tree.root, false)
+    );
+    let rendered = render_tree(&dev, platform, RenderMode::Strict).expect("render strict");
+    let mut re_lowered = lower_tree(&rendered.tree).expect("re-lower rendered config");
+    let targets = |d: &NeutralDeviceConfig| -> BTreeSet<_> {
+        d.neutral
+            .structure_references
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .map(|r| r.target.clone())
+            .collect()
+    };
+    assert_eq!(
+        targets(&dev),
+        targets(&re_lowered),
+        "referenced structures mismatch"
+    );
+    let mut lhs = dev.neutral.clone();
+    lhs.structure_references_mut().clear();
+    re_lowered.neutral.structure_references_mut().clear();
+    assert_eq!(
+        lhs, re_lowered.neutral,
+        "lossless round-trip mismatch on {platform:?}"
+    );
+    dev
+}
+
+pub(crate) fn find_upstream_batfish_corpus() -> Option<PathBuf> {
+    use std::path::Path;
+    if let Ok(p) = std::env::var("BATFISH_CORPUS_DIR") {
+        let pb = PathBuf::from(p);
+        if pb.is_dir() {
+            return Some(pb);
+        }
+    }
+    if let Ok(workspace_root) = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+    {
+        let direct = workspace_root.join(".cache/batfish-corpus");
+        if direct.is_dir() {
+            return Some(direct);
+        }
+        let dot_git = workspace_root.join(".git");
+        if dot_git.is_file()
+            && let Ok(content) = std::fs::read_to_string(&dot_git)
+            && let Some(gitdir) = content.trim().strip_prefix("gitdir:").map(str::trim)
+            && let Some(main_repo) = PathBuf::from(gitdir)
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+        {
+            let candidate = main_repo.join(".cache/batfish-corpus");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// BDD Helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn bdd_and_all(arena: &mut BddArena, items: &[BddId]) -> BddId {
+    items
+        .iter()
+        .fold(BddId::TRUE, |acc, &b| arena.and(acc, b).expect("bdd and"))
+}
+
+pub(crate) fn bdd_src_v4(arena: &mut BddArena, prefix: &str) -> BddId {
+    HeaderSpace::encode_src_ipv4_prefix(arena, hs_v4(prefix)).expect("encode src v4")
+}
+
+pub(crate) fn bdd_dst_v4(arena: &mut BddArena, prefix: &str) -> BddId {
+    HeaderSpace::encode_dst_ipv4_prefix(arena, hs_v4(prefix)).expect("encode dst v4")
+}
+
+pub(crate) fn bdd_proto(arena: &mut BddArena, proto: u8) -> BddId {
+    HeaderSpace::encode_ip_protocol(arena, proto).expect("encode proto")
+}
+
+pub(crate) fn bdd_dst_port(arena: &mut BddArena, port: u16) -> BddId {
+    HeaderSpace::encode_dst_port_range(arena, HsPortRange::single(port)).expect("encode dst port")
+}
+
+// ---------------------------------------------------------------------------
+// Dataplane Query & Assertion Helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn dataplane_from_configs<'a>(
+    platform: Platform,
+    cfgs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Dataplane {
+    dataplane_from_devices(
+        cfgs.into_iter()
+            .map(|(n, raw)| (n, parse_device(platform, raw))),
+    )
+}
+
+pub(crate) fn bgp_route_vrf<'a>(
+    dp: &'a Dataplane,
+    node: &str,
+    vrf: &str,
+    prefix: &str,
+) -> &'a BgpRoute {
+    dp.bgp_routes(node, vrf)
+        .unwrap_or_else(|| panic!("{node}/{vrf} bgp rib missing"))
+        .get(&ip_pfx(prefix))
+        .unwrap_or_else(|| panic!("{node}/{vrf} missing bgp route {prefix}"))
+}
+
+pub(crate) fn bgp_route<'a>(dp: &'a Dataplane, node: &str, prefix: &str) -> &'a BgpRoute {
+    bgp_route_vrf(dp, node, DEFAULT_VRF, prefix)
+}
+
+pub(crate) fn bgp_has_vrf(dp: &Dataplane, node: &str, vrf: &str, prefix: &str) -> bool {
+    dp.bgp_routes(node, vrf)
+        .is_some_and(|m| m.contains_key(&ip_pfx(prefix)))
+}
+
+pub(crate) fn bgp_has(dp: &Dataplane, node: &str, prefix: &str) -> bool {
+    bgp_has_vrf(dp, node, DEFAULT_VRF, prefix)
+}
+
+pub(crate) fn rib_routes_vrf<'a>(
+    dp: &'a Dataplane,
+    node: &str,
+    vrf: &str,
+    prefix: &str,
+) -> &'a [RibRoute] {
+    dp.vrf_rib(node, vrf)
+        .unwrap_or_else(|| panic!("{node}/{vrf} rib missing"))
+        .routes_for_prefix(ip_pfx(prefix))
+        .unwrap_or_else(|| panic!("{node}/{vrf} missing rib route {prefix}"))
+}
+
+pub(crate) fn rib_routes<'a>(dp: &'a Dataplane, node: &str, prefix: &str) -> &'a [RibRoute] {
+    rib_routes_vrf(dp, node, DEFAULT_VRF, prefix)
+}
+
+pub(crate) fn rib_has_vrf(dp: &Dataplane, node: &str, vrf: &str, prefix: &str) -> bool {
+    dp.vrf_rib(node, vrf)
+        .is_some_and(|r| r.routes_for_prefix(ip_pfx(prefix)).is_some())
+}
+
+pub(crate) fn rib_has(dp: &Dataplane, node: &str, prefix: &str) -> bool {
+    rib_has_vrf(dp, node, DEFAULT_VRF, prefix)
+}
+
+pub(crate) fn trace_vrf(dp: &Dataplane, node: &str, vrf: &str, flow: Flow) -> Vec<Trace> {
+    TracerouteEngine::new(dp).trace(&StartLocation::node_vrf(node, vrf), flow)
+}
+
+pub(crate) fn trace_default(dp: &Dataplane, node: &str, flow: Flow) -> Vec<Trace> {
+    trace_vrf(dp, node, DEFAULT_VRF, flow)
+}
+
+pub(crate) fn assert_trace_disp(
+    dp: &Dataplane,
+    node: &str,
+    flow: Flow,
+    expected: FlowDisposition,
+) -> Trace {
+    let mut traces = trace_default(dp, node, flow);
+    assert_eq!(traces.len(), 1, "expected 1 trace from {node}");
+    assert_eq!(traces[0].disposition, expected);
+    traces.remove(0)
+}
+
+pub(crate) fn bgp_nbr_mut(dev: &mut NeutralDeviceConfig, peer: IpAddr) -> &mut BgpNeighbor {
+    dev.neutral.routing.bgp_processes[0]
+        .neighbors
+        .get_mut(&peer)
+        .unwrap_or_else(|| panic!("missing bgp neighbor {peer}"))
+}
+
+pub(crate) fn add_as_path_list(cfg: &mut NeutralConfig, name: &str, regex: &str) {
+    cfg.policy_mut().as_path_lists.insert(
+        name.to_string(),
+        AsPathAccessList {
+            name: name.to_string(),
+            entries: vec![AsPathAccessListEntry {
+                action: AclAction::Permit,
+                regex: regex.to_string(),
+            }],
+        },
+    );
+}
+
+pub(crate) fn add_zones(cfg: &mut NeutralConfig, zones: &[(&str, &str)]) {
+    for &(zone, iface) in zones {
+        cfg.security_mut().security_zones.insert(
+            zone.to_string(),
+            SecurityZone::new(zone).with_interface(iface),
+        );
+    }
+}
+
+pub(crate) fn host_v4(name: &str, cidr: &str, gw: Ipv4Addr) -> HostEndpoint {
+    HostEndpoint::new(name, "eth0")
+        .with_ipv4(v4_pfx(cidr))
+        .with_gateway_ipv4(gw)
+}
+
+pub(crate) fn make_nat_rule(
+    name: &str,
+    iface: Option<&str>,
+    direction: NatDirection,
+    kind: NatKind,
+    match_prefix: Option<&str>,
+    translated_prefix: Option<&str>,
+) -> NatRule {
+    NatRule {
+        name: name.to_string(),
+        vrf: None,
+        interface: iface.map(str::to_string),
+        direction,
+        kind,
+        match_prefix: match_prefix.map(ip_pfx),
+        match_acl: None,
+        translated_prefix: translated_prefix.map(ip_pfx),
+        pool_name: None,
+        ip_protocol: None,
+        match_port: None,
+        translated_port: None,
+        overload: false,
+        match_route_map: None,
+        reversible: false,
+    }
+}

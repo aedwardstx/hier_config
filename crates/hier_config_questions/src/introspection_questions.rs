@@ -38,16 +38,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use hier_config_core::Platform;
 use hier_config_dataplane::{Dataplane, healthy_pool_members, resolve_local_bgp_ip};
 use hier_config_ir::{
-    BgpNeighbor, BgpProcess, DEFAULT_VRF, NeutralConfig, NeutralDeviceConfig, SnatMode,
-    StructureKind, SwitchportMode, TunnelConfig, format_ospf_area_dotted, redact_lineage,
+    BgpNeighbor, BgpProcess, DEFAULT_VRF, NeutralConfig, NeutralDeviceConfig, SwitchportMode,
+    TunnelConfig, format_ospf_area_dotted, redact_lineage,
 };
 use hier_config_topology::{NetworkSnapshot, resolve_vtep_ip};
 use serde::{Deserialize, Serialize};
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
+use crate::dsl::{
+    format_platform, format_snat_mode, matches_filter, str_list,
+    structure_kind_name as structure_kind_str,
+};
 use crate::questions::QuestionError;
 use crate::routing_sessions::BgpSessionCompatibilityQuestion;
 
@@ -55,44 +58,24 @@ use crate::routing_sessions::BgpSessionCompatibilityQuestion;
 // Shared internal helpers
 // ---------------------------------------------------------------------------
 
-fn matches_filter(filter: &[String], candidate: &str) -> bool {
-    filter.is_empty() || filter.iter().any(|item| item == candidate)
+fn ospf_area_ids(ospf: &hier_config_ir::OspfProcess) -> BTreeSet<u32> {
+    ospf.areas
+        .keys()
+        .copied()
+        .chain(ospf.networks.iter().map(|n| n.area))
+        .chain(ospf.interface_areas.values().copied())
+        .collect()
 }
 
-fn format_platform(platform: Option<Platform>) -> String {
-    let Some(p) = platform else {
-        return "neutral".to_string();
+fn redacted_line_and_context(lineage: &[String]) -> (String, String) {
+    let redacted = redact_lineage(lineage);
+    let text = redacted.last().cloned().unwrap_or_default();
+    let context = if redacted.len() > 1 {
+        redacted[..redacted.len() - 1].join(" -> ")
+    } else {
+        "root".to_string()
     };
-    serde_json::to_value(p)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_else(|| format!("{p:?}").to_ascii_lowercase())
-}
-
-const fn structure_kind_str(kind: StructureKind) -> &'static str {
-    match kind {
-        StructureKind::Ipv4Acl => "ipv4_acl",
-        StructureKind::Ipv6Acl => "ipv6_acl",
-        StructureKind::PrefixList => "prefix_list",
-        StructureKind::RoutePolicy => "route_policy",
-        StructureKind::Vrf => "vrf",
-        StructureKind::Vlan => "vlan",
-        StructureKind::Interface => "interface",
-        StructureKind::NetworkObjectGroup => "network_object_group",
-        StructureKind::ServiceObjectGroup => "service_object_group",
-        StructureKind::CommunityList => "community_list",
-        StructureKind::AsPathAccessList => "as_path_access_list",
-        StructureKind::NatPool => "nat_pool",
-        StructureKind::PbrPolicy => "pbr_policy",
-        StructureKind::SecurityZone => "security_zone",
-        StructureKind::FirewallPolicy => "firewall_policy",
-        StructureKind::LbPool => "lb_pool",
-        StructureKind::VirtualServer => "virtual_server",
-        StructureKind::NacUserRole => "nac_user_role",
-        StructureKind::RouteCondition => "route_condition",
-        StructureKind::QosClassMap => "qos_class_map",
-        StructureKind::BfdProfile => "bfd_profile",
-    }
+    (text, context)
 }
 
 fn active_residual_leaf_lineages(residual: &hier_config_ir::ResidualConfig) -> Vec<Vec<String>> {
@@ -108,14 +91,6 @@ fn active_residual_leaf_lineages(residual: &hier_config_ir::ResidualConfig) -> V
         })
         .map(|id| residual.tree.path(id))
         .collect()
-}
-
-fn format_snat_mode(snat: SnatMode) -> String {
-    match snat {
-        SnatMode::None => "none".to_string(),
-        SnatMode::Automap => "automap".to_string(),
-        SnatMode::Pool(ip) => format!("pool:{ip}"),
-    }
 }
 
 fn collect_device_warnings(device: &NeutralDeviceConfig) -> Vec<(String, String)> {
@@ -190,20 +165,14 @@ fn append_undefined_reference_init_issues(
     for sref in &effective_refs {
         if !crate::questions::is_effective_structure_defined(device, &f5_trunks, &sref.target) {
             rows.push(
-                AnswerRow::new()
-                    .with_value("nodes", AnswerValue::List(vec![AnswerValue::from(node)]))
-                    .with_value("source_lines", AnswerValue::List(Vec::new()))
-                    .with_value("type", "undefined_reference")
-                    .with_value(
-                        "details",
-                        format!(
-                            "undefined {} '{}'",
-                            structure_kind_str(sref.target.kind),
-                            sref.target.name
-                        ),
-                    )
-                    .with_value("line_text", sref.line_text.clone())
-                    .with_value("parser_context", sref.context.clone()),
+                answer_row! {
+                    "nodes" => AnswerValue::List(vec![AnswerValue::from(node)]),
+                    "source_lines" => AnswerValue::List(Vec::new()),
+                    "type" => "undefined_reference",
+                    "details" => format!( "undefined {} '{}'", structure_kind_str(sref.target.kind), sref.target.name ),
+                    "line_text" => sref.line_text.clone(),
+                    "parser_context" => sref.context.clone(),
+                },
             );
         }
     }
@@ -213,153 +182,56 @@ fn append_undefined_reference_init_issues(
 // Group A: Diagnostics / Unknowns Ledger
 // ===========================================================================
 
-/// Batfish-analogous `fileParseStatus` question reporting per-device parse
-/// status, detected format, node association, and residual unmodeled line count.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FileParseStatusQuestion {
-    /// Optional device/host name filter (empty inspects all devices, and hosts when enabled).
-    pub nodes: Vec<String>,
-    /// Optional mapping of device or host name -> explicit source file name.
-    pub file_names: BTreeMap<String, String>,
-    /// Optional mapping of host name -> explicit iptables file name.
-    pub iptables_files: BTreeMap<String, String>,
-    /// When `true`, also emit `HOST` and `IPTABLES` rows for snapshot hosts
-    /// (matching Batfish `tests/basic/parse-status.ref`).
-    pub include_hosts: bool,
-}
-
-impl FileParseStatusQuestion {
-    /// Creates a new [`FileParseStatusQuestion`] covering all devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+define_table_question! {
+    /// Batfish-analogous `fileParseStatus` question reporting per-device parse
+    /// status, detected format, node association, and residual unmodeled line count.
+    pub struct FileParseStatusQuestion {
+        /// Optional device/host name filter (empty inspects all devices, and hosts when enabled).
+        nodes: Vec<String> => set with_nodes,
+        /// Optional mapping of device or host name -> explicit source file name.
+        file_names: BTreeMap<String, String> => set with_file_names,
+        /// Optional mapping of host name -> explicit iptables file name.
+        iptables_files: BTreeMap<String, String> => set with_iptables_files,
+        /// When `true`, also emit `HOST` and `IPTABLES` rows for snapshot hosts
+        /// (matching Batfish `tests/basic/parse-status.ref`).
+        include_hosts: bool => const_set with_include_hosts,
     }
-
-    /// Restricts evaluation to the specified device or host names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Supplies explicit source file names for devices or hosts (`node -> file_name`).
-    #[must_use]
-    pub fn with_file_names(mut self, file_names: BTreeMap<String, String>) -> Self {
-        self.file_names = file_names;
-        self
-    }
-
-    /// Supplies explicit iptables file names for hosts (`host -> iptables_file`).
-    #[must_use]
-    pub fn with_iptables_files(mut self, iptables_files: BTreeMap<String, String>) -> Self {
-        self.iptables_files = iptables_files;
-        self
-    }
-
-    /// Includes snapshot host JSON files (`HOST`) and associated host iptables
-    /// files (`IPTABLES`) in the parse status table.
-    #[must_use]
-    pub const fn with_include_hosts(mut self, include_hosts: bool) -> Self {
-        self.include_hosts = include_hosts;
-        self
-    }
-
-    /// Executes `fileParseStatus` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("File_Name", AnswerColumnType::String),
-            AnswerColumn::new("Status", AnswerColumnType::String),
-            AnswerColumn::new("File_Format", AnswerColumnType::String),
-            AnswerColumn::new("Nodes", AnswerColumnType::List),
-            AnswerColumn::new("Residual_Lines", AnswerColumnType::Integer),
-            AnswerColumn::new("Error_Message", AnswerColumnType::String),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
-            let file_name = self
-                .file_names
-                .get(node)
-                .cloned()
-                .unwrap_or_else(|| format!("configs/{node}.cfg"));
+    table = "file_parse_status",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = {
+        "File_Name": Str, "Status": Str, "File_Format": Str, "Nodes": List,
+        "Residual_Lines": Int, "Error_Message": Str,
+    },
+    rows(rows) {
+        let mut push_status = |file: String, status: &str, fmt: String, node_val: String, res: usize| {
+            rows.push(answer_row! {
+                "File_Name" => file, "Status" => status, "File_Format" => fmt,
+                "Nodes" => AnswerValue::List(vec![AnswerValue::from(node_val)]),
+                "Residual_Lines" => res, "Error_Message" => None::<String>,
+            });
+        };
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
+            let file_name = self.file_names.get(node).cloned().unwrap_or_else(|| format!("configs/{node}.cfg"));
             let residual_lines = active_residual_leaf_lineages(&device.residual).len();
-            let status = if residual_lines == 0 {
-                "PASSED"
-            } else {
-                "PARTIALLY_UNRECOGNIZED"
-            };
-            let format = format_platform(device.residual.source_platform);
-            rows.push(
-                AnswerRow::new()
-                    .with_value("File_Name", file_name)
-                    .with_value("Status", status)
-                    .with_value("File_Format", format)
-                    .with_value(
-                        "Nodes",
-                        AnswerValue::List(vec![AnswerValue::from(node.as_str())]),
-                    )
-                    .with_value("Residual_Lines", residual_lines)
-                    .with_value("Error_Message", None::<String>),
-            );
+            let status = if residual_lines == 0 { "PASSED" } else { "PARTIALLY_UNRECOGNIZED" };
+            push_status(file_name, status, format_platform(device.residual.source_platform), node.clone(), residual_lines);
         }
-
         if self.include_hosts {
-            let mut host_iptables_rows = Vec::new();
+            let mut host_iptables = Vec::new();
             for (host_name, host) in snapshot.hosts() {
-                if !matches_filter(&self.nodes, host_name) {
-                    continue;
-                }
-                let host_file = self
-                    .file_names
-                    .get(host_name)
-                    .cloned()
-                    .unwrap_or_else(|| format!("hosts/{host_name}.json"));
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("File_Name", host_file)
-                        .with_value("Status", "PASSED")
-                        .with_value("File_Format", "HOST")
-                        .with_value(
-                            "Nodes",
-                            AnswerValue::List(vec![AnswerValue::from(host_name.as_str())]),
-                        )
-                        .with_value("Residual_Lines", 0_usize)
-                        .with_value("Error_Message", None::<String>),
-                );
-
-                if host.ingress_ipv4_acl.is_some()
-                    || host.egress_ipv4_acl.is_some()
-                    || self.iptables_files.contains_key(host_name)
-                {
-                    let ipt_file = self
-                        .iptables_files
-                        .get(host_name)
-                        .cloned()
-                        .unwrap_or_else(|| format!("iptables/{host_name}.iptables"));
-                    host_iptables_rows.push(
-                        AnswerRow::new()
-                            .with_value("File_Name", ipt_file.clone())
-                            .with_value("Status", "PASSED")
-                            .with_value("File_Format", "IPTABLES")
-                            .with_value(
-                                "Nodes",
-                                AnswerValue::List(vec![AnswerValue::from(ipt_file)]),
-                            )
-                            .with_value("Residual_Lines", 0_usize)
-                            .with_value("Error_Message", None::<String>),
-                    );
+                if !matches_filter(&self.nodes, host_name) { continue; }
+                let host_file = self.file_names.get(host_name).cloned().unwrap_or_else(|| format!("hosts/{host_name}.json"));
+                push_status(host_file, "PASSED", "HOST".to_string(), host_name.clone(), 0);
+                if host.ingress_ipv4_acl.is_some() || host.egress_ipv4_acl.is_some() || self.iptables_files.contains_key(host_name) {
+                    let ipt = self.iptables_files.get(host_name).cloned().unwrap_or_else(|| format!("iptables/{host_name}.iptables"));
+                    host_iptables.push(ipt);
                 }
             }
-            rows.extend(host_iptables_rows);
+            for ipt in host_iptables {
+                push_status(ipt.clone(), "PASSED", "IPTABLES".to_string(), ipt, 0);
+            }
         }
-
         append_snapshot_file_parse_status_rows(snapshot, &self.nodes, &mut rows);
-
-        AnswerTable::new("file_parse_status", columns).with_rows(rows)
     }
 }
 
@@ -382,296 +254,121 @@ fn append_snapshot_file_parse_status_rows(
             .iter()
             .map(|n| AnswerValue::from(n.as_str()))
             .collect();
-        rows.push(
-            AnswerRow::new()
-                .with_value("File_Name", entry.file_name.as_str())
-                .with_value("Status", entry.status.as_str())
-                .with_value("File_Format", entry.file_format.as_str())
-                .with_value("Nodes", AnswerValue::List(entry_nodes))
-                .with_value("Residual_Lines", 0_usize)
-                .with_value("Error_Message", entry.error_message.clone()),
-        );
+        rows.push(answer_row! {
+            "File_Name" => entry.file_name.as_str(),
+            "Status" => entry.status.as_str(),
+            "File_Format" => entry.file_format.as_str(),
+            "Nodes" => AnswerValue::List(entry_nodes),
+            "Residual_Lines" => 0_usize,
+            "Error_Message" => entry.error_message.clone(),
+        });
     }
 }
 
-/// Batfish-analogous `initIssues` question surfacing initialization, residual
-/// parse, undefined-reference, and broken topology-reference issues.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct InitIssuesQuestion {
-    /// Optional device name filter (empty inspects all devices).
-    pub nodes: Vec<String>,
-}
-
-impl InitIssuesQuestion {
-    /// Creates a new [`InitIssuesQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Executes `initIssues` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("nodes", AnswerColumnType::List),
-            AnswerColumn::new("source_lines", AnswerColumnType::List),
-            AnswerColumn::new("type", AnswerColumnType::String),
-            AnswerColumn::new("details", AnswerColumnType::String),
-            AnswerColumn::new("line_text", AnswerColumnType::String),
-            AnswerColumn::new("parser_context", AnswerColumnType::String),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
-            for (idx, lineage) in active_residual_leaf_lineages(&device.residual)
-                .into_iter()
-                .enumerate()
-            {
-                let redacted = redact_lineage(&lineage);
-                let line_text = redacted.last().cloned().unwrap_or_default();
-                let context = if redacted.len() > 1 {
-                    redacted[..redacted.len() - 1].join(" -> ")
-                } else {
-                    "root".to_string()
-                };
-                rows.push(
-                    AnswerRow::new()
-                        .with_value(
-                            "nodes",
-                            AnswerValue::List(vec![AnswerValue::from(node.as_str())]),
-                        )
-                        .with_value(
-                            "source_lines",
-                            AnswerValue::List(vec![AnswerValue::from(idx + 1)]),
-                        )
-                        .with_value("type", "parse_warning")
-                        .with_value("details", "unrecognized vendor configuration line")
-                        .with_value("line_text", line_text)
-                        .with_value("parser_context", context),
-                );
+define_table_question! {
+    /// Batfish-analogous `initIssues` question surfacing initialization, residual
+    /// parse, undefined-reference, and broken topology-reference issues.
+    pub struct InitIssuesQuestion(nodes);
+    table = "init_issues",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = {
+        "nodes": List, "source_lines": List, "type": Str, "details": Str,
+        "line_text": Str, "parser_context": Str,
+    },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
+            for (idx, lineage) in active_residual_leaf_lineages(&device.residual).into_iter().enumerate() {
+                let (line_text, context) = redacted_line_and_context(&lineage);
+                rows.push(answer_row! {
+                    "nodes" => AnswerValue::List(vec![AnswerValue::from(node.as_str())]),
+                    "source_lines" => AnswerValue::List(vec![AnswerValue::from(idx + 1)]),
+                    "type" => "parse_warning",
+                    "details" => "unrecognized vendor configuration line",
+                    "line_text" => line_text, "parser_context" => context,
+                });
             }
             append_undefined_reference_init_issues(node, device, &mut rows);
         }
-
         if let Some(l1) = snapshot.raw_layer1() {
             for edge in l1.edges() {
                 for endpoint in [&edge.node1, &edge.node2] {
-                    if !matches_filter(&self.nodes, &endpoint.node) {
-                        continue;
-                    }
-                    let exists = snapshot
-                        .device(&endpoint.node)
-                        .is_some_and(|d| d.neutral.interfaces.contains_key(&endpoint.interface))
-                        || snapshot
-                            .host(&endpoint.node)
-                            .is_some_and(|h| h.interface == endpoint.interface);
+                    if !matches_filter(&self.nodes, &endpoint.node) { continue; }
+                    let exists = snapshot.device(&endpoint.node).is_some_and(|d| d.neutral.interfaces.contains_key(&endpoint.interface))
+                        || snapshot.host(&endpoint.node).is_some_and(|h| h.interface == endpoint.interface);
                     if !exists {
-                        rows.push(
-                            AnswerRow::new()
-                                .with_value(
-                                    "nodes",
-                                    AnswerValue::List(vec![AnswerValue::from(
-                                        endpoint.node.as_str(),
-                                    )]),
-                                )
-                                .with_value("source_lines", AnswerValue::List(Vec::new()))
-                                .with_value("type", "layer1_unknown_endpoint")
-                                .with_value(
-                                    "details",
-                                    format!("Layer 1 edge references unknown endpoint {endpoint}"),
-                                )
-                                .with_value("line_text", AnswerValue::Null)
-                                .with_value("parser_context", "layer1_topology"),
-                        );
+                        rows.push(answer_row! {
+                            "nodes" => AnswerValue::List(vec![AnswerValue::from(endpoint.node.as_str())]),
+                            "source_lines" => AnswerValue::List(Vec::new()),
+                            "type" => "layer1_unknown_endpoint",
+                            "details" => format!("Layer 1 edge references unknown endpoint {endpoint}"),
+                            "line_text" => AnswerValue::Null, "parser_context" => "layer1_topology",
+                        });
                     }
                 }
             }
         }
-
-        AnswerTable::new("init_issues", columns).with_rows(rows)
     }
 }
 
-/// Batfish-analogous `parseWarning` question listing every unmodeled residual
-/// configuration line (with secrets redacted).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ParseWarningQuestion {
-    /// Optional device name filter (empty inspects all devices).
-    pub nodes: Vec<String>,
-}
-
-impl ParseWarningQuestion {
-    /// Creates a new [`ParseWarningQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Executes `parseWarning` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("filename", AnswerColumnType::String),
-            AnswerColumn::new("line", AnswerColumnType::Integer),
-            AnswerColumn::new("text", AnswerColumnType::String),
-            AnswerColumn::new("parser_context", AnswerColumnType::String),
-            AnswerColumn::new("comment", AnswerColumnType::String),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+define_table_question! {
+    /// Batfish-analogous `parseWarning` question listing every unmodeled residual
+    /// configuration line (with secrets redacted).
+    pub struct ParseWarningQuestion(nodes);
+    table = "parse_warning",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = { "filename": Str, "line": Int, "text": Str, "parser_context": Str, "comment": Str },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             let filename = format!("configs/{node}.cfg");
-            for (idx, lineage) in active_residual_leaf_lineages(&device.residual)
-                .into_iter()
-                .enumerate()
-            {
-                let redacted = redact_lineage(&lineage);
-                let text = redacted.last().cloned().unwrap_or_default();
-                let context = if redacted.len() > 1 {
-                    redacted[..redacted.len() - 1].join(" -> ")
-                } else {
-                    "root".to_string()
-                };
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("filename", filename.as_str())
-                        .with_value("line", idx + 1)
-                        .with_value("text", text)
-                        .with_value("parser_context", context)
-                        .with_value("comment", "Unrecognized command retained in residual tree"),
-                );
+            for (idx, lineage) in active_residual_leaf_lineages(&device.residual).into_iter().enumerate() {
+                let (text, context) = redacted_line_and_context(&lineage);
+                rows.push(answer_row! {
+                    "filename" => filename.as_str(), "line" => idx + 1,
+                    "text" => text, "parser_context" => context,
+                    "comment" => "Unrecognized command retained in residual tree",
+                });
             }
         }
-
-        AnswerTable::new("parse_warning", columns).with_rows(rows)
     }
 }
 
-/// Batfish-analogous `viConversionStatus` question reporting per-device
-/// vendor-independent conversion status.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ViConversionStatusQuestion {
-    /// Optional device name filter (empty inspects all devices).
-    pub nodes: Vec<String>,
-}
-
-impl ViConversionStatusQuestion {
-    /// Creates a new [`ViConversionStatusQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Executes `viConversionStatus` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("status", AnswerColumnType::String),
-            AnswerColumn::new("residual_lines", AnswerColumnType::Integer),
-            AnswerColumn::new("undefined_references", AnswerColumnType::Integer),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+define_table_question! {
+    /// Batfish-analogous `viConversionStatus` question reporting per-device
+    /// vendor-independent conversion status.
+    pub struct ViConversionStatusQuestion(nodes);
+    table = "vi_conversion_status",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = { "node": Str, "status": Str, "residual_lines": Int, "undefined_references": Int },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             let residual_lines = active_residual_leaf_lineages(&device.residual).len();
             let undefined_refs = count_undefined_references(device);
-            let warnings = collect_device_warnings(device);
-            let status = if warnings.is_empty() && undefined_refs == 0 {
+            let status = if collect_device_warnings(device).is_empty() && undefined_refs == 0 {
                 "PASS"
             } else {
                 "PASS_WITH_WARNINGS"
             };
-            rows.push(
-                AnswerRow::new()
-                    .with_value("node", node.as_str())
-                    .with_value("status", status)
-                    .with_value("residual_lines", residual_lines)
-                    .with_value("undefined_references", undefined_refs),
-            );
+            rows.push(answer_row! {
+                "node" => node.as_str(), "status" => status,
+                "residual_lines" => residual_lines, "undefined_references" => undefined_refs,
+            });
         }
-
-        AnswerTable::new("vi_conversion_status", columns).with_rows(rows)
     }
 }
 
-/// Batfish-analogous `viConversionWarning` question reporting per-device
-/// vendor-independent conversion warnings.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ViConversionWarningQuestion {
-    /// Optional device name filter (empty inspects all devices).
-    pub nodes: Vec<String>,
-}
-
-impl ViConversionWarningQuestion {
-    /// Creates a new [`ViConversionWarningQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Executes `viConversionWarning` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("type", AnswerColumnType::String),
-            AnswerColumn::new("comment", AnswerColumnType::String),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+define_table_question! {
+    /// Batfish-analogous `viConversionWarning` question reporting per-device
+    /// vendor-independent conversion warnings.
+    pub struct ViConversionWarningQuestion(nodes);
+    table = "vi_conversion_warning",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = { "node": Str, "type": Str, "comment": Str },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for (kind, comment) in collect_device_warnings(device) {
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("type", kind)
-                        .with_value("comment", comment),
-                );
+                rows.push(answer_row! { "node" => node.as_str(), "type" => kind, "comment" => comment });
             }
         }
-
-        AnswerTable::new("vi_conversion_warning", columns).with_rows(rows)
     }
 }
 
@@ -738,171 +435,69 @@ fn collect_all_defined_structures(model: &NeutralConfig) -> BTreeSet<(String, St
     set
 }
 
-/// Batfish-analogous `definedStructures` question listing every named structure
-/// defined across devices.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DefinedStructuresQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
-    /// Optional structure type filter (e.g. `"ipv4_acl"`, `"route_policy"`).
-    pub structure_types: Vec<String>,
-    /// Optional structure name filter.
-    pub names: Vec<String>,
-}
-
-impl DefinedStructuresQuestion {
-    /// Creates a new [`DefinedStructuresQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+define_table_question! {
+    /// Batfish-analogous `definedStructures` question listing every named structure
+    /// defined across devices.
+    pub struct DefinedStructuresQuestion {
+        /// Optional device name filter.
+        nodes: Vec<String> => set with_nodes,
+        /// Optional structure type filter (e.g. `"ipv4_acl"`, `"route_policy"`).
+        structure_types: Vec<String> => set with_structure_types,
+        /// Optional structure name filter.
+        names: Vec<String> => set with_names,
     }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts evaluation to the specified structure types.
-    #[must_use]
-    pub fn with_structure_types(mut self, structure_types: Vec<String>) -> Self {
-        self.structure_types = structure_types;
-        self
-    }
-
-    /// Restricts evaluation to the specified structure names.
-    #[must_use]
-    pub fn with_names(mut self, names: Vec<String>) -> Self {
-        self.names = names;
-        self
-    }
-
-    /// Executes `definedStructures` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("structure_type", AnswerColumnType::String),
-            AnswerColumn::new("structure_name", AnswerColumnType::String),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+    table = "defined_structures",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = { "node": Str, "structure_type": Str, "structure_name": Str },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             let (f5_trunks, _) = crate::questions::effective_structure_analysis(device);
             let mut defined = collect_all_defined_structures(&device.neutral);
             for trunk in &f5_trunks {
-                defined.insert((
-                    structure_kind_str(trunk.kind).to_string(),
-                    trunk.name.clone(),
-                ));
+                defined.insert((structure_kind_str(trunk.kind).to_string(), trunk.name.clone()));
             }
             for (stype, sname) in defined {
-                if !matches_filter(&self.structure_types, &stype)
-                    || !matches_filter(&self.names, &sname)
-                {
-                    continue;
+                if matches_filter(&self.structure_types, &stype) && matches_filter(&self.names, &sname) {
+                    rows.push(answer_row! { "node" => node.as_str(), "structure_type" => stype, "structure_name" => sname });
                 }
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("structure_type", stype)
-                        .with_value("structure_name", sname),
-                );
             }
         }
-
-        AnswerTable::new("defined_structures", columns).with_rows(rows)
     }
 }
 
-/// Batfish-analogous `referencedStructures` question listing every reference to
-/// a named structure and whether it resolves to a defined structure.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReferencedStructuresQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
-    /// Optional structure type filter.
-    pub structure_types: Vec<String>,
-    /// Optional structure name filter.
-    pub names: Vec<String>,
-}
-
-impl ReferencedStructuresQuestion {
-    /// Creates a new [`ReferencedStructuresQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+define_table_question! {
+    /// Batfish-analogous `referencedStructures` question listing every reference to
+    /// a named structure and whether it resolves to a defined structure.
+    pub struct ReferencedStructuresQuestion {
+        /// Optional device name filter.
+        nodes: Vec<String> => set with_nodes,
+        /// Optional structure type filter.
+        structure_types: Vec<String> => set with_structure_types,
+        /// Optional structure name filter.
+        names: Vec<String> => set with_names,
     }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts evaluation to the specified structure types.
-    #[must_use]
-    pub fn with_structure_types(mut self, structure_types: Vec<String>) -> Self {
-        self.structure_types = structure_types;
-        self
-    }
-
-    /// Restricts evaluation to the specified structure names.
-    #[must_use]
-    pub fn with_names(mut self, names: Vec<String>) -> Self {
-        self.names = names;
-        self
-    }
-
-    /// Executes `referencedStructures` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("structure_type", AnswerColumnType::String),
-            AnswerColumn::new("structure_name", AnswerColumnType::String),
-            AnswerColumn::new("context", AnswerColumnType::String),
-            AnswerColumn::new("line_text", AnswerColumnType::String),
-            AnswerColumn::new("is_defined", AnswerColumnType::Boolean),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
-            let (f5_trunks, effective_refs) =
-                crate::questions::effective_structure_analysis(device);
+    table = "referenced_structures",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = {
+        "node": Str, "structure_type": Str, "structure_name": Str, "context": Str,
+        "line_text": Str, "is_defined": Bool,
+    },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
+            let (f5_trunks, effective_refs) = crate::questions::effective_structure_analysis(device);
             for sref in &effective_refs {
                 let stype = structure_kind_str(sref.target.kind);
-                if !matches_filter(&self.structure_types, stype)
-                    || !matches_filter(&self.names, &sref.target.name)
-                {
+                if !matches_filter(&self.structure_types, stype) || !matches_filter(&self.names, &sref.target.name) {
                     continue;
                 }
-                let is_defined = crate::questions::is_effective_structure_defined(
-                    device,
-                    &f5_trunks,
-                    &sref.target,
-                );
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("structure_type", stype)
-                        .with_value("structure_name", sref.target.name.as_str())
-                        .with_value("context", sref.context.as_str())
-                        .with_value("line_text", sref.line_text.clone())
-                        .with_value("is_defined", is_defined),
-                );
+                let is_defined = crate::questions::is_effective_structure_defined(device, &f5_trunks, &sref.target);
+                rows.push(answer_row! {
+                    "node" => node.as_str(), "structure_type" => stype,
+                    "structure_name" => sref.target.name.as_str(), "context" => sref.context.as_str(),
+                    "line_text" => sref.line_text.clone(), "is_defined" => is_defined,
+                });
             }
         }
-
-        AnswerTable::new("referenced_structures", columns).with_rows(rows)
     }
 }
 
@@ -953,193 +548,70 @@ fn collect_named_structure_defs(model: &NeutralConfig) -> Vec<(String, String, S
     out
 }
 
-/// Batfish-analogous `namedStructures` question returning canonical JSON
-/// definitions of named vendor-independent structures across devices.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NamedStructuresQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
-    /// Optional structure type filter.
-    pub structure_types: Vec<String>,
-    /// Optional structure name filter.
-    pub names: Vec<String>,
-}
-
-impl NamedStructuresQuestion {
-    /// Creates a new [`NamedStructuresQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+define_table_question! {
+    /// Batfish-analogous `namedStructures` question returning canonical JSON
+    /// definitions of named vendor-independent structures across devices.
+    pub struct NamedStructuresQuestion {
+        /// Optional device name filter.
+        nodes: Vec<String> => set with_nodes,
+        /// Optional structure type filter.
+        structure_types: Vec<String> => set with_structure_types,
+        /// Optional structure name filter.
+        names: Vec<String> => set with_names,
     }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts evaluation to the specified structure types.
-    #[must_use]
-    pub fn with_structure_types(mut self, structure_types: Vec<String>) -> Self {
-        self.structure_types = structure_types;
-        self
-    }
-
-    /// Restricts evaluation to the specified structure names.
-    #[must_use]
-    pub fn with_names(mut self, names: Vec<String>) -> Self {
-        self.names = names;
-        self
-    }
-
-    /// Executes `namedStructures` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("structure_type", AnswerColumnType::String),
-            AnswerColumn::new("structure_name", AnswerColumnType::String),
-            AnswerColumn::new("structure_definition", AnswerColumnType::String),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+    table = "named_structures",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = { "node": Str, "structure_type": Str, "structure_name": Str, "structure_definition": Str },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for (stype, sname, def_json) in collect_named_structure_defs(&device.neutral) {
-                if !matches_filter(&self.structure_types, &stype)
-                    || !matches_filter(&self.names, &sname)
-                {
-                    continue;
+                if matches_filter(&self.structure_types, &stype) && matches_filter(&self.names, &sname) {
+                    rows.push(answer_row! {
+                        "node" => node.as_str(), "structure_type" => stype,
+                        "structure_name" => sname, "structure_definition" => def_json,
+                    });
                 }
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("structure_type", stype)
-                        .with_value("structure_name", sname)
-                        .with_value("structure_definition", def_json),
-                );
             }
         }
-
-        AnswerTable::new("named_structures", columns).with_rows(rows)
     }
 }
 
-/// Batfish-analogous `nodeProperties` question returning device-level
-/// configuration properties.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NodePropertiesQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
-}
-
-impl NodePropertiesQuestion {
-    /// Creates a new [`NodePropertiesQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Executes `nodeProperties` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("hostname", AnswerColumnType::String),
-            AnswerColumn::new("configuration_format", AnswerColumnType::String),
-            AnswerColumn::new("device_role", AnswerColumnType::String),
-            AnswerColumn::new("ip_forwarding", AnswerColumnType::Boolean),
-            AnswerColumn::new("vrfs", AnswerColumnType::List),
-            AnswerColumn::new("interfaces", AnswerColumnType::List),
-            AnswerColumn::new("vlans", AnswerColumnType::List),
-            AnswerColumn::new("bgp_process_count", AnswerColumnType::Integer),
-            AnswerColumn::new("ospf_process_count", AnswerColumnType::Integer),
-            AnswerColumn::new("isis_process_count", AnswerColumnType::Integer),
-            AnswerColumn::new("static_route_count", AnswerColumnType::Integer),
-            AnswerColumn::new("has_mlag", AnswerColumnType::Boolean),
-            AnswerColumn::new("stp_mode", AnswerColumnType::String),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+define_table_question! {
+    /// Batfish-analogous `nodeProperties` question returning device-level
+    /// configuration properties.
+    pub struct NodePropertiesQuestion(nodes);
+    table = "node_properties",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = {
+        "node": Str, "hostname": Str, "configuration_format": Str,
+        "device_role": Str, "ip_forwarding": Bool, "vrfs": List,
+        "interfaces": List, "vlans": List, "bgp_process_count": Int,
+        "ospf_process_count": Int, "isis_process_count": Int,
+        "static_route_count": Int, "has_mlag": Bool, "stp_mode": Str,
+    },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             let mut vrf_names: BTreeSet<String> = device.neutral.vrfs.keys().cloned().collect();
             vrf_names.insert(DEFAULT_VRF.to_string());
-            let vrfs = AnswerValue::List(vrf_names.into_iter().map(AnswerValue::String).collect());
-            let interfaces = AnswerValue::List(
-                device
-                    .neutral
-                    .interfaces
-                    .keys()
-                    .cloned()
-                    .map(AnswerValue::String)
-                    .collect(),
-            );
             let vlans = AnswerValue::List(
-                device
-                    .neutral
-                    .vlans()
-                    .into_iter()
-                    .flat_map(BTreeMap::keys)
-                    .copied()
-                    .map(AnswerValue::from)
-                    .collect(),
+                device.neutral.vlans().into_iter().flat_map(BTreeMap::keys).copied().map(AnswerValue::from).collect(),
             );
-            let ip_forwarding = device.neutral.system.ip_forwarding.unwrap_or(true);
-            let role = device
-                .neutral
-                .system
-                .device_role
-                .map(|r| r.as_str().to_string());
-            let stp_mode = device.neutral.stp().map(|s| s.mode.as_str().to_string());
-
-            rows.push(
-                AnswerRow::new()
-                    .with_value("node", node.as_str())
-                    .with_value("hostname", device.neutral.system.hostname.clone())
-                    .with_value(
-                        "configuration_format",
-                        format_platform(device.residual.source_platform),
-                    )
-                    .with_value("device_role", role)
-                    .with_value("ip_forwarding", ip_forwarding)
-                    .with_value("vrfs", vrfs)
-                    .with_value("interfaces", interfaces)
-                    .with_value("vlans", vlans)
-                    .with_value(
-                        "bgp_process_count",
-                        device.neutral.routing.bgp_processes.len(),
-                    )
-                    .with_value(
-                        "ospf_process_count",
-                        device.neutral.routing.ospf_processes.len(),
-                    )
-                    .with_value(
-                        "isis_process_count",
-                        device.neutral.routing.isis_processes.len(),
-                    )
-                    .with_value(
-                        "static_route_count",
-                        device.neutral.routing.static_routes.len(),
-                    )
-                    .with_value("has_mlag", device.neutral.mlag().is_some())
-                    .with_value("stp_mode", stp_mode),
-            );
+            rows.push(answer_row! {
+                "node" => node.as_str(), "hostname" => device.neutral.system.hostname.clone(),
+                "configuration_format" => format_platform(device.residual.source_platform),
+                "device_role" => device.neutral.system.device_role.map(|r| r.as_str().to_string()),
+                "ip_forwarding" => device.neutral.system.ip_forwarding.unwrap_or(true),
+                "vrfs" => str_list(vrf_names),
+                "interfaces" => str_list(device.neutral.interfaces.keys().cloned()),
+                "vlans" => vlans,
+                "bgp_process_count" => device.neutral.routing.bgp_processes.len(),
+                "ospf_process_count" => device.neutral.routing.ospf_processes.len(),
+                "isis_process_count" => device.neutral.routing.isis_processes.len(),
+                "static_route_count" => device.neutral.routing.static_routes.len(),
+                "has_mlag" => device.neutral.mlag().is_some(),
+                "stp_mode" => device.neutral.stp().map(|s| s.mode.as_str().to_string()),
+            });
         }
-
-        AnswerTable::new("node_properties", columns).with_rows(rows)
     }
 }
 
@@ -1227,6 +699,11 @@ impl Default for InterfaceMtuQuestion {
     }
 }
 
+impl_question_builders!(InterfaceMtuQuestion {
+    set nodes: Vec<String> => with_nodes,
+    const_set default_mtu: u32 => with_default_mtu,
+});
+
 impl InterfaceMtuQuestion {
     /// Creates a new [`InterfaceMtuQuestion`] with the given threshold and comparator.
     #[must_use]
@@ -1239,50 +716,29 @@ impl InterfaceMtuQuestion {
         }
     }
 
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Sets the fallback MTU used when an interface has `mtu: None`.
-    #[must_use]
-    pub const fn with_default_mtu(mut self, default_mtu: u32) -> Self {
-        self.default_mtu = default_mtu;
-        self
-    }
-
     /// Executes `interfaceMtu` over `snapshot`.
     #[must_use]
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("interface", AnswerColumnType::String),
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("interface_name", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("mtu", AnswerColumnType::Integer),
-        ];
+        let columns = answer_columns! {
+            "interface": Str, "node": Str, "interface_name": Str, "vrf": Str,
+            "mtu": Int,
+        };
 
         let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for (iface_name, iface) in &device.neutral.interfaces {
                 let effective_mtu = iface.mtu.unwrap_or(self.default_mtu);
                 if !self.comparator.matches(effective_mtu, self.mtu_bytes) {
                     continue;
                 }
                 let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("interface", format!("{node}[{iface_name}]"))
-                        .with_value("node", node.as_str())
-                        .with_value("interface_name", iface_name.as_str())
-                        .with_value("vrf", vrf)
-                        .with_value("mtu", effective_mtu),
-                );
+                rows.push(answer_row! {
+                    "interface" => format!("{node}[{iface_name}]"),
+                    "node" => node.as_str(),
+                    "interface_name" => iface_name.as_str(), "vrf" => vrf,
+                    "mtu" => effective_mtu,
+                });
             }
         }
 
@@ -1290,59 +746,25 @@ impl InterfaceMtuQuestion {
     }
 }
 
-/// Batfish-analogous `switchedVlanProperties` question reporting per-device,
-/// per-VLAN switching properties, member interfaces, SVI, and L2 VNI bindings.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SwitchedVlanPropertiesQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
-    /// Optional VLAN ID filter.
-    pub vlans: Vec<u16>,
-}
-
-impl SwitchedVlanPropertiesQuestion {
-    /// Creates a new [`SwitchedVlanPropertiesQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+define_table_question! {
+    /// Batfish-analogous `switchedVlanProperties` question reporting per-device,
+    /// per-VLAN switching properties, member interfaces, SVI, and L2 VNI bindings.
+    pub struct SwitchedVlanPropertiesQuestion {
+        /// Optional device name filter.
+        nodes: Vec<String> => set with_nodes,
+        /// Optional VLAN ID filter.
+        vlans: Vec<u16> => set with_vlans,
     }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts evaluation to the specified VLAN IDs.
-    #[must_use]
-    pub fn with_vlans(mut self, vlans: Vec<u16>) -> Self {
-        self.vlans = vlans;
-        self
-    }
-
-    /// Executes `switchedVlanProperties` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vlan_id", AnswerColumnType::Integer),
-            AnswerColumn::new("vlan_name", AnswerColumnType::String),
-            AnswerColumn::new("active", AnswerColumnType::Boolean),
-            AnswerColumn::new("interfaces", AnswerColumnType::List),
-            AnswerColumn::new("svi", AnswerColumnType::String),
-            AnswerColumn::new("vxlan_vni", AnswerColumnType::Integer),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+    table = "switched_vlan_properties",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = {
+        "node": Str, "vlan_id": Int, "vlan_name": Str, "active": Bool,
+        "interfaces": List, "svi": Str, "vxlan_vni": Int,
+    },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for (&vlan_id, vlan) in device.neutral.vlans().into_iter().flatten() {
-                if !self.vlans.is_empty() && !self.vlans.contains(&vlan_id) {
-                    continue;
-                }
+                if !self.vlans.is_empty() && !self.vlans.contains(&vlan_id) { continue; }
                 let mut members = BTreeSet::new();
                 for (iface_name, iface) in &device.neutral.interfaces {
                     let is_member = match iface.switchport_mode() {
@@ -1353,182 +775,66 @@ impl SwitchedVlanPropertiesQuestion {
                         }
                         _ => false,
                     };
-                    if is_member {
-                        members.insert(iface_name.clone());
-                    }
+                    if is_member { members.insert(iface_name.clone()); }
                 }
-                let svi_candidates = [
-                    format!("Vlan{vlan_id}"),
-                    format!("vlan{vlan_id}"),
-                    format!("irb.{vlan_id}"),
-                ];
-                let svi = svi_candidates
-                    .iter()
-                    .find(|cand| device.neutral.interfaces.contains_key(*cand))
-                    .cloned();
-                let vxlan_vni = device
-                    .neutral
-                    .vxlan_vnis()
+                let svi = [format!("Vlan{vlan_id}"), format!("vlan{vlan_id}"), format!("irb.{vlan_id}")]
                     .into_iter()
-                    .flat_map(BTreeMap::values)
-                    .find(|v| !v.is_l3 && v.vlan == Some(vlan_id))
-                    .map(|v| v.vni);
-
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("vlan_id", vlan_id)
-                        .with_value("vlan_name", vlan.name.clone())
-                        .with_value("active", vlan.active)
-                        .with_value(
-                            "interfaces",
-                            AnswerValue::List(
-                                members.into_iter().map(AnswerValue::String).collect(),
-                            ),
-                        )
-                        .with_value("svi", svi)
-                        .with_value("vxlan_vni", vxlan_vni),
-                );
+                    .find(|cand| device.neutral.interfaces.contains_key(cand));
+                let vxlan_vni = device.neutral.vxlan_vnis().into_iter().flat_map(BTreeMap::values)
+                    .find(|v| !v.is_l3 && v.vlan == Some(vlan_id)).map(|v| v.vni);
+                rows.push(answer_row! {
+                    "node" => node.as_str(), "vlan_id" => vlan_id,
+                    "vlan_name" => vlan.name.clone(), "active" => vlan.active,
+                    "interfaces" => str_list(members), "svi" => svi, "vxlan_vni" => vxlan_vni,
+                });
             }
         }
-
-        AnswerTable::new("switched_vlan_properties", columns).with_rows(rows)
     }
 }
 
-/// Batfish-analogous `evpnL3VniProperties` question reporting per-device EVPN
-/// Layer 3 VNI configuration and resolved VTEP IP addresses.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct EvpnL3VniPropertiesQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
-    /// Optional VNI ID filter.
-    pub vnis: Vec<u32>,
-}
-
-impl EvpnL3VniPropertiesQuestion {
-    /// Creates a new [`EvpnL3VniPropertiesQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+define_table_question! {
+    /// Batfish-analogous `evpnL3VniProperties` question reporting per-device EVPN
+    /// Layer 3 VNI configuration and resolved VTEP IP addresses.
+    pub struct EvpnL3VniPropertiesQuestion {
+        /// Optional device name filter.
+        nodes: Vec<String> => set with_nodes,
+        /// Optional VNI ID filter.
+        vnis: Vec<u32> => set with_vnis,
     }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts evaluation to the specified L3 VNI IDs.
-    #[must_use]
-    pub fn with_vnis(mut self, vnis: Vec<u32>) -> Self {
-        self.vnis = vnis;
-        self
-    }
-
-    /// Executes `evpnL3VniProperties` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("vni", AnswerColumnType::Integer),
-            AnswerColumn::new("vtep_ip", AnswerColumnType::String),
-            AnswerColumn::new("source_interface", AnswerColumnType::String),
-            AnswerColumn::new("udp_port", AnswerColumnType::Integer),
-            AnswerColumn::new("route_distinguisher", AnswerColumnType::String),
-            AnswerColumn::new("import_route_targets", AnswerColumnType::List),
-            AnswerColumn::new("export_route_targets", AnswerColumnType::List),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
-            for vni_cfg in device
-                .neutral
-                .vxlan_vnis()
-                .into_iter()
-                .flat_map(BTreeMap::values)
-            {
-                if !vni_cfg.is_l3 {
+    table = "evpn_l3_vni_properties",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = {
+        "node": Str, "vrf": Str, "vni": Int, "vtep_ip": Str,
+        "source_interface": Str, "udp_port": Int, "route_distinguisher": Str,
+        "import_route_targets": List, "export_route_targets": List,
+    },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
+            for vni_cfg in device.neutral.vxlan_vnis().into_iter().flat_map(BTreeMap::values) {
+                if !vni_cfg.is_l3 || (!self.vnis.is_empty() && !self.vnis.contains(&vni_cfg.vni)) {
                     continue;
                 }
-                if !self.vnis.is_empty() && !self.vnis.contains(&vni_cfg.vni) {
-                    continue;
-                }
-                let vtep = resolve_vtep_ip(&device.neutral, vni_cfg).map(|ip| ip.to_string());
-                let import_rts = AnswerValue::List(
-                    vni_cfg
-                        .import_rts
-                        .iter()
-                        .cloned()
-                        .map(AnswerValue::String)
-                        .collect(),
-                );
-                let export_rts = AnswerValue::List(
-                    vni_cfg
-                        .export_rts
-                        .iter()
-                        .cloned()
-                        .map(AnswerValue::String)
-                        .collect(),
-                );
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("vrf", vni_cfg.vrf.as_deref().unwrap_or(DEFAULT_VRF))
-                        .with_value("vni", vni_cfg.vni)
-                        .with_value("vtep_ip", vtep)
-                        .with_value("source_interface", vni_cfg.source_interface.clone())
-                        .with_value("udp_port", vni_cfg.udp_port)
-                        .with_value("route_distinguisher", vni_cfg.route_distinguisher.clone())
-                        .with_value("import_route_targets", import_rts)
-                        .with_value("export_route_targets", export_rts),
-                );
+                rows.push(answer_row! {
+                    "node" => node.as_str(), "vrf" => vni_cfg.vrf.as_deref().unwrap_or(DEFAULT_VRF),
+                    "vni" => vni_cfg.vni, "vtep_ip" => resolve_vtep_ip(&device.neutral, vni_cfg).map(|ip| ip.to_string()),
+                    "source_interface" => vni_cfg.source_interface.clone(), "udp_port" => vni_cfg.udp_port,
+                    "route_distinguisher" => vni_cfg.route_distinguisher.clone(),
+                    "import_route_targets" => str_list(vni_cfg.import_rts.iter().cloned()),
+                    "export_route_targets" => str_list(vni_cfg.export_rts.iter().cloned()),
+                });
             }
         }
-
-        AnswerTable::new("evpn_l3_vni_properties", columns).with_rows(rows)
     }
 }
 
-/// Batfish-analogous `userProvidedLayer1Edges` question returning the raw
-/// user-supplied Layer 1 edges prior to active/admin-status filtering.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct UserProvidedLayer1EdgesQuestion {
-    /// Optional device name filter (matches either endpoint node).
-    pub nodes: Vec<String>,
-}
-
-impl UserProvidedLayer1EdgesQuestion {
-    /// Creates a new [`UserProvidedLayer1EdgesQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned edges to those incident on at least one of `nodes`.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Executes `userProvidedLayer1Edges` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("interface", AnswerColumnType::String),
-            AnswerColumn::new("remote_interface", AnswerColumnType::String),
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("remote_node", AnswerColumnType::String),
-            AnswerColumn::new("active", AnswerColumnType::Boolean),
-        ];
-
-        let mut rows = Vec::new();
+define_table_question! {
+    /// Batfish-analogous `userProvidedLayer1Edges` question returning the raw
+    /// user-supplied Layer 1 edges prior to active/admin-status filtering.
+    pub struct UserProvidedLayer1EdgesQuestion(nodes);
+    table = "user_provided_layer1_edges",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = { "interface": Str, "remote_interface": Str, "node": Str, "remote_node": Str, "active": Bool },
+    rows(rows) {
         if let Some(l1) = snapshot.raw_layer1() {
             for edge in l1.edges() {
                 if !self.nodes.is_empty()
@@ -1540,18 +846,13 @@ impl UserProvidedLayer1EdgesQuestion {
                 let active = edge.node1 != edge.node2
                     && snapshot.is_interface_enabled(&edge.node1)
                     && snapshot.is_interface_enabled(&edge.node2);
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("interface", edge.node1.to_string())
-                        .with_value("remote_interface", edge.node2.to_string())
-                        .with_value("node", edge.node1.node.as_str())
-                        .with_value("remote_node", edge.node2.node.as_str())
-                        .with_value("active", active),
-                );
+                rows.push(answer_row! {
+                    "interface" => edge.node1.to_string(), "remote_interface" => edge.node2.to_string(),
+                    "node" => edge.node1.node.as_str(), "remote_node" => edge.node2.node.as_str(),
+                    "active" => active,
+                });
             }
         }
-
-        AnswerTable::new("user_provided_layer1_edges", columns).with_rows(rows)
     }
 }
 
@@ -1559,149 +860,56 @@ impl UserProvidedLayer1EdgesQuestion {
 // Group C: Protocol & Appliance Properties
 // ===========================================================================
 
-/// Batfish-analogous `bgpProcessConfiguration` question.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BgpProcessConfigurationQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
-}
-
-impl BgpProcessConfigurationQuestion {
-    /// Creates a new [`BgpProcessConfigurationQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Executes `bgpProcessConfiguration` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("local_as", AnswerColumnType::Integer),
-            AnswerColumn::new("router_id", AnswerColumnType::String),
-            AnswerColumn::new("confederation_id", AnswerColumnType::Integer),
-            AnswerColumn::new("confederation_peers", AnswerColumnType::List),
-            AnswerColumn::new("multipath_relax", AnswerColumnType::Boolean),
-            AnswerColumn::new("neighbor_count", AnswerColumnType::Integer),
-            AnswerColumn::new("peer_group_count", AnswerColumnType::Integer),
-            AnswerColumn::new("dynamic_peer_ranges", AnswerColumnType::List),
-            AnswerColumn::new("networks", AnswerColumnType::List),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+define_table_question! {
+    /// Batfish-analogous `bgpProcessConfiguration` question.
+    pub struct BgpProcessConfigurationQuestion(nodes);
+    table = "bgp_process_configuration",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = {
+        "node": Str, "vrf": Str, "local_as": Int, "router_id": Str,
+        "confederation_id": Int, "confederation_peers": List,
+        "multipath_relax": Bool, "neighbor_count": Int, "peer_group_count": Int,
+        "dynamic_peer_ranges": List, "networks": List,
+    },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for bgp in &device.neutral.routing.bgp_processes {
-                let confed_peers = AnswerValue::List(
-                    bgp.confederation_peers
-                        .iter()
-                        .copied()
-                        .map(AnswerValue::from)
-                        .collect(),
-                );
-                let dyn_ranges = AnswerValue::List(
-                    bgp.dynamic_peer_ranges
-                        .iter()
-                        .map(|r| {
-                            AnswerValue::String(format!("{}@{}", r.listen_range, r.peer_group))
-                        })
-                        .collect(),
-                );
-                let networks = AnswerValue::List(
-                    bgp.networks
-                        .iter()
-                        .map(|n| AnswerValue::String(n.to_string()))
-                        .collect(),
-                );
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("vrf", bgp.vrf.as_str())
-                        .with_value("local_as", bgp.local_as)
-                        .with_value("router_id", bgp.router_id.map(|ip| ip.to_string()))
-                        .with_value("confederation_id", bgp.confederation_id)
-                        .with_value("confederation_peers", confed_peers)
-                        .with_value("multipath_relax", bgp.multipath_relax)
-                        .with_value("neighbor_count", bgp.neighbors.len())
-                        .with_value("peer_group_count", bgp.peer_groups.len())
-                        .with_value("dynamic_peer_ranges", dyn_ranges)
-                        .with_value("networks", networks),
-                );
+                rows.push(answer_row! {
+                    "node" => node.as_str(), "vrf" => bgp.vrf.as_str(), "local_as" => bgp.local_as,
+                    "router_id" => bgp.router_id.map(|ip| ip.to_string()),
+                    "confederation_id" => bgp.confederation_id,
+                    "confederation_peers" => AnswerValue::List(bgp.confederation_peers.iter().copied().map(AnswerValue::from).collect()),
+                    "multipath_relax" => bgp.multipath_relax, "neighbor_count" => bgp.neighbors.len(),
+                    "peer_group_count" => bgp.peer_groups.len(),
+                    "dynamic_peer_ranges" => str_list(bgp.dynamic_peer_ranges.iter().map(|r| format!("{}@{}", r.listen_range, r.peer_group))),
+                    "networks" => str_list(bgp.networks.iter().map(ToString::to_string)),
+                });
             }
         }
-
-        AnswerTable::new("bgp_process_configuration", columns).with_rows(rows)
     }
 }
 
-/// Batfish-analogous `bgpPeerConfiguration` question.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BgpPeerConfigurationQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
-}
-
-impl BgpPeerConfigurationQuestion {
-    /// Creates a new [`BgpPeerConfigurationQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Executes `bgpPeerConfiguration` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("local_as", AnswerColumnType::Integer),
-            AnswerColumn::new("local_ip", AnswerColumnType::String),
-            AnswerColumn::new("local_interface", AnswerColumnType::String),
-            AnswerColumn::new("remote_as", AnswerColumnType::Integer),
-            AnswerColumn::new("remote_ip", AnswerColumnType::String),
-            AnswerColumn::new("peer_group", AnswerColumnType::String),
-            AnswerColumn::new("import_policy", AnswerColumnType::List),
-            AnswerColumn::new("export_policy", AnswerColumnType::List),
-            AnswerColumn::new("route_reflector_client", AnswerColumnType::Boolean),
-            AnswerColumn::new("next_hop_self", AnswerColumnType::Boolean),
-            AnswerColumn::new("send_community", AnswerColumnType::Boolean),
-            AnswerColumn::new("ebgp_multihop", AnswerColumnType::Integer),
-            AnswerColumn::new("enabled", AnswerColumnType::Boolean),
-            AnswerColumn::new("has_password", AnswerColumnType::Boolean),
-            AnswerColumn::new("address_families", AnswerColumnType::List),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+define_table_question! {
+    /// Batfish-analogous `bgpPeerConfiguration` question.
+    pub struct BgpPeerConfigurationQuestion(nodes);
+    table = "bgp_peer_configuration",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = {
+        "node": Str, "vrf": Str, "local_as": Int, "local_ip": Str,
+        "local_interface": Str, "remote_as": Int, "remote_ip": Str,
+        "peer_group": Str, "import_policy": List, "export_policy": List,
+        "route_reflector_client": Bool, "next_hop_self": Bool,
+        "send_community": Bool, "ebgp_multihop": Int, "enabled": Bool,
+        "has_password": Bool, "address_families": List,
+    },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for bgp in &device.neutral.routing.bgp_processes {
                 for nbr in bgp.neighbors.values() {
                     rows.push(build_bgp_peer_row(node, &device.neutral, bgp, nbr));
                 }
             }
         }
-
-        AnswerTable::new("bgp_peer_configuration", columns).with_rows(rows)
     }
 }
 
@@ -1734,24 +942,19 @@ fn build_bgp_peer_row(
         export_policies.push(AnswerValue::String(pol.clone()));
     }
     let address_families = bgp_peer_address_families(model, bgp, nbr);
-    AnswerRow::new()
-        .with_value("node", node)
-        .with_value("vrf", bgp.vrf.as_str())
-        .with_value("local_as", local_as)
-        .with_value("local_ip", local_ip)
-        .with_value("local_interface", local_interface)
-        .with_value("remote_as", nbr.remote_as)
-        .with_value("remote_ip", nbr.peer_ip.to_string())
-        .with_value("peer_group", nbr.peer_group.clone())
-        .with_value("import_policy", AnswerValue::List(import_policies))
-        .with_value("export_policy", AnswerValue::List(export_policies))
-        .with_value("route_reflector_client", nbr.route_reflector_client)
-        .with_value("next_hop_self", nbr.next_hop_self)
-        .with_value("send_community", nbr.send_community)
-        .with_value("ebgp_multihop", nbr.ebgp_multihop)
-        .with_value("enabled", nbr.enabled)
-        .with_value("has_password", nbr.password.is_some())
-        .with_value("address_families", AnswerValue::List(address_families))
+    answer_row! {
+        "node" => node, "vrf" => bgp.vrf.as_str(), "local_as" => local_as,
+        "local_ip" => local_ip, "local_interface" => local_interface,
+        "remote_as" => nbr.remote_as, "remote_ip" => nbr.peer_ip.to_string(),
+        "peer_group" => nbr.peer_group.clone(),
+        "import_policy" => AnswerValue::List(import_policies),
+        "export_policy" => AnswerValue::List(export_policies),
+        "route_reflector_client" => nbr.route_reflector_client,
+        "next_hop_self" => nbr.next_hop_self, "send_community" => nbr.send_community,
+        "ebgp_multihop" => nbr.ebgp_multihop, "enabled" => nbr.enabled,
+        "has_password" => nbr.password.is_some(),
+        "address_families" => AnswerValue::List(address_families),
+    }
 }
 
 fn bgp_peer_address_families(
@@ -1798,37 +1001,18 @@ fn bgp_peer_address_families(
     afs
 }
 
-/// Batfish-analogous `bgpSessionStatus` question evaluating live BGP session
-/// establishment (`ESTABLISHED`, `NOT_ESTABLISHED`, `NOT_COMPATIBLE`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BgpSessionStatusQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
-    /// Optional established-status filter (e.g. `"ESTABLISHED"`, `"NOT_ESTABLISHED"`, `"NOT_COMPATIBLE"`).
-    pub status: Vec<String>,
+define_question! {
+    /// Batfish-analogous `bgpSessionStatus` question evaluating live BGP session
+    /// establishment (`ESTABLISHED`, `NOT_ESTABLISHED`, `NOT_COMPATIBLE`).
+    pub struct BgpSessionStatusQuestion {
+        /// Optional device name filter.
+        nodes: Vec<String> => set with_nodes,
+        /// Optional established-status filter (e.g. `"ESTABLISHED"`, `"NOT_ESTABLISHED"`, `"NOT_COMPATIBLE"`).
+        status: Vec<String> => set with_status,
+    }
 }
 
 impl BgpSessionStatusQuestion {
-    /// Creates a new [`BgpSessionStatusQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts returned rows to the specified established statuses.
-    #[must_use]
-    pub fn with_status(mut self, status: Vec<String>) -> Self {
-        self.status = status;
-        self
-    }
-
     /// Executes `bgpSessionStatus` over `dataplane`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
@@ -1836,18 +1020,11 @@ impl BgpSessionStatusQuestion {
             .with_nodes(self.nodes.clone())
             .execute(dataplane);
 
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("local_as", AnswerColumnType::Integer),
-            AnswerColumn::new("local_ip", AnswerColumnType::String),
-            AnswerColumn::new("remote_node", AnswerColumnType::String),
-            AnswerColumn::new("remote_as", AnswerColumnType::Integer),
-            AnswerColumn::new("remote_ip", AnswerColumnType::String),
-            AnswerColumn::new("session_type", AnswerColumnType::String),
-            AnswerColumn::new("established_status", AnswerColumnType::String),
-            AnswerColumn::new("reason", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "vrf": Str, "local_as": Int, "local_ip": Str,
+            "remote_node": Str, "remote_as": Int, "remote_ip": Str,
+            "session_type": Str, "established_status": Str, "reason": Str,
+        };
 
         let mut rows = Vec::new();
         for row in compat.rows() {
@@ -1901,320 +1078,135 @@ impl BgpSessionStatusQuestion {
     }
 }
 
-/// Batfish-analogous `ospfProcessConfiguration` question.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OspfProcessConfigurationQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
-}
-
-impl OspfProcessConfigurationQuestion {
-    /// Creates a new [`OspfProcessConfigurationQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Executes `ospfProcessConfiguration` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("process_id", AnswerColumnType::String),
-            AnswerColumn::new("router_id", AnswerColumnType::String),
-            AnswerColumn::new("areas", AnswerColumnType::List),
-            AnswerColumn::new("passive_interface_default", AnswerColumnType::Boolean),
-            AnswerColumn::new("redistribute_connected", AnswerColumnType::Boolean),
-            AnswerColumn::new("redistribute_static", AnswerColumnType::Boolean),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+define_table_question! {
+    /// Batfish-analogous `ospfProcessConfiguration` question.
+    pub struct OspfProcessConfigurationQuestion(nodes);
+    table = "ospf_process_configuration",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = {
+        "node": Str, "vrf": Str, "process_id": Str, "router_id": Str,
+        "areas": List, "passive_interface_default": Bool,
+        "redistribute_connected": Bool, "redistribute_static": Bool,
+    },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for ospf in &device.neutral.routing.ospf_processes {
-                let mut area_ids: BTreeSet<u32> = ospf.areas.keys().copied().collect();
-                for net in &ospf.networks {
-                    area_ids.insert(net.area);
-                }
-                for &area in ospf.interface_areas.values() {
-                    area_ids.insert(area);
-                }
-                let areas = AnswerValue::List(
-                    area_ids
-                        .into_iter()
-                        .map(|id| AnswerValue::String(format_ospf_area_dotted(id)))
-                        .collect(),
-                );
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("vrf", ospf.vrf.as_str())
-                        .with_value("process_id", ospf.process_id.as_str())
-                        .with_value(
-                            "router_id",
-                            hier_config_ir::infer_ospf_router_id(&device.neutral, ospf)
-                                .map(|ip| ip.to_string()),
-                        )
-                        .with_value("areas", areas)
-                        .with_value("passive_interface_default", ospf.passive_interface_default)
-                        .with_value("redistribute_connected", ospf.redistribute_connected)
-                        .with_value("redistribute_static", ospf.redistribute_static),
-                );
+                rows.push(answer_row! {
+                    "node" => node.as_str(), "vrf" => ospf.vrf.as_str(),
+                    "process_id" => ospf.process_id.as_str(),
+                    "router_id" => hier_config_ir::infer_ospf_router_id(&device.neutral, ospf).map(|ip| ip.to_string()),
+                    "areas" => str_list(ospf_area_ids(ospf).into_iter().map(format_ospf_area_dotted)),
+                    "passive_interface_default" => ospf.passive_interface_default,
+                    "redistribute_connected" => ospf.redistribute_connected,
+                    "redistribute_static" => ospf.redistribute_static,
+                });
             }
         }
-
-        AnswerTable::new("ospf_process_configuration", columns).with_rows(rows)
     }
 }
 
-/// Batfish-analogous `ospfAreaConfiguration` question.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OspfAreaConfigurationQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
-}
-
-impl OspfAreaConfigurationQuestion {
-    /// Creates a new [`OspfAreaConfigurationQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Executes `ospfAreaConfiguration` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("process_id", AnswerColumnType::String),
-            AnswerColumn::new("area", AnswerColumnType::String),
-            AnswerColumn::new("area_type", AnswerColumnType::String),
-            AnswerColumn::new("active_interfaces", AnswerColumnType::List),
-            AnswerColumn::new("passive_interfaces", AnswerColumnType::List),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+define_table_question! {
+    /// Batfish-analogous `ospfAreaConfiguration` question.
+    pub struct OspfAreaConfigurationQuestion(nodes);
+    table = "ospf_area_configuration",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = {
+        "node": Str, "vrf": Str, "process_id": Str, "area": Str, "area_type": Str,
+        "active_interfaces": List, "passive_interfaces": List,
+    },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for ospf in &device.neutral.routing.ospf_processes {
-                let mut area_ids: BTreeSet<u32> = ospf.areas.keys().copied().collect();
-                for net in &ospf.networks {
-                    area_ids.insert(net.area);
-                }
-                for &area in ospf.interface_areas.values() {
-                    area_ids.insert(area);
-                }
-
-                for area_id in area_ids {
+                for area_id in ospf_area_ids(ospf) {
                     let area_type = ospf.areas.get(&area_id).map_or("NONE", |a| {
-                        if a.nssa {
-                            "NSSA"
-                        } else if a.stub {
-                            "STUB"
-                        } else {
-                            "NONE"
-                        }
+                        if a.nssa { "NSSA" } else if a.stub { "STUB" } else { "NONE" }
                     });
-                    let mut active_ifaces = Vec::new();
-                    let mut passive_ifaces = Vec::new();
+                    let (mut active_ifaces, mut passive_ifaces) = (Vec::new(), Vec::new());
                     for (iface_name, iface) in &device.neutral.interfaces {
-                        if iface.vrf().unwrap_or(DEFAULT_VRF) != ospf.vrf {
-                            continue;
-                        }
-                        if ospf.area_for_interface(iface_name, iface.ipv4_addresses())
-                            == Some(area_id)
+                        if iface.vrf().unwrap_or(DEFAULT_VRF) == ospf.vrf
+                            && ospf.area_for_interface(iface_name, iface.ipv4_addresses()) == Some(area_id)
                         {
-                            if ospf.is_interface_passive(iface_name) {
-                                passive_ifaces.push(AnswerValue::String(iface_name.clone()));
-                            } else {
-                                active_ifaces.push(AnswerValue::String(iface_name.clone()));
-                            }
+                            let target = if ospf.is_interface_passive(iface_name) { &mut passive_ifaces } else { &mut active_ifaces };
+                            target.push(AnswerValue::String(iface_name.clone()));
                         }
                     }
-                    rows.push(
-                        AnswerRow::new()
-                            .with_value("node", node.as_str())
-                            .with_value("vrf", ospf.vrf.as_str())
-                            .with_value("process_id", ospf.process_id.as_str())
-                            .with_value("area", format_ospf_area_dotted(area_id))
-                            .with_value("area_type", area_type)
-                            .with_value("active_interfaces", AnswerValue::List(active_ifaces))
-                            .with_value("passive_interfaces", AnswerValue::List(passive_ifaces)),
-                    );
+                    rows.push(answer_row! {
+                        "node" => node.as_str(), "vrf" => ospf.vrf.as_str(),
+                        "process_id" => ospf.process_id.as_str(),
+                        "area" => format_ospf_area_dotted(area_id), "area_type" => area_type,
+                        "active_interfaces" => AnswerValue::List(active_ifaces),
+                        "passive_interfaces" => AnswerValue::List(passive_ifaces),
+                    });
                 }
             }
         }
-
-        AnswerTable::new("ospf_area_configuration", columns).with_rows(rows)
     }
 }
 
-/// Batfish-analogous `ospfInterfaceConfiguration` question.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OspfInterfaceConfigurationQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
-}
-
-impl OspfInterfaceConfigurationQuestion {
-    /// Creates a new [`OspfInterfaceConfigurationQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Executes `ospfInterfaceConfiguration` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("interface", AnswerColumnType::String),
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("process_id", AnswerColumnType::String),
-            AnswerColumn::new("ospf_area_name", AnswerColumnType::String),
-            AnswerColumn::new("ospf_enabled", AnswerColumnType::Boolean),
-            AnswerColumn::new("ospf_passive", AnswerColumnType::Boolean),
-            AnswerColumn::new("ospf_cost", AnswerColumnType::Integer),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+define_table_question! {
+    /// Batfish-analogous `ospfInterfaceConfiguration` question.
+    pub struct OspfInterfaceConfigurationQuestion(nodes);
+    table = "ospf_interface_configuration",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = {
+        "interface": Str, "node": Str, "vrf": Str, "process_id": Str,
+        "ospf_area_name": Str, "ospf_enabled": Bool, "ospf_passive": Bool,
+        "ospf_cost": Int,
+    },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for ospf in &device.neutral.routing.ospf_processes {
                 for (iface_name, iface) in &device.neutral.interfaces {
-                    if iface.vrf().unwrap_or(DEFAULT_VRF) != ospf.vrf {
-                        continue;
-                    }
-                    let Some(area_id) = ospf.area_for_interface(iface_name, iface.ipv4_addresses())
-                    else {
-                        continue;
-                    };
-                    rows.push(
-                        AnswerRow::new()
-                            .with_value("interface", format!("{node}[{iface_name}]"))
-                            .with_value("node", node.as_str())
-                            .with_value("vrf", ospf.vrf.as_str())
-                            .with_value("process_id", ospf.process_id.as_str())
-                            .with_value("ospf_area_name", format_ospf_area_dotted(area_id))
-                            .with_value("ospf_enabled", iface.enabled)
-                            .with_value("ospf_passive", ospf.is_interface_passive(iface_name))
-                            .with_value("ospf_cost", ospf.cost_for_interface(iface_name)),
-                    );
+                    if iface.vrf().unwrap_or(DEFAULT_VRF) != ospf.vrf { continue; }
+                    let Some(area_id) = ospf.area_for_interface(iface_name, iface.ipv4_addresses()) else { continue };
+                    rows.push(answer_row! {
+                        "interface" => format!("{node}[{iface_name}]"), "node" => node.as_str(),
+                        "vrf" => ospf.vrf.as_str(), "process_id" => ospf.process_id.as_str(),
+                        "ospf_area_name" => format_ospf_area_dotted(area_id),
+                        "ospf_enabled" => iface.enabled,
+                        "ospf_passive" => ospf.is_interface_passive(iface_name),
+                        "ospf_cost" => ospf.cost_for_interface(iface_name),
+                    });
                 }
             }
         }
-
-        AnswerTable::new("ospf_interface_configuration", columns).with_rows(rows)
     }
 }
 
-/// Batfish-analogous `ipsecSessionStatus` question evaluating `IPsec` tunnel
-/// session establishment across `dataplane`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct IpsecSessionStatusQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
-    /// Optional status filter (e.g. `"IPSEC_SESSION_ESTABLISHED"`, `"IKE_PHASE1_FAILED"`, `"MISSING_END_POINT"`).
-    pub status: Vec<String>,
-}
-
-impl IpsecSessionStatusQuestion {
-    /// Creates a new [`IpsecSessionStatusQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+define_table_question! {
+    /// Batfish-analogous `ipsecSessionStatus` question evaluating `IPsec` tunnel
+    /// session establishment across `dataplane`.
+    pub struct IpsecSessionStatusQuestion {
+        /// Optional device name filter.
+        nodes: Vec<String> => set with_nodes,
+        /// Optional status filter (e.g. `"IPSEC_SESSION_ESTABLISHED"`, `"IKE_PHASE1_FAILED"`, `"MISSING_END_POINT"`).
+        status: Vec<String> => set with_status,
     }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts returned rows to the specified session statuses.
-    #[must_use]
-    pub fn with_status(mut self, status: Vec<String>) -> Self {
-        self.status = status;
-        self
-    }
-
-    /// Executes `ipsecSessionStatus` over `dataplane`.
-    #[must_use]
-    pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("node_interface", AnswerColumnType::String),
-            AnswerColumn::new("node_ip", AnswerColumnType::String),
-            AnswerColumn::new("remote_node", AnswerColumnType::String),
-            AnswerColumn::new("remote_interface", AnswerColumnType::String),
-            AnswerColumn::new("remote_ip", AnswerColumnType::String),
-            AnswerColumn::new("tunnel_interface", AnswerColumnType::String),
-            AnswerColumn::new("status", AnswerColumnType::String),
-            AnswerColumn::new("reason", AnswerColumnType::String),
-        ];
-
-        let snapshot = dataplane.snapshot();
-        let mut rows = Vec::new();
-
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+    table = "ipsec_session_status",
+    input(self, dataplane: &Dataplane),
+    columns = {
+        "node": Str, "node_interface": Str, "node_ip": Str, "remote_node": Str,
+        "remote_interface": Str, "remote_ip": Str, "tunnel_interface": Str,
+        "status": Str, "reason": Str,
+    },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(dataplane.snapshot(), &self.nodes) {
             for (iface_name, iface) in &device.neutral.interfaces {
-                let Some(tunnel) = iface.tunnel.as_ref().filter(|t| t.is_ipsec()) else {
-                    continue;
-                };
+                let Some(tunnel) = iface.tunnel.as_ref().filter(|t| t.is_ipsec()) else { continue };
                 let (remote_node, remote_iface, status, reason) =
                     evaluate_ipsec_tunnel(node, iface_name, iface.enabled, tunnel, dataplane);
-                if !matches_filter(&self.status, status) {
-                    continue;
+                if matches_filter(&self.status, status) {
+                    rows.push(answer_row! {
+                        "node" => node.as_str(), "node_interface" => iface_name.as_str(),
+                        "node_ip" => tunnel.source_ip.map(|ip| ip.to_string()),
+                        "remote_node" => remote_node, "remote_interface" => remote_iface,
+                        "remote_ip" => tunnel.destination_ip.map(|ip| ip.to_string()),
+                        "tunnel_interface" => format!("{node}[{iface_name}]"),
+                        "status" => status, "reason" => reason,
+                    });
                 }
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("node_interface", iface_name.as_str())
-                        .with_value("node_ip", tunnel.source_ip.map(|ip| ip.to_string()))
-                        .with_value("remote_node", remote_node)
-                        .with_value("remote_interface", remote_iface)
-                        .with_value("remote_ip", tunnel.destination_ip.map(|ip| ip.to_string()))
-                        .with_value("tunnel_interface", format!("{node}[{iface_name}]"))
-                        .with_value("status", status)
-                        .with_value("reason", reason),
-                );
             }
         }
-
-        AnswerTable::new("ipsec_session_status", columns).with_rows(rows)
     }
 }
 
@@ -2310,350 +1302,152 @@ fn evaluate_ipsec_tunnel(
     )
 }
 
-/// Batfish-analogous `f5BigipVipConfiguration` question reporting F5 BIG-IP
-/// virtual IP (VIP) configuration and active backend servers.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct F5BigipVipConfigurationQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
-    /// Optional VIP IP address filter.
-    pub vips: Vec<IpAddr>,
-}
-
-impl F5BigipVipConfigurationQuestion {
-    /// Creates a new [`F5BigipVipConfigurationQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts evaluation to the specified VIP IP addresses.
-    #[must_use]
-    pub fn with_vips(mut self, vips: Vec<IpAddr>) -> Self {
-        self.vips = vips;
-        self
-    }
-
-    /// Executes `f5BigipVipConfiguration` over `dataplane`.
-    #[must_use]
-    pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("virtual_name", AnswerColumnType::String),
-            AnswerColumn::new("virtual_endpoint", AnswerColumnType::String),
-            AnswerColumn::new("pool", AnswerColumnType::String),
-            AnswerColumn::new("servers", AnswerColumnType::List),
-            AnswerColumn::new("algorithm", AnswerColumnType::String),
-            AnswerColumn::new("snat", AnswerColumnType::String),
-            AnswerColumn::new("enabled", AnswerColumnType::Boolean),
-            AnswerColumn::new("health_monitor", AnswerColumnType::String),
-        ];
-
-        let empty_ribs = BTreeMap::new();
-        let mut rows = Vec::new();
-        for (node, device) in dataplane.snapshot().devices() {
-            if !matches_filter(&self.nodes, node) {
+fn collect_vip_rows(
+    dataplane: &Dataplane,
+    nodes: &[String],
+    vips: &[IpAddr],
+    mut build_row: impl FnMut(
+        &str,
+        &NeutralDeviceConfig,
+        &hier_config_ir::VirtualServer,
+        AnswerValue,
+    ) -> AnswerRow,
+) -> Vec<AnswerRow> {
+    let empty_ribs = BTreeMap::new();
+    let mut rows = Vec::new();
+    for (node, device) in crate::dsl::filtered_devices(dataplane.snapshot(), nodes) {
+        let device_ribs = dataplane.device_ribs(node).unwrap_or(&empty_ribs);
+        for vs in device
+            .neutral
+            .virtual_servers()
+            .into_iter()
+            .flat_map(BTreeMap::values)
+        {
+            if !vips.is_empty() && !vips.contains(&vs.vip) {
                 continue;
             }
-            let device_ribs = dataplane.device_ribs(node).unwrap_or(&empty_ribs);
-            for vs in device
-                .neutral
-                .virtual_servers()
-                .into_iter()
-                .flat_map(BTreeMap::values)
-            {
-                if !self.vips.is_empty() && !self.vips.contains(&vs.vip) {
-                    continue;
-                }
-                let pool = device.neutral.lb_pools().and_then(|m| m.get(&vs.pool_name));
-                let healthy = healthy_pool_members(
-                    &device.neutral,
-                    device_ribs,
-                    dataplane.tracks(),
-                    &vs.pool_name,
-                );
-                let endpoint = vs
-                    .vip_port
-                    .map_or_else(|| vs.vip.to_string(), |p| format!("{}:{p}", vs.vip));
-                let servers = AnswerValue::List(
-                    healthy
-                        .iter()
-                        .map(|m| AnswerValue::String(format!("{}:{}", m.address, m.port)))
-                        .collect(),
-                );
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("virtual_name", vs.name.as_str())
-                        .with_value("virtual_endpoint", endpoint)
-                        .with_value("pool", vs.pool_name.as_str())
-                        .with_value("servers", servers)
-                        .with_value("algorithm", pool.map(|p| p.algorithm.as_str()))
-                        .with_value("snat", format_snat_mode(vs.snat))
-                        .with_value("enabled", vs.enabled)
-                        .with_value(
-                            "health_monitor",
-                            pool.and_then(|p| p.health_monitor.clone()),
-                        ),
-                );
-            }
+            let healthy = healthy_pool_members(
+                &device.neutral,
+                device_ribs,
+                dataplane.tracks(),
+                &vs.pool_name,
+            );
+            let servers = str_list(healthy.iter().map(|m| format!("{}:{}", m.address, m.port)));
+            rows.push(build_row(node, device, vs, servers));
         }
-
-        AnswerTable::new("f5_bigip_vip_configuration", columns).with_rows(rows)
     }
+    rows
 }
 
-/// Batfish-analogous `a10VirtualServerConfiguration` question reporting A10
-/// virtual server configuration and service-group backend servers.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct A10VirtualServerConfigurationQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
-    /// Optional VIP IP address filter.
-    pub vips: Vec<IpAddr>,
-}
-
-impl A10VirtualServerConfigurationQuestion {
-    /// Creates a new [`A10VirtualServerConfigurationQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+define_table_question! {
+    /// Batfish-analogous `f5BigipVipConfiguration` question reporting F5 BIG-IP
+    /// virtual IP (VIP) configuration and active backend servers.
+    pub struct F5BigipVipConfigurationQuestion {
+        /// Optional device name filter.
+        nodes: Vec<String> => set with_nodes,
+        /// Optional VIP IP address filter.
+        vips: Vec<IpAddr> => set with_vips,
     }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts evaluation to the specified VIP IP addresses.
-    #[must_use]
-    pub fn with_vips(mut self, vips: Vec<IpAddr>) -> Self {
-        self.vips = vips;
-        self
-    }
-
-    /// Executes `a10VirtualServerConfiguration` over `dataplane`.
-    #[must_use]
-    pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("virtual_server_name", AnswerColumnType::String),
-            AnswerColumn::new("virtual_server_ip", AnswerColumnType::String),
-            AnswerColumn::new("virtual_server_port", AnswerColumnType::Integer),
-            AnswerColumn::new("virtual_server_type", AnswerColumnType::String),
-            AnswerColumn::new("service_group", AnswerColumnType::String),
-            AnswerColumn::new("servers", AnswerColumnType::List),
-            AnswerColumn::new("source_nat", AnswerColumnType::String),
-            AnswerColumn::new("enabled", AnswerColumnType::Boolean),
-        ];
-
-        let empty_ribs = BTreeMap::new();
-        let mut rows = Vec::new();
-        for (node, device) in dataplane.snapshot().devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
+    table = "f5_bigip_vip_configuration",
+    input(self, dataplane: &Dataplane),
+    columns = {
+        "node": Str, "virtual_name": Str, "virtual_endpoint": Str, "pool": Str,
+        "servers": List, "algorithm": Str, "snat": Str, "enabled": Bool,
+        "health_monitor": Str,
+    },
+    rows(rows) {
+        rows.extend(collect_vip_rows(dataplane, &self.nodes, &self.vips, |node, device, vs, servers| {
+            let pool = device.neutral.lb_pools().and_then(|m| m.get(&vs.pool_name));
+            let endpoint = vs.vip_port.map_or_else(|| vs.vip.to_string(), |p| format!("{}:{p}", vs.vip));
+            answer_row! {
+                "node" => node, "virtual_name" => vs.name.as_str(),
+                "virtual_endpoint" => endpoint, "pool" => vs.pool_name.as_str(),
+                "servers" => servers, "algorithm" => pool.map(|p| p.algorithm.as_str()),
+                "snat" => format_snat_mode(vs.snat), "enabled" => vs.enabled,
+                "health_monitor" => pool.and_then(|p| p.health_monitor.clone()),
             }
-            let device_ribs = dataplane.device_ribs(node).unwrap_or(&empty_ribs);
-            for vs in device
-                .neutral
-                .virtual_servers()
-                .into_iter()
-                .flat_map(BTreeMap::values)
-            {
-                if !self.vips.is_empty() && !self.vips.contains(&vs.vip) {
-                    continue;
-                }
-                let healthy = healthy_pool_members(
-                    &device.neutral,
-                    device_ribs,
-                    dataplane.tracks(),
-                    &vs.pool_name,
-                );
-                let vs_type = match vs.protocol {
-                    Some(6) => "tcp",
-                    Some(17) => "udp",
-                    Some(other) => match other {
-                        1 => "icmp",
-                        _ => "ip",
-                    },
-                    None => "any",
-                };
-                let servers = AnswerValue::List(
-                    healthy
-                        .iter()
-                        .map(|m| AnswerValue::String(format!("{}:{}", m.address, m.port)))
-                        .collect(),
-                );
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("virtual_server_name", vs.name.as_str())
-                        .with_value("virtual_server_ip", vs.vip.to_string())
-                        .with_value("virtual_server_port", vs.vip_port)
-                        .with_value("virtual_server_type", vs_type)
-                        .with_value("service_group", vs.pool_name.as_str())
-                        .with_value("servers", servers)
-                        .with_value("source_nat", format_snat_mode(vs.snat))
-                        .with_value("enabled", vs.enabled),
-                );
-            }
-        }
-
-        AnswerTable::new("a10_virtual_server_configuration", columns).with_rows(rows)
+        }));
     }
 }
 
-/// Batfish-analogous `aaaAuthenticationLogin` question inspecting AAA login
-/// authentication method lists across device configurations.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AaaAuthenticationLoginQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
+define_table_question! {
+    /// Batfish-analogous `a10VirtualServerConfiguration` question reporting A10
+    /// virtual server configuration and service-group backend servers.
+    pub struct A10VirtualServerConfigurationQuestion {
+        /// Optional device name filter.
+        nodes: Vec<String> => set with_nodes,
+        /// Optional VIP IP address filter.
+        vips: Vec<IpAddr> => set with_vips,
+    }
+    table = "a10_virtual_server_configuration",
+    input(self, dataplane: &Dataplane),
+    columns = {
+        "node": Str, "virtual_server_name": Str, "virtual_server_ip": Str,
+        "virtual_server_port": Int, "virtual_server_type": Str,
+        "service_group": Str, "servers": List, "source_nat": Str, "enabled": Bool,
+    },
+    rows(rows) {
+        rows.extend(collect_vip_rows(dataplane, &self.nodes, &self.vips, |node, _, vs, servers| {
+            let vs_type = match vs.protocol { Some(6) => "tcp", Some(17) => "udp", Some(1) => "icmp", Some(_) => "ip", None => "any" };
+            answer_row! {
+                "node" => node, "virtual_server_name" => vs.name.as_str(),
+                "virtual_server_ip" => vs.vip.to_string(), "virtual_server_port" => vs.vip_port,
+                "virtual_server_type" => vs_type, "service_group" => vs.pool_name.as_str(),
+                "servers" => servers, "source_nat" => format_snat_mode(vs.snat), "enabled" => vs.enabled,
+            }
+        }));
+    }
 }
 
-impl AaaAuthenticationLoginQuestion {
-    /// Creates a new [`AaaAuthenticationLoginQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Executes `aaaAuthenticationLogin` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("list_name", AnswerColumnType::String),
-            AnswerColumn::new("methods", AnswerColumnType::List),
-            AnswerColumn::new("allows_none", AnswerColumnType::Boolean),
-            AnswerColumn::new("line_text", AnswerColumnType::String),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
-            for entry in device
-                .neutral
-                .management
-                .as_deref()
-                .map_or(&[][..], |m| m.aaa.login_lists.as_slice())
-            {
-                let allows_none = entry.methods.iter().any(|m| m.eq_ignore_ascii_case("none"));
-                let method_vals = AnswerValue::List(
-                    entry
-                        .methods
-                        .iter()
-                        .cloned()
-                        .map(AnswerValue::String)
-                        .collect(),
-                );
-                let line_text = entry
-                    .source_line
-                    .clone()
+define_table_question! {
+    /// Batfish-analogous `aaaAuthenticationLogin` question inspecting AAA login
+    /// authentication method lists across device configurations.
+    pub struct AaaAuthenticationLoginQuestion(nodes);
+    table = "aaa_authentication_login",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = { "node": Str, "list_name": Str, "methods": List, "allows_none": Bool, "line_text": Str },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
+            for entry in device.neutral.management.as_deref().map_or(&[][..], |m| m.aaa.login_lists.as_slice()) {
+                let line_text = entry.source_line.clone()
                     .unwrap_or_else(|| format!("{} {}", entry.list_name, entry.methods.join(" ")));
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("list_name", entry.list_name.clone())
-                        .with_value("methods", method_vals)
-                        .with_value("allows_none", allows_none)
-                        .with_value("line_text", line_text),
-                );
+                rows.push(answer_row! {
+                    "node" => node.as_str(), "list_name" => entry.list_name.clone(),
+                    "methods" => str_list(entry.methods.iter().cloned()),
+                    "allows_none" => entry.methods.iter().any(|m| m.eq_ignore_ascii_case("none")),
+                    "line_text" => line_text,
+                });
             }
         }
-
-        AnswerTable::new("aaa_authentication_login", columns).with_rows(rows)
     }
 }
 
-/// Batfish-analogous `snmpCommunityClients` question inspecting SNMP community
-/// access modes and client ACL / prefix restrictions.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SnmpCommunityClientsQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
-    /// Optional community name filter.
-    pub communities: Vec<String>,
-}
-
-impl SnmpCommunityClientsQuestion {
-    /// Creates a new [`SnmpCommunityClientsQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+define_table_question! {
+    /// Batfish-analogous `snmpCommunityClients` question inspecting SNMP community
+    /// access modes and client ACL / prefix restrictions.
+    pub struct SnmpCommunityClientsQuestion {
+        /// Optional device name filter.
+        nodes: Vec<String> => set with_nodes,
+        /// Optional community name filter.
+        communities: Vec<String> => set with_communities,
     }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts evaluation to the specified SNMP community names.
-    #[must_use]
-    pub fn with_communities(mut self, communities: Vec<String>) -> Self {
-        self.communities = communities;
-        self
-    }
-
-    /// Executes `snmpCommunityClients` over `snapshot`.
-    #[must_use]
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("community", AnswerColumnType::String),
-            AnswerColumn::new("access_mode", AnswerColumnType::String),
-            AnswerColumn::new("client_filter", AnswerColumnType::String),
-            AnswerColumn::new("unrestricted", AnswerColumnType::Boolean),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
-            for entry in device
-                .neutral
-                .management
-                .as_deref()
-                .map_or(&[][..], |m| m.observability.snmp.communities.as_slice())
-            {
+    table = "snmp_community_clients",
+    input(self, snapshot: &NetworkSnapshot),
+    columns = { "node": Str, "community": Str, "access_mode": Str, "client_filter": Str, "unrestricted": Bool },
+    rows(rows) {
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
+            for entry in device.neutral.management.as_deref().map_or(&[][..], |m| m.observability.snmp.communities.as_slice()) {
                 let community = entry.community.reveal();
-                if !matches_filter(&self.communities, community) {
-                    continue;
+                if matches_filter(&self.communities, community) {
+                    rows.push(answer_row! {
+                        "node" => node.as_str(), "community" => community.to_string(),
+                        "access_mode" => entry.access_mode.clone(),
+                        "client_filter" => entry.client_filter.clone(),
+                        "unrestricted" => entry.client_filter.is_none(),
+                    });
                 }
-                let unrestricted = entry.client_filter.is_none();
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("community", community.to_string())
-                        .with_value("access_mode", entry.access_mode.clone())
-                        .with_value("client_filter", entry.client_filter.clone())
-                        .with_value("unrestricted", unrestricted),
-                );
             }
         }
-
-        AnswerTable::new("snmp_community_clients", columns).with_rows(rows)
     }
 }
 
@@ -2697,63 +1491,24 @@ impl Default for OutliersQuestion {
     }
 }
 
+impl_question_builders!(OutliersQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+    set properties: Vec<String> => with_properties,
+    set structure_types: Vec<String> => with_structure_types,
+    some_into hypothesis => with_hypothesis,
+    const_set min_cohort_size: usize => with_min_cohort_size,
+});
+
 impl OutliersQuestion {
-    /// Creates a new [`OutliersQuestion`] with `min_cohort_size = 3`.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device or host names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts evaluation to the specified property names.
-    #[must_use]
-    pub fn with_properties(mut self, properties: Vec<String>) -> Self {
-        self.properties = properties;
-        self
-    }
-
-    /// Restricts named-structure outlier evaluation to the specified structure types.
-    #[must_use]
-    pub fn with_structure_types(mut self, structure_types: Vec<String>) -> Self {
-        self.structure_types = structure_types;
-        self
-    }
-
-    /// Selects a specific outlier hypothesis (`"property"`, `"sameDefinition"`,
-    /// `"sameName"`, or `"all"`).
-    #[must_use]
-    pub fn with_hypothesis(mut self, hypothesis: impl Into<String>) -> Self {
-        self.hypothesis = Some(hypothesis.into());
-        self
-    }
-
-    /// Sets the minimum cohort size required to detect outliers.
-    #[must_use]
-    pub const fn with_min_cohort_size(mut self, min_cohort_size: usize) -> Self {
-        self.min_cohort_size = min_cohort_size;
-        self
-    }
-
     /// Executes `outliers` over `snapshot`.
     #[must_use]
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("property", AnswerColumnType::String),
-            AnswerColumn::new("actual_value", AnswerColumnType::String),
-            AnswerColumn::new("majority_value", AnswerColumnType::String),
-            AnswerColumn::new("majority_count", AnswerColumnType::Integer),
-            AnswerColumn::new("cohort_size", AnswerColumnType::Integer),
-            AnswerColumn::new("hypothesis", AnswerColumnType::String),
-            AnswerColumn::new("structure_type", AnswerColumnType::String),
-            AnswerColumn::new("structure_name", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "property": Str, "actual_value": Str, "majority_value": Str,
+            "majority_count": Int, "cohort_size": Int, "hypothesis": Str,
+            "structure_type": Str, "structure_name": Str,
+        };
 
         let run_property = match self.hypothesis.as_deref() {
             None => self.structure_types.is_empty(),
@@ -2785,10 +1540,7 @@ impl OutliersQuestion {
     fn append_property_outliers(&self, snapshot: &NetworkSnapshot, rows: &mut Vec<AnswerRow>) {
         // Collect property -> (node -> value) across all selected devices.
         let mut by_property: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for (prop, val) in extract_outlier_properties(device) {
                 if !matches_filter(&self.properties, &prop) {
                     continue;
@@ -2810,18 +1562,15 @@ impl OutliersQuestion {
             };
             for (node, actual) in &node_vals {
                 if actual.as_str() != majority_val {
-                    rows.push(
-                        AnswerRow::new()
-                            .with_value("node", node.as_str())
-                            .with_value("property", prop.as_str())
-                            .with_value("actual_value", actual.as_str())
-                            .with_value("majority_value", majority_val)
-                            .with_value("majority_count", majority_count)
-                            .with_value("cohort_size", cohort_size)
-                            .with_value("hypothesis", "property")
-                            .with_value("structure_type", AnswerValue::Null)
-                            .with_value("structure_name", AnswerValue::Null),
-                    );
+                    rows.push(answer_row! {
+                        "node" => node.as_str(), "property" => prop.as_str(),
+                        "actual_value" => actual.as_str(),
+                        "majority_value" => majority_val,
+                        "majority_count" => majority_count,
+                        "cohort_size" => cohort_size, "hypothesis" => "property",
+                        "structure_type" => AnswerValue::Null,
+                        "structure_name" => AnswerValue::Null,
+                    });
                 }
             }
         }
@@ -2834,10 +1583,7 @@ impl OutliersQuestion {
     ) {
         // Group (structure_type, structure_name) -> (node -> canonical_json).
         let mut grouped: BTreeMap<(String, String), BTreeMap<String, String>> = BTreeMap::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for (stype, sname, def_json) in collect_named_structure_defs(&device.neutral) {
                 if !matches_filter(&self.structure_types, &stype) {
                     continue;
@@ -2866,18 +1612,16 @@ impl OutliersQuestion {
             }
             for (node, actual_def) in &node_defs {
                 if actual_def.as_str() != majority_def {
-                    rows.push(
-                        AnswerRow::new()
-                            .with_value("node", node.as_str())
-                            .with_value("property", prop_key.as_str())
-                            .with_value("actual_value", actual_def.as_str())
-                            .with_value("majority_value", majority_def)
-                            .with_value("majority_count", majority_count)
-                            .with_value("cohort_size", cohort_size)
-                            .with_value("hypothesis", "sameDefinition")
-                            .with_value("structure_type", stype.as_str())
-                            .with_value("structure_name", sname.as_str()),
-                    );
+                    rows.push(answer_row! {
+                        "node" => node.as_str(), "property" => prop_key.as_str(),
+                        "actual_value" => actual_def.as_str(),
+                        "majority_value" => majority_def,
+                        "majority_count" => majority_count,
+                        "cohort_size" => cohort_size,
+                        "hypothesis" => "sameDefinition",
+                        "structure_type" => stype.as_str(),
+                        "structure_name" => sname.as_str(),
+                    });
                 }
             }
         }
@@ -2887,10 +1631,7 @@ impl OutliersQuestion {
         let mut all_nodes: BTreeSet<String> = BTreeSet::new();
         let mut presence: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
 
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             all_nodes.insert(node.clone());
             for iface_name in device.neutral.interfaces.keys() {
                 if matches_filter(&self.structure_types, "interface") {
@@ -2941,18 +1682,14 @@ impl OutliersQuestion {
                 continue;
             }
             for node in all_nodes.difference(&present_nodes) {
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("property", prop_key.as_str())
-                        .with_value("actual_value", "absent")
-                        .with_value("majority_value", "present")
-                        .with_value("majority_count", majority_count)
-                        .with_value("cohort_size", cohort_size)
-                        .with_value("hypothesis", "sameName")
-                        .with_value("structure_type", stype.as_str())
-                        .with_value("structure_name", sname.as_str()),
-                );
+                rows.push(answer_row! {
+                    "node" => node.as_str(), "property" => prop_key.as_str(),
+                    "actual_value" => "absent", "majority_value" => "present",
+                    "majority_count" => majority_count,
+                    "cohort_size" => cohort_size, "hypothesis" => "sameName",
+                    "structure_type" => stype.as_str(),
+                    "structure_name" => sname.as_str(),
+                });
             }
         }
     }
@@ -3012,75 +1749,35 @@ fn extract_outlier_properties(device: &NeutralDeviceConfig) -> Vec<(String, Stri
     props
 }
 
-/// Batfish-analogous `compareSameName` question comparing structures with the
-/// same name across devices to detect inconsistent ACLs, route-maps, and
-/// prefix-lists.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CompareSameNameQuestion {
-    /// Optional device name filter.
-    pub nodes: Vec<String>,
-    /// Optional structure type filter (e.g. `"ipv4_acl"`, `"route_policy"`, `"prefix_list"`).
-    pub structure_types: Vec<String>,
-    /// Optional structure name filter.
-    pub names: Vec<String>,
-    /// When `true`, only emit rows where definitions differ across devices.
-    pub only_different: bool,
+define_question! {
+    /// Batfish-analogous `compareSameName` question comparing structures with the
+    /// same name across devices to detect inconsistent ACLs, route-maps, and
+    /// prefix-lists.
+    pub struct CompareSameNameQuestion {
+        /// Optional device name filter.
+        nodes: Vec<String> => set with_nodes,
+        /// Optional structure type filter (e.g. `"ipv4_acl"`, `"route_policy"`, `"prefix_list"`).
+        structure_types: Vec<String> => set with_structure_types,
+        /// Optional structure name filter.
+        names: Vec<String> => set with_names,
+        /// When `true`, only emit rows where definitions differ across devices.
+        only_different: bool => const_set with_only_different,
+    }
 }
 
 impl CompareSameNameQuestion {
-    /// Creates a new [`CompareSameNameQuestion`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts evaluation to the specified structure types.
-    #[must_use]
-    pub fn with_structure_types(mut self, structure_types: Vec<String>) -> Self {
-        self.structure_types = structure_types;
-        self
-    }
-
-    /// Restricts evaluation to the specified structure names.
-    #[must_use]
-    pub fn with_names(mut self, names: Vec<String>) -> Self {
-        self.names = names;
-        self
-    }
-
-    /// When `true`, filters output to structures with inconsistent definitions across devices.
-    #[must_use]
-    pub const fn with_only_different(mut self, only_different: bool) -> Self {
-        self.only_different = only_different;
-        self
-    }
-
     /// Executes `compareSameName` over `snapshot`.
     #[must_use]
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("structure_type", AnswerColumnType::String),
-            AnswerColumn::new("structure_name", AnswerColumnType::String),
-            AnswerColumn::new("consistent", AnswerColumnType::Boolean),
-            AnswerColumn::new("equivalence_class_count", AnswerColumnType::Integer),
-            AnswerColumn::new("nodes", AnswerColumnType::List),
-            AnswerColumn::new("node_groups", AnswerColumnType::List),
-        ];
+        let columns = answer_columns! {
+            "structure_type": Str, "structure_name": Str, "consistent": Bool,
+            "equivalence_class_count": Int, "nodes": List, "node_groups": List,
+        };
 
         // (structure_type, structure_name) -> canonical_json -> set of nodes
         let mut grouped: BTreeMap<(String, String), BTreeMap<String, BTreeSet<String>>> =
             BTreeMap::new();
-        for (node, device) in snapshot.devices() {
-            if !matches_filter(&self.nodes, node) {
-                continue;
-            }
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for (stype, sname, def_json) in collect_named_structure_defs(&device.neutral) {
                 if !matches_filter(&self.structure_types, &stype)
                     || !matches_filter(&self.names, &sname)
@@ -3112,26 +1809,15 @@ impl CompareSameNameQuestion {
             if self.only_different && consistent {
                 continue;
             }
-            let node_groups = AnswerValue::List(
-                groups
-                    .iter()
-                    .map(|g| {
-                        AnswerValue::List(g.iter().cloned().map(AnswerValue::String).collect())
-                    })
-                    .collect(),
-            );
-            rows.push(
-                AnswerRow::new()
-                    .with_value("structure_type", stype)
-                    .with_value("structure_name", sname)
-                    .with_value("consistent", consistent)
-                    .with_value("equivalence_class_count", groups.len())
-                    .with_value(
-                        "nodes",
-                        AnswerValue::List(all_nodes.into_iter().map(AnswerValue::String).collect()),
-                    )
-                    .with_value("node_groups", node_groups),
-            );
+            let node_groups =
+                AnswerValue::List(groups.iter().map(|g| str_list(g.iter().cloned())).collect());
+            rows.push(answer_row! {
+                "structure_type" => stype, "structure_name" => sname,
+                "consistent" => consistent,
+                "equivalence_class_count" => groups.len(),
+                "nodes" => str_list(all_nodes),
+                "node_groups" => node_groups,
+            });
         }
 
         AnswerTable::new("compare_same_name", columns).with_rows(rows)
@@ -3141,9 +1827,8 @@ impl CompareSameNameQuestion {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hier_config_ir::{
-        AclAction, AclLine, IpAccessList, IpProtocol, Ipv4Prefix, NeutralInterface,
-    };
+    use crate::test_support::{cfg, v4_pfx};
+    use hier_config_ir::{AclAction, AclLine, IpAccessList, IpProtocol, NeutralInterface};
     use hier_config_topology::HostEndpoint;
 
     fn make_acl(name: &str, prefixes: &[&str]) -> IpAccessList {
@@ -3156,7 +1841,7 @@ mod tests {
                     sequence: None,
                     action: AclAction::Permit,
                     protocol: IpProtocol::Any,
-                    src_prefix: Some(p.parse::<Ipv4Prefix>().expect("prefix")),
+                    src_prefix: Some(v4_pfx(p)),
                     dst_prefix: None,
                     src_ports: Vec::new(),
                     dst_ports: Vec::new(),
@@ -3180,27 +1865,21 @@ mod tests {
     fn file_parse_status_includes_hosts_and_iptables_when_enabled() {
         let mut snap = NetworkSnapshot::new();
         for name in ["r1", "r2"] {
-            let mut model = NeutralConfig::default();
-            model.system.hostname = Some(name.to_string());
-            snap = snap.with_device(name.to_string(), NeutralDeviceConfig::from_model(model));
+            snap = snap.with_device(name, NeutralDeviceConfig::from_model(cfg(name)));
         }
-
         let mut h1 = HostEndpoint::new("host1", "eth0");
         h1.ingress_ipv4_acl = Some(make_acl("filter::INPUT", &["10.0.0.0/24"]));
-        let h2 = HostEndpoint::new("host2", "eth0");
-        snap = snap.with_host(h1).with_host(h2);
+        snap = snap
+            .with_host(h1)
+            .with_host(HostEndpoint::new("host2", "eth0"));
 
-        // Default preserves router-only count
-        let default_fps = FileParseStatusQuestion::new().execute(&snap);
-        assert_eq!(default_fps.len(), 2);
-
-        // include_hosts emits 2 routers + 2 hosts + 1 iptables = 5 rows
+        assert_eq!(FileParseStatusQuestion::new().execute(&snap).len(), 2);
         let full_fps = FileParseStatusQuestion::new()
             .with_include_hosts(true)
             .execute(&snap);
         assert_eq!(full_fps.len(), 5);
 
-        let formats: Vec<(&str, &str)> = full_fps
+        let formats: Vec<_> = full_fps
             .rows()
             .iter()
             .filter_map(|r| {
@@ -3210,64 +1889,47 @@ mod tests {
                 ))
             })
             .collect();
-        assert!(formats.contains(&("hosts/host1.json", "HOST")));
-        assert!(formats.contains(&("hosts/host2.json", "HOST")));
-        assert!(formats.contains(&("iptables/host1.iptables", "IPTABLES")));
+        for expected in [
+            ("hosts/host1.json", "HOST"),
+            ("hosts/host2.json", "HOST"),
+            ("iptables/host1.iptables", "IPTABLES"),
+        ] {
+            assert!(formats.contains(&expected));
+        }
     }
 
     #[test]
     fn outliers_detects_named_structure_same_definition_and_same_name() {
+        let make_border = |name: &str, prefixes: &[&str]| {
+            let mut m = cfg(name);
+            m.interfaces
+                .insert("Loopback0".to_string(), NeutralInterface::new("Loopback0"));
+            m.security_mut()
+                .ipv4_acls
+                .insert("103".to_string(), make_acl("103", prefixes));
+            NeutralDeviceConfig::from_model(m)
+        };
         let mut snap = NetworkSnapshot::new();
         for name in ["as1border1", "as2border1", "as2border2", "as3border1"] {
-            let mut model = NeutralConfig::default();
-            model.system.hostname = Some(name.to_string());
-            model
-                .interfaces
-                .insert("Loopback0".to_string(), NeutralInterface::new("Loopback0"));
-            model.security_mut().ipv4_acls.insert(
-                "103".to_string(),
-                make_acl("103", &["3.0.1.0/24", "3.0.2.0/24"]),
-            );
-            snap = snap.with_device(name.to_string(), NeutralDeviceConfig::from_model(model));
+            snap = snap.with_device(name, make_border(name, &["3.0.1.0/24", "3.0.2.0/24"]));
         }
-        // Outlier router: ACL 103 missing 3.0.2.0/24
-        let mut outlier_model = NeutralConfig::default();
-        outlier_model.system.hostname = Some("as1border2".to_string());
-        outlier_model
-            .interfaces
-            .insert("Loopback0".to_string(), NeutralInterface::new("Loopback0"));
-        outlier_model
-            .security_mut()
-            .ipv4_acls
-            .insert("103".to_string(), make_acl("103", &["3.0.1.0/24"]));
-        snap = snap.with_device(
-            "as1border2".to_string(),
-            NeutralDeviceConfig::from_model(outlier_model),
-        );
-        snap = snap.with_host(HostEndpoint::new("host1", "eth0"));
+        snap = snap
+            .with_device("as1border2", make_border("as1border2", &["3.0.1.0/24"]))
+            .with_host(HostEndpoint::new("host1", "eth0"));
 
-        // sameDefinition flags as1border2 on ACL 103 (4 conformers vs 1 outlier)
         let same_def = OutliersQuestion::new()
             .with_hypothesis("sameDefinition")
             .execute(&snap);
         assert_eq!(same_def.len(), 1);
         let row = &same_def.rows()[0];
-        assert_eq!(
-            row.get("node").and_then(AnswerValue::as_str),
-            Some("as1border2")
-        );
-        assert_eq!(
-            row.get("hypothesis").and_then(AnswerValue::as_str),
-            Some("sameDefinition")
-        );
-        assert_eq!(
-            row.get("structure_type").and_then(AnswerValue::as_str),
-            Some("ipv4_acl")
-        );
-        assert_eq!(
-            row.get("structure_name").and_then(AnswerValue::as_str),
-            Some("103")
-        );
+        for (col, exp) in [
+            ("node", "as1border2"),
+            ("hypothesis", "sameDefinition"),
+            ("structure_type", "ipv4_acl"),
+            ("structure_name", "103"),
+        ] {
+            assert_eq!(row.get(col).and_then(AnswerValue::as_str), Some(exp));
+        }
         assert_eq!(
             row.get("majority_count").and_then(AnswerValue::as_u64),
             Some(4)
@@ -3277,7 +1939,6 @@ mod tests {
             Some(5)
         );
 
-        // sameName flags host1 missing Loopback0 (5 routers have it, 1 host lacks it)
         let same_name = OutliersQuestion::new()
             .with_hypothesis("sameName")
             .with_structure_types(vec!["interface".to_string()])

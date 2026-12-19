@@ -5,9 +5,9 @@
 //! and scalar fallback `Level::fallback()`.
 
 use fearless_simd::prelude::*;
-use fearless_simd::{Level, Simd, dispatch, u16x8, u32x8, u64x4};
+use fearless_simd::{Simd, u16x8, u32x8, u64x4};
 
-use crate::simd_level;
+use crate::define_simd_pair;
 
 const INIT_LANES: [u32; 8] = [
     0x9E37_79B1,
@@ -57,22 +57,12 @@ fn hash_u32_slice_kernel<S: Simd>(simd: S, data: &[u32]) -> u64 {
     h ^ (h >> 31)
 }
 
-/// Computes a deterministic 64-bit checksum over `data` using the specified SIMD [`Level`].
-///
-/// Uses an 8-lane (`u32x8`) parallel multiply-xor-rotate accumulator folded into a `u64`,
-/// guaranteeing bit-identical results across all SIMD levels and `Level::fallback()`.
-#[inline]
-pub fn hash_u32_slice_with_level(level: Level, data: &[u32]) -> u64 {
-    dispatch!(level, simd => hash_u32_slice_kernel(simd, data))
-}
-
-/// Computes a deterministic 64-bit checksum over `data` using runtime-dispatched SIMD.
-///
-/// Produces the exact same checksum across AVX2, SSE4.2, NEON, WASM SIMD128, and scalar
-/// fallback.
-#[inline]
-pub fn hash_u32_slice_simd(data: &[u32]) -> u64 {
-    hash_u32_slice_with_level(simd_level(), data)
+define_simd_pair! {
+    /// Computes a deterministic 64-bit checksum over `data` using an 8-lane (`u32x8`)
+    /// parallel multiply-xor-rotate accumulator folded into a `u64`, guaranteeing
+    /// bit-identical results across all SIMD levels and `Level::fallback()`.
+    pub fn hash_u32_slice_simd / hash_u32_slice_with_level(data: &[u32]) -> u64
+        => hash_u32_slice_kernel(data);
 }
 
 #[inline]
@@ -99,23 +89,13 @@ fn filter_eq_u32_indices_kernel<S: Simd>(simd: S, data: &[u32], needle: u32, out
     }
 }
 
-/// Appends the ascending indices `i` where `data[i] == needle` to `out` using the
-/// specified SIMD [`Level`].
-#[inline]
-pub fn filter_eq_u32_indices_with_level(
-    level: Level,
-    data: &[u32],
-    needle: u32,
-    out: &mut Vec<usize>,
-) {
-    dispatch!(level, simd => filter_eq_u32_indices_kernel(simd, data, needle, out));
-}
-
-/// Appends the ascending indices `i` where `data[i] == needle` to `out` using
-/// runtime-dispatched 8-lane SIMD.
-#[inline]
-pub fn filter_eq_u32_indices_simd(data: &[u32], needle: u32, out: &mut Vec<usize>) {
-    filter_eq_u32_indices_with_level(simd_level(), data, needle, out);
+define_simd_pair! {
+    /// Appends the ascending indices `i` where `data[i] == needle` to `out` using 8-lane SIMD.
+    pub fn filter_eq_u32_indices_simd / filter_eq_u32_indices_with_level(
+        data: &[u32],
+        needle: u32,
+        out: &mut Vec<usize>,
+    ) => filter_eq_u32_indices_kernel(data, needle, out);
 }
 
 #[inline]
@@ -136,16 +116,10 @@ fn count_eq_u32_kernel<S: Simd>(simd: S, data: &[u32], needle: u32) -> usize {
     count
 }
 
-/// Counts elements `x` in `data` where `x == needle` using the specified SIMD [`Level`].
-#[inline]
-pub fn count_eq_u32_with_level(level: Level, data: &[u32], needle: u32) -> usize {
-    dispatch!(level, simd => count_eq_u32_kernel(simd, data, needle))
-}
-
-/// Counts elements `x` in `data` where `x == needle` using runtime-dispatched 8-lane SIMD.
-#[inline]
-pub fn count_eq_u32_simd(data: &[u32], needle: u32) -> usize {
-    count_eq_u32_with_level(simd_level(), data, needle)
+define_simd_pair! {
+    /// Counts elements `x` in `data` where `x == needle` using 8-lane SIMD.
+    pub fn count_eq_u32_simd / count_eq_u32_with_level(data: &[u32], needle: u32) -> usize
+        => count_eq_u32_kernel(data, needle);
 }
 
 const HASH128_LO_INIT: [u64; 4] = [
@@ -190,6 +164,36 @@ fn fold_lanes_to_u128(lo_lanes: [u64; 4], hi_lanes: [u64; 4], len: usize) -> u12
     (u128::from(hi) << 64) | u128::from(lo)
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn update_minhash_slot<S: Simd>(
+    simd: S,
+    pid: u32,
+    idx: usize,
+    salts_v: u64x4<S>,
+    m1_v: u64x4<S>,
+    m2_v: u64x4<S>,
+    min_scores: &mut [u64; 4],
+    min_v: &mut u64x4<S>,
+    best_idx: &mut [Option<usize>; 4],
+) {
+    let mut x = u64x4::splat(simd, u64::from(pid)) + salts_v;
+    x = (x ^ (x >> 30)) * m1_v;
+    x = (x ^ (x >> 27)) * m2_v;
+    x ^= x >> 31;
+    let mut bits = x.simd_lt(*min_v).to_bitmask() & 0xF;
+    if bits != 0 {
+        let scores: [u64; 4] = *x;
+        while bits != 0 {
+            let slot = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            min_scores[slot] = scores[slot];
+            best_idx[slot] = Some(idx);
+        }
+        *min_v = u64x4::from_slice(simd, min_scores);
+    }
+}
+
 #[inline]
 fn hash_and_minhash_entries_kernel<S: Simd, T>(
     simd: S,
@@ -225,24 +229,18 @@ fn hash_and_minhash_entries_kernel<S: Simd, T>(
         acc_hi ^= acc_hi >> 29;
 
         if collect_samples {
-            let pids = [p0, p1, p2, p3];
-            for (offset, pid) in pids.into_iter().enumerate() {
-                let mut x = u64x4::splat(simd, u64::from(pid)) + salts_v;
-                x = (x ^ (x >> 30)) * m1_v;
-                x = (x ^ (x >> 27)) * m2_v;
-                x ^= x >> 31;
-                let improved = x.simd_lt(min_v).to_bitmask() & 0xF;
-                if improved != 0 {
-                    let scores: [u64; 4] = *x;
-                    let mut bits = improved;
-                    while bits != 0 {
-                        let slot = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        min_scores[slot] = scores[slot];
-                        best_idx[slot] = Some(base + offset);
-                    }
-                    min_v = u64x4::from_slice(simd, &min_scores);
-                }
+            for (offset, pid) in [p0, p1, p2, p3].into_iter().enumerate() {
+                update_minhash_slot(
+                    simd,
+                    pid,
+                    base + offset,
+                    salts_v,
+                    m1_v,
+                    m2_v,
+                    &mut min_scores,
+                    &mut min_v,
+                    &mut best_idx,
+                );
             }
         }
         base += 4;
@@ -257,22 +255,17 @@ fn hash_and_minhash_entries_kernel<S: Simd, T>(
         hi_lanes[offset] = (hi_lanes[offset] ^ b).wrapping_mul(FNV64_PRIME);
         hi_lanes[offset] ^= hi_lanes[offset] >> 29;
         if collect_samples {
-            let mut x = u64x4::splat(simd, u64::from(pid)) + salts_v;
-            x = (x ^ (x >> 30)) * m1_v;
-            x = (x ^ (x >> 27)) * m2_v;
-            x ^= x >> 31;
-            let improved = x.simd_lt(min_v).to_bitmask() & 0xF;
-            if improved != 0 {
-                let scores: [u64; 4] = *x;
-                let mut bits = improved;
-                while bits != 0 {
-                    let slot = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    min_scores[slot] = scores[slot];
-                    best_idx[slot] = Some(base + offset);
-                }
-                min_v = u64x4::from_slice(simd, &min_scores);
-            }
+            update_minhash_slot(
+                simd,
+                pid,
+                base + offset,
+                salts_v,
+                m1_v,
+                m2_v,
+                &mut min_scores,
+                &mut min_v,
+                &mut best_idx,
+            );
         }
     }
 
@@ -282,35 +275,19 @@ fn hash_and_minhash_entries_kernel<S: Simd, T>(
     )
 }
 
-/// Computes a deterministic 128-bit structural hash and optional 4-slot shift-invariant
-/// `MinHash` sample indices over `entries` using 4-lane `u64x4` SIMD at an explicit [`Level`].
-///
-/// `extract(entry)` returns `(prefix_id, word0, word1)`. Results are bit-identical across
-/// all SIMD levels and `Level::fallback()`.
-#[inline]
-pub fn hash_and_minhash_entries_with_level<T>(
-    level: Level,
-    entries: &[T],
-    collect_samples: bool,
-    salts: [u64; 4],
-    extract: impl Fn(&T) -> (u32, u64, u64),
-) -> (u128, [Option<usize>; 4]) {
-    dispatch!(
-        level,
-        simd => hash_and_minhash_entries_kernel(simd, entries, collect_samples, salts, &extract)
-    )
-}
-
-/// Computes a deterministic 128-bit structural hash and optional 4-slot `MinHash` sample
-/// indices over `entries` using runtime-dispatched 4-lane `u64x4` SIMD.
-#[inline]
-pub fn hash_and_minhash_entries_simd<T>(
-    entries: &[T],
-    collect_samples: bool,
-    salts: [u64; 4],
-    extract: impl Fn(&T) -> (u32, u64, u64),
-) -> (u128, [Option<usize>; 4]) {
-    hash_and_minhash_entries_with_level(simd_level(), entries, collect_samples, salts, extract)
+define_simd_pair! {
+    /// Computes a deterministic 128-bit structural hash and optional 4-slot shift-invariant
+    /// `MinHash` sample indices over `entries` using 4-lane `u64x4` SIMD.
+    ///
+    /// `extract(entry)` returns `(prefix_id, word0, word1)`. Results are bit-identical across
+    /// all SIMD levels and `Level::fallback()`.
+    pub fn hash_and_minhash_entries_simd / hash_and_minhash_entries_with_level<T>(
+        entries: &[T],
+        collect_samples: bool,
+        salts: [u64; 4],
+        extract: impl Fn(&T) -> (u32, u64, u64),
+    ) -> (u128, [Option<usize>; 4])
+        => hash_and_minhash_entries_kernel(entries, collect_samples, salts, &extract);
 }
 
 #[inline]
@@ -320,22 +297,13 @@ fn scan_u16_key_kernel<S: Simd, T>(
     target: u16,
     match_eq: bool,
     key: &impl Fn(&T) -> u16,
-    visit: &mut impl FnMut(usize),
+    mut visit: impl FnMut(usize),
 ) {
     let target_v = u16x8::splat(simd, target);
     let (chunks, remainder) = entries.as_chunks::<8>();
     let mut base = 0usize;
     for chunk in chunks {
-        let keys = [
-            key(&chunk[0]),
-            key(&chunk[1]),
-            key(&chunk[2]),
-            key(&chunk[3]),
-            key(&chunk[4]),
-            key(&chunk[5]),
-            key(&chunk[6]),
-            key(&chunk[7]),
-        ];
+        let keys: [_; 8] = std::array::from_fn(|i| key(&chunk[i]));
         let v = u16x8::from_slice(simd, &keys);
         let mut mask = if match_eq {
             v.simd_eq(target_v).to_bitmask() & 0xFF
@@ -350,67 +318,32 @@ fn scan_u16_key_kernel<S: Simd, T>(
         base += 8;
     }
     for (offset, entry) in remainder.iter().enumerate() {
-        let k = key(entry);
-        if (k == target) == match_eq {
+        if (key(entry) == target) == match_eq {
             visit(base + offset);
         }
     }
 }
 
-/// Visits ascending indices `i` in `entries` where `key(&entries[i]) != empty_val`
-/// using 8-lane `u16x8` SIMD at an explicit [`Level`].
-#[inline]
-pub fn for_each_ne_u16_key_with_level<T>(
-    level: Level,
-    entries: &[T],
-    empty_val: u16,
-    key: impl Fn(&T) -> u16,
-    mut visit: impl FnMut(usize),
-) {
-    dispatch!(
-        level,
-        simd => scan_u16_key_kernel(simd, entries, empty_val, false, &key, &mut visit)
-    );
+define_simd_pair! {
+    /// Visits ascending indices `i` in `entries` where `key(&entries[i]) != empty_val`
+    /// using 8-lane `u16x8` SIMD.
+    pub fn for_each_ne_u16_key_simd / for_each_ne_u16_key_with_level<T>(
+        entries: &[T],
+        empty_val: u16,
+        key: impl Fn(&T) -> u16,
+        visit: impl FnMut(usize),
+    ) => scan_u16_key_kernel(entries, empty_val, false, &key, visit);
 }
 
-/// Visits ascending indices `i` in `entries` where `key(&entries[i]) != empty_val`
-/// using runtime-dispatched 8-lane `u16x8` SIMD.
-#[inline]
-pub fn for_each_ne_u16_key_simd<T>(
-    entries: &[T],
-    empty_val: u16,
-    key: impl Fn(&T) -> u16,
-    visit: impl FnMut(usize),
-) {
-    for_each_ne_u16_key_with_level(simd_level(), entries, empty_val, key, visit);
-}
-
-/// Visits ascending indices `i` in `entries` where `key(&entries[i]) == target`
-/// using 8-lane `u16x8` SIMD at an explicit [`Level`].
-#[inline]
-pub fn for_each_eq_u16_key_with_level<T>(
-    level: Level,
-    entries: &[T],
-    target: u16,
-    key: impl Fn(&T) -> u16,
-    mut visit: impl FnMut(usize),
-) {
-    dispatch!(
-        level,
-        simd => scan_u16_key_kernel(simd, entries, target, true, &key, &mut visit)
-    );
-}
-
-/// Visits ascending indices `i` in `entries` where `key(&entries[i]) == target`
-/// using runtime-dispatched 8-lane `u16x8` SIMD.
-#[inline]
-pub fn for_each_eq_u16_key_simd<T>(
-    entries: &[T],
-    target: u16,
-    key: impl Fn(&T) -> u16,
-    visit: impl FnMut(usize),
-) {
-    for_each_eq_u16_key_with_level(simd_level(), entries, target, key, visit);
+define_simd_pair! {
+    /// Visits ascending indices `i` in `entries` where `key(&entries[i]) == target`
+    /// using 8-lane `u16x8` SIMD.
+    pub fn for_each_eq_u16_key_simd / for_each_eq_u16_key_with_level<T>(
+        entries: &[T],
+        target: u16,
+        key: impl Fn(&T) -> u16,
+        visit: impl FnMut(usize),
+    ) => scan_u16_key_kernel(entries, target, true, &key, visit);
 }
 
 #[inline]
@@ -460,27 +393,14 @@ fn first_mismatch_u32_triples_kernel<S: Simd, T>(
     len
 }
 
-/// Returns the first index `i < min(a.len(), b.len())` where `unpack(&a[i]) != unpack(&b[i])`
-/// using 8-entry (`96 B`) `u32x8` block comparison at an explicit [`Level`].
-#[inline]
-pub fn first_mismatch_u32_triples_with_level<T>(
-    level: Level,
-    a: &[T],
-    b: &[T],
-    unpack: impl Fn(&T) -> [u32; 3],
-) -> usize {
-    dispatch!(level, simd => first_mismatch_u32_triples_kernel(simd, a, b, &unpack))
-}
-
-/// Returns the first index `i < min(a.len(), b.len())` where `unpack(&a[i]) != unpack(&b[i])`
-/// using runtime-dispatched 8-entry (`96 B`) `u32x8` SIMD.
-#[inline]
-pub fn first_mismatch_u32_triples_simd<T>(
-    a: &[T],
-    b: &[T],
-    unpack: impl Fn(&T) -> [u32; 3],
-) -> usize {
-    first_mismatch_u32_triples_with_level(simd_level(), a, b, unpack)
+define_simd_pair! {
+    /// Returns the first index `i < min(a.len(), b.len())` where `unpack(&a[i]) != unpack(&b[i])`
+    /// using 8-entry (`96 B`) `u32x8` block comparison.
+    pub fn first_mismatch_u32_triples_simd / first_mismatch_u32_triples_with_level<T>(
+        a: &[T],
+        b: &[T],
+        unpack: impl Fn(&T) -> [u32; 3],
+    ) -> usize => first_mismatch_u32_triples_kernel(a, b, &unpack);
 }
 
 #[inline]
@@ -494,16 +414,7 @@ fn count_lt_u32_key_kernel<S: Simd, T>(
     let (chunks, remainder) = entries.as_chunks::<8>();
     let mut base = 0usize;
     for chunk in chunks {
-        let keys = [
-            key(&chunk[0]),
-            key(&chunk[1]),
-            key(&chunk[2]),
-            key(&chunk[3]),
-            key(&chunk[4]),
-            key(&chunk[5]),
-            key(&chunk[6]),
-            key(&chunk[7]),
-        ];
+        let keys: [_; 8] = std::array::from_fn(|i| key(&chunk[i]));
         let lt_bits = u32x8::from_slice(simd, &keys).simd_lt(limit_v).to_bitmask() & 0xFF;
         if lt_bits != 0xFF {
             let stop_bits = (!lt_bits) & 0xFF;
@@ -519,23 +430,13 @@ fn count_lt_u32_key_kernel<S: Simd, T>(
     entries.len()
 }
 
-/// Counts leading elements in `entries` where `key(entry) < limit` using 8-lane `u32x8`
-/// SIMD at an explicit [`Level`].
-#[inline]
-pub fn count_lt_u32_key_with_level<T>(
-    level: Level,
-    entries: &[T],
-    limit: u32,
-    key: impl Fn(&T) -> u32,
-) -> usize {
-    dispatch!(level, simd => count_lt_u32_key_kernel(simd, entries, limit, &key))
-}
-
-/// Counts leading elements in `entries` where `key(entry) < limit` using runtime-dispatched
-/// 8-lane `u32x8` SIMD.
-#[inline]
-pub fn count_lt_u32_key_simd<T>(entries: &[T], limit: u32, key: impl Fn(&T) -> u32) -> usize {
-    count_lt_u32_key_with_level(simd_level(), entries, limit, key)
+define_simd_pair! {
+    /// Counts leading elements in `entries` where `key(entry) < limit` using 8-lane `u32x8` SIMD.
+    pub fn count_lt_u32_key_simd / count_lt_u32_key_with_level<T>(
+        entries: &[T],
+        limit: u32,
+        key: impl Fn(&T) -> u32,
+    ) -> usize => count_lt_u32_key_kernel(entries, limit, &key);
 }
 
 #[inline]
@@ -574,17 +475,11 @@ fn argmin_u64_kernel<S: Simd>(simd: S, keys: &[u64]) -> Option<usize> {
     None
 }
 
-/// Returns the first index of the minimum value in `keys` using 4-lane `u64x4` `simd_min`
-/// at an explicit [`Level`], or `None` if `keys` is empty.
-#[inline]
-pub fn argmin_u64_with_level(level: Level, keys: &[u64]) -> Option<usize> {
-    dispatch!(level, simd => argmin_u64_kernel(simd, keys))
-}
-
-/// Returns the first index of the minimum value in `keys` using runtime-dispatched `u64x4` SIMD.
-#[inline]
-pub fn argmin_u64_simd(keys: &[u64]) -> Option<usize> {
-    argmin_u64_with_level(simd_level(), keys)
+define_simd_pair! {
+    /// Returns the first index of the minimum value in `keys` using 4-lane `u64x4` `simd_min`,
+    /// or `None` if `keys` is empty.
+    pub fn argmin_u64_simd / argmin_u64_with_level(keys: &[u64]) -> Option<usize>
+        => argmin_u64_kernel(keys);
 }
 
 #[inline]
@@ -594,26 +489,17 @@ fn is_all_equal_u32_kernel<S: Simd>(simd: S, data: &[u32]) -> bool {
     };
     let target = u32x8::splat(simd, first);
     let (chunks, remainder) = data.as_chunks::<8>();
-    for &chunk in chunks {
-        if !u32x8::simd_from(simd, chunk).simd_eq(target).all_true() {
-            return false;
-        }
-    }
-    remainder.iter().all(|&v| v == first)
+    chunks
+        .iter()
+        .all(|&chunk| u32x8::simd_from(simd, chunk).simd_eq(target).all_true())
+        && remainder.iter().all(|&v| v == first)
 }
 
-/// Returns `true` iff every element in `data` equals `data[0]` (or `data` is empty)
-/// using 8-lane `u32x8` SIMD at an explicit [`Level`].
-#[inline]
-pub fn is_all_equal_u32_with_level(level: Level, data: &[u32]) -> bool {
-    dispatch!(level, simd => is_all_equal_u32_kernel(simd, data))
-}
-
-/// Returns `true` iff every element in `data` equals `data[0]` (or `data` is empty)
-/// using runtime-dispatched 8-lane `u32x8` SIMD.
-#[inline]
-pub fn is_all_equal_u32_simd(data: &[u32]) -> bool {
-    is_all_equal_u32_with_level(simd_level(), data)
+define_simd_pair! {
+    /// Returns `true` iff every element in `data` equals `data[0]` (or `data` is empty)
+    /// using 8-lane `u32x8` SIMD.
+    pub fn is_all_equal_u32_simd / is_all_equal_u32_with_level(data: &[u32]) -> bool
+        => is_all_equal_u32_kernel(data);
 }
 
 #[inline]
@@ -641,18 +527,11 @@ fn rle_run_end_u32_kernel<S: Simd>(simd: S, data: &[u32], start: usize) -> usize
     data.len()
 }
 
-/// Returns the exclusive end index of the constant run starting at `start` in `data`
-/// using 8-lane `u32x8` SIMD at an explicit [`Level`].
-#[inline]
-pub fn rle_run_end_u32_with_level(level: Level, data: &[u32], start: usize) -> usize {
-    dispatch!(level, simd => rle_run_end_u32_kernel(simd, data, start))
-}
-
-/// Returns the exclusive end index of the constant run starting at `start` in `data`
-/// using runtime-dispatched 8-lane `u32x8` SIMD.
-#[inline]
-pub fn rle_run_end_u32_simd(data: &[u32], start: usize) -> usize {
-    rle_run_end_u32_with_level(simd_level(), data, start)
+define_simd_pair! {
+    /// Returns the exclusive end index of the constant run starting at `start` in `data`
+    /// using 8-lane `u32x8` SIMD.
+    pub fn rle_run_end_u32_simd / rle_run_end_u32_with_level(data: &[u32], start: usize) -> usize
+        => rle_run_end_u32_kernel(data, start);
 }
 
 /// Sorts `(key: u64, payload: u32)` pairs stably by `key` using an 8-bit LSD radix sort
@@ -689,20 +568,16 @@ pub fn radix_sort_u64_with_u32_simd(pairs: &mut [(u64, u32)]) {
             sum += hist[bucket] as usize;
         }
         let shift = pass * 8;
-        if in_scratch {
-            for &item in &scratch {
-                let bucket = ((item.0 >> shift) & 0xFF) as usize;
-                let dst = offsets[bucket];
-                offsets[bucket] = dst + 1;
-                pairs[dst] = item;
-            }
+        let (src, dst) = if in_scratch {
+            (scratch.as_slice(), &mut *pairs)
         } else {
-            for &item in pairs.iter() {
-                let bucket = ((item.0 >> shift) & 0xFF) as usize;
-                let dst = offsets[bucket];
-                offsets[bucket] = dst + 1;
-                scratch[dst] = item;
-            }
+            (&*pairs, scratch.as_mut_slice())
+        };
+        for &item in src {
+            let bucket = ((item.0 >> shift) & 0xFF) as usize;
+            let pos = offsets[bucket];
+            offsets[bucket] = pos + 1;
+            dst[pos] = item;
         }
         in_scratch = !in_scratch;
     }

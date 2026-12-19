@@ -3,19 +3,15 @@
 //! Covers issues #9348, #1237, #7289, #7061, #6306, #6304, #6303,
 //! #5869, #6399, #6398, #6579, and #7001.
 
-use hier_config_codecs::{lower_tree, render_tree};
-use hier_config_core::{Platform, Tree};
+use crate::common::{
+    assert_render_lines_contain, assert_render_lines_exact, has_def, has_ref, ip_pfx, ip4,
+    lower_junos, render_lines, v4_pfx,
+};
+use hier_config_core::Platform;
 use hier_config_ir::{
-    AclAction, DEFAULT_VRF, IpPrefix, Ipv4Prefix, NeutralDeviceConfig, RenderMode,
-    StaticRouteNextHop, StructureId, StructureKind, SwitchportMode,
+    AclAction, DEFAULT_VRF, StaticRouteNextHop, StructureId, StructureKind, SwitchportMode,
 };
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr};
-
-fn lower_junos(raw: &str) -> NeutralDeviceConfig {
-    let tree = Tree::from_str(Platform::JuniperJunos, raw).expect("parse Junos config");
-    lower_tree(&tree).expect("lower Junos config")
-}
 
 #[test]
 fn test_junos_9348_srx_policy_modifiers_and_global() {
@@ -58,26 +54,17 @@ set security policies global policy GLOBAL_WEB then log session-init
     assert!(global_rule.src_zones.is_empty());
     assert!(global_rule.dst_zones.is_empty());
     assert!(global_rule.log);
-    assert_eq!(
-        global_rule.dst_prefixes,
-        vec![IpPrefix::V4("10.10.0.0/24".parse::<Ipv4Prefix>().unwrap())]
-    );
+    assert_eq!(global_rule.dst_prefixes, vec![ip_pfx("10.10.0.0/24")]);
     assert!(global_rule.applications.contains("junos-http"));
 
     // Lossless round-trip must preserve `no-services-offload` and `then count` (no silent drop).
-    let rendered =
-        render_tree(&lowered, Platform::JuniperJunos, RenderMode::Strict).expect("render");
-    let lines = rendered.tree.lines(rendered.tree.root, false);
+    let lines = render_lines(&lowered, Platform::JuniperJunos);
     assert!(
         lines
             .iter()
-            .any(|l| l.contains("permit no-services-offload")),
-        "SRX `permit no-services-offload` must not be silently dropped on round-trip"
+            .any(|l| l.contains("permit no-services-offload"))
     );
-    assert!(
-        lines.iter().any(|l| l.ends_with("then count")),
-        "SRX `then count` must not be silently dropped on round-trip"
-    );
+    assert!(lines.iter().any(|l| l.ends_with("then count")));
 }
 
 #[test]
@@ -100,32 +87,17 @@ set security policies from-zone trust to-zone untrust policy EXCLUDE_RULE then p
         .find(|r| r.name == "EXCLUDE_RULE")
         .expect("policy EXCLUDE_RULE");
     assert_eq!(rule.action, AclAction::Permit);
-    assert_eq!(
-        rule.src_prefixes,
-        vec![IpPrefix::V4("10.0.0.0/8".parse::<Ipv4Prefix>().unwrap())]
-    );
-    assert_eq!(
-        rule.dst_prefixes,
-        vec![IpPrefix::V4(
-            "203.0.113.0/24".parse::<Ipv4Prefix>().unwrap()
-        )]
-    );
+    assert_eq!(rule.src_prefixes, vec![ip_pfx("10.0.0.0/8")]);
+    assert_eq!(rule.dst_prefixes, vec![ip_pfx("203.0.113.0/24")]);
 
     // Address-excluded lines are preserved losslessly in residual until IR negation fields land.
-    let rendered =
-        render_tree(&lowered, Platform::JuniperJunos, RenderMode::Strict).expect("strict render");
-    let lines = rendered.tree.lines(rendered.tree.root, false);
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("match source-address-excluded")),
-        "source-address-excluded must not be dropped: {lines:?}"
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("match destination-address-excluded")),
-        "destination-address-excluded must not be dropped: {lines:?}"
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
+        &[
+            "match source-address-excluded",
+            "match destination-address-excluded",
+        ],
     );
 }
 
@@ -147,20 +119,12 @@ set interfaces ge-0/0/4 unit 0 family ethernet-switching vlan members all
     let lowered = lower_junos(cfg);
 
     // Default mode when `interface-mode` is omitted on a single-VLAN port is Access.
-    let ge1 = lowered
-        .neutral
-        .interfaces
-        .get("ge-0/0/1.0")
-        .expect("ge-0/0/1.0");
+    let ge1 = &lowered.neutral.interfaces["ge-0/0/1.0"];
     assert_eq!(ge1.switchport_mode(), Some(SwitchportMode::Access));
     assert_eq!(ge1.access_vlan(), Some(10));
 
     // ELS physical `native-vlan-id CORP` propagates to `ge-0/0/2.0` + bracketed members.
-    let ge2 = lowered
-        .neutral
-        .interfaces
-        .get("ge-0/0/2.0")
-        .expect("ge-0/0/2.0");
+    let ge2 = &lowered.neutral.interfaces["ge-0/0/2.0"];
     assert_eq!(ge2.switchport_mode(), Some(SwitchportMode::Trunk));
     assert_eq!(ge2.native_vlan(), Some(10));
     assert_eq!(
@@ -170,11 +134,7 @@ set interfaces ge-0/0/4 unit 0 family ethernet-switching vlan members all
     );
 
     // Numeric range `10-12`.
-    let ge3 = lowered
-        .neutral
-        .interfaces
-        .get("ge-0/0/3.0")
-        .expect("ge-0/0/3.0");
+    let ge3 = &lowered.neutral.interfaces["ge-0/0/3.0"];
     assert_eq!(
         ge3.allowed_vlans()
             .map(|v| v.iter().collect::<BTreeSet<_>>()),
@@ -182,11 +142,7 @@ set interfaces ge-0/0/4 unit 0 family ethernet-switching vlan members all
     );
 
     // Keyword `all` expands to all defined VLANs.
-    let ge4 = lowered
-        .neutral
-        .interfaces
-        .get("ge-0/0/4.0")
-        .expect("ge-0/0/4.0");
+    let ge4 = &lowered.neutral.interfaces["ge-0/0/4.0"];
     assert_eq!(
         ge4.allowed_vlans()
             .map(|v| v.iter().collect::<BTreeSet<_>>()),
@@ -203,35 +159,20 @@ set interfaces gr-0/0/0 unit 0 tunnel key 42
 set interfaces gr-0/0/0 unit 0 family inet address 10.255.0.1/30
 ";
     let lowered = lower_junos(cfg);
-    let gr0 = lowered
-        .neutral
-        .interfaces
-        .get("gr-0/0/0.0")
-        .expect("gr-0/0/0.0");
+    let gr0 = &lowered.neutral.interfaces["gr-0/0/0.0"];
     let tun = gr0.tunnel.as_deref().expect("GRE tunnel config");
-    assert_eq!(tun.source_ip, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
-    assert_eq!(
-        tun.destination_ip,
-        Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
-    );
+    assert_eq!(tun.source_ip, Some(ip4(192, 0, 2, 1)));
+    assert_eq!(tun.destination_ip, Some(ip4(192, 0, 2, 2)));
     assert_eq!(tun.tunnel_key, Some(42));
-    assert_eq!(
-        gr0.ipv4_addresses(),
-        vec!["10.255.0.1/30".parse::<Ipv4Prefix>().unwrap()]
-    );
+    assert_eq!(gr0.ipv4_addresses(), vec![v4_pfx("10.255.0.1/30")]);
 
-    let rendered =
-        render_tree(&lowered, Platform::JuniperJunos, RenderMode::Strict).expect("strict render");
-    let lines = rendered.tree.lines(rendered.tree.root, false);
-    assert!(
-        lines
-            .iter()
-            .any(|l| l == "set interfaces gr-0/0/0 unit 0 tunnel source 192.0.2.1")
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|l| l == "set interfaces gr-0/0/0 unit 0 tunnel destination 192.0.2.2")
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
+        &[
+            "set interfaces gr-0/0/0 unit 0 tunnel source 192.0.2.1",
+            "set interfaces gr-0/0/0 unit 0 tunnel destination 192.0.2.2",
+        ],
     );
 }
 
@@ -255,26 +196,12 @@ set interfaces irb unit 300 family inet address 10.30.0.1/24
             .is_some_and(|m| m.contains_key(&10100))
     );
 
-    let referenced_vlans: BTreeSet<&str> = lowered
-        .neutral
-        .structure_references
-        .iter()
-        .flat_map(|v| v.iter())
-        .filter(|r| r.target.kind == StructureKind::Vlan)
-        .map(|r| r.target.name.as_str())
-        .collect();
-    assert!(
-        referenced_vlans.contains("100"),
-        "VXLAN VNI VLAN 100 must be referenced"
-    );
-    assert!(
-        referenced_vlans.contains("200"),
-        "vlan-bridge VLAN 200 must be referenced"
-    );
-    assert!(
-        referenced_vlans.contains("300"),
-        "IRB VLAN 300 must be referenced"
-    );
+    for vlan in ["100", "200", "300"] {
+        assert!(
+            has_ref(&lowered.neutral, StructureKind::Vlan, vlan),
+            "{vlan}"
+        );
+    }
 
     let unused: BTreeSet<&StructureId> = lowered
         .neutral
@@ -309,11 +236,7 @@ set interfaces ge-0/0/0 unit 0 family inet6 filter output filter-name V6_OUT
 set interfaces ge-0/0/1 unit 0 family inet6 filter input-list [ V6_CHAIN1 V6_CHAIN2 ]
 ";
     let lowered = lower_junos(cfg);
-    let ge0 = lowered
-        .neutral
-        .interfaces
-        .get("ge-0/0/0.0")
-        .expect("ge-0/0/0.0");
+    let ge0 = &lowered.neutral.interfaces["ge-0/0/0.0"];
     assert_eq!(ge0.ingress_ipv6_acl(), Some("V6_IN"));
     assert_eq!(ge0.egress_ipv6_acl(), Some("V6_OUT"));
 
@@ -341,36 +264,19 @@ set interfaces ae0 aggregated-ether-options lacp active
 set interfaces ae0 unit 0 family ethernet-switching interface-mode trunk
 ";
     let lowered = lower_junos(cfg);
-    let ae0 = lowered
-        .neutral
-        .interfaces
-        .get("ae0")
-        .expect("ae0 must be defined in model.interfaces");
+    let ae0 = &lowered.neutral.interfaces["ae0"];
     let esi = ae0.evpn_esi().expect("ae0 EVPN ESI must be parsed");
     assert_eq!(esi.esi.as_deref(), Some("00:11:22:33:44:55:66:77:88:99"));
     assert_eq!(esi.all_active, Some(true));
-    assert!(
-        lowered
-            .neutral
-            .defined_structures
-            .as_deref()
-            .is_some_and(|s| s.contains(&StructureId::new(StructureKind::Interface, "ae0")))
-    );
+    assert!(has_def(&lowered.neutral, StructureKind::Interface, "ae0"));
 
-    let rendered =
-        render_tree(&lowered, Platform::JuniperJunos, RenderMode::Strict).expect("strict render");
-    let lines = rendered.tree.lines(rendered.tree.root, false);
-    assert!(
-        lines
-            .iter()
-            .any(|l| l == "set interfaces ae0 esi 00:11:22:33:44:55:66:77:88:99"),
-        "EVPN ESI line must be preserved losslessly: {lines:?}"
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|l| l == "set interfaces ae0 esi all-active"),
-        "EVPN ESI mode line must be preserved losslessly: {lines:?}"
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
+        &[
+            "set interfaces ae0 esi 00:11:22:33:44:55:66:77:88:99",
+            "set interfaces ae0 esi all-active",
+        ],
     );
 }
 
@@ -399,11 +305,7 @@ set interfaces interface-range TRUNK_PORTS unit 0 family ethernet-switching vlan
         assert_eq!(iface.access_vlan(), Some(100));
     }
 
-    let trunk = lowered
-        .neutral
-        .interfaces
-        .get("ge-0/0/20.0")
-        .expect("ge-0/0/20.0");
+    let trunk = &lowered.neutral.interfaces["ge-0/0/20.0"];
     assert_eq!(trunk.switchport_mode(), Some(SwitchportMode::Trunk));
     assert_eq!(trunk.native_vlan(), Some(100));
     assert_eq!(
@@ -479,23 +381,11 @@ set policy-options policy-statement LEAK_FROM_VRF term T1 then accept
 
     // `master` aliases DEFAULT_VRF and must NOT produce an undefined VRF reference.
     assert!(
-        !lowered
-            .neutral
-            .structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| r.target == StructureId::new(StructureKind::Vrf, "master")),
+        !has_ref(&lowered.neutral, StructureKind::Vrf, "master"),
         "master must alias DEFAULT_VRF, not reference an undefined VRF"
     );
     // Non-default VRF_A IS tracked as a VRF reference.
-    assert!(
-        lowered
-            .neutral
-            .structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| r.target == StructureId::new(StructureKind::Vrf, "VRF_A"))
-    );
+    assert!(has_ref(&lowered.neutral, StructureKind::Vrf, "VRF_A"));
 }
 
 #[test]
@@ -536,24 +426,17 @@ set routing-options static route 10.200.0.0/16 as-path origin igp
     let lowered = lower_junos(cfg);
     assert_eq!(lowered.neutral.routing.static_routes.len(), 1);
     let route = &lowered.neutral.routing.static_routes[0];
-    assert_eq!(
-        route.prefix,
-        IpPrefix::V4("10.200.0.0/16".parse::<Ipv4Prefix>().unwrap())
-    );
+    assert_eq!(route.prefix, ip_pfx("10.200.0.0/16"));
     assert_eq!(
         route.next_hop,
         StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))
+            address: ip4(192, 0, 2, 1)
         }
     );
 
-    let rendered =
-        render_tree(&lowered, Platform::JuniperJunos, RenderMode::Strict).expect("strict render");
-    let lines = rendered.tree.lines(rendered.tree.root, false);
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("as-path path \"65001 65002\"")),
-        "static route as-path must not be lost: {lines:?}"
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
+        &["as-path path \"65001 65002\""],
     );
 }

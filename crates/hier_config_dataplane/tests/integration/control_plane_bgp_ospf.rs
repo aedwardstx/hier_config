@@ -3,29 +3,48 @@
 //! steering (local-pref, MED, AS-path prepend, communities, prefix-lists), and
 //! bounded oscillation termination.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
+use std::path::Path;
 
 use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, Tree};
+use hier_config_core::Platform;
 use hier_config_dataplane::{
-    Dataplane, Flow, FlowDisposition, MAX_CONTROL_PLANE_ITERATIONS, RouteProtocol, StartLocation,
-    TcpFlags, TracerouteEngine,
+    Dataplane, FlowDisposition, MAX_CONTROL_PLANE_ITERATIONS, RouteProtocol, TrackEvaluator,
 };
-use hier_config_ir::{DEFAULT_VRF, IpPrefix, NeutralDeviceConfig};
+use hier_config_ir::{DEFAULT_VRF, NeutralDeviceConfig};
 use hier_config_topology::NetworkSnapshot;
 
-fn parse_device(platform: Platform, raw: &str) -> NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, raw).expect("parse vendor config");
-    lower_tree(&tree).expect("lower vendor config")
+use crate::common::{
+    assert_trace_disp, bgp_has, bgp_has_vrf, bgp_route, bgp_route_vrf, dataplane_from_configs,
+    dataplane_from_devices, find_upstream_batfish_corpus, icmp_flow_v4, ip_pfx, ip4, parse_device,
+    rib_routes,
+};
+
+fn ios_bgp_peer(
+    name: &str,
+    ip: &str,
+    asn: u32,
+    rid: &str,
+    peer_ip: &str,
+    peer_as: u32,
+    extra: &str,
+) -> NeutralDeviceConfig {
+    let raw = format!(
+        "\
+hostname {name}
+interface GigabitEthernet0/0
+ ip address {ip} 255.255.255.252
+ no shutdown
+router bgp {asn}
+ bgp router-id {rid}
+ neighbor {peer_ip} remote-as {peer_as}
+{extra}"
+    );
+    parse_device(Platform::CiscoIos, &raw)
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn multi_as_ios_eos_junos_ospf_and_bgp_converges_and_forwards_end_to_end() {
-    // Topology:
-    //   AS 65001: r1 (Cisco IOS, Area 1) -- OSPF Area 1 -- r2 (Arista EOS, ABR Area 1 + Area 0, iBGP)
-    //             r2 -- OSPF Area 0 -- r3 (Cisco IOS, Area 0, iBGP + eBGP to AS 65002)
-    //   AS 65002: r4 (Juniper Junos, eBGP to r3) advertising 198.51.100.0/24
     let r1_cfg = "\
 hostname r1
 interface Loopback0
@@ -40,7 +59,6 @@ router ospf 1
  network 10.1.0.1 0.0.0.0 area 1
  network 10.0.12.0 0.0.0.3 area 1
 ";
-
     let r2_cfg = "\
 hostname r2
 interface Loopback0
@@ -64,7 +82,6 @@ router bgp 65001
  neighbor 10.1.0.3 remote-as 65001
  neighbor 10.1.0.3 update-source Loopback0
 ";
-
     let r3_ios = "\
 hostname r3
 interface Loopback0
@@ -89,7 +106,6 @@ router bgp 65001
  neighbor 10.0.34.2 remote-as 65002
  network 10.1.0.1 255.255.255.255
 ";
-
     let r4_junos = "\
 set system host-name r4
 set interfaces ge-0/0/0 unit 0 family inet address 10.0.34.2/30
@@ -99,17 +115,15 @@ set routing-options autonomous-system 65002
 set protocols bgp group EBGP type external
 set protocols bgp group EBGP neighbor 10.0.34.1 peer-as 65001
 ";
-    // Add connected redistribution on r4 so 198.51.100.0/24 is originated into BGP.
     let mut r4_dev = parse_device(Platform::JuniperJunos, r4_junos);
     r4_dev.neutral.routing.bgp_processes[0].redistribute_connected = true;
 
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", parse_device(Platform::CiscoIos, r1_cfg))
-        .with_device("r2", parse_device(Platform::AristaEos, r2_cfg))
-        .with_device("r3", parse_device(Platform::CiscoIos, r3_ios))
-        .with_device("r4", r4_dev);
-
-    let dp = Dataplane::from_snapshot(&snap);
+    let dp = dataplane_from_devices([
+        ("r1", parse_device(Platform::CiscoIos, r1_cfg)),
+        ("r2", parse_device(Platform::AristaEos, r2_cfg)),
+        ("r3", parse_device(Platform::CiscoIos, r3_ios)),
+        ("r4", r4_dev),
+    ]);
     assert!(
         dp.report().converged,
         "expected convergence: {:?}",
@@ -117,60 +131,30 @@ set protocols bgp group EBGP neighbor 10.0.34.1 peer-as 65001
     );
     assert_eq!(dp.report().non_convergent_nodes, Vec::<String>::new());
 
-    // Verify OSPF inter-area propagation: r1 (Area 1) learned r3's Loopback0 (Area 0) via ABR r2.
-    let r1_rib = dp.vrf_rib("r1", DEFAULT_VRF).expect("r1 rib");
-    let r3_lo: IpPrefix = "10.1.0.3/32".parse().expect("prefix");
-    let r1_to_r3 = r1_rib
-        .routes_for_prefix(r3_lo)
-        .expect("r1 learned 10.1.0.3/32");
+    let r1_to_r3 = rib_routes(&dp, "r1", "10.1.0.3/32");
     assert_eq!(r1_to_r3[0].protocol, RouteProtocol::OspfInterArea);
     assert_eq!(r1_to_r3[0].admin_distance, 110);
 
-    // Verify eBGP on r3 (AD 20) and iBGP on r2 (AD 200) for 198.51.100.0/24.
-    let ext_prefix: IpPrefix = "198.51.100.0/24".parse().expect("prefix");
-    let r3_rib = dp.vrf_rib("r3", DEFAULT_VRF).expect("r3 rib");
-    let r3_ext = r3_rib.routes_for_prefix(ext_prefix).expect("r3 eBGP route");
+    let r3_ext = rib_routes(&dp, "r3", "198.51.100.0/24");
     assert_eq!(r3_ext[0].protocol, RouteProtocol::Ebgp);
     assert_eq!(r3_ext[0].admin_distance, 20);
 
-    let r2_rib = dp.vrf_rib("r2", DEFAULT_VRF).expect("r2 rib");
-    let r2_ext = r2_rib.routes_for_prefix(ext_prefix).expect("r2 iBGP route");
+    let r2_ext = rib_routes(&dp, "r2", "198.51.100.0/24");
     assert_eq!(r2_ext[0].protocol, RouteProtocol::Ibgp);
     assert_eq!(r2_ext[0].admin_distance, 200);
 
-    let r2_bgp = dp.bgp_routes("r2", DEFAULT_VRF).expect("r2 bgp loc-rib");
-    let r2_bgp_ext = r2_bgp.get(&ext_prefix).expect("r2 bgp entry");
+    let r2_bgp_ext = bgp_route(&dp, "r2", "198.51.100.0/24");
     assert_eq!(r2_bgp_ext.as_path, vec![65002]);
-    assert_eq!(r2_bgp_ext.next_hop, IpAddr::V4(Ipv4Addr::new(10, 1, 0, 3)));
+    assert_eq!(r2_bgp_ext.next_hop, ip4(10, 1, 0, 3));
 
-    // Concrete traceroute from r2 -> r4 (198.51.100.1) traverses r2 -> r3 -> r4 and is Accepted!
-    let flow = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-        ip_protocol: 1,
-        src_port: 0,
-        dst_port: 0,
-        icmp_type: 8,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
-    let traces =
-        TracerouteEngine::new(&dp).trace(&StartLocation::node_vrf("r2", DEFAULT_VRF), flow);
-    assert_eq!(traces.len(), 1);
-    assert_eq!(traces[0].disposition, FlowDisposition::Accepted);
-    let hop_nodes: Vec<&str> = traces[0].hops.iter().map(|h| h.node.as_str()).collect();
+    let flow = icmp_flow_v4(Ipv4Addr::new(10, 1, 0, 2), Ipv4Addr::new(198, 51, 100, 1));
+    let trace = assert_trace_disp(&dp, "r2", flow, FlowDisposition::Accepted);
+    let hop_nodes: Vec<&str> = trace.hops.iter().map(|h| h.node.as_str()).collect();
     assert_eq!(hop_nodes, vec!["r2", "r3", "r4"]);
 }
 
 #[test]
 fn bgp_route_policy_local_pref_med_as_path_and_community_steering() {
-    // r_cust (AS 65000) peers with two upstreams:
-    //   - r_isp1 (AS 65001) advertising 203.0.113.0/24 with community 65001:100 and MED 10
-    //   - r_isp2 (AS 65002) advertising 203.0.113.0/24 with AS-path prepend [65002, 65002]
-    // r_cust applies import policy setting local-preference 250 on community 65001:100 from ISP1
-    // and local-preference 150 on ISP2 -> ISP1 wins despite any other attributes.
-    // We also test a second prefix 198.18.0.0/24 where both have LP 100 and equal AS-path length,
-    // so lower MED (10 vs 50) deterministically selects ISP1.
     let cust_ios = "\
 hostname r_cust
 interface GigabitEthernet0/0
@@ -200,75 +184,60 @@ router bgp 65000
  neighbor 10.0.2.2 remote-as 65002
  neighbor 10.0.2.2 route-map FROM_ISP2 in
 ";
-
-    let isp1_eos = "\
-hostname r_isp1
+    let make_isp = |host, octet, asn, rm_extra| {
+        format!(
+            "\
+hostname {host}
 interface Ethernet1
  no switchport
- ip address 10.0.1.2/30
+ ip address 10.0.{octet}.2/30
 interface Loopback0
- ip address 203.0.113.1/24
+ ip address 203.0.113.{octet}/24
 interface Loopback1
- ip address 198.18.0.1/24
+ ip address 198.18.0.{octet}/24
 route-map TO_CUST permit 10
- set metric 10
- set community 65001:100 additive
-router bgp 65001
- router-id 10.0.1.2
- neighbor 10.0.1.1 remote-as 65000
- neighbor 10.0.1.1 route-map TO_CUST out
+{rm_extra}router bgp {asn}
+ router-id 10.0.{octet}.2
+ neighbor 10.0.{octet}.1 remote-as 65000
+ neighbor 10.0.{octet}.1 route-map TO_CUST out
  network 203.0.113.0/24
  network 198.18.0.0/24
-";
+"
+        )
+    };
+    let isp1_eos = make_isp(
+        "r_isp1",
+        1,
+        65001,
+        " set metric 10\n set community 65001:100 additive\n",
+    );
+    let isp2_eos = make_isp(
+        "r_isp2",
+        2,
+        65002,
+        " set metric 50\n set as-path prepend 65002\n",
+    );
 
-    let isp2_eos = "\
-hostname r_isp2
-interface Ethernet1
- no switchport
- ip address 10.0.2.2/30
-interface Loopback0
- ip address 203.0.113.2/24
-interface Loopback1
- ip address 198.18.0.2/24
-route-map TO_CUST permit 10
- set metric 50
- set as-path prepend 65002
-router bgp 65002
- router-id 10.0.2.2
- neighbor 10.0.2.1 remote-as 65000
- neighbor 10.0.2.1 route-map TO_CUST out
- network 203.0.113.0/24
- network 198.18.0.0/24
-";
-
-    let snap = NetworkSnapshot::new()
-        .with_device("r_cust", parse_device(Platform::CiscoIos, cust_ios))
-        .with_device("r_isp1", parse_device(Platform::AristaEos, isp1_eos))
-        .with_device("r_isp2", parse_device(Platform::AristaEos, isp2_eos));
-
-    let dp = Dataplane::from_snapshot(&snap);
+    let dp = dataplane_from_devices([
+        ("r_cust", parse_device(Platform::CiscoIos, cust_ios)),
+        ("r_isp1", parse_device(Platform::AristaEos, &isp1_eos)),
+        ("r_isp2", parse_device(Platform::AristaEos, &isp2_eos)),
+    ]);
     assert!(dp.report().converged);
 
-    let bgp = dp.bgp_routes("r_cust", DEFAULT_VRF).expect("cust bgp");
-    let p203: IpPrefix = "203.0.113.0/24".parse().expect("p203");
-    let r203 = bgp.get(&p203).expect("203.0.113.0/24 learned");
-    assert_eq!(r203.next_hop, IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)));
+    let r203 = bgp_route(&dp, "r_cust", "203.0.113.0/24");
+    assert_eq!(r203.next_hop, ip4(10, 0, 1, 2));
     assert_eq!(r203.local_preference, 250);
     assert!(r203.communities.contains("65001:100"));
 
-    let p198: IpPrefix = "198.18.0.0/24".parse().expect("p198");
-    let r198 = bgp.get(&p198).expect("198.18.0.0/24 learned");
-    assert_eq!(r198.next_hop, IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)));
+    let r198 = bgp_route(&dp, "r_cust", "198.18.0.0/24");
+    assert_eq!(r198.next_hop, ip4(10, 0, 1, 2));
     assert_eq!(r198.as_path, vec![65001]);
     assert_eq!(r198.med, 10);
 }
 
 #[test]
 fn bgp_bad_gadget_oscillation_hits_iteration_cap_and_reports_non_convergent_nodes() {
-    // Classic Griffin-Wilfong "Bad Gadget" 3-AS oscillation around destination AS 65000:
-    //   AS 65001 prefers AS 65002 (LP 200) over direct AS 65000 (LP 100)
-    //   AS 65002 prefers AS 65003 (LP 200) over direct AS 65000 (LP 100)
-    //   AS 65003 prefers AS 65001 (LP 200) over direct AS 65000 (LP 100)
     let r0 = "\
 hostname r0
 interface Loopback0
@@ -289,77 +258,66 @@ router bgp 65000
  neighbor 10.0.3.2 remote-as 65003
  network 192.0.2.0/24
 ";
-
-    let r1 = "\
-hostname r1
+    let gadget = |idx, e2, e3, hi_peer, hi_as, lo_peer, lo_as| {
+        format!(
+            "\
+hostname r{idx}
 interface Ethernet1
  no switchport
- ip address 10.0.1.2/30
+ ip address 10.0.{idx}.2/30
 interface Ethernet2
  no switchport
- ip address 10.1.12.1/30
+ ip address {e2}
 interface Ethernet3
  no switchport
- ip address 10.1.31.2/30
+ ip address {e3}
 route-map PREF_HIGH permit 10
  set local-preference 200
-router bgp 65001
- router-id 10.0.0.1
- neighbor 10.0.1.1 remote-as 65000
- neighbor 10.1.12.2 remote-as 65002
- neighbor 10.1.12.2 route-map PREF_HIGH in
- neighbor 10.1.31.1 remote-as 65003
-";
+router bgp {}
+ router-id 10.0.0.{idx}
+ neighbor 10.0.{idx}.1 remote-as 65000
+ neighbor {hi_peer} remote-as {hi_as}
+ neighbor {hi_peer} route-map PREF_HIGH in
+ neighbor {lo_peer} remote-as {lo_as}
+",
+            65000 + idx
+        )
+    };
 
-    let r2 = "\
-hostname r2
-interface Ethernet1
- no switchport
- ip address 10.0.2.2/30
-interface Ethernet2
- no switchport
- ip address 10.1.12.2/30
-interface Ethernet3
- no switchport
- ip address 10.1.23.1/30
-route-map PREF_HIGH permit 10
- set local-preference 200
-router bgp 65002
- router-id 10.0.0.2
- neighbor 10.0.2.1 remote-as 65000
- neighbor 10.1.12.1 remote-as 65001
- neighbor 10.1.23.2 remote-as 65003
- neighbor 10.1.23.2 route-map PREF_HIGH in
-";
+    let mut snap = NetworkSnapshot::new().with_device("r0", parse_device(Platform::AristaEos, r0));
+    for (idx, e2, e3, hi_p, hi_a, lo_p, lo_a) in [
+        (
+            1,
+            "10.1.12.1/30",
+            "10.1.31.2/30",
+            "10.1.12.2",
+            65002,
+            "10.1.31.1",
+            65003,
+        ),
+        (
+            2,
+            "10.1.12.2/30",
+            "10.1.23.1/30",
+            "10.1.23.2",
+            65003,
+            "10.1.12.1",
+            65001,
+        ),
+        (
+            3,
+            "10.1.23.2/30",
+            "10.1.31.1/30",
+            "10.1.31.2",
+            65001,
+            "10.1.23.1",
+            65002,
+        ),
+    ] {
+        let cfg = gadget(idx, e2, e3, hi_p, hi_a, lo_p, lo_a);
+        snap = snap.with_device(format!("r{idx}"), parse_device(Platform::AristaEos, &cfg));
+    }
 
-    let r3 = "\
-hostname r3
-interface Ethernet1
- no switchport
- ip address 10.0.3.2/30
-interface Ethernet2
- no switchport
- ip address 10.1.23.2/30
-interface Ethernet3
- no switchport
- ip address 10.1.31.1/30
-route-map PREF_HIGH permit 10
- set local-preference 200
-router bgp 65003
- router-id 10.0.0.3
- neighbor 10.0.3.1 remote-as 65000
- neighbor 10.1.23.1 remote-as 65002
- neighbor 10.1.31.2 remote-as 65001
- neighbor 10.1.31.2 route-map PREF_HIGH in
-";
-
-    let snap = NetworkSnapshot::new()
-        .with_device("r0", parse_device(Platform::AristaEos, r0))
-        .with_device("r1", parse_device(Platform::AristaEos, r1))
-        .with_device("r2", parse_device(Platform::AristaEos, r2))
-        .with_device("r3", parse_device(Platform::AristaEos, r3));
-
-    // Bound with explicit small cap and verify default cap constant too.
     const { assert!(MAX_CONTROL_PLANE_ITERATIONS >= 16) };
     let dp = Dataplane::from_snapshot_with_max_iterations(&snap, 12);
     assert!(!dp.report().converged);
@@ -373,9 +331,6 @@ router bgp 65003
 #[test]
 #[allow(clippy::too_many_lines)]
 fn bgp_ios_peer_group_route_reflector_acl_and_expanded_community_convergence() {
-    // Mini Batfish example topology using RFC 5737 test ranges:
-    //   as1border1 (AS65001) --eBGP-- as2border1 (AS65002) --iBGP/OSPF-- as2core1 (RR, AS65002)
-    //     --iBGP/OSPF-- as2dist1 (AS65002) --eBGP-- as2dept1 (AS65003)
     let as1border1 = "\
 hostname as1border1
 interface Loopback0
@@ -406,7 +361,6 @@ route-map as2_to_as1 permit 100
  match community as2_community
  set local-preference 350
 ";
-
     let as2border1 = "\
 hostname as2border1
 interface Loopback0
@@ -449,7 +403,6 @@ route-map as1_to_as2 permit 100
  set local-preference 350
  set community 1:2 additive
 ";
-
     let as2core1 = "\
 hostname as2core1
 interface Loopback0
@@ -478,7 +431,6 @@ router bgp 65002
   neighbor 192.0.2.4 activate
  exit-address-family
 ";
-
     let as2dist1 = "\
 hostname as2dist1
 interface Loopback0
@@ -519,7 +471,6 @@ route-map dept_to_as2dist permit 100
  match community dept_community
  set local-preference 350
 ";
-
     let as2dept1 = "\
 hostname as2dept1
 interface Loopback0
@@ -551,60 +502,45 @@ route-map as2_to_dept permit 100
  set local-preference 350
 ";
 
-    let snap = NetworkSnapshot::new()
-        .with_device("as1border1", parse_device(Platform::CiscoIos, as1border1))
-        .with_device("as2border1", parse_device(Platform::CiscoIos, as2border1))
-        .with_device("as2core1", parse_device(Platform::CiscoIos, as2core1))
-        .with_device("as2dist1", parse_device(Platform::CiscoIos, as2dist1))
-        .with_device("as2dept1", parse_device(Platform::CiscoIos, as2dept1));
-
-    let dp = Dataplane::from_snapshot(&snap);
+    let dp = dataplane_from_configs(
+        Platform::CiscoIos,
+        [
+            ("as1border1", as1border1),
+            ("as2border1", as2border1),
+            ("as2core1", as2core1),
+            ("as2dist1", as2dist1),
+            ("as2dept1", as2dept1),
+        ],
+    );
     assert!(dp.report().converged, "control plane must converge");
 
-    // RR reflection: as2border1 learned 203.0.113.128/26 from as2core1 (reflected from as2dist1)
-    let as2b1_bgp = dp.bgp_routes("as2border1", DEFAULT_VRF).expect("as2b1 bgp");
-    let p_26: IpPrefix = "203.0.113.128/26".parse().expect("p26");
-    let p_25: IpPrefix = "203.0.113.128/25".parse().expect("p25");
     assert!(
-        as2b1_bgp.contains_key(&p_26),
+        bgp_has(&dp, "as2border1", "203.0.113.128/26"),
         "RR reflected /26 to as2border1"
     );
-    assert!(as2b1_bgp.contains_key(&p_25), "aggregate /25 originated");
-
-    // Summary-only: as1border1 received /25 (with LP 350 via expanded _2: community-list) and NOT /26
-    let as1b1_bgp = dp.bgp_routes("as1border1", DEFAULT_VRF).expect("as1b1 bgp");
-    let agg_route = as1b1_bgp.get(&p_25).expect("as1border1 learned /25");
-    assert_eq!(agg_route.local_preference, 350);
     assert!(
-        !as1b1_bgp.contains_key(&p_26),
+        bgp_has(&dp, "as2border1", "203.0.113.128/25"),
+        "aggregate /25 originated"
+    );
+    assert_eq!(
+        bgp_route(&dp, "as1border1", "203.0.113.128/25").local_preference,
+        350
+    );
+    assert!(
+        !bgp_has(&dp, "as1border1", "203.0.113.128/26"),
         "summary-only suppressed /26"
     );
-
-    // Reverse direction: as2dept1 learned 203.0.113.0/26 with LP 350 via RR + ACL 105 + expanded _2:
-    let dept_bgp = dp.bgp_routes("as2dept1", DEFAULT_VRF).expect("dept bgp");
-    let p_as1: IpPrefix = "203.0.113.0/26".parse().expect("p_as1");
-    let r_as1 = dept_bgp
-        .get(&p_as1)
-        .expect("as2dept1 learned 203.0.113.0/26");
-    assert_eq!(r_as1.local_preference, 350);
-
-    // End-to-end forwarding across all 5 hops
-    let traces = TracerouteEngine::new(&dp).trace(
-        &StartLocation::node_vrf("as1border1", DEFAULT_VRF),
-        Flow {
-            src_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
-            dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 129)),
-            ip_protocol: 1,
-            src_port: 0,
-            dst_port: 0,
-            icmp_type: 8,
-            icmp_code: 0,
-            tcp_flags: TcpFlags::NONE,
-        },
+    assert_eq!(
+        bgp_route(&dp, "as2dept1", "203.0.113.0/26").local_preference,
+        350
     );
-    assert_eq!(traces.len(), 1);
-    assert_eq!(traces[0].disposition, FlowDisposition::Accepted);
-    let hop_nodes: Vec<&str> = traces[0].hops.iter().map(|h| h.node.as_str()).collect();
+
+    let flow = icmp_flow_v4(
+        Ipv4Addr::new(203, 0, 113, 1),
+        Ipv4Addr::new(203, 0, 113, 129),
+    );
+    let trace = assert_trace_disp(&dp, "as1border1", flow, FlowDisposition::Accepted);
+    let hop_nodes: Vec<&str> = trace.hops.iter().map(|h| h.node.as_str()).collect();
     assert_eq!(
         hop_nodes,
         vec![
@@ -619,8 +555,6 @@ route-map as2_to_dept permit 100
 
 #[test]
 fn bgp_confederation_preserves_intra_attrs_and_strips_on_external_export() {
-    // Confederation 64510 containing member AS 65001 (r1, EOS) and member AS 65002 (r2, NX-OS),
-    // peering externally with AS 64496 (r3, IOS) which peers with remote-as 64510.
     let r1 = "\
 hostname r1
 interface Loopback0
@@ -660,41 +594,31 @@ router bgp 65002
   remote-as 64496
   address-family ipv4 unicast
 ";
-    let r3 = "\
-hostname r3
-interface GigabitEthernet0/0
- ip address 198.51.100.6 255.255.255.252
- no shutdown
-router bgp 64496
- bgp router-id 192.0.2.3
- neighbor 198.51.100.5 remote-as 64510
-";
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", parse_device(Platform::AristaEos, r1))
-        .with_device("r2", parse_device(Platform::CiscoNxos, r2))
-        .with_device("r3", parse_device(Platform::CiscoIos, r3));
-
-    let dp = Dataplane::from_snapshot(&snap);
+    let dp = dataplane_from_devices([
+        ("r1", parse_device(Platform::AristaEos, r1)),
+        ("r2", parse_device(Platform::CiscoNxos, r2)),
+        (
+            "r3",
+            ios_bgp_peer(
+                "r3",
+                "198.51.100.6",
+                64496,
+                "192.0.2.3",
+                "198.51.100.5",
+                64510,
+                "",
+            ),
+        ),
+    ]);
     assert!(dp.report().converged);
 
-    let p203: IpPrefix = "203.0.113.0/24".parse().expect("p203");
-    let r2_route = dp
-        .bgp_routes("r2", DEFAULT_VRF)
-        .expect("r2 bgp")
-        .get(&p203)
-        .expect("r2 learned 203.0.113.0/24");
-    // Intra-confed eBGP preserves LP & MED and records 65001 in confed_as_path, NOT as_path.
+    let r2_route = bgp_route(&dp, "r2", "203.0.113.0/24");
     assert_eq!(r2_route.local_preference, 250);
     assert_eq!(r2_route.med, 42);
     assert_eq!(r2_route.as_path, Vec::<u32>::new());
     assert_eq!(r2_route.confed_as_path, vec![65001]);
 
-    // External export strips confed_as_path and prepends confederation ID 64510.
-    let r3_route = dp
-        .bgp_routes("r3", DEFAULT_VRF)
-        .expect("r3 bgp")
-        .get(&p203)
-        .expect("r3 learned 203.0.113.0/24");
+    let r3_route = bgp_route(&dp, "r3", "203.0.113.0/24");
     assert_eq!(r3_route.as_path, vec![64510]);
     assert_eq!(r3_route.confed_as_path, Vec::<u32>::new());
     assert_eq!(r3_route.local_preference, 100);
@@ -702,8 +626,6 @@ router bgp 64496
 
 #[test]
 fn bgp_dynamic_listen_range_default_originate_local_as_allowas_in_and_remove_private_as() {
-    // r1 (AS 65530 private) --eBGP--> r2 (AS 65002, dynamic listen range + remove-private-as +
-    //   local-as 64500 replace-as + default-originate bypassing DENY_ALL) --eBGP--> r3 (AS 65003)
     let r1 = "\
 hostname r1
 interface Loopback0
@@ -737,70 +659,48 @@ router bgp 65002
  neighbor 198.51.100.6 default-originate
  neighbor 198.51.100.6 route-map PERMIT_ALL out
 ";
-    let r3 = "\
-hostname r3
-interface GigabitEthernet0/0
- ip address 198.51.100.6 255.255.255.252
- no shutdown
-router bgp 65003
- bgp router-id 192.0.2.3
- neighbor 198.51.100.5 remote-as 64500
- neighbor 198.51.100.5 allowas-in 1
-";
-
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", parse_device(Platform::CiscoIos, r1))
-        .with_device("r2", parse_device(Platform::CiscoIos, r2))
-        .with_device("r3", parse_device(Platform::CiscoIos, r3));
-
-    let dp = Dataplane::from_snapshot(&snap);
+    let dp = dataplane_from_devices([
+        ("r1", parse_device(Platform::CiscoIos, r1)),
+        ("r2", parse_device(Platform::CiscoIos, r2)),
+        (
+            "r3",
+            ios_bgp_peer(
+                "r3",
+                "198.51.100.6",
+                65003,
+                "192.0.2.3",
+                "198.51.100.5",
+                64500,
+                " neighbor 198.51.100.5 allowas-in 1\n",
+            ),
+        ),
+    ]);
     assert!(dp.report().converged);
 
-    let r3_bgp = dp.bgp_routes("r3", DEFAULT_VRF).expect("r3 bgp");
-    let p203: IpPrefix = "203.0.113.0/24".parse().expect("p203");
-    let p0: IpPrefix = "0.0.0.0/0".parse().expect("default");
-
-    // Dynamic peer r1 -> r2 succeeded, private AS 65530 stripped, local-as 64500 replaced 65002!
-    let r203 = r3_bgp.get(&p203).expect("r3 learned 203.0.113.0/24");
-    assert_eq!(r203.as_path, vec![64500]);
-
-    // Default-originate delivered 0.0.0.0/0 to r3!
-    let r0 = r3_bgp.get(&p0).expect("r3 learned default route");
-    assert_eq!(r0.as_path, vec![64500]);
+    assert_eq!(bgp_route(&dp, "r3", "203.0.113.0/24").as_path, vec![64500]);
+    assert_eq!(bgp_route(&dp, "r3", "0.0.0.0/0").as_path, vec![64500]);
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn bgp_weight_multipath_relax_backup_routes_and_add_path() {
-    // r_dst receives 203.0.113.0/24 from two different ASNs (65001, 65002):
-    // - With `maximum-paths 2` + `multipath-relax`, both paths install in RIB ECMP!
-    // - `backup_bgp_routes` retains both paths, and with `add-path send/receive`,
-    //   r_rr exports BOTH paths to r_client.
-    // - On a second test, `weight 500` on peer1 beats higher LP 300 on peer2.
-    let p1 = "\
-hostname p1
+    let make_p = |idx, eth_ip, asn, peer_ip| {
+        format!(
+            "\
+hostname p{idx}
 interface Loopback0
- ip address 203.0.113.1/24
+ ip address 203.0.113.{idx}/24
 interface Ethernet1
  no switchport
- ip address 198.51.100.1/30
-router bgp 65001
- router-id 192.0.2.1
- neighbor 198.51.100.2 remote-as 65000
+ ip address {eth_ip}/30
+router bgp {asn}
+ router-id 192.0.2.{idx}
+ neighbor {peer_ip} remote-as 65000
  network 203.0.113.0/24
-";
-    let p2 = "\
-hostname p2
-interface Loopback0
- ip address 203.0.113.2/24
-interface Ethernet1
- no switchport
- ip address 198.51.100.5/30
-router bgp 65002
- router-id 192.0.2.2
- neighbor 198.51.100.6 remote-as 65000
- network 203.0.113.0/24
-";
+"
+        )
+    };
+    let p1 = make_p(1, "198.51.100.1", 65001, "198.51.100.2");
+    let p2 = make_p(2, "198.51.100.5", 65002, "198.51.100.6");
     let rr = "\
 hostname rr
 interface Ethernet1
@@ -833,48 +733,29 @@ router bgp 65000
  neighbor 198.51.100.9 remote-as 65000
  neighbor 198.51.100.9 additional-paths receive
 ";
-    let snap = NetworkSnapshot::new()
-        .with_device("p1", parse_device(Platform::AristaEos, p1))
-        .with_device("p2", parse_device(Platform::AristaEos, p2))
-        .with_device("rr", parse_device(Platform::AristaEos, rr))
-        .with_device("client", parse_device(Platform::AristaEos, client));
-
-    let dp = Dataplane::from_snapshot(&snap);
+    let dp = dataplane_from_devices([
+        ("p1", parse_device(Platform::AristaEos, &p1)),
+        ("p2", parse_device(Platform::AristaEos, &p2)),
+        ("rr", parse_device(Platform::AristaEos, rr)),
+        ("client", parse_device(Platform::AristaEos, client)),
+    ]);
     assert!(dp.report().converged);
 
-    let p203: IpPrefix = "203.0.113.0/24".parse().expect("p203");
-    let rr_mp = dp
-        .bgp_multipath_routes("rr", DEFAULT_VRF)
-        .expect("rr mp")
-        .get(&p203)
-        .expect("rr mp 203");
-    assert_eq!(rr_mp.len(), 2, "multipath-relax must install 2 ECMP paths");
-    let rr_rib_routes = dp
-        .vrf_rib("rr", DEFAULT_VRF)
-        .expect("rr rib")
-        .routes_for_prefix(p203)
-        .expect("rr rib 203");
-    assert_eq!(rr_rib_routes.len(), 2);
-
-    // Backup routes retained on rr AND both paths exported to client via add-path!
-    let rr_backups = dp
-        .backup_bgp_routes("rr", DEFAULT_VRF)
-        .expect("rr backups")
-        .get(&p203)
-        .expect("backups");
-    assert_eq!(rr_backups.len(), 2);
-    let client_backups = dp
-        .backup_bgp_routes("client", DEFAULT_VRF)
-        .expect("client backups")
-        .get(&p203)
-        .expect("client received add-path routes");
+    let p203 = ip_pfx("203.0.113.0/24");
     assert_eq!(
-        client_backups.len(),
-        2,
-        "add-path send/receive must advertise both paths to client"
+        dp.bgp_multipath_routes("rr", DEFAULT_VRF).expect("mp")[&p203].len(),
+        2
+    );
+    assert_eq!(rib_routes(&dp, "rr", "203.0.113.0/24").len(), 2);
+    assert_eq!(
+        dp.backup_bgp_routes("rr", DEFAULT_VRF).expect("bk")[&p203].len(),
+        2
+    );
+    assert_eq!(
+        dp.backup_bgp_routes("client", DEFAULT_VRF).expect("bk")[&p203].len(),
+        2
     );
 
-    // Now verify `weight` beats higher local-preference!
     let rr_weight = "\
 hostname rr
 interface Ethernet1
@@ -892,26 +773,17 @@ router bgp 65000
  neighbor 198.51.100.5 remote-as 65002
  neighbor 198.51.100.5 route-map HIGH_LP in
 ";
-    let snap_w = NetworkSnapshot::new()
-        .with_device("p1", parse_device(Platform::AristaEos, p1))
-        .with_device("p2", parse_device(Platform::AristaEos, p2))
-        .with_device("rr", parse_device(Platform::AristaEos, rr_weight));
-    let dp_w = Dataplane::from_snapshot(&snap_w);
-    let winner = dp_w
-        .bgp_routes("rr", DEFAULT_VRF)
-        .expect("rr bgp")
-        .get(&p203)
-        .expect("winner");
+    let dp_w = dataplane_from_configs(
+        Platform::AristaEos,
+        [("p1", p1.as_str()), ("p2", p2.as_str()), ("rr", rr_weight)],
+    );
+    let winner = bgp_route(&dp_w, "rr", "203.0.113.0/24");
     assert_eq!(winner.weight, 500);
-    assert_eq!(winner.peer_ip, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)));
+    assert_eq!(winner.peer_ip, ip4(198, 51, 100, 1));
 }
 
 #[test]
 fn bgp_distribute_list_routemap_continue_and_track_evaluator_failover() {
-    use hier_config_dataplane::TrackEvaluator;
-
-    // 1. TrackEvaluator gating static routes (IP SLA up -> primary 198.51.100.2;
-    //    IP SLA down -> floating static backup 198.51.100.6).
     let r_track = "\
 hostname r-track
 interface GigabitEthernet0/0
@@ -926,27 +798,18 @@ ip route 203.0.113.0 255.255.255.0 198.51.100.2 10 track 1
 ip route 203.0.113.0 255.255.255.0 198.51.100.6 200
 ";
     let snap = NetworkSnapshot::new().with_device("r1", parse_device(Platform::CiscoIos, r_track));
-    let p203: IpPrefix = "203.0.113.0/24".parse().expect("p203");
 
-    let dp_up =
-        Dataplane::from_snapshot_with_tracks(&snap, &TrackEvaluator::new().with_override(1, true));
-    let r_up = dp_up
-        .vrf_rib("r1", DEFAULT_VRF)
-        .expect("rib")
-        .routes_for_prefix(p203)
-        .expect("primary route");
-    assert_eq!(r_up[0].admin_distance, 10);
+    for (up, expected_ad) in [(true, 10u8), (false, 200)] {
+        let dp = Dataplane::from_snapshot_with_tracks(
+            &snap,
+            &TrackEvaluator::new().with_override(1, up),
+        );
+        assert_eq!(
+            rib_routes(&dp, "r1", "203.0.113.0/24")[0].admin_distance,
+            expected_ad
+        );
+    }
 
-    let dp_down =
-        Dataplane::from_snapshot_with_tracks(&snap, &TrackEvaluator::new().with_override(1, false));
-    let r_down = dp_down
-        .vrf_rib("r1", DEFAULT_VRF)
-        .expect("rib")
-        .routes_for_prefix(p203)
-        .expect("floating backup route");
-    assert_eq!(r_down[0].admin_distance, 200);
-
-    // 2. Distribute-list + route-map continue + delete-community + set origin/tag.
     let exp = "\
 hostname exp
 interface Loopback0
@@ -974,38 +837,32 @@ router bgp 65001
  neighbor 198.51.100.2 distribute-list ONLY_203 out
  redistribute connected
 ";
-    let imp = "\
-hostname imp
-interface GigabitEthernet0/0
- ip address 198.51.100.2 255.255.255.252
- no shutdown
-router bgp 65002
- bgp router-id 192.0.2.2
- neighbor 198.51.100.1 remote-as 65001
-";
-    let snap2 = NetworkSnapshot::new()
-        .with_device("exp", parse_device(Platform::CiscoIos, exp))
-        .with_device("imp", parse_device(Platform::CiscoIos, imp));
-    let dp2 = Dataplane::from_snapshot(&snap2);
+    let dp2 = dataplane_from_devices([
+        ("exp", parse_device(Platform::CiscoIos, exp)),
+        (
+            "imp",
+            ios_bgp_peer(
+                "imp",
+                "198.51.100.2",
+                65002,
+                "192.0.2.2",
+                "198.51.100.1",
+                65001,
+                "",
+            ),
+        ),
+    ]);
     assert!(dp2.report().converged);
-    let imp_bgp = dp2.bgp_routes("imp", DEFAULT_VRF).expect("imp bgp");
-    let p_ok: IpPrefix = "203.0.113.1/32".parse().expect("p_ok");
-    let p_blocked: IpPrefix = "192.0.2.1/32".parse().expect("p_blocked");
-    let r_ok = imp_bgp
-        .get(&p_ok)
-        .expect("203.0.113.1/32 permitted via continue");
+    let r_ok = bgp_route(&dp2, "imp", "203.0.113.1/32");
     assert_eq!(r_ok.origin, hier_config_dataplane::BgpOrigin::Igp);
     assert_eq!(r_ok.tag, Some(4242));
     assert!(r_ok.communities.contains("65001:100"));
     assert!(!r_ok.communities.contains("65001:999"));
-    assert!(!imp_bgp.contains_key(&p_blocked));
+    assert!(!bgp_has(&dp2, "imp", "192.0.2.1/32"));
 }
 
 #[test]
 fn recursive_multihop_bgp_nexthop_resolution_and_cycle_guard() {
-    // r1 learns 203.0.113.0/24 via iBGP with next-hop 192.0.2.3, which resolves recursively
-    // across two static hops (192.0.2.3/32 -> 192.0.2.2 -> 198.51.100.2 on Gi0/0).
-    // Also verify a cyclic static next-hop (192.0.2.99 <-> 192.0.2.98) rejects unreachable NH.
     let r1 = "\
 hostname r1
 interface GigabitEthernet0/0
@@ -1043,32 +900,15 @@ router bgp 65001
  network 203.0.113.0 mask 255.255.255.0
  network 198.18.0.0 mask 255.255.255.0
 ";
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", parse_device(Platform::CiscoIos, r1))
-        .with_device("r2", parse_device(Platform::CiscoIos, r2));
-    let dp = Dataplane::from_snapshot(&snap);
+    let dp = dataplane_from_configs(Platform::CiscoIos, [("r1", r1), ("r2", r2)]);
     assert!(dp.report().converged);
 
-    let r1_bgp = dp.bgp_routes("r1", DEFAULT_VRF).expect("r1 bgp");
-    let p_good: IpPrefix = "203.0.113.0/24".parse().expect("p_good");
-    let p_cycle: IpPrefix = "198.18.0.0/24".parse().expect("p_cycle");
-    assert!(
-        r1_bgp.contains_key(&p_good),
-        "2-hop recursive next-hop 192.0.2.3 must resolve"
-    );
-    assert!(
-        !r1_bgp.contains_key(&p_cycle),
-        "cyclic recursive next-hop 192.0.2.98 must be rejected"
-    );
+    assert!(bgp_has(&dp, "r1", "203.0.113.0/24"));
+    assert!(!bgp_has(&dp, "r1", "198.18.0.0/24"));
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn conditional_default_originate_junos_policy_chain_and_all_track_kinds() {
-    use hier_config_dataplane::TrackEvaluator;
-
-    // 1. Conditional default-originate (both matched & unmatched) + mutation-only default-originate
-    //    + distribute-list in + Junos export policy chain!
     let orig = "\
 hostname orig
 interface Loopback0
@@ -1113,51 +953,41 @@ router bgp 65002
  neighbor 198.51.100.1 remote-as 65001
  neighbor 198.51.100.1 distribute-list ALLOW_DEF in
 ";
-    let l2 = "\
-hostname l2
-interface GigabitEthernet0/0
- ip address 198.51.100.6 255.255.255.252
- no shutdown
-router bgp 65003
- bgp router-id 192.0.2.3
- neighbor 198.51.100.5 remote-as 65001
-";
-    let l3 = "\
-hostname l3
-interface GigabitEthernet0/0
- ip address 198.51.100.10 255.255.255.252
- no shutdown
-router bgp 65004
- bgp router-id 192.0.2.4
- neighbor 198.51.100.9 remote-as 65001
-";
-    let snap = NetworkSnapshot::new()
-        .with_device("orig", parse_device(Platform::CiscoIos, orig))
-        .with_device("l1", parse_device(Platform::CiscoIos, l1))
-        .with_device("l2", parse_device(Platform::CiscoIos, l2))
-        .with_device("l3", parse_device(Platform::CiscoIos, l3));
-    let dp = Dataplane::from_snapshot(&snap);
+    let dp = dataplane_from_devices([
+        ("orig", parse_device(Platform::CiscoIos, orig)),
+        ("l1", parse_device(Platform::CiscoIos, l1)),
+        (
+            "l2",
+            ios_bgp_peer(
+                "l2",
+                "198.51.100.6",
+                65003,
+                "192.0.2.3",
+                "198.51.100.5",
+                65001,
+                "",
+            ),
+        ),
+        (
+            "l3",
+            ios_bgp_peer(
+                "l3",
+                "198.51.100.10",
+                65004,
+                "192.0.2.4",
+                "198.51.100.9",
+                65001,
+                "",
+            ),
+        ),
+    ]);
     assert!(dp.report().converged);
-    let p0: IpPrefix = "0.0.0.0/0".parse().expect("p0");
-    assert!(
-        dp.bgp_routes("l1", DEFAULT_VRF)
-            .expect("l1")
-            .contains_key(&p0)
-    );
-    assert!(
-        dp.bgp_routes("l2", DEFAULT_VRF)
-            .is_none_or(|m| !m.contains_key(&p0))
-    );
-    let l3_def = dp
-        .bgp_routes("l3", DEFAULT_VRF)
-        .expect("l3")
-        .get(&p0)
-        .expect("l3 def");
+    assert!(bgp_has(&dp, "l1", "0.0.0.0/0"));
+    assert!(!bgp_has(&dp, "l2", "0.0.0.0/0"));
+    let l3_def = bgp_route(&dp, "l3", "0.0.0.0/0");
     assert!(l3_def.communities.contains("65001:777"));
     assert_eq!(l3_def.as_path, vec![65001, 65099]);
 
-    // 2. TrackEvaluator covering InterfaceLineProtocol (up & shutdown), IpRouteReachability
-    //    (exact match & missing), and IpSlaReachability default_up without override.
     let track_cfg = "\
 hostname r-tracks
 interface GigabitEthernet0/0
@@ -1183,31 +1013,16 @@ ip route 192.0.2.50 255.255.255.255 198.51.100.2 track 5
         &TrackEvaluator::new(),
     );
     let rib = ribs.get(DEFAULT_VRF).expect("default rib");
-    assert!(
-        rib.routes_for_prefix("192.0.2.10/32".parse().expect("p"))
-            .is_some()
-    );
-    assert!(
-        rib.routes_for_prefix("192.0.2.20/32".parse().expect("p"))
-            .is_none()
-    );
-    assert!(
-        rib.routes_for_prefix("192.0.2.30/32".parse().expect("p"))
-            .is_some()
-    );
-    assert!(
-        rib.routes_for_prefix("192.0.2.40/32".parse().expect("p"))
-            .is_none()
-    );
-    assert!(
-        rib.routes_for_prefix("192.0.2.50/32".parse().expect("p"))
-            .is_some()
-    );
+    for (cidr, expected) in [
+        ("192.0.2.10/32", true),
+        ("192.0.2.20/32", false),
+        ("192.0.2.30/32", true),
+        ("192.0.2.40/32", false),
+        ("192.0.2.50/32", true),
+    ] {
+        assert_eq!(rib.routes_for_prefix(ip_pfx(cidr)).is_some(), expected);
+    }
 }
-
-// ---------------------------------------------------------------------------
-// Upstream Batfish corpus validation tests (`#[ignore]`)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn junos_export_policy_chain_and_local_as_without_replace_as() {
@@ -1232,72 +1047,32 @@ set protocols bgp group EBGP neighbor 198.51.100.2 local-as 65099
 ";
     let mut j_dev = parse_device(Platform::JuniperJunos, j_exp);
     j_dev.neutral.routing.bgp_processes[0].redistribute_connected = true;
-    let peer_ios = "\
-hostname peer-ios
-interface GigabitEthernet0/0
- ip address 198.51.100.2 255.255.255.252
- no shutdown
-router bgp 65002
- bgp router-id 192.0.2.2
- maximum-paths 2
- neighbor 198.51.100.1 remote-as 65099
-";
-    let snap_j = NetworkSnapshot::new()
-        .with_device("j-exp", j_dev)
-        .with_device("peer-ios", parse_device(Platform::CiscoIos, peer_ios));
-    let dp_j = Dataplane::from_snapshot(&snap_j);
+    let dp_j = dataplane_from_devices([
+        ("j-exp", j_dev),
+        (
+            "peer-ios",
+            ios_bgp_peer(
+                "peer-ios",
+                "198.51.100.2",
+                65002,
+                "192.0.2.2",
+                "198.51.100.1",
+                65099,
+                " maximum-paths 2\n",
+            ),
+        ),
+    ]);
     assert!(dp_j.report().converged);
-    let p203: IpPrefix = "203.0.113.0/24".parse().expect("p203");
-    let learned = dp_j
-        .bgp_routes("peer-ios", DEFAULT_VRF)
-        .expect("peer bgp")
-        .get(&p203)
-        .expect("learned via Junos policy chain");
+    let learned = bgp_route(&dp_j, "peer-ios", "203.0.113.0/24");
     assert_eq!(learned.med, 77);
     assert_eq!(learned.as_path, vec![65099, 65001]);
 }
 
-fn find_upstream_batfish_corpus() -> Option<std::path::PathBuf> {
-    use std::path::{Path, PathBuf};
-    if let Ok(env_path) = std::env::var("BATFISH_CORPUS_DIR") {
-        let p = PathBuf::from(env_path);
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .ok()?;
-    let direct = workspace_root.join(".cache/batfish-corpus");
-    if direct.is_dir() {
-        return Some(direct);
-    }
-    let dot_git = workspace_root.join(".git");
-    if dot_git.is_file()
-        && let Ok(content) = std::fs::read_to_string(&dot_git)
-        && let Some(gitdir) = content.trim().strip_prefix("gitdir:").map(str::trim)
-    {
-        let gitdir_path = PathBuf::from(gitdir);
-        if let Some(main_repo) = gitdir_path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-        {
-            let candidate = main_repo.join(".cache/batfish-corpus");
-            if candidate.is_dir() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
+// ---------------------------------------------------------------------------
+// Upstream Batfish corpus validation tests (`#[ignore]`)
+// ---------------------------------------------------------------------------
 
-fn load_corpus_config(
-    corpus: &std::path::Path,
-    rel_path: &str,
-    platform: Platform,
-) -> NeutralDeviceConfig {
+fn load_corpus_config(corpus: &Path, rel_path: &str, platform: Platform) -> NeutralDeviceConfig {
     let raw = std::fs::read_to_string(corpus.join(rel_path))
         .unwrap_or_else(|e| panic!("read {rel_path}: {e}"));
     let cleaned: String = raw
@@ -1310,9 +1085,17 @@ fn load_corpus_config(
     lower_tree(&tree).unwrap_or_else(|e| panic!("lower {rel_path}: {e:?}"))
 }
 
+fn corpus_dp(corpus: &Path, base: &str, nodes: &[(&str, Platform)]) -> Dataplane {
+    dataplane_from_devices(nodes.iter().map(|&(name, plat)| {
+        (
+            name,
+            load_corpus_config(corpus, &format!("{base}/{name}"), plat),
+        )
+    }))
+}
+
 #[test]
 #[ignore = "requires upstream Batfish corpus in .cache/batfish-corpus/"]
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn upstream_batfish_bgp_and_rpl_testrigs() {
     let Some(corpus) = find_upstream_batfish_corpus() else {
         eprintln!(
@@ -1324,32 +1107,19 @@ fn upstream_batfish_bgp_and_rpl_testrigs() {
 
     // 1. route-reflection/rrrc
     {
-        let base = format!("{res}/dataplane/ibdp/route-reflection/rrrc/configs");
-        let snap = NetworkSnapshot::new()
-            .with_device(
-                "rr",
-                load_corpus_config(&corpus, &format!("{base}/rr"), Platform::CiscoIos),
-            )
-            .with_device(
-                "rrcb",
-                load_corpus_config(&corpus, &format!("{base}/rrcb"), Platform::CiscoIos),
-            )
-            .with_device(
-                "rrcm",
-                load_corpus_config(&corpus, &format!("{base}/rrcm"), Platform::CiscoIos),
-            )
-            .with_device(
-                "nrrcb",
-                load_corpus_config(&corpus, &format!("{base}/nrrcb"), Platform::CiscoIos),
-            )
-            .with_device(
-                "nrrcm",
-                load_corpus_config(&corpus, &format!("{base}/nrrcm"), Platform::CiscoIos),
-            );
-        let dp = Dataplane::from_snapshot(&snap);
+        let dp = corpus_dp(
+            &corpus,
+            &format!("{res}/dataplane/ibdp/route-reflection/rrrc/configs"),
+            &[
+                ("rr", Platform::CiscoIos),
+                ("rrcb", Platform::CiscoIos),
+                ("rrcm", Platform::CiscoIos),
+                ("nrrcb", Platform::CiscoIos),
+                ("nrrcm", Platform::CiscoIos),
+            ],
+        );
         assert!(dp.report().converged, "rrrc must converge");
-        let rr_bgp = dp.bgp_routes("rr", DEFAULT_VRF).expect("rr bgp");
-        assert!(rr_bgp.contains_key(&"4.0.0.0/32".parse::<IpPrefix>().expect("p")));
+        assert!(bgp_has(&dp, "rr", "4.0.0.0/32"));
     }
 
     // 2. bgp-confederation-arista-nxos
@@ -1366,11 +1136,7 @@ fn upstream_batfish_bgp_and_rpl_testrigs() {
             n2.neutral.routing.bgp_processes[0].confederation_id,
             Some(64510)
         );
-        let snap = NetworkSnapshot::new()
-            .with_device("a1", a1)
-            .with_device("n2", n2)
-            .with_device("x", x);
-        let dp = Dataplane::from_snapshot(&snap);
+        let dp = dataplane_from_devices([("a1", a1), ("n2", n2), ("x", x)]);
         assert!(
             dp.report().converged,
             "bgp-confederation-arista-nxos must converge"
@@ -1379,72 +1145,42 @@ fn upstream_batfish_bgp_and_rpl_testrigs() {
 
     // 3. bgp-local-pref-ebgp
     {
-        let base = format!("{res}/dataplane/ibdp/bgp-local-pref-ebgp/configs");
-        let snap = NetworkSnapshot::new()
-            .with_device(
-                "r1",
-                load_corpus_config(&corpus, &format!("{base}/r1"), Platform::CiscoIos),
-            )
-            .with_device(
-                "r2",
-                load_corpus_config(&corpus, &format!("{base}/r2"), Platform::CiscoIos),
-            );
-        let dp = Dataplane::from_snapshot(&snap);
+        let dp = corpus_dp(
+            &corpus,
+            &format!("{res}/dataplane/ibdp/bgp-local-pref-ebgp/configs"),
+            &[("r1", Platform::CiscoIos), ("r2", Platform::CiscoIos)],
+        );
         assert!(dp.report().converged);
-        let r2_route = dp
-            .bgp_routes("r2", DEFAULT_VRF)
-            .expect("r2 bgp")
-            .get(&"100.0.0.0/8".parse::<IpPrefix>().expect("p"))
-            .expect("r2 learned 100.0.0.0/8");
         assert_eq!(
-            r2_route.local_preference, 100,
+            bgp_route(&dp, "r2", "100.0.0.0/8").local_preference,
+            100,
             "eBGP resets local-pref to 100"
         );
     }
 
     // 4. arista-bgp-default-originate
     {
-        let base =
-            format!("{res}/vendor/arista/grammar/snapshots/arista-bgp-default-originate/configs");
-        let snap = NetworkSnapshot::new()
-            .with_device(
-                "arista-originator",
-                load_corpus_config(
-                    &corpus,
-                    &format!("{base}/arista-originator"),
-                    Platform::AristaEos,
-                ),
-            )
-            .with_device(
-                "ios-listener",
-                load_corpus_config(&corpus, &format!("{base}/ios-listener"), Platform::CiscoIos),
-            );
-        let dp = Dataplane::from_snapshot(&snap);
+        let dp = corpus_dp(
+            &corpus,
+            &format!("{res}/vendor/arista/grammar/snapshots/arista-bgp-default-originate/configs"),
+            &[
+                ("arista-originator", Platform::AristaEos),
+                ("ios-listener", Platform::CiscoIos),
+            ],
+        );
         assert!(dp.report().converged);
-        let p0: IpPrefix = "0.0.0.0/0".parse().expect("p0");
-        let vrf1 = dp.bgp_routes("ios-listener", "VRF1").expect("VRF1 bgp");
-        let r_vrf1 = vrf1.get(&p0).expect("VRF1 received default-originate");
+        let r_vrf1 = bgp_route_vrf(&dp, "ios-listener", "VRF1", "0.0.0.0/0");
         assert!(r_vrf1.communities.contains("111:222"));
         assert!(r_vrf1.communities.contains("333:444"));
         assert_eq!(r_vrf1.as_path, vec![1, 1234]);
-        let vrf2 = dp.bgp_routes("ios-listener", "VRF2").expect("VRF2 bgp");
-        let r_vrf2 = vrf2.get(&p0).expect("VRF2 received default-originate");
         assert!(
-            r_vrf2.communities.is_empty(),
+            bgp_route_vrf(&dp, "ios-listener", "VRF2", "0.0.0.0/0")
+                .communities
+                .is_empty(),
             "send-community not enabled on VRF2"
         );
-        assert!(
-            dp.bgp_routes("ios-listener", "VRF3")
-                .and_then(|m| m.get(&p0))
-                .is_none(),
-            "UNDEFINED route-map must not originate default"
-        );
-        assert!(
-            dp.bgp_routes("ios-listener", "VRF4")
-                .and_then(|m| m.get(&p0))
-                .is_some(),
-            "VRF4 unconditional default-originate must succeed"
-        );
+        assert!(!bgp_has_vrf(&dp, "ios-listener", "VRF3", "0.0.0.0/0"));
+        assert!(bgp_has_vrf(&dp, "ios-listener", "VRF4", "0.0.0.0/0"));
     }
 
     // 5. arista-bgp-local-as
@@ -1453,16 +1189,9 @@ fn upstream_batfish_bgp_and_rpl_testrigs() {
         let r1 = load_corpus_config(&corpus, &format!("{base}/r1"), Platform::AristaEos);
         let mut r2 = load_corpus_config(&corpus, &format!("{base}/r2"), Platform::AristaEos);
         r2.neutral.routing.bgp_processes[0].redistribute_connected = true;
-        let snap = NetworkSnapshot::new()
-            .with_device("r1", r1)
-            .with_device("r2", r2);
-        let dp = Dataplane::from_snapshot(&snap);
+        let dp = dataplane_from_devices([("r1", r1), ("r2", r2)]);
         assert!(dp.report().converged);
-        let r1_bgp = dp.bgp_routes("r1", DEFAULT_VRF).expect("r1 bgp");
-        let r_lo = r1_bgp
-            .get(&"2.2.2.2/32".parse::<IpPrefix>().expect("p"))
-            .expect("r1 learned r2 loopback via local-as 2");
-        assert_eq!(r_lo.as_path, vec![2]);
+        assert_eq!(bgp_route(&dp, "r1", "2.2.2.2/32").as_path, vec![2]);
     }
 
     // 6. arista-bgp-multipath-relax
@@ -1485,30 +1214,18 @@ fn upstream_batfish_bgp_and_rpl_testrigs() {
 
     // 7. arista-bgp-remove-private-as
     {
-        let base =
-            format!("{res}/vendor/arista/grammar/snapshots/arista-bgp-remove-private-as/configs");
-        let snap = NetworkSnapshot::new()
-            .with_device(
-                "r1",
-                load_corpus_config(&corpus, &format!("{base}/r1"), Platform::AristaEos),
-            )
-            .with_device(
-                "r2",
-                load_corpus_config(&corpus, &format!("{base}/r2"), Platform::AristaEos),
-            )
-            .with_device(
-                "r3",
-                load_corpus_config(&corpus, &format!("{base}/r3"), Platform::AristaEos),
-            );
-        let dp = Dataplane::from_snapshot(&snap);
+        let dp = corpus_dp(
+            &corpus,
+            &format!("{res}/vendor/arista/grammar/snapshots/arista-bgp-remove-private-as/configs"),
+            &[
+                ("r1", Platform::AristaEos),
+                ("r2", Platform::AristaEos),
+                ("r3", Platform::AristaEos),
+            ],
+        );
         assert!(dp.report().converged);
-        let r3_route = dp
-            .bgp_routes("r3", DEFAULT_VRF)
-            .expect("r3 bgp")
-            .get(&"1.1.1.1/32".parse::<IpPrefix>().expect("p"))
-            .expect("r3 learned 1.1.1.1/32");
         assert_eq!(
-            r3_route.as_path,
+            bgp_route(&dp, "r3", "1.1.1.1/32").as_path,
             vec![2],
             "private AS 65530 must be stripped"
         );
@@ -1516,22 +1233,16 @@ fn upstream_batfish_bgp_and_rpl_testrigs() {
 
     // 8. bgp-routemap-with-continue
     {
-        let base = format!("{res}/grammar/cisco/testrigs/bgp-routemap-with-continue/configs");
-        let snap = NetworkSnapshot::new()
-            .with_device(
-                "exporter",
-                load_corpus_config(&corpus, &format!("{base}/exporter"), Platform::CiscoIos),
-            )
-            .with_device(
-                "importer",
-                load_corpus_config(&corpus, &format!("{base}/importer"), Platform::CiscoIos),
-            );
-        let dp = Dataplane::from_snapshot(&snap);
+        let dp = corpus_dp(
+            &corpus,
+            &format!("{res}/grammar/cisco/testrigs/bgp-routemap-with-continue/configs"),
+            &[
+                ("exporter", Platform::CiscoIos),
+                ("importer", Platform::CiscoIos),
+            ],
+        );
         assert!(dp.report().converged);
-        let imp_bgp = dp
-            .bgp_routes("importer", DEFAULT_VRF)
-            .expect("importer bgp");
-        assert!(imp_bgp.contains_key(&"1.1.1.1/32".parse::<IpPrefix>().expect("p32")));
-        assert!(!imp_bgp.contains_key(&"1.1.1.2/31".parse::<IpPrefix>().expect("p31")));
+        assert!(bgp_has(&dp, "importer", "1.1.1.1/32"));
+        assert!(!bgp_has(&dp, "importer", "1.1.1.2/31"));
     }
 }

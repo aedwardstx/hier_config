@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use hier_config_ir::{DEFAULT_VRF, IpPrefix, NatDirection, NatKind, NatRule};
 use hier_config_topology::NetworkSnapshot;
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
 
 /// Topology-wide question returning all configured NAT rules (IPv4, IPv6,
 /// NAT64, NAT66, and L4 port-forwarding) and, optionally, load-balancer
@@ -34,63 +34,28 @@ impl Default for NatRulesQuestion {
     }
 }
 
+impl_question_builders!(NatRulesQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+    const_some direction: NatDirection => with_direction,
+    const_set include_virtual_servers: bool => with_include_virtual_servers,
+});
+
 impl NatRulesQuestion {
-    /// Creates a new [`NatRulesQuestion`] covering all devices, directions, and VIPs.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned rows to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts returned rows to a single [`NatDirection`] (`Source` or `Destination`).
-    #[must_use]
-    pub const fn with_direction(mut self, direction: NatDirection) -> Self {
-        self.direction = Some(direction);
-        self
-    }
-
-    /// Controls whether standalone load-balancer `virtual_servers` are included
-    /// as destination-translation rows.
-    #[must_use]
-    pub const fn with_include_virtual_servers(mut self, include: bool) -> Self {
-        self.include_virtual_servers = include;
-        self
-    }
-
     /// Executes the topology-wide NAT query over `snapshot`.
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("interface", AnswerColumnType::String),
-            AnswerColumn::new("name", AnswerColumnType::String),
-            AnswerColumn::new("source", AnswerColumnType::String),
-            AnswerColumn::new("direction", AnswerColumnType::String),
-            AnswerColumn::new("kind", AnswerColumnType::String),
-            AnswerColumn::new("address_family", AnswerColumnType::String),
-            AnswerColumn::new("match_prefix", AnswerColumnType::String),
-            AnswerColumn::new("translated_prefix", AnswerColumnType::String),
-            AnswerColumn::new("ip_protocol", AnswerColumnType::Integer),
-            AnswerColumn::new("match_port", AnswerColumnType::Integer),
-            AnswerColumn::new("translated_port", AnswerColumnType::Integer),
-            AnswerColumn::new("match_acl", AnswerColumnType::String),
-            AnswerColumn::new("pool_name", AnswerColumnType::String),
-            AnswerColumn::new("overload", AnswerColumnType::Boolean),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "vrf": Str, "interface": Str, "name": Str, "source": Str,
+            "direction": Str, "kind": Str, "address_family": Str, "match_prefix": Str,
+            "translated_prefix": Str, "ip_protocol": Int, "match_port": Int,
+            "translated_port": Int, "match_acl": Str, "pool_name": Str,
+            "overload": Bool,
+        };
 
         let mut rows = Vec::new();
-        for (device_name, device) in snapshot.devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == device_name) {
-                continue;
-            }
+        for (device_name, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             let mut seen_dnat_names: BTreeSet<&str> = BTreeSet::new();
 
             for rule in device.neutral.nat_rules() {
@@ -138,36 +103,20 @@ impl NatRulesQuestion {
                     };
 
                     rows.push(
-                        AnswerRow::new()
-                            .with_value("node", device_name.as_str())
-                            .with_value("vrf", vs.vrf.as_str())
-                            .with_value("interface", AnswerValue::Null)
-                            .with_value("name", vs.name.as_str())
-                            .with_value("source", "virtual_server")
-                            .with_value("direction", "destination")
-                            .with_value("kind", "virtual_server")
-                            .with_value("address_family", af)
-                            .with_value("match_prefix", vip_pfx)
-                            .with_value("translated_prefix", translated_pfx)
-                            .with_value(
-                                "ip_protocol",
-                                vs.protocol
-                                    .map_or(AnswerValue::Null, |p| AnswerValue::UInt(u64::from(p))),
-                            )
-                            .with_value(
-                                "match_port",
-                                vs.vip_port
-                                    .map_or(AnswerValue::Null, |p| AnswerValue::UInt(u64::from(p))),
-                            )
-                            .with_value("translated_port", translated_port)
-                            .with_value(
-                                "match_acl",
-                                vs.source_filter_acl
-                                    .as_deref()
-                                    .map_or(AnswerValue::Null, |a| AnswerValue::String(a.into())),
-                            )
-                            .with_value("pool_name", vs.pool_name.as_str())
-                            .with_value("overload", vs.vip_port.is_some()),
+                        answer_row! {
+                            "node" => device_name.as_str(), "vrf" => vs.vrf.as_str(),
+                            "interface" => AnswerValue::Null,
+                            "name" => vs.name.as_str(), "source" => "virtual_server",
+                            "direction" => "destination", "kind" => "virtual_server",
+                            "address_family" => af, "match_prefix" => vip_pfx,
+                            "translated_prefix" => translated_pfx,
+                            "ip_protocol" => vs.protocol .map_or(AnswerValue::Null, |p| AnswerValue::UInt(u64::from(p))),
+                            "match_port" => vs.vip_port .map_or(AnswerValue::Null, |p| AnswerValue::UInt(u64::from(p))),
+                            "translated_port" => translated_port,
+                            "match_acl" => vs.source_filter_acl .as_deref() .map_or(AnswerValue::Null, |a| AnswerValue::String(a.into())),
+                            "pool_name" => vs.pool_name.as_str(),
+                            "overload" => vs.vip_port.is_some(),
+                        },
                     );
                 }
             }
@@ -186,58 +135,21 @@ fn nat_rule_row(device_name: &str, rule: &NatRule) -> AnswerRow {
         NatKind::Static => "static",
         NatKind::DynamicPool => "dynamic_pool",
     };
-    AnswerRow::new()
-        .with_value("node", device_name)
-        .with_value("vrf", rule.vrf.as_deref().unwrap_or(DEFAULT_VRF))
-        .with_value(
-            "interface",
-            rule.interface
-                .as_deref()
-                .map_or(AnswerValue::Null, |i| AnswerValue::String(i.into())),
-        )
-        .with_value("name", rule.name.as_str())
-        .with_value("source", "nat_rule")
-        .with_value("direction", direction)
-        .with_value("kind", kind)
-        .with_value("address_family", classify_rule_af(rule))
-        .with_value(
-            "match_prefix",
-            rule.match_prefix
-                .map_or(AnswerValue::Null, |p| AnswerValue::String(p.to_string())),
-        )
-        .with_value(
-            "translated_prefix",
-            rule.translated_prefix
-                .map_or(AnswerValue::Null, |p| AnswerValue::String(p.to_string())),
-        )
-        .with_value(
-            "ip_protocol",
-            rule.ip_protocol
-                .map_or(AnswerValue::Null, |p| AnswerValue::UInt(u64::from(p))),
-        )
-        .with_value(
-            "match_port",
-            rule.match_port
-                .map_or(AnswerValue::Null, |p| AnswerValue::UInt(u64::from(p))),
-        )
-        .with_value(
-            "translated_port",
-            rule.translated_port
-                .map_or(AnswerValue::Null, |p| AnswerValue::UInt(u64::from(p))),
-        )
-        .with_value(
-            "match_acl",
-            rule.match_acl
-                .as_deref()
-                .map_or(AnswerValue::Null, |a| AnswerValue::String(a.into())),
-        )
-        .with_value(
-            "pool_name",
-            rule.pool_name
-                .as_deref()
-                .map_or(AnswerValue::Null, |p| AnswerValue::String(p.into())),
-        )
-        .with_value("overload", rule.overload)
+    answer_row! {
+        "node" => device_name, "vrf" => rule.vrf.as_deref().unwrap_or(DEFAULT_VRF),
+        "interface" => rule.interface .as_deref() .map_or(AnswerValue::Null, |i| AnswerValue::String(i.into())),
+        "name" => rule.name.as_str(), "source" => "nat_rule",
+        "direction" => direction, "kind" => kind,
+        "address_family" => classify_rule_af(rule),
+        "match_prefix" => rule.match_prefix .map_or(AnswerValue::Null, |p| AnswerValue::String(p.to_string())),
+        "translated_prefix" => rule.translated_prefix .map_or(AnswerValue::Null, |p| AnswerValue::String(p.to_string())),
+        "ip_protocol" => rule.ip_protocol .map_or(AnswerValue::Null, |p| AnswerValue::UInt(u64::from(p))),
+        "match_port" => rule.match_port .map_or(AnswerValue::Null, |p| AnswerValue::UInt(u64::from(p))),
+        "translated_port" => rule.translated_port .map_or(AnswerValue::Null, |p| AnswerValue::UInt(u64::from(p))),
+        "match_acl" => rule.match_acl .as_deref() .map_or(AnswerValue::Null, |a| AnswerValue::String(a.into())),
+        "pool_name" => rule.pool_name .as_deref() .map_or(AnswerValue::Null, |p| AnswerValue::String(p.into())),
+        "overload" => rule.overload,
+    }
 }
 
 const fn classify_rule_af(rule: &NatRule) -> &'static str {

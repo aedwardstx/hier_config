@@ -35,6 +35,7 @@ pub mod fdd;
 pub mod fib;
 pub mod firewall;
 pub mod header_space;
+pub(crate) mod ip_family;
 pub mod ipv6_routing;
 pub mod isis;
 pub mod linux_tc;
@@ -214,6 +215,30 @@ pub(crate) fn parallel_worker_count(item_count: usize) -> usize {
     let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     let divisor = if override_min > 0 { 1 } else { 16 };
     cpus.min((item_count / divisor).max(1)).max(1)
+}
+
+/// Evaluates `chunk_fn` over `items`, splitting across `workers` scoped threads when `workers > 1`.
+pub(crate) fn parallel_chunk_flat_map<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    chunk_fn: impl Fn(&[T]) -> Vec<R> + Sync,
+) -> Vec<R> {
+    if workers <= 1 || items.len() <= 1 {
+        return chunk_fn(items);
+    }
+    let chunk_size = items.len().div_ceil(workers);
+    let chunk_fn = &chunk_fn;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .chunks(chunk_size)
+            .map(|chunk| s.spawn(move || chunk_fn(chunk)))
+            .collect();
+        let mut all = Vec::with_capacity(items.len());
+        for h in handles {
+            all.extend(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        }
+        all
+    })
 }
 
 /// Bounded device batch size for parallel FIB compilation so transient per-thread
@@ -895,6 +920,20 @@ impl Dataplane {
         &self.inner.converged.tracks
     }
 
+    fn lazy_vrf_slot<'a, S, T>(
+        source: &BTreeMap<String, BTreeMap<String, S>>,
+        slots_lock: &'a OnceLock<BTreeMap<String, BTreeMap<String, OnceLock<T>>>>,
+        node: &str,
+        vrf: &str,
+        init: impl FnOnce() -> T,
+    ) -> Option<&'a T> {
+        if !source.get(node).is_some_and(|vrfs| vrfs.contains_key(vrf)) {
+            return None;
+        }
+        let slots = slots_lock.get_or_init(|| build_lazy_vrf_slot_map(source));
+        Some(slots.get(node)?.get(vrf)?.get_or_init(init))
+    }
+
     /// Returns the converged BGP Loc-RIB for `(node, vrf)`, if present.
     pub fn bgp_routes(
         &self,
@@ -902,23 +941,18 @@ impl Dataplane {
         vrf: &str,
     ) -> Option<&BTreeMap<hier_config_ir::IpPrefix, BgpRoute>> {
         let conv = &self.inner.converged;
-        if !conv
-            .packed_bgp_loc
-            .get(node)
-            .is_some_and(|vrfs| vrfs.contains_key(vrf))
-        {
-            return None;
-        }
-        let slots = conv
-            .unpacked_bgp_loc
-            .get_or_init(|| build_lazy_vrf_slot_map(&conv.packed_bgp_loc));
-        let slot = slots.get(node)?.get(vrf)?;
-        Some(slot.get_or_init(|| {
-            conv.packed_bgp_loc
-                .get(node)
-                .and_then(|m| m.get(vrf))
-                .map_or_else(BTreeMap::new, |p| p.to_bgp_loc_rib(&conv.route_arena))
-        }))
+        Self::lazy_vrf_slot(
+            &conv.packed_bgp_loc,
+            &conv.unpacked_bgp_loc,
+            node,
+            vrf,
+            || {
+                conv.packed_bgp_loc
+                    .get(node)
+                    .and_then(|m| m.get(vrf))
+                    .map_or_else(BTreeMap::new, |p| p.to_bgp_loc_rib(&conv.route_arena))
+            },
+        )
     }
 
     /// Returns the winning BGP multipath/ECMP routes for `(node, vrf)`, if present.
@@ -928,25 +962,19 @@ impl Dataplane {
         vrf: &str,
     ) -> Option<&BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>> {
         let conv = &self.inner.converged;
-        if !conv
-            .packed_bgp_loc
-            .get(node)
-            .is_some_and(|vrfs| vrfs.contains_key(vrf))
-        {
-            return None;
-        }
-        let slots = conv
-            .unpacked_bgp_multipath
-            .get_or_init(|| build_lazy_vrf_slot_map(&conv.packed_bgp_loc));
-        let slot = slots.get(node)?.get(vrf)?;
-        Some(slot.get_or_init(|| {
-            let entry = conv.packed_bgp_multipath.get(node).and_then(|m| m.get(vrf));
-            unpack_compact_bgp_multi(
-                entry,
-                conv.packed_bgp_loc.get(node).and_then(|m| m.get(vrf)),
-                &conv.route_arena,
-            )
-        }))
+        Self::lazy_vrf_slot(
+            &conv.packed_bgp_loc,
+            &conv.unpacked_bgp_multipath,
+            node,
+            vrf,
+            || {
+                unpack_compact_bgp_multi(
+                    conv.packed_bgp_multipath.get(node).and_then(|m| m.get(vrf)),
+                    conv.packed_bgp_loc.get(node).and_then(|m| m.get(vrf)),
+                    &conv.route_arena,
+                )
+            },
+        )
     }
 
     /// Returns all ranked BGP candidate routes (best + backups) for `(node, vrf)`, if present.
@@ -956,40 +984,35 @@ impl Dataplane {
         vrf: &str,
     ) -> Option<&BTreeMap<hier_config_ir::IpPrefix, Vec<BgpRoute>>> {
         let conv = &self.inner.converged;
-        if !conv
-            .packed_bgp_loc
-            .get(node)
-            .is_some_and(|vrfs| vrfs.contains_key(vrf))
-        {
-            return None;
-        }
-        let slots = conv
-            .unpacked_backup_bgp
-            .get_or_init(|| build_lazy_vrf_slot_map(&conv.packed_bgp_loc));
-        let slot = slots.get(node)?.get(vrf)?;
-        Some(slot.get_or_init(|| {
-            if let Some(entry) = conv.packed_backup_bgp.get(node).and_then(|m| m.get(vrf)) {
-                unpack_compact_bgp_multi(
-                    Some(entry),
-                    conv.packed_bgp_loc.get(node).and_then(|m| m.get(vrf)),
-                    &conv.route_arena,
-                )
-            } else {
-                let backup_index = conv.bgp_backup_index.get_or_init(|| {
-                    control_plane::BgpBackupIndex::new(&self.inner.snapshot, &conv.topology)
-                });
-                control_plane::compute_single_vrf_bgp_backup_rib(
-                    &self.inner.snapshot,
-                    backup_index,
-                    &conv.packed_ribs,
-                    &conv.packed_bgp_loc,
-                    &conv.packed_backup_bgp,
-                    &conv.route_arena,
-                    node,
-                    vrf,
-                )
-            }
-        }))
+        Self::lazy_vrf_slot(
+            &conv.packed_bgp_loc,
+            &conv.unpacked_backup_bgp,
+            node,
+            vrf,
+            || {
+                if let Some(entry) = conv.packed_backup_bgp.get(node).and_then(|m| m.get(vrf)) {
+                    unpack_compact_bgp_multi(
+                        Some(entry),
+                        conv.packed_bgp_loc.get(node).and_then(|m| m.get(vrf)),
+                        &conv.route_arena,
+                    )
+                } else {
+                    let backup_index = conv.bgp_backup_index.get_or_init(|| {
+                        control_plane::BgpBackupIndex::new(&self.inner.snapshot, &conv.topology)
+                    });
+                    control_plane::compute_single_vrf_bgp_backup_rib(
+                        &self.inner.snapshot,
+                        backup_index,
+                        &conv.packed_ribs,
+                        &conv.packed_bgp_loc,
+                        &conv.packed_backup_bgp,
+                        &conv.route_arena,
+                        node,
+                        vrf,
+                    )
+                }
+            },
+        )
     }
 
     /// Returns all established directed IS-IS L1/L2 adjacencies in this dataplane.
@@ -1092,26 +1115,21 @@ impl Dataplane {
         if let Some(all) = conv.unpacked_ribs.get() {
             return all.get(node).and_then(|vrfs| vrfs.get(vrf));
         }
-        if !conv
-            .packed_ribs
-            .get(node)
-            .is_some_and(|vrfs| vrfs.contains_key(vrf))
-        {
-            return None;
-        }
-        let slots = conv
-            .unpacked_vrf_ribs
-            .get_or_init(|| build_lazy_vrf_slot_map(&conv.packed_ribs));
-        let slot = slots.get(node)?.get(vrf)?;
-        Some(slot.get_or_init(|| {
-            conv.packed_ribs
-                .get(node)
-                .and_then(|vrfs| vrfs.get(vrf))
-                .map_or_else(
-                    || VrfRib::new(vrf),
-                    |packed| packed.to_vrf_rib(&conv.route_arena),
-                )
-        }))
+        Self::lazy_vrf_slot(
+            &conv.packed_ribs,
+            &conv.unpacked_vrf_ribs,
+            node,
+            vrf,
+            || {
+                conv.packed_ribs
+                    .get(node)
+                    .and_then(|vrfs| vrfs.get(vrf))
+                    .map_or_else(
+                        || VrfRib::new(vrf),
+                        |packed| packed.to_vrf_rib(&conv.route_arena),
+                    )
+            },
+        )
     }
 
     /// Returns all VRF FIBs for `node`, if present.
@@ -1256,48 +1274,20 @@ fn unpack_all_ribs(
 ) -> BTreeMap<String, BTreeMap<String, VrfRib>> {
     let items: Vec<(&String, &BTreeMap<String, PackedVrfRib>)> = packed_ribs.iter().collect();
     let workers = parallel_worker_count(items.len());
-    let mut out: BTreeMap<String, BTreeMap<String, VrfRib>> = BTreeMap::new();
-    if workers <= 1 {
-        for (node, vrfs) in items {
-            let mut node_map = BTreeMap::new();
-            for (vrf, packed) in vrfs {
-                node_map.insert(vrf.clone(), packed.to_vrf_rib(arena));
-            }
-            out.insert(node.clone(), node_map);
-        }
-        return out;
-    }
-    let chunk_size = items.len().div_ceil(workers);
-    let chunk_results: Vec<Vec<(String, BTreeMap<String, VrfRib>)>> = std::thread::scope(|s| {
-        let handles: Vec<_> = items
-            .chunks(chunk_size)
-            .map(|chunk| {
-                s.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|&(node, vrfs)| {
-                            let mut node_map = BTreeMap::new();
-                            for (vrf, packed) in vrfs {
-                                node_map.insert(vrf.clone(), packed.to_vrf_rib(arena));
-                            }
-                            (node.clone(), node_map)
-                        })
-                        .collect::<Vec<_>>()
-                })
+    parallel_chunk_flat_map(&items, workers, |chunk| {
+        chunk
+            .iter()
+            .map(|&(node, vrfs)| {
+                let node_map = vrfs
+                    .iter()
+                    .map(|(vrf, packed)| (vrf.clone(), packed.to_vrf_rib(arena)))
+                    .collect();
+                (node.clone(), node_map)
             })
-            .collect();
-        let mut results = Vec::with_capacity(handles.len());
-        for h in handles {
-            results.push(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
-        }
-        results
-    });
-    for chunk in chunk_results {
-        for (node, node_map) in chunk {
-            out.insert(node, node_map);
-        }
-    }
-    out
+            .collect()
+    })
+    .into_iter()
+    .collect()
 }
 
 fn compile_all_fibs_from_packed(
@@ -1332,45 +1322,29 @@ fn compile_all_fibs_from_packed(
             }
         } else {
             let remote_bases = cache.remote_bases_map();
-            let sub_chunk = batch.len().div_ceil(workers);
-            let batch_results: Vec<Vec<(String, BTreeMap<String, VrfFib>)>> =
-                std::thread::scope(|s| {
-                    let handles: Vec<_> = batch
-                        .chunks(sub_chunk)
-                        .map(|chunk| {
-                            s.spawn(move || {
-                                let mut local_cache = SharedFibCache::new();
-                                chunk
-                                    .iter()
-                                    .map(|&(device_name, model, packed_vrfs)| {
-                                        (
-                                            device_name.clone(),
-                                            fib::compile_device_fibs_from_packed_with_remote_bases(
-                                                model,
-                                                packed_vrfs,
-                                                arena,
-                                                remote_bases,
-                                                &mut local_cache,
-                                            ),
-                                        )
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                        })
-                        .collect();
-                    let mut results = Vec::with_capacity(handles.len());
-                    for h in handles {
-                        results.push(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
-                    }
-                    results
-                });
-            for chunk in batch_results {
-                for (device_name, mut forwarding_tables) in chunk {
-                    for fib in forwarding_tables.values_mut() {
-                        fib.dedup_relative_with(&mut cache);
-                    }
-                    fibs.insert(device_name, forwarding_tables);
+            let compiled = parallel_chunk_flat_map(batch, workers, |chunk| {
+                let mut local_cache = SharedFibCache::new();
+                chunk
+                    .iter()
+                    .map(|&(device_name, model, packed_vrfs)| {
+                        (
+                            device_name.clone(),
+                            fib::compile_device_fibs_from_packed_with_remote_bases(
+                                model,
+                                packed_vrfs,
+                                arena,
+                                remote_bases,
+                                &mut local_cache,
+                            ),
+                        )
+                    })
+                    .collect()
+            });
+            for (device_name, mut forwarding_tables) in compiled {
+                for fib in forwarding_tables.values_mut() {
+                    fib.dedup_relative_with(&mut cache);
                 }
+                fibs.insert(device_name, forwarding_tables);
             }
         }
     }
@@ -1408,48 +1382,27 @@ fn routing_referenced_acls_equal(
     if a.ipv4_acls() == b.ipv4_acls() {
         return true;
     }
-    for bgp in &a.routing.bgp_processes {
-        for nbr in bgp.neighbors.values() {
-            if let Some(name) = &nbr.distribute_list_in
-                && a.ipv4_acls().and_then(|m| m.get(name))
-                    != b.ipv4_acls().and_then(|m| m.get(name))
-            {
-                return false;
-            }
-            if let Some(name) = &nbr.distribute_list_out
-                && a.ipv4_acls().and_then(|m| m.get(name))
-                    != b.ipv4_acls().and_then(|m| m.get(name))
-            {
-                return false;
-            }
-        }
-        for pg in bgp.peer_groups.values() {
-            if let Some(name) = &pg.distribute_list_in
-                && a.ipv4_acls().and_then(|m| m.get(name))
-                    != b.ipv4_acls().and_then(|m| m.get(name))
-            {
-                return false;
-            }
-            if let Some(name) = &pg.distribute_list_out
-                && a.ipv4_acls().and_then(|m| m.get(name))
-                    != b.ipv4_acls().and_then(|m| m.get(name))
-            {
-                return false;
-            }
-        }
-    }
-    for pol in a.policy.route_policies.values() {
-        for stmt in &pol.statements {
-            for name in &stmt.match_acls {
-                if a.ipv4_acls().and_then(|m| m.get(name))
-                    != b.ipv4_acls().and_then(|m| m.get(name))
-                {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+    let acl_eq = |name: &str| {
+        a.ipv4_acls().and_then(|m| m.get(name)) == b.ipv4_acls().and_then(|m| m.get(name))
+    };
+    let bgp_refs = a.routing.bgp_processes.iter().flat_map(|bgp| {
+        bgp.neighbors
+            .values()
+            .flat_map(|n| [&n.distribute_list_in, &n.distribute_list_out])
+            .chain(
+                bgp.peer_groups
+                    .values()
+                    .flat_map(|pg| [&pg.distribute_list_in, &pg.distribute_list_out]),
+            )
+            .filter_map(Option::as_deref)
+    });
+    let policy_refs = a
+        .policy
+        .route_policies
+        .values()
+        .flat_map(|pol| pol.statements.iter())
+        .flat_map(|stmt| stmt.match_acls.iter().map(String::as_str));
+    bgp_refs.chain(policy_refs).all(acl_eq)
 }
 
 fn routing_referenced_policies_equal(
@@ -1459,9 +1412,9 @@ fn routing_referenced_policies_equal(
     if Arc::ptr_eq(&a.policy, &b.policy) || a.policy == b.policy {
         return true;
     }
-    let active = a.compute_active_structure_closure();
-    for id in &active {
-        let matched = match id.kind {
+    a.compute_active_structure_closure()
+        .iter()
+        .all(|id| match id.kind {
             hier_config_ir::StructureKind::RoutePolicy => {
                 a.policy.route_policies.get(&id.name) == b.policy.route_policies.get(&id.name)
             }
@@ -1475,99 +1428,57 @@ fn routing_referenced_policies_equal(
                 a.policy.as_path_lists.get(&id.name) == b.policy.as_path_lists.get(&id.name)
             }
             _ => true,
-        };
-        if !matched {
-            return false;
-        }
-    }
-    true
-}
-
-fn neutral_config_routing_equal(
-    a: &hier_config_ir::NeutralConfig,
-    b: &hier_config_ir::NeutralConfig,
-) -> bool {
-    if a.system.ip_forwarding != b.system.ip_forwarding
-        || a.vrfs != b.vrfs
-        || a.routing != b.routing
-    {
-        return false;
-    }
-    if a.switching != b.switching
-        || a.overlays != b.overlays
-        || a.interfaces.len() != b.interfaces.len()
-        || !routing_referenced_policies_equal(a, b)
-    {
-        return false;
-    }
-    for (if_name, if_a) in &a.interfaces {
-        let Some(if_b) = b.interfaces.get(if_name) else {
-            return false;
-        };
-        if !interface_routing_equal(if_a, if_b) {
-            return false;
-        }
-    }
-    a.multicast() == b.multicast() && routing_referenced_acls_equal(a, b)
+        })
 }
 
 fn neutral_config_topology_equal(
     a: &hier_config_ir::NeutralConfig,
     b: &hier_config_ir::NeutralConfig,
 ) -> bool {
-    if a.vrfs != b.vrfs
-        || a.switching != b.switching
-        || a.overlays != b.overlays
-        || a.interfaces.len() != b.interfaces.len()
-    {
-        return false;
-    }
-    for (if_name, if_a) in &a.interfaces {
-        let Some(if_b) = b.interfaces.get(if_name) else {
-            return false;
-        };
-        if !interface_routing_equal(if_a, if_b) {
-            return false;
-        }
-    }
-    true
+    a.vrfs == b.vrfs
+        && a.switching == b.switching
+        && a.overlays == b.overlays
+        && a.interfaces.len() == b.interfaces.len()
+        && a.interfaces.iter().all(|(name, if_a)| {
+            b.interfaces
+                .get(name)
+                .is_some_and(|if_b| interface_routing_equal(if_a, if_b))
+        })
+}
+
+fn neutral_config_routing_equal(
+    a: &hier_config_ir::NeutralConfig,
+    b: &hier_config_ir::NeutralConfig,
+) -> bool {
+    a.system.ip_forwarding == b.system.ip_forwarding
+        && a.routing == b.routing
+        && neutral_config_topology_equal(a, b)
+        && routing_referenced_policies_equal(a, b)
+        && a.multicast() == b.multicast()
+        && routing_referenced_acls_equal(a, b)
+}
+
+fn snapshot_devices_equal(
+    a: &NetworkSnapshot,
+    b: &NetworkSnapshot,
+    cmp: impl Fn(&hier_config_ir::NeutralConfig, &hier_config_ir::NeutralConfig) -> bool,
+) -> bool {
+    a.hosts() == b.hosts()
+        && a.raw_layer1() == b.raw_layer1()
+        && a.endpoint_locations() == b.endpoint_locations()
+        && a.devices().len() == b.devices().len()
+        && a.devices().iter().all(|(name, dev_a)| {
+            b.devices()
+                .get(name)
+                .is_some_and(|dev_b| cmp(&dev_a.neutral, &dev_b.neutral))
+        })
 }
 
 fn topology_inputs_equal(a: &NetworkSnapshot, b: &NetworkSnapshot) -> bool {
-    if a.hosts() != b.hosts()
-        || a.raw_layer1() != b.raw_layer1()
-        || a.endpoint_locations() != b.endpoint_locations()
-        || a.devices().len() != b.devices().len()
-    {
-        return false;
-    }
-    for (name, dev_a) in a.devices() {
-        let Some(dev_b) = b.devices().get(name) else {
-            return false;
-        };
-        if !neutral_config_topology_equal(&dev_a.neutral, &dev_b.neutral) {
-            return false;
-        }
-    }
-    true
+    snapshot_devices_equal(a, b, neutral_config_topology_equal)
 }
 
 fn routing_inputs_equal(a: &NetworkSnapshot, b: &NetworkSnapshot) -> bool {
-    if a.hosts() != b.hosts()
-        || a.raw_layer1() != b.raw_layer1()
-        || a.external_bgp_announcements() != b.external_bgp_announcements()
-        || a.endpoint_locations() != b.endpoint_locations()
-        || a.devices().len() != b.devices().len()
-    {
-        return false;
-    }
-    for (name, dev_a) in a.devices() {
-        let Some(dev_b) = b.devices().get(name) else {
-            return false;
-        };
-        if !neutral_config_routing_equal(&dev_a.neutral, &dev_b.neutral) {
-            return false;
-        }
-    }
-    true
+    a.external_bgp_announcements() == b.external_bgp_announcements()
+        && snapshot_devices_equal(a, b, neutral_config_routing_equal)
 }

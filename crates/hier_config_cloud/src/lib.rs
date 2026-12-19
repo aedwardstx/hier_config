@@ -22,6 +22,7 @@ use hier_config_topology::{NetworkSnapshot, SnapshotFileParseStatus};
 
 pub mod aws;
 pub mod azure;
+pub(crate) mod cloud_common;
 pub mod gcp;
 
 pub use aws::{

@@ -1,47 +1,24 @@
 //! Lossless round-trip tests for ACL object-groups, NAT rules/pools, and PBR
 //! bindings across Cisco IOS, Arista EOS, Cisco NX-OS, and Cisco IOS-XR codecs.
 
-use hier_config_codecs::{lower_tree, render_tree};
-use hier_config_core::{Platform, Tree};
-use hier_config_ir::{NatDirection, NatKind, RenderMode};
-use std::net::{IpAddr, Ipv4Addr};
-
-fn parse_and_lower(platform: Platform, text: &str) -> hier_config_ir::NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, text).expect("parse tree");
-    lower_tree(&tree).expect("lower tree")
-}
+use crate::common::{
+    assert_zero_residual, assert_zero_residual_roundtrip, ip4, ipv4_acl, lower_raw, net_group,
+    render_and_relower, svc_group,
+};
+use hier_config_core::Platform;
+use hier_config_ir::{NatDirection, NatKind};
+use std::net::Ipv4Addr;
 
 fn assert_ios_object_groups(m: &hier_config_ir::NeutralConfig) {
-    assert_eq!(
-        m.security
-            .as_deref()
-            .map_or(0, |s| s.network_object_groups.len()),
-        2
-    );
-    assert_eq!(
-        m.security.as_deref().unwrap().network_object_groups["INTERNAL_SUBNETS"]
-            .prefixes
-            .len(),
-        2
-    );
-    assert_eq!(
-        m.security.as_deref().unwrap().network_object_groups["INTERNAL_SUBNETS"].nested_groups,
-        vec!["EXTRA_NETS".to_string()]
-    );
-    assert_eq!(
-        m.security
-            .as_deref()
-            .map_or(0, |s| s.service_object_groups.len()),
-        2
-    );
-    assert_eq!(
-        m.security.as_deref().unwrap().service_object_groups["WEB_SERVICES"]
-            .entries
-            .len(),
-        8
-    );
+    let sec = m.security.as_deref().expect("security");
+    assert_eq!(sec.network_object_groups.len(), 2);
+    let internal = net_group(m, "INTERNAL_SUBNETS");
+    assert_eq!(internal.prefixes.len(), 2);
+    assert_eq!(internal.nested_groups, vec!["EXTRA_NETS".to_string()]);
+    assert_eq!(sec.service_object_groups.len(), 2);
+    assert_eq!(svc_group(m, "WEB_SERVICES").entries.len(), 8);
 
-    let acl_line = &m.ipv4_acls().unwrap()["EDGE_IN"].lines[0];
+    let acl_line = &ipv4_acl(m, "EDGE_IN").lines[0];
     assert_eq!(
         acl_line.service_object_group.as_deref(),
         Some("WEB_SERVICES")
@@ -81,10 +58,7 @@ fn assert_ios_pbr(m: &hier_config_ir::NeutralConfig) {
     );
     let pbr = &m.pbr_policies().unwrap()["PBR_STEER"];
     assert_eq!(pbr.entries.len(), 3);
-    assert_eq!(
-        pbr.entries[0].set_next_hop,
-        Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)))
-    );
+    assert_eq!(pbr.entries[0].set_next_hop, Some(ip4(198, 51, 100, 2)));
     assert_eq!(pbr.entries[1].set_next_vrf.as_deref(), Some("ALT_VRF"));
     assert!(pbr.entries[2].drop);
 }
@@ -147,73 +121,35 @@ interface GigabitEthernet0/1
  ip address 203.0.113.1 255.255.255.0
 ";
 
-    let lowered = parse_and_lower(Platform::CiscoIos, cfg);
-    assert!(
-        lowered.residual.is_empty(),
-        "expected empty residual, got:\n{:?}",
-        lowered.residual.tree.dump_simple(false)
-    );
-
+    let lowered = lower_raw(Platform::CiscoIos, cfg);
+    assert_zero_residual(&lowered, "cisco_ios policy_fwd");
     assert_ios_policy_fwd_fields(&lowered.neutral);
 
-    // Lossless round-trip: emit -> lower -> compare model.
-    let rendered = render_tree(&lowered, Platform::CiscoIos, RenderMode::Strict).expect("render");
-    let roundtripped = lower_tree(&rendered.tree).expect("re-lower");
-    assert!(
-        roundtripped.residual.is_empty(),
-        "unexpected residual after roundtrip:\n{:?}",
-        roundtripped.residual.tree.dump_simple(false)
+    let (_, rt) = render_and_relower(&lowered, Platform::CiscoIos);
+    assert_zero_residual(&rt, "cisco_ios policy_fwd roundtrip");
+    let (a, b) = (&lowered.neutral, &rt.neutral);
+    let (sa, sb) = (
+        a.security.as_deref().unwrap(),
+        b.security.as_deref().unwrap(),
     );
+    assert_eq!(sa.network_object_groups, sb.network_object_groups);
+    assert_eq!(sa.service_object_groups, sb.service_object_groups);
+    assert_eq!(a.ipv4_acls(), b.ipv4_acls());
+    assert_eq!(a.nat_pools(), b.nat_pools());
+    assert_eq!(a.nat_rules(), b.nat_rules());
+    assert_eq!(a.pbr_policies(), b.pbr_policies());
     assert_eq!(
-        lowered
-            .neutral
-            .security
-            .as_deref()
-            .map(|s| &s.network_object_groups),
-        roundtripped
-            .neutral
-            .security
-            .as_deref()
-            .map(|s| &s.network_object_groups)
-    );
-    assert_eq!(
-        lowered
-            .neutral
-            .security
-            .as_deref()
-            .map(|s| &s.service_object_groups),
-        roundtripped
-            .neutral
-            .security
-            .as_deref()
-            .map(|s| &s.service_object_groups)
-    );
-    assert_eq!(
-        lowered.neutral.ipv4_acls(),
-        roundtripped.neutral.ipv4_acls()
-    );
-    assert_eq!(
-        lowered.neutral.nat_pools(),
-        roundtripped.neutral.nat_pools()
-    );
-    assert_eq!(
-        lowered.neutral.nat_rules(),
-        roundtripped.neutral.nat_rules()
-    );
-    assert_eq!(
-        lowered.neutral.pbr_policies(),
-        roundtripped.neutral.pbr_policies()
-    );
-    assert_eq!(
-        lowered.neutral.interfaces["GigabitEthernet0/0"].pbr_policy(),
-        roundtripped.neutral.interfaces["GigabitEthernet0/0"].pbr_policy()
+        a.interfaces["GigabitEthernet0/0"].pbr_policy(),
+        b.interfaces["GigabitEthernet0/0"].pbr_policy()
     );
 }
 
-#[allow(clippy::too_many_lines)]
 #[test]
 fn eos_nxos_and_xr_object_groups_and_pbr_roundtrip() {
-    let eos_cfg = "\
+    let cases = [
+        (
+            Platform::AristaEos,
+            "\
 hostname eos-leaf
 object-group network LEAF_NETS
  192.0.2.0/24
@@ -227,41 +163,11 @@ route-map LEAF_PBR permit 10
 interface Ethernet1
  ip address 192.0.2.1/24
  ip policy route-map LEAF_PBR
-";
-    let eos = parse_and_lower(Platform::AristaEos, eos_cfg);
-    assert!(eos.residual.is_empty());
-    let eos_rt = lower_tree(
-        &render_tree(&eos, Platform::AristaEos, RenderMode::Strict)
-            .expect("render eos")
-            .tree,
-    )
-    .expect("relower eos");
-    assert_eq!(
-        eos.neutral
-            .security
-            .as_deref()
-            .map(|s| &s.network_object_groups),
-        eos_rt
-            .neutral
-            .security
-            .as_deref()
-            .map(|s| &s.network_object_groups)
-    );
-    assert_eq!(
-        eos.neutral
-            .security
-            .as_deref()
-            .map(|s| &s.service_object_groups),
-        eos_rt
-            .neutral
-            .security
-            .as_deref()
-            .map(|s| &s.service_object_groups)
-    );
-    assert_eq!(eos.neutral.ipv4_acls(), eos_rt.neutral.ipv4_acls());
-    assert_eq!(eos.neutral.pbr_policies(), eos_rt.neutral.pbr_policies());
-
-    let nxos_cfg = "\
+",
+        ),
+        (
+            Platform::CiscoNxos,
+            "\
 hostname nxos-leaf
 object-group ip address NX_NETS
  10 192.0.2.0/24
@@ -273,30 +179,11 @@ route-map NX_PBR permit 10
 interface Ethernet1/1
  ip address 192.0.2.1/24
  ip policy route-map NX_PBR
-";
-    let nxos = parse_and_lower(Platform::CiscoNxos, nxos_cfg);
-    assert!(nxos.residual.is_empty());
-    let nxos_rt = lower_tree(
-        &render_tree(&nxos, Platform::CiscoNxos, RenderMode::Strict)
-            .expect("render nxos")
-            .tree,
-    )
-    .expect("relower nxos");
-    assert_eq!(
-        nxos.neutral
-            .security
-            .as_deref()
-            .map(|s| &s.network_object_groups),
-        nxos_rt
-            .neutral
-            .security
-            .as_deref()
-            .map(|s| &s.network_object_groups)
-    );
-    assert_eq!(nxos.neutral.ipv4_acls(), nxos_rt.neutral.ipv4_acls());
-    assert_eq!(nxos.neutral.pbr_policies(), nxos_rt.neutral.pbr_policies());
-
-    let xr_cfg = "\
+",
+        ),
+        (
+            Platform::CiscoXr,
+            "\
 hostname xr-edge
 object-group network ipv4 XR_NETS
  192.0.2.0/24
@@ -305,29 +192,10 @@ ipv4 access-list XR_ACL
 interface GigabitEthernet0/0/0/0
  ipv4 address 192.0.2.1/24
  service-policy type pbr input XR_PBR
-";
-    let xr = parse_and_lower(Platform::CiscoXr, xr_cfg);
-    assert!(xr.residual.is_empty());
-    let xr_rt = lower_tree(
-        &render_tree(&xr, Platform::CiscoXr, RenderMode::Strict)
-            .expect("render xr")
-            .tree,
-    )
-    .expect("relower xr");
-    assert_eq!(
-        xr.neutral
-            .security
-            .as_deref()
-            .map(|s| &s.network_object_groups),
-        xr_rt
-            .neutral
-            .security
-            .as_deref()
-            .map(|s| &s.network_object_groups)
-    );
-    assert_eq!(xr.neutral.ipv4_acls(), xr_rt.neutral.ipv4_acls());
-    assert_eq!(
-        xr.neutral.interfaces["GigabitEthernet0/0/0/0"].pbr_policy(),
-        xr_rt.neutral.interfaces["GigabitEthernet0/0/0/0"].pbr_policy()
-    );
+",
+        ),
+    ];
+    for (platform, cfg) in cases {
+        assert_zero_residual_roundtrip(platform, cfg);
+    }
 }

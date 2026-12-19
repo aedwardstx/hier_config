@@ -21,7 +21,7 @@ use hier_config_dataplane::{
 };
 use hier_config_ir::{AclAction, DEFAULT_VRF, IpProtocol, PimMode};
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable};
+use crate::answer::AnswerTable;
 
 /// Traces a `1-to-N` multicast replication tree (`ReplicationDag`) for `(source, group)`
 /// from `(start_node, vrf)` in `RPT` (`SharedTree`), `SPT` (`ShortestPathTree`), or `Both` phases.
@@ -39,6 +39,11 @@ pub struct MulticastTreeQuestion {
     pub phase: MulticastPhase,
 }
 
+impl_question_builders!(MulticastTreeQuestion {
+    into_set vrf => with_vrf,
+    const_set phase: MulticastPhase => with_phase,
+});
+
 impl MulticastTreeQuestion {
     /// Creates a new [`MulticastTreeQuestion`] in `ShortestPathTree` (`SPT`) phase.
     #[must_use]
@@ -52,36 +57,14 @@ impl MulticastTreeQuestion {
         }
     }
 
-    /// Sets the target VRF name.
-    #[must_use]
-    pub fn with_vrf(mut self, vrf: impl Into<String>) -> Self {
-        self.vrf = vrf.into();
-        self
-    }
-
-    /// Sets the forwarding phase (`SharedTree` / `ShortestPathTree` / `Both`).
-    #[must_use]
-    pub const fn with_phase(mut self, phase: MulticastPhase) -> Self {
-        self.phase = phase;
-        self
-    }
-
     /// Executes `trace_multicast` over `dataplane` and returns the tabular `ReplicationDag`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("source", AnswerColumnType::String),
-            AnswerColumn::new("group", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("phase", AnswerColumnType::String),
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("in_iface", AnswerColumnType::String),
-            AnswerColumn::new("rpf_status", AnswerColumnType::String),
-            AnswerColumn::new("out_ifaces", AnswerColumnType::String),
-            AnswerColumn::new("encap_stack", AnswerColumnType::String),
-            AnswerColumn::new("leaf_disposition", AnswerColumnType::String),
-            AnswerColumn::new("detail", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "source": Str, "group": Str, "vrf": Str, "phase": Str, "node": Str,
+            "in_iface": Str, "rpf_status": Str, "out_ifaces": Str, "encap_stack": Str,
+            "leaf_disposition": Str, "detail": Str,
+        };
 
         let phases_to_run: Vec<MulticastPhase> = if self.phase == MulticastPhase::Both {
             let vrf_key = if self.vrf.is_empty() {
@@ -108,20 +91,17 @@ impl MulticastTreeQuestion {
             let dag =
                 dataplane.trace_multicast(&self.start_node, &self.vrf, self.source, self.group, ph);
             for h in &dag.hops {
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("source", dag.source.to_string())
-                        .with_value("group", dag.group.to_string())
-                        .with_value("vrf", h.vrf.as_str())
-                        .with_value("phase", ph.as_str())
-                        .with_value("node", h.node.as_str())
-                        .with_value("in_iface", h.in_iface.as_str())
-                        .with_value("rpf_status", h.rpf_status.as_str())
-                        .with_value("out_ifaces", h.out_ifaces.join(","))
-                        .with_value("encap_stack", h.encap_stack.as_str())
-                        .with_value("leaf_disposition", h.disposition.as_str())
-                        .with_value("detail", h.detail.as_str()),
-                );
+                rows.push(answer_row! {
+                    "source" => dag.source.to_string(),
+                    "group" => dag.group.to_string(), "vrf" => h.vrf.as_str(),
+                    "phase" => ph.as_str(), "node" => h.node.as_str(),
+                    "in_iface" => h.in_iface.as_str(),
+                    "rpf_status" => h.rpf_status.as_str(),
+                    "out_ifaces" => h.out_ifaces.join(","),
+                    "encap_stack" => h.encap_stack.as_str(),
+                    "leaf_disposition" => h.disposition.as_str(),
+                    "detail" => h.detail.as_str(),
+                });
             }
         }
 
@@ -142,20 +122,12 @@ pub struct MulticastRpfAuditQuestion {
     pub nodes: Vec<String>,
 }
 
+impl_question_builders!(MulticastRpfAuditQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+});
+
 impl MulticastRpfAuditQuestion {
-    /// Creates a new [`MulticastRpfAuditQuestion`] covering all devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts audited rows to the given device hostnames.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     fn matches_node(&self, node: &str) -> bool {
         self.nodes.is_empty() || self.nodes.iter().any(|n| n == node)
     }
@@ -163,14 +135,10 @@ impl MulticastRpfAuditQuestion {
     /// Executes the RPF and multicast health audit over `dataplane`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("source", AnswerColumnType::String),
-            AnswerColumn::new("group", AnswerColumnType::String),
-            AnswerColumn::new("issue_kind", AnswerColumnType::String),
-            AnswerColumn::new("detail", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "vrf": Str, "source": Str, "group": Str, "issue_kind": Str,
+            "detail": Str,
+        };
 
         let mut rows = Vec::new();
         let mut seen: BTreeSet<(String, String, String, String, String)> = BTreeSet::new();
@@ -187,15 +155,11 @@ impl MulticastRpfAuditQuestion {
                     kind.to_string(),
                 );
                 if seen.insert(key) {
-                    rows.push(
-                        AnswerRow::new()
-                            .with_value("node", node)
-                            .with_value("vrf", vrf)
-                            .with_value("source", src)
-                            .with_value("group", grp)
-                            .with_value("issue_kind", kind)
-                            .with_value("detail", detail),
-                    );
+                    rows.push(answer_row! {
+                        "node" => node, "vrf" => vrf,
+                        "source" => src, "group" => grp,
+                        "issue_kind" => kind, "detail" => detail,
+                    });
                 }
             };
 
@@ -544,33 +508,19 @@ pub struct MulticastRpStatusQuestion {
     pub nodes: Vec<String>,
 }
 
+impl_question_builders!(MulticastRpStatusQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+});
+
 impl MulticastRpStatusQuestion {
-    /// Creates a new [`MulticastRpStatusQuestion`] covering all devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned rows to the given device hostnames.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Executes the RP status query over `dataplane`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("rp_addr", AnswerColumnType::String),
-            AnswerColumn::new("origin", AnswerColumnType::String),
-            AnswerColumn::new("bidir", AnswerColumnType::Boolean),
-            AnswerColumn::new("group_acl", AnswerColumnType::String),
-            AnswerColumn::new("has_conflict", AnswerColumnType::Boolean),
-            AnswerColumn::new("msdp_sa_count", AnswerColumnType::Integer),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "vrf": Str, "rp_addr": Str, "origin": Str, "bidir": Bool,
+            "group_acl": Str, "has_conflict": Bool, "msdp_sa_count": Int,
+        };
 
         let mut rows = Vec::new();
         let mcast = dataplane.multicast();
@@ -583,17 +533,14 @@ impl MulticastRpStatusQuestion {
                 .get(&(node.clone(), vrf.clone()))
                 .map_or(0, |v| v.iter().filter(|s| s.peer_rpf_accepted).count());
             for m in mappings {
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("vrf", vrf.as_str())
-                        .with_value("rp_addr", m.rp_addr.to_string())
-                        .with_value("origin", m.origin.as_str())
-                        .with_value("bidir", m.bidir)
-                        .with_value("group_acl", m.group_acl.clone())
-                        .with_value("has_conflict", m.has_conflict)
-                        .with_value("msdp_sa_count", i64::try_from(sa_count).unwrap_or(i64::MAX)),
-                );
+                rows.push(answer_row! {
+                    "node" => node.as_str(), "vrf" => vrf.as_str(),
+                    "rp_addr" => m.rp_addr.to_string(),
+                    "origin" => m.origin.as_str(), "bidir" => m.bidir,
+                    "group_acl" => m.group_acl.clone(),
+                    "has_conflict" => m.has_conflict,
+                    "msdp_sa_count" => i64::try_from(sa_count).unwrap_or(i64::MAX),
+                });
             }
         }
 
@@ -609,34 +556,20 @@ pub struct MvpnPmsiStatusQuestion {
     pub nodes: Vec<String>,
 }
 
+impl_question_builders!(MvpnPmsiStatusQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+});
+
 impl MvpnPmsiStatusQuestion {
-    /// Creates a new [`MvpnPmsiStatusQuestion`] covering all PEs.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned rows to the given ingress PE hostnames.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Executes the MVPN PMSI status query over `dataplane`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("ingress_pe", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("binding_kind", AnswerColumnType::String),
-            AnswerColumn::new("tunnel_kind", AnswerColumnType::String),
-            AnswerColumn::new("source", AnswerColumnType::String),
-            AnswerColumn::new("group", AnswerColumnType::String),
-            AnswerColumn::new("leaf_pes", AnswerColumnType::String),
-            AnswerColumn::new("encap_stack", AnswerColumnType::String),
-            AnswerColumn::new("mvpn_route_count", AnswerColumnType::Integer),
-        ];
+        let columns = answer_columns! {
+            "ingress_pe": Str, "vrf": Str, "binding_kind": Str, "tunnel_kind": Str,
+            "source": Str, "group": Str, "leaf_pes": Str, "encap_stack": Str,
+            "mvpn_route_count": Int,
+        };
 
         let mvpn = &dataplane.multicast().mvpn;
         let total_routes = i64::try_from(mvpn.routes.len()).unwrap_or(i64::MAX);
@@ -645,27 +578,16 @@ impl MvpnPmsiStatusQuestion {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == &b.ingress_pe) {
                 continue;
             }
-            rows.push(
-                AnswerRow::new()
-                    .with_value("ingress_pe", b.ingress_pe.as_str())
-                    .with_value("vrf", b.vrf.as_str())
-                    .with_value(
-                        "binding_kind",
-                        if b.is_selective { "s_pmsi" } else { "i_pmsi" },
-                    )
-                    .with_value("tunnel_kind", b.tunnel.kind_name())
-                    .with_value(
-                        "source",
-                        b.source.map_or_else(|| "*".to_string(), |s| s.to_string()),
-                    )
-                    .with_value(
-                        "group",
-                        b.group.map_or_else(|| "*".to_string(), |g| g.to_string()),
-                    )
-                    .with_value("leaf_pes", b.leaf_pes.join(","))
-                    .with_value("encap_stack", b.encap_stack.as_str())
-                    .with_value("mvpn_route_count", total_routes),
-            );
+            rows.push(answer_row! {
+                "ingress_pe" => b.ingress_pe.as_str(), "vrf" => b.vrf.as_str(),
+                "binding_kind" => if b.is_selective { "s_pmsi" } else { "i_pmsi" },
+                "tunnel_kind" => b.tunnel.kind_name(),
+                "source" => b.source.map_or_else(|| "*".to_string(), |s| s.to_string()),
+                "group" => b.group.map_or_else(|| "*".to_string(), |g| g.to_string()),
+                "leaf_pes" => b.leaf_pes.join(","),
+                "encap_stack" => b.encap_stack.as_str(),
+                "mvpn_route_count" => total_routes,
+            });
         }
 
         AnswerTable::new("mvpnPmsiStatus", columns).with_rows(rows)
@@ -680,56 +602,35 @@ pub struct EvpnMulticastSmetQuestion {
     pub nodes: Vec<String>,
 }
 
+impl_question_builders!(EvpnMulticastSmetQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+});
+
 impl EvpnMulticastSmetQuestion {
-    /// Creates a new [`EvpnMulticastSmetQuestion`] covering all VTEPs.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned rows to the given VTEP hostnames.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Executes the EVPN SMET pruning audit over `dataplane`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vni", AnswerColumnType::Integer),
-            AnswerColumn::new("group", AnswerColumnType::String),
-            AnswerColumn::new("source", AnswerColumnType::String),
-            AnswerColumn::new("imet_flood_vteps", AnswerColumnType::String),
-            AnswerColumn::new("smet_pruned_vteps", AnswerColumnType::String),
-            AnswerColumn::new("pruned_count", AnswerColumnType::Integer),
-            AnswerColumn::new("oism_sbd_vni", AnswerColumnType::Integer),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "vni": Int, "group": Str, "source": Str,
+            "imet_flood_vteps": Str, "smet_pruned_vteps": Str, "pruned_count": Int,
+            "oism_sbd_vni": Int,
+        };
 
         let mut rows = Vec::new();
         for c in &dataplane.multicast().mvpn.evpn_smet {
             if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == &c.node) {
                 continue;
             }
-            rows.push(
-                AnswerRow::new()
-                    .with_value("node", c.node.as_str())
-                    .with_value("vni", i64::from(c.vni))
-                    .with_value("group", c.group.to_string())
-                    .with_value(
-                        "source",
-                        c.source.map_or_else(|| "*".to_string(), |s| s.to_string()),
-                    )
-                    .with_value("imet_flood_vteps", c.imet_flood_vteps.join(","))
-                    .with_value("smet_pruned_vteps", c.smet_pruned_vteps.join(","))
-                    .with_value(
-                        "pruned_count",
-                        i64::try_from(c.pruned_count).unwrap_or(i64::MAX),
-                    )
-                    .with_value("oism_sbd_vni", c.oism_sbd_vni.map(i64::from)),
-            );
+            rows.push(answer_row! {
+                "node" => c.node.as_str(), "vni" => i64::from(c.vni),
+                "group" => c.group.to_string(),
+                "source" => c.source.map_or_else(|| "*".to_string(), |s| s.to_string()),
+                "imet_flood_vteps" => c.imet_flood_vteps.join(","),
+                "smet_pruned_vteps" => c.smet_pruned_vteps.join(","),
+                "pruned_count" => i64::try_from(c.pruned_count).unwrap_or(i64::MAX),
+                "oism_sbd_vni" => c.oism_sbd_vni.map(i64::from),
+            });
         }
 
         AnswerTable::new("evpnMulticastSmet", columns).with_rows(rows)

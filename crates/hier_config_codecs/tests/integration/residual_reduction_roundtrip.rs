@@ -8,66 +8,19 @@
 //! 3. Lossless `render_tree(Strict)` round-trip with empty remediation diff.
 //! 4. Idempotent second emit (`emit(lower(emit(model))) == emit(model)`).
 
-use hier_config_codecs::{codec_for_platform, lower_tree, lower_tree_model_only_ref, render_tree};
-use hier_config_core::remediation::config_to_get_to;
-use hier_config_core::{Platform, Tree};
-use hier_config_ir::{NeutralDeviceConfig, RenderMode};
+use crate::common::{assert_zero_residual_and_lossless, lower_raw};
+use hier_config_core::Platform;
+use hier_config_ir::NeutralDeviceConfig;
 
-fn tree_lines(tree: &Tree) -> Vec<String> {
-    tree.lines(tree.root, false)
-}
-
-fn assert_zero_residual_and_lossless(platform: Platform, raw: &str) -> NeutralDeviceConfig {
-    let codec = codec_for_platform(platform).expect("codec registered");
-    let tree = Tree::from_str(platform, raw).expect("parse synthetic config");
-    let lowered = lower_tree(&tree).expect("lower synthetic config");
-
-    assert!(
-        lowered.residual.is_empty(),
-        "{platform:?}: expected 0 residual lines, got:\n{}",
-        tree_lines(&lowered.residual.tree).join("\n")
-    );
-
-    // 1. Model-only reversibility.
-    let emitted = codec
-        .emit(&lowered.neutral, lowered.vendor_ext.as_deref())
-        .expect("emit model");
-    let re_lowered = lower_tree_model_only_ref(&emitted).expect("re-lower emitted");
-    assert_eq!(
-        re_lowered.neutral,
-        lowered.neutral,
-        "{platform:?}: lower(emit(model)) != model\n--- emitted ---\n{}",
-        tree_lines(&emitted).join("\n")
-    );
-    assert_eq!(
-        re_lowered.vendor_ext,
-        lowered.vendor_ext,
-        "{platform:?}: lower(emit(vendor_ext)) != vendor_ext\n--- emitted ---\n{}",
-        tree_lines(&emitted).join("\n")
-    );
-
-    // 2. Strict same-vendor round-trip + empty remediation diff.
-    let rendered = render_tree(&lowered, platform, RenderMode::Strict).expect("render strict");
-    assert!(rendered.dropped_residual.is_none());
-    let round_tripped = lower_tree(&rendered.tree).expect("re-lower strict render");
-    assert_eq!(round_tripped.neutral, lowered.neutral);
-    assert!(round_tripped.residual.is_empty());
-
-    // 3. Idempotent second emit + empty remediation diff between first & second emit.
-    let second_emit = codec
-        .emit(&re_lowered.neutral, re_lowered.vendor_ext.as_deref())
-        .expect("second emit");
-    assert_eq!(tree_lines(&second_emit), tree_lines(&emitted));
-    let rem = config_to_get_to(&emitted, &second_emit).expect("remediation");
-    assert!(
-        tree_lines(&rem).is_empty(),
-        "{platform:?}: non-empty remediation diff between emits"
-    );
-
-    lowered
+fn assert_secrets_not_leaked(lowered: &NeutralDeviceConfig, secrets: &[&str]) {
+    let red_json = serde_json::to_string(&lowered.neutral).expect("redacted json");
+    for &secret in secrets {
+        assert!(!red_json.contains(secret), "secret {secret} leaked");
+    }
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn hp_procurve_nac_poe_stp_and_vendor_stanzas_roundtrip_zero_residual() {
     let raw = r#"
 hostname "procurve-access-01"
@@ -178,7 +131,7 @@ oobm
 
 #[test]
 fn cisco_ios_nac_voice_vlan_helper_class_map_and_traps_roundtrip_zero_residual() {
-    let raw = r#"
+    let raw = r"
 hostname ios-access-01
 aaa new-model
 aaa session-id common
@@ -223,7 +176,7 @@ interface GigabitEthernet1/0/1
 interface Vlan10
  ip address 192.0.2.1 255.255.255.0
  ip helper-address 198.51.100.67
-"#;
+";
 
     let lowered = assert_zero_residual_and_lossless(Platform::CiscoIos, raw);
     let gi1 = &lowered.neutral.interfaces["GigabitEthernet1/0/1"];
@@ -254,7 +207,7 @@ interface Vlan10
 
 #[test]
 fn arista_eos_helpers_pim_sflow_tcam_and_traffic_policies_roundtrip_zero_residual() {
-    let raw = r#"
+    let raw = r"
 hostname eos-leaf-01
 alias shv show version
 transceiver qsfp default-mode 4x10G
@@ -286,7 +239,7 @@ interface Vlan10
  ip helper-address 198.51.100.67 source-interface Loopback0
  pim ipv4 sparse-mode
  pim ipv4 local-interface Loopback0
-"#;
+";
 
     let lowered = assert_zero_residual_and_lossless(Platform::AristaEos, raw);
     let eth1 = lowered.neutral.interfaces["Ethernet1"]
@@ -319,7 +272,7 @@ interface Vlan10
 
 #[test]
 fn cisco_nxos_dhcp_relay_redirects_speed_pim_and_vsan_roundtrip_zero_residual() {
-    let raw = r#"
+    let raw = r"
 hostname nxos-leaf-01
 aaa authentication login error-enable
 no snmp-server protocol enable
@@ -338,7 +291,7 @@ interface Vlan10
  no ipv6 redirects
  ip pim sparse-mode
  ip flow monitor NETFLOW_MON input
-"#;
+";
 
     let lowered = assert_zero_residual_and_lossless(Platform::CiscoNxos, raw);
     let eth = lowered.neutral.interfaces["Ethernet1/1"]
@@ -369,7 +322,7 @@ interface Vlan10
 
 #[test]
 fn aruba_aoscx_helper_pim_igmp_active_gateway_and_loop_protect_roundtrip_zero_residual() {
-    let raw = r#"
+    let raw = r"
 hostname aoscx-core-01
 ntp enable
 spanning-tree mode rpvst
@@ -388,7 +341,7 @@ interface lag 10
  loop-protect
  loop-protect vlan 10-20
  qos trust dscp
-"#;
+";
 
     let lowered = assert_zero_residual_and_lossless(Platform::ArubaAoscx, raw);
     assert_eq!(
@@ -422,7 +375,7 @@ interface lag 10
 
 #[test]
 fn cisco_xr_flow_monitor_cdp_and_traps_roundtrip_zero_residual() {
-    let raw = r#"
+    let raw = r"
 hostname xr-edge-01
 cdp
 cdp holdtime 180
@@ -438,7 +391,7 @@ interface GigabitEthernet0/0/0/0
  ipv4 address 192.0.2.1/30
  flow ipv4 monitor MON1 sampler SAMP1 ingress
  cdp
-"#;
+";
 
     let lowered = assert_zero_residual_and_lossless(Platform::CiscoXr, raw);
     let gi = lowered.neutral.interfaces["GigabitEthernet0/0/0/0"]
@@ -457,8 +410,7 @@ fn secret_bearing_lines_never_enter_vendor_extension() {
 hostname "procurve-sec"
 tacacs-server host 198.51.100.5 encrypted-key "FAKE_SECRET_DO_NOT_LEAK"
 "#;
-    let tree = Tree::from_str(Platform::HpProcurve, raw).expect("parse");
-    let lowered = lower_tree(&tree).expect("lower");
+    let lowered = lower_raw(Platform::HpProcurve, raw);
     if let Some(ext) = lowered.vendor_ext.as_deref() {
         let json = serde_json::to_string(ext).expect("serialize vendor_ext");
         assert!(
@@ -537,9 +489,7 @@ vlan 20
         mgmt.aaa.server_groups["radius"].servers[0].time_windows,
         vec!["plus-or-minus-time-window", "30"]
     );
-    let red_json = serde_json::to_string(&lowered.neutral).expect("redacted json");
-    assert!(!red_json.contains("FAKE_RAD_KEY_01"));
-    assert!(!red_json.contains("FAKE_TAC_KEY_01"));
+    assert_secrets_not_leaked(&lowered, &["FAKE_RAD_KEY_01", "FAKE_TAC_KEY_01"]);
     assert!(
         lowered.neutral.vlans().expect("vlans")[&20]
             .extensions
@@ -555,7 +505,7 @@ vlan 20
 
 #[test]
 fn wave2_cisco_ios_lines_aaa_enable_and_crypto_pki_roundtrip_zero_residual() {
-    let raw = r#"
+    let raw = r"
 hostname ios-wave2-01
 aaa authentication enable default group ACS enable
 ip ssh authentication-retries 3
@@ -583,7 +533,7 @@ crypto pki trustpoint TP-TEST-01
 crypto pki certificate chain TP-TEST-01
  certificate ca 01
   3082010A02820101 quit
-"#;
+";
 
     let lowered = assert_zero_residual_and_lossless(Platform::CiscoIos, raw);
     let mgmt = lowered.neutral.management.as_deref().expect("management");
@@ -605,7 +555,7 @@ crypto pki certificate chain TP-TEST-01
 
 #[test]
 fn wave2_arista_eos_vlan_trunk_group_mgmt_ssh_and_ssl_profile_roundtrip_zero_residual() {
-    let raw = r#"
+    let raw = r"
 hostname eos-wave2-01
 dns domain example.net
 service unsupported-transceiver EXAMPLE 12345678
@@ -626,7 +576,7 @@ management security
       tls versions 1.2
       cipher-list ECDHE-RSA-AES256-GCM-SHA384
       certificate server.crt key server.key
-"#;
+";
 
     let lowered = assert_zero_residual_and_lossless(Platform::AristaEos, raw);
     assert_eq!(
@@ -649,7 +599,7 @@ management security
 
 #[test]
 fn wave2_cisco_nxos_pvlan_users_hsrp_auth_and_bgp_soft_reconfig_roundtrip_zero_residual() {
-    let raw = r#"
+    let raw = r"
 hostname nxos-wave2-01
 tacacs-server timeout 30
 tacacs-server key 7 FAKE_TACACS_GLOBAL_KEY
@@ -682,22 +632,19 @@ router bgp 65001
     remote-as 65002
     address-family ipv4 unicast
       soft-reconfiguration inbound always
-"#;
+";
 
     let lowered = assert_zero_residual_and_lossless(Platform::CiscoNxos, raw);
-    let red_json = serde_json::to_string(&lowered.neutral).expect("redacted json");
-    for secret in [
-        "FAKE_TACACS_GLOBAL_KEY",
-        "FAKE_USER_HASH_01",
-        "FAKE_SNMP_AUTH",
-        "FAKE_SNMP_PRIV",
-        "FAKE_HSRP_AUTH",
-    ] {
-        assert!(
-            !red_json.contains(secret),
-            "secret {secret} leaked in redacted JSON"
-        );
-    }
+    assert_secrets_not_leaked(
+        &lowered,
+        &[
+            "FAKE_TACACS_GLOBAL_KEY",
+            "FAKE_USER_HASH_01",
+            "FAKE_SNMP_AUTH",
+            "FAKE_SNMP_PRIV",
+            "FAKE_HSRP_AUTH",
+        ],
+    );
     assert_eq!(
         lowered.neutral.vlans().expect("vlans")[&300]
             .extensions
@@ -723,7 +670,7 @@ router bgp 65001
 
 #[test]
 fn wave2_aruba_aoscx_igmp_snooping_aaa_snmpv3_and_pki_roundtrip_zero_residual() {
-    let raw = r#"
+    let raw = r"
 hostname aoscx-wave2-01
 domain-name example.net
 tacacs-server timeout 60
@@ -744,18 +691,18 @@ crypto pki ta-profile root-ca-v1
 vlan 40
     name MULTICAST_VLAN
     ip igmp snooping enable
-"#;
+";
 
     let lowered = assert_zero_residual_and_lossless(Platform::ArubaAoscx, raw);
-    let red_json = serde_json::to_string(&lowered.neutral).expect("redacted json");
-    for secret in [
-        "FAKE_AOSCX_TAC_KEY",
-        "FAKE_AOSCX_USER_HASH",
-        "FAKE_AOSCX_SNMP_AUTH",
-        "FAKE_AOSCX_SNMP_PRIV",
-    ] {
-        assert!(!red_json.contains(secret), "secret {secret} leaked");
-    }
+    assert_secrets_not_leaked(
+        &lowered,
+        &[
+            "FAKE_AOSCX_TAC_KEY",
+            "FAKE_AOSCX_USER_HASH",
+            "FAKE_AOSCX_SNMP_AUTH",
+            "FAKE_AOSCX_SNMP_PRIV",
+        ],
+    );
     assert!(
         lowered
             .neutral
@@ -775,7 +722,7 @@ vlan 40
 
 #[test]
 fn wave2_cisco_xr_bgp_ebgp_communities_ntp_and_telemetry_roundtrip_zero_residual() {
-    let raw = r#"
+    let raw = r"
 hostname xr-wave2-01
 ntp
  server 198.51.100.123 source Loopback0
@@ -794,7 +741,7 @@ router bgp 65010
    send-community-ebgp
    send-extended-community-ebgp
    soft-reconfiguration inbound always
-"#;
+";
 
     let lowered = assert_zero_residual_and_lossless(Platform::CiscoXr, raw);
     let nbr = lowered.neutral.routing.bgp_processes[0]

@@ -5,15 +5,14 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
+use crate::common::{row_bool, row_str};
 use hier_config_dataplane::{Dataplane, Flow, SlaEvaluator, StartLocation, TcpFlags};
 use hier_config_ir::{
     AclAction, AclLine, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix, LinkSlaMetrics,
     NeutralConfig, NeutralDeviceConfig, NeutralInterface, PortRange, SdWanOverlayConfig,
     SdWanPathPolicy, SdWanSlaClass, StaticRoute, StaticRouteNextHop, TransparentBridgeChain,
 };
-use hier_config_questions::{
-    AnswerValue, NfvChainsQuestion, SdWanPathsQuestion, assert_traffic_traverses_nfv,
-};
+use hier_config_questions::{NfvChainsQuestion, SdWanPathsQuestion, assert_traffic_traverses_nfv};
 use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
 
 #[test]
@@ -173,32 +172,18 @@ fn sdwan_paths_question_full_mesh_healthy_and_failover() {
     let t_healthy = q.execute(&dp, &eval_healthy);
     assert_eq!(t_healthy.len(), 1);
     assert_eq!(
-        t_healthy.rows()[0]
-            .get("selected_color")
-            .and_then(AnswerValue::as_str),
+        row_str(&t_healthy.rows()[0], "selected_color"),
         Some("mpls")
     );
-    assert_eq!(
-        t_healthy.rows()[0]
-            .get("used_backup")
-            .and_then(AnswerValue::as_bool),
-        Some(false)
-    );
+    assert_eq!(row_bool(&t_healthy.rows()[0], "used_backup"), Some(false));
 
     // Degrade MPLS jitter above 10ms threshold -> switches to biz-internet.
     let eval_jitter = eval_healthy.with_color_metrics("mpls", LinkSlaMetrics::new(15, 0, 25));
     let t_failover = q.execute(&dp, &eval_jitter);
     assert_eq!(t_failover.len(), 1);
     assert_eq!(
-        t_failover.rows()[0]
-            .get("selected_color")
-            .and_then(AnswerValue::as_str),
+        row_str(&t_failover.rows()[0], "selected_color"),
         Some("biz-internet")
     );
-    assert_eq!(
-        t_failover.rows()[0]
-            .get("used_backup")
-            .and_then(AnswerValue::as_bool),
-        Some(true)
-    );
+    assert_eq!(row_bool(&t_failover.rows()[0], "used_backup"), Some(true));
 }

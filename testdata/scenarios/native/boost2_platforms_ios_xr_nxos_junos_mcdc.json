@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "name": "boost2_platforms_ios_xr_nxos_junos_mcdc",
+  "description": "High-leverage declarative codec coverage scenario exercising platform codecs: cisco_xr (OSPF VRF, redistribute connected/static/bgp/eigrp with metric/metric-type/route-policy, stub no-summary, IS-IS SR-MPLS sr-prefer, SRGB, TI-LFA tiebreaker), juniper_junos (vrf-import/vrf-export policy RT derivation, auto-export, autonomous-system loops, local-as, BFD liveness), ios_family (extcommunity-list standard/expanded/numeric/NX-OS seq), cisco_nxos (private-vlan, DHCP relay, flow monitor, FEX, bind interface, ISIS point-to-point), cisco_ios (UDLD, QoS class-map match dscp/cos/access-group, service-policy, auto qos, no ip local-proxy-arp, IS-IS wide-metrics), arista_eos (ip helper-address, sflow, pim local-interface, speed, lacp fallback, storm-control), aruba_aoscx (spanning-tree vlan hello-time, active-gateway, loop-protect, qos trust, vsx-sync, pim/igmp), hp_procurve (aaa port-access authenticator client-limit and mac-based addr-limit), and ospf_vrf_codecs (bfd-template single-hop, bfd profile microseconds, interface bfd template/echo/isis bfd).",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "xr-core1",
+      "platform": "CISCO_XR",
+      "render_targets": ["CISCO_IOS", "JUNIPER_JUNOS", "ARISTA_EOS"],
+      "config": "hostname xr-core1\nvrf CUST_OSPF\nroute-policy RP_OSPF\n  pass\nend-policy\nclass-map match-any CM_XR_QOS\n  match precedence 5\n  match not dscp ef\n  match access-group ipv4 ACL_XR\n  match access-group ipv6 ACL6_XR\n  match protocol tcp\n  match qos-group 3\n  end-class-map\ninterface Loopback0\n  ipv4 address 10.255.1.1 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n  ipv4 address 10.1.0.1 255.255.255.252\n  no shutdown\ninterface GigabitEthernet0/0/0/1\n  vrf CUST_OSPF\n  ipv4 address 10.1.1.1 255.255.255.0\n  no shutdown\nrouter ospf 1\n  vrf CUST_OSPF\n    router-id 10.255.1.1\n    passive enable\n    redistribute connected metric 10 metric-type 1 route-policy RP_OSPF\n    redistribute static metric 20 metric-type 2\n    redistribute bgp 65001 route-policy RP_OSPF\n    redistribute eigrp 100 metric 30\n    area 1\n      stub no-summary\n      interface GigabitEthernet0/0/0/1\n        passive disable\nrouter isis CORE\n  net 49.0001.0102.5500.1001.00\n  address-family ipv4 unicast\n    segment-routing mpls\n      sr-prefer\n    segment-routing global-block 16000 23999\n  interface GigabitEthernet0/0/0/0\n    address-family ipv4 unicast\n      metric 20 level 1\n      metric 30 level 2\n      fast-reroute per-prefix\n        ti-lfa enable\n        tiebreaker node-protecting index 10\n"
+    },
+    {
+      "name": "junos-pe1",
+      "platform": "JUNIPER_JUNOS",
+      "render_targets": ["CISCO_IOS", "CISCO_XR", "ARISTA_EOS"],
+      "config": "set system host-name junos-pe1\nset routing-options router-id 10.255.2.1\nset routing-options autonomous-system 65100 loops 2\nset routing-options auto-export\nset policy-options community RT_CUST members target:65100:100\nset policy-options policy-statement VRF_IMP term t1 from community RT_CUST\nset policy-options policy-statement VRF_IMP term t1 then accept\nset policy-options policy-statement VRF_EXP term t1 then community add RT_CUST\nset policy-options policy-statement VRF_EXP term t1 then accept\nset routing-instances CUST instance-type vrf\nset routing-instances CUST vrf-import VRF_IMP\nset routing-instances CUST vrf-export VRF_EXP\nset routing-instances CUST routing-options auto-export\nset routing-instances CUST interface ge-0/0/1.0\nset interfaces lo0 unit 0 family inet address 10.255.2.1/32\nset interfaces ge-0/0/0 unit 0 family inet address 10.1.0.2/30\nset interfaces ge-0/0/1 unit 0 family inet address 10.2.1.1/24\nset protocols bgp group EBGP type external\nset protocols bgp group EBGP neighbor 10.1.0.1 peer-as 65001\nset protocols bgp group EBGP neighbor 10.1.0.1 local-as 65101\nset protocols bgp group EBGP neighbor 10.1.0.1 bfd-liveness-detection minimum-interval 50\nset protocols bgp group EBGP neighbor 10.1.0.1 bfd-liveness-detection multiplier 3\n"
+    },
+    {
+      "name": "ios-edge1",
+      "platform": "CISCO_IOS",
+      "render_targets": ["ARISTA_EOS", "CISCO_NXOS", "JUNIPER_JUNOS", "CISCO_XR"],
+      "config": "hostname ios-edge1\nip extcommunity-list standard EC_STD permit rt 65001:100 soo 65001:200\nip extcommunity-list expanded EC_EXP permit _65001:100_\nip extcommunity-list 101 permit _65001:200_\nroute-map RM_COMM permit 10\n  set as-path prepend 65001 65001\n  set community 65001:100 additive\nbfd-template single-hop BFD_FAST\n  interval min-tx 50 min-rx 50 multiplier 3\n  echo\n  authentication sha-1 keychain BFD_KEY\nbfd\n  profile BFD_MICRO\n    interval microseconds min-tx 50000 min-rx 50000 multiplier 3\n    no echo\nip access-list extended ACL_VOICE\n  permit udp any any range 16384 32767\nclass-map match-any CM_VOICE\n  description voice traffic\n  match dscp ef\n  match cos 5\n  match access-group name ACL_VOICE\nclass-map match-all CM_DATA\n  match ip dscp af21\ninterface Loopback0\n  ip address 10.255.3.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.3.0.1 255.255.255.252\n  udld port aggressive\n  no ip redirects\n  no ipv6 redirects\n  no ip local-proxy-arp\n  service-policy input PM_IN\n  service-policy output PM_OUT\n  negotiation auto\n  trust device cisco-phone\n  auto qos voip cisco-phone\n  bfd template BFD_FAST\n  bfd echo\n  isis bfd\ninterface GigabitEthernet0/1\n  ip address 10.3.1.1 255.255.255.252\n  bfd interval 100 min_rx 100 multiplier 3\n  no bfd echo\n  no isis bfd\nrouter isis CORE\n  net 49.0001.0102.5500.3001.00\n  metric-style wide\n"
+    },
+    {
+      "name": "nxos-leaf1",
+      "platform": "CISCO_NXOS",
+      "render_targets": ["CISCO_IOS", "ARISTA_EOS"],
+      "config": "hostname nxos-leaf1\nip extcommunity-list standard EC_NX seq 10 permit rt 65002:100\nvlan 100\n  private-vlan primary\nvlan 101\n  private-vlan community\nvlan 102\n  private-vlan isolated\ninterface loopback0\n  ip address 10.255.4.1/32\ninterface Ethernet1/1\n  no switchport\n  ip address 10.3.0.2/30\n  ip dhcp relay address 10.3.0.10\n  no ip redirects\n  no ipv6 redirects\n  speed 10000\n  ip flow monitor MON1 input\n  isis network point-to-point\n  hsrp version 2\n  hsrp 10\n    preempt\n    priority 120\n    ip 10.3.0.1\n    authentication text secret1\n  no shutdown\ninterface Ethernet1/2\n  switchport\n  switchport mode fex-fabric\n  fex associate 101\n  switchport description UPLINK\n  logging event port link-status\n  bind interface Ethernet1/3\n"
+    },
+    {
+      "name": "eos-leaf1",
+      "platform": "ARISTA_EOS",
+      "render_targets": ["CISCO_IOS", "CISCO_NXOS"],
+      "config": "hostname eos-leaf1\nvrf instance MGMT\naaa group server tacacs+ TAC_EOS\n  server 10.4.0.100\n  server 10.4.0.101 vrf MGMT\n  server 10.4.0.102 vrf MGMT port 49\nip access-list ACL_EOS_DSCP\n  10 permit ip 10.4.0.0/24 any dscp ef ttl range 1 10\n  20 permit tcp 10.4.0.0/24 any eq 443 ttl eq 64\nipv6 access-list ACL6_EOS\n  10 permit ipv6 host 2001:db8:4::1 any hop-limit eq 64\nvlan 20\n  name USERS\n  state active\ninterface Loopback0\n  ip address 10.255.5.1/32\ninterface Ethernet1\n  no switchport\n  ip address 10.4.0.1/30\n  ip helper-address 10.4.0.10\n  sflow enable\n  pim ipv4 local-interface Loopback0\n  speed forced 10000full\n  storm-control broadcast level 10\ninterface Ethernet2\n  no switchport\n  ip address 10.4.0.5/30\n  no sflow enable\ninterface Port-Channel1\n  port-channel lacp fallback timeout 30\n  port-channel lacp fallback individual\nrouter bgp 65005\n  router-id 10.255.5.1\n  aggregate-address 10.4.0.0/16 advertise-only\n"
+    },
+    {
+      "name": "aoscx-sw1",
+      "platform": "ARUBA_AOSCX",
+      "render_targets": ["CISCO_IOS", "ARISTA_EOS"],
+      "config": "hostname aoscx-sw1\nspanning-tree vlan 10 hello-time 2\nvlan 10\n  name DATA\ninterface vlan 10\n  ip address 10.5.10.1/24\n  ip helper-address 10.5.10.254\n  ip mtu 1500\n  ip pim-sparse enable\n  ip igmp enable\n  active-gateway ip mac 00:00:5e:00:01:0a\n  active-gateway ip 10.5.10.254\n  vsx-sync active-gateways\ninterface 1/1/1\n  no shutdown\n  loop-protect\n  loop-protect vlan 10\n  qos trust dscp\n"
+    },
+    {
+      "name": "procurve-sw1",
+      "platform": "HP_PROCURVE",
+      "render_targets": ["ARUBA_AOSCX", "CISCO_IOS"],
+      "config": "hostname \"procurve-sw1\"\naaa port-access authenticator 1-4 client-limit 4\naaa port-access mac-based 1-4 addr-limit 2\nvlan 10\n  name \"DATA\"\n  untagged 1-4\n  ip address 10.6.10.1 255.255.255.0\n"
+    }
+  ],
+  "checks": [
+    {
+      "question": "node_properties",
+      "expect": {
+        "min_rows": 7
+      }
+    },
+    {
+      "question": "interface_properties",
+      "expect": {
+        "min_rows": 10
+      }
+    },
+    {
+      "question": "ospf_process_configuration",
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "bgp_peer_configuration",
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ]
+}

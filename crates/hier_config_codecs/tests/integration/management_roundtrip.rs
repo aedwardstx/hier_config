@@ -2,9 +2,10 @@
 //! integration tests across all 14 built-in `Platform` variants, plus
 //! `LoweringMode::ForwardingOnly` zero-management-allocation verification.
 
-use hier_config_codecs::{lower_tree, lower_tree_with_opts, render_tree};
+use crate::common::render_and_relower;
+use hier_config_codecs::{lower_tree, lower_tree_with_opts};
 use hier_config_core::{Platform, Tree};
-use hier_config_ir::{LoweringOptions, RenderMode};
+use hier_config_ir::LoweringOptions;
 
 const ALL_14_CASES: &[(Platform, &str)] = &[
     (
@@ -375,9 +376,7 @@ fn all_14_platforms_zero_residual_management_and_vendor_ext_roundtrip() {
             "expected Ring 1b ManagementConfig populated for {platform:?}"
         );
 
-        let rendered =
-            render_tree(&lowered, platform, RenderMode::Strict).expect("render management config");
-        let relowered = lower_tree(&rendered.tree).expect("re-lower rendered management config");
+        let (_, relowered) = render_and_relower(&lowered, platform);
         assert_eq!(
             relowered.neutral.management, lowered.neutral.management,
             "Ring 1b ManagementConfig mismatch on round-trip for {platform:?}"

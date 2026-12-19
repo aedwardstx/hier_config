@@ -213,7 +213,7 @@ A naive `commit_devices(commit_hash, node_id, blob_hash)` join table would inser
 
 ## 6. Lazy External Git & Object-Store Commit Mounting ("Zero-Ingest Queries")
 
-Pushing every historical and feature-branch commit from Git, S3, and NetBox/Dolt into `blobs` eagerly wastes storage and blocks engineers who want to query an arbitrary commit SHA immediately after `git push` (see [Service Exposure — Demand-Driven Commit Queries](service-exposure.md#7-demand-driven-branch-commit-query-service-working-in-reverse)).
+Pushing every historical and feature-branch commit from Git, S3, and NetBox/Dolt into `blobs` eagerly wastes storage and blocks engineers who want to query an arbitrary commit SHA immediately after `git push` (see [Unified API, UI & MCP — Demand-Driven Commit Queries](service-ui-and-mcp.md#9-demand-driven-branch-commit-query-service-working-in-reverse)).
 
 The 4-table schema supports **lazy, pull-on-demand commit mounting** via `blobs.external_uri`:
 

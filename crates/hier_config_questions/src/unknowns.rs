@@ -16,14 +16,13 @@
 //!   Segment Routing) appear in the evaluated scope, preventing a sound proof.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
 use hier_config_dataplane::{Trace, TraceHopStep};
 use hier_config_ir::redact_lineage;
 use hier_config_topology::NetworkSnapshot;
 use serde::{Deserialize, Serialize};
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
 
 /// Epistemic confidence level attached to a verification answer.
 #[derive(
@@ -40,23 +39,9 @@ pub enum EpistemicVerdict {
     Unverifiable,
 }
 
-impl EpistemicVerdict {
-    /// Canonical lowercase string label.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Proven => "proven",
-            Self::Conditional => "conditional",
-            Self::Unverifiable => "unverifiable",
-        }
-    }
-}
-
-impl fmt::Display for EpistemicVerdict {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_str_enum!(EpistemicVerdict {
+    Proven => "proven", Conditional => "conditional", Unverifiable => "unverifiable",
+});
 
 /// Functional category assigned to an unmodeled residual command lineage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -78,27 +63,15 @@ pub enum ResidualCategory {
     Other,
 }
 
-impl ResidualCategory {
-    /// Canonical lowercase string label.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::RoutingProtocol => "routing_protocol",
-            Self::AclOrFirewall => "acl_or_firewall",
-            Self::NatOrPbr => "nat_or_pbr",
-            Self::InterfaceOrL2 => "interface_or_l2",
-            Self::QosOrTrafficControl => "qos_or_traffic_control",
-            Self::SystemOrManagement => "system_or_management",
-            Self::Other => "other",
-        }
-    }
-}
-
-impl fmt::Display for ResidualCategory {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_str_enum!(ResidualCategory {
+    RoutingProtocol => "routing_protocol",
+    AclOrFirewall => "acl_or_firewall",
+    NatOrPbr => "nat_or_pbr",
+    InterfaceOrL2 => "interface_or_l2",
+    QosOrTrafficControl => "qos_or_traffic_control",
+    SystemOrManagement => "system_or_management",
+    Other => "other",
+});
 
 /// Impact severity of an unmodeled residual command on reachability/routing proofs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -112,23 +85,9 @@ pub enum ResidualImpact {
     Critical,
 }
 
-impl ResidualImpact {
-    /// Canonical lowercase string label.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Benign => "benign",
-            Self::Affecting => "affecting",
-            Self::Critical => "critical",
-        }
-    }
-}
-
-impl fmt::Display for ResidualImpact {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_str_enum!(ResidualImpact {
+    Benign => "benign", Affecting => "affecting", Critical => "critical",
+});
 
 /// A single secret-redacted unmodeled residual command recorded in an [`UnknownsLedger`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -367,15 +326,10 @@ impl UnknownsLedger {
     pub fn to_answer_table(&self) -> AnswerTable {
         let mut table = AnswerTable::new(
             "unknownsLedger",
-            vec![
-                AnswerColumn::new("Verdict", AnswerColumnType::String),
-                AnswerColumn::new("Device", AnswerColumnType::String),
-                AnswerColumn::new("Platform", AnswerColumnType::String),
-                AnswerColumn::new("Category", AnswerColumnType::String),
-                AnswerColumn::new("Impact", AnswerColumnType::String),
-                AnswerColumn::new("Interface", AnswerColumnType::String),
-                AnswerColumn::new("Lineage", AnswerColumnType::String),
-            ],
+            answer_columns! {
+                "Verdict": Str, "Device": Str, "Platform": Str, "Category": Str,
+                "Impact": Str, "Interface": Str, "Lineage": Str,
+            },
         );
 
         for entry in &self.entries {
@@ -586,15 +540,10 @@ impl FleetUnknownsSummaryQuestion {
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
         let mut table = AnswerTable::new(
             "fleetUnknownsSummary",
-            vec![
-                AnswerColumn::new("Platform", AnswerColumnType::String),
-                AnswerColumn::new("Category", AnswerColumnType::String),
-                AnswerColumn::new("Impact", AnswerColumnType::String),
-                AnswerColumn::new("DeviceCount", AnswerColumnType::Integer),
-                AnswerColumn::new("OccurrenceCount", AnswerColumnType::Integer),
-                AnswerColumn::new("AffectedDevices", AnswerColumnType::List),
-                AnswerColumn::new("Pattern", AnswerColumnType::String),
-            ],
+            answer_columns! {
+                "Platform": Str, "Category": Str, "Impact": Str, "DeviceCount": Int,
+                "OccurrenceCount": Int, "AffectedDevices": List, "Pattern": Str,
+            },
         );
 
         for item in self.rank(snapshot) {
@@ -694,41 +643,21 @@ fn collect_policy_runtime_unknowns(
             ]);
         }
     }
-    for acl in model.ipv4_acls_or_empty().values() {
-        for line in &acl.lines {
-            for group_name in line
-                .src_object_group
-                .iter()
-                .chain(line.dst_object_group.iter())
-            {
-                let mut visiting = BTreeSet::new();
-                collect_unresolved_group_fqdns(
-                    model,
-                    group_name,
-                    resolutions,
-                    &mut visiting,
-                    &mut out,
-                );
-            }
-        }
-    }
-    for acl in model.ipv6_acls_or_empty().values() {
-        for line in &acl.lines {
-            for group_name in line
-                .src_object_group
-                .iter()
-                .chain(line.dst_object_group.iter())
-            {
-                let mut visiting = BTreeSet::new();
-                collect_unresolved_group_fqdns(
-                    model,
-                    group_name,
-                    resolutions,
-                    &mut visiting,
-                    &mut out,
-                );
-            }
-        }
+    for group_name in model
+        .ipv4_acls_or_empty()
+        .values()
+        .flat_map(|acl| acl.lines.iter())
+        .flat_map(|line| line.src_object_group.iter().chain(&line.dst_object_group))
+        .chain(
+            model
+                .ipv6_acls_or_empty()
+                .values()
+                .flat_map(|acl| acl.lines.iter())
+                .flat_map(|line| line.src_object_group.iter().chain(&line.dst_object_group)),
+        )
+    {
+        let mut visiting = BTreeSet::new();
+        collect_unresolved_group_fqdns(model, group_name, resolutions, &mut visiting, &mut out);
     }
     out.into_iter().collect()
 }
@@ -1059,93 +988,54 @@ fn normalize_lineage_pattern(lineage: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::v4_ip;
     use hier_config_codecs::lower_tree;
     use hier_config_core::{Platform, Tree};
     use hier_config_dataplane::{Dataplane, Flow, StartLocation, TcpFlags, TracerouteEngine};
-    use std::net::{IpAddr, Ipv4Addr};
 
     fn snapshot_from_ios(configs: &[(&str, &str)]) -> NetworkSnapshot {
-        let mut snap = NetworkSnapshot::new();
-        for (name, cfg) in configs {
-            let tree = Tree::from_str(Platform::CiscoIos, cfg).expect("parse ios");
-            let dev = lower_tree(&tree).expect("lower ios");
-            snap = snap.with_device((*name).to_string(), dev);
-        }
-        snap
+        configs
+            .iter()
+            .fold(NetworkSnapshot::new(), |snap, (name, cfg)| {
+                let tree = Tree::from_str(Platform::CiscoIos, cfg).expect("parse ios");
+                snap.with_device(*name, lower_tree(&tree).expect("lower ios"))
+            })
     }
 
     #[test]
-    fn benign_management_residuals_keep_verdict_proven() {
-        let snap = snapshot_from_ios(&[(
+    fn residual_impact_verdicts_proven_conditional_and_unverifiable() {
+        let benign = UnknownsLedger::for_snapshot(&snapshot_from_ios(&[(
             "r1",
-            concat!(
-                "hostname r1\n",
-                "cdp run\n",
-                "lldp timer 30\n",
-                "ntp server 192.0.2.10\n",
-                "logging host 192.0.2.20\n",
-                "interface GigabitEthernet0/0\n",
-                " description Uplink to core\n",
-                " ip address 192.0.2.1 255.255.255.0\n",
-                " no shutdown\n",
-            ),
-        )]);
-
-        let ledger = UnknownsLedger::for_snapshot(&snap);
+            "hostname r1\ncdp run\nlldp timer 30\nntp server 192.0.2.10\nlogging host 192.0.2.20\n\
+             interface GigabitEthernet0/0\n description Uplink to core\n ip address 192.0.2.1 255.255.255.0\n no shutdown\n",
+        )]));
         assert_eq!(
-            ledger.verdict,
+            benign.verdict,
             EpistemicVerdict::Proven,
             "{:?}",
-            ledger.entries
+            benign.entries
         );
-        assert_eq!(ledger.affecting_count, 0);
-        assert_eq!(ledger.critical_count, 0);
-        assert!(ledger.benign_count >= 2);
-    }
+        assert_eq!((benign.affecting_count, benign.critical_count), (0, 0));
+        assert!(benign.benign_count >= 2);
 
-    #[test]
-    fn affecting_residual_downgrades_verdict_to_conditional() {
-        let snap = snapshot_from_ios(&[(
+        let affecting = UnknownsLedger::for_snapshot(&snapshot_from_ios(&[(
             "r1",
-            concat!(
-                "hostname r1\n",
-                "interface GigabitEthernet0/0\n",
-                " ip address 192.0.2.1 255.255.255.0\n",
-                " shape average 100000000\n",
-                " no shutdown\n",
-            ),
-        )]);
+            "hostname r1\ninterface GigabitEthernet0/0\n ip address 192.0.2.1 255.255.255.0\n shape average 100000000\n no shutdown\n",
+        )]));
+        assert_eq!(affecting.verdict, EpistemicVerdict::Conditional);
+        assert!(affecting.affecting_count >= 1);
+        assert_eq!(affecting.critical_count, 0);
+        assert!(affecting.entries.iter().any(|e| {
+            e.category == ResidualCategory::QosOrTrafficControl
+                && e.interface.as_deref() == Some("GigabitEthernet0/0")
+        }));
 
-        let ledger = UnknownsLedger::for_snapshot(&snap);
-        assert_eq!(ledger.verdict, EpistemicVerdict::Conditional);
-        assert!(ledger.affecting_count >= 1);
-        assert_eq!(ledger.critical_count, 0);
-        assert!(
-            ledger
-                .entries
-                .iter()
-                .any(|e| e.category == ResidualCategory::QosOrTrafficControl
-                    && e.interface.as_deref() == Some("GigabitEthernet0/0"))
-        );
-    }
-
-    #[test]
-    fn critical_unmodeled_protocol_downgrades_verdict_to_unverifiable() {
-        let snap = snapshot_from_ios(&[(
+        let critical = UnknownsLedger::for_snapshot(&snapshot_from_ios(&[(
             "r1",
-            concat!(
-                "hostname r1\n",
-                "ip wccp 61\n",
-                "interface GigabitEthernet0/0\n",
-                " ip address 192.0.2.1 255.255.255.0\n",
-                " ip nhrp network-id 1\n",
-                " no shutdown\n",
-            ),
-        )]);
-
-        let ledger = UnknownsLedger::for_snapshot(&snap);
-        assert_eq!(ledger.verdict, EpistemicVerdict::Unverifiable);
-        assert!(ledger.critical_count >= 1);
+            "hostname r1\nip wccp 61\ninterface GigabitEthernet0/0\n ip address 192.0.2.1 255.255.255.0\n ip nhrp network-id 1\n no shutdown\n",
+        )]));
+        assert_eq!(critical.verdict, EpistemicVerdict::Unverifiable);
+        assert!(critical.critical_count >= 1);
     }
 
     #[test]
@@ -1153,36 +1043,20 @@ mod tests {
         let snap = snapshot_from_ios(&[
             (
                 "r1",
-                concat!(
-                    "hostname r1\n",
-                    "interface GigabitEthernet0/0\n",
-                    " ip address 192.0.2.1 255.255.255.252\n",
-                    " no shutdown\n",
-                    "interface GigabitEthernet0/1\n",
-                    " ip address 198.51.100.1 255.255.255.252\n",
-                    " shape average 100000000\n",
-                    " no shutdown\n",
-                    "ip route 203.0.113.0 255.255.255.0 192.0.2.2\n",
-                ),
+                "hostname r1\ninterface GigabitEthernet0/0\n ip address 192.0.2.1 255.255.255.252\n no shutdown\n\
+                 interface GigabitEthernet0/1\n ip address 198.51.100.1 255.255.255.252\n shape average 100000000\n no shutdown\n\
+                 ip route 203.0.113.0 255.255.255.0 192.0.2.2\n",
             ),
             (
                 "r2",
-                concat!(
-                    "hostname r2\n",
-                    "interface GigabitEthernet0/0\n",
-                    " ip address 192.0.2.2 255.255.255.252\n",
-                    " no shutdown\n",
-                    "interface Loopback0\n",
-                    " ip address 203.0.113.1 255.255.255.255\n",
-                ),
+                "hostname r2\ninterface GigabitEthernet0/0\n ip address 192.0.2.2 255.255.255.252\n no shutdown\n\
+                 interface Loopback0\n ip address 203.0.113.1 255.255.255.255\n",
             ),
         ]);
-
         let dp = Dataplane::from_snapshot(&snap);
-        let engine = TracerouteEngine::new(&dp);
         let flow = Flow {
-            src_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
+            src_ip: v4_ip("192.0.2.1"),
+            dst_ip: v4_ip("203.0.113.1"),
             ip_protocol: 1,
             src_port: 0,
             dst_port: 0,
@@ -1190,14 +1064,14 @@ mod tests {
             icmp_code: 0,
             tcp_flags: TcpFlags::default(),
         };
-        let traces = engine.trace(&StartLocation::node_vrf("r1", "default"), flow);
+        let traces =
+            TracerouteEngine::new(&dp).trace(&StartLocation::node_vrf("r1", "default"), flow);
         assert!(!traces.is_empty(), "expected at least one trace");
+        assert_eq!(
+            UnknownsLedger::for_snapshot(&snap).verdict,
+            EpistemicVerdict::Conditional
+        );
 
-        // Whole-snapshot ledger sees GigabitEthernet0/1's QoS residual -> Conditional.
-        let full_ledger = UnknownsLedger::for_snapshot(&snap);
-        assert_eq!(full_ledger.verdict, EpistemicVerdict::Conditional);
-
-        // Path-scoped ledger only inspects traversed interfaces (Gi0/0) -> Proven!
         let path_ledger = UnknownsLedger::for_traces(&snap, &traces);
         assert_eq!(path_ledger.verdict, EpistemicVerdict::Proven);
         assert_eq!(path_ledger.affecting_count, 0);
@@ -1208,43 +1082,27 @@ mod tests {
         let snap = snapshot_from_ios(&[
             (
                 "r1",
-                concat!(
-                    "hostname r1\n",
-                    "interface GigabitEthernet0/0\n",
-                    " ip address 192.0.2.1 255.255.255.0\n",
-                    " shape average 100000000\n",
-                    " no shutdown\n",
-                ),
+                "hostname r1\ninterface GigabitEthernet0/0\n ip address 192.0.2.1 255.255.255.0\n shape average 100000000\n no shutdown\n",
             ),
             (
                 "r2",
-                concat!(
-                    "hostname r2\n",
-                    "interface GigabitEthernet0/0\n",
-                    " ip address 192.0.2.2 255.255.255.0\n",
-                    " shape average 100000000\n",
-                    " no shutdown\n",
-                ),
+                "hostname r2\ninterface GigabitEthernet0/0\n ip address 192.0.2.2 255.255.255.0\n shape average 100000000\n no shutdown\n",
             ),
             (
                 "r3",
-                concat!(
-                    "hostname r3\n",
-                    "ip wccp 61\n",
-                    "interface GigabitEthernet0/0\n",
-                    " ip address 192.0.2.3 255.255.255.0\n",
-                    " no shutdown\n",
-                ),
+                "hostname r3\nip wccp 61\ninterface GigabitEthernet0/0\n ip address 192.0.2.3 255.255.255.0\n no shutdown\n",
             ),
         ]);
-
         let ranked = FleetUnknownsSummaryQuestion::new().rank(&snap);
         assert!(ranked.len() >= 2);
-        // Critical multicast ranks above Affecting QoS even with fewer devices.
-        assert_eq!(ranked[0].impact, ResidualImpact::Critical);
-        assert_eq!(ranked[0].device_count, 1);
-        assert_eq!(ranked[1].impact, ResidualImpact::Affecting);
-        assert_eq!(ranked[1].device_count, 2);
+        assert_eq!(
+            (ranked[0].impact, ranked[0].device_count),
+            (ResidualImpact::Critical, 1)
+        );
+        assert_eq!(
+            (ranked[1].impact, ranked[1].device_count),
+            (ResidualImpact::Affecting, 2)
+        );
 
         let table = FleetUnknownsSummaryQuestion::new().execute(&snap);
         assert_eq!(table.question(), "fleetUnknownsSummary");

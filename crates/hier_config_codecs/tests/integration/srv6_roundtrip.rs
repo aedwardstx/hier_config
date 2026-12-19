@@ -1,11 +1,10 @@
 //! Integration tests for `SRv6` (RFC 8986 / RFC 9800 uSID / RFC 9252 / RFC 9352)
 //! lowering and lossless round-trip across IOS-XR, Arista EOS, Juniper Junos, Nokia SR-OS, and FRR.
 
-use hier_config_codecs::{
-    lower_tree, parse_frr_cumulus_sonic_config, parse_nokia_sros_config, render_tree,
-};
+use crate::common::{lower_raw, render_and_relower};
+use hier_config_codecs::{lower_tree, parse_frr_cumulus_sonic_config, parse_nokia_sros_config};
 use hier_config_core::{Platform, Tree};
-use hier_config_ir::{RenderMode, Srv6BgpAllocMode, Srv6SidFormat};
+use hier_config_ir::{Srv6BgpAllocMode, Srv6SidFormat};
 
 #[test]
 fn cisco_xr_srv6_usid_isis_bgp_lossless_zero_residuals() {
@@ -43,8 +42,7 @@ router bgp 65000
     alloc mode per-vrf
 ";
 
-    let tree1 = Tree::from_str(Platform::CiscoXr, cfg).expect("parse xr srv6");
-    let ir1 = lower_tree(&tree1).expect("lower xr srv6");
+    let ir1 = lower_raw(Platform::CiscoXr, cfg);
     assert!(
         ir1.residual.is_empty(),
         "expected zero residuals on IOS-XR SRv6, got: {:?}",
@@ -74,8 +72,7 @@ router bgp 65000
     assert_eq!(vrf_bgp.srv6_locator.as_deref(), Some("MAIN"));
     assert_eq!(vrf_bgp.srv6_alloc_mode, Some(Srv6BgpAllocMode::PerVrf));
 
-    let rendered = render_tree(&ir1, Platform::CiscoXr, RenderMode::Strict).expect("emit xr srv6");
-    let ir2 = lower_tree(&rendered.tree).expect("re-lower xr srv6");
+    let (_, ir2) = render_and_relower(&ir1, Platform::CiscoXr);
     assert_eq!(
         ir1.neutral.srv6(),
         ir2.neutral.srv6(),

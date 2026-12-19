@@ -1,20 +1,36 @@
 //! Comprehensive integration tests for the declarative Network Audit & Assertion DSL
 //! ([`NetworkAuditSuite`], [`NetworkAssertion`], [`EndpointSelector`], [`AuditReport`]).
 
-use std::net::Ipv4Addr;
-
-use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, Tree};
+use hier_config_core::Platform;
 use hier_config_dataplane::{Dataplane, FlowDisposition, PortRange};
-use hier_config_ir::{IpPrefix, Ipv4Prefix, IsisLevel, NeutralDeviceConfig};
+use hier_config_ir::{IpPrefix, IsisLevel};
 use hier_config_questions::{
     AdjacencyProtocol, EndpointSelector, HeaderConstraint, NetworkAuditSuite,
 };
-use hier_config_topology::{HostEndpoint, NetworkSnapshot};
+use hier_config_topology::NetworkSnapshot;
 
-fn parse_device(platform: Platform, raw: &str) -> NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, raw).expect("parse config");
-    lower_tree(&tree).expect("lower config")
+use crate::common::{host_v4, parse_device};
+
+fn net_sel(cidr: &str) -> EndpointSelector {
+    EndpointSelector::parse_network(cidr).expect("cidr")
+}
+
+fn reach_a_to_z_suite() -> NetworkAuditSuite {
+    let net_a = net_sel("192.0.2.0/25");
+    let net_z = net_sel("198.51.100.0/24");
+    NetworkAuditSuite::new()
+        .assert_network_can_reach("net_a_to_z_any", net_a.clone(), net_z.clone(), None, false)
+        .assert_network_can_reach(
+            "net_a_to_z_all_tcp_443",
+            net_a,
+            net_z,
+            Some(
+                HeaderConstraint::ipv4()
+                    .with_ip_protocol(6)
+                    .with_dst_port(PortRange::single(443)),
+            ),
+            true,
+        )
 }
 
 /// Builds a two-router topology with Network A (`192.0.2.0/25`), Network Z (`198.51.100.0/24`),
@@ -58,42 +74,22 @@ interface Ethernet3
 ip route 192.0.2.0/25 192.0.2.129
 ";
 
-    let host_a = HostEndpoint::new("host-a", "eth0")
-        .with_ipv4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 10), 25).expect("v4"))
-        .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1));
-    let host_z = HostEndpoint::new("host-z", "eth0")
-        .with_ipv4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 10), 24).expect("v4"))
-        .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1));
-    let host_x = HostEndpoint::new("host-x", "eth0")
-        .with_ipv4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 10), 24).expect("v4"))
-        .with_gateway_ipv4(Ipv4Addr::new(203, 0, 113, 1));
-
     NetworkSnapshot::new()
         .with_device("r1", parse_device(Platform::AristaEos, &r1))
         .with_device("r2", parse_device(Platform::AristaEos, r2))
-        .with_host(host_a)
-        .with_host(host_z)
-        .with_host(host_x)
+        .with_host(host_v4("host-a", "eth0", "192.0.2.10/25", "192.0.2.1"))
+        .with_host(host_v4(
+            "host-z",
+            "eth0",
+            "198.51.100.10/24",
+            "198.51.100.1",
+        ))
+        .with_host(host_v4("host-x", "eth0", "203.0.113.10/24", "203.0.113.1"))
 }
 
 #[test]
 fn network_can_reach_passes_with_proof_and_fails_with_diagnostics() {
-    let net_a = EndpointSelector::parse_network("192.0.2.0/25").expect("cidr");
-    let net_z = EndpointSelector::parse_network("198.51.100.0/24").expect("cidr");
-
-    let suite = NetworkAuditSuite::new()
-        .assert_network_can_reach("net_a_to_z_any", net_a.clone(), net_z.clone(), None, false)
-        .assert_network_can_reach(
-            "net_a_to_z_all_tcp_443",
-            net_a,
-            net_z,
-            Some(
-                HeaderConstraint::ipv4()
-                    .with_ip_protocol(6)
-                    .with_dst_port(PortRange::single(443)),
-            ),
-            true,
-        );
+    let suite = reach_a_to_z_suite();
     assert_eq!(suite.len(), 2);
     assert!(!suite.is_empty());
 
@@ -129,21 +125,7 @@ fn network_can_reach_passes_with_proof_and_fails_with_diagnostics() {
 
 #[test]
 fn network_can_reach_fails_with_concrete_blocked_diagnostics() {
-    let net_a = EndpointSelector::parse_network("192.0.2.0/25").expect("cidr");
-    let net_z = EndpointSelector::parse_network("198.51.100.0/24").expect("cidr");
-    let suite = NetworkAuditSuite::new()
-        .assert_network_can_reach("net_a_to_z_any", net_a.clone(), net_z.clone(), None, false)
-        .assert_network_can_reach(
-            "net_a_to_z_all_tcp_443",
-            net_a,
-            net_z,
-            Some(
-                HeaderConstraint::ipv4()
-                    .with_ip_protocol(6)
-                    .with_dst_port(PortRange::single(443)),
-            ),
-            true,
-        );
+    let suite = reach_a_to_z_suite();
 
     let snap_blocked = build_reachability_snapshot(true, false);
     let dp_blocked = Dataplane::from_snapshot(&snap_blocked);
@@ -382,59 +364,28 @@ router ospf 1
     }
 
     // Failing checks with clear reasons
-    assert!(
-        report
-            .finding("bgp_wrong_expected_as")
-            .expect("f")
-            .summary
-            .contains("expected (65001, 65099)")
-    );
-    assert!(
-        report
-            .finding("bgp_mismatch_r1_r3")
-            .expect("f")
-            .summary
-            .contains("INCOMPATIBLE")
-    );
-    assert!(
-        report
-            .finding("bgp_missing_r2_r4")
-            .expect("f")
-            .summary
-            .contains("no BGP session")
-    );
-    assert!(
-        report
-            .finding("ospf_wrong_expected_area")
-            .expect("f")
-            .summary
-            .contains("expected area 1")
-    );
-    assert!(
-        report
-            .finding("ospf_area_mismatch_r1_r3")
-            .expect("f")
-            .summary
-            .contains("AREA_MISMATCH")
-    );
-    assert!(
-        report
-            .finding("ospf_passive_r1_r4")
-            .expect("f")
-            .summary
-            .contains("PASSIVE")
-    );
-    assert!(
-        report
-            .finding("ospf_missing_r2_r3")
-            .expect("f")
-            .summary
-            .contains("no OSPF adjacency")
-    );
-    assert!(!report.finding("l3_missing_r2_r3").expect("f").passed);
-    assert!(!report.finding("unexpected_bgp_r1_r2").expect("f").passed);
-    assert!(!report.finding("unexpected_ospf_r1_r2").expect("f").passed);
-    assert!(!report.finding("unexpected_l3_r1_r2").expect("f").passed);
+    for (name, substr) in [
+        ("bgp_wrong_expected_as", "expected (65001, 65099)"),
+        ("bgp_mismatch_r1_r3", "INCOMPATIBLE"),
+        ("bgp_missing_r2_r4", "no BGP session"),
+        ("ospf_wrong_expected_area", "expected area 1"),
+        ("ospf_area_mismatch_r1_r3", "AREA_MISMATCH"),
+        ("ospf_passive_r1_r4", "PASSIVE"),
+        ("ospf_missing_r2_r3", "no OSPF adjacency"),
+    ] {
+        assert!(
+            report.finding(name).expect(name).summary.contains(substr),
+            "{name}"
+        );
+    }
+    for name in [
+        "l3_missing_r2_r3",
+        "unexpected_bgp_r1_r2",
+        "unexpected_ospf_r1_r2",
+        "unexpected_l3_r1_r2",
+    ] {
+        assert!(!report.finding(name).expect(name).passed, "{name}");
+    }
 }
 
 #[test]
@@ -712,84 +663,46 @@ router isis CORE
  is-type level-1-2
 ";
 
-    let r2 = "\
-hostname r2
-interface Ethernet1
- no switchport
- ip address 198.51.100.2/30
- isis enable CORE
-router isis CORE
- net 49.0001.0000.0000.0002.00
- is-type level-1-2
-";
-
-    let r3 = "\
-hostname r3
-interface Ethernet1
- no switchport
- ip address 198.51.100.6/30
- isis enable CORE
- isis circuit-type level-1
-router isis CORE
- net 49.0001.0000.0000.0003.00
- is-type level-1
-";
-
-    let r4 = "\
-hostname r4
-interface Ethernet1
- no switchport
- ip address 198.51.100.10/30
- isis enable CORE
- isis circuit-type level-2
-router isis CORE
- net 49.0002.0000.0000.0004.00
- is-type level-2
-";
-
-    let r5 = "\
-hostname r5
-interface Ethernet1
- no switchport
- ip address 198.51.100.14/30
- isis enable CORE
- isis circuit-type level-1
-router isis CORE
- net 49.0002.0000.0000.0005.00
- is-type level-1
-";
-
-    let r6 = "\
-hostname r6
-interface Ethernet1
- no switchport
- ip address 198.51.100.18/30
- isis enable CORE
- isis circuit-type level-2
-router isis CORE
- net 49.0001.0000.0000.0006.00
- is-type level-2
-";
-
-    let r7 = "\
-hostname r7
-interface Ethernet1
- no switchport
- ip address 198.51.100.22/30
- isis enable CORE
-router isis CORE
- net 49.0001.0000.0000.0007.00
- is-type level-1-2
-";
-
-    NetworkSnapshot::new()
-        .with_device("r1", parse_device(Platform::AristaEos, r1))
-        .with_device("r2", parse_device(Platform::AristaEos, r2))
-        .with_device("r3", parse_device(Platform::AristaEos, r3))
-        .with_device("r4", parse_device(Platform::AristaEos, r4))
-        .with_device("r5", parse_device(Platform::AristaEos, r5))
-        .with_device("r6", parse_device(Platform::AristaEos, r6))
-        .with_device("r7", parse_device(Platform::AristaEos, r7))
+    let mut snap = NetworkSnapshot::new().with_device("r1", parse_device(Platform::AristaEos, r1));
+    for (idx, ip, circuit, area, is_type) in [
+        (2u8, "198.51.100.2/30", "", "0001", "level-1-2"),
+        (
+            3,
+            "198.51.100.6/30",
+            " isis circuit-type level-1\n",
+            "0001",
+            "level-1",
+        ),
+        (
+            4,
+            "198.51.100.10/30",
+            " isis circuit-type level-2\n",
+            "0002",
+            "level-2",
+        ),
+        (
+            5,
+            "198.51.100.14/30",
+            " isis circuit-type level-1\n",
+            "0002",
+            "level-1",
+        ),
+        (
+            6,
+            "198.51.100.18/30",
+            " isis circuit-type level-2\n",
+            "0001",
+            "level-2",
+        ),
+        (7, "198.51.100.22/30", "", "0001", "level-1-2"),
+    ] {
+        let name = format!("r{idx}");
+        let cfg = format!(
+            "hostname {name}\ninterface Ethernet1\n no switchport\n ip address {ip}\n isis enable CORE\n{circuit}router isis CORE\n net 49.{area}.0000.0000.000{idx}.00\n is-type {is_type}\n"
+        );
+        snap = snap.with_device(name, parse_device(Platform::AristaEos, &cfg));
+    }
+    snap
 }
 
 #[test]

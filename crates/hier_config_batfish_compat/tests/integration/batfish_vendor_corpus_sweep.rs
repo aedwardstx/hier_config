@@ -22,47 +22,13 @@ use hier_config_ir::{NeutralConfig, NeutralDeviceConfig, RenderMode};
 use hier_config_questions::{EpistemicVerdict, ResidualImpact, UnknownsLedger};
 use hier_config_topology::NetworkSnapshot;
 
+use crate::common::find_corpus_with_subdir;
+
 const SENTINEL_VENDOR_DIR: &str =
     "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testconfigs";
 
-fn is_readable_corpus_root(root: &Path) -> bool {
-    let probe = root.join(SENTINEL_VENDOR_DIR);
-    probe.is_dir() && fs::read_dir(&probe).is_ok()
-}
-
 fn find_upstream_batfish_corpus() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("BATFISH_CORPUS_DIR") {
-        let path = PathBuf::from(env_path);
-        if is_readable_corpus_root(&path) {
-            return Some(path);
-        }
-    }
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .ok()?;
-    let direct = workspace_root.join(".cache/batfish-corpus");
-    if is_readable_corpus_root(&direct) {
-        return Some(direct);
-    }
-    let dot_git = workspace_root.join(".git");
-    if dot_git.is_file()
-        && let Ok(content) = fs::read_to_string(&dot_git)
-        && let Some(gitdir) = content.trim().strip_prefix("gitdir:").map(str::trim)
-    {
-        let gitdir_path = PathBuf::from(gitdir);
-        if let Some(main_repo) = gitdir_path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-        {
-            let candidate = main_repo.join(".cache/batfish-corpus");
-            if is_readable_corpus_root(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    find_corpus_with_subdir(Some(SENTINEL_VENDOR_DIR))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -7,66 +7,12 @@
 //! 2. `render_tree(Strict)` round-trips both `model` and `residual` losslessly
 //! 3. `emit(lower(emit(model))) == emit(model)` (idempotent second emit)
 
-use hier_config_codecs::{codec_for_platform, lower_tree, lower_tree_model_only_ref, render_tree};
-use hier_config_core::{Platform, Tree};
-use hier_config_ir::{Ipv6Prefix, NeutralDeviceConfig, RenderMode, SwitchportMode};
-
-fn tree_lines(tree: &Tree) -> Vec<String> {
-    tree.lines(tree.root, false)
-}
-
-fn assert_all_reversibility_invariants(platform: Platform, raw_cfg: &str) -> NeutralDeviceConfig {
-    let codec = codec_for_platform(platform).expect("codec for platform");
-    let tree = Tree::from_str(platform, raw_cfg).expect("parse vendor config");
-    let lowered = lower_tree(&tree).expect("lower vendor config");
-
-    // 1. Model-only reversibility: lower(emit(model)) == model.
-    let emitted = codec
-        .emit(&lowered.neutral, lowered.vendor_ext.as_deref())
-        .expect("emit model");
-    let re_lowered_model = lower_tree_model_only_ref(&emitted).expect("re-lower emitted model");
-    assert_eq!(
-        re_lowered_model.neutral,
-        lowered.neutral,
-        "{platform:?}: lower(emit(model)) != model\n--- emitted ---\n{}",
-        tree_lines(&emitted).join("\n")
-    );
-
-    // 2. Full lossless Strict round-trip (model + residual).
-    let rendered =
-        render_tree(&lowered, platform, RenderMode::Strict).expect("render strict same-vendor");
-    assert!(
-        rendered.dropped_residual.is_none(),
-        "{platform:?}: unexpected dropped residual in Strict mode"
-    );
-    let round_tripped = lower_tree(&rendered.tree).expect("re-lower strict render");
-    assert_eq!(
-        round_tripped.neutral,
-        lowered.neutral,
-        "{platform:?}: strict round-trip mutated model\n--- rendered ---\n{}",
-        tree_lines(&rendered.tree).join("\n")
-    );
-    assert_eq!(
-        tree_lines(&round_tripped.residual.tree),
-        tree_lines(&lowered.residual.tree),
-        "{platform:?}: strict round-trip mutated residual"
-    );
-
-    // 3. Idempotent second emit: emit(lower(emit(model))) == emit(model).
-    let second_emit = codec
-        .emit(
-            &re_lowered_model.neutral,
-            re_lowered_model.vendor_ext.as_deref(),
-        )
-        .expect("second emit");
-    assert_eq!(
-        tree_lines(&second_emit),
-        tree_lines(&emitted),
-        "{platform:?}: emit is not idempotent"
-    );
-
-    lowered
-}
+use crate::common::{
+    assert_full_reversibility, assert_zero_residual_and_lossless, render_lines, residual_lines,
+    v6_pfx,
+};
+use hier_config_core::Platform;
+use hier_config_ir::SwitchportMode;
 
 // ============================================================================
 // 1. Aruba AOS-CX: MC-LAG, LACP rate, trunk native tag, trunk allowed all,
@@ -104,7 +50,7 @@ interface 1/1/1
     no shutdown
     lag 10
 ";
-    let lowered = assert_all_reversibility_invariants(Platform::ArubaAoscx, raw);
+    let lowered = assert_zero_residual_and_lossless(Platform::ArubaAoscx, raw);
     let model = &lowered.neutral;
 
     let mlag = model.mlag().expect("mlag domain populated");
@@ -152,11 +98,6 @@ interface 1/1/1
             .is_some_and(|s| s.enabled),
         "expected VLAN 10 IGMP snooping modeled in MulticastConfig"
     );
-    let residual_lines = tree_lines(&lowered.residual.tree);
-    assert!(
-        residual_lines.is_empty(),
-        "modeled AOS-CX lines leaked into residual: {residual_lines:?}"
-    );
 }
 
 #[test]
@@ -172,21 +113,12 @@ interface lag 5 multi-chassis
     lacp mode active
     lacp rate fast
 ";
-    let lowered = assert_all_reversibility_invariants(Platform::ArubaAoscx, raw);
-    assert!(
-        lowered.residual.is_empty(),
-        "unexpected residual: {:?}",
-        tree_lines(&lowered.residual.tree)
-    );
+    let lowered = assert_zero_residual_and_lossless(Platform::ArubaAoscx, raw);
     let mlag = lowered.neutral.mlag().expect("mlag domain populated");
     assert_eq!(mlag.member_lags.get(&5).map(String::as_str), Some("lag 5"));
     assert!(lowered.neutral.interfaces.contains_key("lag 5"));
 
-    let codec = codec_for_platform(Platform::ArubaAoscx).expect("aoscx codec");
-    let emitted = codec
-        .emit(&lowered.neutral, lowered.vendor_ext.as_deref())
-        .expect("emit model");
-    let lines = tree_lines(&emitted);
+    let lines = render_lines(&lowered, Platform::ArubaAoscx);
     assert!(
         lines
             .iter()
@@ -219,12 +151,12 @@ vlan 30
  ipv6 address 2001:db8:30::1/64
  ipv6 address dhcp full
 ";
-    let lowered = assert_all_reversibility_invariants(Platform::HpProcurve, raw);
+    let lowered = assert_zero_residual_and_lossless(Platform::HpProcurve, raw);
     let model = &lowered.neutral;
 
     assert_eq!(
         model.interfaces["Vlan10"].ipv6_addresses(),
-        vec!["2001:db8:10::1/64".parse::<Ipv6Prefix>().unwrap()]
+        vec![v6_pfx("2001:db8:10::1/64")]
     );
     let v20_svc = model.interfaces["Vlan20"]
         .services()
@@ -233,19 +165,13 @@ vlan 30
     assert_eq!(v20_svc.ipv6_dhcp_mode.as_deref(), Some("full"));
     assert_eq!(
         model.interfaces["Vlan30"].ipv6_addresses(),
-        vec!["2001:db8:30::1/64".parse::<Ipv6Prefix>().unwrap()]
+        vec![v6_pfx("2001:db8:30::1/64")]
     );
     assert_eq!(
         model.interfaces["Vlan30"]
             .services()
             .and_then(|s| s.ipv6_dhcp_mode.as_deref()),
         Some("full")
-    );
-
-    let residual_lines = tree_lines(&lowered.residual.tree);
-    assert!(
-        residual_lines.is_empty(),
-        "modeled ProCurve IPv6 SVI/DHCPv6 lines leaked into residual: {residual_lines:?}"
     );
 }
 
@@ -272,32 +198,14 @@ ip route vrf MGMT 0.0.0.0/0 10.0.0.1
 no ip routing vrf MGMT
 ip routing vrf TENANT
 ";
-    let lowered = assert_all_reversibility_invariants(Platform::AristaEos, raw);
-    assert!(
-        lowered.residual.is_empty(),
-        "no ip routing vrf MGMT must not leak into residual, got: {:?}",
-        tree_lines(&lowered.residual.tree)
-    );
+    let lowered = assert_zero_residual_and_lossless(Platform::AristaEos, raw);
     assert!(lowered.neutral.vrfs.contains_key("MGMT"));
     assert!(lowered.neutral.vrfs.contains_key("TENANT"));
 
-    let codec = codec_for_platform(Platform::AristaEos).expect("eos codec");
-    let emitted = codec
-        .emit(&lowered.neutral, lowered.vendor_ext.as_deref())
-        .expect("emit model");
-    let lines = tree_lines(&emitted);
-    assert!(
-        lines.iter().any(|l| l.trim() == "no ip routing vrf MGMT"),
-        "expected emitted `no ip routing vrf MGMT`, got: {lines:?}"
-    );
-    assert!(
-        !lines.iter().any(|l| l.trim() == "ip routing vrf MGMT"),
-        "must not emit `ip routing vrf MGMT` when disabled: {lines:?}"
-    );
-    assert!(
-        lines.iter().any(|l| l.trim() == "ip routing vrf TENANT"),
-        "expected emitted `ip routing vrf TENANT`, got: {lines:?}"
-    );
+    let lines = render_lines(&lowered, Platform::AristaEos);
+    assert!(lines.iter().any(|l| l.trim() == "no ip routing vrf MGMT"));
+    assert!(!lines.iter().any(|l| l.trim() == "ip routing vrf MGMT"));
+    assert!(lines.iter().any(|l| l.trim() == "ip routing vrf TENANT"));
 }
 
 #[test]
@@ -313,21 +221,17 @@ interface Ethernet1
  no switchport
  ip address 192.0.2.1/30
 ";
-    let lowered = assert_all_reversibility_invariants(Platform::AristaEos, raw);
+    let lowered = assert_full_reversibility(Platform::AristaEos, raw);
     assert!(
         !lowered.neutral.interfaces.contains_key("defaults"),
         "interface defaults must never create a bogus NeutralInterface"
     );
     assert!(lowered.neutral.interfaces.contains_key("Ethernet1"));
 
-    let residual_lines = tree_lines(&lowered.residual.tree);
-    assert!(
-        residual_lines
-            .iter()
-            .any(|l| l.trim() == "interface defaults")
-    );
-    assert!(residual_lines.iter().any(|l| l.trim() == "mtu 9214"));
-    assert!(residual_lines.iter().any(|l| l.trim() == "shutdown"));
+    let res = residual_lines(&lowered);
+    for expected in ["interface defaults", "mtu 9214", "shutdown"] {
+        assert!(res.iter().any(|l| l.trim() == expected), "{expected}");
+    }
 }
 
 // ============================================================================
@@ -351,12 +255,7 @@ vrf definition TENANT
  address-family ipv4
   exit-address-family
 ";
-    let lowered = assert_all_reversibility_invariants(Platform::CiscoIos, raw);
-    assert!(
-        lowered.residual.is_empty(),
-        "empty VRF address-family blocks must not leak into residual, got: {:?}",
-        tree_lines(&lowered.residual.tree)
-    );
+    let lowered = assert_zero_residual_and_lossless(Platform::CiscoIos, raw);
     assert!(lowered.neutral.vrfs.contains_key("MGMT"));
     assert_eq!(
         lowered.neutral.vrfs["TENANT"]
@@ -365,17 +264,8 @@ vrf definition TENANT
         Some("65001:100")
     );
 
-    let codec = codec_for_platform(Platform::CiscoIos).expect("ios codec");
-    let emitted = codec
-        .emit(&lowered.neutral, lowered.vendor_ext.as_deref())
-        .expect("emit model");
-    let lines = tree_lines(&emitted);
-    assert!(
-        lines.iter().any(|l| l.trim() == "address-family ipv4"),
-        "expected emitted address-family ipv4, got: {lines:?}"
-    );
-    assert!(
-        lines.iter().any(|l| l.trim() == "address-family ipv6"),
-        "expected emitted address-family ipv6, got: {lines:?}"
-    );
+    let lines = render_lines(&lowered, Platform::CiscoIos);
+    for expected in ["address-family ipv4", "address-family ipv6"] {
+        assert!(lines.iter().any(|l| l.trim() == expected), "{expected}");
+    }
 }

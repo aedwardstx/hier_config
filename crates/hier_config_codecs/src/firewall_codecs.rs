@@ -2,6 +2,7 @@
 //! Fortinet `FortiOS`, Cisco IOS Zone-Based Firewall (ZBFW), and Juniper Junos SRX.
 
 use crate::platforms::cisco_ios::canonicalize_interface_name;
+use crate::platforms::vrp_comware_common::mask_bits_to_plen;
 use hier_config_core::{NodeId, Tree};
 use hier_config_ir::catalog::SharedStrSet;
 use hier_config_ir::codec::{LowerError, RenderError};
@@ -20,6 +21,78 @@ use std::net::Ipv4Addr;
 // ============================================================================
 // Shared parsing / quoting helpers
 // ============================================================================
+
+struct Emit<'a> {
+    tree: &'a mut Tree,
+    dedup: bool,
+}
+
+impl Emit<'_> {
+    fn line(&mut self, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
+        Ok(self.tree.add_child(parent, text, self.dedup, self.dedup)?)
+    }
+}
+
+fn add_raw(tree: &mut Tree, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
+    Ok(tree.add_child(parent, text, false, false)?)
+}
+
+fn security_zones(model: &NeutralConfig) -> impl Iterator<Item = &SecurityZone> {
+    model
+        .security_zones()
+        .into_iter()
+        .flat_map(BTreeMap::values)
+}
+
+fn child_texts(tree: &Tree, parent: NodeId) -> impl Iterator<Item = (NodeId, &str)> + '_ {
+    tree.arena[parent]
+        .children
+        .iter()
+        .filter_map(|id| tree.get(id).map(|n| (id, n.text.trim())))
+}
+
+fn leaf_texts(tree: &Tree, parent: NodeId) -> impl Iterator<Item = (NodeId, &str)> + '_ {
+    tree.arena[parent].children.iter().filter_map(|id| {
+        tree.get(id)
+            .filter(|n| n.is_leaf())
+            .map(|n| (id, n.text.trim()))
+    })
+}
+
+fn edit_blocks(tree: &Tree, parent: NodeId) -> impl Iterator<Item = (NodeId, &str)> + '_ {
+    child_texts(tree, parent).filter_map(|(id, text)| text.strip_prefix("edit ").map(|r| (id, r)))
+}
+
+fn ensure_zone<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut SecurityZone {
+    model
+        .security_mut()
+        .security_zones
+        .entry(name.to_string())
+        .or_insert_with(|| SecurityZone::new(name))
+}
+
+fn push_zone_policy(model: &mut NeutralConfig, rule: ZonePolicyRule) {
+    model
+        .security_mut()
+        .zone_policies
+        .push(std::sync::Arc::new(rule));
+}
+
+fn zones_or_any(zones: &SharedStrSet) -> Vec<&str> {
+    if zones.is_empty() {
+        vec!["any"]
+    } else {
+        zones.iter().collect()
+    }
+}
+
+fn parse_enable_disable(s: &str) -> Option<bool> {
+    match s.trim() {
+        "enable" => Some(true),
+        "disable" => Some(false),
+        _ => None,
+    }
+}
 
 fn strip_quotes(s: &str) -> &str {
     let trimmed = s.trim();
@@ -85,17 +158,8 @@ fn parse_fortios_subnet(rest: &str) -> Option<IpPrefix> {
         [cidr] => parse_ip_prefix_token(strip_quotes(cidr)),
         [ip_s, mask_s] => {
             let ip = ip_s.parse::<Ipv4Addr>().ok()?;
-            let mask = mask_s.parse::<Ipv4Addr>().ok()?;
-            let bits = mask.to_bits();
-            let ones = bits.leading_ones();
-            let zeros = bits.trailing_zeros();
-            if ones + zeros == 32 {
-                #[allow(clippy::cast_possible_truncation)]
-                let len = ones as u8;
-                Ipv4Prefix::new(ip, len).ok().map(IpPrefix::V4)
-            } else {
-                None
-            }
+            let plen = mask_bits_to_plen(mask_s.parse::<Ipv4Addr>().ok()?.to_bits())?;
+            Ipv4Prefix::new(ip, plen).ok().map(IpPrefix::V4)
         }
         _ => None,
     }
@@ -111,21 +175,13 @@ fn format_zone_policy_services(rule: &ZonePolicyRule) -> Vec<String> {
     let mut out = Vec::new();
     for proto in &rule.ip_protocols {
         match proto {
-            IpProtocol::Tcp => {
+            IpProtocol::Tcp | IpProtocol::Udp => {
+                let is_tcp = matches!(proto, IpProtocol::Tcp);
                 if rule.dst_ports.is_empty() {
-                    out.push("TCP".to_string());
+                    out.push(if is_tcp { "TCP" } else { "UDP" }.to_string());
                 } else {
                     for port in &rule.dst_ports {
-                        out.push(port_to_service_name(true, port.start(), port.end()));
-                    }
-                }
-            }
-            IpProtocol::Udp => {
-                if rule.dst_ports.is_empty() {
-                    out.push("UDP".to_string());
-                } else {
-                    for port in &rule.dst_ports {
-                        out.push(port_to_service_name(false, port.start(), port.end()));
+                        out.push(port_to_service_name(is_tcp, port.start(), port.end()));
                     }
                 }
             }
@@ -172,6 +228,38 @@ fn port_to_service_name(is_tcp: bool, start: u16, end: u16) -> String {
 // 1. Fortinet FortiOS: config system zone + config firewall policy
 // ============================================================================
 
+fn is_ignorable_fortios_leaf(text: &str) -> bool {
+    matches!(
+        text,
+        "" | "next"
+            | "end"
+            | "set status enable"
+            | "set srcaddr-negate disable"
+            | "set dstaddr-negate disable"
+            | "set service-negate disable"
+    )
+}
+
+fn canonicalize_fortios_edit_section(
+    source: &Tree,
+    src_parent: NodeId,
+    dest: &mut Tree,
+    dst_parent: NodeId,
+    mut format_edit: impl FnMut(&str) -> String,
+    mut format_leaf: impl FnMut(&str) -> String,
+) -> Result<(), LowerError> {
+    for (child_id, rest) in edit_blocks(source, src_parent) {
+        let edit_node = dest.add_child(dst_parent, &format_edit(rest), false, false)?;
+        for (_, sub_text) in child_texts(source, child_id) {
+            if is_ignorable_fortios_leaf(sub_text) {
+                continue;
+            }
+            dest.add_child(edit_node, &format_leaf(sub_text), false, false)?;
+        }
+    }
+    Ok(())
+}
+
 /// Canonicalizes a `config system zone` stanza for `FortiOS`.
 ///
 /// # Errors
@@ -182,47 +270,23 @@ pub fn canonicalize_fortios_system_zone(
     dest: &mut Tree,
     dst_parent: NodeId,
 ) -> Result<(), LowerError> {
-    let children: Vec<NodeId> = source.arena[src_parent].children.iter().collect();
-    for child_id in children {
-        let Some(node) = source.get(child_id) else {
-            continue;
-        };
-        let text = node.text.trim();
-        if text.is_empty() || text == "next" || text == "end" {
-            continue;
-        }
-        if let Some(rest) = text.strip_prefix("edit ") {
-            let zone_name = strip_quotes(rest);
-            let edit_node =
-                dest.add_child(dst_parent, &format!("edit \"{zone_name}\""), false, false)?;
-            for sub_id in source.arena[child_id].children.iter() {
-                let Some(sub) = source.get(sub_id) else {
-                    continue;
-                };
-                let sub_text = sub.text.trim();
-                if sub_text.is_empty()
-                    || sub_text == "next"
-                    || sub_text == "end"
-                    || sub_text == "set status enable"
-                    || sub_text == "set srcaddr-negate disable"
-                    || sub_text == "set dstaddr-negate disable"
-                    || sub_text == "set service-negate disable"
-                {
-                    continue;
-                }
-                let canonical = if let Some(ifaces) = sub_text.strip_prefix("set interface ") {
-                    let mut list = split_quoted_tokens(ifaces);
-                    list.sort();
-                    let refs: Vec<&str> = list.iter().map(String::as_str).collect();
-                    format!("set interface {}", format_quoted_list(refs))
-                } else {
-                    sub_text.to_string()
-                };
-                dest.add_child(edit_node, &canonical, false, false)?;
+    canonicalize_fortios_edit_section(
+        source,
+        src_parent,
+        dest,
+        dst_parent,
+        |rest| format!("edit \"{}\"", strip_quotes(rest)),
+        |sub_text| {
+            if let Some(ifaces) = sub_text.strip_prefix("set interface ") {
+                let mut list = split_quoted_tokens(ifaces);
+                list.sort();
+                let refs: Vec<&str> = list.iter().map(String::as_str).collect();
+                format!("set interface {}", format_quoted_list(refs))
+            } else {
+                sub_text.to_string()
             }
-        }
-    }
-    Ok(())
+        },
+    )
 }
 
 /// Canonicalizes a `config firewall policy` stanza for `FortiOS`.
@@ -235,41 +299,19 @@ pub fn canonicalize_fortios_firewall_policy(
     dest: &mut Tree,
     dst_parent: NodeId,
 ) -> Result<(), LowerError> {
-    let children: Vec<NodeId> = source.arena[src_parent].children.iter().collect();
     let mut next_edit_id: u32 = 1;
-    for child_id in children {
-        let Some(node) = source.get(child_id) else {
-            continue;
-        };
-        let text = node.text.trim();
-        if text.is_empty() || text == "next" || text == "end" {
-            continue;
-        }
-        if text.starts_with("edit ") {
-            let edit_node =
-                dest.add_child(dst_parent, &format!("edit {next_edit_id}"), false, false)?;
+    canonicalize_fortios_edit_section(
+        source,
+        src_parent,
+        dest,
+        dst_parent,
+        |_| {
+            let line = format!("edit {next_edit_id}");
             next_edit_id = next_edit_id.saturating_add(1);
-            for sub_id in source.arena[child_id].children.iter() {
-                let Some(sub) = source.get(sub_id) else {
-                    continue;
-                };
-                let sub_text = sub.text.trim();
-                if sub_text.is_empty()
-                    || sub_text == "next"
-                    || sub_text == "end"
-                    || sub_text == "set status enable"
-                    || sub_text == "set srcaddr-negate disable"
-                    || sub_text == "set dstaddr-negate disable"
-                    || sub_text == "set service-negate disable"
-                {
-                    continue;
-                }
-                let canonical = canonicalize_fortios_policy_leaf(sub_text);
-                dest.add_child(edit_node, &canonical, false, false)?;
-            }
-        }
-    }
-    Ok(())
+            line
+        },
+        canonicalize_fortios_policy_leaf,
+    )
 }
 
 fn canonicalize_fortios_policy_leaf(text: &str) -> String {
@@ -306,11 +348,7 @@ fn collect_fortios_vdom_sections(tree: &Tree) -> Vec<(NodeId, Option<String>)> {
     let mut sections = Vec::new();
     let mut current_flat_vdom: Option<String> = None;
 
-    for child_id in tree.arena[tree.root].children.iter() {
-        let Some(node) = tree.get(child_id) else {
-            continue;
-        };
-        let text = node.text.trim();
+    for (child_id, text) in child_texts(tree, tree.root) {
         if text == "config global" {
             current_flat_vdom = None;
             for sub_id in tree.arena[child_id].children.iter() {
@@ -320,19 +358,14 @@ fn collect_fortios_vdom_sections(tree: &Tree) -> Vec<(NodeId, Option<String>)> {
         }
         if text == "config vdom" {
             let mut has_nested_edits = false;
-            for edit_id in tree.arena[child_id].children.iter() {
-                let Some(edit_node) = tree.get(edit_id) else {
+            for (edit_id, rest) in edit_blocks(tree, child_id) {
+                has_nested_edits = true;
+                let vdom_name = strip_quotes(rest).to_string();
+                if vdom_name.is_empty() {
                     continue;
-                };
-                if let Some(rest) = edit_node.text.trim().strip_prefix("edit ") {
-                    has_nested_edits = true;
-                    let vdom_name = strip_quotes(rest).to_string();
-                    if vdom_name.is_empty() {
-                        continue;
-                    }
-                    for sub_id in tree.arena[edit_id].children.iter() {
-                        sections.push((sub_id, Some(vdom_name.clone())));
-                    }
+                }
+                for sub_id in tree.arena[edit_id].children.iter() {
+                    sections.push((sub_id, Some(vdom_name.clone())));
                 }
             }
             if !has_nested_edits {
@@ -360,15 +393,15 @@ pub fn lower_fortios_firewall(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let sections = collect_fortios_vdom_sections(tree);
+    let sections: Vec<(NodeId, Option<String>, &str)> = collect_fortios_vdom_sections(tree)
+        .into_iter()
+        .filter_map(|(id, vdom)| Some((id, vdom, tree.get(id)?.text.trim())))
+        .collect();
     let mut address_book: BTreeMap<String, IpPrefix> = BTreeMap::new();
     let mut urlfilter_tables: BTreeMap<u32, Vec<WebfilterUrlEntry>> = BTreeMap::new();
 
-    for &(child_id, ref vdom) in &sections {
-        let Some(node) = tree.get(child_id) else {
-            continue;
-        };
-        match node.text.trim() {
+    for &(child_id, ref vdom, text) in &sections {
+        match text {
             "config system zone" => {
                 lower_fortios_zones(tree, child_id, vdom.as_deref(), model, consumed);
             }
@@ -381,21 +414,13 @@ pub fn lower_fortios_firewall(
             _ => {}
         }
     }
-
-    for &(child_id, _) in &sections {
-        let Some(node) = tree.get(child_id) else {
-            continue;
-        };
-        if node.text.trim() == "config webfilter profile" {
+    for &(child_id, _, text) in &sections {
+        if text == "config webfilter profile" {
             lower_fortios_webfilter_profiles(tree, child_id, &urlfilter_tables, model, consumed);
         }
     }
-
-    for &(child_id, ref vdom) in &sections {
-        let Some(node) = tree.get(child_id) else {
-            continue;
-        };
-        if node.text.trim() == "config firewall policy" {
+    for &(child_id, ref vdom, text) in &sections {
+        if text == "config firewall policy" {
             lower_fortios_policies(
                 tree,
                 child_id,
@@ -414,22 +439,12 @@ fn lower_fortios_webfilter_urlfilter(
     tables: &mut BTreeMap<u32, Vec<WebfilterUrlEntry>>,
     consumed: &mut ConsumedNodes,
 ) {
-    for edit_id in tree.arena[section_id].children.iter() {
-        let Some(edit_node) = tree.get(edit_id) else {
-            continue;
-        };
-        let Some(id_rest) = edit_node.text.trim().strip_prefix("edit ") else {
-            continue;
-        };
+    for (edit_id, id_rest) in edit_blocks(tree, section_id) {
         let Ok(table_id) = strip_quotes(id_rest).parse::<u32>() else {
             continue;
         };
         let mut entries = Vec::new();
-        for child_id in tree.arena[edit_id].children.iter() {
-            let Some(child) = tree.get(child_id) else {
-                continue;
-            };
-            let text = child.text.trim();
+        for (child_id, text) in child_texts(tree, edit_id) {
             if text.starts_with("set name ") {
                 consumed.mark(child_id);
             } else if text == "config entries" {
@@ -446,78 +461,53 @@ fn lower_fortios_urlfilter_entries(
     out: &mut Vec<WebfilterUrlEntry>,
     consumed: &mut ConsumedNodes,
 ) {
-    for entry_edit_id in tree.arena[entries_id].children.iter() {
-        let Some(entry_node) = tree.get(entry_edit_id) else {
-            continue;
-        };
-        if !entry_node.text.trim().starts_with("edit ") {
-            continue;
-        }
+    for (entry_edit_id, _) in edit_blocks(tree, entries_id) {
         let mut url = String::new();
         let mut match_type = WebfilterUrlMatchType::Simple;
         let mut action = WebfilterUrlAction::Block;
         let mut enabled = true;
         let mut matched_ids = Vec::new();
 
-        for leaf_id in tree.arena[entry_edit_id].children.iter() {
-            let Some(leaf) = tree.get(leaf_id) else {
+        for (leaf_id, text) in leaf_texts(tree, entry_edit_id) {
+            let Some((key, rest)) = text.strip_prefix("set ").and_then(|s| s.split_once(' '))
+            else {
                 continue;
             };
-            if !leaf.is_leaf() {
-                continue;
-            }
-            let text = leaf.text.trim();
-            if let Some(rest) = text.strip_prefix("set url ") {
-                url = strip_quotes(rest).to_string();
+            let val = rest.trim();
+            let matched = match key {
+                "url" => {
+                    url = strip_quotes(val).to_string();
+                    true
+                }
+                "type" => match val {
+                    "simple" => Some(WebfilterUrlMatchType::Simple),
+                    "wildcard" => Some(WebfilterUrlMatchType::Wildcard),
+                    "regex" => Some(WebfilterUrlMatchType::Regex),
+                    _ => None,
+                }
+                .is_some_and(|t| {
+                    match_type = t;
+                    true
+                }),
+                "action" => match val {
+                    "allow" => Some(WebfilterUrlAction::Allow),
+                    "block" => Some(WebfilterUrlAction::Block),
+                    "exempt" => Some(WebfilterUrlAction::Exempt),
+                    "monitor" => Some(WebfilterUrlAction::Monitor),
+                    _ => None,
+                }
+                .is_some_and(|a| {
+                    action = a;
+                    true
+                }),
+                "status" => parse_enable_disable(val).is_some_and(|v| {
+                    enabled = v;
+                    true
+                }),
+                _ => false,
+            };
+            if matched {
                 matched_ids.push(leaf_id);
-            } else if let Some(rest) = text.strip_prefix("set type ") {
-                match rest.trim() {
-                    "simple" => {
-                        match_type = WebfilterUrlMatchType::Simple;
-                        matched_ids.push(leaf_id);
-                    }
-                    "wildcard" => {
-                        match_type = WebfilterUrlMatchType::Wildcard;
-                        matched_ids.push(leaf_id);
-                    }
-                    "regex" => {
-                        match_type = WebfilterUrlMatchType::Regex;
-                        matched_ids.push(leaf_id);
-                    }
-                    _ => {}
-                }
-            } else if let Some(rest) = text.strip_prefix("set action ") {
-                match rest.trim() {
-                    "allow" => {
-                        action = WebfilterUrlAction::Allow;
-                        matched_ids.push(leaf_id);
-                    }
-                    "block" => {
-                        action = WebfilterUrlAction::Block;
-                        matched_ids.push(leaf_id);
-                    }
-                    "exempt" => {
-                        action = WebfilterUrlAction::Exempt;
-                        matched_ids.push(leaf_id);
-                    }
-                    "monitor" => {
-                        action = WebfilterUrlAction::Monitor;
-                        matched_ids.push(leaf_id);
-                    }
-                    _ => {}
-                }
-            } else if let Some(rest) = text.strip_prefix("set status ") {
-                match rest.trim() {
-                    "enable" => {
-                        enabled = true;
-                        matched_ids.push(leaf_id);
-                    }
-                    "disable" => {
-                        enabled = false;
-                        matched_ids.push(leaf_id);
-                    }
-                    _ => {}
-                }
             }
         }
 
@@ -539,36 +529,25 @@ fn lower_fortios_webfilter_profiles(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    for edit_id in tree.arena[section_id].children.iter() {
-        let Some(edit_node) = tree.get(edit_id) else {
-            continue;
-        };
-        let Some(rest) = edit_node.text.trim().strip_prefix("edit ") else {
-            continue;
-        };
+    for (edit_id, rest) in edit_blocks(tree, section_id) {
         let name = strip_quotes(rest).to_string();
         if name.is_empty() {
             continue;
         }
         let mut profile = WebfilterProfile::new(&name);
-        for child_id in tree.arena[edit_id].children.iter() {
-            let Some(child) = tree.get(child_id) else {
+        for (child_id, text) in child_texts(tree, edit_id) {
+            if text != "config web" {
                 continue;
-            };
-            if child.text.trim() == "config web" {
-                for web_leaf_id in tree.arena[child_id].children.iter() {
-                    let Some(leaf) = tree.get(web_leaf_id) else {
-                        continue;
-                    };
-                    if let Some(id_rest) = leaf.text.trim().strip_prefix("set urlfilter-table ")
-                        && let Ok(table_id) = strip_quotes(id_rest).parse::<u32>()
-                    {
-                        profile.url_filter_id = Some(table_id);
-                        if let Some(entries) = tables.get(&table_id) {
-                            profile.entries.clone_from(entries);
-                        }
-                        consumed.mark(web_leaf_id);
+            }
+            for (web_leaf_id, leaf_text) in child_texts(tree, child_id) {
+                if let Some(id_rest) = leaf_text.strip_prefix("set urlfilter-table ")
+                    && let Ok(table_id) = strip_quotes(id_rest).parse::<u32>()
+                {
+                    profile.url_filter_id = Some(table_id);
+                    if let Some(entries) = tables.get(&table_id) {
+                        profile.entries.clone_from(entries);
                     }
+                    consumed.mark(web_leaf_id);
                 }
             }
         }
@@ -585,19 +564,10 @@ fn collect_fortios_addresses(
     vdom: Option<&str>,
     address_book: &mut BTreeMap<String, IpPrefix>,
 ) {
-    for edit_id in tree.arena[section_id].children.iter() {
-        let Some(edit_node) = tree.get(edit_id) else {
-            continue;
-        };
-        let Some(rest) = edit_node.text.trim().strip_prefix("edit ") else {
-            continue;
-        };
+    for (edit_id, rest) in edit_blocks(tree, section_id) {
         let name = scope_fortios_vdom_name(vdom, strip_quotes(rest));
-        for leaf_id in tree.arena[edit_id].children.iter() {
-            let Some(leaf) = tree.get(leaf_id) else {
-                continue;
-            };
-            if let Some(sub_rest) = leaf.text.trim().strip_prefix("set subnet ")
+        for (_, leaf_text) in child_texts(tree, edit_id) {
+            if let Some(sub_rest) = leaf_text.strip_prefix("set subnet ")
                 && let Some(pfx) = parse_fortios_subnet(sub_rest)
             {
                 address_book.insert(name.clone(), pfx);
@@ -613,54 +583,29 @@ fn lower_fortios_zones(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    for edit_id in tree.arena[section_id].children.iter() {
-        let Some(edit_node) = tree.get(edit_id) else {
-            continue;
-        };
-        let Some(rest) = edit_node.text.trim().strip_prefix("edit ") else {
-            continue;
-        };
+    for (edit_id, rest) in edit_blocks(tree, section_id) {
         let raw_name = strip_quotes(rest);
         if raw_name.is_empty() {
             continue;
         }
         let zone_name = scope_fortios_vdom_name(vdom, raw_name);
-        let zone = model
-            .security_mut()
-            .security_zones
-            .entry(zone_name.clone())
-            .or_insert_with(|| SecurityZone::new(&zone_name));
+        let zone = ensure_zone(model, &zone_name);
 
-        let children: Vec<NodeId> = tree.arena[edit_id].children.iter().collect();
-        if children.is_empty() {
+        if tree.arena[edit_id].children.is_empty() {
             consumed.mark(edit_id);
             continue;
         }
-        for child_id in children {
-            let Some(child) = tree.get(child_id) else {
-                continue;
-            };
-            if !child.is_leaf() {
-                continue;
-            }
-            let text = child.text.trim();
+        for (child_id, text) in leaf_texts(tree, edit_id) {
             if let Some(ifaces) = text.strip_prefix("set interface ") {
-                for iface in split_quoted_tokens(ifaces) {
-                    zone.interfaces.insert(iface);
-                }
+                zone.interfaces.extend(split_quoted_tokens(ifaces));
                 consumed.mark(child_id);
             } else if let Some(action_str) = text.strip_prefix("set intrazone ") {
                 match action_str.trim() {
-                    "allow" => {
-                        zone.intra_zone_action = AclAction::Permit;
-                        consumed.mark(child_id);
-                    }
-                    "deny" => {
-                        zone.intra_zone_action = AclAction::Deny;
-                        consumed.mark(child_id);
-                    }
-                    _ => {}
+                    "allow" => zone.intra_zone_action = AclAction::Permit,
+                    "deny" => zone.intra_zone_action = AclAction::Deny,
+                    _ => continue,
                 }
+                consumed.mark(child_id);
             }
         }
     }
@@ -674,26 +619,14 @@ fn lower_fortios_policies(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    for edit_id in tree.arena[section_id].children.iter() {
-        let Some(edit_node) = tree.get(edit_id) else {
-            continue;
-        };
-        let Some(id_rest) = edit_node.text.trim().strip_prefix("edit ") else {
-            continue;
-        };
+    for (edit_id, id_rest) in edit_blocks(tree, section_id) {
         let fallback_name =
             scope_fortios_vdom_name(vdom, &format!("policy-{}", strip_quotes(id_rest)));
         let mut rule = ZonePolicyRule::new(fallback_name, AclAction::Deny);
         let mut matched_ids = Vec::new();
 
-        for child_id in tree.arena[edit_id].children.iter() {
-            let Some(child) = tree.get(child_id) else {
-                continue;
-            };
-            if !child.is_leaf() {
-                continue;
-            }
-            if lower_fortios_policy_leaf(child.text.trim(), vdom, address_book, model, &mut rule) {
+        for (child_id, text) in leaf_texts(tree, edit_id) {
+            if lower_fortios_policy_leaf(text, vdom, address_book, model, &mut rule) {
                 matched_ids.push(child_id);
             }
         }
@@ -706,10 +639,7 @@ fn lower_fortios_policies(
                 StructureId::new(StructureKind::FirewallPolicy, &rule.name),
                 edit_id,
             );
-            model
-                .security_mut()
-                .zone_policies
-                .push(std::sync::Arc::new(rule));
+            push_zone_policy(model, rule);
         }
     }
 }
@@ -721,68 +651,56 @@ fn lower_fortios_policy_leaf(
     model: &mut NeutralConfig,
     rule: &mut ZonePolicyRule,
 ) -> bool {
-    if let Some(rest) = text.strip_prefix("set name ") {
-        let name = strip_quotes(rest);
-        if !name.is_empty() {
-            rule.name = name.to_string();
+    let Some((key, rest)) = text.strip_prefix("set ").and_then(|s| s.split_once(' ')) else {
+        return false;
+    };
+    match key {
+        "name" => {
+            let name = strip_quotes(rest);
+            if !name.is_empty() {
+                rule.name = name.to_string();
+            }
         }
-        return true;
-    }
-    if let Some(rest) = text.strip_prefix("set srcintf ") {
-        collect_fortios_policy_zones(rest, vdom, model, &mut rule.src_zones);
-        return true;
-    }
-    if let Some(rest) = text.strip_prefix("set dstintf ") {
-        collect_fortios_policy_zones(rest, vdom, model, &mut rule.dst_zones);
-        return true;
-    }
-    if let Some(rest) = text.strip_prefix("set srcaddr ") {
-        collect_fortios_policy_addrs(
+        "srcintf" => collect_fortios_policy_zones(rest, vdom, model, &mut rule.src_zones),
+        "dstintf" => collect_fortios_policy_zones(rest, vdom, model, &mut rule.dst_zones),
+        "srcaddr" => collect_fortios_policy_addrs(
             rest,
             vdom,
             address_book,
             &mut rule.src_prefixes,
             &mut rule.src_object_groups,
-        );
-        return true;
-    }
-    if let Some(rest) = text.strip_prefix("set dstaddr ") {
-        collect_fortios_policy_addrs(
+        ),
+        "dstaddr" => collect_fortios_policy_addrs(
             rest,
             vdom,
             address_book,
             &mut rule.dst_prefixes,
             &mut rule.dst_object_groups,
-        );
-        return true;
-    }
-    if let Some(rest) = text.strip_prefix("set service ") {
-        for svc in split_quoted_tokens(rest) {
-            if !svc.eq_ignore_ascii_case("ALL") {
-                rule.applications.insert(svc);
+        ),
+        "service" => {
+            for svc in split_quoted_tokens(rest) {
+                if !svc.eq_ignore_ascii_case("ALL") {
+                    rule.applications.insert(svc);
+                }
             }
         }
-        return true;
-    }
-    if let Some(rest) = text.strip_prefix("set internet-service ") {
-        return matches!(rest.trim(), "enable" | "disable");
-    }
-    if let Some(rest) = text.strip_prefix("set internet-service-name ") {
-        for svc in split_quoted_tokens(rest) {
-            if !svc.is_empty() {
-                rule.internet_services.insert(svc);
+        "internet-service" => return matches!(rest.trim(), "enable" | "disable"),
+        "internet-service-name" => {
+            rule.internet_services.extend(
+                split_quoted_tokens(rest)
+                    .into_iter()
+                    .filter(|s| !s.is_empty()),
+            );
+        }
+        "webfilter-profile" => {
+            let profile = strip_quotes(rest);
+            if !profile.is_empty() {
+                rule.webfilter_profile = Some(profile.to_string());
             }
         }
-        return true;
+        _ => return lower_fortios_policy_flags(key, rest.trim(), rule),
     }
-    if let Some(rest) = text.strip_prefix("set webfilter-profile ") {
-        let profile = strip_quotes(rest);
-        if !profile.is_empty() {
-            rule.webfilter_profile = Some(profile.to_string());
-        }
-        return true;
-    }
-    lower_fortios_policy_flags(text, rule)
+    true
 }
 
 fn collect_fortios_policy_zones(
@@ -808,22 +726,20 @@ fn collect_fortios_policy_zones(
     }
 }
 
-fn lower_fortios_policy_flags(text: &str, rule: &mut ZonePolicyRule) -> bool {
-    if let Some(rest) = text.strip_prefix("set status ") {
-        return match rest.trim() {
-            "enable" => {
-                rule.enabled = true;
+fn lower_fortios_policy_flags(key: &str, val: &str, rule: &mut ZonePolicyRule) -> bool {
+    match key {
+        "status" | "srcaddr-negate" | "dstaddr-negate" | "service-negate" => {
+            parse_enable_disable(val).is_some_and(|v| {
+                match key {
+                    "status" => rule.enabled = v,
+                    "srcaddr-negate" => rule.negate_src_addresses = v,
+                    "dstaddr-negate" => rule.negate_dst_addresses = v,
+                    _ => rule.negate_services = v,
+                }
                 true
-            }
-            "disable" => {
-                rule.enabled = false;
-                true
-            }
-            _ => false,
-        };
-    }
-    if let Some(rest) = text.strip_prefix("set action ") {
-        return match rest.trim() {
+            })
+        }
+        "action" => match val {
             "accept" => {
                 rule.action = AclAction::Permit;
                 true
@@ -833,10 +749,8 @@ fn lower_fortios_policy_flags(text: &str, rule: &mut ZonePolicyRule) -> bool {
                 true
             }
             _ => false,
-        };
-    }
-    if let Some(rest) = text.strip_prefix("set logtraffic ") {
-        return match rest.trim() {
+        },
+        "logtraffic" => match val {
             "all" | "utm" => {
                 rule.log = true;
                 true
@@ -846,48 +760,9 @@ fn lower_fortios_policy_flags(text: &str, rule: &mut ZonePolicyRule) -> bool {
                 true
             }
             _ => false,
-        };
+        },
+        _ => false,
     }
-    if let Some(rest) = text.strip_prefix("set srcaddr-negate ") {
-        return match rest.trim() {
-            "enable" => {
-                rule.negate_src_addresses = true;
-                true
-            }
-            "disable" => {
-                rule.negate_src_addresses = false;
-                true
-            }
-            _ => false,
-        };
-    }
-    if let Some(rest) = text.strip_prefix("set dstaddr-negate ") {
-        return match rest.trim() {
-            "enable" => {
-                rule.negate_dst_addresses = true;
-                true
-            }
-            "disable" => {
-                rule.negate_dst_addresses = false;
-                true
-            }
-            _ => false,
-        };
-    }
-    if let Some(rest) = text.strip_prefix("set service-negate ") {
-        return match rest.trim() {
-            "enable" => {
-                rule.negate_services = true;
-                true
-            }
-            "disable" => {
-                rule.negate_services = false;
-                true
-            }
-            _ => false,
-        };
-    }
-    false
 }
 
 fn collect_fortios_policy_addrs(
@@ -954,34 +829,30 @@ fn is_implicit_single_interface_zone(zone: &SecurityZone) -> bool {
 /// # Errors
 /// Returns [`RenderError`] if tree mutation fails.
 pub fn emit_fortios_firewall(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    let explicit_zones: Vec<&SecurityZone> = model
-        .security_zones()
-        .into_iter()
-        .flat_map(BTreeMap::values)
+    let explicit_zones: Vec<&SecurityZone> = security_zones(model)
         .filter(|z| !is_implicit_single_interface_zone(z))
         .collect();
 
     if !explicit_zones.is_empty() {
-        let section = tree.add_child(tree.root, "config system zone", false, false)?;
+        let section = add_raw(tree, tree.root, "config system zone")?;
         for zone in explicit_zones {
-            let edit = tree.add_child(section, &format!("edit \"{}\"", zone.name), false, false)?;
+            let edit = add_raw(tree, section, &format!("edit \"{}\"", zone.name))?;
             if !zone.interfaces.is_empty() {
                 let refs: Vec<&str> = zone.interfaces.iter().map(String::as_str).collect();
-                tree.add_child(
+                add_raw(
+                    tree,
                     edit,
                     &format!("set interface {}", format_quoted_list(refs)),
-                    false,
-                    false,
                 )?;
             }
             if zone.intra_zone_action == AclAction::Deny {
-                tree.add_child(edit, "set intrazone deny", false, false)?;
+                add_raw(tree, edit, "set intrazone deny")?;
             }
         }
     }
 
     if !model.zone_policies().is_empty() {
-        let section = tree.add_child(tree.root, "config firewall policy", false, false)?;
+        let section = add_raw(tree, tree.root, "config firewall policy")?;
         for (idx, rule) in model.zone_policies().iter().enumerate() {
             emit_fortios_policy_rule(tree, section, idx, rule)?;
         }
@@ -992,96 +863,78 @@ pub fn emit_fortios_firewall(tree: &mut Tree, model: &NeutralConfig) -> Result<(
     Ok(())
 }
 
+fn format_fortios_zone_set(key: &str, zones: &SharedStrSet) -> String {
+    if zones.is_empty() {
+        format!("set {key} \"any\"")
+    } else {
+        format!("set {key} {}", format_quoted_list(zones.iter()))
+    }
+}
+
 fn emit_fortios_policy_rule(
     tree: &mut Tree,
     section: NodeId,
     idx: usize,
     rule: &ZonePolicyRule,
 ) -> Result<(), RenderError> {
-    let edit = tree.add_child(section, &format!("edit {}", idx + 1), false, false)?;
-    tree.add_child(edit, &format!("set name \"{}\"", rule.name), false, false)?;
+    let edit = add_raw(tree, section, &format!("edit {}", idx + 1))?;
+    add_raw(tree, edit, &format!("set name \"{}\"", rule.name))?;
+    add_raw(
+        tree,
+        edit,
+        &format_fortios_zone_set("srcintf", &rule.src_zones),
+    )?;
+    add_raw(
+        tree,
+        edit,
+        &format_fortios_zone_set("dstintf", &rule.dst_zones),
+    )?;
 
-    let src_line = if rule.src_zones.is_empty() {
-        "set srcintf \"any\"".to_string()
-    } else {
-        let refs: Vec<&str> = rule.src_zones.iter().collect();
-        format!("set srcintf {}", format_quoted_list(refs))
-    };
-    tree.add_child(edit, &src_line, false, false)?;
-
-    let dst_line = if rule.dst_zones.is_empty() {
-        "set dstintf \"any\"".to_string()
-    } else {
-        let refs: Vec<&str> = rule.dst_zones.iter().collect();
-        format!("set dstintf {}", format_quoted_list(refs))
-    };
-    tree.add_child(edit, &dst_line, false, false)?;
-
-    let src_addr_line = format!(
-        "set srcaddr {}",
-        format_fortios_policy_addrs(&rule.src_object_groups, &rule.src_prefixes)
-    );
-    tree.add_child(edit, &src_addr_line, false, false)?;
-    if rule.negate_src_addresses {
-        tree.add_child(edit, "set srcaddr-negate enable", false, false)?;
-    }
-
-    let dst_addr_line = format!(
-        "set dstaddr {}",
-        format_fortios_policy_addrs(&rule.dst_object_groups, &rule.dst_prefixes)
-    );
-    tree.add_child(edit, &dst_addr_line, false, false)?;
-    if rule.negate_dst_addresses {
-        tree.add_child(edit, "set dstaddr-negate enable", false, false)?;
+    for (key, groups, prefixes, negate) in [
+        (
+            "srcaddr",
+            &rule.src_object_groups,
+            &rule.src_prefixes,
+            rule.negate_src_addresses,
+        ),
+        (
+            "dstaddr",
+            &rule.dst_object_groups,
+            &rule.dst_prefixes,
+            rule.negate_dst_addresses,
+        ),
+    ] {
+        let addrs = format_fortios_policy_addrs(groups, prefixes);
+        add_raw(tree, edit, &format!("set {key} {addrs}"))?;
+        if negate {
+            add_raw(tree, edit, &format!("set {key}-negate enable"))?;
+        }
     }
 
     let services = format_zone_policy_services(rule);
-    let svc_refs: Vec<&str> = services.iter().map(String::as_str).collect();
-    tree.add_child(
-        edit,
-        &format!("set service {}", format_quoted_list(svc_refs)),
-        false,
-        false,
-    )?;
+    let svc_list = format_quoted_list(services.iter().map(String::as_str));
+    add_raw(tree, edit, &format!("set service {svc_list}"))?;
     if rule.negate_services {
-        tree.add_child(edit, "set service-negate enable", false, false)?;
+        add_raw(tree, edit, "set service-negate enable")?;
     }
-
     if !rule.internet_services.is_empty() {
-        tree.add_child(edit, "set internet-service enable", false, false)?;
-        let isdb_refs: Vec<&str> = rule.internet_services.iter().collect();
-        tree.add_child(
-            edit,
-            &format!(
-                "set internet-service-name {}",
-                format_quoted_list(isdb_refs)
-            ),
-            false,
-            false,
-        )?;
+        add_raw(tree, edit, "set internet-service enable")?;
+        let isvc = format_quoted_list(rule.internet_services.iter());
+        add_raw(tree, edit, &format!("set internet-service-name {isvc}"))?;
     }
-
     if let Some(profile) = &rule.webfilter_profile {
-        tree.add_child(
-            edit,
-            &format!("set webfilter-profile \"{profile}\""),
-            false,
-            false,
-        )?;
+        add_raw(tree, edit, &format!("set webfilter-profile \"{profile}\""))?;
     }
-
-    let action_str = match rule.action {
+    let act = match rule.action {
         AclAction::Permit => "accept",
         AclAction::Deny => "deny",
     };
-    tree.add_child(edit, &format!("set action {action_str}"), false, false)?;
-
+    add_raw(tree, edit, &format!("set action {act}"))?;
     if !rule.enabled {
-        tree.add_child(edit, "set status disable", false, false)?;
+        add_raw(tree, edit, "set status disable")?;
     }
-
     if rule.log {
-        tree.add_child(edit, "set logtraffic all", false, false)?;
+        add_raw(tree, edit, "set logtraffic all")?;
     }
     Ok(())
 }
@@ -1120,61 +973,40 @@ fn emit_fortios_webfilter(tree: &mut Tree, model: &NeutralConfig) -> Result<(), 
         let section = if let Some(id) = urlfilter_section {
             id
         } else {
-            let id = tree.add_child(tree.root, "config webfilter urlfilter", false, false)?;
+            let id = add_raw(tree, tree.root, "config webfilter urlfilter")?;
             urlfilter_section = Some(id);
             id
         };
-        let edit = tree.add_child(section, &format!("edit {table_id}"), false, false)?;
-        let entries_node = tree.add_child(edit, "config entries", false, false)?;
+        let edit = add_raw(tree, section, &format!("edit {table_id}"))?;
+        let entries_node = add_raw(tree, edit, "config entries")?;
         for (idx, entry) in profile.entries.iter().enumerate() {
-            let entry_edit =
-                tree.add_child(entries_node, &format!("edit {}", idx + 1), false, false)?;
-            tree.add_child(
-                entry_edit,
-                &format!("set url \"{}\"", entry.url),
-                false,
-                false,
-            )?;
+            let entry_edit = add_raw(tree, entries_node, &format!("edit {}", idx + 1))?;
+            add_raw(tree, entry_edit, &format!("set url \"{}\"", entry.url))?;
             let type_str = match entry.match_type {
                 WebfilterUrlMatchType::Simple => "simple",
                 WebfilterUrlMatchType::Wildcard => "wildcard",
                 WebfilterUrlMatchType::Regex => "regex",
             };
-            tree.add_child(entry_edit, &format!("set type {type_str}"), false, false)?;
+            add_raw(tree, entry_edit, &format!("set type {type_str}"))?;
             let action_str = match entry.action {
                 WebfilterUrlAction::Allow => "allow",
                 WebfilterUrlAction::Block => "block",
                 WebfilterUrlAction::Exempt => "exempt",
                 WebfilterUrlAction::Monitor => "monitor",
             };
-            tree.add_child(
-                entry_edit,
-                &format!("set action {action_str}"),
-                false,
-                false,
-            )?;
+            add_raw(tree, entry_edit, &format!("set action {action_str}"))?;
             if !entry.enabled {
-                tree.add_child(entry_edit, "set status disable", false, false)?;
+                add_raw(tree, entry_edit, "set status disable")?;
             }
         }
     }
 
-    let profile_section = tree.add_child(tree.root, "config webfilter profile", false, false)?;
+    let profile_section = add_raw(tree, tree.root, "config webfilter profile")?;
     for profile in webfilter_profiles.values() {
-        let edit = tree.add_child(
-            profile_section,
-            &format!("edit \"{}\"", profile.name),
-            false,
-            false,
-        )?;
+        let edit = add_raw(tree, profile_section, &format!("edit \"{}\"", profile.name))?;
         if let Some(&table_id) = profile_table_ids.get(&profile.name) {
-            let web_node = tree.add_child(edit, "config web", false, false)?;
-            tree.add_child(
-                web_node,
-                &format!("set urlfilter-table {table_id}"),
-                false,
-                false,
-            )?;
+            let web_node = add_raw(tree, edit, "config web")?;
+            add_raw(tree, web_node, &format!("set urlfilter-table {table_id}"))?;
         }
     }
     Ok(())
@@ -1208,20 +1040,11 @@ pub fn lower_ios_zbfw(tree: &Tree, model: &mut NeutralConfig, consumed: &mut Con
     let mut inspect_policies: BTreeMap<String, Vec<IosInspectPolicyEntry>> = BTreeMap::new();
     let mut zone_pairs: Vec<(String, String, String, Option<String>)> = Vec::new();
 
-    for top_id in tree.arena[tree.root].children.iter() {
-        let Some(node) = tree.get(top_id) else {
-            continue;
-        };
-        let text = node.text.trim();
-
+    for (top_id, text) in child_texts(tree, tree.root) {
         if let Some(zone_name) = text.strip_prefix("zone security ").map(str::trim)
             && !zone_name.is_empty()
         {
-            model
-                .security_mut()
-                .security_zones
-                .entry(zone_name.to_string())
-                .or_insert_with(|| SecurityZone::new(zone_name));
+            ensure_zone(model, zone_name);
             consumed.mark(top_id);
         } else if let Some(iface_raw) = text.strip_prefix("interface ").map(str::trim) {
             lower_ios_interface_zone_members(tree, top_id, iface_raw, model, consumed);
@@ -1250,24 +1073,13 @@ fn lower_ios_interface_zone_members(
     consumed: &mut ConsumedNodes,
 ) {
     let mut iface_name_cache: Option<String> = None;
-    for child_id in tree.arena[iface_id].children.iter() {
-        let Some(child) = tree.get(child_id) else {
-            continue;
-        };
-        if let Some(zone_name) = child
-            .text
-            .trim()
-            .strip_prefix("zone-member security ")
-            .map(str::trim)
+    for (child_id, text) in child_texts(tree, iface_id) {
+        if let Some(zone_name) = text.strip_prefix("zone-member security ").map(str::trim)
             && !zone_name.is_empty()
         {
             let iface_name =
                 iface_name_cache.get_or_insert_with(|| canonicalize_interface_name(iface_raw));
-            model
-                .security_mut()
-                .security_zones
-                .entry(zone_name.to_string())
-                .or_insert_with(|| SecurityZone::new(zone_name))
+            ensure_zone(model, zone_name)
                 .interfaces
                 .insert(iface_name.clone());
             consumed.mark(child_id);
@@ -1286,11 +1098,7 @@ fn lower_ios_inspect_class(
         ..IosInspectClass::default()
     };
     let mut all_consumed = true;
-    for child_id in tree.arena[class_id].children.iter() {
-        let Some(child) = tree.get(child_id) else {
-            continue;
-        };
-        let line = child.text.trim();
+    for (child_id, line) in child_texts(tree, class_id) {
         let ctoks: Vec<&str> = line.split_whitespace().collect();
         if let Some(proto) = line.strip_prefix("match protocol ").map(str::trim)
             && !proto.is_empty()
@@ -1322,13 +1130,8 @@ fn lower_ios_zone_pair_children(
 ) -> Option<String> {
     let mut svc_policy = None;
     let mut matched_children = Vec::new();
-    for child_id in tree.arena[pair_id].children.iter() {
-        let Some(child) = tree.get(child_id) else {
-            continue;
-        };
-        if let Some(pmap) = child
-            .text
-            .trim()
+    for (child_id, text) in child_texts(tree, pair_id) {
+        if let Some(pmap) = text
             .strip_prefix("service-policy type inspect ")
             .map(str::trim)
             && !pmap.is_empty()
@@ -1377,6 +1180,43 @@ fn populate_single_permit_acl_summary(rule: &mut ZonePolicyRule, acl: &IpAccessL
     rule.dst_ports.extend_from_slice(&ace.dst_ports);
 }
 
+fn record_ios_class_acl_refs(
+    model: &mut NeutralConfig,
+    cls: &IosInspectClass,
+    context: &str,
+    mut rule: Option<&mut ZonePolicyRule>,
+) {
+    for (acls, kind, prefix, is_v6) in [
+        (
+            &cls.ipv4_acls,
+            StructureKind::Ipv4Acl,
+            "match access-group name",
+            false,
+        ),
+        (
+            &cls.ipv6_acls,
+            StructureKind::Ipv6Acl,
+            "match ipv6 access-group",
+            true,
+        ),
+    ] {
+        for acl_name in acls {
+            if let Some(r) = rule.as_deref_mut() {
+                if is_v6 {
+                    r.match_ipv6_acls.push(acl_name.clone());
+                } else {
+                    r.match_ipv4_acls.push(acl_name.clone());
+                }
+            }
+            model.structure_references_mut().push(StructureRef {
+                target: StructureId::new(kind, acl_name),
+                context: context.to_string(),
+                line_text: Some(format!("{prefix} {acl_name}")),
+            });
+        }
+    }
+}
+
 fn synthesize_ios_zone_policies(
     zone_pairs: Vec<(String, String, String, Option<String>)>,
     inspect_policies: &BTreeMap<String, Vec<IosInspectPolicyEntry>>,
@@ -1385,16 +1225,8 @@ fn synthesize_ios_zone_policies(
 ) {
     let mut attached_classes: BTreeSet<String> = BTreeSet::new();
     for (pair_name, src_zone, dst_zone, svc_policy) in zone_pairs {
-        model
-            .security_mut()
-            .security_zones
-            .entry(src_zone.clone())
-            .or_insert_with(|| SecurityZone::new(&src_zone));
-        model
-            .security_mut()
-            .security_zones
-            .entry(dst_zone.clone())
-            .or_insert_with(|| SecurityZone::new(&dst_zone));
+        ensure_zone(model, &src_zone);
+        ensure_zone(model, &dst_zone);
 
         if let Some(pmap_name) = svc_policy
             && let Some(entries) = inspect_policies.get(&pmap_name)
@@ -1420,22 +1252,12 @@ fn synthesize_ios_zone_policies(
                     for proto in &cls.protocols {
                         rule.applications.insert(proto.clone());
                     }
-                    for acl_name in &cls.ipv4_acls {
-                        rule.match_ipv4_acls.push(acl_name.clone());
-                        model.structure_references_mut().push(StructureRef {
-                            target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
-                            context: format!("zone_policy {rule_name}"),
-                            line_text: Some(format!("match access-group name {acl_name}")),
-                        });
-                    }
-                    for acl_name in &cls.ipv6_acls {
-                        rule.match_ipv6_acls.push(acl_name.clone());
-                        model.structure_references_mut().push(StructureRef {
-                            target: StructureId::new(StructureKind::Ipv6Acl, acl_name),
-                            context: format!("zone_policy {rule_name}"),
-                            line_text: Some(format!("match ipv6 access-group {acl_name}")),
-                        });
-                    }
+                    record_ios_class_acl_refs(
+                        model,
+                        cls,
+                        &format!("zone_policy {rule_name}"),
+                        Some(&mut rule),
+                    );
                     if cls.protocols.is_empty()
                         && cls.ipv4_acls.len() == 1
                         && cls.ipv6_acls.is_empty()
@@ -1444,40 +1266,25 @@ fn synthesize_ios_zone_policies(
                         populate_single_permit_acl_summary(&mut rule, acl);
                     }
                 }
-                model
-                    .security_mut()
-                    .zone_policies
-                    .push(std::sync::Arc::new(rule));
+                push_zone_policy(model, rule);
             }
         } else {
             let rule = ZonePolicyRule::new(pair_name, AclAction::Permit)
                 .with_src_zone(&src_zone)
                 .with_dst_zone(&dst_zone)
                 .with_stateful(true);
-            model
-                .security_mut()
-                .zone_policies
-                .push(std::sync::Arc::new(rule));
+            push_zone_policy(model, rule);
         }
     }
 
     for (class_name, cls) in inspect_classes {
-        if attached_classes.contains(class_name) {
-            continue;
-        }
-        for acl_name in &cls.ipv4_acls {
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::Ipv4Acl, acl_name),
-                context: format!("class-map type inspect {class_name}"),
-                line_text: Some(format!("match access-group name {acl_name}")),
-            });
-        }
-        for acl_name in &cls.ipv6_acls {
-            model.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::Ipv6Acl, acl_name),
-                context: format!("class-map type inspect {class_name}"),
-                line_text: Some(format!("match ipv6 access-group {acl_name}")),
-            });
+        if !attached_classes.contains(class_name) {
+            record_ios_class_acl_refs(
+                model,
+                cls,
+                &format!("class-map type inspect {class_name}"),
+                None,
+            );
         }
     }
 }
@@ -1498,53 +1305,31 @@ fn lower_ios_inspect_policy_map(
     consumed: &mut ConsumedNodes,
 ) -> Vec<IosInspectPolicyEntry> {
     let mut entries = Vec::new();
-    for class_id in tree.arena[pmap_id].children.iter() {
-        let Some(class_node) = tree.get(class_id) else {
-            continue;
-        };
-        let ctext = class_node.text.trim();
-        let class_name = if let Some(rest) = ctext.strip_prefix("class type inspect ") {
-            rest.trim().to_string()
-        } else if let Some(rest) = ctext.strip_prefix("class ") {
-            rest.trim().to_string()
-        } else {
+    for (class_id, ctext) in child_texts(tree, pmap_id) {
+        let Some(class_name) = ctext
+            .strip_prefix("class type inspect ")
+            .or_else(|| ctext.strip_prefix("class "))
+            .map(|s| s.trim().to_string())
+        else {
             continue;
         };
 
         let mut entry = IosInspectPolicyEntry {
             class_name,
-            action: None,
-            stateful: false,
-            log: false,
+            ..IosInspectPolicyEntry::default()
         };
-        for act_id in tree.arena[class_id].children.iter() {
-            let Some(act_node) = tree.get(act_id) else {
-                continue;
+        for (act_id, act_text) in child_texts(tree, class_id) {
+            let (action, stateful, log) = match act_text {
+                "inspect" => (AclAction::Permit, true, false),
+                "pass" => (AclAction::Permit, false, false),
+                "drop" => (AclAction::Deny, false, false),
+                "drop log" => (AclAction::Deny, false, true),
+                _ => continue,
             };
-            match act_node.text.trim() {
-                "inspect" => {
-                    entry.action = Some(AclAction::Permit);
-                    entry.stateful = true;
-                    consumed.mark(act_id);
-                }
-                "pass" => {
-                    entry.action = Some(AclAction::Permit);
-                    entry.stateful = false;
-                    consumed.mark(act_id);
-                }
-                "drop" => {
-                    entry.action = Some(AclAction::Deny);
-                    entry.stateful = false;
-                    consumed.mark(act_id);
-                }
-                "drop log" => {
-                    entry.action = Some(AclAction::Deny);
-                    entry.stateful = false;
-                    entry.log = true;
-                    consumed.mark(act_id);
-                }
-                _ => {}
-            }
+            entry.action = Some(action);
+            entry.stateful = stateful;
+            entry.log = log;
+            consumed.mark(act_id);
         }
         if entry.action.is_some() {
             consumed.mark(class_id);
@@ -1579,18 +1364,10 @@ pub fn emit_ios_interface_zone_member(
     iface_name: &str,
     model: &NeutralConfig,
 ) -> Result<(), RenderError> {
-    for zone in model
-        .security_zones()
-        .into_iter()
-        .flat_map(BTreeMap::values)
-    {
+    let mut e = Emit { tree, dedup: true };
+    for zone in security_zones(model) {
         if zone.interfaces.contains(iface_name) {
-            tree.add_child(
-                iface_id,
-                &format!("zone-member security {}", zone.name),
-                true,
-                true,
-            )?;
+            e.line(iface_id, &format!("zone-member security {}", zone.name))?;
             break;
         }
     }
@@ -1603,23 +1380,15 @@ pub fn emit_ios_interface_zone_member(
 /// # Errors
 /// Returns [`RenderError`] if tree mutation fails.
 pub fn emit_ios_zbfw(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for zone in model
-        .security_zones()
-        .into_iter()
-        .flat_map(BTreeMap::values)
-    {
-        tree.add_child(
-            tree.root,
-            &format!("zone security {}", zone.name),
-            true,
-            true,
-        )?;
+    let root = tree.root;
+    let mut e = Emit { tree, dedup: true };
+    for zone in security_zones(model) {
+        e.line(root, &format!("zone security {}", zone.name))?;
     }
 
     for rule in model.zone_policies() {
         let class_name = format!("{}-class", rule.name);
         let pmap_name = format!("{}-pmap", rule.name);
-
         let has_class_selectors = !rule.applications.is_empty()
             || !rule.match_ipv4_acls.is_empty()
             || !rule.match_ipv6_acls.is_empty();
@@ -1629,81 +1398,43 @@ pub fn emit_ios_zbfw(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
             } else {
                 "match-any"
             };
-            let cmap_id = tree.add_child(
-                tree.root,
-                &format!("class-map type inspect {mode} {class_name}"),
-                true,
-                true,
-            )?;
+            let cmap_id = e.line(root, &format!("class-map type inspect {mode} {class_name}"))?;
             for acl in &rule.match_ipv4_acls {
-                tree.add_child(
-                    cmap_id,
-                    &format!("match access-group name {acl}"),
-                    true,
-                    true,
-                )?;
+                e.line(cmap_id, &format!("match access-group name {acl}"))?;
             }
             for acl in &rule.match_ipv6_acls {
-                tree.add_child(
-                    cmap_id,
-                    &format!("match ipv6 access-group {acl}"),
-                    true,
-                    true,
-                )?;
+                e.line(cmap_id, &format!("match ipv6 access-group {acl}"))?;
             }
             for app in &rule.applications {
-                tree.add_child(cmap_id, &format!("match protocol {app}"), true, true)?;
+                e.line(cmap_id, &format!("match protocol {app}"))?;
             }
         }
 
-        let pmap_id = tree.add_child(
-            tree.root,
-            &format!("policy-map type inspect {pmap_name}"),
-            true,
-            true,
-        )?;
+        let pmap_id = e.line(root, &format!("policy-map type inspect {pmap_name}"))?;
         let class_hdr = if has_class_selectors {
             format!("class type inspect {class_name}")
         } else {
             "class class-default".to_string()
         };
-        let cls_id = tree.add_child(pmap_id, &class_hdr, true, true)?;
+        let cls_id = e.line(pmap_id, &class_hdr)?;
         let action_line = match (rule.action, rule.stateful, rule.log) {
             (AclAction::Permit, true, _) => "inspect",
             (AclAction::Permit, false, _) => "pass",
             (AclAction::Deny, _, true) => "drop log",
             (AclAction::Deny, _, false) => "drop",
         };
-        tree.add_child(cls_id, action_line, true, true)?;
+        e.line(cls_id, action_line)?;
 
-        let src_zones: Vec<&str> = if rule.src_zones.is_empty() {
-            vec!["any"]
-        } else {
-            rule.src_zones.iter().collect()
-        };
-        let dst_zones: Vec<&str> = if rule.dst_zones.is_empty() {
-            vec!["any"]
-        } else {
-            rule.dst_zones.iter().collect()
-        };
-
-        for src in &src_zones {
-            for dst in &dst_zones {
-                let zp_id = tree.add_child(
-                    tree.root,
+        for src in zones_or_any(&rule.src_zones) {
+            for dst in zones_or_any(&rule.dst_zones) {
+                let zp_id = e.line(
+                    root,
                     &format!(
                         "zone-pair security {} source {src} destination {dst}",
                         rule.name
                     ),
-                    true,
-                    true,
                 )?;
-                tree.add_child(
-                    zp_id,
-                    &format!("service-policy type inspect {pmap_name}"),
-                    true,
-                    true,
-                )?;
+                e.line(zp_id, &format!("service-policy type inspect {pmap_name}"))?;
             }
         }
     }
@@ -1750,11 +1481,7 @@ pub fn lower_junos_security_tokens(
             "interfaces",
             iface_name,
         ] => {
-            model
-                .security_mut()
-                .security_zones
-                .entry((*zone_name).to_string())
-                .or_insert_with(|| SecurityZone::new(*zone_name))
+            ensure_zone(model, zone_name)
                 .interfaces
                 .insert((*iface_name).to_string());
             true
@@ -1830,6 +1557,26 @@ pub fn lower_junos_security_tokens(
     }
 }
 
+fn resolve_junos_addrs(
+    address_book: &BTreeMap<(String, String), IpPrefix>,
+    zone: &str,
+    addrs: &[String],
+    out: &mut Vec<IpPrefix>,
+) {
+    for addr in addrs {
+        if addr.eq_ignore_ascii_case("any") {
+            continue;
+        }
+        if let Some(pfx) = address_book
+            .get(&(zone.to_string(), addr.clone()))
+            .copied()
+            .or_else(|| parse_ip_prefix_token(addr))
+        {
+            out.push(pfx);
+        }
+    }
+}
+
 /// Finalizes accumulated Junos SRX policies into `model.zone_policies`.
 pub fn finalize_junos_firewall(state: JunosFirewallLowerState, model: &mut NeutralConfig) {
     for key in state.policy_order {
@@ -1849,39 +1596,21 @@ pub fn finalize_junos_firewall(state: JunosFirewallLowerState, model: &mut Neutr
             rule.dst_zones.insert(dst_zone.clone());
         }
 
-        for addr in &builder.src_addrs {
-            if addr.eq_ignore_ascii_case("any") {
-                continue;
-            }
-            if let Some(pfx) = state
-                .address_book
-                .get(&(src_zone.clone(), addr.clone()))
-                .copied()
-                .or_else(|| parse_ip_prefix_token(addr))
-            {
-                rule.src_prefixes.push(pfx);
-            }
-        }
-
-        for addr in &builder.dst_addrs {
-            if addr.eq_ignore_ascii_case("any") {
-                continue;
-            }
-            if let Some(pfx) = state
-                .address_book
-                .get(&(dst_zone.clone(), addr.clone()))
-                .copied()
-                .or_else(|| parse_ip_prefix_token(addr))
-            {
-                rule.dst_prefixes.push(pfx);
-            }
-        }
+        resolve_junos_addrs(
+            &state.address_book,
+            &src_zone,
+            &builder.src_addrs,
+            &mut rule.src_prefixes,
+        );
+        resolve_junos_addrs(
+            &state.address_book,
+            &dst_zone,
+            &builder.dst_addrs,
+            &mut rule.dst_prefixes,
+        );
 
         rule.applications = builder.applications.iter().cloned().collect();
-        model
-            .security_mut()
-            .zone_policies
-            .push(std::sync::Arc::new(rule));
+        push_zone_policy(model, rule);
     }
 }
 
@@ -1891,42 +1620,24 @@ pub fn finalize_junos_firewall(state: JunosFirewallLowerState, model: &mut Neutr
 /// # Errors
 /// Returns [`RenderError`] if tree mutation fails.
 pub fn emit_junos_srx_firewall(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    for zone in model
-        .security_zones()
-        .into_iter()
-        .flat_map(BTreeMap::values)
-    {
+    for zone in security_zones(model) {
         for iface in &zone.interfaces {
-            tree.add_child(
-                tree.root,
-                &format!(
-                    "set security zones security-zone {} interfaces {iface}",
-                    zone.name
-                ),
-                false,
-                false,
-            )?;
+            let line = format!(
+                "set security zones security-zone {} interfaces {iface}",
+                zone.name
+            );
+            add_raw(tree, tree.root, &line)?;
         }
     }
-
     for rule in model.zone_policies() {
         emit_junos_srx_policy_rule(tree, rule)?;
     }
-
     Ok(())
 }
 
 fn emit_junos_srx_policy_rule(tree: &mut Tree, rule: &ZonePolicyRule) -> Result<(), RenderError> {
-    let src_zones: Vec<&str> = if rule.src_zones.is_empty() {
-        vec!["any"]
-    } else {
-        rule.src_zones.iter().collect()
-    };
-    let dst_zones: Vec<&str> = if rule.dst_zones.is_empty() {
-        vec!["any"]
-    } else {
-        rule.dst_zones.iter().collect()
-    };
+    let src_zones = zones_or_any(&rule.src_zones);
+    let dst_zones = zones_or_any(&rule.dst_zones);
 
     for src in &src_zones {
         for dst in &dst_zones {
@@ -1934,72 +1645,36 @@ fn emit_junos_srx_policy_rule(tree: &mut Tree, rule: &ZonePolicyRule) -> Result<
                 "set security policies from-zone {src} to-zone {dst} policy {}",
                 rule.name
             );
-            emit_junos_srx_match_addrs(tree, &prefix, "source-address", &rule.src_prefixes)?;
-            emit_junos_srx_match_addrs(tree, &prefix, "destination-address", &rule.dst_prefixes)?;
-
-            if rule.applications.is_empty() {
-                tree.add_child(
-                    tree.root,
-                    &format!("{prefix} match application any"),
-                    false,
-                    false,
-                )?;
-            } else {
-                for app in &rule.applications {
-                    tree.add_child(
-                        tree.root,
-                        &format!("{prefix} match application {app}"),
-                        false,
-                        false,
-                    )?;
-                }
-            }
+            emit_junos_srx_match_values(tree, &prefix, "source-address", &rule.src_prefixes)?;
+            emit_junos_srx_match_values(tree, &prefix, "destination-address", &rule.dst_prefixes)?;
+            let apps: Vec<&str> = rule.applications.iter().collect();
+            emit_junos_srx_match_values(tree, &prefix, "application", &apps)?;
 
             let action_kw = match rule.action {
                 AclAction::Permit => "permit",
                 AclAction::Deny => "deny",
             };
-            tree.add_child(
-                tree.root,
-                &format!("{prefix} then {action_kw}"),
-                false,
-                false,
-            )?;
+            add_raw(tree, tree.root, &format!("{prefix} then {action_kw}"))?;
 
             if rule.log {
-                tree.add_child(
-                    tree.root,
-                    &format!("{prefix} then log session-init"),
-                    false,
-                    false,
-                )?;
+                add_raw(tree, tree.root, &format!("{prefix} then log session-init"))?;
             }
         }
     }
     Ok(())
 }
 
-fn emit_junos_srx_match_addrs(
+fn emit_junos_srx_match_values<T: std::fmt::Display>(
     tree: &mut Tree,
     prefix: &str,
     field: &str,
-    addrs: &[IpPrefix],
+    values: &[T],
 ) -> Result<(), RenderError> {
-    if addrs.is_empty() {
-        tree.add_child(
-            tree.root,
-            &format!("{prefix} match {field} any"),
-            false,
-            false,
-        )?;
+    if values.is_empty() {
+        add_raw(tree, tree.root, &format!("{prefix} match {field} any"))?;
     } else {
-        for pfx in addrs {
-            tree.add_child(
-                tree.root,
-                &format!("{prefix} match {field} {pfx}"),
-                false,
-                false,
-            )?;
+        for val in values {
+            add_raw(tree, tree.root, &format!("{prefix} match {field} {val}"))?;
         }
     }
     Ok(())

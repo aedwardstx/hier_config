@@ -8,6 +8,15 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_lines, clippy::cognitive_complexity, unused_imports)]
 
+mod common;
+
+use common::{
+    add_v4, dp_from_ios, dp_from_models, flow, host_v4, hs_v4, iface_v4, ip_pfx, ipv4_line,
+    named_config, nat_rule, parse_device, parse_ios, snap_from_models, snapshot_from_ios,
+    static_route_discard, static_route_ip, static_route_next_vrf, static_route_v4, tcp_syn_flow,
+    v4, v4_str, v6_str,
+};
+
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
@@ -100,6 +109,18 @@ use hier_config_topology::{
     SnapshotFileParseStatus, StpPortRole, apply_isp_configuration_json,
 };
 
+fn ip(s: &str) -> IpAddr {
+    s.parse().expect("valid IP")
+}
+
+fn ip4(s: &str) -> Ipv4Addr {
+    s.parse().expect("valid IPv4")
+}
+
+fn ip6(s: &str) -> Ipv6Addr {
+    s.parse().expect("valid IPv6")
+}
+
 fn minimal_snapshot_and_dataplane() -> (NetworkSnapshot, Dataplane) {
     let ios_cfg = "hostname r1\ninterface GigabitEthernet0/0\n  ip address 10.0.12.1 255.255.255.252\ninterface Loopback0\n  ip address 10.1.1.1 255.255.255.255\n";
     let tree = config_from_text(Platform::CiscoIos, ios_cfg).expect("parse ios");
@@ -173,11 +194,7 @@ fn run_answer_and_questions_invariants_check(
             10 + (i % 200)
         );
     }
-    let tree = Tree::from_str(Platform::CiscoIos, &cfg).expect("parse bulk routes config");
-    let ndc = lower_tree(&tree).expect("lower bulk routes config");
-    let mut bulk_snap = NetworkSnapshot::new();
-    bulk_snap.insert_devices([("bulk-rtr".to_string(), ndc)]);
-    let bulk_dp = Dataplane::from_snapshot(&bulk_snap);
+    let (_, bulk_dp) = dp_from_ios(&[("bulk-rtr", &cfg)]);
 
     let lazy_table = RoutesQuestion::new().execute(&bulk_dp);
     assert!(
@@ -371,28 +388,28 @@ fn run_answer_and_questions_invariants_check(
         .expect("differential reachability execute_snapshots");
 
     if let Some((first_node, _)) = snapshot.devices().iter().next() {
-        let btr = BidirectionalTracerouteQuestion::new(
+        let _ = BidirectionalTracerouteQuestion::new(
             StartLocation::node_vrf(first_node, "default"),
-            Flow {
-                src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-                dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-                ip_protocol: 6,
-                src_port: 40000,
-                dst_port: 443,
-                icmp_type: 0,
-                icmp_code: 0,
-                tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
-            },
+            tcp_syn_flow(
+                Ipv4Addr::new(10, 0, 0, 1),
+                Ipv4Addr::new(10, 0, 0, 2),
+                40000,
+                443,
+            ),
         )
-        .with_max_hops(12);
-        let _ = btr.execute(dataplane);
+        .with_max_hops(12)
+        .execute(dataplane);
     }
 
     let topo = dataplane.topology();
-    let _ = EdgesQuestion::new(EdgeType::Layer1).execute_with_topology(snapshot, topo);
-    let _ = EdgesQuestion::new(EdgeType::Layer2).execute_with_topology(snapshot, topo);
-    let _ = EdgesQuestion::new(EdgeType::Layer3).execute_with_topology(snapshot, topo);
-    let _ = EdgesQuestion::new(EdgeType::Eigrp).execute_with_topology(snapshot, topo);
+    for et in [
+        EdgeType::Layer1,
+        EdgeType::Layer2,
+        EdgeType::Layer3,
+        EdgeType::Eigrp,
+    ] {
+        let _ = EdgesQuestion::new(et).execute_with_topology(snapshot, topo);
+    }
     let _ = EdgesQuestion::new(EdgeType::Eigrp)
         .with_limit(5)
         .execute_dataplane(dataplane);
@@ -467,16 +484,8 @@ fn run_questions_deep_surface_invariants_check(
         "ip route 198.51.100.0 255.255.255.0 10.99.0.1\n",
         "ipv6 route 2001:db8:dead::/48 2001:db8:99::1\n",
     );
-    let r1_ndc =
-        lower_tree(&Tree::from_str(Platform::CiscoIos, &r1_cfg).expect("r1")).expect("r1 ndc");
-    let r2_ndc =
-        lower_tree(&Tree::from_str(Platform::CiscoIos, r2_cfg).expect("r2")).expect("r2 ndc");
-    let mut bulk_snap = NetworkSnapshot::new();
-    bulk_snap.insert_devices([
-        ("bulk-r1".to_string(), r1_ndc),
-        ("bulk-r2".to_string(), r2_ndc),
-    ]);
-    let bulk_dp = Dataplane::from_snapshot(&bulk_snap);
+    let (bulk_snap, bulk_dp) = dp_from_ios(&[("bulk-r1", &r1_cfg), ("bulk-r2", r2_cfg)]);
+    let _ = &bulk_snap;
 
     let loops_tbl = DetectLoopsQuestion::new()
         .execute(&bulk_dp)
@@ -645,18 +654,12 @@ fn run_questions_deep_surface_invariants_check(
         "ip route 10.1.1.1 255.255.255.255 10.24.0.1\n",
         "ip route 10.12.0.0 255.255.255.252 10.24.0.1\n",
     );
-    let mut ecmp_snap = NetworkSnapshot::new();
-    for (name, text) in [
+    let (ecmp_snap, ecmp_dp) = dp_from_ios(&[
         ("ecmp-r1", d_r1),
         ("ecmp-r2", d_r2),
         ("ecmp-r3", d_r3),
         ("ecmp-r4", d_r4),
-    ] {
-        let ndc = lower_tree(&Tree::from_str(Platform::CiscoIos, text).expect("ecmp parse"))
-            .expect("ecmp lower");
-        ecmp_snap.insert_devices([(name.to_string(), ndc)]);
-    }
-    let ecmp_dp = Dataplane::from_snapshot(&ecmp_snap);
+    ]);
 
     let mp_all = MultipathConsistencyQuestion::new()
         .execute(&ecmp_dp)
@@ -691,16 +694,12 @@ fn run_questions_deep_surface_invariants_check(
         .expect("bidirectional reachability");
 
     // BidirectionalTracerouteQuestion success + forward-fail + reverse-fail
-    let fwd_ok = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 4, 4, 4)),
-        ip_protocol: 6,
-        src_port: 50000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
-    };
+    let fwd_ok = tcp_syn_flow(
+        Ipv4Addr::new(10, 1, 1, 1),
+        Ipv4Addr::new(10, 4, 4, 4),
+        50000,
+        443,
+    );
     let bi_ok =
         BidirectionalTracerouteQuestion::new(StartLocation::node_vrf("ecmp-r1", "default"), fwd_ok)
             .execute(&ecmp_dp);
@@ -757,73 +756,45 @@ fn run_questions_deep_surface_invariants_check(
         " permit ip any 10.0.0.0 0.0.0.255\n",
         "!\n",
     );
-    let mut snap_acl_a = NetworkSnapshot::new();
-    snap_acl_a.insert_devices([(
-        "fw-a".to_string(),
-        lower_tree(&Tree::from_str(Platform::CiscoIos, acl_cfg_a).expect("acl a"))
-            .expect("acl a ndc"),
-    )]);
-    let mut snap_acl_b = NetworkSnapshot::new();
-    snap_acl_b.insert_devices([(
-        "fw-a".to_string(),
-        lower_tree(&Tree::from_str(Platform::CiscoIos, acl_cfg_b).expect("acl b"))
-            .expect("acl b ndc"),
-    )]);
+    let snap_acl_a = snapshot_from_ios(&[("fw-a", acl_cfg_a)]);
+    let snap_acl_b = snapshot_from_ios(&[("fw-a", acl_cfg_b)]);
 
-    // SearchFiltersQuestion IPv4 BDD fallback: Permit after leading Deny,
+    // SearchFiltersQuestion IPv4 & IPv6 BDD fallback: Permit after leading Deny,
     // Deny hitting implicit deny after Permit, Deny unsat after Permit.
-    let v4_24 = HeaderConstraint::ipv4()
-        .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24).expect("v4"));
-    let v4_23 = HeaderConstraint::ipv4()
-        .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 23).expect("v4"));
-    let v4_32 = HeaderConstraint::ipv4()
-        .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(10, 0, 0, 2), 32).expect("v4"));
-    let sf_v4_permit = SearchFiltersQuestion::new(AclAction::Permit)
-        .with_headers(v4_24)
-        .with_filters(vec!["EDGE-V4".to_string()])
-        .execute(&snap_acl_a)
-        .expect("search v4 permit");
-    assert_eq!(sf_v4_permit.len(), 1);
-    let sf_v4_imp_deny = SearchFiltersQuestion::new(AclAction::Deny)
-        .with_headers(v4_23)
-        .with_filters(vec!["EDGE-V4".to_string()])
-        .execute(&snap_acl_a)
-        .expect("search v4 implicit deny");
-    assert_eq!(sf_v4_imp_deny.len(), 1);
-    let sf_v4_unsat = SearchFiltersQuestion::new(AclAction::Deny)
-        .with_headers(v4_32)
-        .with_filters(vec!["EDGE-V4".to_string()])
-        .execute(&snap_acl_a)
-        .expect("search v4 unsat deny");
-    assert!(sf_v4_unsat.is_empty());
-
-    // SearchFiltersQuestion IPv6 BDD fallback: Permit after leading Deny,
-    // Deny hitting implicit deny after Permit, Deny unsat after Permit.
-    let v6_64 = HeaderConstraint::ipv6()
-        .with_dst_ipv6(HsIpv6Prefix::new("2001:db8:1::".parse().expect("v6"), 64).expect("v6 pfx"));
-    let v6_48 = HeaderConstraint::ipv6()
-        .with_dst_ipv6(HsIpv6Prefix::new("2001:db8::".parse().expect("v6"), 48).expect("v6 pfx"));
-    let v6_128 = HeaderConstraint::ipv6().with_dst_ipv6(
-        HsIpv6Prefix::new("2001:db8:1::2".parse().expect("v6"), 128).expect("v6 pfx"),
-    );
-    let sf_v6_permit = SearchFiltersQuestion::new(AclAction::Permit)
-        .with_headers(v6_64)
-        .with_filters(vec!["EDGE-V6".to_string()])
-        .execute(&snap_acl_a)
-        .expect("search v6 permit");
-    assert_eq!(sf_v6_permit.len(), 1);
-    let sf_v6_imp_deny = SearchFiltersQuestion::new(AclAction::Deny)
-        .with_headers(v6_48)
-        .with_filters(vec!["EDGE-V6".to_string()])
-        .execute(&snap_acl_a)
-        .expect("search v6 implicit deny");
-    assert_eq!(sf_v6_imp_deny.len(), 1);
-    let sf_v6_unsat = SearchFiltersQuestion::new(AclAction::Deny)
-        .with_headers(v6_128)
-        .with_filters(vec!["EDGE-V6".to_string()])
-        .execute(&snap_acl_a)
-        .expect("search v6 unsat deny");
-    assert!(sf_v6_unsat.is_empty());
+    let v6_hdr = |ip: &str, len: u8| {
+        HeaderConstraint::ipv6()
+            .with_dst_ipv6(HsIpv6Prefix::new(ip.parse().expect("v6"), len).expect("v6 pfx"))
+    };
+    for (action, hdr, filter, expected_len) in [
+        (
+            AclAction::Permit,
+            HeaderConstraint::ipv4().with_dst_ipv4(hs_v4(10, 0, 0, 0, 24)),
+            "EDGE-V4",
+            1,
+        ),
+        (
+            AclAction::Deny,
+            HeaderConstraint::ipv4().with_dst_ipv4(hs_v4(10, 0, 0, 0, 23)),
+            "EDGE-V4",
+            1,
+        ),
+        (
+            AclAction::Deny,
+            HeaderConstraint::ipv4().with_dst_ipv4(hs_v4(10, 0, 0, 2, 32)),
+            "EDGE-V4",
+            0,
+        ),
+        (AclAction::Permit, v6_hdr("2001:db8:1::", 64), "EDGE-V6", 1),
+        (AclAction::Deny, v6_hdr("2001:db8::", 48), "EDGE-V6", 1),
+        (AclAction::Deny, v6_hdr("2001:db8:1::2", 128), "EDGE-V6", 0),
+    ] {
+        let tbl = SearchFiltersQuestion::new(action)
+            .with_headers(hdr)
+            .with_filters(vec![filter.to_string()])
+            .execute(&snap_acl_a)
+            .expect("search filters");
+        assert_eq!(tbl.len(), expected_len);
+    }
 
     // CompareFiltersQuestion: error paths + same-snapshot + differential
     assert!(
@@ -948,11 +919,7 @@ fn run_questions_deep_surface_invariants_check(
         " no shutdown\n",
         "!\n",
     );
-    cand_snap.insert_devices([(
-        "ecmp-r4".to_string(),
-        lower_tree(&Tree::from_str(Platform::CiscoIos, blocked_r4).expect("blocked r4"))
-            .expect("blocked r4 ndc"),
-    )]);
+    cand_snap.insert_devices([("ecmp-r4".to_string(), parse_ios(blocked_r4))]);
     let cand_dp = Dataplane::from_snapshot(&cand_snap);
 
     let empty_suite = NetworkAuditSuite::new();
@@ -985,207 +952,128 @@ fn run_questions_deep_surface_invariants_check(
     let fail_report = diff_pass_suite.evaluate_differential(&ecmp_dp, &cand_dp);
     assert!(!fail_report.all_passed());
 
+    let dev = EndpointSelector::device;
+    let net = |s: &str| EndpointSelector::parse_network(s).expect("v4");
+    let v4_h = Some(HeaderConstraint::ipv4());
     let edge_audit_suite = NetworkAuditSuite::new()
         .with_assertion(
             "no-reg-missing-src",
             NetworkAssertion::NoConnectivityRegression {
-                protected_flows: vec![(
-                    EndpointSelector::device("ghost-src"),
-                    EndpointSelector::device("ecmp-r4"),
-                    None,
-                )],
+                protected_flows: vec![(dev("ghost-src"), dev("ecmp-r4"), None)],
             },
         )
         .with_assertion(
             "no-reg-missing-dst",
             NetworkAssertion::NoConnectivityRegression {
-                protected_flows: vec![(
-                    EndpointSelector::device("ecmp-r1"),
-                    EndpointSelector::device("ghost-dst"),
-                    None,
-                )],
+                protected_flows: vec![(dev("ecmp-r1"), dev("ghost-dst"), None)],
             },
         )
-        .with_assertion(
+        .assert_network_cannot_reach(
             "cannot-reach-violated",
-            NetworkAssertion::NetworkCannotReach {
-                src: EndpointSelector::device("ecmp-r1"),
-                dst: EndpointSelector::device("ecmp-r4"),
-                headers: Some(HeaderConstraint::ipv4()),
-            },
+            dev("ecmp-r1"),
+            dev("ecmp-r4"),
+            v4_h.clone(),
         )
-        .with_assertion(
+        .assert_network_cannot_reach(
             "cannot-reach-missing-src",
-            NetworkAssertion::NetworkCannotReach {
-                src: EndpointSelector::device("ghost-src"),
-                dst: EndpointSelector::device("ecmp-r4"),
-                headers: None,
-            },
+            dev("ghost-src"),
+            dev("ecmp-r4"),
+            None,
         )
-        .with_assertion(
+        .assert_network_can_reach(
             "can-reach-all-fail",
-            NetworkAssertion::NetworkCanReach {
-                src: EndpointSelector::device("ecmp-r1"),
-                dst: EndpointSelector::parse_network("10.41.0.0/24").expect("v4"),
-                headers: Some(HeaderConstraint::ipv4()),
-                require_all_headers: true,
-            },
+            dev("ecmp-r1"),
+            net("10.41.0.0/24"),
+            v4_h.clone(),
+            true,
         )
-        .with_assertion(
+        .assert_network_can_reach(
             "can-reach-any-fail",
-            NetworkAssertion::NetworkCanReach {
-                src: EndpointSelector::device("ecmp-r1"),
-                dst: EndpointSelector::parse_network("203.0.113.0/24").expect("v4"),
-                headers: Some(HeaderConstraint::ipv4()),
-                require_all_headers: false,
-            },
+            dev("ecmp-r1"),
+            net("203.0.113.0/24"),
+            v4_h.clone(),
+            false,
         )
-        .with_assertion(
+        .assert_network_can_reach(
             "can-reach-missing-dst",
-            NetworkAssertion::NetworkCanReach {
-                src: EndpointSelector::device("ecmp-r1"),
-                dst: EndpointSelector::device("ghost-dst"),
-                headers: None,
-                require_all_headers: false,
-            },
+            dev("ecmp-r1"),
+            dev("ghost-dst"),
+            None,
+            false,
         )
         .with_assertion(
             "mp-fail",
             NetworkAssertion::MultipathConsistency {
-                src: EndpointSelector::device("ecmp-r1"),
-                dst: EndpointSelector::parse_network("10.41.0.0/24").expect("v4"),
-                headers: Some(HeaderConstraint::ipv4()),
+                src: dev("ecmp-r1"),
+                dst: net("10.41.0.0/24"),
+                headers: v4_h.clone(),
             },
         )
-        .with_assertion(
-            "ospf-missing",
-            NetworkAssertion::OspfAdjacency {
-                device_a: "ecmp-r1".to_string(),
-                device_b: "ecmp-r2".to_string(),
-                expected_area: Some(0),
-            },
-        )
-        .with_assertion(
+        .assert_ospf_adjacency("ospf-missing", "ecmp-r1", "ecmp-r2", Some(0))
+        .assert_isis_adjacency(
             "isis-missing",
-            NetworkAssertion::IsisAdjacency {
-                device_a: "ecmp-r1".to_string(),
-                device_b: "ecmp-r2".to_string(),
-                expected_level: Some(IsisLevel::Level2),
-            },
+            "ecmp-r1",
+            "ecmp-r2",
+            Some(IsisLevel::Level2),
         );
-    let edge_report = edge_audit_suite.evaluate_differential(&ecmp_dp, &ecmp_dp);
-    assert!(!edge_report.all_passed());
+    assert!(
+        !edge_audit_suite
+            .evaluate_differential(&ecmp_dp, &ecmp_dp)
+            .all_passed()
+    );
 
     // OSPF area-match pass & wrong-area fail on main scenario dataplane
     let ospf_audit = NetworkAuditSuite::new()
-        .with_assertion(
-            "ospf-area-ok",
-            NetworkAssertion::OspfAdjacency {
-                device_a: "edge1".to_string(),
-                device_b: "core1".to_string(),
-                expected_area: Some(0),
-            },
-        )
-        .with_assertion(
-            "ospf-area-mismatch",
-            NetworkAssertion::OspfAdjacency {
-                device_a: "edge1".to_string(),
-                device_b: "core1".to_string(),
-                expected_area: Some(99),
-            },
-        )
-        .with_assertion(
+        .assert_ospf_adjacency("ospf-area-ok", "edge1", "core1", Some(0))
+        .assert_ospf_adjacency("ospf-area-mismatch", "edge1", "core1", Some(99))
+        .assert_network_can_reach(
             "can-reach-all-pass",
-            NetworkAssertion::NetworkCanReach {
-                src: EndpointSelector::device("edge1"),
-                dst: EndpointSelector::device("core1"),
-                headers: Some(HeaderConstraint::ipv4()),
-                require_all_headers: true,
-            },
+            dev("edge1"),
+            dev("core1"),
+            v4_h.clone(),
+            true,
         )
-        .with_assertion(
+        .assert_network_cannot_reach(
             "cannot-reach-net-pass",
-            NetworkAssertion::NetworkCannotReach {
-                src: EndpointSelector::parse_network("10.200.1.1/32").expect("v4"),
-                dst: EndpointSelector::parse_network("198.51.100.0/24").expect("v4"),
-                headers: Some(HeaderConstraint::ipv4()),
-            },
+            net("10.200.1.1/32"),
+            net("198.51.100.0/24"),
+            v4_h,
         )
         .with_assertion(
             "mp-missing-src",
             NetworkAssertion::MultipathConsistency {
-                src: EndpointSelector::device("ghost-src"),
-                dst: EndpointSelector::device("core1"),
+                src: dev("ghost-src"),
+                dst: dev("core1"),
                 headers: None,
             },
         )
         .with_assertion(
             "mp-missing-dst",
             NetworkAssertion::MultipathConsistency {
-                src: EndpointSelector::device("edge1"),
-                dst: EndpointSelector::device("ghost-dst"),
+                src: dev("edge1"),
+                dst: dev("ghost-dst"),
                 headers: None,
             },
         );
-    let ospf_audit_report = ospf_audit.evaluate(snapshot, dataplane);
-    assert!(!ospf_audit_report.all_passed());
+    assert!(!ospf_audit.evaluate(snapshot, dataplane).all_passed());
 
     // IS-IS adjacency pass + level-mismatch fail
-    let isis_r1 = concat!(
-        "hostname isis-r1\n",
-        "router isis CORE\n",
-        " net 49.0001.0000.0000.0001.00\n",
-        " is-type level-2-only\n",
-        "!\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.77.0.1 255.255.255.252\n",
-        " ip router isis CORE\n",
-        " no shutdown\n",
-    );
-    let isis_r2 = concat!(
-        "hostname isis-r2\n",
-        "router isis CORE\n",
-        " net 49.0001.0000.0000.0002.00\n",
-        " is-type level-2-only\n",
-        "!\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.77.0.2 255.255.255.252\n",
-        " ip router isis CORE\n",
-        " no shutdown\n",
-    );
-    let mut isis_snap = NetworkSnapshot::new();
-    isis_snap.insert_devices([
-        (
-            "isis-r1".to_string(),
-            lower_tree(&Tree::from_str(Platform::CiscoIos, isis_r1).expect("isis r1"))
-                .expect("isis r1 ndc"),
-        ),
-        (
-            "isis-r2".to_string(),
-            lower_tree(&Tree::from_str(Platform::CiscoIos, isis_r2).expect("isis r2"))
-                .expect("isis r2 ndc"),
-        ),
-    ]);
-    let isis_dp = Dataplane::from_snapshot(&isis_snap);
-    let isis_audit = NetworkAuditSuite::new()
-        .with_assertion(
-            "isis-l2-ok",
-            NetworkAssertion::IsisAdjacency {
-                device_a: "isis-r1".to_string(),
-                device_b: "isis-r2".to_string(),
-                expected_level: Some(IsisLevel::Level2),
-            },
+    let mk_isis = |i: u8| {
+        format!(
+            "hostname isis-r{i}\nrouter isis CORE\n net 49.0001.0000.0000.000{i}.00\n is-type level-2-only\n!\ninterface GigabitEthernet0/0\n ip address 10.77.0.{i} 255.255.255.252\n ip router isis CORE\n no shutdown\n"
         )
-        .with_assertion(
+    };
+    let (isis_r1, isis_r2) = (mk_isis(1), mk_isis(2));
+    let (isis_snap, isis_dp) = dp_from_ios(&[("isis-r1", &isis_r1), ("isis-r2", &isis_r2)]);
+    let isis_audit = NetworkAuditSuite::new()
+        .assert_isis_adjacency("isis-l2-ok", "isis-r1", "isis-r2", Some(IsisLevel::Level2))
+        .assert_isis_adjacency(
             "isis-l1-mismatch",
-            NetworkAssertion::IsisAdjacency {
-                device_a: "isis-r1".to_string(),
-                device_b: "isis-r2".to_string(),
-                expected_level: Some(IsisLevel::Level1),
-            },
+            "isis-r1",
+            "isis-r2",
+            Some(IsisLevel::Level1),
         );
-    let isis_report = isis_audit.evaluate(&isis_snap, &isis_dp);
-    assert!(!isis_report.all_passed());
+    assert!(!isis_audit.evaluate(&isis_snap, &isis_dp).all_passed());
 
     // ------------------------------------------------------------------
     // E. vrrp_and_compat_questions.rs: Layer3EdgesQuestion,
@@ -1302,22 +1190,13 @@ fn run_questions_deep_surface_invariants_check(
         "    pool /Common/MISSING-POOL\n",
         "}\n",
     );
-    let mut intro_snap = NetworkSnapshot::new();
-    for (name, text) in [
+    let mut intro_snap = snapshot_from_ios(&[
         ("cohort-1", res_cfg_1),
         ("cohort-2", res_cfg_2),
         ("cohort-3", res_cfg_3),
-    ] {
-        let ndc = lower_tree(&Tree::from_str(Platform::CiscoIos, text).expect("cohort parse"))
-            .expect("cohort lower");
-        intro_snap.insert_devices([(name.to_string(), ndc)]);
-    }
-    let fgt_ndc =
-        lower_tree(&Tree::from_str(Platform::FortinetFortios, fgt_runtime_unk).expect("fgt parse"))
-            .expect("fgt lower");
-    let mut f5_ndc =
-        lower_tree(&Tree::from_str(Platform::Generic, "hostname f5-orphan\n").expect("f5 generic"))
-            .expect("f5 ndc");
+    ]);
+    let fgt_ndc = parse_device(Platform::FortinetFortios, fgt_runtime_unk);
+    let mut f5_ndc = parse_device(Platform::Generic, "hostname f5-orphan\n");
     parse_f5_bigip_lb(f5_undef_pool, &mut f5_ndc.neutral);
     intro_snap.insert_devices([
         ("fgt-unk".to_string(), fgt_ndc),
@@ -2331,23 +2210,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         StaticRouteNextHop,
     };
 
-    let mk_flow = |src_ip: IpAddr, dst_ip: IpAddr| Flow {
-        src_ip,
-        dst_ip,
-        ip_protocol: 0,
-        src_port: 0,
-        dst_port: 0,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::default(),
-    };
-
-    let lower_ios = |cfg: &str| -> NeutralDeviceConfig {
-        let tree = Tree::from_str(Platform::CiscoIos, cfg)
-            .unwrap_or_else(|e| panic!("scenario '{scenario_name}': parse IOS failed: {e}"));
-        lower_tree(&tree)
-            .unwrap_or_else(|e| panic!("scenario '{scenario_name}': lower IOS failed: {e}"))
-    };
+    let mk_flow = flow;
+    let lower_ios = parse_ios;
 
     // =========================================================================
     // 1. control_plane.rs Wave 2 IR-only BGP/VRF paths:
@@ -2435,44 +2299,31 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
     {
         bgp.export_active_rib_routes = true;
         bgp.auto_summary = true;
-        bgp.conditional_injections = vec![
-            BgpConditionalInjection {
-                inject_map: "RM-INJ-COPY".to_string(),
-                exist_map: "RM-AGG-EXIST".to_string(),
-                copy_attributes: true,
+        bgp.conditional_injections = [
+            ("RM-INJ-COPY", "RM-AGG-EXIST", true),
+            ("RM-INJ-NOCOPY", "RM-AGG-EXIST", false),
+            ("RM-INJ-NONSPEC", "RM-AGG-EXIST", false),
+            ("RM-INJ-COPY", "MISSING-EXIST-MAP", true),
+        ]
+        .into_iter()
+        .map(
+            |(inject_map, exist_map, copy_attributes)| BgpConditionalInjection {
+                inject_map: inject_map.to_string(),
+                exist_map: exist_map.to_string(),
+                copy_attributes,
             },
-            BgpConditionalInjection {
-                inject_map: "RM-INJ-NOCOPY".to_string(),
-                exist_map: "RM-AGG-EXIST".to_string(),
-                copy_attributes: false,
-            },
-            BgpConditionalInjection {
-                inject_map: "RM-INJ-NONSPEC".to_string(),
-                exist_map: "RM-AGG-EXIST".to_string(),
-                copy_attributes: false,
-            },
-            BgpConditionalInjection {
-                inject_map: "RM-INJ-COPY".to_string(),
-                exist_map: "MISSING-EXIST-MAP".to_string(),
-                copy_attributes: true,
-            },
-        ];
+        )
+        .collect();
     }
     // Add StaticRouteNextHop::NextVrf from default -> BLUE:
-    r_junos.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: "10.99.0.0/24".parse().expect("next-vrf prefix"),
-        next_hop: StaticRouteNextHop::NextVrf {
-            vrf: "BLUE".to_string(),
-        },
-        admin_distance: Some(5),
-        tag: Some(99),
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    r_junos
+        .neutral
+        .routing
+        .static_routes
+        .push(static_route_next_vrf("default", "10.99.0.0/24", "BLUE"));
+    let last_sr = r_junos.neutral.routing.static_routes.last_mut().unwrap();
+    last_sr.admin_distance = Some(5);
+    last_sr.tag = Some(99);
 
     let r_peer = lower_ios(concat!(
         "hostname r-peer\n",
@@ -2550,159 +2401,153 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             .neighbors
             .get_mut(&IpAddr::V4(Ipv4Addr::new(10, 50, 12, 2)))
     {
-        nbr.conditional_advertisements = vec![
-            // exist-map present -> advertise 10.50.1.0/24
-            BgpConditionalAdvertisement {
-                advertise_map: "RM-ADV-1".to_string(),
-                condition_map: "RM-COND-TRIGGER".to_string(),
-                advertise_when_exists: true,
+        nbr.conditional_advertisements = [
+            ("RM-ADV-1", "RM-COND-TRIGGER", true),
+            ("RM-ADV-2", "RM-COND-TRIGGER", false),
+            ("RM-ADV-3", "RM-COND-ABSENT", false),
+            ("RM-ADV-4", "RM-COND-ABSENT", true),
+            ("MISSING-ADV-MAP", "RM-COND-TRIGGER", true),
+        ]
+        .into_iter()
+        .map(
+            |(advertise_map, condition_map, advertise_when_exists)| BgpConditionalAdvertisement {
+                advertise_map: advertise_map.to_string(),
+                condition_map: condition_map.to_string(),
+                advertise_when_exists,
             },
-            // non-exist-map present -> suppress 10.50.2.0/24
-            BgpConditionalAdvertisement {
-                advertise_map: "RM-ADV-2".to_string(),
-                condition_map: "RM-COND-TRIGGER".to_string(),
-                advertise_when_exists: false,
-            },
-            // non-exist-map absent -> advertise 10.50.3.0/24
-            BgpConditionalAdvertisement {
-                advertise_map: "RM-ADV-3".to_string(),
-                condition_map: "RM-COND-ABSENT".to_string(),
-                advertise_when_exists: false,
-            },
-            // exist-map absent -> suppress 10.50.4.0/24
-            BgpConditionalAdvertisement {
-                advertise_map: "RM-ADV-4".to_string(),
-                condition_map: "RM-COND-ABSENT".to_string(),
-                advertise_when_exists: true,
-            },
-            // missing advertise_map -> ignored gracefully
-            BgpConditionalAdvertisement {
-                advertise_map: "MISSING-ADV-MAP".to_string(),
-                condition_map: "RM-COND-TRIGGER".to_string(),
-                advertise_when_exists: true,
-            },
-        ];
+        )
+        .collect();
     }
 
-    let r_cond_peer = lower_ios(concat!(
-        "hostname r-cond-peer\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.50.12.2 255.255.255.252\n",
-        " no shutdown\n",
-        "interface Loopback0\n",
-        " ip address 10.50.255.2 255.255.255.255\n",
-        " no shutdown\n",
-        "router bgp 65250\n",
-        " bgp router-id 10.50.255.2\n",
-        " neighbor 10.50.12.1 remote-as 65150\n",
-    ));
+    let ios_bgp = |name: &str,
+                   extra: &str,
+                   ifaces: &[(&str, &str, &str)],
+                   null_nets: &[&str],
+                   asn: u32,
+                   rid: &str,
+                   nbrs: &[&str]| {
+        use std::fmt::Write as _;
+        let mut s = format!("hostname {name}\n{extra}");
+        for &(ifn, addr, mask) in ifaces {
+            let _ = write!(
+                s,
+                "interface {ifn}\n ip address {addr} {mask}\n no shutdown\n"
+            );
+        }
+        for &net in null_nets {
+            let _ = writeln!(s, "ip route {net} 255.255.255.0 Null0");
+        }
+        let _ = write!(s, "router bgp {asn}\n bgp router-id {rid}\n");
+        for &net in null_nets {
+            let _ = writeln!(s, " network {net} mask 255.255.255.0");
+        }
+        for &n in nbrs {
+            let _ = writeln!(s, " neighbor {n}");
+        }
+        lower_ios(&s)
+    };
+    let r_cond_peer = ios_bgp(
+        "r-cond-peer",
+        "",
+        &[
+            ("GigabitEthernet0/0", "10.50.12.2", "255.255.255.252"),
+            ("Loopback0", "10.50.255.2", "255.255.255.255"),
+        ],
+        &[],
+        65250,
+        "10.50.255.2",
+        &["10.50.12.1 remote-as 65150"],
+    );
 
     // 1c. advertise_external (r-bdr1 prefers iBGP from r-bdr2 with LP 200, but still
     //     advertises its eBGP backup from r-ext to iBGP peer r-core)
-    let r_ext = lower_ios(concat!(
-        "hostname r-ext\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.60.1.1 255.255.255.252\n",
-        " no shutdown\n",
-        "interface GigabitEthernet0/1\n",
-        " ip address 10.60.2.1 255.255.255.252\n",
-        " no shutdown\n",
-        "interface Loopback0\n",
-        " ip address 192.0.2.1 255.255.255.255\n",
-        " no shutdown\n",
-        "ip route 192.0.2.0 255.255.255.0 Null0\n",
-        "router bgp 65400\n",
-        " bgp router-id 192.0.2.1\n",
-        " network 192.0.2.0 mask 255.255.255.0\n",
-        " neighbor 10.60.1.2 remote-as 65300\n",
-        " neighbor 10.60.2.2 remote-as 65300\n",
-    ));
-    let mut r_bdr1 = lower_ios(concat!(
-        "hostname r-bdr1\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.60.1.2 255.255.255.252\n",
-        " no shutdown\n",
-        "interface GigabitEthernet0/1\n",
-        " ip address 10.60.12.1 255.255.255.252\n",
-        " no shutdown\n",
-        "interface GigabitEthernet0/2\n",
-        " ip address 10.60.13.1 255.255.255.252\n",
-        " no shutdown\n",
-        "interface Loopback0\n",
-        " ip address 10.60.255.1 255.255.255.255\n",
-        " no shutdown\n",
-        "router bgp 65300\n",
-        " bgp router-id 10.60.255.1\n",
-        " neighbor 10.60.1.1 remote-as 65400\n",
-        " neighbor 10.60.12.2 remote-as 65300\n",
-        " neighbor 10.60.13.2 remote-as 65300\n",
-        " neighbor 10.60.13.2 next-hop-self\n",
-    ));
+    let r_ext = ios_bgp(
+        "r-ext",
+        "",
+        &[
+            ("GigabitEthernet0/0", "10.60.1.1", "255.255.255.252"),
+            ("GigabitEthernet0/1", "10.60.2.1", "255.255.255.252"),
+            ("Loopback0", "192.0.2.1", "255.255.255.255"),
+        ],
+        &["192.0.2.0"],
+        65400,
+        "192.0.2.1",
+        &["10.60.1.2 remote-as 65300", "10.60.2.2 remote-as 65300"],
+    );
+    let mut r_bdr1 = ios_bgp(
+        "r-bdr1",
+        "",
+        &[
+            ("GigabitEthernet0/0", "10.60.1.2", "255.255.255.252"),
+            ("GigabitEthernet0/1", "10.60.12.1", "255.255.255.252"),
+            ("GigabitEthernet0/2", "10.60.13.1", "255.255.255.252"),
+            ("Loopback0", "10.60.255.1", "255.255.255.255"),
+        ],
+        &[],
+        65300,
+        "10.60.255.1",
+        &[
+            "10.60.1.1 remote-as 65400",
+            "10.60.12.2 remote-as 65300",
+            "10.60.13.2 remote-as 65300",
+            "10.60.13.2 next-hop-self",
+        ],
+    );
     if let Some(bgp) = r_bdr1
         .neutral
         .routing
         .bgp_processes
         .iter_mut()
         .find(|p| p.vrf == "default")
-        && let Some(nbr) = bgp
-            .neighbors
-            .get_mut(&IpAddr::V4(Ipv4Addr::new(10, 60, 13, 2)))
+        && let Some(nbr) = bgp.neighbors.get_mut(&ip("10.60.13.2"))
     {
         nbr.advertise_external = true;
     }
-    let r_bdr2 = lower_ios(concat!(
-        "hostname r-bdr2\n",
-        "route-map RM-HIGH-LP permit 10\n",
-        " set local-preference 200\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.60.2.2 255.255.255.252\n",
-        " no shutdown\n",
-        "interface GigabitEthernet0/1\n",
-        " ip address 10.60.12.2 255.255.255.252\n",
-        " no shutdown\n",
-        "interface Loopback0\n",
-        " ip address 10.60.255.2 255.255.255.255\n",
-        " no shutdown\n",
-        "router bgp 65300\n",
-        " bgp router-id 10.60.255.2\n",
-        " neighbor 10.60.2.1 remote-as 65400\n",
-        " neighbor 10.60.2.1 route-map RM-HIGH-LP in\n",
-        " neighbor 10.60.12.1 remote-as 65300\n",
-        " neighbor 10.60.12.1 next-hop-self\n",
-    ));
-    let r_core = lower_ios(concat!(
-        "hostname r-core\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.60.13.2 255.255.255.252\n",
-        " no shutdown\n",
-        "interface Loopback0\n",
-        " ip address 10.60.255.3 255.255.255.255\n",
-        " no shutdown\n",
-        "router bgp 65300\n",
-        " bgp router-id 10.60.255.3\n",
-        " neighbor 10.60.13.1 remote-as 65300\n",
-    ));
+    let r_bdr2 = ios_bgp(
+        "r-bdr2",
+        "route-map RM-HIGH-LP permit 10\n set local-preference 200\n",
+        &[
+            ("GigabitEthernet0/0", "10.60.2.2", "255.255.255.252"),
+            ("GigabitEthernet0/1", "10.60.12.2", "255.255.255.252"),
+            ("Loopback0", "10.60.255.2", "255.255.255.255"),
+        ],
+        &[],
+        65300,
+        "10.60.255.2",
+        &[
+            "10.60.2.1 remote-as 65400",
+            "10.60.2.1 route-map RM-HIGH-LP in",
+            "10.60.12.1 remote-as 65300",
+            "10.60.12.1 next-hop-self",
+        ],
+    );
+    let r_core = ios_bgp(
+        "r-core",
+        "",
+        &[
+            ("GigabitEthernet0/0", "10.60.13.2", "255.255.255.252"),
+            ("Loopback0", "10.60.255.3", "255.255.255.255"),
+        ],
+        &[],
+        65300,
+        "10.60.255.3",
+        &["10.60.13.1 remote-as 65300"],
+    );
 
     // 1d. resolution_import_policy (permitted NH 10.77.1.2 vs denied NH 10.77.2.2)
-    let mut r_res = lower_ios(concat!(
-        "hostname r-res\n",
-        "ip prefix-list PL-ALLOW-NH seq 10 permit 10.77.1.0/24\n",
-        "route-map RM-ALLOW-NH permit 10\n",
-        " match ip address prefix-list PL-ALLOW-NH\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.77.1.1 255.255.255.0\n",
-        " no shutdown\n",
-        "interface GigabitEthernet0/1\n",
-        " ip address 10.77.2.1 255.255.255.0\n",
-        " no shutdown\n",
-        "interface Loopback0\n",
-        " ip address 10.77.255.1 255.255.255.255\n",
-        " no shutdown\n",
-        "router bgp 65700\n",
-        " bgp router-id 10.77.255.1\n",
-        " neighbor 10.77.1.2 remote-as 65701\n",
-        " neighbor 10.77.2.2 remote-as 65702\n",
-    ));
+    let mut r_res = ios_bgp(
+        "r-res",
+        "ip prefix-list PL-ALLOW-NH seq 10 permit 10.77.1.0/24\nroute-map RM-ALLOW-NH permit 10\n match ip address prefix-list PL-ALLOW-NH\n",
+        &[
+            ("GigabitEthernet0/0", "10.77.1.1", "255.255.255.0"),
+            ("GigabitEthernet0/1", "10.77.2.1", "255.255.255.0"),
+            ("Loopback0", "10.77.255.1", "255.255.255.255"),
+        ],
+        &[],
+        65700,
+        "10.77.255.1",
+        &["10.77.1.2 remote-as 65701", "10.77.2.2 remote-as 65702"],
+    );
     if let Some(bgp) = r_res
         .neutral
         .routing
@@ -2712,28 +2557,24 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
     {
         bgp.resolution_import_policy = Some("RM-ALLOW-NH".to_string());
     }
-    let r_res_p1 = lower_ios(concat!(
-        "hostname r-res-p1\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.77.1.2 255.255.255.0\n",
-        " no shutdown\n",
-        "ip route 10.77.10.0 255.255.255.0 Null0\n",
-        "router bgp 65701\n",
-        " bgp router-id 10.77.1.2\n",
-        " network 10.77.10.0 mask 255.255.255.0\n",
-        " neighbor 10.77.1.1 remote-as 65700\n",
-    ));
-    let r_res_p2 = lower_ios(concat!(
-        "hostname r-res-p2\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.77.2.2 255.255.255.0\n",
-        " no shutdown\n",
-        "ip route 10.77.20.0 255.255.255.0 Null0\n",
-        "router bgp 65702\n",
-        " bgp router-id 10.77.2.2\n",
-        " network 10.77.20.0 mask 255.255.255.0\n",
-        " neighbor 10.77.2.1 remote-as 65700\n",
-    ));
+    let r_res_p1 = ios_bgp(
+        "r-res-p1",
+        "",
+        &[("GigabitEthernet0/0", "10.77.1.2", "255.255.255.0")],
+        &["10.77.10.0"],
+        65701,
+        "10.77.1.2",
+        &["10.77.1.1 remote-as 65700"],
+    );
+    let r_res_p2 = ios_bgp(
+        "r-res-p2",
+        "",
+        &[("GigabitEthernet0/0", "10.77.2.2", "255.255.255.0")],
+        &["10.77.20.0"],
+        65702,
+        "10.77.2.2",
+        &["10.77.2.1 remote-as 65700"],
+    );
 
     let snap = NetworkSnapshot::new()
         .with_device("r-junos", r_junos)
@@ -2758,68 +2599,44 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
     assert_eq!(seed_a.bgp_ribs, seed_b.bgp_ribs);
     assert_eq!(seed_a.bgp_multipath_ribs, seed_b.bgp_multipath_ribs);
 
-    // Assert export_active_rib_routes on r-peer:
-    let r_peer_bgp = seed_a
-        .bgp_ribs
-        .get(&("r-peer".to_string(), "default".to_string()))
-        .expect("r-peer bgp rib");
-    let active_static_pfx: IpPrefix = "198.51.100.0/24".parse().expect("active static");
-    let active_conn_pfx: IpPrefix = "10.10.1.0/24".parse().expect("active conn");
-    let denied_static_pfx: IpPrefix = "203.0.113.0/24".parse().expect("denied static");
+    // Assert export_active_rib_routes, conditional_injections, auto_summary,
+    // conditional_advertisements, advertise_external, and resolution_import_policy:
+    let bgp_rib = |dev: &str| {
+        seed_a
+            .bgp_ribs
+            .get(&(dev.to_string(), "default".to_string()))
+            .expect("bgp rib")
+    };
+    let r_peer_bgp = bgp_rib("r-peer");
     assert_eq!(
-        r_peer_bgp
-            .get(&active_static_pfx)
-            .expect("exported static route")
-            .origin,
+        r_peer_bgp[&"198.51.100.0/24".parse().expect("pfx")].origin,
         BgpOrigin::Incomplete
     );
     assert_eq!(
-        r_peer_bgp
-            .get(&active_conn_pfx)
-            .expect("exported connected route")
-            .origin,
+        r_peer_bgp[&"10.10.1.0/24".parse().expect("pfx")].origin,
         BgpOrigin::Igp
     );
-    assert!(!r_peer_bgp.contains_key(&denied_static_pfx));
-
-    // Assert conditional_injections & auto_summary on r-junos:
-    let r_junos_bgp = seed_a
-        .bgp_ribs
-        .get(&("r-junos".to_string(), "default".to_string()))
-        .expect("r-junos bgp rib");
-    let inj_copy: IpPrefix = "172.16.1.0/24".parse().expect("inj copy");
-    let inj_nocopy: IpPrefix = "172.16.2.0/24".parse().expect("inj nocopy");
-    let inj_nonspec: IpPrefix = "192.168.99.0/24".parse().expect("inj nonspec");
-    assert!(r_junos_bgp.contains_key(&inj_copy));
-    assert!(r_junos_bgp.contains_key(&inj_nocopy));
-    assert!(!r_junos_bgp.contains_key(&inj_nonspec));
-    assert!(r_junos_bgp.contains_key(&"10.0.0.0/8".parse().expect("class A summary")));
-    assert!(r_junos_bgp.contains_key(&"192.168.55.0/24".parse().expect("class C summary")));
-
-    // Assert conditional_advertisements on r-cond-peer:
-    let r_cond_peer_bgp = seed_a
-        .bgp_ribs
-        .get(&("r-cond-peer".to_string(), "default".to_string()))
-        .expect("r-cond-peer bgp rib");
-    assert!(r_cond_peer_bgp.contains_key(&"10.50.1.0/24".parse().expect("adv1")));
-    assert!(!r_cond_peer_bgp.contains_key(&"10.50.2.0/24".parse().expect("adv2")));
-    assert!(r_cond_peer_bgp.contains_key(&"10.50.3.0/24".parse().expect("adv3")));
-    assert!(!r_cond_peer_bgp.contains_key(&"10.50.4.0/24".parse().expect("adv4")));
-
-    // Assert advertise_external on r-core:
-    let r_core_bgp = seed_a
-        .bgp_ribs
-        .get(&("r-core".to_string(), "default".to_string()))
-        .expect("r-core bgp rib");
-    assert!(r_core_bgp.contains_key(&"192.0.2.0/24".parse().expect("adv external prefix")));
-
-    // Assert resolution_import_policy on r-res:
-    let r_res_bgp = seed_a
-        .bgp_ribs
-        .get(&("r-res".to_string(), "default".to_string()))
-        .expect("r-res bgp rib");
-    assert!(r_res_bgp.contains_key(&"10.77.10.0/24".parse().expect("res permitted")));
-    assert!(!r_res_bgp.contains_key(&"10.77.20.0/24".parse().expect("res denied")));
+    for (dev, pfx, present) in [
+        ("r-peer", "203.0.113.0/24", false),
+        ("r-junos", "172.16.1.0/24", true),
+        ("r-junos", "172.16.2.0/24", true),
+        ("r-junos", "192.168.99.0/24", false),
+        ("r-junos", "10.0.0.0/8", true),
+        ("r-junos", "192.168.55.0/24", true),
+        ("r-cond-peer", "10.50.1.0/24", true),
+        ("r-cond-peer", "10.50.2.0/24", false),
+        ("r-cond-peer", "10.50.3.0/24", true),
+        ("r-cond-peer", "10.50.4.0/24", false),
+        ("r-core", "192.0.2.0/24", true),
+        ("r-res", "10.77.10.0/24", true),
+        ("r-res", "10.77.20.0/24", false),
+    ] {
+        assert_eq!(
+            bgp_rib(dev).contains_key(&pfx.parse().expect("pfx")),
+            present,
+            "{dev} {pfx}"
+        );
+    }
 
     // Also verify missing resolution_import_policy rejects routes:
     let mut r_res_missing = lower_ios(concat!(
@@ -2913,541 +2730,169 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             prefix_len: 24,
         },
     );
+    let (src, dst) = (NatDirection::Source, NatDirection::Destination);
+    let (st, dyn_p) = (NatKind::Static, NatKind::DynamicPool);
     nat_cfg.security_mut().nat_rules = vec![
-        // Rule 0: VRF-scoped rule that will be skipped for "default"
+        // Rule 0: VRF-scoped rule skipped for "default"
         NatRule {
-            name: "other-vrf".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("10.1.0.0/24".parse().expect("v4")),
-            translated_prefix: Some("198.51.100.0/24".parse().expect("v4")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
             vrf: Some("OTHER".to_string()),
-            overload: false,
-            match_route_map: None,
-            reversible: false,
+            ..nat_rule(
+                "other-vrf",
+                src,
+                st,
+                Some("10.1.0.0/24"),
+                Some("198.51.100.0/24"),
+            )
         },
-        // Rule 1: Empty match rule (neither acl nor prefix) -> false in symbolic
-        NatRule {
-            name: "empty-match".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: None,
-            translated_prefix: Some("198.51.100.0/24".parse().expect("v4")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
+        // Rule 1: Empty match rule -> false in symbolic
+        nat_rule("empty-match", src, st, None, Some("198.51.100.0/24")),
         // Rule 2: IPv4 Static /24 SNAT with L4 port translation
         NatRule {
-            name: "snat-v4-port".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("10.2.0.0/24".parse().expect("v4")),
-            translated_prefix: Some("198.51.100.0/24".parse().expect("v4")),
             ip_protocol: Some(6),
             match_port: Some(12345),
             translated_port: Some(54321),
-            pool_name: None,
             interface: Some("GigabitEthernet0/0".to_string()),
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
+            ..nat_rule(
+                "snat-v4-port",
+                src,
+                st,
+                Some("10.2.0.0/24"),
+                Some("198.51.100.0/24"),
+            )
         },
         // Rule 3: IPv4 DynamicPool SNAT via ACL + object-group
         NatRule {
-            name: "snat-v4-pool".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::DynamicPool,
             match_acl: Some("ACL-SNAT-V4".to_string()),
-            match_prefix: None,
-            translated_prefix: None,
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
             pool_name: Some("POOL-V4".to_string()),
-            interface: None,
-            vrf: None,
             overload: true,
-            match_route_map: None,
-            reversible: false,
+            ..nat_rule("snat-v4-pool", src, dyn_p, None, None)
         },
         // Rule 4: IPv4 Static /0 identity SNAT
-        NatRule {
-            name: "snat-v4-zero".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("10.3.0.0/24".parse().expect("v4")),
-            translated_prefix: Some("0.0.0.0/0".parse().expect("v4 zero")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
+        nat_rule(
+            "snat-v4-zero",
+            src,
+            st,
+            Some("10.3.0.0/24"),
+            Some("0.0.0.0/0"),
+        ),
         // Rule 5: IPv4 interface-overload SNAT
         NatRule {
-            name: "snat-v4-iface".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::DynamicPool,
-            match_acl: None,
-            match_prefix: Some("10.4.0.0/24".parse().expect("v4")),
-            translated_prefix: None,
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
             interface: Some("GigabitEthernet0/0".to_string()),
-            vrf: None,
             overload: true,
-            match_route_map: None,
-            reversible: false,
+            ..nat_rule("snat-v4-iface", src, dyn_p, Some("10.4.0.0/24"), None)
         },
         // Rule 6: IPv4 DNAT port-forwarding (/32 host)
         NatRule {
-            name: "dnat-v4-port".to_string(),
-            direction: NatDirection::Destination,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("198.51.100.50/32".parse().expect("v4")),
-            translated_prefix: Some("10.1.0.50/32".parse().expect("v4")),
             ip_protocol: Some(6),
             match_port: Some(443),
             translated_port: Some(8443),
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
+            ..nat_rule(
+                "dnat-v4-port",
+                dst,
+                st,
+                Some("198.51.100.50/32"),
+                Some("10.1.0.50/32"),
+            )
         },
         // Rule 7: NAT66 Static /64 prefix (NPTv6) + IPv6 ACL
         NatRule {
-            name: "nat66-prefix".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::Static,
             match_acl: Some("ACL-NAT66".to_string()),
-            match_prefix: Some("2001:db8:1::/64".parse().expect("v6")),
-            translated_prefix: Some("2001:db8:2::/64".parse().expect("v6")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
+            ..nat_rule(
+                "nat66-prefix",
+                src,
+                st,
+                Some("2001:db8:1::/64"),
+                Some("2001:db8:2::/64"),
+            )
         },
-        // Rule 8: NAT66 Static /128 host + DynamicPool + /0 identity + interface IPv6
+        // Rules 8-10: NAT66 host, /0 identity, interface IPv6
+        nat_rule(
+            "nat66-host",
+            src,
+            st,
+            Some("2001:db8:3::1/128"),
+            Some("2001:db8:4::9/128"),
+        ),
+        nat_rule("nat66-zero", src, st, Some("2001:db8:5::/64"), Some("::/0")),
         NatRule {
-            name: "nat66-host".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("2001:db8:3::1/128".parse().expect("v6")),
-            translated_prefix: Some("2001:db8:4::9/128".parse().expect("v6")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
-        NatRule {
-            name: "nat66-zero".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("2001:db8:5::/64".parse().expect("v6")),
-            translated_prefix: Some("::/0".parse().expect("v6 zero")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
-        NatRule {
-            name: "nat66-iface".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::DynamicPool,
-            match_acl: None,
-            match_prefix: Some("2001:db8:6::/64".parse().expect("v6")),
-            translated_prefix: None,
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
             interface: Some("GigabitEthernet0/1".to_string()),
-            vrf: None,
             overload: true,
-            match_route_map: None,
-            reversible: false,
+            ..nat_rule("nat66-iface", src, dyn_p, Some("2001:db8:6::/64"), None)
         },
-        // Rule 11: NAT64 RFC 6052 prefix (/24)
-        NatRule {
-            name: "nat64-prefix".to_string(),
-            direction: NatDirection::Destination,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("64:ff9b::/96".parse().expect("nat64 v6")),
-            translated_prefix: Some("198.51.100.0/24".parse().expect("nat64 v4")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
-        // Rule 12: NAT64 host (/32)
-        NatRule {
-            name: "nat64-host".to_string(),
-            direction: NatDirection::Destination,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("2001:db8:64::1/128".parse().expect("nat64 host v6")),
-            translated_prefix: Some("203.0.113.64/32".parse().expect("nat64 host v4")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
-        // Rule 13: NAT46 RFC 6052 /96 prefix
-        NatRule {
-            name: "nat46-prefix".to_string(),
-            direction: NatDirection::Destination,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("10.46.0.0/16".parse().expect("nat46 v4")),
-            translated_prefix: Some("64:ff9b::/96".parse().expect("nat46 v6")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
-        // Rule 14: NAT46 /0 prefix and /128 host
-        NatRule {
-            name: "nat46-zero".to_string(),
-            direction: NatDirection::Destination,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("10.47.0.0/24".parse().expect("nat46 zero v4")),
-            translated_prefix: Some("::/0".parse().expect("nat46 zero v6")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
-        NatRule {
-            name: "nat46-host".to_string(),
-            direction: NatDirection::Destination,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("10.48.0.1/32".parse().expect("nat46 host v4")),
-            translated_prefix: Some("2001:db8:46::1/128".parse().expect("nat46 host v6")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
+        // Rules 11-12: NAT64 RFC 6052 prefix (/24) & host (/32)
+        nat_rule(
+            "nat64-prefix",
+            dst,
+            st,
+            Some("64:ff9b::/96"),
+            Some("198.51.100.0/24"),
+        ),
+        nat_rule(
+            "nat64-host",
+            dst,
+            st,
+            Some("2001:db8:64::1/128"),
+            Some("203.0.113.64/32"),
+        ),
+        // Rules 13-15: NAT46 RFC 6052 /96 prefix, /0 prefix, /128 host
+        nat_rule(
+            "nat46-prefix",
+            dst,
+            st,
+            Some("10.46.0.0/16"),
+            Some("64:ff9b::/96"),
+        ),
+        nat_rule("nat46-zero", dst, st, Some("10.47.0.0/24"), Some("::/0")),
+        nat_rule(
+            "nat46-host",
+            dst,
+            st,
+            Some("10.48.0.1/32"),
+            Some("2001:db8:46::1/128"),
+        ),
         // Rule 16: Missing ACL guard
         NatRule {
-            name: "missing-acl".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::Static,
             match_acl: Some("NO-SUCH-ACL".to_string()),
-            match_prefix: None,
-            translated_prefix: Some("198.51.100.99/32".parse().expect("v4")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
+            ..nat_rule("missing-acl", src, st, None, Some("198.51.100.99/32"))
         },
     ];
 
-    // Concrete NAT assertions:
-    let mut f_snat_port = mk_flow(
-        IpAddr::V4(Ipv4Addr::new(10, 2, 0, 7)),
-        IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
-    );
-    f_snat_port.ip_protocol = 6;
-    f_snat_port.src_port = 12345;
-    let r_snat_port = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        Some("GigabitEthernet0/0"),
-        NatDirection::Source,
-        f_snat_port,
-    )
-    .expect("snat-v4-port");
-    assert_eq!(
-        r_snat_port.translated_ip,
-        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))
-    );
-    assert_eq!(r_snat_port.flow.src_port, 54321);
-
-    let r_snat_pool = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        Some("GigabitEthernet0/0"),
-        NatDirection::Source,
-        mk_flow(
-            IpAddr::V4(Ipv4Addr::new(10, 1, 0, 5)),
-            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
-        ),
-    )
-    .expect("snat-v4-pool");
-    assert_eq!(
-        r_snat_pool.translated_ip,
-        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))
-    );
-
-    let r_snat_zero = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Source,
-        mk_flow(
-            IpAddr::V4(Ipv4Addr::new(10, 3, 0, 9)),
-            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
-        ),
-    )
-    .expect("snat-v4-zero");
-    assert_eq!(
-        r_snat_zero.translated_ip,
-        IpAddr::V4(Ipv4Addr::new(10, 3, 0, 9))
-    );
-
-    let r_snat_iface = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        Some("GigabitEthernet0/0"),
-        NatDirection::Source,
-        mk_flow(
-            IpAddr::V4(Ipv4Addr::new(10, 4, 0, 9)),
-            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
-        ),
-    )
-    .expect("snat-v4-iface");
-    assert_eq!(
-        r_snat_iface.translated_ip,
-        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))
-    );
-
-    let mut f_dnat_port = mk_flow(
-        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
-        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50)),
-    );
-    f_dnat_port.ip_protocol = 6;
-    f_dnat_port.dst_port = 443;
-    let r_dnat_port = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Destination,
-        f_dnat_port,
-    )
-    .expect("dnat-v4-port");
-    assert_eq!(
-        r_dnat_port.translated_ip,
-        IpAddr::V4(Ipv4Addr::new(10, 1, 0, 50))
-    );
-    assert_eq!(r_dnat_port.flow.dst_port, 8443);
-
-    // NAT66: prefix, host, zero, interface IPv6
-    let r_nat66_pfx = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Source,
-        mk_flow(
-            IpAddr::V6("2001:db8:1::beef".parse().expect("v6")),
-            IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
-        ),
-    )
-    .expect("nat66-prefix");
-    assert_eq!(
-        r_nat66_pfx.translated_ip,
-        IpAddr::V6("2001:db8:2::beef".parse().expect("v6"))
-    );
-    let r_nat66_host = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Source,
-        mk_flow(
-            IpAddr::V6("2001:db8:3::1".parse().expect("v6")),
-            IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
-        ),
-    )
-    .expect("nat66-host");
-    assert_eq!(
-        r_nat66_host.translated_ip,
-        IpAddr::V6("2001:db8:4::9".parse().expect("v6"))
-    );
-    let r_nat66_zero = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Source,
-        mk_flow(
-            IpAddr::V6("2001:db8:5::42".parse().expect("v6")),
-            IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
-        ),
-    )
-    .expect("nat66-zero");
-    assert_eq!(
-        r_nat66_zero.translated_ip,
-        IpAddr::V6("2001:db8:5::42".parse().expect("v6"))
-    );
-    let r_nat66_iface = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        Some("GigabitEthernet0/1"),
-        NatDirection::Source,
-        mk_flow(
-            IpAddr::V6("2001:db8:6::77".parse().expect("v6")),
-            IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
-        ),
-    )
-    .expect("nat66-iface");
-    assert_eq!(
-        r_nat66_iface.translated_ip,
-        IpAddr::V6("2001:db8:eeee::1".parse().expect("v6"))
-    );
-
-    // NAT64: RFC 6052 prefix + host
-    let r_nat64_pfx = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Destination,
-        mk_flow(
-            IpAddr::V6("2001:db8:1::1".parse().expect("v6")),
-            IpAddr::V6("64:ff9b::c000:0205".parse().expect("v6")),
-        ),
-    )
-    .expect("nat64-prefix");
-    assert_eq!(
-        r_nat64_pfx.translated_ip,
-        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5))
-    );
-    let r_nat64_host = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Destination,
-        mk_flow(
-            IpAddr::V6("2001:db8:1::1".parse().expect("v6")),
-            IpAddr::V6("2001:db8:64::1".parse().expect("v6")),
-        ),
-    )
-    .expect("nat64-host");
-    assert_eq!(
-        r_nat64_host.translated_ip,
-        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 64))
-    );
-
-    // NAT46: RFC 6052 /96 prefix, /0 prefix, /128 host
-    let r_nat46_pfx = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Destination,
-        mk_flow(
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(10, 46, 1, 2)),
-        ),
-    )
-    .expect("nat46-prefix");
-    assert_eq!(
-        r_nat46_pfx.translated_ip,
-        IpAddr::V6("64:ff9b::a2e:102".parse().expect("v6"))
-    );
-    let r_nat46_zero = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Destination,
-        mk_flow(
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(10, 47, 0, 5)),
-        ),
-    )
-    .expect("nat46-zero");
-    assert_eq!(
-        r_nat46_zero.translated_ip,
-        IpAddr::V6("::a2f:5".parse().expect("v6"))
-    );
-    let r_nat46_host = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Destination,
-        mk_flow(
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(10, 48, 0, 1)),
-        ),
-    )
-    .expect("nat46-host");
-    assert_eq!(
-        r_nat46_host.translated_ip,
-        IpAddr::V6("2001:db8:46::1".parse().expect("v6"))
-    );
+    // Concrete NAT assertions (IPv4 SNAT/DNAT, NAT66, NAT64, NAT46):
+    #[rustfmt::skip]
+    let nat_cases: &[(&str, Option<&str>, NatDirection, &str, &str, Option<(u16, u16, u16, bool)>, &str)] = &[
+        ("snat-v4-port", Some("GigabitEthernet0/0"), src, "10.2.0.7", "8.8.8.8", Some((12345, 0, 54321, true)), "198.51.100.7"),
+        ("snat-v4-pool", Some("GigabitEthernet0/0"), src, "10.1.0.5", "8.8.8.8", None, "203.0.113.10"),
+        ("snat-v4-zero", None, src, "10.3.0.9", "8.8.8.8", None, "10.3.0.9"),
+        ("snat-v4-iface", Some("GigabitEthernet0/0"), src, "10.4.0.9", "8.8.8.8", None, "198.51.100.1"),
+        ("dnat-v4-port", None, dst, "192.0.2.10", "198.51.100.50", Some((0, 443, 8443, false)), "10.1.0.50"),
+        ("nat66-prefix", None, src, "2001:db8:1::beef", "2001:db8:99::1", None, "2001:db8:2::beef"),
+        ("nat66-host", None, src, "2001:db8:3::1", "2001:db8:99::1", None, "2001:db8:4::9"),
+        ("nat66-zero", None, src, "2001:db8:5::42", "2001:db8:99::1", None, "2001:db8:5::42"),
+        ("nat66-iface", Some("GigabitEthernet0/1"), src, "2001:db8:6::77", "2001:db8:99::1", None, "2001:db8:eeee::1"),
+        ("nat64-prefix", None, dst, "2001:db8:1::1", "64:ff9b::c000:0205", None, "198.51.100.5"),
+        ("nat64-host", None, dst, "2001:db8:1::1", "2001:db8:64::1", None, "203.0.113.64"),
+        ("nat46-prefix", None, dst, "10.0.0.1", "10.46.1.2", None, "64:ff9b::a2e:102"),
+        ("nat46-zero", None, dst, "10.0.0.1", "10.47.0.5", None, "::a2f:5"),
+        ("nat46-host", None, dst, "10.0.0.1", "10.48.0.1", None, "2001:db8:46::1"),
+    ];
+    for &(label, iface, dir, s_ip, d_ip, tcp_ports, expected_ip) in nat_cases {
+        let mut f = mk_flow(ip(s_ip), ip(d_ip));
+        if let Some((sp, dp, _, _)) = tcp_ports {
+            f.ip_protocol = 6;
+            f.src_port = sp;
+            f.dst_port = dp;
+        }
+        let res = apply_concrete_nat(nat_cfg, "default", iface, dir, f).expect(label);
+        assert_eq!(res.translated_ip, ip(expected_ip), "{label}");
+        if let Some((_, _, exp_port, check_src)) = tcp_ports {
+            let actual = if check_src {
+                res.flow.src_port
+            } else {
+                res.flow.dst_port
+            };
+            assert_eq!(actual, exp_port, "{label}");
+        }
+    }
 
     // Symbolic NAT partitioning + rewrite/preimage (IPv4 & IPv6):
     let mut arena = BddArena::new();
@@ -3509,49 +2954,27 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
     assert_eq!(v4_rw, dnat_parts[0].transformed);
 
     // IPv6 symbolic rewrite + preimage (Source /64 and Destination /128):
-    let v6_src_bdd = HeaderSpace::encode_src_ipv6_prefix(
-        &mut arena,
-        HsIpv6Prefix::new("2001:db8:1::".parse().expect("v6"), 64).expect("hs v6"),
-    )
-    .expect("v6 src bdd");
-    let v6_t64: Ipv6Prefix = "2001:db8:2::/64".parse().expect("v6 t64");
-    let v6_rw_src = symbolic_rewrite_ipv6(&mut arena, v6_src_bdd, NatDirection::Source, v6_t64, 64)
-        .expect("v6 rw src");
-    let v6_pre_src = symbolic_preimage_ipv6(
-        &mut arena,
-        v6_src_bdd,
-        v6_rw_src,
-        NatDirection::Source,
-        v6_t64,
-        64,
-    )
-    .expect("v6 pre src");
-    assert_eq!(v6_pre_src, v6_src_bdd);
-
-    let v6_dst_bdd = HeaderSpace::encode_dst_ipv6_prefix(
-        &mut arena,
-        HsIpv6Prefix::new("2001:db8:3::1".parse().expect("v6"), 128).expect("hs v6"),
-    )
-    .expect("v6 dst bdd");
-    let v6_t128: Ipv6Prefix = "2001:db8:4::9/128".parse().expect("v6 t128");
-    let v6_rw_dst = symbolic_rewrite_ipv6(
-        &mut arena,
-        v6_dst_bdd,
-        NatDirection::Destination,
-        v6_t128,
-        128,
-    )
-    .expect("v6 rw dst");
-    let v6_pre_dst = symbolic_preimage_ipv6(
-        &mut arena,
-        v6_dst_bdd,
-        v6_rw_dst,
-        NatDirection::Destination,
-        v6_t128,
-        128,
-    )
-    .expect("v6 pre dst");
-    assert_eq!(v6_pre_dst, v6_dst_bdd);
+    for (dir, in_ip, target_cidr, len) in [
+        (NatDirection::Source, "2001:db8:1::", "2001:db8:2::/64", 64),
+        (
+            NatDirection::Destination,
+            "2001:db8:3::1",
+            "2001:db8:4::9/128",
+            128,
+        ),
+    ] {
+        let hs = HsIpv6Prefix::new(ip6(in_ip), len).expect("hs v6");
+        let bdd = if dir == NatDirection::Source {
+            HeaderSpace::encode_src_ipv6_prefix(&mut arena, hs)
+        } else {
+            HeaderSpace::encode_dst_ipv6_prefix(&mut arena, hs)
+        }
+        .expect("v6 bdd");
+        let tgt = v6_str(target_cidr);
+        let rw = symbolic_rewrite_ipv6(&mut arena, bdd, dir, tgt, len).expect("v6 rw");
+        let pre = symbolic_preimage_ipv6(&mut arena, bdd, rw, dir, tgt, len).expect("v6 pre");
+        assert_eq!(pre, bdd);
+    }
 
     // Populate PBR policy explicitly (covering NextHop, NextVrf, and Drop branches):
     nat_cfg.overlays_mut().pbr_policies.insert(
@@ -3666,66 +3089,47 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             FilterInterfaceMatch::new().with_interface_group(10),
         );
 
-    // Non-IPv6 flow rejected by test_ipv6_filter_on_interface:
-    let non_v6_res = test_ipv6_filter_on_interface(
-        acl6,
-        mk_flow(
-            IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1)),
-        ),
-        "ge-0/0/0",
-        &iface_ctx,
-    );
-    assert_eq!(non_v6_res.action, AclAction::Deny);
-    assert_eq!(non_v6_res.matched_line, None);
-
-    // IPv6 flow matching line 0 on ge-0/0/0, but implicitly denied on ge-0/0/1:
-    let mut f_v6_https = mk_flow(
-        IpAddr::V6("2001:db8:1::10".parse().expect("v6")),
-        IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
-    );
+    // Concrete IPv6 interface-scoped filter evaluation matrix:
+    let mut f_v6_https = mk_flow(ip("2001:db8:1::10"), ip("2001:db8:99::1"));
     f_v6_https.ip_protocol = 6;
     f_v6_https.dst_port = 443;
-    let res_g0_l0 = test_ipv6_filter_on_interface(acl6, f_v6_https, "ge-0/0/0", &iface_ctx);
-    assert_eq!(res_g0_l0.action, AclAction::Permit);
-    assert_eq!(res_g0_l0.matched_line, Some(0));
-
-    let res_g1_miss = test_ipv6_filter_on_interface(acl6, f_v6_https, "ge-0/0/1", &iface_ctx);
-    assert_eq!(res_g1_miss.action, AclAction::Deny);
-    assert_eq!(res_g1_miss.matched_line, None);
-
-    // IPv6 flow hitting line 1 (deny via group 10) on ge-0/0/0:
-    let f_v6_other = mk_flow(
-        IpAddr::V6("2001:db8:1::20".parse().expect("v6")),
-        IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
-    );
-    let res_g0_l1 = test_ipv6_filter_on_interface(acl6, f_v6_other, "ge-0/0/0", &iface_ctx);
-    assert_eq!(res_g0_l1.action, AclAction::Deny);
-    assert_eq!(res_g0_l1.matched_line, Some(1));
-
-    // IPv6 flow hitting line 2 (interface_group_except 20): permitted on ge-0/0/0, denied on ge-0/0/1:
-    let f_v6_l2 = mk_flow(
-        IpAddr::V6("2001:db8:2::5".parse().expect("v6")),
-        IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
-    );
-    assert_eq!(
-        test_ipv6_filter_on_interface(acl6, f_v6_l2, "ge-0/0/0", &iface_ctx).action,
-        AclAction::Permit
-    );
-    assert_eq!(
-        test_ipv6_filter_on_interface(acl6, f_v6_l2, "ge-0/0/1", &iface_ctx).action,
-        AclAction::Deny
-    );
-
-    // IPv6 flow hitting line 3 (no interface constraint): permitted on both interfaces:
-    let f_v6_l3 = mk_flow(
-        IpAddr::V6("2001:db8:3::5".parse().expect("v6")),
-        IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
-    );
-    assert_eq!(
-        test_ipv6_filter_on_interface(acl6, f_v6_l3, "ge-0/0/1", &iface_ctx).matched_line,
-        Some(3)
-    );
+    for (fl, iface, exp_action, exp_line) in [
+        (
+            mk_flow(ip("10.1.0.1"), ip("10.2.0.1")),
+            "ge-0/0/0",
+            AclAction::Deny,
+            None,
+        ),
+        (f_v6_https, "ge-0/0/0", AclAction::Permit, Some(0)),
+        (f_v6_https, "ge-0/0/1", AclAction::Deny, None),
+        (
+            mk_flow(ip("2001:db8:1::20"), ip("2001:db8:99::1")),
+            "ge-0/0/0",
+            AclAction::Deny,
+            Some(1),
+        ),
+        (
+            mk_flow(ip("2001:db8:2::5"), ip("2001:db8:99::1")),
+            "ge-0/0/0",
+            AclAction::Permit,
+            Some(2),
+        ),
+        (
+            mk_flow(ip("2001:db8:2::5"), ip("2001:db8:99::1")),
+            "ge-0/0/1",
+            AclAction::Deny,
+            None,
+        ),
+        (
+            mk_flow(ip("2001:db8:3::5"), ip("2001:db8:99::1")),
+            "ge-0/0/1",
+            AclAction::Permit,
+            Some(3),
+        ),
+    ] {
+        let res = test_ipv6_filter_on_interface(acl6, fl, iface, &iface_ctx);
+        assert_eq!((res.action, res.matched_line), (exp_action, exp_line));
+    }
 
     // compile_ipv6_acl_to_bdds_for_interface equivalence check:
     let comp_v6_g0 =
@@ -3783,410 +3187,12 @@ fn run_openconfig_codec_suite_check(scenario_name: &str) {
     //    IPv6 BGP AFIs, all ACL protocols/TCP flags/ICMP, routing-policy ext/as-path/community
     //    ADD/REMOVE/REPLACE, OSPF non-default area & passive, static DROP/interface-ref).
     let rich_unprefixed = r#"{
-        "system": {
-            "config": { "hostname": "oc-rich-1" },
-            "dns": { "servers": { "server": [{ "address": "1.1.1.1" }, { "address": "8.8.8.8" }] } },
-            "ntp": { "servers": { "server": [{ "address": "192.0.2.123" }] } }
-        },
-        "vlans": {
-            "vlan": [
-                { "vlan-id": 10, "config": { "vlan-id": 10, "name": "USERS", "status": "ACTIVE" } },
-                { "vlan-id": 20, "config": { "vlan-id": 20, "name": "SERVERS", "status": "ACTIVE" } },
-                { "vlan-id": 99, "config": { "vlan-id": 99, "name": "OLD", "status": "SUSPENDED" } }
-            ]
-        },
-        "interfaces": {
-            "interface": [
-                {
-                    "name": "Loopback0",
-                    "config": { "name": "Loopback0", "type": "iana-if-type:softwareLoopback", "enabled": true },
-                    "subinterfaces": {
-                        "subinterface": [{
-                            "index": 0,
-                            "ipv4": { "addresses": { "address": [{ "ip": "10.255.0.1", "config": { "ip": "10.255.0.1", "prefix-length": 32 } }] } },
-                            "ipv6": { "addresses": { "address": [{ "ip": "2001:db8:ff::1", "config": { "ip": "2001:db8:ff::1", "prefix-length": 128 } }] } }
-                        }]
-                    }
-                },
-                {
-                    "name": "Ethernet1",
-                    "config": { "name": "Ethernet1", "description": "Spine uplink", "mtu": 9216, "enabled": true },
-                    "subinterfaces": {
-                        "subinterface": [
-                            {
-                                "index": 0,
-                                "ipv4": { "addresses": { "address": [{ "ip": "10.0.0.1", "config": { "ip": "10.0.0.1", "prefix-length": 30 } }] } },
-                                "ipv6": { "addresses": { "address": [{ "ip": "2001:db8:1::1", "config": { "ip": "2001:db8:1::1", "prefix-length": 64 } }] } }
-                            },
-                            {
-                                "index": 100,
-                                "config": { "index": 100, "description": "Tenant-A", "enabled": true },
-                                "vlan": { "match": { "single-tagged": { "config": { "vlan-id": 100 } } } },
-                                "ipv4": { "addresses": { "address": [{ "ip": "10.100.0.1", "config": { "ip": "10.100.0.1", "prefix-length": 24 } }] } }
-                            }
-                        ]
-                    }
-                },
-                {
-                    "name": "Ethernet2",
-                    "config": { "name": "Ethernet2", "description": "LAG member", "enabled": true },
-                    "ethernet": {
-                        "config": { "aggregate-id": "Port-Channel1" },
-                        "switched-vlan": { "config": { "interface-mode": "ACCESS", "access-vlan": 10 } }
-                    }
-                },
-                {
-                    "name": "Port-Channel1",
-                    "config": { "name": "Port-Channel1", "type": "iana-if-type:ieee8023adLag", "enabled": true },
-                    "aggregation": {
-                        "switched-vlan": { "config": { "interface-mode": "TRUNK", "native-vlan": 10, "trunk-vlans": [10, "20..22"] } }
-                    }
-                },
-                {
-                    "name": "Vlan10",
-                    "config": { "name": "Vlan10", "type": "iana-if-type:l3ipvlan", "enabled": true },
-                    "routed-vlan": {
-                        "ipv4": { "addresses": { "address": [{ "ip": "10.10.0.1", "config": { "ip": "10.10.0.1", "prefix-length": 24 } }] } }
-                    }
-                },
-                {
-                    "name": "Ethernet9",
-                    "config": { "name": "Ethernet9" },
-                    "state": { "admin-status": "DOWN" }
-                }
-            ]
-        },
-        "network-instances": {
-            "network-instance": [
-                {
-                    "name": "default",
-                    "config": { "name": "default", "type": "DEFAULT_INSTANCE" },
-                    "protocols": {
-                        "protocol": [
-                            {
-                                "identifier": "STATIC",
-                                "name": "DEFAULT",
-                                "static-routes": {
-                                    "static": [
-                                        {
-                                            "prefix": "0.0.0.0/0",
-                                            "next-hops": { "next-hop": [{ "index": "0", "config": { "next-hop": "10.0.0.2", "metric": 10, "tag": 42 } }] }
-                                        },
-                                        {
-                                            "prefix": "198.51.100.0/24",
-                                            "next-hops": { "next-hop": [{ "index": "0", "config": { "next-hop": "DROP" } }] }
-                                        },
-                                        {
-                                            "prefix": "2001:db8:2::/48",
-                                            "next-hops": { "next-hop": [{ "index": "0", "config": { "next-hop": "2001:db8:1::2" }, "interface-ref": { "config": { "interface": "Ethernet1" } } }] }
-                                        }
-                                    ]
-                                }
-                            },
-                            {
-                                "identifier": "BGP",
-                                "name": "BGP",
-                                "bgp": {
-                                    "global": {
-                                        "config": { "as": 65001, "router-id": "10.255.0.1" },
-                                        "use-multiple-paths": {
-                                            "ebgp": { "config": { "maximum-paths": 4, "allow-multiple-as": true } },
-                                            "ibgp": { "config": { "maximum-paths": 2 } }
-                                        }
-                                    },
-                                    "peer-groups": {
-                                        "peer-group": [
-                                            {
-                                                "peer-group-name": "SPINES",
-                                                "config": {
-                                                    "peer-group-name": "SPINES",
-                                                    "peer-as": 65000,
-                                                    "send-community": "STANDARD",
-                                                    "remove-private-as": "PRIVATE_AS_REMOVE_ALL"
-                                                },
-                                                "transport": { "config": { "local-address": "Loopback0" } },
-                                                "ebgp-multihop": { "config": { "enabled": true, "multihop-ttl": 2 } },
-                                                "apply-policy": { "config": { "import-policy": ["SPINE_IN"], "export-policy": ["SPINE_OUT"] } }
-                                            },
-                                            {
-                                                "peer-group-name": "CUSTOMERS",
-                                                "config": {
-                                                    "peer-group-name": "CUSTOMERS",
-                                                    "peer-as": 65500,
-                                                    "send-community": "BOTH",
-                                                    "remove-private-as": "PRIVATE_AS_REPLACE_ALL"
-                                                }
-                                            }
-                                        ]
-                                    },
-                                    "neighbors": {
-                                        "neighbor": [
-                                            {
-                                                "neighbor-address": "10.0.0.2",
-                                                "config": {
-                                                    "neighbor-address": "10.0.0.2",
-                                                    "peer-as": 65000,
-                                                    "peer-group": "SPINES",
-                                                    "description": "spine-1",
-                                                    "enabled": true,
-                                                    "remove-private-as": "REMOVE_PRIVATE_AS"
-                                                },
-                                                "afi-safis": {
-                                                    "afi-safi": [
-                                                        { "afi-safi-name": "IPV4_UNICAST", "config": { "afi-safi-name": "IPV4_UNICAST", "enabled": true } }
-                                                    ]
-                                                }
-                                            },
-                                            {
-                                                "neighbor-address": "2001:db8:1::2",
-                                                "config": { "neighbor-address": "2001:db8:1::2", "peer-as": 65000, "enabled": true },
-                                                "afi-safis": {
-                                                    "afi-safi": [
-                                                        {
-                                                            "afi-safi-name": "IPV6_UNICAST",
-                                                            "config": { "afi-safi-name": "IPV6_UNICAST", "enabled": true },
-                                                            "apply-policy": { "config": { "import-policy": ["SPINE_IN"], "export-policy": ["SPINE_OUT"] } }
-                                                        }
-                                                    ]
-                                                }
-                                            }
-                                        ]
-                                    }
-                                }
-                            },
-                            {
-                                "identifier": "OSPF",
-                                "name": "1",
-                                "ospfv2": {
-                                    "global": { "config": { "router-id": "10.255.0.1" } },
-                                    "areas": {
-                                        "area": [
-                                            {
-                                                "identifier": "0.0.0.0",
-                                                "interfaces": {
-                                                    "interface": [
-                                                        { "id": "Ethernet1", "config": { "id": "Ethernet1", "metric": 10, "network-type": "POINT_TO_POINT_NETWORK", "passive": false } },
-                                                        { "id": "Loopback0", "config": { "id": "Loopback0", "passive": true } }
-                                                    ]
-                                                }
-                                            },
-                                            {
-                                                "identifier": 10,
-                                                "interfaces": {
-                                                    "interface": [
-                                                        { "id": "Vlan10", "config": { "id": "Vlan10", "metric": 20, "passive": true } }
-                                                    ]
-                                                }
-                                            }
-                                        ]
-                                    }
-                                }
-                            }
-                        ]
-                    }
-                },
-                {
-                    "name": "TENANT_A",
-                    "config": { "name": "TENANT_A", "type": "L3VRF", "route-distinguisher": "65001:100" },
-                    "inter-instance-policies": {
-                        "apply-policy": { "config": {} }
-                    },
-                    "interfaces": {
-                        "interface": [{ "id": "Ethernet1.100", "config": { "id": "Ethernet1.100", "interface": "Ethernet1", "subinterface": 100 } }]
-                    },
-                    "protocols": {
-                        "protocol": [{
-                            "identifier": "STATIC",
-                            "name": "DEFAULT",
-                            "static-routes": {
-                                "static": [{
-                                    "prefix": "172.16.0.0/16",
-                                    "next-hops": { "next-hop": [{ "index": "0", "config": { "next-hop": "10.100.0.2" } }] }
-                                }]
-                            }
-                        }]
-                    }
-                }
-            ]
-        },
-        "acl": {
-            "acl-sets": {
-                "acl-set": [
-                    {
-                        "name": "EDGE_V4",
-                        "type": "ACL_IPV4",
-                        "acl-entries": {
-                            "acl-entry": [
-                                {
-                                    "sequence-id": 10,
-                                    "config": { "sequence-id": 10, "description": "allow-https" },
-                                    "ipv4": { "config": { "source-address": "10.0.0.0/8", "destination-address": "192.0.2.0/24", "protocol": "IP_TCP" } },
-                                    "transport": { "config": { "source-port": "1024..65535", "destination-port": 443, "tcp-flags": ["TCP_SYN", "TCP_ACK", "TCP_FIN", "TCP_RST", "TCP_PSH", "TCP_URG"] } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT", "log-action": "LOG_SYSLOG" } }
-                                },
-                                {
-                                    "sequence-id": 20,
-                                    "ipv4": { "config": { "protocol": "IP_UDP" } },
-                                    "transport": { "config": { "destination-port": 53 } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                },
-                                {
-                                    "sequence-id": 30,
-                                    "ipv4": { "config": { "protocol": "IP_ICMP" } },
-                                    "icmp": { "config": { "type": 8, "code": 0 } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                },
-                                {
-                                    "sequence-id": 40,
-                                    "ipv4": { "config": { "protocol": "IP_GRE" } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                },
-                                {
-                                    "sequence-id": 50,
-                                    "ipv4": { "config": { "protocol": "IP_ESP" } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                },
-                                {
-                                    "sequence-id": 60,
-                                    "ipv4": { "config": { "protocol": "IP_AUTH" } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                },
-                                {
-                                    "sequence-id": 65,
-                                    "ipv4": { "config": { "protocol": "IP_IGMP" } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                },
-                                {
-                                    "sequence-id": 70,
-                                    "ipv4": { "config": { "protocol": "IP_OSPF" } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                },
-                                {
-                                    "sequence-id": 80,
-                                    "ipv4": { "config": { "protocol": 132 } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                },
-                                {
-                                    "sequence-id": 90,
-                                    "actions": { "config": { "forwarding-action": "DROP" } }
-                                }
-                            ]
-                        }
-                    },
-                    {
-                        "name": "EDGE_V6",
-                        "type": "ACL_IPV6",
-                        "acl-entries": {
-                            "acl-entry": [
-                                {
-                                    "sequence-id": 10,
-                                    "ipv6": { "config": { "source-address": "2001:db8::/32", "destination-address": "2001:db8:1::/48", "protocol": "IP_ICMPV6" } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                }
-                            ]
-                        }
-                    }
-                ]
-            },
-            "interfaces": {
-                "interface": [{
-                    "id": "Ethernet1",
-                    "interface-ref": { "config": { "interface": "Ethernet1", "subinterface": 0 } },
-                    "ingress-acl-sets": {
-                        "ingress-acl-set": [
-                            { "set-name": "EDGE_V4", "type": "ACL_IPV4" },
-                            { "set-name": "EDGE_V6", "type": "ACL_IPV6" }
-                        ]
-                    },
-                    "egress-acl-sets": {
-                        "egress-acl-set": [
-                            { "set-name": "EDGE_V4", "type": "ACL_IPV4" },
-                            { "set-name": "EDGE_V6", "type": "ACL_IPV6" }
-                        ]
-                    }
-                }]
-            }
-        },
-        "routing-policy": {
-            "defined-sets": {
-                "prefix-sets": {
-                    "prefix-set": [{
-                        "name": "CORP_PFX",
-                        "prefixes": {
-                            "prefix": [
-                                { "ip-prefix": "10.0.0.0/16", "masklength-range": "24..32" },
-                                { "ip-prefix": "192.0.2.0/24", "masklength-range": "exact" }
-                            ]
-                        }
-                    }]
-                },
-                "bgp-defined-sets": {
-                    "community-sets": {
-                        "community-set": [{ "community-set-name": "GOLD", "config": { "community-set-name": "GOLD", "community-member": ["65001:100"] } }]
-                    },
-                    "ext-community-sets": {
-                        "ext-community-set": [{ "ext-community-set-name": "RT_100", "config": { "ext-community-set-name": "RT_100", "ext-community-member": ["route-target:65001:100"] } }]
-                    },
-                    "as-path-sets": {
-                        "as-path-set": [{ "as-path-set-name": "UPSTREAM_AS", "config": { "as-path-set-name": "UPSTREAM_AS", "as-path-set-member": ["^65000_"] } }]
-                    }
-                }
-            },
-            "policy-definitions": {
-                "policy-definition": [
-                    {
-                        "name": "SPINE_IN",
-                        "statements": {
-                            "statement": [
-                                {
-                                    "name": "accept-corp",
-                                    "conditions": {
-                                        "match-prefix-set": { "config": { "prefix-set": "CORP_PFX" } },
-                                        "bgp-conditions": {
-                                            "config": { "match-community-set": { "community-set": "GOLD" }, "match-as-path-set": { "as-path-set": "UPSTREAM_AS" } }
-                                        }
-                                    },
-                                    "actions": {
-                                        "config": { "policy-result": "ACCEPT_ROUTE" },
-                                        "bgp-actions": {
-                                            "config": { "set-local-pref": 250, "set-med": 50, "set-route-origin": "IGP", "set-next-hop": "10.0.0.2" },
-                                            "set-as-path-prepend": { "config": { "asn": 65001, "repeat-n": 2 } },
-                                            "set-community": { "config": { "options": "ADD" }, "inline": { "config": { "communities": ["65001:200"] } } }
-                                        }
-                                    }
-                                },
-                                {
-                                    "name": "replace-comm",
-                                    "actions": {
-                                        "config": { "policy-result": "ACCEPT_ROUTE" },
-                                        "bgp-actions": {
-                                            "config": { "set-route-origin": "EGP" },
-                                            "set-community": { "config": { "options": "REPLACE" }, "inline": { "config": { "communities": ["65001:300"] } } }
-                                        }
-                                    }
-                                },
-                                {
-                                    "name": "remove-comm",
-                                    "actions": {
-                                        "config": { "policy-result": "REJECT_ROUTE" },
-                                        "bgp-actions": {
-                                            "config": { "set-route-origin": "INCOMPLETE" },
-                                            "set-community": { "config": { "options": "REMOVE" }, "inline": { "config": { "communities": ["65001:100"] } } }
-                                        }
-                                    }
-                                }
-                            ]
-                        }
-                    },
-                    {
-                        "name": "SPINE_OUT",
-                        "statements": {
-                            "statement": [{ "name": "allow-all", "actions": { "config": { "policy-result": "ACCEPT_ROUTE" } } }]
-                        }
-                    }
-                ]
-            }
-        }
+        "system": {"config":{"hostname":"oc-rich-1"},"dns":{"servers":{"server":[{"address":"1.1.1.1"},{"address":"8.8.8.8"}]}},"ntp":{"servers":{"server":[{"address":"192.0.2.123"}]}}},
+        "vlans": {"vlan":[{"vlan-id":10,"config":{"vlan-id":10,"name":"USERS","status":"ACTIVE"}},{"vlan-id":20,"config":{"vlan-id":20,"name":"SERVERS","status":"ACTIVE"}},{"vlan-id":99,"config":{"vlan-id":99,"name":"OLD","status":"SUSPENDED"}}]},
+        "interfaces": {"interface":[{"name":"Loopback0","config":{"name":"Loopback0","type":"iana-if-type:softwareLoopback","enabled":true},"subinterfaces":{"subinterface":[{"index":0,"ipv4":{"addresses":{"address":[{"ip":"10.255.0.1","config":{"ip":"10.255.0.1","prefix-length":32}}]}},"ipv6":{"addresses":{"address":[{"ip":"2001:db8:ff::1","config":{"ip":"2001:db8:ff::1","prefix-length":128}}]}}}]}},{"name":"Ethernet1","config":{"name":"Ethernet1","description":"Spine uplink","mtu":9216,"enabled":true},"subinterfaces":{"subinterface":[{"index":0,"ipv4":{"addresses":{"address":[{"ip":"10.0.0.1","config":{"ip":"10.0.0.1","prefix-length":30}}]}},"ipv6":{"addresses":{"address":[{"ip":"2001:db8:1::1","config":{"ip":"2001:db8:1::1","prefix-length":64}}]}}},{"index":100,"config":{"index":100,"description":"Tenant-A","enabled":true},"vlan":{"match":{"single-tagged":{"config":{"vlan-id":100}}}},"ipv4":{"addresses":{"address":[{"ip":"10.100.0.1","config":{"ip":"10.100.0.1","prefix-length":24}}]}}}]}},{"name":"Ethernet2","config":{"name":"Ethernet2","description":"LAG member","enabled":true},"ethernet":{"config":{"aggregate-id":"Port-Channel1"},"switched-vlan":{"config":{"interface-mode":"ACCESS","access-vlan":10}}}},{"name":"Port-Channel1","config":{"name":"Port-Channel1","type":"iana-if-type:ieee8023adLag","enabled":true},"aggregation":{"switched-vlan":{"config":{"interface-mode":"TRUNK","native-vlan":10,"trunk-vlans":[10,"20..22"]}}}},{"name":"Vlan10","config":{"name":"Vlan10","type":"iana-if-type:l3ipvlan","enabled":true},"routed-vlan":{"ipv4":{"addresses":{"address":[{"ip":"10.10.0.1","config":{"ip":"10.10.0.1","prefix-length":24}}]}}}},{"name":"Ethernet9","config":{"name":"Ethernet9"},"state":{"admin-status":"DOWN"}}]},
+        "network-instances": {"network-instance":[{"name":"default","config":{"name":"default","type":"DEFAULT_INSTANCE"},"protocols":{"protocol":[{"identifier":"STATIC","name":"DEFAULT","static-routes":{"static":[{"prefix":"0.0.0.0/0","next-hops":{"next-hop":[{"index":"0","config":{"next-hop":"10.0.0.2","metric":10,"tag":42}}]}},{"prefix":"198.51.100.0/24","next-hops":{"next-hop":[{"index":"0","config":{"next-hop":"DROP"}}]}},{"prefix":"2001:db8:2::/48","next-hops":{"next-hop":[{"index":"0","config":{"next-hop":"2001:db8:1::2"},"interface-ref":{"config":{"interface":"Ethernet1"}}}]}}]}},{"identifier":"BGP","name":"BGP","bgp":{"global":{"config":{"as":65001,"router-id":"10.255.0.1"},"use-multiple-paths":{"ebgp":{"config":{"maximum-paths":4,"allow-multiple-as":true}},"ibgp":{"config":{"maximum-paths":2}}}},"peer-groups":{"peer-group":[{"peer-group-name":"SPINES","config":{"peer-group-name":"SPINES","peer-as":65000,"send-community":"STANDARD","remove-private-as":"PRIVATE_AS_REMOVE_ALL"},"transport":{"config":{"local-address":"Loopback0"}},"ebgp-multihop":{"config":{"enabled":true,"multihop-ttl":2}},"apply-policy":{"config":{"import-policy":["SPINE_IN"],"export-policy":["SPINE_OUT"]}}},{"peer-group-name":"CUSTOMERS","config":{"peer-group-name":"CUSTOMERS","peer-as":65500,"send-community":"BOTH","remove-private-as":"PRIVATE_AS_REPLACE_ALL"}}]},"neighbors":{"neighbor":[{"neighbor-address":"10.0.0.2","config":{"neighbor-address":"10.0.0.2","peer-as":65000,"peer-group":"SPINES","description":"spine-1","enabled":true,"remove-private-as":"REMOVE_PRIVATE_AS"},"afi-safis":{"afi-safi":[{"afi-safi-name":"IPV4_UNICAST","config":{"afi-safi-name":"IPV4_UNICAST","enabled":true}}]}},{"neighbor-address":"2001:db8:1::2","config":{"neighbor-address":"2001:db8:1::2","peer-as":65000,"enabled":true},"afi-safis":{"afi-safi":[{"afi-safi-name":"IPV6_UNICAST","config":{"afi-safi-name":"IPV6_UNICAST","enabled":true},"apply-policy":{"config":{"import-policy":["SPINE_IN"],"export-policy":["SPINE_OUT"]}}}]}}]}}},{"identifier":"OSPF","name":"1","ospfv2":{"global":{"config":{"router-id":"10.255.0.1"}},"areas":{"area":[{"identifier":"0.0.0.0","interfaces":{"interface":[{"id":"Ethernet1","config":{"id":"Ethernet1","metric":10,"network-type":"POINT_TO_POINT_NETWORK","passive":false}},{"id":"Loopback0","config":{"id":"Loopback0","passive":true}}]}},{"identifier":10,"interfaces":{"interface":[{"id":"Vlan10","config":{"id":"Vlan10","metric":20,"passive":true}}]}}]}}}]}},{"name":"TENANT_A","config":{"name":"TENANT_A","type":"L3VRF","route-distinguisher":"65001:100"},"inter-instance-policies":{"apply-policy":{"config":{}}},"interfaces":{"interface":[{"id":"Ethernet1.100","config":{"id":"Ethernet1.100","interface":"Ethernet1","subinterface":100}}]},"protocols":{"protocol":[{"identifier":"STATIC","name":"DEFAULT","static-routes":{"static":[{"prefix":"172.16.0.0/16","next-hops":{"next-hop":[{"index":"0","config":{"next-hop":"10.100.0.2"}}]}}]}}]}}]},
+        "acl": {"acl-sets":{"acl-set":[{"name":"EDGE_V4","type":"ACL_IPV4","acl-entries":{"acl-entry":[{"sequence-id":10,"config":{"sequence-id":10,"description":"allow-https"},"ipv4":{"config":{"source-address":"10.0.0.0/8","destination-address":"192.0.2.0/24","protocol":"IP_TCP"}},"transport":{"config":{"source-port":"1024..65535","destination-port":443,"tcp-flags":["TCP_SYN","TCP_ACK","TCP_FIN","TCP_RST","TCP_PSH","TCP_URG"]}},"actions":{"config":{"forwarding-action":"ACCEPT","log-action":"LOG_SYSLOG"}}},{"sequence-id":20,"ipv4":{"config":{"protocol":"IP_UDP"}},"transport":{"config":{"destination-port":53}},"actions":{"config":{"forwarding-action":"ACCEPT"}}},{"sequence-id":30,"ipv4":{"config":{"protocol":"IP_ICMP"}},"icmp":{"config":{"type":8,"code":0}},"actions":{"config":{"forwarding-action":"ACCEPT"}}},{"sequence-id":40,"ipv4":{"config":{"protocol":"IP_GRE"}},"actions":{"config":{"forwarding-action":"ACCEPT"}}},{"sequence-id":50,"ipv4":{"config":{"protocol":"IP_ESP"}},"actions":{"config":{"forwarding-action":"ACCEPT"}}},{"sequence-id":60,"ipv4":{"config":{"protocol":"IP_AUTH"}},"actions":{"config":{"forwarding-action":"ACCEPT"}}},{"sequence-id":65,"ipv4":{"config":{"protocol":"IP_IGMP"}},"actions":{"config":{"forwarding-action":"ACCEPT"}}},{"sequence-id":70,"ipv4":{"config":{"protocol":"IP_OSPF"}},"actions":{"config":{"forwarding-action":"ACCEPT"}}},{"sequence-id":80,"ipv4":{"config":{"protocol":132}},"actions":{"config":{"forwarding-action":"ACCEPT"}}},{"sequence-id":90,"actions":{"config":{"forwarding-action":"DROP"}}}]}},{"name":"EDGE_V6","type":"ACL_IPV6","acl-entries":{"acl-entry":[{"sequence-id":10,"ipv6":{"config":{"source-address":"2001:db8::/32","destination-address":"2001:db8:1::/48","protocol":"IP_ICMPV6"}},"actions":{"config":{"forwarding-action":"ACCEPT"}}}]}}]},"interfaces":{"interface":[{"id":"Ethernet1","interface-ref":{"config":{"interface":"Ethernet1","subinterface":0}},"ingress-acl-sets":{"ingress-acl-set":[{"set-name":"EDGE_V4","type":"ACL_IPV4"},{"set-name":"EDGE_V6","type":"ACL_IPV6"}]},"egress-acl-sets":{"egress-acl-set":[{"set-name":"EDGE_V4","type":"ACL_IPV4"},{"set-name":"EDGE_V6","type":"ACL_IPV6"}]}}]}},
+        "routing-policy": {"defined-sets":{"prefix-sets":{"prefix-set":[{"name":"CORP_PFX","prefixes":{"prefix":[{"ip-prefix":"10.0.0.0/16","masklength-range":"24..32"},{"ip-prefix":"192.0.2.0/24","masklength-range":"exact"}]}}]},"bgp-defined-sets":{"community-sets":{"community-set":[{"community-set-name":"GOLD","config":{"community-set-name":"GOLD","community-member":["65001:100"]}}]},"ext-community-sets":{"ext-community-set":[{"ext-community-set-name":"RT_100","config":{"ext-community-set-name":"RT_100","ext-community-member":["route-target:65001:100"]}}]},"as-path-sets":{"as-path-set":[{"as-path-set-name":"UPSTREAM_AS","config":{"as-path-set-name":"UPSTREAM_AS","as-path-set-member":["^65000_"]}}]}}},"policy-definitions":{"policy-definition":[{"name":"SPINE_IN","statements":{"statement":[{"name":"accept-corp","conditions":{"match-prefix-set":{"config":{"prefix-set":"CORP_PFX"}},"bgp-conditions":{"config":{"match-community-set":{"community-set":"GOLD"},"match-as-path-set":{"as-path-set":"UPSTREAM_AS"}}}},"actions":{"config":{"policy-result":"ACCEPT_ROUTE"},"bgp-actions":{"config":{"set-local-pref":250,"set-med":50,"set-route-origin":"IGP","set-next-hop":"10.0.0.2"},"set-as-path-prepend":{"config":{"asn":65001,"repeat-n":2}},"set-community":{"config":{"options":"ADD"},"inline":{"config":{"communities":["65001:200"]}}}}}},{"name":"replace-comm","actions":{"config":{"policy-result":"ACCEPT_ROUTE"},"bgp-actions":{"config":{"set-route-origin":"EGP"},"set-community":{"config":{"options":"REPLACE"},"inline":{"config":{"communities":["65001:300"]}}}}}},{"name":"remove-comm","actions":{"config":{"policy-result":"REJECT_ROUTE"},"bgp-actions":{"config":{"set-route-origin":"INCOMPLETE"},"set-community":{"config":{"options":"REMOVE"},"inline":{"config":{"communities":["65001:100"]}}}}}}]}},{"name":"SPINE_OUT","statements":{"statement":[{"name":"allow-all","actions":{"config":{"policy-result":"ACCEPT_ROUTE"}}}]}}]}}
     }"#;
     let parsed = parse_openconfig_json("fallback", rich_unprefixed).unwrap_or_else(|err| {
         panic!("scenario '{scenario_name}' [openconfig_codec_suite]: rich parse failed: {err}")
@@ -4571,50 +3577,46 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
     assert_eq!(neg.local_detect_time_ms, 600);
     assert_eq!(neg.remote_detect_time_ms, 500);
     assert!(neg.echo_enabled);
-    assert_eq!(
-        negotiate_bfd_session(
+    for (lt, lp, lk, rt, rp, rk, expected) in [
+        (
             BfdTimers::new(0, 50, 3, false),
             BfdProtocolBinding::Ospf,
             None,
             BfdTimers::default(),
             BfdProtocolBinding::Ospf,
             None,
+            BfdCompatibilityError::InvalidLocalTimers,
         ),
-        Err(BfdCompatibilityError::InvalidLocalTimers)
-    );
-    assert_eq!(
-        negotiate_bfd_session(
+        (
             BfdTimers::default(),
             BfdProtocolBinding::Ospf,
             None,
             BfdTimers::new(50, 0, 3, false),
             BfdProtocolBinding::Ospf,
             None,
+            BfdCompatibilityError::InvalidRemoteTimers,
         ),
-        Err(BfdCompatibilityError::InvalidRemoteTimers)
-    );
-    assert_eq!(
-        negotiate_bfd_session(
+        (
             BfdTimers::default(),
             BfdProtocolBinding::Ospf,
             None,
             BfdTimers::default(),
             BfdProtocolBinding::Eigrp,
             None,
+            BfdCompatibilityError::ProtocolBindingMismatch,
         ),
-        Err(BfdCompatibilityError::ProtocolBindingMismatch)
-    );
-    assert_eq!(
-        negotiate_bfd_session(
+        (
             BfdTimers::default(),
             BfdProtocolBinding::Isis,
             Some("k1"),
             BfdTimers::default(),
             BfdProtocolBinding::Isis,
             Some("k2"),
+            BfdCompatibilityError::AuthenticationMismatch,
         ),
-        Err(BfdCompatibilityError::AuthenticationMismatch)
-    );
+    ] {
+        assert_eq!(negotiate_bfd_session(lt, lp, lk, rt, rp, rk), Err(expected));
+    }
 
     // #2070: EIGRP metric match & source-protocol
     let ext_route = EigrpRouteEntry {
@@ -4674,34 +3676,24 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
         1
     ));
 
-    let mk_if = |name: &str, cidr: &str| {
-        let mut iface = NeutralInterface::new(name);
-        iface
-            .l3_mut()
-            .ipv4_addresses
-            .push(cidr.parse().expect("v4"));
-        iface
+    let mk_eigrp = |name: &str, cidr: &str, k_vals: Option<EigrpKValues>| {
+        let mut r = named_config(name);
+        add_v4(&mut r, "Gig0/0", cidr);
+        let mut e = EigrpProcess::new(100);
+        if let Some(kv) = k_vals {
+            e.k_values = kv;
+        }
+        e.networks.push(EigrpNetwork::new(v4_str("192.0.2.0/30")));
+        r.routing.eigrp_processes.push(e);
+        r
     };
-    let mut e_r1 = NeutralConfig::new();
-    e_r1.system.hostname = Some("r1".into());
-    e_r1.interfaces
-        .insert("Gig0/0".into(), mk_if("Gig0/0", "192.0.2.1/30"));
-    let mut e1 = EigrpProcess::new(100);
-    e1.k_values = EigrpKValues::new(1, 1, 1, 0, 0);
-    e1.networks
-        .push(EigrpNetwork::new("192.0.2.0/30".parse().expect("v4")));
-    e_r1.routing.eigrp_processes.push(e1);
-    let mut e_r2 = NeutralConfig::new();
-    e_r2.system.hostname = Some("r2".into());
-    e_r2.interfaces
-        .insert("Gig0/0".into(), mk_if("Gig0/0", "192.0.2.2/30"));
-    let mut e2 = EigrpProcess::new(100);
-    e2.networks
-        .push(EigrpNetwork::new("192.0.2.0/30".parse().expect("v4")));
-    e_r2.routing.eigrp_processes.push(e2);
-    let e_snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(e_r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(e_r2));
+    let e_snap = snap_from_models([
+        (
+            "r1",
+            mk_eigrp("r1", "192.0.2.1/30", Some(EigrpKValues::new(1, 1, 1, 0, 0))),
+        ),
+        ("r2", mk_eigrp("r2", "192.0.2.2/30", None)),
+    ]);
     assert_eq!(
         compute_eigrp_adjacencies(&e_snap, &e_snap.synthesize()).len(),
         0
@@ -4714,38 +3706,35 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
         summary_lsa_cost: None,
         external_lsa_cost: None,
     };
-    assert_eq!(
-        effective_ospf_max_metric_hop_cost(plain, true, false, false, 10),
-        10
-    );
-    assert_eq!(
-        effective_ospf_max_metric_hop_cost(plain, false, false, false, 10),
-        OSPF_MAX_METRIC_COST
-    );
     let with_sum = OspfMaxMetricOptions {
         router_lsa: true,
         include_stub: true,
         summary_lsa_cost: Some(OSPF_MAX_METRIC_SUMMARY_LSA_DEFAULT),
         external_lsa_cost: Some(100_000),
     };
-    assert_eq!(
-        effective_ospf_max_metric_hop_cost(with_sum, true, false, false, 10),
-        OSPF_MAX_METRIC_COST
-    );
-    assert_eq!(
-        effective_ospf_max_metric_hop_cost(with_sum, false, true, false, 10),
-        OSPF_MAX_METRIC_SUMMARY_LSA_DEFAULT
-    );
-    assert_eq!(
-        effective_ospf_max_metric_hop_cost(with_sum, false, false, true, 10),
-        100_000
-    );
+    for (opts, stub, sum, ext, expected) in [
+        (plain, true, false, false, 10),
+        (plain, false, false, false, OSPF_MAX_METRIC_COST),
+        (with_sum, true, false, false, OSPF_MAX_METRIC_COST),
+        (
+            with_sum,
+            false,
+            true,
+            false,
+            OSPF_MAX_METRIC_SUMMARY_LSA_DEFAULT,
+        ),
+        (with_sum, false, false, true, 100_000),
+    ] {
+        assert_eq!(
+            effective_ospf_max_metric_hop_cost(opts, stub, sum, ext, 10),
+            expected
+        );
+    }
 
-    let mk_ospf = |name: &str, rid: Ipv4Addr, links: &[(&str, &str)], max_m: bool| {
-        let mut dev = NeutralConfig::new();
-        dev.system.hostname = Some(name.into());
+    let mk_ospf = |name: &str, rid: &str, links: &[(&str, &str)], max_m: bool| {
+        let mut dev = named_config(name);
         let mut ospf = OspfProcess::new("1");
-        ospf.router_id = Some(rid);
+        ospf.router_id = Some(ip4(rid));
         ospf.areas.insert(
             0,
             OspfArea {
@@ -4755,9 +3744,9 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
             },
         );
         for &(ifn, cidr) in links {
-            dev.interfaces.insert(ifn.into(), mk_if(ifn, cidr));
+            add_v4(&mut dev, ifn, cidr);
             ospf.networks.push(OspfNetwork {
-                prefix: cidr.parse().expect("v4"),
+                prefix: v4_str(cidr),
                 area: 0,
             });
         }
@@ -4770,88 +3759,68 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
         dev.routing.ospf_processes.push(ospf);
         dev
     };
-    let ospf_snap = NetworkSnapshot::new()
-        .with_device(
+    let (_, ospf_dp) = dp_from_models([
+        (
             "r1",
-            NeutralDeviceConfig::from_model(mk_ospf(
-                "r1",
-                Ipv4Addr::new(10, 1, 1, 1),
-                &[("Gig0/0", "192.0.2.1/30")],
-                false,
-            )),
-        )
-        .with_device(
+            mk_ospf("r1", "10.1.1.1", &[("Gig0/0", "192.0.2.1/30")], false),
+        ),
+        (
             "r2",
-            NeutralDeviceConfig::from_model(mk_ospf(
+            mk_ospf(
                 "r2",
-                Ipv4Addr::new(10, 2, 2, 2),
+                "10.2.2.2",
                 &[
                     ("Loopback0", "10.2.2.2/32"),
                     ("Gig0/0", "192.0.2.2/30"),
                     ("Gig0/1", "192.0.2.5/30"),
                 ],
                 true,
-            )),
-        )
-        .with_device(
+            ),
+        ),
+        (
             "r3",
-            NeutralDeviceConfig::from_model(mk_ospf(
+            mk_ospf(
                 "r3",
-                Ipv4Addr::new(10, 3, 3, 3),
+                "10.3.3.3",
                 &[("Gig0/0", "192.0.2.6/30"), ("Gig0/1", "192.0.2.9/30")],
                 true,
-            )),
-        )
-        .with_device(
+            ),
+        ),
+        (
             "r4",
-            NeutralDeviceConfig::from_model(mk_ospf(
+            mk_ospf(
                 "r4",
-                Ipv4Addr::new(10, 4, 4, 4),
+                "10.4.4.4",
                 &[("Loopback0", "10.4.4.4/32"), ("Gig0/0", "192.0.2.10/30")],
                 false,
-            )),
-        );
-    let ospf_dp = Dataplane::from_snapshot(&ospf_snap);
+            ),
+        ),
+    ]);
     let r1_rib = ospf_dp.vrf_rib("r1", DEFAULT_VRF).expect("r1 rib");
-    assert!(
-        r1_rib.routes()[&IpPrefix::V4("10.2.2.2/32".parse().expect("v4"))][0].metric
-            < OSPF_MAX_METRIC_COST
-    );
-    assert!(
-        r1_rib.routes()[&IpPrefix::V4("10.4.4.4/32".parse().expect("v4"))][0].metric
-            >= OSPF_MAX_METRIC_COST * 2
-    );
+    assert!(r1_rib.routes()[&ip_pfx("10.2.2.2/32")][0].metric < OSPF_MAX_METRIC_COST);
+    assert!(r1_rib.routes()[&ip_pfx("10.4.4.4/32")][0].metric >= OSPF_MAX_METRIC_COST * 2);
 
     // #7280 & #936: RIP network matching & default-metric redistribution
-    assert_eq!(rip_redistribution_seed_hops(None), Some(0));
-    assert_eq!(rip_redistribution_seed_hops(Some(5)), Some(4));
-    assert_eq!(rip_redistribution_seed_hops(Some(16)), None);
-    assert_eq!(rip_redistribution_seed_hops(Some(0)), None);
+    for (input, expected) in [
+        (None, Some(0)),
+        (Some(5), Some(4)),
+        (Some(16), None),
+        (Some(0), None),
+    ] {
+        assert_eq!(rip_redistribution_seed_hops(input), expected);
+    }
 
-    let mut rip_r1 = NeutralConfig::new();
-    rip_r1.system.hostname = Some("r1".into());
-    let mut g0 = mk_if("Gig0/0", "10.1.12.1/30");
-    g0.l3_mut()
-        .ipv4_addresses
-        .push("172.16.5.1/24".parse().expect("v4"));
+    let mut rip_r1 = named_config("r1");
+    let mut g0 = iface_v4("Gig0/0", "10.1.12.1/30");
+    g0.l3_mut().ipv4_addresses.push(v4_str("172.16.5.1/24"));
     rip_r1.interfaces.insert("Gig0/0".into(), g0);
+    add_v4(&mut rip_r1, "Loopback0", "10.9.9.1/32");
     rip_r1
-        .interfaces
-        .insert("Loopback0".into(), mk_if("Loopback0", "10.9.9.1/32"));
-    rip_r1.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.into(),
-        prefix: IpPrefix::V4("198.51.100.0/24".parse().expect("v4")),
-        next_hop: StaticRouteNextHop::Discard,
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+        .routing
+        .static_routes
+        .push(static_route_discard(DEFAULT_VRF, "198.51.100.0/24"));
     let mut rip1 = RipProcess::new();
-    rip1.networks.push("10.0.0.0/8".parse().expect("v4"));
+    rip1.networks.push(v4_str("10.0.0.0/8"));
     rip1.passive_interfaces.insert("Loopback0".into());
     rip1.redistribute_static = true;
     rip_r1.routing.rip_processes.push(rip1.clone());
@@ -4860,20 +3829,14 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
         vec!["Gig0/0", "Loopback0"]
     );
 
-    let mut rip_r2 = NeutralConfig::new();
-    rip_r2.system.hostname = Some("r2".into());
-    rip_r2
-        .interfaces
-        .insert("Gig0/0".into(), mk_if("Gig0/0", "10.1.12.2/30"));
+    let mut rip_r2 = named_config("r2");
+    add_v4(&mut rip_r2, "Gig0/0", "10.1.12.2/30");
     let mut rip2 = RipProcess::new();
-    rip2.networks.push("10.1.12.0/24".parse().expect("v4"));
+    rip2.networks.push(v4_str("10.1.12.0/24"));
     rip_r2.routing.rip_processes.push(rip2);
 
-    let rip_snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(rip_r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(rip_r2));
+    let (rip_snap, rip_dp) = dp_from_models([("r1", rip_r1), ("r2", rip_r2)]);
     let rip_topo = rip_snap.synthesize();
-    let rip_dp = Dataplane::from_snapshot(&rip_snap);
     let mut ribs = BTreeMap::new();
     for dev in ["r1", "r2"] {
         let mut by_vrf = BTreeMap::new();
@@ -4916,24 +3879,8 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
         SecurityZone, StaticRoute, StaticRouteNextHop, TcpFlags as IrTcpFlags, ZonePolicyRule,
     };
 
-    let mk_if = |name: &str, cidr: &str| {
-        let mut iface = NeutralInterface::new(name);
-        iface
-            .l3_mut()
-            .ipv4_addresses
-            .push(cidr.parse().expect("v4"));
-        iface
-    };
-    let tcp_syn = |src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16| Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: 6,
-        src_port: sp,
-        dst_port: dp,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
-    };
+    let mk_if = iface_v4;
+    let tcp_syn = tcp_syn_flow;
 
     // 1. #8859 & #8904: Bidirectional trace with DNAT + SNAT and TCP SYN -> SYN-ACK/ACK established ACL
     let mut fw = NeutralConfig::new();
@@ -4950,44 +3897,13 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
                 AclLine {
                     name: Some("allow-syn-ack".into()),
                     sequence: Some(10),
-                    action: AclAction::Permit,
-                    protocol: IpProtocol::Tcp,
-                    src_prefix: None,
-                    dst_prefix: None,
-                    src_ports: Vec::new(),
-                    dst_ports: Vec::new(),
                     tcp_flags: Some(IrTcpFlags::require_all(IrTcpFlags::ACK)),
-                    icmp_type: None,
-                    icmp_code: None,
-                    log: false,
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
+                    ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
                 },
                 AclLine {
                     name: Some("deny-rest".into()),
                     sequence: Some(20),
-                    action: AclAction::Deny,
-                    protocol: IpProtocol::Any,
-                    src_prefix: None,
-                    dst_prefix: None,
-                    src_ports: Vec::new(),
-                    dst_ports: Vec::new(),
-                    tcp_flags: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    log: false,
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
+                    ..ipv4_line(AclAction::Deny, IpProtocol::Any)
                 },
             ],
         },
@@ -5008,50 +3924,41 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
             .with_dst_port(PortRange::single(8443))
             .with_stateful(true),
     ));
-    fw.security_mut().nat_rules.push(NatRule {
-        name: "dnat-vip".into(),
-        vrf: None,
-        interface: Some("eth0".into()),
-        direction: NatDirection::Destination,
-        kind: NatKind::Static,
-        match_prefix: Some(IpPrefix::V4("203.0.113.10/32".parse().expect("v4"))),
-        match_acl: None,
-        translated_prefix: Some(IpPrefix::V4("192.168.10.20/32".parse().expect("v4"))),
-        pool_name: None,
-        ip_protocol: Some(6),
-        match_port: Some(443),
-        translated_port: Some(8443),
-        overload: false,
-        match_route_map: None,
-        reversible: false,
-    });
-    fw.security_mut().nat_rules.push(NatRule {
-        name: "snat-dmz".into(),
-        vrf: None,
-        interface: Some("eth1".into()),
-        direction: NatDirection::Source,
-        kind: NatKind::DynamicPool,
-        match_prefix: Some(IpPrefix::V4("10.0.1.0/24".parse().expect("v4"))),
-        match_acl: None,
-        translated_prefix: Some(IpPrefix::V4("192.168.10.1/32".parse().expect("v4"))),
-        pool_name: None,
-        ip_protocol: None,
-        match_port: None,
-        translated_port: None,
-        overload: true,
-        match_route_map: None,
-        reversible: false,
-    });
-    let client = HostEndpoint::new("client", "eth0")
-        .with_ipv4("10.0.1.10/24".parse().expect("v4"))
-        .with_gateway_ipv4(Ipv4Addr::new(10, 0, 1, 1));
-    let server = HostEndpoint::new("server", "eth0")
-        .with_ipv4("192.168.10.20/24".parse().expect("v4"))
-        .with_gateway_ipv4(Ipv4Addr::new(192, 168, 10, 1));
+    fw.security_mut().nat_rules.extend([
+        NatRule {
+            interface: Some("eth0".into()),
+            ip_protocol: Some(6),
+            match_port: Some(443),
+            translated_port: Some(8443),
+            ..nat_rule(
+                "dnat-vip",
+                NatDirection::Destination,
+                NatKind::Static,
+                Some("203.0.113.10/32"),
+                Some("192.168.10.20/32"),
+            )
+        },
+        NatRule {
+            interface: Some("eth1".into()),
+            overload: true,
+            ..nat_rule(
+                "snat-dmz",
+                NatDirection::Source,
+                NatKind::DynamicPool,
+                Some("10.0.1.0/24"),
+                Some("192.168.10.1/32"),
+            )
+        },
+    ]);
     let nat_snap = NetworkSnapshot::new()
         .with_device("fw", NeutralDeviceConfig::from_model(fw))
-        .with_host(client)
-        .with_host(server);
+        .with_host(host_v4("client", "eth0", "10.0.1.10/24", "10.0.1.1"))
+        .with_host(host_v4(
+            "server",
+            "eth0",
+            "192.168.10.20/24",
+            "192.168.10.1",
+        ));
     let nat_dp = Dataplane::from_snapshot(&nat_snap);
     let nat_engine = TracerouteEngine::new(&nat_dp);
     let syn_flow = tcp_syn(
@@ -5093,40 +4000,13 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
             lines: vec![AclLine {
                 name: Some("deny".into()),
                 sequence: Some(10),
-                action: AclAction::Deny,
-                protocol: IpProtocol::Any,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: Vec::new(),
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
+                ..ipv4_line(AclAction::Deny, IpProtocol::Any)
             }],
         },
     );
-    r1.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.into(),
-        prefix: IpPrefix::V4("198.51.100.0/24".parse().expect("v4")),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    r1.routing
+        .static_routes
+        .push(static_route_ip(DEFAULT_VRF, "198.51.100.0/24", "10.0.2.2"));
     let mut r2 = NeutralConfig::new();
     r2.interfaces
         .insert("eth0".into(), mk_if("eth0", "10.0.2.2/24"));
@@ -5216,44 +4096,13 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
             AclLine {
                 name: Some("allow-ssh".into()),
                 sequence: Some(10),
-                action: AclAction::Permit,
-                protocol: IpProtocol::Tcp,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
                 dst_ports: vec![PortRange::single(22)],
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
+                ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
             },
             AclLine {
                 name: Some("deny-all".into()),
                 sequence: Some(20),
-                action: AclAction::Deny,
-                protocol: IpProtocol::Any,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: Vec::new(),
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
+                ..ipv4_line(AclAction::Deny, IpProtocol::Any)
             },
         ],
     };
@@ -5404,49 +4253,17 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
         ResidualConfig, StaticRoute, StaticRouteNextHop, StructureId, StructureRef, TunnelConfig,
     };
 
-    let mk_if = |name: &str, ip: Ipv4Addr, plen: u8| {
-        let mut iface = NeutralInterface::new(name);
-        iface
-            .l3_mut()
-            .ipv4_addresses
-            .push(Ipv4Prefix::new(ip, plen).expect("v4"));
-        iface
-    };
-
-    // #5147: DestinationReachabilityQuestion allowlist complement (compliant & violation)
-    let mut d_r1 = NeutralConfig::new();
-    d_r1.system.hostname = Some("r1".into());
-    d_r1.interfaces.insert(
-        "GigabitEthernet0/0".into(),
-        mk_if("GigabitEthernet0/0", Ipv4Addr::new(10, 0, 0, 1), 30),
-    );
-    d_r1.interfaces.insert(
-        "Loopback0".into(),
-        mk_if("Loopback0", Ipv4Addr::new(10, 10, 0, 1), 24),
-    );
-    d_r1.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.into(),
-        prefix: IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 20, 0, 10), 32).expect("v4")),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-    let mut d_r2 = NeutralConfig::new();
-    d_r2.system.hostname = Some("r2".into());
-    let mut d_r2_g0 = mk_if("GigabitEthernet0/0", Ipv4Addr::new(10, 0, 0, 2), 30);
+    let mut d_r1 = named_config("r1");
+    add_v4(&mut d_r1, "GigabitEthernet0/0", "10.0.0.1/30");
+    add_v4(&mut d_r1, "Loopback0", "10.10.0.1/24");
+    d_r1.routing
+        .static_routes
+        .push(static_route_v4(v4(10, 20, 0, 10, 32), ip4("10.0.0.2")));
+    let mut d_r2 = named_config("r2");
+    let mut d_r2_g0 = iface_v4("GigabitEthernet0/0", "10.0.0.2/30");
     d_r2_g0.security_mut().ingress_ipv4_acl = Some("PROTECT_APP".into());
     d_r2.interfaces.insert("GigabitEthernet0/0".into(), d_r2_g0);
-    d_r2.interfaces.insert(
-        "Loopback0".into(),
-        mk_if("Loopback0", Ipv4Addr::new(10, 20, 0, 10), 32),
-    );
+    add_v4(&mut d_r2, "Loopback0", "10.20.0.10/32");
     d_r2.security_mut().ipv4_acls.insert(
         "PROTECT_APP".into(),
         IpAccessList {
@@ -5455,73 +4272,26 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
                 AclLine {
                     sequence: Some(10),
                     name: Some("allow-https".into()),
-                    action: AclAction::Permit,
-                    protocol: IpProtocol::Tcp,
-                    src_prefix: Some(Ipv4Prefix::new(Ipv4Addr::new(10, 10, 0, 0), 24).expect("v4")),
-                    dst_prefix: Some(
-                        Ipv4Prefix::new(Ipv4Addr::new(10, 20, 0, 10), 32).expect("v4"),
-                    ),
-                    src_ports: Vec::new(),
+                    src_prefix: Some(v4(10, 10, 0, 0, 24)),
+                    dst_prefix: Some(v4(10, 20, 0, 10, 32)),
                     dst_ports: vec![PortRange::single(443)],
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    tcp_flags: None,
-                    log: false,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
+                    ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
                 },
                 AclLine {
                     sequence: Some(20),
                     name: Some("deny-all".into()),
-                    action: AclAction::Deny,
-                    protocol: IpProtocol::Any,
-                    src_prefix: None,
-                    dst_prefix: None,
-                    src_ports: Vec::new(),
-                    dst_ports: Vec::new(),
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    tcp_flags: None,
-                    log: false,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
+                    ..ipv4_line(AclAction::Deny, IpProtocol::Any)
                 },
             ],
         },
     );
-    let d_snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(d_r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(d_r2));
-    let d_dp = Dataplane::from_snapshot(&d_snap);
-    let mut target = HeaderConstraint::ipv4();
-    target
-        .dst_prefixes
-        .push(hier_config_dataplane::header_space::IpPrefix::V4(
-            HsIpv4Prefix::new(Ipv4Addr::new(10, 20, 0, 10), 32).expect("v4"),
-        ));
-    let mut allowed_https = HeaderConstraint::ipv4()
+    let (d_snap, d_dp) = dp_from_models([("r1", d_r1), ("r2", d_r2)]);
+    let target = HeaderConstraint::ipv4().with_dst_ipv4(hs_v4(10, 20, 0, 10, 32));
+    let allowed_https = HeaderConstraint::ipv4()
         .with_ip_protocol(6)
-        .with_dst_port(HsPortRange::single(443));
-    allowed_https
-        .src_prefixes
-        .push(hier_config_dataplane::header_space::IpPrefix::V4(
-            HsIpv4Prefix::new(Ipv4Addr::new(10, 10, 0, 0), 24).expect("v4"),
-        ));
-    allowed_https
-        .dst_prefixes
-        .push(hier_config_dataplane::header_space::IpPrefix::V4(
-            HsIpv4Prefix::new(Ipv4Addr::new(10, 20, 0, 10), 32).expect("v4"),
-        ));
+        .with_dst_port(HsPortRange::single(443))
+        .with_src_ipv4(hs_v4(10, 10, 0, 0, 24))
+        .with_dst_ipv4(hs_v4(10, 20, 0, 10, 32));
     let compliant_q = DestinationReachabilityQuestion::new(target.clone())
         .with_start_location(StartLocation::node_vrf("r1", DEFAULT_VRF))
         .with_allowed_flow(allowed_https);
@@ -5591,66 +4361,36 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
     assert_eq!(fps_filtered.len(), 1);
 
     // #4187: BgpRibQuestion best_path indicator with ECMP
-    let mut b_r1 = NeutralConfig::new();
-    b_r1.system.hostname = Some("r1".into());
-    b_r1.interfaces.insert(
-        "Gig0/0".into(),
-        mk_if("Gig0/0", Ipv4Addr::new(10, 0, 12, 1), 30),
-    );
-    b_r1.interfaces.insert(
-        "Gig0/1".into(),
-        mk_if("Gig0/1", Ipv4Addr::new(10, 0, 13, 1), 30),
-    );
+    let mut b_r1 = named_config("r1");
+    add_v4(&mut b_r1, "Gig0/0", "10.0.12.1/30");
+    add_v4(&mut b_r1, "Gig0/1", "10.0.13.1/30");
     let mut bgp1 = BgpProcess::new(65001);
-    bgp1.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
+    bgp1.router_id = Some(ip4("1.1.1.1"));
     bgp1.maximum_paths = Some(2);
-    for peer_ip in [Ipv4Addr::new(10, 0, 12, 2), Ipv4Addr::new(10, 0, 13, 2)] {
-        let mut n = BgpNeighbor::new(IpAddr::V4(peer_ip));
+    for peer_ip in ["10.0.12.2", "10.0.13.2"] {
+        let mut n = BgpNeighbor::new(ip(peer_ip));
         n.remote_as = Some(65002);
         bgp1.neighbors.insert(n.peer_ip, n);
     }
     b_r1.routing.bgp_processes.push(bgp1);
-    let mk_peer = |name: &str, ip: Ipv4Addr, rid: Ipv4Addr, peer: Ipv4Addr| {
-        let mut c = NeutralConfig::new();
-        c.system.hostname = Some(name.into());
-        c.interfaces
-            .insert("Gig0/0".into(), mk_if("Gig0/0", ip, 30));
-        c.interfaces.insert(
-            "Loopback0".into(),
-            mk_if("Loopback0", Ipv4Addr::new(10, 99, 0, 1), 24),
-        );
+    let mk_peer = |name: &str, cidr: &str, rid: &str, peer: &str| {
+        let mut c = named_config(name);
+        add_v4(&mut c, "Gig0/0", cidr);
+        add_v4(&mut c, "Loopback0", "10.99.0.1/24");
         let mut b = BgpProcess::new(65002);
-        b.router_id = Some(rid);
-        b.networks.push(IpPrefix::V4(
-            Ipv4Prefix::new(Ipv4Addr::new(10, 99, 0, 0), 24).expect("v4"),
-        ));
-        let mut n = BgpNeighbor::new(IpAddr::V4(peer));
+        b.router_id = Some(ip4(rid));
+        b.networks.push(ip_pfx("10.99.0.0/24"));
+        let mut n = BgpNeighbor::new(ip(peer));
         n.remote_as = Some(65001);
         b.neighbors.insert(n.peer_ip, n);
         c.routing.bgp_processes.push(b);
         c
     };
-    let b_snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(b_r1))
-        .with_device(
-            "r2",
-            NeutralDeviceConfig::from_model(mk_peer(
-                "r2",
-                Ipv4Addr::new(10, 0, 12, 2),
-                Ipv4Addr::new(2, 2, 2, 2),
-                Ipv4Addr::new(10, 0, 12, 1),
-            )),
-        )
-        .with_device(
-            "r3",
-            NeutralDeviceConfig::from_model(mk_peer(
-                "r3",
-                Ipv4Addr::new(10, 0, 13, 2),
-                Ipv4Addr::new(3, 3, 3, 3),
-                Ipv4Addr::new(10, 0, 13, 1),
-            )),
-        );
-    let b_dp = Dataplane::from_snapshot(&b_snap);
+    let (_, b_dp) = dp_from_models([
+        ("r1", b_r1),
+        ("r2", mk_peer("r2", "10.0.12.2/30", "2.2.2.2", "10.0.12.1")),
+        ("r3", mk_peer("r3", "10.0.13.2/30", "3.3.3.3", "10.0.13.1")),
+    ]);
     let b_rib = BgpRibQuestion::new()
         .with_nodes(vec!["r1".into()])
         .with_prefix(IpPrefix::V4(
@@ -6488,135 +5228,43 @@ fn run_topology_l2_snapshot_invariants_check(_scenario_name: &str) {
     // ------------------------------------------------------------------
     // 1. Multi-switch L2 + LAG + SVI + L3 perimeter + IPsec tunnel snapshot
     // ------------------------------------------------------------------
-    let sw1_cfg = concat!(
-        "hostname sw1\n",
-        "vlan 10\n",
-        " name USERS\n",
-        "vlan 20\n",
-        " name SERVERS\n",
-        "vlan 30\n",
-        " name ORPHAN\n",
-        "interface Port-Channel1\n",
-        " switchport mode trunk\n",
-        " switchport trunk allowed vlan 10,20\n",
-        " no shutdown\n",
-        "interface GigabitEthernet0/1\n",
-        " channel-group 1 mode active\n",
-        " no shutdown\n",
-        "interface GigabitEthernet0/2\n",
-        " switchport mode access\n",
-        " switchport access vlan 10\n",
-        " no shutdown\n",
-        "interface GigabitEthernet0/3\n",
-        " no switchport\n",
-        " ip address 10.100.0.1 255.255.255.252\n",
-        " no shutdown\n",
-        "interface GigabitEthernet0/3.100\n",
-        " encapsulation dot1Q 100\n",
-        " ip address 10.100.1.1 255.255.255.252\n",
-        " no shutdown\n",
-        "interface Vlan10\n",
-        " ip address 10.10.0.1 255.255.255.0\n",
-        " no shutdown\n",
-        "interface Vlan30\n",
-        " ip address 10.30.0.1 255.255.255.0\n",
-        " no shutdown\n",
-        "interface Loopback0\n",
-        " ip address 192.0.2.1 255.255.255.255\n",
-        " no shutdown\n",
-        "crypto isakmp policy 10\n",
-        " encr aes 256\n",
-        " hash sha256\n",
-        " authentication pre-share\n",
-        " group 14\n",
-        "crypto isakmp key secret123 address 10.100.0.2\n",
-        "crypto ipsec transform-set TS1 esp-aes 256 esp-sha256-hmac\n",
-        "crypto ipsec profile PROF1\n",
-        " set transform-set TS1\n",
-        "interface Tunnel0\n",
-        " ip address 172.16.0.1 255.255.255.252\n",
-        " tunnel source 10.100.0.1\n",
-        " tunnel destination 10.100.0.2\n",
-        " tunnel mode ipsec ipv4\n",
-        " tunnel protection ipsec profile PROF1\n",
-        " no shutdown\n",
-        "interface Tunnel1\n",
-        " ip address 172.16.1.1 255.255.255.252\n",
-        " tunnel source 10.100.0.1\n",
-        " tunnel destination 198.51.100.99\n",
-        " tunnel mode ipsec ipv4\n",
-        " tunnel protection ipsec profile PROF1\n",
-        " no shutdown\n",
-        "ip access-list extended SHARED_V4\n",
-        " permit ip 10.0.0.0 0.255.255.255 any\n",
-        "ipv6 access-list SHARED_V6\n",
-        " permit ipv6 2001:db8::/32 any\n",
-        "ip prefix-list SHARED_PL seq 10 permit 10.10.0.0/24\n",
-        "route-map SHARED_RM permit 10\n",
-        " match ip address prefix-list SHARED_PL\n",
-        " set local-preference 200\n",
-        "object-group network CORP_NET\n",
-        " 10.10.0.0 255.255.255.0\n",
-        "object-group service CORP_SVC\n",
-        " tcp eq 443\n",
-        "ip route 192.0.2.2 255.255.255.255 10.100.0.2\n",
+    let mk_sw_cfg = |name: &str, octet: u8, peer: u8, extra: &str| {
+        format!(
+            "hostname {name}\n\
+vlan 10\n name USERS\nvlan 20\n name SERVERS\n\
+interface Port-Channel1\n switchport mode trunk\n switchport trunk allowed vlan 10,20\n no shutdown\n\
+interface GigabitEthernet0/1\n channel-group 1 mode active\n no shutdown\n\
+interface GigabitEthernet0/2\n switchport mode access\n switchport access vlan 10\n no shutdown\n\
+interface GigabitEthernet0/3\n no switchport\n ip address 10.100.0.{octet} 255.255.255.252\n no shutdown\n\
+interface Vlan10\n ip address 10.10.0.{octet} 255.255.255.0\n no shutdown\n\
+interface Loopback0\n ip address 192.0.2.{octet} 255.255.255.255\n no shutdown\n\
+crypto isakmp policy 10\n encr aes 256\n hash sha256\n authentication pre-share\n group 14\n\
+crypto isakmp key secret123 address 10.100.0.{peer}\n\
+crypto ipsec transform-set TS1 esp-aes 256 esp-sha256-hmac\n\
+crypto ipsec profile PROF1\n set transform-set TS1\n\
+interface Tunnel0\n ip address 172.16.0.{octet} 255.255.255.252\n tunnel source 10.100.0.{octet}\n tunnel destination 10.100.0.{peer}\n tunnel mode ipsec ipv4\n tunnel protection ipsec profile PROF1\n no shutdown\n\
+ip access-list extended SHARED_V4\n permit ip 10.0.0.0 0.255.255.255 any\n\
+ipv6 access-list SHARED_V6\n permit ipv6 2001:db8::/32 any\n\
+ip prefix-list SHARED_PL seq 10 permit 10.10.0.0/24\n\
+route-map SHARED_RM permit 10\n match ip address prefix-list SHARED_PL\n set local-preference 200\n\
+ip route 192.0.2.{peer} 255.255.255.255 10.100.0.{peer}\n{extra}"
+        )
+    };
+    let sw1_cfg = mk_sw_cfg(
+        "sw1",
+        1,
+        2,
+        "vlan 30\n name ORPHAN\n\
+interface GigabitEthernet0/3.100\n encapsulation dot1Q 100\n ip address 10.100.1.1 255.255.255.252\n no shutdown\n\
+interface Vlan30\n ip address 10.30.0.1 255.255.255.0\n no shutdown\n\
+interface Tunnel1\n ip address 172.16.1.1 255.255.255.252\n tunnel source 10.100.0.1\n tunnel destination 198.51.100.99\n tunnel mode ipsec ipv4\n tunnel protection ipsec profile PROF1\n no shutdown\n\
+object-group network CORP_NET\n 10.10.0.0 255.255.255.0\n\
+object-group service CORP_SVC\n tcp eq 443\n",
     );
-    let sw2_cfg = concat!(
-        "hostname sw2\n",
-        "vlan 10\n",
-        " name USERS\n",
-        "vlan 20\n",
-        " name SERVERS\n",
-        "interface Port-Channel1\n",
-        " switchport mode trunk\n",
-        " switchport trunk allowed vlan 10,20\n",
-        " no shutdown\n",
-        "interface GigabitEthernet0/1\n",
-        " channel-group 1 mode active\n",
-        " no shutdown\n",
-        "interface GigabitEthernet0/2\n",
-        " switchport mode access\n",
-        " switchport access vlan 10\n",
-        " no shutdown\n",
-        "interface GigabitEthernet0/3\n",
-        " no switchport\n",
-        " ip address 10.100.0.2 255.255.255.252\n",
-        " no shutdown\n",
-        "interface Vlan10\n",
-        " ip address 10.10.0.2 255.255.255.0\n",
-        " no shutdown\n",
-        "interface Loopback0\n",
-        " ip address 192.0.2.2 255.255.255.255\n",
-        " no shutdown\n",
-        "crypto isakmp policy 10\n",
-        " encr aes 256\n",
-        " hash sha256\n",
-        " authentication pre-share\n",
-        " group 14\n",
-        "crypto isakmp key secret123 address 10.100.0.1\n",
-        "crypto ipsec transform-set TS1 esp-aes 256 esp-sha256-hmac\n",
-        "crypto ipsec profile PROF1\n",
-        " set transform-set TS1\n",
-        "interface Tunnel0\n",
-        " ip address 172.16.0.2 255.255.255.252\n",
-        " tunnel source 10.100.0.2\n",
-        " tunnel destination 10.100.0.1\n",
-        " tunnel mode ipsec ipv4\n",
-        " tunnel protection ipsec profile PROF1\n",
-        " no shutdown\n",
-        "ip access-list extended SHARED_V4\n",
-        " permit ip 10.0.0.0 0.255.255.255 any\n",
-        "ipv6 access-list SHARED_V6\n",
-        " permit ipv6 2001:db8::/32 any\n",
-        "ip prefix-list SHARED_PL seq 10 permit 10.10.0.0/24\n",
-        "route-map SHARED_RM permit 10\n",
-        " match ip address prefix-list SHARED_PL\n",
-        " set local-preference 200\n",
-        "ip route 192.0.2.1 255.255.255.255 10.100.0.1\n",
-    );
+    let sw2_cfg = mk_sw_cfg("sw2", 2, 1, "");
 
-    let sw1_tree = Tree::from_str(Platform::CiscoIos, sw1_cfg).expect("sw1 tree");
-    let sw2_tree = Tree::from_str(Platform::CiscoIos, sw2_cfg).expect("sw2 tree");
+    let sw1_tree = Tree::from_str(Platform::CiscoIos, &sw1_cfg).expect("sw1 tree");
+    let sw2_tree = Tree::from_str(Platform::CiscoIos, &sw2_cfg).expect("sw2 tree");
     let sw1_ndc = lower_tree(&sw1_tree).expect("sw1 ndc");
     let sw2_ndc = lower_tree(&sw2_tree).expect("sw2 ndc");
 
@@ -7585,108 +6233,72 @@ fn verify_engine_invariants() {
     assert!(fail_res.to_string().starts_with("[FAIL]"));
     assert!(fail_res.into_result().is_err());
 
-    assert!(
-        Assertion::NoFlowsAccepted
-            .evaluate(&denied_table)
-            .is_passed()
-    );
-    assert!(
-        Assertion::NoFlowsAccepted
-            .evaluate(&accepted_table)
-            .is_failed()
-    );
-    assert!(
-        Assertion::DispositionEquals {
-            expected: FlowDisposition::Accepted
-        }
-        .evaluate(&accepted_table)
-        .is_passed()
-    );
-    assert!(
-        Assertion::DispositionEquals {
-            expected: FlowDisposition::DeniedIn
-        }
-        .evaluate(&accepted_table)
-        .is_failed()
-    );
-    assert!(
-        Assertion::NoShadowedFilterLines
-            .evaluate(&empty_table)
-            .is_passed()
-    );
-    assert!(
-        Assertion::NoShadowedFilterLines
-            .evaluate(&accepted_table)
-            .is_failed()
-    );
-    assert!(
-        Assertion::ZeroUndefinedReferences
-            .evaluate(&empty_table)
-            .is_passed()
-    );
-    assert!(
-        Assertion::ZeroUndefinedReferences
-            .evaluate(&accepted_table)
-            .is_failed()
-    );
-    assert!(
-        Assertion::NoReachabilityDiff
-            .evaluate(&empty_table)
-            .is_passed()
-    );
-    assert!(
-        Assertion::NoReachabilityDiff
-            .evaluate(&accepted_table)
-            .is_failed()
-    );
-    assert!(
-        Assertion::RowCount { expected: 1 }
-            .evaluate(&accepted_table)
-            .is_passed()
-    );
-    assert!(
-        Assertion::RowCount { expected: 2 }
-            .evaluate(&accepted_table)
-            .is_failed()
-    );
-    assert!(
-        Assertion::RowCountAtLeast { min: 1 }
-            .evaluate(&accepted_table)
-            .is_passed()
-    );
-    assert!(
-        Assertion::RowCountAtLeast { min: 2 }
-            .evaluate(&accepted_table)
-            .is_failed()
-    );
-    assert!(
-        Assertion::RowCountAtMost { max: 1 }
-            .evaluate(&accepted_table)
-            .is_passed()
-    );
-    assert!(
-        Assertion::RowCountAtMost { max: 0 }
-            .evaluate(&accepted_table)
-            .is_failed()
-    );
-
-    let composed_and =
-        Assertion::RowCountAtLeast { min: 1 }.and(Assertion::RowCountAtMost { max: 2 });
-    assert!(composed_and.evaluate(&accepted_table).is_passed());
-    let composed_and_fail =
-        Assertion::RowCountAtLeast { min: 1 }.and(Assertion::RowCount { expected: 99 });
-    assert!(composed_and_fail.evaluate(&accepted_table).is_failed());
-
-    let composed_or = Assertion::RowCount { expected: 99 }.or(Assertion::RowCount { expected: 1 });
-    assert!(composed_or.evaluate(&accepted_table).is_passed());
-    let composed_or_fail =
-        Assertion::RowCount { expected: 99 }.or(Assertion::RowCount { expected: 42 });
-    assert!(composed_or_fail.evaluate(&accepted_table).is_failed());
-
-    let negated_pass = Assertion::RowCount { expected: 99 }.negate();
-    assert!(negated_pass.evaluate(&accepted_table).is_passed());
-    let negated_fail = Assertion::RowCount { expected: 1 }.negate();
-    assert!(negated_fail.evaluate(&accepted_table).is_failed());
+    for (assertion, tbl, expect_pass) in [
+        (Assertion::NoFlowsAccepted, &denied_table, true),
+        (Assertion::NoFlowsAccepted, &accepted_table, false),
+        (
+            Assertion::DispositionEquals {
+                expected: FlowDisposition::Accepted,
+            },
+            &accepted_table,
+            true,
+        ),
+        (
+            Assertion::DispositionEquals {
+                expected: FlowDisposition::DeniedIn,
+            },
+            &accepted_table,
+            false,
+        ),
+        (Assertion::NoShadowedFilterLines, &empty_table, true),
+        (Assertion::NoShadowedFilterLines, &accepted_table, false),
+        (Assertion::ZeroUndefinedReferences, &empty_table, true),
+        (Assertion::ZeroUndefinedReferences, &accepted_table, false),
+        (Assertion::NoReachabilityDiff, &empty_table, true),
+        (Assertion::NoReachabilityDiff, &accepted_table, false),
+        (Assertion::RowCount { expected: 1 }, &accepted_table, true),
+        (Assertion::RowCount { expected: 2 }, &accepted_table, false),
+        (Assertion::RowCountAtLeast { min: 1 }, &accepted_table, true),
+        (
+            Assertion::RowCountAtLeast { min: 2 },
+            &accepted_table,
+            false,
+        ),
+        (Assertion::RowCountAtMost { max: 1 }, &accepted_table, true),
+        (Assertion::RowCountAtMost { max: 0 }, &accepted_table, false),
+        (
+            Assertion::RowCountAtLeast { min: 1 }.and(Assertion::RowCountAtMost { max: 2 }),
+            &accepted_table,
+            true,
+        ),
+        (
+            Assertion::RowCountAtLeast { min: 1 }.and(Assertion::RowCount { expected: 99 }),
+            &accepted_table,
+            false,
+        ),
+        (
+            Assertion::RowCount { expected: 99 }.or(Assertion::RowCount { expected: 1 }),
+            &accepted_table,
+            true,
+        ),
+        (
+            Assertion::RowCount { expected: 99 }.or(Assertion::RowCount { expected: 42 }),
+            &accepted_table,
+            false,
+        ),
+        (
+            Assertion::RowCount { expected: 99 }.negate(),
+            &accepted_table,
+            true,
+        ),
+        (
+            Assertion::RowCount { expected: 1 }.negate(),
+            &accepted_table,
+            false,
+        ),
+    ] {
+        assert_eq!(assertion.evaluate(tbl).is_passed(), expect_pass);
+    }
 
     let manual = AssertionResult::fail("custom", "mismatch", vec![]);
     assert!(manual.is_failed());
@@ -7785,209 +6397,15 @@ fn verify_engine_invariants() {
 const CORE_REMEDIATION_CASES_JSON: &str = r#####"[
   {
     "name": "core_remediation_formats_views_mcdc",
-    "hier_config_core_remediation": {
-      "cases": [
-        {
-          "platform": "cisco_ios",
-          "running": "hostname r1\ninterface GigabitEthernet0/0\n description old\n ip address 10.0.0.1 255.255.255.0\n shutdown\n",
-          "intended": "hostname r1\ninterface GigabitEthernet0/0\n description new\n ip address 10.0.0.1 255.255.255.0\n"
-        },
-        {
-          "platform": "arista_eos",
-          "running": "hostname eos1\ninterface Ethernet1\n description old\n mtu 1500\n",
-          "intended": "hostname eos1\ninterface Ethernet1\n description uplink\n mtu 9000\n"
-        },
-        {
-          "platform": "cisco_xr",
-          "running": "hostname xr1\ninterface GigabitEthernet0/0/0/0\n description old\n ipv4 address 10.0.0.1 255.255.255.0\n",
-          "intended": "hostname xr1\ninterface GigabitEthernet0/0/0/0\n description core\n ipv4 address 10.0.0.1 255.255.255.0\n"
-        },
-        {
-          "platform": "juniper_junos",
-          "verify_future": false,
-          "running": "set system host-name j1\nset interfaces ge-0/0/0 description old\n",
-          "intended": "set system host-name j1\nset interfaces ge-0/0/0 description uplink\n"
-        },
-        {
-          "platform": "fortinet_fortios",
-          "running": "config system global\n set hostname \"fg1\"\n set timezone 04\nend\n",
-          "intended": "config system global\n set hostname \"fg1\"\n set timezone 05\nend\n"
-        },
-        {
-          "platform": "huawei_vrp",
-          "running": "sysname vrp1\ninterface GigabitEthernet0/0/1\n description old\n shutdown\n",
-          "intended": "sysname vrp1\ninterface GigabitEthernet0/0/1\n description new\n"
-        },
-        {
-          "platform": "vyos",
-          "verify_future": false,
-          "running": "set system host-name v1\nset interfaces ethernet eth0 description old\n",
-          "intended": "set system host-name v1\nset interfaces ethernet eth0 description wan\n"
-        }
-      ]
-    },
-    "hier_config_core_formats": {
-      "xml_samples": [
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- header comment -->\n<config xmlns=\"urn:example:cfg\" xmlns:nc=\"urn:ietf:params:xml:ns:netconf:base:1.0\">\n  <system nc:operation=\"merge\" note=\"a &amp; b &lt;c&gt; &quot;q&quot; &apos;s&apos;\">\n    <host-name>rtr-1</host-name>\n    <banner><![CDATA[Hello <world> & friends]]></banner>\n    <empty-leaf/>\n  </system>\n</config>",
-        "<config><system><users><user><name>alice</name><role>admin</role></user><user><name>bob</name><role>viewer</role></user></users></system></config>"
-      ],
-      "json_samples": [
-        "{\"system\":{\"host-name\":\"rtr-1\",\"enabled\":true,\"disabled\":false,\"retries\":-3,\"ratio\":1.25,\"empty\":null,\"motd\":\"line1\\nline2\\t\\\"quoted\\\"\\\\slash\",\"interfaces\":[{\"name\":\"eth0\",\"mtu\":9000},{\"name\":\"eth1\",\"mtu\":1500}]}}"
-      ],
-      "set_samples": [
-        "system {\n    host-name j1;\n    services {\n        ssh;\n    }\n}\ninterfaces {\n    ge-0/0/0 {\n        description \"uplink\";\n    }\n}\n"
-      ]
-    },
-    "hier_config_core_views": {
-      "cases": [
-        {
-          "platform": "hp_procurve",
-          "expected_hostname": "hp-access-1",
-          "config": "hostname \"hp-access-1\"\nsnmp-server location \"Bldg1-IDF2\"\nip default-gateway 10.0.0.1\nstacking\n member 1 type \"J9726A\" mac-address 001122-334455\n member 2 type \"J9726A\" mac-address 001122-334456\n exit\ntrunk 1-2 trk1 lacp\ninterface 1\n name \"uplink-1\"\n speed-duplex auto-1000\n exit\ninterface 2\n speed-duplex 100-full\n exit\ninterface 3\n speed-duplex 10-half\n no power-over-ethernet\n exit\ninterface 4\n speed-duplex auto\n disable\n exit\nvlan 10\n name \"DATA\"\n untagged 3-4\n tagged Trk1\n ip address 10.10.0.1 255.255.255.0\n exit\nvlan 20\n name \"VOICE\"\n tagged 3,Trk1\n exit\naaa port-access authenticator 3\naaa port-access authenticator 3 client-limit 4\naaa port-access mac-based 3\naaa port-access mac-based 3 addr-limit 2\naaa port-access 3 controlled-direction in\n"
-        },
-        {
-          "platform": "aruba_aoscx",
-          "expected_hostname": "cx-core-1",
-          "config": "hostname cx-core-1\nsystem location \"DC-West\"\nvlan 10\n name DATA\nvlan 20\n name MGMT\ninterface lag 1\n no shutdown\n vlan trunk native 10\n vlan trunk allowed 10,20\ninterface 1/1/1\n description uplink-a\n no shutdown\n speed 10000\n lag 1\ninterface 1/1/2\n description access-nac\n no shutdown\n vlan access 10\n aaa authentication port-access auth-precedence mac-auth dot1x\n aaa authentication port-access client-limit 2\ninterface 1/1/3\n no shutdown\n ip address 10.20.0.1/24\ninterface 1/1/3.100\n encapsulation dot1q 100\n ip address 10.20.100.1/24\n"
-        },
-        {
-          "platform": "cisco_ios",
-          "expected_hostname": "ios-stack-1",
-          "config": "hostname ios-stack-1\nsnmp-server location \"Rack-A4\"\nip default-gateway 10.0.0.254\nswitch 1 provision ws-c3850-48p\nswitch 2 provision ws-c3850-48p\nvlan 10\n name USERS\nvlan 20\n name SERVERS\ninterface Port-channel1\n description core-lag\n switchport mode trunk\n switchport trunk native vlan 10\n switchport trunk allowed vlan 10,20\n no shutdown\ninterface GigabitEthernet1/0/1\n description lag-member\n channel-group 1 mode active\n speed 1000\n duplex full\n no shutdown\ninterface GigabitEthernet1/0/2\n description dot1x-port\n switchport mode access\n switchport access vlan 10\n authentication host-mode multi-domain\n authentication control-direction in\n authentication order mab dot1x\n no shutdown\ninterface GigabitEthernet1/0/3.100\n encapsulation dot1Q 100\n ip address 10.100.0.1 255.255.255.0\n no shutdown\ninterface Vlan10\n ip address 10.10.0.1 255.255.255.0\n no shutdown\n"
-        },
-        {
-          "platform": "cisco_xr",
-          "expected_hostname": "xr-edge-1",
-          "config": "hostname xr-edge-1\ninterface Bundle-Ether1\n description core-bundle\n ipv4 address 10.30.0.1 255.255.255.252\ninterface GigabitEthernet0/0/0/0\n bundle id 1 mode active\nrouter static\n address-family ipv4 unicast\n  0.0.0.0/0 10.30.0.2\n"
-        },
-        {
-          "platform": "arista_eos",
-          "expected_hostname": "eos-leaf-1",
-          "config": "hostname eos-leaf-1\nvrf instance prod\ninterface Ethernet1\n vrf prod\n ip address 10.40.0.1/24\n no shutdown\n"
-        }
-      ]
-    }
+    "hier_config_core_remediation": {"cases":[{"platform":"cisco_ios","running":"hostname r1\ninterface GigabitEthernet0/0\n description old\n ip address 10.0.0.1 255.255.255.0\n shutdown\n","intended":"hostname r1\ninterface GigabitEthernet0/0\n description new\n ip address 10.0.0.1 255.255.255.0\n"},{"platform":"arista_eos","running":"hostname eos1\ninterface Ethernet1\n description old\n mtu 1500\n","intended":"hostname eos1\ninterface Ethernet1\n description uplink\n mtu 9000\n"},{"platform":"cisco_xr","running":"hostname xr1\ninterface GigabitEthernet0/0/0/0\n description old\n ipv4 address 10.0.0.1 255.255.255.0\n","intended":"hostname xr1\ninterface GigabitEthernet0/0/0/0\n description core\n ipv4 address 10.0.0.1 255.255.255.0\n"},{"platform":"juniper_junos","verify_future":false,"running":"set system host-name j1\nset interfaces ge-0/0/0 description old\n","intended":"set system host-name j1\nset interfaces ge-0/0/0 description uplink\n"},{"platform":"fortinet_fortios","running":"config system global\n set hostname \"fg1\"\n set timezone 04\nend\n","intended":"config system global\n set hostname \"fg1\"\n set timezone 05\nend\n"},{"platform":"huawei_vrp","running":"sysname vrp1\ninterface GigabitEthernet0/0/1\n description old\n shutdown\n","intended":"sysname vrp1\ninterface GigabitEthernet0/0/1\n description new\n"},{"platform":"vyos","verify_future":false,"running":"set system host-name v1\nset interfaces ethernet eth0 description old\n","intended":"set system host-name v1\nset interfaces ethernet eth0 description wan\n"}]},
+    "hier_config_core_formats": {"xml_samples":["<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- header comment -->\n<config xmlns=\"urn:example:cfg\" xmlns:nc=\"urn:ietf:params:xml:ns:netconf:base:1.0\">\n  <system nc:operation=\"merge\" note=\"a &amp; b &lt;c&gt; &quot;q&quot; &apos;s&apos;\">\n    <host-name>rtr-1</host-name>\n    <banner><![CDATA[Hello <world> & friends]]></banner>\n    <empty-leaf/>\n  </system>\n</config>","<config><system><users><user><name>alice</name><role>admin</role></user><user><name>bob</name><role>viewer</role></user></users></system></config>"],"json_samples":["{\"system\":{\"host-name\":\"rtr-1\",\"enabled\":true,\"disabled\":false,\"retries\":-3,\"ratio\":1.25,\"empty\":null,\"motd\":\"line1\\nline2\\t\\\"quoted\\\"\\\\slash\",\"interfaces\":[{\"name\":\"eth0\",\"mtu\":9000},{\"name\":\"eth1\",\"mtu\":1500}]}}"],"set_samples":["system {\n    host-name j1;\n    services {\n        ssh;\n    }\n}\ninterfaces {\n    ge-0/0/0 {\n        description \"uplink\";\n    }\n}\n"]},
+    "hier_config_core_views": {"cases":[{"platform":"hp_procurve","expected_hostname":"hp-access-1","config":"hostname \"hp-access-1\"\nsnmp-server location \"Bldg1-IDF2\"\nip default-gateway 10.0.0.1\nstacking\n member 1 type \"J9726A\" mac-address 001122-334455\n member 2 type \"J9726A\" mac-address 001122-334456\n exit\ntrunk 1-2 trk1 lacp\ninterface 1\n name \"uplink-1\"\n speed-duplex auto-1000\n exit\ninterface 2\n speed-duplex 100-full\n exit\ninterface 3\n speed-duplex 10-half\n no power-over-ethernet\n exit\ninterface 4\n speed-duplex auto\n disable\n exit\nvlan 10\n name \"DATA\"\n untagged 3-4\n tagged Trk1\n ip address 10.10.0.1 255.255.255.0\n exit\nvlan 20\n name \"VOICE\"\n tagged 3,Trk1\n exit\naaa port-access authenticator 3\naaa port-access authenticator 3 client-limit 4\naaa port-access mac-based 3\naaa port-access mac-based 3 addr-limit 2\naaa port-access 3 controlled-direction in\n"},{"platform":"aruba_aoscx","expected_hostname":"cx-core-1","config":"hostname cx-core-1\nsystem location \"DC-West\"\nvlan 10\n name DATA\nvlan 20\n name MGMT\ninterface lag 1\n no shutdown\n vlan trunk native 10\n vlan trunk allowed 10,20\ninterface 1/1/1\n description uplink-a\n no shutdown\n speed 10000\n lag 1\ninterface 1/1/2\n description access-nac\n no shutdown\n vlan access 10\n aaa authentication port-access auth-precedence mac-auth dot1x\n aaa authentication port-access client-limit 2\ninterface 1/1/3\n no shutdown\n ip address 10.20.0.1/24\ninterface 1/1/3.100\n encapsulation dot1q 100\n ip address 10.20.100.1/24\n"},{"platform":"cisco_ios","expected_hostname":"ios-stack-1","config":"hostname ios-stack-1\nsnmp-server location \"Rack-A4\"\nip default-gateway 10.0.0.254\nswitch 1 provision ws-c3850-48p\nswitch 2 provision ws-c3850-48p\nvlan 10\n name USERS\nvlan 20\n name SERVERS\ninterface Port-channel1\n description core-lag\n switchport mode trunk\n switchport trunk native vlan 10\n switchport trunk allowed vlan 10,20\n no shutdown\ninterface GigabitEthernet1/0/1\n description lag-member\n channel-group 1 mode active\n speed 1000\n duplex full\n no shutdown\ninterface GigabitEthernet1/0/2\n description dot1x-port\n switchport mode access\n switchport access vlan 10\n authentication host-mode multi-domain\n authentication control-direction in\n authentication order mab dot1x\n no shutdown\ninterface GigabitEthernet1/0/3.100\n encapsulation dot1Q 100\n ip address 10.100.0.1 255.255.255.0\n no shutdown\ninterface Vlan10\n ip address 10.10.0.1 255.255.255.0\n no shutdown\n"},{"platform":"cisco_xr","expected_hostname":"xr-edge-1","config":"hostname xr-edge-1\ninterface Bundle-Ether1\n description core-bundle\n ipv4 address 10.30.0.1 255.255.255.252\ninterface GigabitEthernet0/0/0/0\n bundle id 1 mode active\nrouter static\n address-family ipv4 unicast\n  0.0.0.0/0 10.30.0.2\n"},{"platform":"arista_eos","expected_hostname":"eos-leaf-1","config":"hostname eos-leaf-1\nvrf instance prod\ninterface Ethernet1\n vrf prod\n ip address 10.40.0.1/24\n no shutdown\n"}]}
   },
   {
     "name": "topology_ir_core_w3_mcdc",
-    "hier_config_core_remediation": {
-      "cases": [
-        {
-          "platform": "cisco_ios",
-          "running": "hostname   r1\nno logging console\ndefault interface GigabitEthernet0/1\nbanner motd ^C\nWelcome caf\u00e9\n^C\nip access-list extended ACL_SEQ\n 10 permit tcp any any eq 443\n 20 deny ip any any\ninterface GigabitEthernet0/0\n description   old   desc\n ip address 10.0.0.1 255.255.255.0\n shutdown\n",
-          "intended": "hostname r1\nbanner motd ^C\nWelcome new\n^C\nip access-list extended ACL_SEQ\n 10 permit tcp any any eq 443\n 20 permit icmp any any\n 30 deny ip any any\ninterface GigabitEthernet0/0\n description new desc\n ip address 10.0.0.1 255.255.255.0\n no shutdown\n",
-          "verify_future": false
-        },
-        {
-          "platform": "cisco_ios",
-          "verify_future": false,
-          "running": "hostname r1\u2028interface GigabitEthernet0/0\n description a\n",
-          "intended": "hostname r1\ninterface GigabitEthernet0/0\n description a\ninterface GigabitEthernet0/2\n description added-section\n ip address 10.9.9.1 255.255.255.0\n"
-        },
-        {
-          "platform": "cisco_nxos",
-          "running": "hostname nx1\nvlan 10\n name OLD\ninterface Ethernet1/1\n description old\n mtu 1500\n shutdown\n",
-          "intended": "hostname nx1\nvlan 10\n name NEW\ninterface Ethernet1/1\n description new\n mtu 9216\n no shutdown\n",
-          "verify_future": false
-        },
-        {
-          "platform": "aruba_aoscx",
-          "running": "hostname cx1\nvlan 10\n name OLD\ninterface 1/1/1\n description old\n shutdown\n",
-          "intended": "hostname cx1\nvlan 10\n name NEW\ninterface 1/1/1\n description new\n no shutdown\n",
-          "verify_future": false
-        },
-        {
-          "platform": "hp_comware5",
-          "running": "sysname cw1\ninterface GigabitEthernet1/0/1\n description old\n shutdown\n",
-          "intended": "sysname cw1\ninterface GigabitEthernet1/0/1\n description new\n undo shutdown\n",
-          "verify_future": false
-        },
-        {
-          "platform": "hp_procurve",
-          "running": "hostname \"hp1\"\nvlan 10\n name \"OLD\"\n untagged Trk1-Trk2\n tagged 1/1-1/2\n exit\n",
-          "intended": "hostname \"hp1\"\nvlan 10\n name \"NEW\"\n untagged Trk1-Trk3\n tagged 1/1-1/4,2/A1-2/A2\n exit\n",
-          "verify_future": false
-        },
-        {
-          "platform": "nokia_srl",
-          "verify_future": false,
-          "running": "set / system name host-name srl1\nset / interface ethernet-1/1 description old\n",
-          "intended": "set / system name host-name srl1\nset / interface ethernet-1/1 description new\n"
-        },
-        {
-          "platform": "ruckus_fastiron",
-          "running": "hostname fi1\nvlan 10 name OLD\ninterface ethernet 1/1/1\n port-name old\n disable\n",
-          "intended": "hostname fi1\nvlan 10 name NEW\ninterface ethernet 1/1/1\n port-name new\n enable\n",
-          "verify_future": false
-        },
-        {
-          "platform": "huawei_vrp",
-          "running": "sysname vrp1\ninterface GigabitEthernet0/0/1\n undo shutdown\n description old\n",
-          "intended": "sysname vrp1\ninterface GigabitEthernet0/0/1\n shutdown\n description new\n",
-          "verify_future": false
-        },
-        {
-          "platform": "generic",
-          "running": "hostname g1\nsection alpha\n key old\n",
-          "intended": "hostname g1\nsection alpha\n key new\nsection beta\n child 1\n"
-        },
-        {
-          "platform": "cisco_ios",
-          "verify_future": false,
-          "running": "hostname r-neg\nlogging console informational\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.0\n",
-          "intended": "hostname r-neg\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.0\n"
-        },
-        {
-          "platform": "arista_eos",
-          "verify_future": false,
-          "running": "hostname eos-neg\ninterface Ethernet1\n logging event link-status\n mtu 1500\n",
-          "intended": "hostname eos-neg\ninterface Ethernet1\n mtu 9000\n"
-        },
-        {
-          "platform": "huawei_vrp",
-          "verify_future": false,
-          "running": "sysname vrp-swap\nalias old-alias\nremark old-remark\nsnmp-agent community read cipher mysecret mib-view all\ninterface GigabitEthernet0/0/1\n description old\n",
-          "intended": "sysname vrp-swap\ninterface GigabitEthernet0/0/1\n description new\n"
-        },
-        {
-          "platform": "hp_procurve",
-          "verify_future": false,
-          "running": "hostname \"hp-neg\"\ninterface 1\n disable\n exit\n",
-          "intended": "hostname \"hp-neg\"\ninterface 1\n exit\n"
-        }
-      ]
-    },
-    "hier_config_core_formats": {
-      "xml_samples": [
-        "<root xmlns:xml=\"http://www.w3.org/XML/1998/namespace\" xmlns:h=\"http://www.w3.org/1999/xhtml\" xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:w=\"http://schemas.xmlsoap.org/wsdl/\" xmlns:x=\"http://www.w3.org/2001/XMLSchema\" xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:d=\"http://purl.org/dc/elements/1.1/\"><h:div r:about=\"x\" w:name=\"y\" x:type=\"string\" i:nil=\"false\" d:title=\"doc\">&#65;&#x42;&amp;&lt;&gt;</h:div></root>",
-        "<?xml version=\"1.0\"?><?pi target?><config><interfaces><interface><name>eth0</name><mtu>1500</mtu></interface><interface><name>eth1</name><mtu>9000</mtu></interface></interfaces></config>"
-      ],
-      "json_samples": [
-        "{\"system\":{\"host-name\":\"caf\\u00e9-\\ud83d\\ude80\",\"note\":\"r\\u00e9sum\\u00e9 \\ud83d\\udd25 \\b\\f\\n\\r\\t\",\"nums\":[0,-42,3.14159],\"flags\":[true,false,null]}}"
-      ],
-      "set_samples": [
-        "/* block comment */\nsystem {\n    # hash comment\n    host-name \"junos-core\";\n    ntp {\n        server [ 10.0.0.1 10.0.0.2 ];\n    }\n}\ninactive: interfaces {\n    ge-0/0/0 {\n        unit 0 {\n            family inet {\n                address 10.0.0.1/30;\n            }\n        }\n    }\n}\n"
-      ]
-    },
-    "hier_config_core_views": {
-      "cases": [
-        {
-          "platform": "hp_procurve",
-          "expected_hostname": "hp-core-ranges",
-          "config": "hostname \"hp-core-ranges\"\nsnmp-server location \"DC-East\"\nip default-gateway 10.0.0.1\ntrunk 1/1-1/2 trk1 lacp\ntrunk 1/3-1/4 trk2 lacp\ntrunk 2/A1-2/A2 trk3 lacp\ninterface 1/1\n speed-duplex 10-full\n exit\ninterface 1/2\n speed-duplex 100-half\n exit\ninterface 1/3\n speed-duplex 1000-full\n exit\ninterface 1/4\n speed-duplex auto-10\n exit\ninterface 2/A1\n speed-duplex auto-100\n exit\ninterface 2/A2\n speed-duplex auto-10g\n exit\nvlan 10\n name \"TRK_VLAN\"\n untagged Trk1-Trk3\n tagged 1/1-1/4,2/A1-2/A4,2/B1-2/B2\n exit\ninterface 1/5\n speed-duplex auto-10-100\n exit\n"
-        },
-        {
-          "platform": "cisco_nxos",
-          "expected_hostname": "nxos-leaf-1",
-          "config": "hostname nxos-leaf-1\nsnmp-server location \"Row3-Cab2\"\nvlan 10\n name APP\nvlan 20\n name DB\ninterface port-channel10\n description vpc-peer\n switchport mode trunk\n switchport trunk native vlan 10\n switchport trunk allowed vlan 10,20\n no shutdown\ninterface Ethernet1/1\n description lag-member\n channel-group 10 mode active\n speed 10000\n duplex full\n no shutdown\ninterface Ethernet1/2\n description access-port\n switchport mode access\n switchport access vlan 10\n no shutdown\ninterface Ethernet1/3.100\n encapsulation dot1q 100\n ip address 10.100.1.1/24\n no shutdown\ninterface Vlan10\n ip address 10.10.1.1/24\n no shutdown\ninterface loopback0\n ip address 192.0.2.99/32\n"
-        },
-        {
-          "platform": "arista_eos",
-          "expected_hostname": "eos-agg-1",
-          "config": "hostname eos-agg-1\nvlan 10,20\ninterface Port-Channel10\n switchport mode trunk\n switchport trunk native vlan 10\n switchport trunk allowed vlan 10,20,99\n no shutdown\ninterface Ethernet1\n channel-group 10 mode active\n no shutdown\ninterface Ethernet2.100\n encapsulation dot1q vlan 100\n ip address 10.100.2.1/24\ninterface Vlan10\n ip address 10.10.2.1/24\ninterface Loopback0\n ip address 192.0.2.88/32\n"
-        }
-      ]
-    }
+    "hier_config_core_remediation": {"cases":[{"platform":"cisco_ios","running":"hostname   r1\nno logging console\ndefault interface GigabitEthernet0/1\nbanner motd ^C\nWelcome caf\u00e9\n^C\nip access-list extended ACL_SEQ\n 10 permit tcp any any eq 443\n 20 deny ip any any\ninterface GigabitEthernet0/0\n description   old   desc\n ip address 10.0.0.1 255.255.255.0\n shutdown\n","intended":"hostname r1\nbanner motd ^C\nWelcome new\n^C\nip access-list extended ACL_SEQ\n 10 permit tcp any any eq 443\n 20 permit icmp any any\n 30 deny ip any any\ninterface GigabitEthernet0/0\n description new desc\n ip address 10.0.0.1 255.255.255.0\n no shutdown\n","verify_future":false},{"platform":"cisco_ios","verify_future":false,"running":"hostname r1\u2028interface GigabitEthernet0/0\n description a\n","intended":"hostname r1\ninterface GigabitEthernet0/0\n description a\ninterface GigabitEthernet0/2\n description added-section\n ip address 10.9.9.1 255.255.255.0\n"},{"platform":"cisco_nxos","running":"hostname nx1\nvlan 10\n name OLD\ninterface Ethernet1/1\n description old\n mtu 1500\n shutdown\n","intended":"hostname nx1\nvlan 10\n name NEW\ninterface Ethernet1/1\n description new\n mtu 9216\n no shutdown\n","verify_future":false},{"platform":"aruba_aoscx","running":"hostname cx1\nvlan 10\n name OLD\ninterface 1/1/1\n description old\n shutdown\n","intended":"hostname cx1\nvlan 10\n name NEW\ninterface 1/1/1\n description new\n no shutdown\n","verify_future":false},{"platform":"hp_comware5","running":"sysname cw1\ninterface GigabitEthernet1/0/1\n description old\n shutdown\n","intended":"sysname cw1\ninterface GigabitEthernet1/0/1\n description new\n undo shutdown\n","verify_future":false},{"platform":"hp_procurve","running":"hostname \"hp1\"\nvlan 10\n name \"OLD\"\n untagged Trk1-Trk2\n tagged 1/1-1/2\n exit\n","intended":"hostname \"hp1\"\nvlan 10\n name \"NEW\"\n untagged Trk1-Trk3\n tagged 1/1-1/4,2/A1-2/A2\n exit\n","verify_future":false},{"platform":"nokia_srl","verify_future":false,"running":"set / system name host-name srl1\nset / interface ethernet-1/1 description old\n","intended":"set / system name host-name srl1\nset / interface ethernet-1/1 description new\n"},{"platform":"ruckus_fastiron","running":"hostname fi1\nvlan 10 name OLD\ninterface ethernet 1/1/1\n port-name old\n disable\n","intended":"hostname fi1\nvlan 10 name NEW\ninterface ethernet 1/1/1\n port-name new\n enable\n","verify_future":false},{"platform":"huawei_vrp","running":"sysname vrp1\ninterface GigabitEthernet0/0/1\n undo shutdown\n description old\n","intended":"sysname vrp1\ninterface GigabitEthernet0/0/1\n shutdown\n description new\n","verify_future":false},{"platform":"generic","running":"hostname g1\nsection alpha\n key old\n","intended":"hostname g1\nsection alpha\n key new\nsection beta\n child 1\n"},{"platform":"cisco_ios","verify_future":false,"running":"hostname r-neg\nlogging console informational\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.0\n","intended":"hostname r-neg\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.0\n"},{"platform":"arista_eos","verify_future":false,"running":"hostname eos-neg\ninterface Ethernet1\n logging event link-status\n mtu 1500\n","intended":"hostname eos-neg\ninterface Ethernet1\n mtu 9000\n"},{"platform":"huawei_vrp","verify_future":false,"running":"sysname vrp-swap\nalias old-alias\nremark old-remark\nsnmp-agent community read cipher mysecret mib-view all\ninterface GigabitEthernet0/0/1\n description old\n","intended":"sysname vrp-swap\ninterface GigabitEthernet0/0/1\n description new\n"},{"platform":"hp_procurve","verify_future":false,"running":"hostname \"hp-neg\"\ninterface 1\n disable\n exit\n","intended":"hostname \"hp-neg\"\ninterface 1\n exit\n"}]},
+    "hier_config_core_formats": {"xml_samples":["<root xmlns:xml=\"http://www.w3.org/XML/1998/namespace\" xmlns:h=\"http://www.w3.org/1999/xhtml\" xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:w=\"http://schemas.xmlsoap.org/wsdl/\" xmlns:x=\"http://www.w3.org/2001/XMLSchema\" xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:d=\"http://purl.org/dc/elements/1.1/\"><h:div r:about=\"x\" w:name=\"y\" x:type=\"string\" i:nil=\"false\" d:title=\"doc\">&#65;&#x42;&amp;&lt;&gt;</h:div></root>","<?xml version=\"1.0\"?><?pi target?><config><interfaces><interface><name>eth0</name><mtu>1500</mtu></interface><interface><name>eth1</name><mtu>9000</mtu></interface></interfaces></config>"],"json_samples":["{\"system\":{\"host-name\":\"caf\\u00e9-\\ud83d\\ude80\",\"note\":\"r\\u00e9sum\\u00e9 \\ud83d\\udd25 \\b\\f\\n\\r\\t\",\"nums\":[0,-42,3.14159],\"flags\":[true,false,null]}}"],"set_samples":["/* block comment */\nsystem {\n    # hash comment\n    host-name \"junos-core\";\n    ntp {\n        server [ 10.0.0.1 10.0.0.2 ];\n    }\n}\ninactive: interfaces {\n    ge-0/0/0 {\n        unit 0 {\n            family inet {\n                address 10.0.0.1/30;\n            }\n        }\n    }\n}\n"]},
+    "hier_config_core_views": {"cases":[{"platform":"hp_procurve","expected_hostname":"hp-core-ranges","config":"hostname \"hp-core-ranges\"\nsnmp-server location \"DC-East\"\nip default-gateway 10.0.0.1\ntrunk 1/1-1/2 trk1 lacp\ntrunk 1/3-1/4 trk2 lacp\ntrunk 2/A1-2/A2 trk3 lacp\ninterface 1/1\n speed-duplex 10-full\n exit\ninterface 1/2\n speed-duplex 100-half\n exit\ninterface 1/3\n speed-duplex 1000-full\n exit\ninterface 1/4\n speed-duplex auto-10\n exit\ninterface 2/A1\n speed-duplex auto-100\n exit\ninterface 2/A2\n speed-duplex auto-10g\n exit\nvlan 10\n name \"TRK_VLAN\"\n untagged Trk1-Trk3\n tagged 1/1-1/4,2/A1-2/A4,2/B1-2/B2\n exit\ninterface 1/5\n speed-duplex auto-10-100\n exit\n"},{"platform":"cisco_nxos","expected_hostname":"nxos-leaf-1","config":"hostname nxos-leaf-1\nsnmp-server location \"Row3-Cab2\"\nvlan 10\n name APP\nvlan 20\n name DB\ninterface port-channel10\n description vpc-peer\n switchport mode trunk\n switchport trunk native vlan 10\n switchport trunk allowed vlan 10,20\n no shutdown\ninterface Ethernet1/1\n description lag-member\n channel-group 10 mode active\n speed 10000\n duplex full\n no shutdown\ninterface Ethernet1/2\n description access-port\n switchport mode access\n switchport access vlan 10\n no shutdown\ninterface Ethernet1/3.100\n encapsulation dot1q 100\n ip address 10.100.1.1/24\n no shutdown\ninterface Vlan10\n ip address 10.10.1.1/24\n no shutdown\ninterface loopback0\n ip address 192.0.2.99/32\n"},{"platform":"arista_eos","expected_hostname":"eos-agg-1","config":"hostname eos-agg-1\nvlan 10,20\ninterface Port-Channel10\n switchport mode trunk\n switchport trunk native vlan 10\n switchport trunk allowed vlan 10,20,99\n no shutdown\ninterface Ethernet1\n channel-group 10 mode active\n no shutdown\ninterface Ethernet2.100\n encapsulation dot1q vlan 100\n ip address 10.100.2.1/24\ninterface Vlan10\n ip address 10.10.2.1/24\ninterface Loopback0\n ip address 192.0.2.88/32\n"}]}
   }
 ]"#####;
 
@@ -8138,33 +6556,19 @@ router bgp 65001
     // Exercise LazySegmented AnswerTable push_row, sort_rows, truncate_rows, row_at, and JSON paths.
     let mut bulk_model = NeutralConfig::new();
     for i in 0..4_200u32 {
-        let b = (i >> 8) & 0xff;
-        let c = i & 0xff;
-        let pfx: Ipv4Prefix = format!("10.{b}.{c}.0/24").parse().expect("pfx");
-        bulk_model
-            .routing
-            .static_routes
-            .push(hier_config_ir::StaticRoute {
-                vrf: "default".to_string(),
-                prefix: IpPrefix::V4(pfx),
-                next_hop: hier_config_ir::StaticRouteNextHop::Discard,
-                admin_distance: Some(1),
-                tag: None,
-                track_id: None,
-                as_path: Vec::new(),
-                color: None,
-                color2: None,
-                no_resolve: false,
-            });
+        let mut sr = static_route_discard(
+            "default",
+            &format!("10.{}.{}.0/24", (i >> 8) & 0xff, i & 0xff),
+        );
+        sr.admin_distance = Some(1);
+        bulk_model.routing.static_routes.push(sr);
     }
-    let bulk_snap =
-        NetworkSnapshot::new().with_device("r_bulk", NeutralDeviceConfig::from_model(bulk_model));
-    let bulk_dp = Dataplane::from_snapshot(&bulk_snap);
+    let (_, bulk_dp) = dp_from_models([("r_bulk", bulk_model)]);
     let lazy_tbl = RoutesQuestion::new().execute(&bulk_dp);
     assert!(lazy_tbl.len() >= 4_200);
-    assert!(lazy_tbl.row_at(0).is_some());
-    assert!(lazy_tbl.row_at(1).is_some());
-    assert!(lazy_tbl.row_at(2).is_some());
+    for idx in [0, 1, 2] {
+        assert!(lazy_tbl.row_at(idx).is_some());
+    }
     assert!(lazy_tbl.row_at(lazy_tbl.len()).is_none());
     let mut lazy_push = lazy_tbl.clone();
     lazy_push.push_row(lazy_tbl.row_at(0).expect("row0"));
@@ -8189,32 +6593,13 @@ router bgp 65001
     // Exercise TableStorage::Columnar (257..4095 rows) via RoutesQuestion: sort, permute_in_place, truncate, push_row.
     let mut med_model = NeutralConfig::new();
     for i in 0..300u32 {
-        let b = (i >> 8) & 0xff;
-        let c = i & 0xff;
-        let pfx: Ipv4Prefix = format!("10.{b}.{c}.0/24").parse().expect("pfx");
-        med_model
-            .routing
-            .static_routes
-            .push(hier_config_ir::StaticRoute {
-                vrf: if i < 150 {
-                    "default".to_string()
-                } else {
-                    "VRF_B".to_string()
-                },
-                prefix: IpPrefix::V4(pfx),
-                next_hop: hier_config_ir::StaticRouteNextHop::Discard,
-                admin_distance: Some(if i % 2 == 0 { 1 } else { 5 }),
-                tag: None,
-                track_id: None,
-                as_path: Vec::new(),
-                color: None,
-                color2: None,
-                no_resolve: false,
-            });
+        let vrf = if i < 150 { "default" } else { "VRF_B" };
+        let mut sr =
+            static_route_discard(vrf, &format!("10.{}.{}.0/24", (i >> 8) & 0xff, i & 0xff));
+        sr.admin_distance = Some(if i % 2 == 0 { 1 } else { 5 });
+        med_model.routing.static_routes.push(sr);
     }
-    let med_snap =
-        NetworkSnapshot::new().with_device("r_med", NeutralDeviceConfig::from_model(med_model));
-    let med_dp = Dataplane::from_snapshot(&med_snap);
+    let (_, med_dp) = dp_from_models([("r_med", med_model)]);
     let mut col_tbl = RoutesQuestion::new().execute(&med_dp);
     assert_eq!(col_tbl.len(), 300);
     assert!(col_tbl.row_at(0).is_some());
@@ -8499,16 +6884,7 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
     let dp = Dataplane::from_snapshot(&snap);
     let empty_pp = hier_config_questions::PolicyPathQuestion::new(
         StartLocation::node_vrf("edge01", "default"),
-        Flow {
-            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            ip_protocol: 6,
-            src_port: 12345,
-            dst_port: 443,
-            icmp_type: 0,
-            icmp_code: 0,
-            tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
-        },
+        tcp_syn_flow(ip4("10.0.0.1"), ip4("10.0.0.2"), 12345, 443),
     )
     .with_max_hops(4)
     .with_bidirectional(false)

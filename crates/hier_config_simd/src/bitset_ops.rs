@@ -3,17 +3,20 @@
 
 #![allow(clippy::inline_always)] // Required by `fearless_simd::dispatch!` for target_feature inlining.
 
-use fearless_simd::{Level, Simd, dispatch, prelude::*, u16x8, u64x4};
+use fearless_simd::{Simd, prelude::*, u16x8, u64x4};
+
+use crate::define_simd_pair;
 
 /// Number of `u64` words in a single `2^16`-bit Roaring bitmap container.
 pub const BITMAP_WORDS: usize = 1024;
 
 #[inline(always)]
-fn bitmap_and_impl<S: Simd>(
+fn bitmap_binop_nonzero<S: Simd>(
     simd: S,
     a: &[u64; BITMAP_WORDS],
     b: &[u64; BITMAP_WORDS],
     out: &mut [u64; BITMAP_WORDS],
+    op: impl Fn(u64x4<S>, u64x4<S>) -> u64x4<S>,
 ) -> bool {
     let mut acc = u64x4::splat(simd, 0);
     for ((ca, cb), co) in a
@@ -23,14 +26,25 @@ fn bitmap_and_impl<S: Simd>(
         .zip(b.as_chunks::<4>().0.iter())
         .zip(out.as_chunks_mut::<4>().0.iter_mut())
     {
-        let va = u64x4::load_array_ref(simd, ca);
-        let vb = u64x4::load_array_ref(simd, cb);
-        let vr = va & vb;
+        let vr = op(
+            u64x4::load_array_ref(simd, ca),
+            u64x4::load_array_ref(simd, cb),
+        );
         acc |= vr;
         vr.store_array(co);
     }
     let lanes: [u64; 4] = acc.into();
     (lanes[0] | lanes[1] | lanes[2] | lanes[3]) != 0
+}
+
+#[inline(always)]
+fn bitmap_and_impl<S: Simd>(
+    simd: S,
+    a: &[u64; BITMAP_WORDS],
+    b: &[u64; BITMAP_WORDS],
+    out: &mut [u64; BITMAP_WORDS],
+) -> bool {
+    bitmap_binop_nonzero(simd, a, b, out, |va, vb| va & vb)
 }
 
 #[inline(always)]
@@ -47,9 +61,7 @@ fn bitmap_or_impl<S: Simd>(
         .zip(b.as_chunks::<4>().0.iter())
         .zip(out.as_chunks_mut::<4>().0.iter_mut())
     {
-        let va = u64x4::load_array_ref(simd, ca);
-        let vb = u64x4::load_array_ref(simd, cb);
-        (va | vb).store_array(co);
+        (u64x4::load_array_ref(simd, ca) | u64x4::load_array_ref(simd, cb)).store_array(co);
     }
 }
 
@@ -60,22 +72,7 @@ fn bitmap_diff_impl<S: Simd>(
     b: &[u64; BITMAP_WORDS],
     out: &mut [u64; BITMAP_WORDS],
 ) -> bool {
-    let mut acc = u64x4::splat(simd, 0);
-    for ((ca, cb), co) in a
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(b.as_chunks::<4>().0.iter())
-        .zip(out.as_chunks_mut::<4>().0.iter_mut())
-    {
-        let va = u64x4::load_array_ref(simd, ca);
-        let vb = u64x4::load_array_ref(simd, cb);
-        let vr = va & !vb;
-        acc |= vr;
-        vr.store_array(co);
-    }
-    let lanes: [u64; 4] = acc.into();
-    (lanes[0] | lanes[1] | lanes[2] | lanes[3]) != 0
+    bitmap_binop_nonzero(simd, a, b, out, |va, vb| va & !vb)
 }
 
 #[inline(always)]
@@ -90,9 +87,7 @@ fn bitmap_union_with_impl<S: Simd>(
         .iter_mut()
         .zip(src.as_chunks::<4>().0.iter())
     {
-        let vd = u64x4::load_array_ref(simd, cd);
-        let vs = u64x4::load_array_ref(simd, cs);
-        (vd | vs).store_array(cd);
+        (u64x4::load_array_ref(simd, cd) | u64x4::load_array_ref(simd, cs)).store_array(cd);
     }
 }
 
@@ -151,96 +146,49 @@ fn array_intersect_u16_impl<S: Simd>(simd: S, a: &[u16], b: &[u16], out: &mut Ve
     }
 }
 
-/// Computes `out[i] = a[i] & b[i]` across all 1024 words using an explicit SIMD [`Level`],
-/// returning `true` if any bit in `out` is set.
-pub fn bitmap_and_simd_with_level(
-    level: Level,
-    a: &[u64; BITMAP_WORDS],
-    b: &[u64; BITMAP_WORDS],
-    out: &mut [u64; BITMAP_WORDS],
-) -> bool {
-    dispatch!(level, simd => bitmap_and_impl(simd, a, b, out))
+define_simd_pair! {
+    /// Computes `out[i] = a[i] & b[i]` across all 1024 words, returning `true` if any bit in `out` is set.
+    pub fn bitmap_and_simd / bitmap_and_simd_with_level(
+        a: &[u64; BITMAP_WORDS],
+        b: &[u64; BITMAP_WORDS],
+        out: &mut [u64; BITMAP_WORDS],
+    ) -> bool => bitmap_and_impl(a, b, out);
 }
 
-/// Computes `out[i] = a[i] & b[i]` across all 1024 words using runtime-detected SIMD,
-/// returning `true` if any bit in `out` is set.
-#[inline]
-pub fn bitmap_and_simd(
-    a: &[u64; BITMAP_WORDS],
-    b: &[u64; BITMAP_WORDS],
-    out: &mut [u64; BITMAP_WORDS],
-) -> bool {
-    bitmap_and_simd_with_level(crate::simd_level(), a, b, out)
+define_simd_pair! {
+    /// Computes `out[i] = a[i] | b[i]` across all 1024 words.
+    pub fn bitmap_or_simd / bitmap_or_simd_with_level(
+        a: &[u64; BITMAP_WORDS],
+        b: &[u64; BITMAP_WORDS],
+        out: &mut [u64; BITMAP_WORDS],
+    ) => bitmap_or_impl(a, b, out);
 }
 
-/// Computes `out[i] = a[i] | b[i]` across all 1024 words using an explicit SIMD [`Level`].
-pub fn bitmap_or_simd_with_level(
-    level: Level,
-    a: &[u64; BITMAP_WORDS],
-    b: &[u64; BITMAP_WORDS],
-    out: &mut [u64; BITMAP_WORDS],
-) {
-    dispatch!(level, simd => bitmap_or_impl(simd, a, b, out));
+define_simd_pair! {
+    /// Computes `out[i] = a[i] & !b[i]` across all 1024 words, returning `true` if any bit in `out` is set.
+    pub fn bitmap_diff_simd / bitmap_diff_simd_with_level(
+        a: &[u64; BITMAP_WORDS],
+        b: &[u64; BITMAP_WORDS],
+        out: &mut [u64; BITMAP_WORDS],
+    ) -> bool => bitmap_diff_impl(a, b, out);
 }
 
-/// Computes `out[i] = a[i] | b[i]` across all 1024 words using runtime-detected SIMD.
-#[inline]
-pub fn bitmap_or_simd(
-    a: &[u64; BITMAP_WORDS],
-    b: &[u64; BITMAP_WORDS],
-    out: &mut [u64; BITMAP_WORDS],
-) {
-    bitmap_or_simd_with_level(crate::simd_level(), a, b, out);
+define_simd_pair! {
+    /// Computes in-place `dst[i] |= src[i]` across all 1024 words.
+    pub fn bitmap_union_with_simd / bitmap_union_with_simd_with_level(
+        dst: &mut [u64; BITMAP_WORDS],
+        src: &[u64; BITMAP_WORDS],
+    ) => bitmap_union_with_impl(dst, src);
 }
 
-/// Computes `out[i] = a[i] & !b[i]` across all 1024 words using an explicit SIMD [`Level`],
-/// returning `true` if any bit in `out` is set.
-pub fn bitmap_diff_simd_with_level(
-    level: Level,
-    a: &[u64; BITMAP_WORDS],
-    b: &[u64; BITMAP_WORDS],
-    out: &mut [u64; BITMAP_WORDS],
-) -> bool {
-    dispatch!(level, simd => bitmap_diff_impl(simd, a, b, out))
-}
-
-/// Computes `out[i] = a[i] & !b[i]` across all 1024 words using runtime-detected SIMD,
-/// returning `true` if any bit in `out` is set.
-#[inline]
-pub fn bitmap_diff_simd(
-    a: &[u64; BITMAP_WORDS],
-    b: &[u64; BITMAP_WORDS],
-    out: &mut [u64; BITMAP_WORDS],
-) -> bool {
-    bitmap_diff_simd_with_level(crate::simd_level(), a, b, out)
-}
-
-/// Computes in-place `dst[i] |= src[i]` across all 1024 words using an explicit SIMD [`Level`].
-pub fn bitmap_union_with_simd_with_level(
-    level: Level,
-    dst: &mut [u64; BITMAP_WORDS],
-    src: &[u64; BITMAP_WORDS],
-) {
-    dispatch!(level, simd => bitmap_union_with_impl(simd, dst, src));
-}
-
-/// Computes in-place `dst[i] |= src[i]` across all 1024 words using runtime-detected SIMD.
-#[inline]
-pub fn bitmap_union_with_simd(dst: &mut [u64; BITMAP_WORDS], src: &[u64; BITMAP_WORDS]) {
-    bitmap_union_with_simd_with_level(crate::simd_level(), dst, src);
-}
-
-/// Appends the intersection of two sorted, deduplicated `u16` slices into `out`
-/// using 8-wide SIMD block comparison at an explicit SIMD [`Level`].
-pub fn array_intersect_u16_simd_with_level(level: Level, a: &[u16], b: &[u16], out: &mut Vec<u16>) {
-    dispatch!(level, simd => array_intersect_u16_impl(simd, a, b, out));
-}
-
-/// Appends the intersection of two sorted, deduplicated `u16` slices into `out`
-/// using runtime-detected 8-wide SIMD block comparison.
-#[inline]
-pub fn array_intersect_u16_simd(a: &[u16], b: &[u16], out: &mut Vec<u16>) {
-    array_intersect_u16_simd_with_level(crate::simd_level(), a, b, out);
+define_simd_pair! {
+    /// Appends the intersection of two sorted, deduplicated `u16` slices into `out`
+    /// using 8-wide SIMD block comparison.
+    pub fn array_intersect_u16_simd / array_intersect_u16_simd_with_level(
+        a: &[u16],
+        b: &[u16],
+        out: &mut Vec<u16>,
+    ) => array_intersect_u16_impl(a, b, out);
 }
 
 #[inline(always)]
@@ -265,16 +213,11 @@ fn bitmap_popcnt_impl<S: Simd>(simd: S, bits: &[u64; BITMAP_WORDS]) -> usize {
     total
 }
 
-/// Counts set bits across all 1024 `u64` words using 4-lane `u64x4` SWAR SIMD popcount
-/// at an explicit SIMD [`Level`].
-pub fn bitmap_popcnt_simd_with_level(level: Level, bits: &[u64; BITMAP_WORDS]) -> usize {
-    dispatch!(level, simd => bitmap_popcnt_impl(simd, bits))
-}
-
-/// Counts set bits across all 1024 `u64` words using runtime-dispatched `u64x4` SIMD.
-#[inline]
-pub fn bitmap_popcnt_simd(bits: &[u64; BITMAP_WORDS]) -> usize {
-    bitmap_popcnt_simd_with_level(crate::simd_level(), bits)
+define_simd_pair! {
+    /// Counts set bits across all 1024 `u64` words using 4-lane `u64x4` SWAR SIMD popcount.
+    pub fn bitmap_popcnt_simd / bitmap_popcnt_simd_with_level(
+        bits: &[u64; BITMAP_WORDS],
+    ) -> usize => bitmap_popcnt_impl(bits);
 }
 
 #[inline(always)]
@@ -290,19 +233,12 @@ fn bitmap_first_nonzero_impl<S: Simd>(simd: S, bits: &[u64; BITMAP_WORDS]) -> Op
     None
 }
 
-/// Returns the index of the first non-zero `u64` word in `bits` using 4-lane `u64x4` SIMD
-/// at an explicit [`Level`], or `None` if all 1024 words are zero.
-pub fn bitmap_first_nonzero_simd_with_level(
-    level: Level,
-    bits: &[u64; BITMAP_WORDS],
-) -> Option<usize> {
-    dispatch!(level, simd => bitmap_first_nonzero_impl(simd, bits))
-}
-
-/// Returns the index of the first non-zero `u64` word in `bits` using runtime-dispatched SIMD.
-#[inline]
-pub fn bitmap_first_nonzero_simd(bits: &[u64; BITMAP_WORDS]) -> Option<usize> {
-    bitmap_first_nonzero_simd_with_level(crate::simd_level(), bits)
+define_simd_pair! {
+    /// Returns the index of the first non-zero `u64` word in `bits` using 4-lane `u64x4` SIMD,
+    /// or `None` if all 1024 words are zero.
+    pub fn bitmap_first_nonzero_simd / bitmap_first_nonzero_simd_with_level(
+        bits: &[u64; BITMAP_WORDS],
+    ) -> Option<usize> => bitmap_first_nonzero_impl(bits);
 }
 
 #[inline(always)]
@@ -366,17 +302,14 @@ fn array_diff_u16_impl<S: Simd>(simd: S, a: &[u16], b: &[u16], out: &mut Vec<u16
     }
 }
 
-/// Appends the set difference `a \ b` of two sorted, deduplicated `u16` slices into `out`
-/// using 8-wide `u16x8` SIMD block-skipping and comparison at an explicit [`Level`].
-pub fn array_diff_u16_simd_with_level(level: Level, a: &[u16], b: &[u16], out: &mut Vec<u16>) {
-    dispatch!(level, simd => array_diff_u16_impl(simd, a, b, out));
-}
-
-/// Appends the set difference `a \ b` of two sorted, deduplicated `u16` slices into `out`
-/// using runtime-dispatched 8-wide SIMD.
-#[inline]
-pub fn array_diff_u16_simd(a: &[u16], b: &[u16], out: &mut Vec<u16>) {
-    array_diff_u16_simd_with_level(crate::simd_level(), a, b, out);
+define_simd_pair! {
+    /// Appends the set difference `a \ b` of two sorted, deduplicated `u16` slices into `out`
+    /// using 8-wide `u16x8` SIMD block-skipping and comparison.
+    pub fn array_diff_u16_simd / array_diff_u16_simd_with_level(
+        a: &[u16],
+        b: &[u16],
+        out: &mut Vec<u16>,
+    ) => array_diff_u16_impl(a, b, out);
 }
 
 #[inline(always)]
@@ -419,15 +352,12 @@ fn array_union_u16_impl<S: Simd>(_simd: S, a: &[u16], b: &[u16], out: &mut Vec<u
     }
 }
 
-/// Appends the sorted deduplicated union `a | b` of two sorted `u16` slices into `out`
-/// using 8-wide block-skipping fast copy at an explicit [`Level`].
-pub fn array_union_u16_simd_with_level(level: Level, a: &[u16], b: &[u16], out: &mut Vec<u16>) {
-    dispatch!(level, simd => array_union_u16_impl(simd, a, b, out));
-}
-
-/// Appends the sorted deduplicated union `a | b` of two sorted `u16` slices into `out`
-/// using runtime-dispatched 8-wide block-skipping.
-#[inline]
-pub fn array_union_u16_simd(a: &[u16], b: &[u16], out: &mut Vec<u16>) {
-    array_union_u16_simd_with_level(crate::simd_level(), a, b, out);
+define_simd_pair! {
+    /// Appends the sorted deduplicated union `a | b` of two sorted `u16` slices into `out`
+    /// using 8-wide block-skipping fast copy.
+    pub fn array_union_u16_simd / array_union_u16_simd_with_level(
+        a: &[u16],
+        b: &[u16],
+        out: &mut Vec<u16>,
+    ) => array_union_u16_impl(a, b, out);
 }

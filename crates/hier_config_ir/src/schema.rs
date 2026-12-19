@@ -262,205 +262,132 @@ pub enum AclAction {
     Deny,
 }
 
-/// Single ordered rule in an IPv4 access control list.
-///
-/// Supports both numbered IOS/EOS entries (`sequence`) and named Junos terms (`name`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AclLine {
-    /// Optional term/line name (used by Junos firewall filters).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Optional explicit sequence number.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sequence: Option<u32>,
-    /// Permit or deny action.
-    pub action: AclAction,
-    /// IP protocol selector.
-    #[serde(default)]
-    pub protocol: IpProtocol,
-    /// Source IPv4 prefix (`None` matches any source).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub src_prefix: Option<Ipv4Prefix>,
-    /// Destination IPv4 prefix (`None` matches any destination).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dst_prefix: Option<Ipv4Prefix>,
-    /// Source L4 port ranges (empty matches any source port).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub src_ports: Vec<PortRange>,
-    /// Destination L4 port ranges (empty matches any destination port).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dst_ports: Vec<PortRange>,
-    /// Optional TCP flag bitmask match.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tcp_flags: Option<TcpFlags>,
-    /// Optional ICMP type selector.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icmp_type: Option<u8>,
-    /// Optional ICMP code selector.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icmp_code: Option<u8>,
-    /// Whether matches are logged.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub log: bool,
-    /// Optional source network object-group name (`object-group <name>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub src_object_group: Option<String>,
-    /// Optional destination network object-group name (`object-group <name>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dst_object_group: Option<String>,
-    /// Optional service object-group name (`object-group <name>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service_object_group: Option<String>,
-    /// Optional `DiffServ` Code Point (DSCP) match values (`0..=63`, #8232, #7950).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dscps: Vec<u8>,
-    /// Optional IPv4 TTL match condition (`ttl eq|neq|gt|lt|range ...`, #8232).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ttl: Option<TtlMatch>,
-    /// Whether this ACE requires an established connection-tracker session (`tracked`, #8232).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub tracked: bool,
-    /// Optional Junos `from interface` / `from interface-group` match condition (#6186).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interface_match: Option<FilterInterfaceMatch>,
-}
-
-impl AclLine {
-    /// Creates an unconstrained [`AclLine`] with the given [`AclAction`].
-    #[must_use]
-    pub const fn new(action: AclAction) -> Self {
-        Self {
-            name: None,
-            sequence: None,
-            action,
-            protocol: IpProtocol::Any,
-            src_prefix: None,
-            dst_prefix: None,
-            src_ports: Vec::new(),
-            dst_ports: Vec::new(),
-            tcp_flags: None,
-            icmp_type: None,
-            icmp_code: None,
-            log: false,
-            src_object_group: None,
-            dst_object_group: None,
-            service_object_group: None,
-            dscps: Vec::new(),
-            ttl: None,
-            tracked: false,
-            interface_match: None,
+macro_rules! define_acl_line {
+    (
+        $(#[$struct_meta:meta])*
+        $line_name:ident,
+        $prefix_ty:ty,
+        $(#[$list_meta:meta])*
+        $list_name:ident
+    ) => {
+        $(#[$struct_meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct $line_name {
+            /// Optional term/line name (used by Junos firewall filters).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub name: Option<String>,
+            /// Optional explicit sequence number.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub sequence: Option<u32>,
+            /// Permit or deny action.
+            pub action: AclAction,
+            /// IP protocol selector.
+            #[serde(default)]
+            pub protocol: IpProtocol,
+            /// Source prefix (`None` matches any source).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub src_prefix: Option<$prefix_ty>,
+            /// Destination prefix (`None` matches any destination).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub dst_prefix: Option<$prefix_ty>,
+            /// Source L4 port ranges (empty matches any source port).
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub src_ports: Vec<PortRange>,
+            /// Destination L4 port ranges (empty matches any destination port).
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub dst_ports: Vec<PortRange>,
+            /// Optional TCP flag bitmask match.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub tcp_flags: Option<TcpFlags>,
+            /// Optional ICMP / `ICMPv6` type selector.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub icmp_type: Option<u8>,
+            /// Optional ICMP / `ICMPv6` code selector.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub icmp_code: Option<u8>,
+            /// Whether matches are logged.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub log: bool,
+            /// Optional source network object-group name (`object-group <name>`).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub src_object_group: Option<String>,
+            /// Optional destination network object-group name (`object-group <name>`).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub dst_object_group: Option<String>,
+            /// Optional service object-group name (`object-group <name>`).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub service_object_group: Option<String>,
+            /// Optional `DiffServ` Code Point (DSCP) match values (`0..=63`, #8232, #7950).
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub dscps: Vec<u8>,
+            /// Optional TTL / Hop-Limit match condition (`ttl|hop-limit eq|neq|gt|lt|range ...`, #8232).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub ttl: Option<TtlMatch>,
+            /// Whether this ACE requires an established connection-tracker session (`tracked`, #8232).
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub tracked: bool,
+            /// Optional Junos `from interface` / `from interface-group` match condition (#6186).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub interface_match: Option<FilterInterfaceMatch>,
         }
-    }
-}
 
-/// Named IPv4 access control list.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IpAccessList {
-    /// ACL or filter name.
-    pub name: String,
-    /// Ordered match/action entries.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lines: Vec<AclLine>,
-}
-
-/// Single ordered rule in an IPv6 access control list.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Ipv6AclLine {
-    /// Optional term/line name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Optional explicit sequence number.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sequence: Option<u32>,
-    /// Permit or deny action.
-    pub action: AclAction,
-    /// IP protocol selector.
-    #[serde(default)]
-    pub protocol: IpProtocol,
-    /// Source IPv6 prefix (`None` matches any source).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub src_prefix: Option<Ipv6Prefix>,
-    /// Destination IPv6 prefix (`None` matches any destination).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dst_prefix: Option<Ipv6Prefix>,
-    /// Source L4 port ranges (empty matches any source port).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub src_ports: Vec<PortRange>,
-    /// Destination L4 port ranges (empty matches any destination port).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dst_ports: Vec<PortRange>,
-    /// Optional TCP flag bitmask match.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tcp_flags: Option<TcpFlags>,
-    /// Optional `ICMPv6` type selector.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icmp_type: Option<u8>,
-    /// Optional `ICMPv6` code selector.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icmp_code: Option<u8>,
-    /// Whether matches are logged.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub log: bool,
-    /// Optional source network object-group name (`object-group <name>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub src_object_group: Option<String>,
-    /// Optional destination network object-group name (`object-group <name>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dst_object_group: Option<String>,
-    /// Optional service object-group name (`object-group <name>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service_object_group: Option<String>,
-    /// Optional `DiffServ` Code Point (DSCP) match values (`0..=63`, #8232, #7950).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dscps: Vec<u8>,
-    /// Optional IPv6 Hop-Limit match condition (`hop-limit eq|neq|gt|lt|range ...`, #8232).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ttl: Option<TtlMatch>,
-    /// Whether this ACE requires an established connection-tracker session (`tracked`, #8232).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub tracked: bool,
-    /// Optional Junos `from interface` / `from interface-group` match condition (#6186).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interface_match: Option<FilterInterfaceMatch>,
-}
-
-impl Ipv6AclLine {
-    /// Creates an unconstrained [`Ipv6AclLine`] with the given [`AclAction`].
-    #[must_use]
-    pub const fn new(action: AclAction) -> Self {
-        Self {
-            name: None,
-            sequence: None,
-            action,
-            protocol: IpProtocol::Any,
-            src_prefix: None,
-            dst_prefix: None,
-            src_ports: Vec::new(),
-            dst_ports: Vec::new(),
-            tcp_flags: None,
-            icmp_type: None,
-            icmp_code: None,
-            log: false,
-            src_object_group: None,
-            dst_object_group: None,
-            service_object_group: None,
-            dscps: Vec::new(),
-            ttl: None,
-            tracked: false,
-            interface_match: None,
+        impl $line_name {
+            /// Creates an unconstrained ACL line with the given [`AclAction`].
+            #[must_use]
+            pub const fn new(action: AclAction) -> Self {
+                Self {
+                    name: None,
+                    sequence: None,
+                    action,
+                    protocol: IpProtocol::Any,
+                    src_prefix: None,
+                    dst_prefix: None,
+                    src_ports: Vec::new(),
+                    dst_ports: Vec::new(),
+                    tcp_flags: None,
+                    icmp_type: None,
+                    icmp_code: None,
+                    log: false,
+                    src_object_group: None,
+                    dst_object_group: None,
+                    service_object_group: None,
+                    dscps: Vec::new(),
+                    ttl: None,
+                    tracked: false,
+                    interface_match: None,
+                }
+            }
         }
-    }
+
+        $(#[$list_meta])*
+        #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct $list_name {
+            /// ACL or filter name.
+            pub name: String,
+            /// Ordered match/action entries.
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub lines: Vec<$line_name>,
+        }
+    };
 }
 
-/// Named IPv6 access control list.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Ipv6AccessList {
-    /// ACL or filter name.
-    pub name: String,
-    /// Ordered match/action entries.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lines: Vec<Ipv6AclLine>,
-}
+define_acl_line!(
+    /// Single ordered rule in an IPv4 access control list.
+    ///
+    /// Supports both numbered IOS/EOS entries (`sequence`) and named Junos terms (`name`).
+    AclLine,
+    Ipv4Prefix,
+    /// Named IPv4 access control list.
+    IpAccessList
+);
+
+define_acl_line!(
+    /// Single ordered rule in an IPv6 access control list.
+    Ipv6AclLine,
+    Ipv6Prefix,
+    /// Named IPv6 access control list.
+    Ipv6AccessList
+);
 
 /// Single entry inside a [`PrefixList`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1171,6 +1098,139 @@ pub struct SnmpCommunity {
     pub client_filter: Option<String>,
 }
 
+macro_rules! impl_config_box_mut {
+    ($($(#[$meta:meta])* $fn_name:ident => $field:ident : $ty:ty),* $(,)?) => {
+        $(
+            $(#[$meta])*
+            pub fn $fn_name(&mut self) -> &mut $ty {
+                self.$field.get_or_insert_with(|| Box::new(<$ty>::default()))
+            }
+        )*
+    };
+}
+
+macro_rules! impl_config_getters {
+    (opt_field: $box_field:ident => $($(#[$meta:meta])* $fn_name:ident : $sub:ident -> $ret:ty),* $(,)?) => {
+        $(
+            $(#[$meta])*
+            #[must_use]
+            pub fn $fn_name(&self) -> Option<&$ret> {
+                self.$box_field.as_deref().map(|d| &d.$sub)
+            }
+        )*
+    };
+    (opt_ref: $box_field:ident => $($(#[$meta:meta])* $fn_name:ident : $sub:ident -> $ret:ty),* $(,)?) => {
+        $(
+            $(#[$meta])*
+            #[must_use]
+            pub fn $fn_name(&self) -> Option<&$ret> {
+                self.$box_field.as_deref().and_then(|d| d.$sub.as_ref())
+            }
+        )*
+    };
+    (opt_deref: $box_field:ident => $($(#[$meta:meta])* $fn_name:ident : $sub:ident -> $ret:ty),* $(,)?) => {
+        $(
+            $(#[$meta])*
+            #[must_use]
+            pub fn $fn_name(&self) -> Option<&$ret> {
+                self.$box_field.as_deref().and_then(|d| d.$sub.as_deref())
+            }
+        )*
+    };
+    (opt_slice: $box_field:ident => $($(#[$meta:meta])* $fn_name:ident : $sub:ident -> $elem:ty),* $(,)?) => {
+        $(
+            $(#[$meta])*
+            #[must_use]
+            pub fn $fn_name(&self) -> &[$elem] {
+                self.$box_field.as_deref().map_or(&[], |d| d.$sub.as_slice())
+            }
+        )*
+    };
+    (policy: $($(#[$meta:meta])* $fn_name:ident : $sub:ident -> $ret:ty),* $(,)?) => {
+        $(
+            $(#[$meta])*
+            #[must_use]
+            pub fn $fn_name(&self) -> &$ret {
+                &self.policy.$sub
+            }
+        )*
+    };
+}
+
+macro_rules! shrink_opt_domains {
+    ($self:ident, $($field:ident),* $(,)?) => {
+        $(
+            if let Some(d) = &mut $self.$field {
+                if d.is_empty() {
+                    $self.$field = None;
+                } else {
+                    d.shrink_to_fit();
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! drop_if_empty {
+    ($self:ident, $($field:ident),* $(,)?) => {
+        $(
+            if $self.$field.as_deref().is_some_and(|c| c.is_empty()) {
+                $self.$field = None;
+            }
+        )*
+    };
+}
+
+struct ClosureQueue {
+    active: BTreeSet<StructureId>,
+    worklist: Vec<StructureId>,
+}
+
+impl ClosureQueue {
+    const fn new() -> Self {
+        Self {
+            active: BTreeSet::new(),
+            worklist: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, kind: StructureKind, name: &str) {
+        let id = StructureId::new(kind, name);
+        if self.active.insert(id.clone()) {
+            self.worklist.push(id);
+        }
+    }
+
+    fn push_opt(&mut self, kind: StructureKind, name: Option<&str>) {
+        if let Some(name) = name {
+            self.push(kind, name);
+        }
+    }
+
+    fn push_all<'a>(&mut self, kind: StructureKind, names: impl IntoIterator<Item = &'a str>) {
+        for name in names {
+            self.push(kind, name);
+        }
+    }
+
+    fn push_vlan(&mut self, vlan: u16) {
+        self.push(StructureKind::Vlan, &vlan.to_string());
+    }
+
+    fn push_opt_vlan(&mut self, vlan: Option<u16>) {
+        if let Some(vlan) = vlan {
+            self.push_vlan(vlan);
+        }
+    }
+
+    fn push_acl_maybe_v6(&mut self, name: &str, sec: Option<&SecurityConfig>) {
+        self.push(StructureKind::Ipv4Acl, name);
+        if sec.is_some_and(|s| s.ipv6_acls.contains_key(name)) {
+            self.push(StructureKind::Ipv6Acl, name);
+        }
+    }
+}
+
 impl NeutralConfig {
     /// Creates an empty [`NeutralConfig`].
     pub fn new() -> Self {
@@ -1193,29 +1253,26 @@ impl NeutralConfig {
         Arc::make_mut(&mut self.policy)
     }
 
-    /// Returns a mutable reference to this device's [`SwitchingConfig`], allocating on demand.
-    pub fn switching_mut(&mut self) -> &mut SwitchingConfig {
-        self.switching
-            .get_or_insert_with(|| Box::new(SwitchingConfig::default()))
-    }
-
-    /// Returns a mutable reference to this device's [`SecurityConfig`], allocating on demand.
-    pub fn security_mut(&mut self) -> &mut SecurityConfig {
-        self.security
-            .get_or_insert_with(|| Box::new(SecurityConfig::default()))
-    }
-
-    /// Returns a mutable reference to this device's [`OverlayTeConfig`], allocating on demand.
-    pub fn overlays_mut(&mut self) -> &mut OverlayTeConfig {
-        self.overlays
-            .get_or_insert_with(|| Box::new(OverlayTeConfig::default()))
-    }
-
-    /// Returns a mutable reference to this device's [`ServiceConfig`], allocating on demand.
-    pub fn services_mut(&mut self) -> &mut ServiceConfig {
-        self.services
-            .get_or_insert_with(|| Box::new(ServiceConfig::default()))
-    }
+    impl_config_box_mut!(
+        /// Returns a mutable reference to this device's [`SwitchingConfig`], allocating on demand.
+        switching_mut => switching: SwitchingConfig,
+        /// Returns a mutable reference to this device's [`SecurityConfig`], allocating on demand.
+        security_mut => security: SecurityConfig,
+        /// Returns a mutable reference to this device's [`OverlayTeConfig`], allocating on demand.
+        overlays_mut => overlays: OverlayTeConfig,
+        /// Returns a mutable reference to this device's [`ServiceConfig`], allocating on demand.
+        services_mut => services: ServiceConfig,
+        /// Returns a mutable reference to the open `custom` extension map, allocating on demand.
+        custom_mut => custom: BTreeMap<String, serde_json::Value>,
+        /// Returns a mutable reference to the `secrets` map, allocating on demand.
+        secrets_mut => secrets: BTreeMap<String, SecretValue>,
+        /// Returns a mutable reference to `dormant_structures`, allocating on demand.
+        dormant_structures_mut => dormant_structures: BTreeSet<StructureId>,
+        /// Returns a mutable reference to `defined_structures` (Milestone A temporary helper).
+        defined_structures_mut => defined_structures: BTreeSet<StructureId>,
+        /// Returns a mutable reference to `structure_references` (Milestone A temporary helper).
+        structure_references_mut => structure_references: Vec<StructureRef>,
+    );
 
     /// Returns a mutable reference to this device's [`MplsConfig`], allocating on demand.
     pub fn mpls_mut(&mut self) -> &mut MplsConfig {
@@ -1253,72 +1310,40 @@ impl NeutralConfig {
         Arc::make_mut(arc)
     }
 
-    /// Returns a mutable reference to the open `custom` extension map, allocating on demand.
-    pub fn custom_mut(&mut self) -> &mut BTreeMap<String, serde_json::Value> {
-        self.custom.get_or_insert_with(|| Box::new(BTreeMap::new()))
-    }
-
-    /// Returns a mutable reference to the `secrets` map, allocating on demand.
-    pub fn secrets_mut(&mut self) -> &mut BTreeMap<String, SecretValue> {
-        self.secrets
-            .get_or_insert_with(|| Box::new(BTreeMap::new()))
-    }
-
-    /// Returns a mutable reference to `dormant_structures`, allocating on demand.
-    pub fn dormant_structures_mut(&mut self) -> &mut BTreeSet<StructureId> {
-        self.dormant_structures
-            .get_or_insert_with(|| Box::new(BTreeSet::new()))
-    }
-
-    /// Returns a mutable reference to `defined_structures` (Milestone A temporary helper).
-    pub fn defined_structures_mut(&mut self) -> &mut BTreeSet<StructureId> {
-        self.defined_structures
-            .get_or_insert_with(|| Box::new(BTreeSet::new()))
-    }
-
-    /// Returns a mutable reference to `structure_references` (Milestone A temporary helper).
-    pub fn structure_references_mut(&mut self) -> &mut Vec<StructureRef> {
-        self.structure_references
-            .get_or_insert_with(|| Box::new(Vec::new()))
-    }
-
     // ---- Concise borrowing domain getters ----
 
-    /// Returns configured VLANs, if any.
-    #[must_use]
-    pub fn vlans(&self) -> Option<&BTreeMap<u16, NeutralVlan>> {
-        self.switching.as_deref().map(|s| &s.vlans)
-    }
-
-    /// Returns device-level STP config, if set.
-    #[must_use]
-    pub fn stp(&self) -> Option<&StpConfig> {
-        self.switching.as_deref().and_then(|s| s.stp.as_ref())
-    }
-
-    /// Returns device-level MLAG/vPC config, if set.
-    #[must_use]
-    pub fn mlag(&self) -> Option<&MlagDomain> {
-        self.switching.as_deref().and_then(|s| s.mlag.as_ref())
-    }
-
-    /// Returns configured IPv4 ACLs, if any.
-    #[must_use]
-    pub fn ipv4_acls(&self) -> Option<&BTreeMap<String, IpAccessList>> {
-        self.security.as_deref().map(|s| &s.ipv4_acls)
-    }
+    impl_config_getters!(opt_field: switching =>
+        /// Returns configured VLANs, if any.
+        vlans: vlans -> BTreeMap<u16, NeutralVlan>,
+    );
+    impl_config_getters!(opt_ref: switching =>
+        /// Returns device-level STP config, if set.
+        stp: stp -> StpConfig,
+        /// Returns device-level MLAG/vPC config, if set.
+        mlag: mlag -> MlagDomain,
+    );
+    impl_config_getters!(opt_field: security =>
+        /// Returns configured IPv4 ACLs, if any.
+        ipv4_acls: ipv4_acls -> BTreeMap<String, IpAccessList>,
+        /// Returns configured IPv6 ACLs, if any.
+        ipv6_acls: ipv6_acls -> BTreeMap<String, Ipv6AccessList>,
+        /// Returns security zones, if any.
+        security_zones: security_zones -> BTreeMap<String, SecurityZone>,
+        /// Returns NAT address pools, if any.
+        nat_pools: nat_pools -> BTreeMap<String, NatPool>,
+    );
+    impl_config_getters!(opt_slice: security =>
+        /// Returns ordered zone firewall policies.
+        zone_policies: zone_policies -> Arc<ZonePolicyRule>,
+        /// Returns ordered NAT translation rules.
+        nat_rules: nat_rules -> NatRule,
+    );
 
     /// Returns configured IPv4 ACLs, or a shared static empty map when absent.
     #[must_use]
     pub fn ipv4_acls_or_empty(&self) -> &BTreeMap<String, IpAccessList> {
         static EMPTY: BTreeMap<String, IpAccessList> = BTreeMap::new();
         self.ipv4_acls().unwrap_or(&EMPTY)
-    }
-
-    /// Returns configured IPv6 ACLs, if any.
-    #[must_use]
-    pub fn ipv6_acls(&self) -> Option<&BTreeMap<String, Ipv6AccessList>> {
-        self.security.as_deref().map(|s| &s.ipv6_acls)
     }
 
     /// Returns configured IPv6 ACLs, or a shared static empty map when absent.
@@ -1356,105 +1381,38 @@ impl NeutralConfig {
             .and_then(|p| p.advanced.as_deref())
     }
 
-    /// Returns configured prefix lists.
-    #[must_use]
-    pub fn prefix_lists(&self) -> &BTreeMap<String, PrefixList> {
-        &self.policy.prefix_lists
-    }
-
-    /// Returns configured community lists.
-    #[must_use]
-    pub fn community_lists(&self) -> &BTreeMap<String, CommunityList> {
-        &self.policy.community_lists
-    }
-
-    /// Returns configured AS-path access lists.
-    #[must_use]
-    pub fn as_path_lists(&self) -> &BTreeMap<String, AsPathAccessList> {
-        &self.policy.as_path_lists
-    }
-
-    /// Returns configured route policies.
-    #[must_use]
-    pub fn route_policies(&self) -> &BTreeMap<String, RoutePolicy> {
-        &self.policy.route_policies
-    }
-
-    /// Returns configured route-existence conditions.
-    #[must_use]
-    pub fn route_conditions(&self) -> &BTreeMap<String, RouteExistenceCondition> {
-        &self.policy.route_conditions
-    }
-
-    /// Returns device-level MPLS config, if set.
-    #[must_use]
-    pub fn mpls(&self) -> Option<&MplsConfig> {
-        self.overlays.as_deref().and_then(|o| o.mpls.as_deref())
-    }
-
-    /// Returns device-level `SRv6` config, if set.
-    #[must_use]
-    pub fn srv6(&self) -> Option<&Srv6Config> {
-        self.overlays.as_deref().and_then(|o| o.srv6.as_deref())
-    }
-
-    /// Returns VXLAN VNI mappings, if any.
-    #[must_use]
-    pub fn vxlan_vnis(&self) -> Option<&BTreeMap<u32, VxlanVniConfig>> {
-        self.overlays.as_deref().map(|o| &o.vxlan_vnis)
-    }
-
-    /// Returns PBR policies, if any.
-    #[must_use]
-    pub fn pbr_policies(&self) -> Option<&BTreeMap<String, PbrPolicy>> {
-        self.overlays.as_deref().map(|o| &o.pbr_policies)
-    }
-
-    /// Returns security zones, if any.
-    #[must_use]
-    pub fn security_zones(&self) -> Option<&BTreeMap<String, SecurityZone>> {
-        self.security.as_deref().map(|s| &s.security_zones)
-    }
-
-    /// Returns ordered zone firewall policies.
-    #[must_use]
-    pub fn zone_policies(&self) -> &[Arc<ZonePolicyRule>] {
-        self.security
-            .as_deref()
-            .map_or(&[], |s| s.zone_policies.as_slice())
-    }
-
-    /// Returns NAT address pools, if any.
-    #[must_use]
-    pub fn nat_pools(&self) -> Option<&BTreeMap<String, NatPool>> {
-        self.security.as_deref().map(|s| &s.nat_pools)
-    }
-
-    /// Returns ordered NAT translation rules.
-    #[must_use]
-    pub fn nat_rules(&self) -> &[NatRule] {
-        self.security
-            .as_deref()
-            .map_or(&[], |s| s.nat_rules.as_slice())
-    }
-
-    /// Returns load-balancer backend pools, if any.
-    #[must_use]
-    pub fn lb_pools(&self) -> Option<&BTreeMap<String, LoadBalancerPool>> {
-        self.services.as_deref().map(|s| &s.lb_pools)
-    }
-
-    /// Returns load-balancer virtual servers, if any.
-    #[must_use]
-    pub fn virtual_servers(&self) -> Option<&BTreeMap<String, VirtualServer>> {
-        self.services.as_deref().map(|s| &s.virtual_servers)
-    }
-
-    /// Returns `QoS` class maps, if any.
-    #[must_use]
-    pub fn qos_class_maps(&self) -> Option<&BTreeMap<String, QosClassMap>> {
-        self.services.as_deref().map(|s| &s.qos_class_maps)
-    }
+    impl_config_getters!(policy:
+        /// Returns configured prefix lists.
+        prefix_lists: prefix_lists -> BTreeMap<String, PrefixList>,
+        /// Returns configured community lists.
+        community_lists: community_lists -> BTreeMap<String, CommunityList>,
+        /// Returns configured AS-path access lists.
+        as_path_lists: as_path_lists -> BTreeMap<String, AsPathAccessList>,
+        /// Returns configured route policies.
+        route_policies: route_policies -> BTreeMap<String, RoutePolicy>,
+        /// Returns configured route-existence conditions.
+        route_conditions: route_conditions -> BTreeMap<String, RouteExistenceCondition>,
+    );
+    impl_config_getters!(opt_deref: overlays =>
+        /// Returns device-level MPLS config, if set.
+        mpls: mpls -> MplsConfig,
+        /// Returns device-level `SRv6` config, if set.
+        srv6: srv6 -> Srv6Config,
+    );
+    impl_config_getters!(opt_field: overlays =>
+        /// Returns VXLAN VNI mappings, if any.
+        vxlan_vnis: vxlan_vnis -> BTreeMap<u32, VxlanVniConfig>,
+        /// Returns PBR policies, if any.
+        pbr_policies: pbr_policies -> BTreeMap<String, PbrPolicy>,
+    );
+    impl_config_getters!(opt_field: services =>
+        /// Returns load-balancer backend pools, if any.
+        lb_pools: lb_pools -> BTreeMap<String, LoadBalancerPool>,
+        /// Returns load-balancer virtual servers, if any.
+        virtual_servers: virtual_servers -> BTreeMap<String, VirtualServer>,
+        /// Returns `QoS` class maps, if any.
+        qos_class_maps: qos_class_maps -> BTreeMap<String, QosClassMap>,
+    );
 
     /// Returns a cloned [`ManagementConfig`] view from `self.management` (or empty default).
     #[must_use]
@@ -1464,6 +1422,7 @@ impl NeutralConfig {
 
     /// Recursively shrinks heap-allocated `Vec` capacities and drops empty optional
     /// domain boxes to minimize steady-state memory footprint.
+    #[allow(clippy::cognitive_complexity)]
     pub fn shrink_to_fit(&mut self) {
         for iface in self.interfaces.values_mut() {
             iface.shrink_to_fit();
@@ -1472,69 +1431,21 @@ impl NeutralConfig {
         if let Some(pol) = Arc::get_mut(&mut self.policy) {
             pol.shrink_to_fit();
         }
-        self.shrink_optional_domains();
-        self.shrink_optional_metadata();
-    }
-
-    fn shrink_optional_domains(&mut self) {
-        if let Some(sw) = &mut self.switching {
-            if sw.is_empty() {
-                self.switching = None;
-            } else {
-                sw.shrink_to_fit();
-            }
-        }
-        if let Some(sec) = &mut self.security {
-            if sec.is_empty() {
-                self.security = None;
-            } else {
-                sec.shrink_to_fit();
-            }
-        }
-        if let Some(ovl) = &mut self.overlays {
-            if ovl.is_empty() {
-                self.overlays = None;
-            } else {
-                ovl.shrink_to_fit();
-            }
-        }
-        if let Some(svc) = &mut self.services {
-            if svc.is_empty() {
-                self.services = None;
-            } else {
-                svc.shrink_to_fit();
-            }
-        }
-    }
-
-    fn shrink_optional_metadata(&mut self) {
-        if self.custom.as_deref().is_some_and(BTreeMap::is_empty) {
-            self.custom = None;
-        }
-        if self.secrets.as_deref().is_some_and(BTreeMap::is_empty) {
-            self.secrets = None;
-        }
-        if self
-            .dormant_structures
-            .as_deref()
-            .is_some_and(BTreeSet::is_empty)
-        {
-            self.dormant_structures = None;
-        }
-        if self
-            .defined_structures
-            .as_deref()
-            .is_some_and(BTreeSet::is_empty)
-        {
-            self.defined_structures = None;
-        }
-        if let Some(refs) = &mut self.structure_references {
-            if refs.is_empty() {
-                self.structure_references = None;
-            } else {
-                refs.shrink_to_fit();
-            }
-        }
+        shrink_opt_domains!(
+            self,
+            switching,
+            security,
+            overlays,
+            services,
+            structure_references
+        );
+        drop_if_empty!(
+            self,
+            custom,
+            secrets,
+            dormant_structures,
+            defined_structures
+        );
     }
 
     /// Drops raw `line_text` strings from [`Self::structure_references`] to
@@ -1579,62 +1490,40 @@ impl NeutralConfig {
         &self,
         vendor_ext: Option<&VendorExtension>,
     ) -> BTreeSet<StructureId> {
-        let mut active = BTreeSet::new();
-        let mut worklist = Vec::new();
-
-        self.seed_interface_and_l2_roots(&mut active, &mut worklist);
-        self.seed_routing_roots(&mut active, &mut worklist);
-        self.seed_policy_and_service_roots(&mut active, &mut worklist);
+        let mut q = ClosureQueue::new();
+        self.seed_interface_and_l2_roots(&mut q);
+        self.seed_routing_roots(&mut q);
+        self.seed_policy_and_service_roots(&mut q);
         if let Some(ext) = vendor_ext {
             for rg in ext.data().rib_groups.values() {
-                enqueue_opt(
-                    &mut active,
-                    &mut worklist,
-                    StructureKind::Vrf,
-                    rg.source_vrf(),
-                );
+                q.push_opt(StructureKind::Vrf, rg.source_vrf());
                 for tgt in rg.target_vrfs() {
-                    enqueue_structure(&mut active, &mut worklist, StructureKind::Vrf, tgt);
+                    q.push(StructureKind::Vrf, tgt);
                 }
-                enqueue_opt(
-                    &mut active,
-                    &mut worklist,
-                    StructureKind::RoutePolicy,
-                    rg.import_policy.as_deref(),
-                );
+                q.push_opt(StructureKind::RoutePolicy, rg.import_policy.as_deref());
             }
         }
-
-        while let Some(current) = worklist.pop() {
-            self.expand_structure_references(&current, &mut active, &mut worklist);
+        while let Some(current) = q.worklist.pop() {
+            self.expand_structure_references(&current, &mut q);
         }
-
-        active
+        q.active
     }
 
     /// Prunes all policy/object structures not present in `active` from this
     /// model, moving their [`StructureId`]s into [`Self::dormant_structures`],
     /// and returns the set of pruned IDs.
-    #[allow(clippy::too_many_lines)]
     pub fn prune_unreachable_structures(
         &mut self,
         active: &BTreeSet<StructureId>,
     ) -> BTreeSet<StructureId> {
         let mut pruned = BTreeSet::new();
-
+        macro_rules! prune_maps {
+            ($($map:expr => $kind:ident),* $(,)?) => {
+                $(prune_structure_map(&mut $map, StructureKind::$kind, active, &mut pruned);)*
+            };
+        }
         if let Some(sec) = &mut self.security {
-            prune_structure_map(
-                &mut sec.ipv4_acls,
-                StructureKind::Ipv4Acl,
-                active,
-                &mut pruned,
-            );
-            prune_structure_map(
-                &mut sec.ipv6_acls,
-                StructureKind::Ipv6Acl,
-                active,
-                &mut pruned,
-            );
+            prune_maps!(sec.ipv4_acls => Ipv4Acl, sec.ipv6_acls => Ipv6Acl, sec.nat_pools => NatPool);
             prune_catalog_map(
                 &mut sec.network_object_groups,
                 StructureKind::NetworkObjectGroup,
@@ -1647,80 +1536,25 @@ impl NeutralConfig {
                 active,
                 &mut pruned,
             );
-            prune_structure_map(
-                &mut sec.nat_pools,
-                StructureKind::NatPool,
-                active,
-                &mut pruned,
-            );
             prune_zone_policies_vec(&mut sec.zone_policies, active, &mut pruned);
         }
-
         if !self.policy.is_empty() {
             let pol = Arc::make_mut(&mut self.policy);
-            prune_structure_map(
-                &mut pol.prefix_lists,
-                StructureKind::PrefixList,
-                active,
-                &mut pruned,
-            );
-            prune_structure_map(
-                &mut pol.community_lists,
-                StructureKind::CommunityList,
-                active,
-                &mut pruned,
-            );
-            prune_structure_map(
-                &mut pol.as_path_lists,
-                StructureKind::AsPathAccessList,
-                active,
-                &mut pruned,
-            );
-            prune_structure_map(
-                &mut pol.route_policies,
-                StructureKind::RoutePolicy,
-                active,
-                &mut pruned,
-            );
-            prune_structure_map(
-                &mut pol.route_conditions,
-                StructureKind::RouteCondition,
-                active,
-                &mut pruned,
+            prune_maps!(
+                pol.prefix_lists => PrefixList,
+                pol.community_lists => CommunityList,
+                pol.as_path_lists => AsPathAccessList,
+                pol.route_policies => RoutePolicy,
+                pol.route_conditions => RouteCondition,
             );
         }
-
         if let Some(ovl) = &mut self.overlays {
-            prune_structure_map(
-                &mut ovl.pbr_policies,
-                StructureKind::PbrPolicy,
-                active,
-                &mut pruned,
-            );
+            prune_maps!(ovl.pbr_policies => PbrPolicy);
         }
-
         if let Some(svc) = &mut self.services {
-            prune_structure_map(
-                &mut svc.lb_pools,
-                StructureKind::LbPool,
-                active,
-                &mut pruned,
-            );
-            prune_structure_map(
-                &mut svc.nac_user_roles,
-                StructureKind::NacUserRole,
-                active,
-                &mut pruned,
-            );
+            prune_maps!(svc.lb_pools => LbPool, svc.nac_user_roles => NacUserRole);
         }
-
-        prune_structure_map(
-            &mut self.routing.bfd_profiles,
-            StructureKind::BfdProfile,
-            active,
-            &mut pruned,
-        );
-
+        prune_maps!(self.routing.bfd_profiles => BfdProfile);
         if !pruned.is_empty() {
             for id in &pruned {
                 if let Some(defs) = &mut self.defined_structures {
@@ -1729,92 +1563,67 @@ impl NeutralConfig {
                 self.dormant_structures_mut().insert(id.clone());
             }
         }
-
         pruned
     }
 
-    fn seed_interface_and_l2_roots(
-        &self,
-        active: &mut BTreeSet<StructureId>,
-        worklist: &mut Vec<StructureId>,
-    ) {
+    fn seed_interface_and_l2_roots(&self, q: &mut ClosureQueue) {
         let mut any_nac_switchport = false;
         for iface in self.interfaces.values() {
-            self.seed_single_interface_roots(iface, active, worklist, &mut any_nac_switchport);
+            self.seed_single_interface_roots(iface, q, &mut any_nac_switchport);
         }
-
         if let Some(svc) = self.services.as_deref()
             && (svc.nac_global_enabled || any_nac_switchport)
         {
-            for role_name in svc.nac_user_roles.keys() {
-                enqueue_structure(active, worklist, StructureKind::NacUserRole, role_name);
+            q.push_all(
+                StructureKind::NacUserRole,
+                svc.nac_user_roles.keys().map(String::as_str),
+            );
+        }
+        if let Some(ovl) = self.overlays.as_deref() {
+            for vni in ovl.vxlan_vnis.values() {
+                q.push_opt_vlan(vni.vlan);
+                q.push_opt(StructureKind::Vrf, vni.vrf.as_deref());
+                q.push_opt(StructureKind::Interface, vni.source_interface.as_deref());
             }
         }
-
-        self.seed_vxlan_and_bridge_roots(active, worklist);
+        if let Some(sw) = self.switching.as_deref() {
+            for bridge in &sw.transparent_bridges {
+                if let Some(acl) = &bridge.inline_acl {
+                    q.push_acl_maybe_v6(acl, self.security.as_deref());
+                }
+                for &vlan in &bridge.vlan_filter {
+                    q.push_vlan(vlan);
+                }
+            }
+        }
     }
 
     fn seed_single_interface_roots(
         &self,
         iface: &InterfaceConfig,
-        active: &mut BTreeSet<StructureId>,
-        worklist: &mut Vec<StructureId>,
+        q: &mut ClosureQueue,
         any_nac_switchport: &mut bool,
     ) {
-        enqueue_structure(active, worklist, StructureKind::Interface, &iface.name);
-        enqueue_opt(active, worklist, StructureKind::Vrf, iface.vrf());
-        enqueue_opt_vlan(active, worklist, iface.access_vlan());
-        enqueue_opt_vlan(active, worklist, iface.native_vlan());
+        q.push(StructureKind::Interface, &iface.name);
+        q.push_opt(StructureKind::Vrf, iface.vrf());
+        q.push_opt_vlan(iface.access_vlan());
+        q.push_opt_vlan(iface.native_vlan());
         if let Some(vlans) = iface.allowed_vlans() {
             for vlan in vlans {
-                enqueue_vlan(active, worklist, vlan);
+                q.push_vlan(vlan);
             }
         }
-        enqueue_opt(
-            active,
-            worklist,
-            StructureKind::Interface,
-            iface.bundle_id(),
-        );
-        enqueue_opt(
-            active,
-            worklist,
-            StructureKind::Ipv4Acl,
-            iface.ingress_ipv4_acl(),
-        );
-        enqueue_opt(
-            active,
-            worklist,
-            StructureKind::Ipv4Acl,
-            iface.egress_ipv4_acl(),
-        );
-        enqueue_opt(
-            active,
-            worklist,
-            StructureKind::Ipv6Acl,
-            iface.ingress_ipv6_acl(),
-        );
-        enqueue_opt(
-            active,
-            worklist,
-            StructureKind::Ipv6Acl,
-            iface.egress_ipv6_acl(),
-        );
-        enqueue_opt(
-            active,
-            worklist,
-            StructureKind::PbrPolicy,
-            iface.pbr_policy(),
-        );
-        enqueue_opt(
-            active,
-            worklist,
+        q.push_opt(StructureKind::Interface, iface.bundle_id());
+        q.push_opt(StructureKind::Ipv4Acl, iface.ingress_ipv4_acl());
+        q.push_opt(StructureKind::Ipv4Acl, iface.egress_ipv4_acl());
+        q.push_opt(StructureKind::Ipv6Acl, iface.ingress_ipv6_acl());
+        q.push_opt(StructureKind::Ipv6Acl, iface.egress_ipv6_acl());
+        q.push_opt(StructureKind::PbrPolicy, iface.pbr_policy());
+        q.push_opt(
             StructureKind::BfdProfile,
             iface.bfd().and_then(|b| b.profile.as_deref()),
         );
-        enqueue_opt(
-            active,
-            worklist,
+        q.push_opt(
             StructureKind::BfdProfile,
             iface
                 .isis()
@@ -1823,119 +1632,64 @@ impl NeutralConfig {
         );
         if let Some(nac) = iface.nac_policy() {
             *any_nac_switchport = true;
-            enqueue_opt_vlan(active, worklist, nac.unauth_vlan);
-            enqueue_opt_vlan(active, worklist, nac.auth_vlan);
+            q.push_opt_vlan(nac.unauth_vlan);
+            q.push_opt_vlan(nac.auth_vlan);
             if let Some(svc) = self.services.as_deref() {
                 for action in [&nac.critical_auth_action, &nac.server_alive_action]
                     .into_iter()
                     .flatten()
                 {
                     if svc.nac_user_roles.contains_key(action) {
-                        enqueue_structure(active, worklist, StructureKind::NacUserRole, action);
+                        q.push(StructureKind::NacUserRole, action);
                     }
                 }
             }
         }
     }
 
-    fn seed_vxlan_and_bridge_roots(
-        &self,
-        active: &mut BTreeSet<StructureId>,
-        worklist: &mut Vec<StructureId>,
-    ) {
-        if let Some(ovl) = self.overlays.as_deref() {
-            for vni in ovl.vxlan_vnis.values() {
-                enqueue_opt_vlan(active, worklist, vni.vlan);
-                enqueue_opt(active, worklist, StructureKind::Vrf, vni.vrf.as_deref());
-                enqueue_opt(
-                    active,
-                    worklist,
-                    StructureKind::Interface,
-                    vni.source_interface.as_deref(),
-                );
-            }
-        }
-        if let Some(sw) = self.switching.as_deref() {
-            for bridge in &sw.transparent_bridges {
-                if let Some(acl) = &bridge.inline_acl {
-                    enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
-                    if self
-                        .security
-                        .as_deref()
-                        .is_some_and(|s| s.ipv6_acls.contains_key(acl))
-                    {
-                        enqueue_structure(active, worklist, StructureKind::Ipv6Acl, acl);
-                    }
-                }
-                for &vlan in &bridge.vlan_filter {
-                    enqueue_vlan(active, worklist, vlan);
-                }
-            }
-        }
-    }
-
-    fn seed_routing_roots(
-        &self,
-        active: &mut BTreeSet<StructureId>,
-        worklist: &mut Vec<StructureId>,
-    ) {
+    fn seed_routing_roots(&self, q: &mut ClosureQueue) {
         for route in &self.routing.static_routes {
-            enqueue_structure(active, worklist, StructureKind::Vrf, &route.vrf);
+            q.push(StructureKind::Vrf, &route.vrf);
             match &route.next_hop {
                 StaticRouteNextHop::Interface { interface }
                 | StaticRouteNextHop::InterfaceAndIp { interface, .. } => {
-                    enqueue_structure(active, worklist, StructureKind::Interface, interface);
+                    q.push(StructureKind::Interface, interface);
                 }
-                StaticRouteNextHop::NextVrf { vrf } => {
-                    enqueue_structure(active, worklist, StructureKind::Vrf, vrf);
-                }
+                StaticRouteNextHop::NextVrf { vrf } => q.push(StructureKind::Vrf, vrf),
                 StaticRouteNextHop::Ip { .. } | StaticRouteNextHop::Discard => {}
             }
         }
-
         for track in self.routing.track_objects.values() {
             match &track.kind {
                 TrackKind::InterfaceLineProtocol { interface } => {
-                    enqueue_structure(active, worklist, StructureKind::Interface, interface);
+                    q.push(StructureKind::Interface, interface);
                 }
                 TrackKind::IpRouteReachability { vrf: Some(vrf), .. } => {
-                    enqueue_structure(active, worklist, StructureKind::Vrf, vrf);
+                    q.push(StructureKind::Vrf, vrf);
                 }
                 TrackKind::IpRouteReachability { vrf: None, .. }
                 | TrackKind::IpSlaReachability { .. } => {}
             }
         }
-
-        self.seed_igp_and_leak_roots(active, worklist);
-        self.seed_bgp_roots(active, worklist);
+        self.seed_igp_and_leak_roots(q);
+        self.seed_bgp_roots(q);
     }
 
-    fn seed_igp_and_leak_roots(
-        &self,
-        active: &mut BTreeSet<StructureId>,
-        worklist: &mut Vec<StructureId>,
-    ) {
-        self.seed_ospf_roots(active, worklist);
-        self.seed_vrf_leak_roots(active, worklist);
-        self.seed_other_igp_roots(active, worklist);
-    }
-
-    fn seed_ospf_roots(&self, active: &mut BTreeSet<StructureId>, worklist: &mut Vec<StructureId>) {
+    #[allow(clippy::too_many_lines)]
+    fn seed_igp_and_leak_roots(&self, q: &mut ClosureQueue) {
         for proc in &self.routing.ospf_processes {
-            enqueue_structure(active, worklist, StructureKind::Vrf, &proc.vrf);
-            for iface in proc
-                .interface_areas
-                .keys()
-                .chain(&proc.passive_interfaces)
-                .chain(&proc.active_interfaces)
-                .chain(proc.interface_costs.keys())
-            {
-                enqueue_structure(active, worklist, StructureKind::Interface, iface);
-            }
+            q.push(StructureKind::Vrf, &proc.vrf);
+            q.push_all(
+                StructureKind::Interface,
+                proc.interface_areas
+                    .keys()
+                    .chain(&proc.passive_interfaces)
+                    .chain(&proc.active_interfaces)
+                    .chain(proc.interface_costs.keys())
+                    .map(String::as_str),
+            );
             if let Some(adv) = proc.advanced.as_deref() {
-                enqueue_opt(
-                    active,
-                    worklist,
+                q.push_opt(
                     StructureKind::RoutePolicy,
                     adv.default_information_originate
                         .as_ref()
@@ -1946,89 +1700,59 @@ impl NeutralConfig {
                     .values()
                     .chain(adv.redistribute_eigrp.values())
                 {
-                    enqueue_opt(
-                        active,
-                        worklist,
-                        StructureKind::RoutePolicy,
-                        policy.route_map.as_deref(),
-                    );
+                    q.push_opt(StructureKind::RoutePolicy, policy.route_map.as_deref());
                 }
-                for iface in adv
-                    .ospf_network_type
-                    .keys()
-                    .chain(&adv.ospf_mtu_ignore)
-                    .chain(adv.ospf_cost_fallback.keys())
-                    .chain(adv.bfd_interfaces.keys())
-                {
-                    enqueue_structure(active, worklist, StructureKind::Interface, iface);
-                }
+                q.push_all(
+                    StructureKind::Interface,
+                    adv.ospf_network_type
+                        .keys()
+                        .chain(&adv.ospf_mtu_ignore)
+                        .chain(adv.ospf_cost_fallback.keys())
+                        .chain(adv.bfd_interfaces.keys())
+                        .map(String::as_str),
+                );
                 for bfd_cfg in adv.bfd_interfaces.values() {
-                    enqueue_opt(
-                        active,
-                        worklist,
-                        StructureKind::BfdProfile,
-                        bfd_cfg.profile.as_deref(),
-                    );
+                    q.push_opt(StructureKind::BfdProfile, bfd_cfg.profile.as_deref());
                 }
             }
         }
         for proc in &self.routing.ospfv3_processes {
-            enqueue_structure(active, worklist, StructureKind::Vrf, &proc.vrf);
-            for iface in proc.passive_interfaces.iter().chain(proc.interfaces.keys()) {
-                enqueue_structure(active, worklist, StructureKind::Interface, iface);
-            }
+            q.push(StructureKind::Vrf, &proc.vrf);
+            q.push_all(
+                StructureKind::Interface,
+                proc.passive_interfaces
+                    .iter()
+                    .chain(proc.interfaces.keys())
+                    .map(String::as_str),
+            );
         }
-    }
-
-    fn seed_vrf_leak_roots(
-        &self,
-        active: &mut BTreeSet<StructureId>,
-        worklist: &mut Vec<StructureId>,
-    ) {
         for (vrf_key, vrf) in &self.vrfs {
             if let Some(leak) = vrf.leak_policy.as_deref() {
-                enqueue_structure(active, worklist, StructureKind::Vrf, vrf_key);
-                enqueue_structure(active, worklist, StructureKind::Vrf, &leak.vrf);
-                enqueue_opt(
-                    active,
-                    worklist,
-                    StructureKind::RoutePolicy,
-                    leak.import_route_map.as_deref(),
-                );
-                enqueue_opt(
-                    active,
-                    worklist,
-                    StructureKind::RoutePolicy,
-                    leak.export_route_map.as_deref(),
-                );
+                q.push(StructureKind::Vrf, vrf_key);
+                q.push(StructureKind::Vrf, &leak.vrf);
+                q.push_opt(StructureKind::RoutePolicy, leak.import_route_map.as_deref());
+                q.push_opt(StructureKind::RoutePolicy, leak.export_route_map.as_deref());
             }
         }
-    }
-
-    fn seed_other_igp_roots(
-        &self,
-        active: &mut BTreeSet<StructureId>,
-        worklist: &mut Vec<StructureId>,
-    ) {
         for proc in &self.routing.isis_processes {
-            enqueue_structure(active, worklist, StructureKind::Vrf, &proc.vrf);
-            for iface in proc
-                .passive_interfaces
-                .iter()
-                .chain(&proc.active_interfaces)
-            {
-                enqueue_structure(active, worklist, StructureKind::Interface, iface);
-            }
+            q.push(StructureKind::Vrf, &proc.vrf);
+            q.push_all(
+                StructureKind::Interface,
+                proc.passive_interfaces
+                    .iter()
+                    .chain(&proc.active_interfaces)
+                    .map(String::as_str),
+            );
         }
         for proc in &self.routing.eigrp_processes {
-            enqueue_structure(active, worklist, StructureKind::Vrf, &proc.vrf);
-            for iface in proc
-                .passive_interfaces
-                .iter()
-                .chain(&proc.active_interfaces)
-            {
-                enqueue_structure(active, worklist, StructureKind::Interface, iface);
-            }
+            q.push(StructureKind::Vrf, &proc.vrf);
+            q.push_all(
+                StructureKind::Interface,
+                proc.passive_interfaces
+                    .iter()
+                    .chain(&proc.active_interfaces)
+                    .map(String::as_str),
+            );
             for policy in [
                 &proc.redistribute_connected_policy,
                 &proc.redistribute_static_policy,
@@ -2038,34 +1762,28 @@ impl NeutralConfig {
             .into_iter()
             .flatten()
             {
-                enqueue_structure(active, worklist, StructureKind::RoutePolicy, policy);
+                q.push(StructureKind::RoutePolicy, policy);
             }
             for entry in proc.redistribute_eigrp.values() {
-                enqueue_opt(
-                    active,
-                    worklist,
-                    StructureKind::RoutePolicy,
-                    entry.route_map.as_deref(),
-                );
+                q.push_opt(StructureKind::RoutePolicy, entry.route_map.as_deref());
             }
         }
         for proc in &self.routing.rip_processes {
-            enqueue_structure(active, worklist, StructureKind::Vrf, &proc.vrf);
-            for iface in proc
-                .passive_interfaces
-                .iter()
-                .chain(&proc.active_interfaces)
-            {
-                enqueue_structure(active, worklist, StructureKind::Interface, iface);
-            }
+            q.push(StructureKind::Vrf, &proc.vrf);
+            q.push_all(
+                StructureKind::Interface,
+                proc.passive_interfaces
+                    .iter()
+                    .chain(&proc.active_interfaces)
+                    .map(String::as_str),
+            );
         }
     }
 
-    fn seed_bgp_roots(&self, active: &mut BTreeSet<StructureId>, worklist: &mut Vec<StructureId>) {
-        let empty_v6: BTreeMap<String, Ipv6AccessList> = BTreeMap::new();
-        let ipv6_acls = self.security.as_deref().map_or(&empty_v6, |s| &s.ipv6_acls);
+    fn seed_bgp_roots(&self, q: &mut ClosureQueue) {
+        let sec = self.security.as_deref();
         for proc in &self.routing.bgp_processes {
-            enqueue_structure(active, worklist, StructureKind::Vrf, &proc.vrf);
+            q.push(StructureKind::Vrf, &proc.vrf);
             for policy in [
                 &proc.redistribute_connected_policy,
                 &proc.redistribute_static_policy,
@@ -2077,206 +1795,200 @@ impl NeutralConfig {
             .into_iter()
             .flatten()
             {
-                enqueue_structure(active, worklist, StructureKind::RoutePolicy, policy);
+                q.push(StructureKind::RoutePolicy, policy);
             }
-            for policy in proc.network_policies.values() {
-                enqueue_structure(active, worklist, StructureKind::RoutePolicy, policy);
-            }
+            q.push_all(
+                StructureKind::RoutePolicy,
+                proc.network_policies.values().map(String::as_str),
+            );
             for agg in &proc.aggregates {
-                enqueue_opt(
-                    active,
-                    worklist,
-                    StructureKind::RoutePolicy,
-                    agg.attribute_policy.as_deref(),
-                );
+                q.push_opt(StructureKind::RoutePolicy, agg.attribute_policy.as_deref());
             }
             for pg in proc.peer_groups.values() {
                 seed_bgp_peer_policies(
-                    active,
-                    worklist,
+                    q,
                     pg.update_source.as_deref(),
-                    pg.import_policy.as_deref(),
-                    pg.export_policy.as_deref(),
+                    [
+                        pg.import_policy.as_deref(),
+                        pg.export_policy.as_deref(),
+                        pg.default_originate_route_map.as_deref(),
+                    ],
                     &pg.import_policy_chain,
                     &pg.export_policy_chain,
-                    pg.default_originate_route_map.as_deref(),
-                    pg.distribute_list_in.as_deref(),
-                    pg.distribute_list_out.as_deref(),
-                    ipv6_acls,
+                    [
+                        pg.distribute_list_in.as_deref(),
+                        pg.distribute_list_out.as_deref(),
+                    ],
+                    [pg.filter_list_in.as_deref(), pg.filter_list_out.as_deref()],
+                    sec,
                 );
-                for fl in [&pg.filter_list_in, &pg.filter_list_out]
-                    .into_iter()
-                    .flatten()
-                {
-                    enqueue_structure(active, worklist, StructureKind::AsPathAccessList, fl);
-                }
             }
             for nbr in proc.neighbors.values() {
                 seed_bgp_peer_policies(
-                    active,
-                    worklist,
+                    q,
                     nbr.update_source.as_deref(),
-                    nbr.import_policy.as_deref(),
-                    nbr.export_policy.as_deref(),
+                    [
+                        nbr.import_policy.as_deref(),
+                        nbr.export_policy.as_deref(),
+                        nbr.default_originate_route_map.as_deref(),
+                    ],
                     &nbr.import_policy_chain,
                     &nbr.export_policy_chain,
-                    nbr.default_originate_route_map.as_deref(),
-                    nbr.distribute_list_in.as_deref(),
-                    nbr.distribute_list_out.as_deref(),
-                    ipv6_acls,
+                    [
+                        nbr.distribute_list_in.as_deref(),
+                        nbr.distribute_list_out.as_deref(),
+                    ],
+                    [
+                        nbr.filter_list_in.as_deref(),
+                        nbr.filter_list_out.as_deref(),
+                    ],
+                    sec,
                 );
-                for fl in [&nbr.filter_list_in, &nbr.filter_list_out]
-                    .into_iter()
-                    .flatten()
-                {
-                    enqueue_structure(active, worklist, StructureKind::AsPathAccessList, fl);
-                }
             }
             if let Some(v6) = &proc.ipv6_unicast {
                 for nbr in &v6.activated_neighbors {
-                    if let Some(pol) = &nbr.route_policy_in {
-                        enqueue_structure(active, worklist, StructureKind::RoutePolicy, pol);
-                    }
-                    if let Some(pol) = &nbr.route_policy_out {
-                        enqueue_structure(active, worklist, StructureKind::RoutePolicy, pol);
-                    }
+                    q.push_opt(StructureKind::RoutePolicy, nbr.route_policy_in.as_deref());
+                    q.push_opt(StructureKind::RoutePolicy, nbr.route_policy_out.as_deref());
                 }
             }
         }
     }
 
-    fn seed_policy_and_service_roots(
-        &self,
-        active: &mut BTreeSet<StructureId>,
-        worklist: &mut Vec<StructureId>,
-    ) {
+    fn seed_policy_and_service_roots(&self, q: &mut ClosureQueue) {
         if let Some(sec) = self.security.as_deref() {
             for rule in &sec.nat_rules {
-                if let Some(acl) = &rule.match_acl {
-                    enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
-                }
-                if let Some(rm) = &rule.match_route_map {
-                    enqueue_structure(active, worklist, StructureKind::RoutePolicy, rm);
-                }
-                if let Some(pool) = &rule.pool_name {
-                    enqueue_structure(active, worklist, StructureKind::NatPool, pool);
-                }
-                if let Some(iface) = &rule.interface {
-                    enqueue_structure(active, worklist, StructureKind::Interface, iface);
-                }
-                if let Some(vrf) = &rule.vrf {
-                    enqueue_structure(active, worklist, StructureKind::Vrf, vrf);
-                }
+                q.push_opt(StructureKind::Ipv4Acl, rule.match_acl.as_deref());
+                q.push_opt(StructureKind::RoutePolicy, rule.match_route_map.as_deref());
+                q.push_opt(StructureKind::NatPool, rule.pool_name.as_deref());
+                q.push_opt(StructureKind::Interface, rule.interface.as_deref());
+                q.push_opt(StructureKind::Vrf, rule.vrf.as_deref());
+            }
+            for rule in sec.zone_policies.iter().filter(|r| r.enabled) {
+                q.push(StructureKind::FirewallPolicy, &rule.name);
+                q.push_all(
+                    StructureKind::SecurityZone,
+                    rule.src_zones.iter().chain(&rule.dst_zones),
+                );
+                q.push_all(
+                    StructureKind::NetworkObjectGroup,
+                    rule.src_object_groups.iter().chain(&rule.dst_object_groups),
+                );
+                q.push_all(StructureKind::ServiceObjectGroup, rule.applications.iter());
+                q.push_all(
+                    StructureKind::Ipv4Acl,
+                    rule.match_ipv4_acls.iter().map(String::as_str),
+                );
+                q.push_all(
+                    StructureKind::Ipv6Acl,
+                    rule.match_ipv6_acls.iter().map(String::as_str),
+                );
             }
         }
-
         if let Some(svc) = self.services.as_deref() {
             for vs in svc.virtual_servers.values() {
-                enqueue_structure(active, worklist, StructureKind::VirtualServer, &vs.name);
-                enqueue_structure(active, worklist, StructureKind::Vrf, &vs.vrf);
-                enqueue_structure(active, worklist, StructureKind::LbPool, &vs.pool_name);
-                if let Some(acl) = &vs.source_filter_acl {
-                    enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
-                }
+                q.push(StructureKind::VirtualServer, &vs.name);
+                q.push(StructureKind::Vrf, &vs.vrf);
+                q.push(StructureKind::LbPool, &vs.pool_name);
+                q.push_opt(StructureKind::Ipv4Acl, vs.source_filter_acl.as_deref());
             }
-        }
-
-        self.seed_zone_and_qos_roots(active, worklist);
-    }
-
-    fn seed_zone_and_qos_roots(
-        &self,
-        active: &mut BTreeSet<StructureId>,
-        worklist: &mut Vec<StructureId>,
-    ) {
-        if let Some(sec) = self.security.as_deref() {
-            for rule in sec.zone_policies.iter().filter(|r| r.enabled) {
-                enqueue_structure(active, worklist, StructureKind::FirewallPolicy, &rule.name);
-                for zone in rule.src_zones.iter().chain(&rule.dst_zones) {
-                    enqueue_structure(active, worklist, StructureKind::SecurityZone, zone);
-                }
-                for og in rule.src_object_groups.iter().chain(&rule.dst_object_groups) {
-                    enqueue_structure(active, worklist, StructureKind::NetworkObjectGroup, og);
-                }
-                for app in &rule.applications {
-                    enqueue_structure(active, worklist, StructureKind::ServiceObjectGroup, app);
-                }
-                for acl in &rule.match_ipv4_acls {
-                    enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
-                }
-                for acl in &rule.match_ipv6_acls {
-                    enqueue_structure(active, worklist, StructureKind::Ipv6Acl, acl);
-                }
-            }
-        }
-
-        if let Some(svc) = self.services.as_deref() {
             for cm in svc.qos_class_maps.values() {
-                enqueue_structure(active, worklist, StructureKind::QosClassMap, &cm.name);
+                q.push(StructureKind::QosClassMap, &cm.name);
             }
         }
     }
 
-    fn expand_structure_references(
-        &self,
-        current: &StructureId,
-        active: &mut BTreeSet<StructureId>,
-        worklist: &mut Vec<StructureId>,
-    ) {
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+    fn expand_structure_references(&self, current: &StructureId, q: &mut ClosureQueue) {
+        let sec = self.security.as_deref();
         match current.kind {
-            StructureKind::Ipv4Acl => self.expand_ipv4_acl(&current.name, active, worklist),
-            StructureKind::Ipv6Acl => self.expand_ipv6_acl(&current.name, active, worklist),
-            StructureKind::NetworkObjectGroup => {
-                if let Some(group) = self
-                    .security
-                    .as_deref()
-                    .and_then(|s| s.network_object_groups.get(&current.name))
-                {
-                    for nested in &group.nested_groups {
-                        enqueue_structure(
-                            active,
-                            worklist,
+            StructureKind::Ipv4Acl => {
+                if let Some(acl) = sec.and_then(|s| s.ipv4_acls.get(&current.name)) {
+                    for l in &acl.lines {
+                        q.push_opt(
                             StructureKind::NetworkObjectGroup,
-                            nested,
+                            l.src_object_group.as_deref(),
+                        );
+                        q.push_opt(
+                            StructureKind::NetworkObjectGroup,
+                            l.dst_object_group.as_deref(),
+                        );
+                        q.push_opt(
+                            StructureKind::ServiceObjectGroup,
+                            l.service_object_group.as_deref(),
                         );
                     }
+                }
+            }
+            StructureKind::Ipv6Acl => {
+                if let Some(acl) = sec.and_then(|s| s.ipv6_acls.get(&current.name)) {
+                    for l in &acl.lines {
+                        q.push_opt(
+                            StructureKind::NetworkObjectGroup,
+                            l.src_object_group.as_deref(),
+                        );
+                        q.push_opt(
+                            StructureKind::NetworkObjectGroup,
+                            l.dst_object_group.as_deref(),
+                        );
+                        q.push_opt(
+                            StructureKind::ServiceObjectGroup,
+                            l.service_object_group.as_deref(),
+                        );
+                    }
+                }
+            }
+            StructureKind::NetworkObjectGroup => {
+                if let Some(g) = sec.and_then(|s| s.network_object_groups.get(&current.name)) {
+                    q.push_all(
+                        StructureKind::NetworkObjectGroup,
+                        g.nested_groups.iter().map(String::as_str),
+                    );
                 }
             }
             StructureKind::ServiceObjectGroup => {
-                if let Some(group) = self
-                    .security
+                if let Some(g) = sec.and_then(|s| s.service_object_groups.get(&current.name)) {
+                    q.push_all(
+                        StructureKind::ServiceObjectGroup,
+                        g.nested_groups.iter().map(String::as_str),
+                    );
+                }
+            }
+            StructureKind::RoutePolicy => self.expand_route_policy(&current.name, q),
+            StructureKind::PbrPolicy => {
+                if let Some(pbr) = self
+                    .overlays
                     .as_deref()
-                    .and_then(|s| s.service_object_groups.get(&current.name))
+                    .and_then(|o| o.pbr_policies.get(&current.name))
                 {
-                    for nested in &group.nested_groups {
-                        enqueue_structure(
-                            active,
-                            worklist,
-                            StructureKind::ServiceObjectGroup,
-                            nested,
-                        );
+                    for entry in &pbr.entries {
+                        q.push_opt(StructureKind::Ipv4Acl, entry.match_acl.as_deref());
+                        q.push_opt(StructureKind::Vrf, entry.set_next_vrf.as_deref());
                     }
                 }
             }
-            StructureKind::RoutePolicy => self.expand_route_policy(&current.name, active, worklist),
-            StructureKind::PbrPolicy => self.expand_pbr_policy(&current.name, active, worklist),
             StructureKind::SecurityZone => {
-                if let Some(zone) = self
-                    .security
-                    .as_deref()
-                    .and_then(|s| s.security_zones.get(&current.name))
-                {
-                    for iface in &zone.interfaces {
-                        enqueue_structure(active, worklist, StructureKind::Interface, iface);
-                    }
+                if let Some(zone) = sec.and_then(|s| s.security_zones.get(&current.name)) {
+                    q.push_all(
+                        StructureKind::Interface,
+                        zone.interfaces.iter().map(String::as_str),
+                    );
                 }
             }
             StructureKind::NacUserRole => {
-                self.expand_nac_user_role(&current.name, active, worklist);
+                if let Some(role) = self
+                    .services
+                    .as_deref()
+                    .and_then(|s| s.nac_user_roles.get(&current.name))
+                {
+                    q.push_opt_vlan(role.vlan_id);
+                    if let Some(policy) = &role.policy {
+                        q.push_acl_maybe_v6(policy, sec);
+                    }
+                }
             }
             StructureKind::RouteCondition => {
                 if let Some(rc) = self.policy.route_conditions.get(&current.name) {
-                    enqueue_structure(active, worklist, StructureKind::Vrf, &rc.vrf);
+                    q.push(StructureKind::Vrf, &rc.vrf);
                 }
             }
             StructureKind::QosClassMap => {
@@ -2288,16 +2000,12 @@ impl NeutralConfig {
                     for clause in &cm.clauses {
                         match &clause.criterion {
                             QosMatchCriterion::Ipv4AccessGroup(acl) => {
-                                enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
+                                q.push(StructureKind::Ipv4Acl, acl);
                             }
                             QosMatchCriterion::Ipv6AccessGroup(acl) => {
-                                enqueue_structure(active, worklist, StructureKind::Ipv6Acl, acl);
+                                q.push(StructureKind::Ipv6Acl, acl);
                             }
-                            QosMatchCriterion::Dscp(_)
-                            | QosMatchCriterion::Cos(_)
-                            | QosMatchCriterion::Precedence(_)
-                            | QosMatchCriterion::Protocol(_)
-                            | QosMatchCriterion::QosGroup(_) => {}
+                            _ => {}
                         }
                     }
                 }
@@ -2316,122 +2024,46 @@ impl NeutralConfig {
         }
     }
 
-    fn expand_ipv6_acl(
-        &self,
-        name: &str,
-        active: &mut BTreeSet<StructureId>,
-        worklist: &mut Vec<StructureId>,
-    ) {
-        let Some(acl) = self.security.as_deref().and_then(|s| s.ipv6_acls.get(name)) else {
-            return;
-        };
-        for line in &acl.lines {
-            enqueue_opt(
-                active,
-                worklist,
-                StructureKind::NetworkObjectGroup,
-                line.src_object_group.as_deref(),
-            );
-            enqueue_opt(
-                active,
-                worklist,
-                StructureKind::NetworkObjectGroup,
-                line.dst_object_group.as_deref(),
-            );
-            enqueue_opt(
-                active,
-                worklist,
-                StructureKind::ServiceObjectGroup,
-                line.service_object_group.as_deref(),
-            );
-        }
-    }
-
-    fn expand_ipv4_acl(
-        &self,
-        name: &str,
-        active: &mut BTreeSet<StructureId>,
-        worklist: &mut Vec<StructureId>,
-    ) {
-        let Some(acl) = self.security.as_deref().and_then(|s| s.ipv4_acls.get(name)) else {
-            return;
-        };
-        for line in &acl.lines {
-            enqueue_opt(
-                active,
-                worklist,
-                StructureKind::NetworkObjectGroup,
-                line.src_object_group.as_deref(),
-            );
-            enqueue_opt(
-                active,
-                worklist,
-                StructureKind::NetworkObjectGroup,
-                line.dst_object_group.as_deref(),
-            );
-            enqueue_opt(
-                active,
-                worklist,
-                StructureKind::ServiceObjectGroup,
-                line.service_object_group.as_deref(),
-            );
-        }
-    }
-
-    fn expand_route_policy(
-        &self,
-        name: &str,
-        active: &mut BTreeSet<StructureId>,
-        worklist: &mut Vec<StructureId>,
-    ) {
+    fn expand_route_policy(&self, name: &str, q: &mut ClosureQueue) {
         let Some(rp) = self.policy.route_policies.get(name) else {
             return;
         };
+        let sec = self.security.as_deref();
         for stmt in &rp.statements {
-            for pl in stmt
-                .match_prefix_lists
-                .iter()
-                .chain(&stmt.match_not_prefix_lists)
-            {
-                enqueue_structure(active, worklist, StructureKind::PrefixList, pl);
-            }
+            q.push_all(
+                StructureKind::PrefixList,
+                stmt.match_prefix_lists
+                    .iter()
+                    .chain(&stmt.match_not_prefix_lists)
+                    .map(String::as_str),
+            );
             for acl in &stmt.match_acls {
-                enqueue_structure(active, worklist, StructureKind::Ipv4Acl, acl);
-                if self
-                    .security
-                    .as_deref()
-                    .is_some_and(|s| s.ipv6_acls.contains_key(acl))
-                {
-                    enqueue_structure(active, worklist, StructureKind::Ipv6Acl, acl);
-                }
+                q.push_acl_maybe_v6(acl, sec);
             }
-            for cl in stmt
-                .match_communities
-                .iter()
-                .chain(&stmt.match_not_communities)
-                .chain(&stmt.delete_communities)
-            {
-                enqueue_structure(active, worklist, StructureKind::CommunityList, cl);
-            }
+            q.push_all(
+                StructureKind::CommunityList,
+                stmt.match_communities
+                    .iter()
+                    .chain(&stmt.match_not_communities)
+                    .chain(&stmt.delete_communities)
+                    .map(String::as_str),
+            );
             for cl in stmt.set_communities.iter().chain(&stmt.add_communities) {
                 if self.policy.community_lists.contains_key(cl) {
-                    enqueue_structure(active, worklist, StructureKind::CommunityList, cl);
+                    q.push(StructureKind::CommunityList, cl);
                 }
             }
-            for apl in &stmt.match_as_path_lists {
-                enqueue_structure(active, worklist, StructureKind::AsPathAccessList, apl);
-            }
-            if let Some(callee) = &stmt.call_policy {
-                let clean = callee.strip_prefix('!').map_or(callee.as_str(), str::trim);
-                enqueue_structure(active, worklist, StructureKind::RoutePolicy, clean);
-            }
-            for mp in &stmt.match_policies {
-                let clean = mp.strip_prefix('!').map_or(mp.as_str(), str::trim);
-                enqueue_structure(active, worklist, StructureKind::RoutePolicy, clean);
+            q.push_all(
+                StructureKind::AsPathAccessList,
+                stmt.match_as_path_lists.iter().map(String::as_str),
+            );
+            for pol in stmt.call_policy.iter().chain(&stmt.match_policies) {
+                let clean = pol.strip_prefix('!').map_or(pol.as_str(), str::trim);
+                q.push(StructureKind::RoutePolicy, clean);
             }
             for cond in &stmt.match_conditions {
                 let clean = cond.strip_prefix('!').map_or(cond.as_str(), str::trim);
-                enqueue_structure(active, worklist, StructureKind::RouteCondition, clean);
+                q.push(StructureKind::RouteCondition, clean);
             }
             for inst in &stmt.match_instances {
                 let vrf = if inst.eq_ignore_ascii_case("master") {
@@ -2439,62 +2071,7 @@ impl NeutralConfig {
                 } else {
                     inst.as_str()
                 };
-                enqueue_structure(active, worklist, StructureKind::Vrf, vrf);
-            }
-        }
-    }
-
-    fn expand_pbr_policy(
-        &self,
-        name: &str,
-        active: &mut BTreeSet<StructureId>,
-        worklist: &mut Vec<StructureId>,
-    ) {
-        let Some(pbr) = self
-            .overlays
-            .as_deref()
-            .and_then(|o| o.pbr_policies.get(name))
-        else {
-            return;
-        };
-        for entry in &pbr.entries {
-            enqueue_opt(
-                active,
-                worklist,
-                StructureKind::Ipv4Acl,
-                entry.match_acl.as_deref(),
-            );
-            enqueue_opt(
-                active,
-                worklist,
-                StructureKind::Vrf,
-                entry.set_next_vrf.as_deref(),
-            );
-        }
-    }
-
-    fn expand_nac_user_role(
-        &self,
-        name: &str,
-        active: &mut BTreeSet<StructureId>,
-        worklist: &mut Vec<StructureId>,
-    ) {
-        let Some(role) = self
-            .services
-            .as_deref()
-            .and_then(|s| s.nac_user_roles.get(name))
-        else {
-            return;
-        };
-        enqueue_opt_vlan(active, worklist, role.vlan_id);
-        if let Some(policy) = &role.policy {
-            enqueue_structure(active, worklist, StructureKind::Ipv4Acl, policy);
-            if self
-                .security
-                .as_deref()
-                .is_some_and(|s| s.ipv6_acls.contains_key(policy))
-            {
-                enqueue_structure(active, worklist, StructureKind::Ipv6Acl, policy);
+                q.push(StructureKind::Vrf, vrf);
             }
         }
     }
@@ -2522,78 +2099,34 @@ fn prune_zone_policies_vec(
     }
 }
 
-fn enqueue_structure(
-    active: &mut BTreeSet<StructureId>,
-    worklist: &mut Vec<StructureId>,
-    kind: StructureKind,
-    name: &str,
-) {
-    let id = StructureId::new(kind, name);
-    if active.insert(id.clone()) {
-        worklist.push(id);
-    }
-}
-
-fn enqueue_opt(
-    active: &mut BTreeSet<StructureId>,
-    worklist: &mut Vec<StructureId>,
-    kind: StructureKind,
-    name: Option<&str>,
-) {
-    if let Some(name) = name {
-        enqueue_structure(active, worklist, kind, name);
-    }
-}
-
-fn enqueue_vlan(active: &mut BTreeSet<StructureId>, worklist: &mut Vec<StructureId>, vlan: u16) {
-    enqueue_structure(active, worklist, StructureKind::Vlan, &vlan.to_string());
-}
-
-fn enqueue_opt_vlan(
-    active: &mut BTreeSet<StructureId>,
-    worklist: &mut Vec<StructureId>,
-    vlan: Option<u16>,
-) {
-    if let Some(vlan) = vlan {
-        enqueue_vlan(active, worklist, vlan);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn seed_bgp_peer_policies(
-    active: &mut BTreeSet<StructureId>,
-    worklist: &mut Vec<StructureId>,
+    q: &mut ClosureQueue,
     update_source: Option<&str>,
-    import_policy: Option<&str>,
-    export_policy: Option<&str>,
+    single_policies: [Option<&str>; 3],
     import_policy_chain: &[String],
     export_policy_chain: &[String],
-    default_originate_route_map: Option<&str>,
-    distribute_list_in: Option<&str>,
-    distribute_list_out: Option<&str>,
-    ipv6_acls: &BTreeMap<String, Ipv6AccessList>,
+    distribute_lists: [Option<&str>; 2],
+    filter_lists: [Option<&str>; 2],
+    sec: Option<&SecurityConfig>,
 ) {
-    if let Some(src) = update_source {
-        enqueue_structure(active, worklist, StructureKind::Interface, src);
+    q.push_opt(StructureKind::Interface, update_source);
+    for pol in single_policies.into_iter().flatten() {
+        q.push(StructureKind::RoutePolicy, pol);
     }
-    for pol in [import_policy, export_policy, default_originate_route_map]
-        .into_iter()
-        .flatten()
-    {
-        enqueue_structure(active, worklist, StructureKind::RoutePolicy, pol);
+    q.push_all(
+        StructureKind::RoutePolicy,
+        import_policy_chain
+            .iter()
+            .chain(export_policy_chain)
+            .map(String::as_str),
+    );
+    for dl in distribute_lists.into_iter().flatten() {
+        q.push_acl_maybe_v6(dl, sec);
+        q.push(StructureKind::PrefixList, dl);
     }
-    for pol in import_policy_chain.iter().chain(export_policy_chain) {
-        enqueue_structure(active, worklist, StructureKind::RoutePolicy, pol);
-    }
-    for dl in [distribute_list_in, distribute_list_out]
-        .into_iter()
-        .flatten()
-    {
-        enqueue_structure(active, worklist, StructureKind::Ipv4Acl, dl);
-        enqueue_structure(active, worklist, StructureKind::PrefixList, dl);
-        if ipv6_acls.contains_key(dl) {
-            enqueue_structure(active, worklist, StructureKind::Ipv6Acl, dl);
-        }
+    for fl in filter_lists.into_iter().flatten() {
+        q.push(StructureKind::AsPathAccessList, fl);
     }
 }
 

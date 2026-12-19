@@ -1,87 +1,47 @@
 //! Round-trip, cross-vendor, and `ConfigView` parity tests for
 //! [`AristaEosCodec`] and [`JuniperJunosCodec`].
 
+use crate::common::{
+    assert_config_view_base_parity,
+    assert_lossless_roundtrip as assert_lossless_same_vendor_roundtrip,
+    assert_next_vrf_static_route_unsupported, assert_zero_residual, has_def, has_ref, ipv4_acl,
+    ipv6_acl, lower_raw, render_and_relower, repo_root, v4_pfx,
+};
 use hier_config_codecs::platforms::arista_eos::{
     canonicalize_eos_interface_name, canonicalize_port_token,
 };
-use hier_config_codecs::{codec_for_platform, lower_tree, render_tree};
+use hier_config_codecs::{lower_tree, render_tree};
 use hier_config_core::view::InterfaceDot1qMode;
 use hier_config_core::{Platform, Tree, config_view};
 use hier_config_ir::{
-    AclAction, DEFAULT_VRF, IpPrefix, IpProtocol, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig,
-    PortRange, REDACTION_PLACEHOLDER, RenderError, RenderMode, StaticRoute, StaticRouteNextHop,
-    StructureId, StructureKind, SwitchportMode,
+    AclAction, IpProtocol, NeutralDeviceConfig, PortRange, REDACTION_PLACEHOLDER, RenderError,
+    RenderMode, StaticRouteNextHop, StructureKind, SwitchportMode,
 };
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates dir")
-        .parent()
-        .expect("repo root")
-        .to_path_buf()
-}
-
-fn assert_lossless_same_vendor_roundtrip(platform: Platform, raw: &str) -> NeutralDeviceConfig {
-    let source = Tree::from_str(platform, raw).expect("parse source config");
-    let codec = codec_for_platform(platform).expect("registered codec");
-    let canonical = codec.canonicalize_tree(&source).expect("canonicalize tree");
-
-    let lowered = lower_tree(&source).expect("lower tree");
-    let rendered =
-        render_tree(&lowered, platform, RenderMode::Strict).expect("same-vendor strict render");
-    assert!(rendered.dropped_residual.is_none());
-
-    let forward_diff = canonical
-        .config_to_get_to(&rendered.tree)
-        .expect("forward remediation diff");
-    assert!(
-        forward_diff.is_empty(),
-        "expected empty canonical -> rendered diff for {platform:?}, got:\n{:?}\n--- canonical ---\n{:?}\n--- rendered ---\n{:?}",
-        forward_diff.lines(forward_diff.root, false),
-        canonical.lines(canonical.root, false),
-        rendered.tree.lines(rendered.tree.root, false),
-    );
-
-    let reverse_diff = rendered
-        .tree
-        .config_to_get_to(&canonical)
-        .expect("reverse remediation diff");
-    assert!(
-        reverse_diff.is_empty(),
-        "expected empty rendered -> canonical diff for {platform:?}, got:\n{:?}",
-        reverse_diff.lines(reverse_diff.root, false),
-    );
-
-    let relowered = lower_tree(&rendered.tree).expect("re-lower rendered tree");
-    assert_eq!(relowered.neutral, lowered.neutral);
-
-    lowered
+fn read_fixture(rel_path: &str) -> String {
+    std::fs::read_to_string(repo_root().join(rel_path))
+        .unwrap_or_else(|e| panic!("read {rel_path}: {e}"))
 }
 
 #[test]
 fn eos_r2_fixture_lossless_roundtrip() {
-    let path = repo_root().join("testdata/batfish/static_l3_ios_eos_junos/configs/r2-eos.cfg");
-    let raw = std::fs::read_to_string(&path).expect("read r2-eos.cfg");
-
+    let raw = read_fixture("testdata/batfish/static_l3_ios_eos_junos/configs/r2-eos.cfg");
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::AristaEos, &raw);
-    assert_eq!(lowered.neutral.system.hostname.as_deref(), Some("r2-eos"));
-    assert_eq!(lowered.neutral.interfaces.len(), 3);
-    assert_eq!(lowered.neutral.routing.static_routes.len(), 7);
+    let m = &lowered.neutral;
+    assert_eq!(m.system.hostname.as_deref(), Some("r2-eos"));
+    assert_eq!(m.interfaces.len(), 3);
+    assert_eq!(m.routing.static_routes.len(), 7);
     assert_eq!(
-        lowered.neutral.interfaces["Ethernet1"].switchport_mode(),
+        m.interfaces["Ethernet1"].switchport_mode(),
         Some(SwitchportMode::Routed)
     );
     assert_eq!(
-        lowered.neutral.interfaces["Ethernet1"].ipv4_addresses(),
-        vec!["198.51.100.2/30".parse::<Ipv4Prefix>().unwrap()]
+        m.interfaces["Ethernet1"].ipv4_addresses(),
+        vec![v4_pfx("198.51.100.2/30")]
     );
     assert!(
-        lowered
-            .neutral
-            .routing
+        m.routing
             .static_routes
             .iter()
             .any(|r| r.next_hop == StaticRouteNextHop::Discard)
@@ -92,84 +52,44 @@ fn eos_r2_fixture_lossless_roundtrip() {
 
 #[test]
 fn eos_sw1_vlan_lag_vrf_fixture_lossless_roundtrip() {
-    let path = repo_root().join("testdata/batfish/vlan_lag_vrf/configs/sw1-eos.cfg");
-    let raw = std::fs::read_to_string(&path).expect("read sw1-eos.cfg");
-
+    let raw = read_fixture("testdata/batfish/vlan_lag_vrf/configs/sw1-eos.cfg");
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::AristaEos, &raw);
-    assert_eq!(lowered.neutral.system.hostname.as_deref(), Some("sw1-eos"));
-    assert!(
-        lowered.residual.is_empty(),
-        "expected zero residuals on sw1-eos.cfg, got: {:?}",
-        lowered.residual.leaf_lineages()
-    );
+    let m = &lowered.neutral;
+    assert_eq!(m.system.hostname.as_deref(), Some("sw1-eos"));
+    assert_zero_residual(&lowered, "sw1-eos.cfg");
+    let vlans = m.vlans().expect("vlans");
+    assert_eq!(vlans.len(), 2);
+    assert_eq!(vlans[&10].name.as_deref(), Some("BLUE_NET"));
+    assert_eq!(vlans[&20].name.as_deref(), Some("RED_NET"));
+    assert!(m.vrfs.contains_key("BLUE") && m.vrfs.contains_key("RED"));
+    assert_eq!(m.interfaces["Ethernet1"].bundle_id(), Some("Port-Channel1"));
     assert_eq!(
-        lowered
-            .neutral
-            .vlans()
-            .map_or(0, std::collections::BTreeMap::len),
-        2
-    );
-    assert_eq!(
-        lowered.neutral.vlans().unwrap()[&10].name.as_deref(),
-        Some("BLUE_NET")
-    );
-    assert_eq!(
-        lowered.neutral.vlans().unwrap()[&20].name.as_deref(),
-        Some("RED_NET")
-    );
-    assert!(lowered.neutral.vrfs.contains_key("BLUE"));
-    assert!(lowered.neutral.vrfs.contains_key("RED"));
-    assert_eq!(
-        lowered.neutral.interfaces["Ethernet1"].bundle_id(),
-        Some("Port-Channel1")
-    );
-    assert_eq!(
-        lowered.neutral.interfaces["Port-Channel1"]
+        m.interfaces["Port-Channel1"]
             .allowed_vlans()
             .map(|v| v.iter().collect::<BTreeSet<_>>()),
         Some(BTreeSet::from([10, 20]))
     );
-    assert_eq!(lowered.neutral.interfaces["Vlan10"].vrf(), Some("BLUE"));
-    assert!(
-        lowered
-            .neutral
-            .defined_structures
-            .as_deref()
-            .is_some_and(|s| s.contains(&StructureId::new(StructureKind::Vrf, "BLUE")))
-    );
-    assert!(
-        lowered
-            .neutral
-            .structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| r.target == StructureId::new(StructureKind::Interface, "Port-Channel1"))
-    );
+    assert_eq!(m.interfaces["Vlan10"].vrf(), Some("BLUE"));
+    assert!(has_def(m, StructureKind::Vrf, "BLUE"));
+    assert!(has_ref(m, StructureKind::Interface, "Port-Channel1"));
 }
 
 #[test]
 fn junos_r3_fixture_lossless_roundtrip() {
-    let path = repo_root().join("testdata/batfish/static_l3_ios_eos_junos/configs/r3-junos.cfg");
-    let raw = std::fs::read_to_string(&path).expect("read r3-junos.cfg");
-
+    let raw = read_fixture("testdata/batfish/static_l3_ios_eos_junos/configs/r3-junos.cfg");
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::JuniperJunos, &raw);
-    assert_eq!(lowered.neutral.system.hostname.as_deref(), Some("r3-junos"));
-    assert!(
-        lowered.residual.is_empty(),
-        "expected zero residuals on r3-junos.cfg, got: {:?}",
-        lowered.residual.leaf_lineages()
-    );
+    let m = &lowered.neutral;
+    assert_eq!(m.system.hostname.as_deref(), Some("r3-junos"));
+    assert_zero_residual(&lowered, "r3-junos.cfg");
     assert_eq!(
-        lowered.neutral.interfaces["ge-0/0/0"]
-            .description
-            .as_deref(),
+        m.interfaces["ge-0/0/0"].description.as_deref(),
         Some("Transit link to r2-eos")
     );
     assert_eq!(
-        lowered.neutral.interfaces["ge-0/0/0.0"].ipv4_addresses(),
-        vec!["198.51.100.6/30".parse::<Ipv4Prefix>().unwrap()]
+        m.interfaces["ge-0/0/0.0"].ipv4_addresses(),
+        vec![v4_pfx("198.51.100.6/30")]
     );
-    assert_eq!(lowered.neutral.routing.static_routes.len(), 3);
+    assert_eq!(m.routing.static_routes.len(), 3);
 }
 
 #[test]
@@ -287,7 +207,8 @@ spanning-tree mode mstp
 }
 
 fn assert_eos_mixed_residuals_model(lowered: &NeutralDeviceConfig) {
-    assert_eq!(lowered.neutral.system.hostname.as_deref(), Some("eos-edge"));
+    let m = &lowered.neutral;
+    assert_eq!(m.system.hostname.as_deref(), Some("eos-edge"));
     for iface in [
         "Ethernet1",
         "Ethernet2",
@@ -295,34 +216,18 @@ fn assert_eos_mixed_residuals_model(lowered: &NeutralDeviceConfig) {
         "Loopback0",
         "Management1",
     ] {
-        assert!(lowered.neutral.interfaces.contains_key(iface));
+        assert!(m.interfaces.contains_key(iface));
     }
-    assert!(!lowered.neutral.interfaces["Port-Channel1"].enabled);
+    assert!(!m.interfaces["Port-Channel1"].enabled);
     assert_eq!(
-        lowered.neutral.interfaces["Ethernet2"].switchport_mode(),
+        m.interfaces["Ethernet2"].switchport_mode(),
         Some(SwitchportMode::Access)
     );
-    assert_eq!(
-        lowered.neutral.ipv4_acls().unwrap()["INGRESS_V4"]
-            .lines
-            .len(),
-        5
-    );
-    assert_eq!(
-        lowered.neutral.ipv4_acls().unwrap()["INGRESS_V4"].lines[0].dst_ports,
-        vec![PortRange::single(80)]
-    );
-    assert_eq!(
-        lowered.neutral.ipv6_acls().unwrap()["INGRESS_V6"]
-            .lines
-            .len(),
-        2
-    );
-
-    assert_eq!(
-        lowered.neutral.stp().map(|s| s.mode),
-        Some(hier_config_ir::StpMode::Mstp)
-    );
+    let v4 = ipv4_acl(m, "INGRESS_V4");
+    assert_eq!(v4.lines.len(), 5);
+    assert_eq!(v4.lines[0].dst_ports, vec![PortRange::single(80)]);
+    assert_eq!(ipv6_acl(m, "INGRESS_V6").lines.len(), 2);
+    assert_eq!(m.stp().map(|s| s.mode), Some(hier_config_ir::StpMode::Mstp));
 
     let residual_lineages = lowered.residual.leaf_lineages();
     assert_eq!(residual_lineages.len(), 2);
@@ -394,59 +299,29 @@ set system services ssh root-login deny
 }
 
 fn assert_junos_full_feature_model(lowered: &NeutralDeviceConfig) {
+    let m = &lowered.neutral;
+    assert_eq!(m.system.hostname.as_deref(), Some("junos-core"));
+    assert_eq!(m.vlans().expect("vlans").len(), 2);
+    assert!(m.vrfs.contains_key("CUST"));
+    assert_eq!(m.interfaces["ge-0/0/1"].bundle_id(), Some("ae0"));
+    assert!(!m.interfaces["ge-0/0/2"].enabled);
     assert_eq!(
-        lowered.neutral.system.hostname.as_deref(),
-        Some("junos-core")
-    );
-    assert_eq!(
-        lowered
-            .neutral
-            .vlans()
-            .map_or(0, std::collections::BTreeMap::len),
-        2
-    );
-    assert!(lowered.neutral.vrfs.contains_key("CUST"));
-    assert_eq!(
-        lowered.neutral.interfaces["ge-0/0/1"].bundle_id(),
-        Some("ae0")
-    );
-    assert!(!lowered.neutral.interfaces["ge-0/0/2"].enabled);
-    assert_eq!(
-        lowered.neutral.interfaces["ge-0/0/4.0"].switchport_mode(),
+        m.interfaces["ge-0/0/4.0"].switchport_mode(),
         Some(SwitchportMode::Access)
     );
+    assert_eq!(m.interfaces["ge-0/0/4.0"].access_vlan(), Some(10));
     assert_eq!(
-        lowered.neutral.interfaces["ge-0/0/4.0"].access_vlan(),
-        Some(10)
-    );
-    assert_eq!(
-        lowered.neutral.interfaces["ge-0/0/5.0"]
+        m.interfaces["ge-0/0/5.0"]
             .allowed_vlans()
             .map(|v| v.iter().collect::<BTreeSet<_>>()),
         Some(BTreeSet::from([10, 20]))
     );
-    assert_eq!(
-        lowered.neutral.ipv4_acls().unwrap()["EDGE_IN"].lines.len(),
-        2
-    );
-    assert_eq!(
-        lowered.neutral.ipv4_acls().unwrap()["EDGE_IN"].lines[0].action,
-        AclAction::Permit
-    );
-    assert_eq!(
-        lowered.neutral.ipv4_acls().unwrap()["EDGE_IN"].lines[1].action,
-        AclAction::Deny
-    );
-    assert_eq!(
-        lowered.neutral.ipv4_acls().unwrap()["EDGE_IN"].lines[0].protocol,
-        IpProtocol::Tcp
-    );
-    assert_eq!(
-        lowered.neutral.ipv6_acls().unwrap()["EDGE_V6_IN"]
-            .lines
-            .len(),
-        1
-    );
+    let edge = ipv4_acl(m, "EDGE_IN");
+    assert_eq!(edge.lines.len(), 2);
+    assert_eq!(edge.lines[0].action, AclAction::Permit);
+    assert_eq!(edge.lines[1].action, AclAction::Deny);
+    assert_eq!(edge.lines[0].protocol, IpProtocol::Tcp);
+    assert_eq!(ipv6_acl(m, "EDGE_V6_IN").lines.len(), 1);
     assert_eq!(
         lowered.residual.leaf_lineages(),
         vec![vec!["set system services ssh root-login deny"]]
@@ -484,57 +359,29 @@ ip route 198.51.100.0/24 192.0.2.2
 ip route 203.0.113.0/24 Null0
 ipv6 route 2001:db8:2::/64 2001:db8:1::2
 ";
-    let eos_tree = Tree::from_str(Platform::AristaEos, eos_raw).expect("parse eos");
-    let eos_lowered = lower_tree(&eos_tree).expect("lower eos");
-    assert!(
-        eos_lowered.residual.is_empty(),
-        "unexpected eos residuals: {:?}",
-        eos_lowered.residual.leaf_lineages()
-    );
+    let eos_lowered = lower_raw(Platform::AristaEos, eos_raw);
+    assert_zero_residual(&eos_lowered, "eos xlat");
 
-    let junos_rendered = render_tree(&eos_lowered, Platform::JuniperJunos, RenderMode::Strict)
-        .expect("EOS -> Junos strict render");
-    assert!(junos_rendered.dropped_residual.is_none());
-    assert_eq!(junos_rendered.tree.driver.platform, Platform::JuniperJunos);
-
-    let junos_relowered = lower_tree(&junos_rendered.tree).expect("lower translated junos");
-    assert!(junos_relowered.residual.is_empty());
-    assert_eq!(
-        junos_relowered.neutral.system.hostname.as_deref(),
-        Some("xlat-rtr")
-    );
-    assert_eq!(
-        junos_relowered
-            .neutral
-            .vlans()
-            .map_or(0, std::collections::BTreeMap::len),
-        1
-    );
-    assert!(junos_relowered.neutral.vrfs.contains_key("CUST"));
-    assert_eq!(junos_relowered.neutral.routing.static_routes.len(), 3);
-    assert_eq!(
-        junos_relowered.neutral.ipv4_acls().unwrap()["EDGE_IN"]
-            .lines
-            .len(),
-        2
-    );
+    let (junos_tree, junos_relowered) = render_and_relower(&eos_lowered, Platform::JuniperJunos);
+    assert_eq!(junos_tree.driver.platform, Platform::JuniperJunos);
+    assert_zero_residual(&junos_relowered, "junos xlat");
+    let jm = &junos_relowered.neutral;
+    assert_eq!(jm.system.hostname.as_deref(), Some("xlat-rtr"));
+    assert_eq!(jm.vlans().expect("vlans").len(), 1);
+    assert!(jm.vrfs.contains_key("CUST"));
+    assert_eq!(jm.routing.static_routes.len(), 3);
+    assert_eq!(ipv4_acl(jm, "EDGE_IN").lines.len(), 2);
 }
 
 #[test]
 fn cross_vendor_junos_to_eos_residual_free() {
-    let r3_path = repo_root().join("testdata/batfish/static_l3_ios_eos_junos/configs/r3-junos.cfg");
-    let r3_raw = std::fs::read_to_string(&r3_path).expect("read r3-junos.cfg");
-    let junos_tree = Tree::from_str(Platform::JuniperJunos, &r3_raw).expect("parse r3-junos");
-    let junos_lowered = lower_tree(&junos_tree).expect("lower r3-junos");
-    assert!(junos_lowered.residual.is_empty());
+    let r3_raw = read_fixture("testdata/batfish/static_l3_ios_eos_junos/configs/r3-junos.cfg");
+    let junos_lowered = lower_raw(Platform::JuniperJunos, &r3_raw);
+    assert_zero_residual(&junos_lowered, "r3-junos");
 
-    let eos_rendered = render_tree(&junos_lowered, Platform::AristaEos, RenderMode::Strict)
-        .expect("Junos -> EOS strict render");
-    assert!(eos_rendered.dropped_residual.is_none());
-    assert_eq!(eos_rendered.tree.driver.platform, Platform::AristaEos);
-
-    let eos_relowered = lower_tree(&eos_rendered.tree).expect("lower translated eos");
-    assert!(eos_relowered.residual.is_empty());
+    let (eos_tree, eos_relowered) = render_and_relower(&junos_lowered, Platform::AristaEos);
+    assert_eq!(eos_tree.driver.platform, Platform::AristaEos);
+    assert_zero_residual(&eos_relowered, "eos xlat");
     assert_eq!(
         eos_relowered.neutral.system.hostname.as_deref(),
         Some("r3-junos")
@@ -572,8 +419,7 @@ ip routing
 interface Ethernet1
    ip address 192.0.2.1/30
 ";
-    let eos_tree = Tree::from_str(Platform::AristaEos, eos_raw).expect("parse eos");
-    let eos_lowered = lower_tree(&eos_tree).expect("lower eos");
+    let eos_lowered = lower_raw(Platform::AristaEos, eos_raw);
     assert_eq!(eos_lowered.residual.leaf_lineages().len(), 2);
 
     let err = render_tree(&eos_lowered, Platform::JuniperJunos, RenderMode::Strict)
@@ -613,8 +459,7 @@ set system host-name junos-with-res
 set system services ssh root-login deny
 set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.2/30
 ";
-    let junos_tree = Tree::from_str(Platform::JuniperJunos, junos_raw).expect("parse junos");
-    let junos_lowered = lower_tree(&junos_tree).expect("lower junos");
+    let junos_lowered = lower_raw(Platform::JuniperJunos, junos_raw);
 
     let junos_err = render_tree(&junos_lowered, Platform::AristaEos, RenderMode::Strict)
         .expect_err("strict Junos -> EOS must fail with residuals");
@@ -642,54 +487,19 @@ set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.2/30
 
 #[test]
 fn unsupported_next_vrf_static_route_returns_error() {
-    let mut model = NeutralConfig::new();
-    model.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.to_string(),
-        prefix: IpPrefix::V4("10.0.0.0/8".parse::<Ipv4Prefix>().unwrap()),
-        next_hop: StaticRouteNextHop::NextVrf {
-            vrf: "OTHER".to_string(),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-    let dev = NeutralDeviceConfig::from_model(model);
-
-    for target in [Platform::AristaEos, Platform::JuniperJunos] {
-        let err = render_tree(&dev, target, RenderMode::Strict)
-            .expect_err("next-vrf static route should return UnsupportedFeature");
-        assert!(matches!(
-            err,
-            RenderError::UnsupportedFeature { platform, .. } if platform == target
-        ));
-    }
+    assert_next_vrf_static_route_unsupported(&[Platform::AristaEos, Platform::JuniperJunos]);
 }
 
 #[test]
 fn arista_eos_differential_parity_with_config_view() {
-    let path = repo_root().join("testdata/batfish/vlan_lag_vrf/configs/sw1-eos.cfg");
-    let raw = std::fs::read_to_string(&path).expect("read sw1-eos.cfg");
+    let raw = read_fixture("testdata/batfish/vlan_lag_vrf/configs/sw1-eos.cfg");
     let tree = Tree::from_str(Platform::AristaEos, &raw).expect("parse sw1-eos");
-
     let lowered = lower_tree(&tree).expect("lower sw1-eos");
     let view = config_view(&tree).expect("Arista EOS ConfigView must exist");
 
-    // 1. Hostname parity (AristaEosConfigOps lowercases hostname).
-    assert_eq!(
-        lowered
-            .neutral
-            .system
-            .hostname
-            .as_deref()
-            .map(str::to_lowercase),
-        view.hostname()
-    );
+    assert_config_view_base_parity(&lowered.neutral, &view);
 
-    // 2. VLAN parity (ConfigView also synthesizes implicit default VLAN 1).
+    // VLAN parity (ConfigView also synthesizes implicit default VLAN 1).
     let view_vlans: BTreeSet<(u16, Option<String>)> = view
         .vlans()
         .into_iter()
@@ -705,47 +515,9 @@ fn arista_eos_differential_parity_with_config_view() {
         .collect();
     assert_eq!(model_vlans, view_vlans);
 
-    // 3. Per-interface parity on overlapping fields.
     for iface_view in view.interface_views() {
         let name = iface_view.name();
-        let neutral_iface = lowered
-            .neutral
-            .interfaces
-            .get(name)
-            .unwrap_or_else(|| panic!("missing interface {name} in NeutralConfig"));
-
-        assert_eq!(
-            neutral_iface.description.as_deref().unwrap_or(""),
-            iface_view.description(),
-            "description mismatch on {name}"
-        );
-        assert_eq!(
-            neutral_iface.enabled,
-            iface_view.enabled(),
-            "enabled mismatch on {name}"
-        );
-        assert_eq!(
-            neutral_iface.vrf().unwrap_or(""),
-            iface_view.vrf(),
-            "vrf mismatch on {name}"
-        );
-        assert_eq!(
-            neutral_iface.bundle_id(),
-            iface_view.bundle_name().as_deref(),
-            "bundle_name mismatch on {name}"
-        );
-
-        let view_v4: Vec<Ipv4Prefix> = iface_view
-            .ipv4_interfaces()
-            .into_iter()
-            .map(|ip| Ipv4Prefix::new(ip.address, ip.prefix_len).expect("valid prefix"))
-            .collect();
-        assert_eq!(
-            neutral_iface.ipv4_addresses(),
-            view_v4,
-            "ipv4_addresses mismatch on {name}"
-        );
-
+        let neutral_iface = &lowered.neutral.interfaces[name];
         match iface_view.dot1q_mode() {
             Some(InterfaceDot1qMode::Access) if neutral_iface.bundle_id.is_none() => {
                 assert_eq!(

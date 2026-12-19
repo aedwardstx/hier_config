@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../common/mod.rs"]
+mod common;
+
 mod analysis_questions;
 mod audit_suite;
 mod batfish_75_template_parity;

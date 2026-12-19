@@ -11,89 +11,26 @@
 //! - [`assert_route_policy_never_permits`] and [`assert_route_policies_equivalent`]:
 //!   declarative [`AssertionResult`] helpers backed by the pure-Rust Minesweeper solver.
 
-use std::collections::BTreeMap;
-
 use hier_config_dataplane::minesweeper::{
     PolicyEvalOptions, PolicyVendorSemantics, compare_peer_group_policies_with_options,
     compare_route_policies_with_options,
 };
 use hier_config_dataplane::{
     BgpRouteConstraints, RoutePolicyDirection as DataplaneDirection, SearchRoutePolicyQuery,
-    SymbolicBgpRoute,
 };
-use hier_config_ir::{BgpOrigin, RoutePolicyAction};
+use hier_config_ir::RoutePolicyAction;
 use hier_config_topology::NetworkSnapshot;
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerTable, AnswerValue};
 use crate::assertions::AssertionResult;
 use crate::batfish_questions::RoutePolicyDirection;
+use crate::dsl::{policy_action_name, symbolic_route_to_answer_value as route_to_answer_value};
 
 const fn to_dataplane_direction(dir: RoutePolicyDirection) -> DataplaneDirection {
     match dir {
         RoutePolicyDirection::In => DataplaneDirection::In,
         RoutePolicyDirection::Out => DataplaneDirection::Out,
     }
-}
-
-const fn policy_action_name(action: RoutePolicyAction) -> &'static str {
-    match action {
-        RoutePolicyAction::Permit => "PERMIT",
-        RoutePolicyAction::Deny => "DENY",
-    }
-}
-
-const fn bgp_origin_name(origin: BgpOrigin) -> &'static str {
-    match origin {
-        BgpOrigin::Igp => "igp",
-        BgpOrigin::Egp => "egp",
-        BgpOrigin::Incomplete => "incomplete",
-    }
-}
-
-fn route_to_answer_value(route: &SymbolicBgpRoute) -> AnswerValue {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "prefix".to_string(),
-        AnswerValue::String(route.prefix.to_string()),
-    );
-    map.insert(
-        "local_preference".to_string(),
-        AnswerValue::Int(i64::from(route.local_preference)),
-    );
-    map.insert("med".to_string(), AnswerValue::Int(i64::from(route.med)));
-    map.insert("tag".to_string(), AnswerValue::Int(i64::from(route.tag)));
-    map.insert(
-        "origin".to_string(),
-        AnswerValue::String(bgp_origin_name(route.origin).to_string()),
-    );
-    map.insert(
-        "communities".to_string(),
-        AnswerValue::List(
-            route
-                .communities
-                .iter()
-                .cloned()
-                .map(AnswerValue::String)
-                .collect(),
-        ),
-    );
-    map.insert(
-        "as_path".to_string(),
-        AnswerValue::List(
-            route
-                .as_path
-                .iter()
-                .map(|&asn| AnswerValue::Int(i64::from(asn)))
-                .collect(),
-        ),
-    );
-    map.insert(
-        "next_hop".to_string(),
-        route
-            .next_hop
-            .map_or(AnswerValue::Null, |ip| AnswerValue::String(ip.to_string())),
-    );
-    AnswerValue::Map(map)
 }
 
 // ---------------------------------------------------------------------------
@@ -126,8 +63,12 @@ pub struct SearchRoutePoliciesQuestion {
     semantics_overridden: bool,
 }
 
+impl_question_builders!(SearchRoutePoliciesQuestion {
+    set nodes: Vec<String> => with_nodes,
+    set policies: Vec<String> => with_policies,
+});
+
 impl SearchRoutePoliciesQuestion {
-    /// Creates a new [`SearchRoutePoliciesQuestion`] searching for routes matching
     /// `input_constraints` that result in `action`.
     pub const fn new(input_constraints: BgpRouteConstraints, action: RoutePolicyAction) -> Self {
         Self {
@@ -159,19 +100,7 @@ impl SearchRoutePoliciesQuestion {
     }
 
     /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Restricts evaluation to the specified route-policy names.
-    #[must_use]
-    pub fn with_policies(mut self, policies: Vec<String>) -> Self {
-        self.policies = policies;
-        self
-    }
-
     /// Attaches output constraints that a permitted witness route must satisfy.
     #[must_use]
     pub fn with_output_constraints(mut self, output: BgpRouteConstraints) -> Self {
@@ -190,20 +119,13 @@ impl SearchRoutePoliciesQuestion {
 
     /// Executes the symbolic search across `snapshot` and returns an [`AnswerTable`].
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("Node", AnswerColumnType::String),
-            AnswerColumn::new("Policy_Name", AnswerColumnType::String),
-            AnswerColumn::new("Input_Route", AnswerColumnType::Object),
-            AnswerColumn::new("Action", AnswerColumnType::String),
-            AnswerColumn::new("Output_Route", AnswerColumnType::Object),
-            AnswerColumn::new("Difference", AnswerColumnType::List),
-        ];
+        let columns = answer_columns! {
+            "Node": Str, "Policy_Name": Str, "Input_Route": Obj, "Action": Str,
+            "Output_Route": Obj, "Difference": List,
+        };
 
         let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
-                continue;
-            }
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             let model = &device.neutral;
             for policy_name in model.policy.route_policies.keys() {
                 if !self.policies.is_empty() && !self.policies.iter().any(|p| p == policy_name) {
@@ -235,15 +157,13 @@ impl SearchRoutePoliciesQuestion {
                             .map(AnswerValue::String)
                             .collect(),
                     );
-                    rows.push(
-                        AnswerRow::new()
-                            .with_value("Node", node.as_str())
-                            .with_value("Policy_Name", policy_name.as_str())
-                            .with_value("Input_Route", route_to_answer_value(&witness.input_route))
-                            .with_value("Action", policy_action_name(witness.action))
-                            .with_value("Output_Route", output_val)
-                            .with_value("Difference", diff_val),
-                    );
+                    rows.push(answer_row! {
+                        "Node" => node.as_str(),
+                        "Policy_Name" => policy_name.as_str(),
+                        "Input_Route" => route_to_answer_value(&witness.input_route),
+                        "Action" => policy_action_name(witness.action),
+                        "Output_Route" => output_val, "Difference" => diff_val,
+                    });
                 }
             }
         }
@@ -279,8 +199,40 @@ pub struct CompareRoutePoliciesQuestion {
     semantics_overridden: bool,
 }
 
+impl_question_builders!(CompareRoutePoliciesQuestion {
+    set nodes: Vec<String> => with_nodes,
+    set input_constraints: BgpRouteConstraints => with_input_constraints,
+});
+
+fn compare_policy_diff_table(
+    table_name: &str,
+    snapshot: &NetworkSnapshot,
+    nodes: &[String],
+    compare: impl Fn(
+        &hier_config_ir::NeutralConfig,
+    ) -> Option<hier_config_dataplane::minesweeper::RoutePolicyDiffWitness>,
+) -> AnswerTable {
+    let columns = answer_columns! {
+        "Node": Str, "Policy_A": Str, "Policy_B": Str, "Input_Route": Obj,
+        "Action_A": Str, "Action_B": Str, "Output_A": Obj, "Output_B": Obj,
+    };
+    let mut rows = Vec::new();
+    for (node, device) in crate::dsl::filtered_devices(snapshot, nodes) {
+        if let Some(diff) = compare(&device.neutral) {
+            rows.push(answer_row! {
+                "Node" => node.as_str(), "Policy_A" => diff.policy_a, "Policy_B" => diff.policy_b,
+                "Input_Route" => route_to_answer_value(&diff.input_route),
+                "Action_A" => policy_action_name(diff.action_a),
+                "Action_B" => policy_action_name(diff.action_b),
+                "Output_A" => diff.output_a.as_ref().map_or(AnswerValue::Null, route_to_answer_value),
+                "Output_B" => diff.output_b.as_ref().map_or(AnswerValue::Null, route_to_answer_value),
+            });
+        }
+    }
+    AnswerTable::new(table_name, columns).with_rows(rows)
+}
+
 impl CompareRoutePoliciesQuestion {
-    /// Creates a new [`CompareRoutePoliciesQuestion`] comparing `policy_a` and `policy_b`
     /// over unconstrained input routes.
     pub fn new(policy_a: impl Into<String>, policy_b: impl Into<String>) -> Self {
         Self {
@@ -317,74 +269,21 @@ impl CompareRoutePoliciesQuestion {
     }
 
     /// Restricts comparison to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Restricts comparison to input routes satisfying `input_constraints`.
-    #[must_use]
-    pub fn with_input_constraints(mut self, input_constraints: BgpRouteConstraints) -> Self {
-        self.input_constraints = input_constraints;
-        self
-    }
-
     /// Executes the symbolic comparison across `snapshot`.
     ///
     /// An empty [`AnswerTable`] proves semantic equivalence on every matching device.
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("Node", AnswerColumnType::String),
-            AnswerColumn::new("Policy_A", AnswerColumnType::String),
-            AnswerColumn::new("Policy_B", AnswerColumnType::String),
-            AnswerColumn::new("Input_Route", AnswerColumnType::Object),
-            AnswerColumn::new("Action_A", AnswerColumnType::String),
-            AnswerColumn::new("Action_B", AnswerColumnType::String),
-            AnswerColumn::new("Output_A", AnswerColumnType::Object),
-            AnswerColumn::new("Output_B", AnswerColumnType::Object),
-        ];
-
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
-                continue;
-            }
-            let opts_a = self.options_a.clone();
-            let opts_b = self.options_b.clone();
-            if let Some(diff) = compare_route_policies_with_options(
-                &device.neutral,
+        compare_policy_diff_table("compare_route_policies", snapshot, &self.nodes, |model| {
+            compare_route_policies_with_options(
+                model,
                 &self.policy_a,
                 &self.policy_b,
                 &self.input_constraints,
-                &opts_a,
-                &opts_b,
-            ) {
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("Node", node.as_str())
-                        .with_value("Policy_A", diff.policy_a)
-                        .with_value("Policy_B", diff.policy_b)
-                        .with_value("Input_Route", route_to_answer_value(&diff.input_route))
-                        .with_value("Action_A", policy_action_name(diff.action_a))
-                        .with_value("Action_B", policy_action_name(diff.action_b))
-                        .with_value(
-                            "Output_A",
-                            diff.output_a
-                                .as_ref()
-                                .map_or(AnswerValue::Null, route_to_answer_value),
-                        )
-                        .with_value(
-                            "Output_B",
-                            diff.output_b
-                                .as_ref()
-                                .map_or(AnswerValue::Null, route_to_answer_value),
-                        ),
-                );
-            }
-        }
-
-        AnswerTable::new("compare_route_policies", columns).with_rows(rows)
+                &self.options_a,
+                &self.options_b,
+            )
+        })
     }
 }
 
@@ -414,8 +313,13 @@ pub struct ComparePeerGroupPoliciesQuestion {
     pub eval_options: PolicyEvalOptions,
 }
 
+impl_question_builders!(ComparePeerGroupPoliciesQuestion {
+    set eval_options: PolicyEvalOptions => with_eval_options,
+    set nodes: Vec<String> => with_nodes,
+    set input_constraints: BgpRouteConstraints => with_input_constraints,
+});
+
 impl ComparePeerGroupPoliciesQuestion {
-    /// Creates a new [`ComparePeerGroupPoliciesQuestion`] comparing `peer_group_a`
     /// and `peer_group_b` in `direction`.
     pub fn new(
         peer_group_a: impl Into<String>,
@@ -432,13 +336,6 @@ impl ComparePeerGroupPoliciesQuestion {
         }
     }
 
-    /// Attaches base [`PolicyEvalOptions`] applied to both peer groups.
-    #[must_use]
-    pub fn with_eval_options(mut self, options: PolicyEvalOptions) -> Self {
-        self.eval_options = options;
-        self
-    }
-
     /// Sets per-vendor read-modify-write semantics for both peer groups.
     #[must_use]
     pub const fn with_vendor_semantics(mut self, semantics: PolicyVendorSemantics) -> Self {
@@ -447,73 +344,27 @@ impl ComparePeerGroupPoliciesQuestion {
     }
 
     /// Restricts comparison to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Restricts comparison to input routes satisfying `input_constraints`.
-    #[must_use]
-    pub fn with_input_constraints(mut self, input_constraints: BgpRouteConstraints) -> Self {
-        self.input_constraints = input_constraints;
-        self
-    }
-
     /// Executes the peer-group policy comparison across `snapshot`.
     ///
     /// An empty [`AnswerTable`] proves semantic equivalence on every matching device.
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("Node", AnswerColumnType::String),
-            AnswerColumn::new("Policy_A", AnswerColumnType::String),
-            AnswerColumn::new("Policy_B", AnswerColumnType::String),
-            AnswerColumn::new("Input_Route", AnswerColumnType::Object),
-            AnswerColumn::new("Action_A", AnswerColumnType::String),
-            AnswerColumn::new("Action_B", AnswerColumnType::String),
-            AnswerColumn::new("Output_A", AnswerColumnType::Object),
-            AnswerColumn::new("Output_B", AnswerColumnType::Object),
-        ];
-
         let dir = to_dataplane_direction(self.direction);
-        let mut rows = Vec::new();
-        for (node, device) in snapshot.devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
-                continue;
-            }
-            if let Some(diff) = compare_peer_group_policies_with_options(
-                &device.neutral,
-                &self.peer_group_a,
-                &self.peer_group_b,
-                dir,
-                &self.input_constraints,
-                &self.eval_options,
-            ) {
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("Node", node.as_str())
-                        .with_value("Policy_A", diff.policy_a)
-                        .with_value("Policy_B", diff.policy_b)
-                        .with_value("Input_Route", route_to_answer_value(&diff.input_route))
-                        .with_value("Action_A", policy_action_name(diff.action_a))
-                        .with_value("Action_B", policy_action_name(diff.action_b))
-                        .with_value(
-                            "Output_A",
-                            diff.output_a
-                                .as_ref()
-                                .map_or(AnswerValue::Null, route_to_answer_value),
-                        )
-                        .with_value(
-                            "Output_B",
-                            diff.output_b
-                                .as_ref()
-                                .map_or(AnswerValue::Null, route_to_answer_value),
-                        ),
-                );
-            }
-        }
-
-        AnswerTable::new("compare_peer_group_policies", columns).with_rows(rows)
+        compare_policy_diff_table(
+            "compare_peer_group_policies",
+            snapshot,
+            &self.nodes,
+            |model| {
+                compare_peer_group_policies_with_options(
+                    model,
+                    &self.peer_group_a,
+                    &self.peer_group_b,
+                    dir,
+                    &self.input_constraints,
+                    &self.eval_options,
+                )
+            },
+        )
     }
 }
 

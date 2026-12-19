@@ -11,26 +11,9 @@
 //! 3. **Idempotent second emit**: `emit(lower(emit(model)))` produces the exact
 //!    same lines as `emit(model)`.
 
-use hier_config_codecs::{codec_for_platform, lower_tree, lower_tree_model_only_ref, render_tree};
+use crate::common::{ALL_PLATFORMS, assert_full_reversibility};
+use hier_config_codecs::lower_tree_model_only_ref;
 use hier_config_core::{Platform, Tree};
-use hier_config_ir::{NeutralDeviceConfig, RenderMode, ResidualConfig};
-
-const ALL_PLATFORMS: [Platform; 14] = [
-    Platform::AristaEos,
-    Platform::ArubaAoscx,
-    Platform::CiscoIos,
-    Platform::CiscoNxos,
-    Platform::CiscoXr,
-    Platform::FortinetFortios,
-    Platform::Generic,
-    Platform::HpComware5,
-    Platform::HpProcurve,
-    Platform::HuaweiVrp,
-    Platform::JuniperJunos,
-    Platform::NokiaSrl,
-    Platform::RuckusFastiron,
-    Platform::Vyos,
-];
 
 #[allow(clippy::too_many_lines)]
 const fn rich_sample_config(platform: Platform) -> &'static str {
@@ -708,120 +691,18 @@ ntp server 10.0.0.1
 }
 
 fn assert_reversibility_invariants(platform: Platform, raw: &str) {
-    let codec = codec_for_platform(platform).expect("codec registered");
-    assert_eq!(codec.platform(), platform);
-
-    let source_tree = Tree::from_str(platform, raw).expect("parse vendor config");
-
-    // -------------------------------------------------------------------------
-    // Invariant 1: Model-only reversibility — lower(emit(model)) == model
-    // -------------------------------------------------------------------------
-    let model = lower_tree_model_only_ref(&source_tree).expect("lower model only");
+    let lowered = assert_full_reversibility(platform, raw);
     assert!(
-        model.neutral.system.hostname.is_some(),
+        lowered.neutral.system.hostname.is_some(),
         "expected hostname lowered for {platform:?}"
     );
     assert!(
-        !model.neutral.interfaces.is_empty(),
+        !lowered.neutral.interfaces.is_empty(),
         "expected interfaces lowered for {platform:?}"
     );
-
-    let emitted = codec
-        .emit(&model.neutral, model.vendor_ext.as_deref())
-        .expect("emit model");
-    let relowered_model = lower_tree_model_only_ref(&emitted).expect("re-lower emitted model tree");
-
-    assert_eq!(
-        relowered_model,
-        model,
-        "Model-only reversibility invariant violated for {platform:?}: lower(emit(model)) != model\n\
-         --- emitted lines ---\n{}",
-        emitted.lines(emitted.root, false).join("\n")
-    );
-
-    // Also verify render_tree with empty residual matches codec.emit() reversibility.
-    let model_only_device = NeutralDeviceConfig {
-        neutral: model.neutral.clone(),
-        vendor_ext: model.vendor_ext.clone(),
-        residual: ResidualConfig::empty_for_platform(platform),
-        provenance: None,
-    };
-    let rendered_model_only = render_tree(&model_only_device, platform, RenderMode::Strict)
-        .expect("render model-only device strict");
-    let relowered_via_render = lower_tree_model_only_ref(&rendered_model_only.tree)
-        .expect("re-lower rendered model-only tree");
-    assert_eq!(
-        relowered_via_render, model,
-        "render_tree(empty residual) reversibility mismatch for {platform:?}"
-    );
-
-    // -------------------------------------------------------------------------
-    // Invariant 2: Full lossless same-vendor round-trip (render_tree Strict)
-    // -------------------------------------------------------------------------
-    let lowered_full = lower_tree(&source_tree).expect("full lower_tree");
-    assert_eq!(
-        lowered_full.neutral, model.neutral,
-        "lower_tree().neutral diverged from lower_tree_model_only_ref() for {platform:?}"
-    );
     assert!(
-        !lowered_full.residual.is_empty(),
+        !lowered.residual.is_empty(),
         "rich sample config for {platform:?} should include at least one residual command"
-    );
-
-    let rendered_full = render_tree(&lowered_full, platform, RenderMode::Strict)
-        .expect("full same-vendor Strict render");
-    assert!(
-        rendered_full.dropped_residual.is_none(),
-        "Strict same-vendor render must not drop residuals for {platform:?}"
-    );
-
-    let relowered_full =
-        lower_tree(&rendered_full.tree).expect("re-lower full Strict rendered tree");
-    assert_eq!(
-        relowered_full.neutral,
-        lowered_full.neutral,
-        "Full lossless round-trip model mismatch for {platform:?}\n\
-         --- rendered lines ---\n{}",
-        rendered_full
-            .tree
-            .lines(rendered_full.tree.root, false)
-            .join("\n")
-    );
-    assert_eq!(
-        relowered_full.residual,
-        lowered_full.residual,
-        "Full lossless round-trip residual mismatch for {platform:?}\n\
-         --- original residual ---\n{}\n--- relowered residual ---\n{}",
-        lowered_full
-            .residual
-            .tree
-            .lines(lowered_full.residual.tree.root, false)
-            .join("\n"),
-        relowered_full
-            .residual
-            .tree
-            .lines(relowered_full.residual.tree.root, false)
-            .join("\n"),
-    );
-
-    // -------------------------------------------------------------------------
-    // Invariant 3: Idempotent second emit — emit(lower(emit(model))) == emit(model)
-    // -------------------------------------------------------------------------
-    let emitted_second = codec
-        .emit(
-            &relowered_model.neutral,
-            relowered_model.vendor_ext.as_deref(),
-        )
-        .expect("second emit");
-    let first_lines = emitted.lines(emitted.root, false);
-    let second_lines = emitted_second.lines(emitted_second.root, false);
-    assert_eq!(
-        second_lines,
-        first_lines,
-        "Idempotent second emit violated for {platform:?}\n\
-         --- first emit ---\n{}\n--- second emit ---\n{}",
-        first_lines.join("\n"),
-        second_lines.join("\n"),
     );
 }
 
@@ -833,93 +714,36 @@ fn all_14_platforms_reversibility_invariants() {
     }
 }
 
-#[test]
-fn reversibility_arista_eos() {
-    assert_reversibility_invariants(Platform::AristaEos, rich_sample_config(Platform::AristaEos));
+macro_rules! reversibility_test {
+    ($($name:ident => $platform:ident),+ $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                assert_reversibility_invariants(
+                    Platform::$platform,
+                    rich_sample_config(Platform::$platform),
+                );
+            }
+        )+
+    };
 }
 
-#[test]
-fn reversibility_aruba_aoscx() {
-    assert_reversibility_invariants(
-        Platform::ArubaAoscx,
-        rich_sample_config(Platform::ArubaAoscx),
-    );
-}
-
-#[test]
-fn reversibility_cisco_ios() {
-    assert_reversibility_invariants(Platform::CiscoIos, rich_sample_config(Platform::CiscoIos));
-}
-
-#[test]
-fn reversibility_cisco_nxos() {
-    assert_reversibility_invariants(Platform::CiscoNxos, rich_sample_config(Platform::CiscoNxos));
-}
-
-#[test]
-fn reversibility_cisco_xr() {
-    assert_reversibility_invariants(Platform::CiscoXr, rich_sample_config(Platform::CiscoXr));
-}
-
-#[test]
-fn reversibility_fortinet_fortios() {
-    assert_reversibility_invariants(
-        Platform::FortinetFortios,
-        rich_sample_config(Platform::FortinetFortios),
-    );
-}
-
-#[test]
-fn reversibility_generic() {
-    assert_reversibility_invariants(Platform::Generic, rich_sample_config(Platform::Generic));
-}
-
-#[test]
-fn reversibility_hp_comware5() {
-    assert_reversibility_invariants(
-        Platform::HpComware5,
-        rich_sample_config(Platform::HpComware5),
-    );
-}
-
-#[test]
-fn reversibility_hp_procurve() {
-    assert_reversibility_invariants(
-        Platform::HpProcurve,
-        rich_sample_config(Platform::HpProcurve),
-    );
-}
-
-#[test]
-fn reversibility_huawei_vrp() {
-    assert_reversibility_invariants(Platform::HuaweiVrp, rich_sample_config(Platform::HuaweiVrp));
-}
-
-#[test]
-fn reversibility_juniper_junos() {
-    assert_reversibility_invariants(
-        Platform::JuniperJunos,
-        rich_sample_config(Platform::JuniperJunos),
-    );
-}
-
-#[test]
-fn reversibility_nokia_srl() {
-    assert_reversibility_invariants(Platform::NokiaSrl, rich_sample_config(Platform::NokiaSrl));
-}
-
-#[test]
-fn reversibility_ruckus_fastiron() {
-    assert_reversibility_invariants(
-        Platform::RuckusFastiron,
-        rich_sample_config(Platform::RuckusFastiron),
-    );
-}
-
-#[test]
-fn reversibility_vyos() {
-    assert_reversibility_invariants(Platform::Vyos, rich_sample_config(Platform::Vyos));
-}
+reversibility_test!(
+    reversibility_arista_eos => AristaEos,
+    reversibility_aruba_aoscx => ArubaAoscx,
+    reversibility_cisco_ios => CiscoIos,
+    reversibility_cisco_nxos => CiscoNxos,
+    reversibility_cisco_xr => CiscoXr,
+    reversibility_fortinet_fortios => FortinetFortios,
+    reversibility_generic => Generic,
+    reversibility_hp_comware5 => HpComware5,
+    reversibility_hp_procurve => HpProcurve,
+    reversibility_huawei_vrp => HuaweiVrp,
+    reversibility_juniper_junos => JuniperJunos,
+    reversibility_nokia_srl => NokiaSrl,
+    reversibility_ruckus_fastiron => RuckusFastiron,
+    reversibility_vyos => Vyos,
+);
 
 #[test]
 fn cisco_xr_nested_rpl_statements_survive_reversibility() {

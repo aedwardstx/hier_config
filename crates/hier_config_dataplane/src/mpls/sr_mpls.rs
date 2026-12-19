@@ -226,19 +226,20 @@ pub fn compute_sr_mpls_tables(
 ) {
     // 1. Install local Adj-SID PopForward entries on every SR-enabled router.
     for adj in sr_idx.adj_sids.values() {
-        let lfib = lfibs.entry(adj.from_node.clone()).or_default();
-        lfib.insert(LfibEntry {
-            in_label: adj.label,
-            fec: format!("Adj-SID {} -> {}", adj.from_iface, adj.to_node),
-            protocol: MplsProtocol::SrMpls,
-            algorithm: 0,
-            primary: vec![NhlfeAction::PopForward {
-                egress_iface: adj.from_iface.clone(),
-                next_hop_ip: adj.next_hop_ip,
-                next_hop_node: Some(adj.to_node.clone()),
-            }],
-            backup_frr: Vec::new(),
-        });
+        lfibs
+            .entry(adj.from_node.clone())
+            .or_default()
+            .insert(LfibEntry::new(
+                adj.label,
+                format!("Adj-SID {} -> {}", adj.from_iface, adj.to_node),
+                MplsProtocol::SrMpls,
+                0,
+                vec![NhlfeAction::PopForward {
+                    egress_iface: adj.from_iface.clone(),
+                    next_hop_ip: adj.next_hop_ip,
+                    next_hop_node: Some(adj.to_node.clone()),
+                }],
+            ));
     }
 
     // 2. Install Explicit-Null disposition entries and Prefix-SID LFIB/FTN entries.
@@ -256,43 +257,36 @@ pub fn compute_sr_mpls_tables(
         let ftn = ftns.entry(hostname.clone()).or_default();
 
         // Explicit-Null v4/v6 disposition.
-        lfib.insert(LfibEntry {
-            in_label: MPLS_EXPLICIT_NULL_V4,
-            fec: "IPv4 Explicit-Null".to_string(),
-            protocol: MplsProtocol::SrMpls,
-            algorithm: 0,
-            primary: vec![NhlfeAction::PopAndLookup {
+        let pop_default = || {
+            vec![NhlfeAction::PopAndLookup {
                 vrf: "default".to_string(),
-            }],
-            backup_frr: Vec::new(),
-        });
-        lfib.insert(LfibEntry {
-            in_label: MPLS_EXPLICIT_NULL_V6,
-            fec: "IPv6 Explicit-Null".to_string(),
-            protocol: MplsProtocol::SrMpls,
-            algorithm: 0,
-            primary: vec![NhlfeAction::PopAndLookup {
-                vrf: "default".to_string(),
-            }],
-            backup_frr: Vec::new(),
-        });
+            }]
+        };
+        for (in_label, fec) in [
+            (MPLS_EXPLICIT_NULL_V4, "IPv4 Explicit-Null"),
+            (MPLS_EXPLICIT_NULL_V6, "IPv6 Explicit-Null"),
+        ] {
+            lfib.insert(LfibEntry::new(
+                in_label,
+                fec,
+                MplsProtocol::SrMpls,
+                0,
+                pop_default(),
+            ));
+        }
 
         for rec in &sr_idx.prefix_sids {
             let Some(in_label) = rec.label_in_srgb(local_srgb) else {
                 continue;
             };
             if rec.owner == *hostname {
-                // Ultimate-hop disposition for our own Prefix-SID (needed for no-php).
-                lfib.insert(LfibEntry {
+                lfib.insert(LfibEntry::new(
                     in_label,
-                    fec: format!("{} (algo {}, local)", rec.prefix, rec.algorithm),
-                    protocol: MplsProtocol::SrMpls,
-                    algorithm: rec.algorithm,
-                    primary: vec![NhlfeAction::PopAndLookup {
-                        vrf: "default".to_string(),
-                    }],
-                    backup_frr: Vec::new(),
-                });
+                    format!("{} (algo {}, local)", rec.prefix, rec.algorithm),
+                    MplsProtocol::SrMpls,
+                    rec.algorithm,
+                    pop_default(),
+                ));
                 continue;
             }
 
@@ -304,92 +298,87 @@ pub fn compute_sr_mpls_tables(
             let mut ftn_actions = Vec::new();
             for nh in &spf.next_hops {
                 let nh_srgb = sr_idx.srgb(&nh.next_hop_node);
-                if nh.next_hop_node == rec.owner {
+                let out_lbl = if nh.next_hop_node == rec.owner {
                     if rec.explicit_null {
-                        let exp = if matches!(rec.prefix, IpPrefix::V6(_)) {
+                        Some(if matches!(rec.prefix, IpPrefix::V6(_)) {
                             MPLS_EXPLICIT_NULL_V6
                         } else {
                             MPLS_EXPLICIT_NULL_V4
-                        };
-                        lfib_actions.push(NhlfeAction::Swap {
-                            out_label: exp,
-                            egress_iface: nh.egress_iface.clone(),
-                            next_hop_ip: nh.next_hop_ip,
-                            next_hop_node: Some(nh.next_hop_node.clone()),
-                        });
-                        ftn_actions.push(NhlfeAction::Push {
-                            labels: vec![exp],
-                            egress_iface: nh.egress_iface.clone(),
-                            next_hop_ip: nh.next_hop_ip,
-                            next_hop_node: Some(nh.next_hop_node.clone()),
-                        });
+                        })
                     } else if rec.no_php {
-                        if let Some(out_lbl) = rec.label_in_srgb(nh_srgb) {
-                            lfib_actions.push(NhlfeAction::Swap {
-                                out_label: out_lbl,
-                                egress_iface: nh.egress_iface.clone(),
-                                next_hop_ip: nh.next_hop_ip,
-                                next_hop_node: Some(nh.next_hop_node.clone()),
-                            });
-                            ftn_actions.push(NhlfeAction::Push {
-                                labels: vec![out_lbl],
-                                egress_iface: nh.egress_iface.clone(),
-                                next_hop_ip: nh.next_hop_ip,
-                                next_hop_node: Some(nh.next_hop_node.clone()),
-                            });
-                        }
+                        rec.label_in_srgb(nh_srgb)
                     } else {
-                        // Standard PHP: pop at penultimate hop.
-                        lfib_actions.push(NhlfeAction::PopForward {
-                            egress_iface: nh.egress_iface.clone(),
-                            next_hop_ip: nh.next_hop_ip,
-                            next_hop_node: Some(nh.next_hop_node.clone()),
-                        });
+                        lfib_actions.push(NhlfeAction::pop_to(nh));
+                        None
                     }
-                } else if let Some(out_lbl) = rec.label_in_srgb(nh_srgb) {
+                } else {
                     // RFC 8660: outgoing label uses RECEIVING next-hop's SRGB!
-                    lfib_actions.push(NhlfeAction::Swap {
-                        out_label: out_lbl,
-                        egress_iface: nh.egress_iface.clone(),
-                        next_hop_ip: nh.next_hop_ip,
-                        next_hop_node: Some(nh.next_hop_node.clone()),
-                    });
-                    ftn_actions.push(NhlfeAction::Push {
-                        labels: vec![out_lbl],
-                        egress_iface: nh.egress_iface.clone(),
-                        next_hop_ip: nh.next_hop_ip,
-                        next_hop_node: Some(nh.next_hop_node.clone()),
-                    });
+                    rec.label_in_srgb(nh_srgb)
+                };
+                if let Some(lbl) = out_lbl {
+                    lfib_actions.push(NhlfeAction::swap_to(lbl, nh));
+                    ftn_actions.push(NhlfeAction::push_to(vec![lbl], nh));
                 }
             }
 
             if !lfib_actions.is_empty() {
-                lfib.insert(LfibEntry {
+                lfib.insert(LfibEntry::new(
                     in_label,
-                    fec: format!("{} (algo {})", rec.prefix, rec.algorithm),
-                    protocol: MplsProtocol::SrMpls,
-                    algorithm: rec.algorithm,
-                    primary: lfib_actions,
-                    backup_frr: Vec::new(),
-                });
+                    format!("{} (algo {})", rec.prefix, rec.algorithm),
+                    MplsProtocol::SrMpls,
+                    rec.algorithm,
+                    lfib_actions,
+                ));
             }
             if !ftn_actions.is_empty() && rec.algorithm == 0 {
                 let has_ldp = ftn.entries.iter().any(|e| {
                     e.prefix == rec.prefix && e.color.is_none() && e.protocol == MplsProtocol::Ldp
                 });
                 if !has_ldp || sr_prefer {
-                    ftn.upsert(FtnEntry {
-                        prefix: rec.prefix,
-                        vrf: "default".to_string(),
-                        protocol: MplsProtocol::SrMpls,
-                        algorithm: 0,
-                        color: None,
-                        primary: ftn_actions,
-                        backup_frr: Vec::new(),
-                    });
+                    ftn.upsert(FtnEntry::default_vrf(
+                        rec.prefix,
+                        MplsProtocol::SrMpls,
+                        None,
+                        ftn_actions,
+                    ));
                 }
             }
         }
+    }
+}
+
+fn v4_host_prefix(ip: IpAddr) -> Option<IpPrefix> {
+    let IpAddr::V4(v4) = ip else { return None };
+    Ipv4Prefix::new(v4, 32).ok().map(IpPrefix::V4)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolved_te_tunnel_down(
+    headend: String,
+    name: String,
+    kind: MplsProtocol,
+    destination: IpAddr,
+    destination_node: Option<String>,
+    color: Option<u32>,
+    binding_sid: Option<u32>,
+    failure_reason: impl Into<String>,
+    autoroute_announce: bool,
+) -> ResolvedTeTunnel {
+    ResolvedTeTunnel {
+        headend,
+        name,
+        kind,
+        destination,
+        destination_node,
+        color,
+        binding_sid,
+        active_preference: None,
+        path_nodes: Vec::new(),
+        sid_stack: Vec::new(),
+        total_cost: 0,
+        status: TeTunnelStatus::Down,
+        failure_reason: Some(failure_reason.into()),
+        autoroute_announce,
     }
 }
 
@@ -430,42 +419,25 @@ pub fn compute_te_tunnels(
             .and_then(|d| d.neutral.mpls())
             .map(|m| &m.explicit_paths);
         let dest_node = ted.resolve_node(tunnel.destination).map(str::to_string);
+        let rsvp_down = |dest: Option<String>, reason: String| {
+            resolved_te_tunnel_down(
+                headend.clone(),
+                tunnel.name.clone(),
+                MplsProtocol::RsvpTe,
+                tunnel.destination,
+                dest,
+                None,
+                None,
+                reason,
+                tunnel.autoroute_announce,
+            )
+        };
         if !tunnel.enabled {
-            resolved.push(ResolvedTeTunnel {
-                headend,
-                name: tunnel.name.clone(),
-                kind: MplsProtocol::RsvpTe,
-                destination: tunnel.destination,
-                destination_node: dest_node,
-                color: None,
-                binding_sid: None,
-                active_preference: None,
-                path_nodes: Vec::new(),
-                sid_stack: Vec::new(),
-                total_cost: 0,
-                status: TeTunnelStatus::Down,
-                failure_reason: Some("administratively_down".to_string()),
-                autoroute_announce: tunnel.autoroute_announce,
-            });
+            resolved.push(rsvp_down(dest_node, "administratively_down".to_string()));
             continue;
         }
         let Some(ref target) = dest_node else {
-            resolved.push(ResolvedTeTunnel {
-                headend,
-                name: tunnel.name.clone(),
-                kind: MplsProtocol::RsvpTe,
-                destination: tunnel.destination,
-                destination_node: None,
-                color: None,
-                binding_sid: None,
-                active_preference: None,
-                path_nodes: Vec::new(),
-                sid_stack: Vec::new(),
-                total_cost: 0,
-                status: TeTunnelStatus::Down,
-                failure_reason: Some("unknown_destination".to_string()),
-                autoroute_announce: tunnel.autoroute_announce,
-            });
+            resolved.push(rsvp_down(None, "unknown_destination".to_string()));
             continue;
         };
 
@@ -481,16 +453,15 @@ pub fn compute_te_tunnels(
         let mut chosen: Option<(u32, CspfPath)> = None;
         let mut last_err = "no_feasible_path".to_string();
         for opt in &options {
-            let mut req = CspfRequest::simple(&headend, target, tunnel.metric_type);
+            let mut req = CspfRequest::simple(&headend, target, tunnel.metric_type)
+                .with_affinities(
+                    &tunnel.affinity_exclude_any,
+                    &tunnel.affinity_include_any,
+                    &tunnel.affinity_include_all,
+                );
             req.bandwidth_kbps = tunnel.bandwidth_kbps.unwrap_or(0);
             req.setup_priority = tunnel.setup_priority;
             req.require_rsvp = true;
-            req.affinity_exclude_any
-                .clone_from(&tunnel.affinity_exclude_any);
-            req.affinity_include_any
-                .clone_from(&tunnel.affinity_include_any);
-            req.affinity_include_all
-                .clone_from(&tunnel.affinity_include_all);
             if let Some(ep_name) = &opt.explicit_path
                 && let Some(ep) = explicit_paths.and_then(|m| m.get(ep_name))
             {
@@ -525,62 +496,41 @@ pub fn compute_te_tunnels(
                 } else {
                     let in_lbl = hop_labels[i - 1];
                     let action = if i + 1 == hop_count {
-                        NhlfeAction::PopForward {
-                            egress_iface: hop.from_iface.clone(),
-                            next_hop_ip: hop.next_hop_ip,
-                            next_hop_node: Some(hop.to.clone()),
-                        }
+                        NhlfeAction::pop_to(hop)
                     } else {
-                        NhlfeAction::Swap {
-                            out_label: hop_labels[i],
-                            egress_iface: hop.from_iface.clone(),
-                            next_hop_ip: hop.next_hop_ip,
-                            next_hop_node: Some(hop.to.clone()),
-                        }
+                        NhlfeAction::swap_to(hop_labels[i], hop)
                     };
                     lfibs
                         .entry(hop.from.clone())
                         .or_default()
-                        .insert(LfibEntry {
-                            in_label: in_lbl,
-                            fec: format!("RSVP-TE {} ({headend}->{target})", tunnel.name),
-                            protocol: MplsProtocol::RsvpTe,
-                            algorithm: 0,
-                            primary: vec![action],
-                            backup_frr: Vec::new(),
-                        });
+                        .insert(LfibEntry::new(
+                            in_lbl,
+                            format!("RSVP-TE {} ({headend}->{target})", tunnel.name),
+                            MplsProtocol::RsvpTe,
+                            0,
+                            vec![action],
+                        ));
                 }
             }
 
             let sid_stack: Vec<u32> = first_label.into_iter().collect();
             if tunnel.autoroute_announce
                 && let Some(first_hop) = path.hops.first()
-                && let IpAddr::V4(v4) = tunnel.destination
-                && let Ok(v4_pfx) = Ipv4Prefix::new(v4, 32)
+                && let Some(pfx) = v4_host_prefix(tunnel.destination)
             {
                 let action = if sid_stack.is_empty() {
-                    NhlfeAction::PopForward {
-                        egress_iface: first_hop.from_iface.clone(),
-                        next_hop_ip: first_hop.next_hop_ip,
-                        next_hop_node: Some(first_hop.to.clone()),
-                    }
+                    NhlfeAction::pop_to(first_hop)
                 } else {
-                    NhlfeAction::Push {
-                        labels: sid_stack.clone(),
-                        egress_iface: first_hop.from_iface.clone(),
-                        next_hop_ip: first_hop.next_hop_ip,
-                        next_hop_node: Some(first_hop.to.clone()),
-                    }
+                    NhlfeAction::push_to(sid_stack.clone(), first_hop)
                 };
-                ftns.entry(headend.clone()).or_default().upsert(FtnEntry {
-                    prefix: IpPrefix::V4(v4_pfx),
-                    vrf: "default".to_string(),
-                    protocol: MplsProtocol::RsvpTe,
-                    algorithm: 0,
-                    color: None,
-                    primary: vec![action],
-                    backup_frr: Vec::new(),
-                });
+                ftns.entry(headend.clone())
+                    .or_default()
+                    .upsert(FtnEntry::default_vrf(
+                        pfx,
+                        MplsProtocol::RsvpTe,
+                        None,
+                        vec![action],
+                    ));
             }
 
             resolved.push(ResolvedTeTunnel {
@@ -600,22 +550,7 @@ pub fn compute_te_tunnels(
                 autoroute_announce: tunnel.autoroute_announce,
             });
         } else {
-            resolved.push(ResolvedTeTunnel {
-                headend,
-                name: tunnel.name.clone(),
-                kind: MplsProtocol::RsvpTe,
-                destination: tunnel.destination,
-                destination_node: dest_node,
-                color: None,
-                binding_sid: None,
-                active_preference: None,
-                path_nodes: Vec::new(),
-                sid_stack: Vec::new(),
-                total_cost: 0,
-                status: TeTunnelStatus::Down,
-                failure_reason: Some(last_err),
-                autoroute_announce: tunnel.autoroute_announce,
-            });
+            resolved.push(rsvp_down(dest_node, last_err));
         }
     }
 
@@ -654,37 +589,29 @@ pub fn compute_te_tunnels(
                 {
                     continue;
                 }
-                let mut req = CspfRequest::simple(hostname, dest_node, tmpl.metric_type);
+                let mut req = CspfRequest::simple(hostname, dest_node, tmpl.metric_type)
+                    .with_affinities(
+                        &tmpl.affinity_exclude_any,
+                        &tmpl.affinity_include_any,
+                        &tmpl.affinity_include_all,
+                    );
                 req.max_metric = tmpl.max_metric;
-                req.affinity_exclude_any
-                    .clone_from(&tmpl.affinity_exclude_any);
-                req.affinity_include_any
-                    .clone_from(&tmpl.affinity_include_any);
-                req.affinity_include_all
-                    .clone_from(&tmpl.affinity_include_all);
                 if let Ok(path) = solve_cspf(ted, &req) {
                     let sids = compress_path_to_sids(&path, sr_idx);
                     if effective_msd.is_some_and(|lim| sids.len() > usize::from(lim)) {
                         continue;
                     }
                     if let Some(first_hop) = path.hops.first()
-                        && let IpAddr::V4(v4) = dest_ip
-                        && let Ok(v4_pfx) = Ipv4Prefix::new(v4, 32)
+                        && let Some(pfx) = v4_host_prefix(dest_ip)
                     {
-                        ftns.entry(hostname.clone()).or_default().upsert(FtnEntry {
-                            prefix: IpPrefix::V4(v4_pfx),
-                            vrf: "default".to_string(),
-                            protocol: MplsProtocol::SrTe,
-                            algorithm: 0,
-                            color: Some(tmpl.color),
-                            primary: vec![NhlfeAction::Push {
-                                labels: sids.clone(),
-                                egress_iface: first_hop.from_iface.clone(),
-                                next_hop_ip: first_hop.next_hop_ip,
-                                next_hop_node: Some(first_hop.to.clone()),
-                            }],
-                            backup_frr: Vec::new(),
-                        });
+                        ftns.entry(hostname.clone())
+                            .or_default()
+                            .upsert(FtnEntry::default_vrf(
+                                pfx,
+                                MplsProtocol::SrTe,
+                                Some(tmpl.color),
+                                vec![NhlfeAction::push_to(sids.clone(), first_hop)],
+                            ));
                     }
                     resolved.push(ResolvedTeTunnel {
                         headend: hostname.clone(),
@@ -784,11 +711,12 @@ fn resolve_sr_policy(
                 let Some(ref target) = dest_node else {
                     continue;
                 };
-                let mut req = CspfRequest::simple(headend, target, *metric_type);
+                let mut req = CspfRequest::simple(headend, target, *metric_type).with_affinities(
+                    affinity_exclude_any,
+                    affinity_include_any,
+                    affinity_include_all,
+                );
                 req.max_metric = *max_metric;
-                req.affinity_exclude_any.clone_from(affinity_exclude_any);
-                req.affinity_include_any.clone_from(affinity_include_any);
-                req.affinity_include_all.clone_from(affinity_include_all);
                 let Ok(path) = solve_cspf(ted, &req) else {
                     continue;
                 };
@@ -828,22 +756,17 @@ fn resolve_sr_policy(
         }
     }
 
-    ResolvedTeTunnel {
-        headend: headend.to_string(),
-        name: pol.name.clone(),
-        kind: MplsProtocol::SrTe,
-        destination: pol.endpoint,
-        destination_node: dest_node,
-        color: Some(pol.color),
-        binding_sid: pol.binding_sid,
-        active_preference: None,
-        path_nodes: Vec::new(),
-        sid_stack: Vec::new(),
-        total_cost: 0,
-        status: TeTunnelStatus::Down,
-        failure_reason: Some("no_feasible_candidate_path".to_string()),
-        autoroute_announce: pol.autoroute_announce,
-    }
+    resolved_te_tunnel_down(
+        headend.to_string(),
+        pol.name.clone(),
+        MplsProtocol::SrTe,
+        pol.endpoint,
+        dest_node,
+        Some(pol.color),
+        pol.binding_sid,
+        "no_feasible_candidate_path",
+        pol.autoroute_announce,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -867,42 +790,27 @@ fn install_sr_policy_bindings(
         lfibs
             .entry(headend.to_string())
             .or_default()
-            .insert(LfibEntry {
-                in_label: bsid,
-                fec: format!("BSID {} (color {}, {})", pol.name, pol.color, pol.endpoint),
-                protocol: MplsProtocol::SrTe,
-                algorithm: 0,
-                primary: vec![push_action.clone()],
-                backup_frr: Vec::new(),
-            });
+            .insert(LfibEntry::new(
+                bsid,
+                format!("BSID {} (color {}, {})", pol.name, pol.color, pol.endpoint),
+                MplsProtocol::SrTe,
+                0,
+                vec![push_action.clone()],
+            ));
     }
     if let IpAddr::V4(v4) = pol.endpoint
         && let Ok(v4_pfx) = Ipv4Prefix::new(v4, 32)
     {
         let pfx = IpPrefix::V4(v4_pfx);
-        ftns.entry(headend.to_string())
-            .or_default()
-            .upsert(FtnEntry {
-                prefix: pfx,
-                vrf: "default".to_string(),
-                protocol: MplsProtocol::SrTe,
-                algorithm: 0,
-                color: Some(pol.color),
-                primary: vec![push_action.clone()],
-                backup_frr: Vec::new(),
-            });
-        if pol.autoroute_announce {
-            ftns.entry(headend.to_string())
-                .or_default()
-                .upsert(FtnEntry {
-                    prefix: pfx,
-                    vrf: "default".to_string(),
-                    protocol: MplsProtocol::SrTe,
-                    algorithm: 0,
-                    color: None,
-                    primary: vec![push_action],
-                    backup_frr: Vec::new(),
-                });
+        let ftn = ftns.entry(headend.to_string()).or_default();
+        for color in std::iter::once(Some(pol.color)).chain(pol.autoroute_announce.then_some(None))
+        {
+            ftn.upsert(FtnEntry::default_vrf(
+                pfx,
+                MplsProtocol::SrTe,
+                color,
+                vec![push_action.clone()],
+            ));
         }
     }
 }
@@ -973,75 +881,60 @@ pub fn compress_path_to_sids(path: &CspfPath, sr_idx: &SrDomainIndex) -> Vec<u32
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) fn test_sr_router(
+    name: &str,
+    lo_ip: [u8; 4],
+    srgb: (u32, u32),
+    sid_index: u32,
+    explicit_null: bool,
+) -> (String, hier_config_ir::NeutralDeviceConfig) {
     use hier_config_ir::{
         IsisInterfaceConfig, IsisProcess, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
         SrPrefixSid,
     };
+    let mut cfg = NeutralConfig::new();
+    cfg.system.hostname = Some(name.into());
+    let mut proc = IsisProcess::new("CORE");
+    proc.sr_mpls_enabled = true;
+    proc.srgb = Some(LabelBlock::new(srgb.0, srgb.1));
+    cfg.routing.isis_processes.push(proc);
 
-    fn mk_sr_router(
-        name: &str,
-        lo_ip: [u8; 4],
-        srgb: (u32, u32),
-        sid_index: u32,
-        explicit_null: bool,
-    ) -> (String, NeutralDeviceConfig) {
-        let mut cfg = NeutralConfig::new();
-        cfg.system.hostname = Some(name.into());
-        let mut proc = IsisProcess::new("CORE");
-        proc.sr_mpls_enabled = true;
-        proc.srgb = Some(LabelBlock::new(srgb.0, srgb.1));
-        cfg.routing.isis_processes.push(proc);
+    let mut lo = NeutralInterface::new("Loopback0");
+    lo.l3_mut()
+        .ipv4_addresses
+        .push(Ipv4Prefix::new(std::net::Ipv4Addr::from(lo_ip), 32).expect("valid /32"));
+    let mut ic = IsisInterfaceConfig::new(Some("CORE".into()));
+    ic.prefix_sids.push(SrPrefixSid {
+        value: sid_index,
+        is_absolute: false,
+        algorithm: None,
+        explicit_null,
+        no_php: false,
+        n_flag_clear: false,
+        strict_spf: false,
+    });
+    lo.protocols_mut().isis = Some(ic);
+    cfg.interfaces.insert("Loopback0".into(), lo);
+    (name.into(), NeutralDeviceConfig::from_model(cfg))
+}
 
-        let mut lo = NeutralInterface::new("Loopback0");
-        lo.l3_mut()
-            .ipv4_addresses
-            .push(Ipv4Prefix::new(std::net::Ipv4Addr::from(lo_ip), 32).expect("valid /32"));
-        let mut ic = IsisInterfaceConfig::new(Some("CORE".into()));
-        ic.prefix_sids.push(SrPrefixSid {
-            value: sid_index,
-            is_absolute: false,
-            algorithm: None,
-            explicit_null,
-            no_php: false,
-            n_flag_clear: false,
-            strict_spf: false,
-        });
-        lo.protocols_mut().isis = Some(ic);
-        cfg.interfaces.insert("Loopback0".into(), lo);
-        (name.into(), NeutralDeviceConfig::from_model(cfg))
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
     fn heterogeneous_srgb_uses_next_hop_srgb_per_rfc_8660() {
         // PE1 (SRGB 16000) -> P1 (SRGB 20000) -> PE2 (SRGB 30000, index 4, explicit-null)
         let mut snap = NetworkSnapshot::new();
         snap.insert_devices([
-            mk_sr_router("PE1", [10, 0, 0, 1], (16000, 23999), 1, false),
-            mk_sr_router("P1", [10, 0, 0, 2], (20000, 27999), 2, false),
-            mk_sr_router("PE2", [10, 0, 0, 4], (30000, 37999), 4, true),
+            test_sr_router("PE1", [10, 0, 0, 1], (16000, 23999), 1, false),
+            test_sr_router("P1", [10, 0, 0, 2], (20000, 27999), 2, false),
+            test_sr_router("PE2", [10, 0, 0, 4], (30000, 37999), 4, true),
         ]);
 
         let mut ted = TrafficEngineeringDb::default();
-        let mk = |from: &str, to: &str| super::super::cspf::TedLink {
-            from: from.into(),
-            from_iface: format!("to-{to}"),
-            to: to.into(),
-            to_iface: format!("to-{from}"),
-            from_ip: None,
-            to_ip: None,
-            igp_metric: 10,
-            te_metric: 10,
-            delay_us: Some(100),
-            affinities: BTreeSet::new(),
-            srlgs: BTreeSet::new(),
-            max_reservable_bw_kbps: None,
-            unreserved_bw_kbps: [u64::MAX; 8],
-            mpls_enabled: true,
-            rsvp_enabled: false,
-            ldp_enabled: false,
-            is_broadcast: false,
+        let mk = |from: &str, to: &str| {
+            super::super::cspf::test_ted_link(from, &format!("to-{to}"), to, 10, Some(100))
         };
         ted.links_by_node
             .insert("PE1".into(), vec![mk("PE1", "P1")]);

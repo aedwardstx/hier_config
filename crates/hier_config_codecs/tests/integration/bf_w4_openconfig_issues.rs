@@ -2,155 +2,42 @@
 
 #![allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 
+use crate::common::{assert_contains_all, ip_pfx, ip4, render_text, v4_pfx, v6_pfx};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use hier_config_codecs::{
-    OpenConfigError, emit_openconfig_json, parse_openconfig_json, render_tree,
-};
+use hier_config_codecs::{OpenConfigError, emit_openconfig_json, parse_openconfig_json};
 use hier_config_core::Platform;
 use hier_config_ir::{
-    AclAction, BgpOrigin, DEFAULT_VRF, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, NeutralConfig,
-    NeutralDeviceConfig, PortRange, RenderMode, ResidualConfig, RoutePolicyAction,
-    RoutePolicyContext, SoaIpv4AclMatcher, StaticRouteNextHop, SwitchportMode, TcpFlags,
-    evaluate_route_policy_full,
+    AclAction, BgpOrigin, DEFAULT_VRF, IpPrefix, IpProtocol, NeutralConfig, NeutralDeviceConfig,
+    PortRange, RoutePolicyAction, RoutePolicyContext, SoaIpv4AclMatcher, StaticRouteNextHop,
+    SwitchportMode, TcpFlags, evaluate_route_policy_full,
 };
 
 #[test]
 fn openconfig_system_interfaces_vlans_and_switchport() {
-    let payload = r#"{
-        "openconfig-system:system": {
-            "config": { "hostname": "edge-oc-1" },
-            "dns": {
-                "servers": {
-                    "server": [
-                        { "address": "1.1.1.1", "config": { "address": "1.1.1.1" } },
-                        { "address": "8.8.8.8", "config": { "address": "8.8.8.8" } }
-                    ]
-                }
-            },
-            "ntp": {
-                "servers": {
-                    "server": [
-                        { "address": "192.0.2.123", "config": { "address": "192.0.2.123" } }
-                    ]
-                }
-            }
-        },
-        "openconfig-vlan:vlans": {
-            "vlan": [
-                { "vlan-id": 10, "config": { "vlan-id": 10, "name": "USERS", "status": "ACTIVE" } },
-                { "vlan-id": 20, "config": { "vlan-id": 20, "name": "SERVERS", "status": "ACTIVE" } },
-                { "vlan-id": 99, "config": { "vlan-id": 99, "name": "DEPRECATED", "status": "SUSPENDED" } }
-            ]
-        },
-        "openconfig-interfaces:interfaces": {
-            "interface": [
-                {
-                    "name": "Ethernet1",
-                    "config": {
-                        "name": "Ethernet1",
-                        "type": "iana-if-type:ethernetCsmacd",
-                        "description": "Uplink to spine",
-                        "mtu": 9216,
-                        "enabled": true
-                    },
-                    "subinterfaces": {
-                        "subinterface": [
-                            {
-                                "index": 0,
-                                "openconfig-if-ip:ipv4": {
-                                    "addresses": {
-                                        "address": [
-                                            { "ip": "10.0.0.1", "config": { "ip": "10.0.0.1", "prefix-length": 30 } }
-                                        ]
-                                    }
-                                },
-                                "openconfig-if-ip:ipv6": {
-                                    "addresses": {
-                                        "address": [
-                                            { "ip": "2001:db8:1::1", "config": { "ip": "2001:db8:1::1", "prefix-length": 64 } }
-                                        ]
-                                    }
-                                }
-                            },
-                            {
-                                "index": 100,
-                                "config": { "index": 100, "description": "Tenant-A subif", "enabled": true },
-                                "openconfig-vlan:vlan": {
-                                    "match": { "single-tagged": { "config": { "vlan-id": 100 } } }
-                                },
-                                "openconfig-if-ip:ipv4": {
-                                    "addresses": {
-                                        "address": [
-                                            { "ip": "10.100.0.1", "config": { "ip": "10.100.0.1", "prefix-length": 24 } }
-                                        ]
-                                    }
-                                }
-                            }
-                        ]
-                    }
-                },
-                {
-                    "name": "Ethernet2",
-                    "config": {
-                        "name": "Ethernet2",
-                        "type": "iana-if-type:ethernetCsmacd",
-                        "description": "Access port",
-                        "enabled": true
-                    },
-                    "openconfig-if-ethernet:ethernet": {
-                        "config": { "openconfig-if-aggregate:aggregate-id": "Port-Channel1" },
-                        "openconfig-vlan:switched-vlan": {
-                            "config": {
-                                "interface-mode": "ACCESS",
-                                "access-vlan": 10
-                            }
-                        }
-                    }
-                },
-                {
-                    "name": "Port-Channel1",
-                    "config": {
-                        "name": "Port-Channel1",
-                        "type": "iana-if-type:ieee8023adLag",
-                        "enabled": true
-                    },
-                    "openconfig-if-aggregate:aggregation": {
-                        "openconfig-vlan:switched-vlan": {
-                            "config": {
-                                "interface-mode": "TRUNK",
-                                "native-vlan": 10,
-                                "trunk-vlans": [10, "20..22"]
-                            }
-                        }
-                    }
-                },
-                {
-                    "name": "Vlan10",
-                    "config": {
-                        "name": "Vlan10",
-                        "type": "iana-if-type:l3ipvlan",
-                        "enabled": true
-                    },
-                    "openconfig-vlan:routed-vlan": {
-                        "openconfig-if-ip:ipv4": {
-                            "addresses": {
-                                "address": [
-                                    { "ip": "10.10.0.1", "config": { "ip": "10.10.0.1", "prefix-length": 24 } }
-                                ]
-                            }
-                        }
-                    }
-                },
-                {
-                    "name": "Ethernet9",
-                    "config": { "name": "Ethernet9" },
-                    "state": { "admin-status": "DOWN" }
-                }
-            ]
-        }
-    }"#;
+    let payload = r#"{"openconfig-system:system":{"config":{"hostname":"edge-oc-1"},"dns":{"servers":{"server":[{
+        "address":"1.1.1.1","config":{"address":"1.1.1.1"}},{"address":"8.8.8.8","config":{"address":"8.8.8.8"}}]}},
+        "ntp":{"servers":{"server":[{"address":"192.0.2.123","config":{"address":"192.0.2.123"}}]}}},
+        "openconfig-vlan:vlans":{"vlan":[{"vlan-id":10,"config":{"vlan-id":10,"name":"USERS","status":"ACTIVE"}},
+        {"vlan-id":20,"config":{"vlan-id":20,"name":"SERVERS","status":"ACTIVE"}},{"vlan-id":99,"config":{
+        "vlan-id":99,"name":"DEPRECATED","status":"SUSPENDED"}}]},"openconfig-interfaces:interfaces":{
+        "interface":[{"name":"Ethernet1","config":{"name":"Ethernet1","type":"iana-if-type:ethernetCsmacd",
+        "description":"Uplink to spine","mtu":9216,"enabled":true},"subinterfaces":{"subinterface":[
+        {"index":0,"openconfig-if-ip:ipv4":{"addresses":{"address":[{"ip":"10.0.0.1","config":{"ip":"10.0.0.1",
+        "prefix-length":30}}]}},"openconfig-if-ip:ipv6":{"addresses":{"address":[{"ip":"2001:db8:1::1",
+        "config":{"ip":"2001:db8:1::1","prefix-length":64}}]}}},{"index":100,"config":{"index":100,"description":"Tenant-A subif",
+        "enabled":true},"openconfig-vlan:vlan":{"match":{"single-tagged":{"config":{"vlan-id":100}}}},
+        "openconfig-if-ip:ipv4":{"addresses":{"address":[{"ip":"10.100.0.1","config":{"ip":"10.100.0.1",
+        "prefix-length":24}}]}}}]}},{"name":"Ethernet2","config":{"name":"Ethernet2","type":"iana-if-type:ethernetCsmacd",
+        "description":"Access port","enabled":true},"openconfig-if-ethernet:ethernet":{"config":{"openconfig-if-aggregate:aggregate-id":"Port-Channel1"},
+        "openconfig-vlan:switched-vlan":{"config":{"interface-mode":"ACCESS","access-vlan":10}}}},{"name":"Port-Channel1",
+        "config":{"name":"Port-Channel1","type":"iana-if-type:ieee8023adLag","enabled":true},"openconfig-if-aggregate:aggregation":{
+        "openconfig-vlan:switched-vlan":{"config":{"interface-mode":"TRUNK","native-vlan":10,"trunk-vlans":[
+        10,"20..22"]}}}},{"name":"Vlan10","config":{"name":"Vlan10","type":"iana-if-type:l3ipvlan","enabled":true},
+        "openconfig-vlan:routed-vlan":{"openconfig-if-ip:ipv4":{"addresses":{"address":[{"ip":"10.10.0.1",
+        "config":{"ip":"10.10.0.1","prefix-length":24}}]}}}},{"name":"Ethernet9","config":{"name":"Ethernet9"},
+        "state":{"admin-status":"DOWN"}}]}}"#;
 
     let model = parse_openconfig_json("fallback-host", payload).expect("parse openconfig");
     assert_eq!(model.system.hostname.as_deref(), Some("edge-oc-1"));
@@ -180,22 +67,13 @@ fn openconfig_system_interfaces_vlans_and_switchport() {
     assert_eq!(eth1.description.as_deref(), Some("Uplink to spine"));
     assert_eq!(eth1.mtu, Some(9216));
     assert!(eth1.enabled);
-    assert_eq!(
-        eth1.ipv4_addresses(),
-        vec!["10.0.0.1/30".parse::<Ipv4Prefix>().expect("v4")]
-    );
-    assert_eq!(
-        eth1.ipv6_addresses(),
-        vec!["2001:db8:1::1/64".parse::<Ipv6Prefix>().expect("v6")]
-    );
+    assert_eq!(eth1.ipv4_addresses(), vec![v4_pfx("10.0.0.1/30")]);
+    assert_eq!(eth1.ipv6_addresses(), vec![v6_pfx("2001:db8:1::1/64")]);
 
     let eth1_100 = &model.interfaces["Ethernet1.100"];
     assert_eq!(eth1_100.description.as_deref(), Some("Tenant-A subif"));
     assert_eq!(eth1_100.access_vlan(), Some(100));
-    assert_eq!(
-        eth1_100.ipv4_addresses(),
-        vec!["10.100.0.1/24".parse::<Ipv4Prefix>().expect("v4")]
-    );
+    assert_eq!(eth1_100.ipv4_addresses(), vec![v4_pfx("10.100.0.1/24")]);
 
     let eth2 = &model.interfaces["Ethernet2"];
     assert_eq!(eth2.bundle_id(), Some("Port-Channel1"));
@@ -212,211 +90,44 @@ fn openconfig_system_interfaces_vlans_and_switchport() {
     );
 
     let svi = &model.interfaces["Vlan10"];
-    assert_eq!(
-        svi.ipv4_addresses(),
-        vec!["10.10.0.1/24".parse::<Ipv4Prefix>().expect("svi")]
-    );
+    assert_eq!(svi.ipv4_addresses(), vec![v4_pfx("10.10.0.1/24")]);
 
     assert!(!model.interfaces["Ethernet9"].enabled);
 }
 
 #[test]
 fn openconfig_network_instances_static_bgp_ospf_and_vrf() {
-    let payload = r#"{
-        "openconfig-network-instance:network-instances": {
-            "network-instance": [
-                {
-                    "name": "default",
-                    "config": {
-                        "name": "default",
-                        "type": "openconfig-network-instance-types:DEFAULT_INSTANCE"
-                    },
-                    "protocols": {
-                        "protocol": [
-                            {
-                                "identifier": "openconfig-policy-types:STATIC",
-                                "name": "DEFAULT",
-                                "static-routes": {
-                                    "static": [
-                                        {
-                                            "prefix": "0.0.0.0/0",
-                                            "config": { "prefix": "0.0.0.0/0" },
-                                            "next-hops": {
-                                                "next-hop": [
-                                                    {
-                                                        "index": "0",
-                                                        "config": { "index": "0", "next-hop": "10.0.0.2", "metric": 10, "tag": 42 }
-                                                    }
-                                                ]
-                                            }
-                                        },
-                                        {
-                                            "prefix": "198.51.100.0/24",
-                                            "config": { "prefix": "198.51.100.0/24" },
-                                            "next-hops": {
-                                                "next-hop": [
-                                                    {
-                                                        "index": "0",
-                                                        "config": { "index": "0", "next-hop": "openconfig-local-routing:DROP" }
-                                                    }
-                                                ]
-                                            }
-                                        },
-                                        {
-                                            "prefix": "2001:db8:2::/48",
-                                            "config": { "prefix": "2001:db8:2::/48" },
-                                            "next-hops": {
-                                                "next-hop": [
-                                                    {
-                                                        "index": "0",
-                                                        "config": { "index": "0", "next-hop": "2001:db8:1::2" },
-                                                        "interface-ref": { "config": { "interface": "Ethernet1" } }
-                                                    }
-                                                ]
-                                            }
-                                        }
-                                    ]
-                                }
-                            },
-                            {
-                                "identifier": "openconfig-policy-types:BGP",
-                                "name": "BGP",
-                                "bgp": {
-                                    "global": {
-                                        "config": { "as": 65001, "router-id": "10.255.0.1" },
-                                        "use-multiple-paths": {
-                                            "ebgp": { "config": { "maximum-paths": 4, "allow-multiple-as": true } },
-                                            "ibgp": { "config": { "maximum-paths": 2 } }
-                                        }
-                                    },
-                                    "peer-groups": {
-                                        "peer-group": [
-                                            {
-                                                "peer-group-name": "SPINES",
-                                                "config": {
-                                                    "peer-group-name": "SPINES",
-                                                    "peer-as": 65000,
-                                                    "send-community": "STANDARD",
-                                                    "remove-private-as": "openconfig-bgp-types:PRIVATE_AS_REMOVE_ALL"
-                                                },
-                                                "transport": { "config": { "local-address": "Loopback0" } },
-                                                "ebgp-multihop": { "config": { "enabled": true, "multihop-ttl": 2 } },
-                                                "apply-policy": {
-                                                    "config": {
-                                                        "import-policy": ["SPINE_IN"],
-                                                        "export-policy": ["SPINE_OUT"]
-                                                    }
-                                                }
-                                            }
-                                        ]
-                                    },
-                                    "neighbors": {
-                                        "neighbor": [
-                                            {
-                                                "neighbor-address": "10.0.0.2",
-                                                "config": {
-                                                    "neighbor-address": "10.0.0.2",
-                                                    "peer-group": "SPINES",
-                                                    "description": "spine-1"
-                                                },
-                                                "afi-safis": {
-                                                    "afi-safi": [
-                                                        {
-                                                            "afi-safi-name": "openconfig-bgp-types:IPV4_UNICAST",
-                                                            "config": { "afi-safi-name": "openconfig-bgp-types:IPV4_UNICAST", "enabled": true },
-                                                            "ipv4-unicast": { "config": { "send-default-route": true } }
-                                                        }
-                                                    ]
-                                                }
-                                            },
-                                            {
-                                                "neighbor-address": "2001:db8:1::2",
-                                                "config": {
-                                                    "neighbor-address": "2001:db8:1::2",
-                                                    "peer-as": 65000
-                                                },
-                                                "afi-safis": {
-                                                    "afi-safi": [
-                                                        {
-                                                            "afi-safi-name": "openconfig-bgp-types:IPV6_UNICAST",
-                                                            "config": { "afi-safi-name": "openconfig-bgp-types:IPV6_UNICAST", "enabled": true },
-                                                            "apply-policy": { "config": { "import-policy": ["V6_IN"] } }
-                                                        }
-                                                    ]
-                                                }
-                                            }
-                                        ]
-                                    }
-                                }
-                            },
-                            {
-                                "identifier": "openconfig-policy-types:OSPF",
-                                "name": "1",
-                                "ospfv2": {
-                                    "global": { "config": { "router-id": "10.255.0.1" } },
-                                    "areas": {
-                                        "area": [
-                                            {
-                                                "identifier": "0.0.0.0",
-                                                "config": { "identifier": "0.0.0.0" },
-                                                "interfaces": {
-                                                    "interface": [
-                                                        { "id": "Ethernet1", "config": { "id": "Ethernet1", "metric": 100 } },
-                                                        { "id": "Loopback0", "config": { "id": "Loopback0", "passive": true } }
-                                                    ]
-                                                }
-                                            },
-                                            {
-                                                "identifier": 10,
-                                                "config": { "identifier": 10, "stub": true }
-                                            }
-                                        ]
-                                    }
-                                }
-                            }
-                        ]
-                    }
-                },
-                {
-                    "name": "TENANT_A",
-                    "config": {
-                        "name": "TENANT_A",
-                        "type": "openconfig-network-instance-types:L3VRF",
-                        "description": "Tenant A routing table",
-                        "route-distinguisher": "65001:100",
-                        "import-route-target": ["65001:100"],
-                        "export-route-target": ["65001:100"]
-                    },
-                    "interfaces": {
-                        "interface": [
-                            { "id": "Ethernet1.100", "config": { "id": "Ethernet1.100", "interface": "Ethernet1", "subinterface": 100 } }
-                        ]
-                    },
-                    "protocols": {
-                        "protocol": [
-                            {
-                                "identifier": "STATIC",
-                                "name": "DEFAULT",
-                                "static-routes": {
-                                    "static": [
-                                        {
-                                            "prefix": "10.200.0.0/16",
-                                            "config": { "prefix": "10.200.0.0/16" },
-                                            "next-hops": {
-                                                "next-hop": [
-                                                    { "index": "0", "config": { "index": "0", "next-hop": "10.100.0.254" } }
-                                                ]
-                                            }
-                                        }
-                                    ]
-                                }
-                            }
-                        ]
-                    }
-                }
-            ]
-        }
-    }"#;
+    let payload = r#"{"openconfig-network-instance:network-instances":{"network-instance":[{"name":"default","config":{
+        "name":"default","type":"openconfig-network-instance-types:DEFAULT_INSTANCE"},"protocols":{"protocol":[
+        {"identifier":"openconfig-policy-types:STATIC","name":"DEFAULT","static-routes":{"static":[{
+        "prefix":"0.0.0.0/0","config":{"prefix":"0.0.0.0/0"},"next-hops":{"next-hop":[{"index":"0","config":{
+        "index":"0","next-hop":"10.0.0.2","metric":10,"tag":42}}]}},{"prefix":"198.51.100.0/24","config":{
+        "prefix":"198.51.100.0/24"},"next-hops":{"next-hop":[{"index":"0","config":{"index":"0","next-hop":"openconfig-local-routing:DROP"}}]}},
+        {"prefix":"2001:db8:2::/48","config":{"prefix":"2001:db8:2::/48"},"next-hops":{"next-hop":[{
+        "index":"0","config":{"index":"0","next-hop":"2001:db8:1::2"},"interface-ref":{"config":{"interface":"Ethernet1"}}}]}}]}},
+        {"identifier":"openconfig-policy-types:BGP","name":"BGP","bgp":{"global":{"config":{"as":65001,
+        "router-id":"10.255.0.1"},"use-multiple-paths":{"ebgp":{"config":{"maximum-paths":4,"allow-multiple-as":true}},
+        "ibgp":{"config":{"maximum-paths":2}}}},"peer-groups":{"peer-group":[{"peer-group-name":"SPINES",
+        "config":{"peer-group-name":"SPINES","peer-as":65000,"send-community":"STANDARD","remove-private-as":"openconfig-bgp-types:PRIVATE_AS_REMOVE_ALL"},
+        "transport":{"config":{"local-address":"Loopback0"}},"ebgp-multihop":{"config":{"enabled":true,
+        "multihop-ttl":2}},"apply-policy":{"config":{"import-policy":["SPINE_IN"],"export-policy":["SPINE_OUT"]}}}]},
+        "neighbors":{"neighbor":[{"neighbor-address":"10.0.0.2","config":{"neighbor-address":"10.0.0.2",
+        "peer-group":"SPINES","description":"spine-1"},"afi-safis":{"afi-safi":[{"afi-safi-name":"openconfig-bgp-types:IPV4_UNICAST",
+        "config":{"afi-safi-name":"openconfig-bgp-types:IPV4_UNICAST","enabled":true},"ipv4-unicast":{
+        "config":{"send-default-route":true}}}]}},{"neighbor-address":"2001:db8:1::2","config":{"neighbor-address":"2001:db8:1::2",
+        "peer-as":65000},"afi-safis":{"afi-safi":[{"afi-safi-name":"openconfig-bgp-types:IPV6_UNICAST",
+        "config":{"afi-safi-name":"openconfig-bgp-types:IPV6_UNICAST","enabled":true},"apply-policy":{
+        "config":{"import-policy":["V6_IN"]}}}]}}]}}},{"identifier":"openconfig-policy-types:OSPF","name":"1",
+        "ospfv2":{"global":{"config":{"router-id":"10.255.0.1"}},"areas":{"area":[{"identifier":"0.0.0.0",
+        "config":{"identifier":"0.0.0.0"},"interfaces":{"interface":[{"id":"Ethernet1","config":{"id":"Ethernet1",
+        "metric":100}},{"id":"Loopback0","config":{"id":"Loopback0","passive":true}}]}},{"identifier":10,
+        "config":{"identifier":10,"stub":true}}]}}}]}},{"name":"TENANT_A","config":{"name":"TENANT_A",
+        "type":"openconfig-network-instance-types:L3VRF","description":"Tenant A routing table","route-distinguisher":"65001:100",
+        "import-route-target":["65001:100"],"export-route-target":["65001:100"]},"interfaces":{"interface":[
+        {"id":"Ethernet1.100","config":{"id":"Ethernet1.100","interface":"Ethernet1","subinterface":100}}]},
+        "protocols":{"protocol":[{"identifier":"STATIC","name":"DEFAULT","static-routes":{"static":[
+        {"prefix":"10.200.0.0/16","config":{"prefix":"10.200.0.0/16"},"next-hops":{"next-hop":[{"index":"0",
+        "config":{"index":"0","next-hop":"10.100.0.254"}}]}}]}}]}}]}}"#;
 
     let model = parse_openconfig_json("r1", payload).expect("parse network-instances");
     assert_eq!(model.system.hostname.as_deref(), Some("r1"));
@@ -455,7 +166,7 @@ fn openconfig_network_instances_static_bgp_ospf_and_vrf() {
     assert_eq!(bgp.maximum_paths_ibgp, Some(2));
     assert!(bgp.multipath_relax);
 
-    let nbr4 = &bgp.neighbors[&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))];
+    let nbr4 = &bgp.neighbors[&ip4(10, 0, 0, 2)];
     assert_eq!(nbr4.peer_group.as_deref(), Some("SPINES"));
     assert_eq!(nbr4.remote_as, Some(65000));
     assert_eq!(nbr4.update_source.as_deref(), Some("Loopback0"));
@@ -485,149 +196,29 @@ fn openconfig_network_instances_static_bgp_ospf_and_vrf() {
 
 #[test]
 fn openconfig_acl_and_routing_policy_evaluation() {
-    let payload = r#"{
-        "openconfig-acl:acl": {
-            "acl-sets": {
-                "acl-set": [
-                    {
-                        "name": "EDGE_IN_V4",
-                        "type": "openconfig-acl:ACL_IPV4",
-                        "acl-entries": {
-                            "acl-entry": [
-                                {
-                                    "sequence-id": 10,
-                                    "config": { "sequence-id": 10, "description": "allow-https" },
-                                    "ipv4": {
-                                        "config": {
-                                            "source-address": "10.0.0.0/8",
-                                            "destination-address": "192.0.2.0/24",
-                                            "protocol": "openconfig-packet-match-types:IP_TCP"
-                                        }
-                                    },
-                                    "transport": {
-                                        "config": {
-                                            "source-port": "1024..65535",
-                                            "destination-port": 443,
-                                            "tcp-flags": ["openconfig-packet-match-types:TCP_SYN"]
-                                        }
-                                    },
-                                    "actions": {
-                                        "config": {
-                                            "forwarding-action": "openconfig-acl:ACCEPT",
-                                            "log-action": "openconfig-acl:LOG_SYSLOG"
-                                        }
-                                    }
-                                },
-                                {
-                                    "sequence-id": 20,
-                                    "config": { "sequence-id": 20, "description": "drop-all" },
-                                    "actions": { "config": { "forwarding-action": "openconfig-acl:DROP" } }
-                                }
-                            ]
-                        }
-                    },
-                    {
-                        "name": "EDGE_IN_V6",
-                        "type": "openconfig-acl:ACL_IPV6",
-                        "acl-entries": {
-                            "acl-entry": [
-                                {
-                                    "sequence-id": 10,
-                                    "ipv6": {
-                                        "config": {
-                                            "source-address": "2001:db8::/32",
-                                            "protocol": "openconfig-packet-match-types:IP_ICMPV6"
-                                        }
-                                    },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                }
-                            ]
-                        }
-                    }
-                ]
-            },
-            "interfaces": {
-                "interface": [
-                    {
-                        "id": "Ethernet1",
-                        "interface-ref": { "config": { "interface": "Ethernet1", "subinterface": 0 } },
-                        "ingress-acl-sets": {
-                            "ingress-acl-set": [
-                                { "set-name": "EDGE_IN_V4", "type": "openconfig-acl:ACL_IPV4" },
-                                { "set-name": "EDGE_IN_V6", "type": "openconfig-acl:ACL_IPV6" }
-                            ]
-                        },
-                        "egress-acl-sets": {
-                            "egress-acl-set": [
-                                { "set-name": "EDGE_IN_V4", "type": "openconfig-acl:ACL_IPV4" }
-                            ]
-                        }
-                    }
-                ]
-            }
-        },
-        "openconfig-routing-policy:routing-policy": {
-            "defined-sets": {
-                "prefix-sets": {
-                    "prefix-set": [
-                        {
-                            "name": "CORP_PREFIXES",
-                            "config": { "name": "CORP_PREFIXES" },
-                            "prefixes": {
-                                "prefix": [
-                                    { "ip-prefix": "10.0.0.0/16", "masklength-range": "24..32" },
-                                    { "ip-prefix": "192.0.2.0/24", "masklength-range": "exact" }
-                                ]
-                            }
-                        }
-                    ]
-                },
-                "openconfig-bgp-policy:bgp-defined-sets": {
-                    "community-sets": {
-                        "community-set": [
-                            { "community-set-name": "GOLD_COMM", "config": { "community-set-name": "GOLD_COMM", "community-member": ["65001:100"] } }
-                        ]
-                    }
-                }
-            },
-            "policy-definitions": {
-                "policy-definition": [
-                    {
-                        "name": "SPINE_IN",
-                        "statements": {
-                            "statement": [
-                                {
-                                    "name": "accept-corp",
-                                    "conditions": {
-                                        "match-prefix-set": { "config": { "prefix-set": "CORP_PREFIXES" } }
-                                    },
-                                    "actions": {
-                                        "config": { "policy-result": "ACCEPT_ROUTE" },
-                                        "openconfig-bgp-policy:bgp-actions": {
-                                            "config": {
-                                                "set-local-pref": 250,
-                                                "set-med": 50,
-                                                "set-route-origin": "IGP"
-                                            },
-                                            "set-as-path-prepend": { "config": { "asn": 65001, "repeat-n": 2 } },
-                                            "set-community": {
-                                                "config": { "options": "ADD" },
-                                                "inline": { "config": { "communities": ["65001:200"] } }
-                                            }
-                                        }
-                                    }
-                                },
-                                {
-                                    "name": "reject-rest",
-                                    "actions": { "config": { "policy-result": "REJECT_ROUTE" } }
-                                }
-                            ]
-                        }
-                    }
-                ]
-            }
-        }
-    }"#;
+    let payload = r#"{"openconfig-acl:acl":{"acl-sets":{"acl-set":[{"name":"EDGE_IN_V4","type":"openconfig-acl:ACL_IPV4",
+        "acl-entries":{"acl-entry":[{"sequence-id":10,"config":{"sequence-id":10,"description":"allow-https"},
+        "ipv4":{"config":{"source-address":"10.0.0.0/8","destination-address":"192.0.2.0/24","protocol":"openconfig-packet-match-types:IP_TCP"}},
+        "transport":{"config":{"source-port":"1024..65535","destination-port":443,"tcp-flags":["openconfig-packet-match-types:TCP_SYN"]}},
+        "actions":{"config":{"forwarding-action":"openconfig-acl:ACCEPT","log-action":"openconfig-acl:LOG_SYSLOG"}}},
+        {"sequence-id":20,"config":{"sequence-id":20,"description":"drop-all"},"actions":{"config":{
+        "forwarding-action":"openconfig-acl:DROP"}}}]}},{"name":"EDGE_IN_V6","type":"openconfig-acl:ACL_IPV6",
+        "acl-entries":{"acl-entry":[{"sequence-id":10,"ipv6":{"config":{"source-address":"2001:db8::/32",
+        "protocol":"openconfig-packet-match-types:IP_ICMPV6"}},"actions":{"config":{"forwarding-action":"ACCEPT"}}}]}}]},
+        "interfaces":{"interface":[{"id":"Ethernet1","interface-ref":{"config":{"interface":"Ethernet1",
+        "subinterface":0}},"ingress-acl-sets":{"ingress-acl-set":[{"set-name":"EDGE_IN_V4","type":"openconfig-acl:ACL_IPV4"},
+        {"set-name":"EDGE_IN_V6","type":"openconfig-acl:ACL_IPV6"}]},"egress-acl-sets":{"egress-acl-set":[
+        {"set-name":"EDGE_IN_V4","type":"openconfig-acl:ACL_IPV4"}]}}]}},"openconfig-routing-policy:routing-policy":{
+        "defined-sets":{"prefix-sets":{"prefix-set":[{"name":"CORP_PREFIXES","config":{"name":"CORP_PREFIXES"},
+        "prefixes":{"prefix":[{"ip-prefix":"10.0.0.0/16","masklength-range":"24..32"},{"ip-prefix":"192.0.2.0/24",
+        "masklength-range":"exact"}]}}]},"openconfig-bgp-policy:bgp-defined-sets":{"community-sets":{
+        "community-set":[{"community-set-name":"GOLD_COMM","config":{"community-set-name":"GOLD_COMM",
+        "community-member":["65001:100"]}}]}}},"policy-definitions":{"policy-definition":[{"name":"SPINE_IN",
+        "statements":{"statement":[{"name":"accept-corp","conditions":{"match-prefix-set":{"config":{
+        "prefix-set":"CORP_PREFIXES"}}},"actions":{"config":{"policy-result":"ACCEPT_ROUTE"},"openconfig-bgp-policy:bgp-actions":{
+        "config":{"set-local-pref":250,"set-med":50,"set-route-origin":"IGP"},"set-as-path-prepend":{
+        "config":{"asn":65001,"repeat-n":2}},"set-community":{"config":{"options":"ADD"},"inline":{"config":{
+        "communities":["65001:200"]}}}}}},{"name":"reject-rest","actions":{"config":{"policy-result":"REJECT_ROUTE"}}}]}}]}}}"#;
 
     let model = parse_openconfig_json("r-acl", payload).expect("parse acl + routing-policy");
 
@@ -661,23 +252,8 @@ fn openconfig_acl_and_routing_policy_evaluation() {
     assert_eq!(policy.statements[1].action, RoutePolicyAction::Deny);
 
     let mut ctx_ok = RoutePolicyContext {
-        prefix: "10.0.5.0/24".parse::<IpPrefix>().expect("pfx"),
-        local_preference: 100,
-        metric: 0,
         as_path: vec![65000],
-        communities: BTreeSet::new(),
-        next_hop: None,
-        origin: None,
-        tag: None,
-        color: None,
-        color2: None,
-        satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
-        source_vrf: None,
-        next_hop_self: false,
-        protocol: None,
-        weight: None,
-        source_protocol: None,
-        is_external_route: false,
+        ..RoutePolicyContext::new(ip_pfx("10.0.5.0/24"))
     };
     assert!(evaluate_route_policy_full(
         policy,
@@ -695,23 +271,8 @@ fn openconfig_acl_and_routing_policy_evaluation() {
     assert!(ctx_ok.communities.contains("65001:200"));
 
     let mut ctx_deny = RoutePolicyContext {
-        prefix: "203.0.113.0/24".parse::<IpPrefix>().expect("pfx"),
-        local_preference: 100,
-        metric: 0,
         as_path: vec![65000],
-        communities: BTreeSet::new(),
-        next_hop: None,
-        origin: None,
-        tag: None,
-        color: None,
-        color2: None,
-        satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
-        source_vrf: None,
-        next_hop_self: false,
-        protocol: None,
-        weight: None,
-        source_protocol: None,
-        is_external_route: false,
+        ..RoutePolicyContext::new(ip_pfx("203.0.113.0/24"))
     };
     assert!(!evaluate_route_policy_full(
         policy,
@@ -726,149 +287,50 @@ fn openconfig_acl_and_routing_policy_evaluation() {
 
 #[test]
 fn openconfig_prefixed_and_unprefixed_keys_equivalent_and_roundtrip() {
-    let unprefixed = r#"{
-        "system": {
-            "config": { "hostname": "dual-key-1" },
-            "dns": { "servers": { "server": [{ "address": "9.9.9.9" }] } },
-            "ntp": { "servers": { "server": [{ "address": "192.0.2.10" }] } }
-        },
-        "vlans": {
-            "vlan": [{ "vlan-id": 50, "config": { "vlan-id": 50, "name": "VOICE", "status": "ACTIVE" } }]
-        },
-        "interfaces": {
-            "interface": [
-                {
-                    "name": "Ethernet1",
-                    "config": { "name": "Ethernet1", "description": "WAN", "mtu": 1500, "enabled": true },
-                    "subinterfaces": {
-                        "subinterface": [
-                            {
-                                "index": 0,
-                                "ipv4": {
-                                    "addresses": {
-                                        "address": [{ "ip": "172.16.0.1", "config": { "ip": "172.16.0.1", "prefix-length": 30 } }]
-                                    }
-                                }
-                            }
-                        ]
-                    }
-                }
-            ]
-        },
-        "network-instances": {
-            "network-instance": [
-                {
-                    "name": "default",
-                    "config": { "name": "default", "type": "DEFAULT_INSTANCE" },
-                    "protocols": {
-                        "protocol": [
-                            {
-                                "identifier": "STATIC",
-                                "name": "DEFAULT",
-                                "static-routes": {
-                                    "static": [
-                                        {
-                                            "prefix": "10.0.0.0/8",
-                                            "next-hops": {
-                                                "next-hop": [{ "index": "0", "config": { "next-hop": "172.16.0.2", "metric": 5 } }]
-                                            }
-                                        }
-                                    ]
-                                }
-                            }
-                        ]
-                    }
-                }
-            ]
-        },
-        "acl": {
-            "acl-sets": {
-                "acl-set": [
-                    {
-                        "name": "WAN_IN",
-                        "type": "ACL_IPV4",
-                        "acl-entries": {
-                            "acl-entry": [
-                                {
-                                    "sequence-id": 10,
-                                    "ipv4": { "config": { "destination-address": "172.16.0.0/30", "protocol": "IP_ICMP" } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                }
-                            ]
-                        }
-                    }
-                ]
-            },
-            "interfaces": {
-                "interface": [
-                    {
-                        "id": "Ethernet1",
-                        "ingress-acl-sets": {
-                            "ingress-acl-set": [{ "set-name": "WAN_IN", "type": "ACL_IPV4" }]
-                        }
-                    }
-                ]
-            }
-        },
-        "routing-policy": {
-            "defined-sets": {
-                "prefix-sets": {
-                    "prefix-set": [
-                        { "name": "DEFAULT_ONLY", "prefixes": { "prefix": [{ "ip-prefix": "0.0.0.0/0", "masklength-range": "exact" }] } }
-                    ]
-                }
-            },
-            "policy-definitions": {
-                "policy-definition": [
-                    {
-                        "name": "ALLOW_DEFAULT",
-                        "statements": {
-                            "statement": [
-                                {
-                                    "name": "t1",
-                                    "conditions": { "match-prefix-set": { "config": { "prefix-set": "DEFAULT_ONLY" } } },
-                                    "actions": { "config": { "policy-result": "ACCEPT_ROUTE" } }
-                                }
-                            ]
-                        }
-                    }
-                ]
-            }
-        }
-    }"#;
+    let unprefixed = r#"{"system":{"config":{"hostname":"dual-key-1"},"dns":{"servers":{"server":[{"address":"9.9.9.9"}]}},
+        "ntp":{"servers":{"server":[{"address":"192.0.2.10"}]}}},"vlans":{"vlan":[{"vlan-id":50,"config":{
+        "vlan-id":50,"name":"VOICE","status":"ACTIVE"}}]},"interfaces":{"interface":[{"name":"Ethernet1",
+        "config":{"name":"Ethernet1","description":"WAN","mtu":1500,"enabled":true},"subinterfaces":{
+        "subinterface":[{"index":0,"ipv4":{"addresses":{"address":[{"ip":"172.16.0.1","config":{"ip":"172.16.0.1",
+        "prefix-length":30}}]}}}]}}]},"network-instances":{"network-instance":[{"name":"default","config":{
+        "name":"default","type":"DEFAULT_INSTANCE"},"protocols":{"protocol":[{"identifier":"STATIC",
+        "name":"DEFAULT","static-routes":{"static":[{"prefix":"10.0.0.0/8","next-hops":{"next-hop":[
+        {"index":"0","config":{"next-hop":"172.16.0.2","metric":5}}]}}]}}]}}]},"acl":{"acl-sets":{"acl-set":[
+        {"name":"WAN_IN","type":"ACL_IPV4","acl-entries":{"acl-entry":[{"sequence-id":10,"ipv4":{"config":{
+        "destination-address":"172.16.0.0/30","protocol":"IP_ICMP"}},"actions":{"config":{"forwarding-action":"ACCEPT"}}}]}}]},
+        "interfaces":{"interface":[{"id":"Ethernet1","ingress-acl-sets":{"ingress-acl-set":[{"set-name":"WAN_IN",
+        "type":"ACL_IPV4"}]}}]}},"routing-policy":{"defined-sets":{"prefix-sets":{"prefix-set":[{"name":"DEFAULT_ONLY",
+        "prefixes":{"prefix":[{"ip-prefix":"0.0.0.0/0","masklength-range":"exact"}]}}]}},"policy-definitions":{
+        "policy-definition":[{"name":"ALLOW_DEFAULT","statements":{"statement":[{"name":"t1","conditions":{
+        "match-prefix-set":{"config":{"prefix-set":"DEFAULT_ONLY"}}},"actions":{"config":{"policy-result":"ACCEPT_ROUTE"}}}]}}]}}}"#;
 
     let parsed = parse_openconfig_json("ignored", unprefixed).expect("parse unprefixed");
     let emitted = emit_openconfig_json(&parsed).expect("emit prefixed openconfig json");
 
     // Emitted JSON uses canonical RFC 7951 module-prefixed top-level keys.
-    assert!(emitted.contains("\"openconfig-system:system\""));
-    assert!(emitted.contains("\"openconfig-interfaces:interfaces\""));
-    assert!(emitted.contains("\"openconfig-vlan:vlans\""));
-    assert!(emitted.contains("\"openconfig-network-instance:network-instances\""));
-    assert!(emitted.contains("\"openconfig-acl:acl\""));
-    assert!(emitted.contains("\"openconfig-routing-policy:routing-policy\""));
+    assert_contains_all(
+        &emitted,
+        &[
+            "\"openconfig-system:system\"",
+            "\"openconfig-interfaces:interfaces\"",
+            "\"openconfig-vlan:vlans\"",
+            "\"openconfig-network-instance:network-instances\"",
+            "\"openconfig-acl:acl\"",
+            "\"openconfig-routing-policy:routing-policy\"",
+        ],
+    );
 
     let reparsed = parse_openconfig_json("ignored", &emitted).expect("reparse emitted");
     assert_eq!(reparsed.system.hostname, parsed.system.hostname);
     assert_eq!(
-        reparsed
-            .management
-            .as_deref()
-            .map(|m| &m.time_and_naming.dns_servers),
-        parsed
-            .management
-            .as_deref()
-            .map(|m| &m.time_and_naming.dns_servers)
-    );
-    assert_eq!(
-        reparsed
-            .management
-            .as_deref()
-            .map(|m| &m.time_and_naming.ntp_servers),
-        parsed
-            .management
-            .as_deref()
-            .map(|m| &m.time_and_naming.ntp_servers)
+        reparsed.management.as_deref().map(|m| (
+            &m.time_and_naming.dns_servers,
+            &m.time_and_naming.ntp_servers
+        )),
+        parsed.management.as_deref().map(|m| (
+            &m.time_and_naming.dns_servers,
+            &m.time_and_naming.ntp_servers
+        )),
     );
     assert_eq!(reparsed.vlans(), parsed.vlans());
     assert_eq!(reparsed.interfaces, parsed.interfaces);
@@ -992,213 +454,58 @@ fn simulate_ipv4_traceroute(
 
 #[test]
 fn openconfig_multi_device_topology_convergence_traceroute_and_cross_vendor_render() {
-    let leaf1_json = r#"{
-        "openconfig-system:system": { "config": { "hostname": "leaf-1" } },
-        "openconfig-interfaces:interfaces": {
-            "interface": [
-                {
-                    "name": "Loopback0",
-                    "config": { "name": "Loopback0", "enabled": true },
-                    "subinterfaces": { "subinterface": [{ "index": 0, "openconfig-if-ip:ipv4": { "addresses": { "address": [{ "ip": "10.255.0.1", "config": { "ip": "10.255.0.1", "prefix-length": 32 } }] } } }] }
-                },
-                {
-                    "name": "Ethernet1",
-                    "config": { "name": "Ethernet1", "enabled": true },
-                    "subinterfaces": { "subinterface": [{ "index": 0, "openconfig-if-ip:ipv4": { "addresses": { "address": [{ "ip": "10.1.0.1", "config": { "ip": "10.1.0.1", "prefix-length": 30 } }] } } }] }
-                },
-                {
-                    "name": "Vlan10",
-                    "config": { "name": "Vlan10", "enabled": true },
-                    "openconfig-vlan:routed-vlan": { "openconfig-if-ip:ipv4": { "addresses": { "address": [{ "ip": "10.10.1.1", "config": { "ip": "10.10.1.1", "prefix-length": 24 } }] } } }
-                }
-            ]
-        },
-        "openconfig-network-instance:network-instances": {
-            "network-instance": [
-                {
-                    "name": "default",
-                    "config": { "name": "default", "type": "DEFAULT_INSTANCE" },
-                    "protocols": {
-                        "protocol": [
-                            {
-                                "identifier": "STATIC",
-                                "name": "DEFAULT",
-                                "static-routes": {
-                                    "static": [
-                                        { "prefix": "10.10.2.0/24", "next-hops": { "next-hop": [{ "index": "0", "config": { "next-hop": "10.1.0.2" } }] } }
-                                    ]
-                                }
-                            },
-                            {
-                                "identifier": "BGP",
-                                "name": "BGP",
-                                "bgp": {
-                                    "global": { "config": { "as": 65101, "router-id": "10.255.0.1" } },
-                                    "neighbors": { "neighbor": [{ "neighbor-address": "10.1.0.2", "config": { "neighbor-address": "10.1.0.2", "peer-as": 65000 } }] }
-                                }
-                            },
-                            {
-                                "identifier": "OSPF",
-                                "name": "1",
-                                "ospfv2": {
-                                    "global": { "config": { "router-id": "10.255.0.1" } },
-                                    "areas": { "area": [{ "identifier": "0.0.0.0", "interfaces": { "interface": [{ "id": "Ethernet1" }, { "id": "Loopback0", "config": { "passive": true } }] } }] }
-                                }
-                            }
-                        ]
-                    }
-                }
-            ]
-        }
-    }"#;
+    let leaf1_json = r#"{"openconfig-system:system":{"config":{"hostname":"leaf-1"}},"openconfig-interfaces:interfaces":{
+        "interface":[{"name":"Loopback0","config":{"name":"Loopback0","enabled":true},"subinterfaces":{
+        "subinterface":[{"index":0,"openconfig-if-ip:ipv4":{"addresses":{"address":[{"ip":"10.255.0.1",
+        "config":{"ip":"10.255.0.1","prefix-length":32}}]}}}]}},{"name":"Ethernet1","config":{"name":"Ethernet1",
+        "enabled":true},"subinterfaces":{"subinterface":[{"index":0,"openconfig-if-ip:ipv4":{"addresses":{
+        "address":[{"ip":"10.1.0.1","config":{"ip":"10.1.0.1","prefix-length":30}}]}}}]}},{"name":"Vlan10",
+        "config":{"name":"Vlan10","enabled":true},"openconfig-vlan:routed-vlan":{"openconfig-if-ip:ipv4":{
+        "addresses":{"address":[{"ip":"10.10.1.1","config":{"ip":"10.10.1.1","prefix-length":24}}]}}}}]},
+        "openconfig-network-instance:network-instances":{"network-instance":[{"name":"default","config":{
+        "name":"default","type":"DEFAULT_INSTANCE"},"protocols":{"protocol":[{"identifier":"STATIC",
+        "name":"DEFAULT","static-routes":{"static":[{"prefix":"10.10.2.0/24","next-hops":{"next-hop":[
+        {"index":"0","config":{"next-hop":"10.1.0.2"}}]}}]}},{"identifier":"BGP","name":"BGP","bgp":{
+        "global":{"config":{"as":65101,"router-id":"10.255.0.1"}},"neighbors":{"neighbor":[{"neighbor-address":"10.1.0.2",
+        "config":{"neighbor-address":"10.1.0.2","peer-as":65000}}]}}},{"identifier":"OSPF","name":"1",
+        "ospfv2":{"global":{"config":{"router-id":"10.255.0.1"}},"areas":{"area":[{"identifier":"0.0.0.0",
+        "interfaces":{"interface":[{"id":"Ethernet1"},{"id":"Loopback0","config":{"passive":true}}]}}]}}}]}}]}}"#;
 
-    let spine1_json = r#"{
-        "openconfig-system:system": { "config": { "hostname": "spine-1" } },
-        "openconfig-interfaces:interfaces": {
-            "interface": [
-                {
-                    "name": "Ethernet1",
-                    "config": { "name": "Ethernet1", "enabled": true },
-                    "subinterfaces": { "subinterface": [{ "index": 0, "openconfig-if-ip:ipv4": { "addresses": { "address": [{ "ip": "10.1.0.2", "config": { "ip": "10.1.0.2", "prefix-length": 30 } }] } } }] }
-                },
-                {
-                    "name": "Ethernet2",
-                    "config": { "name": "Ethernet2", "enabled": true },
-                    "subinterfaces": { "subinterface": [{ "index": 0, "openconfig-if-ip:ipv4": { "addresses": { "address": [{ "ip": "10.2.0.1", "config": { "ip": "10.2.0.1", "prefix-length": 30 } }] } } }] }
-                }
-            ]
-        },
-        "openconfig-network-instance:network-instances": {
-            "network-instance": [
-                {
-                    "name": "default",
-                    "config": { "name": "default", "type": "DEFAULT_INSTANCE" },
-                    "protocols": {
-                        "protocol": [
-                            {
-                                "identifier": "STATIC",
-                                "name": "DEFAULT",
-                                "static-routes": {
-                                    "static": [
-                                        { "prefix": "10.10.1.0/24", "next-hops": { "next-hop": [{ "index": "0", "config": { "next-hop": "10.1.0.1" } }] } },
-                                        { "prefix": "10.10.2.0/24", "next-hops": { "next-hop": [{ "index": "0", "config": { "next-hop": "10.2.0.2" } }] } }
-                                    ]
-                                }
-                            },
-                            {
-                                "identifier": "BGP",
-                                "name": "BGP",
-                                "bgp": {
-                                    "global": { "config": { "as": 65000, "router-id": "10.255.0.254" } },
-                                    "neighbors": {
-                                        "neighbor": [
-                                            { "neighbor-address": "10.1.0.1", "config": { "neighbor-address": "10.1.0.1", "peer-as": 65101 } },
-                                            { "neighbor-address": "10.2.0.2", "config": { "neighbor-address": "10.2.0.2", "peer-as": 65102 } }
-                                        ]
-                                    }
-                                }
-                            },
-                            {
-                                "identifier": "OSPF",
-                                "name": "1",
-                                "ospfv2": {
-                                    "global": { "config": { "router-id": "10.255.0.254" } },
-                                    "areas": { "area": [{ "identifier": "0.0.0.0", "interfaces": { "interface": [{ "id": "Ethernet1" }, { "id": "Ethernet2" }] } }] }
-                                }
-                            }
-                        ]
-                    }
-                }
-            ]
-        }
-    }"#;
+    let spine1_json = r#"{"openconfig-system:system":{"config":{"hostname":"spine-1"}},"openconfig-interfaces:interfaces":{
+        "interface":[{"name":"Ethernet1","config":{"name":"Ethernet1","enabled":true},"subinterfaces":{
+        "subinterface":[{"index":0,"openconfig-if-ip:ipv4":{"addresses":{"address":[{"ip":"10.1.0.2",
+        "config":{"ip":"10.1.0.2","prefix-length":30}}]}}}]}},{"name":"Ethernet2","config":{"name":"Ethernet2",
+        "enabled":true},"subinterfaces":{"subinterface":[{"index":0,"openconfig-if-ip:ipv4":{"addresses":{
+        "address":[{"ip":"10.2.0.1","config":{"ip":"10.2.0.1","prefix-length":30}}]}}}]}}]},"openconfig-network-instance:network-instances":{
+        "network-instance":[{"name":"default","config":{"name":"default","type":"DEFAULT_INSTANCE"},
+        "protocols":{"protocol":[{"identifier":"STATIC","name":"DEFAULT","static-routes":{"static":[
+        {"prefix":"10.10.1.0/24","next-hops":{"next-hop":[{"index":"0","config":{"next-hop":"10.1.0.1"}}]}},
+        {"prefix":"10.10.2.0/24","next-hops":{"next-hop":[{"index":"0","config":{"next-hop":"10.2.0.2"}}]}}]}},
+        {"identifier":"BGP","name":"BGP","bgp":{"global":{"config":{"as":65000,"router-id":"10.255.0.254"}},
+        "neighbors":{"neighbor":[{"neighbor-address":"10.1.0.1","config":{"neighbor-address":"10.1.0.1",
+        "peer-as":65101}},{"neighbor-address":"10.2.0.2","config":{"neighbor-address":"10.2.0.2","peer-as":65102}}]}}},
+        {"identifier":"OSPF","name":"1","ospfv2":{"global":{"config":{"router-id":"10.255.0.254"}},"areas":{
+        "area":[{"identifier":"0.0.0.0","interfaces":{"interface":[{"id":"Ethernet1"},{"id":"Ethernet2"}]}}]}}}]}}]}}"#;
 
-    let leaf2_json = r#"{
-        "openconfig-system:system": { "config": { "hostname": "leaf-2" } },
-        "openconfig-interfaces:interfaces": {
-            "interface": [
-                {
-                    "name": "Ethernet1",
-                    "config": { "name": "Ethernet1", "enabled": true },
-                    "subinterfaces": { "subinterface": [{ "index": 0, "openconfig-if-ip:ipv4": { "addresses": { "address": [{ "ip": "10.2.0.2", "config": { "ip": "10.2.0.2", "prefix-length": 30 } }] } } }] }
-                },
-                {
-                    "name": "Vlan20",
-                    "config": { "name": "Vlan20", "enabled": true },
-                    "openconfig-vlan:routed-vlan": { "openconfig-if-ip:ipv4": { "addresses": { "address": [{ "ip": "10.10.2.1", "config": { "ip": "10.10.2.1", "prefix-length": 24 } }] } } }
-                }
-            ]
-        },
-        "openconfig-network-instance:network-instances": {
-            "network-instance": [
-                {
-                    "name": "default",
-                    "config": { "name": "default", "type": "DEFAULT_INSTANCE" },
-                    "protocols": {
-                        "protocol": [
-                            {
-                                "identifier": "STATIC",
-                                "name": "DEFAULT",
-                                "static-routes": {
-                                    "static": [
-                                        { "prefix": "10.10.1.0/24", "next-hops": { "next-hop": [{ "index": "0", "config": { "next-hop": "10.2.0.1" } }] } }
-                                    ]
-                                }
-                            },
-                            {
-                                "identifier": "BGP",
-                                "name": "BGP",
-                                "bgp": {
-                                    "global": { "config": { "as": 65102, "router-id": "10.255.0.2" } },
-                                    "neighbors": { "neighbor": [{ "neighbor-address": "10.2.0.1", "config": { "neighbor-address": "10.2.0.1", "peer-as": 65000 } }] }
-                                }
-                            },
-                            {
-                                "identifier": "OSPF",
-                                "name": "1",
-                                "ospfv2": {
-                                    "global": { "config": { "router-id": "10.255.0.2" } },
-                                    "areas": { "area": [{ "identifier": "0.0.0.0", "interfaces": { "interface": [{ "id": "Ethernet1" }] } }] }
-                                }
-                            }
-                        ]
-                    }
-                }
-            ]
-        },
-        "openconfig-acl:acl": {
-            "acl-sets": {
-                "acl-set": [
-                    {
-                        "name": "LEAF2_INGRESS",
-                        "type": "openconfig-acl:ACL_IPV4",
-                        "acl-entries": {
-                            "acl-entry": [
-                                {
-                                    "sequence-id": 10,
-                                    "ipv4": { "config": { "source-address": "10.10.1.0/24", "destination-address": "10.10.2.0/24", "protocol": "IP_TCP" } },
-                                    "transport": { "config": { "destination-port": 443 } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                },
-                                {
-                                    "sequence-id": 20,
-                                    "actions": { "config": { "forwarding-action": "DROP" } }
-                                }
-                            ]
-                        }
-                    }
-                ]
-            },
-            "interfaces": {
-                "interface": [
-                    {
-                        "id": "Ethernet1",
-                        "ingress-acl-sets": { "ingress-acl-set": [{ "set-name": "LEAF2_INGRESS", "type": "ACL_IPV4" }] }
-                    }
-                ]
-            }
-        }
-    }"#;
+    let leaf2_json = r#"{"openconfig-system:system":{"config":{"hostname":"leaf-2"}},"openconfig-interfaces:interfaces":{
+        "interface":[{"name":"Ethernet1","config":{"name":"Ethernet1","enabled":true},"subinterfaces":{
+        "subinterface":[{"index":0,"openconfig-if-ip:ipv4":{"addresses":{"address":[{"ip":"10.2.0.2",
+        "config":{"ip":"10.2.0.2","prefix-length":30}}]}}}]}},{"name":"Vlan20","config":{"name":"Vlan20",
+        "enabled":true},"openconfig-vlan:routed-vlan":{"openconfig-if-ip:ipv4":{"addresses":{"address":[
+        {"ip":"10.10.2.1","config":{"ip":"10.10.2.1","prefix-length":24}}]}}}}]},"openconfig-network-instance:network-instances":{
+        "network-instance":[{"name":"default","config":{"name":"default","type":"DEFAULT_INSTANCE"},
+        "protocols":{"protocol":[{"identifier":"STATIC","name":"DEFAULT","static-routes":{"static":[
+        {"prefix":"10.10.1.0/24","next-hops":{"next-hop":[{"index":"0","config":{"next-hop":"10.2.0.1"}}]}}]}},
+        {"identifier":"BGP","name":"BGP","bgp":{"global":{"config":{"as":65102,"router-id":"10.255.0.2"}},
+        "neighbors":{"neighbor":[{"neighbor-address":"10.2.0.1","config":{"neighbor-address":"10.2.0.1",
+        "peer-as":65000}}]}}},{"identifier":"OSPF","name":"1","ospfv2":{"global":{"config":{"router-id":"10.255.0.2"}},
+        "areas":{"area":[{"identifier":"0.0.0.0","interfaces":{"interface":[{"id":"Ethernet1"}]}}]}}}]}}]},
+        "openconfig-acl:acl":{"acl-sets":{"acl-set":[{"name":"LEAF2_INGRESS","type":"openconfig-acl:ACL_IPV4",
+        "acl-entries":{"acl-entry":[{"sequence-id":10,"ipv4":{"config":{"source-address":"10.10.1.0/24",
+        "destination-address":"10.10.2.0/24","protocol":"IP_TCP"}},"transport":{"config":{"destination-port":443}},
+        "actions":{"config":{"forwarding-action":"ACCEPT"}}},{"sequence-id":20,"actions":{"config":{
+        "forwarding-action":"DROP"}}}]}}]},"interfaces":{"interface":[{"id":"Ethernet1","ingress-acl-sets":{
+        "ingress-acl-set":[{"set-name":"LEAF2_INGRESS","type":"ACL_IPV4"}]}}]}}}"#;
 
     let mut devices = BTreeMap::new();
     for (name, raw) in [
@@ -1228,15 +535,11 @@ fn openconfig_multi_device_topology_convergence_traceroute_and_cross_vendor_rend
         devices["spine-1"].routing.ospf_processes[0].area_for_interface("Ethernet1", &[])
     );
     assert_eq!(
-        devices["spine-1"].routing.bgp_processes[0].neighbors
-            [&IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1))]
-            .remote_as,
+        devices["spine-1"].routing.bgp_processes[0].neighbors[&ip4(10, 1, 0, 1)].remote_as,
         Some(devices["leaf-1"].routing.bgp_processes[0].local_as)
     );
     assert_eq!(
-        devices["spine-1"].routing.bgp_processes[0].neighbors
-            [&IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2))]
-            .remote_as,
+        devices["spine-1"].routing.bgp_processes[0].neighbors[&ip4(10, 2, 0, 2)].remote_as,
         Some(devices["leaf-2"].routing.bgp_processes[0].local_as)
     );
 
@@ -1279,18 +582,11 @@ fn openconfig_multi_device_topology_convergence_traceroute_and_cross_vendor_rend
     );
 
     // Cross-vendor rendering: OpenConfig -> NeutralDeviceConfig -> Cisco IOS text.
-    let device_cfg = NeutralDeviceConfig {
-        neutral: devices["leaf-1"].clone(),
-        vendor_ext: None,
-        residual: ResidualConfig::empty(),
-        provenance: None,
-    };
-    let rendered =
-        render_tree(&device_cfg, Platform::CiscoIos, RenderMode::Strict).expect("render ios");
-    let ios_text = rendered.tree.lines(rendered.tree.root, false).join("\n");
-    assert!(ios_text.contains("hostname leaf-1"));
-    assert!(ios_text.contains("router bgp 65101"));
-    assert!(ios_text.contains("router ospf 1"));
+    let device_cfg = NeutralDeviceConfig::from_model(devices["leaf-1"].clone());
+    assert_contains_all(
+        &render_text(&device_cfg, Platform::CiscoIos),
+        &["hostname leaf-1", "router bgp 65101", "router ospf 1"],
+    );
 }
 
 #[test]
@@ -1298,25 +594,13 @@ fn openconfig_error_handling_for_malformed_inputs() {
     assert!(parse_openconfig_json("r1", "{ not json").is_err());
     assert!(parse_openconfig_json("r1", "[1, 2, 3]").is_err());
 
-    let bad_ip = r#"{
-        "interfaces": {
-            "interface": [{
-                "name": "Ethernet1",
-                "subinterfaces": { "subinterface": [{ "index": 0, "ipv4": { "addresses": { "address": [{ "ip": "999.999.0.1", "prefix-length": 24 }] } } }] }
-            }]
-        }
-    }"#;
+    let bad_ip = r#"{"interfaces":{"interface":[{"name":"Ethernet1","subinterfaces":{"subinterface":[{"index":0,
+        "ipv4":{"addresses":{"address":[{"ip":"999.999.0.1","prefix-length":24}]}}}]}}]}}"#;
     let err: OpenConfigError = parse_openconfig_json("r1", bad_ip).expect_err("bad ip");
     assert!(err.to_string().contains("invalid IPv4"));
 
-    let bad_vlan_range = r#"{
-        "interfaces": {
-            "interface": [{
-                "name": "Ethernet1",
-                "ethernet": { "switched-vlan": { "config": { "interface-mode": "TRUNK", "trunk-vlans": ["200..100"] } } }
-            }]
-        }
-    }"#;
+    let bad_vlan_range = r#"{"interfaces":{"interface":[{"name":"Ethernet1","ethernet":{"switched-vlan":{"config":{"interface-mode":"TRUNK",
+        "trunk-vlans":["200..100"]}}}}]}}"#;
     assert!(parse_openconfig_json("r1", bad_vlan_range).is_err());
 
     // Empty NeutralConfig emits valid empty JSON object `{}`.

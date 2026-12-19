@@ -3,6 +3,9 @@
 
 #![allow(clippy::cognitive_complexity)]
 
+use crate::common::{
+    has_def, has_ref, ip_pfx, ip4, ipv4_acl, lower_raw, net_group, render_and_relower, v4_pfx,
+};
 use hier_config_codecs::frr_cumulus_codecs::{
     expand_nclu_interface_glob, parse_frr_cumulus_sonic_config,
 };
@@ -10,15 +13,32 @@ use hier_config_codecs::lb_codecs::{
     is_f5_builtin_monitor, is_f5_builtin_persistence, is_f5_builtin_profile, parse_a10_slb,
     parse_f5_bigip_lb,
 };
-use hier_config_codecs::{
-    lower_tree, parse_f5_tmsh_config, parse_linux_network_config, render_tree,
-};
-use hier_config_core::{Platform, Tree};
+use hier_config_codecs::{parse_f5_tmsh_config, parse_linux_network_config};
+use hier_config_core::Platform;
 use hier_config_ir::{
-    AclAction, IpPrefix, IpProtocol, Ipv4Prefix, NatDirection, NatKind, NeutralConfig, RenderMode,
-    SnatMode, StaticRouteNextHop, StpMode, SwitchportMode,
+    AclAction, IpProtocol, NatDirection, NatKind, NeutralConfig, NeutralDeviceConfig, SnatMode,
+    StaticRouteNextHop, StpMode, StructureKind, SwitchportMode,
 };
-use std::net::{IpAddr, Ipv4Addr};
+
+fn assert_l2_l3_roundtrip(platform: Platform, lowered: &NeutralDeviceConfig) {
+    let (_, relowered) = render_and_relower(lowered, platform);
+    assert_eq!(relowered.neutral.vlans(), lowered.neutral.vlans());
+    assert_eq!(relowered.neutral.vrfs, lowered.neutral.vrfs);
+    assert_eq!(relowered.neutral.interfaces, lowered.neutral.interfaces);
+    assert_eq!(relowered.neutral.ipv4_acls(), lowered.neutral.ipv4_acls());
+    assert_eq!(
+        relowered.neutral.routing.static_routes,
+        lowered.neutral.routing.static_routes
+    );
+    assert_eq!(
+        relowered.neutral.routing.ospf_processes,
+        lowered.neutral.routing.ospf_processes
+    );
+    assert_eq!(
+        relowered.neutral.routing.bgp_processes,
+        lowered.neutral.routing.bgp_processes
+    );
+}
 
 #[test]
 fn bf_9352_linux_ipset_definitions_and_iptables_match_set() {
@@ -40,29 +60,17 @@ COMMIT
         .expect("parse ipset + iptables")
         .neutral;
 
-    let trusted = model
-        .security
-        .as_deref()
-        .and_then(|s| s.network_object_groups.get("trusted_nets"))
-        .expect("trusted_nets object group");
+    let trusted = net_group(&model, "trusted_nets");
     assert_eq!(
         trusted.prefixes,
-        vec![
-            "10.10.0.0/16".parse::<Ipv4Prefix>().expect("cidr"),
-            "192.0.2.5/32".parse::<Ipv4Prefix>().expect("host"),
-        ]
+        vec![v4_pfx("10.10.0.0/16"), v4_pfx("192.0.2.5/32")]
     );
-    let all_allowed = model
-        .security
-        .as_deref()
-        .and_then(|s| s.network_object_groups.get("all_allowed"))
-        .expect("all_allowed list:set");
-    assert_eq!(all_allowed.nested_groups, vec!["trusted_nets".to_string()]);
+    assert_eq!(
+        net_group(&model, "all_allowed").nested_groups,
+        vec!["trusted_nets".to_string()]
+    );
 
-    let input_acl = model
-        .ipv4_acls()
-        .and_then(|m| m.get("iptables_input"))
-        .expect("iptables_input");
+    let input_acl = ipv4_acl(&model, "iptables_input");
     assert_eq!(input_acl.lines.len(), 2);
     assert_eq!(
         input_acl.lines[0].src_object_group.as_deref(),
@@ -70,10 +78,7 @@ COMMIT
     );
     assert_eq!(input_acl.lines[0].action, AclAction::Permit);
 
-    let fwd_acl = model
-        .ipv4_acls()
-        .and_then(|m| m.get("iptables_forward"))
-        .expect("iptables_forward");
+    let fwd_acl = ipv4_acl(&model, "iptables_forward");
     assert_eq!(
         fwd_acl.lines[0].src_object_group.as_deref(),
         Some("all_allowed")
@@ -87,77 +92,27 @@ COMMIT
 #[allow(clippy::too_many_lines)]
 #[test]
 fn bf_8965_linux_nftables_json_and_text_rulesets() {
-    let nft_json = r#"{
-        "nftables": [
-            {"metainfo": {"version": "1.0.9", "json_schema_version": 1}},
-            {"table": {"family": "inet", "name": "filter"}},
-            {"set": {
-                "family": "inet",
-                "table": "filter",
-                "name": "admin_cidrs",
-                "type": "ipv4_addr",
-                "elem": [
-                    {"prefix": {"addr": "10.0.0.0", "len": 8}},
-                    "192.0.2.1"
-                ]
-            }},
-            {"chain": {"family": "inet", "table": "filter", "name": "input", "type": "filter", "hook": "input", "prio": 0, "policy": "drop"}},
-            {"rule": {
-                "family": "inet",
-                "table": "filter",
-                "chain": "input",
-                "expr": [
-                    {"match": {"op": "==", "left": {"ct": {"key": "state"}}, "right": ["established", "related"]}},
-                    {"accept": null}
-                ]
-            }},
-            {"rule": {
-                "family": "inet",
-                "table": "filter",
-                "chain": "input",
-                "expr": [
-                    {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "eth0"}},
-                    {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}}, "right": "@admin_cidrs"}},
-                    {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": {"set": [22, 443]}}},
-                    {"accept": null}
-                ]
-            }},
-            {"rule": {
-                "family": "ip",
-                "table": "nat",
-                "chain": "prerouting",
-                "expr": [
-                    {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "daddr"}}, "right": "203.0.113.10"}},
-                    {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 80}},
-                    {"dnat": {"addr": "10.0.1.10", "port": 8080}}
-                ]
-            }},
-            {"rule": {
-                "family": "ip",
-                "table": "nat",
-                "chain": "postrouting",
-                "expr": [
-                    {"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "eth0"}},
-                    {"masquerade": null}
-                ]
-            }}
-        ]
-    }"#;
+    let nft_json = r#"{"nftables":[{"metainfo":{"version":"1.0.9","json_schema_version":1}},{"table":{"family":"inet",
+        "name":"filter"}},{"set":{"family":"inet","table":"filter","name":"admin_cidrs","type":"ipv4_addr",
+        "elem":[{"prefix":{"addr":"10.0.0.0","len":8}},"192.0.2.1"]}},{"chain":{"family":"inet","table":"filter",
+        "name":"input","type":"filter","hook":"input","prio":0,"policy":"drop"}},{"rule":{"family":"inet",
+        "table":"filter","chain":"input","expr":[{"match":{"op":"==","left":{"ct":{"key":"state"}},"right":[
+        "established","related"]}},{"accept":null}]}},{"rule":{"family":"inet","table":"filter","chain":"input",
+        "expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"eth0"}},{"match":{"op":"==",
+        "left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"@admin_cidrs"}},{"match":{"op":"==",
+        "left":{"payload":{"protocol":"tcp","field":"dport"}},"right":{"set":[22,443]}}},{"accept":null}]}},
+        {"rule":{"family":"ip","table":"nat","chain":"prerouting","expr":[{"match":{"op":"==","left":{
+        "payload":{"protocol":"ip","field":"daddr"}},"right":"203.0.113.10"}},{"match":{"op":"==","left":{
+        "payload":{"protocol":"tcp","field":"dport"}},"right":80}},{"dnat":{"addr":"10.0.1.10","port":8080}}]}},
+        {"rule":{"family":"ip","table":"nat","chain":"postrouting","expr":[{"match":{"op":"==","left":{
+        "meta":{"key":"oifname"}},"right":"eth0"}},{"masquerade":null}]}}]}"#;
     let model = parse_linux_network_config(nft_json)
         .expect("parse nft json")
         .neutral;
     assert!(model.firewall_sessions().enabled);
-    let grp = model
-        .security
-        .as_deref()
-        .and_then(|s| s.network_object_groups.get("admin_cidrs"))
-        .expect("admin_cidrs");
-    assert_eq!(grp.prefixes.len(), 2);
+    assert_eq!(net_group(&model, "admin_cidrs").prefixes.len(), 2);
 
-    let acl = model
-        .ipv4_acls()
-        .and_then(|m| m.get("nft_input"))
-        .expect("nft_input");
+    let acl = ipv4_acl(&model, "nft_input");
     assert_eq!(acl.lines.len(), 3); // ct accept + admin_cidrs accept + default drop policy
     assert_eq!(
         acl.lines[1].src_object_group.as_deref(),
@@ -188,16 +143,8 @@ table ip filter {
     let text_model = parse_linux_network_config(nft_text)
         .expect("parse nft text")
         .neutral;
-    assert!(
-        text_model
-            .security
-            .as_deref()
-            .is_some_and(|s| s.network_object_groups.contains_key("corp_nets"))
-    );
-    let fwd = text_model
-        .ipv4_acls()
-        .and_then(|m| m.get("nft_forward"))
-        .expect("nft_forward");
+    let _ = net_group(&text_model, "corp_nets");
+    let fwd = ipv4_acl(&text_model, "nft_forward");
     assert_eq!(fwd.lines.len(), 3);
     assert_eq!(fwd.lines[1].src_object_group.as_deref(), Some("corp_nets"));
     assert_eq!(fwd.lines[1].dst_ports.len(), 2);
@@ -221,7 +168,7 @@ ip route 10.99.0.0/16 192.0.2.2 20
         .find(|r| {
             r.next_hop
                 == StaticRouteNextHop::Ip {
-                    address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                    address: ip4(192, 0, 2, 1),
                 }
         })
         .expect("route via .1");
@@ -246,10 +193,7 @@ router bgp 65001
     let bgp = &model.routing.bgp_processes[0];
     assert!(bgp.peer_groups.contains_key("SPINE"));
     assert_eq!(bgp.peer_groups["SPINE"].remote_as, Some(65000));
-    let n1 = bgp
-        .neighbors
-        .get(&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
-        .expect("neighbor 1");
+    let n1 = bgp.neighbors.get(&ip4(192, 0, 2, 2)).expect("neighbor 1");
     assert_eq!(n1.peer_group.as_deref(), Some("SPINE"));
     assert_eq!(n1.remote_as, Some(65000));
     assert_eq!(n1.ebgp_multihop, Some(2));
@@ -267,13 +211,13 @@ net add bgp autonomous-system 65100
 net add bgp network 10.200.0.0/24
 ";
     let model = parse_frr_cumulus_sonic_config(nclu);
-    let swp1 = model.interfaces.get("swp1").expect("swp1");
+    let swp1 = &model.interfaces["swp1"];
     assert_eq!(swp1.mtu, Some(9216));
     assert_eq!(swp1.description.as_deref(), Some("uplink-to-spine1"));
     assert!(
         model.routing.bgp_processes[0]
             .networks
-            .contains(&"10.200.0.0/24".parse::<IpPrefix>().expect("pfx"))
+            .contains(&ip_pfx("10.200.0.0/24"))
     );
 }
 
@@ -294,10 +238,7 @@ iface bond1
     let mlag = model.mlag().expect("mlag domain");
     assert_eq!(mlag.domain_id, "44:38:39:ff:00:01");
     assert_eq!(mlag.peer_link.as_deref(), Some("peerlink.4094"));
-    assert_eq!(
-        mlag.peer_address,
-        Some(IpAddr::V4(Ipv4Addr::new(169, 254, 1, 2)))
-    );
+    assert_eq!(mlag.peer_address, Some(ip4(169, 254, 1, 2)));
     assert_eq!(mlag.member_lags.get(&1).map(String::as_str), Some("bond1"));
 }
 
@@ -312,18 +253,12 @@ interface vlan10-v0 vrf tenant1
 !
 ";
     let model = parse_frr_cumulus_sonic_config(cfg);
-    let i1 = model.interfaces.get("vlan10").expect("vlan10");
-    let i2 = model.interfaces.get("vlan10-v0").expect("vlan10-v0");
+    let i1 = &model.interfaces["vlan10"];
+    let i2 = &model.interfaces["vlan10-v0"];
     assert_eq!(i1.vrf(), Some("tenant1"));
     assert_eq!(i2.vrf(), Some("tenant1"));
-    assert_eq!(
-        i1.ipv4_addresses(),
-        vec!["10.10.10.2/24".parse::<Ipv4Prefix>().expect("p1")]
-    );
-    assert_eq!(
-        i2.ipv4_addresses(),
-        vec!["10.10.10.1/24".parse::<Ipv4Prefix>().expect("p2")]
-    );
+    assert_eq!(i1.ipv4_addresses(), vec![v4_pfx("10.10.10.2/24")]);
+    assert_eq!(i2.ipv4_addresses(), vec![v4_pfx("10.10.10.1/24")]);
 }
 
 #[test]
@@ -340,7 +275,7 @@ router bgp 65010
     let model = parse_frr_cumulus_sonic_config(cfg);
     assert!(model.routing.bgp_processes[0].multipath_relax);
     assert!(model.routing.bgp_processes[0].deterministic_med);
-    let nbr = &model.routing.bgp_processes[0].neighbors[&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))];
+    let nbr = &model.routing.bgp_processes[0].neighbors[&ip4(192, 0, 2, 2)];
     assert!(nbr.default_originate);
     assert_eq!(nbr.default_originate_route_map.as_deref(), Some("ORIG_DEF"));
 
@@ -378,11 +313,7 @@ router bgp 65001
     let model = parse_frr_cumulus_sonic_config(cfg);
     let cl = model.policy.community_lists.get("GSHUT").expect("GSHUT");
     assert_eq!(cl.entries[0].communities, vec!["65535:0".to_string()]);
-    let rm = model
-        .policy
-        .route_policies
-        .get("SET_GSHUT")
-        .expect("SET_GSHUT");
+    let rm = &model.policy.route_policies["SET_GSHUT"];
     assert_eq!(
         rm.statements[0].add_communities,
         vec!["65535:0".to_string()]
@@ -397,22 +328,14 @@ router bgp 65001
 
 #[test]
 fn bf_4386_cumulus_nclu_dash_prefixed_interface_globs() {
-    assert_eq!(
-        expand_nclu_interface_glob("a01-1-3"),
-        vec!["a01-1", "a01-2", "a01-3"]
-    );
-    assert_eq!(
-        expand_nclu_interface_glob("c01-3,5"),
-        vec!["c01-3", "c01-5"]
-    );
-    assert_eq!(
-        expand_nclu_interface_glob("c01-1-2,5"),
-        vec!["c01-1", "c01-2", "c01-5"]
-    );
-    assert_eq!(
-        expand_nclu_interface_glob("peerlink.4096"),
-        vec!["peerlink.4096"]
-    );
+    for (glob, expected) in [
+        ("a01-1-3", vec!["a01-1", "a01-2", "a01-3"]),
+        ("c01-3,5", vec!["c01-3", "c01-5"]),
+        ("c01-1-2,5", vec!["c01-1", "c01-2", "c01-5"]),
+        ("peerlink.4096", vec!["peerlink.4096"]),
+    ] {
+        assert_eq!(expand_nclu_interface_glob(glob), expected, "{glob}");
+    }
 
     let cfg = "\
 net add interface a01-1-3 mtu 9000
@@ -466,11 +389,7 @@ router bgp 65001
     let mut model = NeutralConfig::new();
     parse_a10_slb(cfg, &mut model);
 
-    let apl = model
-        .policy
-        .as_path_lists
-        .get("ALLOW_65002")
-        .expect("ALLOW_65002");
+    let apl = &model.policy.as_path_lists["ALLOW_65002"];
     assert!(apl.matches(&[65002]));
     assert!(apl.matches(&[65001, 65002, 65003]));
     assert!(!apl.matches(&[65001, 65003]));
@@ -480,10 +399,7 @@ router bgp 65001
     assert!(bgp.bestpath_med_missing_as_worst);
     assert_eq!(bgp.default_local_preference, Some(150));
     assert_eq!(bgp.maximum_paths, Some(4));
-    let nbr = bgp
-        .neighbors
-        .get(&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
-        .expect("neighbor");
+    let nbr = bgp.neighbors.get(&ip4(192, 0, 2, 2)).expect("neighbor");
     assert_eq!(nbr.filter_list_in.as_deref(), Some("ALLOW_65002"));
 }
 
@@ -537,31 +453,19 @@ ltm virtual /Common/app-vip {
             .is_some_and(|m| m.contains_key("app-vip"))
     );
 
-    // Built-in monitor/profile/persistence are defined (not flagged undefined) AND referenced.
     for expected in [
         "f5-monitor:gateway_icmp",
         "f5-profile:tcp",
         "f5-profile:custom_http",
         "f5-persistence:source_addr",
     ] {
-        let id = hier_config_ir::StructureId::new(
-            hier_config_ir::StructureKind::ServiceObjectGroup,
-            expected,
+        assert!(
+            has_def(&model, StructureKind::ServiceObjectGroup, expected),
+            "{expected}"
         );
         assert!(
-            model
-                .defined_structures
-                .as_deref()
-                .is_some_and(|s| s.contains(&id)),
-            "expected defined structure {expected}"
-        );
-        assert!(
-            model
-                .structure_references
-                .iter()
-                .flat_map(|v| v.iter())
-                .any(|r| r.target == id),
-            "expected structure reference {expected}"
+            has_ref(&model, StructureKind::ServiceObjectGroup, expected),
+            "{expected}"
         );
     }
 }
@@ -609,11 +513,11 @@ ltm virtual /Common/vip_snatpool {
     );
     assert_eq!(
         model.virtual_servers().unwrap()["vip_automap"].vip,
-        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20))
+        ip4(203, 0, 113, 20)
     );
     assert_eq!(
         model.virtual_servers().unwrap()["vip_snatpool"].snat,
-        SnatMode::Pool(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50)))
+        SnatMode::Pool(ip4(198, 51, 100, 50))
     );
     assert!(model.nat_rules().iter().any(|r| {
         r.name == "f5-snat-automap-vip_automap"
@@ -666,10 +570,7 @@ router bgp 65001
     );
     assert_eq!(bgp.aggregates.len(), 1);
     assert!(bgp.aggregates[0].summary_only);
-    assert!(
-        bgp.networks
-            .contains(&"203.0.113.55/32".parse::<IpPrefix>().expect("vip /32"))
-    );
+    assert!(bgp.networks.contains(&ip_pfx("203.0.113.55/32")));
 }
 
 #[test]
@@ -690,46 +591,25 @@ router ospf 1
     area 0.0.0.0
     redistribute connected
 ";
-    let tree = Tree::from_str(Platform::ArubaAoscx, aoscx).expect("parse aoscx");
-    let lowered = lower_tree(&tree).expect("lower aoscx");
+    let lowered = lower_raw(Platform::ArubaAoscx, aoscx);
+    let m = &lowered.neutral;
+    assert_eq!(m.system.hostname.as_deref(), Some("aoscx-core-01"));
+    assert_eq!(m.ipv4_acls().unwrap()["EDGE_IN"].lines.len(), 2);
+    assert_eq!(m.interfaces["1/1/1"].ingress_ipv4_acl(), Some("EDGE_IN"));
+    assert_eq!(m.routing.ospf_processes.len(), 1);
     assert_eq!(
-        lowered.neutral.system.hostname.as_deref(),
-        Some("aoscx-core-01")
-    );
-    assert_eq!(
-        lowered.neutral.ipv4_acls().unwrap()["EDGE_IN"].lines.len(),
-        2
-    );
-    assert_eq!(
-        lowered.neutral.interfaces["1/1/1"].ingress_ipv4_acl(),
-        Some("EDGE_IN")
-    );
-    assert_eq!(lowered.neutral.routing.ospf_processes.len(), 1);
-    assert_eq!(
-        lowered.neutral.routing.ospf_processes[0]
-            .interface_areas
-            .get("1/1/1"),
+        m.routing.ospf_processes[0].interface_areas.get("1/1/1"),
         Some(&0)
     );
-    assert!(
-        lowered
-            .neutral
-            .policy
-            .prefix_lists
-            .contains_key("CORP_NETS")
-    );
+    assert!(m.policy.prefix_lists.contains_key("CORP_NETS"));
 
-    let rendered = render_tree(&lowered, Platform::ArubaAoscx, RenderMode::Strict).expect("render");
-    let relowered = lower_tree(&rendered.tree).expect("relower");
-    assert_eq!(relowered.neutral.ipv4_acls(), lowered.neutral.ipv4_acls());
+    let (_, relowered) = render_and_relower(&lowered, Platform::ArubaAoscx);
+    assert_eq!(relowered.neutral.ipv4_acls(), m.ipv4_acls());
     assert_eq!(
         relowered.neutral.routing.ospf_processes,
-        lowered.neutral.routing.ospf_processes
+        m.routing.ospf_processes
     );
-    assert_eq!(
-        relowered.neutral.policy.prefix_lists,
-        lowered.neutral.policy.prefix_lists
-    );
+    assert_eq!(relowered.neutral.policy.prefix_lists, m.policy.prefix_lists);
 
     let aos_s = "\
 hostname \"aruba-sw-01\"
@@ -740,8 +620,7 @@ vlan 10
     tagged 5
     ip address 10.10.10.1 255.255.255.0
 ";
-    let s_tree = Tree::from_str(Platform::ArubaAoscx, aos_s).expect("parse arubaos-s");
-    let s_lowered = lower_tree(&s_tree).expect("lower arubaos-s");
+    let s_lowered = lower_raw(Platform::ArubaAoscx, aos_s);
     assert_eq!(
         s_lowered.neutral.system.hostname.as_deref(),
         Some("aruba-sw-01")
@@ -793,60 +672,27 @@ bgp 65001
   network 10.10.10.0 255.255.255.0
   peer 192.0.2.2 enable
 ";
-    let tree = Tree::from_str(Platform::HuaweiVrp, cfg).expect("parse vrp");
-    let lowered = lower_tree(&tree).expect("lower vrp");
-    assert_eq!(
-        lowered.neutral.system.hostname.as_deref(),
-        Some("huawei-core-01")
+    let lowered = lower_raw(Platform::HuaweiVrp, cfg);
+    let m = &lowered.neutral;
+    assert_eq!(m.system.hostname.as_deref(), Some("huawei-core-01"));
+    assert!(
+        m.vlans()
+            .is_some_and(|v| v.contains_key(&10) && v.contains_key(&22))
     );
-    assert!(lowered.neutral.vlans().is_some_and(|m| m.contains_key(&10)));
-    assert!(lowered.neutral.vlans().is_some_and(|m| m.contains_key(&22)));
-    assert_eq!(
-        lowered.neutral.stp().map(|s| s.mode),
-        Some(StpMode::RapidPvst)
-    );
-    assert_eq!(
-        lowered.neutral.interfaces["GigabitEthernet0/0/1"].switchport_mode(),
-        Some(SwitchportMode::Trunk)
-    );
-    assert_eq!(
-        lowered.neutral.interfaces["GigabitEthernet0/0/1"]
-            .bundle_id
-            .as_deref(),
-        Some("Eth-Trunk1")
-    );
-    assert_eq!(lowered.neutral.interfaces["Vlanif10"].vrf(), Some("CORP"));
-    assert_eq!(
-        lowered.neutral.interfaces["Vlanif10"].ingress_ipv4_acl(),
-        Some("3001")
-    );
-    assert_eq!(lowered.neutral.ipv4_acls().unwrap()["3001"].lines.len(), 2);
-    assert_eq!(
-        lowered.neutral.ipv4_acls().unwrap()["3001"].lines[0].protocol,
-        IpProtocol::Tcp
-    );
-    assert_eq!(lowered.neutral.routing.static_routes.len(), 1);
-    assert_eq!(lowered.neutral.routing.ospf_processes.len(), 1);
-    assert_eq!(lowered.neutral.routing.bgp_processes.len(), 1);
+    assert_eq!(m.stp().map(|s| s.mode), Some(StpMode::RapidPvst));
+    let g1 = &m.interfaces["GigabitEthernet0/0/1"];
+    assert_eq!(g1.switchport_mode(), Some(SwitchportMode::Trunk));
+    assert_eq!(g1.bundle_id.as_deref(), Some("Eth-Trunk1"));
+    assert_eq!(m.interfaces["Vlanif10"].vrf(), Some("CORP"));
+    assert_eq!(m.interfaces["Vlanif10"].ingress_ipv4_acl(), Some("3001"));
+    let acl = ipv4_acl(m, "3001");
+    assert_eq!(acl.lines.len(), 2);
+    assert_eq!(acl.lines[0].protocol, IpProtocol::Tcp);
+    assert_eq!(m.routing.static_routes.len(), 1);
+    assert_eq!(m.routing.ospf_processes.len(), 1);
+    assert_eq!(m.routing.bgp_processes.len(), 1);
 
-    let rendered = render_tree(&lowered, Platform::HuaweiVrp, RenderMode::Strict).expect("render");
-    let relowered = lower_tree(&rendered.tree).expect("relower");
-    assert_eq!(relowered.neutral.vlans(), lowered.neutral.vlans());
-    assert_eq!(relowered.neutral.vrfs, lowered.neutral.vrfs);
-    assert_eq!(relowered.neutral.interfaces, lowered.neutral.interfaces);
-    assert_eq!(relowered.neutral.ipv4_acls(), lowered.neutral.ipv4_acls());
-    assert_eq!(
-        relowered.neutral.routing.static_routes,
-        lowered.neutral.routing.static_routes
-    );
-    assert_eq!(
-        relowered.neutral.routing.ospf_processes,
-        lowered.neutral.routing.ospf_processes
-    );
-    assert_eq!(
-        relowered.neutral.routing.bgp_processes,
-        lowered.neutral.routing.bgp_processes
-    );
+    assert_l2_l3_roundtrip(Platform::HuaweiVrp, &lowered);
 }
 
 #[test]
@@ -885,55 +731,22 @@ bgp 65100
   network 10.1.10.0 255.255.255.0
   peer 192.0.2.2 enable
 ";
-    let tree = Tree::from_str(Platform::HpComware5, cfg).expect("parse comware");
-    let lowered = lower_tree(&tree).expect("lower comware");
+    let lowered = lower_raw(Platform::HpComware5, cfg);
+    let m = &lowered.neutral;
+    assert_eq!(m.system.hostname.as_deref(), Some("h3c-dist-01"));
+    assert_eq!(m.vlans().unwrap()[&10].name.as_deref(), Some("USERS"));
+    assert!(m.vlans().is_some_and(|v| v.contains_key(&21)));
+    let g1 = &m.interfaces["GigabitEthernet1/0/1"];
+    assert_eq!(g1.access_vlan(), Some(10));
+    assert_eq!(g1.bundle_id.as_deref(), Some("Bridge-Aggregation1"));
     assert_eq!(
-        lowered.neutral.system.hostname.as_deref(),
-        Some("h3c-dist-01")
-    );
-    assert_eq!(
-        lowered.neutral.vlans().unwrap()[&10].name.as_deref(),
-        Some("USERS")
-    );
-    assert!(lowered.neutral.vlans().is_some_and(|m| m.contains_key(&21)));
-    assert_eq!(
-        lowered.neutral.interfaces["GigabitEthernet1/0/1"].access_vlan(),
-        Some(10)
-    );
-    assert_eq!(
-        lowered.neutral.interfaces["GigabitEthernet1/0/1"]
-            .bundle_id
-            .as_deref(),
-        Some("Bridge-Aggregation1")
-    );
-    assert_eq!(
-        lowered.neutral.interfaces["Vlan-interface10"].ingress_ipv4_acl(),
+        m.interfaces["Vlan-interface10"].ingress_ipv4_acl(),
         Some("CORP_ACL")
     );
-    assert_eq!(
-        lowered.neutral.ipv4_acls().unwrap()["CORP_ACL"].lines.len(),
-        2
-    );
-    assert_eq!(lowered.neutral.routing.static_routes.len(), 1);
-    assert_eq!(lowered.neutral.routing.ospf_processes.len(), 1);
-    assert_eq!(lowered.neutral.routing.bgp_processes.len(), 1);
+    assert_eq!(ipv4_acl(m, "CORP_ACL").lines.len(), 2);
+    assert_eq!(m.routing.static_routes.len(), 1);
+    assert_eq!(m.routing.ospf_processes.len(), 1);
+    assert_eq!(m.routing.bgp_processes.len(), 1);
 
-    let rendered = render_tree(&lowered, Platform::HpComware5, RenderMode::Strict).expect("render");
-    let relowered = lower_tree(&rendered.tree).expect("relower");
-    assert_eq!(relowered.neutral.vlans(), lowered.neutral.vlans());
-    assert_eq!(relowered.neutral.vrfs, lowered.neutral.vrfs);
-    assert_eq!(relowered.neutral.interfaces, lowered.neutral.interfaces);
-    assert_eq!(relowered.neutral.ipv4_acls(), lowered.neutral.ipv4_acls());
-    assert_eq!(
-        relowered.neutral.routing.static_routes,
-        lowered.neutral.routing.static_routes
-    );
-    assert_eq!(
-        relowered.neutral.routing.ospf_processes,
-        lowered.neutral.routing.ospf_processes
-    );
-    assert_eq!(
-        relowered.neutral.routing.bgp_processes,
-        lowered.neutral.routing.bgp_processes
-    );
+    assert_l2_l3_roundtrip(Platform::HpComware5, &lowered);
 }

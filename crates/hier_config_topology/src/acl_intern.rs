@@ -4,6 +4,7 @@
 //! bindings so loading tens of thousands of devices sharing templated ACLs
 //! stores only `O(unique templates)` canonical ACLs in memory.
 
+use crate::snapshot::dormant_structure_count;
 use hier_config_ir::{
     AclAction, AclStore, CanonicalIpv4Acl, CanonicalIpv6Acl, CatalogMap, IpAccessList, IpPrefix,
     IpProtocol, Ipv4Prefix, Ipv6AccessList, ManagementConfig, NetworkObjectGroup,
@@ -53,6 +54,16 @@ impl PartialEq for SnapshotAclCache {
 
 impl Eq for SnapshotAclCache {}
 
+fn record_acl_binding<T>(
+    bindings: &mut BTreeMap<(String, String), Arc<T>>,
+    device: impl Into<String>,
+    acl_name: String,
+    arc: Arc<T>,
+) -> Arc<T> {
+    bindings.insert((device.into(), acl_name), Arc::clone(&arc));
+    arc
+}
+
 impl SnapshotAclCache {
     /// Creates an empty [`SnapshotAclCache`].
     pub const fn new() -> Self {
@@ -75,9 +86,7 @@ impl SnapshotAclCache {
         acl: &IpAccessList,
     ) -> Arc<CanonicalIpv4Acl> {
         let arc = self.store.intern_ipv4(acl);
-        self.ipv4_bindings
-            .insert((device.into(), acl.name.clone()), Arc::clone(&arc));
-        arc
+        record_acl_binding(&mut self.ipv4_bindings, device, acl.name.clone(), arc)
     }
 
     /// Interns an already-canonicalized IPv4 ACL for `device` without re-hashing.
@@ -87,9 +96,8 @@ impl SnapshotAclCache {
         acl: &Arc<CanonicalIpv4Acl>,
     ) -> Arc<CanonicalIpv4Acl> {
         let arc = self.store.intern_arc_ipv4(acl);
-        self.ipv4_bindings
-            .insert((device.into(), arc.name.to_string()), Arc::clone(&arc));
-        arc
+        let name = arc.name.to_string();
+        record_acl_binding(&mut self.ipv4_bindings, device, name, arc)
     }
 
     /// Interns an IPv6 ACL for `device` and records its `(device, acl.name)` binding.
@@ -99,9 +107,7 @@ impl SnapshotAclCache {
         acl: &Ipv6AccessList,
     ) -> Arc<CanonicalIpv6Acl> {
         let arc = self.store.intern_ipv6(acl);
-        self.ipv6_bindings
-            .insert((device.into(), acl.name.clone()), Arc::clone(&arc));
-        arc
+        record_acl_binding(&mut self.ipv6_bindings, device, acl.name.clone(), arc)
     }
 
     /// Interns an already-canonicalized IPv6 ACL for `device` without re-hashing.
@@ -111,9 +117,8 @@ impl SnapshotAclCache {
         acl: &Arc<CanonicalIpv6Acl>,
     ) -> Arc<CanonicalIpv6Acl> {
         let arc = self.store.intern_arc_ipv6(acl);
-        self.ipv6_bindings
-            .insert((device.into(), arc.name.to_string()), Arc::clone(&arc));
-        arc
+        let name = arc.name.to_string();
+        record_acl_binding(&mut self.ipv6_bindings, device, name, arc)
     }
 
     /// Interns all IPv4 and IPv6 ACLs across all supplied device configs.
@@ -234,13 +239,7 @@ impl Fnv1a128 {
     }
 
     const fn write_ip_protocol(&mut self, proto: IpProtocol) {
-        match proto.to_number() {
-            Some(num) => {
-                self.mix_u64(1);
-                self.write_u8(num);
-            }
-            None => self.mix_u64(0),
-        }
+        self.write_opt_u8(proto.to_number());
     }
 
     const fn write_ipv4_prefix(&mut self, prefix: Ipv4Prefix) {
@@ -265,6 +264,13 @@ impl Fnv1a128 {
         self.mix_u64(((range.start() as u64) << 16) | (range.end() as u64));
     }
 
+    fn write_slice<T>(&mut self, slice: &[T], mut f: impl FnMut(&mut Self, &T)) {
+        self.write_usize(slice.len());
+        for item in slice {
+            f(self, item);
+        }
+    }
+
     fn write_str_set(&mut self, set: &SharedStrSet) {
         self.write_usize(set.len());
         for s in set {
@@ -280,38 +286,22 @@ impl Fnv1a128 {
 fn hash_network_object_group(group: &NetworkObjectGroup) -> u128 {
     let mut h = Fnv1a128::new();
     h.write_str(&group.name);
-    h.write_usize(group.prefixes.len());
-    for &prefix in &group.prefixes {
-        h.write_ipv4_prefix(prefix);
-    }
-    h.write_usize(group.nested_groups.len());
-    for nested in &group.nested_groups {
-        h.write_str(nested);
-    }
+    h.write_slice(&group.prefixes, |h, &p| h.write_ipv4_prefix(p));
+    h.write_slice(&group.nested_groups, |h, s| h.write_str(s));
     h.finish()
 }
 
 fn hash_service_object_group(group: &ServiceObjectGroup) -> u128 {
     let mut h = Fnv1a128::new();
     h.write_str(&group.name);
-    h.write_usize(group.entries.len());
-    for entry in &group.entries {
+    h.write_slice(&group.entries, |h, entry| {
         h.write_ip_protocol(entry.protocol);
-        h.write_usize(entry.src_ports.len());
-        for &p in &entry.src_ports {
-            h.write_port_range(p);
-        }
-        h.write_usize(entry.dst_ports.len());
-        for &p in &entry.dst_ports {
-            h.write_port_range(p);
-        }
+        h.write_slice(&entry.src_ports, |h, &p| h.write_port_range(p));
+        h.write_slice(&entry.dst_ports, |h, &p| h.write_port_range(p));
         h.write_opt_u8(entry.icmp_type);
         h.write_opt_u8(entry.icmp_code);
-    }
-    h.write_usize(group.nested_groups.len());
-    for nested in &group.nested_groups {
-        h.write_str(nested);
-    }
+    });
+    h.write_slice(&group.nested_groups, |h, s| h.write_str(s));
     h.finish()
 }
 
@@ -320,22 +310,10 @@ fn hash_zone_policy_rule(rule: &ZonePolicyRule) -> u128 {
     h.write_str(&rule.name);
     h.write_str_set(&rule.src_zones);
     h.write_str_set(&rule.dst_zones);
-    h.write_usize(rule.src_prefixes.len());
-    for &p in &rule.src_prefixes {
-        h.write_ip_prefix(p);
-    }
-    h.write_usize(rule.dst_prefixes.len());
-    for &p in &rule.dst_prefixes {
-        h.write_ip_prefix(p);
-    }
-    h.write_usize(rule.ip_protocols.len());
-    for &proto in &rule.ip_protocols {
-        h.write_ip_protocol(proto);
-    }
-    h.write_usize(rule.dst_ports.len());
-    for &port in &rule.dst_ports {
-        h.write_port_range(port);
-    }
+    h.write_slice(&rule.src_prefixes, |h, &p| h.write_ip_prefix(p));
+    h.write_slice(&rule.dst_prefixes, |h, &p| h.write_ip_prefix(p));
+    h.write_slice(&rule.ip_protocols, |h, &p| h.write_ip_protocol(p));
+    h.write_slice(&rule.dst_ports, |h, &p| h.write_port_range(p));
     h.write_str_set(&rule.applications);
     h.write_str_set(&rule.src_object_groups);
     h.write_str_set(&rule.dst_object_groups);
@@ -510,6 +488,71 @@ fn compress_catalog_against_cohorts<V>(
     }
 }
 
+fn intern_str_in(strings: &mut HashSet<Arc<str>>, s: &str) -> Arc<str> {
+    if let Some(existing) = strings.get(s) {
+        Arc::clone(existing)
+    } else {
+        let fresh: Arc<str> = Arc::from(s);
+        strings.insert(Arc::clone(&fresh));
+        fresh
+    }
+}
+
+fn intern_arc_in_bucket<T: PartialEq>(
+    buckets: &mut BTreeMap<u128, Vec<Arc<T>>>,
+    hash: u128,
+    value: &Arc<T>,
+) -> (Arc<T>, bool) {
+    let bucket = buckets.entry(hash).or_default();
+    if let Some(existing) = bucket.iter().find(|candidate| ***candidate == **value) {
+        (Arc::clone(existing), false)
+    } else {
+        let fresh = Arc::clone(value);
+        bucket.push(Arc::clone(&fresh));
+        (fresh, true)
+    }
+}
+
+fn intern_counted_arc<T: PartialEq>(
+    buckets: &mut BTreeMap<u128, Vec<Arc<T>>>,
+    unique_count: &mut usize,
+    total_bytes: &mut usize,
+    value: &Arc<T>,
+    hash_fn: fn(&T) -> u128,
+    bytes_fn: fn(&T) -> usize,
+) -> Arc<T> {
+    let (arc, is_new) = intern_arc_in_bucket(buckets, hash_fn(value), value);
+    if is_new {
+        *unique_count += 1;
+        *total_bytes += bytes_fn(value);
+    }
+    arc
+}
+
+#[allow(clippy::too_many_arguments)]
+fn intern_and_compress_catalog<V: PartialEq>(
+    catalog: &mut CatalogMap<V>,
+    cohorts: &mut Vec<Arc<BTreeMap<Arc<str>, Arc<V>>>>,
+    strings: &mut HashSet<Arc<str>>,
+    buckets: &mut BTreeMap<u128, Vec<Arc<V>>>,
+    unique_count: &mut usize,
+    total_bytes: &mut usize,
+    hash_fn: fn(&V) -> u128,
+    bytes_fn: fn(&V) -> usize,
+) {
+    let raw = std::mem::take(catalog).into_owned_map();
+    let interned: BTreeMap<Arc<str>, Arc<V>> = raw
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                intern_str_in(strings, &k),
+                intern_counted_arc(buckets, unique_count, total_bytes, &v, hash_fn, bytes_fn),
+            )
+        })
+        .collect();
+    *catalog = compress_catalog_against_cohorts(interned, cohorts);
+}
+
 impl FleetPolicyStore {
     /// Creates an empty [`FleetPolicyStore`].
     pub fn new() -> Self {
@@ -544,13 +587,7 @@ impl FleetPolicyStore {
 
     /// Interns a string slice and returns the canonical shared `Arc<str>`.
     pub fn intern_str(&mut self, s: &str) -> Arc<str> {
-        if let Some(existing) = self.strings.get(s) {
-            Arc::clone(existing)
-        } else {
-            let fresh: Arc<str> = Arc::from(s);
-            self.strings.insert(Arc::clone(&fresh));
-            fresh
-        }
+        intern_str_in(&mut self.strings, s)
     }
 
     /// Interns a [`SharedStrSet`] so identical sorted string sets share a single
@@ -576,17 +613,14 @@ impl FleetPolicyStore {
         &mut self,
         group: &Arc<NetworkObjectGroup>,
     ) -> Arc<NetworkObjectGroup> {
-        let hash = hash_network_object_group(group);
-        let bucket = self.object_groups.entry(hash).or_default();
-        if let Some(existing) = bucket.iter().find(|candidate| ***candidate == **group) {
-            Arc::clone(existing)
-        } else {
-            let fresh = Arc::clone(group);
-            self.unique_object_groups += 1;
-            self.interned_policy_bytes += network_object_group_bytes(group);
-            bucket.push(Arc::clone(&fresh));
-            fresh
-        }
+        intern_counted_arc(
+            &mut self.object_groups,
+            &mut self.unique_object_groups,
+            &mut self.interned_policy_bytes,
+            group,
+            hash_network_object_group,
+            network_object_group_bytes,
+        )
     }
 
     /// Interns an `Arc<ServiceObjectGroup>` and returns the canonical shared [`Arc`].
@@ -594,17 +628,14 @@ impl FleetPolicyStore {
         &mut self,
         group: &Arc<ServiceObjectGroup>,
     ) -> Arc<ServiceObjectGroup> {
-        let hash = hash_service_object_group(group);
-        let bucket = self.service_groups.entry(hash).or_default();
-        if let Some(existing) = bucket.iter().find(|candidate| ***candidate == **group) {
-            Arc::clone(existing)
-        } else {
-            let fresh = Arc::clone(group);
-            self.unique_service_groups += 1;
-            self.interned_policy_bytes += service_object_group_bytes(group);
-            bucket.push(Arc::clone(&fresh));
-            fresh
-        }
+        intern_counted_arc(
+            &mut self.service_groups,
+            &mut self.unique_service_groups,
+            &mut self.interned_policy_bytes,
+            group,
+            hash_service_object_group,
+            service_object_group_bytes,
+        )
     }
 
     /// Interns an individual `Arc<ZonePolicyRule>` and returns the canonical shared [`Arc`].
@@ -662,19 +693,7 @@ impl FleetPolicyStore {
         catalog: &Arc<PolicyCatalog>,
     ) -> Arc<PolicyCatalog> {
         let hash = hash128_serialize(catalog.as_ref());
-        if let Some(bucket) = self.policy_catalogs.get(&hash)
-            && let Some(existing) = bucket
-                .iter()
-                .find(|entry| entry.as_ref() == catalog.as_ref())
-        {
-            return Arc::clone(existing);
-        }
-        let fresh = Arc::clone(catalog);
-        self.policy_catalogs
-            .entry(hash)
-            .or_default()
-            .push(Arc::clone(&fresh));
-        fresh
+        intern_arc_in_bucket(&mut self.policy_catalogs, hash, catalog).0
     }
 
     /// Interns an [`Arc<ManagementConfig>`] by 128-bit content hash, returning a shared handle.
@@ -683,17 +702,7 @@ impl FleetPolicyStore {
         mgmt: &Arc<ManagementConfig>,
     ) -> Arc<ManagementConfig> {
         let hash = hash128_serialize(mgmt.as_ref());
-        if let Some(bucket) = self.management_configs.get(&hash)
-            && let Some(existing) = bucket.iter().find(|entry| entry.as_ref() == mgmt.as_ref())
-        {
-            return Arc::clone(existing);
-        }
-        let fresh = Arc::clone(mgmt);
-        self.management_configs
-            .entry(hash)
-            .or_default()
-            .push(Arc::clone(&fresh));
-        fresh
+        intern_arc_in_bucket(&mut self.management_configs, hash, mgmt).0
     }
 
     /// Replaces all object groups, service groups, zone policy rules, `PolicyCatalog`,
@@ -706,26 +715,26 @@ impl FleetPolicyStore {
         }
 
         let (net_len, svc_len) = if let Some(sec) = device.neutral.security.as_deref_mut() {
-            let raw_net = std::mem::take(&mut sec.network_object_groups).into_owned_map();
-            let mut interned_net: BTreeMap<Arc<str>, Arc<NetworkObjectGroup>> = BTreeMap::new();
-            for (key, group) in raw_net {
-                let k = self.intern_str(&key);
-                let v = self.intern_object_group_arc(&group);
-                interned_net.insert(k, v);
-            }
-            sec.network_object_groups =
-                compress_catalog_against_cohorts(interned_net, &mut self.object_group_cohorts);
-
-            let raw_svc = std::mem::take(&mut sec.service_object_groups).into_owned_map();
-            let mut interned_svc: BTreeMap<Arc<str>, Arc<ServiceObjectGroup>> = BTreeMap::new();
-            for (key, group) in raw_svc {
-                let k = self.intern_str(&key);
-                let v = self.intern_service_group_arc(&group);
-                interned_svc.insert(k, v);
-            }
-            sec.service_object_groups =
-                compress_catalog_against_cohorts(interned_svc, &mut self.service_group_cohorts);
-
+            intern_and_compress_catalog(
+                &mut sec.network_object_groups,
+                &mut self.object_group_cohorts,
+                &mut self.strings,
+                &mut self.object_groups,
+                &mut self.unique_object_groups,
+                &mut self.interned_policy_bytes,
+                hash_network_object_group,
+                network_object_group_bytes,
+            );
+            intern_and_compress_catalog(
+                &mut sec.service_object_groups,
+                &mut self.service_group_cohorts,
+                &mut self.strings,
+                &mut self.service_groups,
+                &mut self.unique_service_groups,
+                &mut self.interned_policy_bytes,
+                hash_service_object_group,
+                service_object_group_bytes,
+            );
             for rule in &mut sec.zone_policies {
                 *rule = self.intern_zone_policy_rule_arc(rule);
             }
@@ -737,11 +746,7 @@ impl FleetPolicyStore {
             (0, 0)
         };
 
-        let dormant_len = device
-            .neutral
-            .dormant_structures
-            .as_deref()
-            .map_or(0, std::collections::BTreeSet::len);
+        let dormant_len = dormant_structure_count(device);
         self.device_counts
             .insert(device_name.to_owned(), (net_len, svc_len, dormant_len));
     }
@@ -782,12 +787,40 @@ mod tests {
     use hier_config_ir::{NeutralConfig, StructureId, StructureKind};
     use std::net::Ipv4Addr;
 
+    fn make_net_group(name: impl Into<String>, ip: [u8; 4], len: u8) -> NetworkObjectGroup {
+        let mut g = NetworkObjectGroup::new(name);
+        g.prefixes
+            .push(Ipv4Prefix::new(Ipv4Addr::from(ip), len).expect("valid prefix"));
+        g
+    }
+
+    fn net_groups<'a>(
+        devices: &'a BTreeMap<String, NeutralDeviceConfig>,
+        dev: &str,
+    ) -> &'a CatalogMap<NetworkObjectGroup> {
+        &devices[dev]
+            .neutral
+            .security
+            .as_deref()
+            .unwrap()
+            .network_object_groups
+    }
+
+    fn svc_groups<'a>(
+        devices: &'a BTreeMap<String, NeutralDeviceConfig>,
+        dev: &str,
+    ) -> &'a CatalogMap<ServiceObjectGroup> {
+        &devices[dev]
+            .neutral
+            .security
+            .as_deref()
+            .unwrap()
+            .service_object_groups
+    }
+
     #[test]
     fn fleet_policy_store_deduplicates_identical_templates_across_devices() {
-        let mut net_group = NetworkObjectGroup::new("CORP_NETS");
-        net_group
-            .prefixes
-            .push(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24).expect("valid prefix"));
+        let net_group = make_net_group("CORP_NETS", [192, 0, 2, 0], 24);
         let mut svc_group = ServiceObjectGroup::new("WEB_PORTS");
         svc_group.entries.push(ServiceObjectEntry {
             protocol: IpProtocol::Tcp,
@@ -801,18 +834,12 @@ mod tests {
         let mut devices = BTreeMap::new();
         for idx in 0..10 {
             let mut model = NeutralConfig::default();
-            model
-                .security_mut()
-                .network_object_groups
+            let sec = model.security_mut();
+            sec.network_object_groups
                 .insert("CORP_NETS".to_owned(), Arc::new(net_group.clone()));
-            model
-                .security_mut()
-                .service_object_groups
+            sec.service_object_groups
                 .insert("WEB_PORTS".to_owned(), Arc::new(svc_group.clone()));
-            model
-                .security_mut()
-                .zone_policies
-                .push(Arc::new(rule.clone()));
+            sec.zone_policies.push(Arc::new(rule.clone()));
             model.dormant_structures_mut().insert(StructureId::new(
                 StructureKind::NetworkObjectGroup,
                 format!("ORPHAN_{idx}"),
@@ -832,48 +859,24 @@ mod tests {
         assert_eq!(stats.dormant_structures_count, 10);
         assert!(stats.interned_policy_bytes > 0);
 
-        let g0 = &devices["fw-0"]
-            .neutral
-            .security
-            .as_deref()
-            .unwrap()
-            .network_object_groups["CORP_NETS"];
-        let g9 = &devices["fw-9"]
-            .neutral
-            .security
-            .as_deref()
-            .unwrap()
-            .network_object_groups["CORP_NETS"];
-        assert!(Arc::ptr_eq(g0, g9));
-
-        let s0 = &devices["fw-0"]
-            .neutral
-            .security
-            .as_deref()
-            .unwrap()
-            .service_object_groups["WEB_PORTS"];
-        let s9 = &devices["fw-9"]
-            .neutral
-            .security
-            .as_deref()
-            .unwrap()
-            .service_object_groups["WEB_PORTS"];
-        assert!(Arc::ptr_eq(s0, s9));
-
-        let z0 = &devices["fw-0"].neutral.zone_policies()[0];
-        let z9 = &devices["fw-9"].neutral.zone_policies()[0];
-        assert!(Arc::ptr_eq(z0, z9));
+        assert!(Arc::ptr_eq(
+            &net_groups(&devices, "fw-0")["CORP_NETS"],
+            &net_groups(&devices, "fw-9")["CORP_NETS"],
+        ));
+        assert!(Arc::ptr_eq(
+            &svc_groups(&devices, "fw-0")["WEB_PORTS"],
+            &svc_groups(&devices, "fw-9")["WEB_PORTS"],
+        ));
+        assert!(Arc::ptr_eq(
+            &devices["fw-0"].neutral.zone_policies()[0],
+            &devices["fw-9"].neutral.zone_policies()[0],
+        ));
     }
 
     #[test]
     fn fleet_policy_store_deduplicates_1000_templated_firewalls_with_per_store_deltas() {
         let shared_groups: Vec<NetworkObjectGroup> = (0_u8..50)
-            .map(|i| {
-                let mut g = NetworkObjectGroup::new(format!("SHARED_GRP_{i}"));
-                g.prefixes
-                    .push(Ipv4Prefix::new(Ipv4Addr::new(10, 0, i, 0), 24).expect("valid prefix"));
-                g
-            })
+            .map(|i| make_net_group(format!("SHARED_GRP_{i}"), [10, 0, i, 0], 24))
             .collect();
         let shared_rules: Vec<ZonePolicyRule> = (0..20)
             .map(|i| ZonePolicyRule::new(format!("GLOBAL_RULE_{i}"), AclAction::Permit))
@@ -882,23 +885,19 @@ mod tests {
         let mut devices = BTreeMap::new();
         for idx in 0..1000 {
             let mut model = NeutralConfig::default();
+            let sec = model.security_mut();
             for g in &shared_groups {
-                model
-                    .security_mut()
-                    .network_object_groups
+                sec.network_object_groups
                     .insert(g.name.clone(), Arc::new(g.clone()));
             }
             for r in &shared_rules {
-                model.security_mut().zone_policies.push(Arc::new(r.clone()));
+                sec.zone_policies.push(Arc::new(r.clone()));
             }
             // Add one store-specific rule so every device's full rule list is distinct.
-            model
-                .security_mut()
-                .zone_policies
-                .push(Arc::new(ZonePolicyRule::new(
-                    format!("LOCAL_RULE_{idx}"),
-                    AclAction::Permit,
-                )));
+            sec.zone_policies.push(Arc::new(ZonePolicyRule::new(
+                format!("LOCAL_RULE_{idx}"),
+                AclAction::Permit,
+            )));
             devices.insert(format!("fw-{idx}"), NeutralDeviceConfig::from_model(model));
         }
 
@@ -936,12 +935,8 @@ mod tests {
 
     #[test]
     fn fleet_policy_store_distinguishes_distinct_policy_templates() {
-        let mut g1 = NetworkObjectGroup::new("GRP");
-        g1.prefixes
-            .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24).expect("valid prefix"));
-        let mut g2 = NetworkObjectGroup::new("GRP");
-        g2.prefixes
-            .push(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24).expect("valid prefix"));
+        let g1 = make_net_group("GRP", [198, 51, 100, 0], 24);
+        let g2 = make_net_group("GRP", [203, 0, 113, 0], 24);
 
         let mut store = FleetPolicyStore::new();
         let a = store.intern_object_group_arc(&Arc::new(g1.clone()));
@@ -959,23 +954,14 @@ mod tests {
         let mut devices = BTreeMap::new();
         for idx in 0_u8..100 {
             let mut model = NeutralConfig::default();
+            let net = &mut model.security_mut().network_object_groups;
             for g in shared_groups {
-                model
-                    .security_mut()
-                    .network_object_groups
-                    .insert(g.name.clone(), Arc::new(g.clone()));
+                net.insert(g.name.clone(), Arc::new(g.clone()));
             }
             for local_i in 0_u8..2 {
                 let name = format!("LOCAL_FW_{idx:03}_GRP_{local_i}");
-                let mut local = NetworkObjectGroup::new(name.clone());
-                local.prefixes.push(
-                    Ipv4Prefix::new(Ipv4Addr::new(172, 16, idx, local_i), 32)
-                        .expect("valid prefix"),
-                );
-                model
-                    .security_mut()
-                    .network_object_groups
-                    .insert(name, Arc::new(local));
+                let local = make_net_group(&name, [172, 16, idx, local_i], 32);
+                net.insert(name, Arc::new(local));
             }
             devices.insert(
                 format!("fw-{idx:03}"),
@@ -988,12 +974,7 @@ mod tests {
     #[test]
     fn fleet_policy_store_shares_catalog_map_cohort_base_and_isolates_mutations() {
         let shared_groups: Vec<NetworkObjectGroup> = (0_u8..100)
-            .map(|i| {
-                let mut g = NetworkObjectGroup::new(format!("SHARED_GRP_{i:03}"));
-                g.prefixes
-                    .push(Ipv4Prefix::new(Ipv4Addr::new(10, 10, i, 0), 24).expect("valid prefix"));
-                g
-            })
+            .map(|i| make_net_group(format!("SHARED_GRP_{i:03}"), [10, 10, i, 0], 24))
             .collect();
 
         let mut devices = build_cohort_test_devices(&shared_groups);
@@ -1001,22 +982,12 @@ mod tests {
         let mut store = FleetPolicyStore::new();
         store.intern_devices_in_place(&mut devices);
 
-        let base_0 = devices["fw-000"]
-            .neutral
-            .security
-            .as_deref()
-            .unwrap()
-            .network_object_groups
+        let base_0 = net_groups(&devices, "fw-000")
             .base_arc()
             .expect("fw-000 compressed to overlay");
         for idx in 1..100 {
             let key = format!("fw-{idx:03}");
-            let catalog = &devices[&key]
-                .neutral
-                .security
-                .as_deref()
-                .unwrap()
-                .network_object_groups;
+            let catalog = net_groups(&devices, &key);
             assert!(catalog.is_overlay(), "{key} should be an Overlay");
             assert_eq!(catalog.len(), 102);
             let base_i = catalog.base_arc().expect("overlay has base");
@@ -1030,10 +1001,7 @@ mod tests {
         }
 
         // Mutating one firewall's catalog isolates from all other devices and preserves base sharing.
-        let mut custom = NetworkObjectGroup::new("MUTATED_ONLY_FW_001");
-        custom
-            .prefixes
-            .push(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 32).expect("valid prefix"));
+        let custom = make_net_group("MUTATED_ONLY_FW_001", [203, 0, 113, 1], 32);
         let fw1_catalog = &mut devices
             .get_mut("fw-001")
             .expect("fw-001")
@@ -1043,59 +1011,15 @@ mod tests {
         fw1_catalog.insert("MUTATED_ONLY_FW_001", Arc::new(custom));
         fw1_catalog.remove("SHARED_GRP_000");
 
-        assert!(
-            devices["fw-001"]
-                .neutral
-                .security
-                .as_deref()
-                .unwrap()
-                .network_object_groups
-                .contains_key("MUTATED_ONLY_FW_001")
-        );
-        assert!(
-            !devices["fw-001"]
-                .neutral
-                .security
-                .as_deref()
-                .unwrap()
-                .network_object_groups
-                .contains_key("SHARED_GRP_000")
-        );
-        assert!(
-            !devices["fw-002"]
-                .neutral
-                .security
-                .as_deref()
-                .unwrap()
-                .network_object_groups
-                .contains_key("MUTATED_ONLY_FW_001")
-        );
-        assert!(
-            devices["fw-002"]
-                .neutral
-                .security
-                .as_deref()
-                .unwrap()
-                .network_object_groups
-                .contains_key("SHARED_GRP_000")
-        );
+        let g1 = net_groups(&devices, "fw-001");
+        let g2 = net_groups(&devices, "fw-002");
+        assert!(g1.contains_key("MUTATED_ONLY_FW_001"));
+        assert!(!g1.contains_key("SHARED_GRP_000"));
+        assert!(!g2.contains_key("MUTATED_ONLY_FW_001"));
+        assert!(g2.contains_key("SHARED_GRP_000"));
         assert!(Arc::ptr_eq(
-            devices["fw-001"]
-                .neutral
-                .security
-                .as_deref()
-                .unwrap()
-                .network_object_groups
-                .base_arc()
-                .expect("fw-001 remains overlay"),
-            devices["fw-002"]
-                .neutral
-                .security
-                .as_deref()
-                .unwrap()
-                .network_object_groups
-                .base_arc()
-                .expect("fw-002 remains overlay"),
+            g1.base_arc().expect("fw-001 remains overlay"),
+            g2.base_arc().expect("fw-002 remains overlay"),
         ));
     }
 

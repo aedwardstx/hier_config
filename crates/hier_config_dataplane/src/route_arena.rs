@@ -349,13 +349,104 @@ impl BgpPathAttrs {
 // Sub-arenas with O(1) Arc-backed parent inheritance
 // ---------------------------------------------------------------------------
 
+/// Generic append-only, `Arc`-inheritable layered interning table.
+#[derive(Debug, Clone)]
+struct LayeredArena<T, Id> {
+    parent: Option<Arc<Self>>,
+    base_id: u32,
+    entries: Vec<T>,
+    index: FxHashMap<T, Id>,
+}
+
+impl<T, Id> Default for LayeredArena<T, Id> {
+    fn default() -> Self {
+        Self {
+            parent: None,
+            base_id: 0,
+            entries: Vec::new(),
+            index: FxHashMap::default(),
+        }
+    }
+}
+
+impl<T: Eq + std::hash::Hash + Clone, Id: Copy> LayeredArena<T, Id> {
+    fn with_parent(parent: Arc<Self>) -> Self {
+        let base_id = u32::try_from(parent.len()).unwrap_or_else(|_| unreachable!());
+        Self {
+            parent: Some(parent),
+            base_id,
+            entries: Vec::new(),
+            index: FxHashMap::default(),
+        }
+    }
+
+    fn fork(&mut self) -> Self {
+        if self.entries.is_empty() {
+            return match &self.parent {
+                Some(p) => Self::with_parent(Arc::clone(p)),
+                None => Self::default(),
+            };
+        }
+        let frozen = Arc::new(std::mem::take(self));
+        *self = Self::with_parent(Arc::clone(&frozen));
+        Self::with_parent(frozen)
+    }
+
+    const fn len(&self) -> usize {
+        self.base_id as usize + self.entries.len()
+    }
+
+    #[inline]
+    fn lookup<Q: ?Sized + std::hash::Hash + Eq>(&self, key: &Q) -> Option<Id>
+    where
+        T: std::borrow::Borrow<Q>,
+    {
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            if let Some(&id) = layer.index.get(key) {
+                return Some(id);
+            }
+            cursor = layer.parent.as_deref();
+        }
+        None
+    }
+
+    fn insert_new(&mut self, value: T, make_id: impl FnOnce(u32) -> Id) -> Id {
+        let id = make_id(u32::try_from(self.len()).unwrap_or_else(|_| unreachable!()));
+        self.index.insert(value.clone(), id);
+        self.entries.push(value);
+        id
+    }
+
+    fn get(&self, raw_id: u32) -> Option<&T> {
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            if raw_id >= layer.base_id {
+                return layer.entries.get((raw_id - layer.base_id) as usize);
+            }
+            cursor = layer.parent.as_deref();
+        }
+        None
+    }
+
+    fn approx_bytes(&self, item_heap: impl Fn(&T) -> usize) -> usize {
+        let mut total = 0usize;
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            let heap: usize = layer.entries.iter().map(&item_heap).sum();
+            total += heap
+                + layer.entries.capacity() * size_of::<T>()
+                + layer.index.capacity() * (size_of::<T>() + size_of::<Id>() + 1);
+            cursor = layer.parent.as_deref();
+        }
+        total
+    }
+}
+
 /// Bidirectional `IpPrefix <-> PrefixId(u32)` interner supporting `Arc` parent inheritance.
 #[derive(Debug, Clone, Default)]
 pub struct PrefixArena {
-    parent: Option<Arc<Self>>,
-    base_id: u32,
-    entries: Vec<IpPrefix>,
-    index: FxHashMap<IpPrefix, PrefixId>,
+    inner: LayeredArena<IpPrefix, PrefixId>,
     v4_len_mask: u64,
     v6_len_mask: [u64; 3],
 }
@@ -367,38 +458,20 @@ impl PrefixArena {
         Self::default()
     }
 
-    fn with_parent(parent: Arc<Self>) -> Self {
-        let base_id = u32::try_from(parent.len()).unwrap_or_else(|_| unreachable!());
-        let v4_len_mask = parent.v4_len_mask;
-        let v6_len_mask = parent.v6_len_mask;
-        Self {
-            parent: Some(parent),
-            base_id,
-            entries: Vec::new(),
-            index: FxHashMap::default(),
-            v4_len_mask,
-            v6_len_mask,
-        }
-    }
-
     /// Freezes local entries (if any) into a shared parent [`Arc`] and returns a forked child.
     #[must_use]
     pub fn fork(&mut self) -> Self {
-        if self.entries.is_empty() {
-            return match &self.parent {
-                Some(p) => Self::with_parent(Arc::clone(p)),
-                None => Self::new(),
-            };
+        Self {
+            inner: self.inner.fork(),
+            v4_len_mask: self.v4_len_mask,
+            v6_len_mask: self.v6_len_mask,
         }
-        let frozen = Arc::new(std::mem::take(self));
-        *self = Self::with_parent(Arc::clone(&frozen));
-        Self::with_parent(frozen)
     }
 
     /// Returns the total number of interned prefixes (parent + local).
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.base_id as usize + self.entries.len()
+        self.inner.len()
     }
 
     /// Returns `true` if no prefixes have been interned.
@@ -411,14 +484,7 @@ impl PrefixArena {
     #[inline]
     #[must_use]
     pub fn lookup_canonical(&self, canon: IpPrefix) -> Option<PrefixId> {
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            if let Some(&id) = layer.index.get(&canon) {
-                return Some(id);
-            }
-            cursor = layer.parent.as_deref();
-        }
-        None
+        self.inner.lookup(&canon)
     }
 
     /// Looks up an existing [`PrefixId`] for `prefix` without inserting.
@@ -452,10 +518,9 @@ impl PrefixArena {
     /// Interns `prefix` (canonicalized) and returns its stable [`PrefixId`].
     pub fn intern(&mut self, prefix: IpPrefix) -> PrefixId {
         let canon = canonical_prefix(prefix);
-        if let Some(id) = self.lookup(canon) {
+        if let Some(id) = self.lookup_canonical(canon) {
             return id;
         }
-        let id = PrefixId(u32::try_from(self.len()).unwrap_or_else(|_| unreachable!()));
         match canon {
             IpPrefix::V4(v4) => {
                 self.v4_len_mask |= 1u64 << v4.prefix_len();
@@ -465,9 +530,7 @@ impl PrefixArena {
                 self.v6_len_mask[len / 64] |= 1u64 << (len % 64);
             }
         }
-        self.entries.push(canon);
-        self.index.insert(canon, id);
-        id
+        self.inner.insert_new(canon, PrefixId)
     }
 
     /// Returns the bitmask of all IPv4 prefix lengths (`0..=32`) interned in this arena
@@ -489,113 +552,13 @@ impl PrefixArena {
     /// Resolves `id` back to its canonical [`IpPrefix`].
     #[must_use]
     pub fn get(&self, id: PrefixId) -> Option<IpPrefix> {
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            if id.0 >= layer.base_id {
-                return layer.entries.get((id.0 - layer.base_id) as usize).copied();
-            }
-            cursor = layer.parent.as_deref();
-        }
-        None
+        self.inner.get(id.0).copied()
     }
 
     /// Approximate bytes consumed by this arena (including inherited parent layers).
     #[must_use]
     pub fn approx_bytes(&self) -> usize {
-        let mut total = 0usize;
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            total += layer.entries.capacity() * size_of::<IpPrefix>()
-                + layer.index.capacity() * (size_of::<IpPrefix>() + size_of::<PrefixId>() + 1);
-            cursor = layer.parent.as_deref();
-        }
-        total
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-struct ExtCommunityArena {
-    parent: Option<Arc<Self>>,
-    base_id: u32,
-    entries: Vec<Box<str>>,
-    index: FxHashMap<Box<str>, ExtCommunityId>,
-}
-
-impl ExtCommunityArena {
-    fn with_parent(parent: Arc<Self>) -> Self {
-        let base_id = u32::try_from(parent.len()).unwrap_or_else(|_| unreachable!());
-        Self {
-            parent: Some(parent),
-            base_id,
-            entries: Vec::new(),
-            index: FxHashMap::default(),
-        }
-    }
-
-    fn fork(&mut self) -> Self {
-        if self.entries.is_empty() {
-            return match &self.parent {
-                Some(p) => Self::with_parent(Arc::clone(p)),
-                None => Self::default(),
-            };
-        }
-        let frozen = Arc::new(std::mem::take(self));
-        *self = Self::with_parent(Arc::clone(&frozen));
-        Self::with_parent(frozen)
-    }
-
-    const fn len(&self) -> usize {
-        self.base_id as usize + self.entries.len()
-    }
-
-    fn lookup(&self, s: &str) -> Option<ExtCommunityId> {
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            if let Some(&id) = layer.index.get(s) {
-                return Some(id);
-            }
-            cursor = layer.parent.as_deref();
-        }
-        None
-    }
-
-    fn intern(&mut self, s: &str) -> ExtCommunityId {
-        if let Some(id) = self.lookup(s) {
-            return id;
-        }
-        let id = ExtCommunityId(u32::try_from(self.len()).unwrap_or_else(|_| unreachable!()));
-        let boxed: Box<str> = s.into();
-        self.entries.push(boxed.clone());
-        self.index.insert(boxed, id);
-        id
-    }
-
-    fn get(&self, id: ExtCommunityId) -> Option<&str> {
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            if id.0 >= layer.base_id {
-                return layer
-                    .entries
-                    .get((id.0 - layer.base_id) as usize)
-                    .map(Box::as_ref);
-            }
-            cursor = layer.parent.as_deref();
-        }
-        None
-    }
-
-    fn approx_bytes(&self) -> usize {
-        let mut total = 0usize;
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            let str_bytes: usize = layer.entries.iter().map(|s| s.len()).sum();
-            total += str_bytes
-                + layer.entries.capacity() * size_of::<Box<str>>()
-                + layer.index.capacity()
-                    * (size_of::<Box<str>>() + size_of::<ExtCommunityId>() + 1);
-            cursor = layer.parent.as_deref();
-        }
-        total
+        self.inner.approx_bytes(|_| 0)
     }
 }
 
@@ -603,11 +566,8 @@ impl ExtCommunityArena {
 /// and interning rare extended string communities separately.
 #[derive(Debug, Clone, Default)]
 pub struct BgpPathAttrArena {
-    parent: Option<Arc<Self>>,
-    base_id: u32,
-    entries: Vec<BgpPathAttrs>,
-    index: FxHashMap<BgpPathAttrs, PathAttrId>,
-    ext_communities: ExtCommunityArena,
+    inner: LayeredArena<BgpPathAttrs, PathAttrId>,
+    ext_communities: LayeredArena<Box<str>, ExtCommunityId>,
 }
 
 impl BgpPathAttrArena {
@@ -617,40 +577,19 @@ impl BgpPathAttrArena {
         Self::default()
     }
 
-    fn with_parent(parent: Arc<Self>, ext_communities: ExtCommunityArena) -> Self {
-        let base_id = u32::try_from(parent.len()).unwrap_or_else(|_| unreachable!());
-        Self {
-            parent: Some(parent),
-            base_id,
-            entries: Vec::new(),
-            index: FxHashMap::default(),
-            ext_communities,
-        }
-    }
-
     /// Freezes local entries into a shared [`Arc`] parent and returns a forked child.
     #[must_use]
     pub fn fork(&mut self) -> Self {
-        let ext_child = self.ext_communities.fork();
-        if self.entries.is_empty() {
-            return match &self.parent {
-                Some(p) => Self::with_parent(Arc::clone(p), ext_child),
-                None => Self {
-                    ext_communities: ext_child,
-                    ..Self::default()
-                },
-            };
+        Self {
+            inner: self.inner.fork(),
+            ext_communities: self.ext_communities.fork(),
         }
-        let ext_parent = self.ext_communities.fork();
-        let frozen = Arc::new(std::mem::take(self));
-        *self = Self::with_parent(Arc::clone(&frozen), ext_parent);
-        Self::with_parent(frozen, ext_child)
     }
 
     /// Returns the total number of unique interned [`BgpPathAttrs`] entries.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.base_id as usize + self.entries.len()
+        self.inner.len()
     }
 
     /// Returns `true` if no path attributes have been interned.
@@ -667,26 +606,23 @@ impl BgpPathAttrArena {
 
     /// Interns a rare/extended community string into the secondary table.
     pub fn intern_ext_community(&mut self, community: &str) -> ExtCommunityId {
-        self.ext_communities.intern(community)
+        if let Some(id) = self.ext_communities.lookup(community) {
+            return id;
+        }
+        self.ext_communities
+            .insert_new(community.into(), ExtCommunityId)
     }
 
     /// Resolves an [`ExtCommunityId`] back to its original string.
     #[must_use]
     pub fn get_ext_community(&self, id: ExtCommunityId) -> Option<&str> {
-        self.ext_communities.get(id)
+        self.ext_communities.get(id.0).map(Box::as_ref)
     }
 
     /// Looks up an existing [`PathAttrId`] without inserting.
     #[must_use]
     pub fn lookup(&self, attrs: &BgpPathAttrs) -> Option<PathAttrId> {
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            if let Some(&id) = layer.index.get(attrs) {
-                return Some(id);
-            }
-            cursor = layer.parent.as_deref();
-        }
-        None
+        self.inner.lookup(attrs)
     }
 
     /// Interns `attrs` and returns its stable [`PathAttrId`].
@@ -694,28 +630,34 @@ impl BgpPathAttrArena {
         if let Some(id) = self.lookup(&attrs) {
             return id;
         }
-        let id = PathAttrId(u32::try_from(self.len()).unwrap_or_else(|_| unreachable!()));
-        self.index.insert(attrs.clone(), id);
-        self.entries.push(attrs);
-        id
+        self.inner.insert_new(attrs, PathAttrId)
     }
 
-    /// Builds a [`BgpPathAttrs`] from a [`BgpRoute`] (packing standard/32-bit communities
-    /// into `u64` and interning rare strings) and interns it.
-    pub fn intern_from_bgp_route(&mut self, route: &BgpRoute) -> PathAttrId {
+    fn pack_communities<'a>(
+        &mut self,
+        communities: impl IntoIterator<Item = &'a str>,
+    ) -> (Box<[u64]>, Box<[ExtCommunityId]>) {
         let mut packed = Vec::new();
         let mut ext = Vec::new();
-        for comm in &route.communities {
+        for comm in communities {
             if let Some(p) = pack_community(comm) {
                 packed.push(p);
             } else {
-                ext.push(self.ext_communities.intern(comm));
+                ext.push(self.intern_ext_community(comm));
             }
         }
         packed.sort_unstable();
         packed.dedup();
         ext.sort_unstable();
         ext.dedup();
+        (packed.into_boxed_slice(), ext.into_boxed_slice())
+    }
+
+    /// Builds a [`BgpPathAttrs`] from a [`BgpRoute`] (packing standard/32-bit communities
+    /// into `u64` and interning rare strings) and interns it.
+    pub fn intern_from_bgp_route(&mut self, route: &BgpRoute) -> PathAttrId {
+        let (communities, ext_communities) =
+            self.pack_communities(route.communities.iter().map(String::as_str));
         let attrs = BgpPathAttrs {
             weight: route.weight,
             local_pref: route.local_preference,
@@ -726,8 +668,8 @@ impl BgpPathAttrArena {
             tag: route.tag,
             as_path: route.as_path.clone().into_boxed_slice(),
             confed_as_path: route.confed_as_path.clone().into_boxed_slice(),
-            communities: packed.into_boxed_slice(),
-            ext_communities: ext.into_boxed_slice(),
+            communities,
+            ext_communities,
             aggregator: route.aggregator,
             color: route.color,
             color2: route.color2,
@@ -741,19 +683,8 @@ impl BgpPathAttrArena {
         &mut self,
         route: &crate::control_plane::ConvBgpRoute,
     ) -> PathAttrId {
-        let mut packed = Vec::new();
-        let mut ext = Vec::new();
-        for comm in route.communities() {
-            if let Some(p) = pack_community(comm) {
-                packed.push(p);
-            } else {
-                ext.push(self.ext_communities.intern(comm));
-            }
-        }
-        packed.sort_unstable();
-        packed.dedup();
-        ext.sort_unstable();
-        ext.dedup();
+        let (communities, ext_communities) =
+            self.pack_communities(route.communities().iter().map(String::as_str));
         let attrs = BgpPathAttrs {
             weight: route.weight,
             local_pref: route.local_preference,
@@ -764,8 +695,8 @@ impl BgpPathAttrArena {
             tag: route.tag,
             as_path: route.as_path().into(),
             confed_as_path: route.confed_as_path().into(),
-            communities: packed.into_boxed_slice(),
-            ext_communities: ext.into_boxed_slice(),
+            communities,
+            ext_communities,
             aggregator: route.attrs.aggregator,
             color: route.attrs.color,
             color2: route.attrs.color2,
@@ -776,14 +707,7 @@ impl BgpPathAttrArena {
     /// Resolves `id` back to its [`BgpPathAttrs`].
     #[must_use]
     pub fn get(&self, id: PathAttrId) -> Option<&BgpPathAttrs> {
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            if id.0 >= layer.base_id {
-                return layer.entries.get((id.0 - layer.base_id) as usize);
-            }
-            cursor = layer.parent.as_deref();
-        }
-        None
+        self.inner.get(id.0)
     }
 
     /// Reconstructs the full `BTreeSet<String>` of communities for `attrs`.
@@ -794,7 +718,7 @@ impl BgpPathAttrArena {
             out.insert(unpack_community(packed));
         }
         for &ext_id in &attrs.ext_communities {
-            if let Some(s) = self.ext_communities.get(ext_id) {
+            if let Some(s) = self.get_ext_community(ext_id) {
                 out.insert(s.to_string());
             }
         }
@@ -804,27 +728,15 @@ impl BgpPathAttrArena {
     /// Approximate bytes consumed by this arena (including extended communities and parents).
     #[must_use]
     pub fn approx_bytes(&self) -> usize {
-        let mut total = self.ext_communities.approx_bytes();
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            let heap: usize = layer.entries.iter().map(BgpPathAttrs::heap_bytes).sum();
-            total += heap
-                + layer.entries.capacity() * size_of::<BgpPathAttrs>()
-                + layer.index.capacity()
-                    * (size_of::<BgpPathAttrs>() + size_of::<PathAttrId>() + 1);
-            cursor = layer.parent.as_deref();
-        }
-        total
+        self.ext_communities.approx_bytes(|s| s.len())
+            + self.inner.approx_bytes(BgpPathAttrs::heap_bytes)
     }
 }
 
 /// Deduplicating arena for sorted device-relative ECMP [`CompactNextHop`] groups.
 #[derive(Debug, Clone, Default)]
 pub struct NextHopGroupArena {
-    parent: Option<Arc<Self>>,
-    base_id: u32,
-    entries: Vec<Box<[CompactNextHop]>>,
-    index: FxHashMap<Box<[CompactNextHop]>, NextHopGroupId>,
+    inner: LayeredArena<Box<[CompactNextHop]>, NextHopGroupId>,
 }
 
 impl NextHopGroupArena {
@@ -834,34 +746,18 @@ impl NextHopGroupArena {
         Self::default()
     }
 
-    fn with_parent(parent: Arc<Self>) -> Self {
-        let base_id = u32::try_from(parent.len()).unwrap_or_else(|_| unreachable!());
-        Self {
-            parent: Some(parent),
-            base_id,
-            entries: Vec::new(),
-            index: FxHashMap::default(),
-        }
-    }
-
     /// Freezes local entries into a shared [`Arc`] parent and returns a forked child.
     #[must_use]
     pub fn fork(&mut self) -> Self {
-        if self.entries.is_empty() {
-            return match &self.parent {
-                Some(p) => Self::with_parent(Arc::clone(p)),
-                None => Self::new(),
-            };
+        Self {
+            inner: self.inner.fork(),
         }
-        let frozen = Arc::new(std::mem::take(self));
-        *self = Self::with_parent(Arc::clone(&frozen));
-        Self::with_parent(frozen)
     }
 
     /// Returns the total number of unique interned next-hop groups.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.base_id as usize + self.entries.len()
+        self.inner.len()
     }
 
     /// Returns `true` if no next-hop groups have been interned.
@@ -873,14 +769,7 @@ impl NextHopGroupArena {
     /// Looks up an existing [`NextHopGroupId`] for a canonicalized slice without inserting.
     #[must_use]
     pub fn lookup(&self, group: &[CompactNextHop]) -> Option<NextHopGroupId> {
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            if let Some(&id) = layer.index.get(group) {
-                return Some(id);
-            }
-            cursor = layer.parent.as_deref();
-        }
-        None
+        self.inner.lookup(group)
     }
 
     /// Sorts, deduplicates, and interns `group` into a stable [`NextHopGroupId`].
@@ -892,47 +781,21 @@ impl NextHopGroupArena {
         if let Some(id) = self.lookup(&group) {
             return id;
         }
-        let boxed = group.into_boxed_slice();
-        let id = NextHopGroupId(u32::try_from(self.len()).unwrap_or_else(|_| unreachable!()));
-        self.index.insert(boxed.clone(), id);
-        self.entries.push(boxed);
-        id
+        self.inner
+            .insert_new(group.into_boxed_slice(), NextHopGroupId)
     }
 
     /// Resolves `id` back to its slice of [`CompactNextHop`]s.
     #[must_use]
     pub fn get(&self, id: NextHopGroupId) -> Option<&[CompactNextHop]> {
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            if id.0 >= layer.base_id {
-                return layer
-                    .entries
-                    .get((id.0 - layer.base_id) as usize)
-                    .map(Box::as_ref);
-            }
-            cursor = layer.parent.as_deref();
-        }
-        None
+        self.inner.get(id.0).map(Box::as_ref)
     }
 
     /// Approximate bytes consumed by this arena (including inherited parent layers).
     #[must_use]
     pub fn approx_bytes(&self) -> usize {
-        let mut total = 0usize;
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            let slice_bytes: usize = layer
-                .entries
-                .iter()
-                .map(|g| g.len() * size_of::<CompactNextHop>())
-                .sum();
-            total += slice_bytes
-                + layer.entries.capacity() * size_of::<Box<[CompactNextHop]>>()
-                + layer.index.capacity()
-                    * (size_of::<Box<[CompactNextHop]>>() + size_of::<NextHopGroupId>() + 1);
-            cursor = layer.parent.as_deref();
-        }
-        total
+        self.inner
+            .approx_bytes(|g| g.len() * size_of::<CompactNextHop>())
     }
 }
 
@@ -1002,44 +865,41 @@ const SAMPLE_SALTS: [u64; SAMPLE_SLOTS] = [
     0x517c_c1b7_2722_0a95,
 ];
 
+fn hash_and_sample_entries<T: Copy>(
+    entries: &[T],
+    words: impl Fn(&T) -> (u32, u64, u64),
+) -> (u128, [Option<T>; SAMPLE_SLOTS]) {
+    let (hash, sample_indices) = hier_config_simd::hash_and_minhash_entries_simd(
+        entries,
+        entries.len() >= MIN_MASKED_SHARE_LEN,
+        SAMPLE_SALTS,
+        words,
+    );
+    (hash, sample_indices.map(|idx| idx.map(|i| entries[i])))
+}
+
 fn hash_and_sample_rib_entries(
     entries: &[PackedRibEntry],
 ) -> (u128, [Option<PackedRibEntry>; SAMPLE_SLOTS]) {
-    let collect_samples = entries.len() >= MIN_MASKED_SHARE_LEN;
-    let (hash, sample_indices) = hier_config_simd::hash_and_minhash_entries_simd(
-        entries,
-        collect_samples,
-        SAMPLE_SALTS,
-        |e| {
-            (
-                e.prefix.0,
-                (u64::from(e.prefix.0) << 32) | u64::from(e.nh_group.0),
-                (u64::from(e.proto_ad) << 16) | u64::from(e.metric_slot),
-            )
-        },
-    );
-    let samples = sample_indices.map(|idx| idx.map(|i| entries[i]));
-    (hash, samples)
+    hash_and_sample_entries(entries, |e| {
+        (
+            e.prefix.0,
+            (u64::from(e.prefix.0) << 32) | u64::from(e.nh_group.0),
+            (u64::from(e.proto_ad) << 16) | u64::from(e.metric_slot),
+        )
+    })
 }
 
 fn hash_and_sample_bgp_entries(
     entries: &[PackedBgpEntry],
 ) -> (u128, [Option<PackedBgpEntry>; SAMPLE_SLOTS]) {
-    let collect_samples = entries.len() >= MIN_MASKED_SHARE_LEN;
-    let (hash, sample_indices) = hier_config_simd::hash_and_minhash_entries_simd(
-        entries,
-        collect_samples,
-        SAMPLE_SALTS,
-        |e| {
-            (
-                e.prefix.0,
-                (u64::from(e.prefix.0) << 32) | u64::from(e.attr.0),
-                u64::from(e.peer_nh),
-            )
-        },
-    );
-    let samples = sample_indices.map(|idx| idx.map(|i| entries[i]));
-    (hash, samples)
+    hash_and_sample_entries(entries, |e| {
+        (
+            e.prefix.0,
+            (u64::from(e.prefix.0) << 32) | u64::from(e.attr.0),
+            u64::from(e.peer_nh),
+        )
+    })
 }
 
 #[inline]
@@ -1233,6 +1093,51 @@ pub struct SharedRibCache {
     bgp_sample_index: FxHashMap<PackedBgpEntry, Vec<Weak<[PackedBgpEntry]>>>,
 }
 
+fn count_live_weak<K, T>(map: &FxHashMap<K, Vec<Weak<[T]>>>) -> usize {
+    map.values()
+        .flat_map(|bucket| bucket.iter())
+        .filter(|w| w.strong_count() > 0)
+        .count()
+}
+
+fn prune_weak_map<K, T>(map: &mut FxHashMap<K, Vec<Weak<[T]>>>) {
+    map.retain(|_, bucket| {
+        bucket.retain(|w| w.strong_count() > 0);
+        !bucket.is_empty()
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn intern_or_mask_slice<T: Copy + Eq + std::hash::Hash>(
+    buckets: &mut FxHashMap<u128, Vec<Weak<[T]>>>,
+    sample_index: &mut FxHashMap<T, Vec<Weak<[T]>>>,
+    slice: &mut Arc<[T]>,
+    hash: u128,
+    samples: [Option<T>; SAMPLE_SLOTS],
+    eligible_for_mask: bool,
+    prefix_of: impl Fn(&T) -> PrefixId,
+    words_of: impl Fn(&T) -> [u32; 3],
+) -> Option<(Vec<PrefixId>, usize, Vec<T>)> {
+    if let Some(exact) = find_exact_cached_slice(buckets, hash, slice) {
+        *slice = exact;
+        return None;
+    }
+    if eligible_for_mask && slice.len() >= MIN_MASKED_SHARE_LEN {
+        for base in collect_masked_candidates(sample_index, samples, slice.len()) {
+            if let Some(diff) = diff_packed_against_base(&base, slice, &prefix_of, &words_of) {
+                *slice = base;
+                return Some(diff);
+            }
+        }
+    }
+    let weak = Arc::downgrade(slice);
+    buckets.entry(hash).or_default().push(Weak::clone(&weak));
+    if eligible_for_mask && slice.len() >= MIN_MASKED_SHARE_LEN {
+        register_sample_index(sample_index, samples, &weak);
+    }
+    None
+}
+
 impl SharedRibCache {
     /// Creates an empty [`SharedRibCache`].
     #[must_use]
@@ -1266,56 +1171,31 @@ impl SharedRibCache {
         hash: u128,
         samples: [Option<PackedRibEntry>; SAMPLE_SLOTS],
     ) {
-        if let Some(exact) =
-            find_exact_cached_slice(&mut self.rib_buckets, hash, &rib.shared_remote)
-        {
-            rib.shared_remote = exact;
-            return;
-        }
-
-        if rib.shadowed_remote.is_empty() && rib.shared_remote.len() >= MIN_MASKED_SHARE_LEN {
-            let candidates = collect_masked_candidates(
-                &mut self.rib_sample_index,
-                samples,
-                rib.shared_remote.len(),
-            );
-            for base in candidates {
-                if let Some((shadowed_prefixes, shadowed_entry_count, extra_entries)) =
-                    diff_packed_against_base(
-                        &base,
-                        &rib.shared_remote,
-                        |e| e.prefix,
-                        |e| {
-                            [
-                                e.prefix.0,
-                                e.nh_group.0,
-                                (u32::from(e.proto_ad) << 16) | u32::from(e.metric_slot),
-                            ]
-                        },
-                    )
-                {
-                    rib.shared_remote = base;
-                    rib.shadowed_remote = shadowed_prefixes.into_boxed_slice();
-                    rib.shadowed_remote_entry_count =
-                        u32::try_from(shadowed_entry_count).unwrap_or_else(|_| unreachable!());
-                    if !extra_entries.is_empty() {
-                        let mut merged = std::mem::take(&mut rib.local_entries).into_vec();
-                        merged.extend(extra_entries);
-                        merged.sort_unstable();
-                        rib.local_entries = merged.into_boxed_slice();
-                    }
-                    return;
-                }
+        if let Some((shadowed_prefixes, shadowed_entry_count, extra_entries)) = intern_or_mask_slice(
+            &mut self.rib_buckets,
+            &mut self.rib_sample_index,
+            &mut rib.shared_remote,
+            hash,
+            samples,
+            rib.shadowed_remote.is_empty(),
+            |e| e.prefix,
+            |e| {
+                [
+                    e.prefix.0,
+                    e.nh_group.0,
+                    (u32::from(e.proto_ad) << 16) | u32::from(e.metric_slot),
+                ]
+            },
+        ) {
+            rib.shadowed_remote = shadowed_prefixes.into_boxed_slice();
+            rib.shadowed_remote_entry_count =
+                u32::try_from(shadowed_entry_count).unwrap_or_else(|_| unreachable!());
+            if !extra_entries.is_empty() {
+                let mut merged = std::mem::take(&mut rib.local_entries).into_vec();
+                merged.extend(extra_entries);
+                merged.sort_unstable();
+                rib.local_entries = merged.into_boxed_slice();
             }
-        }
-
-        let weak = Arc::downgrade(&rib.shared_remote);
-        self.rib_buckets
-            .entry(hash)
-            .or_default()
-            .push(Weak::clone(&weak));
-        if rib.shadowed_remote.is_empty() && rib.shared_remote.len() >= MIN_MASKED_SHARE_LEN {
-            register_sample_index(&mut self.rib_sample_index, samples, &weak);
         }
     }
 
@@ -1324,88 +1204,44 @@ impl SharedRibCache {
     /// within `MAX_MASKED_DIFF` shadowed/overridden prefixes of an existing canonical base.
     pub fn intern_bgp(&mut self, table: &mut PackedBgpTable) {
         let (hash, samples) = hash_and_sample_bgp_entries(&table.entries);
-        if let Some(exact) = find_exact_cached_slice(&mut self.bgp_buckets, hash, &table.entries) {
-            table.entries = exact;
-            return;
-        }
-
-        if table.shadowed_entries.is_empty()
-            && table.local_overrides.is_empty()
-            && table.entries.len() >= MIN_MASKED_SHARE_LEN
+        if let Some((shadowed_prefixes, shadowed_entry_count, mut override_entries)) =
+            intern_or_mask_slice(
+                &mut self.bgp_buckets,
+                &mut self.bgp_sample_index,
+                &mut table.entries,
+                hash,
+                samples,
+                table.shadowed_entries.is_empty() && table.local_overrides.is_empty(),
+                |e| e.prefix,
+                |e| [e.prefix.0, e.attr.0, e.peer_nh],
+            )
         {
-            let candidates =
-                collect_masked_candidates(&mut self.bgp_sample_index, samples, table.entries.len());
-            for base in candidates {
-                if let Some((shadowed_prefixes, shadowed_entry_count, mut override_entries)) =
-                    diff_packed_against_base(
-                        &base,
-                        &table.entries,
-                        |e| e.prefix,
-                        |e| [e.prefix.0, e.attr.0, e.peer_nh],
-                    )
-                {
-                    override_entries.sort_by_key(|e| e.prefix);
-                    table.entries = base;
-                    table.shadowed_entries = shadowed_prefixes.into_boxed_slice();
-                    table.shadowed_entry_count =
-                        u32::try_from(shadowed_entry_count).unwrap_or_else(|_| unreachable!());
-                    table.local_overrides = override_entries.into_boxed_slice();
-                    return;
-                }
-            }
-        }
-
-        let weak = Arc::downgrade(&table.entries);
-        self.bgp_buckets
-            .entry(hash)
-            .or_default()
-            .push(Weak::clone(&weak));
-        if table.shadowed_entries.is_empty()
-            && table.local_overrides.is_empty()
-            && table.entries.len() >= MIN_MASKED_SHARE_LEN
-        {
-            register_sample_index(&mut self.bgp_sample_index, samples, &weak);
+            override_entries.sort_by_key(|e| e.prefix);
+            table.shadowed_entries = shadowed_prefixes.into_boxed_slice();
+            table.shadowed_entry_count =
+                u32::try_from(shadowed_entry_count).unwrap_or_else(|_| unreachable!());
+            table.local_overrides = override_entries.into_boxed_slice();
         }
     }
 
     /// Returns the number of live unique remote [`PackedRibEntry`] slices cached.
     #[must_use]
     pub fn unique_rib_count(&self) -> usize {
-        self.rib_buckets
-            .values()
-            .flat_map(|bucket| bucket.iter())
-            .filter(|w| w.strong_count() > 0)
-            .count()
+        count_live_weak(&self.rib_buckets)
     }
 
     /// Returns the number of live unique [`PackedBgpEntry`] slices cached.
     #[must_use]
     pub fn unique_bgp_count(&self) -> usize {
-        self.bgp_buckets
-            .values()
-            .flat_map(|bucket| bucket.iter())
-            .filter(|w| w.strong_count() > 0)
-            .count()
+        count_live_weak(&self.bgp_buckets)
     }
 
     /// Removes all expired [`Weak`] entries and drops any buckets that become empty.
     pub fn prune_dead(&mut self) {
-        self.rib_buckets.retain(|_, bucket| {
-            bucket.retain(|w| w.strong_count() > 0);
-            !bucket.is_empty()
-        });
-        self.bgp_buckets.retain(|_, bucket| {
-            bucket.retain(|w| w.strong_count() > 0);
-            !bucket.is_empty()
-        });
-        self.rib_sample_index.retain(|_, bucket| {
-            bucket.retain(|w| w.strong_count() > 0);
-            !bucket.is_empty()
-        });
-        self.bgp_sample_index.retain(|_, bucket| {
-            bucket.retain(|w| w.strong_count() > 0);
-            !bucket.is_empty()
-        });
+        prune_weak_map(&mut self.rib_buckets);
+        prune_weak_map(&mut self.bgp_buckets);
+        prune_weak_map(&mut self.rib_sample_index);
+        prune_weak_map(&mut self.bgp_sample_index);
     }
 }
 
@@ -1419,34 +1255,17 @@ fn is_static_prefix(routes: &[RibRoute]) -> bool {
     routes.iter().any(|r| r.protocol == RouteProtocol::Static)
 }
 
-fn lookup_prefix_in_sorted(entries: &[PackedRibEntry], prefix_id: PrefixId) -> &[PackedRibEntry] {
-    let start = hier_config_simd::partition_point_u32_key_simd(entries, prefix_id.0, |entry| {
-        entry.prefix.0
-    });
-    if start >= entries.len() || entries[start].prefix != prefix_id {
-        return &[];
-    }
-    let mut end = start + 1;
-    while end < entries.len() && entries[end].prefix == prefix_id {
-        end += 1;
-    }
-    &entries[start..end]
-}
-
-fn lookup_bgp_prefix_in_sorted(
-    entries: &[PackedBgpEntry],
+fn lookup_prefix_in_sorted<T>(
+    entries: &[T],
     prefix_id: PrefixId,
-) -> &[PackedBgpEntry] {
-    let start = hier_config_simd::partition_point_u32_key_simd(entries, prefix_id.0, |entry| {
-        entry.prefix.0
-    });
-    if start >= entries.len() || entries[start].prefix != prefix_id {
+    prefix_of: impl Fn(&T) -> PrefixId,
+) -> &[T] {
+    let start =
+        hier_config_simd::partition_point_u32_key_simd(entries, prefix_id.0, |e| prefix_of(e).0);
+    if start >= entries.len() || prefix_of(&entries[start]) != prefix_id {
         return &[];
     }
-    let mut end = start + 1;
-    while end < entries.len() && entries[end].prefix == prefix_id {
-        end += 1;
-    }
+    let end = prefix_group_end(entries, start, prefix_of);
     &entries[start..end]
 }
 
@@ -1495,47 +1314,49 @@ impl PartialEq for PackedVrfRib {
 
 impl Eq for PackedVrfRib {}
 
-struct MergedRibIter<'a> {
-    remote: &'a [PackedRibEntry],
+struct MergedPackedIter<'a, T> {
+    base: &'a [T],
     shadowed: &'a [PrefixId],
-    local: &'a [PackedRibEntry],
-    ri: usize,
+    overrides: &'a [T],
+    bi: usize,
     si: usize,
-    li: usize,
+    oi: usize,
+    prefix_of: fn(&T) -> PrefixId,
+    base_le_override: fn(&T, &T) -> bool,
 }
 
-impl Iterator for MergedRibIter<'_> {
-    type Item = PackedRibEntry;
+impl<T: Copy> Iterator for MergedPackedIter<'_, T> {
+    type Item = T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while self.ri < self.remote.len() && self.si < self.shadowed.len() {
-            let rp = self.remote[self.ri].prefix;
-            while self.si < self.shadowed.len() && self.shadowed[self.si] < rp {
+        while self.bi < self.base.len() && self.si < self.shadowed.len() {
+            let bp = (self.prefix_of)(&self.base[self.bi]);
+            while self.si < self.shadowed.len() && self.shadowed[self.si] < bp {
                 self.si += 1;
             }
-            if self.si < self.shadowed.len() && self.shadowed[self.si] == rp {
-                self.ri += 1;
+            if self.si < self.shadowed.len() && self.shadowed[self.si] == bp {
+                self.bi += 1;
             } else {
                 break;
             }
         }
-        match (self.remote.get(self.ri), self.local.get(self.li)) {
-            (Some(&r), Some(&l)) => {
-                if r <= l {
-                    self.ri += 1;
-                    Some(r)
+        match (self.base.get(self.bi), self.overrides.get(self.oi)) {
+            (Some(&b), Some(&o)) => {
+                if (self.base_le_override)(&b, &o) {
+                    self.bi += 1;
+                    Some(b)
                 } else {
-                    self.li += 1;
-                    Some(l)
+                    self.oi += 1;
+                    Some(o)
                 }
             }
-            (Some(&r), None) => {
-                self.ri += 1;
-                Some(r)
+            (Some(&b), None) => {
+                self.bi += 1;
+                Some(b)
             }
-            (None, Some(&l)) => {
-                self.li += 1;
-                Some(l)
+            (None, Some(&o)) => {
+                self.oi += 1;
+                Some(o)
             }
             (None, None) => None,
         }
@@ -1543,14 +1364,16 @@ impl Iterator for MergedRibIter<'_> {
 }
 
 impl PackedVrfRib {
-    fn merged_sorted_iter(&self) -> MergedRibIter<'_> {
-        MergedRibIter {
-            remote: &self.shared_remote,
+    fn merged_sorted_iter(&self) -> MergedPackedIter<'_, PackedRibEntry> {
+        MergedPackedIter {
+            base: &self.shared_remote,
             shadowed: &self.shadowed_remote,
-            local: &self.local_entries,
-            ri: 0,
+            overrides: &self.local_entries,
+            bi: 0,
             si: 0,
-            li: 0,
+            oi: 0,
+            prefix_of: |e| e.prefix,
+            base_le_override: |a, b| a <= b,
         }
     }
 
@@ -1577,7 +1400,7 @@ impl PackedVrfRib {
         shadowed_remote.dedup();
         let mut shadowed_count = 0usize;
         for &pid in &shadowed_remote {
-            shadowed_count += lookup_prefix_in_sorted(&shared_remote, pid).len();
+            shadowed_count += lookup_prefix_in_sorted(&shared_remote, pid, |e| e.prefix).len();
         }
         local_entries.sort_unstable();
         Self {
@@ -1958,7 +1781,7 @@ impl PackedVrfRib {
     #[must_use]
     pub fn lookup_prefix_id(&self, prefix_id: PrefixId) -> &[PackedRibEntry] {
         if !self.local_entries.is_empty() {
-            let local_hits = lookup_prefix_in_sorted(&self.local_entries, prefix_id);
+            let local_hits = lookup_prefix_in_sorted(&self.local_entries, prefix_id, |e| e.prefix);
             if !local_hits.is_empty() {
                 return local_hits;
             }
@@ -1966,7 +1789,7 @@ impl PackedVrfRib {
         if self.is_remote_shadowed(prefix_id) {
             return &[];
         }
-        lookup_prefix_in_sorted(&self.shared_remote, prefix_id)
+        lookup_prefix_in_sorted(&self.shared_remote, prefix_id, |e| e.prefix)
     }
 
     /// Looks up all [`PackedRibEntry`] records matching `prefix` by resolving
@@ -2121,128 +1944,87 @@ impl PartialEq for PackedBgpTable {
 
 impl Eq for PackedBgpTable {}
 
-struct MergedBgpIter<'a> {
-    base: &'a [PackedBgpEntry],
-    shadowed: &'a [PrefixId],
-    overrides: &'a [PackedBgpEntry],
-    bi: usize,
-    si: usize,
-    oi: usize,
-}
-
-impl Iterator for MergedBgpIter<'_> {
-    type Item = PackedBgpEntry;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while self.bi < self.base.len() && self.si < self.shadowed.len() {
-            let bp = self.base[self.bi].prefix;
-            while self.si < self.shadowed.len() && self.shadowed[self.si] < bp {
-                self.si += 1;
-            }
-            if self.si < self.shadowed.len() && self.shadowed[self.si] == bp {
-                self.bi += 1;
-            } else {
-                break;
-            }
-        }
-        match (self.base.get(self.bi), self.overrides.get(self.oi)) {
-            (Some(&b), Some(&o)) => {
-                // PrefixIds between unshadowed base and local_overrides are disjoint, so
-                // ordering by prefix preserves exact per-prefix rank order.
-                if b.prefix <= o.prefix {
-                    self.bi += 1;
-                    Some(b)
-                } else {
-                    self.oi += 1;
-                    Some(o)
-                }
-            }
-            (Some(&b), None) => {
-                self.bi += 1;
-                Some(b)
-            }
-            (None, Some(&o)) => {
-                self.oi += 1;
-                Some(o)
-            }
-            (None, None) => None,
-        }
-    }
-}
-
-fn intern_bgp_peer(
-    peer: (IpAddr, Ipv4Addr),
-    peers: &mut Vec<(IpAddr, Ipv4Addr)>,
-    peer_map: &mut FxHashMap<(IpAddr, Ipv4Addr), u16>,
+fn intern_u16_slot<K: Eq + std::hash::Hash, V>(
+    key: K,
+    table: &mut Vec<V>,
+    map: &mut FxHashMap<K, u16>,
+    to_val: impl FnOnce(&K) -> V,
 ) -> u16 {
-    *peer_map.entry(peer).or_insert_with(|| {
-        let idx = u16::try_from(peers.len()).unwrap_or_else(|_| unreachable!());
-        peers.push(peer);
-        idx
-    })
-}
-
-fn intern_bgp_nh(
-    nh: IpAddr,
-    next_hops: &mut Vec<IpAddr>,
-    nh_map: &mut FxHashMap<IpAddr, u16>,
-) -> u16 {
-    *nh_map.entry(nh).or_insert_with(|| {
-        let idx = u16::try_from(next_hops.len()).unwrap_or_else(|_| unreachable!());
-        next_hops.push(nh);
+    *map.entry(key).or_insert_with_key(|k| {
+        let idx = u16::try_from(table.len()).unwrap_or_else(|_| unreachable!());
+        table.push(to_val(k));
         idx
     })
 }
 
 impl PackedBgpTable {
-    fn merged_sorted_iter(&self) -> MergedBgpIter<'_> {
-        MergedBgpIter {
+    fn merged_sorted_iter(&self) -> MergedPackedIter<'_, PackedBgpEntry> {
+        MergedPackedIter {
             base: &self.entries,
             shadowed: &self.shadowed_entries,
             overrides: &self.local_overrides,
             bi: 0,
             si: 0,
             oi: 0,
+            prefix_of: |e| e.prefix,
+            // PrefixIds between unshadowed base and local_overrides are disjoint, so
+            // ordering by prefix preserves exact per-prefix rank order.
+            base_le_override: |a, b| a.prefix <= b.prefix,
         }
     }
 
-    /// Packs a `BTreeMap<IpPrefix, BgpRoute>` Loc-RIB into a [`PackedBgpTable`].
-    pub fn from_bgp_loc_rib(routes: &BTreeMap<IpPrefix, BgpRoute>, arena: &mut RouteArena) -> Self {
+    fn pack_bgp_routes<'a, R: 'a>(
+        capacity: usize,
+        stable_sort_by_prefix: bool,
+        arena: &mut RouteArena,
+        for_each: impl Fn(&mut dyn FnMut(IpPrefix, &'a R)),
+        route_meta: impl Fn(&R) -> (bool, IpAddr, Ipv4Addr, IpAddr),
+        mut intern_attr: impl FnMut(&R, &mut RouteArena) -> PathAttrId,
+    ) -> Self {
         let mut peers: Vec<(IpAddr, Ipv4Addr)> = Vec::new();
         let mut peer_map: FxHashMap<(IpAddr, Ipv4Addr), u16> = FxHashMap::default();
         let mut next_hops: Vec<IpAddr> = Vec::new();
         let mut nh_map: FxHashMap<IpAddr, u16> = FxHashMap::default();
-        let mut entries: Vec<PackedBgpEntry> = Vec::with_capacity(routes.len());
+        let mut entries: Vec<PackedBgpEntry> = Vec::with_capacity(capacity);
 
-        // Pre-intern remote (non-locally-originated) peers and next-hops first so their slot
-        // ordinals are invariant to where locally-originated prefixes sort in the BTreeMap.
-        for route in routes.values() {
-            if !route.locally_originated {
-                intern_bgp_peer(
-                    (route.peer_ip, route.origin_router_id),
+        // Pre-intern remote peers and next-hops first so their slot ordinals are invariant
+        // to where locally-originated prefixes sort in the BTreeMap.
+        for_each(&mut |_, route| {
+            let (locally_originated, peer_ip, origin_router_id, next_hop) = route_meta(route);
+            if !locally_originated {
+                intern_u16_slot(
+                    (peer_ip, origin_router_id),
                     &mut peers,
                     &mut peer_map,
+                    |&k| k,
                 );
-                intern_bgp_nh(route.next_hop, &mut next_hops, &mut nh_map);
+                intern_u16_slot(next_hop, &mut next_hops, &mut nh_map, |&k| k);
             }
-        }
+        });
 
-        for (&prefix, route) in routes {
+        for_each(&mut |prefix, route| {
+            let (_, peer_ip, origin_router_id, next_hop) = route_meta(route);
             let prefix_id = arena.prefixes.intern(prefix);
-            let attr_id = arena.path_attrs.intern_from_bgp_route(route);
-            let peer_slot = intern_bgp_peer(
-                (route.peer_ip, route.origin_router_id),
+            let attr_id = intern_attr(route, arena);
+            let peer_slot = intern_u16_slot(
+                (peer_ip, origin_router_id),
                 &mut peers,
                 &mut peer_map,
+                |&k| k,
             );
-            let nh_slot = intern_bgp_nh(route.next_hop, &mut next_hops, &mut nh_map);
+            let nh_slot = intern_u16_slot(next_hop, &mut next_hops, &mut nh_map, |&k| k);
             entries.push(PackedBgpEntry {
                 prefix: prefix_id,
                 attr: attr_id,
                 peer_nh: PackedBgpEntry::pack_peer_nh(peer_slot, nh_slot),
             });
+        });
+
+        if stable_sort_by_prefix {
+            entries.sort_by_key(|e| e.prefix);
+        } else {
+            entries.sort_unstable();
         }
-        entries.sort_unstable();
         Self {
             entries: Arc::from(entries),
             shadowed_entries: Box::new([]),
@@ -2251,6 +2033,29 @@ impl PackedBgpTable {
             peers: peers.into_boxed_slice(),
             next_hops: next_hops.into_boxed_slice(),
         }
+    }
+
+    /// Packs a `BTreeMap<IpPrefix, BgpRoute>` Loc-RIB into a [`PackedBgpTable`].
+    pub fn from_bgp_loc_rib(routes: &BTreeMap<IpPrefix, BgpRoute>, arena: &mut RouteArena) -> Self {
+        Self::pack_bgp_routes(
+            routes.len(),
+            false,
+            arena,
+            |visit| {
+                for (&p, r) in routes {
+                    visit(p, r);
+                }
+            },
+            |r| {
+                (
+                    r.locally_originated,
+                    r.peer_ip,
+                    r.origin_router_id,
+                    r.next_hop,
+                )
+            },
+            |r, a| a.path_attrs.intern_from_bgp_route(r),
+        )
     }
 
     /// Reconstructs the `BTreeMap<IpPrefix, BgpRoute>` Loc-RIB using `arena`.
@@ -2272,54 +2077,27 @@ impl PackedBgpTable {
         routes: &BTreeMap<IpPrefix, Vec<BgpRoute>>,
         arena: &mut RouteArena,
     ) -> Self {
-        let mut peers: Vec<(IpAddr, Ipv4Addr)> = Vec::new();
-        let mut peer_map: FxHashMap<(IpAddr, Ipv4Addr), u16> = FxHashMap::default();
-        let mut next_hops: Vec<IpAddr> = Vec::new();
-        let mut nh_map: FxHashMap<IpAddr, u16> = FxHashMap::default();
-        let total_routes: usize = routes.values().map(Vec::len).sum();
-        let mut entries: Vec<PackedBgpEntry> = Vec::with_capacity(total_routes);
-
-        for route_list in routes.values() {
-            for route in route_list {
-                if !route.locally_originated {
-                    intern_bgp_peer(
-                        (route.peer_ip, route.origin_router_id),
-                        &mut peers,
-                        &mut peer_map,
-                    );
-                    intern_bgp_nh(route.next_hop, &mut next_hops, &mut nh_map);
+        Self::pack_bgp_routes(
+            routes.values().map(Vec::len).sum(),
+            true,
+            arena,
+            |visit| {
+                for (&p, list) in routes {
+                    for r in list {
+                        visit(p, r);
+                    }
                 }
-            }
-        }
-
-        for (&prefix, route_list) in routes {
-            let prefix_id = arena.prefixes.intern(prefix);
-            for route in route_list {
-                let attr_id = arena.path_attrs.intern_from_bgp_route(route);
-                let peer_slot = intern_bgp_peer(
-                    (route.peer_ip, route.origin_router_id),
-                    &mut peers,
-                    &mut peer_map,
-                );
-                let nh_slot = intern_bgp_nh(route.next_hop, &mut next_hops, &mut nh_map);
-                entries.push(PackedBgpEntry {
-                    prefix: prefix_id,
-                    attr: attr_id,
-                    peer_nh: PackedBgpEntry::pack_peer_nh(peer_slot, nh_slot),
-                });
-            }
-        }
-        // Stable sort by PrefixId keeps SIMD prefix lookup intact while preserving
-        // exact per-prefix candidate ranking order.
-        entries.sort_by_key(|e| e.prefix);
-        Self {
-            entries: Arc::from(entries),
-            shadowed_entries: Box::new([]),
-            shadowed_entry_count: 0,
-            local_overrides: Box::new([]),
-            peers: peers.into_boxed_slice(),
-            next_hops: next_hops.into_boxed_slice(),
-        }
+            },
+            |r| {
+                (
+                    r.locally_originated,
+                    r.peer_ip,
+                    r.origin_router_id,
+                    r.next_hop,
+                )
+            },
+            |r, a| a.path_attrs.intern_from_bgp_route(r),
+        )
     }
 
     /// Packs a convergence-internal `BTreeMap<IpPrefix, ConvBgpRoute>` Loc-RIB directly into a
@@ -2328,48 +2106,26 @@ impl PackedBgpTable {
         routes: &BTreeMap<IpPrefix, crate::control_plane::ConvBgpRoute>,
         arena: &mut RouteArena,
     ) -> Self {
-        let mut peers: Vec<(IpAddr, Ipv4Addr)> = Vec::new();
-        let mut peer_map: FxHashMap<(IpAddr, Ipv4Addr), u16> = FxHashMap::default();
-        let mut next_hops: Vec<IpAddr> = Vec::new();
-        let mut nh_map: FxHashMap<IpAddr, u16> = FxHashMap::default();
         let mut attr_memo: FxHashMap<ConvAttrCacheKey, PathAttrId> = FxHashMap::default();
-        let mut entries: Vec<PackedBgpEntry> = Vec::with_capacity(routes.len());
-
-        for route in routes.values() {
-            if !route.locally_originated {
-                intern_bgp_peer(
-                    (route.peer_ip, route.origin_router_id),
-                    &mut peers,
-                    &mut peer_map,
-                );
-                intern_bgp_nh(route.next_hop, &mut next_hops, &mut nh_map);
-            }
-        }
-
-        for (&prefix, route) in routes {
-            let prefix_id = arena.prefixes.intern(prefix);
-            let attr_id = intern_conv_route_attr(route, arena, &mut attr_memo);
-            let peer_slot = intern_bgp_peer(
-                (route.peer_ip, route.origin_router_id),
-                &mut peers,
-                &mut peer_map,
-            );
-            let nh_slot = intern_bgp_nh(route.next_hop, &mut next_hops, &mut nh_map);
-            entries.push(PackedBgpEntry {
-                prefix: prefix_id,
-                attr: attr_id,
-                peer_nh: PackedBgpEntry::pack_peer_nh(peer_slot, nh_slot),
-            });
-        }
-        entries.sort_unstable();
-        Self {
-            entries: Arc::from(entries),
-            shadowed_entries: Box::new([]),
-            shadowed_entry_count: 0,
-            local_overrides: Box::new([]),
-            peers: peers.into_boxed_slice(),
-            next_hops: next_hops.into_boxed_slice(),
-        }
+        Self::pack_bgp_routes(
+            routes.len(),
+            false,
+            arena,
+            |visit| {
+                for (&p, r) in routes {
+                    visit(p, r);
+                }
+            },
+            |r| {
+                (
+                    r.locally_originated,
+                    r.peer_ip,
+                    r.origin_router_id,
+                    r.next_hop,
+                )
+            },
+            |r, a| intern_conv_route_attr(r, a, &mut attr_memo),
+        )
     }
 
     /// Packs a convergence-internal multi-route `BTreeMap<IpPrefix, Vec<ConvBgpRoute>>` directly
@@ -2379,53 +2135,28 @@ impl PackedBgpTable {
         routes: &BTreeMap<IpPrefix, Vec<crate::control_plane::ConvBgpRoute>>,
         arena: &mut RouteArena,
     ) -> Self {
-        let mut peers: Vec<(IpAddr, Ipv4Addr)> = Vec::new();
-        let mut peer_map: FxHashMap<(IpAddr, Ipv4Addr), u16> = FxHashMap::default();
-        let mut next_hops: Vec<IpAddr> = Vec::new();
-        let mut nh_map: FxHashMap<IpAddr, u16> = FxHashMap::default();
         let mut attr_memo: FxHashMap<ConvAttrCacheKey, PathAttrId> = FxHashMap::default();
-        let total_routes: usize = routes.values().map(Vec::len).sum();
-        let mut entries: Vec<PackedBgpEntry> = Vec::with_capacity(total_routes);
-
-        for route_list in routes.values() {
-            for route in route_list {
-                if !route.locally_originated {
-                    intern_bgp_peer(
-                        (route.peer_ip, route.origin_router_id),
-                        &mut peers,
-                        &mut peer_map,
-                    );
-                    intern_bgp_nh(route.next_hop, &mut next_hops, &mut nh_map);
+        Self::pack_bgp_routes(
+            routes.values().map(Vec::len).sum(),
+            true,
+            arena,
+            |visit| {
+                for (&p, list) in routes {
+                    for r in list {
+                        visit(p, r);
+                    }
                 }
-            }
-        }
-
-        for (&prefix, route_list) in routes {
-            let prefix_id = arena.prefixes.intern(prefix);
-            for route in route_list {
-                let attr_id = intern_conv_route_attr(route, arena, &mut attr_memo);
-                let peer_slot = intern_bgp_peer(
-                    (route.peer_ip, route.origin_router_id),
-                    &mut peers,
-                    &mut peer_map,
-                );
-                let nh_slot = intern_bgp_nh(route.next_hop, &mut next_hops, &mut nh_map);
-                entries.push(PackedBgpEntry {
-                    prefix: prefix_id,
-                    attr: attr_id,
-                    peer_nh: PackedBgpEntry::pack_peer_nh(peer_slot, nh_slot),
-                });
-            }
-        }
-        entries.sort_by_key(|e| e.prefix);
-        Self {
-            entries: Arc::from(entries),
-            shadowed_entries: Box::new([]),
-            shadowed_entry_count: 0,
-            local_overrides: Box::new([]),
-            peers: peers.into_boxed_slice(),
-            next_hops: next_hops.into_boxed_slice(),
-        }
+            },
+            |r| {
+                (
+                    r.locally_originated,
+                    r.peer_ip,
+                    r.origin_router_id,
+                    r.next_hop,
+                )
+            },
+            |r, a| intern_conv_route_attr(r, a, &mut attr_memo),
+        )
     }
 
     /// Reconstructs a `BTreeMap<IpPrefix, Vec<BgpRoute>>` using `arena`, preserving the
@@ -2582,7 +2313,8 @@ impl PackedBgpTable {
     #[must_use]
     pub fn lookup_prefix_id(&self, prefix_id: PrefixId) -> &[PackedBgpEntry] {
         if !self.local_overrides.is_empty() {
-            let local_hits = lookup_bgp_prefix_in_sorted(&self.local_overrides, prefix_id);
+            let local_hits =
+                lookup_prefix_in_sorted(&self.local_overrides, prefix_id, |e| e.prefix);
             if !local_hits.is_empty() {
                 return local_hits;
             }
@@ -2590,7 +2322,7 @@ impl PackedBgpTable {
         if self.is_entry_shadowed(prefix_id) {
             return &[];
         }
-        lookup_bgp_prefix_in_sorted(&self.entries, prefix_id)
+        lookup_prefix_in_sorted(&self.entries, prefix_id, |e| e.prefix)
     }
 
     /// Looks up all [`PackedBgpEntry`] records matching `prefix` by resolving
@@ -2693,6 +2425,68 @@ mod tests {
         IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), len).expect("valid v4 prefix"))
     }
 
+    fn insert_rib(
+        routes: &mut BTreeMap<IpPrefix, Vec<RibRoute>>,
+        prefix: IpPrefix,
+        protocol: RouteProtocol,
+        admin_distance: u8,
+        metric: u32,
+        next_hop: RibNextHop,
+        tag: Option<u32>,
+    ) {
+        routes.insert(
+            prefix,
+            vec![RibRoute {
+                prefix,
+                protocol,
+                admin_distance,
+                metric,
+                next_hop,
+                tag,
+            }],
+        );
+    }
+
+    fn eth1_nh(spine_ip: Ipv4Addr) -> RibNextHop {
+        RibNextHop::InterfaceAndIp {
+            interface: "Ethernet1".to_string(),
+            address: IpAddr::V4(spine_ip),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_bgp(
+        prefix: IpPrefix,
+        nh: IpAddr,
+        is_ebgp: bool,
+        local_preference: u32,
+        as_path: Vec<u32>,
+        med: u32,
+        communities: BTreeSet<String>,
+        origin_router_id: Ipv4Addr,
+        locally_originated: bool,
+    ) -> BgpRoute {
+        BgpRoute {
+            prefix,
+            next_hop: nh,
+            is_ebgp,
+            weight: if locally_originated { 32768 } else { 0 },
+            local_preference,
+            as_path,
+            confed_as_path: Vec::new(),
+            origin: BgpOrigin::Igp,
+            med,
+            communities,
+            tag: None,
+            origin_router_id,
+            peer_ip: nh,
+            locally_originated,
+            aggregator: None,
+            color: None,
+            color2: None,
+        }
+    }
+
     fn build_symmetric_leaf_rib(
         local_lan: IpPrefix,
         loopback: IpPrefix,
@@ -2706,87 +2500,58 @@ mod tests {
             (loopback, "Loopback0"),
             (uplink_subnet, "Ethernet1"),
         ] {
-            routes.insert(
+            insert_rib(
+                &mut routes,
                 pfx,
-                vec![RibRoute {
-                    prefix: pfx,
-                    protocol: RouteProtocol::Connected,
-                    admin_distance: 0,
-                    metric: 0,
-                    next_hop: RibNextHop::Connected {
-                        interface: iface.to_string(),
-                    },
-                    tag: None,
-                }],
-            );
-        }
-
-        for i in 0u8..16 {
-            let pfx = v4(10, 10, i, 0, 24);
-            routes.insert(
-                pfx,
-                vec![RibRoute {
-                    prefix: pfx,
-                    protocol: RouteProtocol::Ospf,
-                    admin_distance: 110,
-                    metric: u32::from(i) * 10 + 20,
-                    next_hop: RibNextHop::InterfaceAndIp {
-                        interface: "Ethernet1".to_string(),
-                        address: IpAddr::V4(spine_ip),
-                    },
-                    tag: None,
-                }],
-            );
-        }
-
-        // Overflow metric + tag entry
-        let tagged = v4(172, 16, 0, 0, 16);
-        routes.insert(
-            tagged,
-            vec![RibRoute {
-                prefix: tagged,
-                protocol: RouteProtocol::Ebgp,
-                admin_distance: 20,
-                metric: 50_000,
-                next_hop: RibNextHop::InterfaceAndIp {
-                    interface: "Ethernet1".to_string(),
-                    address: IpAddr::V4(spine_ip),
+                RouteProtocol::Connected,
+                0,
+                0,
+                RibNextHop::Connected {
+                    interface: iface.to_string(),
                 },
-                tag: Some(42),
-            }],
-        );
-
-        // Discard route
-        let null_pfx = v4(192, 0, 2, 0, 24);
-        routes.insert(
-            null_pfx,
-            vec![RibRoute {
-                prefix: null_pfx,
-                protocol: RouteProtocol::Static,
-                admin_distance: 1,
-                metric: 0,
-                next_hop: RibNextHop::Discard,
-                tag: None,
-            }],
-        );
-
-        if let Some(pfx) = extra_remote {
-            routes.insert(
-                pfx,
-                vec![RibRoute {
-                    prefix: pfx,
-                    protocol: RouteProtocol::Ospf,
-                    admin_distance: 110,
-                    metric: 30,
-                    next_hop: RibNextHop::InterfaceAndIp {
-                        interface: "Ethernet1".to_string(),
-                        address: IpAddr::V4(spine_ip),
-                    },
-                    tag: None,
-                }],
+                None,
             );
         }
-
+        for i in 0u8..16 {
+            insert_rib(
+                &mut routes,
+                v4(10, 10, i, 0, 24),
+                RouteProtocol::Ospf,
+                110,
+                u32::from(i) * 10 + 20,
+                eth1_nh(spine_ip),
+                None,
+            );
+        }
+        insert_rib(
+            &mut routes,
+            v4(172, 16, 0, 0, 16),
+            RouteProtocol::Ebgp,
+            20,
+            50_000,
+            eth1_nh(spine_ip),
+            Some(42),
+        );
+        insert_rib(
+            &mut routes,
+            v4(192, 0, 2, 0, 24),
+            RouteProtocol::Static,
+            1,
+            0,
+            RibNextHop::Discard,
+            None,
+        );
+        if let Some(pfx) = extra_remote {
+            insert_rib(
+                &mut routes,
+                pfx,
+                RouteProtocol::Ospf,
+                110,
+                30,
+                eth1_nh(spine_ip),
+                None,
+            );
+        }
         VrfRib::from_routes_map(DEFAULT_VRF, routes)
     }
 
@@ -2885,52 +2650,36 @@ mod tests {
     fn shared_rib_cache_shares_identical_bgp_tables() {
         let mut loc1 = BTreeMap::new();
         let mut loc2 = BTreeMap::new();
+        let comms = BTreeSet::from(["65000:100".to_string(), "no-export".to_string()]);
         for i in 0u8..8 {
             let pfx = v4(10, 20, i, 0, 24);
-            let comms = BTreeSet::from(["65000:100".to_string(), "no-export".to_string()]);
             loc1.insert(
                 pfx,
-                BgpRoute {
-                    prefix: pfx,
-                    next_hop: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-                    is_ebgp: true,
-                    weight: 0,
-                    local_preference: 100,
-                    as_path: vec![65001, 65002],
-                    confed_as_path: Vec::new(),
-                    origin: BgpOrigin::Igp,
-                    med: 10,
-                    communities: comms.clone(),
-                    tag: None,
-                    origin_router_id: Ipv4Addr::new(192, 0, 2, 10),
-                    peer_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-                    locally_originated: false,
-                    aggregator: None,
-                    color: None,
-                    color2: None,
-                },
+                make_bgp(
+                    pfx,
+                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                    true,
+                    100,
+                    vec![65001, 65002],
+                    10,
+                    comms.clone(),
+                    Ipv4Addr::new(192, 0, 2, 10),
+                    false,
+                ),
             );
             loc2.insert(
                 pfx,
-                BgpRoute {
-                    prefix: pfx,
-                    next_hop: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)),
-                    is_ebgp: true,
-                    weight: 0,
-                    local_preference: 100,
-                    as_path: vec![65001, 65002],
-                    confed_as_path: Vec::new(),
-                    origin: BgpOrigin::Igp,
-                    med: 10,
-                    communities: comms,
-                    tag: None,
-                    origin_router_id: Ipv4Addr::new(192, 0, 2, 20),
-                    peer_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)),
-                    locally_originated: false,
-                    aggregator: None,
-                    color: None,
-                    color2: None,
-                },
+                make_bgp(
+                    pfx,
+                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)),
+                    true,
+                    100,
+                    vec![65001, 65002],
+                    10,
+                    comms.clone(),
+                    Ipv4Addr::new(192, 0, 2, 20),
+                    false,
+                ),
             );
         }
 
@@ -2938,25 +2687,17 @@ mod tests {
         let extra = v4(203, 0, 113, 0, 24);
         loc3.insert(
             extra,
-            BgpRoute {
-                prefix: extra,
-                next_hop: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-                is_ebgp: true,
-                weight: 0,
-                local_preference: 150,
-                as_path: vec![65001],
-                confed_as_path: Vec::new(),
-                origin: BgpOrigin::Igp,
-                med: 0,
-                communities: BTreeSet::new(),
-                tag: None,
-                origin_router_id: Ipv4Addr::new(192, 0, 2, 10),
-                peer_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-                locally_originated: false,
-                aggregator: None,
-                color: None,
-                color2: None,
-            },
+            make_bgp(
+                extra,
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                true,
+                150,
+                vec![65001],
+                0,
+                BTreeSet::new(),
+                Ipv4Addr::new(192, 0, 2, 10),
+                false,
+            ),
         );
 
         let mut arena = RouteArena::new();
@@ -2982,33 +2723,25 @@ mod tests {
     }
 
     fn build_test_bgp_loc_rib(peer_octet: u8, router_id_octet: u8) -> BTreeMap<IpPrefix, BgpRoute> {
-        let mut loc = BTreeMap::new();
-        for i in 0u8..4 {
-            let pfx = v4(10, 30, i, 0, 24);
-            loc.insert(
-                pfx,
-                BgpRoute {
-                    prefix: pfx,
-                    next_hop: IpAddr::V4(Ipv4Addr::new(198, 51, 100, peer_octet)),
-                    is_ebgp: true,
-                    weight: 0,
-                    local_preference: 100,
-                    as_path: vec![65001],
-                    confed_as_path: Vec::new(),
-                    origin: BgpOrigin::Igp,
-                    med: 0,
-                    communities: BTreeSet::from(["65000:200".to_string()]),
-                    tag: None,
-                    origin_router_id: Ipv4Addr::new(192, 0, 2, router_id_octet),
-                    peer_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, peer_octet)),
-                    locally_originated: false,
-                    aggregator: None,
-                    color: None,
-                    color2: None,
-                },
-            );
-        }
-        loc
+        (0u8..4)
+            .map(|i| {
+                let pfx = v4(10, 30, i, 0, 24);
+                (
+                    pfx,
+                    make_bgp(
+                        pfx,
+                        IpAddr::V4(Ipv4Addr::new(198, 51, 100, peer_octet)),
+                        true,
+                        100,
+                        vec![65001],
+                        0,
+                        BTreeSet::from(["65000:200".to_string()]),
+                        Ipv4Addr::new(192, 0, 2, router_id_octet),
+                        false,
+                    ),
+                )
+            })
+            .collect()
     }
 
     #[test]
@@ -3089,85 +2822,60 @@ mod tests {
             (v4(192, 0, 2, leaf, 32), "Loopback0"),
             (v4(198, 51, 100, leaf.wrapping_mul(2), 31), "Ethernet1"),
         ] {
-            routes.insert(
+            insert_rib(
+                &mut routes,
                 pfx,
-                vec![RibRoute {
-                    prefix: pfx,
-                    protocol: RouteProtocol::Connected,
-                    admin_distance: 0,
-                    metric: 0,
-                    next_hop: RibNextHop::Connected {
-                        interface: iface.to_string(),
-                    },
-                    tag: None,
-                }],
+                RouteProtocol::Connected,
+                0,
+                0,
+                RibNextHop::Connected {
+                    interface: iface.to_string(),
+                },
+                None,
             );
         }
         for s in 0u8..10 {
-            let spfx = v4(10, 2, leaf, s * 16, 28);
-            routes.insert(
-                spfx,
-                vec![RibRoute {
-                    prefix: spfx,
-                    protocol: RouteProtocol::Static,
-                    admin_distance: 1,
-                    metric: 0,
-                    next_hop: RibNextHop::Discard,
-                    tag: None,
-                }],
+            insert_rib(
+                &mut routes,
+                v4(10, 2, leaf, s * 16, 28),
+                RouteProtocol::Static,
+                1,
+                0,
+                RibNextHop::Discard,
+                None,
             );
         }
-        for peer in 0..leaf_count {
-            if peer == leaf {
-                continue;
-            }
-            let pfx = v4(10, 1, peer, 0, 24);
-            routes.insert(
-                pfx,
-                vec![RibRoute {
-                    prefix: pfx,
-                    protocol: RouteProtocol::Ebgp,
-                    admin_distance: 20,
-                    metric: 0,
-                    next_hop: RibNextHop::InterfaceAndIp {
-                        interface: "Ethernet1".to_string(),
-                        address: IpAddr::V4(spine_ip),
-                    },
-                    tag: None,
-                }],
+        for peer in (0..leaf_count).filter(|&p| p != leaf) {
+            insert_rib(
+                &mut routes,
+                v4(10, 1, peer, 0, 24),
+                RouteProtocol::Ebgp,
+                20,
+                0,
+                eth1_nh(spine_ip),
+                None,
             );
         }
         for r in 0u8..80 {
-            let pfx = v4(172, 16, r, 0, 24);
-            routes.insert(
-                pfx,
-                vec![RibRoute {
-                    prefix: pfx,
-                    protocol: RouteProtocol::Ospf,
-                    admin_distance: 110,
-                    metric: 20 + u32::from(r),
-                    next_hop: RibNextHop::InterfaceAndIp {
-                        interface: "Ethernet1".to_string(),
-                        address: IpAddr::V4(spine_ip),
-                    },
-                    tag: None,
-                }],
+            insert_rib(
+                &mut routes,
+                v4(172, 16, r, 0, 24),
+                RouteProtocol::Ospf,
+                110,
+                20 + u32::from(r),
+                eth1_nh(spine_ip),
+                None,
             );
         }
         if let Some(pfx) = extra_remote {
-            routes.insert(
+            insert_rib(
+                &mut routes,
                 pfx,
-                vec![RibRoute {
-                    prefix: pfx,
-                    protocol: RouteProtocol::Ospf,
-                    admin_distance: 110,
-                    metric: 50,
-                    next_hop: RibNextHop::InterfaceAndIp {
-                        interface: "Ethernet1".to_string(),
-                        address: IpAddr::V4(spine_ip),
-                    },
-                    tag: None,
-                }],
+                RouteProtocol::Ospf,
+                110,
+                50,
+                eth1_nh(spine_ip),
+                None,
             );
         }
         VrfRib::from_routes_map(DEFAULT_VRF, routes)
@@ -3233,63 +2941,45 @@ mod tests {
     ) -> BTreeMap<IpPrefix, BgpRoute> {
         let spine_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, leaf + 1));
         let router_id = Ipv4Addr::new(192, 0, 2, leaf + 1);
-        let mut loc: BTreeMap<IpPrefix, BgpRoute> = BTreeMap::new();
-        for peer in 0..leaf_count {
-            let pfx = v4(10, 20, peer, 0, 24);
-            let is_self = peer == leaf;
-            loc.insert(
-                pfx,
-                BgpRoute {
-                    prefix: pfx,
-                    next_hop: if is_self {
-                        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-                    } else {
-                        spine_ip
-                    },
-                    is_ebgp: !is_self,
-                    weight: if is_self { 32768 } else { 0 },
-                    local_preference: 100,
-                    as_path: if is_self { vec![] } else { vec![65000, 65100] },
-                    confed_as_path: Vec::new(),
-                    origin: BgpOrigin::Igp,
-                    med: 0,
-                    communities: BTreeSet::from(["65000:100".to_string()]),
-                    tag: None,
-                    origin_router_id: router_id,
-                    peer_ip: if is_self {
-                        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-                    } else {
-                        spine_ip
-                    },
-                    locally_originated: is_self,
-                    aggregator: None,
-                    color: None,
-                    color2: None,
-                },
-            );
-        }
+        let mut loc: BTreeMap<IpPrefix, BgpRoute> = (0..leaf_count)
+            .map(|peer| {
+                let pfx = v4(10, 20, peer, 0, 24);
+                let is_self = peer == leaf;
+                let nh = if is_self {
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                } else {
+                    spine_ip
+                };
+                (
+                    pfx,
+                    make_bgp(
+                        pfx,
+                        nh,
+                        !is_self,
+                        100,
+                        if is_self { vec![] } else { vec![65000, 65100] },
+                        0,
+                        BTreeSet::from(["65000:100".to_string()]),
+                        router_id,
+                        is_self,
+                    ),
+                )
+            })
+            .collect();
         if let Some(pfx) = extra_remote {
             loc.insert(
                 pfx,
-                BgpRoute {
-                    prefix: pfx,
-                    next_hop: spine_ip,
-                    is_ebgp: true,
-                    weight: 0,
-                    local_preference: 100,
-                    as_path: vec![65000],
-                    confed_as_path: Vec::new(),
-                    origin: BgpOrigin::Igp,
-                    med: 5,
-                    communities: BTreeSet::new(),
-                    tag: None,
-                    origin_router_id: router_id,
-                    peer_ip: spine_ip,
-                    locally_originated: false,
-                    aggregator: None,
-                    color: None,
-                    color2: None,
-                },
+                make_bgp(
+                    pfx,
+                    spine_ip,
+                    true,
+                    100,
+                    vec![65000],
+                    5,
+                    BTreeSet::new(),
+                    router_id,
+                    false,
+                ),
             );
         }
         loc

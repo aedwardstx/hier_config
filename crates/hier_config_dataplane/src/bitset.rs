@@ -492,7 +492,7 @@ fn array_to_bitmap(arr: &[u16]) -> Box<[u64; BITMAP_WORDS]> {
     bits
 }
 
-fn set_run_in_bitmap(bits: &mut [u64; BITMAP_WORDS], lo: u16, hi: u16) {
+fn apply_run_in_bitmap<const SET: bool>(bits: &mut [u64; BITMAP_WORDS], lo: u16, hi: u16) {
     let w_lo = usize::from(lo >> 6);
     let w_hi = usize::from(hi >> 6);
     let b_lo = lo & 63;
@@ -504,36 +504,29 @@ fn set_run_in_bitmap(bits: &mut [u64; BITMAP_WORDS], lo: u16, hi: u16) {
         (1u64 << (b_hi + 1)) - 1
     };
     if w_lo == w_hi {
-        bits[w_lo] |= lo_mask & hi_mask;
-    } else {
-        bits[w_lo] |= lo_mask;
-        for word in &mut bits[(w_lo + 1)..w_hi] {
-            *word = u64::MAX;
+        let mask = lo_mask & hi_mask;
+        if SET {
+            bits[w_lo] |= mask;
+        } else {
+            bits[w_lo] &= !mask;
         }
+    } else if SET {
+        bits[w_lo] |= lo_mask;
+        bits[(w_lo + 1)..w_hi].fill(u64::MAX);
         bits[w_hi] |= hi_mask;
+    } else {
+        bits[w_lo] &= !lo_mask;
+        bits[(w_lo + 1)..w_hi].fill(0);
+        bits[w_hi] &= !hi_mask;
     }
 }
 
+fn set_run_in_bitmap(bits: &mut [u64; BITMAP_WORDS], lo: u16, hi: u16) {
+    apply_run_in_bitmap::<true>(bits, lo, hi);
+}
+
 fn clear_run_in_bitmap(bits: &mut [u64; BITMAP_WORDS], lo: u16, hi: u16) {
-    let w_lo = usize::from(lo >> 6);
-    let w_hi = usize::from(hi >> 6);
-    let b_lo = lo & 63;
-    let b_hi = hi & 63;
-    let lo_mask = u64::MAX << b_lo;
-    let hi_mask = if b_hi == 63 {
-        u64::MAX
-    } else {
-        (1u64 << (b_hi + 1)) - 1
-    };
-    if w_lo == w_hi {
-        bits[w_lo] &= !(lo_mask & hi_mask);
-    } else {
-        bits[w_lo] &= !lo_mask;
-        for word in &mut bits[(w_lo + 1)..w_hi] {
-            *word = 0;
-        }
-        bits[w_hi] &= !hi_mask;
-    }
+    apply_run_in_bitmap::<false>(bits, lo, hi);
 }
 
 fn runs_to_bitmap(runs: &[(u16, u16)]) -> Box<[u64; BITMAP_WORDS]> {
@@ -791,19 +784,25 @@ fn chunk_union_with(dst: &mut Chunk, src: &Chunk) {
     }
 }
 
-fn diff_runs_by_runs(runs_a: &[(u16, u16)], runs_b: &[(u16, u16)]) -> Option<Chunk> {
+fn diff_runs_by<T: Copy>(
+    runs: &[(u16, u16)],
+    sub: &[T],
+    bounds: impl Fn(T) -> (u16, u16),
+    promote_bitmap: bool,
+) -> Option<Chunk> {
     let mut out = Vec::new();
     let mut idx_b = 0usize;
-    for &(xlo, xhi) in runs_a {
+    for &(xlo, xhi) in runs {
         let mut cur = u32::from(xlo);
         let end = u32::from(xhi);
-        while idx_b < runs_b.len() && u32::from(runs_b[idx_b].1) < cur {
+        while idx_b < sub.len() && u32::from(bounds(sub[idx_b]).1) < cur {
             idx_b += 1;
         }
         let mut scan = idx_b;
-        while scan < runs_b.len() && u32::from(runs_b[scan].0) <= end {
-            let ylo = u32::from(runs_b[scan].0);
-            let yhi = u32::from(runs_b[scan].1);
+        while scan < sub.len() && u32::from(bounds(sub[scan]).0) <= end {
+            let (blo, bhi) = bounds(sub[scan]);
+            let ylo = u32::from(blo);
+            let yhi = u32::from(bhi);
             if ylo > cur {
                 #[allow(clippy::cast_possible_truncation)]
                 out.push((cur as u16, (ylo - 1) as u16));
@@ -819,39 +818,9 @@ fn diff_runs_by_runs(runs_a: &[(u16, u16)], runs_b: &[(u16, u16)]) -> Option<Chu
             out.push((cur as u16, end as u16));
         }
     }
-    (!out.is_empty()).then_some(Chunk::Runs(out))
-}
-
-fn diff_runs_by_array(runs: &[(u16, u16)], arr: &[u16]) -> Option<Chunk> {
-    let mut out = Vec::new();
-    let mut idx_b = 0usize;
-    for &(xlo, xhi) in runs {
-        let mut cur = u32::from(xlo);
-        let end = u32::from(xhi);
-        while idx_b < arr.len() && u32::from(arr[idx_b]) < cur {
-            idx_b += 1;
-        }
-        let mut scan = idx_b;
-        while scan < arr.len() && u32::from(arr[scan]) <= end {
-            let val = u32::from(arr[scan]);
-            if val > cur {
-                #[allow(clippy::cast_possible_truncation)]
-                out.push((cur as u16, (val - 1) as u16));
-            }
-            cur = val + 1;
-            if cur > end {
-                break;
-            }
-            scan += 1;
-        }
-        if cur <= end {
-            #[allow(clippy::cast_possible_truncation)]
-            out.push((cur as u16, end as u16));
-        }
-    }
     if out.is_empty() {
         None
-    } else if out.len() > RUNS_MAX_LEN {
+    } else if promote_bitmap && out.len() > RUNS_MAX_LEN {
         finalize_bitmap(runs_to_bitmap(&out))
     } else {
         Some(Chunk::Runs(out))
@@ -873,8 +842,8 @@ fn chunk_diff(lhs: &Chunk, rhs: &Chunk) -> Option<Chunk> {
                 .collect();
             (!out.is_empty()).then_some(Chunk::Array(out))
         }
-        (Chunk::Runs(runs_a), Chunk::Runs(runs_b)) => diff_runs_by_runs(runs_a, runs_b),
-        (Chunk::Runs(runs), Chunk::Array(arr)) => diff_runs_by_array(runs, arr),
+        (Chunk::Runs(runs_a), Chunk::Runs(runs_b)) => diff_runs_by(runs_a, runs_b, |r| r, false),
+        (Chunk::Runs(runs), Chunk::Array(arr)) => diff_runs_by(runs, arr, |v| (v, v), true),
         (Chunk::Bitmap(bits_a), Chunk::Bitmap(bits_b)) => {
             let mut bits = zero_bitmap();
             if !hier_config_simd::bitmap_diff_simd(bits_a, bits_b, &mut bits) {

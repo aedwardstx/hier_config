@@ -9,73 +9,15 @@
 //!    - `render_tree(Strict)` round-trips both `model` and `residual` identically
 //!    - `emit(lower(emit(model)))` produces the exact same lines as `emit(model)`
 
-use std::net::IpAddr;
-
-use hier_config_codecs::{codec_for_platform, lower_tree, lower_tree_model_only_ref, render_tree};
-use hier_config_core::{Platform, Tree};
-use hier_config_ir::{
-    AclAction, IpProtocol, NeutralDeviceConfig, PortRange, RenderMode, StpMode, TcpFlags,
+use crate::common::{
+    assert_full_reversibility, assert_render_contains, assert_zero_residual_and_lossless, ip4,
+    ipv4_acl, residual_lines,
 };
 
-fn assert_full_reversibility(platform: Platform, raw: &str) -> NeutralDeviceConfig {
-    let codec = codec_for_platform(platform).expect("codec for platform");
-    let tree = Tree::from_str(platform, raw).expect("parse vendor config");
-    let ir1 = lower_tree(&tree).expect("initial lower_tree");
+use hier_config_core::Platform;
+use hier_config_ir::{AclAction, IpProtocol, PortRange, StpMode, TcpFlags};
 
-    // Invariant 1: lower(emit(model)) == model
-    let emitted1 = codec
-        .emit(&ir1.neutral, ir1.vendor_ext.as_deref())
-        .expect("emit model");
-    let re_lowered = lower_tree_model_only_ref(&emitted1).expect("re-lower emitted model");
-    assert_eq!(
-        ir1.neutral,
-        re_lowered.neutral,
-        "Invariant 1 failed (lower(emit(model)) != model) for {platform:?}\n--- emitted ---\n{}",
-        emitted1.lines(emitted1.root, false).join("\n")
-    );
-
-    // Invariant 2: Strict render preserves both model and residual identically
-    let strict = render_tree(&ir1, platform, RenderMode::Strict).expect("render_tree Strict");
-    let ir2 = lower_tree(&strict.tree).expect("re-lower Strict render");
-    assert_eq!(
-        ir1.neutral,
-        ir2.neutral,
-        "Invariant 2 failed (Strict model mismatch) for {platform:?}\n--- strict ---\n{}",
-        strict.tree.lines(strict.tree.root, false).join("\n")
-    );
-    assert_eq!(
-        ir1.residual.tree.lines(ir1.residual.tree.root, false),
-        ir2.residual.tree.lines(ir2.residual.tree.root, false),
-        "Invariant 2 failed (Strict residual mismatch) for {platform:?}"
-    );
-
-    // Invariant 3: Idempotent second emit
-    let emitted2 = codec
-        .emit(&re_lowered.neutral, re_lowered.vendor_ext.as_deref())
-        .expect("second emit");
-    assert_eq!(
-        emitted1.lines(emitted1.root, false),
-        emitted2.lines(emitted2.root, false),
-        "Invariant 3 failed (non-idempotent second emit) for {platform:?}"
-    );
-
-    ir1
-}
-
-fn assert_zero_residual(ir: &NeutralDeviceConfig, label: &str) {
-    assert!(
-        ir.residual.is_empty(),
-        "expected zero residual for {label}, got:\n{}",
-        ir.residual
-            .tree
-            .lines(ir.residual.tree.root, false)
-            .join("\n")
-    );
-}
-
-// ---------------------------------------------------------------------------
 // CISCO_IOS gap audit tests
-// ---------------------------------------------------------------------------
 
 #[test]
 fn cisco_ios_vrf_definition_address_family_route_targets() {
@@ -92,8 +34,7 @@ vrf definition TENANT
   route-target both 65001:200
   exit-address-family
 ";
-    let ir = assert_full_reversibility(Platform::CiscoIos, raw);
-    assert_zero_residual(&ir, "cisco_ios_vrf_definition_address_family_route_targets");
+    let ir = assert_zero_residual_and_lossless(Platform::CiscoIos, raw);
 
     let vrf = ir.neutral.vrfs.get("TENANT").expect("TENANT VRF present");
     assert_eq!(vrf.description.as_deref(), Some("Customer VRF"));
@@ -129,8 +70,7 @@ ip access-list extended EDGE_EXT
     let ir = assert_full_reversibility(Platform::CiscoIos, raw);
 
     // Only cosmetic `remark` lines may appear in residual; zero permit/deny lines.
-    let residual_lines = ir.residual.tree.lines(ir.residual.tree.root, false);
-    for line in &residual_lines {
+    for line in &residual_lines(&ir) {
         let trimmed = line.trim();
         assert!(
             trimmed.starts_with("ip access-list ") || trimmed.starts_with("remark "),
@@ -138,22 +78,14 @@ ip access-list extended EDGE_EXT
         );
     }
 
-    let std_acl = ir
-        .neutral
-        .ipv4_acls()
-        .and_then(|m| m.get("MGMT_STD"))
-        .expect("MGMT_STD ACL");
+    let std_acl = ipv4_acl(&ir.neutral, "MGMT_STD");
     assert_eq!(std_acl.lines.len(), 5);
     assert_eq!(std_acl.lines[1].sequence, Some(20));
     assert!(std_acl.lines[1].log);
     assert_eq!(std_acl.lines[3].sequence, Some(40));
     assert_eq!(std_acl.lines[4].action, AclAction::Deny);
 
-    let ext_acl = ir
-        .neutral
-        .ipv4_acls()
-        .and_then(|m| m.get("EDGE_EXT"))
-        .expect("EDGE_EXT ACL");
+    let ext_acl = ipv4_acl(&ir.neutral, "EDGE_EXT");
     assert_eq!(ext_acl.lines.len(), 7);
     assert_eq!(
         ext_acl.lines[0].dst_ports,
@@ -191,8 +123,7 @@ router bgp 65001
  redistribute static metric 50
  redistribute ospf 1 match internal external 1 external 2 route-map OSPF_TO_BGP
 ";
-    let ir = assert_full_reversibility(Platform::CiscoIos, raw);
-    assert_zero_residual(&ir, "cisco_ios_bgp_and_eigrp_redistribute");
+    let ir = assert_zero_residual_and_lossless(Platform::CiscoIos, raw);
 
     let eigrp = ir
         .neutral
@@ -228,32 +159,26 @@ spanning-tree mode rapid-pvst
 spanning-tree extend system-id
 ";
     let ir = assert_full_reversibility(Platform::CiscoIos, raw);
-    let out = render_tree(&ir, Platform::CiscoIos, RenderMode::Strict).expect("render");
-    let text = out.tree.lines(out.tree.root, false).join("\n");
-    assert!(
-        text.contains("spanning-tree extend system-id"),
-        "must preserve spanning-tree extend system-id losslessly:\n{text}"
+    assert_render_contains(&ir, Platform::CiscoIos, &["spanning-tree extend system-id"]);
+    assert_eq!(
+        ir.neutral.stp().expect("model.stp present").mode,
+        StpMode::RapidPvst
     );
-    let stp = ir.neutral.stp().expect("model.stp present");
-    assert_eq!(stp.mode, StpMode::RapidPvst);
 
     let standalone = "\
 hostname ios-stp-gap-2
 spanning-tree extend system-id
 ";
     let ir2 = assert_full_reversibility(Platform::CiscoIos, standalone);
-    let out2 = render_tree(&ir2, Platform::CiscoIos, RenderMode::Strict).expect("render");
-    let text2 = out2.tree.lines(out2.tree.root, false).join("\n");
-    assert!(
-        text2.contains("spanning-tree extend system-id"),
-        "must preserve standalone spanning-tree extend system-id losslessly:\n{text2}"
+    assert_render_contains(
+        &ir2,
+        Platform::CiscoIos,
+        &["spanning-tree extend system-id"],
     );
     assert!(ir2.neutral.stp().is_some());
 }
 
-// ---------------------------------------------------------------------------
 // CISCO_XR gap audit tests
-// ---------------------------------------------------------------------------
 
 #[test]
 fn cisco_xr_as_path_set_and_community_set() {
@@ -271,36 +196,20 @@ community-set EXP_COMM
  ios-regex '^65001:'
  end-set
 ";
-    let ir = assert_full_reversibility(Platform::CiscoXr, raw);
-    assert_zero_residual(&ir, "cisco_xr_as_path_set_and_community_set");
+    let ir = assert_zero_residual_and_lossless(Platform::CiscoXr, raw);
 
-    let apl = ir
-        .neutral
-        .policy
-        .as_path_lists
-        .get("FROM_65002")
-        .expect("FROM_65002 as-path-set");
+    let apl = &ir.neutral.policy.as_path_lists["FROM_65002"];
     assert_eq!(apl.entries.len(), 2);
     assert_eq!(apl.entries[0].regex, "_65002_");
     assert_eq!(apl.entries[1].regex, "^65003_");
 
-    let gold = ir
-        .neutral
-        .policy
-        .community_lists
-        .get("GOLD")
-        .expect("GOLD community-set");
+    let gold = &ir.neutral.policy.community_lists["GOLD"];
     assert!(!gold.expanded);
     assert_eq!(gold.entries.len(), 2);
     assert_eq!(gold.entries[0].communities, vec!["65001:100"]);
     assert_eq!(gold.entries[1].communities, vec!["65001:200"]);
 
-    let exp = ir
-        .neutral
-        .policy
-        .community_lists
-        .get("EXP_COMM")
-        .expect("EXP_COMM community-set");
+    let exp = &ir.neutral.policy.community_lists["EXP_COMM"];
     assert!(exp.expanded);
     assert_eq!(exp.entries.len(), 1);
     assert_eq!(exp.entries[0].communities, vec!["^65001:"]);
@@ -335,19 +244,10 @@ router bgp 65001
   address-family ipv4 unicast
    route-policy IN_POL in
 ";
-    let ir = assert_full_reversibility(Platform::CiscoXr, raw);
-    assert_zero_residual(&ir, "cisco_xr_bgp_neighbor_group");
+    let ir = assert_zero_residual_and_lossless(Platform::CiscoXr, raw);
 
-    let bgp = ir
-        .neutral
-        .routing
-        .bgp_processes
-        .first()
-        .expect("BGP process present");
-    let pg = bgp
-        .peer_groups
-        .get("EBGP_PEERS")
-        .expect("EBGP_PEERS peer_group");
+    let bgp = &ir.neutral.routing.bgp_processes[0];
+    let pg = &bgp.peer_groups["EBGP_PEERS"];
     assert_eq!(pg.remote_as, Some(65002));
     assert_eq!(pg.description.as_deref(), Some("Upstream Peers"));
     assert_eq!(pg.update_source.as_deref(), Some("Loopback0"));
@@ -355,12 +255,10 @@ router bgp 65001
     assert_eq!(pg.import_policy.as_deref(), Some("IN_POL"));
     assert_eq!(pg.export_policy.as_deref(), Some("OUT_POL"));
     assert!(pg.next_hop_self);
-
-    let nbr = bgp
-        .neighbors
-        .get(&"192.0.2.2".parse::<IpAddr>().expect("ip"))
-        .expect("neighbor 192.0.2.2");
-    assert_eq!(nbr.peer_group.as_deref(), Some("EBGP_PEERS"));
+    assert_eq!(
+        bgp.neighbors[&ip4(192, 0, 2, 2)].peer_group.as_deref(),
+        Some("EBGP_PEERS")
+    );
 }
 
 #[test]
@@ -376,29 +274,18 @@ interface Bundle-Ether1
 interface TenGigE0/0/0/0
  bundle id 1 mode active
 ";
-    let ir = assert_full_reversibility(Platform::CiscoXr, raw);
-    assert_zero_residual(&ir, "cisco_xr_bundle_ether_lacp_and_min_active");
+    let ir = assert_zero_residual_and_lossless(Platform::CiscoXr, raw);
 
-    let be1 = ir
-        .neutral
-        .interfaces
-        .get("Bundle-Ether1")
-        .expect("Bundle-Ether1 present");
+    let be1 = &ir.neutral.interfaces["Bundle-Ether1"];
     assert_eq!(be1.description.as_deref(), Some("Core LAG"));
     assert_eq!(be1.mtu, Some(9000));
     assert_eq!(be1.ipv4_addresses().len(), 1);
 
-    let te0 = ir
-        .neutral
-        .interfaces
-        .get("TenGigE0/0/0/0")
-        .expect("TenGigE0/0/0/0 present");
+    let te0 = &ir.neutral.interfaces["TenGigE0/0/0/0"];
     assert_eq!(te0.bundle_id(), Some("Bundle-Ether1"));
 }
 
-// ---------------------------------------------------------------------------
 // CISCO_NXOS gap audit tests
-// ---------------------------------------------------------------------------
 
 #[test]
 fn cisco_nxos_vpc_domain_full() {
@@ -421,27 +308,21 @@ interface port-channel10
  vpc 10
 ";
     let ir = assert_full_reversibility(Platform::CiscoNxos, raw);
-    let out = render_tree(&ir, Platform::CiscoNxos, RenderMode::Strict).expect("render");
-    let text = out.tree.lines(out.tree.root, false).join("\n");
-    for needle in [
-        "role priority 4096",
-        "peer-gateway",
-        "auto-recovery",
-        "peer-switch",
-        "delay restore 120",
-    ] {
-        assert!(
-            text.contains(needle),
-            "must preserve `{needle}` losslessly:\n{text}"
-        );
-    }
+    assert_render_contains(
+        &ir,
+        Platform::CiscoNxos,
+        &[
+            "role priority 4096",
+            "peer-gateway",
+            "auto-recovery",
+            "peer-switch",
+            "delay restore 120",
+        ],
+    );
 
     let mlag = ir.neutral.mlag().expect("model.mlag present");
     assert_eq!(mlag.domain_id, "10");
-    assert_eq!(
-        mlag.peer_address,
-        Some("10.255.0.2".parse::<IpAddr>().expect("ip"))
-    );
+    assert_eq!(mlag.peer_address, Some(ip4(10, 255, 0, 2)));
     assert_eq!(mlag.peer_link.as_deref(), Some("port-channel1000"));
     assert_eq!(
         mlag.member_lags.get(&10).map(String::as_str),
@@ -473,35 +354,30 @@ interface port-channel1000
  spanning-tree port type network
 ";
     let ir = assert_full_reversibility(Platform::CiscoNxos, raw);
-    let out = render_tree(&ir, Platform::CiscoNxos, RenderMode::Strict).expect("render");
-    let text = out.tree.lines(out.tree.root, false).join("\n");
-    for needle in [
-        "spanning-tree port type edge bpduguard default",
-        "spanning-tree port type edge bpdufilter default",
-        "spanning-tree port type network default",
-    ] {
+    assert_render_contains(
+        &ir,
+        Platform::CiscoNxos,
+        &[
+            "spanning-tree port type edge bpduguard default",
+            "spanning-tree port type edge bpdufilter default",
+            "spanning-tree port type network default",
+        ],
+    );
+
+    assert_eq!(
+        ir.neutral.stp().expect("model.stp present").mode,
+        StpMode::RapidPvst
+    );
+    assert!(
+        ir.neutral.interfaces["Ethernet1/1"]
+            .stp()
+            .expect("e1")
+            .bpdu_guard
+    );
+    for iface in ["Ethernet1/1", "Ethernet1/2", "Ethernet1/3"] {
         assert!(
-            text.contains(needle),
-            "must preserve `{needle}` losslessly:\n{text}"
+            ir.neutral.interfaces[iface].stp().expect("stp").portfast,
+            "{iface}"
         );
     }
-
-    let stp = ir.neutral.stp().expect("model.stp present");
-    assert_eq!(stp.mode, StpMode::RapidPvst);
-
-    let e1_stp = ir.neutral.interfaces["Ethernet1/1"]
-        .stp()
-        .expect("Ethernet1/1 stp");
-    assert!(e1_stp.portfast);
-    assert!(e1_stp.bpdu_guard);
-
-    let e2_stp = ir.neutral.interfaces["Ethernet1/2"]
-        .stp()
-        .expect("Ethernet1/2 stp");
-    assert!(e2_stp.portfast);
-
-    let e3_stp = ir.neutral.interfaces["Ethernet1/3"]
-        .stp()
-        .expect("Ethernet1/3 stp");
-    assert!(e3_stp.portfast);
 }

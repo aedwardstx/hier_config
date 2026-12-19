@@ -9,32 +9,54 @@ use hier_config_codecs::{
     LbVendor, emit_lb_config, parse_a10_slb, parse_f5_bigip_lb, parse_haproxy_lb, parse_lb_config,
 };
 use hier_config_dataplane::{
-    BddArena, Dataplane, Flow, FlowDisposition, HeaderSpace, Ipv4Prefix as HsIpv4Prefix, PortRange,
-    StartLocation, SymbolicReachabilityEngine, TcpFlags, TraceHopStep, TracerouteEngine,
-    TrackEvaluator,
+    BddArena, Dataplane, Flow, FlowDisposition, HeaderSpace, StartLocation,
+    SymbolicReachabilityEngine, TcpFlags, Trace, TraceHopStep, TracerouteEngine, TrackEvaluator,
 };
 use hier_config_ir::{
-    AclAction, AclLine, IpAccessList, IpProtocol, Ipv4Prefix, LbAlgorithm, LoadBalancerPool,
-    NeutralConfig, NeutralDeviceConfig, NeutralInterface, PoolMember, PortRange as IrPortRange,
-    SnatMode, TrackKind, TrackObject, VirtualServer,
+    AclAction, AclLine, IpAccessList, IpProtocol, LbAlgorithm, LoadBalancerPool, NeutralConfig,
+    PoolMember, PortRange as IrPortRange, SnatMode, TrackKind, TrackObject, VirtualServer,
 };
 use hier_config_topology::{HostEndpoint, NetworkSnapshot};
 
-const fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
-    IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+use crate::common::{
+    bdd_and_all, bdd_dst_port, bdd_dst_v4, bdd_proto, bdd_src_v4, empty_acl_line, flow_with,
+    from_model, host_v4, hs_v6, insert_acl, ip4 as v4, model_with_ifaces, v4_pfx, v6_addr, v6_pfx,
+};
+
+const fn vip_flow(src_last: u8) -> Flow {
+    flow_with(
+        v4(192, 0, 2, src_last),
+        v4(203, 0, 113, 10),
+        6,
+        49152,
+        443,
+        TcpFlags::NONE,
+    )
 }
 
-const fn tcp_flow(src: Ipv4Addr, dst: Ipv4Addr, dst_port: u16) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: 6,
-        src_port: 49152,
-        dst_port,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
+fn allow_lb_snat_acl() -> IpAccessList {
+    IpAccessList {
+        name: "ALLOW_LB_SNAT".to_string(),
+        lines: vec![AclLine {
+            sequence: Some(10),
+            protocol: IpProtocol::Tcp,
+            src_prefix: Some(v4_pfx("198.51.100.1/32")),
+            dst_ports: vec![IrPortRange::single(8080)],
+            ..empty_acl_line(AclAction::Permit)
+        }],
     }
+}
+
+fn make_backend_hosts(backend_ingress_acl: Option<IpAccessList>) -> (HostEndpoint, HostEndpoint) {
+    let make = |name, cidr, acl| {
+        let mut h = host_v4(name, cidr, Ipv4Addr::new(198, 51, 100, 1));
+        h.ingress_ipv4_acl = acl;
+        h
+    };
+    (
+        make("srv1", "198.51.100.11/24", backend_ingress_acl.clone()),
+        make("srv2", "198.51.100.12/24", backend_ingress_acl),
+    )
 }
 
 fn build_lb_topology(
@@ -42,72 +64,38 @@ fn build_lb_topology(
     source_filter_acl: Option<&str>,
     backend_ingress_acl: Option<IpAccessList>,
 ) -> NetworkSnapshot {
-    let mut lb = NeutralConfig::new();
-    lb.system.hostname = Some("lb1".to_string());
-
-    let mut ext = NeutralInterface::new("Ethernet1");
-    ext.l3_mut()
-        .ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 24).expect("prefix"));
-    lb.interfaces.insert(ext.name.clone(), ext);
-
-    let mut int = NeutralInterface::new("Ethernet2");
-    int.l3_mut()
-        .ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 24).expect("prefix"));
-    lb.interfaces.insert(int.name.clone(), int);
-
-    lb.routing.track_objects.insert(
-        10,
-        TrackObject {
-            id: 10,
-            kind: TrackKind::IpSlaReachability {
-                sla_id: 10,
-                target: Some(v4(198, 51, 100, 11)),
-            },
-            default_up: true,
-        },
+    let mut lb = model_with_ifaces(
+        "lb1",
+        &[
+            ("Ethernet1", "203.0.113.1/24"),
+            ("Ethernet2", "198.51.100.1/24"),
+        ],
     );
-    lb.routing.track_objects.insert(
-        20,
-        TrackObject {
-            id: 20,
-            kind: TrackKind::IpSlaReachability {
-                sla_id: 20,
-                target: Some(v4(198, 51, 100, 12)),
+
+    for (id, ip) in [(10u32, v4(198, 51, 100, 11)), (20, v4(198, 51, 100, 12))] {
+        lb.routing.track_objects.insert(
+            id,
+            TrackObject {
+                id,
+                kind: TrackKind::IpSlaReachability {
+                    sla_id: id,
+                    target: Some(ip),
+                },
+                default_up: true,
             },
-            default_up: true,
-        },
-    );
+        );
+    }
 
     if let Some(acl_name) = source_filter_acl {
-        let allow_line = AclLine {
-            name: None,
-            sequence: Some(10),
-            action: AclAction::Permit,
-            protocol: IpProtocol::Tcp,
-            src_prefix: Some(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 25).expect("prefix")),
-            dst_prefix: None,
-            src_ports: Vec::new(),
-            dst_ports: Vec::new(),
-            tcp_flags: None,
-            icmp_type: None,
-            icmp_code: None,
-            log: false,
-            src_object_group: None,
-            dst_object_group: None,
-            service_object_group: None,
-            dscps: Vec::new(),
-            ttl: None,
-            tracked: false,
-            interface_match: None,
-        };
-        lb.security_mut().ipv4_acls.insert(
-            acl_name.to_string(),
-            IpAccessList {
-                name: acl_name.to_string(),
-                lines: vec![allow_line],
-            },
+        insert_acl(
+            &mut lb,
+            acl_name,
+            vec![AclLine {
+                sequence: Some(10),
+                protocol: IpProtocol::Tcp,
+                src_prefix: Some(v4_pfx("192.0.2.0/25")),
+                ..empty_acl_line(AclAction::Permit)
+            }],
         );
     }
 
@@ -132,34 +120,34 @@ fn build_lb_topology(
         .virtual_servers
         .insert(vs.name.clone(), vs);
 
-    let mut srv1 = HostEndpoint::new("srv1", "eth0");
-    srv1.ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 11), 24).expect("prefix"));
-    srv1.gateway_ipv4 = Some(Ipv4Addr::new(198, 51, 100, 1));
-    srv1.ingress_ipv4_acl.clone_from(&backend_ingress_acl);
-
-    let mut srv2 = HostEndpoint::new("srv2", "eth0");
-    srv2.ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 12), 24).expect("prefix"));
-    srv2.gateway_ipv4 = Some(Ipv4Addr::new(198, 51, 100, 1));
-    srv2.ingress_ipv4_acl = backend_ingress_acl;
-
+    let (srv1, srv2) = make_backend_hosts(backend_ingress_acl);
     NetworkSnapshot::new()
-        .with_device("lb1", NeutralDeviceConfig::from_model(lb))
+        .with_device("lb1", from_model(lb))
         .with_host(srv1)
         .with_host(srv2)
 }
 
+fn assert_all_accepted_with_snat(traces: &[Trace], expected_snat: IpAddr) {
+    assert_eq!(traces.len(), 2);
+    for trace in traces {
+        assert_eq!(trace.disposition, FlowDisposition::Accepted);
+        let saw_snat = trace.hops.iter().any(|h| {
+            h.steps.iter().any(|s| {
+                matches!(
+                    s,
+                    TraceHopStep::LoadBalanced { snat_ip: Some(ip), .. } if *ip == expected_snat
+                )
+            })
+        });
+        assert!(saw_snat, "expected snat_ip {expected_snat} in trace");
+    }
+}
+
 #[test]
 fn multi_backend_vip_fan_out_and_dnat() {
-    let snapshot = build_lb_topology(SnatMode::None, None, None);
-    let dp = Dataplane::from_snapshot(&snapshot);
+    let dp = Dataplane::from_snapshot(&build_lb_topology(SnatMode::None, None, None));
     let start = StartLocation::interface("lb1", "Ethernet1");
-    let flow = tcp_flow(
-        Ipv4Addr::new(192, 0, 2, 10),
-        Ipv4Addr::new(203, 0, 113, 10),
-        443,
-    );
+    let flow = vip_flow(10);
 
     let traces = TracerouteEngine::new(&dp).trace(&start, flow);
     assert_eq!(traces.len(), 2, "expected 2 fan-out branches");
@@ -209,25 +197,25 @@ fn multi_backend_vip_fan_out_and_dnat() {
 fn unhealthy_member_pruning_via_track_evaluator() {
     let snapshot = build_lb_topology(SnatMode::None, None, None);
     let start = StartLocation::interface("lb1", "Ethernet1");
-    let flow = tcp_flow(
-        Ipv4Addr::new(192, 0, 2, 10),
-        Ipv4Addr::new(203, 0, 113, 10),
-        443,
-    );
+    let flow = vip_flow(10);
 
     // Mark track 20 (srv2) down -> only srv1 should be reached.
-    let tracks_one_down = TrackEvaluator::new().with_override(20, false);
-    let dp_one_down = Dataplane::from_snapshot_with_tracks(&snapshot, &tracks_one_down);
+    let dp_one_down = Dataplane::from_snapshot_with_tracks(
+        &snapshot,
+        &TrackEvaluator::new().with_override(20, false),
+    );
     let traces = TracerouteEngine::new(&dp_one_down).trace(&start, flow);
     assert_eq!(traces.len(), 1);
     assert_eq!(traces[0].disposition, FlowDisposition::Accepted);
     assert_eq!(traces[0].hops.last().expect("hop").node, "srv1");
 
     // Mark both tracks down -> zero healthy members -> NoRoute drop.
-    let tracks_all_down = TrackEvaluator::new()
-        .with_override(10, false)
-        .with_override(20, false);
-    let dp_all_down = Dataplane::from_snapshot_with_tracks(&snapshot, &tracks_all_down);
+    let dp_all_down = Dataplane::from_snapshot_with_tracks(
+        &snapshot,
+        &TrackEvaluator::new()
+            .with_override(10, false)
+            .with_override(20, false),
+    );
     let traces_down = TracerouteEngine::new(&dp_all_down).trace(&start, flow);
     assert_eq!(traces_down.len(), 1);
     assert_eq!(traces_down[0].disposition, FlowDisposition::NoRoute);
@@ -235,42 +223,16 @@ fn unhealthy_member_pruning_via_track_evaluator() {
 
 #[test]
 fn snat_automap_and_snat_pool_rewrite_source_ip() {
-    // Backend ingress ACL ONLY permits traffic sourced from LB's egress IP 198.51.100.1 on port 8080.
-    let backend_acl = IpAccessList {
-        name: "ALLOW_LB_SNAT".to_string(),
-        lines: vec![AclLine {
-            name: None,
-            sequence: Some(10),
-            action: AclAction::Permit,
-            protocol: IpProtocol::Tcp,
-            src_prefix: Some(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32).expect("prefix")),
-            dst_prefix: None,
-            src_ports: Vec::new(),
-            dst_ports: vec![IrPortRange::single(8080)],
-            tcp_flags: None,
-            icmp_type: None,
-            icmp_code: None,
-            log: false,
-            src_object_group: None,
-            dst_object_group: None,
-            service_object_group: None,
-            dscps: Vec::new(),
-            ttl: None,
-            tracked: false,
-            interface_match: None,
-        }],
-    };
-
+    let backend_acl = allow_lb_snat_acl();
     let start = StartLocation::interface("lb1", "Ethernet1");
-    let flow = tcp_flow(
-        Ipv4Addr::new(192, 0, 2, 42),
-        Ipv4Addr::new(203, 0, 113, 10),
-        443,
-    );
+    let flow = vip_flow(42);
 
     // Without SNAT, backend ACL denies the client IP 192.0.2.42.
-    let snap_no_snat = build_lb_topology(SnatMode::None, None, Some(backend_acl.clone()));
-    let dp_no_snat = Dataplane::from_snapshot(&snap_no_snat);
+    let dp_no_snat = Dataplane::from_snapshot(&build_lb_topology(
+        SnatMode::None,
+        None,
+        Some(backend_acl.clone()),
+    ));
     let traces_no_snat = TracerouteEngine::new(&dp_no_snat).trace(&start, flow);
     assert_eq!(traces_no_snat.len(), 2);
     assert!(
@@ -280,97 +242,44 @@ fn snat_automap_and_snat_pool_rewrite_source_ip() {
     );
 
     // With SNAT Automap, source IP becomes Ethernet2's IP (198.51.100.1) -> Accepted!
-    let snap_automap = build_lb_topology(SnatMode::Automap, None, Some(backend_acl));
-    let dp_automap = Dataplane::from_snapshot(&snap_automap);
-    let traces_automap = TracerouteEngine::new(&dp_automap).trace(&start, flow);
-    assert_eq!(traces_automap.len(), 2);
-    for trace in &traces_automap {
-        assert_eq!(trace.disposition, FlowDisposition::Accepted);
-        let saw_snat = trace.hops.iter().any(|h| {
-            h.steps.iter().any(|s| {
-                matches!(
-                    s,
-                    TraceHopStep::LoadBalanced {
-                        snat_ip: Some(ip),
-                        ..
-                    } if *ip == v4(198, 51, 100, 1)
-                )
-            })
-        });
-        assert!(saw_snat, "expected automap snat_ip 198.51.100.1 in trace");
-    }
+    let dp_automap = Dataplane::from_snapshot(&build_lb_topology(
+        SnatMode::Automap,
+        None,
+        Some(backend_acl),
+    ));
+    assert_all_accepted_with_snat(
+        &TracerouteEngine::new(&dp_automap).trace(&start, flow),
+        v4(198, 51, 100, 1),
+    );
 
     // With SnatMode::Pool(198.51.100.250), verify snat_ip is recorded.
     let pool_snat_ip = v4(198, 51, 100, 250);
-    let snap_pool = build_lb_topology(SnatMode::Pool(pool_snat_ip), None, None);
-    let dp_pool = Dataplane::from_snapshot(&snap_pool);
-    let traces_pool = TracerouteEngine::new(&dp_pool).trace(&start, flow);
-    assert_eq!(traces_pool.len(), 2);
-    for trace in &traces_pool {
-        assert_eq!(trace.disposition, FlowDisposition::Accepted);
-        let saw_pool = trace.hops.iter().any(|h| {
-            h.steps.iter().any(|s| {
-                matches!(
-                    s,
-                    TraceHopStep::LoadBalanced {
-                        snat_ip: Some(ip),
-                        ..
-                    } if *ip == pool_snat_ip
-                )
-            })
-        });
-        assert!(saw_pool, "expected pool snat_ip in trace");
-    }
+    let dp_pool =
+        Dataplane::from_snapshot(&build_lb_topology(SnatMode::Pool(pool_snat_ip), None, None));
+    assert_all_accepted_with_snat(
+        &TracerouteEngine::new(&dp_pool).trace(&start, flow),
+        pool_snat_ip,
+    );
 }
 
 #[test]
 fn symbolic_bdd_equivalence_and_differential_failover() {
-    let backend_acl = IpAccessList {
-        name: "ALLOW_LB_SNAT".to_string(),
-        lines: vec![AclLine {
-            name: None,
-            sequence: Some(10),
-            action: AclAction::Permit,
-            protocol: IpProtocol::Tcp,
-            src_prefix: Some(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32).expect("prefix")),
-            dst_prefix: None,
-            src_ports: Vec::new(),
-            dst_ports: vec![IrPortRange::single(8080)],
-            tcp_flags: None,
-            icmp_type: None,
-            icmp_code: None,
-            log: false,
-            src_object_group: None,
-            dst_object_group: None,
-            service_object_group: None,
-            dscps: Vec::new(),
-            ttl: None,
-            tracked: false,
-            interface_match: None,
-        }],
-    };
-
-    let snapshot = build_lb_topology(SnatMode::Automap, Some("VIP_SRC_ACL"), Some(backend_acl));
+    let snapshot = build_lb_topology(
+        SnatMode::Automap,
+        Some("VIP_SRC_ACL"),
+        Some(allow_lb_snat_acl()),
+    );
     let dp_healthy = Dataplane::from_snapshot(&snapshot);
     let start = StartLocation::interface("lb1", "Ethernet1");
 
     let mut arena = BddArena::new();
-    let dst_vip = HeaderSpace::encode_dst_ipv4_prefix(
-        &mut arena,
-        HsIpv4Prefix::new(Ipv4Addr::new(203, 0, 113, 10), 32).expect("prefix"),
-    )
-    .expect("dst");
-    let tcp = HeaderSpace::encode_ip_protocol(&mut arena, 6).expect("tcp");
-    let port_443 =
-        HeaderSpace::encode_dst_port_range(&mut arena, PortRange::single(443)).expect("port");
-    let src_net = HeaderSpace::encode_src_ipv4_prefix(
-        &mut arena,
-        HsIpv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24).expect("prefix"),
-    )
-    .expect("src");
-    let constraint = arena.and(dst_vip, tcp).expect("and");
-    let constraint = arena.and(constraint, port_443).expect("and");
-    let constraint = arena.and(constraint, src_net).expect("and");
+    let parts = [
+        bdd_dst_v4(&mut arena, "203.0.113.10/32"),
+        bdd_proto(&mut arena, 6),
+        bdd_dst_port(&mut arena, 443),
+        bdd_src_v4(&mut arena, "192.0.2.0/24"),
+    ];
+    let constraint = bdd_and_all(&mut arena, &parts);
 
     let sym_res = SymbolicReachabilityEngine::new(&dp_healthy)
         .reachability(&mut arena, &start, constraint)
@@ -380,7 +289,6 @@ fn symbolic_bdd_equivalence_and_differential_failover() {
     assert!(!sym_res.bdd_for(FlowDisposition::Accepted).is_false());
     assert!(!sym_res.bdd_for(FlowDisposition::DeniedIn).is_false());
 
-    // Every concrete witness extracted from the symbolic result must match TracerouteEngine.
     for (disp, witness) in sym_res.witnesses(&arena) {
         let traces = TracerouteEngine::new(&dp_healthy).trace(&start, witness);
         assert!(
@@ -390,10 +298,12 @@ fn symbolic_bdd_equivalence_and_differential_failover() {
     }
 
     // Differential reachability: fail both backend tracks and verify decreased_reachability.
-    let tracks_down = TrackEvaluator::new()
-        .with_override(10, false)
-        .with_override(20, false);
-    let dp_down = Dataplane::from_snapshot_with_tracks(&snapshot, &tracks_down);
+    let dp_down = Dataplane::from_snapshot_with_tracks(
+        &snapshot,
+        &TrackEvaluator::new()
+            .with_override(10, false)
+            .with_override(20, false),
+    );
     let diff = SymbolicReachabilityEngine::differential_reachability(
         &mut arena,
         &dp_healthy,
@@ -406,33 +316,28 @@ fn symbolic_bdd_equivalence_and_differential_failover() {
     assert!(diff.increased_reachability.is_false());
     assert!(!diff.decreased_reachability.is_false());
     let lost_flow = diff.decreased_witness(&arena).expect("lost flow witness");
-    let healthy_traces = TracerouteEngine::new(&dp_healthy).trace(&start, lost_flow);
-    let down_traces = TracerouteEngine::new(&dp_down).trace(&start, lost_flow);
     assert!(
-        healthy_traces
+        TracerouteEngine::new(&dp_healthy)
+            .trace(&start, lost_flow)
             .iter()
             .any(|t| t.disposition == FlowDisposition::Accepted)
     );
     assert!(
-        down_traces
+        TracerouteEngine::new(&dp_down)
+            .trace(&start, lost_flow)
             .iter()
             .all(|t| t.disposition == FlowDisposition::NoRoute)
     );
 }
 
 fn assert_vendor_lb_end_to_end(vendor: LbVendor, text: &str) {
-    let mut lb = NeutralConfig::new();
-    lb.system.hostname = Some("lb1".to_string());
-    let mut ext = NeutralInterface::new("Ethernet1");
-    ext.l3_mut()
-        .ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 24).expect("prefix"));
-    lb.interfaces.insert(ext.name.clone(), ext);
-    let mut int = NeutralInterface::new("Ethernet2");
-    int.l3_mut()
-        .ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 24).expect("prefix"));
-    lb.interfaces.insert(int.name.clone(), int);
+    let mut lb = model_with_ifaces(
+        "lb1",
+        &[
+            ("Ethernet1", "203.0.113.1/24"),
+            ("Ethernet2", "198.51.100.1/24"),
+        ],
+    );
 
     parse_lb_config(vendor, text, &mut lb);
     let emitted = emit_lb_config(vendor, &lb);
@@ -449,26 +354,14 @@ fn assert_vendor_lb_end_to_end(vendor: LbVendor, text: &str) {
         "vendor={vendor:?}"
     );
 
-    let mut srv1 = HostEndpoint::new("srv1", "eth0");
-    srv1.ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 11), 24).expect("prefix"));
-    let mut srv2 = HostEndpoint::new("srv2", "eth0");
-    srv2.ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 12), 24).expect("prefix"));
-
+    let (srv1, srv2) = make_backend_hosts(None);
     let snap = NetworkSnapshot::new()
-        .with_device("lb1", NeutralDeviceConfig::from_model(lb))
+        .with_device("lb1", from_model(lb))
         .with_host(srv1)
         .with_host(srv2);
     let dp = Dataplane::from_snapshot(&snap);
-    let traces = TracerouteEngine::new(&dp).trace(
-        &StartLocation::interface("lb1", "Ethernet1"),
-        tcp_flow(
-            Ipv4Addr::new(192, 0, 2, 5),
-            Ipv4Addr::new(203, 0, 113, 10),
-            443,
-        ),
-    );
+    let traces = TracerouteEngine::new(&dp)
+        .trace(&StartLocation::interface("lb1", "Ethernet1"), vip_flow(5));
     assert_eq!(traces.len(), 2, "vendor={vendor:?}");
     assert!(
         traces
@@ -540,28 +433,17 @@ backend web-pool
 
 #[test]
 fn ipv6_vip_automap_and_unroutable_member_edge_cases() {
-    use hier_config_dataplane::Ipv6Prefix as HsIpv6Prefix;
-    use hier_config_ir::Ipv6Prefix;
-    use std::net::Ipv6Addr;
+    let mut lb = model_with_ifaces(
+        "lb6",
+        &[
+            ("Ethernet1", "2001:db8:1::1/64"),
+            ("Ethernet2", "2001:db8:2::1/64"),
+        ],
+    );
 
-    let mut lb = NeutralConfig::new();
-    lb.system.hostname = Some("lb6".to_string());
-
-    let mut ext = NeutralInterface::new("Ethernet1");
-    ext.l3_mut()
-        .ipv6_addresses
-        .push(Ipv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1), 64).expect("v6"));
-    lb.interfaces.insert(ext.name.clone(), ext);
-
-    let mut int = NeutralInterface::new("Ethernet2");
-    int.l3_mut()
-        .ipv6_addresses
-        .push(Ipv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 1), 64).expect("v6"));
-    lb.interfaces.insert(int.name.clone(), int);
-
-    let srv6_ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 11));
-    let unroutable_ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 99, 0, 0, 0, 0, 99));
-    let vip6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 10));
+    let srv6_ip = IpAddr::V6(v6_addr("2001:db8:2::11"));
+    let unroutable_ip = IpAddr::V6(v6_addr("2001:db8:99::99"));
+    let vip6 = IpAddr::V6(v6_addr("2001:db8:1::10"));
 
     let mut pool = LoadBalancerPool::new("v6-pool");
     pool.members.push(PoolMember::new(srv6_ip, 0));
@@ -581,26 +463,22 @@ fn ipv6_vip_automap_and_unroutable_member_edge_cases() {
         .insert(disabled_vs.name.clone(), disabled_vs);
 
     let mut srv6 = HostEndpoint::new("srv6", "eth0");
-    srv6.ipv6_addresses
-        .push(Ipv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 11), 64).expect("v6"));
+    srv6.ipv6_addresses.push(v6_pfx("2001:db8:2::11/64"));
 
     let snap = NetworkSnapshot::new()
-        .with_device("lb6", NeutralDeviceConfig::from_model(lb))
+        .with_device("lb6", from_model(lb))
         .with_host(srv6);
     let dp = Dataplane::from_snapshot(&snap);
     let start = StartLocation::interface("lb6", "Ethernet1");
 
-    let flow6 = Flow {
-        src_ip: IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 50)),
-        dst_ip: vip6,
-        ip_protocol: 6,
-        src_port: 50000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
-
+    let flow6 = flow_with(
+        IpAddr::V6(v6_addr("2001:db8:1::50")),
+        vip6,
+        6,
+        50000,
+        443,
+        TcpFlags::NONE,
+    );
     let traces = TracerouteEngine::new(&dp).trace(&start, flow6);
     assert_eq!(traces.len(), 2);
     assert!(
@@ -614,13 +492,9 @@ fn ipv6_vip_automap_and_unroutable_member_edge_cases() {
             .any(|t| t.disposition == FlowDisposition::NoRoute)
     );
 
-    // Symbolic IPv6 parity check
     let mut arena = BddArena::new();
-    let dst_bdd = HeaderSpace::encode_dst_ipv6_prefix(
-        &mut arena,
-        HsIpv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 10), 128).expect("v6"),
-    )
-    .expect("dst");
+    let dst_bdd =
+        HeaderSpace::encode_dst_ipv6_prefix(&mut arena, hs_v6("2001:db8:1::10/128")).expect("dst");
     let sym = SymbolicReachabilityEngine::new(&dp)
         .reachability(&mut arena, &start, dst_bdd)
         .expect("sym");

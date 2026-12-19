@@ -68,3 +68,35 @@ static SIMD_LEVEL: OnceLock<Level> = OnceLock::new();
 pub fn simd_level() -> Level {
     *SIMD_LEVEL.get_or_init(Level::new)
 }
+
+/// Generates a paired `(explicit-level, runtime-dispatched)` SIMD wrapper around
+/// a generic `fn<S: Simd>(simd: S, ...)` kernel.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __define_simd_pair {
+    (
+        $(#[$meta:meta])*
+        pub fn $simd_fn:ident / $level_fn:ident $(<$($gen:ident),+>)? (
+            $($arg:ident : $ty:ty),* $(,)?
+        ) $(-> $ret:ty)?
+        => $kernel:ident ( $($karg:expr),* $(,)? );
+    ) => {
+        $(#[$meta])*
+        #[inline]
+        pub fn $level_fn $(<$($gen),+>)? (
+            level: fearless_simd::Level,
+            $($arg : $ty),*
+        ) $(-> $ret)? {
+            fearless_simd::dispatch!(level, simd => $kernel(simd, $($karg),*))
+        }
+
+        $(#[$meta])*
+        #[inline]
+        pub fn $simd_fn $(<$($gen),+>)? (
+            $($arg : $ty),*
+        ) $(-> $ret)? {
+            $level_fn($crate::simd_level(), $($arg),*)
+        }
+    };
+}
+pub(crate) use __define_simd_pair as define_simd_pair;

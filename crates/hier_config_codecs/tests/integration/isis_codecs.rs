@@ -1,30 +1,14 @@
 //! Unit and lossless round-trip tests for IS-IS IR modeling and Tier-1
 //! vendor codecs (`CISCO_IOS`, `ARISTA_EOS`, `JUNIPER_JUNOS`).
 
-use hier_config_codecs::{codec_for_platform, lower_tree, render_tree};
-use hier_config_core::{Platform, Tree};
+use crate::common::{
+    assert_lossless_roundtrip, assert_password_redacted, lower_and_assert_model_roundtrip,
+};
+use hier_config_core::Platform;
 use hier_config_ir::{
     DEFAULT_ISIS_METRIC, IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType,
-    IsisProcess, REDACTION_PLACEHOLDER, RenderMode,
+    IsisProcess,
 };
-
-fn assert_lossless_roundtrip(platform: Platform, raw: &str) -> hier_config_ir::NeutralDeviceConfig {
-    let source = Tree::from_str(platform, raw).expect("parse source");
-    let codec = codec_for_platform(platform).expect("codec registered");
-    let canonical = codec.canonicalize_tree(&source).expect("canonicalize");
-    let lowered = lower_tree(&source).expect("lower");
-    let rendered = render_tree(&lowered, platform, RenderMode::Strict).expect("render");
-    let diff = canonical
-        .config_to_get_to(&rendered.tree)
-        .expect("remediation diff");
-    let diff_lines = diff.lines(diff.root, false);
-    assert!(
-        diff_lines.is_empty(),
-        "expected empty remediation diff on {platform:?}, got:\n{}",
-        diff_lines.join("\n")
-    );
-    lowered
-}
 
 #[test]
 fn isis_net_address_parsing() {
@@ -125,11 +109,7 @@ router isis CORE
     assert!(isis.redistribute_connected);
     assert!(isis.redistribute_static);
 
-    let gi1 = lowered
-        .neutral
-        .interfaces
-        .get("GigabitEthernet0/1")
-        .expect("Gi0/1")
+    let gi1 = lowered.neutral.interfaces["GigabitEthernet0/1"]
         .isis()
         .expect("Gi0/1 isis");
     assert_eq!(gi1.process_tag.as_deref(), Some("CORE"));
@@ -144,23 +124,13 @@ router isis CORE
         Some("SuperSecretIsisKey")
     );
 
-    let gi2 = lowered
-        .neutral
-        .interfaces
-        .get("GigabitEthernet0/2")
-        .expect("Gi0/2")
+    let gi2 = lowered.neutral.interfaces["GigabitEthernet0/2"]
         .isis()
         .expect("Gi0/2 isis");
     assert_eq!(gi2.metric_l1, Some(15));
     assert_eq!(gi2.metric_l2, Some(30));
 
-    // SecretValue redaction by default in JSON
-    let redacted = lowered.to_json(false).expect("redacted json");
-    assert!(!redacted.contains("SuperSecretIsisKey"));
-    assert!(redacted.contains(REDACTION_PLACEHOLDER));
-
-    let revealed = lowered.to_json(true).expect("revealed json");
-    assert!(revealed.contains("SuperSecretIsisKey"));
+    assert_password_redacted(&lowered, "SuperSecretIsisKey");
 }
 
 #[test]
@@ -195,11 +165,7 @@ router isis UNDERLAY
     assert_eq!(isis.level, IsisLevel::Level2);
     assert!(isis.redistribute_static);
 
-    let eth1 = lowered
-        .neutral
-        .interfaces
-        .get("Ethernet1")
-        .expect("Ethernet1")
+    let eth1 = lowered.neutral.interfaces["Ethernet1"]
         .isis()
         .expect("Ethernet1 isis");
     assert_eq!(eth1.process_tag.as_deref(), Some("UNDERLAY"));
@@ -208,15 +174,7 @@ router isis UNDERLAY
     assert_eq!(eth1.metric_l2, Some(25));
     assert_eq!(eth1.network_type, Some(IsisNetworkType::PointToPoint));
 
-    let redacted = lowered.to_json(false).expect("redacted json");
-    assert!(!redacted.contains("EosIsisSecret99"));
-    assert!(redacted.contains(REDACTION_PLACEHOLDER));
-    assert!(
-        lowered
-            .to_json(true)
-            .expect("revealed")
-            .contains("EosIsisSecret99")
-    );
+    assert_password_redacted(&lowered, "EosIsisSecret99");
 }
 
 #[test]
@@ -241,34 +199,20 @@ set protocols isis interface ge-0/0/0.0 hello-authentication-key JunosIsisSecret
     assert_eq!(isis.system_id(), Some("1921.6800.1003"));
     assert_eq!(isis.level, IsisLevel::Level2);
 
-    let lo0 = lowered
-        .neutral
-        .interfaces
-        .get("lo0.0")
-        .expect("lo0.0")
-        .isis()
-        .expect("lo0.0 isis");
-    assert!(lo0.passive);
+    assert!(
+        lowered.neutral.interfaces["lo0.0"]
+            .isis()
+            .expect("lo0.0")
+            .passive
+    );
 
-    let ge0 = lowered
-        .neutral
-        .interfaces
-        .get("ge-0/0/0.0")
-        .expect("ge-0/0/0.0")
+    let ge0 = lowered.neutral.interfaces["ge-0/0/0.0"]
         .isis()
         .expect("ge-0/0/0.0 isis");
     assert_eq!(ge0.network_type, Some(IsisNetworkType::PointToPoint));
     assert_eq!(ge0.metric_l2, Some(40));
 
-    let redacted = lowered.to_json(false).expect("redacted json");
-    assert!(!redacted.contains("JunosIsisSecret77"));
-    assert!(redacted.contains(REDACTION_PLACEHOLDER));
-    assert!(
-        lowered
-            .to_json(true)
-            .expect("revealed")
-            .contains("JunosIsisSecret77")
-    );
+    assert_password_redacted(&lowered, "JunosIsisSecret77");
 }
 
 #[test]
@@ -322,18 +266,13 @@ router isis CORE vrf GREEN
  address-family ipv4 unicast
   redistribute connected
 ";
-    let eos_tree = Tree::from_str(Platform::AristaEos, eos_raw).expect("parse eos");
-    let eos = lower_tree(&eos_tree).expect("lower eos");
+    let eos = lower_and_assert_model_roundtrip(Platform::AristaEos, eos_raw);
     assert_eq!(eos.neutral.routing.isis_processes[0].vrf, "GREEN");
     assert_eq!(
         eos.neutral.routing.isis_processes[0].level,
         IsisLevel::Level1
     );
     assert!(eos.neutral.routing.isis_processes[0].redistribute_connected);
-    let rendered_eos =
-        render_tree(&eos, Platform::AristaEos, RenderMode::Strict).expect("render eos");
-    let relowered_eos = lower_tree(&rendered_eos.tree).expect("relower eos");
-    assert_eq!(eos.neutral, relowered_eos.neutral);
 
     // Junos level 2 disable (L1-only) + per-interface level disable + bare interface
     let junos_raw = "\

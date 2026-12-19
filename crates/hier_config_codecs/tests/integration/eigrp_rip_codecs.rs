@@ -3,25 +3,22 @@
 //!
 //! All IPv4 addresses strictly use RFC 5737 documentation ranges.
 
+use crate::common::{assert_contains_all, lower_raw, render_config, tree_text};
 use std::net::Ipv4Addr;
 
-use hier_config_codecs::{lower_tree, render_tree};
-use hier_config_core::{Platform, Tree};
+use hier_config_codecs::lower_tree;
+use hier_config_core::Platform;
 use hier_config_ir::{EigrpKValues, RenderMode};
 
 fn round_trip(platform: Platform, raw: &str) -> (hier_config_ir::NeutralDeviceConfig, String) {
-    let tree = Tree::from_str(platform, raw).expect("parse config");
-    let lowered = lower_tree(&tree).expect("lower config");
-    let rendered = render_tree(&lowered, platform, RenderMode::Strict).expect("render config");
+    let lowered = lower_raw(platform, raw);
+    let rendered = render_config(&lowered, platform, RenderMode::Strict);
     let re_lowered = lower_tree(&rendered.tree).expect("re-lower rendered config");
     assert_eq!(
         lowered.neutral, re_lowered.neutral,
-        "IR model must be idempotent across round-trip for {platform:?}"
+        "IR model mismatch for {platform:?}"
     );
-    (
-        lowered,
-        rendered.tree.lines(rendered.tree.root, false).join("\n"),
-    )
+    (lowered, tree_text(&rendered.tree))
 }
 
 #[test]
@@ -50,11 +47,7 @@ router eigrp 100
 
     let (lowered, rendered_text) = round_trip(Platform::CiscoIos, cfg);
 
-    let gi = lowered
-        .neutral
-        .interfaces
-        .get("GigabitEthernet0/1")
-        .expect("gi0/1");
+    let gi = &lowered.neutral.interfaces["GigabitEthernet0/1"];
     let eigrp_if = gi.eigrp().expect("eigrp interface config");
     assert_eq!(eigrp_if.bandwidth_kbps, Some(100_000));
     assert_eq!(eigrp_if.delay_tens_usec, Some(50));
@@ -69,10 +62,15 @@ router eigrp 100
     assert!(eigrp.redistribute_connected && eigrp.redistribute_static);
     assert_eq!((eigrp.internal_ad, eigrp.external_ad), (85, 165));
 
-    assert!(rendered_text.contains("no auto-summary"));
-    assert!(rendered_text.contains("bandwidth 100000"));
-    assert!(rendered_text.contains("delay 50"));
-    assert!(rendered_text.contains("metric weights 0 1 0 2 0 0"));
+    assert_contains_all(
+        &rendered_text,
+        &[
+            "no auto-summary",
+            "bandwidth 100000",
+            "delay 50",
+            "metric weights 0 1 0 2 0 0",
+        ],
+    );
 }
 
 #[test]
@@ -128,11 +126,7 @@ router rip
 ";
 
     let (lowered, rendered_text) = round_trip(Platform::CiscoNxos, cfg);
-    let eth = lowered
-        .neutral
-        .interfaces
-        .get("Ethernet1/1")
-        .expect("eth1/1");
+    let eth = &lowered.neutral.interfaces["Ethernet1/1"];
     let eigrp_if = eth.eigrp().expect("eigrp if");
     assert_eq!(eigrp_if.asn, Some(200));
     assert!(eigrp_if.passive);
@@ -147,9 +141,10 @@ router rip
             .contains("Ethernet1/1")
     );
     assert_eq!(lowered.neutral.routing.rip_processes.len(), 1);
-    assert!(rendered_text.contains("router eigrp 200"));
-    assert!(rendered_text.contains("ip router eigrp 200"));
-    assert!(rendered_text.contains("router rip"));
+    assert_contains_all(
+        &rendered_text,
+        &["router eigrp 200", "ip router eigrp 200", "router rip"],
+    );
 }
 
 #[test]
@@ -186,7 +181,12 @@ router rip vrf PROD
         25
     );
 
-    assert!(rendered_text.contains("address-family ipv4 vrf PROD"));
-    assert!(rendered_text.contains("router rip vrf PROD"));
-    assert!(rendered_text.contains("network 198.51.100.0/25"));
+    assert_contains_all(
+        &rendered_text,
+        &[
+            "address-family ipv4 vrf PROD",
+            "router rip vrf PROD",
+            "network 198.51.100.0/25",
+        ],
+    );
 }

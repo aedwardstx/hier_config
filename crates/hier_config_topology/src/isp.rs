@@ -236,19 +236,19 @@ pub fn apply_isp_configuration(
         });
 
         let isp_iface_name = format!("To-{}-{}", att.border_node, idx);
-        let mut isp_iface = NeutralInterface::new(isp_iface_name.clone());
-        if let Ok(pfx) = Ipv4Prefix::new(att.remote_ip, att.border_prefix_len) {
-            isp_iface.l3_mut().ipv4_addresses.push(pfx);
-        }
-        model.interfaces.insert(isp_iface_name.clone(), isp_iface);
-
-        let proc = &mut model.routing.bgp_processes[0];
-        if proc.router_id.is_none() {
+        wire_bgp_link(
+            model,
+            &isp_iface_name,
+            att.remote_ip,
+            att.border_prefix_len,
+            att.border_ip,
+            att.border_asn,
+        );
+        if let Some(proc) = model.routing.bgp_processes.first_mut()
+            && proc.router_id.is_none()
+        {
             proc.router_id = Some(att.remote_ip);
         }
-        let mut nbr = BgpNeighbor::new(IpAddr::V4(att.border_ip));
-        nbr.remote_as = Some(att.border_asn);
-        proc.neighbors.insert(IpAddr::V4(att.border_ip), nbr);
 
         extra_l1_edges.push(Layer1Edge::new(
             NodeInterface::new(att.border_node.clone(), att.border_iface.clone()),
@@ -261,21 +261,7 @@ pub fn apply_isp_configuration(
         if let Some(info) = node_info_by_asn.get(asn) {
             for ann in &info.isp_announcements {
                 if let Ok(pfx) = ann.prefix.parse::<Ipv4Prefix>() {
-                    model.routing.bgp_processes[0]
-                        .networks
-                        .push(IpPrefix::V4(pfx));
-                    model.routing.static_routes.push(StaticRoute {
-                        vrf: DEFAULT_VRF.to_string(),
-                        prefix: IpPrefix::V4(pfx),
-                        next_hop: StaticRouteNextHop::Discard,
-                        admin_distance: Some(250),
-                        tag: None,
-                        track_id: None,
-                        as_path: Vec::new(),
-                        color: None,
-                        color2: None,
-                        no_resolve: false,
-                    });
+                    add_originated_prefix(model, pfx);
                 }
             }
         }
@@ -299,10 +285,10 @@ pub fn apply_isp_configuration(
         let if2 = format!("To-{name1}");
 
         if let Some((_, m1)) = isp_models.get_mut(&asn1) {
-            wire_p2p_bgp(m1, &if1, ip1, ip2, asn2);
+            wire_bgp_link(m1, &if1, ip1, 31, ip2, asn2);
         }
         if let Some((_, m2)) = isp_models.get_mut(&asn2) {
-            wire_p2p_bgp(m2, &if2, ip2, ip1, asn1);
+            wire_bgp_link(m2, &if2, ip2, 31, ip1, asn1);
         }
         extra_l1_edges.push(Layer1Edge::new(
             NodeInterface::new(name1, if1),
@@ -329,22 +315,10 @@ pub fn apply_isp_configuration(
         inet.system.hostname = Some("internet".to_string());
         let mut inet_bgp = BgpProcess::new(INTERNET_ASN);
         inet_bgp.router_id = Some(Ipv4Addr::new(240, 254, 254, 254));
-        if let Ok(default_pfx) = Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0) {
-            inet_bgp.networks.push(IpPrefix::V4(default_pfx));
-            inet.routing.static_routes.push(StaticRoute {
-                vrf: DEFAULT_VRF.to_string(),
-                prefix: IpPrefix::V4(default_pfx),
-                next_hop: StaticRouteNextHop::Discard,
-                admin_distance: Some(250),
-                tag: None,
-                track_id: None,
-                as_path: Vec::new(),
-                color: None,
-                color2: None,
-                no_resolve: false,
-            });
-        }
         inet.routing.bgp_processes.push(inet_bgp);
+        if let Ok(default_pfx) = Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0) {
+            add_originated_prefix(&mut inet, default_pfx);
+        }
 
         for (idx, asn) in transit_asns.iter().enumerate() {
             let octet = u8::try_from(idx % 250).unwrap_or(0);
@@ -354,9 +328,9 @@ pub fn apply_isp_configuration(
             let inet_iface = format!("To-{isp_name}");
             let isp_iface = "To-internet".to_string();
 
-            wire_p2p_bgp(&mut inet, &inet_iface, inet_ip, isp_ip, *asn);
+            wire_bgp_link(&mut inet, &inet_iface, inet_ip, 31, isp_ip, *asn);
             if let Some((_, isp_model)) = isp_models.get_mut(asn) {
-                wire_p2p_bgp(isp_model, &isp_iface, isp_ip, inet_ip, INTERNET_ASN);
+                wire_bgp_link(isp_model, &isp_iface, isp_ip, 31, inet_ip, INTERNET_ASN);
             }
             extra_l1_edges.push(Layer1Edge::new(
                 NodeInterface::new("internet", inet_iface),
@@ -385,7 +359,7 @@ pub fn apply_isp_configuration(
         for edge in extra_l1_edges {
             l1.add_edge(edge);
         }
-        *snapshot = std::mem::take(snapshot).with_layer1(l1);
+        snapshot.set_layer1(l1);
     }
 
     IspModelingSummary {
@@ -395,15 +369,34 @@ pub fn apply_isp_configuration(
     }
 }
 
-fn wire_p2p_bgp(
+fn add_originated_prefix(model: &mut NeutralConfig, pfx: Ipv4Prefix) {
+    if let Some(proc) = model.routing.bgp_processes.first_mut() {
+        proc.networks.push(IpPrefix::V4(pfx));
+    }
+    model.routing.static_routes.push(StaticRoute {
+        vrf: DEFAULT_VRF.to_string(),
+        prefix: IpPrefix::V4(pfx),
+        next_hop: StaticRouteNextHop::Discard,
+        admin_distance: Some(250),
+        tag: None,
+        track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
+        no_resolve: false,
+    });
+}
+
+fn wire_bgp_link(
     model: &mut NeutralConfig,
     iface_name: &str,
     local_ip: Ipv4Addr,
+    prefix_len: u8,
     remote_ip: Ipv4Addr,
     remote_asn: u32,
 ) {
     let mut iface = NeutralInterface::new(iface_name);
-    if let Ok(pfx) = Ipv4Prefix::new(local_ip, 31) {
+    if let Ok(pfx) = Ipv4Prefix::new(local_ip, prefix_len) {
         iface.l3_mut().ipv4_addresses.push(pfx);
     }
     model.interfaces.insert(iface_name.to_string(), iface);
@@ -414,6 +407,16 @@ fn wire_p2p_bgp(
     }
 }
 
+fn peer_matches_filter(
+    remote_asn: u32,
+    remote_ip: Ipv4Addr,
+    allowed_asns: &BTreeSet<u32>,
+    allowed_ips: &BTreeSet<String>,
+) -> bool {
+    (allowed_asns.is_empty() || allowed_asns.contains(&remote_asn))
+        && (allowed_ips.is_empty() || allowed_ips.contains(&remote_ip.to_string()))
+}
+
 fn discover_border_interface_peers(
     snapshot: &NetworkSnapshot,
     hostname: &str,
@@ -422,11 +425,10 @@ fn discover_border_interface_peers(
     allowed_ips: &BTreeSet<String>,
     out: &mut Vec<DiscoveredAttachment>,
 ) {
-    let Some(dev) = find_device_ci(snapshot, hostname) else {
+    let Some((actual_host, dev_cfg)) = find_ci(snapshot.devices(), hostname) else {
         return;
     };
-    let (actual_host, dev_cfg) = dev;
-    let Some((actual_iface, iface_cfg)) = find_iface_ci(&dev_cfg.neutral, iface_name) else {
+    let Some((actual_iface, iface_cfg)) = find_ci(&dev_cfg.neutral.interfaces, iface_name) else {
         return;
     };
 
@@ -442,13 +444,9 @@ fn discover_border_interface_peers(
                 let Some(remote_asn) = nbr.remote_as else {
                     continue;
                 };
-                if remote_asn == proc.local_as {
-                    continue;
-                }
-                if !allowed_asns.is_empty() && !allowed_asns.contains(&remote_asn) {
-                    continue;
-                }
-                if !allowed_ips.is_empty() && !allowed_ips.contains(&remote_ip.to_string()) {
+                if remote_asn == proc.local_as
+                    || !peer_matches_filter(remote_asn, remote_ip, allowed_asns, allowed_ips)
+                {
                     continue;
                 }
                 out.push(DiscoveredAttachment {
@@ -474,25 +472,25 @@ fn discover_explicit_bgp_peer(
     allowed_ips: &BTreeSet<String>,
     out: &mut Vec<DiscoveredAttachment>,
 ) {
-    let Some((actual_host, dev_cfg)) = find_device_ci(snapshot, hostname) else {
+    let Some((actual_host, dev_cfg)) = find_ci(snapshot.devices(), hostname) else {
         return;
     };
-    let mut found_proc_and_asn = None;
-    for proc in &dev_cfg.neutral.routing.bgp_processes {
-        if let Some(nbr) = proc.neighbors.get(&IpAddr::V4(remote_ip))
-            && let Some(remote_asn) = nbr.remote_as
-        {
-            found_proc_and_asn = Some((proc.local_as, remote_asn));
-            break;
-        }
-    }
-    let Some((border_asn, remote_asn)) = found_proc_and_asn else {
+    let Some((border_asn, remote_asn)) =
+        dev_cfg
+            .neutral
+            .routing
+            .bgp_processes
+            .iter()
+            .find_map(|proc| {
+                proc.neighbors
+                    .get(&IpAddr::V4(remote_ip))
+                    .and_then(|nbr| nbr.remote_as)
+                    .map(|remote_asn| (proc.local_as, remote_asn))
+            })
+    else {
         return;
     };
-    if !allowed_asns.is_empty() && !allowed_asns.contains(&remote_asn) {
-        return;
-    }
-    if !allowed_ips.is_empty() && !allowed_ips.contains(&remote_ip.to_string()) {
+    if !peer_matches_filter(remote_asn, remote_ip, allowed_asns, allowed_ips) {
         return;
     }
 
@@ -509,7 +507,7 @@ fn discover_explicit_bgp_peer(
         })
         .or_else(|| {
             iface_hint
-                .and_then(|h| find_iface_ci(&dev_cfg.neutral, h))
+                .and_then(|h| find_ci(&dev_cfg.neutral.interfaces, h))
                 .and_then(|(name, cfg)| {
                     cfg.ipv4_addresses()
                         .first()
@@ -530,28 +528,8 @@ fn discover_explicit_bgp_peer(
     }
 }
 
-fn find_device_ci<'a>(
-    snapshot: &'a NetworkSnapshot,
-    name: &str,
-) -> Option<(String, &'a NeutralDeviceConfig)> {
-    snapshot.devices().iter().find_map(|(k, v)| {
-        if k.eq_ignore_ascii_case(name) {
-            Some((k.clone(), v))
-        } else {
-            None
-        }
-    })
-}
-
-fn find_iface_ci<'a>(
-    model: &'a NeutralConfig,
-    name: &str,
-) -> Option<(String, &'a NeutralInterface)> {
-    model.interfaces.iter().find_map(|(k, v)| {
-        if k.eq_ignore_ascii_case(name) {
-            Some((k.clone(), v))
-        } else {
-            None
-        }
-    })
+fn find_ci<'a, V>(map: &'a BTreeMap<String, V>, name: &str) -> Option<(String, &'a V)> {
+    map.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(k, v)| (k.clone(), v))
 }

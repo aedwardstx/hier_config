@@ -2,9 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use hier_config_codecs::lower_tree;
 use hier_config_core::{Platform, Tree};
@@ -19,32 +18,7 @@ use hier_config_questions::{
 };
 use hier_config_topology::NetworkSnapshot;
 
-static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(0);
-
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        let id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "hier_config_lazy_{prefix}_{}_{id}",
-            std::process::id()
-        ));
-        if path.exists() {
-            let _ = fs::remove_dir_all(&path);
-        }
-        fs::create_dir_all(path.join("configs")).expect("create temp configs dir");
-        Self { path }
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use crate::common::{TempDirGuard, parse_ios, tcp_flow_str};
 
 fn two_site_configs() -> BTreeMap<String, String> {
     let mut cfgs = BTreeMap::new();
@@ -145,15 +119,10 @@ interface GigabitEthernet0/0
 
 fn build_eager_snapshot(cfgs: &BTreeMap<String, String>) -> NetworkSnapshot {
     let mut snap = NetworkSnapshot::new();
-    let devices: Vec<_> = cfgs
-        .iter()
-        .map(|(name, raw)| {
-            let tree = Tree::from_str(Platform::CiscoIos, raw).expect("parse ios");
-            let dev = lower_tree(&tree).expect("lower ios");
-            (name.clone(), dev)
-        })
-        .collect();
-    snap.insert_devices(devices);
+    snap.insert_devices(
+        cfgs.iter()
+            .map(|(name, raw)| (name.clone(), parse_ios(raw))),
+    );
     snap
 }
 
@@ -835,25 +804,10 @@ ip nat inside source static 10.50.2.10 198.51.100.10
     let mut lazy = LazySnapshot::from_map(lazy_map);
 
     // 1) IPv6-only Tier 2 traceroute
-    let v6_flow = Flow {
-        src_ip: IpAddr::V6("2001:db8:12::1".parse::<Ipv6Addr>().expect("src v6")),
-        dst_ip: IpAddr::V6("2001:db8:2::10".parse::<Ipv6Addr>().expect("dst v6")),
-        ip_protocol: 6,
-        src_port: 50_000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
+    let v6_flow = tcp_flow_str("2001:db8:12::1", "2001:db8:2::10", 50_000, 443);
     let lazy_v6 = lazy.traceroute("v6-r1", v6_flow).expect("lazy v6 trace");
-    let eager_v6 = TracerouteQuestion::new(
-        StartLocation::NodeVrf {
-            node: "v6-r1".to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-        },
-        v6_flow,
-    )
-    .execute(&eager_dp);
+    let eager_v6 = TracerouteQuestion::new(StartLocation::node_vrf("v6-r1", DEFAULT_VRF), v6_flow)
+        .execute(&eager_dp);
     assert_eq!(lazy_v6.rows(), eager_v6.rows());
     assert_eq!(
         lazy.stats().hydrated_devices,
@@ -862,40 +816,21 @@ ip nat inside source static 10.50.2.10 198.51.100.10
     );
 
     // 2) DNAT VIP Tier 2 traceroute + policy_path
-    let vip_flow = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(10, 50, 1, 1)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
-        ip_protocol: 6,
-        src_port: 49_152,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
+    let vip_flow = tcp_flow_str("10.50.1.1", "198.51.100.10", 49_152, 443);
     let lazy_vip = lazy
         .traceroute("nat-edge", vip_flow)
         .expect("lazy vip trace");
-    let eager_vip = TracerouteQuestion::new(
-        StartLocation::NodeVrf {
-            node: "nat-edge".to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-        },
-        vip_flow,
-    )
-    .execute(&eager_dp);
+    let eager_vip =
+        TracerouteQuestion::new(StartLocation::node_vrf("nat-edge", DEFAULT_VRF), vip_flow)
+            .execute(&eager_dp);
     assert_eq!(lazy_vip.rows(), eager_vip.rows());
 
     let lazy_pp = lazy
         .policy_path("nat-edge", vip_flow)
         .expect("lazy vip policy_path");
-    let eager_pp = PolicyPathQuestion::new(
-        StartLocation::NodeVrf {
-            node: "nat-edge".to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-        },
-        vip_flow,
-    )
-    .execute(&eager_dp);
+    let eager_pp =
+        PolicyPathQuestion::new(StartLocation::node_vrf("nat-edge", DEFAULT_VRF), vip_flow)
+            .execute(&eager_dp);
     assert_eq!(lazy_pp.forward_paths.len(), eager_pp.forward_paths.len());
     assert_eq!(
         lazy.stats().hydrated_devices,
@@ -997,120 +932,74 @@ fn replay_scenario_checks_eager_vs_lazy(scenario_path: &std::path::Path) -> usiz
             .unwrap_or_else(|| serde_json::json!({}));
         let nodes = extract_str_list(&params, "nodes");
 
+        macro_rules! parity {
+            ($q:expr, $lazy_tbl:expr, $exec:expr) => {{
+                let mut eq = $q;
+                if !nodes.is_empty() {
+                    eq = eq.with_nodes(nodes.clone());
+                }
+                Some(($lazy_tbl.expect(q_name), ($exec)(eq)))
+            }};
+        }
         let pair: Option<(
             hier_config_questions::AnswerTable,
             hier_config_questions::AnswerTable,
         )> = match q_name {
-            "filter_line_reachability" => {
-                let mut eq = FilterLineReachabilityQuestion::new();
-                if !nodes.is_empty() {
-                    eq = eq.with_nodes(nodes.clone());
-                }
-                Some((
-                    lazy.filter_line_reachability(&nodes).expect("lazy flr"),
-                    eq.execute(&eager_snap).expect("eager flr"),
-                ))
-            }
-            "defined_structures" => {
-                let mut eq = DefinedStructuresQuestion::new();
-                if !nodes.is_empty() {
-                    eq = eq.with_nodes(nodes.clone());
-                }
-                Some((
-                    lazy.defined_structures(&nodes).expect("lazy def"),
-                    eq.execute(&eager_snap),
-                ))
-            }
-            "unused_structures" => {
-                let mut eq = UnusedStructuresQuestion::new();
-                if !nodes.is_empty() {
-                    eq = eq.with_nodes(nodes.clone());
-                }
-                Some((
-                    lazy.unused_structures(&nodes).expect("lazy unused"),
-                    eq.execute(&eager_snap),
-                ))
-            }
-            "undefined_references" => {
-                let mut eq = UndefinedReferencesQuestion::new();
-                if !nodes.is_empty() {
-                    eq = eq.with_nodes(nodes.clone());
-                }
-                Some((
-                    lazy.undefined_references(&nodes).expect("lazy undef"),
-                    eq.execute(&eager_snap),
-                ))
-            }
-            "nat_rules" => {
-                let mut eq = NatRulesQuestion::new();
-                if !nodes.is_empty() {
-                    eq = eq.with_nodes(nodes.clone());
-                }
-                Some((
-                    lazy.nat_rules(&nodes).expect("lazy nat"),
-                    eq.execute(&eager_snap),
-                ))
-            }
-            "interface_properties" => {
-                let mut eq = InterfacePropertiesQuestion::new();
-                if !nodes.is_empty() {
-                    eq = eq.with_nodes(nodes.clone());
-                }
-                Some((
-                    lazy.interface_properties(&nodes).expect("lazy iface"),
-                    eq.execute(&eager_snap),
-                ))
-            }
-            "layer3_edges" => {
-                let mut eq = Layer3EdgesQuestion::new();
-                if !nodes.is_empty() {
-                    eq = eq.with_nodes(nodes.clone());
-                }
-                Some((
-                    lazy.layer3_edges(&nodes).expect("lazy l3"),
-                    eq.execute(&eager_snap),
-                ))
-            }
-            "stp_topology" => {
-                let mut eq = StpTopologyQuestion::new();
-                if !nodes.is_empty() {
-                    eq = eq.with_nodes(nodes.clone());
-                }
-                Some((
-                    lazy.stp_topology(&nodes).expect("lazy stp"),
-                    eq.execute(&eager_snap),
-                ))
-            }
-            "bgp_session_compatibility" => {
-                let mut eq = BgpSessionCompatibilityQuestion::new();
-                if !nodes.is_empty() {
-                    eq = eq.with_nodes(nodes.clone());
-                }
-                Some((
-                    lazy.bgp_session_compatibility(&nodes).expect("lazy bgp"),
-                    eq.execute(&eager_dp),
-                ))
-            }
-            "ospf_session_compatibility" => {
-                let mut eq = OspfSessionCompatibilityQuestion::new();
-                if !nodes.is_empty() {
-                    eq = eq.with_nodes(nodes.clone());
-                }
-                Some((
-                    lazy.ospf_session_compatibility(&nodes).expect("lazy ospf"),
-                    eq.execute(&eager_dp),
-                ))
-            }
-            "routes" => {
-                let mut eq = RoutesQuestion::new();
-                if !nodes.is_empty() {
-                    eq = eq.with_nodes(nodes.clone());
-                }
-                Some((
-                    lazy.routes(&nodes).expect("lazy routes"),
-                    eq.execute(&eager_dp),
-                ))
-            }
+            "filter_line_reachability" => parity!(
+                FilterLineReachabilityQuestion::new(),
+                lazy.filter_line_reachability(&nodes),
+                |q: FilterLineReachabilityQuestion| q.execute(&eager_snap).expect("eager flr")
+            ),
+            "defined_structures" => parity!(
+                DefinedStructuresQuestion::new(),
+                lazy.defined_structures(&nodes),
+                |q: DefinedStructuresQuestion| q.execute(&eager_snap)
+            ),
+            "unused_structures" => parity!(
+                UnusedStructuresQuestion::new(),
+                lazy.unused_structures(&nodes),
+                |q: UnusedStructuresQuestion| q.execute(&eager_snap)
+            ),
+            "undefined_references" => parity!(
+                UndefinedReferencesQuestion::new(),
+                lazy.undefined_references(&nodes),
+                |q: UndefinedReferencesQuestion| q.execute(&eager_snap)
+            ),
+            "nat_rules" => parity!(
+                NatRulesQuestion::new(),
+                lazy.nat_rules(&nodes),
+                |q: NatRulesQuestion| q.execute(&eager_snap)
+            ),
+            "interface_properties" => parity!(
+                InterfacePropertiesQuestion::new(),
+                lazy.interface_properties(&nodes),
+                |q: InterfacePropertiesQuestion| q.execute(&eager_snap)
+            ),
+            "layer3_edges" => parity!(
+                Layer3EdgesQuestion::new(),
+                lazy.layer3_edges(&nodes),
+                |q: Layer3EdgesQuestion| q.execute(&eager_snap)
+            ),
+            "stp_topology" => parity!(
+                StpTopologyQuestion::new(),
+                lazy.stp_topology(&nodes),
+                |q: StpTopologyQuestion| q.execute(&eager_snap)
+            ),
+            "bgp_session_compatibility" => parity!(
+                BgpSessionCompatibilityQuestion::new(),
+                lazy.bgp_session_compatibility(&nodes),
+                |q: BgpSessionCompatibilityQuestion| q.execute(&eager_dp)
+            ),
+            "ospf_session_compatibility" => parity!(
+                OspfSessionCompatibilityQuestion::new(),
+                lazy.ospf_session_compatibility(&nodes),
+                |q: OspfSessionCompatibilityQuestion| q.execute(&eager_dp)
+            ),
+            "routes" => parity!(
+                RoutesQuestion::new(),
+                lazy.routes(&nodes),
+                |q: RoutesQuestion| q.execute(&eager_dp)
+            ),
             "detect_loops" => Some((
                 lazy.detect_loops().expect("lazy loops"),
                 DetectLoopsQuestion::new()

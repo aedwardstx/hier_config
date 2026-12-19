@@ -91,6 +91,44 @@ pub struct FileGrammarResult {
     pub deterministic: bool,
 }
 
+impl FileGrammarResult {
+    fn auxiliary(
+        relative_path: &Path,
+        kind: CorpusFileKind,
+        valid: bool,
+        input_lines: usize,
+    ) -> Self {
+        Self {
+            relative_path: relative_path.to_path_buf(),
+            kind,
+            platform: None,
+            status: FileExerciseStatus::AuxiliaryChecked { valid },
+            input_lines,
+            residual_lines: 0,
+            deterministic: true,
+        }
+    }
+
+    fn device(
+        relative_path: &Path,
+        platform: Platform,
+        status: FileExerciseStatus,
+        input_lines: usize,
+        residual_lines: usize,
+        deterministic: bool,
+    ) -> Self {
+        Self {
+            relative_path: relative_path.to_path_buf(),
+            kind: CorpusFileKind::DeviceConfig,
+            platform: Some(platform),
+            status,
+            input_lines,
+            residual_lines,
+            deterministic,
+        }
+    }
+}
+
 /// Aggregated parse, lowering, residual, and round-trip metrics for a single vendor [`Platform`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VendorGrammarMetrics {
@@ -282,40 +320,16 @@ impl GrammarHarness {
                 self.exercise_device_config(relative_path, platform, text)
             }
             CorpusFileKind::Iptables => {
-                let tables = parse_iptables_filter_table(text);
-                FileGrammarResult {
-                    relative_path: relative_path.to_path_buf(),
-                    kind,
-                    platform: None,
-                    status: FileExerciseStatus::AuxiliaryChecked {
-                        valid: !tables.is_empty(),
-                    },
-                    input_lines,
-                    residual_lines: 0,
-                    deterministic: true,
-                }
+                let valid = !parse_iptables_filter_table(text).is_empty();
+                FileGrammarResult::auxiliary(relative_path, kind, valid, input_lines)
             }
             CorpusFileKind::HostJson | CorpusFileKind::StructuredJson => {
                 let valid = serde_json::from_str::<Value>(text).is_ok();
-                FileGrammarResult {
-                    relative_path: relative_path.to_path_buf(),
-                    kind,
-                    platform: None,
-                    status: FileExerciseStatus::AuxiliaryChecked { valid },
-                    input_lines,
-                    residual_lines: 0,
-                    deterministic: true,
-                }
+                FileGrammarResult::auxiliary(relative_path, kind, valid, input_lines)
             }
-            CorpusFileKind::Other => FileGrammarResult {
-                relative_path: relative_path.to_path_buf(),
-                kind,
-                platform: None,
-                status: FileExerciseStatus::AuxiliaryChecked { valid: true },
-                input_lines,
-                residual_lines: 0,
-                deterministic: true,
-            },
+            CorpusFileKind::Other => {
+                FileGrammarResult::auxiliary(relative_path, kind, true, input_lines)
+            }
         }
     }
 
@@ -330,50 +344,47 @@ impl GrammarHarness {
         let input_lines = cleaned.lines().filter(|l| !l.trim().is_empty()).count();
 
         if let Err(err) = reject_structured_format(&cleaned) {
-            return FileGrammarResult {
-                relative_path: relative_path.to_path_buf(),
-                kind: CorpusFileKind::DeviceConfig,
-                platform: Some(platform),
-                status: FileExerciseStatus::ParseError {
+            return FileGrammarResult::device(
+                relative_path,
+                platform,
+                FileExerciseStatus::ParseError {
                     message: err.to_string(),
                 },
                 input_lines,
-                residual_lines: 0,
-                deterministic: true,
-            };
+                0,
+                true,
+            );
         }
 
         let tree = match parse_tree(Driver::for_platform(platform), &cleaned) {
             Ok(tree) => tree,
             Err(err) => {
-                return FileGrammarResult {
-                    relative_path: relative_path.to_path_buf(),
-                    kind: CorpusFileKind::DeviceConfig,
-                    platform: Some(platform),
-                    status: FileExerciseStatus::ParseError {
+                return FileGrammarResult::device(
+                    relative_path,
+                    platform,
+                    FileExerciseStatus::ParseError {
                         message: err.to_string(),
                     },
                     input_lines,
-                    residual_lines: 0,
-                    deterministic: true,
-                };
+                    0,
+                    true,
+                );
             }
         };
 
         let lowered_first = match lower_tree(&tree) {
             Ok(cfg) => cfg,
             Err(err) => {
-                return FileGrammarResult {
-                    relative_path: relative_path.to_path_buf(),
-                    kind: CorpusFileKind::DeviceConfig,
-                    platform: Some(platform),
-                    status: FileExerciseStatus::LowerError {
+                return FileGrammarResult::device(
+                    relative_path,
+                    platform,
+                    FileExerciseStatus::LowerError {
                         message: err.to_string(),
                     },
                     input_lines,
-                    residual_lines: 0,
-                    deterministic: true,
-                };
+                    0,
+                    true,
+                );
             }
         };
 
@@ -403,15 +414,14 @@ impl GrammarHarness {
             FileExerciseStatus::RoundTripOk
         };
 
-        FileGrammarResult {
-            relative_path: relative_path.to_path_buf(),
-            kind: CorpusFileKind::DeviceConfig,
-            platform: Some(platform),
+        FileGrammarResult::device(
+            relative_path,
+            platform,
             status,
             input_lines,
             residual_lines,
             deterministic,
-        }
+        )
     }
 }
 
@@ -706,6 +716,7 @@ interface GigabitEthernet0/2
 /// Panics if any of the built-in offline Linux or Load Balancer syntax fixtures
 /// fail to parse cleanly.
 pub fn verify_offline_linux_and_lb_grammars() -> usize {
+    type LbParser = fn(&str, &mut NeutralConfig);
     let mut verified = 0usize;
 
     // 1. Linux ip/tc network config
@@ -734,63 +745,33 @@ COMMIT
     assert!(tables.contains_key("INPUT"));
     verified += 1;
 
-    // 3. F5 BIG-IP LTM virtual server + pool
-    let f5_cfg = "\
-ltm pool web_pool {
-    members {
-        192.0.2.11:80 {
-            address 192.0.2.11
+    // 3–5. Load Balancer codecs (F5 BIG-IP, A10 SLB, HAProxy)
+    let lb_cases: [(&str, LbParser, bool); 3] = [
+        (
+            "ltm pool web_pool {\n    members {\n        192.0.2.11:80 {\n            address 192.0.2.11\n        }\n        192.0.2.12:80 {\n            address 192.0.2.12\n        }\n    }\n}\nltm virtual web_vip {\n    destination 203.0.113.10:443\n    ip-protocol tcp\n    pool web_pool\n}\n",
+            parse_f5_bigip_lb,
+            true,
+        ),
+        (
+            "slb server srv1 192.0.2.21\n  port 80 tcp\nslb service-group sg_web tcp\n  member srv1 80\nslb virtual-server vip_web 203.0.113.20\n  port 443 tcp\n    service-group sg_web\n",
+            parse_a10_slb,
+            false,
+        ),
+        (
+            "frontend https_front\n    bind 203.0.113.30:443\n    default_backend app_back\nbackend app_back\n    server app1 192.0.2.31:8080 check\n    server app2 192.0.2.32:8080 check\n",
+            parse_haproxy_lb,
+            true,
+        ),
+    ];
+    for (cfg, parser, check_pools) in lb_cases {
+        let mut model = NeutralConfig::default();
+        parser(cfg, &mut model);
+        assert!(!model.virtual_servers().is_none_or(BTreeMap::is_empty));
+        if check_pools {
+            assert!(!model.lb_pools().is_none_or(BTreeMap::is_empty));
         }
-        192.0.2.12:80 {
-            address 192.0.2.12
-        }
+        verified += 1;
     }
-}
-ltm virtual web_vip {
-    destination 203.0.113.10:443
-    ip-protocol tcp
-    pool web_pool
-}
-";
-    let mut f5_model = NeutralConfig::default();
-    parse_f5_bigip_lb(f5_cfg, &mut f5_model);
-    assert!(!f5_model.virtual_servers().is_none_or(BTreeMap::is_empty));
-    assert!(!f5_model.lb_pools().is_none_or(BTreeMap::is_empty));
-    verified += 1;
-
-    // 4. A10 SLB virtual-server + service-group
-    let a10_cfg = "\
-slb server srv1 192.0.2.21
-  port 80 tcp
-slb service-group sg_web tcp
-  member srv1 80
-slb virtual-server vip_web 203.0.113.20
-  port 443 tcp
-    service-group sg_web
-";
-    let mut a10_model = NeutralConfig::default();
-    parse_a10_slb(a10_cfg, &mut a10_model);
-    assert!(!a10_model.virtual_servers().is_none_or(BTreeMap::is_empty));
-    verified += 1;
-
-    // 5. HAProxy frontend + backend
-    let haproxy_cfg = "\
-frontend https_front
-    bind 203.0.113.30:443
-    default_backend app_back
-backend app_back
-    server app1 192.0.2.31:8080 check
-    server app2 192.0.2.32:8080 check
-";
-    let mut haproxy_model = NeutralConfig::default();
-    parse_haproxy_lb(haproxy_cfg, &mut haproxy_model);
-    assert!(
-        !haproxy_model
-            .virtual_servers()
-            .is_none_or(BTreeMap::is_empty)
-    );
-    assert!(!haproxy_model.lb_pools().is_none_or(BTreeMap::is_empty));
-    verified += 1;
 
     verified
 }
@@ -833,26 +814,15 @@ mod tests {
 
     #[test]
     fn classify_and_metrics_helpers_work() {
-        assert_eq!(
-            classify_corpus_file(Path::new("net/configs/r1.cfg")),
-            CorpusFileKind::DeviceConfig
-        );
-        assert_eq!(
-            classify_corpus_file(Path::new("net/iptables/h1.iptables")),
-            CorpusFileKind::Iptables
-        );
-        assert_eq!(
-            classify_corpus_file(Path::new("net/hosts/h1.json")),
-            CorpusFileKind::HostJson
-        );
-        assert_eq!(
-            classify_corpus_file(Path::new("net/aws_configs/gw.json")),
-            CorpusFileKind::StructuredJson
-        );
-        assert_eq!(
-            classify_corpus_file(Path::new("commands")),
-            CorpusFileKind::Other
-        );
+        for (path, expected) in [
+            ("net/configs/r1.cfg", CorpusFileKind::DeviceConfig),
+            ("net/iptables/h1.iptables", CorpusFileKind::Iptables),
+            ("net/hosts/h1.json", CorpusFileKind::HostJson),
+            ("net/aws_configs/gw.json", CorpusFileKind::StructuredJson),
+            ("commands", CorpusFileKind::Other),
+        ] {
+            assert_eq!(classify_corpus_file(Path::new(path)), expected);
+        }
 
         let mut m = VendorGrammarMetrics::default();
         assert!((m.residual_ratio() - 0.0).abs() < f64::EPSILON);

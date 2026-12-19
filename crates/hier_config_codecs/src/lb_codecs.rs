@@ -2,11 +2,14 @@
 //! across F5 BIG-IP (`ltm virtual` / `ltm pool`), A10 ACOS (`slb virtual-server`
 //! / `slb service-group`), and `HAProxy` (`frontend` / `backend` `server ...`).
 
+use crate::frr_cumulus_codecs::make_static_route;
+use crate::mpls_codecs::ensure_iface;
+use crate::platforms::vrp_comware_common::mask_bits_to_plen;
 use hier_config_ir::{
     AclAction, AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpNeighbor, BgpProcess,
     DEFAULT_VRF, IpPrefix, Ipv4Prefix, LbAlgorithm, LoadBalancerPool, NatDirection, NatKind,
-    NatPool, NatRule, NeutralConfig, NeutralInterface, PoolMember, SnatMode, StructureId,
-    StructureKind, StructureRef, VirtualServer,
+    NatPool, NatRule, NeutralConfig, PoolMember, SnatMode, StructureId, StructureKind,
+    StructureRef, VirtualServer,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -110,6 +113,71 @@ pub fn is_f5_builtin_persistence(name: &str) -> bool {
     )
 }
 
+const fn base_snat_rule(name: String, kind: NatKind) -> NatRule {
+    NatRule {
+        name,
+        direction: NatDirection::Source,
+        kind,
+        match_acl: None,
+        match_prefix: None,
+        translated_prefix: None,
+        ip_protocol: None,
+        match_port: None,
+        translated_port: None,
+        pool_name: None,
+        interface: None,
+        vrf: None,
+        overload: true,
+        match_route_map: None,
+        reversible: false,
+    }
+}
+
+fn host_ip_prefix(ip: IpAddr) -> Option<IpPrefix> {
+    match ip {
+        IpAddr::V4(v4) => Ipv4Prefix::new(v4, 32).ok().map(IpPrefix::V4),
+        IpAddr::V6(v6) => hier_config_ir::Ipv6Prefix::new(v6, 128)
+            .ok()
+            .map(IpPrefix::V6),
+    }
+}
+
+fn lb_pools(model: &NeutralConfig) -> impl Iterator<Item = &LoadBalancerPool> {
+    model.lb_pools().into_iter().flat_map(BTreeMap::values)
+}
+
+fn vservers(model: &NeutralConfig) -> impl Iterator<Item = &VirtualServer> {
+    model
+        .virtual_servers()
+        .into_iter()
+        .flat_map(BTreeMap::values)
+}
+
+fn record_f5_ref(
+    model: &mut NeutralConfig,
+    kind: &str,
+    name: &str,
+    context: String,
+    is_builtin: bool,
+) {
+    let target = StructureId::new(
+        StructureKind::ServiceObjectGroup,
+        format!("f5-{kind}:{name}"),
+    );
+    if is_builtin {
+        model.defined_structures_mut().insert(target.clone());
+    }
+    model.structure_references_mut().push(StructureRef {
+        target,
+        context,
+        line_text: None,
+    });
+}
+
+fn f5_block_name(rest: &str) -> String {
+    strip_f5_partition(rest.trim_end_matches('{').trim()).to_string()
+}
+
 /// Parses F5 BIG-IP `ltm snatpool`, `ltm snat`, `ltm monitor`, `ltm profile`,
 /// `ltm persistence`, `ltm rule`, `ltm pool`, and `ltm virtual` blocks into `model`.
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
@@ -126,7 +194,7 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
     while idx < lines.len() {
         let trimmed = lines[idx].trim();
         if let Some(rest) = trimmed.strip_prefix("ltm snatpool ") {
-            let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
+            let name = f5_block_name(rest);
             let (block, next_idx) = collect_brace_block(&lines, idx);
             let members = parse_f5_snatpool_members(&block);
             if !members.is_empty() {
@@ -157,65 +225,40 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
             }
             idx = next_idx;
         } else if let Some(rest) = trimmed.strip_prefix("ltm snat ") {
-            let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
+            let name = f5_block_name(rest);
             let (block, next_idx) = collect_brace_block(&lines, idx);
             parse_f5_standalone_snat(&name, &block, model);
             idx = next_idx;
-        } else if let Some(rest) = trimmed.strip_prefix("ltm monitor ") {
-            let header = rest.trim_end_matches('{').trim();
-            let mut parts = header.split_whitespace();
+        } else if let Some((kind_tag, rest)) = trimmed
+            .strip_prefix("ltm monitor ")
+            .map(|r| ("monitor", r))
+            .or_else(|| trimmed.strip_prefix("ltm profile ").map(|r| ("profile", r)))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("ltm persistence ")
+                    .map(|r| ("persistence", r))
+            })
+        {
+            let mut parts = rest.trim_end_matches('{').split_whitespace();
             if let (Some(kind), Some(raw_name)) = (parts.next(), parts.next()) {
-                let mon_name = strip_f5_partition(raw_name).to_string();
-                model.defined_structures_mut().insert(StructureId::new(
-                    StructureKind::ServiceObjectGroup,
-                    format!("f5-monitor:{mon_name}"),
-                ));
-                monitors.insert(mon_name, kind.to_ascii_lowercase());
-            }
-            let (_block, next_idx) = if trimmed.contains('{') {
-                collect_brace_block(&lines, idx)
-            } else {
-                (Vec::new(), idx + 1)
-            };
-            idx = next_idx;
-        } else if let Some(rest) = trimmed.strip_prefix("ltm profile ") {
-            let header = rest.trim_end_matches('{').trim();
-            let mut parts = header.split_whitespace();
-            if let (Some(_kind), Some(raw_name)) = (parts.next(), parts.next()) {
-                let prof_name = strip_f5_partition(raw_name);
-                if !prof_name.is_empty() {
+                let obj_name = strip_f5_partition(raw_name);
+                if !obj_name.is_empty() {
                     model.defined_structures_mut().insert(StructureId::new(
                         StructureKind::ServiceObjectGroup,
-                        format!("f5-profile:{prof_name}"),
+                        format!("f5-{kind_tag}:{obj_name}"),
                     ));
+                    if kind_tag == "monitor" {
+                        monitors.insert(obj_name.to_string(), kind.to_ascii_lowercase());
+                    }
                 }
             }
-            let (_block, next_idx) = if trimmed.contains('{') {
-                collect_brace_block(&lines, idx)
+            idx = if trimmed.contains('{') {
+                collect_brace_block(&lines, idx).1
             } else {
-                (Vec::new(), idx + 1)
+                idx + 1
             };
-            idx = next_idx;
-        } else if let Some(rest) = trimmed.strip_prefix("ltm persistence ") {
-            let header = rest.trim_end_matches('{').trim();
-            let mut parts = header.split_whitespace();
-            if let (Some(_kind), Some(raw_name)) = (parts.next(), parts.next()) {
-                let pers_name = strip_f5_partition(raw_name);
-                if !pers_name.is_empty() {
-                    model.defined_structures_mut().insert(StructureId::new(
-                        StructureKind::ServiceObjectGroup,
-                        format!("f5-persistence:{pers_name}"),
-                    ));
-                }
-            }
-            let (_block, next_idx) = if trimmed.contains('{') {
-                collect_brace_block(&lines, idx)
-            } else {
-                (Vec::new(), idx + 1)
-            };
-            idx = next_idx;
         } else if let Some(rest) = trimmed.strip_prefix("ltm rule ") {
-            let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
+            let name = f5_block_name(rest);
             let (block, next_idx) = collect_brace_block(&lines, idx);
             if let Some(pool_name) = parse_f5_irule_default_pool(&block) {
                 irule_pools.insert(name, pool_name);
@@ -232,22 +275,17 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
     while idx < lines.len() {
         let trimmed = lines[idx].trim();
         if let Some(rest) = trimmed.strip_prefix("ltm pool ") {
-            let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
+            let name = f5_block_name(rest);
             let (block, next_idx) = collect_brace_block(&lines, idx);
             let pool = parse_f5_pool_block(&name, &block, &monitors);
             if let Some(mon) = &pool.health_monitor {
-                let mon_id = StructureId::new(
-                    StructureKind::ServiceObjectGroup,
-                    format!("f5-monitor:{mon}"),
+                record_f5_ref(
+                    model,
+                    "monitor",
+                    mon,
+                    format!("lb_pool {name} monitor"),
+                    is_f5_builtin_monitor(mon),
                 );
-                if is_f5_builtin_monitor(mon) {
-                    model.defined_structures_mut().insert(mon_id.clone());
-                }
-                model.structure_references_mut().push(StructureRef {
-                    target: mon_id,
-                    context: format!("lb_pool {name} monitor"),
-                    line_text: None,
-                });
             }
             model
                 .defined_structures_mut()
@@ -263,7 +301,7 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
     while idx < lines.len() {
         let trimmed = lines[idx].trim();
         if let Some(rest) = trimmed.strip_prefix("ltm virtual ") {
-            let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
+            let name = f5_block_name(rest);
             let (block, next_idx) = collect_brace_block(&lines, idx);
             record_f5_virtual_profile_and_persist_refs(&name, &block, model);
             let empty_pools = BTreeMap::new();
@@ -316,23 +354,18 @@ fn record_f5_virtual_profile_and_persist_refs(
                 let raw_name = line.split_whitespace().next().unwrap_or("");
                 let name = strip_f5_partition(raw_name.trim_end_matches('{').trim());
                 if !name.is_empty() && name != "{" && name != "}" {
-                    let target = StructureId::new(
-                        StructureKind::ServiceObjectGroup,
-                        format!("f5-{kind}:{name}"),
-                    );
                     let is_builtin = if kind == "profile" {
                         is_f5_builtin_profile(name)
                     } else {
                         is_f5_builtin_persistence(name)
                     };
-                    if is_builtin {
-                        model.defined_structures_mut().insert(target.clone());
-                    }
-                    model.structure_references_mut().push(StructureRef {
-                        target,
-                        context: format!("virtual_server {vs_name} {kind}"),
-                        line_text: None,
-                    });
+                    record_f5_ref(
+                        model,
+                        kind,
+                        name,
+                        format!("virtual_server {vs_name} {kind}"),
+                        is_builtin,
+                    );
                 }
                 if line.contains('{') && !line.contains('}') {
                     let (_nested, after_nested) = collect_brace_block(&sub_block, sub_idx);
@@ -374,23 +407,10 @@ fn parse_f5_standalone_snat(name: &str, block: &[&str], model: &mut NeutralConfi
         }
     }
     if let Some(tr_ip) = translation {
-        let match_prefix = origins.first().copied().map(IpPrefix::V4);
         model.security_mut().nat_rules.push(NatRule {
-            name: format!("f5-snat-{name}"),
-            direction: NatDirection::Source,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix,
+            match_prefix: origins.first().copied().map(IpPrefix::V4),
             translated_prefix: Ipv4Prefix::new(tr_ip, 32).ok().map(IpPrefix::V4),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: true,
-            match_route_map: None,
-            reversible: false,
+            ..base_snat_rule(format!("f5-snat-{name}"), NatKind::Static)
         });
     }
 }
@@ -400,12 +420,12 @@ fn parse_f5_standalone_snat(name: &str, block: &[&str], model: &mut NeutralConfi
 pub fn emit_f5_bigip_lb(model: &NeutralConfig) -> String {
     let mut out = String::new();
 
-    for pool in model.lb_pools().into_iter().flat_map(BTreeMap::values) {
+    for pool in lb_pools(model) {
         let _ = writeln!(out, "ltm pool {} {{", pool.name);
         let _ = writeln!(
             out,
             "    load-balancing-mode {}",
-            f5_algorithm_name(pool.algorithm)
+            algo_name(LbVendor::F5Bigip, pool.algorithm)
         );
         if let Some(monitor) = &pool.health_monitor {
             let _ = writeln!(out, "    monitor {monitor}");
@@ -432,11 +452,7 @@ pub fn emit_f5_bigip_lb(model: &NeutralConfig) -> String {
         let _ = writeln!(out, "}}");
     }
 
-    for vs in model
-        .virtual_servers()
-        .into_iter()
-        .flat_map(BTreeMap::values)
-    {
+    for vs in vservers(model) {
         let _ = writeln!(out, "ltm virtual {} {{", vs.name);
         if vs.vrf != DEFAULT_VRF {
             let _ = writeln!(out, "    route-domain {}", vs.vrf);
@@ -610,55 +626,38 @@ fn parse_a10_static_route(rest: &str, model: &mut NeutralConfig) {
         return;
     };
     let ad = toks.get(nh_idx + 1).and_then(|t| t.parse::<u8>().ok());
-    model
-        .routing
-        .static_routes
-        .push(hier_config_ir::StaticRoute {
-            vrf: DEFAULT_VRF.to_string(),
-            prefix: IpPrefix::V4(pfx),
-            next_hop: hier_config_ir::StaticRouteNextHop::Ip {
-                address: IpAddr::V4(nh_ip),
-            },
-            admin_distance: ad,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
+    model.routing.static_routes.push(make_static_route(
+        DEFAULT_VRF.to_string(),
+        IpPrefix::V4(pfx),
+        hier_config_ir::StaticRouteNextHop::Ip {
+            address: IpAddr::V4(nh_ip),
+        },
+        ad,
+    ));
+}
+
+fn parse_mask_or_slash(tok: &str) -> Option<u8> {
+    if let Some(len_s) = tok.strip_prefix('/') {
+        return len_s.parse::<u8>().ok().filter(|&p| p <= 32);
+    }
+    mask_bits_to_plen(u32::from(tok.parse::<Ipv4Addr>().ok()?))
 }
 
 fn parse_a10_ipv4_address(rest: &str) -> Option<Ipv4Prefix> {
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     match tokens.as_slice() {
         [cidr] => cidr.parse::<Ipv4Prefix>().ok(),
-        [ip_s, mask_or_slash] => {
-            let ip = ip_s.parse::<Ipv4Addr>().ok()?;
-            let len = if let Some(len_s) = mask_or_slash.strip_prefix('/') {
-                len_s.parse::<u8>().ok()?
-            } else {
-                let mask = mask_or_slash.parse::<Ipv4Addr>().ok()?;
-                let bits = u32::from(mask);
-                if (!bits).wrapping_add(1).is_power_of_two() && bits != 0 {
-                    u8::try_from(bits.count_ones()).ok()?
-                } else if bits == 0 {
-                    0
-                } else {
-                    return None;
-                }
-            };
-            Ipv4Prefix::new(ip, len).ok()
-        }
+        [ip_s, mask_or_slash] => Ipv4Prefix::new(
+            ip_s.parse::<Ipv4Addr>().ok()?,
+            parse_mask_or_slash(mask_or_slash)?,
+        )
+        .ok(),
         _ => None,
     }
 }
 
 fn parse_a10_interface(name: &str, children: &[&str], model: &mut NeutralConfig) {
-    let iface = model
-        .interfaces
-        .entry(name.to_string())
-        .or_insert_with(|| NeutralInterface::new(name));
+    let iface = ensure_iface(model, name);
     for child in children {
         let line = child.trim();
         if let Some(rest) = line.strip_prefix("ip address ") {
@@ -696,10 +695,7 @@ fn parse_a10_vrrp_vrid(
             if !floating_ips.contains(&ip) {
                 floating_ips.push(ip);
             }
-            let iface = model
-                .interfaces
-                .entry(iface_name.clone())
-                .or_insert_with(|| NeutralInterface::new(iface_name.clone()));
+            let iface = ensure_iface(model, &iface_name);
             if !iface.ipv4_addresses().contains(&pfx) {
                 iface.l3_mut().ipv4_addresses.push(pfx);
             }
@@ -734,112 +730,88 @@ fn parse_a10_as_path_acl(rest: &str, model: &mut NeutralConfig) {
     acl.entries.push(AsPathAccessListEntry { action, regex });
 }
 
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn parse_a10_bgp(asn: u32, children: &[&str], model: &mut NeutralConfig) -> bool {
     let mut proc = BgpProcess::new(asn);
     let mut redistribute_floating = false;
     for child in children {
-        let line = child.trim();
-        if let Some(rid_s) = line.strip_prefix("bgp router-id ") {
-            if let Ok(rid) = rid_s.trim().parse::<Ipv4Addr>() {
-                proc.router_id = Some(rid);
+        let toks: Vec<&str> = child.split_whitespace().collect();
+        match toks.as_slice() {
+            ["bgp", "router-id", rid_s] => proc.router_id = rid_s.parse::<Ipv4Addr>().ok(),
+            ["bgp", "bestpath", "as-path", "multipath-relax"] => proc.multipath_relax = true,
+            ["bgp", "bestpath", "med", "missing-as-worst"] => {
+                proc.bestpath_med_missing_as_worst = true;
             }
-        } else if line == "bgp bestpath as-path multipath-relax" {
-            proc.multipath_relax = true;
-        } else if line == "bgp bestpath med missing-as-worst" {
-            proc.bestpath_med_missing_as_worst = true;
-        } else if let Some(lp_s) = line.strip_prefix("bgp default local-preference ") {
-            if let Ok(lp) = lp_s.trim().parse::<u32>() {
-                proc.default_local_preference = Some(lp);
+            ["bgp", "default", "local-preference", lp_s] => {
+                proc.default_local_preference = lp_s.parse::<u32>().ok();
             }
-        } else if let Some(mp_s) = line.strip_prefix("maximum-paths ") {
-            if let Ok(mp) = mp_s.trim().parse::<u32>() {
-                proc.maximum_paths = Some(mp);
-            }
-        } else if let Some(rest) = line.strip_prefix("network ") {
-            if let Some(pfx) = parse_a10_ipv4_address(rest) {
-                let ip_pfx = IpPrefix::V4(pfx);
-                if !proc.networks.contains(&ip_pfx) {
-                    proc.networks.push(ip_pfx);
-                }
-            } else {
-                let toks: Vec<&str> = rest.split_whitespace().collect();
-                if toks.len() >= 3
-                    && toks[1] == "mask"
-                    && let Some(pfx) = parse_a10_ipv4_address(&format!("{} {}", toks[0], toks[2]))
-                {
-                    let ip_pfx = IpPrefix::V4(pfx);
+            ["maximum-paths", mp_s] => proc.maximum_paths = mp_s.parse::<u32>().ok(),
+            ["network", rest @ ..] => {
+                let pfx = match rest {
+                    [cidr] => cidr.parse::<Ipv4Prefix>().ok(),
+                    [ip_s, "mask", mask_s] | [ip_s, mask_s] => {
+                        parse_a10_ipv4_address(&format!("{ip_s} {mask_s}"))
+                    }
+                    _ => None,
+                };
+                if let Some(p) = pfx {
+                    let ip_pfx = IpPrefix::V4(p);
                     if !proc.networks.contains(&ip_pfx) {
                         proc.networks.push(ip_pfx);
                     }
                 }
             }
-        } else if let Some(rest) = line.strip_prefix("aggregate-address ") {
-            let toks: Vec<&str> = rest.split_whitespace().collect();
-            if let Some(&first) = toks.first()
-                && let Ok(v4) = first.parse::<Ipv4Prefix>()
-            {
-                proc.aggregates.push(BgpAggregate {
-                    prefix: IpPrefix::V4(v4),
-                    summary_only: toks.contains(&"summary-only"),
-                    aggregator: None,
-                    attribute_policy: None,
-                });
-            }
-        } else if let Some(rest) = line.strip_prefix("neighbor ") {
-            let toks: Vec<&str> = rest.split_whitespace().collect();
-            if let Some(Ok(peer_ip)) = toks.first().map(|s| s.parse::<IpAddr>()) {
-                let nbr = proc
-                    .neighbors
-                    .entry(peer_ip)
-                    .or_insert_with(|| BgpNeighbor::new(peer_ip));
-                match toks.get(1..) {
-                    Some(["remote-as", ras_s]) => {
-                        if let Ok(ras) = ras_s.parse::<u32>() {
-                            nbr.remote_as = Some(ras);
-                        }
-                    }
-                    Some(["update-source", src]) => {
-                        if let Ok(src_ip) = src.parse::<IpAddr>() {
-                            nbr.local_address = Some(src_ip);
-                        } else {
-                            nbr.update_source = Some((*src).to_string());
-                        }
-                    }
-                    Some(["filter-list", fl, "in"]) => {
-                        nbr.filter_list_in = Some((*fl).to_string());
-                        model.structure_references_mut().push(StructureRef {
-                            target: StructureId::new(StructureKind::AsPathAccessList, *fl),
-                            context: format!("bgp neighbor {peer_ip} filter-list in"),
-                            line_text: None,
-                        });
-                    }
-                    Some(["filter-list", fl, "out"]) => {
-                        nbr.filter_list_out = Some((*fl).to_string());
-                        model.structure_references_mut().push(StructureRef {
-                            target: StructureId::new(StructureKind::AsPathAccessList, *fl),
-                            context: format!("bgp neighbor {peer_ip} filter-list out"),
-                            line_text: None,
-                        });
-                    }
-                    Some(["route-map", rm, "in"]) => {
-                        nbr.import_policy = Some((*rm).to_string());
-                    }
-                    Some(["route-map", rm, "out"]) => {
-                        nbr.export_policy = Some((*rm).to_string());
-                    }
-                    Some(["activate"]) => {
-                        nbr.activated = Some(true);
-                    }
-                    _ => {}
+            ["aggregate-address", first, tail @ ..] => {
+                if let Ok(v4) = first.parse::<Ipv4Prefix>() {
+                    proc.aggregates.push(BgpAggregate {
+                        prefix: IpPrefix::V4(v4),
+                        summary_only: tail.contains(&"summary-only"),
+                        aggregator: None,
+                        attribute_policy: None,
+                    });
                 }
             }
-        } else if line == "redistribute floating-ip" {
-            redistribute_floating = true;
-        } else if line == "redistribute connected" {
-            proc.redistribute_connected = true;
-        } else if line == "redistribute static" {
-            proc.redistribute_static = true;
+            ["neighbor", peer_s, rest @ ..] => {
+                if let Ok(peer_ip) = peer_s.parse::<IpAddr>() {
+                    let nbr = proc
+                        .neighbors
+                        .entry(peer_ip)
+                        .or_insert_with(|| BgpNeighbor::new(peer_ip));
+                    match rest {
+                        ["remote-as", ras_s] => {
+                            if let Ok(ras) = ras_s.parse::<u32>() {
+                                nbr.remote_as = Some(ras);
+                            }
+                        }
+                        ["update-source", src] => {
+                            if let Ok(src_ip) = src.parse::<IpAddr>() {
+                                nbr.local_address = Some(src_ip);
+                            } else {
+                                nbr.update_source = Some((*src).to_string());
+                            }
+                        }
+                        ["filter-list", fl, dir @ ("in" | "out")] => {
+                            if *dir == "in" {
+                                nbr.filter_list_in = Some((*fl).to_string());
+                            } else {
+                                nbr.filter_list_out = Some((*fl).to_string());
+                            }
+                            model.structure_references_mut().push(StructureRef {
+                                target: StructureId::new(StructureKind::AsPathAccessList, *fl),
+                                context: format!("bgp neighbor {peer_ip} filter-list {dir}"),
+                                line_text: None,
+                            });
+                        }
+                        ["route-map", rm, "in"] => nbr.import_policy = Some((*rm).to_string()),
+                        ["route-map", rm, "out"] => nbr.export_policy = Some((*rm).to_string()),
+                        ["activate"] => nbr.activated = Some(true),
+                        _ => {}
+                    }
+                }
+            }
+            ["redistribute", "floating-ip"] => redistribute_floating = true,
+            ["redistribute", "connected"] => proc.redistribute_connected = true,
+            ["redistribute", "static"] => proc.redistribute_static = true,
+            _ => {}
         }
     }
     model.routing.bgp_processes.push(proc);
@@ -851,9 +823,13 @@ fn parse_a10_bgp(asn: u32, children: &[&str], model: &mut NeutralConfig) -> bool
 pub fn emit_a10_slb(model: &NeutralConfig) -> String {
     let mut out = String::new();
 
-    for pool in model.lb_pools().into_iter().flat_map(BTreeMap::values) {
+    for pool in lb_pools(model) {
         let _ = writeln!(out, "slb service-group {} tcp", pool.name);
-        let _ = writeln!(out, "    method {}", a10_algorithm_name(pool.algorithm));
+        let _ = writeln!(
+            out,
+            "    method {}",
+            algo_name(LbVendor::A10Acos, pool.algorithm)
+        );
         if let Some(monitor) = &pool.health_monitor {
             let _ = writeln!(out, "    health-check {monitor}");
         }
@@ -871,11 +847,7 @@ pub fn emit_a10_slb(model: &NeutralConfig) -> String {
         }
     }
 
-    for vs in model
-        .virtual_servers()
-        .into_iter()
-        .flat_map(BTreeMap::values)
-    {
+    for vs in vservers(model) {
         let _ = writeln!(out, "slb virtual-server {} {}", vs.name, vs.vip);
         if vs.vrf != DEFAULT_VRF {
             let _ = writeln!(out, "    vrf {}", vs.vrf);
@@ -974,11 +946,7 @@ fn flush_haproxy_section(
 pub fn emit_haproxy_lb(model: &NeutralConfig) -> String {
     let mut out = String::new();
 
-    for vs in model
-        .virtual_servers()
-        .into_iter()
-        .flat_map(BTreeMap::values)
-    {
+    for vs in vservers(model) {
         let _ = writeln!(out, "frontend {}", vs.name);
         let port = vs.vip_port.unwrap_or(0);
         let _ = writeln!(out, "    bind {}", format_ip_port(vs.vip, port));
@@ -1009,12 +977,12 @@ pub fn emit_haproxy_lb(model: &NeutralConfig) -> String {
         let _ = writeln!(out, "    default_backend {}", vs.pool_name);
     }
 
-    for pool in model.lb_pools().into_iter().flat_map(BTreeMap::values) {
+    for pool in lb_pools(model) {
         let _ = writeln!(out, "backend {}", pool.name);
         let _ = writeln!(
             out,
             "    balance {}",
-            haproxy_algorithm_name(pool.algorithm)
+            algo_name(LbVendor::HaProxy, pool.algorithm)
         );
         if let Some(monitor) = &pool.health_monitor {
             let _ = writeln!(out, "    option {monitor}");
@@ -1095,6 +1063,15 @@ impl HaProxyFrontendDraft {
     }
 }
 
+fn parse_haproxy_snat(rest: &str) -> Option<SnatMode> {
+    let tok = rest.split_whitespace().next()?;
+    if tok.eq_ignore_ascii_case("automap") {
+        Some(SnatMode::Automap)
+    } else {
+        tok.parse::<IpAddr>().ok().map(SnatMode::Pool)
+    }
+}
+
 fn apply_haproxy_frontend_line(fe: &mut HaProxyFrontendDraft, trimmed: &str) {
     if let Some(rest) = trimmed.strip_prefix("bind ") {
         if let Some(addr_tok) = rest.split_whitespace().next()
@@ -1106,8 +1083,7 @@ fn apply_haproxy_frontend_line(fe: &mut HaProxyFrontendDraft, trimmed: &str) {
     } else if let Some(rest) = trimmed.strip_prefix("default_backend ") {
         fe.pool_name = Some(rest.trim().to_string());
     } else if let Some(rest) = trimmed.strip_prefix("mode ") {
-        let mode = rest.trim();
-        if mode.eq_ignore_ascii_case("tcp") || mode.eq_ignore_ascii_case("http") {
+        if rest.trim().eq_ignore_ascii_case("tcp") || rest.trim().eq_ignore_ascii_case("http") {
             fe.protocol = Some(6);
         }
     } else if let Some(rest) = trimmed.strip_prefix("ip-protocol ") {
@@ -1117,11 +1093,8 @@ fn apply_haproxy_frontend_line(fe: &mut HaProxyFrontendDraft, trimmed: &str) {
     } else if trimmed == "disabled" {
         fe.enabled = false;
     } else if let Some(rest) = trimmed.strip_prefix("source ") {
-        let tok = rest.split_whitespace().next().unwrap_or("");
-        if tok.eq_ignore_ascii_case("automap") {
-            fe.snat = SnatMode::Automap;
-        } else if let Ok(ip) = tok.parse::<IpAddr>() {
-            fe.snat = SnatMode::Pool(ip);
+        if let Some(snat) = parse_haproxy_snat(rest) {
+            fe.snat = snat;
         }
     } else if let Some(rest) = trimmed.strip_prefix("acl-filter ") {
         fe.source_filter_acl = Some(rest.trim().to_string());
@@ -1134,18 +1107,15 @@ fn apply_haproxy_backend_line(
     backend_snat: &mut BTreeMap<String, SnatMode>,
 ) {
     if let Some(rest) = trimmed.strip_prefix("balance ") {
-        pool.algorithm = parse_haproxy_algorithm(rest.trim());
+        pool.algorithm = parse_lb_algorithm(LbVendor::HaProxy, rest.trim());
     } else if let Some(rest) = trimmed.strip_prefix("option ") {
         let opt = rest.trim();
         if opt.starts_with("httpchk") || opt.starts_with("tcp-check") {
             pool.health_monitor = Some(opt.to_string());
         }
     } else if let Some(rest) = trimmed.strip_prefix("source ") {
-        let tok = rest.split_whitespace().next().unwrap_or("");
-        if tok.eq_ignore_ascii_case("automap") {
-            backend_snat.insert(pool.name.clone(), SnatMode::Automap);
-        } else if let Ok(ip) = tok.parse::<IpAddr>() {
-            backend_snat.insert(pool.name.clone(), SnatMode::Pool(ip));
+        if let Some(snat) = parse_haproxy_snat(rest) {
+            backend_snat.insert(pool.name.clone(), snat);
         }
     } else if let Some(rest) = trimmed.strip_prefix("server ") {
         let tokens: Vec<&str> = rest.split_whitespace().collect();
@@ -1156,21 +1126,17 @@ fn apply_haproxy_backend_line(
             let mut i = 2;
             while i < tokens.len() {
                 match tokens[i] {
-                    "weight" => {
-                        if let Some(w) = tokens.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+                    "weight" if i + 1 < tokens.len() => {
+                        if let Ok(w) = tokens[i + 1].parse::<u32>() {
                             member.weight = w;
-                            i += 2;
-                            continue;
+                            i += 1;
                         }
                     }
-                    "disabled" => {
-                        member.enabled = false;
-                    }
-                    "track" => {
-                        if let Some(tid) = tokens.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+                    "disabled" => member.enabled = false,
+                    "track" if i + 1 < tokens.len() => {
+                        if let Ok(tid) = tokens[i + 1].parse::<u32>() {
                             member.track_id = Some(tid);
-                            i += 2;
-                            continue;
+                            i += 1;
                         }
                     }
                     _ => {}
@@ -1182,63 +1148,39 @@ fn apply_haproxy_backend_line(
     }
 }
 
-fn parse_f5_snatpool_members(block: &[&str]) -> Vec<IpAddr> {
-    let mut members = Vec::new();
-    let mut in_members = false;
-    let mut depth = 0i32;
-
-    for raw in block {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if !in_members {
-            if let Some(after) = trimmed.strip_prefix("members")
-                && after.trim_start().starts_with('{')
-            {
-                in_members = true;
-                let opens = i32::try_from(trimmed.matches('{').count()).unwrap_or(0);
-                let closes = i32::try_from(trimmed.matches('}').count()).unwrap_or(0);
-                depth = opens - closes;
-                // Handle inline `members { /Common/198.51.100.1 198.51.100.2 }`
-                if let Some((_, inner)) = trimmed.split_once('{') {
-                    let inner = inner.trim_end_matches('}').trim();
-                    for tok in inner.split_whitespace() {
-                        let cleaned =
-                            strip_f5_partition(tok.trim_matches(|c| c == '{' || c == '}'));
-                        if let Ok(ip) = cleaned.parse::<IpAddr>()
-                            && !members.contains(&ip)
-                        {
-                            members.push(ip);
-                        }
-                    }
-                }
-                if depth <= 0 {
-                    in_members = false;
-                }
-            }
-            continue;
-        }
-
-        let opens = i32::try_from(trimmed.matches('{').count()).unwrap_or(0);
-        let closes = i32::try_from(trimmed.matches('}').count()).unwrap_or(0);
-        let next_depth = depth + opens - closes;
-
-        for tok in trimmed.split_whitespace() {
-            let cleaned = strip_f5_partition(tok.trim_matches(|c| c == '{' || c == '}'));
-            if let Ok(ip) = cleaned.parse::<IpAddr>()
-                && !members.contains(&ip)
-            {
-                members.push(ip);
-            }
-        }
-
-        depth = next_depth;
-        if depth <= 0 {
-            in_members = false;
+fn push_unique_f5_ips(text: &str, out: &mut Vec<IpAddr>) {
+    for tok in text.split_whitespace() {
+        let cleaned = strip_f5_partition(tok.trim_matches(|c| c == '{' || c == '}'));
+        if let Ok(ip) = cleaned.parse::<IpAddr>()
+            && !out.contains(&ip)
+        {
+            out.push(ip);
         }
     }
+}
 
+fn parse_f5_snatpool_members(block: &[&str]) -> Vec<IpAddr> {
+    let mut members = Vec::new();
+    let mut idx = 0;
+    while idx < block.len() {
+        let trimmed = block[idx].trim();
+        if let Some(after) = trimmed.strip_prefix("members")
+            && after.trim_start().starts_with('{')
+        {
+            if let Some((_, inner)) = trimmed.split_once('{') {
+                push_unique_f5_ips(inner, &mut members);
+            }
+            let (sub, next_idx) = collect_brace_block(block, idx);
+            for line in sub {
+                if !line.trim().starts_with('#') {
+                    push_unique_f5_ips(line, &mut members);
+                }
+            }
+            idx = next_idx;
+        } else {
+            idx += 1;
+        }
+    }
     members
 }
 
@@ -1338,18 +1280,16 @@ fn parse_f5_pool_block(
     while idx < block.len() {
         let trimmed = block[idx].trim();
         if let Some(rest) = trimmed.strip_prefix("load-balancing-mode ") {
-            pool.algorithm = parse_f5_algorithm(rest.trim());
-            idx += 1;
+            pool.algorithm = parse_lb_algorithm(LbVendor::F5Bigip, rest.trim());
         } else if let Some(rest) = trimmed.strip_prefix("monitor ") {
             pool.health_monitor = parse_f5_monitor_ref(rest, monitors);
-            idx += 1;
         } else if trimmed.starts_with("members ") && trimmed.ends_with('{') {
             let (members_block, next_idx) = collect_brace_block(block, idx);
             parse_f5_members_block(&members_block, &mut pool.members);
             idx = next_idx;
-        } else {
-            idx += 1;
+            continue;
         }
+        idx += 1;
     }
 
     pool
@@ -1415,36 +1355,20 @@ fn parse_f5_members_block(block: &[&str], out: &mut Vec<PoolMember>) {
 fn build_lb_snat_nat_rule(
     prefix: &str,
     vs_name: &str,
-    pool_name: String,
+    pool_name: &str,
     vip: IpAddr,
     vrf: &str,
     match_acl: Option<String>,
 ) -> NatRule {
     NatRule {
-        name: format!("{prefix}-snat-{vs_name}-{pool_name}"),
-        direction: NatDirection::Source,
-        kind: NatKind::DynamicPool,
         match_acl,
-        match_prefix: match vip {
-            IpAddr::V4(v4) => Ipv4Prefix::new(v4, 32).ok().map(IpPrefix::V4),
-            IpAddr::V6(v6) => hier_config_ir::Ipv6Prefix::new(v6, 128)
-                .ok()
-                .map(IpPrefix::V6),
-        },
-        translated_prefix: None,
-        ip_protocol: None,
-        match_port: None,
-        translated_port: None,
-        pool_name: Some(pool_name),
-        interface: None,
-        vrf: if vrf == DEFAULT_VRF {
-            None
-        } else {
-            Some(vrf.to_string())
-        },
-        overload: true,
-        match_route_map: None,
-        reversible: false,
+        match_prefix: host_ip_prefix(vip),
+        pool_name: Some(pool_name.to_string()),
+        vrf: (vrf != DEFAULT_VRF).then(|| vrf.to_string()),
+        ..base_snat_rule(
+            format!("{prefix}-snat-{vs_name}-{pool_name}"),
+            NatKind::DynamicPool,
+        )
     }
 }
 
@@ -1496,31 +1420,39 @@ fn parse_f5_virtual_block(
     let mut idx = 0;
     while idx < block.len() {
         let trimmed = block[idx].trim();
+        if trimmed.starts_with("source-address-translation") && trimmed.ends_with('{') {
+            let (snat_block, next_idx) = collect_brace_block(block, idx);
+            (snat, snat_pool_name, snat_pool_ips) = parse_f5_snat_block(&snat_block, snatpools);
+            idx = next_idx;
+            continue;
+        }
+        if (trimmed.starts_with("profiles") || trimmed.starts_with("persist"))
+            && trimmed.contains('{')
+        {
+            idx = collect_brace_block(block, idx).1;
+            continue;
+        }
+        if trimmed.starts_with("rules") && trimmed.contains('{') {
+            idx = collect_f5_rules_tokens(block, idx, &mut attached_rules);
+            continue;
+        }
         if let Some(rest) = trimmed.strip_prefix("destination ") {
-            let dest = strip_f5_partition(rest.trim());
-            if let Some((ip, port)) = parse_ip_port(dest) {
+            if let Some((ip, port)) = parse_ip_port(strip_f5_partition(rest.trim())) {
                 vip = Some(ip);
                 vip_port = port;
             }
-            idx += 1;
         } else if let Some(rest) = trimmed.strip_prefix("ip-protocol ") {
             protocol = parse_ip_protocol(rest.trim());
-            idx += 1;
         } else if let Some(rest) = trimmed.strip_prefix("pool ") {
             pool_name = Some(strip_f5_partition(rest.trim()).to_string());
-            idx += 1;
         } else if let Some(rest) = trimmed.strip_prefix("route-domain ") {
             vrf = rest.trim().to_string();
-            idx += 1;
         } else if let Some(rest) = trimmed.strip_prefix("source-filter-acl ") {
             source_filter_acl = Some(rest.trim().to_string());
-            idx += 1;
         } else if trimmed == "disabled" {
             enabled = false;
-            idx += 1;
         } else if trimmed == "snat automap" {
             snat = SnatMode::Automap;
-            idx += 1;
         } else if let Some(rest) = trimmed.strip_prefix("snatpool ") {
             let sp = strip_f5_partition(rest.trim());
             if !sp.is_empty() {
@@ -1532,25 +1464,8 @@ fn parse_f5_virtual_block(
                     snat_pool_ips.clone_from(members);
                 }
             }
-            idx += 1;
-        } else if trimmed.starts_with("source-address-translation") && trimmed.ends_with('{') {
-            let (snat_block, next_idx) = collect_brace_block(block, idx);
-            let (parsed_snat, parsed_pool_name, parsed_pool_ips) =
-                parse_f5_snat_block(&snat_block, snatpools);
-            snat = parsed_snat;
-            snat_pool_name = parsed_pool_name;
-            snat_pool_ips = parsed_pool_ips;
-            idx = next_idx;
-        } else if (trimmed.starts_with("profiles") || trimmed.starts_with("persist"))
-            && trimmed.contains('{')
-        {
-            let (_block, next_idx) = collect_brace_block(block, idx);
-            idx = next_idx;
-        } else if trimmed.starts_with("rules") && trimmed.contains('{') {
-            idx = collect_f5_rules_tokens(block, idx, &mut attached_rules);
-        } else {
-            idx += 1;
         }
+        idx += 1;
     }
 
     if pool_name.is_none() {
@@ -1569,37 +1484,19 @@ fn parse_f5_virtual_block(
         nat_rules.push(build_lb_snat_nat_rule(
             "f5",
             name,
-            sp_name,
+            &sp_name,
             vip,
             &vrf,
             source_filter_acl.clone(),
         ));
     } else if snat == SnatMode::Automap {
         nat_rules.push(NatRule {
-            name: format!("f5-snat-automap-{name}"),
-            direction: NatDirection::Source,
-            kind: NatKind::DynamicPool,
             match_acl: source_filter_acl.clone(),
-            match_prefix: match vip {
-                IpAddr::V4(v4) => Ipv4Prefix::new(v4, 32).ok().map(IpPrefix::V4),
-                IpAddr::V6(v6) => hier_config_ir::Ipv6Prefix::new(v6, 128)
-                    .ok()
-                    .map(IpPrefix::V6),
-            },
-            translated_prefix: None,
+            match_prefix: host_ip_prefix(vip),
             ip_protocol: protocol,
             match_port: vip_port,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: if vrf == DEFAULT_VRF {
-                None
-            } else {
-                Some(vrf.clone())
-            },
-            overload: true,
-            match_route_map: None,
-            reversible: false,
+            vrf: (vrf != DEFAULT_VRF).then(|| vrf.clone()),
+            ..base_snat_rule(format!("f5-snat-automap-{name}"), NatKind::DynamicPool)
         });
     }
 
@@ -1666,32 +1563,12 @@ fn parse_a10_nat_pool(rest: &str) -> Option<NatPool> {
     if toks.len() < 5 {
         return None;
     }
-    let name = toks[0].to_string();
-    let start_ip = toks[1].parse::<Ipv4Addr>().ok()?;
-    let end_ip = toks[2].parse::<Ipv4Addr>().ok()?;
     let mask_idx = toks.iter().position(|&t| t == "netmask")?;
-    let mask_tok = *toks.get(mask_idx + 1)?;
-    let prefix_len = if let Some(len_s) = mask_tok.strip_prefix('/') {
-        len_s.parse::<u8>().ok()?
-    } else {
-        let mask = mask_tok.parse::<Ipv4Addr>().ok()?;
-        let bits = u32::from(mask);
-        if bits == 0 {
-            0
-        } else if (!bits).wrapping_add(1).is_power_of_two() {
-            u8::try_from(bits.count_ones()).ok()?
-        } else {
-            return None;
-        }
-    };
-    if prefix_len > 32 {
-        return None;
-    }
     Some(NatPool {
-        name,
-        start_ip,
-        end_ip,
-        prefix_len,
+        name: toks[0].to_string(),
+        start_ip: toks[1].parse::<Ipv4Addr>().ok()?,
+        end_ip: toks[2].parse::<Ipv4Addr>().ok()?,
+        prefix_len: parse_mask_or_slash(toks.get(mask_idx + 1)?)?,
     })
 }
 
@@ -1709,7 +1586,7 @@ fn parse_a10_service_group(
         let indent = leading_spaces(line);
 
         if let Some(rest) = trimmed.strip_prefix("method ") {
-            pool.algorithm = parse_a10_algorithm(rest.trim());
+            pool.algorithm = parse_lb_algorithm(LbVendor::A10Acos, rest.trim());
             idx += 1;
         } else if let Some(rest) = trimmed.strip_prefix("health-check ") {
             pool.health_monitor = Some(rest.trim().to_string());
@@ -1801,10 +1678,8 @@ fn parse_a10_virtual_server(
 
         if let Some(rest) = trimmed.strip_prefix("vrf ") {
             vrf = rest.trim().to_string();
-            idx += 1;
         } else if trimmed == "disable" {
             vs_enabled = false;
-            idx += 1;
         } else if let Some(rest) = trimmed.strip_prefix("port ") {
             let mut parts = rest.split_whitespace();
             let port = parts
@@ -1815,9 +1690,9 @@ fn parse_a10_virtual_server(
             let (sub, next_idx) = collect_indented_block(children, idx + 1, indent);
             port_blocks.push((port, proto, sub));
             idx = next_idx;
-        } else {
-            idx += 1;
+            continue;
         }
+        idx += 1;
     }
 
     let multiple = port_blocks.len() > 1;
@@ -1880,7 +1755,7 @@ fn parse_a10_virtual_server(
                 nat_rules.push(build_lb_snat_nat_rule(
                     "a10",
                     &vs_name,
-                    np_name,
+                    &np_name,
                     vip,
                     &vrf,
                     source_filter_acl.clone(),
@@ -2002,17 +1877,12 @@ fn parse_ip_port(raw: &str) -> Option<(IpAddr, Option<u16>)> {
 }
 
 fn parse_port_token(raw: &str) -> Option<u16> {
-    let t = raw.trim();
-    if t.eq_ignore_ascii_case("any") || t == "*" || t == "0" {
-        return None;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "any" | "*" | "0" => None,
+        "http" => Some(80),
+        "https" => Some(443),
+        other => other.parse::<u16>().ok().filter(|&p| p != 0),
     }
-    if t.eq_ignore_ascii_case("http") {
-        return Some(80);
-    }
-    if t.eq_ignore_ascii_case("https") {
-        return Some(443);
-    }
-    t.parse::<u16>().ok().filter(|&p| p != 0)
 }
 
 fn format_ip_port(ip: IpAddr, port: u16) -> String {
@@ -2023,21 +1893,12 @@ fn format_ip_port(ip: IpAddr, port: u16) -> String {
 }
 
 fn parse_ip_protocol(raw: &str) -> Option<u8> {
-    if raw.eq_ignore_ascii_case("tcp")
-        || raw.eq_ignore_ascii_case("http")
-        || raw.eq_ignore_ascii_case("https")
-        || raw.eq_ignore_ascii_case("tcp-proxy")
-        || raw.eq_ignore_ascii_case("ssl-proxy")
-    {
-        Some(6)
-    } else if raw.eq_ignore_ascii_case("udp") {
-        Some(17)
-    } else if raw.eq_ignore_ascii_case("icmp") {
-        Some(1)
-    } else if raw.eq_ignore_ascii_case("any") || raw.eq_ignore_ascii_case("ip") {
-        None
-    } else {
-        raw.parse::<u8>().ok()
+    match raw.to_ascii_lowercase().as_str() {
+        "tcp" | "http" | "https" | "tcp-proxy" | "ssl-proxy" => Some(6),
+        "udp" => Some(17),
+        "icmp" => Some(1),
+        "any" | "ip" => None,
+        other => other.parse::<u8>().ok(),
     }
 }
 
@@ -2050,57 +1911,34 @@ fn format_ip_protocol(proto: u8) -> String {
     }
 }
 
-fn parse_f5_algorithm(raw: &str) -> LbAlgorithm {
-    match raw {
-        "ratio-member" | "ratio-node" | "weighted-round-robin" => LbAlgorithm::WeightedRoundRobin,
-        "least-connections-member" | "least-connections-node" => LbAlgorithm::LeastConnections,
-        "source-address-hash" | "predictive-member" => LbAlgorithm::SourceIpHash,
+const fn algo_name(vendor: LbVendor, algo: LbAlgorithm) -> &'static str {
+    match (vendor, algo) {
+        (LbVendor::F5Bigip | LbVendor::A10Acos, LbAlgorithm::RoundRobin) => "round-robin",
+        (LbVendor::HaProxy, LbAlgorithm::RoundRobin) => "roundrobin",
+        (LbVendor::F5Bigip, LbAlgorithm::WeightedRoundRobin) => "ratio-member",
+        (LbVendor::A10Acos, LbAlgorithm::WeightedRoundRobin) => "weighted-rr",
+        (LbVendor::HaProxy, LbAlgorithm::WeightedRoundRobin) => "static-rr",
+        (LbVendor::F5Bigip, LbAlgorithm::LeastConnections) => "least-connections-member",
+        (LbVendor::A10Acos, LbAlgorithm::LeastConnections) => "least-connection",
+        (LbVendor::HaProxy, LbAlgorithm::LeastConnections) => "leastconn",
+        (LbVendor::F5Bigip, LbAlgorithm::SourceIpHash) => "source-address-hash",
+        (LbVendor::A10Acos, LbAlgorithm::SourceIpHash) => "src-ip-hash",
+        (LbVendor::HaProxy, LbAlgorithm::SourceIpHash) => "source",
+    }
+}
+
+fn parse_lb_algorithm(vendor: LbVendor, raw: &str) -> LbAlgorithm {
+    match (vendor, raw) {
+        (LbVendor::F5Bigip, "ratio-member" | "ratio-node" | "weighted-round-robin")
+        | (LbVendor::A10Acos, "weighted-rr")
+        | (LbVendor::HaProxy, "static-rr") => LbAlgorithm::WeightedRoundRobin,
+        (LbVendor::F5Bigip, "least-connections-member" | "least-connections-node")
+        | (LbVendor::A10Acos, "least-connection")
+        | (LbVendor::HaProxy, "leastconn") => LbAlgorithm::LeastConnections,
+        (LbVendor::F5Bigip, "source-address-hash" | "predictive-member")
+        | (LbVendor::A10Acos, "src-ip-hash")
+        | (LbVendor::HaProxy, "source") => LbAlgorithm::SourceIpHash,
         _ => LbAlgorithm::RoundRobin,
-    }
-}
-
-const fn f5_algorithm_name(algo: LbAlgorithm) -> &'static str {
-    match algo {
-        LbAlgorithm::RoundRobin => "round-robin",
-        LbAlgorithm::WeightedRoundRobin => "ratio-member",
-        LbAlgorithm::LeastConnections => "least-connections-member",
-        LbAlgorithm::SourceIpHash => "source-address-hash",
-    }
-}
-
-fn parse_a10_algorithm(raw: &str) -> LbAlgorithm {
-    match raw {
-        "weighted-rr" => LbAlgorithm::WeightedRoundRobin,
-        "least-connection" => LbAlgorithm::LeastConnections,
-        "src-ip-hash" => LbAlgorithm::SourceIpHash,
-        _ => LbAlgorithm::RoundRobin,
-    }
-}
-
-const fn a10_algorithm_name(algo: LbAlgorithm) -> &'static str {
-    match algo {
-        LbAlgorithm::RoundRobin => "round-robin",
-        LbAlgorithm::WeightedRoundRobin => "weighted-rr",
-        LbAlgorithm::LeastConnections => "least-connection",
-        LbAlgorithm::SourceIpHash => "src-ip-hash",
-    }
-}
-
-fn parse_haproxy_algorithm(raw: &str) -> LbAlgorithm {
-    match raw {
-        "static-rr" => LbAlgorithm::WeightedRoundRobin,
-        "leastconn" => LbAlgorithm::LeastConnections,
-        "source" => LbAlgorithm::SourceIpHash,
-        _ => LbAlgorithm::RoundRobin,
-    }
-}
-
-const fn haproxy_algorithm_name(algo: LbAlgorithm) -> &'static str {
-    match algo {
-        LbAlgorithm::RoundRobin => "roundrobin",
-        LbAlgorithm::WeightedRoundRobin => "static-rr",
-        LbAlgorithm::LeastConnections => "leastconn",
-        LbAlgorithm::SourceIpHash => "source",
     }
 }
 
@@ -2108,6 +1946,14 @@ const fn haproxy_algorithm_name(algo: LbAlgorithm) -> &'static str {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    fn assert_lb_roundtrip(vendor: LbVendor, model: &NeutralConfig) {
+        let emitted = emit_lb_config(vendor, model);
+        let mut reparsed = NeutralConfig::new();
+        parse_lb_config(vendor, &emitted, &mut reparsed);
+        assert_eq!(model.lb_pools(), reparsed.lb_pools());
+        assert_eq!(model.virtual_servers(), reparsed.virtual_servers());
+    }
 
     #[test]
     fn f5_bigip_parse_and_emit_round_trip() {
@@ -2159,11 +2005,7 @@ ltm virtual /Common/web-vip {
         assert_eq!(vs.protocol, Some(6));
         assert_eq!(vs.snat, SnatMode::Automap);
 
-        let emitted = emit_lb_config(LbVendor::F5Bigip, &model);
-        let mut reparsed = NeutralConfig::new();
-        parse_f5_bigip_lb(&emitted, &mut reparsed);
-        assert_eq!(model.lb_pools(), reparsed.lb_pools());
-        assert_eq!(model.virtual_servers(), reparsed.virtual_servers());
+        assert_lb_roundtrip(LbVendor::F5Bigip, &model);
     }
 
     #[test]
@@ -2210,11 +2052,7 @@ slb virtual-server api-vs 203.0.113.20
         );
         assert_eq!(vs.source_filter_acl.as_deref(), Some("API_CLIENTS"));
 
-        let emitted = emit_lb_config(LbVendor::A10Acos, &model);
-        let mut reparsed = NeutralConfig::new();
-        parse_a10_slb(&emitted, &mut reparsed);
-        assert_eq!(model.lb_pools(), reparsed.lb_pools());
-        assert_eq!(model.virtual_servers(), reparsed.virtual_servers());
+        assert_lb_roundtrip(LbVendor::A10Acos, &model);
     }
 
     #[test]
@@ -2254,11 +2092,7 @@ backend app-be
         assert_eq!(vs.protocol, Some(6));
         assert_eq!(vs.snat, SnatMode::Automap);
 
-        let emitted = emit_lb_config(LbVendor::HaProxy, &model);
-        let mut reparsed = NeutralConfig::new();
-        parse_haproxy_lb(&emitted, &mut reparsed);
-        assert_eq!(model.lb_pools(), reparsed.lb_pools());
-        assert_eq!(model.virtual_servers(), reparsed.virtual_servers());
+        assert_lb_roundtrip(LbVendor::HaProxy, &model);
     }
 
     #[test]
@@ -2302,11 +2136,7 @@ ltm virtual any-vip {
         assert_eq!(v6_vs.protocol, Some(17));
         assert!(!v6_vs.enabled);
         assert_eq!(v6_vs.source_filter_acl.as_deref(), Some("V6_FILTER"));
-        let f5_out = emit_f5_bigip_lb(&f5_model);
-        let mut f5_re = NeutralConfig::new();
-        parse_f5_bigip_lb(&f5_out, &mut f5_re);
-        assert_eq!(f5_model.virtual_servers(), f5_re.virtual_servers());
-        assert_eq!(f5_model.lb_pools(), f5_re.lb_pools());
+        assert_lb_roundtrip(LbVendor::F5Bigip, &f5_model);
     }
 
     #[test]
@@ -2338,11 +2168,7 @@ slb virtual-server multi-vs 203.0.113.40
                 .virtual_servers()
                 .is_some_and(|m| m.contains_key("multi-vs:443"))
         );
-        let a10_out = emit_a10_slb(&a10_model);
-        let mut a10_re = NeutralConfig::new();
-        parse_a10_slb(&a10_out, &mut a10_re);
-        assert_eq!(a10_model.lb_pools(), a10_re.lb_pools());
-        assert_eq!(a10_model.virtual_servers(), a10_re.virtual_servers());
+        assert_lb_roundtrip(LbVendor::A10Acos, &a10_model);
     }
 
     #[test]
@@ -2376,11 +2202,7 @@ backend edge-be
             fe.snat,
             SnatMode::Pool(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77)))
         );
-        let hap_out = emit_haproxy_lb(&hap_model);
-        let mut hap_re = NeutralConfig::new();
-        parse_haproxy_lb(&hap_out, &mut hap_re);
-        assert_eq!(hap_model.lb_pools(), hap_re.lb_pools());
-        assert_eq!(hap_model.virtual_servers(), hap_re.virtual_servers());
+        assert_lb_roundtrip(LbVendor::HaProxy, &hap_model);
     }
 
     #[test]
@@ -2392,15 +2214,15 @@ backend edge-be
         assert_eq!(parse_ip_protocol("47"), Some(47));
         assert_eq!(format_ip_protocol(47), "47");
         assert_eq!(
-            parse_f5_algorithm("source-address-hash"),
+            parse_lb_algorithm(LbVendor::F5Bigip, "source-address-hash"),
             LbAlgorithm::SourceIpHash
         );
         assert_eq!(
-            parse_a10_algorithm("least-connection"),
+            parse_lb_algorithm(LbVendor::A10Acos, "least-connection"),
             LbAlgorithm::LeastConnections
         );
         assert_eq!(
-            parse_haproxy_algorithm("static-rr"),
+            parse_lb_algorithm(LbVendor::HaProxy, "static-rr"),
             LbAlgorithm::WeightedRoundRobin
         );
     }

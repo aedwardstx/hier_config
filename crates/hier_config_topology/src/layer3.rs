@@ -4,10 +4,10 @@
 
 use crate::advanced::{TunnelEdge, synthesize_tunnel_edges, synthesize_tunnel_l3_edges};
 use crate::layer1::Layer1Topology;
-use crate::layer2::{Layer2Topology, parse_svi_vlan};
+use crate::layer2::{Layer2Topology, is_switchport_l2, parse_svi_vlan};
 use crate::nfv_sdwan::{InlineNfvHop, synthesize_transparent_nfv_l3_edges};
-use crate::snapshot::{NetworkSnapshot, NodeInterface};
-use hier_config_ir::{DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, SwitchportMode};
+use crate::snapshot::{NetworkSnapshot, NodeInterface, device_vlan_is_active};
+use hier_config_ir::{DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
@@ -131,9 +131,7 @@ impl Layer3Topology {
         }
 
         if !tunnel_edges.is_empty() {
-            for te_l3 in synthesize_tunnel_l3_edges(snapshot, tunnel_edges) {
-                edges.insert(te_l3);
-            }
+            edges.extend(synthesize_tunnel_l3_edges(snapshot, tunnel_edges));
         }
 
         let has_nfv = snapshot.devices().values().any(|d| {
@@ -143,9 +141,7 @@ impl Layer3Topology {
                 .is_some_and(|s| !s.transparent_bridges.is_empty())
         });
         if has_nfv {
-            for nfv_l3 in synthesize_transparent_nfv_l3_edges(snapshot, active_l1) {
-                edges.insert(nfv_l3);
-            }
+            edges.extend(synthesize_transparent_nfv_l3_edges(snapshot, active_l1));
         }
 
         synthesize_peer_interface_l3_edges(snapshot, &mut edges);
@@ -224,33 +220,15 @@ fn collect_subnet_buckets(snapshot: &NetworkSnapshot) -> HashMap<IpPrefix, Vec<L
             if !iface.enabled
                 || iface.bundle_id.is_some()
                 || iface.tunnel.is_some()
+                || is_switchport_l2(iface)
                 || (iface.ipv4_addresses().is_empty() && iface.ipv6_addresses().is_empty())
             {
                 continue;
             }
-            if matches!(
-                iface.switchport_mode(),
-                Some(SwitchportMode::Access | SwitchportMode::Trunk)
-            ) {
+            if let Some(svi_vlan) = parse_svi_vlan(&iface.name)
+                && !device_vlan_is_active(device, explicit_vlans, svi_vlan)
+            {
                 continue;
-            }
-            if let Some(svi_vlan) = parse_svi_vlan(&iface.name) {
-                let active = if explicit_vlans {
-                    device
-                        .neutral
-                        .vlans()
-                        .and_then(|vs| vs.get(&svi_vlan))
-                        .is_some_and(|vlan| vlan.active)
-                } else {
-                    device
-                        .neutral
-                        .vlans()
-                        .and_then(|vs| vs.get(&svi_vlan))
-                        .is_none_or(|vlan| vlan.active)
-                };
-                if !active {
-                    continue;
-                }
             }
 
             let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
@@ -283,6 +261,23 @@ fn collect_subnet_buckets(snapshot: &NetworkSnapshot) -> HashMap<IpPrefix, Vec<L
     buckets
 }
 
+pub(crate) fn for_each_peering_addr(
+    ipv4_addresses: &[Ipv4Prefix],
+    ipv6_addresses: &[Ipv6Prefix],
+    mut f: impl FnMut(IpPrefix, IpAddr),
+) {
+    for &prefix in ipv4_addresses {
+        if is_valid_ipv4_peering_address(prefix) {
+            f(IpPrefix::V4(prefix.canonical()), IpAddr::V4(prefix.addr()));
+        }
+    }
+    for &prefix in ipv6_addresses {
+        if is_valid_ipv6_peering_address(prefix) {
+            f(IpPrefix::V6(prefix.canonical()), IpAddr::V6(prefix.addr()));
+        }
+    }
+}
+
 fn insert_interface_prefixes<'a>(
     buckets: &mut HashMap<IpPrefix, Vec<L3Candidate<'a>>>,
     node: &'a str,
@@ -291,29 +286,14 @@ fn insert_interface_prefixes<'a>(
     ipv4_addresses: &[Ipv4Prefix],
     ipv6_addresses: &[Ipv6Prefix],
 ) {
-    for &prefix in ipv4_addresses {
-        if is_valid_ipv4_peering_address(prefix) {
-            let key = IpPrefix::V4(prefix.canonical());
-            buckets.entry(key).or_default().push(L3Candidate {
-                node,
-                interface,
-                vrf,
-                ip: IpAddr::V4(prefix.addr()),
-            });
-        }
-    }
-
-    for &prefix in ipv6_addresses {
-        if is_valid_ipv6_peering_address(prefix) {
-            let key = IpPrefix::V6(prefix.canonical());
-            buckets.entry(key).or_default().push(L3Candidate {
-                node,
-                interface,
-                vrf,
-                ip: IpAddr::V6(prefix.addr()),
-            });
-        }
-    }
+    for_each_peering_addr(ipv4_addresses, ipv6_addresses, |key, ip| {
+        buckets.entry(key).or_default().push(L3Candidate {
+            node,
+            interface,
+            vrf,
+            ip,
+        });
+    });
 }
 
 /// Returns `true` if `prefix` represents a valid IPv4 interface address that
@@ -358,39 +338,7 @@ fn synthesize_unscoped_bucket_edges(
     endpoints: &[L3Candidate<'_>],
     canonical_prefix: IpPrefix,
 ) {
-    let mut any_same_vrf_peer = false;
-    let mut same_node_multi_vrf = false;
-    for (idx, a) in endpoints.iter().enumerate() {
-        for b in &endpoints[idx + 1..] {
-            if a.node == b.node {
-                if a.vrf != b.vrf {
-                    same_node_multi_vrf = true;
-                }
-                continue;
-            }
-            if a.ip == b.ip {
-                continue;
-            }
-            if a.vrf == b.vrf {
-                any_same_vrf_peer = true;
-                insert_l3_edge_pair(edges, a, b, canonical_prefix);
-            }
-        }
-    }
-
-    // When a subnet is unambiguous (no overlapping VRFs on the same device and no
-    // competing same-VRF peerings on that subnet), allow PE-CE / firewall VRFs with
-    // distinct local names (e.g. `vr1` <-> `default`, `vrf CUST` <-> `default`) to peer.
-    if !any_same_vrf_peer && !same_node_multi_vrf {
-        for (idx, a) in endpoints.iter().enumerate() {
-            for b in &endpoints[idx + 1..] {
-                if a.node == b.node || a.ip == b.ip {
-                    continue;
-                }
-                insert_l3_edge_pair(edges, a, b, canonical_prefix);
-            }
-        }
-    }
+    emit_bucket_edges(edges, endpoints, canonical_prefix, false);
 }
 
 fn synthesize_scoped_bucket_edges(
@@ -417,31 +365,37 @@ fn synthesize_scoped_bucket_edges(
         }
     }
 
+    let mut group_cands: Vec<L3Candidate<'_>> = Vec::new();
     for group in domain_buckets.values() {
         if group.len() < 2 {
             continue;
         }
-        emit_scoped_domain_group(edges, endpoints, group, canonical_prefix);
+        group_cands.clear();
+        group_cands.extend(group.iter().map(|&idx| endpoints[idx]));
+        emit_bucket_edges(edges, &group_cands, canonical_prefix, true);
     }
 }
 
-fn emit_scoped_domain_group(
+fn emit_bucket_edges(
     edges: &mut BTreeSet<Layer3Edge>,
-    endpoints: &[L3Candidate<'_>],
-    group: &[usize],
+    candidates: &[L3Candidate<'_>],
     canonical_prefix: IpPrefix,
+    allow_same_node_same_vrf: bool,
 ) {
     let mut any_same_vrf = false;
     let mut same_node_multi_vrf = false;
-    for (pos, &idx_a) in group.iter().enumerate() {
-        let a = &endpoints[idx_a];
-        for &idx_b in &group[pos + 1..] {
-            let b = &endpoints[idx_b];
-            if a.node == b.node && a.vrf != b.vrf {
-                same_node_multi_vrf = true;
-                continue;
+    for (idx, a) in candidates.iter().enumerate() {
+        for b in &candidates[idx + 1..] {
+            if a.node == b.node {
+                if a.vrf != b.vrf {
+                    same_node_multi_vrf = true;
+                    continue;
+                }
+                if !allow_same_node_same_vrf || a.interface == b.interface {
+                    continue;
+                }
             }
-            if a.ip == b.ip || (a.node == b.node && a.interface == b.interface) {
+            if a.ip == b.ip {
                 continue;
             }
             if a.vrf == b.vrf {
@@ -450,18 +404,50 @@ fn emit_scoped_domain_group(
             }
         }
     }
+
+    // When a subnet is unambiguous (no overlapping VRFs on the same device and no
+    // competing same-VRF peerings on that subnet), allow PE-CE / firewall VRFs with
+    // distinct local names (e.g. `vr1` <-> `default`, `vrf CUST` <-> `default`) to peer.
     if !any_same_vrf && !same_node_multi_vrf {
-        for (pos, &idx_a) in group.iter().enumerate() {
-            let a = &endpoints[idx_a];
-            for &idx_b in &group[pos + 1..] {
-                let b = &endpoints[idx_b];
-                if a.ip == b.ip || a.node == b.node {
+        for (idx, a) in candidates.iter().enumerate() {
+            for b in &candidates[idx + 1..] {
+                if a.node == b.node || a.ip == b.ip {
                     continue;
                 }
                 insert_l3_edge_pair(edges, a, b, canonical_prefix);
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_bidirectional_l3_edge(
+    edges: &mut BTreeSet<Layer3Edge>,
+    ep_a: &NodeInterface,
+    ep_b: &NodeInterface,
+    ip_a: IpAddr,
+    ip_b: IpAddr,
+    prefix_ab: IpPrefix,
+    prefix_ba: IpPrefix,
+    vrf_a: &str,
+    vrf_b: &str,
+) {
+    edges.insert(Layer3Edge::new(
+        ep_a.clone(),
+        ep_b.clone(),
+        ip_a,
+        ip_b,
+        prefix_ab,
+        vrf_a.to_string(),
+    ));
+    edges.insert(Layer3Edge::new(
+        ep_b.clone(),
+        ep_a.clone(),
+        ip_b,
+        ip_a,
+        prefix_ba,
+        vrf_b.to_string(),
+    ));
 }
 
 fn insert_l3_edge_pair(
@@ -472,22 +458,17 @@ fn insert_l3_edge_pair(
 ) {
     let ep_a = NodeInterface::new(a.node, a.interface);
     let ep_b = NodeInterface::new(b.node, b.interface);
-    edges.insert(Layer3Edge::new(
-        ep_a.clone(),
-        ep_b.clone(),
+    insert_bidirectional_l3_edge(
+        edges,
+        &ep_a,
+        &ep_b,
         a.ip,
         b.ip,
         canonical_prefix,
-        a.vrf.to_string(),
-    ));
-    edges.insert(Layer3Edge::new(
-        ep_b,
-        ep_a,
-        b.ip,
-        a.ip,
         canonical_prefix,
-        b.vrf.to_string(),
-    ));
+        a.vrf,
+        b.vrf,
+    );
 }
 
 fn synthesize_peer_interface_l3_edges(
@@ -526,62 +507,29 @@ fn synthesize_peer_interface_l3_edges(
             let ep_a = NodeInterface::new(dev_name, iface_name);
             let ep_b = NodeInterface::new(dev_name, peer_name);
 
-            for pfx_a in iface_a.ipv4_addresses() {
-                for pfx_b in iface_b.ipv4_addresses() {
-                    if pfx_a.prefix_len() == pfx_b.prefix_len()
-                        && pfx_a.network() == pfx_b.network()
-                        && pfx_a.addr() != pfx_b.addr()
-                    {
-                        let Ok(canon) = Ipv4Prefix::new(pfx_a.network(), pfx_a.prefix_len()) else {
-                            continue;
-                        };
-                        let prefix = IpPrefix::V4(canon);
-                        edges.insert(Layer3Edge::new(
-                            ep_a.clone(),
-                            ep_b.clone(),
-                            IpAddr::V4(pfx_a.addr()),
-                            IpAddr::V4(pfx_b.addr()),
-                            prefix,
-                            vrf_a.to_string(),
-                        ));
-                        edges.insert(Layer3Edge::new(
-                            ep_b.clone(),
-                            ep_a.clone(),
-                            IpAddr::V4(pfx_b.addr()),
-                            IpAddr::V4(pfx_a.addr()),
-                            prefix,
-                            vrf_b.to_string(),
-                        ));
-                    }
-                }
-            }
+            let iface_addrs =
+                |iface: &hier_config_ir::NeutralInterface| -> Vec<(IpPrefix, IpAddr)> {
+                    iface
+                        .ipv4_addresses()
+                        .iter()
+                        .map(|p| (IpPrefix::V4(p.canonical()), IpAddr::V4(p.addr())))
+                        .chain(
+                            iface
+                                .ipv6_addresses()
+                                .iter()
+                                .map(|p| (IpPrefix::V6(p.canonical()), IpAddr::V6(p.addr()))),
+                        )
+                        .collect()
+                };
+            let addrs_a = iface_addrs(iface_a);
+            let addrs_b = iface_addrs(iface_b);
 
-            for pfx_a in iface_a.ipv6_addresses() {
-                for pfx_b in iface_b.ipv6_addresses() {
-                    if pfx_a.prefix_len() == pfx_b.prefix_len()
-                        && pfx_a.network() == pfx_b.network()
-                        && pfx_a.addr() != pfx_b.addr()
-                    {
-                        let Ok(canon) = Ipv6Prefix::new(pfx_a.network(), pfx_a.prefix_len()) else {
-                            continue;
-                        };
-                        let prefix = IpPrefix::V6(canon);
-                        edges.insert(Layer3Edge::new(
-                            ep_a.clone(),
-                            ep_b.clone(),
-                            IpAddr::V6(pfx_a.addr()),
-                            IpAddr::V6(pfx_b.addr()),
-                            prefix,
-                            vrf_a.to_string(),
-                        ));
-                        edges.insert(Layer3Edge::new(
-                            ep_b.clone(),
-                            ep_a.clone(),
-                            IpAddr::V6(pfx_b.addr()),
-                            IpAddr::V6(pfx_a.addr()),
-                            prefix,
-                            vrf_b.to_string(),
-                        ));
+            for &(pfx_a, ip_a) in &addrs_a {
+                for &(pfx_b, ip_b) in &addrs_b {
+                    if pfx_a == pfx_b && ip_a != ip_b {
+                        insert_bidirectional_l3_edge(
+                            edges, &ep_a, &ep_b, ip_a, ip_b, pfx_a, pfx_a, vrf_a, vrf_b,
+                        );
                     }
                 }
             }
@@ -627,22 +575,17 @@ fn synthesize_unnumbered_l1_l3_edges(
         ) && ip_a != ip_b
             && let (Ok(pfx_a), Ok(pfx_b)) = (Ipv4Prefix::new(ip_a, 32), Ipv4Prefix::new(ip_b, 32))
         {
-            edges.insert(Layer3Edge::new(
-                ep_a.clone(),
-                ep_b.clone(),
+            insert_bidirectional_l3_edge(
+                edges,
+                &ep_a,
+                &ep_b,
                 IpAddr::V4(ip_a),
                 IpAddr::V4(ip_b),
                 IpPrefix::V4(pfx_b),
-                vrf_a.to_string(),
-            ));
-            edges.insert(Layer3Edge::new(
-                ep_b.clone(),
-                ep_a.clone(),
-                IpAddr::V4(ip_b),
-                IpAddr::V4(ip_a),
                 IpPrefix::V4(pfx_a),
-                vrf_b.to_string(),
-            ));
+                vrf_a,
+                vrf_b,
+            );
         }
 
         if has_bgp_interface_neighbor(&dev_a.neutral, &if_a.name)
@@ -655,22 +598,17 @@ fn synthesize_unnumbered_l1_l3_edges(
                     Ipv6Prefix::new(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 64)
             {
                 let prefix = IpPrefix::V6(canon);
-                edges.insert(Layer3Edge::new(
-                    ep_a.clone(),
-                    ep_b.clone(),
+                insert_bidirectional_l3_edge(
+                    edges,
+                    &ep_a,
+                    &ep_b,
                     IpAddr::V6(ll_a),
                     IpAddr::V6(ll_b),
                     prefix,
-                    vrf_a.to_string(),
-                ));
-                edges.insert(Layer3Edge::new(
-                    ep_b,
-                    ep_a,
-                    IpAddr::V6(ll_b),
-                    IpAddr::V6(ll_a),
                     prefix,
-                    vrf_b.to_string(),
-                ));
+                    vrf_a,
+                    vrf_b,
+                );
             }
         }
     }
@@ -693,13 +631,7 @@ fn resolve_routed_unnumbered_iface<'a>(
             return None;
         }
     }
-    if matches!(
-        cur.switchport_mode(),
-        Some(SwitchportMode::Access | SwitchportMode::Trunk)
-    ) {
-        return None;
-    }
-    Some(cur)
+    (!is_switchport_l2(cur)).then_some(cur)
 }
 
 fn resolve_donor_ipv4(

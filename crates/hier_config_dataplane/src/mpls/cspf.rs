@@ -5,7 +5,7 @@
 //! `affinities`, `srlgs`, `rsvp_bandwidth_kbps`) and solves constrained shortest paths for
 //! RSVP-TE tunnels, dynamic SR-TE policies, and SR-TE On-Demand Next-Hop (ODN) templates.
 
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::net::IpAddr;
 
@@ -226,6 +226,13 @@ impl TrafficEngineeringDb {
     }
 }
 
+fn primary_iface_ip(iface: Option<&hier_config_ir::NeutralInterface>) -> Option<IpAddr> {
+    let i = iface?;
+    i.ipv4_addresses()
+        .first()
+        .map(|p| IpAddr::V4(p.addr()))
+        .or_else(|| i.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr())))
+}
 fn build_ted_link(
     snapshot: &NetworkSnapshot,
     from: &str,
@@ -275,12 +282,8 @@ fn build_ted_link(
                 || d.routing.ospf_processes.iter().any(|p| p.sr_mpls_enabled)
         });
 
-    let src_addr = from_if
-        .and_then(|i| i.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr())))
-        .or_else(|| from_if.and_then(|i| i.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr()))));
-    let dst_addr = to_if
-        .and_then(|i| i.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr())))
-        .or_else(|| to_if.and_then(|i| i.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr()))));
+    let src_addr = primary_iface_ip(from_if);
+    let dst_addr = primary_iface_ip(to_if);
 
     TedLink {
         from: from.to_string(),
@@ -361,6 +364,18 @@ impl CspfRequest {
             explicit_hops: Vec::new(),
         }
     }
+
+    pub(crate) fn with_affinities(
+        mut self,
+        exclude_any: &BTreeSet<String>,
+        include_any: &BTreeSet<String>,
+        include_all: &BTreeSet<String>,
+    ) -> Self {
+        self.affinity_exclude_any.clone_from(exclude_any);
+        self.affinity_include_any.clone_from(include_any);
+        self.affinity_include_all.clone_from(include_all);
+        self
+    }
 }
 
 /// Single directed hop in a solved CSPF path.
@@ -414,24 +429,16 @@ pub enum CspfFailureReason {
     },
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct DijkstraState {
-    cost: u64,
-    node: String,
-}
-
-impl Ord for DijkstraState {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .cost
-            .cmp(&self.cost)
-            .then_with(|| other.node.cmp(&self.node))
-    }
-}
-
-impl PartialOrd for DijkstraState {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+impl CspfHop {
+    fn from_link(link: &TedLink, cost: u64) -> Self {
+        Self {
+            from: link.from.clone(),
+            from_iface: link.from_iface.clone(),
+            to: link.to.clone(),
+            to_iface: link.to_iface.clone(),
+            next_hop_ip: link.to_ip,
+            cost,
+        }
     }
 }
 
@@ -513,15 +520,12 @@ fn dijkstra_segment(
 ) -> Result<CspfPath, CspfFailureReason> {
     let mut dist: BTreeMap<String, u64> = BTreeMap::new();
     let mut prev: BTreeMap<String, CspfHop> = BTreeMap::new();
-    let mut heap = BinaryHeap::new();
+    let mut heap: BinaryHeap<Reverse<(u64, String)>> = BinaryHeap::new();
 
     dist.insert(start.to_string(), 0);
-    heap.push(DijkstraState {
-        cost: 0,
-        node: start.to_string(),
-    });
+    heap.push(Reverse((0, start.to_string())));
 
-    while let Some(DijkstraState { cost, node }) = heap.pop() {
+    while let Some(Reverse((cost, node))) = heap.pop() {
         if node == goal {
             break;
         }
@@ -536,24 +540,10 @@ fn dijkstra_segment(
                 continue;
             };
             let next_cost = cost.saturating_add(weight);
-            let is_better = dist.get(&link.to).is_none_or(|&best| next_cost < best);
-            if is_better {
+            if dist.get(&link.to).is_none_or(|&best| next_cost < best) {
                 dist.insert(link.to.clone(), next_cost);
-                prev.insert(
-                    link.to.clone(),
-                    CspfHop {
-                        from: link.from.clone(),
-                        from_iface: link.from_iface.clone(),
-                        to: link.to.clone(),
-                        to_iface: link.to_iface.clone(),
-                        next_hop_ip: link.to_ip,
-                        cost: weight,
-                    },
-                );
-                heap.push(DijkstraState {
-                    cost: next_cost,
-                    node: link.to.clone(),
-                });
+                prev.insert(link.to.clone(), CspfHop::from_link(link, weight));
+                heap.push(Reverse((next_cost, link.to.clone())));
             }
         }
     }
@@ -623,14 +613,7 @@ fn solve_explicit_path(
                     target: ero.target,
                 })?;
             total_cost = total_cost.saturating_add(link.1);
-            all_hops.push(CspfHop {
-                from: link.0.from.clone(),
-                from_iface: link.0.from_iface.clone(),
-                to: link.0.to.clone(),
-                to_iface: link.0.to_iface.clone(),
-                next_hop_ip: link.0.to_ip,
-                cost: link.1,
-            });
+            all_hops.push(CspfHop::from_link(link.0, link.1));
             visited.insert(target_node.clone());
             nodes.push(target_node.clone());
         } else {
@@ -671,6 +654,35 @@ fn solve_explicit_path(
 }
 
 #[cfg(test)]
+pub(crate) fn test_ted_link(
+    from: &str,
+    from_iface: &str,
+    to: &str,
+    igp_metric: u32,
+    delay_us: Option<u32>,
+) -> TedLink {
+    TedLink {
+        from: from.to_string(),
+        from_iface: from_iface.to_string(),
+        to: to.to_string(),
+        to_iface: format!("to-{from}"),
+        from_ip: None,
+        to_ip: None,
+        igp_metric,
+        te_metric: igp_metric,
+        delay_us,
+        affinities: BTreeSet::new(),
+        srlgs: BTreeSet::new(),
+        max_reservable_bw_kbps: None,
+        unreserved_bw_kbps: [u64::MAX; 8],
+        mpls_enabled: true,
+        rsvp_enabled: false,
+        ldp_enabled: false,
+        is_broadcast: false,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
@@ -685,127 +697,99 @@ mod tests {
         affs: &[&str],
         bw: Option<u64>,
     ) -> TedLink {
-        TedLink {
-            from: from.to_string(),
-            from_iface: iface.to_string(),
-            to: to.to_string(),
-            to_iface: "eth0".to_string(),
-            from_ip: None,
-            to_ip: None,
-            igp_metric: igp,
-            te_metric: te,
-            delay_us: delay,
-            affinities: affs.iter().map(|s| (*s).to_string()).collect(),
-            srlgs: BTreeSet::new(),
-            max_reservable_bw_kbps: bw,
-            unreserved_bw_kbps: [bw.unwrap_or(u64::MAX); 8],
-            mpls_enabled: true,
-            rsvp_enabled: true,
-            ldp_enabled: true,
-            is_broadcast: false,
+        let mut link = test_ted_link(from, iface, to, igp, delay);
+        link.to_iface = "eth0".to_string();
+        link.te_metric = te;
+        link.affinities = affs.iter().map(|s| (*s).to_string()).collect();
+        link.max_reservable_bw_kbps = bw;
+        link.unreserved_bw_kbps = [bw.unwrap_or(u64::MAX); 8];
+        link.rsvp_enabled = true;
+        link.ldp_enabled = true;
+        link
+    }
+
+    fn mk_ted(links: Vec<TedLink>) -> TrafficEngineeringDb {
+        let mut ted = TrafficEngineeringDb::default();
+        for link in links {
+            ted.links_by_node.entry(link.to.clone()).or_default();
+            ted.links_by_node
+                .entry(link.from.clone())
+                .or_default()
+                .push(link);
         }
+        ted
     }
 
     #[test]
     fn cspf_delay_metric_prunes_unmeasured_links_and_respects_affinities() {
-        let mut ted = TrafficEngineeringDb::default();
         // A -> B -> D (IGP=10+10, delay=None on A->B)
         // A -> C -> D (IGP=50+50, delay=500+500, affinity="green")
-        ted.links_by_node.insert(
-            "A".into(),
-            vec![
-                mk_link("A", "e1", "B", 10, 10, None, &["red"], Some(1000)),
-                mk_link("A", "e2", "C", 50, 50, Some(500), &["green"], Some(1000)),
-            ],
-        );
-        ted.links_by_node.insert(
-            "B".into(),
-            vec![mk_link(
-                "B",
-                "e1",
-                "D",
-                10,
-                10,
-                Some(100),
-                &["red"],
-                Some(1000),
-            )],
-        );
-        ted.links_by_node.insert(
-            "C".into(),
-            vec![mk_link(
-                "C",
-                "e1",
-                "D",
-                50,
-                50,
-                Some(500),
-                &["green"],
-                Some(1000),
-            )],
-        );
-        ted.links_by_node.insert("D".into(), vec![]);
+        let ted = mk_ted(vec![
+            mk_link("A", "e1", "B", 10, 10, None, &["red"], Some(1000)),
+            mk_link("A", "e2", "C", 50, 50, Some(500), &["green"], Some(1000)),
+            mk_link("B", "e1", "D", 10, 10, Some(100), &["red"], Some(1000)),
+            mk_link("C", "e1", "D", 50, 50, Some(500), &["green"], Some(1000)),
+        ]);
 
-        let req_delay = CspfRequest::simple("A", "D", TeMetricType::Delay);
-        let p = solve_cspf(&ted, &req_delay).expect("delay path via C");
+        let p = solve_cspf(&ted, &CspfRequest::simple("A", "D", TeMetricType::Delay))
+            .expect("delay path via C");
         assert_eq!(p.nodes, vec!["A", "C", "D"]);
         assert_eq!(p.total_cost, 1000);
 
         let mut req_aff = CspfRequest::simple("A", "D", TeMetricType::Igp);
         req_aff.affinity_exclude_any.insert("red".into());
-        let p2 = solve_cspf(&ted, &req_aff).expect("affinity path via C");
-        assert_eq!(p2.nodes, vec!["A", "C", "D"]);
+        assert_eq!(
+            solve_cspf(&ted, &req_aff)
+                .expect("affinity path via C")
+                .nodes,
+            vec!["A", "C", "D"]
+        );
     }
 
     #[test]
     fn cspf_rsvp_priority_bandwidth_preemption_and_strict_loose_ero() {
-        let mut ted = TrafficEngineeringDb::default();
+        let b_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         let mut l_ab = mk_link("A", "e1", "B", 10, 10, Some(100), &[], Some(1000));
-        l_ab.to_ip = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
-        ted.links_by_node.insert(
-            "A".into(),
-            vec![
-                l_ab,
-                mk_link("A", "e2", "C", 20, 20, Some(100), &[], Some(1000)),
-            ],
-        );
-        ted.links_by_node.insert(
-            "B".into(),
-            vec![mk_link("B", "e1", "D", 10, 10, Some(100), &[], Some(1000))],
-        );
-        ted.links_by_node.insert(
-            "C".into(),
-            vec![mk_link("C", "e1", "D", 20, 20, Some(100), &[], Some(1000))],
-        );
-        ted.links_by_node.insert("D".into(), vec![]);
-        ted.ip_to_node
-            .insert(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), "B".into());
+        l_ab.to_ip = Some(b_ip);
+        let mut ted = mk_ted(vec![
+            l_ab,
+            mk_link("A", "e2", "C", 20, 20, Some(100), &[], Some(1000)),
+            mk_link("B", "e1", "D", 10, 10, Some(100), &[], Some(1000)),
+            mk_link("C", "e1", "D", 20, 20, Some(100), &[], Some(1000)),
+        ]);
+        ted.ip_to_node.insert(b_ip, "B".into());
 
+        let te_req = |bw, prio| {
+            let mut r = CspfRequest::simple("A", "D", TeMetricType::Te);
+            r.bandwidth_kbps = bw;
+            r.setup_priority = prio;
+            r
+        };
         // Tunnel 1 reserves 800 kbps at holding_priority = 7.
-        let mut req1 = CspfRequest::simple("A", "D", TeMetricType::Te);
-        req1.bandwidth_kbps = 800;
-        req1.setup_priority = 7;
-        let p1 = solve_cspf(&ted, &req1).expect("tunnel 1 via B");
+        let p1 = solve_cspf(&ted, &te_req(800, 7)).expect("tunnel 1 via B");
         assert_eq!(p1.nodes, vec!["A", "B", "D"]);
         ted.reserve_bandwidth(&p1, 800, 7);
 
         // Tunnel 2 at setup_priority = 7 requesting 500 kbps must avoid B and take C.
-        let mut req2 = CspfRequest::simple("A", "D", TeMetricType::Te);
-        req2.bandwidth_kbps = 500;
-        req2.setup_priority = 7;
-        let p2 = solve_cspf(&ted, &req2).expect("tunnel 2 via C");
-        assert_eq!(p2.nodes, vec!["A", "C", "D"]);
+        assert_eq!(
+            solve_cspf(&ted, &te_req(500, 7))
+                .expect("tunnel 2 via C")
+                .nodes,
+            vec!["A", "C", "D"]
+        );
 
         // Tunnel 3 at setup_priority = 0 requesting 500 kbps CAN preempt prio-7 and take B!
-        let mut req3 = CspfRequest::simple("A", "D", TeMetricType::Te);
-        req3.bandwidth_kbps = 500;
-        req3.setup_priority = 0;
+        let mut req3 = te_req(500, 0);
         req3.explicit_hops = vec![ExplicitPathHop {
             index: 10,
-            target: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            target: b_ip,
             strict: true,
         }];
-        let p3 = solve_cspf(&ted, &req3).expect("tunnel 3 preempts prio-7 via B");
-        assert_eq!(p3.nodes, vec!["A", "B", "D"]);
+        assert_eq!(
+            solve_cspf(&ted, &req3)
+                .expect("tunnel 3 preempts prio-7 via B")
+                .nodes,
+            vec!["A", "B", "D"]
+        );
     }
 }

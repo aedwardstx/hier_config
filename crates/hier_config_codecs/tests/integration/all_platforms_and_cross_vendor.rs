@@ -2,85 +2,21 @@
 //! cross-vendor translation matrix (`IOS <-> EOS <-> Junos`), and `ConfigView`
 //! differential parity for Cisco NX-OS and Cisco IOS-XR.
 
+use crate::common::{
+    ALL_PLATFORMS, assert_config_view_base_parity, assert_default_gw_parity,
+    assert_lossless_roundtrip as assert_lossless_same_vendor_roundtrip,
+    assert_next_vrf_static_route_unsupported, assert_zero_residual, ipv4_acl, ipv6_acl, lower_raw,
+    render_and_relower, repo_root, v4_pfx,
+};
 use hier_config_codecs::platforms::cisco_nxos::canonicalize_nxos_interface_name;
 use hier_config_codecs::platforms::cisco_xr::canonicalize_xr_interface_name;
-use hier_config_codecs::{codec_for_platform, lower_tree, render_tree};
+use hier_config_codecs::{codec_for_platform, lower_tree};
 use hier_config_core::{Platform, Tree, config_view};
-use hier_config_ir::{
-    AclAction, DEFAULT_VRF, IpPrefix, IpProtocol, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig,
-    RenderError, RenderMode, StaticRoute, StaticRouteNextHop, SwitchportMode,
-};
+use hier_config_ir::{AclAction, IpProtocol, NeutralConfig, StaticRouteNextHop, SwitchportMode};
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
 
-const ALL_PLATFORMS: [Platform; 14] = [
-    Platform::AristaEos,
-    Platform::ArubaAoscx,
-    Platform::CiscoIos,
-    Platform::CiscoNxos,
-    Platform::CiscoXr,
-    Platform::FortinetFortios,
-    Platform::Generic,
-    Platform::HpComware5,
-    Platform::HpProcurve,
-    Platform::HuaweiVrp,
-    Platform::JuniperJunos,
-    Platform::NokiaSrl,
-    Platform::RuckusFastiron,
-    Platform::Vyos,
-];
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates dir")
-        .parent()
-        .expect("repo root")
-        .to_path_buf()
-}
-
-fn assert_lossless_same_vendor_roundtrip(platform: Platform, raw: &str) -> NeutralDeviceConfig {
-    let source = Tree::from_str(platform, raw).expect("parse source config");
-    let codec = codec_for_platform(platform).expect("registered codec");
-    assert_eq!(codec.platform(), platform);
-
-    let canonical = codec.canonicalize_tree(&source).expect("canonicalize tree");
-    let lowered = lower_tree(&source).expect("lower tree");
-    let rendered =
-        render_tree(&lowered, platform, RenderMode::Strict).expect("same-vendor strict render");
-    assert!(rendered.dropped_residual.is_none());
-
-    let forward_diff = canonical
-        .config_to_get_to(&rendered.tree)
-        .expect("forward remediation diff");
-    assert!(
-        forward_diff.is_empty(),
-        "expected empty canonical -> rendered diff for {platform:?}, got:\n{:?}\n--- canonical ---\n{:?}\n--- rendered ---\n{:?}",
-        forward_diff.lines(forward_diff.root, false),
-        canonical.lines(canonical.root, false),
-        rendered.tree.lines(rendered.tree.root, false),
-    );
-
-    let reverse_diff = rendered
-        .tree
-        .config_to_get_to(&canonical)
-        .expect("reverse remediation diff");
-    assert!(
-        reverse_diff.is_empty(),
-        "expected empty rendered -> canonical diff for {platform:?}, got:\n{:?}",
-        reverse_diff.lines(reverse_diff.root, false),
-    );
-
-    let relowered = lower_tree(&rendered.tree).expect("re-lower rendered tree");
-    assert_eq!(relowered.neutral, lowered.neutral);
-
-    lowered
-}
-
-// ---------------------------------------------------------------------------
 // 1. All 6 ordered Tier-1 cross-vendor translation pairs (IOS <-> EOS <-> Junos)
-// ---------------------------------------------------------------------------
 
 fn sample_tier1_config(platform: Platform) -> &'static str {
     match platform {
@@ -177,26 +113,12 @@ fn tier1_all_six_ordered_cross_vendor_translation_pairs() {
 
 fn assert_tier1_translation_pair(src_platform: Platform, dst_platform: Platform) {
     let raw = sample_tier1_config(src_platform);
-    let src_tree = Tree::from_str(src_platform, raw).expect("parse source");
-    let lowered = lower_tree(&src_tree).expect("lower source");
-    assert!(
-        lowered.residual.is_empty(),
-        "expected residual-free Tier-1 config for {src_platform:?}, got: {:?}",
-        lowered.residual.leaf_lineages()
-    );
+    let lowered = lower_raw(src_platform, raw);
+    assert_zero_residual(&lowered, &format!("{src_platform:?} Tier-1"));
 
-    let rendered = render_tree(&lowered, dst_platform, RenderMode::Strict)
-        .unwrap_or_else(|e| panic!("translation {src_platform:?} -> {dst_platform:?} failed: {e}"));
-    assert_eq!(rendered.tree.driver.platform, dst_platform);
-    assert!(rendered.dropped_residual.is_none());
-
-    let relowered = lower_tree(&rendered.tree)
-        .unwrap_or_else(|e| panic!("re-lower on {dst_platform:?} failed: {e}"));
-    assert!(
-        relowered.residual.is_empty(),
-        "re-lowered {src_platform:?} -> {dst_platform:?} had residuals: {:?}",
-        relowered.residual.leaf_lineages()
-    );
+    let (rendered_tree, relowered) = render_and_relower(&lowered, dst_platform);
+    assert_eq!(rendered_tree.driver.platform, dst_platform);
+    assert_zero_residual(&relowered, &format!("{src_platform:?} -> {dst_platform:?}"));
 
     assert_tier1_model_preserved(&lowered.neutral, &relowered.neutral);
 }
@@ -220,24 +142,17 @@ fn assert_tier1_model_preserved(expected: &NeutralConfig, actual: &NeutralConfig
         actual.routing.static_routes.len(),
         expected.routing.static_routes.len()
     );
-    assert_eq!(actual.ipv4_acls().unwrap()["EDGE_IN"].lines.len(), 2);
+    let acl = ipv4_acl(actual, "EDGE_IN");
+    assert_eq!(acl.lines.len(), 2);
     assert_eq!(
-        actual.ipv4_acls().unwrap()["EDGE_IN"].lines[0].action,
-        AclAction::Permit
+        (
+            acl.lines[0].action,
+            acl.lines[0].protocol,
+            acl.lines[0].log,
+            acl.lines[1].action
+        ),
+        (AclAction::Permit, IpProtocol::Tcp, true, AclAction::Deny)
     );
-    assert_eq!(
-        actual.ipv4_acls().unwrap()["EDGE_IN"].lines[0].protocol,
-        IpProtocol::Tcp
-    );
-    assert!(actual.ipv4_acls().unwrap()["EDGE_IN"].lines[0].log);
-    assert_eq!(
-        actual.ipv4_acls().unwrap()["EDGE_IN"].lines[1].action,
-        AclAction::Deny
-    );
-    assert_tier1_interfaces_preserved(actual);
-}
-
-fn assert_tier1_interfaces_preserved(actual: &NeutralConfig) {
     assert!(
         actual
             .interfaces
@@ -248,7 +163,7 @@ fn assert_tier1_interfaces_preserved(actual: &NeutralConfig) {
         actual
             .interfaces
             .values()
-            .any(|i| i.ipv4_addresses() == ["192.0.2.1/30".parse::<Ipv4Prefix>().unwrap()])
+            .any(|i| i.ipv4_addresses() == [v4_pfx("192.0.2.1/30")])
     );
     assert!(
         actual
@@ -259,9 +174,7 @@ fn assert_tier1_interfaces_preserved(actual: &NeutralConfig) {
     assert!(actual.interfaces.values().any(|i| !i.enabled));
 }
 
-// ---------------------------------------------------------------------------
 // 2. Exhaustive 14-platform codec registration & lossless round-trip matrix
-// ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_lines)]
 const fn sample_mixed_config_for_platform(platform: Platform) -> &'static str {
@@ -508,17 +421,19 @@ fn integration_fixtures_lossless_roundtrip_across_platforms() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 3. Detailed feature tests for NX-OS, IOS-XR, VyOS, and FortiOS
-// ---------------------------------------------------------------------------
 
 #[test]
 fn cisco_nxos_interface_name_canonicalization() {
-    assert_eq!(canonicalize_nxos_interface_name("Eth1/1"), "Ethernet1/1");
-    assert_eq!(canonicalize_nxos_interface_name("Po10"), "port-channel10");
-    assert_eq!(canonicalize_nxos_interface_name("Lo0"), "loopback0");
-    assert_eq!(canonicalize_nxos_interface_name("Vl100"), "Vlan100");
-    assert_eq!(canonicalize_nxos_interface_name("mgmt0"), "mgmt0");
+    for (input, expected) in [
+        ("Eth1/1", "Ethernet1/1"),
+        ("Po10", "port-channel10"),
+        ("Lo0", "loopback0"),
+        ("Vl100", "Vlan100"),
+        ("mgmt0", "mgmt0"),
+    ] {
+        assert_eq!(canonicalize_nxos_interface_name(input), expected, "{input}");
+    }
 }
 
 #[test]
@@ -576,58 +491,41 @@ ip route 172.16.0.0/16 Eth1/1 192.0.2.2
 ipv6 route ::/0 Eth1/1
 ";
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::CiscoNxos, raw);
+    let m = &lowered.neutral;
+    assert_eq!(m.vlans().expect("vlans").len(), 2);
+    assert!(!m.vlans().unwrap()[&20].active);
     assert_eq!(
-        lowered
-            .neutral
-            .vlans()
-            .map_or(0, std::collections::BTreeMap::len),
-        2
-    );
-    assert!(!lowered.neutral.vlans().unwrap()[&20].active);
-    assert_eq!(
-        lowered.neutral.vrfs["CUST_A"]
-            .route_distinguisher
-            .as_deref(),
+        m.vrfs["CUST_A"].route_distinguisher.as_deref(),
         Some("65001:100")
     );
-    assert_eq!(lowered.neutral.interfaces["Ethernet1/1"].mtu, Some(9216));
+    assert_eq!(m.interfaces["Ethernet1/1"].mtu, Some(9216));
+    assert_eq!(m.interfaces["Ethernet1/1"].ipv4_addresses().len(), 2);
     assert_eq!(
-        lowered.neutral.interfaces["Ethernet1/1"]
-            .ipv4_addresses()
-            .len(),
-        2
-    );
-    assert_eq!(
-        lowered.neutral.interfaces["Ethernet1/2"].bundle_id(),
+        m.interfaces["Ethernet1/2"].bundle_id(),
         Some("port-channel1")
     );
     assert_eq!(
-        lowered.neutral.interfaces["port-channel1"]
+        m.interfaces["port-channel1"]
             .allowed_vlans()
             .map(|v| v.iter().collect::<BTreeSet<_>>()),
         Some(BTreeSet::from([10, 20, 30, 31, 32]))
     );
-    assert_eq!(lowered.neutral.ipv4_acls().unwrap()["IN_V4"].lines.len(), 5);
-    assert_eq!(lowered.neutral.ipv6_acls().unwrap()["IN_V6"].lines.len(), 2);
-    assert_eq!(lowered.neutral.routing.static_routes.len(), 6);
+    assert_eq!(ipv4_acl(m, "IN_V4").lines.len(), 5);
+    assert_eq!(ipv6_acl(m, "IN_V6").lines.len(), 2);
+    assert_eq!(m.routing.static_routes.len(), 6);
 }
 
 #[test]
 fn cisco_xr_full_feature_roundtrip_and_canonicalization() {
-    assert_eq!(
-        canonicalize_xr_interface_name("Gi0/0/0/0"),
-        "GigabitEthernet0/0/0/0"
-    );
-    assert_eq!(
-        canonicalize_xr_interface_name("Te0/0/0/1"),
-        "TenGigE0/0/0/1"
-    );
-    assert_eq!(
-        canonicalize_xr_interface_name("Hu0/0/0/0"),
-        "HundredGigE0/0/0/0"
-    );
-    assert_eq!(canonicalize_xr_interface_name("BE10"), "Bundle-Ether10");
-    assert_eq!(canonicalize_xr_interface_name("Lo0"), "Loopback0");
+    for (input, expected) in [
+        ("Gi0/0/0/0", "GigabitEthernet0/0/0/0"),
+        ("Te0/0/0/1", "TenGigE0/0/0/1"),
+        ("Hu0/0/0/0", "HundredGigE0/0/0/0"),
+        ("BE10", "Bundle-Ether10"),
+        ("Lo0", "Loopback0"),
+    ] {
+        assert_eq!(canonicalize_xr_interface_name(input), expected, "{input}");
+    }
 
     let raw = "\
 hostname xr-core
@@ -680,36 +578,29 @@ router static
    2001:db8:20::/48 2001:db8:1::2
 ";
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::CiscoXr, raw);
+    let m = &lowered.neutral;
     assert_eq!(
-        lowered.neutral.vrfs["TENANT_A"].description.as_deref(),
+        m.vrfs["TENANT_A"].description.as_deref(),
         Some("Tenant A VRF")
     );
     assert_eq!(
-        lowered.neutral.interfaces["GigabitEthernet0/0/0/0"]
+        m.interfaces["GigabitEthernet0/0/0/0"]
             .ipv4_addresses()
             .len(),
         2
     );
     assert_eq!(
-        lowered.neutral.interfaces["GigabitEthernet0/0/0/1.100"].native_vlan(),
+        m.interfaces["GigabitEthernet0/0/0/1.100"].native_vlan(),
         Some(100)
     );
     assert_eq!(
-        lowered.neutral.interfaces["TenGigE0/0/0/2"]
-            .bundle_id
-            .as_deref(),
+        m.interfaces["TenGigE0/0/0/2"].bundle_id(),
         Some("Bundle-Ether10")
     );
-    assert!(!lowered.neutral.interfaces["Bundle-Ether10"].enabled);
-    assert_eq!(lowered.neutral.routing.static_routes.len(), 6);
-    assert_eq!(
-        lowered.neutral.ipv4_acls().unwrap()["EDGE_V4"].lines.len(),
-        5
-    );
-    assert_eq!(
-        lowered.neutral.ipv6_acls().unwrap()["EDGE_V6"].lines.len(),
-        2
-    );
+    assert!(!m.interfaces["Bundle-Ether10"].enabled);
+    assert_eq!(m.routing.static_routes.len(), 6);
+    assert_eq!(ipv4_acl(m, "EDGE_V4").lines.len(), 5);
+    assert_eq!(ipv6_acl(m, "EDGE_V6").lines.len(), 2);
 }
 
 #[test]
@@ -752,31 +643,15 @@ set system ntp server 10.0.0.1
 set system conntrack table-size 262144
 ";
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::Vyos, raw);
-    assert_eq!(
-        lowered.neutral.system.hostname.as_deref(),
-        Some("vyos-edge")
-    );
-    assert_eq!(
-        lowered.neutral.vrfs["CUST"].description.as_deref(),
-        Some("Customer VRF")
-    );
-    assert_eq!(lowered.neutral.interfaces["eth0"].mtu, Some(9000));
-    assert_eq!(
-        lowered.neutral.interfaces["eth0.100"]
-            .ipv4_addresses()
-            .len(),
-        1
-    );
-    assert!(!lowered.neutral.interfaces["bond0"].enabled);
-    assert_eq!(lowered.neutral.routing.static_routes.len(), 5);
-    assert_eq!(
-        lowered.neutral.ipv4_acls().unwrap()["EDGE_V4"].lines.len(),
-        2
-    );
-    assert_eq!(
-        lowered.neutral.ipv6_acls().unwrap()["EDGE_V6"].lines.len(),
-        2
-    );
+    let m = &lowered.neutral;
+    assert_eq!(m.system.hostname.as_deref(), Some("vyos-edge"));
+    assert_eq!(m.vrfs["CUST"].description.as_deref(), Some("Customer VRF"));
+    assert_eq!(m.interfaces["eth0"].mtu, Some(9000));
+    assert_eq!(m.interfaces["eth0.100"].ipv4_addresses().len(), 1);
+    assert!(!m.interfaces["bond0"].enabled);
+    assert_eq!(m.routing.static_routes.len(), 5);
+    assert_eq!(ipv4_acl(m, "EDGE_V4").lines.len(), 2);
+    assert_eq!(ipv6_acl(m, "EDGE_V6").lines.len(), 2);
     assert_eq!(lowered.residual.leaf_lineages().len(), 1);
 }
 
@@ -852,43 +727,16 @@ end
 
 #[test]
 fn unsupported_next_vrf_static_route_rejected_on_new_codecs() {
-    let mut model = NeutralConfig::new();
-    model.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.to_string(),
-        prefix: IpPrefix::V4("10.0.0.0/8".parse::<Ipv4Prefix>().expect("v4")),
-        next_hop: StaticRouteNextHop::NextVrf {
-            vrf: "OTHER".to_string(),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-    let dev = NeutralDeviceConfig::from_model(model);
-
-    for target in [
+    assert_next_vrf_static_route_unsupported(&[
         Platform::CiscoNxos,
         Platform::CiscoXr,
         Platform::Vyos,
         Platform::FortinetFortios,
-    ] {
-        let err = render_tree(&dev, target, RenderMode::Strict)
-            .expect_err("NextVrf static route must return UnsupportedFeature");
-        assert!(matches!(
-            err,
-            RenderError::UnsupportedFeature { platform, .. } if platform == target
-        ));
-    }
+    ]);
 }
 
-// ---------------------------------------------------------------------------
 // 4. ConfigView differential parity tests for Cisco NX-OS and Cisco IOS-XR
-// ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_lines)]
 #[test]
 fn cisco_nxos_differential_parity_with_config_view() {
     let raw = "\
@@ -930,70 +778,8 @@ ip route 0.0.0.0/0 172.16.1.254
     let lowered = lower_tree(&tree).expect("lower nxos");
     let view = config_view(&tree).expect("Cisco NX-OS ConfigView must exist");
 
-    // 1. Hostname parity (CiscoNxosConfigOps lowercases hostname).
-    assert_eq!(
-        lowered
-            .neutral
-            .system
-            .hostname
-            .as_deref()
-            .map(str::to_lowercase),
-        view.hostname()
-    );
-
-    // 2. Default gateway parity.
-    let model_default_gw = lowered.neutral.routing.static_routes.iter().find_map(|r| {
-        if r.vrf == DEFAULT_VRF
-            && r.prefix.to_string() == "0.0.0.0/0"
-            && let StaticRouteNextHop::Ip {
-                address: std::net::IpAddr::V4(v4),
-            } = r.next_hop
-        {
-            return Some(v4);
-        }
-        None
-    });
-    assert_eq!(model_default_gw, view.ipv4_default_gw());
-    assert_eq!(model_default_gw, Some(Ipv4Addr::new(172, 16, 1, 254)));
-
-    // 3. Per-interface parity.
-    for iv in view.interface_views() {
-        let name = iv.name();
-        let iface = lowered
-            .neutral
-            .interfaces
-            .get(name)
-            .unwrap_or_else(|| panic!("interface {name} missing from NeutralConfig"));
-
-        assert_eq!(
-            iface.description.as_deref().unwrap_or(""),
-            iv.description(),
-            "description mismatch on {name}"
-        );
-        assert_eq!(iface.enabled, iv.enabled(), "enabled mismatch on {name}");
-        assert_eq!(
-            iface.vrf().unwrap_or(""),
-            iv.vrf(),
-            "vrf mismatch on {name}"
-        );
-        assert_eq!(
-            iface.bundle_id(),
-            iv.bundle_name().as_deref(),
-            "bundle_name mismatch on {name}"
-        );
-
-        let view_v4: Vec<Ipv4Prefix> = iv
-            .ipv4_interfaces()
-            .into_iter()
-            .map(|ip| Ipv4Prefix::new(ip.address, ip.prefix_len).expect("valid v4"))
-            .collect();
-        assert_eq!(
-            iface.ipv4_addresses(),
-            view_v4,
-            "ipv4_addresses mismatch on {name}"
-        );
-    }
-
+    assert_config_view_base_parity(&lowered.neutral, &view);
+    assert_default_gw_parity(&lowered.neutral, &view, Ipv4Addr::new(172, 16, 1, 254));
     assert_eq!(
         lowered.neutral.interfaces["Ethernet1/1"].switchport_mode(),
         Some(SwitchportMode::Routed)
@@ -1041,72 +827,15 @@ router static
     let lowered = lower_tree(&tree).expect("lower iosxr");
     let view = config_view(&tree).expect("Cisco IOS-XR ConfigView must exist");
 
-    // 1. Hostname parity (CiscoXrConfigOps lowercases hostname).
-    assert_eq!(
-        lowered
-            .neutral
-            .system
-            .hostname
-            .as_deref()
-            .map(str::to_lowercase),
-        view.hostname()
-    );
-
-    // 2. Default gateway parity.
-    let model_default_gw = lowered.neutral.routing.static_routes.iter().find_map(|r| {
-        if r.vrf == DEFAULT_VRF
-            && r.prefix.to_string() == "0.0.0.0/0"
-            && let StaticRouteNextHop::Ip {
-                address: std::net::IpAddr::V4(v4),
-            } = r.next_hop
-        {
-            return Some(v4);
-        }
-        None
-    });
-    assert_eq!(model_default_gw, view.ipv4_default_gw());
-    assert_eq!(model_default_gw, Some(Ipv4Addr::new(203, 0, 113, 2)));
-
-    // 3. Per-interface parity.
+    assert_config_view_base_parity(&lowered.neutral, &view);
+    assert_default_gw_parity(&lowered.neutral, &view, Ipv4Addr::new(203, 0, 113, 2));
     for iv in view.interface_views() {
-        let name = iv.name();
-        let iface = lowered
-            .neutral
-            .interfaces
-            .get(name)
-            .unwrap_or_else(|| panic!("interface {name} missing from NeutralConfig"));
-
-        assert_eq!(
-            iface.description.as_deref().unwrap_or(""),
-            iv.description(),
-            "description mismatch on {name}"
-        );
-        assert_eq!(iface.enabled, iv.enabled(), "enabled mismatch on {name}");
-        assert_eq!(
-            iface.vrf().unwrap_or(""),
-            iv.vrf(),
-            "vrf mismatch on {name}"
-        );
-        assert_eq!(
-            iface.bundle_id(),
-            iv.bundle_name().as_deref(),
-            "bundle_name mismatch on {name}"
-        );
+        let iface = &lowered.neutral.interfaces[iv.name()];
         assert_eq!(
             iface.native_vlan().map(u32::from),
             iv.native_vlan(),
-            "native_vlan mismatch on {name}"
-        );
-
-        let view_v4: Vec<Ipv4Prefix> = iv
-            .ipv4_interfaces()
-            .into_iter()
-            .map(|ip| Ipv4Prefix::new(ip.address, ip.prefix_len).expect("valid v4"))
-            .collect();
-        assert_eq!(
-            iface.ipv4_addresses(),
-            view_v4,
-            "ipv4_addresses mismatch on {name}"
+            "native_vlan mismatch on {}",
+            iv.name()
         );
     }
 }

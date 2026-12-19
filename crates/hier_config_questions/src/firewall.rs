@@ -6,7 +6,7 @@ use hier_config_dataplane::{Dataplane, Flow, StartLocation, TracerouteEngine};
 use hier_config_ir::AclAction;
 use hier_config_topology::NetworkSnapshot;
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerTable, AnswerValue};
 use crate::assertions::AssertionResult;
 use crate::questions::disposition_name;
 
@@ -31,61 +31,25 @@ pub struct ZonePoliciesQuestion {
     pub actions: Vec<AclAction>,
 }
 
+impl_question_builders!(ZonePoliciesQuestion {
+    new_default,
+    push_into nodes => with_node,
+    push_into src_zones => with_src_zone,
+    push_into dst_zones => with_dst_zone,
+    push actions: AclAction => with_action,
+});
+
 impl ZonePoliciesQuestion {
-    /// Creates an unfiltered [`ZonePoliciesQuestion`].
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts results to `node`.
-    #[must_use]
-    pub fn with_node(mut self, node: impl Into<String>) -> Self {
-        self.nodes.push(node.into());
-        self
-    }
-
-    /// Restricts results to rules matching source zone `zone`.
-    #[must_use]
-    pub fn with_src_zone(mut self, zone: impl Into<String>) -> Self {
-        self.src_zones.push(zone.into());
-        self
-    }
-
-    /// Restricts results to rules matching destination zone `zone`.
-    #[must_use]
-    pub fn with_dst_zone(mut self, zone: impl Into<String>) -> Self {
-        self.dst_zones.push(zone.into());
-        self
-    }
-
-    /// Restricts results to rules with `action`.
-    #[must_use]
-    pub fn with_action(mut self, action: AclAction) -> Self {
-        self.actions.push(action);
-        self
-    }
-
     /// Executes the question against `snapshot`, returning a deterministic [`AnswerTable`].
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("rule_index", AnswerColumnType::Integer),
-            AnswerColumn::new("rule_name", AnswerColumnType::String),
-            AnswerColumn::new("src_zones", AnswerColumnType::List),
-            AnswerColumn::new("dst_zones", AnswerColumnType::List),
-            AnswerColumn::new("src_prefixes", AnswerColumnType::List),
-            AnswerColumn::new("dst_prefixes", AnswerColumnType::List),
-            AnswerColumn::new("applications", AnswerColumnType::List),
-            AnswerColumn::new("action", AnswerColumnType::String),
-            AnswerColumn::new("stateful", AnswerColumnType::Boolean),
-            AnswerColumn::new("log", AnswerColumnType::Boolean),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "rule_index": Int, "rule_name": Str, "src_zones": List,
+            "dst_zones": List, "src_prefixes": List, "dst_prefixes": List,
+            "applications": List, "action": Str, "stateful": Bool, "log": Bool,
+        };
 
         let mut rows = Vec::new();
-        for (node_name, device) in snapshot.devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node_name) {
-                continue;
-            }
+        for (node_name, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for (idx, rule) in device.neutral.zone_policies().iter().enumerate() {
                 if !self.actions.is_empty() && !self.actions.contains(&rule.action) {
                     continue;
@@ -120,20 +84,17 @@ impl ZonePoliciesQuestion {
                 let applications: Vec<AnswerValue> =
                     rule.applications.iter().map(AnswerValue::from).collect();
 
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node_name.clone())
-                        .with_value("rule_index", idx)
-                        .with_value("rule_name", rule.name.clone())
-                        .with_value("src_zones", AnswerValue::List(src_zones))
-                        .with_value("dst_zones", AnswerValue::List(dst_zones))
-                        .with_value("src_prefixes", AnswerValue::List(src_prefixes))
-                        .with_value("dst_prefixes", AnswerValue::List(dst_prefixes))
-                        .with_value("applications", AnswerValue::List(applications))
-                        .with_value("action", action_name(rule.action))
-                        .with_value("stateful", rule.stateful)
-                        .with_value("log", rule.log),
-                );
+                rows.push(answer_row! {
+                    "node" => node_name.clone(), "rule_index" => idx,
+                    "rule_name" => rule.name.clone(),
+                    "src_zones" => AnswerValue::List(src_zones),
+                    "dst_zones" => AnswerValue::List(dst_zones),
+                    "src_prefixes" => AnswerValue::List(src_prefixes),
+                    "dst_prefixes" => AnswerValue::List(dst_prefixes),
+                    "applications" => AnswerValue::List(applications),
+                    "action" => action_name(rule.action),
+                    "stateful" => rule.stateful, "log" => rule.log,
+                });
             }
         }
 
@@ -166,42 +127,30 @@ pub fn assert_stateful_bidirectional_reachability(
     for bt in &results {
         if !bt.forward_trace.disposition.is_successful() {
             total_pairs += 1;
-            failing_rows.push(
-                AnswerRow::new()
-                    .with_value(
-                        "forward_disposition",
-                        disposition_name(bt.forward_trace.disposition),
-                    )
-                    .with_value("reverse_disposition", AnswerValue::Null)
-                    .with_value("sessions_created", bt.sessions.len()),
-            );
+            failing_rows.push(answer_row! {
+                "forward_disposition" => disposition_name(bt.forward_trace.disposition),
+                "reverse_disposition" => AnswerValue::Null,
+                "sessions_created" => bt.sessions.len(),
+            });
             continue;
         }
         if bt.reverse_traces.is_empty() {
             total_pairs += 1;
-            failing_rows.push(
-                AnswerRow::new()
-                    .with_value(
-                        "forward_disposition",
-                        disposition_name(bt.forward_trace.disposition),
-                    )
-                    .with_value("reverse_disposition", AnswerValue::Null)
-                    .with_value("sessions_created", bt.sessions.len()),
-            );
+            failing_rows.push(answer_row! {
+                "forward_disposition" => disposition_name(bt.forward_trace.disposition),
+                "reverse_disposition" => AnswerValue::Null,
+                "sessions_created" => bt.sessions.len(),
+            });
             continue;
         }
         for rev in &bt.reverse_traces {
             total_pairs += 1;
             if !rev.disposition.is_successful() {
-                failing_rows.push(
-                    AnswerRow::new()
-                        .with_value(
-                            "forward_disposition",
-                            disposition_name(bt.forward_trace.disposition),
-                        )
-                        .with_value("reverse_disposition", disposition_name(rev.disposition))
-                        .with_value("sessions_created", bt.sessions.len()),
-                );
+                failing_rows.push(answer_row! {
+                    "forward_disposition" => disposition_name(bt.forward_trace.disposition),
+                    "reverse_disposition" => disposition_name(rev.disposition),
+                    "sessions_created" => bt.sessions.len(),
+                });
             }
         }
     }
@@ -226,63 +175,52 @@ pub fn assert_stateful_bidirectional_reachability(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{add_v4_iface, ip_pfx, tcp_flow, v4_pfx};
     use hier_config_dataplane::TcpFlags;
     use hier_config_ir::{
-        IpPrefix, IpProtocol, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
-        PortRange, SecurityZone, ZonePolicyRule,
+        IpProtocol, NeutralConfig, NeutralDeviceConfig, PortRange, SecurityZone, ZonePolicyRule,
     };
     use hier_config_topology::HostEndpoint;
-    use std::net::{IpAddr, Ipv4Addr};
-
-    fn v4(a: u8, b: u8, c: u8, d: u8, len: u8) -> Ipv4Prefix {
-        Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), len).expect("prefix")
-    }
+    use std::net::Ipv4Addr;
 
     fn build_snapshot() -> NetworkSnapshot {
         let mut fw = NeutralConfig::new();
-        let mut p1 = NeutralInterface::new("port1");
-        p1.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 1, 24));
-        fw.interfaces.insert("port1".to_string(), p1);
-
-        let mut p2 = NeutralInterface::new("port2");
-        p2.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 1, 24));
-        fw.interfaces.insert("port2".to_string(), p2);
-
-        fw.security_mut().security_zones.insert(
-            "trust".to_string(),
-            SecurityZone::new("trust").with_interface("port1"),
-        );
-        fw.security_mut().security_zones.insert(
-            "untrust".to_string(),
-            SecurityZone::new("untrust").with_interface("port2"),
-        );
-        fw.security_mut().zone_policies.push(std::sync::Arc::new(
-            ZonePolicyRule::new("allow-https", AclAction::Permit)
-                .with_src_zone("trust")
-                .with_dst_zone("untrust")
-                .with_src_prefix(IpPrefix::V4(v4(192, 0, 2, 0, 24)))
-                .with_dst_prefix(IpPrefix::V4(v4(198, 51, 100, 0, 24)))
-                .with_ip_protocol(IpProtocol::Tcp)
-                .with_dst_port(PortRange::single(443))
-                .with_application("HTTPS")
-                .with_log(true),
-        ));
-        fw.security_mut().zone_policies.push(std::sync::Arc::new(
-            ZonePolicyRule::new("deny-all", AclAction::Deny)
-                .with_src_zone("untrust")
-                .with_dst_zone("trust"),
-        ));
+        add_v4_iface(&mut fw, "port1", "192.0.2.1/24");
+        add_v4_iface(&mut fw, "port2", "198.51.100.1/24");
+        for (z, iface) in [("trust", "port1"), ("untrust", "port2")] {
+            fw.security_mut()
+                .security_zones
+                .insert(z.to_string(), SecurityZone::new(z).with_interface(iface));
+        }
+        fw.security_mut().zone_policies.extend([
+            std::sync::Arc::new(
+                ZonePolicyRule::new("allow-https", AclAction::Permit)
+                    .with_src_zone("trust")
+                    .with_dst_zone("untrust")
+                    .with_src_prefix(ip_pfx("192.0.2.0/24"))
+                    .with_dst_prefix(ip_pfx("198.51.100.0/24"))
+                    .with_ip_protocol(IpProtocol::Tcp)
+                    .with_dst_port(PortRange::single(443))
+                    .with_application("HTTPS")
+                    .with_log(true),
+            ),
+            std::sync::Arc::new(
+                ZonePolicyRule::new("deny-all", AclAction::Deny)
+                    .with_src_zone("untrust")
+                    .with_dst_zone("trust"),
+            ),
+        ]);
 
         NetworkSnapshot::new()
             .with_device("fw1", NeutralDeviceConfig::from_model(fw))
             .with_host(
                 HostEndpoint::new("client", "eth0")
-                    .with_ipv4(v4(192, 0, 2, 10, 24))
+                    .with_ipv4(v4_pfx("192.0.2.10/24"))
                     .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1)),
             )
             .with_host(
                 HostEndpoint::new("server", "eth0")
-                    .with_ipv4(v4(198, 51, 100, 10, 24))
+                    .with_ipv4(v4_pfx("198.51.100.10/24"))
                     .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1)),
             )
     }
@@ -317,41 +255,19 @@ mod tests {
 
     #[test]
     fn assert_stateful_bidirectional_reachability_passes_and_fails() {
-        let snap = build_snapshot();
-        let dp = Dataplane::from_snapshot(&snap);
-
-        let https = Flow {
-            src_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
-            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
-            ip_protocol: 6,
-            src_port: 50000,
-            dst_port: 443,
-            icmp_type: 0,
-            icmp_code: 0,
-            tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
-        };
+        let dp = Dataplane::from_snapshot(&build_snapshot());
+        let syn = TcpFlags::from_bits(TcpFlags::SYN);
         let pass = assert_stateful_bidirectional_reachability(
             &dp,
             &StartLocation::node_vrf("client", "default"),
-            https,
+            tcp_flow("192.0.2.10", "198.51.100.10", 50000, 443, syn),
         );
         assert!(pass.is_passed(), "expected pass: {pass}");
 
-        // Unsolicited from server -> client fails forward direction.
-        let unsolicited = Flow {
-            src_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
-            dst_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
-            ip_protocol: 6,
-            src_port: 50001,
-            dst_port: 443,
-            icmp_type: 0,
-            icmp_code: 0,
-            tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
-        };
         let fail = assert_stateful_bidirectional_reachability(
             &dp,
             &StartLocation::node_vrf("server", "default"),
-            unsolicited,
+            tcp_flow("198.51.100.10", "192.0.2.10", 50001, 443, syn),
         );
         assert!(fail.is_failed(), "expected fail: {fail}");
         assert_eq!(fail.failing_rows.len(), 1);

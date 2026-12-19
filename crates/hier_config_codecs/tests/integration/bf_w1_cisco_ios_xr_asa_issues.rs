@@ -3,42 +3,20 @@
 //! - P2 High: #9385, #8761, #6350, #5814, #6128, #8104, #1835, #5339, #6421, #5686
 //! - P2 Medium: #8816, #8962, #1260, #1296
 
-use std::net::{IpAddr, Ipv4Addr};
+use crate::common::{
+    assert_render_contains, assert_strict_roundtrip, assert_zero_residual, has_ref, ip_pfx, ip4,
+    lower_raw, v4_pfx,
+};
+use std::net::Ipv4Addr;
 
-use hier_config_codecs::{lower_tree, parse_cisco_asa_config, render_tree};
-use hier_config_core::{Platform, Tree};
+use hier_config_codecs::parse_cisco_asa_config;
+use hier_config_core::Platform;
 use hier_config_ir::{
-    AclAction, EigrpKValues, IpPrefix, IpProtocol, Ipv4Prefix, IsisLevel, IsisNetworkType,
-    NatDirection, NatKind, PortRange, RenderMode, StructureId, StructureKind, SwitchportMode,
+    AclAction, EigrpKValues, IpProtocol, IsisLevel, IsisNetworkType, NatDirection, NatKind,
+    PortRange, StructureId, StructureKind, SwitchportMode,
 };
 
-fn lower_raw(platform: Platform, raw: &str) -> hier_config_ir::NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, raw).expect("parse vendor config");
-    lower_tree(&tree).expect("lower vendor config")
-}
-
-fn assert_strict_roundtrip(platform: Platform, ir1: &hier_config_ir::NeutralDeviceConfig) {
-    let rendered = render_tree(ir1, platform, RenderMode::Strict).expect("render strict");
-    let ir2 = lower_tree(&rendered.tree).expect("re-lower strict");
-    assert_eq!(ir1.neutral, ir2.neutral, "strict round-trip model mismatch");
-    let mut r1 = ir1.residual.tree.lines(ir1.residual.tree.root, false);
-    let mut r2 = ir2.residual.tree.lines(ir2.residual.tree.root, false);
-    r1.sort();
-    r2.sort();
-    assert_eq!(r1, r2, "strict round-trip residual line-set mismatch");
-    // Second pass must be byte-for-byte idempotent.
-    let rendered2 = render_tree(&ir2, platform, RenderMode::Strict).expect("re-render strict");
-    let ir3 = lower_tree(&rendered2.tree).expect("re-lower strict 2");
-    assert_eq!(
-        ir2.residual.tree.lines(ir2.residual.tree.root, false),
-        ir3.residual.tree.lines(ir3.residual.tree.root, false),
-        "strict round-trip must be idempotent on pass 2"
-    );
-}
-
-// ---------------------------------------------------------------------------
 // Cisco IOS / IOS-XE (#5858, #9385, #8761, #6350, #5814, #6128, #8104, #5686, #8816, #1260, #1296)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn ios_5858_interface_template_inheritance_and_local_override() {
@@ -62,7 +40,7 @@ interface GigabitEthernet1/0/2
  switchport access vlan 200
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
-    assert!(ir.residual.is_empty(), "expected zero residual for #5858");
+    assert_zero_residual(&ir, "#5858");
 
     let gi1 = &ir.neutral.interfaces["GigabitEthernet1/0/1"];
     assert_eq!(gi1.description.as_deref(), Some("Corp access port"));
@@ -99,10 +77,7 @@ interface GigabitEthernet2/0/1
     assert_eq!(ir.neutral.system.hostname.as_deref(), Some("WLC-PRIMARY"));
     assert!(!ir.neutral.interfaces.contains_key("GigabitEthernet2/0/1"));
     let gi1 = &ir.neutral.interfaces["GigabitEthernet1/0/1"];
-    assert_eq!(
-        gi1.ipv4_addresses(),
-        vec![Ipv4Prefix::new(Ipv4Addr::new(10, 10, 10, 1), 24).unwrap()]
-    );
+    assert_eq!(gi1.ipv4_addresses(), vec![v4_pfx("10.10.10.1/24")]);
 }
 
 #[test]
@@ -118,7 +93,7 @@ route-map BGP_IN permit 10
  set local-preference 200
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
-    assert!(ir.residual.is_empty(), "expected zero residual for #8761");
+    assert_zero_residual(&ir, "#8761");
     assert!(ir.neutral.policy.route_policies.contains_key("CUST_MATCH"));
     assert_eq!(
         ir.neutral.policy.route_policies["BGP_IN"].statements[0]
@@ -126,20 +101,12 @@ route-map BGP_IN permit 10
             .as_deref(),
         Some("CUST_MATCH")
     );
-    assert!(
-        ir.neutral
-            .structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| r.target == StructureId::new(StructureKind::PrefixList, "CUST_PFX"))
-    );
-    assert!(
-        ir.neutral
-            .structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| r.target == StructureId::new(StructureKind::RoutePolicy, "CUST_MATCH"))
-    );
+    assert!(has_ref(&ir.neutral, StructureKind::PrefixList, "CUST_PFX"));
+    assert!(has_ref(
+        &ir.neutral,
+        StructureKind::RoutePolicy,
+        "CUST_MATCH"
+    ));
     assert_strict_roundtrip(Platform::CiscoIos, &ir);
 }
 
@@ -165,13 +132,11 @@ router eigrp 100
             .contains_key("AppGigabitEthernet1/0/1")
     );
     assert_eq!(ir.neutral.routing.eigrp_processes.len(), 1);
-    assert!(
-        ir.neutral
-            .structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| r.target == StructureId::new(StructureKind::PrefixList, "EIGRP_IN_PFX"))
-    );
+    assert!(has_ref(
+        &ir.neutral,
+        StructureKind::PrefixList,
+        "EIGRP_IN_PFX"
+    ));
     assert_strict_roundtrip(Platform::CiscoIos, &ir);
 }
 
@@ -187,13 +152,11 @@ route-map LOCAL_PBR permit 10
 ip local policy route-map LOCAL_PBR
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
-    assert!(
-        ir.neutral
-            .structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| r.target == StructureId::new(StructureKind::RoutePolicy, "LOCAL_PBR"))
-    );
+    assert!(has_ref(
+        &ir.neutral,
+        StructureKind::RoutePolicy,
+        "LOCAL_PBR"
+    ));
     assert_strict_roundtrip(Platform::CiscoIos, &ir);
 }
 
@@ -210,12 +173,7 @@ interface Vlan10
         ir.neutral.interfaces["Vlan10"].local_proxy_arp(),
         "ip local-proxy-arp must be modeled in NeutralInterface.local_proxy_arp()"
     );
-    let out = render_tree(&ir, Platform::CiscoIos, RenderMode::Strict).expect("render");
-    let rendered = out.tree.lines(out.tree.root, false).join("\n");
-    assert!(
-        rendered.contains("ip local-proxy-arp"),
-        "must preserve ip local-proxy-arp losslessly:\n{rendered}"
-    );
+    assert_render_contains(&ir, Platform::CiscoIos, &["ip local-proxy-arp"]);
     assert_strict_roundtrip(Platform::CiscoIos, &ir);
 }
 
@@ -234,26 +192,20 @@ crypto isakmp profile VPN_PROF
  keyring VPN_KEYS
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
-    assert!(
-        ir.neutral
-            .structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| {
-                r.target == StructureId::new(StructureKind::Vrf, "CUST_A")
-                    && r.context == "crypto keyring VPN_KEYS vrf"
-            })
-    );
-    assert!(
-        ir.neutral
-            .structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| {
-                r.target == StructureId::new(StructureKind::Vrf, "CUST_A")
-                    && r.context == "crypto isakmp profile VPN_PROF keyring VPN_KEYS"
-            })
-    );
+    let cust_vrf = StructureId::new(StructureKind::Vrf, "CUST_A");
+    for ctx in [
+        "crypto keyring VPN_KEYS vrf",
+        "crypto isakmp profile VPN_PROF keyring VPN_KEYS",
+    ] {
+        assert!(
+            ir.neutral
+                .structure_references
+                .iter()
+                .flat_map(|v| v.iter())
+                .any(|r| r.target == cust_vrf && r.context == ctx),
+            "{ctx}"
+        );
+    }
     assert_eq!(
         ir.neutral
             .secrets
@@ -274,12 +226,7 @@ interface GigabitEthernet0/1
  no snmp trap link-status
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
-    let out = render_tree(&ir, Platform::CiscoIos, RenderMode::Strict).expect("render");
-    let rendered = out.tree.lines(out.tree.root, false).join("\n");
-    assert!(
-        rendered.contains("no snmp trap link-status"),
-        "must preserve no snmp trap link-status losslessly:\n{rendered}"
-    );
+    assert_render_contains(&ir, Platform::CiscoIos, &["no snmp trap link-status"]);
     assert_strict_roundtrip(Platform::CiscoIos, &ir);
 }
 
@@ -299,12 +246,12 @@ vrf definition TENANT1
  exit-address-family
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
-    assert!(ir.residual.is_empty(), "expected zero residual for #8816");
+    assert_zero_residual(&ir, "#8816");
     let vrf = &ir.neutral.vrfs["TENANT1"];
-    assert!(vrf.import_route_targets.contains("65001:100"));
-    assert!(vrf.import_route_targets.contains("65001:200"));
-    assert!(vrf.export_route_targets.contains("65001:100"));
-    assert!(vrf.export_route_targets.contains("65001:200"));
+    for rt in ["65001:100", "65001:200"] {
+        assert!(vrf.import_route_targets.contains(rt));
+        assert!(vrf.export_route_targets.contains(rt));
+    }
     assert_strict_roundtrip(Platform::CiscoIos, &ir);
 }
 
@@ -334,14 +281,8 @@ zone-pair security ZP_IN_OUT source INSIDE destination OUTSIDE
  service-policy type inspect PM_IN_TO_OUT
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
-    assert!(ir.residual.is_empty(), "expected zero residual for #1260");
-    assert!(
-        ir.neutral
-            .structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| r.target == StructureId::new(StructureKind::Ipv4Acl, "WEB_TRAFFIC"))
-    );
+    assert_zero_residual(&ir, "#1260");
+    assert!(has_ref(&ir.neutral, StructureKind::Ipv4Acl, "WEB_TRAFFIC"));
     let rule = ir
         .neutral
         .zone_policies()
@@ -352,9 +293,7 @@ zone-pair security ZP_IN_OUT source INSIDE destination OUTSIDE
     assert_eq!(rule.action, AclAction::Permit);
     assert!(rule.ip_protocols.contains(&IpProtocol::Tcp));
     assert!(rule.dst_ports.contains(&PortRange::single(443)));
-    assert!(rule.src_prefixes.contains(&IpPrefix::V4(
-        Ipv4Prefix::new(Ipv4Addr::new(10, 1, 0, 0), 24).unwrap()
-    )));
+    assert!(rule.src_prefixes.contains(&ip_pfx("10.1.0.0/24")));
 }
 
 #[test]
@@ -369,13 +308,13 @@ interface GigabitEthernet0/0
  ip inspect CBAC_FW out
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
-    assert!(ir.residual.is_empty(), "expected zero residual for #1296");
+    assert_zero_residual(&ir, "#1296");
     assert!(ir.neutral.firewall_sessions().enabled);
     let ext = ir.vendor_ext.as_deref().expect("vendor_ext").data();
     let grp = ext.cbac_groups.get("CBAC_FW").expect("CBAC group lowered");
-    assert!(grp.protocols.contains("tcp"));
-    assert!(grp.protocols.contains("udp"));
-    assert!(grp.protocols.contains("icmp"));
+    for proto in ["tcp", "udp", "icmp"] {
+        assert!(grp.protocols.contains(proto));
+    }
     assert_eq!(
         ext.interface_cbac_out
             .get("GigabitEthernet0/0")
@@ -385,9 +324,7 @@ interface GigabitEthernet0/0
     assert_strict_roundtrip(Platform::CiscoIos, &ir);
 }
 
-// ---------------------------------------------------------------------------
 // Cisco IOS-XR (#4228, #10136, #1835)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn xr_4228_parameterized_rpl_definition_and_call_site_substitution() {
@@ -417,7 +354,7 @@ router bgp 65001
  !
 ";
     let ir = lower_raw(Platform::CiscoXr, cfg);
-    assert!(ir.residual.is_empty(), "expected zero residual for #4228");
+    assert_zero_residual(&ir, "#4228");
 
     let pol250 = &ir.neutral.policy.route_policies["SET_LP(CUST_PFX,250)"];
     assert_eq!(pol250.statements[0].match_prefix_lists, vec!["CUST_PFX"]);
@@ -432,8 +369,7 @@ router bgp 65001
             .as_deref(),
         Some("SET_LP(CUST_PFX,250)")
     );
-    let nbr =
-        &ir.neutral.routing.bgp_processes[0].neighbors[&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))];
+    let nbr = &ir.neutral.routing.bgp_processes[0].neighbors[&ip4(192, 0, 2, 2)];
     assert_eq!(nbr.import_policy.as_deref(), Some("SET_LP(CUST_PFX,300)"));
 
     assert_strict_roundtrip(Platform::CiscoXr, &ir);
@@ -479,19 +415,16 @@ router isis CORE
 ";
     let ir = lower_raw(Platform::CiscoXr, cfg);
     assert_eq!(ir.neutral.routing.isis_processes.len(), 1);
-    let out = render_tree(&ir, Platform::CiscoXr, RenderMode::Strict).expect("render");
-    let rendered = out.tree.lines(out.tree.root, false).join("\n");
-    for needle in [
-        "flex-algo 128",
-        "segment-routing mpls",
-        "prefix-sid index 100",
-        "fast-reroute per-prefix ti-lfa",
-    ] {
-        assert!(
-            rendered.contains(needle),
-            "must preserve `{needle}` losslessly:\n{rendered}"
-        );
-    }
+    assert_render_contains(
+        &ir,
+        Platform::CiscoXr,
+        &[
+            "flex-algo 128",
+            "segment-routing mpls",
+            "prefix-sid index 100",
+            "fast-reroute per-prefix ti-lfa",
+        ],
+    );
 
     let isis = &ir.neutral.routing.isis_processes[0];
     assert_eq!(isis.tag, "CORE");
@@ -507,11 +440,7 @@ router isis CORE
     assert_eq!(gi0.network_type, Some(IsisNetworkType::PointToPoint));
     assert_eq!(gi0.level, Some(IsisLevel::Level2));
     assert_eq!(gi0.metric_l2, Some(50));
-    assert!(
-        ir.residual.is_empty(),
-        "xr_10136 must lower with zero residual, got: {:?}",
-        ir.residual.leaf_lineages()
-    );
+    assert_zero_residual(&ir, "xr_10136");
 
     assert_strict_roundtrip(Platform::CiscoXr, &ir);
 }
@@ -528,24 +457,19 @@ class-map match-any VOICE
  end-class-map
 ";
     let ir = lower_raw(Platform::CiscoXr, cfg);
-    let out = render_tree(&ir, Platform::CiscoXr, RenderMode::Strict).expect("render");
-    let rendered = out.tree.lines(out.tree.root, false).join("\n");
-    for needle in [
-        "class-map match-any VOICE",
-        "match not dscp default",
-        "match not cos 0",
-    ] {
-        assert!(
-            rendered.contains(needle),
-            "must preserve `{needle}` losslessly:\n{rendered}"
-        );
-    }
+    assert_render_contains(
+        &ir,
+        Platform::CiscoXr,
+        &[
+            "class-map match-any VOICE",
+            "match not dscp default",
+            "match not cos 0",
+        ],
+    );
     assert_strict_roundtrip(Platform::CiscoXr, &ir);
 }
 
-// ---------------------------------------------------------------------------
 // Cisco ASA (#6993, #3086, #5339, #6421, #8962)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn asa_6993_multiple_context_mode_and_allocate_interface() {
@@ -592,15 +516,16 @@ object network WEB_SRV
     let model = parse_cisco_asa_config(cfg);
     // Static Object NAT (WEB_SRV) must sort BEFORE Dynamic Object NAT (CORP_NET),
     // and emit both outbound SNAT and inbound pre-ACL DNAT with port translation.
-    assert_eq!(model.nat_rules().len(), 3);
+    let rules = model.nat_rules();
+    assert_eq!(rules.len(), 3);
     assert_eq!(
         (
-            model.nat_rules()[0].name.as_str(),
-            model.nat_rules()[0].direction,
-            model.nat_rules()[0].kind,
-            model.nat_rules()[0].ip_protocol,
-            model.nat_rules()[0].match_port,
-            model.nat_rules()[0].translated_port,
+            rules[0].name.as_str(),
+            rules[0].direction,
+            rules[0].kind,
+            rules[0].ip_protocol,
+            rules[0].match_port,
+            rules[0].translated_port,
         ),
         (
             "asa-nat-s2-WEB_SRV",
@@ -613,34 +538,26 @@ object network WEB_SRV
     );
     assert_eq!(
         (
-            model.nat_rules()[1].name.as_str(),
-            model.nat_rules()[1].direction,
-            model.nat_rules()[1].kind,
-            model.nat_rules()[1].match_prefix,
-            model.nat_rules()[1].translated_prefix,
-            model.nat_rules()[1].match_port,
-            model.nat_rules()[1].translated_port,
+            rules[1].name.as_str(),
+            rules[1].direction,
+            rules[1].kind,
+            rules[1].match_prefix,
+            rules[1].translated_prefix,
+            rules[1].match_port,
+            rules[1].translated_port,
         ),
         (
             "asa-nat-s2-WEB_SRV-inbound-dnat",
             NatDirection::Destination,
             NatKind::Static,
-            Some(IpPrefix::V4(
-                Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 10), 32).unwrap()
-            )),
-            Some(IpPrefix::V4(
-                Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 10), 32).unwrap()
-            )),
+            Some(ip_pfx("203.0.113.10/32")),
+            Some(ip_pfx("10.0.0.10/32")),
             Some(8080),
             Some(80),
         )
     );
     assert_eq!(
-        (
-            model.nat_rules()[2].name.as_str(),
-            model.nat_rules()[2].kind,
-            model.nat_rules()[2].overload,
-        ),
+        (rules[2].name.as_str(), rules[2].kind, rules[2].overload),
         ("asa-nat-s2-CORP_NET", NatKind::DynamicPool, true)
     );
 }
@@ -660,13 +577,7 @@ access-group OUTSIDE_IN in interface outside per-user-override
         model.interfaces["GigabitEthernet0/0"].ingress_ipv4_acl(),
         Some("OUTSIDE_IN")
     );
-    assert!(
-        model
-            .structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| r.target == StructureId::new(StructureKind::Ipv4Acl, "OUTSIDE_IN"))
-    );
+    assert!(has_ref(&model, StructureKind::Ipv4Acl, "OUTSIDE_IN"));
 }
 
 #[test]
@@ -695,27 +606,17 @@ aaa-server RADIUS_GRP (mgmt) host 10.2.2.20
         .expect("management")
         .aaa
         .login_lists;
-    let tacacs = login_lists
-        .iter()
-        .find(|l| l.list_name == "TACACS_GRP")
-        .expect("TACACS_GRP parsed");
-    assert!(tacacs.methods.contains(&"tacacs+".to_string()));
-    assert!(
-        tacacs
-            .methods
-            .contains(&"host:10.1.1.10@GigabitEthernet0/1".to_string())
-    );
-
-    let radius = login_lists
-        .iter()
-        .find(|l| l.list_name == "RADIUS_GRP")
-        .expect("RADIUS_GRP parsed");
-    assert!(radius.methods.contains(&"radius".to_string()));
-    assert!(
-        radius
-            .methods
-            .contains(&"host:10.2.2.20@Management0/0".to_string())
-    );
+    for (grp, proto, host) in [
+        ("TACACS_GRP", "tacacs+", "host:10.1.1.10@GigabitEthernet0/1"),
+        ("RADIUS_GRP", "radius", "host:10.2.2.20@Management0/0"),
+    ] {
+        let list = login_lists
+            .iter()
+            .find(|l| l.list_name == grp)
+            .unwrap_or_else(|| panic!("{grp} parsed"));
+        assert!(list.methods.iter().any(|m| m == proto));
+        assert!(list.methods.iter().any(|m| m == host));
+    }
     assert_eq!(
         model
             .secrets
@@ -724,13 +625,11 @@ aaa-server RADIUS_GRP (mgmt) host 10.2.2.20
             .map(hier_config_ir::SecretValue::reveal),
         Some("tacSecret1")
     );
-    assert!(
-        model
-            .structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| r.target == StructureId::new(StructureKind::Interface, "GigabitEthernet0/1"))
-    );
+    assert!(has_ref(
+        &model,
+        StructureKind::Interface,
+        "GigabitEthernet0/1"
+    ));
 }
 
 #[test]
@@ -763,10 +662,7 @@ router eigrp 100
     assert_eq!(proc.asn, 100);
     assert_eq!(proc.router_id, Some(Ipv4Addr::new(192, 0, 2, 1)));
     assert_eq!(proc.networks.len(), 1);
-    assert_eq!(
-        proc.networks[0].prefix,
-        Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24).unwrap()
-    );
+    assert_eq!(proc.networks[0].prefix, v4_pfx("10.0.0.0/24"));
     assert!(proc.passive_interface_default);
     assert!(proc.active_interfaces.contains("GigabitEthernet0/1"));
     assert!(proc.redistribute_connected);
@@ -802,7 +698,7 @@ router bgp 65001
  neighbor 192.0.2.3 advertise-map ADV_RM non-exist-map NON_EXIST_RM
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
-    assert!(ir.residual.is_empty(), "expected zero residual");
+    assert_zero_residual(&ir, "ios_bgp_adv");
     let bgp = &ir.neutral.routing.bgp_processes[0];
     assert!(bgp.deterministic_med);
     assert!(bgp.always_compare_med);
@@ -812,13 +708,13 @@ router bgp 65001
     assert_eq!(bgp.conditional_injections[0].exist_map, "AGG_EXIST");
     assert!(bgp.conditional_injections[0].copy_attributes);
 
-    let n2 = &bgp.neighbors[&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))];
+    let n2 = &bgp.neighbors[&ip4(192, 0, 2, 2)];
     assert_eq!(n2.conditional_advertisements.len(), 1);
     assert!(n2.conditional_advertisements[0].advertise_when_exists);
     assert_eq!(n2.conditional_advertisements[0].advertise_map, "ADV_RM");
     assert_eq!(n2.conditional_advertisements[0].condition_map, "EXIST_RM");
 
-    let n3 = &bgp.neighbors[&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3))];
+    let n3 = &bgp.neighbors[&ip4(192, 0, 2, 3)];
     assert_eq!(n3.conditional_advertisements.len(), 1);
     assert!(!n3.conditional_advertisements[0].advertise_when_exists);
     assert_eq!(

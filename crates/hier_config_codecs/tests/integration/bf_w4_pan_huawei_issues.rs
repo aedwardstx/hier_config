@@ -11,18 +11,16 @@
 //!   `security-policy`, `nat-policy`, `nat address-group`, and `nat server`
 //!   with lossless round-tripping)
 
-use std::net::{IpAddr, Ipv4Addr};
-
-use hier_config_codecs::{emit_palo_alto_set, lower_tree, parse_palo_alto_config, render_tree};
-use hier_config_core::{Platform, Tree};
-use hier_config_ir::{
-    AclAction, IpPrefix, IpProtocol, NatDirection, NatKind, PortRange, RenderMode,
-    StaticRouteNextHop,
+use crate::common::{
+    assert_contains_all, ip_pfx, ip4, lower_raw, render_and_relower, sec_zone, v4_pfx,
 };
+use std::net::Ipv4Addr;
 
-// ---------------------------------------------------------------------------
+use hier_config_codecs::{emit_palo_alto_set, parse_palo_alto_config};
+use hier_config_core::Platform;
+use hier_config_ir::{AclAction, IpProtocol, NatDirection, NatKind, PortRange, StaticRouteNextHop};
+
 // [P2 Partial] #10441: PAN-OS 10.2+ logical-router (set + braces formats)
-// ---------------------------------------------------------------------------
 
 #[test]
 #[allow(clippy::cognitive_complexity)]
@@ -65,7 +63,7 @@ fn issue_10441_panos_logical_router_set_format() {
         model.routing.static_routes[0].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "ethernet1/2".to_string(),
-            address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 254)),
+            address: ip4(198, 51, 100, 254),
         }
     );
 
@@ -86,8 +84,10 @@ fn issue_10441_panos_logical_router_set_format() {
     assert_eq!(bgp.vrf, "vrf-corp");
     assert_eq!(bgp.local_as, 65100);
     assert_eq!(bgp.router_id, Some(Ipv4Addr::new(198, 51, 100, 1)));
-    let peer_ip: IpAddr = "198.51.100.2".parse().expect("peer ip");
-    let nbr = bgp.neighbors.get(&peer_ip).expect("bgp neighbor");
+    let nbr = bgp
+        .neighbors
+        .get(&ip4(198, 51, 100, 2))
+        .expect("bgp neighbor");
     assert_eq!(nbr.remote_as, Some(65200));
     assert_eq!(nbr.peer_group.as_deref(), Some("WAN"));
 }
@@ -191,16 +191,13 @@ fn issue_10441_panos_logical_router_braces_format() {
     assert_eq!(model.routing.bgp_processes.len(), 1);
     assert_eq!(model.routing.bgp_processes[0].vrf, "vrf-prod");
     assert_eq!(model.routing.bgp_processes[0].local_as, 65300);
-    let peer_ip: IpAddr = "10.20.0.2".parse().expect("peer ip");
     assert_eq!(
-        model.routing.bgp_processes[0].neighbors[&peer_ip].remote_as,
+        model.routing.bgp_processes[0].neighbors[&ip4(10, 20, 0, 2)].remote_as,
         Some(65400)
     );
 }
 
-// ---------------------------------------------------------------------------
 // [P2 Partial] #8347: PAN-OS set-syntax BGP redist, NAT, IPsec, and LAG
-// ---------------------------------------------------------------------------
 
 #[test]
 fn issue_8347_panos_bgp_redistribution_profiles_and_routing_options() {
@@ -234,18 +231,9 @@ fn issue_8347_panos_bgp_redistribution_profiles_and_routing_options() {
         bgp.redistribute_static_policy.as_deref(),
         Some("REDIST_STATIC")
     );
-    assert!(
-        bgp.networks
-            .contains(&IpPrefix::V4("10.100.0.0/16".parse().expect("pfx")))
-    );
-    assert!(
-        bgp.networks
-            .contains(&IpPrefix::V4("172.16.0.0/12".parse().expect("pfx")))
-    );
-    assert!(
-        !bgp.networks
-            .contains(&IpPrefix::V4("192.168.0.0/16".parse().expect("pfx")))
-    );
+    assert!(bgp.networks.contains(&ip_pfx("10.100.0.0/16")));
+    assert!(bgp.networks.contains(&ip_pfx("172.16.0.0/12")));
+    assert!(!bgp.networks.contains(&ip_pfx("192.168.0.0/16")));
 }
 
 #[test]
@@ -279,36 +267,24 @@ fn issue_8347_panos_set_nat_rules_ipsec_and_lag_interfaces() {
     let model = parse_palo_alto_config(cfg);
 
     // LAG assertions
-    let ae1 = model.interfaces.get("ae1").expect("ae1 LAG interface");
+    let ae1 = &model.interfaces["ae1"];
     assert_eq!(ae1.description.as_deref(), Some("Core-LAG"));
-    assert_eq!(
-        ae1.ipv4_addresses(),
-        vec!["10.10.0.1/24".parse().expect("ae1 ip")]
-    );
+    assert_eq!(ae1.ipv4_addresses(), vec![v4_pfx("10.10.0.1/24")]);
     assert_eq!(
         model.interfaces["ae1.100"].ipv4_addresses(),
-        vec!["10.10.100.1/24".parse().expect("ae1.100 ip")]
+        vec![v4_pfx("10.10.100.1/24")]
     );
     assert_eq!(model.interfaces["ethernet1/1"].bundle_id(), Some("ae1"));
     assert_eq!(model.interfaces["ethernet1/2"].bundle_id(), Some("ae1"));
 
     // IPsec tunnel assertions
-    let tun_if = model
-        .interfaces
-        .get("tunnel.1")
-        .expect("tunnel.1 interface");
+    let tun_if = &model.interfaces["tunnel.1"];
     assert_eq!(tun_if.mtu, Some(1420));
     assert_eq!(tun_if.bundle_id(), Some("ethernet1/3"));
     let tunnel = tun_if.tunnel.as_deref().expect("tunnel config");
     assert!(tunnel.is_ipsec());
-    assert_eq!(
-        tunnel.source_ip,
-        Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)))
-    );
-    assert_eq!(
-        tunnel.destination_ip,
-        Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)))
-    );
+    assert_eq!(tunnel.source_ip, Some(ip4(198, 51, 100, 1)));
+    assert_eq!(tunnel.destination_ip, Some(ip4(203, 0, 113, 2)));
     assert_eq!(tunnel.ipsec_profile.as_deref(), Some("IPSEC-AES256"));
 
     // NAT rules assertions (disabled rule excluded)
@@ -324,24 +300,21 @@ fn issue_8347_panos_set_nat_rules_ipsec_and_lag_interfaces() {
     assert_eq!(dnat.name, "dnat-web");
     assert_eq!(dnat.direction, NatDirection::Destination);
     assert_eq!(dnat.kind, NatKind::Static);
-    assert_eq!(
-        dnat.translated_prefix,
-        Some(IpPrefix::V4("10.10.0.50/32".parse().expect("pfx")))
-    );
+    assert_eq!(dnat.translated_prefix, Some(ip_pfx("10.10.0.50/32")));
     assert_eq!(dnat.translated_port, Some(8443));
 
     // Emitter preserves LAG and tunnel set syntax
-    let emitted = emit_palo_alto_set(&model);
-    assert!(emitted.contains("set network interface ethernet ethernet1/1 aggregate-group ae1"));
-    assert!(
-        emitted.contains("set network interface aggregate-ethernet ae1 layer3 ip 10.10.0.1/24")
+    assert_contains_all(
+        &emit_palo_alto_set(&model),
+        &[
+            "set network interface ethernet ethernet1/1 aggregate-group ae1",
+            "set network interface aggregate-ethernet ae1 layer3 ip 10.10.0.1/24",
+            "set network interface tunnel units tunnel.1 ip 169.254.1.1/30",
+        ],
     );
-    assert!(emitted.contains("set network interface tunnel units tunnel.1 ip 169.254.1.1/30"));
 }
 
-// ---------------------------------------------------------------------------
 // [P2 Direct] #9676: Huawei USG/VRP firewall zones, security-policy, NAT
-// ---------------------------------------------------------------------------
 
 #[test]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
@@ -391,39 +364,34 @@ nat server web_dnat zone untrust protocol tcp global 203.0.113.50 443 inside 10.
 nat server mail_static global 203.0.113.60 inside 10.1.0.60
 ";
 
-    let tree = Tree::from_str(Platform::HuaweiVrp, raw).expect("parse huawei usg");
-    let lowered = lower_tree(&tree).expect("lower huawei usg");
+    let lowered = lower_raw(Platform::HuaweiVrp, raw);
+    let m = &lowered.neutral;
 
     // Zones
     assert_eq!(
-        lowered
-            .neutral
-            .security_zones()
+        m.security_zones()
             .map_or(0, std::collections::BTreeMap::len),
         2
     );
     assert!(
-        lowered.neutral.security_zones().unwrap()["trust"]
+        sec_zone(m, "trust")
             .interfaces
             .contains("GigabitEthernet1/0/1")
     );
     assert!(
-        lowered.neutral.security_zones().unwrap()["untrust"]
+        sec_zone(m, "untrust")
             .interfaces
             .contains("GigabitEthernet1/0/2")
     );
 
     // Security policy rules
-    assert_eq!(lowered.neutral.zone_policies().len(), 2);
-    let allow_web = &lowered.neutral.zone_policies()[0];
+    assert_eq!(m.zone_policies().len(), 2);
+    let allow_web = &m.zone_policies()[0];
     assert_eq!(allow_web.name, "allow_web");
     assert_eq!(allow_web.action, AclAction::Permit);
     assert!(allow_web.src_zones.contains("trust"));
     assert!(allow_web.dst_zones.contains("untrust"));
-    assert_eq!(
-        allow_web.src_prefixes,
-        vec![IpPrefix::V4("10.1.0.0/24".parse().expect("pfx"))]
-    );
+    assert_eq!(allow_web.src_prefixes, vec![ip_pfx("10.1.0.0/24")]);
     assert!(allow_web.dst_object_groups.contains("WEB_SERVERS"));
     assert!(allow_web.applications.contains("https"));
     assert!(allow_web.applications.contains("http"));
@@ -431,36 +399,31 @@ nat server mail_static global 203.0.113.60 inside 10.1.0.60
     assert!(allow_web.dst_ports.contains(&PortRange::single(443)));
     assert!(allow_web.dst_ports.contains(&PortRange::single(80)));
 
-    let deny_all = &lowered.neutral.zone_policies()[1];
+    let deny_all = &m.zone_policies()[1];
     assert_eq!(deny_all.name, "deny_all");
     assert_eq!(deny_all.action, AclAction::Deny);
     assert!(deny_all.src_zones.is_empty());
     assert!(deny_all.dst_zones.is_empty());
 
     // NAT pools + NAT rules (2 SNAT from nat-policy + 2 DNAT from nat server)
-    let pool = lowered
-        .neutral
-        .nat_pools()
-        .and_then(|m| m.get("SNAT_POOL"))
-        .expect("SNAT_POOL nat pool");
+    let pool = &m.nat_pools().expect("nat pools")["SNAT_POOL"];
     assert_eq!(pool.start_ip, Ipv4Addr::new(203, 0, 113, 10));
     assert_eq!(pool.end_ip, Ipv4Addr::new(203, 0, 113, 20));
 
-    assert_eq!(lowered.neutral.nat_rules().len(), 4);
-    let snat_corp = &lowered.neutral.nat_rules()[0];
-    assert_eq!(snat_corp.name, "snat_corp");
-    assert_eq!(snat_corp.direction, NatDirection::Source);
-    assert_eq!(snat_corp.pool_name.as_deref(), Some("SNAT_POOL"));
-    assert_eq!(snat_corp.interface.as_deref(), Some("untrust"));
-    assert!(snat_corp.overload);
+    let rules = m.nat_rules();
+    assert_eq!(rules.len(), 4);
+    assert_eq!(rules[0].name, "snat_corp");
+    assert_eq!(rules[0].direction, NatDirection::Source);
+    assert_eq!(rules[0].pool_name.as_deref(), Some("SNAT_POOL"));
+    assert_eq!(rules[0].interface.as_deref(), Some("untrust"));
+    assert!(rules[0].overload);
 
-    let snat_easy = &lowered.neutral.nat_rules()[1];
-    assert_eq!(snat_easy.name, "snat_easy");
-    assert_eq!(snat_easy.direction, NatDirection::Source);
-    assert_eq!(snat_easy.pool_name, None);
-    assert!(snat_easy.overload);
+    assert_eq!(rules[1].name, "snat_easy");
+    assert_eq!(rules[1].direction, NatDirection::Source);
+    assert_eq!(rules[1].pool_name, None);
+    assert!(rules[1].overload);
 
-    let web_dnat = &lowered.neutral.nat_rules()[2];
+    let web_dnat = &rules[2];
     assert_eq!(web_dnat.name, "web_dnat");
     assert_eq!(web_dnat.direction, NatDirection::Destination);
     assert_eq!(web_dnat.kind, NatKind::Static);
@@ -468,38 +431,26 @@ nat server mail_static global 203.0.113.60 inside 10.1.0.60
     assert_eq!(web_dnat.ip_protocol, Some(6));
     assert_eq!(web_dnat.match_port, Some(443));
     assert_eq!(web_dnat.translated_port, Some(8443));
-    assert_eq!(
-        web_dnat.match_prefix,
-        Some(IpPrefix::V4("203.0.113.50/32".parse().expect("pfx")))
-    );
-    assert_eq!(
-        web_dnat.translated_prefix,
-        Some(IpPrefix::V4("10.1.0.50/32".parse().expect("pfx")))
-    );
+    assert_eq!(web_dnat.match_prefix, Some(ip_pfx("203.0.113.50/32")));
+    assert_eq!(web_dnat.translated_prefix, Some(ip_pfx("10.1.0.50/32")));
 
-    let mail_static = &lowered.neutral.nat_rules()[3];
-    assert_eq!(mail_static.name, "mail_static");
-    assert_eq!(mail_static.direction, NatDirection::Destination);
-    assert_eq!(mail_static.ip_protocol, None);
-    assert_eq!(mail_static.match_port, None);
+    assert_eq!(rules[3].name, "mail_static");
+    assert_eq!(rules[3].direction, NatDirection::Destination);
+    assert_eq!(rules[3].ip_protocol, None);
+    assert_eq!(rules[3].match_port, None);
 
     // Lossless round-trip: re-lowered model matches + residual lines preserved
-    let rendered =
-        render_tree(&lowered, Platform::HuaweiVrp, RenderMode::Strict).expect("render huawei usg");
-    let rendered_text = rendered.tree.dump_simple(false).join("\n");
-    assert!(rendered_text.contains("set priority 85"));
-    assert!(rendered_text.contains("description Permit outbound HTTPS"));
-    assert!(rendered_text.contains("action no-nat"));
-
-    let re_lowered = lower_tree(&rendered.tree).expect("re-lower huawei usg");
-    assert_eq!(
-        re_lowered.neutral.security_zones(),
-        lowered.neutral.security_zones()
+    let (rendered_tree, re_lowered) = render_and_relower(&lowered, Platform::HuaweiVrp);
+    assert_contains_all(
+        &rendered_tree.dump_simple(false).join("\n"),
+        &[
+            "set priority 85",
+            "description Permit outbound HTTPS",
+            "action no-nat",
+        ],
     );
-    assert_eq!(
-        re_lowered.neutral.zone_policies(),
-        lowered.neutral.zone_policies()
-    );
-    assert_eq!(re_lowered.neutral.nat_pools(), lowered.neutral.nat_pools());
-    assert_eq!(re_lowered.neutral.nat_rules(), lowered.neutral.nat_rules());
+    assert_eq!(re_lowered.neutral.security_zones(), m.security_zones());
+    assert_eq!(re_lowered.neutral.zone_policies(), m.zone_policies());
+    assert_eq!(re_lowered.neutral.nat_pools(), m.nat_pools());
+    assert_eq!(re_lowered.neutral.nat_rules(), m.nat_rules());
 }

@@ -1,36 +1,94 @@
 //! Integration tests verifying `LoweringMode::ActiveOnly` vs `LoweringMode::Full`
 //! across Cisco IOS, Arista EOS, and Fortinet `FortiOS` codecs.
-//!
-//! Confirms that:
-//! 1. Unreferenced policy/object definitions and disabled firewall policies are
-//!    pruned from `NeutralConfig` and recorded in `NeutralConfig::dormant_structures`.
-//! 2. When `ResidualConfig` is retained, dormant subtrees are preserved verbatim
-//!    and tagged in `ResidualConfig::dormant_roots`.
-//! 3. Same-vendor `render_tree(..., RenderMode::Strict)` produces zero remediation
-//!    diff between `ActiveOnly` and `Full` (100% lossless round-trip).
-//! 4. `lower_tree_model_only_ref_with_opts` matches `lower_tree_with_opts(...).neutral`.
 
-use hier_config_codecs::{lower_tree_model_only_ref_with_opts, lower_tree_with_opts, render_tree};
-use hier_config_core::remediation::config_to_get_to;
+use crate::common::{
+    assert_contains_all, assert_zero_remediation_diff, render_config, tree_lines, tree_text,
+};
+use hier_config_codecs::{lower_tree_model_only_ref_with_opts, lower_tree_with_opts};
 use hier_config_core::{Platform, Tree};
-use hier_config_ir::{LoweringOptions, RenderMode, StructureId, StructureKind};
+use hier_config_ir::{
+    LoweringOptions, NeutralConfig, NeutralDeviceConfig, RenderMode, StructureId, StructureKind,
+};
 
-fn assert_zero_remediation_diff(platform: Platform, left: &Tree, right: &Tree) {
-    let rem_lr = config_to_get_to(left, right).expect("left->right remediation");
-    let rem_rl = config_to_get_to(right, left).expect("right->left remediation");
-    assert!(
-        rem_lr.is_empty(),
-        "[{platform:?}] expected empty left->right diff, got:\n{}",
-        rem_lr.lines(rem_lr.root, false).join("\n")
-    );
-    assert!(
-        rem_rl.is_empty(),
-        "[{platform:?}] expected empty right->left diff, got:\n{}",
-        rem_rl.lines(rem_rl.root, false).join("\n")
-    );
+fn has_modeled(m: &NeutralConfig, kind: StructureKind, name: &str) -> bool {
+    match kind {
+        StructureKind::Ipv4Acl => m.ipv4_acls().is_some_and(|s| s.contains_key(name)),
+        StructureKind::NetworkObjectGroup => m
+            .security
+            .as_deref()
+            .is_some_and(|s| s.network_object_groups.contains_key(name)),
+        StructureKind::ServiceObjectGroup => m
+            .security
+            .as_deref()
+            .is_some_and(|s| s.service_object_groups.contains_key(name)),
+        StructureKind::RoutePolicy => m.policy.route_policies.contains_key(name),
+        StructureKind::PrefixList => m.policy.prefix_lists.contains_key(name),
+        StructureKind::CommunityList => m.policy.community_lists.contains_key(name),
+        StructureKind::AsPathAccessList => m.policy.as_path_lists.contains_key(name),
+        StructureKind::NatPool => m.nat_pools().is_some_and(|s| s.contains_key(name)),
+        StructureKind::FirewallPolicy => m.zone_policies().iter().any(|p| p.name == name),
+        other => panic!("unsupported StructureKind in active_only test: {other:?}"),
+    }
 }
 
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+fn verify_active_only(
+    platform: Platform,
+    cfg: &str,
+    kept: &[(StructureKind, &str)],
+    pruned: &[(StructureKind, &str)],
+    residual_needles: &[&str],
+) -> (NeutralDeviceConfig, NeutralDeviceConfig, Tree, Tree) {
+    let tree = Tree::from_str(platform, cfg).expect("parse config");
+    let full = lower_tree_with_opts(&tree, LoweringOptions::full()).expect("full lower");
+    let active =
+        lower_tree_with_opts(&tree, LoweringOptions::active_only()).expect("active_only lower");
+    let model_only = lower_tree_model_only_ref_with_opts(&tree, LoweringOptions::active_only())
+        .expect("model_only active_only lower");
+    assert_eq!(model_only.neutral, active.neutral);
+
+    for &(kind, name) in kept {
+        assert!(
+            has_modeled(&active.neutral, kind, name),
+            "expected active {kind:?} {name}"
+        );
+    }
+    for &(kind, name) in pruned {
+        assert!(
+            !has_modeled(&active.neutral, kind, name),
+            "expected pruned {kind:?} {name}"
+        );
+        let id = StructureId::new(kind, name);
+        assert!(
+            active
+                .neutral
+                .dormant_structures
+                .as_deref()
+                .is_some_and(|s| s.contains(&id)),
+            "missing dormant structure {id:?}"
+        );
+    }
+
+    assert!(
+        !active.residual.dormant_roots.is_empty(),
+        "expected dormant_roots populated"
+    );
+    assert_contains_all(&tree_text(&active.residual.tree), residual_needles);
+    for (nid, node) in active.residual.tree.arena.iter() {
+        if nid != active.residual.tree.root && node.is_leaf() {
+            assert!(
+                active.residual.is_dormant_lineage(nid),
+                "unexpected non-dormant {platform:?} residual leaf: {}",
+                node.text
+            );
+        }
+    }
+
+    let rendered_full = render_config(&full, platform, RenderMode::Strict);
+    let rendered_active = render_config(&active, platform, RenderMode::Strict);
+    assert_zero_remediation_diff(platform, &rendered_full.tree, &rendered_active.tree);
+    (full, active, rendered_full.tree, rendered_active.tree)
+}
+
 #[test]
 fn cisco_ios_active_only_prunes_orphans_and_round_trips_losslessly() {
     let cfg = "\
@@ -71,176 +129,38 @@ router bgp 65000
  neighbor 192.0.2.2 remote-as 65001
  neighbor 192.0.2.2 route-map ACTIVE_RMAP in
 ";
-
-    let tree = Tree::from_str(Platform::CiscoIos, cfg).expect("parse ios");
-    let full = lower_tree_with_opts(&tree, LoweringOptions::full()).expect("full lower");
-    let active =
-        lower_tree_with_opts(&tree, LoweringOptions::active_only()).expect("active_only lower");
-    let model_only = lower_tree_model_only_ref_with_opts(&tree, LoweringOptions::active_only())
-        .expect("model_only active_only lower");
-
-    assert_eq!(model_only.neutral, active.neutral);
-
-    // Active structures and their transitive dependencies remain in `model`.
-    assert!(
-        active
-            .neutral
-            .ipv4_acls()
-            .is_some_and(|m| m.contains_key("ACTIVE_ACL"))
-    );
-    assert!(
-        active
-            .neutral
-            .security
-            .as_deref()
-            .is_some_and(|s| s.network_object_groups.contains_key("ACTIVE_OUTER"))
-    );
-    assert!(
-        active
-            .neutral
-            .security
-            .as_deref()
-            .is_some_and(|s| s.network_object_groups.contains_key("ACTIVE_INNER"))
-    );
-    assert!(
-        active
-            .neutral
-            .security
-            .as_deref()
-            .is_some_and(|s| s.service_object_groups.contains_key("ACTIVE_SVC"))
-    );
-    assert!(
-        active
-            .neutral
-            .policy
-            .route_policies
-            .contains_key("ACTIVE_RMAP")
-    );
-    assert!(active.neutral.policy.prefix_lists.contains_key("ACTIVE_PL"));
-    assert!(
-        active
-            .neutral
-            .policy
-            .community_lists
-            .contains_key("ACTIVE_CL")
-    );
-    assert!(
-        active
-            .neutral
-            .policy
-            .as_path_lists
-            .contains_key("ACTIVE_AS")
-    );
-
-    // Orphans are pruned from `model` into `dormant_structures`.
-    assert!(
-        !active
-            .neutral
-            .ipv4_acls()
-            .is_some_and(|m| m.contains_key("ORPHAN_ACL"))
-    );
-    assert!(
-        !active
-            .neutral
-            .security
-            .as_deref()
-            .is_some_and(|s| s.network_object_groups.contains_key("ORPHAN_NET_GRP"))
-    );
-    assert!(
-        !active
-            .neutral
-            .security
-            .as_deref()
-            .is_some_and(|s| s.service_object_groups.contains_key("ORPHAN_SVC"))
-    );
-    assert!(
-        !active
-            .neutral
-            .policy
-            .route_policies
-            .contains_key("ORPHAN_RMAP")
-    );
-    assert!(!active.neutral.policy.prefix_lists.contains_key("ORPHAN_PL"));
-    assert!(
-        !active
-            .neutral
-            .policy
-            .community_lists
-            .contains_key("ORPHAN_CL")
-    );
-    assert!(
-        !active
-            .neutral
-            .policy
-            .as_path_lists
-            .contains_key("ORPHAN_AS")
-    );
-    assert!(
-        !active
-            .neutral
-            .nat_pools()
-            .is_some_and(|m| m.contains_key("ORPHAN_NAT_POOL"))
-    );
-
-    for expected_dormant in [
-        StructureId::new(StructureKind::Ipv4Acl, "ORPHAN_ACL"),
-        StructureId::new(StructureKind::NetworkObjectGroup, "ORPHAN_NET_GRP"),
-        StructureId::new(StructureKind::ServiceObjectGroup, "ORPHAN_SVC"),
-        StructureId::new(StructureKind::RoutePolicy, "ORPHAN_RMAP"),
-        StructureId::new(StructureKind::PrefixList, "ORPHAN_PL"),
-        StructureId::new(StructureKind::CommunityList, "ORPHAN_CL"),
-        StructureId::new(StructureKind::AsPathAccessList, "ORPHAN_AS"),
-        StructureId::new(StructureKind::NatPool, "ORPHAN_NAT_POOL"),
-    ] {
-        assert!(
-            active
-                .neutral
-                .dormant_structures
-                .as_deref()
-                .is_some_and(|s| s.contains(&expected_dormant)),
-            "missing dormant structure {expected_dormant:?}"
-        );
-    }
-
-    // Residual marks dormant roots so epistemic ledgers do not false-positive.
-    assert!(
-        !active.residual.dormant_roots.is_empty(),
-        "expected dormant_roots to be populated"
-    );
-    let residual_lines = active
-        .residual
-        .tree
-        .lines(active.residual.tree.root, false)
-        .join("\n");
-    assert!(residual_lines.contains("ORPHAN_ACL"));
-    assert!(residual_lines.contains("ORPHAN_NET_GRP"));
-    assert!(residual_lines.contains("ORPHAN_RMAP"));
-    assert!(residual_lines.contains("ORPHAN_NAT_POOL"));
-
-    // Every residual leaf in this fully-modeled config must belong to a dormant root.
-    for (nid, node) in active.residual.tree.arena.iter() {
-        if nid != active.residual.tree.root && node.is_leaf() {
-            assert!(
-                active.residual.is_dormant_lineage(nid),
-                "unexpected non-dormant residual leaf: {}",
-                node.text
-            );
-        }
-    }
-
-    // Strict same-vendor rendering is 100% lossless between Full and ActiveOnly.
-    let rendered_full =
-        render_tree(&full, Platform::CiscoIos, RenderMode::Strict).expect("render full");
-    let rendered_active =
-        render_tree(&active, Platform::CiscoIos, RenderMode::Strict).expect("render active");
-    assert_zero_remediation_diff(
+    verify_active_only(
         Platform::CiscoIos,
-        &rendered_full.tree,
-        &rendered_active.tree,
+        cfg,
+        &[
+            (StructureKind::Ipv4Acl, "ACTIVE_ACL"),
+            (StructureKind::NetworkObjectGroup, "ACTIVE_OUTER"),
+            (StructureKind::NetworkObjectGroup, "ACTIVE_INNER"),
+            (StructureKind::ServiceObjectGroup, "ACTIVE_SVC"),
+            (StructureKind::RoutePolicy, "ACTIVE_RMAP"),
+            (StructureKind::PrefixList, "ACTIVE_PL"),
+            (StructureKind::CommunityList, "ACTIVE_CL"),
+            (StructureKind::AsPathAccessList, "ACTIVE_AS"),
+        ],
+        &[
+            (StructureKind::Ipv4Acl, "ORPHAN_ACL"),
+            (StructureKind::NetworkObjectGroup, "ORPHAN_NET_GRP"),
+            (StructureKind::ServiceObjectGroup, "ORPHAN_SVC"),
+            (StructureKind::RoutePolicy, "ORPHAN_RMAP"),
+            (StructureKind::PrefixList, "ORPHAN_PL"),
+            (StructureKind::CommunityList, "ORPHAN_CL"),
+            (StructureKind::AsPathAccessList, "ORPHAN_AS"),
+            (StructureKind::NatPool, "ORPHAN_NAT_POOL"),
+        ],
+        &[
+            "ORPHAN_ACL",
+            "ORPHAN_NET_GRP",
+            "ORPHAN_RMAP",
+            "ORPHAN_NAT_POOL",
+        ],
     );
 }
 
-#[allow(clippy::too_many_lines)]
 #[test]
 fn arista_eos_active_only_prunes_orphans_and_round_trips_losslessly() {
     let cfg = "\
@@ -264,105 +184,26 @@ router bgp 65000
    neighbor 192.0.2.2 remote-as 65001
    neighbor 192.0.2.2 route-map ACTIVE_EOS_RMAP in
 ";
-
-    let tree = Tree::from_str(Platform::AristaEos, cfg).expect("parse eos");
-    let full = lower_tree_with_opts(&tree, LoweringOptions::full()).expect("full lower");
-    let active =
-        lower_tree_with_opts(&tree, LoweringOptions::active_only()).expect("active_only lower");
-    let model_only = lower_tree_model_only_ref_with_opts(&tree, LoweringOptions::active_only())
-        .expect("model_only active_only lower");
-
-    assert_eq!(model_only.neutral, active.neutral);
-
-    assert!(
-        active
-            .neutral
-            .ipv4_acls()
-            .is_some_and(|m| m.contains_key("ACTIVE_EOS_ACL"))
-    );
-    assert!(
-        active
-            .neutral
-            .policy
-            .route_policies
-            .contains_key("ACTIVE_EOS_RMAP")
-    );
-    assert!(
-        active
-            .neutral
-            .policy
-            .prefix_lists
-            .contains_key("ACTIVE_EOS_PL")
-    );
-
-    assert!(
-        !active
-            .neutral
-            .ipv4_acls()
-            .is_some_and(|m| m.contains_key("ORPHAN_EOS_ACL"))
-    );
-    assert!(
-        !active
-            .neutral
-            .policy
-            .route_policies
-            .contains_key("ORPHAN_EOS_RMAP")
-    );
-    assert!(
-        !active
-            .neutral
-            .policy
-            .prefix_lists
-            .contains_key("ORPHAN_EOS_PL")
-    );
-    assert!(
-        !active
-            .neutral
-            .policy
-            .community_lists
-            .contains_key("ORPHAN_EOS_CL")
-    );
-
-    for expected_dormant in [
-        StructureId::new(StructureKind::Ipv4Acl, "ORPHAN_EOS_ACL"),
-        StructureId::new(StructureKind::RoutePolicy, "ORPHAN_EOS_RMAP"),
-        StructureId::new(StructureKind::PrefixList, "ORPHAN_EOS_PL"),
-        StructureId::new(StructureKind::CommunityList, "ORPHAN_EOS_CL"),
-    ] {
-        assert!(
-            active
-                .neutral
-                .dormant_structures
-                .as_deref()
-                .is_some_and(|s| s.contains(&expected_dormant)),
-            "missing dormant structure {expected_dormant:?}"
-        );
-    }
-
-    assert!(!active.residual.dormant_roots.is_empty());
-    for (nid, node) in active.residual.tree.arena.iter() {
-        if nid != active.residual.tree.root && node.is_leaf() {
-            assert!(
-                active.residual.is_dormant_lineage(nid),
-                "unexpected non-dormant EOS residual leaf: {}",
-                node.text
-            );
-        }
-    }
-
-    let rendered_full =
-        render_tree(&full, Platform::AristaEos, RenderMode::Strict).expect("render full");
-    let rendered_active =
-        render_tree(&active, Platform::AristaEos, RenderMode::Strict).expect("render active");
-    assert_zero_remediation_diff(
+    verify_active_only(
         Platform::AristaEos,
-        &rendered_full.tree,
-        &rendered_active.tree,
+        cfg,
+        &[
+            (StructureKind::Ipv4Acl, "ACTIVE_EOS_ACL"),
+            (StructureKind::RoutePolicy, "ACTIVE_EOS_RMAP"),
+            (StructureKind::PrefixList, "ACTIVE_EOS_PL"),
+        ],
+        &[
+            (StructureKind::Ipv4Acl, "ORPHAN_EOS_ACL"),
+            (StructureKind::RoutePolicy, "ORPHAN_EOS_RMAP"),
+            (StructureKind::PrefixList, "ORPHAN_EOS_PL"),
+            (StructureKind::CommunityList, "ORPHAN_EOS_CL"),
+        ],
+        &[],
     );
 }
 
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[test]
+#[allow(clippy::too_many_lines)]
 fn fortios_active_only_prunes_disabled_policies_and_unreferenced_objects_losslessly() {
     let cfg = "\
 config system global
@@ -434,17 +275,29 @@ config firewall policy
   next
 end
 ";
+    let (full, active, rendered_full, rendered_active) = verify_active_only(
+        Platform::FortinetFortios,
+        cfg,
+        &[
+            (StructureKind::FirewallPolicy, "ALLOW_ACTIVE"),
+            (StructureKind::NetworkObjectGroup, "ACTIVE_GRP"),
+            (StructureKind::NetworkObjectGroup, "ACTIVE_HOST"),
+        ],
+        &[
+            (StructureKind::FirewallPolicy, "DISABLED_RULE"),
+            (StructureKind::NetworkObjectGroup, "DISABLED_ONLY_GRP"),
+            (StructureKind::NetworkObjectGroup, "DISABLED_ONLY_HOST"),
+            (StructureKind::NetworkObjectGroup, "ORPHAN_GRP"),
+            (StructureKind::NetworkObjectGroup, "ORPHAN_HOST"),
+        ],
+        &[
+            "DISABLED_RULE",
+            "set status disable",
+            "DISABLED_ONLY_HOST",
+            "ORPHAN_HOST",
+        ],
+    );
 
-    let tree = Tree::from_str(Platform::FortinetFortios, cfg).expect("parse fortios");
-    let full = lower_tree_with_opts(&tree, LoweringOptions::full()).expect("full lower");
-    let active =
-        lower_tree_with_opts(&tree, LoweringOptions::active_only()).expect("active_only lower");
-    let model_only = lower_tree_model_only_ref_with_opts(&tree, LoweringOptions::active_only())
-        .expect("model_only active_only lower");
-
-    assert_eq!(model_only.neutral, active.neutral);
-
-    // Full mode retains both policies and records `enabled = false` + `src_object_groups`.
     assert_eq!(full.neutral.zone_policies().len(), 2);
     let full_enabled = full
         .neutral
@@ -452,126 +305,27 @@ end
         .iter()
         .find(|p| p.name == "ALLOW_ACTIVE")
         .expect("ALLOW_ACTIVE");
-    assert!(full_enabled.enabled);
-    assert!(full_enabled.src_object_groups.contains("ACTIVE_GRP"));
+    assert!(full_enabled.enabled && full_enabled.src_object_groups.contains("ACTIVE_GRP"));
     let full_disabled = full
         .neutral
         .zone_policies()
         .iter()
         .find(|p| p.name == "DISABLED_RULE")
         .expect("DISABLED_RULE");
-    assert!(!full_disabled.enabled);
     assert!(
-        full_disabled
-            .src_object_groups
-            .contains("DISABLED_ONLY_GRP")
+        !full_disabled.enabled
+            && full_disabled
+                .src_object_groups
+                .contains("DISABLED_ONLY_GRP")
     );
-
-    // ActiveOnly retains only ALLOW_ACTIVE and its transitive addrgrp -> address closure.
     assert_eq!(active.neutral.zone_policies().len(), 1);
-    assert_eq!(active.neutral.zone_policies()[0].name, "ALLOW_ACTIVE");
     assert!(
-        active
-            .neutral
-            .security
-            .as_deref()
-            .is_some_and(|s| s.network_object_groups.contains_key("ACTIVE_GRP"))
-    );
-    assert!(
-        active
-            .neutral
-            .security
-            .as_deref()
-            .is_some_and(|s| s.network_object_groups.contains_key("ACTIVE_HOST"))
-    );
-
-    // Disabled policy, objects referenced exclusively by disabled policy, and orphans are pruned.
-    assert!(
-        !active
-            .neutral
-            .security
-            .as_deref()
-            .is_some_and(|s| s.network_object_groups.contains_key("DISABLED_ONLY_GRP"))
-    );
-    assert!(
-        !active
-            .neutral
-            .security
-            .as_deref()
-            .is_some_and(|s| s.network_object_groups.contains_key("DISABLED_ONLY_HOST"))
-    );
-    assert!(
-        !active
-            .neutral
-            .security
-            .as_deref()
-            .is_some_and(|s| s.network_object_groups.contains_key("ORPHAN_GRP"))
-    );
-    assert!(
-        !active
-            .neutral
-            .security
-            .as_deref()
-            .is_some_and(|s| s.network_object_groups.contains_key("ORPHAN_HOST"))
-    );
-
-    for expected_dormant in [
-        StructureId::new(StructureKind::FirewallPolicy, "DISABLED_RULE"),
-        StructureId::new(StructureKind::NetworkObjectGroup, "DISABLED_ONLY_GRP"),
-        StructureId::new(StructureKind::NetworkObjectGroup, "DISABLED_ONLY_HOST"),
-        StructureId::new(StructureKind::NetworkObjectGroup, "ORPHAN_GRP"),
-        StructureId::new(StructureKind::NetworkObjectGroup, "ORPHAN_HOST"),
-    ] {
-        assert!(
-            active
-                .neutral
-                .dormant_structures
-                .as_deref()
-                .is_some_and(|s| s.contains(&expected_dormant)),
-            "missing dormant structure {expected_dormant:?}"
-        );
-    }
-
-    assert!(!active.residual.dormant_roots.is_empty());
-    let residual_lines = active
-        .residual
-        .tree
-        .lines(active.residual.tree.root, false)
-        .join("\n");
-    assert!(residual_lines.contains("DISABLED_RULE"));
-    assert!(residual_lines.contains("set status disable"));
-    assert!(residual_lines.contains("DISABLED_ONLY_HOST"));
-    assert!(residual_lines.contains("ORPHAN_HOST"));
-
-    for (nid, node) in active.residual.tree.arena.iter() {
-        if nid != active.residual.tree.root && node.is_leaf() {
-            assert!(
-                active.residual.is_dormant_lineage(nid),
-                "unexpected non-dormant FortiOS residual leaf: {}",
-                node.text
-            );
-        }
-    }
-
-    // Full and ActiveOnly both render losslessly with zero diff.
-    let rendered_full =
-        render_tree(&full, Platform::FortinetFortios, RenderMode::Strict).expect("render full");
-    let rendered_active =
-        render_tree(&active, Platform::FortinetFortios, RenderMode::Strict).expect("render active");
-    assert!(
-        rendered_full
-            .tree
-            .lines(rendered_full.tree.root, false)
+        tree_lines(&rendered_full)
             .iter()
             .any(|l| l.trim() == "set status disable"),
         "Full render must preserve `set status disable`"
     );
-    assert_zero_remediation_diff(
-        Platform::FortinetFortios,
-        &rendered_full.tree,
-        &rendered_active.tree,
-    );
     let reparsed =
-        lower_tree_with_opts(&rendered_active.tree, LoweringOptions::full()).expect("reparse");
+        lower_tree_with_opts(&rendered_active, LoweringOptions::full()).expect("reparse");
     assert_eq!(reparsed.neutral, full.neutral);
 }

@@ -330,65 +330,52 @@ fn security_enforces_file_count_and_byte_budgets() {
 
 #[test]
 fn detect_platform_covers_rancid_headers_and_heuristics() {
-    assert_eq!(
-        detect_platform("! RANCID-CONTENT-TYPE: cisco\nhostname r1\n", None),
-        Platform::CiscoIos
-    );
-    assert_eq!(
-        detect_platform("! RANCID-CONTENT-TYPE: arista\nhostname r2\n", None),
-        Platform::AristaEos
-    );
-    assert_eq!(
-        detect_platform(
-            "# RANCID-CONTENT-TYPE: juniper\nset system host-name r3\n",
-            None
+    for (text, filename, expected) in [
+        (
+            "! RANCID-CONTENT-TYPE: cisco\nhostname r1\n",
+            None,
+            Platform::CiscoIos,
         ),
-        Platform::JuniperJunos
-    );
-    assert_eq!(
-        detect_platform("! RANCID-CONTENT-TYPE: cisco-nx\n", None),
-        Platform::CiscoNxos
-    );
-    assert_eq!(
-        detect_platform("! RANCID-CONTENT-TYPE: ios-xr\n", None),
-        Platform::CiscoXr
-    );
-    assert_eq!(
-        detect_platform("! RANCID-CONTENT-TYPE: fortios\n", None),
-        Platform::FortinetFortios
-    );
-    assert_eq!(
-        detect_platform("! RANCID-CONTENT-TYPE: vyos\n", None),
-        Platform::Vyos
-    );
-    assert_eq!(
-        detect_platform("set system host-name edge1\n", None),
-        Platform::JuniperJunos
-    );
-    assert_eq!(
-        detect_platform("vrf instance BLUE\n", None),
-        Platform::AristaEos
-    );
-    assert_eq!(
-        detect_platform("hostname r4\n", Some("core-junos.cfg")),
-        Platform::JuniperJunos
-    );
-    assert_eq!(
-        detect_platform("hostname r5\n", Some("leaf-eos.cfg")),
-        Platform::AristaEos
-    );
-    assert_eq!(
-        detect_platform("hostname r6\n", Some("border-nxos.cfg")),
-        Platform::CiscoNxos
-    );
-    assert_eq!(
-        detect_platform("hostname r7\n", Some("pe-iosxr.cfg")),
-        Platform::CiscoXr
-    );
-    assert_eq!(
-        detect_platform("hostname default\n", None),
-        Platform::CiscoIos
-    );
+        (
+            "! RANCID-CONTENT-TYPE: arista\nhostname r2\n",
+            None,
+            Platform::AristaEos,
+        ),
+        (
+            "# RANCID-CONTENT-TYPE: juniper\nset system host-name r3\n",
+            None,
+            Platform::JuniperJunos,
+        ),
+        (
+            "! RANCID-CONTENT-TYPE: cisco-nx\n",
+            None,
+            Platform::CiscoNxos,
+        ),
+        ("! RANCID-CONTENT-TYPE: ios-xr\n", None, Platform::CiscoXr),
+        (
+            "! RANCID-CONTENT-TYPE: fortios\n",
+            None,
+            Platform::FortinetFortios,
+        ),
+        ("! RANCID-CONTENT-TYPE: vyos\n", None, Platform::Vyos),
+        ("set system host-name edge1\n", None, Platform::JuniperJunos),
+        ("vrf instance BLUE\n", None, Platform::AristaEos),
+        (
+            "hostname r4\n",
+            Some("core-junos.cfg"),
+            Platform::JuniperJunos,
+        ),
+        ("hostname r5\n", Some("leaf-eos.cfg"), Platform::AristaEos),
+        (
+            "hostname r6\n",
+            Some("border-nxos.cfg"),
+            Platform::CiscoNxos,
+        ),
+        ("hostname r7\n", Some("pe-iosxr.cfg"), Platform::CiscoXr),
+        ("hostname default\n", None, Platform::CiscoIos),
+    ] {
+        assert_eq!(detect_platform(text, filename), expected);
+    }
 }
 
 #[test]
@@ -656,47 +643,10 @@ test tests/mini/err.ref -error get error
     fs::remove_dir_all(&tmp_dir).ok();
 }
 
-fn find_upstream_batfish_corpus() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("BATFISH_CORPUS_DIR") {
-        let p = PathBuf::from(env_path);
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .ok()?;
-    let direct = workspace_root.join(".cache/batfish-corpus");
-    if direct.is_dir() {
-        return Some(direct);
-    }
-    // If running inside a git worktree, check the main repository's `.cache/batfish-corpus`.
-    let dot_git = workspace_root.join(".git");
-    if dot_git.is_file()
-        && let Ok(content) = fs::read_to_string(&dot_git)
-        && let Some(gitdir) = content.trim().strip_prefix("gitdir:").map(str::trim)
-    {
-        let gitdir_path = PathBuf::from(gitdir);
-        // `<main_repo>/.git/worktrees/<name>` -> walk up 3 components to `<main_repo>`
-        if let Some(main_repo) = gitdir_path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-        {
-            let candidate = main_repo.join(".cache/batfish-corpus");
-            if candidate.is_dir() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
 #[test]
 #[ignore = "requires upstream Batfish corpus in .cache/batfish-corpus/"]
 fn upstream_batfish_basic_example_parity() {
-    let Some(corpus_root) = find_upstream_batfish_corpus() else {
+    let Some(corpus_root) = crate::common::find_corpus_with_subdir(None) else {
         eprintln!(
             "skipping upstream_batfish_basic_example_parity: .cache/batfish-corpus not found"
         );
