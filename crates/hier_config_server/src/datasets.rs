@@ -17,17 +17,18 @@ use hier_config_cloud::{
     load_aws_json_into_snapshot, load_azure_json_into_snapshot, load_gcp_json_into_snapshot,
 };
 use hier_config_codecs::{
-    detect_platform_override, flatten_fortimanager_all, flatten_panorama_all, lower_tree_with_opts,
-    parse_a10_slb, parse_checkpoint_config, parse_cisco_asa_config, parse_f5_bigip_lb,
-    parse_f5_tmsh_config, parse_fastpath_config, parse_fortimanager_adom_json,
-    parse_frr_cumulus_sonic_config, parse_haproxy_lb, parse_linux_network_config, parse_mrv_config,
-    parse_nokia_sros_config, parse_openconfig_json, parse_palo_alto_config,
-    parse_panorama_export_json,
+    DetectionConfidence, HIGH_RESIDUAL_RATIO_THRESHOLD, detect_platform_best_fit,
+    detect_platform_override, detect_platform_with_confidence, flatten_fortimanager_all,
+    flatten_panorama_all, lower_tree_with_opts, parse_a10_slb, parse_checkpoint_config,
+    parse_cisco_asa_config, parse_f5_bigip_lb, parse_f5_tmsh_config, parse_fastpath_config,
+    parse_fortimanager_adom_json, parse_frr_cumulus_sonic_config, parse_haproxy_lb,
+    parse_linux_network_config, parse_mrv_config, parse_nokia_sros_config, parse_openconfig_json,
+    parse_palo_alto_config, parse_panorama_export_json, preprocess_config_text,
 };
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::Dataplane;
 use hier_config_ir::{DeviceConfig, LoweringOptions, NeutralConfig, NeutralDeviceConfig};
-use hier_config_questions::{LazySnapshotStats, Network, StagedNetwork, detect_platform_from_text};
+use hier_config_questions::{LazySnapshotStats, Network, StagedNetwork};
 use hier_config_topology::{
     HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface, OperationalFactBundle,
 };
@@ -36,6 +37,10 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::error::ServerError;
+use crate::inventory::{
+    DeviceInventory, InventoryBuildResponse, InventoryDeviceEntry, classify_device_for_inventory,
+    platform_canonical_name,
+};
 use crate::sandbox::resolve_sandboxed_path;
 
 /// Source category of a loaded or discoverable dataset.
@@ -141,12 +146,14 @@ impl Deref for NetworkHolder {
 pub struct LazyFileEntry {
     /// Canonical path to the configuration file on disk.
     pub path: PathBuf,
-    /// Detected core platform from the 4 KB sniff sample + filename hints.
+    /// Detected core platform from inventory, 4 KB sniff sample, or filename hints.
     pub platform: Platform,
-    /// Inferred site/group key (from parent directory or hostname prefix).
+    /// Inferred or inventory-supplied site/group key.
     pub site: String,
-    /// Inferred device role hint (`"router"`, `"switch"`, `"firewall"`, `"load_balancer"`, `"device"`).
-    pub role: &'static str,
+    /// Inferred or inventory-supplied device role (`"router"`, `"switch"`, etc.).
+    pub role: String,
+    /// `true` when `platform` came from an explicit user or sidecar `inventory.json`.
+    pub inventory_pinned: bool,
 }
 
 /// A live loaded snapshot stored in [`crate::registry::SnapshotRegistry`].
@@ -327,7 +334,7 @@ impl LoadedDataset {
                 id: id.clone(),
                 platform: Some(format!("{:?}", entry.platform)),
                 site: entry.site.clone(),
-                role: entry.role.to_string(),
+                role: entry.role.clone(),
             })
             .collect();
         for name in self.network.device_names() {
@@ -615,7 +622,64 @@ fn hydrate_lazy_file_entry(
             entry.path.display()
         ))
     })?;
-    let tree = Tree::from_str(entry.platform, &text).map_err(|err| {
+    let preprocessed = preprocess_config_text(entry.platform, &text);
+    let initial = Tree::from_str(entry.platform, &preprocessed)
+        .ok()
+        .and_then(|tree| lower_tree_with_opts(&tree, LoweringOptions::default()).ok());
+
+    if !entry.inventory_pinned {
+        let should_try_best_fit = match &initial {
+            None => true,
+            Some(dev) => {
+                let effective = preprocessed
+                    .lines()
+                    .filter(|l| {
+                        let t = l.trim();
+                        !t.is_empty()
+                            && !t.starts_with('!')
+                            && !t.starts_with(';')
+                            && !t.starts_with('#')
+                            && !t.eq_ignore_ascii_case("exit")
+                    })
+                    .count()
+                    .max(1);
+                let res_leaves = dev
+                    .residual
+                    .tree
+                    .arena
+                    .iter()
+                    .filter(|(_, n)| n.parent.is_some() && n.is_leaf())
+                    .count();
+                #[allow(clippy::cast_precision_loss)]
+                let ratio = res_leaves as f64 / effective as f64;
+                ratio > HIGH_RESIDUAL_RATIO_THRESHOLD
+            }
+        };
+        if should_try_best_fit {
+            let best = detect_platform_best_fit(&text, Some(entry.platform));
+            if best.platform != entry.platform {
+                tracing::info!(
+                    device = %dev_name,
+                    from = ?entry.platform,
+                    to = ?best.platform,
+                    residual_ratio = best.residual_ratio,
+                    "best-fit trial-load rescued misdetected device platform during hydration"
+                );
+                let best_pre = preprocess_config_text(best.platform, &text);
+                if let Ok(tree) = Tree::from_str(best.platform, &best_pre)
+                    && let Ok(dev) = lower_tree_with_opts(&tree, LoweringOptions::default())
+                {
+                    return Ok(dev);
+                }
+            }
+        }
+    }
+
+    if let Some(dev) = initial {
+        return Ok(dev);
+    }
+
+    let tree = Tree::from_str(entry.platform, &preprocessed).map_err(|err| {
         ServerError::BadRequest(format!("failed to parse device '{dev_name}': {err}"))
     })?;
     lower_tree_with_opts(&tree, LoweringOptions::default()).map_err(|err| {
@@ -718,7 +782,13 @@ fn is_config_cli_ext(path: &Path) -> bool {
 fn is_metadata_json(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(|s| s.to_str()),
-        Some("layer1_topology.json" | "topology.json" | "facts.json" | "manifest.json")
+        Some(
+            "layer1_topology.json"
+                | "topology.json"
+                | "facts.json"
+                | "manifest.json"
+                | "inventory.json",
+        )
     )
 }
 
@@ -1655,6 +1725,21 @@ pub fn load_repo_subdir(
     repos_roots: &[PathBuf],
     rel_path: &str,
 ) -> Result<LoadedDataset, ServerError> {
+    load_repo_subdir_with_inventory(repos_roots, rel_path, None)
+}
+
+/// Loads a `repo:<rel_path>` dataset with an optional explicit user [`DeviceInventory`]
+/// giving highest-precedence platform/site/role overrides.
+///
+/// # Errors
+///
+/// Returns [`ServerError`] on sandbox violation, missing directory, or if no valid config
+/// files can be loaded.
+pub fn load_repo_subdir_with_inventory(
+    repos_roots: &[PathBuf],
+    rel_path: &str,
+    user_inventory: Option<&DeviceInventory>,
+) -> Result<LoadedDataset, ServerError> {
     if repos_roots.is_empty() {
         return Err(ServerError::BadRequest(
             "repositories directory not configured (--repos-dir)".to_string(),
@@ -1664,10 +1749,11 @@ pub fn load_repo_subdir(
     // Single Giant Scenario Mode: `repo:<dir_name>` loads the entire matching `--repos-dir` root.
     for (repo_key, root) in assign_repo_root_keys(repos_roots) {
         if repo_key == rel_path && root.is_dir() {
-            return load_config_dir(
+            return load_config_dir_with_inventory(
                 format!("repo:{rel_path}"),
                 &root,
                 Some(rel_path.to_string()),
+                user_inventory,
             );
         }
     }
@@ -1677,10 +1763,11 @@ pub fn load_repo_subdir(
     for root in repos_roots {
         match resolve_sandboxed_path(root, Path::new(rel_path)) {
             Ok(dir) => {
-                return load_config_dir(
+                return load_config_dir_with_inventory(
                     format!("repo:{rel_path}"),
                     &dir,
                     Some(rel_path.to_string()),
+                    user_inventory,
                 );
             }
             Err(ServerError::PathSandboxViolation(msg)) => {
@@ -1875,9 +1962,12 @@ fn detect_config_kind(path: &Path, text: &str) -> DetectedConfigKind {
         return DetectedConfigKind::Standalone("HAPROXY");
     }
 
-    // Standard core platform detection + filename hints
-    let mut plat = detect_platform_override(detect_platform_from_text(sample), sample);
-    if matches!(plat, Platform::Generic | Platform::CiscoIos) {
+    // Standard core platform detection + filename hints (only on low-confidence fallback)
+    let fast = detect_platform_with_confidence(sample);
+    let mut plat = detect_platform_override(fast.platform, sample);
+    if fast.confidence == DetectionConfidence::Low
+        && matches!(plat, Platform::Generic | Platform::CiscoIos)
+    {
         const NAME_HINTS: &[(&[&str], Platform)] = &[
             (&["junos", "juniper"], Platform::JuniperJunos),
             (&["eos", "arista"], Platform::AristaEos),
@@ -2153,6 +2243,24 @@ pub fn load_config_dir(
     dir: &Path,
     name_override: Option<String>,
 ) -> Result<LoadedDataset, ServerError> {
+    load_config_dir_with_inventory(id, dir, name_override, None)
+}
+
+/// Loads a local directory of network configuration files as a single lazy snapshot,
+/// applying highest-precedence platform/site/role overrides from `user_inventory`
+/// (if provided) and an auto-detected `<dir>/inventory.json` sidecar (if present).
+///
+/// # Errors
+///
+/// Returns [`ServerError`] if `dir` does not exist, is not a directory, or contains no
+/// loadable configuration files.
+#[allow(clippy::too_many_lines)]
+pub fn load_config_dir_with_inventory(
+    id: impl Into<String>,
+    dir: &Path,
+    name_override: Option<String>,
+    user_inventory: Option<&DeviceInventory>,
+) -> Result<LoadedDataset, ServerError> {
     let started = Instant::now();
     let id = id.into();
     let canon = fs::canonicalize(dir).map_err(|err| {
@@ -2167,6 +2275,15 @@ pub fn load_config_dir(
             canon.display()
         )));
     }
+
+    // Load optional `<dir>/inventory.json` sidecar and overlay explicit `--inventory` on top.
+    let sidecar_inv = DeviceInventory::load_sidecar(&canon);
+    let effective_inventory: Option<DeviceInventory> = match (user_inventory, sidecar_inv) {
+        (Some(u), Some(s)) => Some(u.clone().with_fallback(s)),
+        (Some(u), None) => Some(u.clone()),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    };
 
     // Step 1: Fast metadata-only recursive walk (zero file opens).
     let mut candidate_paths = Vec::new();
@@ -2210,15 +2327,30 @@ pub fn load_config_dir(
                     .ok()
                     .and_then(Path::parent)
                     .map(normalize_rel_path);
-                let site = infer_site_hint(&dev_name, rel_parent.as_deref());
-                let role = infer_role_hint(&dev_name);
+                let mut resolved_platform = platform;
+                let mut site = infer_site_hint(&dev_name, rel_parent.as_deref());
+                let mut role = infer_role_hint(&dev_name).to_string();
+                let mut inventory_pinned = false;
+                if let Some(inv) = &effective_inventory
+                    && let Some(matched) = inv.resolve(&dev_name)
+                {
+                    resolved_platform = matched.platform;
+                    if let Some(s) = matched.site {
+                        site = s;
+                    }
+                    if let Some(r) = matched.role {
+                        role = r;
+                    }
+                    inventory_pinned = true;
+                }
                 lazy_files.insert(
                     dev_name,
                     LazyFileEntry {
                         path,
-                        platform,
+                        platform: resolved_platform,
                         site,
                         role,
+                        inventory_pinned,
                     },
                 );
             }
@@ -2263,4 +2395,171 @@ pub fn load_config_dir(
     ds.load_duration_ms = load_duration_ms;
     ds.source_path = Some(canon);
     Ok(ds)
+}
+
+/// Runs parallel signature + best-fit trial-load platform detection across all
+/// discovered configuration files in `dir` and returns the constructed
+/// [`InventoryBuildResponse`].
+///
+/// # Errors
+///
+/// Returns [`ServerError`] if `dir` cannot be read or contains no loadable configs.
+pub fn build_inventory_for_dir(
+    dir: &Path,
+    existing: Option<&DeviceInventory>,
+    force_trial_load: bool,
+) -> Result<InventoryBuildResponse, ServerError> {
+    let ds = load_config_dir_with_inventory("inventory-build", dir, None, existing)?;
+    ds.build_inventory(force_trial_load)
+}
+
+impl LoadedDataset {
+    /// Exports the snapshot's current effective device platform/site/role mapping
+    /// as a [`DeviceInventory`].
+    #[must_use]
+    pub fn export_inventory(&self) -> DeviceInventory {
+        let mut devices = BTreeMap::new();
+        for (name, entry) in &self.lazy_files {
+            devices.insert(
+                name.clone(),
+                InventoryDeviceEntry {
+                    platform: platform_canonical_name(entry.platform).to_string(),
+                    site: Some(entry.site.clone()),
+                    role: Some(entry.role.clone()),
+                    confidence: Some(
+                        if entry.inventory_pinned {
+                            "user"
+                        } else {
+                            "auto"
+                        }
+                        .to_string(),
+                    ),
+                    residual_ratio: None,
+                    reason: None,
+                },
+            );
+        }
+        for (name, (plat_opt, _)) in &self.raw_sources {
+            if !devices.contains_key(name) {
+                let plat = plat_opt.unwrap_or(Platform::Generic);
+                devices.insert(
+                    name.clone(),
+                    InventoryDeviceEntry {
+                        platform: platform_canonical_name(plat).to_string(),
+                        site: None,
+                        role: Some(infer_role_hint(name).to_string()),
+                        confidence: Some("auto".to_string()),
+                        residual_ratio: None,
+                        reason: None,
+                    },
+                );
+            }
+        }
+        DeviceInventory {
+            schema_version: 1,
+            default_platform: None,
+            devices,
+            rules: Vec::new(),
+        }
+    }
+
+    /// Runs parallel signature + best-fit trial-load classification across all
+    /// devices in this snapshot, returning an [`InventoryBuildResponse`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] if no devices can be classified.
+    pub fn build_inventory(
+        &self,
+        force_trial_load: bool,
+    ) -> Result<InventoryBuildResponse, ServerError> {
+        struct BuildItem {
+            name: String,
+            path: Option<PathBuf>,
+            hint_plat: Option<Platform>,
+            site: String,
+            role: String,
+            pinned: bool,
+        }
+        let items: Vec<BuildItem> = if self.lazy_files.is_empty() {
+            self.device_names()
+                .into_iter()
+                .map(|name| {
+                    let hint_plat = self.raw_sources.get(&name).and_then(|(p, _)| *p);
+                    let site = infer_site_hint(&name, None);
+                    let role = infer_role_hint(&name).to_string();
+                    BuildItem {
+                        name,
+                        path: None,
+                        hint_plat,
+                        site,
+                        role,
+                        pinned: false,
+                    }
+                })
+                .collect()
+        } else {
+            self.lazy_files
+                .iter()
+                .map(|(name, entry)| BuildItem {
+                    name: name.clone(),
+                    path: Some(entry.path.clone()),
+                    hint_plat: Some(entry.platform),
+                    site: entry.site.clone(),
+                    role: entry.role.clone(),
+                    pinned: entry.inventory_pinned,
+                })
+                .collect()
+        };
+
+        let chunk_results = run_parallel_chunks(&items, |chunk| {
+            let mut local = Vec::with_capacity(chunk.len());
+            for item in chunk {
+                let text_opt = if let Some(p) = &item.path {
+                    fs::read_to_string(p).ok()
+                } else {
+                    self.read_raw_source(&item.name)
+                };
+                let Some(text) = text_opt else {
+                    continue;
+                };
+                let hint = if item.pinned { item.hint_plat } else { None };
+                let (entry, used_trial) = classify_device_for_inventory(
+                    &text,
+                    hint,
+                    Some(item.site.clone()),
+                    Some(item.role.clone()),
+                    force_trial_load,
+                );
+                local.push((item.name.clone(), entry, used_trial));
+            }
+            local
+        });
+
+        let mut devices = BTreeMap::new();
+        let mut platform_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut trial_load_count = 0_usize;
+        for chunk in chunk_results {
+            for (name, entry, used_trial) in chunk {
+                if used_trial {
+                    trial_load_count += 1;
+                }
+                *platform_counts.entry(entry.platform.clone()).or_insert(0) += 1;
+                devices.insert(name, entry);
+            }
+        }
+
+        Ok(InventoryBuildResponse {
+            total_devices: devices.len(),
+            trial_load_count,
+            platform_counts,
+            written_path: None,
+            inventory: DeviceInventory {
+                schema_version: 1,
+                default_platform: None,
+                devices,
+                rules: Vec::new(),
+            },
+        })
+    }
 }

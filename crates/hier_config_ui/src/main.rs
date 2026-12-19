@@ -16,6 +16,24 @@ async fn main() {
         .init();
 
     let cli = ServerCli::parse();
+    if let Some(out_path) = &cli.build_inventory {
+        match cli.run_build_inventory(out_path) {
+            Ok(summary) => {
+                tracing::info!(
+                    out = %out_path.display(),
+                    total_devices = summary.total_devices,
+                    trial_load_count = summary.trial_load_count,
+                    platforms = ?summary.platform_counts,
+                    "built device inventory"
+                );
+                return;
+            }
+            Err(err) => {
+                tracing::error!("--build-inventory failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
     let state = match cli.build_app_state() {
         Ok(s) => s,
         Err(err) => {

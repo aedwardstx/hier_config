@@ -17,10 +17,12 @@ use crate::assertions::AssertionsResponse;
 use crate::auth::AuthConfig;
 use crate::datasets::{
     DatasetCatalogEntry, LoadedDataset, discover_examples, discover_repo_dirs, discover_scenarios,
-    load_config_dir, load_example_dir, load_repo_subdir, load_scenario_by_stem,
+    load_config_dir_with_inventory, load_example_dir, load_repo_subdir_with_inventory,
+    load_scenario_by_stem,
 };
 use crate::diagnostics::DiagnosticsSink;
 use crate::error::ServerError;
+use crate::inventory::DeviceInventory;
 use crate::relationships::RelationshipsResponse;
 use crate::sandbox::resolve_allowed_directory;
 use crate::service::FleetHealthResponse;
@@ -115,6 +117,7 @@ pub struct SnapshotRegistry {
     scenarios_dir: Option<PathBuf>,
     repos_dirs: Vec<PathBuf>,
     allowed_roots: Vec<PathBuf>,
+    inventory: Option<Arc<DeviceInventory>>,
     stage_ttl: Duration,
     revision: AtomicU64,
     stage_seq: AtomicU64,
@@ -147,6 +150,7 @@ impl SnapshotRegistry {
             scenarios_dir,
             repos_dirs: Vec::new(),
             allowed_roots,
+            inventory: None,
             stage_ttl: DEFAULT_STAGE_TTL,
             revision: AtomicU64::new(1),
             stage_seq: AtomicU64::new(1),
@@ -177,6 +181,20 @@ impl SnapshotRegistry {
     pub fn with_allowed_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.push_unique_roots(roots);
         self
+    }
+
+    /// Configures an optional explicit user [`DeviceInventory`] (`--inventory`)
+    /// applied with highest precedence to all directory and repo loads.
+    #[must_use]
+    pub fn with_inventory(mut self, inventory: Option<DeviceInventory>) -> Self {
+        self.inventory = inventory.map(Arc::new);
+        self
+    }
+
+    /// Returns the configured user [`DeviceInventory`], if any.
+    #[must_use]
+    pub fn inventory(&self) -> Option<Arc<DeviceInventory>> {
+        self.inventory.clone()
     }
 
     /// Configures a custom TTL for ephemeral `StagedNetwork` sessions.
@@ -419,7 +437,7 @@ impl SnapshotRegistry {
             })?;
             load_scenario_by_stem(root, stem)?
         } else if let Some(rel_path) = dataset_id.strip_prefix("repo:") {
-            load_repo_subdir(&self.repos_dirs, rel_path)?
+            load_repo_subdir_with_inventory(&self.repos_dirs, rel_path, self.inventory.as_deref())?
         } else {
             return Err(ServerError::BadRequest(format!(
                 "dataset ID '{dataset_id}' must start with 'example:', 'scenario:', or 'repo:'"
@@ -448,7 +466,8 @@ impl SnapshotRegistry {
             .unwrap_or("config-dir")
             .to_string();
         let id = id_override.unwrap_or_else(|| format!("dir:{default_name}"));
-        let ds = load_config_dir(id, &dir, name_override)?;
+        let ds =
+            load_config_dir_with_inventory(id, &dir, name_override, self.inventory.as_deref())?;
         Ok(self.insert(ds))
     }
 
