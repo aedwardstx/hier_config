@@ -26,7 +26,46 @@ use hier_config_topology::{NetworkSnapshot, NodeInterface, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
 
 use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
-use crate::dsl::{bgp_origin_name, route_protocol_name, sort_rows_by_str_cols};
+use crate::dsl::{
+    bgp_origin_name, matches_filter, route_protocol_name, sort_rows_by_str_cols, str_list,
+};
+
+fn merge_sorted_maps<'a, K: Ord, V>(
+    left: &'a BTreeMap<K, V>,
+    right: &'a BTreeMap<K, V>,
+    mut visit: impl FnMut(&'a K, Option<&'a V>, Option<&'a V>),
+) {
+    let mut li = left.iter().peekable();
+    let mut ri = right.iter().peekable();
+    loop {
+        match (li.peek(), ri.peek()) {
+            (Some(&(lk, _)), Some(&(rk, _))) => match lk.cmp(rk) {
+                Ordering::Less => {
+                    let (k, lv) = li.next().unwrap_or_else(|| unreachable!());
+                    visit(k, Some(lv), None);
+                }
+                Ordering::Greater => {
+                    let (k, rv) = ri.next().unwrap_or_else(|| unreachable!());
+                    visit(k, None, Some(rv));
+                }
+                Ordering::Equal => {
+                    let (k, lv) = li.next().unwrap_or_else(|| unreachable!());
+                    let (_, rv) = ri.next().unwrap_or_else(|| unreachable!());
+                    visit(k, Some(lv), Some(rv));
+                }
+            },
+            (Some(_), None) => {
+                let (k, lv) = li.next().unwrap_or_else(|| unreachable!());
+                visit(k, Some(lv), None);
+            }
+            (None, Some(_)) => {
+                let (k, rv) = ri.next().unwrap_or_else(|| unreachable!());
+                visit(k, None, Some(rv));
+            }
+            (None, None) => break,
+        }
+    }
+}
 
 const fn fhrp_protocol_name(protocol: FhrpProtocol) -> &'static str {
     match protocol {
@@ -128,7 +167,7 @@ impl IpOwnersQuestion {
 
         let mut rows = Vec::new();
         for (vrf, ip_map) in &topology.ip_owners.owners {
-            if !self.vrfs.is_empty() && !self.vrfs.iter().any(|v| v == vrf) {
+            if !matches_filter(&self.vrfs, vrf) {
                 continue;
             }
             for (&ip, endpoints) in ip_map {
@@ -136,7 +175,7 @@ impl IpOwnersQuestion {
                     continue;
                 }
                 for ep in endpoints {
-                    if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == &ep.node) {
+                    if !matches_filter(&self.nodes, &ep.node) {
                         continue;
                     }
                     let mask = lookup_interface_mask(snapshot, ep, ip);
@@ -192,7 +231,7 @@ impl UniqueIpAssignmentsQuestion {
         // are reported cleanly in Batfish `duplicateIps` order.
         let mut by_ip_vrf: BTreeMap<(IpAddr, String), Vec<String>> = BTreeMap::new();
         for (vrf, ip_map) in &topology.ip_owners.owners {
-            if !self.vrfs.is_empty() && !self.vrfs.iter().any(|v| v == vrf) {
+            if !matches_filter(&self.vrfs, vrf) {
                 continue;
             }
             for (&ip, endpoints) in ip_map {
@@ -209,16 +248,16 @@ impl UniqueIpAssignmentsQuestion {
             }
         }
 
-        let mut rows = Vec::with_capacity(by_ip_vrf.len());
-        for ((ip, vrf), owners) in by_ip_vrf {
-            let count = i64::try_from(owners.len()).unwrap_or(i64::MAX);
-            let owner_vals: Vec<AnswerValue> =
-                owners.into_iter().map(AnswerValue::String).collect();
-            rows.push(answer_row! {
-                "ip" => ip.to_string(), "vrf" => vrf,
-                "owners" => AnswerValue::List(owner_vals), "owner_count" => count,
-            });
-        }
+        let rows = by_ip_vrf
+            .into_iter()
+            .map(|((ip, vrf), owners)| {
+                let count = i64::try_from(owners.len()).unwrap_or(i64::MAX);
+                answer_row! {
+                    "ip" => ip.to_string(), "vrf" => vrf,
+                    "owners" => str_list(owners), "owner_count" => count,
+                }
+            })
+            .collect();
 
         AnswerTable::new("unique_ip_assignments", columns).with_rows(rows)
     }
@@ -269,11 +308,11 @@ impl LpmRoutesQuestion {
         let arena = dataplane.route_arena();
         let mut rows = Vec::new();
         for (node, vrf_map) in dataplane.packed_ribs() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
+            if !matches_filter(&self.nodes, node) {
                 continue;
             }
             for (vrf, packed_rib) in vrf_map {
-                if !self.vrfs.is_empty() && !self.vrfs.iter().any(|v| v == vrf) {
+                if !matches_filter(&self.vrfs, vrf) {
                     continue;
                 }
                 let rib = packed_rib.to_vrf_rib(arena);
@@ -350,11 +389,11 @@ impl BgpRibQuestion {
 
         let mut rows = Vec::new();
         for (node, vrf_tables) in dataplane.packed_bgp_loc_ribs() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
+            if !matches_filter(&self.nodes, node) {
                 continue;
             }
             for vrf in vrf_tables.keys() {
-                if !self.vrfs.is_empty() && !self.vrfs.iter().any(|fv| fv == vrf) {
+                if !matches_filter(&self.vrfs, vrf) {
                     continue;
                 }
                 self.collect_vrf_rows(dataplane, node, vrf, &mut rows);
@@ -445,27 +484,13 @@ impl BgpRibQuestion {
     }
 }
 
-fn cached_ip_str(cache: &mut Vec<(IpAddr, String)>, ip: IpAddr) -> String {
-    if let Some((_, s)) = cache.iter().find(|(k, _)| *k == ip) {
+fn cached_str<K: Copy + Eq + std::fmt::Display>(cache: &mut Vec<(K, String)>, key: K) -> String {
+    if let Some((_, s)) = cache.iter().find(|(k, _)| *k == key) {
         return s.clone();
     }
-    let s = ip.to_string();
+    let s = key.to_string();
     if cache.len() < 32 {
-        cache.push((ip, s.clone()));
-    }
-    s
-}
-
-fn cached_rid_str(
-    cache: &mut Vec<(std::net::Ipv4Addr, String)>,
-    rid: std::net::Ipv4Addr,
-) -> String {
-    if let Some((_, s)) = cache.iter().find(|(k, _)| *k == rid) {
-        return s.clone();
-    }
-    let s = rid.to_string();
-    if cache.len() < 32 {
-        cache.push((rid, s.clone()));
+        cache.push((key, s.clone()));
     }
     s
 }
@@ -489,47 +514,28 @@ fn emit_bgp_prefix_rows(
         return;
     }
     let network = prefix.to_string();
-
-    if let Some(mp) = mp_slice {
-        let best_idx = single_best
-            .and_then(|best| mp.iter().position(|r| r == best))
-            .unwrap_or(0);
-        for (idx, route) in mp.iter().enumerate() {
-            rows.push(bgp_route_row(
-                node,
-                vrf,
-                &network,
-                route,
-                "BEST",
-                idx == best_idx,
-                ip_cache,
-                rid_cache,
-            ));
-        }
-        if let Some(candidates) = backup_slice {
-            for cand in candidates {
-                if !mp.contains(cand) {
-                    rows.push(bgp_route_row(
-                        node, vrf, &network, cand, "BACKUP", false, ip_cache, rid_cache,
-                    ));
-                }
-            }
-        }
-    } else if let Some(best) = single_best {
+    let best_slice: &[BgpRoute] = match (mp_slice, single_best) {
+        (Some(mp), _) => mp,
+        (None, Some(best)) => std::slice::from_ref(best),
+        (None, None) => &[],
+    };
+    let best_idx = single_best
+        .and_then(|best| best_slice.iter().position(|r| r == best))
+        .unwrap_or(0);
+    for (idx, route) in best_slice.iter().enumerate() {
         rows.push(bgp_route_row(
-            node, vrf, &network, best, "BEST", true, ip_cache, rid_cache,
+            node,
+            vrf,
+            &network,
+            route,
+            "BEST",
+            idx == best_idx,
+            ip_cache,
+            rid_cache,
         ));
-        if let Some(candidates) = backup_slice {
-            for cand in candidates {
-                if cand != best {
-                    rows.push(bgp_route_row(
-                        node, vrf, &network, cand, "BACKUP", false, ip_cache, rid_cache,
-                    ));
-                }
-            }
-        }
-    } else if let Some(candidates) = backup_slice {
-        for cand in candidates {
+    }
+    if let Some(candidates) = backup_slice {
+        for cand in candidates.iter().filter(|c| !best_slice.contains(c)) {
             rows.push(bgp_route_row(
                 node, vrf, &network, cand, "BACKUP", false, ip_cache, rid_cache,
             ));
@@ -560,25 +566,19 @@ fn bgp_route_row(
         .iter()
         .map(|&asn| AnswerValue::Int(i64::from(asn)))
         .collect();
-    let communities: Vec<AnswerValue> = route
-        .communities
-        .iter()
-        .cloned()
-        .map(AnswerValue::String)
-        .collect();
 
     answer_row! {
         "node" => node, "vrf" => vrf, "network" => network, "status" => status,
         "best_path" => best_path, "protocol" => proto,
-        "next_hop_ip" => cached_ip_str(ip_cache, route.next_hop),
+        "next_hop_ip" => cached_str(ip_cache, route.next_hop),
         "weight" => i64::from(route.weight),
         "local_preference" => i64::from(route.local_preference),
         "as_path" => AnswerValue::List(as_path_vals),
         "origin_type" => bgp_origin_name(route.origin), "med" => i64::from(route.med),
-        "communities" => AnswerValue::List(communities),
+        "communities" => str_list(route.communities.iter().cloned()),
         "tag" => route.tag.map(i64::from),
-        "originator_id" => cached_rid_str(rid_cache, route.origin_router_id),
-        "peer_ip" => cached_ip_str(ip_cache, route.peer_ip),
+        "originator_id" => cached_str(rid_cache, route.origin_router_id),
+        "peer_ip" => cached_str(ip_cache, route.peer_ip),
     }
 }
 
@@ -656,7 +656,7 @@ impl TestRoutePoliciesQuestion {
         for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             let model = &device.neutral;
             for (policy_name, policy) in &model.policy.route_policies {
-                if !self.policies.is_empty() && !self.policies.iter().any(|p| p == policy_name) {
+                if !matches_filter(&self.policies, policy_name) {
                     continue;
                 }
                 let mut ctx = self.input_route.clone();
@@ -739,50 +739,23 @@ impl DifferentialRoutesQuestion {
         let mut equal_shared_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
         let mut rows = Vec::new();
 
-        let mut snap_nodes = snapshot_dp.packed_ribs().iter().peekable();
-        let mut ref_nodes = reference_dp.packed_ribs().iter().peekable();
-        loop {
-            let next_node = match (snap_nodes.peek(), ref_nodes.peek()) {
-                (Some(&(sn, _)), Some(&(rn, _))) => match sn.cmp(rn) {
-                    Ordering::Less => {
-                        let (n, sv) = snap_nodes.next().unwrap_or_else(|| unreachable!());
-                        (n.as_str(), Some(sv), None)
-                    }
-                    Ordering::Greater => {
-                        let (n, rv) = ref_nodes.next().unwrap_or_else(|| unreachable!());
-                        (n.as_str(), None, Some(rv))
-                    }
-                    Ordering::Equal => {
-                        let (n, sv) = snap_nodes.next().unwrap_or_else(|| unreachable!());
-                        let (_, rv) = ref_nodes.next().unwrap_or_else(|| unreachable!());
-                        (n.as_str(), Some(sv), Some(rv))
-                    }
-                },
-                (Some(_), None) => {
-                    let (n, sv) = snap_nodes.next().unwrap_or_else(|| unreachable!());
-                    (n.as_str(), Some(sv), None)
+        merge_sorted_maps(
+            snapshot_dp.packed_ribs(),
+            reference_dp.packed_ribs(),
+            |node, snap_vrfs_opt, ref_vrfs_opt| {
+                if matches_filter(&self.nodes, node) {
+                    self.diff_node_vrfs(
+                        node,
+                        snap_vrfs_opt,
+                        ref_vrfs_opt,
+                        snap_arena,
+                        ref_arena,
+                        &mut equal_shared_pairs,
+                        &mut rows,
+                    );
                 }
-                (None, Some(_)) => {
-                    let (n, rv) = ref_nodes.next().unwrap_or_else(|| unreachable!());
-                    (n.as_str(), None, Some(rv))
-                }
-                (None, None) => break,
-            };
-
-            let (node, snap_vrfs_opt, ref_vrfs_opt) = next_node;
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
-                continue;
-            }
-            self.diff_node_vrfs(
-                node,
-                snap_vrfs_opt,
-                ref_vrfs_opt,
-                snap_arena,
-                ref_arena,
-                &mut equal_shared_pairs,
-                &mut rows,
-            );
-        }
+            },
+        );
 
         AnswerTable::new("differential_routes", columns).with_rows(rows)
     }
@@ -799,51 +772,24 @@ impl DifferentialRoutesQuestion {
         rows: &mut Vec<AnswerRow>,
     ) {
         let empty = BTreeMap::new();
-        let mut snap_vrfs = snap_vrfs_opt.unwrap_or(&empty).iter().peekable();
-        let mut ref_vrfs = ref_vrfs_opt.unwrap_or(&empty).iter().peekable();
-
-        loop {
-            let (vrf, sp_opt, rp_opt) = match (snap_vrfs.peek(), ref_vrfs.peek()) {
-                (Some(&(sv, _)), Some(&(rv, _))) => match sv.cmp(rv) {
-                    Ordering::Less => {
-                        let (v, sp) = snap_vrfs.next().unwrap_or_else(|| unreachable!());
-                        (v.as_str(), Some(sp), None)
-                    }
-                    Ordering::Greater => {
-                        let (v, rp) = ref_vrfs.next().unwrap_or_else(|| unreachable!());
-                        (v.as_str(), None, Some(rp))
-                    }
-                    Ordering::Equal => {
-                        let (v, sp) = snap_vrfs.next().unwrap_or_else(|| unreachable!());
-                        let (_, rp) = ref_vrfs.next().unwrap_or_else(|| unreachable!());
-                        (v.as_str(), Some(sp), Some(rp))
-                    }
-                },
-                (Some(_), None) => {
-                    let (v, sp) = snap_vrfs.next().unwrap_or_else(|| unreachable!());
-                    (v.as_str(), Some(sp), None)
+        merge_sorted_maps(
+            snap_vrfs_opt.unwrap_or(&empty),
+            ref_vrfs_opt.unwrap_or(&empty),
+            |vrf, sp_opt, rp_opt| {
+                if matches_filter(&self.vrfs, vrf) {
+                    self.diff_single_vrf(
+                        node,
+                        vrf,
+                        sp_opt,
+                        rp_opt,
+                        snap_arena,
+                        ref_arena,
+                        equal_shared_pairs,
+                        rows,
+                    );
                 }
-                (None, Some(_)) => {
-                    let (v, rp) = ref_vrfs.next().unwrap_or_else(|| unreachable!());
-                    (v.as_str(), None, Some(rp))
-                }
-                (None, None) => break,
-            };
-
-            if !self.vrfs.is_empty() && !self.vrfs.iter().any(|fv| fv == vrf) {
-                continue;
-            }
-            self.diff_single_vrf(
-                node,
-                vrf,
-                sp_opt,
-                rp_opt,
-                snap_arena,
-                ref_arena,
-                equal_shared_pairs,
-                rows,
-            );
-        }
+            },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -887,45 +833,17 @@ impl DifferentialRoutesQuestion {
             (Some(sp), Some(rp)) => {
                 let snap_rib = sp.to_vrf_rib(snap_arena);
                 let ref_rib = rp.to_vrf_rib(ref_arena);
-                let mut si = snap_rib.routes().iter().peekable();
-                let mut ri = ref_rib.routes().iter().peekable();
-                loop {
-                    let (prefix, sr_slice, rr_slice) = match (si.peek(), ri.peek()) {
-                        (Some(&(&sp_pfx, _)), Some(&(&rp_pfx, _))) => match sp_pfx.cmp(&rp_pfx) {
-                            Ordering::Less => {
-                                let (&p, sr) = si.next().unwrap_or_else(|| unreachable!());
-                                (p, sr.as_slice(), &[][..])
-                            }
-                            Ordering::Greater => {
-                                let (&p, rr) = ri.next().unwrap_or_else(|| unreachable!());
-                                (p, &[][..], rr.as_slice())
-                            }
-                            Ordering::Equal => {
-                                let (&p, sr) = si.next().unwrap_or_else(|| unreachable!());
-                                let (_, rr) = ri.next().unwrap_or_else(|| unreachable!());
-                                (p, sr.as_slice(), rr.as_slice())
-                            }
-                        },
-                        (Some(_), None) => {
-                            let (&p, sr) = si.next().unwrap_or_else(|| unreachable!());
-                            (p, sr.as_slice(), &[][..])
-                        }
-                        (None, Some(_)) => {
-                            let (&p, rr) = ri.next().unwrap_or_else(|| unreachable!());
-                            (p, &[][..], rr.as_slice())
-                        }
-                        (None, None) => break,
-                    };
+                merge_sorted_maps(snap_rib.routes(), ref_rib.routes(), |&prefix, sr, rr| {
                     emit_diff_prefix_routes(
                         node,
                         vrf,
                         prefix,
-                        sr_slice,
-                        rr_slice,
+                        sr.map_or(&[][..], Vec::as_slice),
+                        rr.map_or(&[][..], Vec::as_slice),
                         &self.protocols,
                         rows,
                     );
-                }
+                });
             }
             (Some(sp), None) => {
                 let snap_rib = sp.to_vrf_rib(snap_arena);
@@ -1144,49 +1062,19 @@ fn emit_diff_slices<T: Borrow<RibRoute>>(
     ref_routes: &[T],
     rows: &mut Vec<AnswerRow>,
 ) {
-    match (snap_routes.is_empty(), ref_routes.is_empty()) {
-        (false, true) => {
-            for sr in snap_routes {
-                rows.push(diff_route_row(
-                    node,
-                    vrf,
-                    prefix,
-                    "Only in Snapshot",
-                    Some(sr.borrow()),
-                    None,
-                ));
-            }
+    for idx in 0..snap_routes.len().max(ref_routes.len()) {
+        let sr = snap_routes.get(idx).map(Borrow::borrow);
+        let rr = ref_routes.get(idx).map(Borrow::borrow);
+        if sr == rr {
+            continue;
         }
-        (true, false) => {
-            for rr in ref_routes {
-                rows.push(diff_route_row(
-                    node,
-                    vrf,
-                    prefix,
-                    "Only in Reference",
-                    None,
-                    Some(rr.borrow()),
-                ));
-            }
-        }
-        (false, false) => {
-            let max_len = snap_routes.len().max(ref_routes.len());
-            for idx in 0..max_len {
-                let sr = snap_routes.get(idx).map(Borrow::borrow);
-                let rr = ref_routes.get(idx).map(Borrow::borrow);
-                if sr == rr {
-                    continue;
-                }
-                let presence = match (sr, rr) {
-                    (Some(_), Some(_)) => "Changed",
-                    (Some(_), None) => "Only in Snapshot",
-                    (None, Some(_)) => "Only in Reference",
-                    (None, None) => continue,
-                };
-                rows.push(diff_route_row(node, vrf, prefix, presence, sr, rr));
-            }
-        }
-        (true, true) => {}
+        let presence = match (sr, rr) {
+            (Some(_), Some(_)) => "Changed",
+            (Some(_), None) => "Only in Snapshot",
+            (None, Some(_)) => "Only in Reference",
+            (None, None) => continue,
+        };
+        rows.push(diff_route_row(node, vrf, prefix, presence, sr, rr));
     }
 }
 

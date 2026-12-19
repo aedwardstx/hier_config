@@ -190,28 +190,32 @@ fn flow_traces_columns() -> Vec<AnswerColumn> {
 // 1. DetectLoopsQuestion (`detectLoops`)
 // ============================================================================
 
-/// Batfish-analogous `detectLoops` question that runs symbolic reachability across
-/// snapshot devices and VRFs targeting [`FlowDisposition::Loop`], extracting concrete
-/// loop witness flows and traces.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DetectLoopsQuestion {
-    /// Start locations to inspect (empty defaults to all devices/VRFs and hosts).
-    pub start_locations: Vec<StartLocation>,
-    /// Symbolic packet header constraint (default matches all packets).
-    pub headers: HeaderConstraint,
-    /// Optional hop-count cap override.
-    pub max_hops: Option<usize>,
-    /// Optional BDD node budget override.
-    pub max_bdd_nodes: Option<usize>,
+fn resolve_start_locations(
+    snapshot: &NetworkSnapshot,
+    explicit: &[StartLocation],
+) -> Vec<StartLocation> {
+    if explicit.is_empty() {
+        all_snapshot_start_locations(snapshot)
+    } else {
+        explicit.to_vec()
+    }
 }
 
-impl_question_builders!(DetectLoopsQuestion {
-    new_default,
-    push start_locations: StartLocation => with_start_location,
-    set headers: HeaderConstraint => with_headers,
-    const_some max_hops: usize => with_max_hops,
-    const_some max_bdd_nodes: usize => with_max_bdd_nodes,
-});
+define_question! {
+    /// Batfish-analogous `detectLoops` question that runs symbolic reachability across
+    /// snapshot devices and VRFs targeting [`FlowDisposition::Loop`], extracting concrete
+    /// loop witness flows and traces.
+    pub struct DetectLoopsQuestion {
+        /// Start locations to inspect (empty defaults to all devices/VRFs and hosts).
+        start_locations: Vec<StartLocation> => push(StartLocation) with_start_location,
+        /// Symbolic packet header constraint (default matches all packets).
+        headers: HeaderConstraint => set with_headers,
+        /// Optional hop-count cap override.
+        max_hops: Option<usize> => const_some(usize) with_max_hops,
+        /// Optional BDD node budget override.
+        max_bdd_nodes: Option<usize> => const_some(usize) with_max_bdd_nodes,
+    }
+}
 
 impl DetectLoopsQuestion {
     /// columns `Flow`, `Traces`, and `TraceCount`.
@@ -222,11 +226,7 @@ impl DetectLoopsQuestion {
         const LOOP_BATCH_SIZE: usize = 64;
         let max_hops = self.max_hops.unwrap_or(MAX_TRACEROUTE_HOPS);
         let max_bdd_nodes = self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES);
-        let starts = if self.start_locations.is_empty() {
-            all_snapshot_start_locations(dataplane.snapshot())
-        } else {
-            self.start_locations.clone()
-        };
+        let starts = resolve_start_locations(dataplane.snapshot(), &self.start_locations);
 
         // Pre-prune provably loop-free IPv4 and IPv6 destination intervals via atomic-interval
         // forwarding-graph cycle/depth analysis before running exact 5-tuple BDD verification.
@@ -1943,6 +1943,24 @@ fn run_multipath_consistency(
     let check_ecmp_chunk = |chunk: &[(&str, &VrfFib)]| -> (bool, Vec<HsIpPrefix>) {
         let mut local_has = false;
         let mut local_pfxs: Vec<HsIpPrefix> = Vec::new();
+        let collect_pfxs = !has_dnat_or_vip && headers.dst_prefixes.is_empty();
+        let mut record_pfx = |pfx: IrIpPrefix| {
+            local_has = true;
+            if collect_pfxs {
+                match pfx {
+                    IrIpPrefix::V4(v4) => {
+                        if let Ok(hs) = HsIpv4Prefix::new(v4.addr(), v4.prefix_len()) {
+                            local_pfxs.push(HsIpPrefix::V4(hs));
+                        }
+                    }
+                    IrIpPrefix::V6(v6) => {
+                        if let Ok(hs) = HsIpv6Prefix::new(v6.addr(), v6.prefix_len()) {
+                            local_pfxs.push(HsIpPrefix::V6(hs));
+                        }
+                    }
+                }
+            }
+        };
         let mut shared_v4_cache: HashMap<SharedEcmpKey, SharedEcmpV4ScanResult> = HashMap::new();
         for &(node_name, fib) in chunk {
             let rel_ptr = Arc::as_ptr(fib.relative_fib()) as usize;
@@ -1951,11 +1969,11 @@ fn run_multipath_consistency(
                 let first_hops_key: Vec<Option<Vec<(String, String)>>> = resolved_sets
                     .iter()
                     .map(|s| {
-                        if s.len() > 1 {
-                            resolve_policy_free_ecmp_first_hops(dataplane, node_name, false, s)
-                        } else {
-                            None
-                        }
+                        (s.len() > 1)
+                            .then(|| {
+                                resolve_policy_free_ecmp_first_hops(dataplane, node_name, false, s)
+                            })
+                            .flatten()
                     })
                     .collect();
                 let all_ecmp_policy_free = resolved_sets
@@ -1964,13 +1982,12 @@ fn run_multipath_consistency(
                     .all(|(s, hops)| s.len() <= 1 || hops.is_some());
                 if all_ecmp_policy_free {
                     let cache_key = (rel_ptr, first_hops_key);
-                    if !shared_v4_cache.contains_key(&cache_key) {
+                    let scan = shared_v4_cache.entry(cache_key.clone()).or_insert_with(|| {
                         let mut asymmetric = Vec::new();
                         let mut by_meeting_node: HashMap<String, Vec<hier_config_ir::Ipv4Prefix>> =
                             HashMap::new();
-                        let hops_by_id = &cache_key.1;
                         fib.for_each_shared_v4_entry(|pfx, id| {
-                            if let Some(Some(hops)) = hops_by_id.get(id as usize) {
+                            if let Some(Some(hops)) = cache_key.1.get(id as usize) {
                                 if let Some(meeting) = ecmp_reconvergence_node(
                                     dataplane,
                                     None,
@@ -1983,26 +2000,17 @@ fn run_multipath_consistency(
                                 }
                             }
                         });
-                        shared_v4_cache.insert(
-                            cache_key.clone(),
-                            SharedEcmpV4ScanResult {
-                                asymmetric,
-                                by_meeting_node,
-                            },
-                        );
-                    }
-                    let scan = &shared_v4_cache[&cache_key];
+                        SharedEcmpV4ScanResult {
+                            asymmetric,
+                            by_meeting_node,
+                        }
+                    });
                     for &pfx in &scan.asymmetric {
-                        if let Some(acts) = fib.lookup(IpAddr::V4(pfx.addr()))
-                            && acts.len() > 1
+                        if fib
+                            .lookup(IpAddr::V4(pfx.addr()))
+                            .is_some_and(|a| a.len() > 1)
                         {
-                            local_has = true;
-                            if !has_dnat_or_vip
-                                && headers.dst_prefixes.is_empty()
-                                && let Ok(hs_pfx) = HsIpv4Prefix::new(pfx.addr(), pfx.prefix_len())
-                            {
-                                local_pfxs.push(HsIpPrefix::V4(hs_pfx));
-                            }
+                            record_pfx(IrIpPrefix::V4(pfx));
                         }
                     }
                     if let Some(self_pfxs) = scan.by_meeting_node.get(node_name) {
@@ -2016,14 +2024,7 @@ fn run_multipath_consistency(
                                     acts,
                                 )
                             {
-                                local_has = true;
-                                if !has_dnat_or_vip
-                                    && headers.dst_prefixes.is_empty()
-                                    && let Ok(hs_pfx) =
-                                        HsIpv4Prefix::new(pfx.addr(), pfx.prefix_len())
-                                {
-                                    local_pfxs.push(HsIpPrefix::V4(hs_pfx));
-                                }
+                                record_pfx(IrIpPrefix::V4(pfx));
                             }
                         }
                     }
@@ -2035,13 +2036,7 @@ fn run_multipath_consistency(
                             IpAddr::V4(pfx.addr()),
                             actions,
                         ) {
-                            local_has = true;
-                            if !has_dnat_or_vip
-                                && headers.dst_prefixes.is_empty()
-                                && let Ok(hs_pfx) = HsIpv4Prefix::new(pfx.addr(), pfx.prefix_len())
-                            {
-                                local_pfxs.push(HsIpPrefix::V4(hs_pfx));
-                            }
+                            record_pfx(IrIpPrefix::V4(pfx));
                         }
                     });
                 }
@@ -2055,13 +2050,7 @@ fn run_multipath_consistency(
                         actions,
                     )
                 {
-                    local_has = true;
-                    if !has_dnat_or_vip
-                        && headers.dst_prefixes.is_empty()
-                        && let Ok(hs_pfx) = HsIpv4Prefix::new(pfx.addr(), pfx.prefix_len())
-                    {
-                        local_pfxs.push(HsIpPrefix::V4(hs_pfx));
-                    }
+                    record_pfx(IrIpPrefix::V4(pfx));
                 }
             }
             if fib.has_ipv6_entries() {
@@ -2072,48 +2061,31 @@ fn run_multipath_consistency(
                         IpAddr::V6(pfx.addr()),
                         actions,
                     ) {
-                        local_has = true;
-                        if !has_dnat_or_vip
-                            && headers.dst_prefixes.is_empty()
-                            && let Ok(hs_pfx) = HsIpv6Prefix::new(pfx.addr(), pfx.prefix_len())
-                        {
-                            local_pfxs.push(HsIpPrefix::V6(hs_pfx));
-                        }
+                        record_pfx(IrIpPrefix::V6(pfx));
                     }
                 });
             }
         }
         (local_has, local_pfxs)
     };
-    let ecmp_workers = if ecmp_fibs.len() >= 16 {
-        std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(ecmp_fibs.len() / 8)
-            .max(1)
-    } else {
-        1
-    };
+    let ecmp_workers = crate::dsl::parallel_worker_count(ecmp_fibs.len());
     if ecmp_workers <= 1 {
         let (h, pfxs) = check_ecmp_chunk(&ecmp_fibs);
         has_ecmp_or_lb |= h;
         ecmp_dst_prefixes.extend(pfxs);
     } else {
         let chunk_size = ecmp_fibs.len().div_ceil(ecmp_workers);
-        let results: Vec<(bool, Vec<HsIpPrefix>)> = std::thread::scope(|s| {
+        std::thread::scope(|s| {
             let handles: Vec<_> = ecmp_fibs
                 .chunks(chunk_size)
                 .map(|chunk| s.spawn(move || check_ecmp_chunk(chunk)))
                 .collect();
-            let mut out = Vec::with_capacity(handles.len());
             for h in handles {
-                out.push(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+                let (has, pfxs) = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+                has_ecmp_or_lb |= has;
+                ecmp_dst_prefixes.extend(pfxs);
             }
-            out
         });
-        for (h, pfxs) in results {
-            has_ecmp_or_lb |= h;
-            ecmp_dst_prefixes.extend(pfxs);
-        }
     }
     if !has_ecmp_or_lb {
         return Ok(AnswerTable::new(question_name, flow_traces_columns()));
@@ -2132,11 +2104,7 @@ fn run_multipath_consistency(
 
     let hops = max_hops.unwrap_or(MAX_TRACEROUTE_HOPS);
     let budget = max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES);
-    let starts = if start_locations.is_empty() {
-        all_snapshot_start_locations(dataplane.snapshot())
-    } else {
-        start_locations.to_vec()
-    };
+    let starts = resolve_start_locations(dataplane.snapshot(), start_locations);
 
     let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(hops);
     let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(hops);
@@ -2182,28 +2150,21 @@ fn run_multipath_consistency(
     Ok(AnswerTable::new(question_name, flow_traces_columns()).with_rows(rows))
 }
 
-/// Batfish-analogous `multipathConsistency` question detecting flows where ECMP
-/// branches produce both at least one successful disposition and at least one
-/// failing disposition.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MultipathConsistencyQuestion {
-    /// Start locations to inspect (empty defaults to all devices/VRFs and hosts).
-    pub start_locations: Vec<StartLocation>,
-    /// Symbolic packet header constraint.
-    pub headers: HeaderConstraint,
-    /// Optional hop-count cap override.
-    pub max_hops: Option<usize>,
-    /// Optional BDD node budget override.
-    pub max_bdd_nodes: Option<usize>,
+define_question! {
+    /// Batfish-analogous `multipathConsistency` question detecting flows where ECMP
+    /// branches produce both at least one successful disposition and at least one
+    /// failing disposition.
+    pub struct MultipathConsistencyQuestion {
+        /// Start locations to inspect (empty defaults to all devices/VRFs and hosts).
+        start_locations: Vec<StartLocation> => push(StartLocation) with_start_location,
+        /// Symbolic packet header constraint.
+        headers: HeaderConstraint => set with_headers,
+        /// Optional hop-count cap override.
+        max_hops: Option<usize> => const_some(usize) with_max_hops,
+        /// Optional BDD node budget override.
+        max_bdd_nodes: Option<usize> => const_some(usize) with_max_bdd_nodes,
+    }
 }
-
-impl_question_builders!(MultipathConsistencyQuestion {
-    new_default,
-    push start_locations: StartLocation => with_start_location,
-    set headers: HeaderConstraint => with_headers,
-    const_some max_hops: usize => with_max_hops,
-    const_some max_bdd_nodes: usize => with_max_bdd_nodes,
-});
 
 impl MultipathConsistencyQuestion {
     ///
@@ -2646,52 +2607,44 @@ impl FindMatchingFilterLinesQuestion {
         };
 
         let mut rows = Vec::new();
-        for (node_name, device) in snapshot.devices() {
-            if !matches_filter_list(&self.nodes, node_name) {
-                continue;
-            }
+        for (node_name, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for (acl_name, acl) in device.neutral.ipv4_acls_or_empty() {
                 if !matches_filter_list(&self.filters, acl_name) {
                     continue;
                 }
                 let expanded = expand_object_groups_cow(&device.neutral, acl);
                 let compiled = compile_acl_to_bdds(&mut arena, &expanded)?;
-                for (idx, line) in expanded.lines.iter().enumerate() {
-                    if self.action.is_some_and(|want| want != line.action) {
-                        continue;
-                    }
-                    let overlap = arena.and(compiled.line_bdds[idx], query_bdd)?;
-                    if !overlap.is_false() {
-                        rows.push(answer_row! {
-                            "Node" => node_name.clone(),
-                            "Filter" => acl_name.clone(),
-                            "Line" => format_ipv4_acl_line(line),
-                            "Line_Index" => idx,
-                            "Action" => acl_action_name(line.action),
-                        });
-                    }
-                }
+                emit_matching_acl_lines(
+                    &mut arena,
+                    query_bdd,
+                    self.action,
+                    node_name,
+                    acl_name,
+                    &compiled.line_bdds,
+                    expanded
+                        .lines
+                        .iter()
+                        .map(|l| (l.action, format_ipv4_acl_line(l))),
+                    &mut rows,
+                )?;
             }
             for (acl_name, acl) in device.neutral.ipv6_acls_or_empty() {
                 if !matches_filter_list(&self.filters, acl_name) {
                     continue;
                 }
                 let compiled = compile_ipv6_acl_to_bdds(&mut arena, acl)?;
-                for (idx, line) in acl.lines.iter().enumerate() {
-                    if self.action.is_some_and(|want| want != line.action) {
-                        continue;
-                    }
-                    let overlap = arena.and(compiled.line_bdds[idx], query_bdd)?;
-                    if !overlap.is_false() {
-                        rows.push(answer_row! {
-                            "Node" => node_name.clone(),
-                            "Filter" => acl_name.clone(),
-                            "Line" => format_ipv6_acl_line(line),
-                            "Line_Index" => idx,
-                            "Action" => acl_action_name(line.action),
-                        });
-                    }
-                }
+                emit_matching_acl_lines(
+                    &mut arena,
+                    query_bdd,
+                    self.action,
+                    node_name,
+                    acl_name,
+                    &compiled.line_bdds,
+                    acl.lines
+                        .iter()
+                        .map(|l| (l.action, format_ipv6_acl_line(l))),
+                    &mut rows,
+                )?;
             }
         }
 
@@ -2699,38 +2652,52 @@ impl FindMatchingFilterLinesQuestion {
     }
 }
 
-// ============================================================================
-// 5. BidirectionalReachabilityQuestion (`bidirectionalReachability`)
-// ============================================================================
-
-/// Batfish-analogous `bidirectionalReachability` question that computes symbolic
-/// forward reachability to `SUCCESS` dispositions, reverses the concrete return
-/// flow from destination back to source with stateful firewall session support,
-/// and reports flows that succeed in both directions or fail on return.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BidirectionalReachabilityQuestion {
-    /// Start locations to analyze (empty defaults to all devices/VRFs and hosts).
-    pub start_locations: Vec<StartLocation>,
-    /// Symbolic forward packet header constraint.
-    pub headers: HeaderConstraint,
-    /// Optional filter on bidirectional outcome: `Some(true)` keeps only flows that
-    /// succeed in both directions, `Some(false)` keeps only flows that succeed forward
-    /// but fail on return, `None` keeps all forward-succeeding flows.
-    pub require_return_success: Option<bool>,
-    /// Optional hop-count cap override.
-    pub max_hops: Option<usize>,
-    /// Optional BDD node budget override.
-    pub max_bdd_nodes: Option<usize>,
+#[allow(clippy::too_many_arguments)]
+fn emit_matching_acl_lines(
+    arena: &mut BddArena,
+    query_bdd: BddId,
+    action_filter: Option<AclAction>,
+    node_name: &str,
+    acl_name: &str,
+    line_bdds: &[BddId],
+    lines: impl Iterator<Item = (AclAction, String)>,
+    rows: &mut Vec<AnswerRow>,
+) -> Result<(), BddLimitError> {
+    for (idx, (action, formatted)) in lines.enumerate() {
+        if action_filter.is_some_and(|want| want != action) {
+            continue;
+        }
+        if !arena.and(line_bdds[idx], query_bdd)?.is_false() {
+            rows.push(answer_row! {
+                "Node" => node_name, "Filter" => acl_name,
+                "Line" => formatted, "Line_Index" => idx,
+                "Action" => acl_action_name(action),
+            });
+        }
+    }
+    Ok(())
 }
 
-impl_question_builders!(BidirectionalReachabilityQuestion {
-    new_default,
-    push start_locations: StartLocation => with_start_location,
-    set headers: HeaderConstraint => with_headers,
-    const_some require_return_success: bool => with_require_return_success,
-    const_some max_hops: usize => with_max_hops,
-    const_some max_bdd_nodes: usize => with_max_bdd_nodes,
-});
+define_question! {
+    /// Batfish-analogous `bidirectionalReachability` question that computes symbolic
+    /// forward reachability to `SUCCESS` dispositions, reverses the concrete return
+    /// flow from destination back to source with stateful firewall session support,
+    /// and reports flows that succeed in both directions or fail on return.
+    pub struct BidirectionalReachabilityQuestion {
+        /// Start locations to analyze (empty defaults to all devices/VRFs and hosts).
+        start_locations: Vec<StartLocation> => push(StartLocation) with_start_location,
+        /// Symbolic forward packet header constraint.
+        headers: HeaderConstraint => set with_headers,
+        /// Optional filter on bidirectional outcome: `Some(true)` keeps only flows that
+        /// succeed in both directions, `Some(false)` keeps only flows that succeed forward
+        /// but fail on return, `None` keeps all forward-succeeding flows.
+        require_return_success: Option<bool> => const_some(bool) with_require_return_success,
+        /// Optional hop-count cap override.
+        max_hops: Option<usize> => const_some(usize) with_max_hops,
+        /// Optional BDD node budget override.
+        max_bdd_nodes: Option<usize> => const_some(usize) with_max_bdd_nodes,
+    }
+}
 
 impl BidirectionalReachabilityQuestion {
     /// return-path verification.
@@ -2742,11 +2709,7 @@ impl BidirectionalReachabilityQuestion {
         let mut arena =
             BddArena::with_max_nodes(self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES));
         let header_bdd = self.headers.encode(&mut arena)?;
-        let starts = if self.start_locations.is_empty() {
-            all_snapshot_start_locations(dataplane.snapshot())
-        } else {
-            self.start_locations.clone()
-        };
+        let starts = resolve_start_locations(dataplane.snapshot(), &self.start_locations);
 
         let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
         let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
@@ -3295,12 +3258,16 @@ fn trace_bgp_policies_for_node(
                     &mut ctx,
                     "import",
                 );
-                rows.push(answer_row! {
-                    "Node" => node_name, "VRF" => bgp.vrf.as_str(),
-                    "Prefix" => target_str, "Protocol" => "bgp_import",
-                    "Next_Hop" => neighbor.peer_ip.to_string(),
-                    "Decision" => decision, "Reason" => reason,
-                });
+                push_prefix_tracer_row(
+                    rows,
+                    node_name,
+                    bgp.vrf.as_str(),
+                    target_str,
+                    "bgp_import",
+                    neighbor.peer_ip.to_string(),
+                    decision,
+                    &reason,
+                );
             }
         }
     }
@@ -3580,11 +3547,7 @@ impl DestinationReachabilityQuestion {
         let max_hops = self.max_hops.unwrap_or(MAX_TRACEROUTE_HOPS);
         let max_bdd_nodes = self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES);
         let snapshot = dataplane.snapshot();
-        let starts = if self.start_locations.is_empty() {
-            all_snapshot_start_locations(snapshot)
-        } else {
-            self.start_locations.clone()
-        };
+        let starts = resolve_start_locations(snapshot, &self.start_locations);
         let success_disps: &[FlowDisposition] = if self.success_dispositions.is_empty() {
             &SUCCESS_DISPOSITIONS
         } else {

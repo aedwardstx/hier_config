@@ -1671,40 +1671,27 @@ struct ResolvedZoneRuleKey {
     resolved_services: Vec<hier_config_ir::ServiceObjectEntry>,
 }
 
+fn normalize_zones(zones: &hier_config_ir::SharedStrSet) -> Vec<&str> {
+    if zones.is_empty() {
+        return vec!["any"];
+    }
+    zones
+        .iter()
+        .map(|z| {
+            if z.eq_ignore_ascii_case("any") {
+                "any"
+            } else {
+                z
+            }
+        })
+        .collect()
+}
+
 fn collect_zone_policy_pairs(config: &hier_config_ir::NeutralConfig) -> BTreeSet<(&str, &str)> {
     let mut pairs = BTreeSet::new();
-    for rule in config.zone_policies() {
-        if !rule.enabled {
-            continue;
-        }
-        let srcs: Vec<&str> = if rule.src_zones.is_empty() {
-            vec!["any"]
-        } else {
-            rule.src_zones
-                .iter()
-                .map(|z| {
-                    if z.eq_ignore_ascii_case("any") {
-                        "any"
-                    } else {
-                        z
-                    }
-                })
-                .collect()
-        };
-        let dsts: Vec<&str> = if rule.dst_zones.is_empty() {
-            vec!["any"]
-        } else {
-            rule.dst_zones
-                .iter()
-                .map(|z| {
-                    if z.eq_ignore_ascii_case("any") {
-                        "any"
-                    } else {
-                        z
-                    }
-                })
-                .collect()
-        };
+    for rule in config.zone_policies().iter().filter(|r| r.enabled) {
+        let srcs = normalize_zones(&rule.src_zones);
+        let dsts = normalize_zones(&rule.dst_zones);
         for &s in &srcs {
             for &d in &dsts {
                 pairs.insert((s, d));
@@ -1712,6 +1699,23 @@ fn collect_zone_policy_pairs(config: &hier_config_ir::NeutralConfig) -> BTreeSet
         }
     }
     pairs
+}
+
+fn resolve_zone_prefixes(
+    config: &hier_config_ir::NeutralConfig,
+    prefixes: &[IrIpPrefix],
+    groups: &hier_config_ir::SharedStrSet,
+    resolutions: &hier_config_topology::RuntimeResolutions,
+) -> (bool, Vec<IrIpPrefix>) {
+    let mut out = prefixes.to_vec();
+    for group in groups {
+        out.extend(resolve_network_object_group_with_resolutions(
+            config,
+            group,
+            Some(resolutions),
+        ));
+    }
+    (!prefixes.is_empty() || !groups.is_empty(), out)
 }
 
 fn resolve_zone_policy_key(
@@ -1725,27 +1729,18 @@ fn resolve_zone_policy_key(
         if !rule.enabled || !rule.matches_zones(src_zone, dst_zone) {
             continue;
         }
-        let has_src_constraint =
-            !rule.src_prefixes.is_empty() || !rule.src_object_groups.is_empty();
-        let mut src_prefixes = rule.src_prefixes.clone();
-        for group in &rule.src_object_groups {
-            src_prefixes.extend(resolve_network_object_group_with_resolutions(
-                config,
-                group,
-                Some(resolutions),
-            ));
-        }
-
-        let has_dst_constraint =
-            !rule.dst_prefixes.is_empty() || !rule.dst_object_groups.is_empty();
-        let mut dst_prefixes = rule.dst_prefixes.clone();
-        for group in &rule.dst_object_groups {
-            dst_prefixes.extend(resolve_network_object_group_with_resolutions(
-                config,
-                group,
-                Some(resolutions),
-            ));
-        }
+        let (has_src_constraint, src_prefixes) = resolve_zone_prefixes(
+            config,
+            &rule.src_prefixes,
+            &rule.src_object_groups,
+            resolutions,
+        );
+        let (has_dst_constraint, dst_prefixes) = resolve_zone_prefixes(
+            config,
+            &rule.dst_prefixes,
+            &rule.dst_object_groups,
+            resolutions,
+        );
 
         let has_app_constraint = !rule.applications.is_empty();
         let mut expanded_apps = Vec::new();
@@ -1906,6 +1901,30 @@ struct DeduplicatedAcls<'a> {
     v6_refs: Vec<(&'a str, &'a str, usize)>,
 }
 
+fn intern_acl<'a, A, L: PartialEq>(
+    unique: &mut Vec<A>,
+    index: &mut BTreeMap<usize, Vec<usize>>,
+    refs: &mut Vec<(&'a str, &'a str, usize)>,
+    node_name: &'a str,
+    acl_name: &'a str,
+    expanded: std::borrow::Cow<'_, A>,
+    lines_of: fn(&A) -> &[L],
+) where
+    A: Clone,
+{
+    let lines = lines_of(expanded.as_ref());
+    let bucket = index.entry(lines.len()).or_default();
+    let uid = if let Some(&existing) = bucket.iter().find(|&&u| lines_of(&unique[u]) == lines) {
+        existing
+    } else {
+        let id = unique.len();
+        unique.push(expanded.into_owned());
+        bucket.push(id);
+        id
+    };
+    refs.push((node_name, acl_name, uid));
+}
+
 fn collect_deduplicated_acls<'a>(
     snapshot: &'a NetworkSnapshot,
     nodes: &[String],
@@ -1913,58 +1932,46 @@ fn collect_deduplicated_acls<'a>(
     allow_v4: bool,
     allow_v6: bool,
 ) -> DeduplicatedAcls<'a> {
-    let mut unique_v4: Vec<hier_config_ir::IpAccessList> = Vec::new();
-    let mut v4_index: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    let mut v4_refs: Vec<(&'a str, &'a str, usize)> = Vec::new();
+    let mut unique_v4 = Vec::new();
+    let mut v4_index = BTreeMap::new();
+    let mut v4_refs = Vec::new();
+    let mut unique_v6 = Vec::new();
+    let mut v6_index = BTreeMap::new();
+    let mut v6_refs = Vec::new();
 
-    let mut unique_v6: Vec<hier_config_ir::Ipv6AccessList> = Vec::new();
-    let mut v6_index: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    let mut v6_refs: Vec<(&'a str, &'a str, usize)> = Vec::new();
-
-    for (node_name, device) in snapshot.devices() {
-        if !matches_filter_list(nodes, node_name) {
-            continue;
-        }
+    for (node_name, device) in snapshot
+        .devices()
+        .iter()
+        .filter(|(n, _)| matches_filter_list(nodes, n))
+    {
         if allow_v4 {
             for (acl_name, acl) in device.neutral.ipv4_acls_or_empty() {
-                if !matches_filter_list(filters, acl_name) {
-                    continue;
+                if matches_filter_list(filters, acl_name) {
+                    intern_acl(
+                        &mut unique_v4,
+                        &mut v4_index,
+                        &mut v4_refs,
+                        node_name,
+                        acl_name,
+                        expand_object_groups_cow(&device.neutral, acl),
+                        |a| &a.lines,
+                    );
                 }
-                let expanded = expand_object_groups_cow(&device.neutral, acl);
-                let bucket = v4_index.entry(expanded.lines.len()).or_default();
-                let uid = if let Some(&existing) = bucket
-                    .iter()
-                    .find(|&&u| unique_v4[u].lines == expanded.lines)
-                {
-                    existing
-                } else {
-                    let id = unique_v4.len();
-                    unique_v4.push(expanded.into_owned());
-                    bucket.push(id);
-                    id
-                };
-                v4_refs.push((node_name.as_str(), acl_name.as_str(), uid));
             }
         }
         if allow_v6 {
             for (acl_name, acl) in device.neutral.ipv6_acls_or_empty() {
-                if !matches_filter_list(filters, acl_name) {
-                    continue;
+                if matches_filter_list(filters, acl_name) {
+                    intern_acl(
+                        &mut unique_v6,
+                        &mut v6_index,
+                        &mut v6_refs,
+                        node_name,
+                        acl_name,
+                        expand_ipv6_object_groups_cow(&device.neutral, acl),
+                        |a| &a.lines,
+                    );
                 }
-                let expanded = expand_ipv6_object_groups_cow(&device.neutral, acl);
-                let bucket = v6_index.entry(expanded.lines.len()).or_default();
-                let uid = if let Some(&existing) = bucket
-                    .iter()
-                    .find(|&&u| unique_v6[u].lines == expanded.lines)
-                {
-                    existing
-                } else {
-                    let id = unique_v6.len();
-                    unique_v6.push(expanded.into_owned());
-                    bucket.push(id);
-                    id
-                };
-                v6_refs.push((node_name.as_str(), acl_name.as_str(), uid));
             }
         }
     }
@@ -2034,85 +2041,27 @@ where
     R: Send,
     F: Fn(&T) -> Result<R, QuestionError> + Sync,
 {
-    if items.len() <= 1 {
-        return items.iter().map(solve).collect();
-    }
-    let worker_count = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(items.len());
-    if worker_count <= 1 {
-        return items.iter().map(solve).collect();
-    }
-    let chunk_size = items.len().div_ceil(worker_count);
-    let mut results: Vec<R> = Vec::with_capacity(items.len());
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = items
-            .chunks(chunk_size)
-            .map(|chunk| {
-                let f = &solve;
-                scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(f)
-                        .collect::<Result<Vec<R>, QuestionError>>()
-                })
-            })
-            .collect();
-        for handle in handles {
-            let chunk_res = match handle.join() {
-                Ok(res) => res?,
-                Err(payload) => std::panic::resume_unwind(payload),
-            };
-            results.extend(chunk_res);
-        }
-        Ok(results)
-    })
+    crate::dsl::parallel_eval_chunks(items, |chunk| chunk.iter().map(&solve).collect())
+}
+
+fn header_allows_version(headers: &HeaderConstraint, want: IpVersion) -> bool {
+    let matches_v = |p: &HsIpPrefix| {
+        matches!(
+            (want, p),
+            (IpVersion::V4, HsIpPrefix::V4(_)) | (IpVersion::V6, HsIpPrefix::V6(_))
+        )
+    };
+    headers.ip_version.is_none_or(|v| v == want)
+        && (headers.src_prefixes.is_empty() || headers.src_prefixes.iter().any(matches_v))
+        && (headers.dst_prefixes.is_empty() || headers.dst_prefixes.iter().any(matches_v))
 }
 
 fn header_allows_ipv4(headers: &HeaderConstraint) -> bool {
-    if headers.ip_version == Some(IpVersion::V6) {
-        return false;
-    }
-    if !headers.src_prefixes.is_empty()
-        && !headers
-            .src_prefixes
-            .iter()
-            .any(|p| matches!(p, HsIpPrefix::V4(_)))
-    {
-        return false;
-    }
-    if !headers.dst_prefixes.is_empty()
-        && !headers
-            .dst_prefixes
-            .iter()
-            .any(|p| matches!(p, HsIpPrefix::V4(_)))
-    {
-        return false;
-    }
-    true
+    header_allows_version(headers, IpVersion::V4)
 }
 
 fn header_allows_ipv6(headers: &HeaderConstraint) -> bool {
-    if headers.ip_version == Some(IpVersion::V4) {
-        return false;
-    }
-    if !headers.src_prefixes.is_empty()
-        && !headers
-            .src_prefixes
-            .iter()
-            .any(|p| matches!(p, HsIpPrefix::V6(_)))
-    {
-        return false;
-    }
-    if !headers.dst_prefixes.is_empty()
-        && !headers
-            .dst_prefixes
-            .iter()
-            .any(|p| matches!(p, HsIpPrefix::V6(_)))
-    {
-        return false;
-    }
-    true
+    header_allows_version(headers, IpVersion::V6)
 }
 
 fn intersect_prefix_bits(
@@ -3434,22 +3383,18 @@ fn build_routes_columnar_chunk(
                 }
             }
             row_count += take_count;
-            if node_rle_values.last().and_then(AnswerValue::as_str) == Some(node_name) {
-                if let Some(last_end) = node_rle_ends.last_mut() {
-                    *last_end = row_count;
+            let push_rle = |ends: &mut Vec<usize>, vals: &mut Vec<AnswerValue>, label: &str| {
+                if vals.last().and_then(AnswerValue::as_str) == Some(label) {
+                    if let Some(last_end) = ends.last_mut() {
+                        *last_end = row_count;
+                    }
+                } else {
+                    ends.push(row_count);
+                    vals.push(AnswerValue::String(label.to_owned()));
                 }
-            } else {
-                node_rle_ends.push(row_count);
-                node_rle_values.push(AnswerValue::String(node_name.to_owned()));
-            }
-            if vrf_rle_values.last().and_then(AnswerValue::as_str) == Some(vrf_name) {
-                if let Some(last_end) = vrf_rle_ends.last_mut() {
-                    *last_end = row_count;
-                }
-            } else {
-                vrf_rle_ends.push(row_count);
-                vrf_rle_values.push(AnswerValue::String(vrf_name.to_owned()));
-            }
+            };
+            push_rle(&mut node_rle_ends, &mut node_rle_values, node_name);
+            push_rle(&mut vrf_rle_ends, &mut vrf_rle_values, vrf_name);
         }
         if limit.is_some_and(|cap| row_count >= cap) {
             break;
@@ -4209,37 +4154,47 @@ fn collect_route_policy_references(
 ) -> Vec<hier_config_ir::StructureRef> {
     let mut refs = Vec::new();
     for (policy_name, policy) in &model.policy.route_policies {
+        let mut push_ref = |kind: StructureKind, name: &str, ctx: &str, line: String| {
+            refs.push(hier_config_ir::StructureRef {
+                target: StructureId::new(kind, name.to_string()),
+                context: format!("route_policy:{policy_name}:{ctx}"),
+                line_text: Some(line),
+            });
+        };
         for stmt in &policy.statements {
             for pl in stmt
                 .match_prefix_lists
                 .iter()
-                .chain(stmt.match_not_prefix_lists.iter())
+                .chain(&stmt.match_not_prefix_lists)
             {
-                refs.push(hier_config_ir::StructureRef {
-                    target: StructureId::new(StructureKind::PrefixList, pl.clone()),
-                    context: format!("route_policy:{policy_name}:match_prefix_list"),
-                    line_text: Some(format!("match ip address prefix-list {pl}")),
-                });
+                push_ref(
+                    StructureKind::PrefixList,
+                    pl,
+                    "match_prefix_list",
+                    format!("match ip address prefix-list {pl}"),
+                );
             }
             for asp in &stmt.match_as_path_lists {
-                refs.push(hier_config_ir::StructureRef {
-                    target: StructureId::new(StructureKind::AsPathAccessList, asp.clone()),
-                    context: format!("route_policy:{policy_name}:match_as_path_list"),
-                    line_text: Some(format!("match as-path {asp}")),
-                });
+                push_ref(
+                    StructureKind::AsPathAccessList,
+                    asp,
+                    "match_as_path_list",
+                    format!("match as-path {asp}"),
+                );
             }
             for comm in stmt
                 .match_communities
                 .iter()
-                .chain(stmt.match_not_communities.iter())
-                .chain(stmt.delete_communities.iter())
+                .chain(&stmt.match_not_communities)
+                .chain(&stmt.delete_communities)
             {
                 if model.policy.community_lists.contains_key(comm) || !is_literal_community(comm) {
-                    refs.push(hier_config_ir::StructureRef {
-                        target: StructureId::new(StructureKind::CommunityList, comm.clone()),
-                        context: format!("route_policy:{policy_name}:match_community_list"),
-                        line_text: Some(format!("match community {comm}")),
-                    });
+                    push_ref(
+                        StructureKind::CommunityList,
+                        comm,
+                        "match_community_list",
+                        format!("match community {comm}"),
+                    );
                 }
             }
             for acl in &stmt.match_acls {
@@ -4250,41 +4205,41 @@ fn collect_route_policy_references(
                 } else {
                     StructureKind::Ipv4Acl
                 };
-                refs.push(hier_config_ir::StructureRef {
-                    target: StructureId::new(kind, acl.clone()),
-                    context: format!("route_policy:{policy_name}:match_acl"),
-                    line_text: Some(format!("match ip address {acl}")),
-                });
+                push_ref(kind, acl, "match_acl", format!("match ip address {acl}"));
             }
             if let Some(sub) = &stmt.call_policy {
                 let sub_name = sub.strip_prefix('!').map_or(sub.as_str(), str::trim);
-                refs.push(hier_config_ir::StructureRef {
-                    target: StructureId::new(StructureKind::RoutePolicy, sub_name.to_string()),
-                    context: format!("route_policy:{policy_name}:call_policy"),
-                    line_text: Some(format!("call {sub}")),
-                });
+                push_ref(
+                    StructureKind::RoutePolicy,
+                    sub_name,
+                    "call_policy",
+                    format!("call {sub}"),
+                );
             }
             for sub in &stmt.match_policies {
                 let sub_name = sub.strip_prefix('!').map_or(sub.as_str(), str::trim);
-                refs.push(hier_config_ir::StructureRef {
-                    target: StructureId::new(StructureKind::RoutePolicy, sub_name.to_string()),
-                    context: format!("route_policy:{policy_name}:match_policy"),
-                    line_text: Some(format!("from policy {sub}")),
-                });
+                push_ref(
+                    StructureKind::RoutePolicy,
+                    sub_name,
+                    "match_policy",
+                    format!("from policy {sub}"),
+                );
             }
             for cond in &stmt.match_conditions {
-                refs.push(hier_config_ir::StructureRef {
-                    target: StructureId::new(StructureKind::RouteCondition, cond.clone()),
-                    context: format!("route_policy:{policy_name}:match_condition"),
-                    line_text: Some(format!("from condition {cond}")),
-                });
+                push_ref(
+                    StructureKind::RouteCondition,
+                    cond,
+                    "match_condition",
+                    format!("from condition {cond}"),
+                );
             }
             for iface in &stmt.match_interfaces {
-                refs.push(hier_config_ir::StructureRef {
-                    target: StructureId::new(StructureKind::Interface, iface.clone()),
-                    context: format!("route_policy:{policy_name}:match_interface"),
-                    line_text: Some(format!("match interface {iface}")),
-                });
+                push_ref(
+                    StructureKind::Interface,
+                    iface,
+                    "match_interface",
+                    format!("match interface {iface}"),
+                );
             }
         }
     }
@@ -4446,7 +4401,7 @@ fn is_structure_referenced(referenced: &BTreeSet<StructureId>, defined: &Structu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{add_v4_iface, ip_pfx, static_route, v4_ip, v4_pfx};
+    use crate::test_support::{add_v4_iface, assert_row_cols, ip_pfx, static_route, v4_ip, v4_pfx};
     use hier_config_ir::{
         IpProtocol, NetworkObjectGroup, NeutralConfig, NeutralDeviceConfig, PortRange,
         SecurityZone, StaticRouteNextHop, ZonePolicyRule,
@@ -4859,52 +4814,22 @@ mod tests {
             .expect("flr");
         assert_eq!(all.len(), 2);
 
-        let dmz_row = &all.rows()[0];
-        assert_eq!(dmz_row.get("node"), Some(&AnswerValue::from("fw1")));
-        assert_eq!(
-            dmz_row.get("filter_name"),
-            Some(&AnswerValue::from("DMZ->UNTRUST"))
+        assert_row_cols!(
+            all.rows()[0],
+            "node" => "fw1",
+            "filter_name" => "DMZ->UNTRUST",
+            "address_family" => "zone_policy",
+            "unreachable_line_index" => 4usize,
+            "unreachable_line_name" => "dmz-shadowed-https",
+            "blocking_lines" => vec![AnswerValue::from(3usize)],
+            "independently_unmatchable" => false,
         );
-        assert_eq!(
-            dmz_row.get("address_family"),
-            Some(&AnswerValue::from("zone_policy"))
-        );
-        assert_eq!(
-            dmz_row.get("unreachable_line_index"),
-            Some(&AnswerValue::from(4usize))
-        );
-        assert_eq!(
-            dmz_row.get("unreachable_line_name"),
-            Some(&AnswerValue::from("dmz-shadowed-https"))
-        );
-        assert_eq!(
-            dmz_row.get("blocking_lines"),
-            Some(&AnswerValue::List(vec![AnswerValue::from(3usize)]))
-        );
-        assert_eq!(
-            dmz_row.get("independently_unmatchable"),
-            Some(&AnswerValue::Bool(false))
-        );
-
-        let trust_row = &all.rows()[1];
-        assert_eq!(
-            trust_row.get("filter_name"),
-            Some(&AnswerValue::from("TRUST->UNTRUST"))
-        );
-        assert_eq!(
-            trust_row.get("unreachable_line_index"),
-            Some(&AnswerValue::from(2usize))
-        );
-        assert_eq!(
-            trust_row.get("unreachable_line_name"),
-            Some(&AnswerValue::from("trust-shadowed-24"))
-        );
-        assert_eq!(
-            trust_row.get("blocking_lines"),
-            Some(&AnswerValue::List(vec![
-                AnswerValue::from(0usize),
-                AnswerValue::from(1usize),
-            ]))
+        assert_row_cols!(
+            all.rows()[1],
+            "filter_name" => "TRUST->UNTRUST",
+            "unreachable_line_index" => 2usize,
+            "unreachable_line_name" => "trust-shadowed-24",
+            "blocking_lines" => vec![AnswerValue::from(0usize), AnswerValue::from(1usize)],
         );
 
         let filtered = FilterLineReachabilityQuestion::new()
@@ -4912,13 +4837,10 @@ mod tests {
             .execute(&snapshot)
             .expect("filtered flr");
         assert_eq!(filtered.len(), 1);
-        assert_eq!(
-            filtered.rows()[0].get("filter_name"),
-            Some(&AnswerValue::from("TRUST->UNTRUST"))
-        );
-        assert_eq!(
-            filtered.rows()[0].get("unreachable_line_name"),
-            Some(&AnswerValue::from("trust-shadowed-24"))
+        assert_row_cols!(
+            filtered.rows()[0],
+            "filter_name" => "TRUST->UNTRUST",
+            "unreachable_line_name" => "trust-shadowed-24",
         );
     }
 
@@ -4977,18 +4899,12 @@ mod tests {
                 Some(&AnswerValue::from("fgt-distinct")),
                 "distinct object-group resolution must not collide with cached template"
             );
-            assert_eq!(row.get("filter_name"), Some(&AnswerValue::from("LAN->WAN")));
-            assert_eq!(
-                row.get("address_family"),
-                Some(&AnswerValue::from("zone_policy"))
-            );
-            assert_eq!(
-                row.get("unreachable_line_index"),
-                Some(&AnswerValue::from(1usize))
-            );
-            assert_eq!(
-                row.get("blocking_lines"),
-                Some(&AnswerValue::List(vec![AnswerValue::from(0usize)]))
+            assert_row_cols!(
+                row,
+                "filter_name" => "LAN->WAN",
+                "address_family" => "zone_policy",
+                "unreachable_line_index" => 1usize,
+                "blocking_lines" => vec![AnswerValue::from(0usize)],
             );
         }
     }

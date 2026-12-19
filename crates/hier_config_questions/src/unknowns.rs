@@ -22,7 +22,7 @@ use hier_config_ir::redact_lineage;
 use hier_config_topology::NetworkSnapshot;
 use serde::{Deserialize, Serialize};
 
-use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::AnswerTable;
 
 /// Epistemic confidence level attached to a verification answer.
 #[derive(
@@ -324,33 +324,26 @@ impl UnknownsLedger {
     /// Renders this ledger as a deterministic [`AnswerTable`].
     #[must_use]
     pub fn to_answer_table(&self) -> AnswerTable {
-        let mut table = AnswerTable::new(
+        let rows = self
+            .entries
+            .iter()
+            .map(|entry| {
+                answer_row! {
+                    "Verdict" => self.verdict.as_str(), "Device" => entry.device.as_str(),
+                    "Platform" => entry.platform.as_str(), "Category" => entry.category.as_str(),
+                    "Impact" => entry.impact.as_str(), "Interface" => entry.interface.as_deref(),
+                    "Lineage" => entry.lineage.join(" > "),
+                }
+            })
+            .collect();
+        AnswerTable::new(
             "unknownsLedger",
             answer_columns! {
                 "Verdict": Str, "Device": Str, "Platform": Str, "Category": Str,
                 "Impact": Str, "Interface": Str, "Lineage": Str,
             },
-        );
-
-        for entry in &self.entries {
-            let mut row = AnswerRow::new();
-            row.insert("Verdict", AnswerValue::from(self.verdict.as_str()));
-            row.insert("Device", AnswerValue::from(entry.device.as_str()));
-            row.insert("Platform", AnswerValue::from(entry.platform.as_str()));
-            row.insert("Category", AnswerValue::from(entry.category.as_str()));
-            row.insert("Impact", AnswerValue::from(entry.impact.as_str()));
-            row.insert(
-                "Interface",
-                entry
-                    .interface
-                    .as_deref()
-                    .map_or(AnswerValue::Null, AnswerValue::from),
-            );
-            row.insert("Lineage", AnswerValue::from(entry.lineage.join(" > ")));
-            table.push_row(row);
-        }
-
-        table
+        )
+        .with_rows(rows)
     }
 }
 
@@ -538,41 +531,27 @@ impl FleetUnknownsSummaryQuestion {
     /// Executes the fleet summary question as a deterministic [`AnswerTable`].
     #[must_use]
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let mut table = AnswerTable::new(
+        let rows = self
+            .rank(snapshot)
+            .into_iter()
+            .map(|item| {
+                answer_row! {
+                    "Platform" => item.platform, "Category" => item.category.as_str(),
+                    "Impact" => item.impact.as_str(), "DeviceCount" => item.device_count as u64,
+                    "OccurrenceCount" => item.occurrence_count as u64,
+                    "AffectedDevices" => crate::dsl::str_list(item.affected_devices),
+                    "Pattern" => item.normalized_pattern,
+                }
+            })
+            .collect();
+        AnswerTable::new(
             "fleetUnknownsSummary",
             answer_columns! {
                 "Platform": Str, "Category": Str, "Impact": Str, "DeviceCount": Int,
                 "OccurrenceCount": Int, "AffectedDevices": List, "Pattern": Str,
             },
-        );
-
-        for item in self.rank(snapshot) {
-            let mut row = AnswerRow::new();
-            row.insert("Platform", AnswerValue::from(item.platform.as_str()));
-            row.insert("Category", AnswerValue::from(item.category.as_str()));
-            row.insert("Impact", AnswerValue::from(item.impact.as_str()));
-            row.insert("DeviceCount", AnswerValue::UInt(item.device_count as u64));
-            row.insert(
-                "OccurrenceCount",
-                AnswerValue::UInt(item.occurrence_count as u64),
-            );
-            row.insert(
-                "AffectedDevices",
-                AnswerValue::List(
-                    item.affected_devices
-                        .into_iter()
-                        .map(AnswerValue::from)
-                        .collect(),
-                ),
-            );
-            row.insert(
-                "Pattern",
-                AnswerValue::from(item.normalized_pattern.as_str()),
-            );
-            table.push_row(row);
-        }
-
-        table
+        )
+        .with_rows(rows)
     }
 }
 
@@ -663,6 +642,94 @@ fn collect_policy_runtime_unknowns(
 }
 
 /// Classifies a single residual command lineage into `(category, impact, interface)`.
+type AffectingRule = (
+    ResidualCategory,
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static [&'static str],
+);
+
+const AFFECTING_RULES: &[AffectingRule] = &[
+    (
+        ResidualCategory::NatOrPbr,
+        &["ip nat", "security nat", "set security nat"],
+        &["ip nat", "ip policy route-map"],
+        &["policy-based-routing"],
+    ),
+    (
+        ResidualCategory::AclOrFirewall,
+        &[
+            "access-list",
+            "ip access-list",
+            "ipv6 access-list",
+            "mac access-list",
+            "firewall",
+            "set firewall",
+            "security policies",
+            "set security policies",
+            "zone-pair",
+            "policy-map type inspect",
+            "config firewall",
+        ],
+        &["ip access-group", "ipv6 traffic-filter"],
+        &["object-group"],
+    ),
+    (
+        ResidualCategory::RoutingProtocol,
+        &[
+            "router ",
+            "protocols ",
+            "set protocols ",
+            "route-map",
+            "policy-options",
+            "set policy-options",
+            "ip route",
+            "ipv6 route",
+            "ip prefix-list",
+            "ipv6 prefix-list",
+            "ip community-list",
+            "ip as-path",
+        ],
+        &["ip ospf", "ip router isis", "isis "],
+        &["redistribute "],
+    ),
+    (
+        ResidualCategory::QosOrTrafficControl,
+        &[
+            "policy-map",
+            "class-map",
+            "mls qos",
+            "qos ",
+            "class-of-service",
+            "set class-of-service",
+        ],
+        &[
+            "service-policy",
+            "bandwidth ",
+            "priority ",
+            "shape ",
+            "police ",
+        ],
+        &["dscp"],
+    ),
+    (
+        ResidualCategory::InterfaceOrL2,
+        &[
+            "interface ",
+            "interfaces ",
+            "set interfaces ",
+            "vlan ",
+            "spanning-tree",
+            "vrf ",
+            "ip vrf ",
+            "routing-instances",
+            "set routing-instances",
+        ],
+        &["switchport", "channel-group", "standby ", "vrrp "],
+        &[],
+    ),
+];
+
 #[must_use]
 pub fn classify_residual_lineage(
     lineage: &[String],
@@ -699,31 +766,15 @@ pub fn classify_residual_lineage(
     }
 
     // 3. Affecting categories (downgrades Proven -> Conditional).
-    if is_nat_or_pbr(&first_lower, &leaf_lower, &joined_lower) {
-        return (ResidualCategory::NatOrPbr, ResidualImpact::Affecting, iface);
+    for &(cat, first_pfxs, leaf_pfxs, joined_subs) in AFFECTING_RULES {
+        if first_pfxs.iter().any(|p| first_lower.starts_with(p))
+            || leaf_pfxs.iter().any(|p| leaf_lower.starts_with(p))
+            || joined_subs.iter().any(|s| joined_lower.contains(s))
+        {
+            return (cat, ResidualImpact::Affecting, iface);
+        }
     }
-    if is_acl_or_firewall(&first_lower, &leaf_lower, &joined_lower) {
-        return (
-            ResidualCategory::AclOrFirewall,
-            ResidualImpact::Affecting,
-            iface,
-        );
-    }
-    if is_routing_protocol(&first_lower, &leaf_lower, &joined_lower) {
-        return (
-            ResidualCategory::RoutingProtocol,
-            ResidualImpact::Affecting,
-            iface,
-        );
-    }
-    if is_qos(&first_lower, &leaf_lower, &joined_lower) {
-        return (
-            ResidualCategory::QosOrTrafficControl,
-            ResidualImpact::Affecting,
-            iface,
-        );
-    }
-    if iface.is_some() || is_interface_or_l2(&first_lower, &leaf_lower) {
+    if iface.is_some() {
         return (
             ResidualCategory::InterfaceOrL2,
             ResidualImpact::Affecting,
@@ -739,18 +790,13 @@ fn extract_interface_from_lineage(lineage: &[String]) -> Option<String> {
     for segment in lineage {
         let trimmed = segment.trim();
         let lower = trimmed.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("interface ") {
-            let offset = trimmed.len() - rest.len();
-            let name = trimmed[offset..].split_whitespace().next()?;
-            if !name.is_empty() {
-                return Some(name.to_string());
-            }
-        }
-        if let Some(rest) = lower.strip_prefix("set interfaces ") {
-            let offset = trimmed.len() - rest.len();
-            let name = trimmed[offset..].split_whitespace().next()?;
-            if !name.is_empty() {
-                return Some(name.to_string());
+        for pfx in ["interface ", "set interfaces "] {
+            if let Some(rest) = lower.strip_prefix(pfx) {
+                let offset = trimmed.len() - rest.len();
+                let name = trimmed[offset..].split_whitespace().next()?;
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
             }
         }
     }
@@ -856,7 +902,6 @@ fn is_benign_management(first: &str, leaf: &str) -> bool {
         "config system dns",
         "config system ntp",
     ];
-
     const BENIGN_LEAF_PREFIXES: &[&str] = &[
         "description ",
         "logging ",
@@ -869,91 +914,11 @@ fn is_benign_management(first: &str, leaf: &str) -> bool {
     ];
     const BENIGN_LEAF_EXACT: &[&str] = &["description", "end", "!"];
 
-    // Leaf-level cosmetic/logging directives inside otherwise-modeled stanzas.
-    if BENIGN_LEAF_EXACT.contains(&leaf) || BENIGN_LEAF_PREFIXES.iter().any(|p| leaf.starts_with(p))
-    {
-        return true;
-    }
-
-    BENIGN_TOP_PREFIXES
-        .iter()
-        .any(|p| first.starts_with(p) || leaf.starts_with(p))
-}
-
-fn is_nat_or_pbr(first: &str, leaf: &str, joined: &str) -> bool {
-    first.starts_with("ip nat")
-        || leaf.starts_with("ip nat")
-        || leaf.starts_with("ip policy route-map")
-        || first.starts_with("security nat")
-        || first.starts_with("set security nat")
-        || joined.contains("policy-based-routing")
-}
-
-fn is_acl_or_firewall(first: &str, leaf: &str, joined: &str) -> bool {
-    first.starts_with("access-list")
-        || first.starts_with("ip access-list")
-        || first.starts_with("ipv6 access-list")
-        || first.starts_with("mac access-list")
-        || first.starts_with("firewall")
-        || first.starts_with("set firewall")
-        || first.starts_with("security policies")
-        || first.starts_with("set security policies")
-        || first.starts_with("zone-pair")
-        || first.starts_with("policy-map type inspect")
-        || first.starts_with("config firewall")
-        || leaf.starts_with("ip access-group")
-        || leaf.starts_with("ipv6 traffic-filter")
-        || joined.contains("object-group")
-}
-
-fn is_routing_protocol(first: &str, leaf: &str, joined: &str) -> bool {
-    first.starts_with("router ")
-        || first.starts_with("protocols ")
-        || first.starts_with("set protocols ")
-        || first.starts_with("route-map")
-        || first.starts_with("policy-options")
-        || first.starts_with("set policy-options")
-        || first.starts_with("ip route")
-        || first.starts_with("ipv6 route")
-        || first.starts_with("ip prefix-list")
-        || first.starts_with("ipv6 prefix-list")
-        || first.starts_with("ip community-list")
-        || first.starts_with("ip as-path")
-        || leaf.starts_with("ip ospf")
-        || leaf.starts_with("ip router isis")
-        || leaf.starts_with("isis ")
-        || joined.contains("redistribute ")
-}
-
-fn is_qos(first: &str, leaf: &str, joined: &str) -> bool {
-    first.starts_with("policy-map")
-        || first.starts_with("class-map")
-        || first.starts_with("mls qos")
-        || first.starts_with("qos ")
-        || first.starts_with("class-of-service")
-        || first.starts_with("set class-of-service")
-        || leaf.starts_with("service-policy")
-        || leaf.starts_with("bandwidth ")
-        || leaf.starts_with("priority ")
-        || leaf.starts_with("shape ")
-        || leaf.starts_with("police ")
-        || joined.contains("dscp")
-}
-
-fn is_interface_or_l2(first: &str, leaf: &str) -> bool {
-    first.starts_with("interface ")
-        || first.starts_with("interfaces ")
-        || first.starts_with("set interfaces ")
-        || first.starts_with("vlan ")
-        || first.starts_with("spanning-tree")
-        || first.starts_with("vrf ")
-        || first.starts_with("ip vrf ")
-        || first.starts_with("routing-instances")
-        || first.starts_with("set routing-instances")
-        || leaf.starts_with("switchport")
-        || leaf.starts_with("channel-group")
-        || leaf.starts_with("standby ")
-        || leaf.starts_with("vrrp ")
+    BENIGN_LEAF_EXACT.contains(&leaf)
+        || BENIGN_LEAF_PREFIXES.iter().any(|p| leaf.starts_with(p))
+        || BENIGN_TOP_PREFIXES
+            .iter()
+            .any(|p| first.starts_with(p) || leaf.starts_with(p))
 }
 
 /// Normalizes device-specific literals (IPv4/CIDR tokens and pure integers) so

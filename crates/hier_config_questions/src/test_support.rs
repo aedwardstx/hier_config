@@ -149,3 +149,20 @@ pub(crate) fn assert_table_parity(actual: &AnswerTable, expected: &AnswerTable) 
         expected.to_json_value().expect("expected json")
     );
 }
+
+#[allow(unused_macros)]
+macro_rules! assert_row_cols {
+    ($row:expr, $( $col:literal => $val:expr ),* $(,)?) => {{
+        let __row = &$row;
+        $(
+            assert_eq!(
+                __row.get($col),
+                Some(&$crate::answer::AnswerValue::from($val)),
+                "column {} mismatch",
+                $col
+            );
+        )*
+    }};
+}
+#[allow(unused_imports)]
+pub(crate) use assert_row_cols;

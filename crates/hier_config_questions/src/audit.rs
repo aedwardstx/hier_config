@@ -1465,6 +1465,21 @@ fn adjacency_fail(
     }
 }
 
+fn eval_adjacency_expectation<T: PartialEq>(
+    name: &str,
+    matched: &[T],
+    expected: Option<&T>,
+    pass_msg: impl FnOnce(&T) -> String,
+    mismatch_msg: impl FnOnce(&T, &T) -> String,
+) -> Option<AuditFinding> {
+    let actual = matched.first()?;
+    Some(match expected {
+        Some(exp) if matched.contains(exp) => AuditFinding::pass(name, pass_msg(exp)),
+        Some(exp) => AuditFinding::fail(name, mismatch_msg(actual, exp)),
+        None => AuditFinding::pass(name, pass_msg(actual)),
+    })
+}
+
 fn eval_bgp_adjacency(
     name: &str,
     device_a: &str,
@@ -1493,30 +1508,22 @@ fn eval_bgp_adjacency(
         }
     }
 
-    if let Some(&(as_a, as_b)) = matched_as_pairs.first() {
-        if let Some((exp_a, exp_b)) = expected_as_pair {
-            return if matched_as_pairs.contains(&(exp_a, exp_b)) {
-                AuditFinding::pass(
-                    name,
-                    format!(
-                        "compatible BGP adjacency between '{device_a}' (AS {exp_a}) and '{device_b}' (AS {exp_b})"
-                    ),
-                )
-            } else {
-                AuditFinding::fail(
-                    name,
-                    format!(
-                        "BGP adjacency between '{device_a}' and '{device_b}' has AS pair ({as_a}, {as_b}), expected ({exp_a}, {exp_b})"
-                    ),
-                )
-            };
-        }
-        return AuditFinding::pass(
-            name,
+    if let Some(finding) = eval_adjacency_expectation(
+        name,
+        &matched_as_pairs,
+        expected_as_pair.as_ref(),
+        |&(a, b)| {
             format!(
-                "compatible BGP adjacency between '{device_a}' (AS {as_a}) and '{device_b}' (AS {as_b})"
-            ),
-        );
+                "compatible BGP adjacency between '{device_a}' (AS {a}) and '{device_b}' (AS {b})"
+            )
+        },
+        |&(a, b), &(ea, eb)| {
+            format!(
+                "BGP adjacency between '{device_a}' and '{device_b}' has AS pair ({a}, {b}), expected ({ea}, {eb})"
+            )
+        },
+    ) {
+        return finding;
     }
 
     adjacency_fail(
@@ -1556,30 +1563,22 @@ fn eval_ospf_adjacency(
         }
     }
 
-    if let Some(&actual_area) = matched_areas.first() {
-        if let Some(exp_area) = expected_area {
-            return if matched_areas.contains(&exp_area) {
-                AuditFinding::pass(
-                    name,
-                    format!(
-                        "compatible OSPF adjacency between '{device_a}' and '{device_b}' in area {exp_area}"
-                    ),
-                )
-            } else {
-                AuditFinding::fail(
-                    name,
-                    format!(
-                        "OSPF adjacency between '{device_a}' and '{device_b}' is in area {actual_area}, expected area {exp_area}"
-                    ),
-                )
-            };
-        }
-        return AuditFinding::pass(
-            name,
+    if let Some(finding) = eval_adjacency_expectation(
+        name,
+        &matched_areas,
+        expected_area.as_ref(),
+        |&area| {
             format!(
-                "compatible OSPF adjacency between '{device_a}' and '{device_b}' in area {actual_area}"
-            ),
-        );
+                "compatible OSPF adjacency between '{device_a}' and '{device_b}' in area {area}"
+            )
+        },
+        |&act, &exp| {
+            format!(
+                "OSPF adjacency between '{device_a}' and '{device_b}' is in area {act}, expected area {exp}"
+            )
+        },
+    ) {
+        return finding;
     }
 
     adjacency_fail(
@@ -1610,31 +1609,22 @@ fn eval_isis_adjacency(
         .filter_map(|row| row.get("level").and_then(AnswerValue::as_str))
         .collect();
 
-    if let Some(&actual_level) = matched_levels.first() {
-        if let Some(exp_level) = expected_level {
-            let exp_str = exp_level.as_str();
-            return if matched_levels.contains(&exp_str) {
-                AuditFinding::pass(
-                    name,
-                    format!(
-                        "compatible IS-IS adjacency between '{device_a}' and '{device_b}' at level '{exp_str}'"
-                    ),
-                )
-            } else {
-                AuditFinding::fail(
-                    name,
-                    format!(
-                        "IS-IS adjacency between '{device_a}' and '{device_b}' is at level '{actual_level}', expected level '{exp_str}'"
-                    ),
-                )
-            };
-        }
-        return AuditFinding::pass(
-            name,
+    if let Some(finding) = eval_adjacency_expectation(
+        name,
+        &matched_levels,
+        expected_level.map(IsisLevel::as_str).as_ref(),
+        |&lvl| {
             format!(
-                "compatible IS-IS adjacency between '{device_a}' and '{device_b}' at level '{actual_level}'"
-            ),
-        );
+                "compatible IS-IS adjacency between '{device_a}' and '{device_b}' at level '{lvl}'"
+            )
+        },
+        |&act, &exp| {
+            format!(
+                "IS-IS adjacency between '{device_a}' and '{device_b}' is at level '{act}', expected level '{exp}'"
+            )
+        },
+    ) {
+        return finding;
     }
 
     let compat_table = IsisSessionCompatibilityQuestion::new()
@@ -1754,6 +1744,23 @@ fn compute_multipath_inconsistency(
     arena.and(success_bdd, failure_bdd)
 }
 
+fn intersect_prefix_disjunction(
+    arena: &mut BddArena,
+    bdd: BddId,
+    prefixes: &[HsIpPrefix],
+    encode: fn(&mut BddArena, HsIpPrefix) -> Result<BddId, BddLimitError>,
+) -> Result<BddId, QuestionError> {
+    if prefixes.is_empty() {
+        return Ok(bdd);
+    }
+    let mut disj = BddId::FALSE;
+    for &p in prefixes {
+        let p_bdd = encode(arena, p)?;
+        disj = arena.or(disj, p_bdd)?;
+    }
+    Ok(arena.and(bdd, disj)?)
+}
+
 fn build_query_bdd(
     arena: &mut BddArena,
     headers: Option<&HeaderConstraint>,
@@ -1764,26 +1771,8 @@ fn build_query_bdd(
         Some(hc) => hc.encode(arena)?,
         None => BddId::TRUE,
     };
-
-    if !src_prefixes.is_empty() {
-        let mut disj = BddId::FALSE;
-        for &p in src_prefixes {
-            let p_bdd = HeaderSpace::encode_src_prefix(arena, p)?;
-            disj = arena.or(disj, p_bdd)?;
-        }
-        bdd = arena.and(bdd, disj)?;
-    }
-
-    if !dst_prefixes.is_empty() {
-        let mut disj = BddId::FALSE;
-        for &p in dst_prefixes {
-            let p_bdd = HeaderSpace::encode_dst_prefix(arena, p)?;
-            disj = arena.or(disj, p_bdd)?;
-        }
-        bdd = arena.and(bdd, disj)?;
-    }
-
-    Ok(bdd)
+    bdd = intersect_prefix_disjunction(arena, bdd, src_prefixes, HeaderSpace::encode_src_prefix)?;
+    intersect_prefix_disjunction(arena, bdd, dst_prefixes, HeaderSpace::encode_dst_prefix)
 }
 
 fn resolve_network_starts(
