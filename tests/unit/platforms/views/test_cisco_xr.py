@@ -5,39 +5,27 @@ from ipaddress import IPv4Address, IPv4Interface
 
 import pytest
 
-from hier_config import (
-    HConfig,
-    InterfaceBundleViewMixin,
-    InterfaceNACViewMixin,
-    InterfacePhysicalViewMixin,
-    InterfaceVlanViewMixin,
-    Platform,
-    get_hconfig_view,
-)
+from hier_config import Platform
 from hier_config.platforms.cisco_xr.view import ConfigViewInterfaceCiscoIOSXR
 from hier_config.platforms.models import Vlan
 from hier_config.platforms.view_base import HConfigViewBase
 
+from ._helpers import assert_bundle_vlan_only, make_iface_view, make_view
+
 
 def _view(text: str = "") -> HConfigViewBase:
-    return get_hconfig_view(HConfig.from_text(Platform.CISCO_XR, text))
+    return make_view(Platform.CISCO_XR, text)
 
 
 def _iface_view(
     text: str, name: str = "GigabitEthernet0/0/0/1"
 ) -> ConfigViewInterfaceCiscoIOSXR:
-    iv = _view(text).interface_view_by_name(name)
-    assert isinstance(iv, ConfigViewInterfaceCiscoIOSXR)
-    return iv
+    return make_iface_view(Platform.CISCO_XR, ConfigViewInterfaceCiscoIOSXR, text, name)
 
 
 def test_capabilities() -> None:
     """IOS XR interface views support bundles and VLANs but not NAC or physical."""
-    iv = _iface_view("interface GigabitEthernet0/0/0/1")
-    assert isinstance(iv, InterfaceBundleViewMixin)
-    assert isinstance(iv, InterfaceVlanViewMixin)
-    assert not isinstance(iv, InterfaceNACViewMixin)
-    assert not isinstance(iv, InterfacePhysicalViewMixin)
+    assert_bundle_vlan_only(_iface_view("interface GigabitEthernet0/0/0/1"))
 
 
 _IFACE_CASES: tuple[

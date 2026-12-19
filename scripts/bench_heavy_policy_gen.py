@@ -42,6 +42,26 @@ def branch_lan_prefix(branch_idx: int) -> str:
     return f"172.{octet_b}.{branch_idx % 250 + 1}"
 
 
+def eos_routed_eth(eth: int, ip: str, *extra: str) -> tuple[str, ...]:
+    """Build routed Arista EOS Ethernet interface stanza lines."""
+    return (
+        f"interface Ethernet{eth}",
+        "  no switchport",
+        f"  ip address {ip}",
+        *extra,
+        "  no shutdown",
+    )
+
+
+def reset_configs_dir(out_dir: pathlib.Path) -> pathlib.Path:
+    """Recreate ``out_dir / 'configs'`` cleanly and return it."""
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    configs_dir = out_dir / "configs"
+    configs_dir.mkdir(parents=True)
+    return configs_dir
+
+
 def write_cfg(configs_dir: pathlib.Path, filename: str, lines: list[str]) -> int:
     """Write ``lines`` to ``configs_dir / filename`` and return the line count."""
     text = "\n".join((*lines, ""))
@@ -106,26 +126,12 @@ def _write_heavy_spines(configs_dir: pathlib.Path) -> int:
         eth_idx = 1
         for edge_i in range(1, 5):
             global_edge = (spine_idx - 1) * 4 + edge_i
-            lines.extend(
-                (
-                    f"interface Ethernet{eth_idx}",
-                    "  no switchport",
-                    f"  ip address 10.200.{global_edge}.1/30",
-                    "  no shutdown",
-                ),
-            )
+            lines.extend(eos_routed_eth(eth_idx, f"10.200.{global_edge}.1/30"))
             ospf_nets.append(f"10.200.{global_edge}.0/30")
             eth_idx += 1
         prev_s = 4 if spine_idx == 1 else spine_idx - 1
         for offset, (sub, host) in enumerate(((spine_idx, 1), (prev_s, 2))):
-            lines.extend(
-                (
-                    f"interface Ethernet{eth_idx + offset}",
-                    "  no switchport",
-                    f"  ip address 10.250.{sub}.{host}/30",
-                    "  no shutdown",
-                ),
-            )
+            lines.extend(eos_routed_eth(eth_idx + offset, f"10.250.{sub}.{host}/30"))
         ospf_nets.extend((f"10.250.{spine_idx}.0/30", f"10.250.{prev_s}.0/30"))
         lines.extend(("router ospf 1", f"  router-id 10.255.0.{spine_idx}"))
         lines.extend(f"  network {net} area 0.0.0.0" for net in ospf_nets)
@@ -385,10 +391,7 @@ def generate_wan_edges(
 
 def generate_heavy_policy_snapshot(out_dir: pathlib.Path) -> dict[str, object]:
     """Generate a 20-device Heavy Enterprise Policy snapshot (32k ACL lines + deep BGP route-maps)."""
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    configs_dir = out_dir / "configs"
-    configs_dir.mkdir(parents=True)
+    configs_dir = reset_configs_dir(out_dir)
     total_lines = _write_heavy_spines(configs_dir) + _write_heavy_edges(configs_dir)
     return {
         "devices": 20,

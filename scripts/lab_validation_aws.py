@@ -373,6 +373,20 @@ def _eni_attachment_fields(ni: JsonObject) -> tuple[str | None, int | None, str]
     return inst_id, dev_idx, pub_ip
 
 
+def _record_ip_owner(
+    ip_owner_map: dict[str, tuple[str, str]],
+    owner_id: str,
+    priv_ip: str,
+    pub_ip: str,
+    *,
+    overwrite: bool = True,
+) -> None:
+    entry = (owner_id, pub_ip)
+    for ip in (priv_ip, pub_ip):
+        if ip and (overwrite or ip not in ip_owner_map):
+            ip_owner_map[ip] = entry
+
+
 def _parse_aws_enis(
     region_dir: Path,
     ip_owner_map: dict[str, tuple[str, str]],
@@ -397,10 +411,9 @@ def _parse_aws_enis(
             vpce_eni_ip_by_id[ni_id] = ni_priv
             continue
         inst_id_ref, dev_idx_ref, ni_pub = _eni_attachment_fields(ni)
-        owner_id = inst_id_ref or ni_id
-        ip_owner_map.setdefault(ni_priv, (owner_id, ni_pub))
-        if ni_pub:
-            ip_owner_map.setdefault(ni_pub, (owner_id, ni_pub))
+        _record_ip_owner(
+            ip_owner_map, inst_id_ref or ni_id, ni_priv, ni_pub, overwrite=False
+        )
         eni_entry: JsonObject = {
             "NetworkInterfaceId": ni_id,
             "SubnetId": ni_sub,
@@ -437,10 +450,8 @@ def _parse_instance_nis(
         ni_sub = json_str(ni.get("SubnetId")) or default_sub
         ni_priv = json_str(ni.get("PrivateIpAddress"))
         _inst_ref, dev_idx_opt, ni_pub = _eni_attachment_fields(ni)
-        if ni_priv:
-            ip_owner_map[ni_priv] = (iid, ni_pub)
+        _record_ip_owner(ip_owner_map, iid, ni_priv, ni_pub)
         if ni_pub:
-            ip_owner_map[ni_pub] = (iid, ni_pub)
             found_pub = found_pub or ni_pub
         nis_out.append(
             {
@@ -474,9 +485,7 @@ def _convert_single_instance(
         sub_id = json_str(nis_dicts[0].get("SubnetId")) or sub_id
     if not (iid and sub_id and priv_ip):
         return None
-    ip_owner_map[priv_ip] = (iid, pub_ip)
-    if pub_ip:
-        ip_owner_map[pub_ip] = (iid, pub_ip)
+    _record_ip_owner(ip_owner_map, iid, priv_ip, pub_ip)
     inst_obj: JsonObject = {
         "InstanceId": iid,
         "SubnetId": sub_id,
@@ -634,7 +643,12 @@ def _parse_probe_file(
     src_ip: str,
 ) -> JsonObject | None:
     contents = pfile.read_text(encoding="utf-8", errors="replace")
-    cmd = pfile.stem.replace("_", " ")
+    base: JsonObject = {
+        "source_node": source_node,
+        "src_ip": src_ip,
+        "command": pfile.stem.replace("_", " "),
+        "raw_output": contents[:MAX_EMBEDDED_CLI_BYTES],
+    }
     if "ping statistics" in contents:
         rx_m = re.search(
             r"packets transmitted,\s*(\d+)(?:\s+packets)?\s+received", contents
@@ -643,13 +657,10 @@ def _parse_probe_file(
         if not (rx_m and ip_m) or ip_m.group(1) == src_ip:
             return None
         return {
-            "source_node": source_node,
-            "src_ip": src_ip,
+            **base,
             "dst_ip": ip_m.group(1),
             "protocol": "icmp",
             "expected_success": int(rx_m.group(1)) > 0,
-            "command": cmd,
-            "raw_output": contents[:MAX_EMBEDDED_CLI_BYTES],
         }
     if "Nmap scan report" in contents:
         nm = re.search(r"(\d+)/(tcp|udp)\s+(\S+)", contents)
@@ -657,14 +668,11 @@ def _parse_probe_file(
         if not (nm and ip_m) or ip_m.group(1) == src_ip:
             return None
         return {
-            "source_node": source_node,
-            "src_ip": src_ip,
+            **base,
             "dst_ip": ip_m.group(1),
             "protocol": nm.group(2),
             "dst_port": int(nm.group(1)),
             "expected_success": nm.group(3) in {"open", "closed"},
-            "command": cmd,
-            "raw_output": contents[:MAX_EMBEDDED_CLI_BYTES],
         }
     return None
 
@@ -736,6 +744,32 @@ def serialize_sickbay(sickbay: list[SickbayRule]) -> list[JsonValue]:
     ]
 
 
+def build_lab_scenario(
+    lab_name: str,
+    description: str,
+    sickbay: list[SickbayRule],
+    *,
+    devices: list[JsonValue],
+    checks: list[JsonValue],
+) -> JsonObject:
+    """Build a canonical Schema v1 `batfish/lab-validation` scenario envelope."""
+    provenance: JsonObject = {
+        "source": "batfish/lab-validation",
+        "license": "Apache-2.0",
+        "upstream_ref": f"snapshots/{lab_name}",
+        "sickbay": serialize_sickbay(sickbay),
+    }
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "name": f"lv_{lab_name}",
+        "description": description,
+        "provenance": provenance,
+        "require_identical_neutral_emit": False,
+        "devices": devices,
+        "checks": checks,
+    }
+
+
 def convert_aws_lab(lab_dir: Path, sickbay: list[SickbayRule]) -> JsonObject | None:
     """Convert a pure AWS `batfish/lab-validation` snapshot into a Schema v1 scenario."""
     aws_root = lab_dir / "aws_configs"
@@ -762,35 +796,23 @@ def convert_aws_lab(lab_dir: Path, sickbay: list[SickbayRule]) -> JsonObject | N
 
     probes = _collect_aws_probes(lab_dir / "show", ip_owner_map, sickbay)
     lab_name = lab_dir.name
-    provenance: JsonObject = {
-        "source": "batfish/lab-validation",
-        "license": "Apache-2.0",
-        "upstream_ref": f"snapshots/{lab_name}",
-        "sickbay": serialize_sickbay(sickbay),
-    }
-    cloud_obj: JsonObject = {"aws_json": aws_snapshot}
-    empty_devices: list[JsonValue] = []
-    smoke_params: JsonObject = {}
-    smoke_expect: JsonObject = {"mode": "subset", "min_rows": 1}
     smoke_check: JsonObject = {
         "question": "node_properties",
-        "params": smoke_params,
-        "expect": smoke_expect,
+        "params": {},
+        "expect": {"mode": "subset", "min_rows": 1},
     }
-    checks_list: list[JsonValue] = [smoke_check]
-    scenario: JsonObject = {
-        "schema_version": SCHEMA_VERSION,
-        "name": f"lv_{lab_name}",
-        "description": (
+    scenario = build_lab_scenario(
+        lab_name,
+        (
             f"Live AWS cloud scenario converted from batfish/lab-validation "
             f"'snapshots/{lab_name}' with captured ping/nmap connectivity probes."
         ),
-        "provenance": provenance,
-        "require_identical_neutral_emit": False,
-        "cloud": cloud_obj,
-        "devices": empty_devices,
-        "checks": checks_list,
-    }
+        sickbay,
+        devices=[],
+        checks=[smoke_check],
+    )
+    cloud_obj: JsonObject = {"aws_json": aws_snapshot}
+    scenario["cloud"] = cloud_obj
     if probes:
         scenario["connectivity_probes"] = probes
     return scenario

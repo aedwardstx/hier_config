@@ -127,6 +127,15 @@ def parse_bench_payload(
     return model_cls.model_validate(data)
 
 
+def _make_resources(stats: tuple[int, int, int]) -> ResourceMetrics:
+    rss, peak, insns = stats
+    return ResourceMetrics(
+        max_rss_bytes=rss,
+        peak_footprint_bytes=peak,
+        instructions_retired=insns,
+    )
+
+
 def _run_timed_bench(
     cmd: list[str],
     model_cls: type[BenchModelT],
@@ -148,12 +157,7 @@ def _run_timed_bench(
         raise RuntimeError(msg)
 
     payload = _parse_json_object(proc.stdout)
-    rss, peak, insns = parse_time_l_metrics(proc.stderr)
-    resources = ResourceMetrics(
-        max_rss_bytes=rss,
-        peak_footprint_bytes=peak,
-        instructions_retired=insns,
-    )
+    resources = _make_resources(parse_time_l_metrics(proc.stderr))
     return parse_bench_payload(payload, resources, model_cls)
 
 
@@ -164,18 +168,17 @@ def _run_batfish_validated(
     iterations: int,
     extra_args: list[str],
 ) -> BenchModelT:
-    stdout, (rss, peak, insns) = run_batfish_isolated_raw(
+    stdout, stats = run_batfish_isolated_raw(
         BENCH_PY,
         fixture_dir,
         iterations=iterations,
         extra_args=extra_args,
     )
-    resources = ResourceMetrics(
-        max_rss_bytes=rss,
-        peak_footprint_bytes=peak,
-        instructions_retired=insns,
+    return parse_bench_payload(
+        _parse_json_object(stdout),
+        _make_resources(stats),
+        model_cls,
     )
-    return parse_bench_payload(_parse_json_object(stdout), resources, model_cls)
 
 
 def _ensure_fixture(path: pathlib.Path, mode: str, devices: int | None = None) -> None:
@@ -543,6 +546,25 @@ def _render_heavy_section(suite: BenchmarkSuite) -> str:
 """
 
 
+def _render_archetype_rust_row(
+    label: str,
+    policy_scale: str,
+    run: ArchetypeBenchRun | ScaleBenchRun,
+) -> str:
+    routes = run.count("routes")
+    st = run.cold_stages_s
+    rss = _fmt_mem(run.resources.max_rss_mib)
+    xnu = _fmt_mem(run.resources.peak_footprint_mib)
+    steady = _fmt_steady_route_ram(run.count("steady_route_bytes"), routes)
+    return (
+        f"| {label} | `{routes:,d}` | {policy_scale} "
+        f"| **`{format_duration(run.cold_total_s)}`** "
+        f"| **`{format_duration(st.dataplane_converge)}`** "
+        f"| **`{format_duration(st.filter_line_reachability)}`** "
+        f"| {steady} | **`{rss} / {xnu}`** |"
+    )
+
+
 def _render_archetypes_section(suite: BenchmarkSuite) -> str:
     ent100 = suite.archetypes.enterprise_100
     bf_ent100 = suite.baselines.enterprise_100
@@ -561,13 +583,27 @@ def _render_archetypes_section(suite: BenchmarkSuite) -> str:
         else bf_ent100.cold_total_s
     )
 
+    ent100_row = _render_archetype_rust_row(
+        "**Enterprise WAN + Firewalls (`100` dev, `hier_config` Rust)** (`30%` unique FortiOS policies, DNAT VIPs, HSRP, stateful `bidirTraceroute`, `searchFilters`, hygiene)",
+        f"`19,200` ACL lines + `1,920` FW rules + `{ent100.count('dnat_rows'):,d}` DNATs",
+        ent100,
+    )
+    ent500_row = _render_archetype_rust_row(
+        "**Enterprise WAN + Firewalls (`500` dev, `hier_config` Rust)** (`8` EOS cores, `246` FortiOS FWs, `246` IOS-XE branches; `30%` unique policies, DNAT VIPs, HSRP)",
+        f"`98,400` ACL lines + `9,840` FW rules + `{ent500.count('dnat_rows'):,d}` DNATs",
+        ent500,
+    )
+    sp500_row = _render_archetype_rust_row(
+        "**Service Provider Backbone (`500` dev, `hier_config` Rust)** (`8` EOS iBGP RRs, `32` IOS-XR P cores, `460` EOS EVPN PEs; `1,840` VRFs; IS-IS + iBGP + EVPN)",
+        "`1,840` EVPN L3VNIs + 8-RR BGP route-maps",
+        sp500,
+    )
     hyp_row = (
-        f"| **Hyperscaler Clos** (`5,000` dev: `32` EOS spines, `1,232` NX-OS leaves, `2,463` IOS branches, `1,273` Junos edges) "
-        f"| `{hyp.count('routes'):,d}` | `88,844` ACL lines | **`{format_duration(hyp.cold_total_s)}`** "
-        f"| **`{format_duration(hyp.cold_stages_s.dataplane_converge)}`** "
-        f"| **`{format_duration(hyp.cold_stages_s.filter_line_reachability)}`** "
-        f"| {_fmt_steady_route_ram(hyp.count('steady_route_bytes'), hyp.count('routes'))} "
-        f"| **`{_fmt_mem(hyp.resources.max_rss_mib)} / {_fmt_mem(hyp.resources.peak_footprint_mib)}`** |"
+        _render_archetype_rust_row(
+            "**Hyperscaler Clos** (`5,000` dev: `32` EOS spines, `1,232` NX-OS leaves, `2,463` IOS branches, `1,273` Junos edges)",
+            "`88,844` ACL lines",
+            hyp,
+        )
         if hyp is not None
         else ""
     )
@@ -576,10 +612,10 @@ def _render_archetypes_section(suite: BenchmarkSuite) -> str:
 
 | Network Archetype | Installed RIB Routes | Security / Policy Scale | Cold / Warm Total | Convergence (`dataplane`) | `filterLineReachability` | Steady Route RAM | Max RSS / XNU Peak |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Enterprise WAN + Firewalls (`100` dev, `hier_config` Rust)** (`30%` unique FortiOS policies, DNAT VIPs, HSRP, stateful `bidirTraceroute`, `searchFilters`, hygiene) | `{ent100.count("routes"):,d}` | `19,200` ACL lines + `1,920` FW rules + `{ent100.count("dnat_rows"):,d}` DNATs | **`{format_duration(ent100.cold_total_s)}`** | **`{format_duration(ent100.cold_stages_s.dataplane_converge)}`** | **`{format_duration(ent100.cold_stages_s.filter_line_reachability)}`** | {_fmt_steady_route_ram(ent100.count("steady_route_bytes"), ent100.count("routes"))} | **`{_fmt_mem(ent100.resources.max_rss_mib)} / {_fmt_mem(ent100.resources.peak_footprint_mib)}`** |
+{ent100_row}
 | **Enterprise WAN + Firewalls (`100` dev, Batfish JVM)** *(same snapshot, 2 iters)* | `{bf_ent100.count("routes"):,d}` | `19,200` ACL lines + `1,920` FW rules + DNATs | `{format_duration(bf_ent100.cold_total_s)}` / `{format_duration(bf_ent_tot)}` | `{format_duration(bf_ent_st.dataplane_converge)}` | `{format_duration(bf_ent_st.filter_line_reachability)}` | - | `{_fmt_mem(bf_ent100.resources.max_rss_mib)} / {_fmt_mem(bf_ent100.resources.peak_footprint_mib)}` |
-| **Enterprise WAN + Firewalls (`500` dev, `hier_config` Rust)** (`8` EOS cores, `246` FortiOS FWs, `246` IOS-XE branches; `30%` unique policies, DNAT VIPs, HSRP) | `{ent500.count("routes"):,d}` | `98,400` ACL lines + `9,840` FW rules + `{ent500.count("dnat_rows"):,d}` DNATs | **`{format_duration(ent500.cold_total_s)}`** | **`{format_duration(ent500.cold_stages_s.dataplane_converge)}`** | **`{format_duration(ent500.cold_stages_s.filter_line_reachability)}`** | {_fmt_steady_route_ram(ent500.count("steady_route_bytes"), ent500.count("routes"))} | **`{_fmt_mem(ent500.resources.max_rss_mib)} / {_fmt_mem(ent500.resources.peak_footprint_mib)}`** |
-| **Service Provider Backbone (`500` dev, `hier_config` Rust)** (`8` EOS iBGP RRs, `32` IOS-XR P cores, `460` EOS EVPN PEs; `1,840` VRFs; IS-IS + iBGP + EVPN) | `{sp500.count("routes"):,d}` | `1,840` EVPN L3VNIs + 8-RR BGP route-maps | **`{format_duration(sp500.cold_total_s)}`** | **`{format_duration(sp500.cold_stages_s.dataplane_converge)}`** | **`{format_duration(sp500.cold_stages_s.filter_line_reachability)}`** | {_fmt_steady_route_ram(sp500.count("steady_route_bytes"), sp500.count("routes"))} | **`{_fmt_mem(sp500.resources.max_rss_mib)} / {_fmt_mem(sp500.resources.peak_footprint_mib)}`** |
+{ent500_row}
+{sp500_row}
 {hyp_row}
 """
 

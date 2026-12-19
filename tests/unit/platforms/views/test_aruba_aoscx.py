@@ -5,14 +5,16 @@ from ipaddress import IPv4Address, IPv4Interface
 
 import pytest
 
-from hier_config import HConfig, Platform, get_hconfig_view
+from hier_config import Platform
 from hier_config.platforms.aruba_aoscx.view import ConfigViewInterfaceArubaAOSCX
 from hier_config.platforms.models import InterfaceDot1qMode, InterfaceDuplex, Vlan
 from hier_config.platforms.view_base import HConfigViewBase
 
+from ._helpers import make_view
+
 
 def _view(config_text: str = "") -> HConfigViewBase:
-    return get_hconfig_view(HConfig.from_text(Platform.ARUBA_AOSCX, config_text))
+    return make_view(Platform.ARUBA_AOSCX, config_text)
 
 
 def _iface(view: HConfigViewBase, name: str) -> ConfigViewInterfaceArubaAOSCX:

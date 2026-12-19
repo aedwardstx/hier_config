@@ -21,8 +21,8 @@ from pathlib import Path
 
 from scripts.lab_validation_aws import (
     SCHEMA_VERSION,
+    build_lab_scenario,
     convert_aws_lab,
-    serialize_sickbay,
 )
 from scripts.lab_validation_show import (
     JsonObject,
@@ -435,24 +435,16 @@ def convert_lab(lab_dir: Path) -> JsonObject | None:
     )
     checks = _build_checks(collector, has_probes=bool(connectivity_probes))
 
-    provenance: JsonObject = {
-        "source": "batfish/lab-validation",
-        "license": "Apache-2.0",
-        "upstream_ref": f"snapshots/{lab_name}",
-        "sickbay": serialize_sickbay(sickbay),
-    }
-    scenario: JsonObject = {
-        "schema_version": SCHEMA_VERSION,
-        "name": f"lv_{lab_name}",
-        "description": (
+    scenario = build_lab_scenario(
+        lab_name,
+        (
             f"Hardware-validated lab scenario converted from batfish/lab-validation "
             f"'snapshots/{lab_name}' with captured CLI show outputs."
         ),
-        "provenance": provenance,
-        "require_identical_neutral_emit": False,
-        "devices": collector.devices,
-        "checks": checks,
-    }
+        sickbay,
+        devices=collector.devices,
+        checks=checks,
+    )
     if l1_edges:
         scenario["layer1_edges"] = l1_edges
     if hosts:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeVar, cast
 
 from hier_config.experimental.network_models import (
@@ -134,14 +135,18 @@ def _parse_structures(table: AnswerTable) -> QueryResult[StructureRecord]:
     return QueryResult(records, table=table)
 
 
-class RoutingNamespace:
-    """Routing analysis namespace (``net.routing``)."""
+@dataclass
+class _BaseNamespace:
+    """Shared base for domain query namespaces backed by a :class:`LazySnapshot`."""
 
-    def __init__(self, lazy: LazySnapshot) -> None:
-        self._lazy = lazy
+    _lazy: LazySnapshot
 
     def _nodes(self, selector: _NodeSelector) -> list[str] | None:
         return resolve_nodes(self._lazy, selector)
+
+
+class RoutingNamespace(_BaseNamespace):
+    """Routing analysis namespace (``net.routing``)."""
 
     def routes(
         self,
@@ -271,14 +276,8 @@ class RoutingNamespace:
         return self._lazy.compare_route_policies(node, policy_a, policy_b)
 
 
-class SecurityNamespace:
+class SecurityNamespace(_BaseNamespace):
     """Security analysis namespace (``net.security``)."""
-
-    def __init__(self, lazy: LazySnapshot) -> None:
-        self._lazy = lazy
-
-    def _nodes(self, selector: _NodeSelector) -> list[str] | None:
-        return resolve_nodes(self._lazy, selector)
 
     def shadowed_rules(
         self, nodes: _NodeSelector = None
@@ -347,7 +346,7 @@ class SecurityNamespace:
         return self._lazy.compare_filters(node, filter_a, filter_b)
 
 
-class TopologyNamespace:
+class TopologyNamespace(_BaseNamespace):
     """Topology analysis namespace (``net.topology``)."""
 
     def __init__(
@@ -356,12 +355,9 @@ class TopologyNamespace:
         preload_fn: Callable[[], NetworkSnapshot],
         invalidate_fn: Callable[[], None],
     ) -> None:
-        self._lazy = lazy
+        super().__init__(lazy)
         self._preload = preload_fn
         self._invalidate = invalidate_fn
-
-    def _nodes(self, selector: _NodeSelector) -> list[str] | None:
-        return resolve_nodes(self._lazy, selector)
 
     def add_layer1_edge(
         self,
@@ -448,14 +444,8 @@ class TopologyNamespace:
         return self._lazy.sdwan_paths()
 
 
-class HygieneNamespace:
+class HygieneNamespace(_BaseNamespace):
     """Config hygiene namespace (``net.hygiene``)."""
-
-    def __init__(self, lazy: LazySnapshot) -> None:
-        self._lazy = lazy
-
-    def _nodes(self, selector: _NodeSelector) -> list[str] | None:
-        return resolve_nodes(self._lazy, selector)
 
     def unused_structures(
         self, nodes: _NodeSelector = None
@@ -512,14 +502,8 @@ class HygieneNamespace:
         return self._lazy.vendor_extensions(nodes=self._nodes(nodes))
 
 
-class MulticastNamespace:
+class MulticastNamespace(_BaseNamespace):
     """IP, BGP (NG-MVPN / EVPN SMET), and MPLS (mLDP / P2MP-TE / BIER) multicast namespace (``net.multicast``)."""
-
-    def __init__(self, lazy: LazySnapshot) -> None:
-        self._lazy = lazy
-
-    def _nodes(self, selector: _NodeSelector) -> list[str] | None:
-        return resolve_nodes(self._lazy, selector)
 
     def tree(
         self,

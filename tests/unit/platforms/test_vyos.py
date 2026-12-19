@@ -1,31 +1,23 @@
+import pytest
+
 from hier_config import HConfig
 from hier_config.child import HConfigChild
 from hier_config.models import Platform
 from hier_config.platforms.vyos.driver import HConfigDriverVYOS
 
 
-def test_negation_delete_to_set() -> None:
-    """Negating a `delete` command yields the matching `set` command."""
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    (
+        ("delete system host-name router1", "set system host-name router1"),
+        ("set system host-name router1", "delete system host-name router1"),
+        ("system host-name router1", "system host-name router1"),
+    ),
+)
+def test_negation(raw: str, expected: str) -> None:
+    """Negating swaps `set`/`delete` prefixes and leaves unprefixed lines unchanged."""
     root = HConfig.from_text(Platform.VYOS)
-    child = HConfigChild(root, "delete system host-name router1")
-
-    assert child.negate().text == "set system host-name router1"
-
-
-def test_negation_set_to_delete() -> None:
-    """Negating a `set` command yields the matching `delete` command."""
-    root = HConfig.from_text(Platform.VYOS)
-    child = HConfigChild(root, "set system host-name router1")
-
-    assert child.negate().text == "delete system host-name router1"
-
-
-def test_negation_without_a_prefix_is_a_no_op() -> None:
-    """Text carrying neither prefix has nothing to swap."""
-    root = HConfig.from_text(Platform.VYOS)
-    child = HConfigChild(root, "system host-name router1")
-
-    assert child.negate().text == "system host-name router1"
+    assert HConfigChild(root, raw).negate().text == expected
 
 
 def test_prefixes() -> None:

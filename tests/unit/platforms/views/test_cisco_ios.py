@@ -5,22 +5,22 @@ from ipaddress import IPv4Address
 
 import pytest
 
-from hier_config import HConfig, Platform, get_hconfig_view
+from hier_config import Platform
 from hier_config.platforms.cisco_ios.view import ConfigViewInterfaceCiscoIOS
 from hier_config.platforms.models import InterfaceDuplex, NACHostMode, StackMember
 from hier_config.platforms.view_base import HConfigViewBase
 
+from ._helpers import make_iface_view, make_view
+
 
 def _view(text: str = "") -> HConfigViewBase:
-    return get_hconfig_view(HConfig.from_text(Platform.CISCO_IOS, text))
+    return make_view(Platform.CISCO_IOS, text)
 
 
 def _iface_view(
     text: str, name: str = "GigabitEthernet0/0"
 ) -> ConfigViewInterfaceCiscoIOS:
-    iv = _view(text).interface_view_by_name(name)
-    assert isinstance(iv, ConfigViewInterfaceCiscoIOS)
-    return iv
+    return make_iface_view(Platform.CISCO_IOS, ConfigViewInterfaceCiscoIOS, text, name)
 
 
 _IFACE_CASES: tuple[

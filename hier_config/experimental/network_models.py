@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     _IntOrSeq = int | Sequence[int] | None
 
 _T = TypeVar("_T", bound=BaseModel)
+_S = TypeVar("_S", str, int)
 
 _TCP_FIN = 0x01
 _TCP_SYN = 0x02
@@ -23,19 +24,11 @@ _TCP_RST = 0x04
 _TCP_ACK = 0x10
 
 
-def _norm_str_tuple(value: _StrOrSeq) -> tuple[str, ...]:
+def _norm_tuple(value: _S | Sequence[_S] | None, scalar: type[_S]) -> tuple[_S, ...]:
     if value is None:
         return ()
-    if isinstance(value, str):
-        return (value,)
-    return tuple(value)
-
-
-def _norm_int_tuple(value: _IntOrSeq) -> tuple[int, ...]:
-    if value is None:
-        return ()
-    if isinstance(value, int):
-        return (value,)
+    if isinstance(value, (str, int)):
+        return (value,) if isinstance(value, scalar) else ()
     return tuple(value)
 
 
@@ -246,6 +239,24 @@ class Traffic(BaseModel):
     dst_ports: tuple[int, ...] = ()
 
     @classmethod
+    def _transport(
+        cls,
+        proto: int,
+        *,
+        src: _StrOrSeq = None,
+        dst: _StrOrSeq = None,
+        sport: _IntOrSeq = None,
+        dport: _IntOrSeq = None,
+    ) -> Traffic:
+        return cls(
+            src_ips=_norm_tuple(src, str),
+            dst_ips=_norm_tuple(dst, str),
+            ip_protocols=(proto,),
+            src_ports=_norm_tuple(sport, int),
+            dst_ports=_norm_tuple(dport, int),
+        )
+
+    @classmethod
     def any(
         cls,
         *,
@@ -254,8 +265,8 @@ class Traffic(BaseModel):
     ) -> Traffic:
         """Match any IPv4/IPv6 traffic optionally constrained by ``src`` / ``dst``."""
         return cls(
-            src_ips=_norm_str_tuple(src),
-            dst_ips=_norm_str_tuple(dst),
+            src_ips=_norm_tuple(src, str),
+            dst_ips=_norm_tuple(dst, str),
         )
 
     @classmethod
@@ -268,13 +279,7 @@ class Traffic(BaseModel):
         dport: _IntOrSeq = None,
     ) -> Traffic:
         """Match symbolic TCP traffic (protocol 6)."""
-        return cls(
-            src_ips=_norm_str_tuple(src),
-            dst_ips=_norm_str_tuple(dst),
-            ip_protocols=(6,),
-            src_ports=_norm_int_tuple(sport),
-            dst_ports=_norm_int_tuple(dport),
-        )
+        return cls._transport(6, src=src, dst=dst, sport=sport, dport=dport)
 
     @classmethod
     def udp(
@@ -286,13 +291,7 @@ class Traffic(BaseModel):
         dport: _IntOrSeq = None,
     ) -> Traffic:
         """Match symbolic UDP traffic (protocol 17)."""
-        return cls(
-            src_ips=_norm_str_tuple(src),
-            dst_ips=_norm_str_tuple(dst),
-            ip_protocols=(17,),
-            src_ports=_norm_int_tuple(sport),
-            dst_ports=_norm_int_tuple(dport),
-        )
+        return cls._transport(17, src=src, dst=dst, sport=sport, dport=dport)
 
     @classmethod
     def icmp(
@@ -302,11 +301,7 @@ class Traffic(BaseModel):
         dst: _StrOrSeq = None,
     ) -> Traffic:
         """Match symbolic ICMP traffic (protocol 1)."""
-        return cls(
-            src_ips=_norm_str_tuple(src),
-            dst_ips=_norm_str_tuple(dst),
-            ip_protocols=(1,),
-        )
+        return cls._transport(1, src=src, dst=dst)
 
 
 class HydrationStats(BaseModel):
