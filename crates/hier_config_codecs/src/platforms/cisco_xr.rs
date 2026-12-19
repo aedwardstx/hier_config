@@ -180,41 +180,30 @@ impl PlatformCodec for CiscoXrCodec {
     }
 }
 
+const XR_IFACE_PREFIXES: &[(&str, &str)] = &[
+    ("gigabitethernet", "GigabitEthernet"),
+    ("gi", "GigabitEthernet"),
+    ("tengige", "TenGigE"),
+    ("tengigabitethernet", "TenGigE"),
+    ("te", "TenGigE"),
+    ("twentyfivegige", "TwentyFiveGigE"),
+    ("tf", "TwentyFiveGigE"),
+    ("fortygige", "FortyGigE"),
+    ("fo", "FortyGigE"),
+    ("hundredgige", "HundredGigE"),
+    ("hu", "HundredGigE"),
+    ("bundle-ether", "Bundle-Ether"),
+    ("be", "Bundle-Ether"),
+    ("loopback", "Loopback"),
+    ("lo", "Loopback"),
+    ("mgmteth", "MgmtEth"),
+    ("null", "Null"),
+];
+
 /// Expands abbreviated Cisco IOS-XR interface names to canonical long form.
 #[must_use]
 pub fn canonicalize_xr_interface_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-
-    let prefixes: &[(&str, &str)] = &[
-        ("gigabitethernet", "GigabitEthernet"),
-        ("gi", "GigabitEthernet"),
-        ("tengige", "TenGigE"),
-        ("tengigabitethernet", "TenGigE"),
-        ("te", "TenGigE"),
-        ("twentyfivegige", "TwentyFiveGigE"),
-        ("tf", "TwentyFiveGigE"),
-        ("fortygige", "FortyGigE"),
-        ("fo", "FortyGigE"),
-        ("hundredgige", "HundredGigE"),
-        ("hu", "HundredGigE"),
-        ("bundle-ether", "Bundle-Ether"),
-        ("be", "Bundle-Ether"),
-        ("loopback", "Loopback"),
-        ("lo", "Loopback"),
-        ("mgmteth", "MgmtEth"),
-        ("null", "Null"),
-    ];
-
-    for (abbr, canonical) in prefixes {
-        if let Some(suffix) = lower.strip_prefix(abbr)
-            && suffix.starts_with(|c: char| c.is_ascii_digit())
-        {
-            return format!("{canonical}{suffix}");
-        }
-    }
-
-    trimmed.to_string()
+    ios_family::canonicalize_interface_name_by_table(raw, XR_IFACE_PREFIXES).into_owned()
 }
 
 fn canonicalize_interface_children(
@@ -2126,6 +2115,80 @@ fn emit_xr_route_policies(
 }
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
+fn lower_xr_bgp_common_child(
+    tree: &Tree,
+    cid: NodeId,
+    line: &str,
+    allow_vpn_af: bool,
+    proc: &mut BgpProcess,
+    param_templates: &BTreeMap<String, XrParamRplTemplate>,
+    instantiated: &mut BTreeSet<String>,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+) -> Option<bool> {
+    if let Some(rid_s) = line.strip_prefix("bgp router-id ")
+        && let Ok(rid) = rid_s.trim().parse::<Ipv4Addr>()
+    {
+        proc.router_id = Some(rid);
+        consumed.mark(cid);
+        return Some(true);
+    }
+    let is_af = matches!(
+        line,
+        "address-family ipv4 unicast" | "address-family ipv6 unicast"
+    ) || (allow_vpn_af
+        && matches!(
+            line,
+            "address-family vpnv4 unicast" | "address-family vpnv6 unicast"
+        ));
+    if is_af {
+        let ok = lower_xr_bgp_af(tree, cid, proc, model, consumed);
+        if ok {
+            consumed.mark(cid);
+        }
+        return Some(ok);
+    }
+    if let Some(pg_name) = line.strip_prefix("neighbor-group ").map(str::trim)
+        && !pg_name.is_empty()
+        && !pg_name.contains(char::is_whitespace)
+    {
+        let ok = lower_xr_bgp_peer_group_stanza(
+            tree,
+            cid,
+            pg_name,
+            proc,
+            param_templates,
+            instantiated,
+            model,
+            consumed,
+        );
+        if ok {
+            consumed.mark(cid);
+        }
+        return Some(ok);
+    }
+    if let Some(ip_s) = line.strip_prefix("neighbor ")
+        && let Ok(peer_ip) = ip_s.trim().parse::<IpAddr>()
+    {
+        let ok = lower_xr_bgp_neighbor_stanza(
+            tree,
+            cid,
+            peer_ip,
+            proc,
+            param_templates,
+            instantiated,
+            model,
+            consumed,
+        );
+        if ok {
+            consumed.mark(cid);
+        }
+        return Some(ok);
+    }
+    None
+}
+
 fn lower_xr_bgp(
     tree: &Tree,
     node_id: NodeId,
@@ -2146,11 +2209,18 @@ fn lower_xr_bgp(
             continue;
         };
         let line = child.text.trim();
-        if let Some(rid_s) = line.strip_prefix("bgp router-id ")
-            && let Ok(rid) = rid_s.trim().parse::<Ipv4Addr>()
-        {
-            proc.router_id = Some(rid);
-            consumed.mark(cid);
+        if let Some(ok) = lower_xr_bgp_common_child(
+            tree,
+            cid,
+            line,
+            true,
+            &mut proc,
+            param_templates,
+            instantiated,
+            model,
+            consumed,
+        ) {
+            all_ok &= ok;
         } else if let Some(cid_s) = line.strip_prefix("bgp confederation identifier ")
             && let Ok(confed_id) = cid_s.trim().parse::<u32>()
         {
@@ -2178,62 +2248,15 @@ fn lower_xr_bgp(
         } else if line == "bgp bestpath as-path multipath-relax" {
             proc.multipath_relax = true;
             consumed.mark(cid);
-        } else if matches!(
-            line,
-            "address-family ipv4 unicast"
-                | "address-family ipv6 unicast"
-                | "address-family vpnv4 unicast"
-                | "address-family vpnv6 unicast"
-        ) {
-            if lower_xr_bgp_af(tree, cid, &mut proc, model, consumed) {
-                consumed.mark(cid);
-            } else {
-                all_ok = false;
-            }
-        } else if let Some(vrf_name) = line.strip_prefix("vrf ")
-            && !vrf_name.trim().is_empty()
-            && !vrf_name.trim().contains(char::is_whitespace)
+        } else if let Some(vrf_name) = line.strip_prefix("vrf ").map(str::trim)
+            && !vrf_name.is_empty()
+            && !vrf_name.contains(char::is_whitespace)
         {
             if lower_xr_bgp_vrf_stanza(
                 tree,
                 cid,
                 local_as,
-                vrf_name.trim(),
-                param_templates,
-                instantiated,
-                model,
-                consumed,
-            ) {
-                consumed.mark(cid);
-            } else {
-                all_ok = false;
-            }
-        } else if let Some(pg_name) = line.strip_prefix("neighbor-group ")
-            && !pg_name.trim().is_empty()
-            && !pg_name.trim().contains(char::is_whitespace)
-        {
-            if lower_xr_bgp_peer_group_stanza(
-                tree,
-                cid,
-                pg_name.trim(),
-                &mut proc,
-                param_templates,
-                instantiated,
-                model,
-                consumed,
-            ) {
-                consumed.mark(cid);
-            } else {
-                all_ok = false;
-            }
-        } else if let Some(ip_s) = line.strip_prefix("neighbor ")
-            && let Ok(peer_ip) = ip_s.trim().parse::<IpAddr>()
-        {
-            if lower_xr_bgp_neighbor_stanza(
-                tree,
-                cid,
-                peer_ip,
-                &mut proc,
+                vrf_name,
                 param_templates,
                 instantiated,
                 model,
@@ -2266,11 +2289,13 @@ fn lower_xr_bgp_vrf_stanza(
 ) -> bool {
     let mut vrf_proc = BgpProcess::new(local_as);
     vrf_proc.vrf = vrf_name.to_string();
-    model.structure_references_mut().push(StructureRef {
-        target: StructureId::new(StructureKind::Vrf, vrf_name),
-        context: format!("router bgp {local_as} vrf"),
-        line_text: Some(format!("vrf {vrf_name}")),
-    });
+    ios_family::push_ref(
+        model.structure_references_mut(),
+        StructureKind::Vrf,
+        vrf_name,
+        format!("router bgp {local_as} vrf"),
+        &format!("vrf {vrf_name}"),
+    );
 
     let mut vrf_ok = true;
     for cid in tree.arena[vrf_id].children.iter() {
@@ -2278,62 +2303,24 @@ fn lower_xr_bgp_vrf_stanza(
             continue;
         };
         let line = child.text.trim();
-        if let Some(rid_s) = line.strip_prefix("bgp router-id ")
-            && let Ok(rid) = rid_s.trim().parse::<Ipv4Addr>()
+        if let Some(ok) = lower_xr_bgp_common_child(
+            tree,
+            cid,
+            line,
+            false,
+            &mut vrf_proc,
+            param_templates,
+            instantiated,
+            model,
+            consumed,
+        ) {
+            vrf_ok &= ok;
+        } else if let Some(rd_s) = line.strip_prefix("rd ")
+            && !rd_s.trim().is_empty()
+            && let Some(vrf) = model.vrfs.get_mut(vrf_name)
         {
-            vrf_proc.router_id = Some(rid);
+            vrf.route_distinguisher = Some(rd_s.trim().to_string());
             consumed.mark(cid);
-        } else if let Some(rd_s) = line.strip_prefix("rd ") {
-            let rd = rd_s.trim();
-            if !rd.is_empty()
-                && let Some(vrf) = model.vrfs.get_mut(vrf_name)
-            {
-                vrf.route_distinguisher = Some(rd.to_string());
-                consumed.mark(cid);
-            } else {
-                vrf_ok = false;
-            }
-        } else if line == "address-family ipv4 unicast" || line == "address-family ipv6 unicast" {
-            if lower_xr_bgp_af(tree, cid, &mut vrf_proc, model, consumed) {
-                consumed.mark(cid);
-            } else {
-                vrf_ok = false;
-            }
-        } else if let Some(pg_name) = line.strip_prefix("neighbor-group ")
-            && !pg_name.trim().is_empty()
-            && !pg_name.trim().contains(char::is_whitespace)
-        {
-            if lower_xr_bgp_peer_group_stanza(
-                tree,
-                cid,
-                pg_name.trim(),
-                &mut vrf_proc,
-                param_templates,
-                instantiated,
-                model,
-                consumed,
-            ) {
-                consumed.mark(cid);
-            } else {
-                vrf_ok = false;
-            }
-        } else if let Some(ip_s) = line.strip_prefix("neighbor ")
-            && let Ok(peer_ip) = ip_s.trim().parse::<IpAddr>()
-        {
-            if lower_xr_bgp_neighbor_stanza(
-                tree,
-                cid,
-                peer_ip,
-                &mut vrf_proc,
-                param_templates,
-                instantiated,
-                model,
-                consumed,
-            ) {
-                consumed.mark(cid);
-            } else {
-                vrf_ok = false;
-            }
         } else {
             vrf_ok = false;
         }
@@ -2808,108 +2795,108 @@ fn emit_xr_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), Re
     Ok(())
 }
 
+macro_rules! emit_xr_bgp_peer_common {
+    ($tree:expr, $peer_id:expr, $peer:expr, $extra_has_af:expr) => {{
+        if let Some(ras) = $peer.remote_as {
+            ios_family::add_line_f($tree, $peer_id, &format!("remote-as {ras}"))?;
+        }
+        if let Some(desc) = &$peer.description {
+            ios_family::add_line_f($tree, $peer_id, &format!("description {desc}"))?;
+        }
+        if let Some(src) = &$peer.update_source {
+            ios_family::add_line_f($tree, $peer_id, &format!("update-source {src}"))?;
+        }
+        if let Some(ttl) = $peer.ebgp_multihop {
+            ios_family::add_line_f($tree, $peer_id, &format!("ebgp-multihop {ttl}"))?;
+        }
+        if let Some(las) = $peer.local_as {
+            let mut line = format!("local-as {las}");
+            if $peer.local_as_no_prepend {
+                line.push_str(" no-prepend");
+            }
+            if $peer.local_as_replace_as {
+                line.push_str(" replace-as");
+            }
+            ios_family::add_line_f($tree, $peer_id, &line)?;
+        }
+        if !$peer.enabled {
+            ios_family::add_line_f($tree, $peer_id, "shutdown")?;
+        }
+        let has_af = $extra_has_af
+            || $peer.import_policy.is_some()
+            || $peer.export_policy.is_some()
+            || $peer.next_hop_self
+            || $peer.route_reflector_client
+            || $peer.default_originate
+            || $peer.allowas_in.is_some()
+            || $peer.remove_private_as
+            || $peer.extended_nexthop
+            || $peer.weight.is_some();
+        if has_af {
+            let af_id = $tree.add_child($peer_id, "address-family ipv4 unicast", false, false)?;
+            if let Some(pol) = &$peer.import_policy {
+                ios_family::add_line_f($tree, af_id, &format!("route-policy {pol} in"))?;
+            }
+            if let Some(pol) = &$peer.export_policy {
+                ios_family::add_line_f($tree, af_id, &format!("route-policy {pol} out"))?;
+            }
+            for (flag, line) in [
+                ($peer.next_hop_self, "next-hop-self"),
+                ($peer.route_reflector_client, "route-reflector-client"),
+                ($peer.send_community, "send-community-ebgp"),
+                (
+                    $peer.send_extended_community,
+                    "send-extended-community-ebgp",
+                ),
+                (
+                    $peer.soft_reconfiguration_inbound_always,
+                    "soft-reconfiguration inbound always",
+                ),
+                (
+                    !$peer.soft_reconfiguration_inbound_always
+                        && $peer.soft_reconfiguration_inbound,
+                    "soft-reconfiguration inbound",
+                ),
+            ] {
+                if flag {
+                    ios_family::add_line_f($tree, af_id, line)?;
+                }
+            }
+            if $peer.default_originate {
+                let line = $peer.default_originate_route_map.as_ref().map_or_else(
+                    || "default-originate".to_string(),
+                    |rm| format!("default-originate route-policy {rm}"),
+                );
+                ios_family::add_line_f($tree, af_id, &line)?;
+            }
+            if let Some(c) = $peer.allowas_in {
+                ios_family::add_line_f($tree, af_id, &format!("allowas-in {c}"))?;
+            }
+            if $peer.remove_private_as {
+                ios_family::add_line_f($tree, af_id, "remove-private-as")?;
+            }
+            if $peer.extended_nexthop {
+                ios_family::add_line_f($tree, af_id, "extended-nexthop-encoding")?;
+            }
+            if let Some(w) = $peer.weight {
+                ios_family::add_line_f($tree, af_id, &format!("weight {w}"))?;
+            }
+        }
+    }};
+}
+
+#[allow(clippy::cognitive_complexity)]
 fn emit_xr_bgp_peer_group(
     tree: &mut Tree,
     bgp_id: NodeId,
     pg: &BgpPeerGroup,
 ) -> Result<(), RenderError> {
     let pg_id = ios_family::add_line_f(tree, bgp_id, &format!("neighbor-group {}", pg.name))?;
-    if let Some(ras) = pg.remote_as {
-        ios_family::add_line_f(tree, pg_id, &format!("remote-as {ras}"))?;
-    }
-    if let Some(desc) = &pg.description {
-        ios_family::add_line_f(tree, pg_id, &format!("description {desc}"))?;
-    }
-    if let Some(src) = &pg.update_source {
-        ios_family::add_line_f(tree, pg_id, &format!("update-source {src}"))?;
-    }
-    if let Some(ttl) = pg.ebgp_multihop {
-        ios_family::add_line_f(tree, pg_id, &format!("ebgp-multihop {ttl}"))?;
-    }
-    if let Some(las) = pg.local_as {
-        let mut line = format!("local-as {las}");
-        if pg.local_as_no_prepend {
-            line.push_str(" no-prepend");
-        }
-        if pg.local_as_replace_as {
-            line.push_str(" replace-as");
-        }
-        ios_family::add_line_f(tree, pg_id, &line)?;
-    }
-    if !pg.enabled {
-        ios_family::add_line_f(tree, pg_id, "shutdown")?;
-    }
-    emit_xr_bgp_peer_group_af(tree, pg_id, pg)
-}
-
-fn emit_xr_bgp_peer_group_af(
-    tree: &mut Tree,
-    pg_id: NodeId,
-    pg: &BgpPeerGroup,
-) -> Result<(), RenderError> {
-    let has_af = pg.import_policy.is_some()
-        || pg.export_policy.is_some()
-        || pg.next_hop_self
-        || pg.route_reflector_client
-        || pg.default_originate
-        || pg.allowas_in.is_some()
-        || pg.remove_private_as
-        || pg.extended_nexthop
-        || pg.weight.is_some();
-    if !has_af {
-        return Ok(());
-    }
-    let pg_af_id = tree.add_child(pg_id, "address-family ipv4 unicast", false, false)?;
-    if let Some(pol) = &pg.import_policy {
-        ios_family::add_line_f(tree, pg_af_id, &format!("route-policy {pol} in"))?;
-    }
-    if let Some(pol) = &pg.export_policy {
-        ios_family::add_line_f(tree, pg_af_id, &format!("route-policy {pol} out"))?;
-    }
-    if pg.next_hop_self {
-        tree.add_child(pg_af_id, "next-hop-self", false, false)?;
-    }
-    if pg.route_reflector_client {
-        tree.add_child(pg_af_id, "route-reflector-client", false, false)?;
-    }
-    if pg.send_community {
-        tree.add_child(pg_af_id, "send-community-ebgp", false, false)?;
-    }
-    if pg.send_extended_community {
-        tree.add_child(pg_af_id, "send-extended-community-ebgp", false, false)?;
-    }
-    if pg.soft_reconfiguration_inbound_always {
-        tree.add_child(
-            pg_af_id,
-            "soft-reconfiguration inbound always",
-            false,
-            false,
-        )?;
-    } else if pg.soft_reconfiguration_inbound {
-        tree.add_child(pg_af_id, "soft-reconfiguration inbound", false, false)?;
-    }
-    if pg.default_originate {
-        let line = pg.default_originate_route_map.as_ref().map_or_else(
-            || "default-originate".to_string(),
-            |rm| format!("default-originate route-policy {rm}"),
-        );
-        ios_family::add_line_f(tree, pg_af_id, &line)?;
-    }
-    if let Some(c) = pg.allowas_in {
-        ios_family::add_line_f(tree, pg_af_id, &format!("allowas-in {c}"))?;
-    }
-    if pg.remove_private_as {
-        tree.add_child(pg_af_id, "remove-private-as", false, false)?;
-    }
-    if pg.extended_nexthop {
-        tree.add_child(pg_af_id, "extended-nexthop-encoding", false, false)?;
-    }
-    if let Some(w) = pg.weight {
-        ios_family::add_line_f(tree, pg_af_id, &format!("weight {w}"))?;
-    }
+    emit_xr_bgp_peer_common!(tree, pg_id, pg, false);
     Ok(())
 }
 
+#[allow(clippy::cognitive_complexity)]
 fn emit_xr_bgp_neighbor(
     tree: &mut Tree,
     bgp_id: NodeId,
@@ -2919,100 +2906,7 @@ fn emit_xr_bgp_neighbor(
     if let Some(pg) = &nbr.peer_group {
         ios_family::add_line_f(tree, nbr_id, &format!("use neighbor-group {pg}"))?;
     }
-    if let Some(ras) = nbr.remote_as {
-        ios_family::add_line_f(tree, nbr_id, &format!("remote-as {ras}"))?;
-    }
-    if let Some(desc) = &nbr.description {
-        ios_family::add_line_f(tree, nbr_id, &format!("description {desc}"))?;
-    }
-    if let Some(src) = &nbr.update_source {
-        ios_family::add_line_f(tree, nbr_id, &format!("update-source {src}"))?;
-    }
-    if let Some(ttl) = nbr.ebgp_multihop {
-        ios_family::add_line_f(tree, nbr_id, &format!("ebgp-multihop {ttl}"))?;
-    }
-    if let Some(las) = nbr.local_as {
-        let mut line = format!("local-as {las}");
-        if nbr.local_as_no_prepend {
-            line.push_str(" no-prepend");
-        }
-        if nbr.local_as_replace_as {
-            line.push_str(" replace-as");
-        }
-        ios_family::add_line_f(tree, nbr_id, &line)?;
-    }
-    if !nbr.enabled {
-        ios_family::add_line_f(tree, nbr_id, "shutdown")?;
-    }
-    emit_xr_bgp_neighbor_af(tree, nbr_id, nbr)
-}
-
-fn emit_xr_bgp_neighbor_af(
-    tree: &mut Tree,
-    nbr_id: NodeId,
-    nbr: &BgpNeighbor,
-) -> Result<(), RenderError> {
-    let has_af = nbr.activated == Some(true)
-        || nbr.import_policy.is_some()
-        || nbr.export_policy.is_some()
-        || nbr.next_hop_self
-        || nbr.route_reflector_client
-        || nbr.default_originate
-        || nbr.allowas_in.is_some()
-        || nbr.remove_private_as
-        || nbr.extended_nexthop
-        || nbr.weight.is_some();
-    if !has_af {
-        return Ok(());
-    }
-    let nbr_af_id = tree.add_child(nbr_id, "address-family ipv4 unicast", false, false)?;
-    if let Some(pol) = &nbr.import_policy {
-        ios_family::add_line_f(tree, nbr_af_id, &format!("route-policy {pol} in"))?;
-    }
-    if let Some(pol) = &nbr.export_policy {
-        ios_family::add_line_f(tree, nbr_af_id, &format!("route-policy {pol} out"))?;
-    }
-    if nbr.next_hop_self {
-        tree.add_child(nbr_af_id, "next-hop-self", false, false)?;
-    }
-    if nbr.route_reflector_client {
-        tree.add_child(nbr_af_id, "route-reflector-client", false, false)?;
-    }
-    if nbr.send_community {
-        tree.add_child(nbr_af_id, "send-community-ebgp", false, false)?;
-    }
-    if nbr.send_extended_community {
-        tree.add_child(nbr_af_id, "send-extended-community-ebgp", false, false)?;
-    }
-    if nbr.soft_reconfiguration_inbound_always {
-        tree.add_child(
-            nbr_af_id,
-            "soft-reconfiguration inbound always",
-            false,
-            false,
-        )?;
-    } else if nbr.soft_reconfiguration_inbound {
-        tree.add_child(nbr_af_id, "soft-reconfiguration inbound", false, false)?;
-    }
-    if nbr.default_originate {
-        let line = nbr.default_originate_route_map.as_ref().map_or_else(
-            || "default-originate".to_string(),
-            |rm| format!("default-originate route-policy {rm}"),
-        );
-        ios_family::add_line_f(tree, nbr_af_id, &line)?;
-    }
-    if let Some(c) = nbr.allowas_in {
-        ios_family::add_line_f(tree, nbr_af_id, &format!("allowas-in {c}"))?;
-    }
-    if nbr.remove_private_as {
-        tree.add_child(nbr_af_id, "remove-private-as", false, false)?;
-    }
-    if nbr.extended_nexthop {
-        tree.add_child(nbr_af_id, "extended-nexthop-encoding", false, false)?;
-    }
-    if let Some(w) = nbr.weight {
-        ios_family::add_line_f(tree, nbr_af_id, &format!("weight {w}"))?;
-    }
+    emit_xr_bgp_peer_common!(tree, nbr_id, nbr, nbr.activated == Some(true));
     Ok(())
 }
 

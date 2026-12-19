@@ -9,6 +9,11 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+
+use crate::frr_cumulus_codecs::make_static_route;
+use crate::mpls_codecs::ensure_iface;
+use serde_json::Value;
 
 use hier_config_ir::firewall::ZonePolicyRule;
 use hier_config_ir::policy_fwd::NetworkObjectGroup;
@@ -16,8 +21,8 @@ use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix, Ipv6Prefix};
 use hier_config_ir::routing::{BgpNeighbor, BgpProcess, OspfArea, OspfProcess, parse_ospf_area};
 use hier_config_ir::schema::{
     AclAction, DEFAULT_VRF, NeutralConfig, NeutralInterface, PrefixList, PrefixListEntry,
-    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
-    StructureId, StructureKind, StructureRef,
+    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRouteNextHop, StructureId,
+    StructureKind, StructureRef,
 };
 
 /// Parses a Check Point Gaia CLI or Management JSON package into [`NeutralConfig`].
@@ -25,7 +30,7 @@ use hier_config_ir::schema::{
 pub fn parse_checkpoint_config(input: &str) -> NeutralConfig {
     let trimmed = input.trim();
     if trimmed.starts_with('{')
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
     {
         return parse_checkpoint_management_json(&val);
     }
@@ -48,10 +53,7 @@ impl GaiaParseState {
         self.neutral
             .defined_structures_mut()
             .insert(StructureId::new(StructureKind::Interface, ifname));
-        self.neutral
-            .interfaces
-            .entry(ifname.to_string())
-            .or_insert_with(|| NeutralInterface::new(ifname))
+        ensure_iface(&mut self.neutral, ifname)
     }
 
     fn ensure_bgp(&mut self) -> &mut BgpProcess {
@@ -103,6 +105,14 @@ impl GaiaParseState {
         &mut pol.statements[last]
     }
 
+    fn push_route_policy_ref(&mut self, name: String, context: String) {
+        self.neutral.structure_references_mut().push(StructureRef {
+            target: StructureId::new(StructureKind::RoutePolicy, name),
+            context,
+            line_text: None,
+        });
+    }
+
     fn apply_global_router_id(&mut self) {
         let Some(rid) = self.global_router_id else {
             return;
@@ -132,26 +142,23 @@ impl GaiaParseState {
                 }
             }
             for nbr in proc.neighbors.values_mut() {
-                if let Some(ras) = nbr.remote_as {
-                    if ras == local_as {
-                        if nbr.import_policy.is_none() {
-                            nbr.import_policy.clone_from(&self.internal_import_policy);
-                        }
-                        if nbr.export_policy.is_none() {
-                            nbr.export_policy.clone_from(&self.internal_export_policy);
-                        }
-                    } else {
-                        if nbr.import_policy.is_none()
-                            && let Some(pol) = self.remote_as_import_policy.get(&ras)
-                        {
-                            nbr.import_policy = Some(pol.clone());
-                        }
-                        if nbr.export_policy.is_none()
-                            && let Some(pol) = self.remote_as_export_policy.get(&ras)
-                        {
-                            nbr.export_policy = Some(pol.clone());
-                        }
-                    }
+                let Some(ras) = nbr.remote_as else { continue };
+                let (imp, exp) = if ras == local_as {
+                    (
+                        self.internal_import_policy.as_ref(),
+                        self.internal_export_policy.as_ref(),
+                    )
+                } else {
+                    (
+                        self.remote_as_import_policy.get(&ras),
+                        self.remote_as_export_policy.get(&ras),
+                    )
+                };
+                if nbr.import_policy.is_none() {
+                    nbr.import_policy = imp.cloned();
+                }
+                if nbr.export_policy.is_none() {
+                    nbr.export_policy = exp.cloned();
                 }
             }
             if proc.neighbors.values().any(|n| n.export_policy.is_some()) {
@@ -176,13 +183,10 @@ fn unquote_gaia(s: &str) -> String {
 }
 
 fn parse_gaia_prefix(tok: &str) -> Option<IpPrefix> {
-    if let Ok(v4) = tok.parse::<Ipv4Prefix>() {
-        return Some(IpPrefix::V4(v4));
-    }
-    if let Ok(v6) = tok.parse::<Ipv6Prefix>() {
-        return Some(IpPrefix::V6(v6));
-    }
-    None
+    tok.parse::<Ipv4Prefix>()
+        .map(IpPrefix::V4)
+        .or_else(|_| tok.parse::<Ipv6Prefix>().map(IpPrefix::V6))
+        .ok()
 }
 
 fn parse_gaia_prefix_bounds(prefix: IpPrefix, rest: &[&str]) -> (Option<u8>, Option<u8>) {
@@ -248,22 +252,9 @@ fn parse_gaia_static_route(state: &mut GaiaParseState, toks: &[&str]) {
     let Some(prefix) = parse_gaia_prefix(toks[1]) else {
         return;
     };
-    if toks[3] == "blackhole" {
-        state.neutral.routing.static_routes.push(StaticRoute {
-            vrf: DEFAULT_VRF.to_string(),
-            prefix,
-            next_hop: StaticRouteNextHop::Discard,
-            admin_distance: None,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
-        return;
-    }
-    if toks.len() >= 6
+    let (next_hop, admin_distance) = if toks[3] == "blackhole" {
+        (StaticRouteNextHop::Discard, None)
+    } else if toks.len() >= 6
         && toks[3] == "gateway"
         && toks[4] == "address"
         && let Ok(nh) = toks[5].parse::<IpAddr>()
@@ -272,19 +263,16 @@ fn parse_gaia_static_route(state: &mut GaiaParseState, toks: &[&str]) {
             .windows(2)
             .find(|w| matches!(w[0], "priority" | "rank"))
             .and_then(|w| w[1].parse::<u8>().ok());
-        state.neutral.routing.static_routes.push(StaticRoute {
-            vrf: DEFAULT_VRF.to_string(),
-            prefix,
-            next_hop: StaticRouteNextHop::Ip { address: nh },
-            admin_distance: ad,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
-    }
+        (StaticRouteNextHop::Ip { address: nh }, ad)
+    } else {
+        return;
+    };
+    state.neutral.routing.static_routes.push(make_static_route(
+        DEFAULT_VRF.to_string(),
+        prefix,
+        next_hop,
+        admin_distance,
+    ));
 }
 
 fn parse_gaia_bgp(state: &mut GaiaParseState, toks: &[&str]) {
@@ -307,13 +295,15 @@ fn parse_gaia_bgp(state: &mut GaiaParseState, toks: &[&str]) {
                 apply_gaia_bgp_peer_attrs(state, peer_ip, None, &toks[4..]);
             }
         }
-        "internal" if toks.len() >= 4 && toks[2] == "import-routemap" => {
-            let name = unquote_gaia(toks[3]);
-            state.internal_import_policy = Some(name);
-        }
-        "internal" if toks.len() >= 4 && toks[2] == "export-routemap" => {
-            let name = unquote_gaia(toks[3]);
-            state.internal_export_policy = Some(name);
+        "internal"
+            if toks.len() >= 4 && matches!(toks[2], "import-routemap" | "export-routemap") =>
+        {
+            let slot = if toks[2] == "import-routemap" {
+                &mut state.internal_import_policy
+            } else {
+                &mut state.internal_export_policy
+            };
+            *slot = Some(unquote_gaia(toks[3]));
         }
         _ => {}
     }
@@ -326,23 +316,15 @@ fn parse_gaia_bgp_remote_as(state: &mut GaiaParseState, ras: u32, rest: &[&str])
                 apply_gaia_bgp_peer_attrs(state, peer_ip, Some(ras), attrs);
             }
         }
-        ["import-routemap", rm, ..] => {
+        [dir @ ("import-routemap" | "export-routemap"), rm, ..] => {
             let name = unquote_gaia(rm);
-            state.remote_as_import_policy.insert(ras, name.clone());
-            state.neutral.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::RoutePolicy, name),
-                context: format!("checkpoint bgp remote-as {ras} import-routemap"),
-                line_text: None,
-            });
-        }
-        ["export-routemap", rm, ..] => {
-            let name = unquote_gaia(rm);
-            state.remote_as_export_policy.insert(ras, name.clone());
-            state.neutral.structure_references_mut().push(StructureRef {
-                target: StructureId::new(StructureKind::RoutePolicy, name),
-                context: format!("checkpoint bgp remote-as {ras} export-routemap"),
-                line_text: None,
-            });
+            let map = if *dir == "import-routemap" {
+                &mut state.remote_as_import_policy
+            } else {
+                &mut state.remote_as_export_policy
+            };
+            map.insert(ras, name.clone());
+            state.push_route_policy_ref(name, format!("checkpoint bgp remote-as {ras} {dir}"));
         }
         _ => {
             let _ = state.ensure_bgp();
@@ -389,26 +371,41 @@ fn apply_gaia_bgp_peer_attrs(
             }
             ["next-hop-self", "on", ..] => nbr.next_hop_self = true,
             ["route-reflector-client", "on", ..] => nbr.route_reflector_client = true,
-            ["import-routemap", rm, ..] => {
+            [dir @ ("import-routemap" | "export-routemap"), rm, ..] => {
                 let name = unquote_gaia(rm);
-                nbr.import_policy = Some(name.clone());
-                ref_policy = Some((name, "import-routemap"));
-            }
-            ["export-routemap", rm, ..] => {
-                let name = unquote_gaia(rm);
-                nbr.export_policy = Some(name.clone());
-                ref_policy = Some((name, "export-routemap"));
+                if *dir == "import-routemap" {
+                    nbr.import_policy = Some(name.clone());
+                } else {
+                    nbr.export_policy = Some(name.clone());
+                }
+                ref_policy = Some((name, *dir));
             }
             _ => {}
         }
     }
     if let Some((name, dir)) = ref_policy {
-        state.neutral.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::RoutePolicy, name),
-            context: format!("checkpoint bgp peer {peer_ip} {dir}"),
-            line_text: None,
-        });
+        state.push_route_policy_ref(name, format!("checkpoint bgp peer {peer_ip} {dir}"));
     }
+}
+
+fn parse_gaia_ospf_area(area_s: &str) -> Option<u32> {
+    if area_s.eq_ignore_ascii_case("backbone") {
+        Some(0)
+    } else {
+        parse_ospf_area(area_s)
+    }
+}
+
+fn ensure_gaia_ospf_area(state: &mut GaiaParseState, instance_id: &str, area_id: u32) {
+    state
+        .ensure_ospf(instance_id)
+        .areas
+        .entry(area_id)
+        .or_insert(OspfArea {
+            id: area_id,
+            stub: false,
+            nssa: false,
+        });
 }
 
 fn parse_gaia_ospf(state: &mut GaiaParseState, toks: &[&str]) {
@@ -420,9 +417,6 @@ fn parse_gaia_ospf(state: &mut GaiaParseState, toks: &[&str]) {
     } else {
         ("default", &toks[1..])
     };
-    if rest.is_empty() {
-        return;
-    }
     match rest {
         ["router-id", ip_s, ..] => {
             if let Ok(rid) = ip_s.parse::<Ipv4Addr>() {
@@ -430,39 +424,20 @@ fn parse_gaia_ospf(state: &mut GaiaParseState, toks: &[&str]) {
             }
         }
         ["area", area_s, tail @ ..] => {
-            let area_id = if area_s.eq_ignore_ascii_case("backbone") {
-                Some(0)
-            } else {
-                parse_ospf_area(area_s)
-            };
-            let Some(area_id) = area_id else {
+            let Some(area_id) = parse_gaia_ospf_area(area_s) else {
                 return;
             };
-            {
-                let proc = state.ensure_ospf(instance_id);
-                proc.areas.entry(area_id).or_insert(OspfArea {
-                    id: area_id,
-                    stub: false,
-                    nssa: false,
-                });
-            }
+            ensure_gaia_ospf_area(state, instance_id, area_id);
             parse_gaia_ospf_area_tail(state, instance_id, area_id, tail);
         }
         ["interface", ifname, "area", area_s, ..] => {
-            let area_id = if area_s.eq_ignore_ascii_case("backbone") {
-                Some(0)
-            } else {
-                parse_ospf_area(area_s)
-            };
-            if let Some(area_id) = area_id {
+            if let Some(area_id) = parse_gaia_ospf_area(area_s) {
                 state.ensure_interface(ifname);
-                let proc = state.ensure_ospf(instance_id);
-                proc.areas.entry(area_id).or_insert(OspfArea {
-                    id: area_id,
-                    stub: false,
-                    nssa: false,
-                });
-                proc.interface_areas.insert((*ifname).to_string(), area_id);
+                ensure_gaia_ospf_area(state, instance_id, area_id);
+                state
+                    .ensure_ospf(instance_id)
+                    .interface_areas
+                    .insert((*ifname).to_string(), area_id);
             }
         }
         _ => {}
@@ -476,14 +451,13 @@ fn parse_gaia_ospf_area_tail(
     tail: &[&str],
 ) {
     match tail {
-        ["stub", "on", ..] => {
+        [flag @ ("stub" | "nssa"), "on", ..] => {
             if let Some(area) = state.ensure_ospf(instance_id).areas.get_mut(&area_id) {
-                area.stub = true;
-            }
-        }
-        ["nssa", "on", ..] => {
-            if let Some(area) = state.ensure_ospf(instance_id).areas.get_mut(&area_id) {
-                area.nssa = true;
+                if *flag == "stub" {
+                    area.stub = true;
+                } else {
+                    area.nssa = true;
+                }
             }
         }
         ["interface", ifname, attrs @ ..] => {
@@ -622,41 +596,29 @@ fn parse_gaia_routemap(state: &mut GaiaParseState, toks: &[&str]) {
         return;
     };
     let tail = &toks[4..];
+    if let ["match", "network", pfx_s, rest @ ..] = tail {
+        if let Some(prefix) = parse_gaia_prefix(pfx_s) {
+            let _ = push_gaia_prefix_list_match(
+                state,
+                format!("cp_rm_{name}_{seq}"),
+                AclAction::Permit,
+                prefix,
+                rest,
+                &name,
+                seq,
+            );
+        }
+        return;
+    }
+    let stmt = state.ensure_route_policy_stmt(&name, seq);
     match tail {
-        ["allow", ..] => {
-            state.ensure_route_policy_stmt(&name, seq).action = RoutePolicyAction::Permit;
-        }
-        ["restrict", ..] => {
-            state.ensure_route_policy_stmt(&name, seq).action = RoutePolicyAction::Deny;
-        }
-        ["on"] => {
-            let _ = state.ensure_route_policy_stmt(&name, seq);
-        }
-        ["match", "network", pfx_s, rest @ ..] => {
-            if let Some(prefix) = parse_gaia_prefix(pfx_s) {
-                let _ = push_gaia_prefix_list_match(
-                    state,
-                    format!("cp_rm_{name}_{seq}"),
-                    AclAction::Permit,
-                    prefix,
-                    rest,
-                    &name,
-                    seq,
-                );
-            }
-        }
-        ["match", "community", comm, ..] => {
-            let stmt = state.ensure_route_policy_stmt(&name, seq);
-            stmt.match_communities.push(unquote_gaia(comm));
-        }
+        ["allow", ..] => stmt.action = RoutePolicyAction::Permit,
+        ["restrict", ..] => stmt.action = RoutePolicyAction::Deny,
+        ["match", "community", comm, ..] => stmt.match_communities.push(unquote_gaia(comm)),
         ["match", "aspath-regex", regex, ..] => {
-            let stmt = state.ensure_route_policy_stmt(&name, seq);
             stmt.match_as_path_regex = Some(unquote_gaia(regex));
         }
-        ["match", "interface", ifname, ..] => {
-            let stmt = state.ensure_route_policy_stmt(&name, seq);
-            stmt.match_interfaces.push(unquote_gaia(ifname));
-        }
+        ["match", "interface", ifname, ..] => stmt.match_interfaces.push(unquote_gaia(ifname)),
         ["match", "protocol", proto, ..] => {
             let sp = match unquote_gaia(proto).to_ascii_lowercase().as_str() {
                 "direct" | "connected" | "interface" | "local" => Some("connected"),
@@ -666,36 +628,16 @@ fn parse_gaia_routemap(state: &mut GaiaParseState, toks: &[&str]) {
                 "rip" => Some("rip"),
                 _ => None,
             };
-            if let Some(p) = sp {
-                let stmt = state.ensure_route_policy_stmt(&name, seq);
-                if !stmt.match_protocols.iter().any(|x| x == p) {
-                    stmt.match_protocols.push(p.to_string());
-                }
+            if let Some(p) = sp
+                && !stmt.match_protocols.iter().any(|x| x == p)
+            {
+                stmt.match_protocols.push(p.to_string());
             }
         }
-        ["action", "localpref", val, ..] => {
-            if let Ok(lp) = val.parse::<u32>() {
-                state
-                    .ensure_route_policy_stmt(&name, seq)
-                    .set_local_preference = Some(lp);
-            }
-        }
-        ["action", "metric", val, ..] => {
-            if let Ok(m) = val.parse::<u32>() {
-                state.ensure_route_policy_stmt(&name, seq).set_metric = Some(m);
-            }
-        }
-        ["action", "nexthop", "ip", ip_s, ..] => {
-            if let Ok(ip) = ip_s.parse::<IpAddr>() {
-                state.ensure_route_policy_stmt(&name, seq).set_next_hop = Some(ip);
-            }
-        }
-        ["action", "community", comm, ..] => {
-            state
-                .ensure_route_policy_stmt(&name, seq)
-                .add_communities
-                .push(unquote_gaia(comm));
-        }
+        ["action", "localpref", val, ..] => stmt.set_local_preference = val.parse().ok(),
+        ["action", "metric", val, ..] => stmt.set_metric = val.parse().ok(),
+        ["action", "nexthop", "ip", ip_s, ..] => stmt.set_next_hop = ip_s.parse().ok(),
+        ["action", "community", comm, ..] => stmt.add_communities.push(unquote_gaia(comm)),
         _ => {}
     }
 }
@@ -715,11 +657,10 @@ fn parse_gaia_inbound_route_filter(state: &mut GaiaParseState, toks: &[&str]) {
     if let ["routemap", rm, ..] = tail {
         let name = unquote_gaia(rm);
         state.remote_as_import_policy.insert(asn, name.clone());
-        state.neutral.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::RoutePolicy, name),
-            context: format!("checkpoint inbound-route-filter bgp-policy {asn}"),
-            line_text: None,
-        });
+        state.push_route_policy_ref(
+            name,
+            format!("checkpoint inbound-route-filter bgp-policy {asn}"),
+        );
         return;
     }
 
@@ -802,55 +743,50 @@ fn parse_checkpoint_gaia_cli(input: &str) -> NeutralConfig {
 }
 
 #[allow(clippy::cognitive_complexity)]
-fn parse_checkpoint_management_json(root: &serde_json::Value) -> NeutralConfig {
+fn parse_checkpoint_management_json(root: &Value) -> NeutralConfig {
+    fn jstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+        v.get(k).and_then(Value::as_str)
+    }
     let mut model = NeutralConfig::new();
     let mut obj_prefixes: BTreeMap<String, Ipv4Prefix> = BTreeMap::new();
 
-    if let Some(name) = root.get("name").and_then(serde_json::Value::as_str) {
+    if let Some(name) = jstr(root, "name") {
         model.system.hostname = Some(name.to_string());
     }
 
     // Index host and network objects by UID or name.
-    if let Some(objects) = root.get("objects").and_then(serde_json::Value::as_array) {
+    if let Some(objects) = root.get("objects").and_then(Value::as_array) {
         for obj in objects {
-            let name = obj
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            let uid = obj
-                .get("uid")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(name);
-            let pfx =
-                if let Some(ip_str) = obj.get("ipv4-address").and_then(serde_json::Value::as_str) {
-                    ip_str
-                        .parse::<Ipv4Addr>()
-                        .ok()
-                        .and_then(|ip| Ipv4Prefix::new(ip, 32).ok())
-                } else if let (Some(sub), Some(plen)) = (
-                    obj.get("subnet4").and_then(serde_json::Value::as_str),
-                    obj.get("mask-length4").and_then(serde_json::Value::as_u64),
-                ) {
-                    sub.parse::<Ipv4Addr>().ok().and_then(|ip| {
-                        u8::try_from(plen)
-                            .ok()
-                            .and_then(|l| Ipv4Prefix::new(ip, l).ok())
-                    })
-                } else {
-                    None
-                };
+            let name = jstr(obj, "name").unwrap_or_default();
+            let uid = jstr(obj, "uid").unwrap_or(name);
+            let pfx = if let Some(ip_s) = jstr(obj, "ipv4-address") {
+                ip_s.parse::<Ipv4Addr>()
+                    .ok()
+                    .and_then(|ip| Ipv4Prefix::new(ip, 32).ok())
+            } else if let (Some(sub), Some(plen)) = (
+                jstr(obj, "subnet4"),
+                obj.get("mask-length4")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u8::try_from(n).ok()),
+            ) {
+                sub.parse::<Ipv4Addr>()
+                    .ok()
+                    .and_then(|ip| Ipv4Prefix::new(ip, plen).ok())
+            } else {
+                None
+            };
             if let Some(prefix) = pfx {
                 if !uid.is_empty() {
                     obj_prefixes.insert(uid.to_string(), prefix);
                 }
                 if !name.is_empty() {
                     obj_prefixes.insert(name.to_string(), prefix);
-                    std::sync::Arc::make_mut(
+                    Arc::make_mut(
                         model
                             .security_mut()
                             .network_object_groups
                             .entry(name.to_string())
-                            .or_insert_with(|| std::sync::Arc::new(NetworkObjectGroup::new(name))),
+                            .or_insert_with(|| Arc::new(NetworkObjectGroup::new(name))),
                     )
                     .prefixes
                     .push(prefix);
@@ -860,46 +796,30 @@ fn parse_checkpoint_management_json(root: &serde_json::Value) -> NeutralConfig {
     }
 
     // Lower access rules into ZonePolicyRule entries.
-    if let Some(rules) = root
-        .get("access-rules")
-        .and_then(serde_json::Value::as_array)
-    {
+    if let Some(rules) = root.get("access-rules").and_then(Value::as_array) {
         for (idx, rule) in rules.iter().enumerate() {
-            let name = rule
-                .get("name")
-                .and_then(serde_json::Value::as_str)
+            let name = jstr(rule, "name")
                 .map_or_else(|| format!("cp-rule-{}", idx + 1), ToOwned::to_owned);
-            let act_str = rule
-                .get("action")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("drop");
-            let action = if act_str.eq_ignore_ascii_case("accept") {
+            let action = if jstr(rule, "action").is_some_and(|a| a.eq_ignore_ascii_case("accept")) {
                 AclAction::Permit
             } else {
                 AclAction::Deny
             };
             let mut zp = ZonePolicyRule::new(name, action);
-            if let Some(srcs) = rule.get("source").and_then(serde_json::Value::as_array) {
-                for s in srcs.iter().filter_map(serde_json::Value::as_str) {
-                    if let Some(&pfx) = obj_prefixes.get(s) {
-                        zp.src_prefixes.push(IpPrefix::V4(pfx));
-                    }
+            for (field, target) in [
+                ("source", &mut zp.src_prefixes),
+                ("destination", &mut zp.dst_prefixes),
+            ] {
+                if let Some(items) = rule.get(field).and_then(Value::as_array) {
+                    target.extend(
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter_map(|s| obj_prefixes.get(s).copied().map(IpPrefix::V4)),
+                    );
                 }
             }
-            if let Some(dsts) = rule
-                .get("destination")
-                .and_then(serde_json::Value::as_array)
-            {
-                for d in dsts.iter().filter_map(serde_json::Value::as_str) {
-                    if let Some(&pfx) = obj_prefixes.get(d) {
-                        zp.dst_prefixes.push(IpPrefix::V4(pfx));
-                    }
-                }
-            }
-            model
-                .security_mut()
-                .zone_policies
-                .push(std::sync::Arc::new(zp));
+            model.security_mut().zone_policies.push(Arc::new(zp));
         }
     }
 

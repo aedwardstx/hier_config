@@ -31,11 +31,10 @@ use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
     NeutralInterface, NeutralVlan, NeutralVrf, RoutePolicy, RoutePolicyAction,
     RoutePolicyStatement, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
-    StructureRef, SwitchportMode,
+    StructureRef,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Bidirectional [`PlatformCodec`] implementation for Arista EOS.
@@ -522,81 +521,13 @@ fn canonicalize_allowed_vlan_line(rest: &str) -> String {
 }
 
 fn canonicalize_static_route_line_cow(text: &str) -> Cow<'_, str> {
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    if tokens.len() < 4 {
-        return Cow::Borrowed(text);
-    }
-    let is_v6 = tokens[0] == "ipv6";
-    let mut idx = 2;
-    if tokens.get(idx) == Some(&"vrf") && idx + 1 < tokens.len() {
-        idx += 2;
-    }
-
-    let needs_mask_conv = !is_v6
-        && idx + 1 < tokens.len()
-        && tokens[idx].parse::<Ipv4Addr>().is_ok()
-        && tokens[idx + 1]
-            .parse::<Ipv4Addr>()
-            .ok()
-            .and_then(mask_to_prefix_len)
-            .is_some();
-    let nh_idx = if needs_mask_conv { idx + 2 } else { idx + 1 };
-    let needs_nh_conv = nh_idx < tokens.len()
-        && tokens[nh_idx].parse::<IpAddr>().is_err()
-        && matches!(
-            canonicalize_eos_interface_name_cow(tokens[nh_idx]),
-            Cow::Owned(_)
-        );
-
-    if !needs_mask_conv && !needs_nh_conv && !text.contains("  ") && !text.contains('\t') {
-        return Cow::Borrowed(text);
-    }
-
-    let mut out = String::with_capacity(text.len());
-    out.push_str(tokens[0]);
-    out.push(' ');
-    out.push_str(tokens[1]);
-
-    let mut cur = 2;
-    if tokens.get(cur) == Some(&"vrf") && cur + 1 < tokens.len() {
-        out.push_str(" vrf ");
-        out.push_str(tokens[cur + 1]);
-        cur += 2;
-    }
-
-    if !is_v6
-        && cur + 1 < tokens.len()
-        && let (Ok(net), Ok(mask)) = (
-            tokens[cur].parse::<Ipv4Addr>(),
-            tokens[cur + 1].parse::<Ipv4Addr>(),
-        )
-        && let Some(prefix_len) = mask_to_prefix_len(mask)
-    {
-        let _ = write!(out, " {net}/{prefix_len}");
-        cur += 2;
-    } else if cur < tokens.len() {
-        out.push(' ');
-        out.push_str(tokens[cur]);
-        cur += 1;
-    }
-
-    if cur < tokens.len() {
-        let nh = tokens[cur];
-        out.push(' ');
-        if nh.parse::<IpAddr>().is_ok() {
-            out.push_str(nh);
-        } else {
-            out.push_str(&canonicalize_eos_interface_name_cow(nh));
-        }
-        cur += 1;
-    }
-
-    for extra in &tokens[cur..] {
-        out.push(' ');
-        out.push_str(extra);
-    }
-
-    Cow::Owned(out)
+    ios_family::canonicalize_cidr_static_route_line_cow(
+        text,
+        IosDialect::AristaEos,
+        canonicalize_eos_interface_name_cow,
+        None,
+        None,
+    )
 }
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
@@ -1884,39 +1815,13 @@ fn emit_interface_l2_and_general(
     if let Some(mtu) = iface.mtu {
         ios_family::add_line_f(tree, parent, &format!("mtu {mtu}"))?;
     }
-    if let Some(mode) = iface.switchport_mode() {
-        let cmd = match mode {
-            SwitchportMode::Access => "switchport mode access",
-            SwitchportMode::Trunk => "switchport mode trunk",
-            SwitchportMode::Routed => "no switchport",
-        };
-        ios_family::add_line_f(tree, parent, cmd)?;
-    }
-    if let Some(vid) = iface.access_vlan() {
-        ios_family::add_line_f(tree, parent, &format!("switchport access vlan {vid}"))?;
-    }
-    if let Some(vid) = iface.native_vlan() {
-        ios_family::add_line_f(tree, parent, &format!("switchport trunk native vlan {vid}"))?;
-    }
-    if let Some(allowed) = iface.allowed_vlans() {
-        ios_family::add_line_f(
-            tree,
-            parent,
-            &format!(
-                "switchport trunk allowed vlan {}",
-                format_vlan_ranges(&allowed.to_btree_set())
-            ),
-        )?;
-    }
-    if let Some(bundle) = &iface.bundle_id
-        && let Some(group_num) = extract_trailing_digits(bundle)
-    {
-        ios_family::add_line_f(
-            tree,
-            parent,
-            &format!("channel-group {group_num} mode active"),
-        )?;
-    }
+    ios_family::emit_interface_switchport_and_bundle(
+        tree,
+        parent,
+        iface,
+        false,
+        IosDialect::AristaEos,
+    )?;
     emit_vlan_rewrite_line(tree, parent, iface, false)?;
     emit_fhrp_lines(tree, parent, iface, true)?;
     emit_tunnel_lines(tree, parent, iface)?;
@@ -1972,52 +1877,10 @@ fn emit_eos_interface_services(
 
 fn emit_static_routes(tree: &mut Tree, routes: &[StaticRoute]) -> Result<(), RenderError> {
     for route in routes {
-        let mut line = match route.prefix {
-            IpPrefix::V4(_) => String::from("ip route "),
-            IpPrefix::V6(_) => String::from("ipv6 route "),
-        };
-        if route.vrf != DEFAULT_VRF {
-            let _ = write!(line, "vrf {} ", route.vrf);
-        }
-        let _ = write!(line, "{} ", route.prefix);
-        match &route.next_hop {
-            StaticRouteNextHop::Ip { address } => {
-                let _ = write!(line, "{address}");
-            }
-            StaticRouteNextHop::Interface { interface } => {
-                line.push_str(interface);
-            }
-            StaticRouteNextHop::InterfaceAndIp { interface, address } => {
-                let _ = write!(line, "{interface} {address}");
-            }
-            StaticRouteNextHop::Discard => {
-                line.push_str("Null0");
-            }
-            StaticRouteNextHop::NextVrf { vrf } => {
-                return Err(RenderError::UnsupportedFeature {
-                    platform: Platform::AristaEos,
-                    feature: format!("next-vrf static route ({vrf})"),
-                });
-            }
-        }
-        if let Some(ad) = route.admin_distance {
-            let _ = write!(line, " {ad}");
-        }
-        if let Some(tag) = route.tag {
-            let _ = write!(line, " tag {tag}");
-        }
-        if let Some(track) = route.track_id {
-            let _ = write!(line, " track {track}");
-        }
+        let line = ios_family::format_cidr_static_route(route, IosDialect::AristaEos)?;
         ios_family::add_line_f(tree, tree.root, &line)?;
     }
     Ok(())
-}
-
-fn extract_trailing_digits(s: &str) -> Option<&str> {
-    let idx = s.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
-    let digits = &s[idx..];
-    (!digits.is_empty()).then_some(digits)
 }
 
 // ---------------------------------------------------------------------------
@@ -2272,24 +2135,7 @@ fn lower_bgp_stanza(
             child_text,
             "address-family ipv4" | "address-family ipv4 unicast"
         ) {
-            let mut all_consumed = true;
-            for af_cid in tree.arena[cid].children.iter() {
-                if let Some(af_child) = tree.get(af_cid)
-                    && af_child.is_leaf()
-                    && lower_eos_bgp_child(
-                        af_child.text.trim(),
-                        &mut default_proc,
-                        model.structure_references_mut(),
-                    )
-                {
-                    consumed.mark(af_cid);
-                } else {
-                    all_consumed = false;
-                }
-            }
-            if all_consumed {
-                consumed.mark(cid);
-            }
+            lower_eos_bgp_ipv4_af_children(tree, cid, &mut default_proc, model, consumed);
             continue;
         }
         if let Some(vlan_s) = child_text.strip_prefix("vlan ").map(str::trim)
@@ -2648,7 +2494,6 @@ fn emit_eos_bgp_evpn_vlans(
     Ok(())
 }
 
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn emit_bgp_processes(
     tree: &mut Tree,
     procs: &[BgpProcess],
@@ -2672,95 +2517,9 @@ fn emit_bgp_processes(
             } else {
                 tree.add_child(bgp_id, &format!("vrf {}", proc.vrf), false, false)?
             };
-            if let Some(rid) = proc.router_id {
-                ios_family::add_line_f(tree, parent_id, &format!("router-id {rid}"))?;
-            }
-            if let Some(cid) = proc.confederation_id {
-                ios_family::add_line_f(
-                    tree,
-                    parent_id,
-                    &format!("bgp confederation identifier {cid}"),
-                )?;
-            }
-            if !proc.confederation_peers.is_empty() {
-                let peers = proc
-                    .confederation_peers
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                ios_family::add_line_f(
-                    tree,
-                    parent_id,
-                    &format!("bgp confederation peers {peers}"),
-                )?;
-            }
-            for dyn_range in &proc.dynamic_peer_ranges {
-                ios_family::add_line_f(
-                    tree,
-                    parent_id,
-                    &format!(
-                        "bgp listen range {} peer-group {}",
-                        dyn_range.listen_range, dyn_range.peer_group
-                    ),
-                )?;
-            }
-            if proc.multipath_relax {
-                tree.add_child(
-                    parent_id,
-                    "bgp bestpath as-path multipath-relax",
-                    false,
-                    false,
-                )?;
-            }
-            if proc.bestpath_med_missing_as_worst {
-                tree.add_child(parent_id, "bgp bestpath med missing-as-worst", false, false)?;
-            }
-            if proc.deterministic_med {
-                tree.add_child(parent_id, "bgp deterministic-med", false, false)?;
-            }
-            if proc.always_compare_med {
-                tree.add_child(parent_id, "bgp always-compare-med", false, false)?;
-            }
-            if let Some(lp) = proc.default_local_preference {
-                ios_family::add_line_f(
-                    tree,
-                    parent_id,
-                    &format!("bgp default local-preference {lp}"),
-                )?;
-            }
-            if proc.distance_ebgp.is_some()
-                || proc.distance_ibgp.is_some()
-                || proc.distance_local.is_some()
-            {
-                let ebgp = proc.distance_ebgp.unwrap_or(20);
-                let ibgp = proc.distance_ibgp.unwrap_or(200);
-                let local = proc.distance_local.unwrap_or(200);
-                ios_family::add_line_f(
-                    tree,
-                    parent_id,
-                    &format!("distance bgp {ebgp} {ibgp} {local}"),
-                )?;
-            }
-            if let Some(mp) = proc.maximum_paths {
-                ios_family::add_line_f(tree, parent_id, &format!("maximum-paths {mp}"))?;
-            }
-            if let Some(mp) = proc.maximum_paths_ibgp {
-                ios_family::add_line_f(tree, parent_id, &format!("maximum-paths ibgp {mp}"))?;
-            }
-            if let Some(mp) = proc.maximum_paths_eibgp {
-                ios_family::add_line_f(tree, parent_id, &format!("maximum-paths eibgp {mp}"))?;
-            }
-            for agg in &proc.aggregates {
-                let mut line = format!("aggregate-address {}", agg.prefix);
-                if agg.summary_only {
-                    line.push_str(" summary-only");
-                }
-                if proc.advertise_only_aggregates.contains(&agg.prefix) {
-                    line.push_str(" advertise-only");
-                }
-                ios_family::add_line_f(tree, parent_id, &line)?;
-            }
+            ios_family::emit_bgp_process_knobs(tree, parent_id, proc, IosDialect::AristaEos)?;
+            ios_family::emit_bgp_maximum_paths(tree, parent_id, proc, IosDialect::AristaEos)?;
+            ios_family::emit_bgp_aggregates(tree, parent_id, proc, IosDialect::AristaEos)?;
             for pg in proc.peer_groups.values() {
                 ios_family::emit_bgp_peer_group(tree, parent_id, pg, IosDialect::AristaEos)?;
             }
@@ -2771,41 +2530,15 @@ fn emit_bgp_processes(
                     .and_then(|name| proc.peer_groups.get(name));
                 ios_family::emit_bgp_neighbor(tree, parent_id, nbr, pg, IosDialect::AristaEos)?;
             }
-            for prefix in &proc.networks {
-                let line = proc.network_policies.get(prefix).map_or_else(
-                    || format!("network {prefix}"),
-                    |rm| format!("network {prefix} route-map {rm}"),
-                );
-                ios_family::add_line_f(tree, parent_id, &line)?;
-            }
-            if proc.redistribute_connected {
-                let line = proc.redistribute_connected_policy.as_ref().map_or_else(
-                    || "redistribute connected".to_string(),
-                    |rm| format!("redistribute connected route-map {rm}"),
-                );
-                ios_family::add_line_f(tree, parent_id, &line)?;
-            }
-            if proc.redistribute_static {
-                let line = proc.redistribute_static_policy.as_ref().map_or_else(
-                    || "redistribute static".to_string(),
-                    |rm| format!("redistribute static route-map {rm}"),
-                );
-                ios_family::add_line_f(tree, parent_id, &line)?;
-            }
-            if proc.redistribute_ospf {
-                let line = proc.redistribute_ospf_policy.as_ref().map_or_else(
-                    || "redistribute ospf".to_string(),
-                    |rm| format!("redistribute ospf route-map {rm}"),
-                );
-                ios_family::add_line_f(tree, parent_id, &line)?;
-            }
-            if proc.redistribute_rip {
-                let line = proc.redistribute_rip_policy.as_ref().map_or_else(
-                    || "redistribute rip".to_string(),
-                    |rm| format!("redistribute rip route-map {rm}"),
-                );
-                ios_family::add_line_f(tree, parent_id, &line)?;
-            }
+            ios_family::emit_bgp_networks(tree, parent_id, proc, IosDialect::AristaEos)?;
+            ios_family::emit_bgp_redistributions(
+                tree,
+                parent_id,
+                proc,
+                IosDialect::AristaEos,
+                None,
+                None,
+            )?;
             crate::ipv6_routing_codecs::emit_ios_eos_bgp_ipv6_af(
                 tree, parent_id, proc, false, false,
             )?;
@@ -3038,8 +2771,41 @@ fn parse_import_localpref_policy(name: Option<&str>) -> Option<u32> {
 /// Populates `model.aaa_servers` and VRF structure references from EOS
 /// `aaa group server tacacs+ <group>` (`server <ip> [vrf <vrf>]`) and
 /// `tacacs-server host <ip> [vrf <vrf>]` directives (#8156).
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn lower_eos_tacacs_vrf_refs(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
+    fn add_tacacs_server(
+        model: &mut NeutralConfig,
+        group_name: &str,
+        addr: &str,
+        vrf_opt: Option<&str>,
+    ) {
+        let grp = model
+            .management_mut()
+            .aaa
+            .server_groups
+            .entry(group_name.to_string())
+            .or_insert_with(|| hier_config_ir::AaaServerGroup {
+                name: group_name.to_string(),
+                protocol: hier_config_ir::AaaGroupProtocol::TacacsPlus,
+                vrf: vrf_opt.map(ToString::to_string),
+                source_iface: None,
+                servers: Vec::new(),
+            });
+        if grp.vrf.is_none()
+            && let Some(v) = vrf_opt
+        {
+            grp.vrf = Some(v.to_string());
+        }
+        if !grp.servers.iter().any(|s| s.host == addr) {
+            grp.servers.push(hier_config_ir::AaaGroupMember {
+                host: addr.to_string(),
+                port: None,
+                key: None,
+                timeout_secs: None,
+                ..hier_config_ir::AaaGroupMember::default()
+            });
+        }
+    }
+
     for top_id in tree.arena[tree.root].children.iter() {
         let text = tree.arena[top_id].text.trim();
         if let Some(group_name) = text
@@ -3057,30 +2823,10 @@ fn lower_eos_tacacs_vrf_refs(tree: &Tree, model: &mut NeutralConfig, consumed: &
                 let tokens: Vec<&str> = line.split_whitespace().collect();
                 match tokens.as_slice() {
                     ["server", addr] => {
-                        let grp = model
-                            .management_mut()
-                            .aaa
-                            .server_groups
-                            .entry(group_name.to_string())
-                            .or_insert_with(|| hier_config_ir::AaaServerGroup {
-                                name: group_name.to_string(),
-                                protocol: hier_config_ir::AaaGroupProtocol::TacacsPlus,
-                                vrf: None,
-                                source_iface: None,
-                                servers: Vec::new(),
-                            });
-                        if !grp.servers.iter().any(|s| s.host == *addr) {
-                            grp.servers.push(hier_config_ir::AaaGroupMember {
-                                host: (*addr).to_string(),
-                                port: None,
-                                key: None,
-                                timeout_secs: None,
-                                ..hier_config_ir::AaaGroupMember::default()
-                            });
-                        }
+                        add_tacacs_server(model, group_name, addr, None);
                         consumed.mark(cid);
                     }
-                    ["server", addr, "vrf", vrf_name] => {
+                    ["server", addr, "vrf", vrf_name, rest @ ..] => {
                         ios_family::push_ref(
                             model.structure_references_mut(),
                             StructureKind::Vrf,
@@ -3088,69 +2834,14 @@ fn lower_eos_tacacs_vrf_refs(tree: &Tree, model: &mut NeutralConfig, consumed: &
                             format!("aaa group server tacacs+ {group_name} server"),
                             line,
                         );
-                        let grp = model
-                            .management_mut()
-                            .aaa
-                            .server_groups
-                            .entry(group_name.to_string())
-                            .or_insert_with(|| hier_config_ir::AaaServerGroup {
-                                name: group_name.to_string(),
-                                protocol: hier_config_ir::AaaGroupProtocol::TacacsPlus,
-                                vrf: Some((*vrf_name).to_string()),
-                                source_iface: None,
-                                servers: Vec::new(),
-                            });
-                        if grp.vrf.is_none() {
-                            grp.vrf = Some((*vrf_name).to_string());
+                        add_tacacs_server(model, group_name, addr, Some(vrf_name));
+                        if rest.is_empty() {
+                            consumed.mark(cid);
+                        } else {
+                            all_children_clean = false;
                         }
-                        if !grp.servers.iter().any(|s| s.host == *addr) {
-                            grp.servers.push(hier_config_ir::AaaGroupMember {
-                                host: (*addr).to_string(),
-                                port: None,
-                                key: None,
-                                timeout_secs: None,
-                                ..hier_config_ir::AaaGroupMember::default()
-                            });
-                        }
-                        consumed.mark(cid);
                     }
-                    ["server", addr, "vrf", vrf_name, ..] => {
-                        ios_family::push_ref(
-                            model.structure_references_mut(),
-                            StructureKind::Vrf,
-                            *vrf_name,
-                            format!("aaa group server tacacs+ {group_name} server"),
-                            line,
-                        );
-                        let grp = model
-                            .management_mut()
-                            .aaa
-                            .server_groups
-                            .entry(group_name.to_string())
-                            .or_insert_with(|| hier_config_ir::AaaServerGroup {
-                                name: group_name.to_string(),
-                                protocol: hier_config_ir::AaaGroupProtocol::TacacsPlus,
-                                vrf: Some((*vrf_name).to_string()),
-                                source_iface: None,
-                                servers: Vec::new(),
-                            });
-                        if grp.vrf.is_none() {
-                            grp.vrf = Some((*vrf_name).to_string());
-                        }
-                        if !grp.servers.iter().any(|s| s.host == *addr) {
-                            grp.servers.push(hier_config_ir::AaaGroupMember {
-                                host: (*addr).to_string(),
-                                port: None,
-                                key: None,
-                                timeout_secs: None,
-                                ..hier_config_ir::AaaGroupMember::default()
-                            });
-                        }
-                        all_children_clean = false;
-                    }
-                    _ => {
-                        all_children_clean = false;
-                    }
+                    _ => all_children_clean = false,
                 }
             }
             if all_children_clean {
@@ -3164,33 +2855,15 @@ fn lower_eos_tacacs_vrf_refs(tree: &Tree, model: &mut NeutralConfig, consumed: &
                     .position(|&t| t == "vrf")
                     .and_then(|pos| tokens.get(pos + 1).copied());
                 if let Some(vrf_name) = vrf_opt {
-                    model.structure_references_mut().push(StructureRef {
-                        target: StructureId::new(StructureKind::Vrf, vrf_name),
-                        context: "tacacs-server host vrf".to_string(),
-                        line_text: Some(text.to_string()),
-                    });
+                    ios_family::push_ref(
+                        model.structure_references_mut(),
+                        StructureKind::Vrf,
+                        vrf_name,
+                        "tacacs-server host vrf".to_string(),
+                        text,
+                    );
                 }
-                let grp = model
-                    .management_mut()
-                    .aaa
-                    .server_groups
-                    .entry("tacacs+".to_string())
-                    .or_insert_with(|| hier_config_ir::AaaServerGroup {
-                        name: "tacacs+".to_string(),
-                        protocol: hier_config_ir::AaaGroupProtocol::TacacsPlus,
-                        vrf: vrf_opt.map(ToString::to_string),
-                        source_iface: None,
-                        servers: Vec::new(),
-                    });
-                if !grp.servers.iter().any(|s| s.host == addr) {
-                    grp.servers.push(hier_config_ir::AaaGroupMember {
-                        host: addr.to_string(),
-                        port: None,
-                        key: None,
-                        timeout_secs: None,
-                        ..hier_config_ir::AaaGroupMember::default()
-                    });
-                }
+                add_tacacs_server(model, "tacacs+", addr, vrf_opt);
             }
         }
     }
@@ -3246,7 +2919,6 @@ fn lower_eos_nat_pool_stanza(
 }
 
 /// Lowers EOS interface-level `ip nat source ...` commands into `model.nat_rules`.
-#[allow(clippy::too_many_lines)]
 fn lower_eos_interface_nat_line(
     text: &str,
     iface_name: &str,
@@ -3258,10 +2930,26 @@ fn lower_eos_interface_nat_line(
     };
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     let rule_idx = nat_rules.len() + 1;
+    let base = |name: String, kind: hier_config_ir::NatKind| hier_config_ir::NatRule {
+        name,
+        direction: hier_config_ir::NatDirection::Source,
+        kind,
+        match_acl: None,
+        match_prefix: None,
+        translated_prefix: None,
+        ip_protocol: None,
+        match_port: None,
+        translated_port: None,
+        pool_name: None,
+        interface: Some(iface_name.to_string()),
+        vrf: None,
+        overload: false,
+        match_route_map: None,
+        reversible: false,
+    };
     match tokens.as_slice() {
         ["dynamic", "access-list", acl, "pool", pool]
         | ["dynamic", "access-list", acl, "pool", pool, "overload"] => {
-            let overload = tokens.last() == Some(&"overload");
             ios_family::push_ref(
                 refs,
                 StructureKind::Ipv4Acl,
@@ -3276,23 +2964,14 @@ fn lower_eos_interface_nat_line(
                 format!("interface {iface_name} ip nat source pool"),
                 text,
             );
-            nat_rules.push(hier_config_ir::NatRule {
-                name: format!("eos_snat_pool_{iface_name}_{rule_idx}"),
-                direction: hier_config_ir::NatDirection::Source,
-                kind: hier_config_ir::NatKind::DynamicPool,
-                match_acl: Some((*acl).to_string()),
-                match_prefix: None,
-                translated_prefix: None,
-                ip_protocol: None,
-                match_port: None,
-                translated_port: None,
-                pool_name: Some((*pool).to_string()),
-                interface: Some(iface_name.to_string()),
-                vrf: None,
-                overload,
-                match_route_map: None,
-                reversible: false,
-            });
+            let mut rule = base(
+                format!("eos_snat_pool_{iface_name}_{rule_idx}"),
+                hier_config_ir::NatKind::DynamicPool,
+            );
+            rule.match_acl = Some((*acl).to_string());
+            rule.pool_name = Some((*pool).to_string());
+            rule.overload = tokens.last() == Some(&"overload");
+            nat_rules.push(rule);
             true
         }
         ["dynamic", "access-list", acl, "overload"] => {
@@ -3303,23 +2982,13 @@ fn lower_eos_interface_nat_line(
                 format!("interface {iface_name} ip nat source"),
                 text,
             );
-            nat_rules.push(hier_config_ir::NatRule {
-                name: format!("eos_snat_iface_{iface_name}_{rule_idx}"),
-                direction: hier_config_ir::NatDirection::Source,
-                kind: hier_config_ir::NatKind::DynamicPool,
-                match_acl: Some((*acl).to_string()),
-                match_prefix: None,
-                translated_prefix: None,
-                ip_protocol: None,
-                match_port: None,
-                translated_port: None,
-                pool_name: None,
-                interface: Some(iface_name.to_string()),
-                vrf: None,
-                overload: true,
-                match_route_map: None,
-                reversible: false,
-            });
+            let mut rule = base(
+                format!("eos_snat_iface_{iface_name}_{rule_idx}"),
+                hier_config_ir::NatKind::DynamicPool,
+            );
+            rule.match_acl = Some((*acl).to_string());
+            rule.overload = true;
+            nat_rules.push(rule);
             true
         }
         ["static", local_s, global_s] => {
@@ -3334,23 +3003,13 @@ fn lower_eos_interface_nat_line(
             ) else {
                 return false;
             };
-            nat_rules.push(hier_config_ir::NatRule {
-                name: format!("eos_snat_static_{iface_name}_{rule_idx}"),
-                direction: hier_config_ir::NatDirection::Source,
-                kind: hier_config_ir::NatKind::Static,
-                match_acl: None,
-                match_prefix: Some(IpPrefix::V4(match_p)),
-                translated_prefix: Some(IpPrefix::V4(trans_p)),
-                ip_protocol: None,
-                match_port: None,
-                translated_port: None,
-                pool_name: None,
-                interface: Some(iface_name.to_string()),
-                vrf: None,
-                overload: false,
-                match_route_map: None,
-                reversible: false,
-            });
+            let mut rule = base(
+                format!("eos_snat_static_{iface_name}_{rule_idx}"),
+                hier_config_ir::NatKind::Static,
+            );
+            rule.match_prefix = Some(IpPrefix::V4(match_p));
+            rule.translated_prefix = Some(IpPrefix::V4(trans_p));
+            nat_rules.push(rule);
             true
         }
         _ => false,

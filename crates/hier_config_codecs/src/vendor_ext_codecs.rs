@@ -311,6 +311,17 @@ pub fn lower_platform_vendor_ext(
     vendor_ext: &mut Option<Box<VendorExtension>>,
     consumed: &mut ConsumedNodes,
 ) {
+    fn mark_feat(
+        vendor_ext: &mut Option<Box<VendorExtension>>,
+        platform: Platform,
+        consumed: &mut ConsumedNodes,
+        top_id: NodeId,
+        feat: String,
+    ) {
+        ext_data(vendor_ext, platform).features.insert(feat);
+        consumed.mark(top_id);
+    }
+
     let top_ids: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
     for top_id in top_ids {
         if consumed.is_consumed(top_id) {
@@ -320,9 +331,6 @@ pub fn lower_platform_vendor_ext(
             continue;
         };
         let line = node.text.trim();
-        if line.is_empty() {
-            continue;
-        }
         let tokens: Vec<&str> = line.split_whitespace().collect();
         if tokens.is_empty() {
             continue;
@@ -357,20 +365,26 @@ pub fn lower_platform_vendor_ext(
                 } else if node.is_branch() && (line == "traffic-policies" || line == "system l1") {
                     lower_stanza_into(tree, top_id, line, vendor_ext, platform, consumed);
                 } else if !node.is_branch() && is_safe_os_cmd(platform, line) {
-                    ext_data(vendor_ext, platform)
-                        .features
-                        .insert(format!("cmd:{line}"));
-                    consumed.mark(top_id);
+                    mark_feat(
+                        vendor_ext,
+                        platform,
+                        consumed,
+                        top_id,
+                        format!("cmd:{line}"),
+                    );
                 } else if node.is_branch() && tokens.len() >= 2 && tokens[0] == "event-handler" {
                     let body = collect_joined_children(tree, top_id, consumed);
                     ext_data(vendor_ext, platform)
                         .event_scripts
                         .insert(tokens[1].to_string(), body);
                 } else if let Some(rest) = line.strip_prefix("service routing protocols model ") {
-                    ext_data(vendor_ext, platform)
-                        .features
-                        .insert(format!("routing-model:{}", rest.trim()));
-                    consumed.mark(top_id);
+                    mark_feat(
+                        vendor_ext,
+                        platform,
+                        consumed,
+                        top_id,
+                        format!("routing-model:{}", rest.trim()),
+                    );
                 } else if tokens.len() >= 4 && tokens[0] == "hardware" && tokens[1] == "speed-group"
                 {
                     ext_data(vendor_ext, platform)
@@ -381,50 +395,58 @@ pub fn lower_platform_vendor_ext(
             }
             Platform::CiscoNxos => {
                 if let Some(feat) = line.strip_prefix("feature ") {
-                    ext_data(vendor_ext, platform)
-                        .features
-                        .insert(feat.trim().to_string());
+                    mark_feat(
+                        vendor_ext,
+                        platform,
+                        consumed,
+                        top_id,
+                        feat.trim().to_string(),
+                    );
+                } else if let Some(mtu_str) = line.strip_prefix("system jumbomtu ")
+                    && let Ok(mtu) = mtu_str.trim().parse::<u32>()
+                {
+                    ext_data(vendor_ext, platform).system_jumbomtu = Some(mtu);
                     consumed.mark(top_id);
-                } else if let Some(mtu_str) = line.strip_prefix("system jumbomtu ") {
-                    if let Ok(mtu) = mtu_str.trim().parse::<u32>() {
-                        ext_data(vendor_ext, platform).system_jumbomtu = Some(mtu);
-                        consumed.mark(top_id);
-                    }
                 } else if let Some(rest) = line.strip_prefix("hardware access-list tcam region ") {
                     ext_data(vendor_ext, platform).tcam_profile = Some(rest.trim().to_string());
                     consumed.mark(top_id);
-                } else if let Some(rest) = line.strip_prefix("interface breakout ") {
-                    if let Some((k, v)) = split_kv(rest) {
-                        ext_data(vendor_ext, platform).port_breakouts.insert(k, v);
-                        consumed.mark(top_id);
-                    }
+                } else if let Some(rest) = line.strip_prefix("interface breakout ")
+                    && let Some((k, v)) = split_kv(rest)
+                {
+                    ext_data(vendor_ext, platform).port_breakouts.insert(k, v);
+                    consumed.mark(top_id);
                 } else if node.is_branch() && (line == "vsan database" || line.starts_with("vdc "))
                 {
                     lower_stanza_into(tree, top_id, line, vendor_ext, platform, consumed);
                 } else if !node.is_branch() && is_safe_os_cmd(platform, line) {
-                    ext_data(vendor_ext, platform)
-                        .features
-                        .insert(format!("cmd:{line}"));
-                    consumed.mark(top_id);
+                    mark_feat(
+                        vendor_ext,
+                        platform,
+                        consumed,
+                        top_id,
+                        format!("cmd:{line}"),
+                    );
                 }
             }
             Platform::CiscoIos => {
                 if let Some(rest) = line.strip_prefix("service ") {
-                    ext_data(vendor_ext, platform)
-                        .features
-                        .insert(rest.trim().to_string());
-                    consumed.mark(top_id);
+                    mark_feat(
+                        vendor_ext,
+                        platform,
+                        consumed,
+                        top_id,
+                        rest.trim().to_string(),
+                    );
                 } else if let Some(rest) = line.strip_prefix("sdm prefer ") {
                     ext_data(vendor_ext, platform).tcam_profile = Some(rest.trim().to_string());
                     consumed.mark(top_id);
                 } else if let Some(mtu_str) = line
                     .strip_prefix("system mtu jumbo ")
                     .or_else(|| line.strip_prefix("system mtu "))
+                    && let Ok(mtu) = mtu_str.trim().parse::<u32>()
                 {
-                    if let Ok(mtu) = mtu_str.trim().parse::<u32>() {
-                        ext_data(vendor_ext, platform).system_jumbomtu = Some(mtu);
-                        consumed.mark(top_id);
-                    }
+                    ext_data(vendor_ext, platform).system_jumbomtu = Some(mtu);
+                    consumed.mark(top_id);
                 } else if node.is_branch()
                     && tokens.len() >= 4
                     && tokens[0] == "event"
@@ -438,10 +460,13 @@ pub fn lower_platform_vendor_ext(
                 } else if node.is_branch() && line.starts_with("wsma agent ") {
                     lower_stanza_into(tree, top_id, line, vendor_ext, platform, consumed);
                 } else if !node.is_branch() && is_safe_os_cmd(platform, line) {
-                    ext_data(vendor_ext, platform)
-                        .features
-                        .insert(format!("cmd:{line}"));
-                    consumed.mark(top_id);
+                    mark_feat(
+                        vendor_ext,
+                        platform,
+                        consumed,
+                        top_id,
+                        format!("cmd:{line}"),
+                    );
                 }
             }
             Platform::CiscoXr => {
@@ -449,34 +474,40 @@ pub fn lower_platform_vendor_ext(
                     ext_data(vendor_ext, platform).tcam_profile = Some(rest.trim().to_string());
                     consumed.mark(top_id);
                 } else if let Some(rest) = line.strip_prefix("fpd auto-upgrade ") {
-                    ext_data(vendor_ext, platform)
-                        .features
-                        .insert(format!("fpd-auto-upgrade:{}", rest.trim()));
-                    consumed.mark(top_id);
+                    mark_feat(
+                        vendor_ext,
+                        platform,
+                        consumed,
+                        top_id,
+                        format!("fpd-auto-upgrade:{}", rest.trim()),
+                    );
                 } else if node.is_branch()
                     && (line.starts_with("flow exporter-map ")
                         || line.starts_with("flow monitor-map "))
                 {
                     lower_stanza_into(tree, top_id, line, vendor_ext, platform, consumed);
                 } else if !node.is_branch() && is_safe_os_cmd(platform, line) {
-                    ext_data(vendor_ext, platform)
-                        .features
-                        .insert(format!("cmd:{line}"));
-                    consumed.mark(top_id);
+                    mark_feat(
+                        vendor_ext,
+                        platform,
+                        consumed,
+                        top_id,
+                        format!("cmd:{line}"),
+                    );
                 }
             }
             Platform::JuniperJunos => {
                 let body = line.strip_prefix("set ").unwrap_or(line);
-                if let Some(rest) = body.strip_prefix("chassis ") {
-                    if let Some((k, v)) = split_kv(rest) {
-                        ext_data(vendor_ext, platform).extra_attributes.insert(k, v);
-                        consumed.mark(top_id);
-                    }
-                } else if let Some(rest) = body.strip_prefix("event-options policy ") {
-                    if let Some((k, v)) = split_kv(rest) {
-                        ext_data(vendor_ext, platform).event_scripts.insert(k, v);
-                        consumed.mark(top_id);
-                    }
+                if let Some(rest) = body.strip_prefix("chassis ")
+                    && let Some((k, v)) = split_kv(rest)
+                {
+                    ext_data(vendor_ext, platform).extra_attributes.insert(k, v);
+                    consumed.mark(top_id);
+                } else if let Some(rest) = body.strip_prefix("event-options policy ")
+                    && let Some((k, v)) = split_kv(rest)
+                {
+                    ext_data(vendor_ext, platform).event_scripts.insert(k, v);
+                    consumed.mark(top_id);
                 }
             }
             Platform::NokiaSrl => {
@@ -484,11 +515,11 @@ pub fn lower_platform_vendor_ext(
                     .strip_prefix("set / ")
                     .or_else(|| line.strip_prefix("set /"))
                     .unwrap_or(line);
-                if let Some(rest) = body.strip_prefix("platform ") {
-                    if let Some((k, v)) = split_kv(rest) {
-                        ext_data(vendor_ext, platform).extra_attributes.insert(k, v);
-                        consumed.mark(top_id);
-                    }
+                if let Some(rest) = body.strip_prefix("platform ")
+                    && let Some((k, v)) = split_kv(rest)
+                {
+                    ext_data(vendor_ext, platform).extra_attributes.insert(k, v);
+                    consumed.mark(top_id);
                 }
             }
             Platform::FortinetFortios => {
@@ -498,13 +529,16 @@ pub fn lower_platform_vendor_ext(
                         if consumed.is_consumed(cid) {
                             continue;
                         }
-                        let ctext = tree.arena[cid].text.trim();
-                        if let Some((k, v)) = ctext.strip_prefix("set ").and_then(split_kv) {
-                            if k != "hostname" {
-                                ext_data(vendor_ext, platform).extra_attributes.insert(k, v);
-                                consumed.mark(cid);
-                                continue;
-                            }
+                        if let Some((k, v)) = tree.arena[cid]
+                            .text
+                            .trim()
+                            .strip_prefix("set ")
+                            .and_then(split_kv)
+                            && k != "hostname"
+                        {
+                            ext_data(vendor_ext, platform).extra_attributes.insert(k, v);
+                            consumed.mark(cid);
+                            continue;
                         }
                         all_ok = false;
                     }
@@ -517,10 +551,13 @@ pub fn lower_platform_vendor_ext(
                 if node.is_branch() && is_procurve_safe_stanza(line) {
                     lower_stanza_into(tree, top_id, line, vendor_ext, platform, consumed);
                 } else if !node.is_branch() && is_safe_os_cmd(platform, line) {
-                    ext_data(vendor_ext, platform)
-                        .features
-                        .insert(format!("cmd:{line}"));
-                    consumed.mark(top_id);
+                    mark_feat(
+                        vendor_ext,
+                        platform,
+                        consumed,
+                        top_id,
+                        format!("cmd:{line}"),
+                    );
                 } else {
                     lower_common_profile_mtu_sysmax(line, top_id, vendor_ext, platform, consumed);
                 }
@@ -540,10 +577,13 @@ pub fn lower_platform_vendor_ext(
                     && !node.is_branch()
                     && line == "ntp enable"
                 {
-                    ext_data(vendor_ext, platform)
-                        .features
-                        .insert(format!("cmd:{line}"));
-                    consumed.mark(top_id);
+                    mark_feat(
+                        vendor_ext,
+                        platform,
+                        consumed,
+                        top_id,
+                        format!("cmd:{line}"),
+                    );
                 } else if lower_common_profile_mtu_sysmax(
                     line, top_id, vendor_ext, platform, consumed,
                 ) {
@@ -556,15 +596,21 @@ pub fn lower_platform_vendor_ext(
                         consumed.mark(top_id);
                     }
                 } else if let Some(rest) = line.strip_prefix("irf ") {
-                    ext_data(vendor_ext, platform)
-                        .features
-                        .insert(format!("irf:{}", rest.trim()));
-                    consumed.mark(top_id);
+                    mark_feat(
+                        vendor_ext,
+                        platform,
+                        consumed,
+                        top_id,
+                        format!("irf:{}", rest.trim()),
+                    );
                 } else if let Some(rest) = line.strip_prefix("sysname-profile ") {
-                    ext_data(vendor_ext, platform)
-                        .features
-                        .insert(rest.trim().to_string());
-                    consumed.mark(top_id);
+                    mark_feat(
+                        vendor_ext,
+                        platform,
+                        consumed,
+                        top_id,
+                        rest.trim().to_string(),
+                    );
                 }
             }
         }

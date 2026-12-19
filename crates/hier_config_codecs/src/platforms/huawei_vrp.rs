@@ -8,7 +8,9 @@
 //! security policies, and NAT.
 
 use crate::platforms::ios_family::add_line_f;
-use crate::platforms::vrp_comware_common::{self, VrpDialect, parse_mask_or_plen};
+use crate::platforms::vrp_comware_common::{
+    self, VrpDialect, lower_leaf_children, parse_mask_or_plen,
+};
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::firewall::{SecurityZone, ZonePolicyRule};
@@ -75,6 +77,31 @@ fn emit_vrp_firewall_and_nat(tree: &mut Tree, model: &NeutralConfig) -> Result<(
     Ok(())
 }
 
+fn lower_vrp_named_rule_stanza(
+    tree: &Tree,
+    node_id: NodeId,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+    lower_rule: fn(&Tree, NodeId, &str, &mut NeutralConfig, &mut ConsumedNodes) -> bool,
+) {
+    let mut all_consumed = true;
+    for cid in tree.arena[node_id].children.iter() {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        if let Some(rname) = child.text.trim().strip_prefix("rule name ").map(str::trim)
+            && !rname.is_empty()
+        {
+            all_consumed &= lower_rule(tree, cid, rname, model, consumed);
+        } else {
+            all_consumed = false;
+        }
+    }
+    if all_consumed {
+        consumed.mark(node_id);
+    }
+}
+
 fn lower_vrp_firewall_root_node(
     tree: &Tree,
     child_id: NodeId,
@@ -88,11 +115,11 @@ fn lower_vrp_firewall_root_node(
         return true;
     }
     if text == "security-policy" {
-        lower_vrp_security_policy_stanza(tree, child_id, model, consumed);
+        lower_vrp_named_rule_stanza(tree, child_id, model, consumed, lower_vrp_security_rule);
         return true;
     }
     if text == "nat-policy" {
-        lower_vrp_nat_policy_stanza(tree, child_id, model, consumed);
+        lower_vrp_named_rule_stanza(tree, child_id, model, consumed, lower_vrp_nat_policy_rule);
         return true;
     }
     if let Some(rest) = text.strip_prefix("nat address-group ") {
@@ -134,57 +161,16 @@ fn lower_vrp_firewall_zone_stanza(
         .security_zones
         .entry(name.to_string())
         .or_insert_with(|| SecurityZone::new(name));
-    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
-    if children.is_empty() {
-        consumed.mark(node_id);
-        return;
-    }
-    let mut all_consumed = true;
-    for cid in children {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let t = child.text.trim();
-        if child.is_leaf()
-            && let Some(iface) = t.strip_prefix("add interface ").map(str::trim)
+    lower_leaf_children(tree, node_id, consumed, |t| {
+        if let Some(iface) = t.strip_prefix("add interface ").map(str::trim)
             && !iface.is_empty()
         {
             zone.interfaces.insert(iface.to_string());
-            consumed.mark(cid);
+            true
         } else {
-            all_consumed = false;
+            false
         }
-    }
-    if all_consumed {
-        consumed.mark(node_id);
-    }
-}
-
-fn lower_vrp_security_policy_stanza(
-    tree: &Tree,
-    node_id: NodeId,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
-    let mut all_consumed = true;
-    for cid in tree.arena[node_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let t = child.text.trim();
-        if let Some(rname) = t.strip_prefix("rule name ").map(str::trim)
-            && !rname.is_empty()
-        {
-            if !lower_vrp_security_rule(tree, cid, rname, model, consumed) {
-                all_consumed = false;
-            }
-        } else {
-            all_consumed = false;
-        }
-    }
-    if all_consumed {
-        consumed.mark(node_id);
-    }
+    });
 }
 
 fn lower_vrp_security_rule(
@@ -195,21 +181,9 @@ fn lower_vrp_security_rule(
     consumed: &mut ConsumedNodes,
 ) -> bool {
     let mut rule = ZonePolicyRule::new(rname, AclAction::Deny);
-    let mut all_consumed = true;
-
-    for sub_id in tree.arena[rule_id].children.iter() {
-        let Some(sub) = tree.get(sub_id) else {
-            continue;
-        };
-        if sub.is_leaf() && apply_vrp_security_rule_leaf(sub.text.trim(), &mut rule) {
-            consumed.mark(sub_id);
-        } else {
-            all_consumed = false;
-        }
-    }
-    if all_consumed {
-        consumed.mark(rule_id);
-    }
+    let all_consumed = lower_leaf_children(tree, rule_id, consumed, |t| {
+        apply_vrp_security_rule_leaf(t, &mut rule)
+    });
     rule.ip_protocols.sort();
     rule.dst_ports.sort();
     model.security_mut().zone_policies.push(Arc::new(rule));
@@ -384,33 +358,6 @@ fn lower_vrp_nat_pool_stanza(
     }
 }
 
-fn lower_vrp_nat_policy_stanza(
-    tree: &Tree,
-    node_id: NodeId,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
-    let mut all_consumed = true;
-    for cid in tree.arena[node_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let t = child.text.trim();
-        if let Some(rname) = t.strip_prefix("rule name ").map(str::trim)
-            && !rname.is_empty()
-        {
-            if !lower_vrp_nat_policy_rule(tree, cid, rname, model, consumed) {
-                all_consumed = false;
-            }
-        } else {
-            all_consumed = false;
-        }
-    }
-    if all_consumed {
-        consumed.mark(node_id);
-    }
-}
-
 enum VrpNatAction {
     SourceEasyIp,
     SourcePool { pool: String, overload: bool },
@@ -507,6 +454,26 @@ fn lower_vrp_nat_policy_rule(
     all_consumed
 }
 
+const fn base_nat_rule(name: String, direction: NatDirection, kind: NatKind) -> NatRule {
+    NatRule {
+        name,
+        direction,
+        kind,
+        match_acl: None,
+        match_prefix: None,
+        translated_prefix: None,
+        ip_protocol: None,
+        match_port: None,
+        translated_port: None,
+        pool_name: None,
+        interface: None,
+        vrf: None,
+        overload: false,
+        match_route_map: None,
+        reversible: false,
+    }
+}
+
 fn push_vrp_nat_policy_rule(
     rname: &str,
     act: VrpNatAction,
@@ -515,67 +482,45 @@ fn push_vrp_nat_policy_rule(
     dst_prefix: Option<Ipv4Prefix>,
     model: &mut NeutralConfig,
 ) {
-    match act {
-        VrpNatAction::SourceEasyIp => {
-            model.security_mut().nat_rules.push(NatRule {
-                name: rname.to_string(),
-                direction: NatDirection::Source,
-                kind: NatKind::DynamicPool,
-                match_acl: None,
-                match_prefix: src_prefix.map(IpPrefix::V4),
-                translated_prefix: None,
-                ip_protocol: None,
-                match_port: None,
-                translated_port: None,
-                pool_name: None,
-                interface: dst_zone,
-                vrf: None,
-                overload: true,
-                match_route_map: None,
-                reversible: false,
-            });
-        }
-        VrpNatAction::SourcePool { pool, overload } => {
-            model.security_mut().nat_rules.push(NatRule {
-                name: rname.to_string(),
-                direction: NatDirection::Source,
-                kind: NatKind::DynamicPool,
-                match_acl: None,
-                match_prefix: src_prefix.map(IpPrefix::V4),
-                translated_prefix: None,
-                ip_protocol: None,
-                match_port: None,
-                translated_port: None,
-                pool_name: Some(pool),
-                interface: dst_zone,
-                vrf: None,
-                overload,
-                match_route_map: None,
-                reversible: false,
-            });
-        }
+    let rule = match act {
+        VrpNatAction::SourceEasyIp => NatRule {
+            match_prefix: src_prefix.map(IpPrefix::V4),
+            interface: dst_zone,
+            overload: true,
+            ..base_nat_rule(
+                rname.to_string(),
+                NatDirection::Source,
+                NatKind::DynamicPool,
+            )
+        },
+        VrpNatAction::SourcePool { pool, overload } => NatRule {
+            match_prefix: src_prefix.map(IpPrefix::V4),
+            pool_name: Some(pool),
+            interface: dst_zone,
+            overload,
+            ..base_nat_rule(
+                rname.to_string(),
+                NatDirection::Source,
+                NatKind::DynamicPool,
+            )
+        },
         VrpNatAction::DestinationStatic { ip } => {
-            if let Ok(t_pfx) = Ipv4Prefix::new(ip, 32) {
-                model.security_mut().nat_rules.push(NatRule {
-                    name: rname.to_string(),
-                    direction: NatDirection::Destination,
-                    kind: NatKind::Static,
-                    match_acl: None,
-                    match_prefix: dst_prefix.map(IpPrefix::V4),
-                    translated_prefix: Some(IpPrefix::V4(t_pfx)),
-                    ip_protocol: None,
-                    match_port: None,
-                    translated_port: None,
-                    pool_name: None,
-                    interface: dst_zone,
-                    vrf: None,
-                    overload: false,
-                    match_route_map: None,
-                    reversible: false,
-                });
+            let Ok(t_pfx) = Ipv4Prefix::new(ip, 32) else {
+                return;
+            };
+            NatRule {
+                match_prefix: dst_prefix.map(IpPrefix::V4),
+                translated_prefix: Some(IpPrefix::V4(t_pfx)),
+                interface: dst_zone,
+                ..base_nat_rule(
+                    rname.to_string(),
+                    NatDirection::Destination,
+                    NatKind::Static,
+                )
             }
         }
-    }
+    };
+    model.security_mut().nat_rules.push(rule);
 }
 
 fn parse_vrp_port_token(tok: &str) -> Option<u16> {
@@ -637,29 +582,20 @@ fn lower_vrp_nat_server(rest: &str, model: &mut NeutralConfig) -> bool {
                 };
                 idx += 2;
             }
-            "global" if idx + 1 < toks.len() => {
+            "global" | "inside" if idx + 1 < toks.len() => {
+                let is_global = toks[idx] == "global";
                 if let Ok(ip) = toks[idx + 1].parse::<Ipv4Addr>() {
-                    global_ip = Some(ip);
                     idx += 2;
-                    if idx < toks.len()
-                        && let Some(p) = parse_vrp_port_token(toks[idx])
-                    {
-                        global_port = Some(p);
+                    let port = toks.get(idx).and_then(|t| parse_vrp_port_token(t));
+                    if port.is_some() {
                         idx += 1;
                     }
-                } else {
-                    idx += 1;
-                }
-            }
-            "inside" if idx + 1 < toks.len() => {
-                if let Ok(ip) = toks[idx + 1].parse::<Ipv4Addr>() {
-                    inside_ip = Some(ip);
-                    idx += 2;
-                    if idx < toks.len()
-                        && let Some(p) = parse_vrp_port_token(toks[idx])
-                    {
-                        inside_port = Some(p);
-                        idx += 1;
+                    if is_global {
+                        global_ip = Some(ip);
+                        global_port = port;
+                    } else {
+                        inside_ip = Some(ip);
+                        inside_port = port;
                     }
                 } else {
                     idx += 1;
@@ -680,21 +616,14 @@ fn lower_vrp_nat_server(rest: &str, model: &mut NeutralConfig) -> bool {
         None => format!("nat-server-{g_ip}"),
     });
     model.security_mut().nat_rules.push(NatRule {
-        name: rule_name,
-        direction: NatDirection::Destination,
-        kind: NatKind::Static,
-        match_acl: None,
         match_prefix: Some(IpPrefix::V4(g_pfx)),
         translated_prefix: Some(IpPrefix::V4(i_pfx)),
         ip_protocol,
         match_port: global_port,
         translated_port: inside_port,
-        pool_name: None,
         interface: zone,
         vrf,
-        overload: false,
-        match_route_map: None,
-        reversible: false,
+        ..base_nat_rule(rule_name, NatDirection::Destination, NatKind::Static)
     });
     true
 }
@@ -726,33 +655,26 @@ fn emit_vrp_security_policy(tree: &mut Tree, model: &NeutralConfig) -> Result<()
         for z in &rule.dst_zones {
             add_line_f(tree, rnode, &format!("destination-zone {z}"))?;
         }
-        for pfx in &rule.src_prefixes {
-            if let IpPrefix::V4(v4) = pfx {
-                add_line_f(
-                    tree,
-                    rnode,
-                    &format!("source-address {} {}", v4.addr(), v4.mask()),
-                )?;
+        for (kw, prefixes, groups) in [
+            (
+                "source-address",
+                &rule.src_prefixes,
+                &rule.src_object_groups,
+            ),
+            (
+                "destination-address",
+                &rule.dst_prefixes,
+                &rule.dst_object_groups,
+            ),
+        ] {
+            for pfx in prefixes {
+                if let IpPrefix::V4(v4) = pfx {
+                    add_line_f(tree, rnode, &format!("{kw} {} {}", v4.addr(), v4.mask()))?;
+                }
             }
-        }
-        for grp in &rule.src_object_groups {
-            add_line_f(tree, rnode, &format!("source-address address-set {grp}"))?;
-        }
-        for pfx in &rule.dst_prefixes {
-            if let IpPrefix::V4(v4) = pfx {
-                add_line_f(
-                    tree,
-                    rnode,
-                    &format!("destination-address {} {}", v4.addr(), v4.mask()),
-                )?;
+            for grp in groups {
+                add_line_f(tree, rnode, &format!("{kw} address-set {grp}"))?;
             }
-        }
-        for grp in &rule.dst_object_groups {
-            add_line_f(
-                tree,
-                rnode,
-                &format!("destination-address address-set {grp}"),
-            )?;
         }
         for app in &rule.applications {
             add_line_f(tree, rnode, &format!("service {app}"))?;
