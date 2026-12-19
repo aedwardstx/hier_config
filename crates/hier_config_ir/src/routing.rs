@@ -322,7 +322,7 @@ impl RouteMetricMatch {
 
 /// Vendor-neutral OSPF routing process configuration.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OspfProcess {
     /// Process identifier (e.g. `"1"` on IOS/EOS, `"default"` on Junos).
     pub process_id: String,
@@ -385,22 +385,8 @@ impl OspfProcess {
         Self {
             process_id: process_id.into(),
             vrf: DEFAULT_VRF.to_string(),
-            router_id: None,
-            areas: BTreeMap::new(),
-            networks: Vec::new(),
-            interface_areas: BTreeMap::new(),
-            passive_interfaces: BTreeSet::new(),
-            passive_interface_default: false,
-            active_interfaces: BTreeSet::new(),
-            interface_costs: BTreeMap::new(),
-            redistribute_connected: false,
-            redistribute_static: false,
             router_id_selection: RouterIdSelectionOrder::HighestIp,
-            sr_mpls_enabled: false,
-            sr_mpls_prefer: false,
-            srgb: None,
-            ti_lfa: None,
-            advanced: None,
+            ..Self::default()
         }
     }
 
@@ -553,170 +539,199 @@ pub struct BgpConditionalInjection {
     pub copy_attributes: bool,
 }
 
-/// Vendor-neutral BGP peer-group template inherited by concrete [`BgpNeighbor`]s.
-#[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BgpPeerGroup {
-    /// Peer-group name (e.g. `"as1"`, `"ebgp-peers"`).
-    pub name: String,
-    /// Configured remote autonomous system number, if present.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_as: Option<u32>,
-    /// Optional human-readable peer-group description.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// Optional local update-source interface name (e.g. `Loopback0`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub update_source: Option<String>,
-    /// Optional explicit local IP address (used by Junos `local-address`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_address: Option<IpAddr>,
-    /// Optional eBGP multihop TTL (`None` = directly connected 1-hop).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ebgp_multihop: Option<u8>,
-    /// Optional inbound route-policy / route-map name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub import_policy: Option<String>,
-    /// Optional outbound route-policy / route-map name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub export_policy: Option<String>,
-    /// Optional ordered inbound policy chain (e.g. Junos `import [ p1 p2 ]`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub import_policy_chain: Vec<String>,
-    /// Optional ordered outbound policy chain (e.g. Junos `export [ p1 p2 ]`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub export_policy_chain: Vec<String>,
-    /// Optional inbound distribute-list ACL/prefix-list name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub distribute_list_in: Option<String>,
-    /// Optional outbound distribute-list ACL/prefix-list name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub distribute_list_out: Option<String>,
-    /// Optional inbound AS-path filter-list name (`neighbor ... filter-list <acl> in`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filter_list_in: Option<String>,
-    /// Optional outbound AS-path filter-list name (`neighbor ... filter-list <acl> out`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filter_list_out: Option<String>,
-    /// Optional BGP TCP MD5 authentication password, redacted by default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub password: Option<SecretValue>,
-    /// Whether `next-hop-self` is enabled for advertisements to peers in this group.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub next_hop_self: bool,
-    /// Whether peers in this group are iBGP route-reflector clients.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub route_reflector_client: bool,
-    /// Whether standard BGP communities are sent to peers in this group.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub send_community: bool,
-    /// Whether extended BGP communities are sent to peers in this group.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub send_extended_community: bool,
-    /// Whether `soft-reconfiguration inbound` is enabled for peers in this group.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub soft_reconfiguration_inbound: bool,
-    /// Whether `soft-reconfiguration inbound always` is enabled for peers in this group.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub soft_reconfiguration_inbound_always: bool,
-    /// Whether `default-originate` (`0.0.0.0/0`) is enabled for peers in this group.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub default_originate: bool,
-    /// Optional route-map gating or mutating `default-originate`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_originate_route_map: Option<String>,
-    /// Whether RFC 7911 BGP Add-Path send capability is enabled.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub add_path_send: bool,
-    /// Whether RFC 7911 BGP Add-Path receive capability is enabled.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub add_path_receive: bool,
-    /// Optional per-peer `local-as` override.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_as: Option<u32>,
-    /// Whether `local-as ... no-prepend` is set.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub local_as_no_prepend: bool,
-    /// Whether `local-as ... replace-as` is set.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub local_as_replace_as: bool,
-    /// Optional `allowas-in <count>` loop-detection threshold.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowas_in: Option<u8>,
-    /// Whether `remove-private-as` is enabled on eBGP export.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub remove_private_as: bool,
-    /// Whether `remove-private-as all` is enabled (strips private ASNs even when mixed with public ASNs).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub remove_private_as_all: bool,
-    /// Whether `remove-private-as all replace-as` is enabled (replaces private ASNs with sender's AS).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub remove_private_as_replace_as: bool,
-    /// Optional Cisco/EOS BGP `weight` applied to routes learned from this group.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub weight: Option<u32>,
-    /// Whether RFC 5549 extended next-hop (IPv4 NLRI over IPv6 next-hop) is enabled.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub extended_nexthop: bool,
-    /// Whether eBGP export suppresses routes whose post-`remove-private-as` AS path contains the peer's AS.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub suppress_peer_as_on_export: bool,
-    /// Whether Junos `advertise-peer-as` disables export peer-AS suppression.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub advertise_peer_as: bool,
-    /// Optional conditional BGP advertisement rules (`advertise-map` + `exist-map`/`non-exist-map`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub conditional_advertisements: Vec<BgpConditionalAdvertisement>,
-    /// Administrative status (`true` = enabled, `false` = shutdown).
-    #[serde(default = "default_true")]
-    pub enabled: bool,
+macro_rules! define_bgp_peer_struct {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            $(#[$id_meta:meta])*
+            pub $id_field:ident : $id_ty:ty,
+            $(
+                $(#[$extra_meta:meta])*
+                pub $extra_field:ident : $extra_ty:ty = $extra_init:expr,
+            )*
+        }
+        new($new_arg:ident : $new_arg_ty:ty => $new_id_expr:expr) [$($new_const:ident)?]
+    ) => {
+        $(#[$meta])*
+        #[allow(clippy::struct_excessive_bools)]
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct $name {
+            $(#[$id_meta])*
+            pub $id_field: $id_ty,
+            /// Configured remote autonomous system number, if present.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub remote_as: Option<u32>,
+            /// Optional human-readable description.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub description: Option<String>,
+            /// Optional local update-source interface name (e.g. `Loopback0`).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub update_source: Option<String>,
+            /// Optional explicit local IP address (used by Junos `local-address`).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub local_address: Option<IpAddr>,
+            /// Optional eBGP multihop TTL (`None` = directly connected 1-hop).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub ebgp_multihop: Option<u8>,
+            /// Optional inbound route-policy / route-map name.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub import_policy: Option<String>,
+            /// Optional outbound route-policy / route-map name.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub export_policy: Option<String>,
+            /// Optional ordered inbound policy chain (e.g. Junos `import [ p1 p2 ]`).
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub import_policy_chain: Vec<String>,
+            /// Optional ordered outbound policy chain (e.g. Junos `export [ p1 p2 ]`).
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub export_policy_chain: Vec<String>,
+            /// Optional inbound distribute-list ACL/prefix-list name.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub distribute_list_in: Option<String>,
+            /// Optional outbound distribute-list ACL/prefix-list name.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub distribute_list_out: Option<String>,
+            /// Optional inbound AS-path filter-list name (`neighbor ... filter-list <acl> in`).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub filter_list_in: Option<String>,
+            /// Optional outbound AS-path filter-list name (`neighbor ... filter-list <acl> out`).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub filter_list_out: Option<String>,
+            /// Optional BGP TCP MD5 authentication password, redacted by default.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub password: Option<SecretValue>,
+            /// Whether `next-hop-self` is enabled for advertisements.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub next_hop_self: bool,
+            /// Whether this peer / group is an iBGP route-reflector client.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub route_reflector_client: bool,
+            /// Whether standard BGP communities are sent.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub send_community: bool,
+            /// Whether extended BGP communities are sent.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub send_extended_community: bool,
+            /// Whether `soft-reconfiguration inbound` is enabled.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub soft_reconfiguration_inbound: bool,
+            /// Whether `soft-reconfiguration inbound always` is enabled.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub soft_reconfiguration_inbound_always: bool,
+            /// Whether `default-originate` (`0.0.0.0/0`) is enabled.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub default_originate: bool,
+            /// Optional route-map gating or mutating `default-originate`.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub default_originate_route_map: Option<String>,
+            /// Whether RFC 7911 BGP Add-Path send capability is enabled.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub add_path_send: bool,
+            /// Whether RFC 7911 BGP Add-Path receive capability is enabled.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub add_path_receive: bool,
+            /// Optional per-peer `local-as` override.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub local_as: Option<u32>,
+            /// Whether `local-as ... no-prepend` is set.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub local_as_no_prepend: bool,
+            /// Whether `local-as ... replace-as` is set.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub local_as_replace_as: bool,
+            /// Optional `allowas-in <count>` loop-detection threshold.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub allowas_in: Option<u8>,
+            /// Whether `remove-private-as` is enabled on eBGP export.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub remove_private_as: bool,
+            /// Whether `remove-private-as all` is enabled.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub remove_private_as_all: bool,
+            /// Whether `remove-private-as all replace-as` is enabled.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub remove_private_as_replace_as: bool,
+            /// Optional Cisco/EOS BGP `weight` applied to routes learned.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub weight: Option<u32>,
+            $(
+                $(#[$extra_meta])*
+                pub $extra_field: $extra_ty,
+            )*
+            /// Whether RFC 5549 extended next-hop (IPv4 NLRI over IPv6 next-hop) is enabled.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub extended_nexthop: bool,
+            /// Whether eBGP export suppresses routes whose post-`remove-private-as` AS path contains the peer's AS.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub suppress_peer_as_on_export: bool,
+            /// Whether Junos `advertise-peer-as` disables export peer-AS suppression.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            pub advertise_peer_as: bool,
+            /// Optional conditional BGP advertisement rules (`advertise-map` + `exist-map`/`non-exist-map`).
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub conditional_advertisements: Vec<BgpConditionalAdvertisement>,
+            /// Administrative status (`true` = enabled, `false` = shutdown).
+            #[serde(default = "default_true")]
+            pub enabled: bool,
+        }
+
+        impl $name {
+            /// Creates an administratively enabled instance.
+            pub $($new_const)? fn new($new_arg: $new_arg_ty) -> Self {
+                Self {
+                    $id_field: $new_id_expr,
+                    remote_as: None,
+                    description: None,
+                    update_source: None,
+                    local_address: None,
+                    ebgp_multihop: None,
+                    import_policy: None,
+                    export_policy: None,
+                    import_policy_chain: Vec::new(),
+                    export_policy_chain: Vec::new(),
+                    distribute_list_in: None,
+                    distribute_list_out: None,
+                    filter_list_in: None,
+                    filter_list_out: None,
+                    password: None,
+                    next_hop_self: false,
+                    route_reflector_client: false,
+                    send_community: false,
+                    send_extended_community: false,
+                    soft_reconfiguration_inbound: false,
+                    soft_reconfiguration_inbound_always: false,
+                    default_originate: false,
+                    default_originate_route_map: None,
+                    add_path_send: false,
+                    add_path_receive: false,
+                    local_as: None,
+                    local_as_no_prepend: false,
+                    local_as_replace_as: false,
+                    allowas_in: None,
+                    remove_private_as: false,
+                    remove_private_as_all: false,
+                    remove_private_as_replace_as: false,
+                    weight: None,
+                    $($extra_field: $extra_init,)*
+                    extended_nexthop: false,
+                    suppress_peer_as_on_export: false,
+                    advertise_peer_as: false,
+                    conditional_advertisements: Vec::new(),
+                    enabled: true,
+                }
+            }
+        }
+    };
 }
 
-impl BgpPeerGroup {
-    /// Creates an administratively enabled BGP peer-group template with `name`.
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            remote_as: None,
-            description: None,
-            update_source: None,
-            local_address: None,
-            ebgp_multihop: None,
-            import_policy: None,
-            export_policy: None,
-            import_policy_chain: Vec::new(),
-            export_policy_chain: Vec::new(),
-            distribute_list_in: None,
-            distribute_list_out: None,
-            filter_list_in: None,
-            filter_list_out: None,
-            password: None,
-            next_hop_self: false,
-            route_reflector_client: false,
-            send_community: false,
-            send_extended_community: false,
-            soft_reconfiguration_inbound: false,
-            soft_reconfiguration_inbound_always: false,
-            default_originate: false,
-            default_originate_route_map: None,
-            add_path_send: false,
-            add_path_receive: false,
-            local_as: None,
-            local_as_no_prepend: false,
-            local_as_replace_as: false,
-            allowas_in: None,
-            remove_private_as: false,
-            remove_private_as_all: false,
-            remove_private_as_replace_as: false,
-            weight: None,
-            extended_nexthop: false,
-            suppress_peer_as_on_export: false,
-            advertise_peer_as: false,
-            conditional_advertisements: Vec::new(),
-            enabled: true,
-        }
+define_bgp_peer_struct!(
+    /// Vendor-neutral BGP peer-group template inherited by concrete [`BgpNeighbor`]s.
+    pub struct BgpPeerGroup {
+        /// Peer-group name (e.g. `"as1"`, `"ebgp-peers"`).
+        pub name: String,
     }
-}
+    new(name: impl Into<String> => name.into()) []
+);
 
 /// BGP `AGGREGATOR` path attribute (`as-path aggregator <asn> <router_id>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -780,279 +795,92 @@ impl BgpAggregate {
     }
 }
 
-/// Vendor-neutral BGP neighbor (peer) configuration.
-#[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BgpNeighbor {
-    /// Peer IPv4 or IPv6 address.
-    pub peer_ip: IpAddr,
-    /// Configured remote autonomous system number, if present.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_as: Option<u32>,
-    /// Optional human-readable neighbor description.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// Optional local update-source interface name (e.g. `Loopback0`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub update_source: Option<String>,
-    /// Optional explicit local IP address (used by Junos `local-address`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_address: Option<IpAddr>,
-    /// Optional eBGP multihop TTL (`None` = directly connected 1-hop).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ebgp_multihop: Option<u8>,
-    /// Optional inbound route-policy / route-map name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub import_policy: Option<String>,
-    /// Optional outbound route-policy / route-map name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub export_policy: Option<String>,
-    /// Optional ordered inbound policy chain (e.g. Junos `import [ p1 p2 ]`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub import_policy_chain: Vec<String>,
-    /// Optional ordered outbound policy chain (e.g. Junos `export [ p1 p2 ]`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub export_policy_chain: Vec<String>,
-    /// Optional inbound distribute-list ACL/prefix-list name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub distribute_list_in: Option<String>,
-    /// Optional outbound distribute-list ACL/prefix-list name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub distribute_list_out: Option<String>,
-    /// Optional inbound AS-path filter-list name (`neighbor ... filter-list <acl> in`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filter_list_in: Option<String>,
-    /// Optional outbound AS-path filter-list name (`neighbor ... filter-list <acl> out`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filter_list_out: Option<String>,
-    /// Optional BGP TCP MD5 authentication password, redacted by default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub password: Option<SecretValue>,
-    /// Whether `next-hop-self` is enabled for advertisements to this peer.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub next_hop_self: bool,
-    /// Whether this peer is an iBGP route-reflector client.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub route_reflector_client: bool,
-    /// Whether standard BGP communities are sent to this peer.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub send_community: bool,
-    /// Whether extended BGP communities are sent to this peer (`send-extended-community-ebgp`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub send_extended_community: bool,
-    /// Whether inbound `soft-reconfiguration inbound` is enabled for this peer.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub soft_reconfiguration_inbound: bool,
-    /// Whether `soft-reconfiguration inbound always` is enabled for this peer.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub soft_reconfiguration_inbound_always: bool,
-    /// Whether `default-originate` (`0.0.0.0/0`) is enabled for this peer.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub default_originate: bool,
-    /// Optional route-map gating or mutating `default-originate`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_originate_route_map: Option<String>,
-    /// Whether RFC 7911 BGP Add-Path send capability is enabled.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub add_path_send: bool,
-    /// Whether RFC 7911 BGP Add-Path receive capability is enabled.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub add_path_receive: bool,
-    /// Optional per-peer `local-as` override.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_as: Option<u32>,
-    /// Whether `local-as ... no-prepend` is set.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub local_as_no_prepend: bool,
-    /// Whether `local-as ... replace-as` is set.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub local_as_replace_as: bool,
-    /// Optional `allowas-in <count>` loop-detection threshold.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowas_in: Option<u8>,
-    /// Whether `remove-private-as` is enabled on eBGP export.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub remove_private_as: bool,
-    /// Whether `remove-private-as all` is enabled (strips private ASNs even when mixed with public ASNs).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub remove_private_as_all: bool,
-    /// Whether `remove-private-as all replace-as` is enabled (replaces private ASNs with sender's AS).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub remove_private_as_replace_as: bool,
-    /// Optional Cisco/EOS BGP `weight` applied to routes learned from this peer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub weight: Option<u32>,
-    /// Optional explicit `address-family` activation state (`neighbor <ip> activate`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub activated: Option<bool>,
-    /// Administrative status (`true` = enabled, `false` = shutdown).
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// Optional peer-group name for inheritance and lossless round-trip.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peer_group: Option<String>,
-    /// Optional VRF used to establish the BGP TCP session (Junos `forwarding-context`),
-    /// when different from the owning [`BgpProcess::vrf`] where routes are exchanged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_vrf: Option<String>,
-    /// Whether to advertise the best eBGP candidate path to this iBGP peer even when
-    /// an iBGP path is selected as overall best (Junos `advertise-external`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub advertise_external: bool,
-    /// Whether RFC 5549 extended next-hop (IPv4 NLRI over IPv6 next-hop) is enabled.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub extended_nexthop: bool,
-    /// Whether eBGP export suppresses routes whose post-`remove-private-as` AS path contains the peer's AS.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub suppress_peer_as_on_export: bool,
-    /// Whether Junos `advertise-peer-as` disables export peer-AS suppression.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub advertise_peer_as: bool,
-    /// Optional conditional BGP advertisement rules (`advertise-map` + `exist-map`/`non-exist-map`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub conditional_advertisements: Vec<BgpConditionalAdvertisement>,
-}
+define_bgp_peer_struct!(
+    /// Vendor-neutral BGP neighbor (peer) configuration.
+    pub struct BgpNeighbor {
+        /// Peer IPv4 or IPv6 address.
+        pub peer_ip: IpAddr,
+        /// Optional explicit `address-family` activation state (`neighbor <ip> activate`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub activated: Option<bool> = None,
+        /// Optional peer-group name for inheritance and lossless round-trip.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub peer_group: Option<String> = None,
+        /// Optional VRF used to establish the BGP TCP session (Junos `forwarding-context`),
+        /// when different from the owning [`BgpProcess::vrf`] where routes are exchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_vrf: Option<String> = None,
+        /// Whether to advertise the best eBGP candidate path to this iBGP peer even when
+        /// an iBGP path is selected as overall best (Junos `advertise-external`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub advertise_external: bool = false,
+    }
+    new(peer_ip: IpAddr => peer_ip) [const]
+);
 
 impl BgpNeighbor {
-    /// Creates an administratively enabled BGP neighbor for `peer_ip`.
-    pub const fn new(peer_ip: IpAddr) -> Self {
-        Self {
-            peer_ip,
-            remote_as: None,
-            description: None,
-            update_source: None,
-            local_address: None,
-            ebgp_multihop: None,
-            import_policy: None,
-            export_policy: None,
-            import_policy_chain: Vec::new(),
-            export_policy_chain: Vec::new(),
-            distribute_list_in: None,
-            distribute_list_out: None,
-            filter_list_in: None,
-            filter_list_out: None,
-            password: None,
-            next_hop_self: false,
-            route_reflector_client: false,
-            send_community: false,
-            send_extended_community: false,
-            soft_reconfiguration_inbound: false,
-            soft_reconfiguration_inbound_always: false,
-            default_originate: false,
-            default_originate_route_map: None,
-            add_path_send: false,
-            add_path_receive: false,
-            local_as: None,
-            local_as_no_prepend: false,
-            local_as_replace_as: false,
-            allowas_in: None,
-            remove_private_as: false,
-            remove_private_as_all: false,
-            remove_private_as_replace_as: false,
-            weight: None,
-            activated: None,
-            enabled: true,
-            peer_group: None,
-            session_vrf: None,
-            advertise_external: false,
-            extended_nexthop: false,
-            suppress_peer_as_on_export: false,
-            advertise_peer_as: false,
-            conditional_advertisements: Vec::new(),
-        }
-    }
-
     /// Merges unset defaults from `group` into this concrete neighbor.
+    #[allow(clippy::cognitive_complexity)]
     pub fn apply_peer_group(&mut self, group: &BgpPeerGroup) {
-        self.apply_peer_group_identity_and_policies(group);
-        self.apply_peer_group_flags_and_advanced(group);
-    }
-
-    fn apply_peer_group_identity_and_policies(&mut self, group: &BgpPeerGroup) {
-        if self.remote_as.is_none() {
-            self.remote_as = group.remote_as;
+        macro_rules! inherit_copy {
+            ($($f:ident),* $(,)?) => {
+                $(if self.$f.is_none() { self.$f = group.$f; })*
+            };
         }
-        if self.description.is_none() {
-            self.description.clone_from(&group.description);
+        macro_rules! inherit_clone {
+            ($($f:ident),* $(,)?) => {
+                $(if self.$f.is_none() { self.$f.clone_from(&group.$f); })*
+            };
         }
-        if self.update_source.is_none() {
-            self.update_source.clone_from(&group.update_source);
+        macro_rules! inherit_vec {
+            ($($f:ident),* $(,)?) => {
+                $(if self.$f.is_empty() && !group.$f.is_empty() { self.$f.clone_from(&group.$f); })*
+            };
         }
-        if self.local_address.is_none() {
-            self.local_address = group.local_address;
+        macro_rules! inherit_or {
+            ($($f:ident),* $(,)?) => {
+                $(self.$f |= group.$f;)*
+            };
         }
-        if self.ebgp_multihop.is_none() {
-            self.ebgp_multihop = group.ebgp_multihop;
-        }
-        if self.import_policy.is_none() {
-            self.import_policy.clone_from(&group.import_policy);
-        }
-        if self.export_policy.is_none() {
-            self.export_policy.clone_from(&group.export_policy);
-        }
-        if self.import_policy_chain.is_empty() && !group.import_policy_chain.is_empty() {
-            self.import_policy_chain
-                .clone_from(&group.import_policy_chain);
-        }
-        if self.export_policy_chain.is_empty() && !group.export_policy_chain.is_empty() {
-            self.export_policy_chain
-                .clone_from(&group.export_policy_chain);
-        }
-        if self.distribute_list_in.is_none() {
-            self.distribute_list_in
-                .clone_from(&group.distribute_list_in);
-        }
-        if self.distribute_list_out.is_none() {
-            self.distribute_list_out
-                .clone_from(&group.distribute_list_out);
-        }
-        if self.filter_list_in.is_none() {
-            self.filter_list_in.clone_from(&group.filter_list_in);
-        }
-        if self.filter_list_out.is_none() {
-            self.filter_list_out.clone_from(&group.filter_list_out);
-        }
-        if self.password.is_none() {
-            self.password.clone_from(&group.password);
-        }
-    }
-
-    fn apply_peer_group_flags_and_advanced(&mut self, group: &BgpPeerGroup) {
-        self.next_hop_self |= group.next_hop_self;
-        self.route_reflector_client |= group.route_reflector_client;
-        self.send_community |= group.send_community;
-        self.send_extended_community |= group.send_extended_community;
-        self.soft_reconfiguration_inbound |= group.soft_reconfiguration_inbound;
-        self.soft_reconfiguration_inbound_always |= group.soft_reconfiguration_inbound_always;
-        self.default_originate |= group.default_originate;
-        self.add_path_send |= group.add_path_send;
-        self.add_path_receive |= group.add_path_receive;
-        self.remove_private_as |= group.remove_private_as;
-        self.remove_private_as_all |= group.remove_private_as_all;
-        self.remove_private_as_replace_as |= group.remove_private_as_replace_as;
-        self.extended_nexthop |= group.extended_nexthop;
-        self.suppress_peer_as_on_export |= group.suppress_peer_as_on_export;
-        self.advertise_peer_as |= group.advertise_peer_as;
-        if self.conditional_advertisements.is_empty()
-            && !group.conditional_advertisements.is_empty()
-        {
-            self.conditional_advertisements
-                .clone_from(&group.conditional_advertisements);
-        }
-        if self.default_originate_route_map.is_none() {
-            self.default_originate_route_map
-                .clone_from(&group.default_originate_route_map);
-        }
+        inherit_copy!(remote_as, local_address, ebgp_multihop, allowas_in, weight);
+        inherit_clone!(
+            description,
+            update_source,
+            import_policy,
+            export_policy,
+            distribute_list_in,
+            distribute_list_out,
+            filter_list_in,
+            filter_list_out,
+            password,
+            default_originate_route_map,
+        );
+        inherit_vec!(
+            import_policy_chain,
+            export_policy_chain,
+            conditional_advertisements
+        );
+        inherit_or!(
+            next_hop_self,
+            route_reflector_client,
+            send_community,
+            send_extended_community,
+            soft_reconfiguration_inbound,
+            soft_reconfiguration_inbound_always,
+            default_originate,
+            add_path_send,
+            add_path_receive,
+            remove_private_as,
+            remove_private_as_all,
+            remove_private_as_replace_as,
+            extended_nexthop,
+            suppress_peer_as_on_export,
+            advertise_peer_as,
+        );
         if self.local_as.is_none() {
             self.local_as = group.local_as;
             self.local_as_no_prepend |= group.local_as_no_prepend;
             self.local_as_replace_as |= group.local_as_replace_as;
-        }
-        if self.allowas_in.is_none() {
-            self.allowas_in = group.allowas_in;
-        }
-        if self.weight.is_none() {
-            self.weight = group.weight;
         }
         if !group.enabled {
             self.enabled = false;
@@ -1081,7 +909,7 @@ pub struct BgpInterfaceNeighbor {
 
 /// Vendor-neutral BGP routing process configuration.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BgpProcess {
     /// Local autonomous system number.
     pub local_as: u32,
@@ -1243,55 +1071,7 @@ impl BgpProcess {
         Self {
             local_as,
             vrf: DEFAULT_VRF.to_string(),
-            router_id: None,
-            confederation_id: None,
-            confederation_peers: Vec::new(),
-            dynamic_peer_ranges: Vec::new(),
-            multipath_relax: false,
-            peer_groups: BTreeMap::new(),
-            neighbors: BTreeMap::new(),
-            networks: Vec::new(),
-            aggregates: Vec::new(),
-            maximum_paths: None,
-            maximum_paths_ebgp: None,
-            maximum_paths_ibgp: None,
-            maximum_paths_eibgp: None,
-            distance_ebgp: None,
-            distance_ibgp: None,
-            distance_local: None,
-            maxas_limit: None,
-            bestpath_med_missing_as_worst: false,
-            redistribute_internal: false,
-            default_local_preference: None,
-            redistribute_connected: false,
-            redistribute_static: false,
-            redistribute_ospf: false,
-            redistribute_rip: false,
-            redistribute_eigrp: false,
-            redistribute_connected_policy: None,
-            redistribute_static_policy: None,
-            redistribute_ospf_policy: None,
-            redistribute_rip_policy: None,
-            redistribute_eigrp_policy: None,
-            ipv6_unicast: None,
-            deterministic_med: false,
-            always_compare_med: false,
-            export_active_rib_routes: false,
-            auto_summary: false,
-            conditional_injections: Vec::new(),
-            resolution_import_policy: None,
-            distance_aggregate: None,
-            install_aggregate_discard_route: None,
-            default_local_weight: None,
-            default_aggregate_origin: None,
-            network_policies: BTreeMap::new(),
-            advertise_only_aggregates: BTreeSet::new(),
-            aggregate_from_main_rib: false,
-            undefined_route_map_permits: false,
-            network_import_check_disabled: false,
-            interface_neighbors: BTreeMap::new(),
-            srv6_locator: None,
-            srv6_alloc_mode: None,
+            ..Self::default()
         }
     }
 
@@ -1946,6 +1726,378 @@ pub fn ipv6_acl_matches_route_prefix(
     false
 }
 
+static EMPTY_IPV4_ACLS: BTreeMap<String, IpAccessList> = BTreeMap::new();
+static EMPTY_IPV6_ACLS: BTreeMap<String, crate::schema::Ipv6AccessList> = BTreeMap::new();
+static EMPTY_POLICIES: BTreeMap<String, RoutePolicy> = BTreeMap::new();
+
+#[derive(Clone, Copy)]
+struct PolicyEvalEnv<'a> {
+    prefix_lists: &'a BTreeMap<String, PrefixList>,
+    community_lists: &'a BTreeMap<String, CommunityList>,
+    as_path_lists: &'a BTreeMap<String, AsPathAccessList>,
+    ipv4_acls: &'a BTreeMap<String, IpAccessList>,
+    ipv6_acls: &'a BTreeMap<String, crate::schema::Ipv6AccessList>,
+    all_policies: &'a BTreeMap<String, RoutePolicy>,
+    next_hop_interface: Option<&'a str>,
+    reject_bgp_only_matches: bool,
+}
+
+impl PolicyEvalEnv<'_> {
+    fn eval_single_policy(
+        self,
+        policy: &RoutePolicy,
+        ctx: &mut RoutePolicyContext,
+        initial_default: Option<RoutePolicyAction>,
+    ) -> bool {
+        let mut chain_default_action = initial_default;
+        match self.eval_policy_outcome(policy, ctx, &mut chain_default_action, 0) {
+            PolicyOutcome::Permit => true,
+            PolicyOutcome::Deny => false,
+            PolicyOutcome::Fallthrough => {
+                matches!(chain_default_action, Some(RoutePolicyAction::Permit))
+            }
+        }
+    }
+
+    fn eval_chain(
+        self,
+        policy_names: &[String],
+        ctx: &mut RoutePolicyContext,
+        chain_default_action: &mut Option<RoutePolicyAction>,
+        depth: usize,
+    ) -> bool {
+        if depth >= MAX_POLICY_CALL_DEPTH {
+            return false;
+        }
+        for raw_name in policy_names {
+            let (name, negated) = parse_negated_policy_ref(raw_name);
+            let Some(pol) = self.all_policies.get(name) else {
+                return false;
+            };
+            let outcome = self.eval_policy_outcome(pol, ctx, chain_default_action, depth);
+            let effective = if negated {
+                match outcome {
+                    PolicyOutcome::Permit => PolicyOutcome::Deny,
+                    PolicyOutcome::Deny | PolicyOutcome::Fallthrough => PolicyOutcome::Permit,
+                }
+            } else {
+                outcome
+            };
+            match effective {
+                PolicyOutcome::Permit => return true,
+                PolicyOutcome::Deny => return false,
+                PolicyOutcome::Fallthrough => {}
+            }
+        }
+        matches!(chain_default_action, Some(RoutePolicyAction::Permit))
+    }
+
+    fn eval_called_subpolicy(
+        self,
+        raw_callee: &str,
+        ctx: &mut RoutePolicyContext,
+        chain_default_action: &mut Option<RoutePolicyAction>,
+        depth: usize,
+    ) -> bool {
+        let (callee_name, negated) = parse_negated_policy_ref(raw_callee);
+        let Some(callee) = self.all_policies.get(callee_name) else {
+            return false;
+        };
+        let callee_permitted =
+            match self.eval_policy_outcome(callee, ctx, chain_default_action, depth + 1) {
+                PolicyOutcome::Permit => true,
+                PolicyOutcome::Deny => false,
+                PolicyOutcome::Fallthrough => {
+                    matches!(chain_default_action, Some(RoutePolicyAction::Permit))
+                }
+            };
+        if negated {
+            !callee_permitted
+        } else {
+            callee_permitted
+        }
+    }
+
+    fn eval_single_subroutine(
+        self,
+        raw_callee: &str,
+        ctx: &mut RoutePolicyContext,
+        chain_default_action: &mut Option<RoutePolicyAction>,
+        depth: usize,
+    ) -> bool {
+        let (name, negated) = parse_negated_policy_ref(raw_callee);
+        let Some(pol) = self.all_policies.get(name) else {
+            return false;
+        };
+        let mut sub_default: Option<RoutePolicyAction> = None;
+        let outcome = self.eval_policy_outcome(pol, ctx, &mut sub_default, depth + 1);
+        if let Some(def_act) = sub_default {
+            *chain_default_action = Some(def_act);
+        }
+        let res = match outcome {
+            PolicyOutcome::Permit => true,
+            PolicyOutcome::Deny => false,
+            PolicyOutcome::Fallthrough => matches!(sub_default, Some(RoutePolicyAction::Permit)),
+        };
+        if negated { !res } else { res }
+    }
+
+    fn eval_statement_match_policies(
+        self,
+        match_policies: &[String],
+        ctx: &mut RoutePolicyContext,
+        chain_default_action: &mut Option<RoutePolicyAction>,
+        depth: usize,
+    ) -> bool {
+        if depth >= MAX_POLICY_CALL_DEPTH {
+            return false;
+        }
+        for item in match_policies {
+            let ok = if let Some(expr) = item.strip_prefix("expr:") {
+                let toks = tokenize_policy_expr(expr);
+                let mut pos = 0;
+                let mut eval_atom = |name: &str| {
+                    self.eval_single_subroutine(name, ctx, chain_default_action, depth)
+                };
+                eval_policy_or_expr(&toks, &mut pos, &mut eval_atom)
+            } else {
+                self.eval_single_subroutine(item, ctx, chain_default_action, depth)
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+    fn eval_policy_outcome(
+        self,
+        policy: &RoutePolicy,
+        ctx: &mut RoutePolicyContext,
+        chain_default_action: &mut Option<RoutePolicyAction>,
+        depth: usize,
+    ) -> PolicyOutcome {
+        if depth >= MAX_POLICY_CALL_DEPTH {
+            return PolicyOutcome::Deny;
+        }
+        let mut idx = 0usize;
+        let mut steps = 0usize;
+        let max_steps = policy.statements.len().saturating_add(1);
+        let mut matched_permit = false;
+        let mut orig_ctx: Option<RoutePolicyContext> = None;
+        let mut match_against_orig = false;
+
+        while idx < policy.statements.len() && steps < max_steps {
+            steps += 1;
+            let stmt = &policy.statements[idx];
+            if self.reject_bgp_only_matches
+                && statement_rejected_for_non_bgp(
+                    stmt,
+                    if match_against_orig {
+                        orig_ctx.as_ref().unwrap_or(&*ctx)
+                    } else {
+                        &*ctx
+                    },
+                )
+            {
+                idx += 1;
+                continue;
+            }
+            if !stmt.match_policies.is_empty()
+                && !self.eval_statement_match_policies(
+                    &stmt.match_policies,
+                    ctx,
+                    chain_default_action,
+                    depth,
+                )
+            {
+                idx += 1;
+                continue;
+            }
+            let match_ctx: &RoutePolicyContext = if match_against_orig {
+                orig_ctx.as_ref().unwrap_or(&*ctx)
+            } else {
+                &*ctx
+            };
+            if !self.statement_matches_context(stmt, match_ctx) {
+                idx += 1;
+                continue;
+            }
+            let flow = stmt.effective_on_match();
+            let is_non_terminating_fallthrough =
+                stmt.fallthrough || matches!(flow, crate::schema::TermFlow::NextPolicy { .. });
+            if !is_non_terminating_fallthrough && stmt.action == RoutePolicyAction::Deny {
+                return PolicyOutcome::Deny;
+            }
+            if matches!(
+                flow,
+                crate::schema::TermFlow::NextTerm {
+                    match_original: true,
+                    ..
+                } | crate::schema::TermFlow::NextPolicy {
+                    match_original: true
+                }
+            ) && orig_ctx.is_none()
+            {
+                orig_ctx = Some(ctx.clone());
+            }
+            apply_statement_mutations(stmt, ctx, self.community_lists);
+            if let Some(def_act) = stmt.set_default_action {
+                *chain_default_action = Some(def_act);
+            }
+            if stmt.fallthrough {
+                match flow {
+                    crate::schema::TermFlow::NextPolicy { .. } => {
+                        return PolicyOutcome::Fallthrough;
+                    }
+                    crate::schema::TermFlow::NextTerm {
+                        target_seq,
+                        match_original,
+                    } => {
+                        if match_original {
+                            match_against_orig = true;
+                        }
+                        if let Some(seq) = target_seq {
+                            if let Some(next) =
+                                find_continue_target_index(&policy.statements, idx, seq)
+                            {
+                                idx = next;
+                                continue;
+                            }
+                            return PolicyOutcome::Fallthrough;
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                    crate::schema::TermFlow::Terminate => {
+                        idx += 1;
+                        continue;
+                    }
+                }
+            }
+            matched_permit = true;
+            if let Some(raw_callee) = &stmt.call_policy
+                && !self.eval_called_subpolicy(raw_callee, ctx, chain_default_action, depth)
+            {
+                return PolicyOutcome::Deny;
+            }
+            match flow {
+                crate::schema::TermFlow::Terminate => return PolicyOutcome::Permit,
+                crate::schema::TermFlow::NextPolicy { .. } => return PolicyOutcome::Fallthrough,
+                crate::schema::TermFlow::NextTerm {
+                    target_seq,
+                    match_original,
+                } => {
+                    if match_original {
+                        match_against_orig = true;
+                    }
+                    let seq = target_seq.unwrap_or(0);
+                    if let Some(next) = find_continue_target_index(&policy.statements, idx, seq) {
+                        idx = next;
+                        continue;
+                    }
+                    return PolicyOutcome::Permit;
+                }
+            }
+        }
+        if matched_permit {
+            PolicyOutcome::Permit
+        } else {
+            PolicyOutcome::Fallthrough
+        }
+    }
+
+    fn statement_matches_context(
+        self,
+        stmt: &crate::schema::RoutePolicyStatement,
+        ctx: &RoutePolicyContext,
+    ) -> bool {
+        if !stmt.match_prefix_lists.is_empty()
+            && !stmt.match_prefix_lists.iter().any(|pl_name| {
+                self.prefix_lists
+                    .get(pl_name)
+                    .is_some_and(|pl| prefix_list_matches(pl, ctx.prefix))
+            })
+        {
+            return false;
+        }
+        if !stmt.match_not_prefix_lists.is_empty()
+            && stmt.match_not_prefix_lists.iter().any(|pl_name| {
+                self.prefix_lists
+                    .get(pl_name)
+                    .is_some_and(|pl| prefix_list_matches(pl, ctx.prefix))
+            })
+        {
+            return false;
+        }
+        if !stmt.match_acls.is_empty()
+            && !stmt.match_acls.iter().any(|acl_name| {
+                if let Some(acl) = self.ipv4_acls.get(acl_name)
+                    && matches!(ctx.prefix, IpPrefix::V4(_))
+                {
+                    acl_matches_route_prefix(acl, ctx.prefix)
+                } else if let Some(acl6) = self.ipv6_acls.get(acl_name)
+                    && matches!(ctx.prefix, IpPrefix::V6(_))
+                {
+                    ipv6_acl_matches_route_prefix(acl6, ctx.prefix)
+                } else if let Some(pl) = self.prefix_lists.get(acl_name) {
+                    // Cisco IOS allows `match ip address <prefix-list-name>` in route-maps.
+                    prefix_list_matches(pl, ctx.prefix)
+                } else {
+                    false
+                }
+            })
+        {
+            return false;
+        }
+        let comm_matches = |c_name: &String| {
+            self.community_lists.get(c_name).map_or_else(
+                || ctx.communities.contains(c_name),
+                |cl| cl.matches(&ctx.communities),
+            )
+        };
+        if !stmt.match_communities.is_empty() && !stmt.match_communities.iter().any(comm_matches) {
+            return false;
+        }
+        if !stmt.match_not_communities.is_empty()
+            && stmt.match_not_communities.iter().any(comm_matches)
+        {
+            return false;
+        }
+        if !stmt.match_as_path_lists.is_empty()
+            && !stmt.match_as_path_lists.iter().any(|ap_name| {
+                self.as_path_lists
+                    .get(ap_name)
+                    .is_some_and(|ap| ap.matches(&ctx.as_path))
+            })
+        {
+            return false;
+        }
+        if let Some(regex) = &stmt.match_as_path_regex
+            && !matches_as_path_regex(regex, &ctx.as_path)
+        {
+            return false;
+        }
+        if let Some(regex) = &stmt.match_not_as_path_regex
+            && matches_as_path_regex(regex, &ctx.as_path)
+        {
+            return false;
+        }
+        let as_path_len = u32::try_from(ctx.as_path.len()).unwrap_or(u32::MAX);
+        if stmt
+            .match_as_path_length_ge
+            .is_some_and(|min_len| as_path_len < min_len)
+            || stmt
+                .match_as_path_length_le
+                .is_some_and(|max_len| as_path_len > max_len)
+        {
+            return false;
+        }
+        statement_matches_metadata(stmt, ctx, self.next_hop_interface)
+    }
+}
+
 /// Evaluates `policy` against `ctx`, mutating `ctx` in place on match and
 /// returning `true` if the route is permitted or `false` if denied.
 ///
@@ -1961,14 +2113,13 @@ pub fn evaluate_route_policy(
     community_lists: &BTreeMap<String, CommunityList>,
     as_path_lists: &BTreeMap<String, AsPathAccessList>,
 ) -> bool {
-    let empty_acls = BTreeMap::new();
     evaluate_route_policy_with_acls(
         policy,
         ctx,
         prefix_lists,
         community_lists,
         as_path_lists,
-        &empty_acls,
+        &EMPTY_IPV4_ACLS,
     )
 }
 
@@ -1987,8 +2138,7 @@ pub fn evaluate_route_policy_with_all_acls(
     ipv4_acls: &BTreeMap<String, IpAccessList>,
     ipv6_acls: &BTreeMap<String, crate::schema::Ipv6AccessList>,
 ) -> bool {
-    let empty_policies = BTreeMap::new();
-    evaluate_route_policy_depth_with_v6(
+    evaluate_route_policy_full_with_all_acls(
         policy,
         ctx,
         prefix_lists,
@@ -1996,9 +2146,8 @@ pub fn evaluate_route_policy_with_all_acls(
         as_path_lists,
         ipv4_acls,
         ipv6_acls,
-        &empty_policies,
+        &EMPTY_POLICIES,
         None,
-        0,
     )
 }
 
@@ -2013,7 +2162,6 @@ pub fn evaluate_route_policy_with_acls(
     as_path_lists: &BTreeMap<String, AsPathAccessList>,
     ipv4_acls: &BTreeMap<String, IpAccessList>,
 ) -> bool {
-    let empty_policies = BTreeMap::new();
     evaluate_route_policy_full(
         policy,
         ctx,
@@ -2021,7 +2169,7 @@ pub fn evaluate_route_policy_with_acls(
         community_lists,
         as_path_lists,
         ipv4_acls,
-        &empty_policies,
+        &EMPTY_POLICIES,
     )
 }
 
@@ -2038,7 +2186,7 @@ pub fn evaluate_route_policy_full(
     ipv4_acls: &BTreeMap<String, IpAccessList>,
     all_policies: &BTreeMap<String, RoutePolicy>,
 ) -> bool {
-    evaluate_route_policy_depth(
+    evaluate_route_policy_full_with_interface(
         policy,
         ctx,
         prefix_lists,
@@ -2046,7 +2194,7 @@ pub fn evaluate_route_policy_full(
         as_path_lists,
         ipv4_acls,
         all_policies,
-        0,
+        None,
     )
 }
 
@@ -2065,18 +2213,16 @@ pub fn evaluate_route_policy_full_with_interface(
     all_policies: &BTreeMap<String, RoutePolicy>,
     next_hop_interface: Option<&str>,
 ) -> bool {
-    let empty_v6 = BTreeMap::new();
-    evaluate_route_policy_depth_with_v6(
+    evaluate_route_policy_full_with_all_acls(
         policy,
         ctx,
         prefix_lists,
         community_lists,
         as_path_lists,
         ipv4_acls,
-        &empty_v6,
+        &EMPTY_IPV6_ACLS,
         all_policies,
         next_hop_interface,
-        0,
     )
 }
 
@@ -2096,9 +2242,7 @@ pub fn evaluate_route_policy_full_with_all_acls(
     all_policies: &BTreeMap<String, RoutePolicy>,
     next_hop_interface: Option<&str>,
 ) -> bool {
-    evaluate_route_policy_depth_with_v6(
-        policy,
-        ctx,
+    PolicyEvalEnv {
         prefix_lists,
         community_lists,
         as_path_lists,
@@ -2106,8 +2250,9 @@ pub fn evaluate_route_policy_full_with_all_acls(
         ipv6_acls,
         all_policies,
         next_hop_interface,
-        0,
-    )
+        reject_bgp_only_matches: false,
+    }
+    .eval_single_policy(policy, ctx, None)
 }
 
 /// Evaluates a BGP redistribution route-map against a non-BGP route (connected,
@@ -2125,29 +2270,17 @@ pub fn evaluate_redistribution_policy_with_interface(
     all_policies: &BTreeMap<String, RoutePolicy>,
     next_hop_interface: Option<&str>,
 ) -> bool {
-    let empty_v6 = BTreeMap::new();
-    let mut chain_default_action = None;
-    let outcome = evaluate_route_policy_outcome_inner(
-        policy,
-        ctx,
+    PolicyEvalEnv {
         prefix_lists,
         community_lists,
         as_path_lists,
         ipv4_acls,
-        &empty_v6,
+        ipv6_acls: &EMPTY_IPV6_ACLS,
         all_policies,
         next_hop_interface,
-        true,
-        &mut chain_default_action,
-        0,
-    );
-    match outcome {
-        PolicyOutcome::Permit => true,
-        PolicyOutcome::Deny => false,
-        PolicyOutcome::Fallthrough => {
-            matches!(chain_default_action, Some(RoutePolicyAction::Permit))
-        }
+        reject_bgp_only_matches: true,
     }
+    .eval_single_policy(policy, ctx, None)
 }
 
 fn parse_negated_policy_ref(raw: &str) -> (&str, bool) {
@@ -2174,22 +2307,18 @@ pub fn evaluate_policy_chain_with_default(
     next_hop_interface: Option<&str>,
     initial_default: Option<RoutePolicyAction>,
 ) -> bool {
-    let empty_v6 = BTreeMap::new();
     let mut chain_default_action = initial_default;
-    evaluate_policy_chain_inner(
-        policy_names,
-        ctx,
+    PolicyEvalEnv {
         prefix_lists,
         community_lists,
         as_path_lists,
         ipv4_acls,
-        &empty_v6,
+        ipv6_acls: &EMPTY_IPV6_ACLS,
         all_policies,
         next_hop_interface,
-        false,
-        &mut chain_default_action,
-        0,
-    )
+        reject_bgp_only_matches: false,
+    }
+    .eval_chain(policy_names, ctx, &mut chain_default_action, 0)
 }
 
 /// Evaluates `policy` with an explicit initial chain-level default action.
@@ -2206,29 +2335,17 @@ pub fn evaluate_route_policy_full_with_default(
     next_hop_interface: Option<&str>,
     initial_default: Option<RoutePolicyAction>,
 ) -> bool {
-    let empty_v6 = BTreeMap::new();
-    let mut chain_default_action = initial_default;
-    let outcome = evaluate_route_policy_outcome_inner(
-        policy,
-        ctx,
+    PolicyEvalEnv {
         prefix_lists,
         community_lists,
         as_path_lists,
         ipv4_acls,
-        &empty_v6,
+        ipv6_acls: &EMPTY_IPV6_ACLS,
         all_policies,
         next_hop_interface,
-        false,
-        &mut chain_default_action,
-        0,
-    );
-    match outcome {
-        PolicyOutcome::Permit => true,
-        PolicyOutcome::Deny => false,
-        PolicyOutcome::Fallthrough => {
-            matches!(chain_default_action, Some(RoutePolicyAction::Permit))
-        }
+        reject_bgp_only_matches: false,
     }
+    .eval_single_policy(policy, ctx, initial_default)
 }
 
 /// Evaluates an ordered policy chain (e.g. Junos `export [ p1 p2 ]`) with
@@ -2256,60 +2373,6 @@ pub fn evaluate_policy_chain_with_interface(
         next_hop_interface,
         None,
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn evaluate_policy_chain_inner(
-    policy_names: &[String],
-    ctx: &mut RoutePolicyContext,
-    prefix_lists: &BTreeMap<String, PrefixList>,
-    community_lists: &BTreeMap<String, CommunityList>,
-    as_path_lists: &BTreeMap<String, AsPathAccessList>,
-    ipv4_acls: &BTreeMap<String, IpAccessList>,
-    ipv6_acls: &BTreeMap<String, crate::schema::Ipv6AccessList>,
-    all_policies: &BTreeMap<String, RoutePolicy>,
-    next_hop_interface: Option<&str>,
-    reject_bgp_only_matches: bool,
-    chain_default_action: &mut Option<RoutePolicyAction>,
-    depth: usize,
-) -> bool {
-    if depth >= MAX_POLICY_CALL_DEPTH {
-        return false;
-    }
-    for raw_name in policy_names {
-        let (name, negated) = parse_negated_policy_ref(raw_name);
-        let Some(pol) = all_policies.get(name) else {
-            return false;
-        };
-        let outcome = evaluate_route_policy_outcome_inner(
-            pol,
-            ctx,
-            prefix_lists,
-            community_lists,
-            as_path_lists,
-            ipv4_acls,
-            ipv6_acls,
-            all_policies,
-            next_hop_interface,
-            reject_bgp_only_matches,
-            chain_default_action,
-            depth,
-        );
-        let effective = if negated {
-            match outcome {
-                PolicyOutcome::Permit => PolicyOutcome::Deny,
-                PolicyOutcome::Deny | PolicyOutcome::Fallthrough => PolicyOutcome::Permit,
-            }
-        } else {
-            outcome
-        };
-        match effective {
-            PolicyOutcome::Permit => return true,
-            PolicyOutcome::Deny => return false,
-            PolicyOutcome::Fallthrough => {}
-        }
-    }
-    matches!(chain_default_action, Some(RoutePolicyAction::Permit))
 }
 
 /// Evaluates an ordered policy chain (e.g. Junos `export [ p1 p2 ]`).
@@ -2346,116 +2409,6 @@ enum PolicyOutcome {
     Fallthrough,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_route_policy_depth(
-    policy: &RoutePolicy,
-    ctx: &mut RoutePolicyContext,
-    prefix_lists: &BTreeMap<String, PrefixList>,
-    community_lists: &BTreeMap<String, CommunityList>,
-    as_path_lists: &BTreeMap<String, AsPathAccessList>,
-    ipv4_acls: &BTreeMap<String, IpAccessList>,
-    all_policies: &BTreeMap<String, RoutePolicy>,
-    depth: usize,
-) -> bool {
-    let empty_v6 = BTreeMap::new();
-    evaluate_route_policy_depth_with_v6(
-        policy,
-        ctx,
-        prefix_lists,
-        community_lists,
-        as_path_lists,
-        ipv4_acls,
-        &empty_v6,
-        all_policies,
-        None,
-        depth,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn evaluate_route_policy_depth_with_v6(
-    policy: &RoutePolicy,
-    ctx: &mut RoutePolicyContext,
-    prefix_lists: &BTreeMap<String, PrefixList>,
-    community_lists: &BTreeMap<String, CommunityList>,
-    as_path_lists: &BTreeMap<String, AsPathAccessList>,
-    ipv4_acls: &BTreeMap<String, IpAccessList>,
-    ipv6_acls: &BTreeMap<String, crate::schema::Ipv6AccessList>,
-    all_policies: &BTreeMap<String, RoutePolicy>,
-    next_hop_interface: Option<&str>,
-    depth: usize,
-) -> bool {
-    let mut chain_default_action = None;
-    let outcome = evaluate_route_policy_outcome_inner(
-        policy,
-        ctx,
-        prefix_lists,
-        community_lists,
-        as_path_lists,
-        ipv4_acls,
-        ipv6_acls,
-        all_policies,
-        next_hop_interface,
-        false,
-        &mut chain_default_action,
-        depth,
-    );
-    match outcome {
-        PolicyOutcome::Permit => true,
-        PolicyOutcome::Deny => false,
-        PolicyOutcome::Fallthrough => {
-            matches!(chain_default_action, Some(RoutePolicyAction::Permit))
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn evaluate_called_subpolicy(
-    raw_callee: &str,
-    ctx: &mut RoutePolicyContext,
-    prefix_lists: &BTreeMap<String, PrefixList>,
-    community_lists: &BTreeMap<String, CommunityList>,
-    as_path_lists: &BTreeMap<String, AsPathAccessList>,
-    ipv4_acls: &BTreeMap<String, IpAccessList>,
-    ipv6_acls: &BTreeMap<String, crate::schema::Ipv6AccessList>,
-    all_policies: &BTreeMap<String, RoutePolicy>,
-    next_hop_interface: Option<&str>,
-    reject_bgp_only_matches: bool,
-    chain_default_action: &mut Option<RoutePolicyAction>,
-    depth: usize,
-) -> bool {
-    let (callee_name, negated) = parse_negated_policy_ref(raw_callee);
-    let Some(callee) = all_policies.get(callee_name) else {
-        return false;
-    };
-    let callee_outcome = evaluate_route_policy_outcome_inner(
-        callee,
-        ctx,
-        prefix_lists,
-        community_lists,
-        as_path_lists,
-        ipv4_acls,
-        ipv6_acls,
-        all_policies,
-        next_hop_interface,
-        reject_bgp_only_matches,
-        chain_default_action,
-        depth + 1,
-    );
-    let callee_permitted = match callee_outcome {
-        PolicyOutcome::Permit => true,
-        PolicyOutcome::Deny => false,
-        PolicyOutcome::Fallthrough => {
-            matches!(chain_default_action, Some(RoutePolicyAction::Permit))
-        }
-    };
-    if negated {
-        !callee_permitted
-    } else {
-        callee_permitted
-    }
-}
-
 fn find_continue_target_index(
     statements: &[crate::schema::RoutePolicyStatement],
     idx: usize,
@@ -2473,238 +2426,12 @@ fn find_continue_target_index(
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::cognitive_complexity
-)]
-fn evaluate_route_policy_outcome_inner(
-    policy: &RoutePolicy,
-    ctx: &mut RoutePolicyContext,
-    prefix_lists: &BTreeMap<String, PrefixList>,
-    community_lists: &BTreeMap<String, CommunityList>,
-    as_path_lists: &BTreeMap<String, AsPathAccessList>,
-    ipv4_acls: &BTreeMap<String, IpAccessList>,
-    ipv6_acls: &BTreeMap<String, crate::schema::Ipv6AccessList>,
-    all_policies: &BTreeMap<String, RoutePolicy>,
-    next_hop_interface: Option<&str>,
-    reject_bgp_only_matches: bool,
-    chain_default_action: &mut Option<RoutePolicyAction>,
-    depth: usize,
-) -> PolicyOutcome {
-    if depth >= MAX_POLICY_CALL_DEPTH {
-        return PolicyOutcome::Deny;
-    }
-    let mut idx = 0usize;
-    let mut steps = 0usize;
-    let max_steps = policy.statements.len().saturating_add(1);
-    let mut matched_permit = false;
-    let mut orig_ctx: Option<RoutePolicyContext> = None;
-    let mut match_against_orig = false;
-
-    while idx < policy.statements.len() && steps < max_steps {
-        steps += 1;
-        let stmt = &policy.statements[idx];
-        if reject_bgp_only_matches
-            && statement_rejected_for_non_bgp(
-                stmt,
-                if match_against_orig {
-                    orig_ctx.as_ref().unwrap_or(&*ctx)
-                } else {
-                    &*ctx
-                },
-            )
-        {
-            idx += 1;
-            continue;
-        }
-        if !stmt.match_policies.is_empty()
-            && !evaluate_statement_match_policies(
-                &stmt.match_policies,
-                ctx,
-                prefix_lists,
-                community_lists,
-                as_path_lists,
-                ipv4_acls,
-                ipv6_acls,
-                all_policies,
-                next_hop_interface,
-                reject_bgp_only_matches,
-                chain_default_action,
-                depth,
-            )
-        {
-            idx += 1;
-            continue;
-        }
-        let match_ctx: &RoutePolicyContext = if match_against_orig {
-            orig_ctx.as_ref().unwrap_or(&*ctx)
-        } else {
-            &*ctx
-        };
-        if !statement_matches_context(
-            stmt,
-            match_ctx,
-            prefix_lists,
-            community_lists,
-            as_path_lists,
-            ipv4_acls,
-            ipv6_acls,
-            next_hop_interface,
-        ) {
-            idx += 1;
-            continue;
-        }
-        let flow = stmt.effective_on_match();
-        let is_non_terminating_fallthrough =
-            stmt.fallthrough || matches!(flow, crate::schema::TermFlow::NextPolicy { .. });
-        if !is_non_terminating_fallthrough && stmt.action == RoutePolicyAction::Deny {
-            return PolicyOutcome::Deny;
-        }
-        if matches!(
-            flow,
-            crate::schema::TermFlow::NextTerm {
-                match_original: true,
-                ..
-            } | crate::schema::TermFlow::NextPolicy {
-                match_original: true,
-            }
-        ) && orig_ctx.is_none()
-        {
-            orig_ctx = Some(ctx.clone());
-        }
-        apply_statement_mutations(stmt, ctx, community_lists);
-        if let Some(def_act) = stmt.set_default_action {
-            *chain_default_action = Some(def_act);
-        }
-        if stmt.fallthrough {
-            match flow {
-                crate::schema::TermFlow::NextPolicy { .. } => {
-                    return PolicyOutcome::Fallthrough;
-                }
-                crate::schema::TermFlow::NextTerm {
-                    target_seq,
-                    match_original,
-                } => {
-                    if match_original {
-                        match_against_orig = true;
-                    }
-                    if let Some(seq) = target_seq {
-                        if let Some(next) = find_continue_target_index(&policy.statements, idx, seq)
-                        {
-                            idx = next;
-                            continue;
-                        }
-                        return PolicyOutcome::Fallthrough;
-                    }
-                    idx += 1;
-                    continue;
-                }
-                crate::schema::TermFlow::Terminate => {
-                    idx += 1;
-                    continue;
-                }
-            }
-        }
-        matched_permit = true;
-
-        if let Some(raw_callee) = &stmt.call_policy
-            && !evaluate_called_subpolicy(
-                raw_callee,
-                ctx,
-                prefix_lists,
-                community_lists,
-                as_path_lists,
-                ipv4_acls,
-                ipv6_acls,
-                all_policies,
-                next_hop_interface,
-                reject_bgp_only_matches,
-                chain_default_action,
-                depth,
-            )
-        {
-            return PolicyOutcome::Deny;
-        }
-
-        match flow {
-            crate::schema::TermFlow::Terminate => return PolicyOutcome::Permit,
-            crate::schema::TermFlow::NextPolicy { .. } => return PolicyOutcome::Fallthrough,
-            crate::schema::TermFlow::NextTerm {
-                target_seq,
-                match_original,
-            } => {
-                if match_original {
-                    match_against_orig = true;
-                }
-                let seq = target_seq.unwrap_or(0);
-                if let Some(next) = find_continue_target_index(&policy.statements, idx, seq) {
-                    idx = next;
-                    continue;
-                }
-                return PolicyOutcome::Permit;
-            }
-        }
-    }
-
-    if matched_permit {
-        PolicyOutcome::Permit
-    } else {
-        PolicyOutcome::Fallthrough
-    }
-}
-
 fn statement_rejected_for_non_bgp(
     stmt: &crate::schema::RoutePolicyStatement,
     ctx: &RoutePolicyContext,
 ) -> bool {
     (ctx.communities.is_empty() && statement_has_bgp_only_community_match(stmt))
         || (ctx.as_path.is_empty() && statement_has_bgp_only_as_path_match(stmt))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn evaluate_single_subroutine(
-    raw_callee: &str,
-    ctx: &mut RoutePolicyContext,
-    prefix_lists: &BTreeMap<String, PrefixList>,
-    community_lists: &BTreeMap<String, CommunityList>,
-    as_path_lists: &BTreeMap<String, AsPathAccessList>,
-    ipv4_acls: &BTreeMap<String, IpAccessList>,
-    ipv6_acls: &BTreeMap<String, crate::schema::Ipv6AccessList>,
-    all_policies: &BTreeMap<String, RoutePolicy>,
-    next_hop_interface: Option<&str>,
-    reject_bgp_only_matches: bool,
-    chain_default_action: &mut Option<RoutePolicyAction>,
-    depth: usize,
-) -> bool {
-    let (name, negated) = parse_negated_policy_ref(raw_callee);
-    let Some(pol) = all_policies.get(name) else {
-        return false;
-    };
-    let mut sub_default: Option<RoutePolicyAction> = None;
-    let outcome = evaluate_route_policy_outcome_inner(
-        pol,
-        ctx,
-        prefix_lists,
-        community_lists,
-        as_path_lists,
-        ipv4_acls,
-        ipv6_acls,
-        all_policies,
-        next_hop_interface,
-        reject_bgp_only_matches,
-        &mut sub_default,
-        depth + 1,
-    );
-    if let Some(def_act) = sub_default {
-        *chain_default_action = Some(def_act);
-    }
-    let res = match outcome {
-        PolicyOutcome::Permit => true,
-        PolicyOutcome::Deny => false,
-        PolicyOutcome::Fallthrough => matches!(sub_default, Some(RoutePolicyAction::Permit)),
-    };
-    if negated { !res } else { res }
 }
 
 fn tokenize_policy_expr(expr: &str) -> Vec<String> {
@@ -2828,68 +2555,6 @@ fn skip_policy_unary_expr(toks: &[String], pos: &mut usize) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_statement_match_policies(
-    match_policies: &[String],
-    ctx: &mut RoutePolicyContext,
-    prefix_lists: &BTreeMap<String, PrefixList>,
-    community_lists: &BTreeMap<String, CommunityList>,
-    as_path_lists: &BTreeMap<String, AsPathAccessList>,
-    ipv4_acls: &BTreeMap<String, IpAccessList>,
-    ipv6_acls: &BTreeMap<String, crate::schema::Ipv6AccessList>,
-    all_policies: &BTreeMap<String, RoutePolicy>,
-    next_hop_interface: Option<&str>,
-    reject_bgp_only_matches: bool,
-    chain_default_action: &mut Option<RoutePolicyAction>,
-    depth: usize,
-) -> bool {
-    if depth >= MAX_POLICY_CALL_DEPTH {
-        return false;
-    }
-    for item in match_policies {
-        let ok = if let Some(expr) = item.strip_prefix("expr:") {
-            let toks = tokenize_policy_expr(expr);
-            let mut pos = 0;
-            let mut eval_atom = |name: &str| {
-                evaluate_single_subroutine(
-                    name,
-                    ctx,
-                    prefix_lists,
-                    community_lists,
-                    as_path_lists,
-                    ipv4_acls,
-                    ipv6_acls,
-                    all_policies,
-                    next_hop_interface,
-                    reject_bgp_only_matches,
-                    chain_default_action,
-                    depth,
-                )
-            };
-            eval_policy_or_expr(&toks, &mut pos, &mut eval_atom)
-        } else {
-            evaluate_single_subroutine(
-                item,
-                ctx,
-                prefix_lists,
-                community_lists,
-                as_path_lists,
-                ipv4_acls,
-                ipv6_acls,
-                all_policies,
-                next_hop_interface,
-                reject_bgp_only_matches,
-                chain_default_action,
-                depth,
-            )
-        };
-        if !ok {
-            return false;
-        }
-    }
-    true
-}
-
 const fn statement_has_bgp_only_community_match(
     stmt: &crate::schema::RoutePolicyStatement,
 ) -> bool {
@@ -2953,117 +2618,6 @@ pub fn expand_community_list_literals<'a>(
         return Vec::new();
     }
     vec![token]
-}
-
-#[allow(clippy::too_many_arguments)]
-fn statement_matches_context(
-    stmt: &crate::schema::RoutePolicyStatement,
-    ctx: &RoutePolicyContext,
-    prefix_lists: &BTreeMap<String, PrefixList>,
-    community_lists: &BTreeMap<String, CommunityList>,
-    as_path_lists: &BTreeMap<String, AsPathAccessList>,
-    ipv4_acls: &BTreeMap<String, IpAccessList>,
-    ipv6_acls: &BTreeMap<String, crate::schema::Ipv6AccessList>,
-    next_hop_interface: Option<&str>,
-) -> bool {
-    if !stmt.match_prefix_lists.is_empty()
-        && !stmt.match_prefix_lists.iter().any(|pl_name| {
-            prefix_lists
-                .get(pl_name)
-                .is_some_and(|pl| prefix_list_matches(pl, ctx.prefix))
-        })
-    {
-        return false;
-    }
-
-    if !stmt.match_not_prefix_lists.is_empty()
-        && stmt.match_not_prefix_lists.iter().any(|pl_name| {
-            prefix_lists
-                .get(pl_name)
-                .is_some_and(|pl| prefix_list_matches(pl, ctx.prefix))
-        })
-    {
-        return false;
-    }
-
-    if !stmt.match_acls.is_empty()
-        && !stmt.match_acls.iter().any(|acl_name| {
-            if let Some(acl) = ipv4_acls.get(acl_name)
-                && matches!(ctx.prefix, IpPrefix::V4(_))
-            {
-                acl_matches_route_prefix(acl, ctx.prefix)
-            } else if let Some(acl6) = ipv6_acls.get(acl_name)
-                && matches!(ctx.prefix, IpPrefix::V6(_))
-            {
-                ipv6_acl_matches_route_prefix(acl6, ctx.prefix)
-            } else if let Some(pl) = prefix_lists.get(acl_name) {
-                // Cisco IOS allows `match ip address <prefix-list-name>` in route-maps.
-                prefix_list_matches(pl, ctx.prefix)
-            } else {
-                false
-            }
-        })
-    {
-        return false;
-    }
-
-    if !stmt.match_communities.is_empty()
-        && !stmt.match_communities.iter().any(|c_name| {
-            community_lists.get(c_name).map_or_else(
-                || ctx.communities.contains(c_name),
-                |cl| cl.matches(&ctx.communities),
-            )
-        })
-    {
-        return false;
-    }
-
-    if !stmt.match_not_communities.is_empty()
-        && stmt.match_not_communities.iter().any(|c_name| {
-            community_lists.get(c_name).map_or_else(
-                || ctx.communities.contains(c_name),
-                |cl| cl.matches(&ctx.communities),
-            )
-        })
-    {
-        return false;
-    }
-
-    if !stmt.match_as_path_lists.is_empty()
-        && !stmt.match_as_path_lists.iter().any(|ap_name| {
-            as_path_lists
-                .get(ap_name)
-                .is_some_and(|ap| ap.matches(&ctx.as_path))
-        })
-    {
-        return false;
-    }
-
-    if let Some(regex) = &stmt.match_as_path_regex
-        && !matches_as_path_regex(regex, &ctx.as_path)
-    {
-        return false;
-    }
-
-    if let Some(regex) = &stmt.match_not_as_path_regex
-        && matches_as_path_regex(regex, &ctx.as_path)
-    {
-        return false;
-    }
-
-    let as_path_len = u32::try_from(ctx.as_path.len()).unwrap_or(u32::MAX);
-    if let Some(min_len) = stmt.match_as_path_length_ge
-        && as_path_len < min_len
-    {
-        return false;
-    }
-    if let Some(max_len) = stmt.match_as_path_length_le
-        && as_path_len > max_len
-    {
-        return false;
-    }
-
-    statement_matches_metadata(stmt, ctx, next_hop_interface)
 }
 
 fn statement_matches_metadata(
