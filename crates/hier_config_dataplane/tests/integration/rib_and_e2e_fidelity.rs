@@ -23,86 +23,27 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use hier_config_dataplane::{
     BddArena, CONNECTED_ADMIN_DISTANCE, DEFAULT_STATIC_ADMIN_DISTANCE, Dataplane,
-    EBGP_ADMIN_DISTANCE, FactoredReachabilityEngine, FddArena, FddId, FibAction, Flow,
-    FlowDisposition, HeaderSpace, IBGP_ADMIN_DISTANCE, Ipv4Prefix as HsIpv4Prefix,
-    Ipv6Prefix as HsIpv6Prefix, LOCAL_BGP_WEIGHT, OSPF_ADMIN_DISTANCE, ResolvedNextHop, RibNextHop,
-    RouteProtocol, StartLocation, SymbolicReachabilityEngine, TcpFlags, TracerouteEngine,
+    EBGP_ADMIN_DISTANCE, FactoredReachabilityEngine, FddArena, FddId, FibAction, FlowDisposition,
+    HeaderSpace, IBGP_ADMIN_DISTANCE, LOCAL_BGP_WEIGHT, OSPF_ADMIN_DISTANCE, ResolvedNextHop,
+    RibNextHop, RouteProtocol, StartLocation, SymbolicReachabilityEngine, TracerouteEngine,
 };
 use hier_config_ir::{
-    AclAction, BgpNeighbor, BgpOrigin, BgpProcess, DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix,
-    NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVrf, OspfNetwork, OspfProcess,
-    Ospfv3InterfaceConfig, Ospfv3Process, PrefixList, PrefixListEntry, RoutePolicy,
+    AclAction, BgpOrigin, BgpProcess, DEFAULT_VRF, IpPrefix, NeutralConfig, NeutralDeviceConfig,
+    NeutralInterface, OspfNetwork, OspfProcess, Ospfv3InterfaceConfig, Ospfv3Process,
     RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
 };
 use hier_config_topology::{HostEndpoint, NetworkSnapshot};
 
+use crate::common::{
+    bdd_dst_v4, empty_acl_line, hs_v6, icmp_flow_v4 as icmp_v4_flow, insert_acl, insert_policy,
+    insert_prefix_list, insert_vrf, ip_pfx, make_bgp_neighbor_comm, make_iface_dual as make_iface,
+    pl_entry, static_route, tcp_flow_ip, v4_addr, v4_pfx as v4, v6_addr, v6_pfx as v6,
+};
+
 const TENANT_VRF: &str = "TENANT";
 
-fn v4(s: &str) -> Ipv4Prefix {
-    s.parse().expect("valid IPv4 prefix")
-}
-
-fn v6(s: &str) -> Ipv6Prefix {
-    s.parse().expect("valid IPv6 prefix")
-}
-
-fn ip_pfx(s: &str) -> IpPrefix {
-    s.parse().expect("valid IP prefix")
-}
-
-fn hs_v4(s: &str) -> HsIpv4Prefix {
-    let p = v4(s);
-    HsIpv4Prefix::new(p.addr(), p.prefix_len()).expect("valid hs v4 prefix")
-}
-
-fn hs_v6(s: &str) -> HsIpv6Prefix {
-    let p = v6(s);
-    HsIpv6Prefix::new(p.addr(), p.prefix_len()).expect("valid hs v6 prefix")
-}
-
-fn v4_addr(s: &str) -> Ipv4Addr {
-    s.parse().expect("valid IPv4 address")
-}
-
-fn v6_addr(s: &str) -> Ipv6Addr {
-    s.parse().expect("valid IPv6 address")
-}
-
-const fn icmp_v4_flow(src: Ipv4Addr, dst: Ipv4Addr) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: 1,
-        src_port: 0,
-        dst_port: 0,
-        icmp_type: 8,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    }
-}
-
-const fn tcp_v6_flow(src: Ipv6Addr, dst: Ipv6Addr) -> Flow {
-    Flow {
-        src_ip: IpAddr::V6(src),
-        dst_ip: IpAddr::V6(dst),
-        ip_protocol: 6,
-        src_port: 49_152,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
-    }
-}
-
-fn make_iface(name: &str, v4_addrs: &[&str], v6_addrs: &[&str]) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    for a in v4_addrs {
-        iface.l3_mut().ipv4_addresses.push(v4(a));
-    }
-    for a in v6_addrs {
-        iface.l3_mut().ipv6_addresses.push(v6(a));
-    }
-    iface
+const fn tcp_v6_flow(src: Ipv6Addr, dst: Ipv6Addr) -> hier_config_dataplane::Flow {
+    tcp_flow_ip(IpAddr::V6(src), IpAddr::V6(dst), 49_152, 443)
 }
 
 fn attach_ospfv3(iface: &mut NeutralInterface, area: u32, cost: u32, passive: bool) {
@@ -116,38 +57,11 @@ fn make_static(
     vrf: &str,
     prefix: &str,
     next_hop: StaticRouteNextHop,
-    admin_distance: Option<u8>,
     tag: Option<u32>,
 ) -> StaticRoute {
-    StaticRoute {
-        vrf: vrf.to_string(),
-        prefix: ip_pfx(prefix),
-        next_hop,
-        admin_distance,
-        tag,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    }
-}
-
-fn permit_prefix_list(name: &str, prefixes: &[&str]) -> PrefixList {
-    PrefixList {
-        name: name.to_string(),
-        entries: prefixes
-            .iter()
-            .enumerate()
-            .map(|(i, p)| PrefixListEntry {
-                sequence: Some(u32::try_from((i + 1) * 10).expect("seq")),
-                action: AclAction::Permit,
-                prefix: ip_pfx(p),
-                min_prefix_len: None,
-                max_prefix_len: None,
-            })
-            .collect(),
-    }
+    let mut r = static_route(vrf, prefix, next_hop);
+    r.tag = tag;
+    r
 }
 
 #[allow(clippy::too_many_lines)]
@@ -237,30 +151,28 @@ fn build_spine(spine_idx: u8) -> NeutralDeviceConfig {
     ospfv3.router_id = Some(Ipv4Addr::new(10, 0, 0, spine_idx));
     cfg.routing.ospfv3_processes.push(ospfv3);
 
-    // Route policies on spine1 for WAN1 import (sets LP 250 and tag 77 on 198.51.100.0/24)
     if spine_idx == 1 {
-        cfg.policy_mut().prefix_lists.insert(
-            "PL_WAN_PREF".to_string(),
-            permit_prefix_list("PL_WAN_PREF", &["198.51.100.0/24"]),
+        insert_prefix_list(
+            &mut cfg,
+            "PL_WAN_PREF",
+            vec![pl_entry(10, "198.51.100.0/24", None)],
         );
-        cfg.policy_mut().route_policies.insert(
-            "FROM_WAN1".to_string(),
-            RoutePolicy {
-                name: "FROM_WAN1".to_string(),
-                statements: vec![
-                    RoutePolicyStatement {
-                        sequence: Some(10),
-                        match_prefix_lists: vec!["PL_WAN_PREF".to_string()],
-                        set_local_preference: Some(250),
-                        set_tag: Some(77),
-                        ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-                    },
-                    RoutePolicyStatement {
-                        sequence: Some(20),
-                        ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-                    },
-                ],
-            },
+        insert_policy(
+            &mut cfg,
+            "FROM_WAN1",
+            vec![
+                RoutePolicyStatement {
+                    sequence: Some(10),
+                    match_prefix_lists: vec!["PL_WAN_PREF".to_string()],
+                    set_local_preference: Some(250),
+                    set_tag: Some(77),
+                    ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
+                },
+                RoutePolicyStatement {
+                    sequence: Some(20),
+                    ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
+                },
+            ],
         );
     }
 
@@ -270,33 +182,25 @@ fn build_spine(spine_idx: u8) -> NeutralDeviceConfig {
     bgp.maximum_paths = Some(2);
     bgp.networks.push(ip_pfx(&lo_v4));
     if spine_idx == 1 {
-        bgp.networks.push(ip_pfx("192.0.2.1/32"));
-        bgp.networks.push(ip_pfx("192.0.2.128/25"));
-        bgp.networks.push(ip_pfx("198.51.100.129/32"));
+        bgp.networks
+            .extend(["192.0.2.1/32", "192.0.2.128/25", "198.51.100.129/32"].map(ip_pfx));
     }
 
-    // iBGP peer to the other spine
     let peer_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 100, peer_idx));
-    let mut ibgp_nbr = BgpNeighbor::new(peer_ip);
-    ibgp_nbr.remote_as = Some(65_000);
+    let mut ibgp_nbr = make_bgp_neighbor_comm(peer_ip, 65_000);
     ibgp_nbr.next_hop_self = true;
-    ibgp_nbr.send_community = true;
     bgp.neighbors.insert(peer_ip, ibgp_nbr);
 
-    // eBGP peers to leaf1..leaf6
     for leaf in 1u8..=6 {
         let leaf_ip = IpAddr::V4(Ipv4Addr::new(10, spine_idx, leaf, 1));
-        let mut nbr = BgpNeighbor::new(leaf_ip);
-        nbr.remote_as = Some(65_100 + u32::from(leaf));
-        nbr.send_community = true;
-        bgp.neighbors.insert(leaf_ip, nbr);
+        bgp.neighbors.insert(
+            leaf_ip,
+            make_bgp_neighbor_comm(leaf_ip, 65_100 + u32::from(leaf)),
+        );
     }
 
-    // eBGP peer to WAN router
     let wan_ip = IpAddr::V4(Ipv4Addr::new(10, 3, spine_idx, 2));
-    let mut wan_nbr = BgpNeighbor::new(wan_ip);
-    wan_nbr.remote_as = Some(65_200 + u32::from(spine_idx));
-    wan_nbr.send_community = true;
+    let mut wan_nbr = make_bgp_neighbor_comm(wan_ip, 65_200 + u32::from(spine_idx));
     if spine_idx == 1 {
         wan_nbr.weight = Some(300);
         wan_nbr.import_policy = Some("FROM_WAN1".to_string());
@@ -313,14 +217,7 @@ fn build_leaf(leaf_idx: u8) -> NeutralDeviceConfig {
     let mut cfg = NeutralConfig::new();
     cfg.system.hostname = Some(name);
 
-    // Multi-VRF: TENANT VRF alongside default
-    cfg.vrfs.insert(
-        TENANT_VRF.to_string(),
-        NeutralVrf {
-            name: TENANT_VRF.to_string(),
-            ..NeutralVrf::default()
-        },
-    );
+    insert_vrf(&mut cfg, TENANT_VRF);
 
     // Loopback0 (dual-stack)
     let lo_v4 = format!("10.0.1.{leaf_idx}/32");
@@ -369,78 +266,61 @@ fn build_leaf(leaf_idx: u8) -> NeutralDeviceConfig {
         });
         cfg.routing.ospf_processes.push(ospf);
 
-        // Connected (AD 0) vs Static (AD 1): static for leaf1's connected LAN loses to Connected.
-        cfg.routing.static_routes.push(make_static(
-            DEFAULT_VRF,
-            "10.10.1.0/24",
-            StaticRouteNextHop::Discard,
-            None,
-            Some(999),
-        ));
-
-        // Static (AD 1) vs eBGP (AD 20): static for 192.0.2.128/25 beats eBGP from spine1.
-        cfg.routing.static_routes.push(make_static(
-            DEFAULT_VRF,
-            "192.0.2.128/25",
-            StaticRouteNextHop::Ip {
-                address: IpAddr::V4(Ipv4Addr::new(10, 1, 1, 2)),
-            },
-            None,
-            Some(101),
-        ));
-
-        // Null0 discard routes (IPv4 + IPv6)
-        cfg.routing.static_routes.push(make_static(
-            DEFAULT_VRF,
-            "192.0.2.240/28",
-            StaticRouteNextHop::Discard,
-            None,
-            Some(666),
-        ));
-        cfg.routing.static_routes.push(make_static(
-            DEFAULT_VRF,
-            "2001:db8:dead::/48",
-            StaticRouteNextHop::Discard,
-            None,
-            Some(667),
-        ));
-
-        // Recursive static route resolving through leaf4's Loopback0 (10.0.1.4/32, ECMP via spine1 & spine2)
-        cfg.routing.static_routes.push(make_static(
-            DEFAULT_VRF,
-            "192.0.2.192/28",
-            StaticRouteNextHop::Ip {
-                address: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 4)),
-            },
-            None,
-            Some(202),
-        ));
-
-        // Cross-VRF leak: TENANT VRF -> default VRF for Pod 2 host4 subnet (10.10.4.0/24)
-        cfg.routing.static_routes.push(make_static(
-            TENANT_VRF,
-            "10.10.4.0/24",
-            StaticRouteNextHop::NextVrf {
-                vrf: DEFAULT_VRF.to_string(),
-            },
-            None,
-            Some(303),
-        ));
+        cfg.routing.static_routes.extend([
+            make_static(
+                DEFAULT_VRF,
+                "10.10.1.0/24",
+                StaticRouteNextHop::Discard,
+                Some(999),
+            ),
+            make_static(
+                DEFAULT_VRF,
+                "192.0.2.128/25",
+                StaticRouteNextHop::Ip {
+                    address: IpAddr::V4(Ipv4Addr::new(10, 1, 1, 2)),
+                },
+                Some(101),
+            ),
+            make_static(
+                DEFAULT_VRF,
+                "192.0.2.240/28",
+                StaticRouteNextHop::Discard,
+                Some(666),
+            ),
+            make_static(
+                DEFAULT_VRF,
+                "2001:db8:dead::/48",
+                StaticRouteNextHop::Discard,
+                Some(667),
+            ),
+            make_static(
+                DEFAULT_VRF,
+                "192.0.2.192/28",
+                StaticRouteNextHop::Ip {
+                    address: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 4)),
+                },
+                Some(202),
+            ),
+            make_static(
+                TENANT_VRF,
+                "10.10.4.0/24",
+                StaticRouteNextHop::NextVrf {
+                    vrf: DEFAULT_VRF.to_string(),
+                },
+                Some(303),
+            ),
+        ]);
     }
 
-    // eBGP AS 65100 + leaf_idx, peering with both spines, ECMP maximum-paths 2
     let mut bgp = BgpProcess::new(65_100 + u32::from(leaf_idx));
     bgp.router_id = Some(Ipv4Addr::new(10, 0, 1, leaf_idx));
     bgp.maximum_paths = Some(2);
     bgp.networks.push(ip_pfx(&lo_v4));
     bgp.networks.push(ip_pfx(&format!("10.10.{leaf_idx}.0/24")));
-
     for spine_idx in 1u8..=2 {
         let spine_ip = IpAddr::V4(Ipv4Addr::new(10, spine_idx, leaf_idx, 2));
-        let mut nbr = BgpNeighbor::new(spine_ip);
-        nbr.remote_as = Some(65_000);
-        nbr.send_community = true;
-        bgp.neighbors.insert(spine_ip, nbr);
+        bgp.neighbors
+            .insert(spine_ip, make_bgp_neighbor_comm(spine_ip, 65_000));
     }
 
     cfg.routing.bgp_processes.push(bgp);
@@ -502,13 +382,7 @@ fn build_wan(wan_idx: u8) -> NeutralDeviceConfig {
             ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
         }
     };
-    cfg.policy_mut().route_policies.insert(
-        policy_name.clone(),
-        RoutePolicy {
-            name: policy_name.clone(),
-            statements: vec![stmt],
-        },
-    );
+    insert_policy(&mut cfg, &policy_name, vec![stmt]);
 
     let mut bgp = BgpProcess::new(65_200 + u32::from(wan_idx));
     bgp.router_id = Some(Ipv4Addr::new(10, 0, 2, wan_idx));
@@ -518,9 +392,7 @@ fn build_wan(wan_idx: u8) -> NeutralDeviceConfig {
     }
 
     let spine_ip = IpAddr::V4(Ipv4Addr::new(10, 3, wan_idx, 1));
-    let mut nbr = BgpNeighbor::new(spine_ip);
-    nbr.remote_as = Some(65_000);
-    nbr.send_community = true;
+    let mut nbr = make_bgp_neighbor_comm(spine_ip, 65_000);
     nbr.export_policy = Some(policy_name);
     bgp.neighbors.insert(spine_ip, nbr);
 
@@ -1025,8 +897,7 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
 
     // 6b. SymbolicReachabilityEngine: targeted host-to-host reachability + VRF isolation.
     let mut arena = BddArena::new();
-    let dst_h4_v4 = HeaderSpace::encode_dst_ipv4_prefix(&mut arena, hs_v4("10.10.4.10/32"))
-        .expect("dst h4 bdd");
+    let dst_h4_v4 = bdd_dst_v4(&mut arena, "10.10.4.10/32");
     let sym = SymbolicReachabilityEngine::new(&dp);
 
     let h1_to_h4 = sym
@@ -1139,9 +1010,7 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
     assert_eq!(failover_traces[0].hops[2].node, "spine2");
 
     let mut diff_arena = BddArena::new();
-    let h4_constraint =
-        HeaderSpace::encode_dst_ipv4_prefix(&mut diff_arena, hs_v4("10.10.4.10/32"))
-            .expect("h4 constraint");
+    let h4_constraint = bdd_dst_v4(&mut diff_arena, "10.10.4.10/32");
     let diff_one = SymbolicReachabilityEngine::differential_reachability(
         &mut diff_arena,
         &dp,
@@ -1211,55 +1080,12 @@ fn fork_with_snapshot_reuses_routing_state_on_acl_only_delta() {
     // Mutate only an interface packet-filter ACL on leaf1 Ethernet3 (host1-facing LAN).
     let mut delta = snap;
     let leaf1 = &mut delta.devices_mut().get_mut("leaf1").expect("leaf1").neutral;
-    let deny_h4 = hier_config_ir::AclLine {
-        name: None,
-        sequence: Some(10),
-        action: AclAction::Deny,
-        protocol: hier_config_ir::IpProtocol::Any,
-        src_prefix: None,
-        dst_prefix: Some(Ipv4Prefix::new(v4_addr("10.10.4.10"), 32).expect("v4 prefix")),
-        src_ports: Vec::new(),
-        dst_ports: Vec::new(),
-        tcp_flags: None,
-        icmp_type: None,
-        icmp_code: None,
-        log: false,
-        src_object_group: None,
-        dst_object_group: None,
-        service_object_group: None,
-        dscps: Vec::new(),
-        ttl: None,
-        tracked: false,
-        interface_match: None,
-    };
-    let permit_any = hier_config_ir::AclLine {
-        name: None,
-        sequence: Some(20),
-        action: AclAction::Permit,
-        protocol: hier_config_ir::IpProtocol::Any,
-        src_prefix: None,
-        dst_prefix: None,
-        src_ports: Vec::new(),
-        dst_ports: Vec::new(),
-        tcp_flags: None,
-        icmp_type: None,
-        icmp_code: None,
-        log: false,
-        src_object_group: None,
-        dst_object_group: None,
-        service_object_group: None,
-        dscps: Vec::new(),
-        ttl: None,
-        tracked: false,
-        interface_match: None,
-    };
-    leaf1.security_mut().ipv4_acls.insert(
-        "BLOCK_HOST4".to_string(),
-        hier_config_ir::IpAccessList {
-            name: "BLOCK_HOST4".to_string(),
-            lines: vec![deny_h4, permit_any],
-        },
-    );
+    let mut deny_h4 = empty_acl_line(AclAction::Deny);
+    deny_h4.sequence = Some(10);
+    deny_h4.dst_prefix = Some(v4("10.10.4.10/32"));
+    let mut permit_any = empty_acl_line(AclAction::Permit);
+    permit_any.sequence = Some(20);
+    insert_acl(leaf1, "BLOCK_HOST4", vec![deny_h4, permit_any]);
     leaf1
         .interfaces
         .get_mut("Ethernet3")
@@ -1295,8 +1121,7 @@ fn fork_with_snapshot_reuses_routing_state_on_acl_only_delta() {
 
     // Symbolic differentialReachability detects the newly blocked traffic.
     let mut arena = BddArena::new();
-    let dst_h4 = HeaderSpace::encode_dst_ipv4_prefix(&mut arena, hs_v4("10.10.4.10/32"))
-        .expect("dst h4 bdd");
+    let dst_h4 = bdd_dst_v4(&mut arena, "10.10.4.10/32");
     let diff = SymbolicReachabilityEngine::differential_reachability(
         &mut arena,
         &dp,
@@ -1331,7 +1156,6 @@ fn fork_with_snapshot_reconverges_on_routing_delta() {
         DEFAULT_VRF,
         "198.18.0.0/24",
         StaticRouteNextHop::Discard,
-        None,
         None,
     ));
 

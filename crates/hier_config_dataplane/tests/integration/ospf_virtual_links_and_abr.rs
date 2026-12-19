@@ -3,37 +3,19 @@
 //! `area_ranges` summary & `not-advertise` filtering, Type-4 ASBR forwarder
 //! cost propagation, and IOS / EOS / NX-OS / Junos codec round-trips.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 
-use hier_config_codecs::{lower_tree, render_tree};
-use hier_config_core::{Platform, Tree};
+use hier_config_core::Platform;
 use hier_config_dataplane::{
-    Dataplane, Flow, FlowDisposition, RibNextHop, RouteProtocol, StartLocation, TcpFlags,
-    TracerouteEngine,
+    FlowDisposition, RibNextHop, RouteProtocol, StartLocation, TracerouteEngine,
 };
 use hier_config_ir::vrf_leak::{OspfAreaRange, OspfVirtualLink};
-use hier_config_ir::{
-    DEFAULT_VRF, IpPrefix, Ipv4Prefix, NeutralDeviceConfig, OspfArea, RenderMode,
+use hier_config_ir::{DEFAULT_VRF, NeutralDeviceConfig, OspfArea};
+
+use crate::common::{
+    dataplane_from_devices, icmp_flow_v4 as icmp_flow, ip_pfx, ip4, parse_device, render_platform,
+    v4_pfx,
 };
-use hier_config_topology::NetworkSnapshot;
-
-fn parse_device(platform: Platform, raw: &str) -> NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, raw).expect("parse vendor config");
-    lower_tree(&tree).expect("lower vendor config")
-}
-
-const fn icmp_flow(src: Ipv4Addr, dst: Ipv4Addr) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: 1,
-        src_port: 0,
-        dst_port: 0,
-        icmp_type: 8,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    }
-}
 
 fn assert_trace_accepted(
     engine: &TracerouteEngine<'_>,
@@ -53,18 +35,7 @@ fn assert_trace_accepted(
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn ospf_virtual_link_bridges_detached_area2_over_transit_area1_end_to_end() {
-    // Topology:
-    //   r_core (Area 0) --[cost 10]-- r_abr1 (Area 0, Area 1)
-    //     --[cost 10]-- r_transit (Area 1) --[cost 15]-- r_abr2 (Area 1, Area 2)
-    //     --[cost 10]-- r_area2 (Area 2)
-    //
-    // Without a virtual link between r_abr1 (192.0.2.2) and r_abr2 (192.0.2.4)
-    // across transit Area 1, r_abr2 is NOT attached to Area 0, so Area 2 is
-    // isolated from Area 0 and external routes. With reciprocal virtual links,
-    // Area 0 spans across Area 1 (SPF transit cost = 10 + 15 = 25), and
-    // bidirectional traceroutes succeed end-to-end.
     let r_core = "\
 hostname r_core
 interface Loopback0
@@ -79,49 +50,59 @@ router ospf 1
  redistribute static subnets metric 20 metric-type 2
 ip route 203.0.113.0 255.255.255.0 Null0
 ";
-
-    let r_abr1_base = "\
-hostname r_abr1
+    let two_if_ospf = |host, ip0, c0, ip1, c1, rid, n0, a0, n1, a1| {
+        format!(
+            "\
+hostname {host}
 interface GigabitEthernet0/0
- ip address 198.51.100.2 255.255.255.252
- ip ospf cost 10
+ ip address {ip0} 255.255.255.252
+ ip ospf cost {c0}
 interface GigabitEthernet0/1
- ip address 198.51.100.5 255.255.255.252
- ip ospf cost 10
+ ip address {ip1} 255.255.255.252
+ ip ospf cost {c1}
 router ospf 1
- router-id 192.0.2.2
- network 198.51.100.0 0.0.0.3 area 0
- network 198.51.100.4 0.0.0.3 area 1
-";
-
-    let r_transit = "\
-hostname r_transit
-interface GigabitEthernet0/0
- ip address 198.51.100.6 255.255.255.252
- ip ospf cost 10
-interface GigabitEthernet0/1
- ip address 198.51.100.9 255.255.255.252
- ip ospf cost 15
-router ospf 1
- router-id 192.0.2.3
- network 198.51.100.4 0.0.0.3 area 1
- network 198.51.100.8 0.0.0.3 area 1
-";
-
-    let r_abr2_base = "\
-hostname r_abr2
-interface GigabitEthernet0/0
- ip address 198.51.100.10 255.255.255.252
- ip ospf cost 15
-interface GigabitEthernet0/1
- ip address 198.51.100.13 255.255.255.252
- ip ospf cost 10
-router ospf 1
- router-id 192.0.2.4
- network 198.51.100.8 0.0.0.3 area 1
- network 198.51.100.12 0.0.0.3 area 2
-";
-
+ router-id {rid}
+ network {n0} 0.0.0.3 area {a0}
+ network {n1} 0.0.0.3 area {a1}
+"
+        )
+    };
+    let r_abr1_base = two_if_ospf(
+        "r_abr1",
+        "198.51.100.2",
+        10,
+        "198.51.100.5",
+        10,
+        "192.0.2.2",
+        "198.51.100.0",
+        0,
+        "198.51.100.4",
+        1,
+    );
+    let r_transit = two_if_ospf(
+        "r_transit",
+        "198.51.100.6",
+        10,
+        "198.51.100.9",
+        15,
+        "192.0.2.3",
+        "198.51.100.4",
+        1,
+        "198.51.100.8",
+        1,
+    );
+    let r_abr2_base = two_if_ospf(
+        "r_abr2",
+        "198.51.100.10",
+        15,
+        "198.51.100.13",
+        10,
+        "192.0.2.4",
+        "198.51.100.8",
+        1,
+        "198.51.100.12",
+        2,
+    );
     let r_area2 = "\
 hostname r_area2
 interface Loopback0
@@ -135,72 +116,63 @@ router ospf 1
  network 198.51.100.12 0.0.0.3 area 2
 ";
 
-    let core_lo: IpPrefix = "192.0.2.1/32".parse().expect("prefix");
-    let ext_pfx: IpPrefix = "203.0.113.0/24".parse().expect("prefix");
-    let area2_lo: IpPrefix = "10.2.0.1/32".parse().expect("prefix");
+    let (core_lo, ext_pfx, area2_lo) = (
+        ip_pfx("192.0.2.1/32"),
+        ip_pfx("203.0.113.0/24"),
+        ip_pfx("10.2.0.1/32"),
+    );
 
-    // 1. Without virtual link: detached Area 2 is isolated from Area 0.
-    let snap_no_vl = NetworkSnapshot::new()
-        .with_device("r_core", parse_device(Platform::CiscoIos, r_core))
-        .with_device("r_abr1", parse_device(Platform::CiscoIos, r_abr1_base))
-        .with_device("r_transit", parse_device(Platform::CiscoIos, r_transit))
-        .with_device("r_abr2", parse_device(Platform::CiscoIos, r_abr2_base))
-        .with_device("r_area2", parse_device(Platform::CiscoIos, r_area2));
-    let dp_no_vl = Dataplane::from_snapshot(&snap_no_vl);
+    let dp_no_vl = dataplane_from_devices([
+        ("r_core", parse_device(Platform::CiscoIos, r_core)),
+        ("r_abr1", parse_device(Platform::CiscoIos, &r_abr1_base)),
+        ("r_transit", parse_device(Platform::CiscoIos, &r_transit)),
+        ("r_abr2", parse_device(Platform::CiscoIos, &r_abr2_base)),
+        ("r_area2", parse_device(Platform::CiscoIos, r_area2)),
+    ]);
     assert!(dp_no_vl.report().converged);
     assert!(
         dp_no_vl
             .vrf_rib("r_area2", DEFAULT_VRF)
-            .expect("r_area2 rib")
+            .expect("a2")
             .routes_for_prefix(core_lo)
             .is_none()
     );
     assert!(
         dp_no_vl
             .vrf_rib("r_core", DEFAULT_VRF)
-            .expect("r_core rib")
+            .expect("core")
             .routes_for_prefix(area2_lo)
             .is_none()
     );
 
-    // 2. With reciprocal virtual links across transit Area 1.
     let r_abr1_vl = format!("{r_abr1_base} area 1 virtual-link 192.0.2.4\n");
     let r_abr2_vl = format!("{r_abr2_base} area 1 virtual-link 192.0.2.2\n");
-
-    let snap_vl = NetworkSnapshot::new()
-        .with_device("r_core", parse_device(Platform::CiscoIos, r_core))
-        .with_device("r_abr1", parse_device(Platform::CiscoIos, &r_abr1_vl))
-        .with_device("r_transit", parse_device(Platform::CiscoIos, r_transit))
-        .with_device("r_abr2", parse_device(Platform::CiscoIos, &r_abr2_vl))
-        .with_device("r_area2", parse_device(Platform::CiscoIos, r_area2));
-
-    let dp_vl = Dataplane::from_snapshot(&snap_vl);
+    let dp_vl = dataplane_from_devices([
+        ("r_core", parse_device(Platform::CiscoIos, r_core)),
+        ("r_abr1", parse_device(Platform::CiscoIos, &r_abr1_vl)),
+        ("r_transit", parse_device(Platform::CiscoIos, &r_transit)),
+        ("r_abr2", parse_device(Platform::CiscoIos, &r_abr2_vl)),
+        ("r_area2", parse_device(Platform::CiscoIos, r_area2)),
+    ]);
     assert!(dp_vl.report().converged);
 
-    // r_area2 learns r_core's loopback (Inter-Area) and external Type-5 route!
-    // Cost to 192.0.2.1/32: 1 (lo0) + 10 (abr1<-core) + 25 (VL transit 15+10) + 10 (area2<-abr2) = 46.
     let a2_rib = dp_vl.vrf_rib("r_area2", DEFAULT_VRF).expect("r_area2 rib");
-    let a2_to_core = a2_rib
-        .routes_for_prefix(core_lo)
-        .expect("r_area2 learns core loopback via virtual link");
+    let a2_to_core = a2_rib.routes_for_prefix(core_lo).expect("a2 -> core");
     assert_eq!(a2_to_core[0].protocol, RouteProtocol::OspfInterArea);
     assert_eq!(a2_to_core[0].metric, 46);
 
-    let a2_ext = a2_rib
-        .routes_for_prefix(ext_pfx)
-        .expect("r_area2 learns Type-5 external via virtual link");
+    let a2_ext = a2_rib.routes_for_prefix(ext_pfx).expect("a2 -> ext");
     assert_eq!(a2_ext[0].protocol, RouteProtocol::OspfE2);
     assert_eq!(a2_ext[0].metric, 20);
 
-    // r_core learns r_area2's loopback (Inter-Area) via r_abr1!
-    let core_rib = dp_vl.vrf_rib("r_core", DEFAULT_VRF).expect("r_core rib");
-    let core_to_a2 = core_rib
+    let core_to_a2 = dp_vl
+        .vrf_rib("r_core", DEFAULT_VRF)
+        .expect("core")
         .routes_for_prefix(area2_lo)
-        .expect("r_core learns Area 2 loopback via virtual link");
+        .expect("core -> a2");
     assert_eq!(core_to_a2[0].protocol, RouteProtocol::OspfInterArea);
     assert_eq!(core_to_a2[0].metric, 46);
 
-    // End-to-end TracerouteEngine verification in BOTH directions!
     let engine = TracerouteEngine::new(&dp_vl);
     assert_trace_accepted(
         &engine,
@@ -220,74 +192,94 @@ router ospf 1
 
 #[test]
 fn ospf_virtual_link_heals_disconnected_area0_partitions() {
-    let r_bb1 = "\
-hostname r_bb1
+    let bb = |idx, ip, net| {
+        format!(
+            "\
+hostname r_bb{idx}
 interface Loopback0
- ip address 10.0.1.1 255.255.255.255
+ ip address 10.0.{idx}.1 255.255.255.255
 interface GigabitEthernet0/0
- ip address 198.51.100.1 255.255.255.252
+ ip address {ip} 255.255.255.252
  ip ospf cost 5
 router ospf 1
- router-id 10.0.1.1
- network 10.0.1.1 0.0.0.0 area 0
- network 198.51.100.0 0.0.0.3 area 0
-";
-    let r_abr1 = "\
-hostname r_abr1
+ router-id 10.0.{idx}.1
+ network 10.0.{idx}.1 0.0.0.0 area 0
+ network {net} 0.0.0.3 area 0
+"
+        )
+    };
+    let abr = |idx, ip0, c0, ip1, c1, n0, a0, n1, a1, peer| {
+        format!(
+            "\
+hostname r_abr{idx}
 interface GigabitEthernet0/0
- ip address 198.51.100.2 255.255.255.252
- ip ospf cost 5
+ ip address {ip0} 255.255.255.252
+ ip ospf cost {c0}
 interface GigabitEthernet0/1
- ip address 198.51.100.5 255.255.255.252
- ip ospf cost 12
+ ip address {ip1} 255.255.255.252
+ ip ospf cost {c1}
 router ospf 1
- router-id 10.0.1.2
- network 198.51.100.0 0.0.0.3 area 0
- network 198.51.100.4 0.0.0.3 area 1
- area 1 virtual-link 10.0.2.2
-";
-    let r_abr2 = "\
-hostname r_abr2
-interface GigabitEthernet0/0
- ip address 198.51.100.6 255.255.255.252
- ip ospf cost 12
-interface GigabitEthernet0/1
- ip address 198.51.100.9 255.255.255.252
- ip ospf cost 5
-router ospf 1
- router-id 10.0.2.2
- network 198.51.100.4 0.0.0.3 area 1
- network 198.51.100.8 0.0.0.3 area 0
- area 1 virtual-link 10.0.1.2
-";
-    let r_bb2 = "\
-hostname r_bb2
-interface Loopback0
- ip address 10.0.2.1 255.255.255.255
-interface GigabitEthernet0/0
- ip address 198.51.100.10 255.255.255.252
- ip ospf cost 5
-router ospf 1
- router-id 10.0.2.1
- network 10.0.2.1 0.0.0.0 area 0
- network 198.51.100.8 0.0.0.3 area 0
-";
+ router-id 10.0.{idx}.2
+ network {n0} 0.0.0.3 area {a0}
+ network {n1} 0.0.0.3 area {a1}
+ area 1 virtual-link {peer}
+"
+        )
+    };
 
-    let snap = NetworkSnapshot::new()
-        .with_device("r_bb1", parse_device(Platform::CiscoIos, r_bb1))
-        .with_device("r_abr1", parse_device(Platform::CiscoIos, r_abr1))
-        .with_device("r_abr2", parse_device(Platform::CiscoIos, r_abr2))
-        .with_device("r_bb2", parse_device(Platform::CiscoIos, r_bb2));
-
-    let dp = Dataplane::from_snapshot(&snap);
+    let dp = dataplane_from_devices([
+        (
+            "r_bb1",
+            parse_device(Platform::CiscoIos, &bb(1, "198.51.100.1", "198.51.100.0")),
+        ),
+        (
+            "r_abr1",
+            parse_device(
+                Platform::CiscoIos,
+                &abr(
+                    1,
+                    "198.51.100.2",
+                    5,
+                    "198.51.100.5",
+                    12,
+                    "198.51.100.0",
+                    0,
+                    "198.51.100.4",
+                    1,
+                    "10.0.2.2",
+                ),
+            ),
+        ),
+        (
+            "r_abr2",
+            parse_device(
+                Platform::CiscoIos,
+                &abr(
+                    2,
+                    "198.51.100.6",
+                    12,
+                    "198.51.100.9",
+                    5,
+                    "198.51.100.4",
+                    1,
+                    "198.51.100.8",
+                    0,
+                    "10.0.1.2",
+                ),
+            ),
+        ),
+        (
+            "r_bb2",
+            parse_device(Platform::CiscoIos, &bb(2, "198.51.100.10", "198.51.100.8")),
+        ),
+    ]);
     assert!(dp.report().converged);
 
-    let bb1_lo: IpPrefix = "10.0.1.1/32".parse().expect("prefix");
-    let bb2_rib = dp.vrf_rib("r_bb2", DEFAULT_VRF).expect("r_bb2 rib");
-    let route = bb2_rib
-        .routes_for_prefix(bb1_lo)
+    let route = dp
+        .vrf_rib("r_bb2", DEFAULT_VRF)
+        .expect("r_bb2 rib")
+        .routes_for_prefix(ip_pfx("10.0.1.1/32"))
         .expect("r_bb2 learns r_bb1 loopback across virtual link");
-    // Bridged across Area 0 virtual link -> Intra-Area OSPF route (cost 1 + 5 + 12 + 5 = 23).
     assert_eq!(route[0].protocol, RouteProtocol::Ospf);
     assert_eq!(route[0].metric, 23);
 
@@ -300,18 +292,7 @@ router ospf 1
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn ospf_multi_abr_nssa_elects_highest_router_id_translator() {
-    // r_core (Area 0) connects to two NSSA Area 1 ABRs:
-    //   - r_abr_low  (router-id 192.0.2.10, Area 0 link cost 5)
-    //   - r_abr_high (router-id 192.0.2.20, Area 0 link cost 20)
-    // Both ABRs connect to r_nssa (NSSA Area 1), which redistributes 203.0.113.0/24
-    // as a Type-7 external LSA.
-    //
-    // Per RFC 3101 §3.1, ONLY r_abr_high (highest router-id 192.0.2.20) translates
-    // Type-7 -> Type-5 into Area 0; r_abr_low does NOT duplicate translation.
-    // Therefore r_core learns 203.0.113.0/24 via r_abr_high ONLY (198.51.100.6),
-    // even though r_abr_low has a lower Area 0 link cost!
     let r_core = "\
 hostname r_core
 interface GigabitEthernet0/0
@@ -325,37 +306,24 @@ router ospf 1
  network 198.51.100.0 0.0.0.3 area 0
  network 198.51.100.4 0.0.0.3 area 0
 ";
-
-    let r_abr_low = "\
-hostname r_abr_low
+    let nssa_abr = |name, ip0, c0, ip1, rid, n0, n1| {
+        format!(
+            "\
+hostname {name}
 interface GigabitEthernet0/0
- ip address 198.51.100.2 255.255.255.252
- ip ospf cost 5
+ ip address {ip0} 255.255.255.252
+ ip ospf cost {c0}
 interface GigabitEthernet0/1
- ip address 198.51.100.9 255.255.255.252
+ ip address {ip1} 255.255.255.252
  ip ospf cost 10
 router ospf 1
- router-id 192.0.2.10
- network 198.51.100.0 0.0.0.3 area 0
- network 198.51.100.8 0.0.0.3 area 1
+ router-id {rid}
+ network {n0} 0.0.0.3 area 0
+ network {n1} 0.0.0.3 area 1
  area 1 nssa
-";
-
-    let r_abr_high = "\
-hostname r_abr_high
-interface GigabitEthernet0/0
- ip address 198.51.100.6 255.255.255.252
- ip ospf cost 20
-interface GigabitEthernet0/1
- ip address 198.51.100.13 255.255.255.252
- ip ospf cost 10
-router ospf 1
- router-id 192.0.2.20
- network 198.51.100.4 0.0.0.3 area 0
- network 198.51.100.12 0.0.0.3 area 1
- area 1 nssa
-";
-
+"
+        )
+    };
     let r_nssa = "\
 hostname r_nssa
 interface GigabitEthernet0/0
@@ -373,19 +341,46 @@ router ospf 1
 ip route 203.0.113.0 255.255.255.0 Null0
 ";
 
-    let snap = NetworkSnapshot::new()
-        .with_device("r_core", parse_device(Platform::CiscoIos, r_core))
-        .with_device("r_abr_low", parse_device(Platform::CiscoIos, r_abr_low))
-        .with_device("r_abr_high", parse_device(Platform::CiscoIos, r_abr_high))
-        .with_device("r_nssa", parse_device(Platform::CiscoIos, r_nssa));
-
-    let dp = Dataplane::from_snapshot(&snap);
+    let dp = dataplane_from_devices([
+        ("r_core", parse_device(Platform::CiscoIos, r_core)),
+        (
+            "r_abr_low",
+            parse_device(
+                Platform::CiscoIos,
+                &nssa_abr(
+                    "r_abr_low",
+                    "198.51.100.2",
+                    5,
+                    "198.51.100.9",
+                    "192.0.2.10",
+                    "198.51.100.0",
+                    "198.51.100.8",
+                ),
+            ),
+        ),
+        (
+            "r_abr_high",
+            parse_device(
+                Platform::CiscoIos,
+                &nssa_abr(
+                    "r_abr_high",
+                    "198.51.100.6",
+                    20,
+                    "198.51.100.13",
+                    "192.0.2.20",
+                    "198.51.100.4",
+                    "198.51.100.12",
+                ),
+            ),
+        ),
+        ("r_nssa", parse_device(Platform::CiscoIos, r_nssa)),
+    ]);
     assert!(dp.report().converged);
 
-    let ext_pfx: IpPrefix = "203.0.113.0/24".parse().expect("prefix");
-    let core_rib = dp.vrf_rib("r_core", DEFAULT_VRF).expect("r_core rib");
-    let routes = core_rib
-        .routes_for_prefix(ext_pfx)
+    let routes = dp
+        .vrf_rib("r_core", DEFAULT_VRF)
+        .expect("r_core rib")
+        .routes_for_prefix(ip_pfx("203.0.113.0/24"))
         .expect("r_core learns translated Type-5 external route");
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].protocol, RouteProtocol::OspfE2);
@@ -394,7 +389,7 @@ ip route 203.0.113.0 255.255.255.0 Null0
         routes[0].next_hop,
         RibNextHop::InterfaceAndIp {
             interface: "GigabitEthernet0/1".to_string(),
-            address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 6)),
+            address: ip4(198, 51, 100, 6),
         }
     );
 }
@@ -413,7 +408,6 @@ router ospf 1
  network 192.0.2.1 0.0.0.0 area 0
  network 198.51.100.0 0.0.0.3 area 0
 ";
-
     let r_abr = "\
 hostname r_abr
 interface GigabitEthernet0/0
@@ -430,7 +424,6 @@ router ospf 1
  area 1 range 10.2.0.0 255.255.0.0 not-advertise
  area 1 range 10.9.0.0 255.255.0.0
 ";
-
     let r_a1 = "\
 hostname r_a1
 interface GigabitEthernet0/0
@@ -456,59 +449,38 @@ router ospf 1
  network 10.3.0.0 0.0.255.255 area 1
 ";
 
-    let snap = NetworkSnapshot::new()
-        .with_device("r_core", parse_device(Platform::CiscoIos, r_core))
-        .with_device("r_abr", parse_device(Platform::CiscoIos, r_abr))
-        .with_device("r_a1", parse_device(Platform::CiscoIos, r_a1));
-
-    let dp = Dataplane::from_snapshot(&snap);
+    let dp = dataplane_from_devices([
+        ("r_core", parse_device(Platform::CiscoIos, r_core)),
+        ("r_abr", parse_device(Platform::CiscoIos, r_abr)),
+        ("r_a1", parse_device(Platform::CiscoIos, r_a1)),
+    ]);
     assert!(dp.report().converged);
 
     let core_rib = dp.vrf_rib("r_core", DEFAULT_VRF).expect("r_core rib");
-
-    // 10.1.0.0/16 summary IS advertised as Type-3 Inter-Area; component /24s are suppressed.
-    let summary_10_1: IpPrefix = "10.1.0.0/16".parse().expect("prefix");
-    let sum_routes = core_rib
-        .routes_for_prefix(summary_10_1)
-        .expect("10.1.0.0/16 Type-3 summary");
-    assert_eq!(sum_routes[0].protocol, RouteProtocol::OspfInterArea);
-    assert!(
+    assert_eq!(
         core_rib
-            .routes_for_prefix("10.1.1.0/24".parse().expect("prefix"))
-            .is_none()
+            .routes_for_prefix(ip_pfx("10.1.0.0/16"))
+            .expect("summary")[0]
+            .protocol,
+        RouteProtocol::OspfInterArea
     );
-    assert!(
+    assert_eq!(
         core_rib
-            .routes_for_prefix("10.1.2.0/24".parse().expect("prefix"))
-            .is_none()
+            .routes_for_prefix(ip_pfx("10.3.1.0/24"))
+            .expect("pass")[0]
+            .protocol,
+        RouteProtocol::OspfInterArea
     );
+    for absent in [
+        "10.1.1.0/24",
+        "10.1.2.0/24",
+        "10.2.0.0/16",
+        "10.2.1.0/24",
+        "10.9.0.0/16",
+    ] {
+        assert!(core_rib.routes_for_prefix(ip_pfx(absent)).is_none());
+    }
 
-    // 10.2.0.0/16 has `not-advertise`: neither summary nor component /24 enters Area 0.
-    assert!(
-        core_rib
-            .routes_for_prefix("10.2.0.0/16".parse().expect("prefix"))
-            .is_none()
-    );
-    assert!(
-        core_rib
-            .routes_for_prefix("10.2.1.0/24".parse().expect("prefix"))
-            .is_none()
-    );
-
-    // 10.3.1.0/24 is outside all configured ranges and enters Area 0 normally.
-    let pass_through = core_rib
-        .routes_for_prefix("10.3.1.0/24".parse().expect("prefix"))
-        .expect("10.3.1.0/24 passes through");
-    assert_eq!(pass_through[0].protocol, RouteProtocol::OspfInterArea);
-
-    // 10.9.0.0/16 has no active component routes in Area 1, so it is NOT originated.
-    assert!(
-        core_rib
-            .routes_for_prefix("10.9.0.0/16".parse().expect("prefix"))
-            .is_none()
-    );
-
-    // Traceroute from r_core -> 10.1.1.1 succeeds via the 10.1.0.0/16 Type-3 summary!
     let traces = TracerouteEngine::new(&dp).trace(
         &StartLocation::node_vrf("r_core", DEFAULT_VRF),
         icmp_flow(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(10, 1, 1, 1)),
@@ -519,8 +491,7 @@ router ospf 1
 
 fn assert_ospf_advanced_roundtrip(platform: Platform, raw: &str) -> NeutralDeviceConfig {
     let dev = parse_device(platform, raw);
-    let rendered = render_tree(&dev, platform, RenderMode::Strict).expect("render strict");
-    let relowered = lower_tree(&rendered.tree).expect("relower");
+    let relowered = parse_device(platform, &render_platform(&dev, platform));
     assert_eq!(
         dev.neutral.routing.ospf_processes,
         relowered.neutral.routing.ospf_processes
@@ -530,7 +501,6 @@ fn assert_ospf_advanced_roundtrip(platform: Platform, raw: &str) -> NeutralDevic
 
 #[test]
 fn ospf_virtual_link_and_area_range_codecs_roundtrip_ios_eos_nxos() {
-    // 1. Cisco IOS lowering + Strict round-trip.
     let ios_dev = assert_ospf_advanced_roundtrip(
         Platform::CiscoIos,
         "\
@@ -545,7 +515,7 @@ router ospf 1
     let ios_adv = ios_dev
         .neutral
         .ospf_advanced_for(DEFAULT_VRF, "1")
-        .expect("ios ospf_advanced");
+        .expect("ios adv");
     assert!(!ios_adv.is_empty());
     assert_eq!(
         ios_adv.virtual_links,
@@ -553,7 +523,7 @@ router ospf 1
             transit_area: OspfArea {
                 id: 1,
                 stub: false,
-                nssa: false,
+                nssa: false
             },
             peer_router_id: Ipv4Addr::new(192, 0, 2, 2),
         }]
@@ -563,20 +533,19 @@ router ospf 1
         vec![
             OspfAreaRange {
                 area_id: 1,
-                prefix: "10.1.0.0/16".parse::<Ipv4Prefix>().expect("prefix"),
+                prefix: v4_pfx("10.1.0.0/16"),
                 not_advertise: false,
-                cost: None,
+                cost: None
             },
             OspfAreaRange {
                 area_id: 1,
-                prefix: "10.2.0.0/16".parse::<Ipv4Prefix>().expect("prefix"),
+                prefix: v4_pfx("10.2.0.0/16"),
                 not_advertise: true,
-                cost: None,
+                cost: None
             },
         ]
     );
 
-    // 2. Arista EOS lowering + Strict round-trip (CIDR range form).
     let eos_dev = assert_ospf_advanced_roundtrip(
         Platform::AristaEos,
         "\
@@ -590,12 +559,11 @@ router ospf 1
     let eos_adv = eos_dev
         .neutral
         .ospf_advanced_for(DEFAULT_VRF, "1")
-        .expect("eos ospf_advanced");
+        .expect("eos adv");
     assert_eq!(eos_adv.virtual_links.len(), 1);
     assert_eq!(eos_adv.area_ranges.len(), 1);
     assert!(eos_adv.area_ranges[0].not_advertise);
 
-    // 3. Cisco NX-OS lowering + Strict round-trip.
     let nxos_dev = assert_ospf_advanced_roundtrip(
         Platform::CiscoNxos,
         "\
@@ -609,7 +577,7 @@ router ospf 1
     let nxos_adv = nxos_dev
         .neutral
         .ospf_advanced_for(DEFAULT_VRF, "1")
-        .expect("nxos ospf_advanced");
+        .expect("nxos adv");
     assert_eq!(nxos_adv.virtual_links.len(), 1);
     assert_eq!(nxos_adv.virtual_links[0].transit_area.id, 1);
     assert_eq!(
@@ -633,14 +601,14 @@ set protocols ospf area 0.0.0.1 area-range 10.31.0.0/16 restrict
     let junos_adv = junos_dev
         .neutral
         .ospf_advanced_for(DEFAULT_VRF, "default")
-        .expect("junos ospf_advanced");
+        .expect("junos adv");
     assert_eq!(
         junos_adv.virtual_links,
         vec![OspfVirtualLink {
             transit_area: OspfArea {
                 id: 1,
                 stub: false,
-                nssa: false,
+                nssa: false
             },
             peer_router_id: Ipv4Addr::new(192, 0, 2, 8),
         }]

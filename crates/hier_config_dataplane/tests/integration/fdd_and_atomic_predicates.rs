@@ -9,28 +9,30 @@ use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
-use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, config_from_text};
+use hier_config_core::Platform;
 use hier_config_dataplane::{
     AtomBitSet, BddArena, BranchPredicateOverlay, Dataplane, DecTable, DecTableV6,
-    FactoredReachabilityEngine, FddArena, FddField, FddId, Flow, FlowDisposition, HeaderSpace,
-    HybridBitSet, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix, PolicyApBasis,
-    PortRange as HsPortRange, StartLocation, SymbolicReachabilityEngine, TcpFlags,
-    TracerouteEngine, compile_acl_to_bdds, test_filter,
+    FactoredReachabilityEngine, FddArena, FddField, FddId, FlowDisposition, HeaderSpace,
+    HybridBitSet, Ipv4Prefix as HsIpv4Prefix, PolicyApBasis, StartLocation,
+    SymbolicReachabilityEngine, TcpFlags, TracerouteEngine, compile_acl_to_bdds, test_filter,
 };
 use hier_config_ir::{
-    AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpProtocol, Ipv6AccessList, Ipv6AclLine,
-    Ipv6Prefix as IrIpv6Prefix, PortRange,
+    AclAction, DEFAULT_VRF, IpAccessList, IpProtocol, Ipv6AccessList, Ipv6Prefix as IrIpv6Prefix,
+    PortRange,
 };
-use hier_config_topology::NetworkSnapshot;
 use proptest::prelude::*;
+
+use crate::common::{
+    bdd_and_all, bdd_dst_port, bdd_dst_v4, bdd_proto, bdd_src_v4, dataplane_from_devices,
+    empty_acl_line, empty_ipv6_acl_line, flow_with, hs_v6, parse_device, v4_addr, v4_pfx, v6_addr,
+    v6_pfx,
+};
 
 #[test]
 fn bdd_arena_mark_and_sweep_gc_reclaims_dead_intermediate_nodes() {
     let mut arena = BddArena::with_max_nodes(5_000);
     let mut keep = BddArena::FALSE;
 
-    // Build 120 disjoint /24 prefix unions; intermediate `keep` BDDs become dead.
     for oct in 0u8..120 {
         let pfx = HsIpv4Prefix::new(Ipv4Addr::new(10, 0, oct, 0), 24).expect("pfx");
         let b = HeaderSpace::encode_dst_ipv4_prefix(&mut arena, pfx).expect("enc");
@@ -38,153 +40,95 @@ fn bdd_arena_mark_and_sweep_gc_reclaims_dead_intermediate_nodes() {
     }
     let before_gc = arena.node_count();
     let freed = arena.collect_garbage(&[keep]);
-    let after_gc = arena.node_count();
-
     assert!(freed > 0, "expected GC to reclaim dead intermediate nodes");
-    assert_eq!(after_gc + freed, before_gc);
+    assert_eq!(arena.node_count() + freed, before_gc);
 
-    // Live root remains 100% semantically intact after GC and subsequent allocations.
-    let extra_pfx = HsIpv4Prefix::new(Ipv4Addr::new(192, 168, 1, 0), 24).expect("extra");
-    let extra = HeaderSpace::encode_dst_ipv4_prefix(&mut arena, extra_pfx).expect("enc");
+    let extra = bdd_dst_v4(&mut arena, "192.168.1.0/24");
     let combined = arena.or(keep, extra).expect("or");
 
-    for oct in [0u8, 55, 119] {
-        let hit = Flow {
-            src_ip: IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
-            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, oct, 42)),
-            ip_protocol: 6,
-            src_port: 12345,
-            dst_port: 443,
-            icmp_type: 0,
-            icmp_code: 0,
-            tcp_flags: TcpFlags::NONE,
-        };
-        assert!(HeaderSpace::eval_flow(&arena, combined, hit));
+    for (oct, want) in [(0u8, true), (55, true), (119, true), (200, false)] {
+        let f = flow_with(
+            IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, oct, 42)),
+            6,
+            12345,
+            443,
+            TcpFlags::NONE,
+        );
+        assert_eq!(HeaderSpace::eval_flow(&arena, combined, f), want);
     }
-    let miss = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 200, 1)),
-        ip_protocol: 6,
-        src_port: 12345,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
-    assert!(!HeaderSpace::eval_flow(&arena, combined, miss));
 }
 
 #[test]
 fn fdd_matches_bdd_and_test_filter_on_complex_acl_and_nat_rewrite() {
-    let mut acl = IpAccessList {
+    let mut l10 = empty_acl_line(AclAction::Permit);
+    l10.name = Some("10".to_owned());
+    l10.sequence = Some(10);
+    l10.protocol = IpProtocol::Tcp;
+    l10.src_prefix = Some(v4_pfx("10.0.0.0/8"));
+    l10.dst_prefix = Some(v4_pfx("172.24.0.0/16"));
+    l10.dst_ports = vec![
+        PortRange::single(443),
+        PortRange::new(8000, 8099).expect("pr"),
+    ];
+
+    let mut l20 = empty_acl_line(AclAction::Deny);
+    l20.name = Some("20".to_owned());
+    l20.sequence = Some(20);
+    l20.protocol = IpProtocol::Tcp;
+    l20.src_prefix = Some(v4_pfx("10.1.0.0/16"));
+    l20.dst_prefix = Some(v4_pfx("172.24.1.0/24"));
+    l20.dst_ports = vec![PortRange::single(443)];
+
+    let mut l30 = empty_acl_line(AclAction::Permit);
+    l30.name = Some("30".to_owned());
+    l30.sequence = Some(30);
+    l30.protocol = IpProtocol::Udp;
+    l30.src_prefix = Some(v4_pfx("192.168.0.0/16"));
+    l30.dst_ports = vec![PortRange::new(5000, 5050).expect("pr")];
+
+    let acl = IpAccessList {
         name: "ENT_EDGE".to_owned(),
-        lines: Vec::new(),
+        lines: vec![l10, l20, l30],
     };
-    acl.lines.push(AclLine {
-        name: Some("10".to_owned()),
-        sequence: Some(10),
-        action: AclAction::Permit,
-        protocol: IpProtocol::Tcp,
-        src_prefix: Some("10.0.0.0/8".parse().expect("pfx")),
-        dst_prefix: Some("172.24.0.0/16".parse().expect("pfx")),
-        src_ports: Vec::new(),
-        dst_ports: vec![
-            PortRange::new(443, 443).expect("pr"),
-            PortRange::new(8000, 8099).expect("pr"),
-        ],
-        tcp_flags: None,
-        icmp_type: None,
-        icmp_code: None,
-        log: false,
-        src_object_group: None,
-        dst_object_group: None,
-        service_object_group: None,
-        dscps: Vec::new(),
-        ttl: None,
-        tracked: false,
-        interface_match: None,
-    });
-    acl.lines.push(AclLine {
-        name: Some("20".to_owned()),
-        sequence: Some(20),
-        action: AclAction::Deny,
-        protocol: IpProtocol::Tcp,
-        src_prefix: Some("10.1.0.0/16".parse().expect("pfx")),
-        dst_prefix: Some("172.24.1.0/24".parse().expect("pfx")),
-        src_ports: Vec::new(),
-        dst_ports: vec![PortRange::new(443, 443).expect("pr")],
-        tcp_flags: None,
-        icmp_type: None,
-        icmp_code: None,
-        log: false,
-        src_object_group: None,
-        dst_object_group: None,
-        service_object_group: None,
-        dscps: Vec::new(),
-        ttl: None,
-        tracked: false,
-        interface_match: None,
-    });
-    acl.lines.push(AclLine {
-        name: Some("30".to_owned()),
-        sequence: Some(30),
-        action: AclAction::Permit,
-        protocol: IpProtocol::Udp,
-        src_prefix: Some("192.168.0.0/16".parse().expect("pfx")),
-        dst_prefix: None,
-        src_ports: Vec::new(),
-        dst_ports: vec![PortRange::new(5000, 5050).expect("pr")],
-        tcp_flags: None,
-        icmp_type: None,
-        icmp_code: None,
-        log: false,
-        src_object_group: None,
-        dst_object_group: None,
-        service_object_group: None,
-        dscps: Vec::new(),
-        ttl: None,
-        tracked: false,
-        interface_match: None,
-    });
 
     let mut fdd = FddArena::new();
     let compiled_fdd = fdd.compile_ipv4_acl(&acl);
-    // Line 20 is completely shadowed by line 10!
     assert!(compiled_fdd.effective_lines[1].is_false());
 
     let mut bdd = BddArena::new();
     let bdd_acl = compile_acl_to_bdds(&mut bdd, &acl).expect("bdd acl");
 
-    let probes = [
+    for (src, dst, proto, dport) in [
         ("10.1.1.1", "172.24.1.10", 6u8, 443u16),
         ("10.2.3.4", "172.24.5.6", 6, 8050),
         ("10.2.3.4", "172.24.5.6", 6, 8100),
         ("192.168.9.9", "8.8.8.8", 17, 5025),
         ("192.168.9.9", "8.8.8.8", 6, 5025),
-    ];
-    for (src, dst, proto, dport) in probes {
-        let flow = Flow {
-            src_ip: IpAddr::V4(src.parse().expect("src")),
-            dst_ip: IpAddr::V4(dst.parse().expect("dst")),
-            ip_protocol: proto,
-            src_port: 40000,
-            dst_port: dport,
-            icmp_type: 0,
-            icmp_code: 0,
-            tcp_flags: TcpFlags::NONE,
-        };
+    ] {
+        let flow = flow_with(
+            IpAddr::V4(v4_addr(src)),
+            IpAddr::V4(v4_addr(dst)),
+            proto,
+            40000,
+            dport,
+            TcpFlags::NONE,
+        );
         let fdd_perm = fdd.eval(compiled_fdd.permit, flow);
-        let bdd_perm = HeaderSpace::eval_flow(&bdd, bdd_acl.permit_bdd, flow);
-        let concrete_perm = test_filter(&acl, flow).action == AclAction::Permit;
-        assert_eq!(fdd_perm, bdd_perm);
-        assert_eq!(fdd_perm, concrete_perm);
+        assert_eq!(
+            fdd_perm,
+            HeaderSpace::eval_flow(&bdd, bdd_acl.permit_bdd, flow)
+        );
+        assert_eq!(
+            fdd_perm,
+            test_filter(&acl, flow).action == AclAction::Permit
+        );
     }
 
-    // 1-level FDD SNAT rewrite: rewrite SrcIp to 198.51.100.5/32.
     let rewritten = fdd.rewrite_ipv4_field(
         compiled_fdd.permit,
         FddField::SrcIp,
-        "198.51.100.5/32".parse().expect("nat"),
+        v4_pfx("198.51.100.5/32"),
     );
     let witness = fdd.sat_flow(rewritten).expect("witness");
     assert_eq!(witness.src_ip, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)));
@@ -196,29 +140,23 @@ fn branch_predicate_overlay_refines_without_mutating_shared_base_basis() {
     let mut arena = FddArena::new();
     let v4 = arena.encode_ipv4_only();
     let p_https = arena.encode_interval(FddField::DstPort, 443, 443);
-    let p_corp = arena.encode_ipv4_prefix(FddField::SrcIp, "10.0.0.0/8".parse().expect("pfx"));
+    let p_corp = arena.encode_ipv4_prefix(FddField::SrcIp, v4_pfx("10.0.0.0/8"));
     let base_p1 = arena.and(v4, p_https);
     let base_p2 = arena.and(v4, p_corp);
 
     let base = Arc::new(PolicyApBasis::build(arena, v4, &[base_p1, base_p2]));
-    let base_atom_count = base.atoms().len();
-    assert_eq!(base_atom_count, 4);
+    assert_eq!(base.atoms().len(), 4);
 
-    // Fork a PR branch that adds a narrower subnet rule `10.10.0.0/16`.
     let mut overlay_arena = base.arena().clone();
-    let pr_subnet =
-        overlay_arena.encode_ipv4_prefix(FddField::SrcIp, "10.10.0.0/16".parse().expect("pfx"));
+    let pr_subnet = overlay_arena.encode_ipv4_prefix(FddField::SrcIp, v4_pfx("10.10.0.0/16"));
     let pr_pred = overlay_arena.and(v4, pr_subnet);
 
     let overlay = BranchPredicateOverlay::refine(Arc::clone(&base), overlay_arena, &[pr_pred]);
-    // Base basis is completely untouched!
-    assert_eq!(base.atoms().len(), base_atom_count);
-    // Overlay split only the 2 `10.0.0.0/8` atoms into 4 sub-atoms (total 6).
+    assert_eq!(base.atoms().len(), 4);
     assert_eq!(overlay.refined_atoms().len(), 6);
 
     let lifted_p2 = overlay.lift_base_bitset(base.predicate_bitset(1));
     let pr_bits = overlay.branch_predicate_bitset(0);
-    // `pr_pred` (10.10.0.0/16) is a strict subset of lifted `base_p2` (10.0.0.0/8).
     assert!(pr_bits.diff(&lifted_p2).is_empty());
     assert!(!lifted_p2.diff(pr_bits).is_empty());
     assert_eq!(
@@ -259,23 +197,17 @@ router ospf 1
  network 172.20.1.0 0.0.0.255 area 0
 ";
 
-    let mut snap = NetworkSnapshot::new();
-    for (name, text) in [("r1", r1_cfg), ("r2", r2_cfg)] {
-        let tree = config_from_text(Platform::CiscoIos, text).expect("parse");
-        let dev = lower_tree(&tree).expect("lower");
-        snap = snap.with_device(name, dev);
-    }
-    let dp = Dataplane::from_snapshot(&snap);
+    let dp = dataplane_from_devices([
+        ("r1", parse_device(Platform::CiscoIos, r1_cfg)),
+        ("r2", parse_device(Platform::CiscoIos, r2_cfg)),
+    ]);
     assert!(FactoredReachabilityEngine::is_eligible(&dp));
-    let decs = DecTable::from_dataplane(&dp);
-    assert!(decs.len() >= 4);
+    assert!(DecTable::from_dataplane(&dp).len() >= 4);
 
     let start = StartLocation::node_vrf("r1", DEFAULT_VRF);
-
-    // Unconstrained `* -> *` destination sweep with TCP/443 from 10.255.0.1.
     let mut fdd = FddArena::new();
     let v4 = fdd.encode_ipv4_only();
-    let src = fdd.encode_ipv4_prefix(FddField::SrcIp, "10.255.0.1/32".parse().expect("src"));
+    let src = fdd.encode_ipv4_prefix(FddField::SrcIp, v4_pfx("10.255.0.1/32"));
     let proto = fdd.encode_interval(FddField::IpProtocol, 6, 6);
     let dport = fdd.encode_interval(FddField::DstPort, 443, 443);
     let h1 = fdd.and(v4, src);
@@ -284,18 +216,11 @@ router ospf 1
 
     let factored = FactoredReachabilityEngine::new(&dp).reachability(&start, fdd, header_fdd);
 
-    // Compare against Phase 1 BDD SymbolicReachabilityEngine AND concrete TracerouteEngine!
     let mut bdd = BddArena::new();
-    let b_src = HeaderSpace::encode_src_ipv4_prefix(
-        &mut bdd,
-        HsIpv4Prefix::new(Ipv4Addr::new(10, 255, 0, 1), 32).expect("src"),
-    )
-    .expect("enc");
-    let b_proto = HeaderSpace::encode_ip_protocol(&mut bdd, 6).expect("enc");
-    let b_dport =
-        HeaderSpace::encode_dst_port_range(&mut bdd, HsPortRange::single(443)).expect("enc");
-    let bh1 = bdd.and(b_src, b_proto).expect("and");
-    let bdd_header = bdd.and(bh1, b_dport).expect("and");
+    let b_src = bdd_src_v4(&mut bdd, "10.255.0.1/32");
+    let b_proto = bdd_proto(&mut bdd, 6);
+    let b_dport = bdd_dst_port(&mut bdd, 443);
+    let bdd_header = bdd_and_all(&mut bdd, &[b_src, b_proto, b_dport]);
 
     let sym = SymbolicReachabilityEngine::new(&dp)
         .reachability(&mut bdd, &start, bdd_header)
@@ -305,7 +230,6 @@ router ospf 1
     assert_eq!(
         factored.witnesses.keys().copied().collect::<Vec<_>>(),
         sym.dispositions().keys().copied().collect::<Vec<_>>(),
-        "Factored DEC×Policy-AP dispositions must match ROBDD exactly"
     );
     assert!(
         factored
@@ -313,10 +237,11 @@ router ospf 1
             .contains_key(&FlowDisposition::DeliveredToSubnet)
     );
     for (&disp, &witness) in &factored.witnesses {
-        let traces = trace_engine.trace(&start, witness);
         assert!(
-            traces.iter().any(|t| t.disposition == disp),
-            "factored witness {witness:?} must reproduce {disp:?} in concrete traceroute"
+            trace_engine
+                .trace(&start, witness)
+                .iter()
+                .any(|t| t.disposition == disp)
         );
     }
     let _ = FddId::FALSE;
@@ -369,31 +294,32 @@ impl DenseRefBitSet {
 
     fn and(&self, other: &Self) -> Self {
         let len = self.words.len().min(other.words.len());
-        let mut words = Vec::with_capacity(len);
-        for i in 0..len {
-            words.push(self.words[i] & other.words[i]);
+        Self {
+            words: (0..len).map(|i| self.words[i] & other.words[i]).collect(),
         }
-        Self { words }
     }
 
     fn or(&self, other: &Self) -> Self {
         let len = self.words.len().max(other.words.len());
-        let mut words = Vec::with_capacity(len);
-        for i in 0..len {
-            let a = self.words.get(i).copied().unwrap_or(0);
-            let b = other.words.get(i).copied().unwrap_or(0);
-            words.push(a | b);
+        Self {
+            words: (0..len)
+                .map(|i| {
+                    self.words.get(i).copied().unwrap_or(0)
+                        | other.words.get(i).copied().unwrap_or(0)
+                })
+                .collect(),
         }
-        Self { words }
     }
 
     fn diff(&self, other: &Self) -> Self {
-        let mut words = Vec::with_capacity(self.words.len());
-        for (i, &a) in self.words.iter().enumerate() {
-            let b = other.words.get(i).copied().unwrap_or(0);
-            words.push(a & !b);
+        Self {
+            words: self
+                .words
+                .iter()
+                .enumerate()
+                .map(|(i, &a)| a & !other.words.get(i).copied().unwrap_or(0))
+                .collect(),
         }
-        Self { words }
     }
 }
 
@@ -405,13 +331,11 @@ fn hash_of<T: Hash>(value: &T) -> u64 {
 
 fn assert_hybrid_matches_dense(hybrid: &HybridBitSet, dense: &DenseRefBitSet) {
     let expected = dense.iter_ones();
-    let actual: Vec<usize> = hybrid.iter_ones().collect();
-    assert_eq!(actual, expected);
+    assert_eq!(hybrid.iter_ones().collect::<Vec<_>>(), expected);
     assert_eq!(hybrid.count_ones(), expected.len());
     assert_eq!(hybrid.is_empty(), expected.is_empty());
     assert_eq!(hybrid.first_one(), expected.first().copied());
-    let step = (expected.len() / 64).max(1);
-    for &idx in expected.iter().step_by(step) {
+    for &idx in expected.iter().step_by((expected.len() / 64).max(1)) {
         assert!(hybrid.contains(idx));
     }
     if let Some(&last) = expected.last() {
@@ -421,48 +345,37 @@ fn assert_hybrid_matches_dense(hybrid: &HybridBitSet, dense: &DenseRefBitSet) {
 
 #[test]
 fn hybrid_bitset_sparse_dfz_memory_and_representation_equality() {
-    // 12 bits set in a 1,500,000-bit DFZ space must stay strictly under 256 heap bytes.
     let mut sparse = HybridBitSet::empty(1_500_000);
-    let base = 1_441_792usize; // chunk 22 (high = 22)
+    let base = 1_441_792usize;
     for offset in [
         0usize, 3, 17, 42, 100, 255, 512, 1024, 4096, 8192, 16384, 58207,
     ] {
         sparse.set(base + offset);
     }
     assert_eq!(sparse.count_ones(), 12);
-    assert!(
-        sparse.heap_bytes() < 256,
-        "expected sparse 12-bit set in 1.5M DFZ space to use < 256 heap bytes, got {}",
-        sparse.heap_bytes()
-    );
+    assert!(sparse.heap_bytes() < 256);
 
-    // Compact `all(1_500_000)` uses Runs containers instead of 188 KiB dense words.
     let full = HybridBitSet::all(1_500_000);
     assert_eq!(full.count_ones(), 1_500_000);
     assert!(full.heap_bytes() < 4_096);
     assert_eq!(full.and(&sparse), sparse);
 
-    // Cross-representation equality and Hash consistency (Runs vs Array vs Bitmap).
-    let runs_600 = HybridBitSet::all(600);
+    for n in [600usize, 10] {
+        let runs = HybridBitSet::all(n);
+        let mut built = HybridBitSet::empty(n);
+        for i in 0..n {
+            built.set(i);
+        }
+        assert_eq!(runs, built);
+        assert_eq!(hash_of(&runs), hash_of(&built));
+    }
+
     let mut bitmap_600 = HybridBitSet::empty(600);
     for i in 0..600 {
         bitmap_600.set(i);
     }
-    assert_eq!(runs_600, bitmap_600);
-    assert_eq!(hash_of(&runs_600), hash_of(&bitmap_600));
-
-    let runs_10 = HybridBitSet::all(10);
-    let mut array_10 = HybridBitSet::empty(10);
-    for i in 0..10 {
-        array_10.set(i);
-    }
-    assert_eq!(runs_10, array_10);
-    assert_eq!(hash_of(&runs_10), hash_of(&array_10));
-
-    // Demotion back to Array on diff from Bitmap and Runs.
     let diffed = bitmap_600.diff(&HybridBitSet::all(590));
-    assert_eq!(diffed.count_ones(), 10);
-    assert_eq!(diffed.first_one(), Some(590));
+    assert_eq!((diffed.count_ones(), diffed.first_one()), (10, Some(590)));
 }
 
 proptest! {
@@ -475,27 +388,15 @@ proptest! {
         use_all_a in any::<bool>(),
         all_len_a in 0usize..135_000,
     ) {
-        let mut ha = if use_all_a {
-            HybridBitSet::all(all_len_a)
+        let (mut ha, mut da) = if use_all_a {
+            (HybridBitSet::all(all_len_a), DenseRefBitSet::all(all_len_a))
         } else {
-            HybridBitSet::empty(135_000)
+            (HybridBitSet::empty(135_000), DenseRefBitSet::empty(135_000))
         };
-        let mut da = if use_all_a {
-            DenseRefBitSet::all(all_len_a)
-        } else {
-            DenseRefBitSet::empty(135_000)
-        };
-        for b in bits_a {
-            ha.set(b);
-            da.set(b);
-        }
+        for b in bits_a { ha.set(b); da.set(b); }
 
-        let mut hb = HybridBitSet::empty(135_000);
-        let mut db = DenseRefBitSet::empty(135_000);
-        for b in bits_b {
-            hb.set(b);
-            db.set(b);
-        }
+        let (mut hb, mut db) = (HybridBitSet::empty(135_000), DenseRefBitSet::empty(135_000));
+        for b in bits_b { hb.set(b); db.set(b); }
 
         assert_hybrid_matches_dense(&ha, &da);
         assert_hybrid_matches_dense(&hb, &db);
@@ -515,11 +416,9 @@ proptest! {
     fn prop_dec_table_v6_partitions_full_u128_space_without_overflow(
         raw in prop::collection::vec((any::<u128>(), 0u8..=128u8), 0..24),
     ) {
-        let prefixes: Vec<IrIpv6Prefix> = raw
+        let prefixes: Vec<_> = raw
             .into_iter()
-            .map(|(addr, len)| {
-                IrIpv6Prefix::new(Ipv6Addr::from_bits(addr), len).expect("valid v6 prefix")
-            })
+            .map(|(addr, len)| IrIpv6Prefix::new(Ipv6Addr::from_bits(addr), len).expect("v6"))
             .collect();
         let table = DecTableV6::from_prefixes(prefixes);
         prop_assert!(!table.is_empty());
@@ -529,8 +428,7 @@ proptest! {
             let iv = table.interval(i);
             prop_assert!(iv.lo <= iv.hi);
             if i + 1 < table.len() {
-                let next = table.interval(i + 1);
-                prop_assert_eq!(iv.hi.checked_add(1), Some(next.lo));
+                prop_assert_eq!(iv.hi.checked_add(1), Some(table.interval(i + 1).lo));
             }
         }
     }
@@ -538,7 +436,7 @@ proptest! {
 
 #[test]
 fn dec_table_v6_handles_default_max_u128_and_subnet_boundaries() {
-    let prefixes: Vec<IrIpv6Prefix> = [
+    let prefixes: Vec<_> = [
         "::/0",
         "::/128",
         "2001:db8::/64",
@@ -547,16 +445,25 @@ fn dec_table_v6_handles_default_max_u128_and_subnet_boundaries() {
         "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128",
     ]
     .into_iter()
-    .map(|s| s.parse().expect("v6 prefix"))
+    .map(v6_pfx)
     .collect();
 
     let table = DecTableV6::from_prefixes(prefixes);
-    assert_eq!(table.interval(0).lo, 0);
-    assert_eq!(table.interval(0).hi, 0);
-    assert_eq!(table.interval(table.len() - 1).lo, u128::MAX);
-    assert_eq!(table.interval(table.len() - 1).hi, u128::MAX);
-    assert_eq!(table.interval(table.len() - 2).lo, u128::MAX - 1);
-    assert_eq!(table.interval(table.len() - 2).hi, u128::MAX - 1);
+    assert_eq!((table.interval(0).lo, table.interval(0).hi), (0, 0));
+    assert_eq!(
+        (
+            table.interval(table.len() - 1).lo,
+            table.interval(table.len() - 1).hi
+        ),
+        (u128::MAX, u128::MAX)
+    );
+    assert_eq!(
+        (
+            table.interval(table.len() - 2).lo,
+            table.interval(table.len() - 2).hi
+        ),
+        (u128::MAX - 1, u128::MAX - 1)
+    );
 
     for i in 0..table.len() - 1 {
         assert_eq!(
@@ -565,16 +472,15 @@ fn dec_table_v6_handles_default_max_u128_and_subnet_boundaries() {
         );
     }
 
-    let db8_lo = "2001:db8::".parse::<Ipv6Addr>().expect("lo").to_bits();
-    let db8_hi = "2001:db8::ffff:ffff:ffff:ffff"
-        .parse::<Ipv6Addr>()
-        .expect("hi")
-        .to_bits();
+    let db8_lo = v6_addr("2001:db8::").to_bits();
+    let db8_hi = v6_addr("2001:db8::ffff:ffff:ffff:ffff").to_bits();
     let bits = table.bitset_for_bounds(db8_lo, db8_hi);
     assert_eq!(bits.count_ones(), 1);
     let dec_id = bits.first_one().expect("db8 dec");
-    assert_eq!(table.interval(dec_id).lo, db8_lo);
-    assert_eq!(table.interval(dec_id).hi, db8_hi);
+    assert_eq!(
+        (table.interval(dec_id).lo, table.interval(dec_id).hi),
+        (db8_lo, db8_hi)
+    );
 }
 
 fn build_v6_acl_dataplane() -> Dataplane {
@@ -599,69 +505,32 @@ interface GigabitEthernet0/1
  no shutdown
 ";
 
-    let r1_dev = lower_tree(&config_from_text(Platform::CiscoIos, r1_cfg).expect("parse r1"))
-        .expect("lower r1");
-    let mut r2_dev = lower_tree(&config_from_text(Platform::CiscoIos, r2_cfg).expect("parse r2"))
-        .expect("lower r2");
+    let r1_dev = parse_device(Platform::CiscoIos, r1_cfg);
+    let mut r2_dev = parse_device(Platform::CiscoIos, r2_cfg);
+
+    let mut l10 = empty_ipv6_acl_line(AclAction::Permit);
+    l10.name = Some("10".to_owned());
+    l10.sequence = Some(10);
+    l10.protocol = IpProtocol::Tcp;
+    l10.src_prefix = Some(v6_pfx("2001:db8:ff::/48"));
+    l10.dst_ports = vec![PortRange::single(443)];
+
+    let mut l20 = empty_ipv6_acl_line(AclAction::Deny);
+    l20.name = Some("20".to_owned());
+    l20.sequence = Some(20);
 
     r2_dev.neutral.security_mut().ipv6_acls.insert(
         "V6_EDGE_IN".to_owned(),
         Ipv6AccessList {
             name: "V6_EDGE_IN".to_owned(),
-            lines: vec![
-                Ipv6AclLine {
-                    name: Some("10".to_owned()),
-                    sequence: Some(10),
-                    action: AclAction::Permit,
-                    protocol: IpProtocol::Tcp,
-                    src_prefix: Some("2001:db8:ff::/48".parse().expect("pfx")),
-                    dst_prefix: None,
-                    src_ports: Vec::new(),
-                    dst_ports: vec![PortRange::new(443, 443).expect("pr")],
-                    tcp_flags: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    log: false,
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
-                },
-                Ipv6AclLine {
-                    name: Some("20".to_owned()),
-                    sequence: Some(20),
-                    action: AclAction::Deny,
-                    protocol: IpProtocol::Any,
-                    src_prefix: None,
-                    dst_prefix: None,
-                    src_ports: Vec::new(),
-                    dst_ports: Vec::new(),
-                    tcp_flags: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    log: false,
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
-                },
-            ],
+            lines: vec![l10, l20],
         },
     );
     if let Some(iface) = r2_dev.neutral.interfaces.get_mut("GigabitEthernet0/0") {
         iface.security_mut().ingress_ipv6_acl = Some("V6_EDGE_IN".to_owned());
     }
 
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", r1_dev)
-        .with_device("r2", r2_dev);
-    Dataplane::from_snapshot(&snap)
+    dataplane_from_devices([("r1", r1_dev), ("r2", r2_dev)])
 }
 
 #[test]
@@ -674,28 +543,17 @@ fn factored_reachability_v6_matches_bdd_and_traceroute_with_acls_and_routes() {
     assert_eq!(decs_v6.interval(decs_v6.len() - 1).hi, u128::MAX);
 
     let start = StartLocation::node_vrf("r1", DEFAULT_VRF);
-
-    // Unconstrained IPv6 destination sweep from 2001:db8:ff::1/128 (any protocol/port).
     let mut fdd = FddArena::new();
     let v6 = fdd.encode_ipv6_only();
-    let src = fdd.encode_ipv6_prefix(
-        FddField::SrcIp,
-        "2001:db8:ff::1/128".parse().expect("src v6"),
-    );
+    let src = fdd.encode_ipv6_prefix(FddField::SrcIp, v6_pfx("2001:db8:ff::1/128"));
     let header_fdd = fdd.and(v6, src);
-
     let factored = FactoredReachabilityEngine::new(&dp).reachability_v6(&start, fdd, header_fdd);
 
-    // Compare against SymbolicReachabilityEngine (ROBDD) and concrete TracerouteEngine.
     let mut bdd = BddArena::new();
     let b_v6 = HeaderSpace::encode_ipv6_only(&mut bdd).expect("v6");
-    let b_src = HeaderSpace::encode_src_ipv6_prefix(
-        &mut bdd,
-        HsIpv6Prefix::new("2001:db8:ff::1".parse().expect("ip"), 128).expect("pfx"),
-    )
-    .expect("src");
+    let b_src =
+        HeaderSpace::encode_src_ipv6_prefix(&mut bdd, hs_v6("2001:db8:ff::1/128")).expect("src");
     let bdd_header = bdd.and(b_v6, b_src).expect("and");
-
     let sym = SymbolicReachabilityEngine::new(&dp)
         .reachability(&mut bdd, &start, bdd_header)
         .expect("sym");
@@ -704,7 +562,6 @@ fn factored_reachability_v6_matches_bdd_and_traceroute_with_acls_and_routes() {
     assert_eq!(
         factored.witnesses.keys().copied().collect::<Vec<_>>(),
         sym.dispositions().keys().copied().collect::<Vec<_>>(),
-        "Factored IPv6 DEC×Policy-AP dispositions must match ROBDD exactly"
     );
     for expected_disp in [
         FlowDisposition::Accepted,
@@ -715,15 +572,16 @@ fn factored_reachability_v6_matches_bdd_and_traceroute_with_acls_and_routes() {
     ] {
         assert!(
             factored.witnesses.contains_key(&expected_disp),
-            "expected IPv6 disposition {expected_disp:?} in factored witnesses"
+            "missing {expected_disp:?}"
         );
     }
     for (&disp, &witness) in &factored.witnesses {
         assert!(witness.src_ip.is_ipv6() && witness.dst_ip.is_ipv6());
-        let traces = trace_engine.trace(&start, witness);
         assert!(
-            traces.iter().any(|t| t.disposition == disp),
-            "factored IPv6 witness {witness:?} must reproduce {disp:?} in concrete traceroute"
+            trace_engine
+                .trace(&start, witness)
+                .iter()
+                .any(|t| t.disposition == disp)
         );
     }
 }
