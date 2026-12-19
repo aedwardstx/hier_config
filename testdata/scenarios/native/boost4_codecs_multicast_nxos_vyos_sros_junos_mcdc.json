@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "name": "boost4_codecs_multicast_nxos_vyos_sros_junos_mcdc",
+  "description": "Boost 4 declarative MC/DC scenario covering NX-OS/VyOS/Junos/SR-OS multicast codecs, full named DSCP QoS class-maps/policy-maps, and 24-route generated static FIB for columnar AnswerTable & FIB compilation coverage.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "nxos-mc",
+      "platform": "CISCO_NXOS",
+      "config": "hostname nxos-mc\nfeature pim\nfeature msdp\nip pim rp-address 10.255.20.1 group-list 239.0.0.0/8\nip pim rp-address 10.255.20.2 group-list 239.128.0.0/9 bidir\nip pim ssm range 232.0.0.0/8\nip pim anycast-rp 10.255.20.1 10.255.20.11\nip pim spt-threshold infinity group-list SPT_INF\nipv6 pim rp-address 2001:db8:ff::1\ninterface loopback0\n ip address 10.255.20.1/32\n ip pim sparse-mode\ninterface Ethernet1/1\n no switchport\n ip address 10.20.1.1/30\n ip pim sparse-mode\n ip pim dr-priority 150\n ipv6 address 2001:db8:20::1/64\n ipv6 pim sparse-mode\n no shutdown\n",
+      "render_targets": [
+        "CISCO_NXOS",
+        "CISCO_IOS",
+        "ARISTA_EOS",
+        "JUNIPER_JUNOS"
+      ]
+    },
+    {
+      "name": "vyos-mc",
+      "platform": "VYOS",
+      "config": "set system host-name vyos-mc\nset interfaces ethernet eth0 address 10.20.1.2/30\nset protocols pim rp address 10.255.20.1 group 239.0.0.0/8\nset protocols pim interface eth0 dr-priority 120\nset protocols igmp interface eth0 version 3\nset protocols igmp interface eth0 join 239.10.1.1\n",
+      "render_targets": [
+        "VYOS",
+        "CISCO_IOS"
+      ]
+    },
+    {
+      "name": "junos-set-mc",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name junos-set-mc\nset interfaces lo0 unit 0 family inet address 10.255.20.3/32\nset interfaces ge-0/0/0 unit 0 family inet address 10.20.2.1/30\nset protocols pim rp static address 10.255.20.3 group-ranges 239.0.0.0/8\nset protocols pim interface ge-0/0/0.0 mode sparse\nset protocols pim interface ge-0/0/0.0 priority 200\nset protocols igmp interface ge-0/0/0.0 version 3\nset protocols msdp local-address 10.255.20.3\nset protocols msdp peer 10.255.20.1\n",
+      "render_targets": [
+        "JUNIPER_JUNOS",
+        "CISCO_XR",
+        "NOKIA_SRL"
+      ]
+    },
+    {
+      "name": "ios-dscp-scale",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-dscp-scale\nclass-map match-any CM_ALL_DSCP\n match dscp cs1\n match dscp cs2\n match dscp cs3\n match dscp cs4\n match dscp cs5\n match dscp cs6\n match dscp cs7\n match dscp af11\n match dscp af12\n match dscp af13\n match dscp af21\n match dscp af22\n match dscp af23\n match dscp af31\n match dscp af32\n match dscp af33\n match dscp af41\n match dscp af42\n match dscp af43\n match dscp ef\n match dscp default\npolicy-map PM_ALL_DSCP\n class CM_ALL_DSCP\n  set dscp af21\n  bandwidth 5000\ninterface Loopback0\n ip address 10.255.20.4 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.20.2.2 255.255.255.252\n service-policy output PM_ALL_DSCP\n no shutdown\n",
+      "generated_static_routes": [
+        {
+          "count": 24,
+          "base_ip": "10.120.0.0",
+          "prefix_len": 24,
+          "next_hop": "10.20.2.1"
+        }
+      ],
+      "render_targets": [
+        "CISCO_IOS",
+        "ARISTA_EOS"
+      ]
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "nxos-mc",
+      "iface1": "Ethernet1/1",
+      "node2": "vyos-mc",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "junos-set-mc",
+      "iface1": "ge-0/0/0.0",
+      "node2": "ios-dscp-scale",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": "ios-dscp-scale"
+      },
+      "expect": {
+        "min_rows": 24
+      }
+    },
+    {
+      "question": "multicast_rp_status",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ]
+}

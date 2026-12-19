@@ -131,6 +131,20 @@ pub(crate) struct ScenarioDevice {
     pub(crate) sdwan_overlay: Option<serde_json::Value>,
     #[serde(default)]
     pub(crate) generated_static_routes: Vec<GeneratedStaticRoutesSpec>,
+    #[serde(default)]
+    pub(crate) active_multicast_sources: Vec<ScenarioActiveMulticastSource>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ScenarioActiveMulticastSource {
+    #[serde(default)]
+    pub(crate) vrf: Option<String>,
+    pub(crate) source: IpAddr,
+    pub(crate) group: IpAddr,
+    #[serde(default)]
+    pub(crate) ingress_iface: Option<String>,
+    #[serde(default)]
+    pub(crate) rate_kbps: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

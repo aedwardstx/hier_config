@@ -144,6 +144,7 @@ use hier_config_topology::{
 use serde::Deserialize;
 
 mod boost3_hooks;
+mod boost4_hooks;
 
 macro_rules! opt_set {
     ($q:ident, $val:expr, $setter:ident) => {

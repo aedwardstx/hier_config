@@ -21,12 +21,12 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _PURE_PASSING: dict[str, tuple[int, int]] = {
-    "hier_config_cloud": (930, 1000),
+    "hier_config_cloud": (940, 1000),
     "hier_config_codecs": (920, 1000),
-    "hier_config_dataplane": (850, 1000),
-    "hier_config_ir": (810, 1000),
-    "hier_config_questions": (860, 1000),
-    "hier_config_topology": (830, 1000),
+    "hier_config_dataplane": (880, 1000),
+    "hier_config_ir": (840, 1000),
+    "hier_config_questions": (880, 1000),
+    "hier_config_topology": (870, 1000),
 }
 
 
