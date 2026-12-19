@@ -22,7 +22,7 @@ use hier_config_codecs::{
     parse_haproxy_lb, parse_linux_network_config, parse_mrv_config, parse_nokia_sros_config,
     parse_openconfig_json, parse_palo_alto_config, parse_panorama_export_json,
 };
-use hier_config_core::Platform;
+use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::Dataplane;
 use hier_config_ir::{DeviceConfig, NeutralConfig, NeutralDeviceConfig};
 use hier_config_questions::{Network, StagedNetwork, detect_platform_from_text};
@@ -892,18 +892,107 @@ pub fn load_scenario_file(path: &Path) -> Result<LoadedDataset, ServerError> {
 }
 
 // ---------------------------------------------------------------------------
-// Generic Config-Directory & Multi-Snapshot Repo Loader
+// Generic Config-Directory & Single Giant Repository Loader
 // ---------------------------------------------------------------------------
 
 const MAX_CONFIG_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_SCAN_DEPTH: usize = 4;
+const MAX_SCAN_DEPTH: usize = 12;
+const SNIFF_BYTES: usize = 4096;
 
 fn is_skipped_dir_name(name: &str) -> bool {
     name.starts_with('.')
         || matches!(
             name,
-            "node_modules" | "target" | "__pycache__" | ".git" | ".venv" | "venv"
+            "node_modules"
+                | "target"
+                | "__pycache__"
+                | ".git"
+                | ".venv"
+                | "venv"
+                | "dist"
+                | "build"
         )
+}
+
+fn is_known_operational_fact_name(stem_lower: &str) -> bool {
+    let norm = stem_lower.replace('-', "_");
+    matches!(
+        norm.as_str(),
+        "interface_status"
+            | "interfaces_status"
+            | "show_interface_status"
+            | "show_interfaces_status"
+            | "lldp"
+            | "lldp_neighbors"
+            | "lldp_neighbor"
+            | "show_lldp"
+            | "show_lldp_neighbors"
+            | "cdp"
+            | "cdp_neighbors"
+            | "cdp_neighbor"
+            | "show_cdp"
+            | "show_cdp_neighbors"
+            | "arp"
+            | "arp_table"
+            | "ip_arp"
+            | "show_arp"
+            | "show_ip_arp"
+            | "mac_table"
+            | "mac_address_table"
+            | "show_mac"
+            | "show_mac_address_table"
+            | "bgp_summary"
+            | "bgp_neighbors"
+            | "bgp_table"
+            | "show_bgp"
+            | "show_ip_bgp"
+            | "ospf_neighbors"
+            | "ospf_database"
+            | "show_ospf"
+            | "show_ip_ospf"
+            | "isis_neighbors"
+            | "isis_adjacencies"
+            | "route_table"
+            | "routing_table"
+            | "show_ip_route"
+            | "inventory"
+            | "ansible_inventory"
+            | "metadata"
+            | "meta"
+            | "facts"
+            | "device_facts"
+            | "ntb_facts"
+            | "collectors"
+            | "collector_metadata"
+            | "snapshot_metadata"
+            | "show_version"
+            | "transceivers"
+            | "optics"
+            | "environment"
+            | "sensors"
+            | "syslog"
+            | "tech_support"
+            | "show_tech"
+            | "layer1_topology"
+            | "topology"
+            | "manifest"
+    )
+}
+
+fn is_non_config_extension(ext_lower: &str) -> bool {
+    const NON_CONFIG_EXTS: &[&str] = &[
+        "yml", "yaml", "toml", "xml", "html", "htm", "xhtml", "css", "scss", "less", "md",
+        "markdown", "rst", "adoc", "tex", "log", "csv", "tsv", "xls", "xlsx", "pkl", "pickle",
+        "msgpack", "avro", "parquet", "db", "sqlite", "sqlite3", "sql", "ndjson", "jsonl", "png",
+        "jpg", "jpeg", "gif", "svg", "ico", "webp", "bmp", "pdf", "zip", "tar", "gz", "tgz", "bz2",
+        "xz", "7z", "rar", "zst", "lz4", "pyc", "pyo", "so", "dylib", "dll", "exe", "bin", "o",
+        "a", "rlib", "wasm", "pcap", "pcapng", "dat", "lock", "sum", "py", "pyi", "rs", "js",
+        "mjs", "cjs", "ts", "tsx", "jsx", "go", "c", "h", "cpp", "hpp", "cc", "java", "kt", "rb",
+        "php", "pl", "sh", "bash", "zsh", "fish", "ps1", "bat", "cmd", "mk", "cmake", "gradle",
+        "tf", "tfvars", "hcl", "j2", "jinja", "jinja2", "pem", "key", "crt", "cer", "der", "p12",
+        "pfx", "pub", "bak", "orig", "swp", "swo", "tmp", "diff", "patch",
+    ];
+    NON_CONFIG_EXTS.contains(&ext_lower)
 }
 
 fn is_known_non_config_file(path: &Path) -> bool {
@@ -915,88 +1004,45 @@ fn is_known_non_config_file(path: &Path) -> bool {
             return true;
         }
         let lower = name.to_ascii_lowercase();
+        if lower.starts_with("readme")
+            || lower.starts_with("license")
+            || lower.starts_with("changelog")
+            || lower.starts_with("contributing")
+            || lower.starts_with("copying")
+            || lower.starts_with("notice")
+        {
+            return true;
+        }
         if matches!(
             lower.as_str(),
-            "readme"
-                | "readme.md"
-                | "readme.txt"
-                | "license"
-                | "license.txt"
-                | "license.md"
-                | "changelog.md"
-                | "cargo.toml"
+            "cargo.toml"
                 | "cargo.lock"
                 | "pyproject.toml"
                 | "package.json"
                 | "package-lock.json"
+                | "poetry.lock"
+                | "uv.lock"
                 | "makefile"
                 | "dockerfile"
+                | "jenkinsfile"
+                | "vagrantfile"
+                | "procfile"
+                | "gemfile"
+                | "codeowners"
+                | "requirements.txt"
+                | "constraints.txt"
         ) {
             return true;
         }
     }
-    matches!(
-        path.extension()
-            .and_then(|s| s.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some(
-            "md" | "rst"
-                | "png"
-                | "jpg"
-                | "jpeg"
-                | "gif"
-                | "svg"
-                | "ico"
-                | "pdf"
-                | "zip"
-                | "tar"
-                | "gz"
-                | "bz2"
-                | "xz"
-                | "7z"
-                | "rar"
-                | "pyc"
-                | "pyo"
-                | "so"
-                | "dylib"
-                | "dll"
-                | "exe"
-                | "bin"
-                | "o"
-                | "a"
-                | "rlib"
-                | "wasm"
-                | "pcap"
-                | "pcapng"
-                | "db"
-                | "sqlite"
-                | "sqlite3"
-                | "parquet"
-                | "csv"
-                | "tsv"
-                | "xls"
-                | "xlsx"
-                | "lock"
-                | "py"
-                | "rs"
-                | "js"
-                | "ts"
-                | "go"
-                | "c"
-                | "h"
-                | "cpp"
-                | "java"
-                | "sh"
-                | "bash"
-                | "zsh"
-                | "ps1"
-                | "bat"
-                | "html"
-                | "htm"
-                | "css"
-        )
-    )
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        && is_known_operational_fact_name(&stem.to_ascii_lowercase())
+    {
+        return true;
+    }
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| is_non_config_extension(&ext.to_ascii_lowercase()))
 }
 
 fn is_preferred_config_ext(path: &Path) -> bool {
@@ -1021,7 +1067,59 @@ fn is_preferred_config_ext(path: &Path) -> bool {
     )
 }
 
-fn is_utf8_text_without_nul(path: &Path) -> bool {
+fn looks_like_non_config_sample(sample: &str) -> bool {
+    let trimmed = sample.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    // Reject Python / YAML serialization dumps (e.g. PyYAML `!!python/object:...`, `__dict__:`).
+    if trimmed.contains("!!python/")
+        || trimmed.contains("__dict__:")
+        || trimmed.contains("__state__:")
+        || trimmed.contains("!!binary")
+        || trimmed.contains("!!omap")
+        || trimmed.contains("!!set")
+    {
+        return true;
+    }
+
+    // Reject YAML document frontmatter (`---`) or `%YAML` directives.
+    if trimmed == "---"
+        || trimmed.starts_with("---\n")
+        || trimmed.starts_with("---\r")
+        || trimmed.starts_with("--- ")
+        || trimmed.starts_with("%YAML ")
+    {
+        return true;
+    }
+
+    // Reject YAML sequence-of-mappings documents (e.g. `- duplex: ...`).
+    if trimmed.starts_with("- ")
+        && (trimmed.contains(": ")
+            || trimmed.contains(":\n")
+            || trimmed.contains(":\r")
+            || trimmed.contains("!!"))
+    {
+        return true;
+    }
+
+    // Reject XML, HTML, and executable shell/script shebangs.
+    let lower_prefix: String = trimmed
+        .chars()
+        .take(32)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    lower_prefix.starts_with("<?xml")
+        || lower_prefix.starts_with("<!doctype html")
+        || lower_prefix.starts_with("<html")
+        || lower_prefix.starts_with("<head")
+        || lower_prefix.starts_with("<body")
+        || lower_prefix.starts_with("<!--")
+        || trimmed.starts_with("#!/")
+}
+
+fn sniff_is_candidate_config(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
@@ -1031,7 +1129,7 @@ fn is_utf8_text_without_nul(path: &Path) -> bool {
     let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; SNIFF_BYTES];
     let Ok(n) = file.read(&mut buf) else {
         return false;
     };
@@ -1039,14 +1137,21 @@ fn is_utf8_text_without_nul(path: &Path) -> bool {
         return false;
     }
     let sample = &buf[..n];
-    if sample.contains(&0) {
+    if sample
+        .iter()
+        .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0c)))
+    {
         return false;
     }
     // Accept valid UTF-8 (allowing a partial trailing multi-byte sequence at buffer boundary).
-    match std::str::from_utf8(sample) {
-        Ok(_) => true,
-        Err(err) => err.error_len().is_none(),
-    }
+    let text = match std::str::from_utf8(sample) {
+        Ok(s) => s,
+        Err(err) if err.error_len().is_none() => {
+            std::str::from_utf8(&sample[..err.valid_up_to()]).unwrap_or("")
+        }
+        Err(_) => return false,
+    };
+    !looks_like_non_config_sample(text)
 }
 
 fn is_candidate_config_file(path: &Path, check_contents: bool) -> bool {
@@ -1054,21 +1159,21 @@ fn is_candidate_config_file(path: &Path, check_contents: bool) -> bool {
         return false;
     }
     if is_preferred_config_ext(path) {
-        return !check_contents || is_utf8_text_without_nul(path);
+        return !check_contents || sniff_is_candidate_config(path);
     }
     if path
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("json"))
     {
-        return true;
+        return !check_contents || sniff_is_candidate_config(path);
     }
-    // Extensionless or other text files: verify UTF-8 without NUL bytes when checking contents,
-    // or accept extensionless files during fast directory discovery.
+    // Extensionless or other text files: verify UTF-8 + non-YAML/binary sniffing when checking
+    // contents, or accept extensionless files during fast directory discovery.
     if path.extension().is_none() {
-        return !check_contents || is_utf8_text_without_nul(path);
+        return !check_contents || sniff_is_candidate_config(path);
     }
-    check_contents && is_utf8_text_without_nul(path)
+    check_contents && sniff_is_candidate_config(path)
 }
 
 fn collect_config_files_recursive(
@@ -1101,118 +1206,72 @@ fn collect_config_files_recursive(
 }
 
 fn count_dir_config_files_fast(dir: &Path) -> usize {
-    let scan_root = if dir.join("configs").is_dir() {
-        dir.join("configs")
-    } else {
-        dir.to_path_buf()
-    };
     let mut files = Vec::new();
-    collect_config_files_recursive(&scan_root, 0, false, &mut files);
+    collect_config_files_recursive(dir, 0, false, &mut files);
     files.len()
 }
 
-/// Discovers loadable config-directory snapshots under one or more repository roots
-/// (`--repos-dir`) without reading or parsing config files at startup.
+fn assign_repo_root_keys(repos_roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::with_capacity(repos_roots.len());
+    let mut used = BTreeSet::new();
+    for root in repos_roots {
+        let base = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("repo");
+        let mut key = base.to_string();
+        let mut suffix = 2usize;
+        while !used.insert(key.clone()) {
+            key = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        out.push((key, root.clone()));
+    }
+    out
+}
+
+/// Discovers each configured `--repos-dir` root as **ONE single giant snapshot/scenario**
+/// (`repo:<dir_name>`) without reading or parsing config files at startup.
 ///
-/// Supports both 1-level (`<root>/<snapshot>/configs/*`) and 2-level
-/// (`<root>/<group>/<snapshot>/configs/*`) layouts.
+/// All config files discovered recursively within a `--repos-dir` belong to that single
+/// snapshot rather than splitting every subdirectory into a separate micro-snapshot.
 #[must_use]
 pub fn discover_repo_dirs(repos_roots: &[PathBuf]) -> Vec<DatasetCatalogEntry> {
     let mut catalog = Vec::new();
-    let mut seen_ids = BTreeSet::new();
 
-    for root in repos_roots {
-        let Ok(entries) = fs::read_dir(root) else {
+    for (repo_key, root) in assign_repo_root_keys(repos_roots) {
+        if !root.is_dir() {
             continue;
-        };
-        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        children.sort();
-
-        for child in children {
-            if !child.is_dir() {
-                continue;
-            }
-            let Some(child_name) = child.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if is_skipped_dir_name(child_name) {
-                continue;
-            }
-
-            // Check if this directory directly has configs/ or config files.
-            let has_direct_configs = child.join("configs").is_dir()
-                || fs::read_dir(&child).is_ok_and(|rd| {
-                    rd.flatten()
-                        .any(|e| is_candidate_config_file(&e.path(), false))
-                });
-
-            if has_direct_configs {
-                let count = count_dir_config_files_fast(&child);
-                if count > 0 {
-                    let id = format!("repo:{child_name}");
-                    if seen_ids.insert(id.clone()) {
-                        catalog.push(DatasetCatalogEntry {
-                            id,
-                            kind: DatasetKind::SnapshotDir,
-                            name: child_name.to_string(),
-                            description: Some(format!(
-                                "Config directory '{child_name}' ({count} files)"
-                            )),
-                            device_count: count,
-                            preset_count: 0,
-                            loaded: false,
-                        });
-                    }
-                }
-                continue;
-            }
-
-            // Otherwise inspect 2nd-level subdirectories (e.g. snapshots/<org>/<snapshot>).
-            let Ok(sub_entries) = fs::read_dir(&child) else {
-                continue;
-            };
-            let mut sub_dirs: Vec<PathBuf> = sub_entries.flatten().map(|e| e.path()).collect();
-            sub_dirs.sort();
-            for sub in sub_dirs {
-                if !sub.is_dir() {
-                    continue;
-                }
-                let Some(sub_name) = sub.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if is_skipped_dir_name(sub_name) {
-                    continue;
-                }
-                let count = count_dir_config_files_fast(&sub);
-                if count == 0 {
-                    continue;
-                }
-                let rel = format!("{child_name}/{sub_name}");
-                let id = format!("repo:{rel}");
-                if seen_ids.insert(id.clone()) {
-                    catalog.push(DatasetCatalogEntry {
-                        id,
-                        kind: DatasetKind::SnapshotDir,
-                        name: rel.clone(),
-                        description: Some(format!("Config directory '{rel}' ({count} files)")),
-                        device_count: count,
-                        preset_count: 0,
-                        loaded: false,
-                    });
-                }
-            }
         }
+        let count = count_dir_config_files_fast(&root);
+        if count == 0 {
+            continue;
+        }
+        catalog.push(DatasetCatalogEntry {
+            id: format!("repo:{repo_key}"),
+            kind: DatasetKind::SnapshotDir,
+            name: repo_key.clone(),
+            description: Some(format!(
+                "Repository directory '{repo_key}' ({count} config files)"
+            )),
+            device_count: count,
+            preset_count: 0,
+            loaded: false,
+        });
     }
 
     catalog.sort_by(|a, b| a.id.cmp(&b.id));
     catalog
 }
 
-/// Loads a `repo:<subpath>` directory from the first matching root in `repos_roots`.
+/// Loads a `repo:<dir_name>` (or explicit sandboxed `repo:<subpath>`) directory from
+/// `repos_roots` as a single giant snapshot.
 ///
 /// # Errors
 ///
-/// Returns [`ServerError`] on sandbox violation, missing directory, or parse failure.
+/// Returns [`ServerError`] on sandbox violation, missing directory, or if no valid config
+/// files can be loaded.
 pub fn load_repo_subdir(
     repos_roots: &[PathBuf],
     rel_path: &str,
@@ -1222,6 +1281,19 @@ pub fn load_repo_subdir(
             "repositories directory not configured (--repos-dir)".to_string(),
         ));
     }
+
+    // Single Giant Scenario Mode: `repo:<dir_name>` loads the entire matching `--repos-dir` root.
+    for (repo_key, root) in assign_repo_root_keys(repos_roots) {
+        if repo_key == rel_path && root.is_dir() {
+            return load_config_dir(
+                format!("repo:{rel_path}"),
+                &root,
+                Some(rel_path.to_string()),
+            );
+        }
+    }
+
+    // Backward-compatible fallback: explicit sandboxed subdirectory under any configured root.
     let mut last_err = None;
     for root in repos_roots {
         match resolve_sandboxed_path(root, Path::new(rel_path)) {
@@ -1243,6 +1315,127 @@ pub fn load_repo_subdir(
     }))
 }
 
+fn is_generic_config_stem(stem: &str) -> bool {
+    let norm = stem.to_ascii_lowercase().replace('-', "_");
+    matches!(
+        norm.as_str(),
+        "running_config"
+            | "running"
+            | "startup_config"
+            | "startup"
+            | "candidate_config"
+            | "config"
+            | "configuration"
+            | "device_config"
+            | "show_running_config"
+            | "show_run"
+            | "cli"
+    )
+}
+
+fn normalize_rel_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Computes clean, collision-free device names for all discovered config files:
+/// - `<device>/running-config` -> `<device>` (when unique)
+/// - `<dir>/<device>.cfg` -> `<device>` (when unique)
+/// - Collisions disambiguated via `<parent>/<device>` -> `<rel_without_ext>` -> `<rel_path>`.
+fn compute_device_names(scan_root: &Path, files: &[PathBuf]) -> Vec<String> {
+    struct Candidates {
+        primary: String,
+        secondary: String,
+        tertiary: String,
+        quaternary: String,
+    }
+
+    let mut entries = Vec::with_capacity(files.len());
+    let mut primary_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut secondary_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tertiary_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    for path in files {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("device")
+            .to_string();
+        let rel = path.strip_prefix(scan_root).unwrap_or(path);
+        let rel_no_ext = normalize_rel_path(&rel.with_extension(""));
+        let rel_full = normalize_rel_path(rel);
+
+        let parent = rel.parent().filter(|p| !p.as_os_str().is_empty());
+        let parent_name = parent
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|&name| !name.eq_ignore_ascii_case("configs"));
+
+        let (primary, secondary) = if is_generic_config_stem(&stem)
+            && let (Some(p), Some(p_name)) = (parent, parent_name)
+        {
+            (p_name.to_string(), normalize_rel_path(p))
+        } else {
+            (stem, rel_no_ext.clone())
+        };
+
+        *primary_counts.entry(primary.clone()).or_insert(0) += 1;
+        *secondary_counts.entry(secondary.clone()).or_insert(0) += 1;
+        *tertiary_counts.entry(rel_no_ext.clone()).or_insert(0) += 1;
+
+        entries.push(Candidates {
+            primary,
+            secondary,
+            tertiary: rel_no_ext,
+            quaternary: rel_full,
+        });
+    }
+
+    entries
+        .into_iter()
+        .map(|c| {
+            if primary_counts.get(&c.primary).copied().unwrap_or(0) == 1 {
+                c.primary
+            } else if secondary_counts.get(&c.secondary).copied().unwrap_or(0) == 1 {
+                c.secondary
+            } else if tertiary_counts.get(&c.tertiary).copied().unwrap_or(0) == 1 {
+                c.tertiary
+            } else {
+                c.quaternary
+            }
+        })
+        .collect()
+}
+
+fn is_known_neutral_json_object(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    const KNOWN_KEYS: &[&str] = &[
+        // DeviceConfig
+        "neutral",
+        "vendor_ext",
+        "residual",
+        "provenance",
+        // NeutralConfig
+        "system",
+        "vrfs",
+        "interfaces",
+        "routing",
+        "policy",
+        "switching",
+        "security",
+        "overlays",
+        "services",
+        "management",
+        "custom",
+        "secrets",
+        "dormant_structures",
+    ];
+    map.keys().any(|k| KNOWN_KEYS.contains(&k.as_str()))
+}
+
+fn is_known_openconfig_json_object(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    map.keys()
+        .any(|k| k.starts_with("openconfig-") || k == "network-instances")
+}
+
 enum DetectedConfigKind {
     Core(Platform),
     Standalone(&'static str),
@@ -1251,10 +1444,13 @@ enum DetectedConfigKind {
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn detect_config_kind(path: &Path, text: &str) -> DetectedConfigKind {
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
     if path
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
     {
         return DetectedConfigKind::Json;
     }
@@ -1364,17 +1560,123 @@ fn detect_config_kind(path: &Path, text: &str) -> DetectedConfigKind {
     DetectedConfigKind::Core(plat)
 }
 
+fn parse_config_json_checked(dev_name: &str, text: &str) -> Option<NeutralDeviceConfig> {
+    let val = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let map = val.as_object()?;
+    if is_known_neutral_json_object(map)
+        && let Ok(dev_cfg) = parse_neutral_json(text, dev_name)
+    {
+        return Some(dev_cfg);
+    }
+    if is_known_openconfig_json_object(map)
+        && let Ok(oc) = parse_openconfig_json(dev_name, text)
+    {
+        return Some(DeviceConfig::from_neutral(oc));
+    }
+    None
+}
+
+fn log_skipped_file(path: &Path, dev_name: &str, reason: &str) {
+    tracing::warn!(
+        path = %path.display(),
+        device = %dev_name,
+        reason,
+        "skipping non-config or unparseable file during directory load"
+    );
+}
+
+fn ingest_config_file(
+    path: &Path,
+    dev_name: String,
+    typed_cli: &mut BTreeMap<String, (Platform, String)>,
+    neutral_overrides: &mut BTreeMap<String, NeutralDeviceConfig>,
+    raw_sources: &mut BTreeMap<String, (Option<Platform>, String)>,
+) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        log_skipped_file(path, &dev_name, "unreadable UTF-8 file");
+        return false;
+    };
+    if text.trim().is_empty()
+        || text.contains("!!python/")
+        || text.contains("__dict__:")
+        || looks_like_non_config_sample(&text)
+    {
+        log_skipped_file(path, &dev_name, "non-config content detected");
+        return false;
+    }
+
+    match detect_config_kind(path, &text) {
+        DetectedConfigKind::Json => {
+            let Some(dev_cfg) = parse_config_json_checked(&dev_name, &text) else {
+                log_skipped_file(path, &dev_name, "not a valid NeutralConfig/OpenConfig JSON");
+                return false;
+            };
+            raw_sources.insert(dev_name.clone(), (None, text));
+            neutral_overrides.insert(dev_name, dev_cfg);
+            true
+        }
+        DetectedConfigKind::Standalone(plat_key) => {
+            match parse_standalone_codec(&dev_name, plat_key, &text) {
+                Ok(neutral) => {
+                    raw_sources.insert(dev_name.clone(), (None, text));
+                    neutral_overrides.insert(dev_name, neutral);
+                    true
+                }
+                Err(err) => {
+                    log_skipped_file(path, &dev_name, &err.to_string());
+                    false
+                }
+            }
+        }
+        DetectedConfigKind::Core(plat) => {
+            if let Err(err) = Tree::from_str(plat, &text) {
+                log_skipped_file(path, &dev_name, &err.to_string());
+                return false;
+            }
+            raw_sources.insert(dev_name.clone(), (Some(plat), text.clone()));
+            typed_cli.insert(dev_name, (plat, text));
+            true
+        }
+    }
+}
+
+fn attach_dir_sidecars(mut net: Network, canon: &Path) -> Network {
+    for l1_name in ["layer1_topology.json", "topology.json"] {
+        let candidate = canon.join(l1_name);
+        if candidate.is_file() {
+            match parse_layer1_file(&candidate) {
+                Ok(l1) => {
+                    net = net.with_layer1(l1);
+                    break;
+                }
+                Err(err) => log_skipped_file(&candidate, l1_name, &err.to_string()),
+            }
+        }
+    }
+    let facts_path = canon.join("facts.json");
+    if facts_path.is_file()
+        && let Ok(facts_text) = fs::read_to_string(&facts_path)
+        && let Ok(facts) = serde_json::from_str::<OperationalFactBundle>(&facts_text)
+    {
+        net = net.with_facts(facts);
+    }
+    net
+}
+
 /// Loads any local directory of network configuration files (`*.cfg`, `*.conf`, `*.txt`,
-/// `*.set`, or UTF-8 config files) with automatic per-file platform detection.
+/// `*.set`, or UTF-8 config files) recursively as **ONE single snapshot** backed by
+/// lazy hydration (`LazySnapshot`).
 ///
-/// Supports both flat directories and nested `configs/` or multi-subdirectory layouts,
-/// plus optional `layer1_topology.json` / `topology.json` / `facts.json`.
+/// Supports flat `<dir>/<device>.cfg` layouts, nested `<dir>/<device>/running-config`
+/// layouts, and multi-subdirectory repositories. Automatically skips non-config files
+/// (YAML/Python dumps, operational facts, docs, binaries) and logs a warning while
+/// skipping any individual file that fails to parse so one corrupt file never aborts
+/// the snapshot.
 ///
 /// # Errors
 ///
 /// Returns [`ServerError`] if `dir` does not exist, is not a directory, or contains no
 /// loadable configuration files.
-#[allow(clippy::too_many_lines)]
 pub fn load_config_dir(
     id: impl Into<String>,
     dir: &Path,
@@ -1394,14 +1696,8 @@ pub fn load_config_dir(
         )));
     }
 
-    let scan_root = if canon.join("configs").is_dir() {
-        canon.join("configs")
-    } else {
-        canon.clone()
-    };
-
     let mut files = Vec::new();
-    collect_config_files_recursive(&scan_root, 0, true, &mut files);
+    collect_config_files_recursive(&canon, 0, true, &mut files);
     if files.is_empty() {
         return Err(ServerError::BadRequest(format!(
             "directory '{}' contains no loadable config files",
@@ -1409,59 +1705,31 @@ pub fn load_config_dir(
         )));
     }
 
-    // Count stem collisions so duplicate filenames across subdirectories are disambiguated.
-    let mut stem_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for path in &files {
-        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-            *stem_counts.entry(stem.to_string()).or_insert(0) += 1;
-        }
-    }
-
+    let dev_names = compute_device_names(&canon, &files);
     let mut typed_cli: BTreeMap<String, (Platform, String)> = BTreeMap::new();
     let mut neutral_overrides: BTreeMap<String, NeutralDeviceConfig> = BTreeMap::new();
     let mut raw_sources: BTreeMap<String, (Option<Platform>, String)> = BTreeMap::new();
+    let mut skipped_count: usize = 0;
 
-    for path in files {
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let dev_name = if stem_counts.get(stem).copied().unwrap_or(0) > 1 {
-            path.strip_prefix(&scan_root)
-                .ok()
-                .and_then(|rel| rel.with_extension("").to_str().map(ToString::to_string))
-                .unwrap_or_else(|| stem.to_string())
-        } else {
-            stem.to_string()
-        };
-
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
-        };
-        if text.trim().is_empty() {
-            continue;
+    for (path, dev_name) in files.into_iter().zip(dev_names) {
+        if !ingest_config_file(
+            &path,
+            dev_name,
+            &mut typed_cli,
+            &mut neutral_overrides,
+            &mut raw_sources,
+        ) {
+            skipped_count += 1;
         }
+    }
 
-        match detect_config_kind(&path, &text) {
-            DetectedConfigKind::Json => {
-                if let Ok(dev_cfg) = parse_neutral_json(&text, &dev_name) {
-                    raw_sources.insert(dev_name.clone(), (None, text));
-                    neutral_overrides.insert(dev_name, dev_cfg);
-                } else if let Ok(oc) = parse_openconfig_json(&dev_name, &text) {
-                    raw_sources.insert(dev_name.clone(), (None, text));
-                    neutral_overrides.insert(dev_name, DeviceConfig::from_neutral(oc));
-                }
-            }
-            DetectedConfigKind::Standalone(plat_key) => {
-                if let Ok(neutral) = parse_standalone_codec(&dev_name, plat_key, &text) {
-                    raw_sources.insert(dev_name.clone(), (None, text));
-                    neutral_overrides.insert(dev_name, neutral);
-                }
-            }
-            DetectedConfigKind::Core(plat) => {
-                raw_sources.insert(dev_name.clone(), (Some(plat), text.clone()));
-                typed_cli.insert(dev_name, (plat, text));
-            }
-        }
+    if skipped_count > 0 {
+        tracing::info!(
+            dir = %canon.display(),
+            loaded_devices = typed_cli.len() + neutral_overrides.len(),
+            skipped_files = skipped_count,
+            "completed directory load with skipped non-config or unparseable files"
+        );
     }
 
     if typed_cli.is_empty() && neutral_overrides.is_empty() {
@@ -1471,23 +1739,7 @@ pub fn load_config_dir(
         )));
     }
 
-    let mut net = Network::from_typed_configs(typed_cli);
-    for l1_name in ["layer1_topology.json", "topology.json"] {
-        let candidate = canon.join(l1_name);
-        if candidate.is_file() {
-            let l1 = parse_layer1_file(&candidate)?;
-            net = net.with_layer1(l1);
-            break;
-        }
-    }
-    let facts_path = canon.join("facts.json");
-    if facts_path.is_file()
-        && let Ok(facts_text) = fs::read_to_string(&facts_path)
-        && let Ok(facts) = serde_json::from_str::<OperationalFactBundle>(&facts_text)
-    {
-        net = net.with_facts(facts);
-    }
-
+    let net = attach_dir_sidecars(Network::from_typed_configs(typed_cli), &canon);
     let holder = if neutral_overrides.is_empty() {
         NetworkHolder::Direct(Arc::new(net))
     } else {
