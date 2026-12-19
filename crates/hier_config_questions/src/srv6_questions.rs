@@ -3,7 +3,7 @@
 
 use hier_config_dataplane::Dataplane;
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerTable, AnswerValue};
 
 /// Returns configured SRv6 locators across devices (`uSID` / full-128, algorithm, encap source).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -12,56 +12,36 @@ pub struct Srv6LocatorsQuestion {
     pub nodes: Vec<String>,
 }
 
+impl_question_builders!(Srv6LocatorsQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+});
+
 impl Srv6LocatorsQuestion {
-    /// Creates a new [`Srv6LocatorsQuestion`] covering all devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned rows to the given device hostnames.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Executes the SRv6 locators query over `dataplane`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("locator", AnswerColumnType::String),
-            AnswerColumn::new("prefix", AnswerColumnType::String),
-            AnswerColumn::new("algorithm", AnswerColumnType::Integer),
-            AnswerColumn::new("is_usid", AnswerColumnType::Boolean),
-            AnswerColumn::new("block_len", AnswerColumnType::Integer),
-            AnswerColumn::new("node_len", AnswerColumnType::Integer),
-            AnswerColumn::new("encap_source", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "locator": Str, "prefix": Str, "algorithm": Int,
+            "is_usid": Bool, "block_len": Int, "node_len": Int, "encap_source": Str,
+        };
 
         let mut rows = Vec::new();
-        for (hostname, dev_cfg) in dataplane.snapshot().devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == hostname) {
-                continue;
-            }
+        for (hostname, dev_cfg) in crate::dsl::filtered_devices(dataplane.snapshot(), &self.nodes) {
             let Some(srv6) = dev_cfg.neutral.srv6() else {
                 continue;
             };
             let encap = srv6.encap_source_address.map(|a| a.to_string());
             for loc in srv6.locators.values() {
                 let (b, n, _) = loc.format.bit_lengths();
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", hostname.as_str())
-                        .with_value("locator", loc.name.as_str())
-                        .with_value("prefix", loc.prefix.to_string())
-                        .with_value("algorithm", i64::from(loc.algorithm))
-                        .with_value("is_usid", loc.format.is_usid())
-                        .with_value("block_len", i64::from(b))
-                        .with_value("node_len", i64::from(n))
-                        .with_value("encap_source", encap.clone()),
-                );
+                rows.push(answer_row! {
+                    "node" => hostname.as_str(), "locator" => loc.name.as_str(),
+                    "prefix" => loc.prefix.to_string(),
+                    "algorithm" => i64::from(loc.algorithm),
+                    "is_usid" => loc.format.is_usid(),
+                    "block_len" => i64::from(b), "node_len" => i64::from(n),
+                    "encap_source" => encap.clone(),
+                });
             }
         }
         AnswerTable::new("srv6Locators", columns).with_rows(rows)
@@ -75,33 +55,19 @@ pub struct Srv6SidTableQuestion {
     pub nodes: Vec<String>,
 }
 
+impl_question_builders!(Srv6SidTableQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+});
+
 impl Srv6SidTableQuestion {
-    /// Creates a new [`Srv6SidTableQuestion`] covering all devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned rows to the given device hostnames.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Executes the SRv6 Local SID Table query over `dataplane`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("sid_prefix", AnswerColumnType::String),
-            AnswerColumn::new("behavior", AnswerColumnType::String),
-            AnswerColumn::new("locator", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("egress_iface", AnswerColumnType::String),
-            AnswerColumn::new("next_hop_node", AnswerColumnType::String),
-            AnswerColumn::new("algorithm", AnswerColumnType::Integer),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "sid_prefix": Str, "behavior": Str, "locator": Str,
+            "vrf": Str, "egress_iface": Str, "next_hop_node": Str, "algorithm": Int,
+        };
 
         let mut rows = Vec::new();
         for (node, tbl) in &dataplane.srv6().sid_tables {
@@ -109,17 +75,15 @@ impl Srv6SidTableQuestion {
                 continue;
             }
             for e in &tbl.entries {
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node.as_str())
-                        .with_value("sid_prefix", e.sid_prefix.to_string())
-                        .with_value("behavior", e.behavior.as_str())
-                        .with_value("locator", e.locator.clone())
-                        .with_value("vrf", e.vrf.clone())
-                        .with_value("egress_iface", e.egress_iface.clone())
-                        .with_value("next_hop_node", e.next_hop_node.clone())
-                        .with_value("algorithm", i64::from(e.algorithm)),
-                );
+                rows.push(answer_row! {
+                    "node" => node.as_str(),
+                    "sid_prefix" => e.sid_prefix.to_string(),
+                    "behavior" => e.behavior.as_str(),
+                    "locator" => e.locator.clone(), "vrf" => e.vrf.clone(),
+                    "egress_iface" => e.egress_iface.clone(),
+                    "next_hop_node" => e.next_hop_node.clone(),
+                    "algorithm" => i64::from(e.algorithm),
+                });
             }
         }
         AnswerTable::new("srv6SidTable", columns).with_rows(rows)
@@ -133,34 +97,20 @@ pub struct Srv6TePoliciesQuestion {
     pub nodes: Vec<String>,
 }
 
+impl_question_builders!(Srv6TePoliciesQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+});
+
 impl Srv6TePoliciesQuestion {
-    /// Creates a new [`Srv6TePoliciesQuestion`] covering all devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned rows to the given headend hostnames.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Executes the SRv6 TE policies query over `dataplane`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("headend", AnswerColumnType::String),
-            AnswerColumn::new("name", AnswerColumnType::String),
-            AnswerColumn::new("color", AnswerColumnType::Integer),
-            AnswerColumn::new("destination", AnswerColumnType::String),
-            AnswerColumn::new("binding_sid", AnswerColumnType::String),
-            AnswerColumn::new("status", AnswerColumnType::String),
-            AnswerColumn::new("sids", AnswerColumnType::List),
-            AnswerColumn::new("usid_carriers", AnswerColumnType::List),
-            AnswerColumn::new("total_cost", AnswerColumnType::Integer),
-        ];
+        let columns = answer_columns! {
+            "headend": Str, "name": Str, "color": Int, "destination": Str,
+            "binding_sid": Str, "status": Str, "sids": List, "usid_carriers": List,
+            "total_cost": Int,
+        };
 
         let mut rows = Vec::new();
         for p in &dataplane.srv6().te_policies {
@@ -181,21 +131,15 @@ impl Srv6TePoliciesQuestion {
                 .iter()
                 .map(|s| AnswerValue::String(s.to_string()))
                 .collect();
-            rows.push(
-                AnswerRow::new()
-                    .with_value("headend", p.headend.as_str())
-                    .with_value("name", p.name.as_str())
-                    .with_value("color", i64::from(p.color))
-                    .with_value("destination", p.destination.to_string())
-                    .with_value("binding_sid", p.binding_sid.map(|b| b.to_string()))
-                    .with_value("status", status_s)
-                    .with_value("sids", AnswerValue::List(sids))
-                    .with_value("usid_carriers", AnswerValue::List(carriers))
-                    .with_value(
-                        "total_cost",
-                        i64::try_from(p.total_cost).unwrap_or(i64::MAX),
-                    ),
-            );
+            rows.push(answer_row! {
+                "headend" => p.headend.as_str(), "name" => p.name.as_str(),
+                "color" => i64::from(p.color),
+                "destination" => p.destination.to_string(),
+                "binding_sid" => p.binding_sid.map(|b| b.to_string()),
+                "status" => status_s, "sids" => AnswerValue::List(sids),
+                "usid_carriers" => AnswerValue::List(carriers),
+                "total_cost" => i64::try_from(p.total_cost).unwrap_or(i64::MAX),
+            });
         }
         AnswerTable::new("srv6TePolicies", columns).with_rows(rows)
     }
@@ -208,35 +152,21 @@ pub struct Srv6TiLfaBackupsQuestion {
     pub nodes: Vec<String>,
 }
 
+impl_question_builders!(Srv6TiLfaBackupsQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+});
+
 impl Srv6TiLfaBackupsQuestion {
-    /// Creates a new [`Srv6TiLfaBackupsQuestion`] covering all devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned rows to the given PLR hostnames.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Executes the SRv6 TI-LFA backups query over `dataplane`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("plr", AnswerColumnType::String),
-            AnswerColumn::new("protected_iface", AnswerColumnType::String),
-            AnswerColumn::new("locator_prefix", AnswerColumnType::String),
-            AnswerColumn::new("backup_iface", AnswerColumnType::String),
-            AnswerColumn::new("backup_neighbor", AnswerColumnType::String),
-            AnswerColumn::new("protection", AnswerColumnType::String),
-            AnswerColumn::new("repair_sids", AnswerColumnType::List),
-            AnswerColumn::new("usid_carriers", AnswerColumnType::List),
-            AnswerColumn::new("verified_loop_free", AnswerColumnType::Boolean),
-            AnswerColumn::new("exceeds_msd", AnswerColumnType::Boolean),
-        ];
+        let columns = answer_columns! {
+            "plr": Str, "protected_iface": Str, "locator_prefix": Str,
+            "backup_iface": Str, "backup_neighbor": Str, "protection": Str,
+            "repair_sids": List, "usid_carriers": List, "verified_loop_free": Bool,
+            "exceeds_msd": Bool,
+        };
 
         let mut rows = Vec::new();
         for b in &dataplane.srv6().ti_lfa_backups {
@@ -253,19 +183,18 @@ impl Srv6TiLfaBackupsQuestion {
                 .iter()
                 .map(|s| AnswerValue::String(s.to_string()))
                 .collect();
-            rows.push(
-                AnswerRow::new()
-                    .with_value("plr", b.plr.as_str())
-                    .with_value("protected_iface", b.protected_iface.as_str())
-                    .with_value("locator_prefix", b.locator_prefix.to_string())
-                    .with_value("backup_iface", b.backup_iface.as_str())
-                    .with_value("backup_neighbor", b.backup_neighbor.as_str())
-                    .with_value("protection", b.protection.as_str())
-                    .with_value("repair_sids", AnswerValue::List(sids))
-                    .with_value("usid_carriers", AnswerValue::List(carriers))
-                    .with_value("verified_loop_free", b.verified_loop_free)
-                    .with_value("exceeds_msd", b.exceeds_msd),
-            );
+            rows.push(answer_row! {
+                "plr" => b.plr.as_str(),
+                "protected_iface" => b.protected_iface.as_str(),
+                "locator_prefix" => b.locator_prefix.to_string(),
+                "backup_iface" => b.backup_iface.as_str(),
+                "backup_neighbor" => b.backup_neighbor.as_str(),
+                "protection" => b.protection.as_str(),
+                "repair_sids" => AnswerValue::List(sids),
+                "usid_carriers" => AnswerValue::List(carriers),
+                "verified_loop_free" => b.verified_loop_free,
+                "exceeds_msd" => b.exceeds_msd,
+            });
         }
         AnswerTable::new("srv6TiLfaBackups", columns).with_rows(rows)
     }

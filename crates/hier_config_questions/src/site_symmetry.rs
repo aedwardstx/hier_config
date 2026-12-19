@@ -22,7 +22,7 @@ use hier_config_ir::{
 use hier_config_topology::NetworkSnapshot;
 use serde::{Deserialize, Serialize};
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerTable, AnswerValue};
 
 /// Standard FNV-1a 128-bit offset basis.
 const FNV1A_128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
@@ -125,19 +125,12 @@ impl SiteSymmetryReport {
     /// row per site.
     #[must_use]
     pub fn to_answer_table(&self) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("site", AnswerColumnType::String),
-            AnswerColumn::new("cohort_id", AnswerColumnType::String),
-            AnswerColumn::new("canonical_site", AnswerColumnType::String),
-            AnswerColumn::new("cohort_size", AnswerColumnType::Integer),
-            AnswerColumn::new("device_count", AnswerColumnType::Integer),
-            AnswerColumn::new("fingerprint", AnswerColumnType::String),
-            AnswerColumn::new("is_snowflake", AnswerColumnType::Boolean),
-            AnswerColumn::new("nearest_cohort", AnswerColumnType::String),
-            AnswerColumn::new("similarity", AnswerColumnType::String),
-            AnswerColumn::new("missing_features", AnswerColumnType::List),
-            AnswerColumn::new("extra_features", AnswerColumnType::List),
-        ];
+        let columns = answer_columns! {
+            "site": Str, "cohort_id": Str, "canonical_site": Str, "cohort_size": Int,
+            "device_count": Int, "fingerprint": Str, "is_snowflake": Bool,
+            "nearest_cohort": Str, "similarity": Str, "missing_features": List,
+            "extra_features": List,
+        };
 
         let snowflake_by_site: BTreeMap<&str, &SnowflakeReport> = self
             .snowflakes
@@ -166,20 +159,18 @@ impl SiteSymmetryReport {
                         .map(AnswerValue::String)
                         .collect()
                 });
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("site", site.as_str())
-                        .with_value("cohort_id", cohort.cohort_id.as_str())
-                        .with_value("canonical_site", cohort.canonical_site.as_str())
-                        .with_value("cohort_size", cohort.members.len())
-                        .with_value("device_count", cohort.device_count_per_site)
-                        .with_value("fingerprint", cohort.fingerprint_hex.as_str())
-                        .with_value("is_snowflake", cohort.is_snowflake)
-                        .with_value("nearest_cohort", nearest)
-                        .with_value("similarity", similarity)
-                        .with_value("missing_features", AnswerValue::List(missing))
-                        .with_value("extra_features", AnswerValue::List(extra)),
-                );
+                rows.push(answer_row! {
+                    "site" => site.as_str(),
+                    "cohort_id" => cohort.cohort_id.as_str(),
+                    "canonical_site" => cohort.canonical_site.as_str(),
+                    "cohort_size" => cohort.members.len(),
+                    "device_count" => cohort.device_count_per_site,
+                    "fingerprint" => cohort.fingerprint_hex.as_str(),
+                    "is_snowflake" => cohort.is_snowflake,
+                    "nearest_cohort" => nearest, "similarity" => similarity,
+                    "missing_features" => AnswerValue::List(missing),
+                    "extra_features" => AnswerValue::List(extra),
+                });
             }
         }
 
@@ -215,28 +206,15 @@ impl Default for SiteSymmetryQuestion {
     }
 }
 
+impl_question_builders!(SiteSymmetryQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+    set site_map: BTreeMap<String, String> => with_site_map,
+    into_set site_delimiter => with_site_delimiter,
+    const_set snowflake_max_size: usize => with_snowflake_max_size,
+});
+
 impl SiteSymmetryQuestion {
-    /// Creates a new [`SiteSymmetryQuestion`] with default delimiter `"-"` and
-    /// `snowflake_max_size = 1`.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Replaces the explicit `device -> site` mapping.
-    #[must_use]
-    pub fn with_site_map(mut self, site_map: BTreeMap<String, String>) -> Self {
-        self.site_map = site_map;
-        self
-    }
-
     /// Inserts a single explicit `device -> site` mapping entry.
     #[must_use]
     pub fn with_site_mapping(mut self, device: impl Into<String>, site: impl Into<String>) -> Self {
@@ -245,19 +223,7 @@ impl SiteSymmetryQuestion {
     }
 
     /// Configures the hostname prefix delimiter for automatic site grouping.
-    #[must_use]
-    pub fn with_site_delimiter(mut self, delimiter: impl Into<String>) -> Self {
-        self.site_delimiter = delimiter.into();
-        self
-    }
-
     /// Configures the maximum cohort size eligible for snowflake flagging.
-    #[must_use]
-    pub const fn with_snowflake_max_size(mut self, max_size: usize) -> Self {
-        self.snowflake_max_size = max_size;
-        self
-    }
-
     /// Resolves the logical site name for `device_name`.
     #[must_use]
     pub fn resolve_site_name(&self, device_name: &str) -> String {
@@ -279,10 +245,7 @@ impl SiteSymmetryQuestion {
         let mut grouped: BTreeMap<String, Vec<(&str, &NeutralDeviceConfig)>> = BTreeMap::new();
         let mut total_devices = 0_usize;
 
-        for (node, device) in snapshot.devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
-                continue;
-            }
+        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             total_devices += 1;
             let site = self.resolve_site_name(node);
             grouped

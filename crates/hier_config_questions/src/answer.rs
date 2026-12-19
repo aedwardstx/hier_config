@@ -1374,118 +1374,11 @@ impl Serialize for ColumnarRowsSeqSerializer<'_> {
     }
 }
 
-struct SegmentedColumnarRowsSeqSerializer<'a> {
-    chunks: &'a [Arc<ColumnarTable>],
-    row_count: usize,
-}
-
-fn materialize_segmented_rows(
-    chunks: &[Arc<ColumnarTable>],
-    row_count: usize,
-    capacity: usize,
-) -> Vec<AnswerRow> {
-    let mut rows = Vec::with_capacity(capacity);
-    let mut emitted = 0usize;
-    for chunk in chunks {
-        let take = chunk.row_count.min(row_count.saturating_sub(emitted));
-        for i in 0..take {
-            rows.push(AnswerRow::from_columnar(Arc::clone(chunk), i));
-        }
-        emitted += take;
-        if emitted >= row_count {
-            break;
-        }
-    }
-    rows
-}
-
-fn is_segmented_sorted(
-    chunks: &[Arc<ColumnarTable>],
-    row_count: usize,
-    columns: &[AnswerColumn],
-) -> bool {
-    let mut emitted = 0usize;
-    let mut prev_tail: Option<(&ColumnarTable, usize, Vec<Option<usize>>)> = None;
-    for chunk in chunks {
-        let take = chunk.row_count.min(row_count.saturating_sub(emitted));
-        if take == 0 {
-            break;
-        }
-        let col_indices: Vec<Option<usize>> = columns
-            .iter()
-            .map(|c| chunk.schema.index_of(&c.name))
-            .collect();
-        if let Some((prev_chunk, prev_row, ref prev_cols)) = prev_tail
-            && prev_chunk.cmp_cross_table_rows(prev_row, chunk, 0, prev_cols) == Ordering::Greater
-        {
-            return false;
-        }
-        if !(0..take - 1).all(|i| chunk.cmp_rows(i, i + 1, &col_indices) != Ordering::Greater) {
-            return false;
-        }
-        prev_tail = Some((chunk, take - 1, col_indices));
-        emitted += take;
-        if emitted >= row_count {
-            break;
-        }
-    }
-    true
-}
-
-impl Serialize for SegmentedColumnarRowsSeqSerializer<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.row_count))?;
-        let mut emitted = 0usize;
-        for chunk in self.chunks {
-            let take = chunk.row_count.min(self.row_count.saturating_sub(emitted));
-            for row_idx in 0..take {
-                seq.serialize_element(&ColumnarRowSerializer {
-                    table: chunk,
-                    row_idx,
-                })?;
-            }
-            emitted += take;
-            if emitted >= self.row_count {
-                break;
-            }
-        }
-        seq.end()
-    }
-}
-
-struct LazySegmentedColumnarRowsSeqSerializer<'a> {
-    provider: &'a dyn LazyTableSegmentProvider,
-    chunk_count: usize,
-    row_count: usize,
-}
-
-impl Serialize for LazySegmentedColumnarRowsSeqSerializer<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.row_count))?;
-        let mut emitted = 0usize;
-        for chunk_idx in 0..self.chunk_count {
-            if emitted >= self.row_count {
-                break;
-            }
-            let chunk = self.provider.build_chunk(chunk_idx);
-            let take = chunk.row_count.min(self.row_count.saturating_sub(emitted));
-            for row_idx in 0..take {
-                seq.serialize_element(&ColumnarRowSerializer {
-                    table: &chunk,
-                    row_idx,
-                })?;
-            }
-            emitted += take;
-        }
-        seq.end()
-    }
-}
-
-fn materialize_lazy_segmented_rows(
-    provider: &dyn LazyTableSegmentProvider,
+fn materialize_chunks(
     chunk_count: usize,
     row_count: usize,
     capacity: usize,
+    get_chunk: impl Fn(usize) -> Arc<ColumnarTable>,
 ) -> Vec<AnswerRow> {
     let mut rows = Vec::with_capacity(capacity);
     let mut emitted = 0usize;
@@ -1493,7 +1386,7 @@ fn materialize_lazy_segmented_rows(
         if emitted >= row_count {
             break;
         }
-        let chunk = provider.build_chunk(chunk_idx);
+        let chunk = get_chunk(chunk_idx);
         let take = chunk.row_count.min(row_count.saturating_sub(emitted));
         for i in 0..take {
             rows.push(AnswerRow::from_columnar(Arc::clone(&chunk), i));
@@ -1503,11 +1396,11 @@ fn materialize_lazy_segmented_rows(
     rows
 }
 
-fn is_lazy_segmented_sorted(
-    provider: &dyn LazyTableSegmentProvider,
+fn is_chunks_sorted(
     chunk_count: usize,
     row_count: usize,
     columns: &[AnswerColumn],
+    get_chunk: impl Fn(usize) -> Arc<ColumnarTable>,
 ) -> bool {
     let mut emitted = 0usize;
     let mut prev_tail: Option<(Arc<ColumnarTable>, usize, Vec<Option<usize>>)> = None;
@@ -1515,7 +1408,7 @@ fn is_lazy_segmented_sorted(
         if emitted >= row_count {
             break;
         }
-        let chunk = provider.build_chunk(chunk_idx);
+        let chunk = get_chunk(chunk_idx);
         let take = chunk.row_count.min(row_count.saturating_sub(emitted));
         if take == 0 {
             continue;
@@ -1536,6 +1429,34 @@ fn is_lazy_segmented_sorted(
         emitted += take;
     }
     true
+}
+
+struct ChunkedColumnarRowsSeqSerializer<F> {
+    chunk_count: usize,
+    row_count: usize,
+    get_chunk: F,
+}
+
+impl<F: Fn(usize) -> Arc<ColumnarTable>> Serialize for ChunkedColumnarRowsSeqSerializer<F> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.row_count))?;
+        let mut emitted = 0usize;
+        for chunk_idx in 0..self.chunk_count {
+            if emitted >= self.row_count {
+                break;
+            }
+            let chunk = (self.get_chunk)(chunk_idx);
+            let take = chunk.row_count.min(self.row_count.saturating_sub(emitted));
+            for row_idx in 0..take {
+                seq.serialize_element(&ColumnarRowSerializer {
+                    table: &chunk,
+                    row_idx,
+                })?;
+            }
+            emitted += take;
+        }
+        seq.end()
+    }
 }
 
 /// Streaming iterator over rows of an [`AnswerTable`] without materializing a
@@ -1764,9 +1685,10 @@ impl Serialize for AnswerTable {
                 chunks, row_count, ..
             } => s.serialize_field(
                 "rows",
-                &SegmentedColumnarRowsSeqSerializer {
-                    chunks,
+                &ChunkedColumnarRowsSeqSerializer {
+                    chunk_count: chunks.len(),
                     row_count: *row_count,
+                    get_chunk: |i| Arc::clone(&chunks[i]),
                 },
             )?,
             TableStorage::LazySegmented {
@@ -1776,10 +1698,10 @@ impl Serialize for AnswerTable {
                 ..
             } => s.serialize_field(
                 "rows",
-                &LazySegmentedColumnarRowsSeqSerializer {
-                    provider: provider.as_ref(),
+                &ChunkedColumnarRowsSeqSerializer {
                     chunk_count: chunk_ends.len().min(provider.chunk_count()),
                     row_count: *row_count,
+                    get_chunk: |i| provider.build_chunk(i),
                 },
             )?,
         }
@@ -1936,7 +1858,9 @@ impl AnswerTable {
             TableStorage::SegmentedColumnar {
                 chunks, row_count, ..
             } => {
-                let mut rows = materialize_segmented_rows(chunks, *row_count, *row_count + 1);
+                let mut rows = materialize_chunks(chunks.len(), *row_count, *row_count + 1, |i| {
+                    Arc::clone(&chunks[i])
+                });
                 rows.push(row);
                 self.storage = TableStorage::Rows(rows);
             }
@@ -1947,12 +1871,9 @@ impl AnswerTable {
                 ..
             } => {
                 let chunk_count = chunk_ends.len().min(provider.chunk_count());
-                let mut rows = materialize_lazy_segmented_rows(
-                    provider.as_ref(),
-                    chunk_count,
-                    *row_count,
-                    *row_count + 1,
-                );
+                let mut rows = materialize_chunks(chunk_count, *row_count, *row_count + 1, |i| {
+                    provider.build_chunk(i)
+                });
                 rows.push(row);
                 self.storage = TableStorage::Rows(rows);
             }
@@ -2103,10 +2024,11 @@ impl AnswerTable {
                 chunks, row_count, ..
             } => {
                 let n = *row_count;
-                if n <= 1 || is_segmented_sorted(chunks, n, columns) {
+                if n <= 1 || is_chunks_sorted(chunks.len(), n, columns, |i| Arc::clone(&chunks[i]))
+                {
                     return;
                 }
-                let rows = materialize_segmented_rows(chunks, n, n);
+                let rows = materialize_chunks(chunks.len(), n, n, |i| Arc::clone(&chunks[i]));
                 self.storage = TableStorage::Rows(rows);
                 self.sort_rows();
             }
@@ -2118,10 +2040,11 @@ impl AnswerTable {
             } => {
                 let n = *row_count;
                 let chunk_count = chunk_ends.len().min(provider.chunk_count());
-                if n <= 1 || is_lazy_segmented_sorted(provider.as_ref(), chunk_count, n, columns) {
+                if n <= 1 || is_chunks_sorted(chunk_count, n, columns, |i| provider.build_chunk(i))
+                {
                     return;
                 }
-                let rows = materialize_lazy_segmented_rows(provider.as_ref(), chunk_count, n, n);
+                let rows = materialize_chunks(chunk_count, n, n, |i| provider.build_chunk(i));
                 self.storage = TableStorage::Rows(rows);
                 self.sort_rows();
             }
@@ -2161,8 +2084,11 @@ impl AnswerTable {
                 row_count,
                 materialized,
                 ..
-            } => materialized
-                .get_or_init(|| materialize_segmented_rows(chunks, *row_count, *row_count)),
+            } => materialized.get_or_init(|| {
+                materialize_chunks(chunks.len(), *row_count, *row_count, |i| {
+                    Arc::clone(&chunks[i])
+                })
+            }),
             TableStorage::LazySegmented {
                 provider,
                 chunk_ends,
@@ -2171,12 +2097,9 @@ impl AnswerTable {
                 ..
             } => materialized.get_or_init(|| {
                 let chunk_count = chunk_ends.len().min(provider.chunk_count());
-                materialize_lazy_segmented_rows(
-                    provider.as_ref(),
-                    chunk_count,
-                    *row_count,
-                    *row_count,
-                )
+                materialize_chunks(chunk_count, *row_count, *row_count, |i| {
+                    provider.build_chunk(i)
+                })
             }),
         }
     }

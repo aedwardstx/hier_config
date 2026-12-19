@@ -36,7 +36,7 @@ use hier_config_ir::{
 use hier_config_topology::{ExternalBgpAnnouncement, NetworkSnapshot};
 use serde::{Deserialize, Serialize};
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable};
+use crate::answer::AnswerTable;
 use crate::questions::disposition_name;
 
 /// Default BGP hold time in milliseconds (RFC 4271: 180 seconds).
@@ -234,44 +234,15 @@ pub struct ResiliencyScannerQuestion {
     pub probe_flows: Vec<ResiliencyProbeFlow>,
 }
 
+impl_question_builders!(ResiliencyScannerQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+    push recovery_policies: RecoverySloPolicy => with_recovery_policy,
+    const_some min_bandwidth_bps: u64 => with_min_bandwidth_bps,
+    push probe_flows: ResiliencyProbeFlow => with_probe_flow,
+});
+
 impl ResiliencyScannerQuestion {
-    /// Creates a new zero-config [`ResiliencyScannerQuestion`] covering all devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts scanning to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Appends a [`RecoverySloPolicy`] budget to check against routing timers.
-    #[must_use]
-    pub fn with_recovery_policy(mut self, policy: RecoverySloPolicy) -> Self {
-        self.recovery_policies.push(policy);
-        self
-    }
-
-    /// Sets the minimum surviving bandwidth threshold in bits per second
-    /// enforced after any single-link failure.
-    #[must_use]
-    pub const fn with_min_bandwidth_bps(mut self, min_bandwidth_bps: u64) -> Self {
-        self.min_bandwidth_bps = Some(min_bandwidth_bps);
-        self
-    }
-
-    /// Appends an explicit [`ResiliencyProbeFlow`] for post-failure symmetry
-    /// and capacity checks.
-    #[must_use]
-    pub fn with_probe_flow(mut self, probe: ResiliencyProbeFlow) -> Self {
-        self.probe_flows.push(probe);
-        self
-    }
-
-    /// Executes the resiliency scan over `dataplane` and returns ranked
     /// [`ResiliencyIssue`] findings sorted deterministically by severity
     /// (highest first), blast radius (largest first), kind, node, and resource.
     #[must_use]
@@ -302,26 +273,21 @@ impl ResiliencyScannerQuestion {
     /// [`AnswerTable`].
     #[must_use]
     pub fn execute_table(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("kind", AnswerColumnType::String),
-            AnswerColumn::new("severity", AnswerColumnType::String),
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("resource", AnswerColumnType::String),
-            AnswerColumn::new("blast_radius", AnswerColumnType::Integer),
-            AnswerColumn::new("summary", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "kind": Str, "severity": Str, "node": Str, "resource": Str,
+            "blast_radius": Int, "summary": Str,
+        };
 
         let rows = self
             .execute(dataplane)
             .into_iter()
             .map(|issue| {
-                AnswerRow::new()
-                    .with_value("kind", issue.kind.as_str())
-                    .with_value("severity", issue.severity.as_str())
-                    .with_value("node", issue.node)
-                    .with_value("resource", issue.resource)
-                    .with_value("blast_radius", issue.blast_radius)
-                    .with_value("summary", issue.summary)
+                answer_row! {
+                    "kind" => issue.kind.as_str(),
+                    "severity" => issue.severity.as_str(), "node" => issue.node,
+                    "resource" => issue.resource,
+                    "blast_radius" => issue.blast_radius, "summary" => issue.summary,
+                }
             })
             .collect();
 
@@ -959,52 +925,22 @@ impl Default for ControlPlaneSecurityQuestion {
     }
 }
 
+impl_question_builders!(ControlPlaneSecurityQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+    const_set require_max_prefix_on_ibgp: bool => with_require_max_prefix_on_ibgp,
+    const_set require_auth_on_ibgp: bool => with_require_auth_on_ibgp,
+    const_set check_copp: bool => with_check_copp,
+});
+
 impl ControlPlaneSecurityQuestion {
-    /// Creates a new [`ControlPlaneSecurityQuestion`] with all security checks enabled.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts auditing to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Controls whether `maximum-prefix` is required on iBGP peers as well as eBGP peers.
-    #[must_use]
-    pub const fn with_require_max_prefix_on_ibgp(mut self, require: bool) -> Self {
-        self.require_max_prefix_on_ibgp = require;
-        self
-    }
-
-    /// Controls whether TCP MD5 / TCP-AO authentication is required on iBGP peers.
-    #[must_use]
-    pub const fn with_require_auth_on_ibgp(mut self, require: bool) -> Self {
-        self.require_auth_on_ibgp = require;
-        self
-    }
-
-    /// Controls whether Control Plane Policing (`CoPP`) presence is audited.
-    #[must_use]
-    pub const fn with_check_copp(mut self, check: bool) -> Self {
-        self.check_copp = check;
-        self
-    }
-
-    /// Executes control-plane security checks over `snapshot` and returns
     /// deterministically ordered [`ControlPlaneSecurityFinding`] items.
     #[must_use]
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> Vec<ControlPlaneSecurityFinding> {
         let mut findings = Vec::new();
         let ip_owners = build_snapshot_ip_owners(snapshot);
 
-        for (node_name, dev) in snapshot.devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node_name) {
-                continue;
-            }
+        for (node_name, dev) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             let residual_lines = dev.residual.leaf_lineages();
 
             for bgp in &dev.neutral.routing.bgp_processes {
@@ -1164,26 +1100,20 @@ impl ControlPlaneSecurityQuestion {
     /// Executes control-plane security checks and returns a deterministic [`AnswerTable`].
     #[must_use]
     pub fn execute_table(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("kind", AnswerColumnType::String),
-            AnswerColumn::new("severity", AnswerColumnType::String),
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("peer", AnswerColumnType::String),
-            AnswerColumn::new("summary", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "kind": Str, "severity": Str, "node": Str, "vrf": Str, "peer": Str,
+            "summary": Str,
+        };
 
         let rows = self
             .execute(snapshot)
             .into_iter()
             .map(|f| {
-                AnswerRow::new()
-                    .with_value("kind", f.kind.as_str())
-                    .with_value("severity", f.severity.as_str())
-                    .with_value("node", f.node)
-                    .with_value("vrf", f.vrf)
-                    .with_value("peer", f.peer)
-                    .with_value("summary", f.summary)
+                answer_row! {
+                    "kind" => f.kind.as_str(), "severity" => f.severity.as_str(),
+                    "node" => f.node, "vrf" => f.vrf, "peer" => f.peer,
+                    "summary" => f.summary,
+                }
             })
             .collect();
 
@@ -1312,6 +1242,15 @@ pub struct RouteLeakSimulationQuestion {
     pub quarantine_nodes: BTreeSet<String>,
 }
 
+impl_question_builders!(RouteLeakSimulationQuestion {
+    into_set target_vrf => with_vrf,
+    const_some peer_ip: IpAddr => with_peer_ip,
+    const_some next_hop_ip: IpAddr => with_next_hop_ip,
+    const_set origin_as: u32 => with_origin_as,
+    set communities: BTreeSet<String> => with_communities,
+    set quarantine_nodes: BTreeSet<String> => with_quarantine_nodes,
+});
+
 impl RouteLeakSimulationQuestion {
     /// Creates a new [`RouteLeakSimulationQuestion`] targeting `target_node` in [`DEFAULT_VRF`].
     #[must_use]
@@ -1328,50 +1267,11 @@ impl RouteLeakSimulationQuestion {
         }
     }
 
-    /// Overrides the target VRF name.
-    #[must_use]
-    pub fn with_vrf(mut self, vrf: impl Into<String>) -> Self {
-        self.target_vrf = vrf.into();
-        self
-    }
-
     /// Sets the source BGP peer IP on `target_node` (matched against configured
-    /// BGP neighbors so inbound import filters are evaluated).
-    #[must_use]
-    pub const fn with_peer_ip(mut self, peer_ip: IpAddr) -> Self {
-        self.peer_ip = Some(peer_ip);
-        self
-    }
-
     /// Overrides the BGP next-hop IP for the injected announcement.
-    #[must_use]
-    pub const fn with_next_hop_ip(mut self, next_hop_ip: IpAddr) -> Self {
-        self.next_hop_ip = Some(next_hop_ip);
-        self
-    }
-
     /// Sets the originating ASN in the injected announcement's `AS_PATH`.
-    #[must_use]
-    pub const fn with_origin_as(mut self, origin_as: u32) -> Self {
-        self.origin_as = origin_as;
-        self
-    }
-
     /// Attaches BGP standard community strings to the injected announcement.
-    #[must_use]
-    pub fn with_communities(mut self, communities: BTreeSet<String>) -> Self {
-        self.communities = communities;
-        self
-    }
-
     /// Sets the allowed quarantine node set (devices permitted to hold the route
-    /// locally while blocking propagation outside the boundary).
-    #[must_use]
-    pub fn with_quarantine_nodes(mut self, nodes: BTreeSet<String>) -> Self {
-        self.quarantine_nodes = nodes;
-        self
-    }
-
     /// Executes the route-leak fault injection against `base_dataplane` and
     /// returns the computed [`RouteLeakBlastRadius`].
     #[must_use]
@@ -1468,33 +1368,27 @@ impl RouteLeakSimulationQuestion {
     /// deterministic [`AnswerTable`].
     #[must_use]
     pub fn execute_table(&self, base_dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("scenario", AnswerColumnType::String),
-            AnswerColumn::new("target_node", AnswerColumnType::String),
-            AnswerColumn::new("target_vrf", AnswerColumnType::String),
-            AnswerColumn::new("affected_node", AnswerColumnType::String),
-            AnswerColumn::new("affected_vrf", AnswerColumnType::String),
-            AnswerColumn::new("prefix", AnswerColumnType::String),
-            AnswerColumn::new("installed_in_rib", AnswerColumnType::Boolean),
-            AnswerColumn::new("installed_in_bgp", AnswerColumnType::Boolean),
-            AnswerColumn::new("contained", AnswerColumnType::Boolean),
-        ];
+        let columns = answer_columns! {
+            "scenario": Str, "target_node": Str, "target_vrf": Str,
+            "affected_node": Str, "affected_vrf": Str, "prefix": Str,
+            "installed_in_rib": Bool, "installed_in_bgp": Bool, "contained": Bool,
+        };
 
         let radius = self.execute(base_dataplane);
         let rows = radius
             .leaked_routes
             .into_iter()
             .map(|impact| {
-                AnswerRow::new()
-                    .with_value("scenario", radius.scenario.as_str())
-                    .with_value("target_node", radius.target_node.as_str())
-                    .with_value("target_vrf", radius.target_vrf.as_str())
-                    .with_value("affected_node", impact.node)
-                    .with_value("affected_vrf", impact.vrf)
-                    .with_value("prefix", impact.prefix.to_string())
-                    .with_value("installed_in_rib", impact.installed_in_rib)
-                    .with_value("installed_in_bgp", impact.installed_in_bgp)
-                    .with_value("contained", radius.contained)
+                answer_row! {
+                    "scenario" => radius.scenario.as_str(),
+                    "target_node" => radius.target_node.as_str(),
+                    "target_vrf" => radius.target_vrf.as_str(),
+                    "affected_node" => impact.node, "affected_vrf" => impact.vrf,
+                    "prefix" => impact.prefix.to_string(),
+                    "installed_in_rib" => impact.installed_in_rib,
+                    "installed_in_bgp" => impact.installed_in_bgp,
+                    "contained" => radius.contained,
+                }
             })
             .collect();
 

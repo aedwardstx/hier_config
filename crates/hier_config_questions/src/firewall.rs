@@ -6,7 +6,7 @@ use hier_config_dataplane::{Dataplane, Flow, StartLocation, TracerouteEngine};
 use hier_config_ir::AclAction;
 use hier_config_topology::NetworkSnapshot;
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerTable, AnswerValue};
 use crate::assertions::AssertionResult;
 use crate::questions::disposition_name;
 
@@ -31,61 +31,25 @@ pub struct ZonePoliciesQuestion {
     pub actions: Vec<AclAction>,
 }
 
+impl_question_builders!(ZonePoliciesQuestion {
+    new_default,
+    push_into nodes => with_node,
+    push_into src_zones => with_src_zone,
+    push_into dst_zones => with_dst_zone,
+    push actions: AclAction => with_action,
+});
+
 impl ZonePoliciesQuestion {
-    /// Creates an unfiltered [`ZonePoliciesQuestion`].
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts results to `node`.
-    #[must_use]
-    pub fn with_node(mut self, node: impl Into<String>) -> Self {
-        self.nodes.push(node.into());
-        self
-    }
-
-    /// Restricts results to rules matching source zone `zone`.
-    #[must_use]
-    pub fn with_src_zone(mut self, zone: impl Into<String>) -> Self {
-        self.src_zones.push(zone.into());
-        self
-    }
-
-    /// Restricts results to rules matching destination zone `zone`.
-    #[must_use]
-    pub fn with_dst_zone(mut self, zone: impl Into<String>) -> Self {
-        self.dst_zones.push(zone.into());
-        self
-    }
-
-    /// Restricts results to rules with `action`.
-    #[must_use]
-    pub fn with_action(mut self, action: AclAction) -> Self {
-        self.actions.push(action);
-        self
-    }
-
     /// Executes the question against `snapshot`, returning a deterministic [`AnswerTable`].
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("rule_index", AnswerColumnType::Integer),
-            AnswerColumn::new("rule_name", AnswerColumnType::String),
-            AnswerColumn::new("src_zones", AnswerColumnType::List),
-            AnswerColumn::new("dst_zones", AnswerColumnType::List),
-            AnswerColumn::new("src_prefixes", AnswerColumnType::List),
-            AnswerColumn::new("dst_prefixes", AnswerColumnType::List),
-            AnswerColumn::new("applications", AnswerColumnType::List),
-            AnswerColumn::new("action", AnswerColumnType::String),
-            AnswerColumn::new("stateful", AnswerColumnType::Boolean),
-            AnswerColumn::new("log", AnswerColumnType::Boolean),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "rule_index": Int, "rule_name": Str, "src_zones": List,
+            "dst_zones": List, "src_prefixes": List, "dst_prefixes": List,
+            "applications": List, "action": Str, "stateful": Bool, "log": Bool,
+        };
 
         let mut rows = Vec::new();
-        for (node_name, device) in snapshot.devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node_name) {
-                continue;
-            }
+        for (node_name, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for (idx, rule) in device.neutral.zone_policies().iter().enumerate() {
                 if !self.actions.is_empty() && !self.actions.contains(&rule.action) {
                     continue;
@@ -120,20 +84,17 @@ impl ZonePoliciesQuestion {
                 let applications: Vec<AnswerValue> =
                     rule.applications.iter().map(AnswerValue::from).collect();
 
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", node_name.clone())
-                        .with_value("rule_index", idx)
-                        .with_value("rule_name", rule.name.clone())
-                        .with_value("src_zones", AnswerValue::List(src_zones))
-                        .with_value("dst_zones", AnswerValue::List(dst_zones))
-                        .with_value("src_prefixes", AnswerValue::List(src_prefixes))
-                        .with_value("dst_prefixes", AnswerValue::List(dst_prefixes))
-                        .with_value("applications", AnswerValue::List(applications))
-                        .with_value("action", action_name(rule.action))
-                        .with_value("stateful", rule.stateful)
-                        .with_value("log", rule.log),
-                );
+                rows.push(answer_row! {
+                    "node" => node_name.clone(), "rule_index" => idx,
+                    "rule_name" => rule.name.clone(),
+                    "src_zones" => AnswerValue::List(src_zones),
+                    "dst_zones" => AnswerValue::List(dst_zones),
+                    "src_prefixes" => AnswerValue::List(src_prefixes),
+                    "dst_prefixes" => AnswerValue::List(dst_prefixes),
+                    "applications" => AnswerValue::List(applications),
+                    "action" => action_name(rule.action),
+                    "stateful" => rule.stateful, "log" => rule.log,
+                });
             }
         }
 
@@ -166,42 +127,30 @@ pub fn assert_stateful_bidirectional_reachability(
     for bt in &results {
         if !bt.forward_trace.disposition.is_successful() {
             total_pairs += 1;
-            failing_rows.push(
-                AnswerRow::new()
-                    .with_value(
-                        "forward_disposition",
-                        disposition_name(bt.forward_trace.disposition),
-                    )
-                    .with_value("reverse_disposition", AnswerValue::Null)
-                    .with_value("sessions_created", bt.sessions.len()),
-            );
+            failing_rows.push(answer_row! {
+                "forward_disposition" => disposition_name(bt.forward_trace.disposition),
+                "reverse_disposition" => AnswerValue::Null,
+                "sessions_created" => bt.sessions.len(),
+            });
             continue;
         }
         if bt.reverse_traces.is_empty() {
             total_pairs += 1;
-            failing_rows.push(
-                AnswerRow::new()
-                    .with_value(
-                        "forward_disposition",
-                        disposition_name(bt.forward_trace.disposition),
-                    )
-                    .with_value("reverse_disposition", AnswerValue::Null)
-                    .with_value("sessions_created", bt.sessions.len()),
-            );
+            failing_rows.push(answer_row! {
+                "forward_disposition" => disposition_name(bt.forward_trace.disposition),
+                "reverse_disposition" => AnswerValue::Null,
+                "sessions_created" => bt.sessions.len(),
+            });
             continue;
         }
         for rev in &bt.reverse_traces {
             total_pairs += 1;
             if !rev.disposition.is_successful() {
-                failing_rows.push(
-                    AnswerRow::new()
-                        .with_value(
-                            "forward_disposition",
-                            disposition_name(bt.forward_trace.disposition),
-                        )
-                        .with_value("reverse_disposition", disposition_name(rev.disposition))
-                        .with_value("sessions_created", bt.sessions.len()),
-                );
+                failing_rows.push(answer_row! {
+                    "forward_disposition" => disposition_name(bt.forward_trace.disposition),
+                    "reverse_disposition" => disposition_name(rev.disposition),
+                    "sessions_created" => bt.sessions.len(),
+                });
             }
         }
     }

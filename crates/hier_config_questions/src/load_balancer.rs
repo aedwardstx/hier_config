@@ -9,10 +9,10 @@ use hier_config_dataplane::{
     Dataplane, Flow, FlowDisposition, StartLocation, TraceHopStep, TracerouteEngine,
     healthy_pool_members,
 };
-use hier_config_ir::SnatMode;
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerTable, AnswerValue};
 use crate::assertions::AssertionResult;
+use crate::dsl::{filtered_devices, format_snat_mode};
 use crate::questions::disposition_name;
 
 /// Batfish-analogous question reporting configured virtual servers (VIPs),
@@ -25,56 +25,29 @@ pub struct VirtualServersQuestion {
     pub vips: Vec<IpAddr>,
 }
 
+impl_question_builders!(VirtualServersQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+    set vips: Vec<IpAddr> => with_vips,
+});
+
 impl VirtualServersQuestion {
-    /// Creates a new [`VirtualServersQuestion`] covering all devices and VIPs.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned rows to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts returned rows to the specified VIP addresses.
-    #[must_use]
-    pub fn with_vips(mut self, vips: Vec<IpAddr>) -> Self {
-        self.vips = vips;
-        self
-    }
-
     /// Executes the virtual-servers configuration query over `dataplane` and
     /// returns a deterministic [`AnswerTable`].
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("virtual_server", AnswerColumnType::String),
-            AnswerColumn::new("vip", AnswerColumnType::String),
-            AnswerColumn::new("vip_port", AnswerColumnType::Integer),
-            AnswerColumn::new("protocol", AnswerColumnType::Integer),
-            AnswerColumn::new("pool", AnswerColumnType::String),
-            AnswerColumn::new("algorithm", AnswerColumnType::String),
-            AnswerColumn::new("snat", AnswerColumnType::String),
-            AnswerColumn::new("enabled", AnswerColumnType::Boolean),
-            AnswerColumn::new("total_members", AnswerColumnType::Integer),
-            AnswerColumn::new("healthy_members", AnswerColumnType::Integer),
-            AnswerColumn::new("active_backends", AnswerColumnType::List),
-            AnswerColumn::new("health_monitor", AnswerColumnType::String),
-            AnswerColumn::new("source_filter_acl", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "vrf": Str, "virtual_server": Str, "vip": Str,
+            "vip_port": Int, "protocol": Int, "pool": Str, "algorithm": Str,
+            "snat": Str, "enabled": Bool, "total_members": Int,
+            "healthy_members": Int, "active_backends": List, "health_monitor": Str,
+            "source_filter_acl": Str,
+        };
 
         let empty_ribs = BTreeMap::new();
         let mut rows = Vec::new();
 
-        for (device_name, device) in dataplane.snapshot().devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == device_name) {
-                continue;
-            }
+        for (device_name, device) in filtered_devices(dataplane.snapshot(), &self.nodes) {
             let device_ribs = dataplane.device_ribs(device_name).unwrap_or(&empty_ribs);
 
             for vs in device
@@ -114,24 +87,18 @@ impl VirtualServersQuestion {
                     .protocol
                     .map_or(AnswerValue::Null, |p| AnswerValue::UInt(u64::from(p)));
 
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", device_name.as_str())
-                        .with_value("vrf", vs.vrf.as_str())
-                        .with_value("virtual_server", vs.name.as_str())
-                        .with_value("vip", vs.vip.to_string())
-                        .with_value("vip_port", vip_port)
-                        .with_value("protocol", protocol)
-                        .with_value("pool", vs.pool_name.as_str())
-                        .with_value("algorithm", algorithm)
-                        .with_value("snat", format_snat_mode(vs.snat))
-                        .with_value("enabled", vs.enabled)
-                        .with_value("total_members", total_members)
-                        .with_value("healthy_members", healthy_count)
-                        .with_value("active_backends", active_backends)
-                        .with_value("health_monitor", health_monitor)
-                        .with_value("source_filter_acl", vs.source_filter_acl.clone()),
-                );
+                rows.push(answer_row! {
+                    "node" => device_name.as_str(), "vrf" => vs.vrf.as_str(),
+                    "virtual_server" => vs.name.as_str(),
+                    "vip" => vs.vip.to_string(), "vip_port" => vip_port,
+                    "protocol" => protocol, "pool" => vs.pool_name.as_str(),
+                    "algorithm" => algorithm, "snat" => format_snat_mode(vs.snat),
+                    "enabled" => vs.enabled, "total_members" => total_members,
+                    "healthy_members" => healthy_count,
+                    "active_backends" => active_backends,
+                    "health_monitor" => health_monitor,
+                    "source_filter_acl" => vs.source_filter_acl.clone(),
+                });
             }
         }
 
@@ -175,14 +142,11 @@ pub fn assert_vip_reaches_backends(
             }
         } else {
             failing_rows.push(
-                AnswerRow::new()
-                    .with_value("vip", flow.dst_ip.to_string())
-                    .with_value(
-                        "member_ip",
-                        lb_member
-                            .map_or(AnswerValue::Null, |ip| AnswerValue::String(ip.to_string())),
-                    )
-                    .with_value("disposition", disposition_name(trace.disposition)),
+                answer_row! {
+                    "vip" => flow.dst_ip.to_string(),
+                    "member_ip" => lb_member .map_or(AnswerValue::Null, |ip| AnswerValue::String(ip.to_string())),
+                    "disposition" => disposition_name(trace.disposition),
+                },
             );
         }
     }
@@ -195,12 +159,10 @@ pub fn assert_vip_reaches_backends(
 
     if !failing_rows.is_empty() || !missing.is_empty() {
         for ip in &missing {
-            failing_rows.push(
-                AnswerRow::new()
-                    .with_value("vip", flow.dst_ip.to_string())
-                    .with_value("member_ip", ip.to_string())
-                    .with_value("disposition", "not_reached"),
-            );
+            failing_rows.push(answer_row! {
+                "vip" => flow.dst_ip.to_string(), "member_ip" => ip.to_string(),
+                "disposition" => "not_reached",
+            });
         }
         return AssertionResult::fail(
             "assert_vip_reaches_backends",
@@ -224,18 +186,11 @@ pub fn assert_vip_reaches_backends(
     )
 }
 
-fn format_snat_mode(snat: SnatMode) -> String {
-    match snat {
-        SnatMode::None => "none".to_string(),
-        SnatMode::Automap => "automap".to_string(),
-        SnatMode::Pool(addr) => format!("pool:{addr}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use hier_config_dataplane::{TcpFlags, TrackEvaluator};
+    use hier_config_ir::SnatMode;
     use hier_config_ir::{
         Ipv4Prefix, LbAlgorithm, LoadBalancerPool, NeutralConfig, NeutralDeviceConfig,
         NeutralInterface, PoolMember, TrackKind, TrackObject, VirtualServer,

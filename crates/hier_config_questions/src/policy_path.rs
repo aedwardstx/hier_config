@@ -18,7 +18,7 @@ use hier_config_ir::NatDirection;
 use hier_config_topology::NetworkSnapshot;
 use serde::{Deserialize, Serialize};
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
 use crate::questions::disposition_name;
 use crate::unknowns::{EpistemicVerdict, UnknownsLedger};
 
@@ -248,29 +248,16 @@ impl PolicyPathReport {
     /// Renders this report into a deterministic tabular [`AnswerTable`].
     #[must_use]
     pub fn to_answer_table(&self) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("direction", AnswerColumnType::String),
-            AnswerColumn::new("path_index", AnswerColumnType::Integer),
-            AnswerColumn::new("hop_index", AnswerColumnType::Integer),
-            AnswerColumn::new("disposition", AnswerColumnType::String),
-            AnswerColumn::new("device", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("ingress_interface", AnswerColumnType::String),
-            AnswerColumn::new("egress_interface", AnswerColumnType::String),
-            AnswerColumn::new("ingress_zone", AnswerColumnType::String),
-            AnswerColumn::new("egress_zone", AnswerColumnType::String),
-            AnswerColumn::new("pre_nat_src", AnswerColumnType::String),
-            AnswerColumn::new("pre_nat_dst", AnswerColumnType::String),
-            AnswerColumn::new("post_nat_src", AnswerColumnType::String),
-            AnswerColumn::new("post_nat_dst", AnswerColumnType::String),
-            AnswerColumn::new("nat_applied", AnswerColumnType::Boolean),
-            AnswerColumn::new("matched_policy", AnswerColumnType::String),
-            AnswerColumn::new("policy_action", AnswerColumnType::String),
-            AnswerColumn::new("is_enforcement_point", AnswerColumnType::Boolean),
-            AnswerColumn::new("asymmetric_return_risk", AnswerColumnType::Boolean),
-            AnswerColumn::new("minimal_enforcement_cut_set", AnswerColumnType::List),
-            AnswerColumn::new("epistemic_verdict", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "direction": Str, "path_index": Int, "hop_index": Int, "disposition": Str,
+            "device": Str, "vrf": Str, "ingress_interface": Str,
+            "egress_interface": Str, "ingress_zone": Str, "egress_zone": Str,
+            "pre_nat_src": Str, "pre_nat_dst": Str, "post_nat_src": Str,
+            "post_nat_dst": Str, "nat_applied": Bool, "matched_policy": Str,
+            "policy_action": Str, "is_enforcement_point": Bool,
+            "asymmetric_return_risk": Bool, "minimal_enforcement_cut_set": List,
+            "epistemic_verdict": Str,
+        };
 
         let cut_set_val = AnswerValue::List(
             self.minimal_enforcement_cut_set
@@ -310,67 +297,48 @@ impl PolicyPathReport {
         for (path_idx, path) in paths.iter().enumerate() {
             let disp = disposition_name(path.disposition);
             if path.hops.is_empty() {
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("direction", direction)
-                        .with_value("path_index", path_idx)
-                        .with_value("hop_index", 0usize)
-                        .with_value("disposition", disp)
-                        .with_value("device", "")
-                        .with_value("vrf", "")
-                        .with_value("ingress_interface", AnswerValue::Null)
-                        .with_value("egress_interface", AnswerValue::Null)
-                        .with_value("ingress_zone", AnswerValue::Null)
-                        .with_value("egress_zone", AnswerValue::Null)
-                        .with_value("pre_nat_src", path.initial_flow.format_src())
-                        .with_value("pre_nat_dst", path.initial_flow.format_dst())
-                        .with_value("post_nat_src", path.final_flow.format_src())
-                        .with_value("post_nat_dst", path.final_flow.format_dst())
-                        .with_value("nat_applied", false)
-                        .with_value("matched_policy", AnswerValue::Null)
-                        .with_value("policy_action", AnswerValue::Null)
-                        .with_value("is_enforcement_point", false)
-                        .with_value("asymmetric_return_risk", self.asymmetric_return_risk)
-                        .with_value("minimal_enforcement_cut_set", cut_set_val.clone())
-                        .with_value("epistemic_verdict", verdict_str),
-                );
+                rows.push(answer_row! {
+                    "direction" => direction, "path_index" => path_idx,
+                    "hop_index" => 0usize, "disposition" => disp, "device" => "",
+                    "vrf" => "", "ingress_interface" => AnswerValue::Null,
+                    "egress_interface" => AnswerValue::Null,
+                    "ingress_zone" => AnswerValue::Null,
+                    "egress_zone" => AnswerValue::Null,
+                    "pre_nat_src" => path.initial_flow.format_src(),
+                    "pre_nat_dst" => path.initial_flow.format_dst(),
+                    "post_nat_src" => path.final_flow.format_src(),
+                    "post_nat_dst" => path.final_flow.format_dst(),
+                    "nat_applied" => false, "matched_policy" => AnswerValue::Null,
+                    "policy_action" => AnswerValue::Null,
+                    "is_enforcement_point" => false,
+                    "asymmetric_return_risk" => self.asymmetric_return_risk,
+                    "minimal_enforcement_cut_set" => cut_set_val.clone(),
+                    "epistemic_verdict" => verdict_str,
+                });
                 continue;
             }
 
             for (hop_idx, hop) in path.hops.iter().enumerate() {
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("direction", direction)
-                        .with_value("path_index", path_idx)
-                        .with_value("hop_index", hop_idx)
-                        .with_value("disposition", disp)
-                        .with_value("device", hop.device.clone())
-                        .with_value("vrf", hop.vrf.clone())
-                        .with_value(
-                            "ingress_interface",
-                            opt_str_val(hop.ingress_interface.as_deref()),
-                        )
-                        .with_value(
-                            "egress_interface",
-                            opt_str_val(hop.egress_interface.as_deref()),
-                        )
-                        .with_value("ingress_zone", opt_str_val(hop.ingress_zone.as_deref()))
-                        .with_value("egress_zone", opt_str_val(hop.egress_zone.as_deref()))
-                        .with_value("pre_nat_src", hop.pre_nat_flow.format_src())
-                        .with_value("pre_nat_dst", hop.pre_nat_flow.format_dst())
-                        .with_value("post_nat_src", hop.post_nat_flow.format_src())
-                        .with_value("post_nat_dst", hop.post_nat_flow.format_dst())
-                        .with_value("nat_applied", hop.nat_applied())
-                        .with_value("matched_policy", opt_str_val(hop.matched_policy.as_deref()))
-                        .with_value(
-                            "policy_action",
-                            opt_str_val(hop.policy_action.map(PolicyHopAction::as_str)),
-                        )
-                        .with_value("is_enforcement_point", hop.is_enforcement_point)
-                        .with_value("asymmetric_return_risk", self.asymmetric_return_risk)
-                        .with_value("minimal_enforcement_cut_set", cut_set_val.clone())
-                        .with_value("epistemic_verdict", verdict_str),
-                );
+                rows.push(answer_row! {
+                    "direction" => direction, "path_index" => path_idx,
+                    "hop_index" => hop_idx, "disposition" => disp,
+                    "device" => hop.device.clone(), "vrf" => hop.vrf.clone(),
+                    "ingress_interface" => opt_str_val(hop.ingress_interface.as_deref()),
+                    "egress_interface" => opt_str_val(hop.egress_interface.as_deref()),
+                    "ingress_zone" => opt_str_val(hop.ingress_zone.as_deref()),
+                    "egress_zone" => opt_str_val(hop.egress_zone.as_deref()),
+                    "pre_nat_src" => hop.pre_nat_flow.format_src(),
+                    "pre_nat_dst" => hop.pre_nat_flow.format_dst(),
+                    "post_nat_src" => hop.post_nat_flow.format_src(),
+                    "post_nat_dst" => hop.post_nat_flow.format_dst(),
+                    "nat_applied" => hop.nat_applied(),
+                    "matched_policy" => opt_str_val(hop.matched_policy.as_deref()),
+                    "policy_action" => opt_str_val(hop.policy_action.map(PolicyHopAction::as_str)),
+                    "is_enforcement_point" => hop.is_enforcement_point,
+                    "asymmetric_return_risk" => self.asymmetric_return_risk,
+                    "minimal_enforcement_cut_set" => cut_set_val.clone(),
+                    "epistemic_verdict" => verdict_str,
+                });
             }
         }
     }
@@ -398,6 +366,14 @@ pub struct PolicyPathQuestion {
     pub ignore_filters: bool,
 }
 
+impl_question_builders!(PolicyPathQuestion {
+    set start_location: StartLocation => with_start_location,
+    const_set flow: Flow => with_flow,
+    const_set bidirectional: bool => with_bidirectional,
+    const_some max_hops: usize => with_max_hops,
+    const_set ignore_filters: bool => with_ignore_filters,
+});
+
 impl PolicyPathQuestion {
     /// Creates a new [`PolicyPathQuestion`] for `flow` starting at `start_location`.
     #[must_use]
@@ -411,41 +387,10 @@ impl PolicyPathQuestion {
         }
     }
 
-    /// Replaces the origin [`StartLocation`].
-    #[must_use]
-    pub fn with_start_location(mut self, start_location: StartLocation) -> Self {
-        self.start_location = start_location;
-        self
-    }
-
     /// Replaces the concrete [`Flow`].
-    #[must_use]
-    pub const fn with_flow(mut self, flow: Flow) -> Self {
-        self.flow = flow;
-        self
-    }
-
     /// Enables or disables bidirectional return-path tracing and stateful asymmetry checks.
-    #[must_use]
-    pub const fn with_bidirectional(mut self, bidirectional: bool) -> Self {
-        self.bidirectional = bidirectional;
-        self
-    }
-
     /// Overrides the maximum hop count per trace branch.
-    #[must_use]
-    pub const fn with_max_hops(mut self, max_hops: usize) -> Self {
-        self.max_hops = Some(max_hops);
-        self
-    }
-
     /// Configures whether ACLs and zone policies are bypassed during tracing.
-    #[must_use]
-    pub const fn with_ignore_filters(mut self, ignore_filters: bool) -> Self {
-        self.ignore_filters = ignore_filters;
-        self
-    }
-
     /// Executes the policy-path analysis against `dataplane`, returning a structured
     /// [`PolicyPathReport`].
     #[must_use]

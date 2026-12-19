@@ -11,7 +11,7 @@ use std::net::IpAddr;
 
 use hier_config_dataplane::{Dataplane, Flow, SlaEvaluator, StartLocation, TraceHopStep};
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerTable, AnswerValue};
 use crate::assertions::AssertionResult;
 use crate::questions::disposition_name;
 
@@ -27,38 +27,21 @@ pub struct NfvChainsQuestion {
     pub nodes: Vec<String>,
 }
 
+impl_question_builders!(NfvChainsQuestion {
+    new_default,
+    set nodes: Vec<String> => with_nodes,
+});
+
 impl NfvChainsQuestion {
-    /// Creates a new [`NfvChainsQuestion`] covering all NFV devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned rows to chains traversing the specified NFV node names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Executes the inline NFV chains query over `dataplane`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("src_node", AnswerColumnType::String),
-            AnswerColumn::new("src_iface", AnswerColumnType::String),
-            AnswerColumn::new("dst_node", AnswerColumnType::String),
-            AnswerColumn::new("dst_iface", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("hop_index", AnswerColumnType::Integer),
-            AnswerColumn::new("nfv_node", AnswerColumnType::String),
-            AnswerColumn::new("chain_name", AnswerColumnType::String),
-            AnswerColumn::new("nfv_ingress_iface", AnswerColumnType::String),
-            AnswerColumn::new("nfv_egress_iface", AnswerColumnType::String),
-            AnswerColumn::new("inline_acl", AnswerColumnType::String),
-            AnswerColumn::new("rewrite_dscp", AnswerColumnType::Integer),
-            AnswerColumn::new("fail_open", AnswerColumnType::Boolean),
-        ];
+        let columns = answer_columns! {
+            "src_node": Str, "src_iface": Str, "dst_node": Str, "dst_iface": Str,
+            "vrf": Str, "hop_index": Int, "nfv_node": Str, "chain_name": Str,
+            "nfv_ingress_iface": Str, "nfv_egress_iface": Str, "inline_acl": Str,
+            "rewrite_dscp": Int, "fail_open": Bool,
+        };
 
         let mut rows = Vec::new();
         for edge in dataplane.topology().layer3.edges() {
@@ -66,22 +49,20 @@ impl NfvChainsQuestion {
                 if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == &hop.node) {
                     continue;
                 }
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("src_node", edge.node1.node.as_str())
-                        .with_value("src_iface", edge.node1.interface.as_str())
-                        .with_value("dst_node", edge.node2.node.as_str())
-                        .with_value("dst_iface", edge.node2.interface.as_str())
-                        .with_value("vrf", edge.vrf.as_str())
-                        .with_value("hop_index", hop_index)
-                        .with_value("nfv_node", hop.node.as_str())
-                        .with_value("chain_name", hop.chain_name.as_str())
-                        .with_value("nfv_ingress_iface", hop.ingress_iface.as_str())
-                        .with_value("nfv_egress_iface", hop.egress_iface.as_str())
-                        .with_value("inline_acl", hop.inline_acl.clone())
-                        .with_value("rewrite_dscp", hop.rewrite_dscp)
-                        .with_value("fail_open", hop.fail_open),
-                );
+                rows.push(answer_row! {
+                    "src_node" => edge.node1.node.as_str(),
+                    "src_iface" => edge.node1.interface.as_str(),
+                    "dst_node" => edge.node2.node.as_str(),
+                    "dst_iface" => edge.node2.interface.as_str(),
+                    "vrf" => edge.vrf.as_str(), "hop_index" => hop_index,
+                    "nfv_node" => hop.node.as_str(),
+                    "chain_name" => hop.chain_name.as_str(),
+                    "nfv_ingress_iface" => hop.ingress_iface.as_str(),
+                    "nfv_egress_iface" => hop.egress_iface.as_str(),
+                    "inline_acl" => hop.inline_acl.clone(),
+                    "rewrite_dscp" => hop.rewrite_dscp,
+                    "fail_open" => hop.fail_open,
+                });
             }
         }
 
@@ -107,57 +88,24 @@ pub struct SdWanPathsQuestion {
     pub dscp: Option<u8>,
 }
 
+impl_question_builders!(SdWanPathsQuestion {
+    new_default,
+    set src_nodes: Vec<String> => with_src_nodes,
+    set dst_nodes: Vec<String> => with_dst_nodes,
+    const_some dst_ip: IpAddr => with_dst_ip,
+    const_some dscp: u8 => with_dscp,
+});
+
 impl SdWanPathsQuestion {
-    /// Creates a new [`SdWanPathsQuestion`] inspecting all SD-WAN site pairs.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned paths to those originating from `src_nodes`.
-    #[must_use]
-    pub fn with_src_nodes(mut self, src_nodes: Vec<String>) -> Self {
-        self.src_nodes = src_nodes;
-        self
-    }
-
-    /// Restricts returned paths to those terminating at `dst_nodes`.
-    #[must_use]
-    pub fn with_dst_nodes(mut self, dst_nodes: Vec<String>) -> Self {
-        self.dst_nodes = dst_nodes;
-        self
-    }
-
-    /// Sets the destination IP address evaluated against SD-WAN path policies.
-    #[must_use]
-    pub const fn with_dst_ip(mut self, dst_ip: IpAddr) -> Self {
-        self.dst_ip = Some(dst_ip);
-        self
-    }
-
-    /// Sets the DSCP codepoint evaluated against SD-WAN path policies.
-    #[must_use]
-    pub const fn with_dscp(mut self, dscp: u8) -> Self {
-        self.dscp = Some(dscp);
-        self
-    }
-
     /// Executes the SD-WAN path selection query over `dataplane` using `evaluator`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane, evaluator: &SlaEvaluator) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("src_node", AnswerColumnType::String),
-            AnswerColumn::new("dst_node", AnswerColumnType::String),
-            AnswerColumn::new("policy_name", AnswerColumnType::String),
-            AnswerColumn::new("sla_class", AnswerColumnType::String),
-            AnswerColumn::new("selected_color", AnswerColumnType::String),
-            AnswerColumn::new("selected_iface", AnswerColumnType::String),
-            AnswerColumn::new("sla_compliant", AnswerColumnType::Boolean),
-            AnswerColumn::new("used_backup", AnswerColumnType::Boolean),
-            AnswerColumn::new("latency_ms", AnswerColumnType::Integer),
-            AnswerColumn::new("loss_pct_x100", AnswerColumnType::Integer),
-            AnswerColumn::new("jitter_ms", AnswerColumnType::Integer),
-        ];
+        let columns = answer_columns! {
+            "src_node": Str, "dst_node": Str, "policy_name": Str, "sla_class": Str,
+            "selected_color": Str, "selected_iface": Str, "sla_compliant": Bool,
+            "used_backup": Bool, "latency_ms": Int, "loss_pct_x100": Int,
+            "jitter_ms": Int,
+        };
 
         // Deduplicate (src_node, dst_node) -> remote system_ip pairs from synthesized overlay edges.
         let mut pairs: BTreeMap<(&str, &str), IpAddr> = BTreeMap::new();
@@ -181,20 +129,17 @@ impl SdWanPathsQuestion {
             else {
                 continue;
             };
-            rows.push(
-                AnswerRow::new()
-                    .with_value("src_node", sel.src_node)
-                    .with_value("dst_node", sel.dst_node)
-                    .with_value("policy_name", sel.policy_name)
-                    .with_value("sla_class", sel.sla_class)
-                    .with_value("selected_color", sel.selected_color)
-                    .with_value("selected_iface", sel.selected_iface)
-                    .with_value("sla_compliant", sel.sla_compliant)
-                    .with_value("used_backup", sel.used_backup)
-                    .with_value("latency_ms", sel.metrics.map(|m| m.latency_ms))
-                    .with_value("loss_pct_x100", sel.metrics.map(|m| m.loss_pct_x100))
-                    .with_value("jitter_ms", sel.metrics.map(|m| m.jitter_ms)),
-            );
+            rows.push(answer_row! {
+                "src_node" => sel.src_node, "dst_node" => sel.dst_node,
+                "policy_name" => sel.policy_name, "sla_class" => sel.sla_class,
+                "selected_color" => sel.selected_color,
+                "selected_iface" => sel.selected_iface,
+                "sla_compliant" => sel.sla_compliant,
+                "used_backup" => sel.used_backup,
+                "latency_ms" => sel.metrics.map(|m| m.latency_ms),
+                "loss_pct_x100" => sel.metrics.map(|m| m.loss_pct_x100),
+                "jitter_ms" => sel.metrics.map(|m| m.jitter_ms),
+            });
         }
 
         AnswerTable::new("sdwan_paths", columns).with_rows(rows)
@@ -241,13 +186,11 @@ pub fn assert_traffic_traverses_nfv(
                 .iter()
                 .map(|h| AnswerValue::from(h.node.as_str()))
                 .collect();
-            failing_rows.push(
-                AnswerRow::new()
-                    .with_value("trace_index", trace_index)
-                    .with_value("disposition", disposition_name(trace.disposition))
-                    .with_value("expected_nfv_node", nfv_node)
-                    .with_value("hops", hop_nodes),
-            );
+            failing_rows.push(answer_row! {
+                "trace_index" => trace_index,
+                "disposition" => disposition_name(trace.disposition),
+                "expected_nfv_node" => nfv_node, "hops" => hop_nodes,
+            });
         }
     }
 

@@ -21,6 +21,7 @@ use hier_config_topology::NetworkSnapshot;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::answer::AnswerValue;
+use crate::dsl::{format_start_location as format_start, row_str, row_u64};
 use crate::isis::{IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus};
 use crate::questions::{
     FilterLineReachabilityQuestion, HeaderConstraint, QuestionError, UndefinedReferencesQuestion,
@@ -481,7 +482,110 @@ pub struct NetworkAuditSuite {
     max_bdd_nodes: Option<usize>,
 }
 
+macro_rules! audit_assert_methods {
+    () => {};
+    (
+        $( #[doc = $doc:literal] )*
+        unit $method:ident => $variant:ident;
+        $( $rest:tt )*
+    ) => {
+        $( #[doc = $doc] )*
+        #[must_use]
+        pub fn $method(self, name: impl Into<String>) -> Self {
+            self.with_assertion(name, NetworkAssertion::$variant)
+        }
+        audit_assert_methods! { $( $rest )* }
+    };
+    (
+        $( #[doc = $doc:literal] )*
+        endpoints $method:ident => $variant:ident;
+        $( $rest:tt )*
+    ) => {
+        $( #[doc = $doc] )*
+        #[must_use]
+        pub fn $method(
+            self,
+            name: impl Into<String>,
+            src: EndpointSelector,
+            dst: EndpointSelector,
+            headers: Option<HeaderConstraint>,
+        ) -> Self {
+            self.with_assertion(name, NetworkAssertion::$variant { src, dst, headers })
+        }
+        audit_assert_methods! { $( $rest )* }
+    };
+    (
+        $( #[doc = $doc:literal] )*
+        pair $method:ident => $variant:ident;
+        $( $rest:tt )*
+    ) => {
+        $( #[doc = $doc] )*
+        #[must_use]
+        pub fn $method(
+            self,
+            name: impl Into<String>,
+            device_a: impl Into<String>,
+            device_b: impl Into<String>,
+        ) -> Self {
+            self.with_assertion(
+                name,
+                NetworkAssertion::$variant {
+                    device_a: device_a.into(),
+                    device_b: device_b.into(),
+                },
+            )
+        }
+        audit_assert_methods! { $( $rest )* }
+    };
+    (
+        $( #[doc = $doc:literal] )*
+        pair_opt $method:ident ( $extra:ident : $ety:ty ) => $variant:ident;
+        $( $rest:tt )*
+    ) => {
+        $( #[doc = $doc] )*
+        #[must_use]
+        pub fn $method(
+            self,
+            name: impl Into<String>,
+            device_a: impl Into<String>,
+            device_b: impl Into<String>,
+            $extra: $ety,
+        ) -> Self {
+            self.with_assertion(
+                name,
+                NetworkAssertion::$variant {
+                    device_a: device_a.into(),
+                    device_b: device_b.into(),
+                    $extra,
+                },
+            )
+        }
+        audit_assert_methods! { $( $rest )* }
+    };
+}
+
 impl NetworkAuditSuite {
+    audit_assert_methods! {
+        /// Asserts that `src` cannot reach `dst` under optional `headers`.
+        endpoints assert_network_cannot_reach => NetworkCannotReach;
+        /// Asserts that all ECMP paths between `src` and `dst` agree on success/failure.
+        endpoints assert_multipath_consistency => MultipathConsistency;
+        /// Asserts that `device_a` and `device_b` have a compatible BGP session.
+        pair_opt assert_bgp_adjacency(expected_as_pair: Option<(u32, u32)>) => BgpAdjacency;
+        /// Asserts that `device_a` and `device_b` have a compatible OSPF adjacency.
+        pair_opt assert_ospf_adjacency(expected_area: Option<u32>) => OspfAdjacency;
+        /// Asserts that `device_a` and `device_b` have an established IS-IS adjacency.
+        pair_opt assert_isis_adjacency(expected_level: Option<IsisLevel>) => IsisAdjacency;
+        /// Asserts that `device_a` and `device_b` share a Layer 3 adjacency.
+        pair assert_l3_adjacency => L3Adjacency;
+        /// Asserts that zero forwarding loops exist across the network.
+        unit assert_no_forwarding_loops => NoForwardingLoops;
+        /// Asserts that zero shadowed or unreachable ACL lines exist.
+        unit assert_no_shadowed_acls => NoShadowedAcls;
+        /// Asserts that zero undefined structure references exist.
+        unit assert_zero_undefined_references => ZeroUndefinedReferences;
+    }
+
     /// Creates an empty [`NetworkAuditSuite`].
     pub const fn new() -> Self {
         Self {
@@ -550,92 +654,16 @@ impl NetworkAuditSuite {
         )
     }
 
-    /// Asserts that `src` cannot reach `dst` under optional `headers`.
+    /// Asserts that none of `protected_flows` lose reachability in a differential audit.
     #[must_use]
-    pub fn assert_network_cannot_reach(
+    pub fn assert_no_connectivity_regression(
         self,
         name: impl Into<String>,
-        src: EndpointSelector,
-        dst: EndpointSelector,
-        headers: Option<HeaderConstraint>,
+        protected_flows: Vec<(EndpointSelector, EndpointSelector, Option<HeaderConstraint>)>,
     ) -> Self {
         self.with_assertion(
             name,
-            NetworkAssertion::NetworkCannotReach { src, dst, headers },
-        )
-    }
-
-    /// Asserts that `device_a` and `device_b` have a compatible BGP session.
-    #[must_use]
-    pub fn assert_bgp_adjacency(
-        self,
-        name: impl Into<String>,
-        device_a: impl Into<String>,
-        device_b: impl Into<String>,
-        expected_as_pair: Option<(u32, u32)>,
-    ) -> Self {
-        self.with_assertion(
-            name,
-            NetworkAssertion::BgpAdjacency {
-                device_a: device_a.into(),
-                device_b: device_b.into(),
-                expected_as_pair,
-            },
-        )
-    }
-
-    /// Asserts that `device_a` and `device_b` have a compatible OSPF adjacency.
-    #[must_use]
-    pub fn assert_ospf_adjacency(
-        self,
-        name: impl Into<String>,
-        device_a: impl Into<String>,
-        device_b: impl Into<String>,
-        expected_area: Option<u32>,
-    ) -> Self {
-        self.with_assertion(
-            name,
-            NetworkAssertion::OspfAdjacency {
-                device_a: device_a.into(),
-                device_b: device_b.into(),
-                expected_area,
-            },
-        )
-    }
-
-    /// Asserts that `device_a` and `device_b` have an established IS-IS adjacency.
-    #[must_use]
-    pub fn assert_isis_adjacency(
-        self,
-        name: impl Into<String>,
-        device_a: impl Into<String>,
-        device_b: impl Into<String>,
-        expected_level: Option<IsisLevel>,
-    ) -> Self {
-        self.with_assertion(
-            name,
-            NetworkAssertion::IsisAdjacency {
-                device_a: device_a.into(),
-                device_b: device_b.into(),
-                expected_level,
-            },
-        )
-    }
-
-    /// Asserts that `device_a` and `device_b` share a Layer 3 adjacency.
-    #[must_use]
-    pub fn assert_l3_adjacency(
-        self,
-        name: impl Into<String>,
-        device_a: impl Into<String>,
-        device_b: impl Into<String>,
-    ) -> Self {
-        self.with_assertion(
-            name,
-            NetworkAssertion::L3Adjacency {
-                device_a: device_a.into(),
-                device_b: device_b.into(),
-            },
+            NetworkAssertion::NoConnectivityRegression { protected_flows },
         )
     }
 
@@ -655,52 +683,6 @@ impl NetworkAuditSuite {
                 device_a: device_a.into(),
                 device_b: device_b.into(),
             },
-        )
-    }
-
-    /// Asserts that zero forwarding loops exist across the network.
-    #[must_use]
-    pub fn assert_no_forwarding_loops(self, name: impl Into<String>) -> Self {
-        self.with_assertion(name, NetworkAssertion::NoForwardingLoops)
-    }
-
-    /// Asserts that all ECMP paths between `src` and `dst` agree on success/failure.
-    #[must_use]
-    pub fn assert_multipath_consistency(
-        self,
-        name: impl Into<String>,
-        src: EndpointSelector,
-        dst: EndpointSelector,
-        headers: Option<HeaderConstraint>,
-    ) -> Self {
-        self.with_assertion(
-            name,
-            NetworkAssertion::MultipathConsistency { src, dst, headers },
-        )
-    }
-
-    /// Asserts that zero shadowed or unreachable ACL lines exist.
-    #[must_use]
-    pub fn assert_no_shadowed_acls(self, name: impl Into<String>) -> Self {
-        self.with_assertion(name, NetworkAssertion::NoShadowedAcls)
-    }
-
-    /// Asserts that zero undefined structure references exist.
-    #[must_use]
-    pub fn assert_zero_undefined_references(self, name: impl Into<String>) -> Self {
-        self.with_assertion(name, NetworkAssertion::ZeroUndefinedReferences)
-    }
-
-    /// Asserts that none of `protected_flows` lose reachability in a differential audit.
-    #[must_use]
-    pub fn assert_no_connectivity_regression(
-        self,
-        name: impl Into<String>,
-        protected_flows: Vec<(EndpointSelector, EndpointSelector, Option<HeaderConstraint>)>,
-    ) -> Self {
-        self.with_assertion(
-            name,
-            NetworkAssertion::NoConnectivityRegression { protected_flows },
         )
     }
 
@@ -821,6 +803,39 @@ impl NetworkAuditSuite {
         }
     }
 
+    fn prepare_reachability_query(
+        &self,
+        name: &str,
+        src: &EndpointSelector,
+        dst: &EndpointSelector,
+        headers: Option<&HeaderConstraint>,
+        snapshot: &NetworkSnapshot,
+    ) -> Result<(Vec<StartLocation>, BddArena, BddId), Box<AuditFinding>> {
+        let starts = src.resolve_start_locations(snapshot);
+        if starts.is_empty() {
+            return Err(Box::new(AuditFinding::fail(
+                name,
+                format!("source selector '{src}' resolved to 0 locations in snapshot"),
+            )));
+        }
+        let dst_prefixes = dst.resolve_dst_prefixes(snapshot);
+        if dst_prefixes.is_empty() {
+            return Err(Box::new(AuditFinding::fail(
+                name,
+                format!("destination selector '{dst}' resolved to 0 IP prefixes in snapshot"),
+            )));
+        }
+        let mut arena = BddArena::with_max_nodes(self.effective_max_bdd_nodes());
+        let query_bdd = build_query_bdd(
+            &mut arena,
+            headers,
+            &src.resolve_src_prefixes(),
+            &dst_prefixes,
+        )
+        .map_err(|err| Box::new(AuditFinding::fail(name, format!("evaluation error: {err}"))))?;
+        Ok((starts, arena, query_bdd))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn eval_can_reach(
         &self,
@@ -832,31 +847,11 @@ impl NetworkAuditSuite {
         snapshot: &NetworkSnapshot,
         dataplane: &Dataplane,
     ) -> AuditFinding {
-        let starts = src.resolve_start_locations(snapshot);
-        if starts.is_empty() {
-            return AuditFinding::fail(
-                name,
-                format!("source selector '{src}' resolved to 0 locations in snapshot"),
-            );
-        }
-        let dst_prefixes = dst.resolve_dst_prefixes(snapshot);
-        if dst_prefixes.is_empty() {
-            return AuditFinding::fail(
-                name,
-                format!("destination selector '{dst}' resolved to 0 IP prefixes in snapshot"),
-            );
-        }
-
-        let mut arena = BddArena::with_max_nodes(self.effective_max_bdd_nodes());
-        let query_bdd = match build_query_bdd(
-            &mut arena,
-            headers,
-            &src.resolve_src_prefixes(),
-            &dst_prefixes,
-        ) {
-            Ok(bdd) => bdd,
-            Err(err) => return AuditFinding::fail(name, format!("evaluation error: {err}")),
-        };
+        let (starts, mut arena, query_bdd) =
+            match self.prepare_reachability_query(name, src, dst, headers, snapshot) {
+                Ok(q) => q,
+                Err(finding) => return *finding,
+            };
         if query_bdd.is_false() {
             return AuditFinding::fail(
                 name,
@@ -903,31 +898,11 @@ impl NetworkAuditSuite {
         snapshot: &NetworkSnapshot,
         dataplane: &Dataplane,
     ) -> AuditFinding {
-        let starts = src.resolve_start_locations(snapshot);
-        if starts.is_empty() {
-            return AuditFinding::fail(
-                name,
-                format!("source selector '{src}' resolved to 0 locations in snapshot"),
-            );
-        }
-        let dst_prefixes = dst.resolve_dst_prefixes(snapshot);
-        if dst_prefixes.is_empty() {
-            return AuditFinding::fail(
-                name,
-                format!("destination selector '{dst}' resolved to 0 IP prefixes in snapshot"),
-            );
-        }
-
-        let mut arena = BddArena::with_max_nodes(self.effective_max_bdd_nodes());
-        let query_bdd = match build_query_bdd(
-            &mut arena,
-            headers,
-            &src.resolve_src_prefixes(),
-            &dst_prefixes,
-        ) {
-            Ok(bdd) => bdd,
-            Err(err) => return AuditFinding::fail(name, format!("evaluation error: {err}")),
-        };
+        let (starts, mut arena, query_bdd) =
+            match self.prepare_reachability_query(name, src, dst, headers, snapshot) {
+                Ok(q) => q,
+                Err(finding) => return *finding,
+            };
         if query_bdd.is_false() {
             return AuditFinding::pass(
                 name,
@@ -1043,31 +1018,11 @@ impl NetworkAuditSuite {
         snapshot: &NetworkSnapshot,
         dataplane: &Dataplane,
     ) -> AuditFinding {
-        let starts = src.resolve_start_locations(snapshot);
-        if starts.is_empty() {
-            return AuditFinding::fail(
-                name,
-                format!("source selector '{src}' resolved to 0 locations in snapshot"),
-            );
-        }
-        let dst_prefixes = dst.resolve_dst_prefixes(snapshot);
-        if dst_prefixes.is_empty() {
-            return AuditFinding::fail(
-                name,
-                format!("destination selector '{dst}' resolved to 0 IP prefixes in snapshot"),
-            );
-        }
-
-        let mut arena = BddArena::with_max_nodes(self.effective_max_bdd_nodes());
-        let query_bdd = match build_query_bdd(
-            &mut arena,
-            headers,
-            &src.resolve_src_prefixes(),
-            &dst_prefixes,
-        ) {
-            Ok(bdd) => bdd,
-            Err(err) => return AuditFinding::fail(name, format!("evaluation error: {err}")),
-        };
+        let (starts, mut arena, query_bdd) =
+            match self.prepare_reachability_query(name, src, dst, headers, snapshot) {
+                Ok(q) => q,
+                Err(finding) => return *finding,
+            };
         if query_bdd.is_false() {
             return AuditFinding::pass(
                 name,
@@ -1142,10 +1097,7 @@ impl NetworkAuditSuite {
                         .get("filter_name")
                         .and_then(AnswerValue::as_str)
                         .unwrap_or("?");
-                    let idx = row
-                        .get("unreachable_line_index")
-                        .and_then(AnswerValue::as_u64)
-                        .unwrap_or(0);
+                    let idx = row_u64(row, "unreachable_line_index");
                     format!(" (e.g. {node} ACL '{acl}' line {idx})")
                 });
                 AuditFinding::fail(
@@ -1487,14 +1439,8 @@ fn eval_bgp_adjacency(
             continue;
         }
 
-        let status = row
-            .get("status")
-            .and_then(AnswerValue::as_str)
-            .unwrap_or("");
-        let reason = row
-            .get("reason")
-            .and_then(AnswerValue::as_str)
-            .unwrap_or("");
+        let status = row_str(row, "status");
+        let reason = row_str(row, "reason");
         let local_as = row
             .get("local_as")
             .and_then(AnswerValue::as_u64)
@@ -1578,14 +1524,8 @@ fn eval_ospf_adjacency(
             continue;
         }
 
-        let status = row
-            .get("status")
-            .and_then(AnswerValue::as_str)
-            .unwrap_or("");
-        let reason = row
-            .get("reason")
-            .and_then(AnswerValue::as_str)
-            .unwrap_or("");
+        let status = row_str(row, "status");
+        let reason = row_str(row, "reason");
         let area = row
             .get("area")
             .and_then(AnswerValue::as_u64)
@@ -2071,13 +2011,6 @@ fn to_hs_prefix(prefix: IpPrefix) -> Option<HsIpPrefix> {
         IpPrefix::V6(p) => HsIpv6Prefix::new(p.addr(), p.prefix_len())
             .ok()
             .map(HsIpPrefix::V6),
-    }
-}
-
-fn format_start(start: &StartLocation) -> String {
-    match start {
-        StartLocation::NodeVrf { node, vrf } => format!("{node}[vrf={vrf}]"),
-        StartLocation::Interface { node, interface } => format!("{node}[{interface}]"),
     }
 }
 

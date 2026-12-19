@@ -25,7 +25,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use hier_config_ir::{DEFAULT_VRF, Ipv4Prefix, Ipv6Prefix, NeutralInterface};
 use hier_config_topology::{HostEndpoint, NetworkSnapshot};
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
 use crate::questions::QuestionError;
 
 // ---------------------------------------------------------------------------
@@ -1236,22 +1236,22 @@ impl IpSpaceSet {
 
     fn union(&self, other: &Self) -> Self {
         Self {
-            v4: merge_u32_intervals(&self.v4, &other.v4),
-            v6: merge_u128_intervals(&self.v6, &other.v6),
+            v4: merge_intervals(&self.v4, &other.v4),
+            v6: merge_intervals(&self.v6, &other.v6),
         }
     }
 
     fn intersection(&self, other: &Self) -> Self {
         Self {
-            v4: intersect_u32_intervals(&self.v4, &other.v4),
-            v6: intersect_u128_intervals(&self.v6, &other.v6),
+            v4: intersect_intervals(&self.v4, &other.v4),
+            v6: intersect_intervals(&self.v6, &other.v6),
         }
     }
 
     fn difference(&self, other: &Self) -> Self {
         Self {
-            v4: diff_u32_intervals(&self.v4, &other.v4),
-            v6: diff_u128_intervals(&self.v6, &other.v6),
+            v4: diff_intervals(&self.v4, &other.v4),
+            v6: diff_intervals(&self.v6, &other.v6),
         }
     }
 
@@ -1297,15 +1297,45 @@ fn format_v6_interval(lo: u128, hi: u128) -> String {
     format!("{}-{}", Ipv6Addr::from_bits(lo), Ipv6Addr::from_bits(hi))
 }
 
-fn merge_u32_intervals(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+trait IntervalInt: Copy + Ord {
+    fn sat_add_one(self) -> Self;
+    fn sub_one(self) -> Self;
+    fn add_one(self) -> Self;
+}
+
+impl IntervalInt for u32 {
+    fn sat_add_one(self) -> Self {
+        self.saturating_add(1)
+    }
+    fn sub_one(self) -> Self {
+        self - 1
+    }
+    fn add_one(self) -> Self {
+        self + 1
+    }
+}
+
+impl IntervalInt for u128 {
+    fn sat_add_one(self) -> Self {
+        self.saturating_add(1)
+    }
+    fn sub_one(self) -> Self {
+        self - 1
+    }
+    fn add_one(self) -> Self {
+        self + 1
+    }
+}
+
+fn merge_intervals<T: IntervalInt>(a: &[(T, T)], b: &[(T, T)]) -> Vec<(T, T)> {
     let mut all = Vec::with_capacity(a.len() + b.len());
     all.extend_from_slice(a);
     all.extend_from_slice(b);
     all.sort_unstable();
-    let mut merged: Vec<(u32, u32)> = Vec::new();
+    let mut merged: Vec<(T, T)> = Vec::new();
     for (lo, hi) in all {
         if let Some(last) = merged.last_mut()
-            && lo <= last.1.saturating_add(1)
+            && lo <= last.1.sat_add_one()
         {
             if hi > last.1 {
                 last.1 = hi;
@@ -1317,7 +1347,7 @@ fn merge_u32_intervals(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
     merged
 }
 
-fn intersect_u32_intervals(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+fn intersect_intervals<T: IntervalInt>(a: &[(T, T)], b: &[(T, T)]) -> Vec<(T, T)> {
     let mut out = Vec::new();
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
@@ -1335,7 +1365,7 @@ fn intersect_u32_intervals(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)
     out
 }
 
-fn diff_u32_intervals(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+fn diff_intervals<T: IntervalInt>(a: &[(T, T)], b: &[(T, T)]) -> Vec<(T, T)> {
     let mut out = Vec::new();
     for &(mut lo, hi) in a {
         let mut empty = false;
@@ -1347,78 +1377,13 @@ fn diff_u32_intervals(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
                 break;
             }
             if blo > lo {
-                out.push((lo, blo - 1));
+                out.push((lo, blo.sub_one()));
             }
             if bhi >= hi {
                 empty = true;
                 break;
             }
-            lo = bhi + 1;
-        }
-        if !empty && lo <= hi {
-            out.push((lo, hi));
-        }
-    }
-    out
-}
-
-fn merge_u128_intervals(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
-    let mut all = Vec::with_capacity(a.len() + b.len());
-    all.extend_from_slice(a);
-    all.extend_from_slice(b);
-    all.sort_unstable();
-    let mut merged: Vec<(u128, u128)> = Vec::new();
-    for (lo, hi) in all {
-        if let Some(last) = merged.last_mut()
-            && lo <= last.1.saturating_add(1)
-        {
-            if hi > last.1 {
-                last.1 = hi;
-            }
-            continue;
-        }
-        merged.push((lo, hi));
-    }
-    merged
-}
-
-fn intersect_u128_intervals(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
-    let mut out = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        let lo = a[i].0.max(b[j].0);
-        let hi = a[i].1.min(b[j].1);
-        if lo <= hi {
-            out.push((lo, hi));
-        }
-        if a[i].1 < b[j].1 {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    out
-}
-
-fn diff_u128_intervals(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
-    let mut out = Vec::new();
-    for &(mut lo, hi) in a {
-        let mut empty = false;
-        for &(blo, bhi) in b {
-            if bhi < lo {
-                continue;
-            }
-            if blo > hi {
-                break;
-            }
-            if blo > lo {
-                out.push((lo, blo - 1));
-            }
-            if bhi >= hi {
-                empty = true;
-                break;
-            }
-            lo = bhi + 1;
+            lo = bhi.add_one();
         }
         if !empty && lo <= hi {
             out.push((lo, hi));
@@ -1701,7 +1666,7 @@ impl ResolveNodeSpecifierQuestion {
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> Result<AnswerTable, QuestionError> {
         let expr = parse_specifier(&self.nodes)?;
         let resolved = resolve_nodes(&expr, snapshot)?;
-        let columns = vec![AnswerColumn::new("node", AnswerColumnType::String)];
+        let columns = answer_columns! { "node": Str };
         let rows: Vec<AnswerRow> = resolved
             .into_iter()
             .map(|node| AnswerRow::new().with_value("node", node))
@@ -1750,18 +1715,16 @@ impl ResolveInterfaceSpecifierQuestion {
             resolved.retain(|(node, _)| allowed_nodes.contains(node));
         }
 
-        let columns = vec![
-            AnswerColumn::new("interface", AnswerColumnType::String),
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("interface_name", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "interface": Str, "node": Str, "interface_name": Str,
+        };
         let rows: Vec<AnswerRow> = resolved
             .into_iter()
             .map(|(node, iface)| {
-                AnswerRow::new()
-                    .with_value("interface", format!("{node}[{iface}]"))
-                    .with_value("node", node)
-                    .with_value("interface_name", iface)
+                answer_row! {
+                    "interface" => format!("{node}[{iface}]"), "node" => node,
+                    "interface_name" => iface,
+                }
             })
             .collect();
         Ok(AnswerTable::new("resolve_interface_specifier", columns).with_rows(rows))
@@ -1790,7 +1753,7 @@ impl ResolveIpSpecifierQuestion {
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> Result<AnswerTable, QuestionError> {
         let expr = parse_specifier(&self.ips)?;
         let ip_space = resolve_ip_space(&expr, snapshot)?;
-        let columns = vec![AnswerColumn::new("ip_space", AnswerColumnType::String)];
+        let columns = answer_columns! { "ip_space": Str };
         let rows: Vec<AnswerRow> = ip_space
             .to_canonical_strings()
             .into_iter()
@@ -1824,20 +1787,17 @@ impl ResolveLocationSpecifierQuestion {
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> Result<AnswerTable, QuestionError> {
         let expr = parse_specifier(&self.locations)?;
         let resolved = resolve_locations(&expr, snapshot)?;
-        let columns = vec![
-            AnswerColumn::new("location", AnswerColumnType::String),
-            AnswerColumn::new("location_type", AnswerColumnType::String),
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("interface", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "location": Str, "location_type": Str, "node": Str, "interface": Str,
+        };
         let rows: Vec<AnswerRow> = resolved
             .into_iter()
             .map(|loc| {
-                AnswerRow::new()
-                    .with_value("location", loc.format())
-                    .with_value("location_type", loc.location_type())
-                    .with_value("node", loc.node)
-                    .with_value("interface", loc.interface)
+                answer_row! {
+                    "location" => loc.format(),
+                    "location_type" => loc.location_type(), "node" => loc.node,
+                    "interface" => loc.interface,
+                }
             })
             .collect();
         Ok(AnswerTable::new("resolve_location_specifier", columns).with_rows(rows))
@@ -1868,12 +1828,9 @@ impl ResolveIpsOfLocationSpecifierQuestion {
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> Result<AnswerTable, QuestionError> {
         let expr = parse_specifier(&self.locations)?;
         let resolved = resolve_locations(&expr, snapshot)?;
-        let columns = vec![
-            AnswerColumn::new("location", AnswerColumnType::String),
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("interface", AnswerColumnType::String),
-            AnswerColumn::new("ips", AnswerColumnType::List),
-        ];
+        let columns = answer_columns! {
+            "location": Str, "node": Str, "interface": Str, "ips": List,
+        };
         let mut grouped: BTreeMap<ResolvedLocation, Vec<String>> = BTreeMap::new();
         for loc in resolved {
             let mut ips: Vec<String> = ips_of_interface(snapshot, &loc.node, &loc.interface)
@@ -1889,11 +1846,10 @@ impl ResolveIpsOfLocationSpecifierQuestion {
             .into_iter()
             .map(|(loc, ips)| {
                 let ip_list = AnswerValue::List(ips.into_iter().map(AnswerValue::String).collect());
-                AnswerRow::new()
-                    .with_value("location", loc.format())
-                    .with_value("node", loc.node)
-                    .with_value("interface", loc.interface)
-                    .with_value("ips", ip_list)
+                answer_row! {
+                    "location" => loc.format(), "node" => loc.node,
+                    "interface" => loc.interface, "ips" => ip_list,
+                }
             })
             .collect();
         Ok(AnswerTable::new("resolve_ips_of_location_specifier", columns).with_rows(rows))
@@ -1940,18 +1896,16 @@ impl ResolveFilterSpecifierQuestion {
             resolved.retain(|f| allowed_nodes.contains(&f.node));
         }
 
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("filter_name", AnswerColumnType::String),
-            AnswerColumn::new("ip_version", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "filter_name": Str, "ip_version": Str,
+        };
         let rows: Vec<AnswerRow> = resolved
             .into_iter()
             .map(|f| {
-                AnswerRow::new()
-                    .with_value("node", f.node)
-                    .with_value("filter_name", f.filter_name)
-                    .with_value("ip_version", f.ip_version)
+                answer_row! {
+                    "node" => f.node, "filter_name" => f.filter_name,
+                    "ip_version" => f.ip_version,
+                }
             })
             .collect();
         Ok(AnswerTable::new("resolve_filter_specifier", columns).with_rows(rows))
