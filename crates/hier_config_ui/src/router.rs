@@ -275,7 +275,7 @@ fn build_page_data(
                 let opts = GraphOptions {
                     lens,
                     fold_symmetry: query.fold.unwrap_or(false),
-                    expand_cohort: None,
+                    expand_cohort: query.expand_cohort.clone().filter(|s| !s.trim().is_empty()),
                     coi_nodes,
                     coi_hops: query.coi_hops.unwrap_or(2),
                     max_elements: 300,
@@ -303,7 +303,7 @@ fn build_page_data(
                     };
                     match svc.trace_flow(principal, &snap.id, &treq) {
                         Ok(rep) => {
-                            trace_summary = serde_json::to_string_pretty(&rep).ok();
+                            trace_summary = serde_json::to_string(&rep).ok();
                         }
                         Err(err) => banner = Some(err.to_string()),
                     }

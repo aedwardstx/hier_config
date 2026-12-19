@@ -165,4 +165,94 @@ mod tests {
         }
         assert!("bogus_lens".parse::<Lens>().is_err());
     }
+
+    #[test]
+    fn tiered_layout_places_core_above_sites_and_bundles_parallel_edges() {
+        let net = sample_multi_site_network();
+        let opts = GraphOptions {
+            lens: Lens::L1Interfaces,
+            ..GraphOptions::default()
+        };
+        let graph = build_visual_graph(&net, &opts).expect("l3 graph");
+        let core = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == "core-rtr1")
+            .expect("core node");
+        let sitea = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == "sitea-rtr1")
+            .expect("sitea node");
+
+        assert_eq!(core.tier, 2, "core-rtr1 should be in Spine/Core tier");
+        assert_eq!(sitea.tier, 3, "sitea-rtr1 should be in Leaf/Dist tier");
+        assert!(
+            core.y < sitea.y,
+            "core tier (y={}) must be placed above site tier (y={})",
+            core.y,
+            sitea.y
+        );
+        assert!(
+            core.metadata.contains_key("protocols"),
+            "device metadata should include protocol tags"
+        );
+        assert!(
+            core.metadata.contains_key("interfaces"),
+            "device metadata should include interface count"
+        );
+
+        let svg = graph.to_svg();
+        assert!(svg.contains("class=\"viz-tier-lane\""));
+        assert!(svg.contains("class=\"viz-edge-path\""));
+        assert!(svg.contains("data-node-id=\"core-rtr1\""));
+        assert!(svg.contains("SPINE / CORE"));
+    }
+
+    #[test]
+    fn device_and_edge_metadata_extract_ips_and_protocols() {
+        let r1 = "hostname core-r1\ninterface GigabitEthernet0/0\n  ip address 10.0.0.1 255.255.255.252\nrouter bgp 65001\n  bgp router-id 10.255.0.1\n  neighbor 10.0.0.2 remote-as 65002\n";
+        let r2 = "hostname leaf-r2\ninterface GigabitEthernet0/0\n  ip address 10.0.0.2 255.255.255.252\nrouter bgp 65002\n  bgp router-id 10.255.0.2\n  neighbor 10.0.0.1 remote-as 65001\n";
+        let net = Network::from_typed_configs([
+            ("core-r1", (Platform::CiscoIos, r1.to_string())),
+            ("leaf-r2", (Platform::CiscoIos, r2.to_string())),
+        ]);
+        let graph = build_visual_graph(&net, &GraphOptions::default()).expect("l3 graph");
+        let n1 = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == "core-r1")
+            .expect("core-r1");
+        assert!(
+            n1.metadata
+                .get("ips")
+                .is_some_and(|s| s.contains("10.0.0.1/30")),
+            "expected primary IP in metadata: {:?}",
+            n1.metadata
+        );
+        assert_eq!(n1.metadata.get("bgp_as").map(String::as_str), Some("65001"));
+        assert!(
+            graph.edges.len() >= 2,
+            "expected parallel L3 + BGP edges between core-r1 and leaf-r2"
+        );
+        let svg = graph.to_svg();
+        assert!(svg.contains("viz-edge-pill"));
+    }
+
+    #[test]
+    fn empty_graph_svg_renders_clean_empty_state() {
+        let empty = VisualGraph {
+            lens: Lens::L3Routing,
+            folded: false,
+            coi_roots: Vec::new(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            groups: Vec::new(),
+            stats: VisualGraphStats::default(),
+        };
+        let svg = empty.to_svg();
+        assert!(svg.starts_with("<svg "));
+        assert!(svg.contains("No visible nodes in this projection"));
+        assert!(svg.contains("</svg>"));
+    }
 }
