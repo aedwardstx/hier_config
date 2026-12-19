@@ -385,10 +385,8 @@ mod tests {
         assert_eq!(size_of::<PackedVpnBgpEntry>(), 16);
     }
 
-    #[test]
-    fn packed_vpnv4_and_vpnv6_isolate_overlapping_prefixes_by_rd() {
-        let mut arena = RouteArena::new();
-        let attr = arena.path_attrs.intern(BgpPathAttrs {
+    fn test_attr(arena: &mut RouteArena, as_path: Box<[u32]>) -> crate::route_arena::PathAttrId {
+        arena.path_attrs.intern(BgpPathAttrs {
             weight: 0,
             local_pref: 100,
             med: 0,
@@ -396,14 +394,20 @@ mod tests {
             is_ebgp: false,
             locally_originated: false,
             tag: None,
-            as_path: Box::new([65001]),
+            as_path,
             confed_as_path: Box::new([]),
             communities: Box::new([]),
             ext_communities: Box::new([]),
             aggregator: None,
             color: None,
             color2: None,
-        });
+        })
+    }
+
+    #[test]
+    fn packed_vpnv4_and_vpnv6_isolate_overlapping_prefixes_by_rd() {
+        let mut arena = RouteArena::new();
+        let attr = test_attr(&mut arena, Box::new([65001]));
 
         let rd_a = RouteDistinguisher::type0(65000, 100);
         let rd_b = RouteDistinguisher::type0(65000, 200);
@@ -435,22 +439,7 @@ mod tests {
     #[test]
     fn packed_vpn_table_handles_rd_overflow_above_4095() {
         let mut arena = RouteArena::new();
-        let attr = arena.path_attrs.intern(BgpPathAttrs {
-            weight: 0,
-            local_pref: 100,
-            med: 0,
-            origin: BgpOrigin::Igp,
-            is_ebgp: false,
-            locally_originated: false,
-            tag: None,
-            as_path: Box::new([]),
-            confed_as_path: Box::new([]),
-            communities: Box::new([]),
-            ext_communities: Box::new([]),
-            aggregator: None,
-            color: None,
-            color2: None,
-        });
+        let attr = test_attr(&mut arena, Box::new([]));
         let pfx = IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24).expect("v4"));
         let peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
         let mut table = PackedVpnTable::new();

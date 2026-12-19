@@ -680,6 +680,27 @@ pub(crate) fn append_vrf_rib_routes<K, R>(
     }
 }
 
+pub(crate) fn step_protocol_tables_dirty<V: PartialEq>(
+    iter: usize,
+    tables: &mut BTreeMap<(String, String), V>,
+    compute_dirty: impl FnOnce() -> FxHashSet<(String, String)>,
+    compute_next: impl FnOnce(
+        &BTreeMap<(String, String), V>,
+        Option<&FxHashSet<(String, String)>>,
+    ) -> BTreeMap<(String, String), V>,
+) -> FxHashSet<(String, String)> {
+    if iter == 1 {
+        let next = compute_next(tables, None);
+        return diff_replace_full(tables, next);
+    }
+    let dirty_keys = compute_dirty();
+    if dirty_keys.is_empty() {
+        return FxHashSet::default();
+    }
+    let ranked = compute_next(tables, Some(&dirty_keys));
+    diff_replace_dirty(tables, dirty_keys, ranked)
+}
+
 /// Incrementally advances `eigrp_tables` in place for dirty `(node, vrf)` pairs only,
 /// returning the set of `(node, vrf)` keys whose EIGRP table changed on this iteration.
 #[allow(clippy::too_many_arguments)]
@@ -694,35 +715,21 @@ pub(crate) fn step_eigrp_tables_dirty(
     eigrp_tables: &mut EigrpTables,
 ) -> FxHashSet<(String, String)> {
     let rib_source = (packed_ribs, route_arena);
-    if iter == 1 {
-        let next = compute_next_eigrp_tables_with_source(
-            snapshot,
-            adjacencies,
-            &rib_source,
-            eigrp_tables,
-            None,
-        );
-        return diff_replace_full(eigrp_tables, next);
-    }
-
-    let dirty_keys = collect_dirty_eigrp_keys(
-        snapshot,
-        adjacencies,
-        prev_dirty_rib_vrfs,
-        prev_dirty_eigrp_vrfs,
-    );
-    if dirty_keys.is_empty() {
-        return FxHashSet::default();
-    }
-
-    let ranked = compute_next_eigrp_tables_with_source(
-        snapshot,
-        adjacencies,
-        &rib_source,
+    step_protocol_tables_dirty(
+        iter,
         eigrp_tables,
-        Some(&dirty_keys),
-    );
-    diff_replace_dirty(eigrp_tables, dirty_keys, ranked)
+        || {
+            collect_dirty_eigrp_keys(
+                snapshot,
+                adjacencies,
+                prev_dirty_rib_vrfs,
+                prev_dirty_eigrp_vrfs,
+            )
+        },
+        |prev, filter| {
+            compute_next_eigrp_tables_with_source(snapshot, adjacencies, &rib_source, prev, filter)
+        },
+    )
 }
 
 pub(crate) fn collect_dirty_vrf_keys<'a, A>(
@@ -1484,51 +1491,33 @@ pub(crate) fn step_rip_tables_dirty(
     rip_tables: &mut RipTables,
 ) -> FxHashSet<(String, String)> {
     let rib_source = (packed_ribs, route_arena);
-    if iter == 1 {
-        let next = compute_next_rip_tables_filtered(
-            snapshot,
-            peerings,
-            &rib_source,
-            rip_tables,
-            None,
-            None,
-        );
-        return diff_replace_full(rip_tables, next);
-    }
-
-    let dirty_keys = collect_dirty_vrf_keys(
-        snapshot,
-        prev_dirty_rib_vrfs,
-        prev_rip_changed_keys,
-        peerings,
-        |neutral, vrf| {
-            neutral
-                .routing
-                .rip_processes
-                .iter()
-                .any(|p| p.vrf == vrf && (p.redistribute_connected || p.redistribute_static))
-        },
-        |peer| {
-            (
-                peer.node.as_str(),
-                peer.remote_node.as_str(),
-                peer.vrf.as_str(),
+    step_protocol_tables_dirty(
+        iter,
+        rip_tables,
+        || {
+            collect_dirty_vrf_keys(
+                snapshot,
+                prev_dirty_rib_vrfs,
+                prev_rip_changed_keys,
+                peerings,
+                |neutral, vrf| {
+                    neutral.routing.rip_processes.iter().any(|p| {
+                        p.vrf == vrf && (p.redistribute_connected || p.redistribute_static)
+                    })
+                },
+                |peer| {
+                    (
+                        peer.node.as_str(),
+                        peer.remote_node.as_str(),
+                        peer.vrf.as_str(),
+                    )
+                },
             )
         },
-    );
-    if dirty_keys.is_empty() {
-        return FxHashSet::default();
-    }
-
-    let ranked = compute_next_rip_tables_filtered(
-        snapshot,
-        peerings,
-        &rib_source,
-        rip_tables,
-        Some(&dirty_keys),
-        None,
-    );
-    diff_replace_dirty(rip_tables, dirty_keys, ranked)
+        |prev, filter| {
+            compute_next_rip_tables_filtered(snapshot, peerings, &rib_source, prev, filter, None)
+        },
+    )
 }
 
 fn originate_rip_routes<'a, S: V4RedistRibSource>(
