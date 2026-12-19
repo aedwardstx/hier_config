@@ -15,13 +15,38 @@ use crate::common::{
     static_ip_addr, v4_pfx,
 };
 
-const fn static_rp(rp_addr: IpAddr) -> StaticRpEntry {
-    StaticRpEntry {
-        rp_addr,
-        group_acl: None,
-        group_prefixes: vec![],
-        bidir: false,
-        override_dynamic: false,
+fn add_rp(cfg: &mut NeutralConfig, rp_addr: IpAddr) {
+    cfg.multicast_mut()
+        .default_vrf_mut()
+        .rp_config
+        .static_rps
+        .push(StaticRpEntry {
+            rp_addr,
+            group_acl: None,
+            group_prefixes: vec![],
+            bidir: false,
+            override_dynamic: false,
+        });
+}
+
+fn add_join(cfg: &mut NeutralConfig, iface: &str, group: IpAddr, source: Option<IpAddr>) {
+    cfg.multicast_mut()
+        .interface_mut(iface)
+        .static_joins
+        .push(MulticastGroupJoin { group, source });
+}
+
+fn active_src(
+    source: IpAddr,
+    group: IpAddr,
+    iface: Option<&str>,
+    rate_kbps: Option<u64>,
+) -> MulticastActiveSource {
+    MulticastActiveSource {
+        source,
+        group,
+        ingress_iface: iface.map(Into::into),
+        rate_kbps,
     }
 }
 
@@ -44,8 +69,8 @@ fn vpn_vrf(name: &str, rd: &str, rt: &str) -> NeutralVrf {
         name: name.into(),
         description: None,
         route_distinguisher: Some(rd.into()),
-        import_route_targets: std::iter::once(rt.to_string()).collect(),
-        export_route_targets: std::iter::once(rt.to_string()).collect(),
+        import_route_targets: [rt.into()].into(),
+        export_route_targets: [rt.into()].into(),
         max_ecmp_paths: None,
         leak_policy: None,
     }
@@ -64,20 +89,16 @@ fn native_pim_sm_one_to_two_replication_rpt_and_spt() {
         .static_routes
         .push(static_route_ad1("10.255.0.1/32", v4(10, 0, 12, 2)));
     enable_pim_sparse(&mut r1, &["Ethernet0", "Ethernet1"]);
-    r1.multicast_mut()
-        .default_vrf_mut()
-        .rp_config
-        .static_rps
-        .push(static_rp(v4(10, 255, 0, 1)));
+    add_rp(&mut r1, v4(10, 255, 0, 1));
     r1.multicast_mut()
         .default_vrf_mut()
         .active_sources
-        .push(MulticastActiveSource {
-            source: v4(192, 168, 1, 10),
-            group: v4(239, 1, 1, 1),
-            ingress_iface: Some("Ethernet0".into()),
-            rate_kbps: Some(1000),
-        });
+        .push(active_src(
+            v4(192, 168, 1, 10),
+            v4(239, 1, 1, 1),
+            Some("Ethernet0"),
+            Some(1000),
+        ));
 
     let mut rp = model_with_ifaces(
         "rp",
@@ -92,11 +113,7 @@ fn native_pim_sm_one_to_two_replication_rpt_and_spt() {
         .static_routes
         .push(static_route_ad1("192.168.1.0/24", v4(10, 0, 12, 1)));
     enable_pim_sparse(&mut rp, &["Ethernet1", "Ethernet2", "Ethernet3"]);
-    rp.multicast_mut()
-        .default_vrf_mut()
-        .rp_config
-        .static_rps
-        .push(static_rp(v4(10, 255, 0, 1)));
+    add_rp(&mut rp, v4(10, 255, 0, 1));
 
     let make_rx = |name: &str, link_cidr: &str, nh: IpAddr| {
         let mut rx = model_with_ifaces(
@@ -108,17 +125,8 @@ fn native_pim_sm_one_to_two_replication_rpt_and_spt() {
             static_route_ad1("192.168.1.0/24", nh),
         ]);
         enable_pim_sparse(&mut rx, &["Ethernet1", "Ethernet0"]);
-        let m = rx.multicast_mut();
-        m.default_vrf_mut()
-            .rp_config
-            .static_rps
-            .push(static_rp(v4(10, 255, 0, 1)));
-        m.interface_mut("Ethernet0")
-            .static_joins
-            .push(MulticastGroupJoin {
-                group: v4(239, 1, 1, 1),
-                source: None,
-            });
+        add_rp(&mut rx, v4(10, 255, 0, 1));
+        add_join(&mut rx, "Ethernet0", v4(239, 1, 1, 1), None);
         rx
     };
 
@@ -173,21 +181,20 @@ fn pim_blackhole_boundary_acl_and_l2_snooping_detection() {
         .static_routes
         .push(static_route_ad1("192.168.1.0/24", v4(10, 0, 12, 1)));
     enable_pim_sparse(&mut r2, &["Vlan100"]);
-    let m2 = r2.multicast_mut();
-    m2.default_vrf_mut().ssm_enabled = true;
-    m2.interface_mut("Vlan100")
-        .static_joins
-        .push(MulticastGroupJoin {
-            group: v4(232, 1, 1, 1),
-            source: Some(v4(192, 168, 1, 10)),
-        });
+    r2.multicast_mut().default_vrf_mut().ssm_enabled = true;
+    add_join(
+        &mut r2,
+        "Vlan100",
+        v4(232, 1, 1, 1),
+        Some(v4(192, 168, 1, 10)),
+    );
     let mut snoop = IgmpSnoopingVlanConfig::default();
     snoop
         .static_member_ports
         .entry(v4(232, 1, 1, 1))
         .or_default()
         .insert("Ethernet10".into());
-    m2.igmp_snooping_vlans.insert(100, snoop);
+    r2.multicast_mut().igmp_snooping_vlans.insert(100, snoop);
 
     let dp = dataplane_from_models([("r1", r1), ("r2", r2)]);
     let rpf = resolve_rpf(
@@ -213,12 +220,12 @@ fn pim_blackhole_boundary_acl_and_l2_snooping_detection() {
     let ma = r_acl.multicast_mut();
     ma.default_vrf_mut().ssm_enabled = true;
     ma.interface_mut("Ethernet0").boundary_acl = Some("DENY_239_9".into());
-    ma.interface_mut("Ethernet0")
-        .static_joins
-        .push(MulticastGroupJoin {
-            group: v4(239, 9, 9, 9),
-            source: Some(v4(10, 50, 0, 10)),
-        });
+    add_join(
+        &mut r_acl,
+        "Ethernet0",
+        v4(239, 9, 9, 9),
+        Some(v4(10, 50, 0, 10)),
+    );
     let dp2 = dataplane_from_models([("r_acl", r_acl)]);
     let dag2 = dp2.trace_multicast(
         "r_acl",
@@ -241,14 +248,12 @@ fn msdp_mesh_group_propagates_sa_across_anycast_rps() {
         let m = rp.multicast_mut();
         m.default_vrf_mut().enabled = true;
         if active {
-            m.default_vrf_mut()
-                .active_sources
-                .push(MulticastActiveSource {
-                    source: v4(192, 168, 1, 10),
-                    group: v4(239, 1, 1, 1),
-                    ingress_iface: None,
-                    rate_kbps: None,
-                });
+            m.default_vrf_mut().active_sources.push(active_src(
+                v4(192, 168, 1, 10),
+                v4(239, 1, 1, 1),
+                None,
+                None,
+            ));
         }
         m.default_vrf_mut().msdp = Some(MsdpVrfConfig {
             originator_id: Some("Loopback0".into()),
@@ -324,21 +329,16 @@ fn ng_mvpn_types_1_to_7_umh_and_spmsi_switchover() {
             }],
         });
         if is_source {
-            mvrf.active_sources.push(MulticastActiveSource {
-                source: v4(10, 10, 1, 50),
-                group: v4(239, 10, 1, 1),
-                ingress_iface: Some("Ethernet0".into()),
-                rate_kbps: Some(1500),
-            });
+            mvrf.active_sources.push(active_src(
+                v4(10, 10, 1, 50),
+                v4(239, 10, 1, 1),
+                Some("Ethernet0"),
+                Some(1500),
+            ));
         }
         m.interface_mut("Ethernet0").pim_mode = Some(PimMode::Sparse);
         if !is_source {
-            m.interface_mut("Ethernet0")
-                .static_joins
-                .push(MulticastGroupJoin {
-                    group: v4(239, 10, 1, 1),
-                    source: None,
-                });
+            add_join(&mut pe, "Ethernet0", v4(239, 10, 1, 1), None);
         }
         pe
     };
@@ -406,12 +406,7 @@ fn evpn_type6_smet_prunes_imet_bum_flood_list() {
             underlay_tunnel: None,
         });
         if has_rx {
-            m.interface_mut("Vlan10")
-                .static_joins
-                .push(MulticastGroupJoin {
-                    group: v4(239, 5, 5, 5),
-                    source: None,
-                });
+            add_join(&mut vtep, "Vlan10", v4(239, 5, 5, 5), None);
         }
         vtep
     };

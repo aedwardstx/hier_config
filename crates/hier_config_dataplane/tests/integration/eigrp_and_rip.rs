@@ -13,13 +13,14 @@ use hier_config_dataplane::{
 };
 use hier_config_ir::{
     BgpProcess, DEFAULT_VRF, EigrpInterfaceConfig, EigrpKValues, IsisInterfaceConfig, IsisLevel,
-    IsisNetAddress, IsisProcess, NeutralConfig, NeutralDeviceConfig, NeutralInterface, RipProcess,
-    StaticRouteNextHop, SwitchportMode,
+    IsisNetAddress, IsisProcess, NeutralConfig, NeutralInterface, RipProcess, StaticRouteNextHop,
+    SwitchportMode,
 };
 use hier_config_topology::{Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface};
 
 use crate::common::{
-    from_model, ip_pfx, ip4, make_bgp_neighbor, make_eigrp, make_ospf, static_route, v4_pfx,
+    from_model, ip_pfx, ip4, make_bgp_neighbor, make_eigrp, make_ospf, rib_has, rib_routes,
+    static_route, v4_pfx,
 };
 
 fn routed_iface(
@@ -42,12 +43,10 @@ fn routed_iface(
     iface
 }
 
-fn device_config(hostname: &str, mut model: NeutralConfig) -> NeutralDeviceConfig {
-    model.system.hostname = Some(hostname.to_string());
-    from_model(model)
-}
-
-fn l1_from_links(links: &[(&str, &str, &str, &str)]) -> Layer1Topology {
+fn build_l1_dp(
+    devices: impl IntoIterator<Item = (&'static str, NeutralConfig)>,
+    links: &[(&str, &str, &str, &str)],
+) -> Dataplane {
     let mut l1 = Layer1Topology::new();
     for &(a_node, a_if, b_node, b_if) in links {
         l1.add_edge(Layer1Edge::new(
@@ -55,22 +54,12 @@ fn l1_from_links(links: &[(&str, &str, &str, &str)]) -> Layer1Topology {
             NodeInterface::new(b_node, b_if),
         ));
     }
-    l1
-}
-
-fn build_l1_dp(
-    devices: Vec<(&str, NeutralDeviceConfig)>,
-    links: &[(&str, &str, &str, &str)],
-) -> Dataplane {
-    let mut snap = NetworkSnapshot::new().with_layer1(l1_from_links(links));
-    for (name, dev) in devices {
-        snap = snap.with_device(name, dev);
+    let mut snap = NetworkSnapshot::new().with_layer1(l1);
+    for (name, mut model) in devices {
+        model.system.hostname = Some(name.to_string());
+        snap = snap.with_device(name, from_model(model));
     }
     Dataplane::from_snapshot(&snap)
-}
-
-fn vrf_rib<'a>(dp: &'a Dataplane, node: &str) -> &'a hier_config_dataplane::VrfRib {
-    dp.vrf_rib(node, DEFAULT_VRF).expect("default VRF RIB")
 }
 
 fn eigrp_basic(ifaces: &[(&str, &str)], asn: u32, nets: &[&str]) -> NeutralConfig {
@@ -131,13 +120,7 @@ fn eigrp_adjacency_mismatch_as_kvalues_and_passive() {
         .insert("Loopback0".into());
 
     let dp = build_l1_dp(
-        vec![
-            ("r1", device_config("r1", r1)),
-            ("r2", device_config("r2", r2)),
-            ("r3", device_config("r3", r3)),
-            ("r4", device_config("r4", r4)),
-            ("r5", device_config("r5", r5)),
-        ],
+        [("r1", r1), ("r2", r2), ("r3", r3), ("r4", r4), ("r5", r5)],
         &[
             ("r1", "GigabitEthernet0/1", "r2", "GigabitEthernet0/1"),
             ("r1", "GigabitEthernet0/2", "r3", "GigabitEthernet0/1"),
@@ -154,19 +137,13 @@ fn eigrp_adjacency_mismatch_as_kvalues_and_passive() {
                 || (a.node == "r5" && a.remote_node == "r1"))
     );
 
-    let routes = vrf_rib(&dp, "r1")
-        .routes_for_prefix(ip_pfx("203.0.113.5/32"))
-        .expect("r1 has lo5 route");
+    let routes = rib_routes(&dp, "r1", "203.0.113.5/32");
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].protocol, RouteProtocol::EigrpInternal);
     assert_eq!(routes[0].admin_distance, EIGRP_INTERNAL_AD);
 }
 
-fn eigrp_router(
-    name: &str,
-    ifaces: &[(&str, &str, u32, u32)],
-    extra_nets: &[&str],
-) -> NeutralDeviceConfig {
+fn eigrp_router(ifaces: &[(&str, &str, u32, u32)], extra_nets: &[&str]) -> NeutralConfig {
     let mut cfg = NeutralConfig::new();
     for &(iname, cidr, bw, delay) in ifaces {
         cfg.interfaces.insert(
@@ -177,18 +154,18 @@ fn eigrp_router(
     let mut nets = vec!["192.0.2.0/24"];
     nets.extend_from_slice(extra_nets);
     cfg.routing.eigrp_processes.push(make_eigrp(100, &nets));
-    device_config(name, cfg)
+    cfg
 }
 
 fn build_eigrp_diamond(lower_bw: u32, lower_delay: u32) -> Dataplane {
+    const HI: u32 = 1_000_000;
     build_l1_dp(
-        vec![
+        [
             (
                 "r1",
                 eigrp_router(
-                    "r1",
                     &[
-                        ("GigabitEthernet0/1", "192.0.2.1/30", 1_000_000, 10),
+                        ("GigabitEthernet0/1", "192.0.2.1/30", HI, 10),
                         ("GigabitEthernet0/2", "192.0.2.5/30", lower_bw, lower_delay),
                     ],
                     &[],
@@ -197,10 +174,9 @@ fn build_eigrp_diamond(lower_bw: u32, lower_delay: u32) -> Dataplane {
             (
                 "r2",
                 eigrp_router(
-                    "r2",
                     &[
-                        ("GigabitEthernet0/1", "192.0.2.2/30", 1_000_000, 10),
-                        ("GigabitEthernet0/2", "192.0.2.9/30", 1_000_000, 10),
+                        ("GigabitEthernet0/1", "192.0.2.2/30", HI, 10),
+                        ("GigabitEthernet0/2", "192.0.2.9/30", HI, 10),
                     ],
                     &[],
                 ),
@@ -208,7 +184,6 @@ fn build_eigrp_diamond(lower_bw: u32, lower_delay: u32) -> Dataplane {
             (
                 "r3",
                 eigrp_router(
-                    "r3",
                     &[
                         ("GigabitEthernet0/1", "192.0.2.6/30", lower_bw, lower_delay),
                         ("GigabitEthernet0/2", "192.0.2.13/30", lower_bw, lower_delay),
@@ -219,11 +194,10 @@ fn build_eigrp_diamond(lower_bw: u32, lower_delay: u32) -> Dataplane {
             (
                 "r4",
                 eigrp_router(
-                    "r4",
                     &[
-                        ("GigabitEthernet0/1", "192.0.2.10/30", 1_000_000, 10),
+                        ("GigabitEthernet0/1", "192.0.2.10/30", HI, 10),
                         ("GigabitEthernet0/2", "192.0.2.14/30", lower_bw, lower_delay),
-                        ("Loopback0", "203.0.113.4/32", 1_000_000, 1),
+                        ("Loopback0", "203.0.113.4/32", HI, 1),
                     ],
                     &["203.0.113.4/32"],
                 ),
@@ -243,10 +217,7 @@ fn eigrp_composite_metric_prefers_higher_bandwidth_lower_delay_and_supports_ecmp
     let dp = build_eigrp_diamond(100_000, 100);
     assert!(dp.report().converged);
 
-    let lo4 = ip_pfx("203.0.113.4/32");
-    let r1_routes = vrf_rib(&dp, "r1")
-        .routes_for_prefix(lo4)
-        .expect("r1 route to lo4");
+    let r1_routes = rib_routes(&dp, "r1", "203.0.113.4/32");
     assert_eq!(r1_routes.len(), 1);
     let expected_fast_metric = eigrp_composite_metric(1_000_000, 21, EigrpKValues::default());
     assert_eq!(r1_routes[0].metric, expected_fast_metric);
@@ -259,10 +230,7 @@ fn eigrp_composite_metric_prefers_higher_bandwidth_lower_delay_and_supports_ecmp
     );
 
     let dp_ecmp = build_eigrp_diamond(1_000_000, 10);
-    let ecmp_routes = vrf_rib(&dp_ecmp, "r1")
-        .routes_for_prefix(lo4)
-        .expect("ecmp routes");
-    assert_eq!(ecmp_routes.len(), 2);
+    assert_eq!(rib_routes(&dp_ecmp, "r1", "203.0.113.4/32").len(), 2);
 }
 
 #[test]
@@ -297,32 +265,22 @@ fn eigrp_internal_vs_external_admin_distance() {
     );
 
     let dp = build_l1_dp(
-        vec![
-            ("r1", device_config("r1", r1)),
-            ("r2", device_config("r2", r2)),
-            ("r3", device_config("r3", r3)),
-        ],
+        [("r1", r1), ("r2", r2), ("r3", r3)],
         &[
             ("r1", "GigabitEthernet0/1", "r2", "GigabitEthernet0/1"),
             ("r1", "GigabitEthernet0/2", "r3", "GigabitEthernet0/1"),
         ],
     );
-    let r1_rib = vrf_rib(&dp, "r1");
-
-    let ext_routes = r1_rib
-        .routes_for_prefix(ip_pfx("198.51.100.0/24"))
-        .expect("ext route");
+    let ext_routes = rib_routes(&dp, "r1", "198.51.100.0/24");
     assert_eq!(ext_routes[0].protocol, RouteProtocol::EigrpExternal);
     assert_eq!(ext_routes[0].admin_distance, EIGRP_EXTERNAL_AD);
 
-    let int_routes = r1_rib
-        .routes_for_prefix(ip_pfx("203.0.113.0/24"))
-        .expect("int route");
+    let int_routes = rib_routes(&dp, "r1", "203.0.113.0/24");
     assert_eq!(int_routes[0].protocol, RouteProtocol::EigrpInternal);
     assert_eq!(int_routes[0].admin_distance, EIGRP_INTERNAL_AD);
 }
 
-fn rip_node_config(name: &str, ifaces: &[(&str, &str)]) -> NeutralDeviceConfig {
+fn rip_node(ifaces: &[(&str, &str)]) -> NeutralConfig {
     let mut cfg = NeutralConfig::new();
     for &(iname, cidr) in ifaces {
         cfg.interfaces
@@ -332,43 +290,34 @@ fn rip_node_config(name: &str, ifaces: &[(&str, &str)]) -> NeutralDeviceConfig {
     rip.networks
         .extend([v4_pfx("192.0.2.0/24"), v4_pfx("203.0.113.0/24")]);
     cfg.routing.rip_processes.push(rip);
-    device_config(name, cfg)
+    cfg
 }
 
 #[test]
 fn rip_hop_count_preference() {
     let dp = build_l1_dp(
-        vec![
+        [
             (
                 "r1",
-                rip_node_config(
-                    "r1",
-                    &[
-                        ("GigabitEthernet0/1", "192.0.2.1/30"),
-                        ("GigabitEthernet0/2", "192.0.2.5/30"),
-                    ],
-                ),
+                rip_node(&[
+                    ("GigabitEthernet0/1", "192.0.2.1/30"),
+                    ("GigabitEthernet0/2", "192.0.2.5/30"),
+                ]),
             ),
             (
                 "r2",
-                rip_node_config(
-                    "r2",
-                    &[
-                        ("GigabitEthernet0/1", "192.0.2.2/30"),
-                        ("GigabitEthernet0/2", "192.0.2.9/30"),
-                    ],
-                ),
+                rip_node(&[
+                    ("GigabitEthernet0/1", "192.0.2.2/30"),
+                    ("GigabitEthernet0/2", "192.0.2.9/30"),
+                ]),
             ),
             (
                 "r3",
-                rip_node_config(
-                    "r3",
-                    &[
-                        ("GigabitEthernet0/1", "192.0.2.6/30"),
-                        ("GigabitEthernet0/2", "192.0.2.10/30"),
-                        ("Loopback0", "203.0.113.3/32"),
-                    ],
-                ),
+                rip_node(&[
+                    ("GigabitEthernet0/1", "192.0.2.6/30"),
+                    ("GigabitEthernet0/2", "192.0.2.10/30"),
+                    ("Loopback0", "203.0.113.3/32"),
+                ]),
             ),
         ],
         &[
@@ -378,9 +327,7 @@ fn rip_hop_count_preference() {
         ],
     );
     assert!(dp.report().converged);
-    let r1_routes = vrf_rib(&dp, "r1")
-        .routes_for_prefix(ip_pfx("203.0.113.3/32"))
-        .expect("r1 rip route");
+    let r1_routes = rib_routes(&dp, "r1", "203.0.113.3/32");
     assert_eq!(r1_routes.len(), 1);
     assert_eq!(r1_routes[0].protocol, RouteProtocol::Rip);
     assert_eq!(r1_routes[0].admin_distance, RIP_AD);
@@ -412,22 +359,16 @@ fn rip_16_hop_infinity_limit() {
             ));
         }
         let refs: Vec<(&str, &str)> = ifaces.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        chain = chain.with_device(name.clone(), rip_node_config(&name, &refs));
+        let mut model = rip_node(&refs);
+        model.system.hostname = Some(name.clone());
+        chain = chain.with_device(name, from_model(model));
     }
     let chain_dp = Dataplane::from_snapshot(&chain.with_layer1(chain_l1));
     assert!(chain_dp.report().converged);
-    let target = ip_pfx("203.0.113.1/32");
-
-    let n15_routes = vrf_rib(&chain_dp, "n15")
-        .routes_for_prefix(target)
-        .expect("n15 reaches target at 15 hops");
+    let n15_routes = rib_routes(&chain_dp, "n15", "203.0.113.1/32");
     assert_eq!(n15_routes[0].protocol, RouteProtocol::Rip);
     assert_eq!(n15_routes[0].metric, RIP_MAX_HOPS);
-    assert!(
-        vrf_rib(&chain_dp, "n16")
-            .routes_for_prefix(target)
-            .is_none()
-    );
+    assert!(!rib_has(&chain_dp, "n16", "203.0.113.1/32"));
 }
 
 fn add_multi_protocol_processes(
@@ -509,16 +450,11 @@ fn admin_distance_ranking_matches_batfish_standard() {
     );
 
     let dp = build_l1_dp(
-        vec![
-            ("r1", device_config("r1", r1)),
-            ("r2", device_config("r2", r2)),
-        ],
+        [("r1", r1), ("r2", r2)],
         &[("r1", "GigabitEthernet0/1", "r2", "GigabitEthernet0/1")],
     );
     assert!(dp.report().converged);
-    let winner = vrf_rib(&dp, "r1")
-        .routes_for_prefix(ip_pfx("203.0.113.99/32"))
-        .expect("winning route");
+    let winner = rib_routes(&dp, "r1", "203.0.113.99/32");
     assert_eq!(winner[0].protocol, RouteProtocol::EigrpInternal);
     assert_eq!(winner[0].admin_distance, EIGRP_INTERNAL_AD);
 }

@@ -10,15 +10,33 @@ use hier_config_dataplane::{
     search_route_policy,
 };
 use hier_config_ir::{
-    AclAction, AsPathAccessList, AsPathAccessListEntry, BgpOrigin, BgpPeerGroup, BgpProcess,
-    CommunityList, CommunityListEntry, NeutralConfig, RoutePolicyAction, RoutePolicyStatement,
-    evaluate_route_policy_full,
+    AclAction, BgpOrigin, BgpPeerGroup, BgpProcess, CommunityList, CommunityListEntry,
+    NeutralConfig, RoutePolicyAction, RoutePolicyStatement, evaluate_route_policy_full,
 };
 
 use crate::common::{
-    empty_acl_line, insert_acl, insert_community_list, insert_policy, insert_prefix_list,
-    ip_pfx as p4, ip_pfx as p6, pl_entry, v4_pfx as v4,
+    add_as_path_list, empty_acl_line, insert_acl, insert_community_list, insert_policy,
+    insert_prefix_list, ip_pfx as p4, ip_pfx as p6, pl_entry, v4_pfx as v4,
 };
+
+fn permit_rp(
+    cfg: &NeutralConfig,
+    pol: &str,
+    inp: &BgpRouteConstraints,
+    out: Option<&BgpRouteConstraints>,
+) -> Option<hier_config_dataplane::RoutePolicyWitness> {
+    search_route_policy(cfg, pol, inp, RoutePolicyAction::Permit, out)
+}
+
+fn violated_out(
+    cfg: &NeutralConfig,
+    pol: &str,
+    desired: BgpRouteConstraints,
+) -> Option<hier_config_dataplane::RoutePolicyWitness> {
+    SearchRoutePolicyQuery::new(pol, BgpRouteConstraints::new(), RoutePolicyAction::Permit)
+        .with_violated_output(desired)
+        .execute(cfg)
+}
 
 #[test]
 fn finds_witness_prefix_slipping_through_overly_broad_permit() {
@@ -97,28 +115,10 @@ fn proves_unsat_when_deny_blocks_all_target_prefixes_and_communities() {
 
     let bogon_input = BgpRouteConstraints::new()
         .with_prefix(PrefixSpaceConstraint::subtree(p4("198.51.100.0/24")));
-    assert!(
-        search_route_policy(
-            &cfg,
-            "STRICT_IN",
-            &bogon_input,
-            RoutePolicyAction::Permit,
-            None
-        )
-        .is_none()
-    );
+    assert!(permit_rp(&cfg, "STRICT_IN", &bogon_input, None).is_none());
 
     let bh_input = BgpRouteConstraints::new().with_required_community("65000:666");
-    assert!(
-        search_route_policy(
-            &cfg,
-            "STRICT_IN",
-            &bh_input,
-            RoutePolicyAction::Permit,
-            None
-        )
-        .is_none()
-    );
+    assert!(permit_rp(&cfg, "STRICT_IN", &bh_input, None).is_none());
 
     let deny_w = search_route_policy(
         &cfg,
@@ -149,18 +149,12 @@ fn output_constraint_checking_finds_violation_and_proves_fix() {
     let desired = BgpRouteConstraints::new()
         .with_local_preference(200..=200)
         .with_forbidden_community("65000:666");
-    let leak = SearchRoutePolicyQuery::new(
-        "BUGGY_LP_STRIP",
-        BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
-    )
-    .with_violated_output(desired.clone())
-    .execute(&cfg)
-    .expect("should find route that still carries 65000:666");
+    let leak = violated_out(&cfg, "BUGGY_LP_STRIP", desired.clone())
+        .expect("should find route that still carries 65000:666");
     assert!(
         leak.output_route
             .as_ref()
-            .expect("permitted")
+            .expect("ok")
             .communities
             .contains("65000:666")
     );
@@ -170,16 +164,7 @@ fn output_constraint_checking_finds_violation_and_proves_fix() {
     s2_fixed.delete_communities = vec!["65000:666".to_string()];
     insert_policy(&mut cfg, "FIXED_LP_STRIP", vec![s1, s2_fixed]);
 
-    assert!(
-        SearchRoutePolicyQuery::new(
-            "FIXED_LP_STRIP",
-            BgpRouteConstraints::new(),
-            RoutePolicyAction::Permit
-        )
-        .with_violated_output(desired)
-        .execute(&cfg)
-        .is_none()
-    );
+    assert!(violated_out(&cfg, "FIXED_LP_STRIP", desired).is_none());
 }
 
 #[test]
@@ -215,11 +200,10 @@ fn continue_seq_and_call_policy_chaining() {
         .with_required_community("65100:10")
         .with_as_path_length(3..=10);
 
-    let w = search_route_policy(
+    let w = permit_rp(
         &cfg,
         "MAIN_CHAIN",
         &BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
         Some(&out_c),
     )
     .expect("chained witness");
@@ -346,16 +330,7 @@ fn supports_acls_as_path_lists_negated_predicates_and_ipv6() {
     acl_line.dst_prefix = Some(v4("255.255.255.0/32"));
     insert_acl(&mut cfg, "ACL_203", vec![acl_line]);
 
-    cfg.policy_mut().as_path_lists.insert(
-        "AP_TRANSIT".to_string(),
-        AsPathAccessList {
-            name: "AP_TRANSIT".to_string(),
-            entries: vec![AsPathAccessListEntry {
-                action: AclAction::Permit,
-                regex: "^65001_".to_string(),
-            }],
-        },
-    );
+    add_as_path_list(&mut cfg, "AP_TRANSIT", "^65001_");
     cfg.policy_mut().community_lists.insert(
         "EXP_COMM".to_string(),
         CommunityList {
@@ -378,14 +353,8 @@ fn supports_acls_as_path_lists_negated_predicates_and_ipv6() {
     stmt.set_next_hop = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
     insert_policy(&mut cfg, "COMPLEX_V4", vec![stmt]);
 
-    let w = search_route_policy(
-        &cfg,
-        "COMPLEX_V4",
-        &BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
-        None,
-    )
-    .expect("complex policy should be satisfiable");
+    let w = permit_rp(&cfg, "COMPLEX_V4", &BgpRouteConstraints::new(), None)
+        .expect("complex policy should be satisfiable");
     assert_eq!(w.input_route.prefix, p4("203.0.113.0/24"));
     assert_eq!(w.input_route.as_path.first(), Some(&65001));
     assert!(!w.input_route.as_path.contains(&65009));

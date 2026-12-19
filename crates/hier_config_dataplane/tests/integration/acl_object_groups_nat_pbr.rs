@@ -12,39 +12,50 @@ use hier_config_dataplane::{
     expand_object_groups, filter_line_reachability_with_config, test_filter_with_config,
 };
 use hier_config_ir::{
-    AclAction, DEFAULT_VRF, IpAccessList, IpProtocol, NatDirection, NatKind, NatPool, NatRule,
+    AclAction, DEFAULT_VRF, IpAccessList, IpProtocol, NatDirection, NatKind, NatPool,
     NetworkObjectGroup, NeutralConfig, PbrEntry, PbrPolicy, PortRange as IrPortRange,
     ServiceObjectEntry, ServiceObjectGroup, StaticRouteNextHop,
 };
 
 use crate::common::{
     bdd_dst_port, bdd_dst_v4, bdd_proto, bdd_src_v4, dataplane_from_models, empty_acl_line,
-    insert_acl, insert_vrf, ip_pfx, ip4, model_with_ifaces, static_ip, static_route, tcp_flow_v4,
-    v4_pfx,
+    insert_acl, insert_vrf, ip4, make_nat_rule, model_with_ifaces, static_ip, static_route,
+    tcp_flow_v4, v4_pfx,
 };
+
+const fn v4a(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+    Ipv4Addr::new(a, b, c, d)
+}
+
+fn pbr_entry(seq: u32, acl: &str, nh: Option<IpAddr>, vrf: Option<&str>, drop: bool) -> PbrEntry {
+    PbrEntry {
+        sequence: Some(seq),
+        match_acl: Some(acl.to_string()),
+        set_next_hop: nh,
+        set_next_vrf: vrf.map(str::to_string),
+        drop,
+    }
+}
 
 const fn tcp_flow(src: Ipv4Addr, dst: Ipv4Addr, dst_port: u16) -> Flow {
     tcp_flow_v4(src, dst, 49152, dst_port)
 }
 
-fn static_nat(name: &str, dir: NatDirection, src: &str, dst: &str, iface: &str) -> NatRule {
-    NatRule {
-        name: name.to_string(),
-        direction: dir,
-        kind: NatKind::Static,
-        match_acl: None,
-        match_prefix: Some(ip_pfx(src)),
-        translated_prefix: Some(ip_pfx(dst)),
-        ip_protocol: None,
-        match_port: None,
-        translated_port: None,
-        pool_name: None,
-        interface: Some(iface.to_string()),
-        vrf: None,
-        overload: false,
-        match_route_map: None,
-        reversible: false,
-    }
+fn static_nat(
+    name: &str,
+    dir: NatDirection,
+    src: &str,
+    dst: &str,
+    iface: &str,
+) -> hier_config_ir::NatRule {
+    make_nat_rule(
+        name,
+        Some(iface),
+        dir,
+        NatKind::Static,
+        Some(src),
+        Some(dst),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -174,6 +185,17 @@ fn build_nat_dataplane() -> Dataplane {
             prefix_len: 24,
         },
     );
+    let mut dyn_snat = make_nat_rule(
+        "dynamic_snat_pool",
+        Some("Gi0/1"),
+        NatDirection::Source,
+        NatKind::DynamicPool,
+        None,
+        None,
+    );
+    dyn_snat.match_acl = Some("DYN_NAT_ACL".to_string());
+    dyn_snat.pool_name = Some("PUB_POOL".to_string());
+    dyn_snat.overload = true;
     r_nat.security_mut().nat_rules.extend([
         static_nat(
             "static_snat_host",
@@ -189,23 +211,7 @@ fn build_nat_dataplane() -> Dataplane {
             "198.51.100.128/26",
             "Gi0/1",
         ),
-        NatRule {
-            name: "dynamic_snat_pool".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::DynamicPool,
-            match_acl: Some("DYN_NAT_ACL".to_string()),
-            match_prefix: None,
-            translated_prefix: None,
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: Some("PUB_POOL".to_string()),
-            interface: Some("Gi0/1".to_string()),
-            vrf: None,
-            overload: true,
-            match_route_map: None,
-            reversible: false,
-        },
+        dyn_snat,
         static_nat(
             "static_dnat_vip",
             NatDirection::Destination,
@@ -246,11 +252,7 @@ fn static_and_dynamic_snat_dnat_concrete_and_transformed_steps() {
 
     let traces = engine.trace(
         &start,
-        tcp_flow(
-            Ipv4Addr::new(192, 0, 2, 10),
-            Ipv4Addr::new(203, 0, 113, 200),
-            443,
-        ),
+        tcp_flow(v4a(192, 0, 2, 10), v4a(203, 0, 113, 200), 443),
     );
     assert_eq!(traces.len(), 1);
     assert_eq!(traces[0].disposition, FlowDisposition::Accepted);
@@ -281,18 +283,8 @@ fn static_and_dynamic_snat_dnat_concrete_and_transformed_steps() {
         (143, FlowDisposition::DeniedIn),
         (70, FlowDisposition::Accepted),
     ] {
-        assert_eq!(
-            engine.trace(
-                &start,
-                tcp_flow(
-                    Ipv4Addr::new(192, 0, 2, src_last),
-                    Ipv4Addr::new(203, 0, 113, 100),
-                    443
-                )
-            )[0]
-            .disposition,
-            expected
-        );
+        let f = tcp_flow(v4a(192, 0, 2, src_last), v4a(203, 0, 113, 100), 443);
+        assert_eq!(engine.trace(&start, f)[0].disposition, expected);
     }
 }
 
@@ -388,34 +380,16 @@ fn build_pbr_dataplane() -> Dataplane {
         PbrPolicy {
             name: "PBR_POLICY".to_string(),
             entries: vec![
-                PbrEntry {
-                    sequence: Some(10),
-                    match_acl: Some("MATCH_HTTP".to_string()),
-                    set_next_hop: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 6))),
-                    set_next_vrf: None,
-                    drop: false,
-                },
-                PbrEntry {
-                    sequence: Some(20),
-                    match_acl: Some("MATCH_TELNET".to_string()),
-                    set_next_hop: None,
-                    set_next_vrf: None,
-                    drop: true,
-                },
-                PbrEntry {
-                    sequence: Some(30),
-                    match_acl: Some("MATCH_HTTPS".to_string()),
-                    set_next_hop: None,
-                    set_next_vrf: Some("ALT_VRF".to_string()),
-                    drop: false,
-                },
-                PbrEntry {
-                    sequence: Some(40),
-                    match_acl: Some("MATCH_UNREACH".to_string()),
-                    set_next_hop: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 254))),
-                    set_next_vrf: None,
-                    drop: false,
-                },
+                pbr_entry(10, "MATCH_HTTP", Some(ip4(198, 51, 100, 6)), None, false),
+                pbr_entry(20, "MATCH_TELNET", None, None, true),
+                pbr_entry(30, "MATCH_HTTPS", None, Some("ALT_VRF"), false),
+                pbr_entry(
+                    40,
+                    "MATCH_UNREACH",
+                    Some(ip4(203, 0, 113, 254)),
+                    None,
+                    false,
+                ),
             ],
         },
     );

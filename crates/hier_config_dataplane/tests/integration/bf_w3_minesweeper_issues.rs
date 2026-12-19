@@ -15,54 +15,90 @@ use hier_config_ir::{
 
 use crate::common::insert_policy;
 
+fn search_permit(
+    cfg: &NeutralConfig,
+    policy: &str,
+    out: Option<&BgpRouteConstraints>,
+    opts: &PolicyEvalOptions,
+) -> Option<hier_config_dataplane::RoutePolicyWitness> {
+    search_route_policy_with_options(
+        cfg,
+        policy,
+        &BgpRouteConstraints::new(),
+        RoutePolicyAction::Permit,
+        out,
+        opts,
+    )
+}
+
+fn find_violation(
+    cfg: &NeutralConfig,
+    policy: &str,
+    input: BgpRouteConstraints,
+    out: BgpRouteConstraints,
+    opts: Option<PolicyEvalOptions>,
+) -> Option<hier_config_dataplane::RoutePolicyWitness> {
+    let mut q = SearchRoutePolicyQuery::new(policy, input, RoutePolicyAction::Permit)
+        .with_violated_output(out);
+    if let Some(o) = opts {
+        q = q.with_eval_options(o);
+    }
+    q.execute(cfg)
+}
+
+fn cmp_opts(
+    cfg: &NeutralConfig,
+    a: &str,
+    b: &str,
+    input: &BgpRouteConstraints,
+    oa: &PolicyEvalOptions,
+    ob: &PolicyEvalOptions,
+) -> Option<hier_config_dataplane::RoutePolicyDiffWitness> {
+    compare_route_policies_with_options(cfg, a, b, input, oa, ob)
+}
+
+fn prepend_cfg(policy: &str, asns: Vec<u32>) -> NeutralConfig {
+    let mut cfg = NeutralConfig::default();
+    let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
+    stmt.set_as_path_prepend = asns;
+    insert_policy(&mut cfg, policy, vec![stmt]);
+    cfg
+}
+
 // ===========================================================================
 // Issue #10108: AutoAs & Peer-AS Context Preservation
 // ===========================================================================
 
 #[test]
 fn issue_10108_auto_as_outbound_resolves_local_as_and_proves_output_prefix() {
-    let mut cfg = NeutralConfig::default();
-    let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    stmt.set_as_path_prepend = vec![AUTO_AS_PLACEHOLDER];
-    insert_policy(&mut cfg, "OUT_PREPEND_AUTO", vec![stmt]);
-
+    let cfg = prepend_cfg("OUT_PREPEND_AUTO", vec![AUTO_AS_PLACEHOLDER]);
     let opts = PolicyEvalOptions::new().with_session_context(
         BgpSessionContext::new(RoutePolicyDirection::Out)
             .with_local_as(65_010)
             .with_remote_as(65_200),
     );
     let out_c = BgpRouteConstraints::new().with_as_path_prefix(vec![65_010]);
-    let w = search_route_policy_with_options(
-        &cfg,
-        "OUT_PREPEND_AUTO",
-        &BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
-        Some(&out_c),
-        &opts,
-    )
-    .expect("outbound AutoAs must resolve to local_as 65010");
+    let w = search_permit(&cfg, "OUT_PREPEND_AUTO", Some(&out_c), &opts)
+        .expect("outbound AutoAs must resolve to local_as 65010");
     assert_eq!(
         w.output_route.expect("out").as_path.first().copied(),
         Some(65_010)
     );
-
-    let violation = SearchRoutePolicyQuery::new(
-        "OUT_PREPEND_AUTO",
-        BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
-    )
-    .with_violated_output(out_c)
-    .with_eval_options(opts)
-    .execute(&cfg);
-    assert!(violation.is_none());
+    assert!(
+        find_violation(
+            &cfg,
+            "OUT_PREPEND_AUTO",
+            BgpRouteConstraints::new(),
+            out_c,
+            Some(opts)
+        )
+        .is_none()
+    );
 }
 
 #[test]
 fn issue_10108_auto_as_inbound_preserves_peer_group_remote_as_context() {
-    let mut cfg = NeutralConfig::default();
-    let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    stmt.set_as_path_prepend = vec![AUTO_AS_PLACEHOLDER];
-    insert_policy(&mut cfg, "PREPEND_AUTO", vec![stmt]);
+    let mut cfg = prepend_cfg("PREPEND_AUTO", vec![AUTO_AS_PLACEHOLDER]);
 
     let mut bgp = BgpProcess::new(65_001);
     for (name, remote_as) in [("PG_A", 65_100), ("PG_B", 65_200)] {
@@ -74,22 +110,13 @@ fn issue_10108_auto_as_inbound_preserves_peer_group_remote_as_context() {
     }
     cfg.routing.bgp_processes.push(bgp);
 
+    let first_as = |r: Option<&hier_config_dataplane::SymbolicBgpRoute>| {
+        r.and_then(|x| x.as_path.first().copied())
+    };
     let in_diff = compare_peer_group_policies(&cfg, "PG_A", "PG_B", RoutePolicyDirection::In)
         .expect("inbound AutoAs must preserve per-peer-group remote_as context");
-    assert_eq!(
-        in_diff
-            .output_a
-            .as_ref()
-            .and_then(|r| r.as_path.first().copied()),
-        Some(65_100)
-    );
-    assert_eq!(
-        in_diff
-            .output_b
-            .as_ref()
-            .and_then(|r| r.as_path.first().copied()),
-        Some(65_200)
-    );
+    assert_eq!(first_as(in_diff.output_a.as_ref()), Some(65_100));
+    assert_eq!(first_as(in_diff.output_b.as_ref()), Some(65_200));
 
     assert!(compare_peer_group_policies(&cfg, "PG_A", "PG_B", RoutePolicyDirection::Out).is_none());
 
@@ -100,38 +127,15 @@ fn issue_10108_auto_as_inbound_preserves_peer_group_remote_as_context() {
         .local_as = Some(65_099);
     let out_diff = compare_peer_group_policies(&cfg, "PG_A", "PG_B", RoutePolicyDirection::Out)
         .expect("outbound AutoAs must respect peer-group local-as override");
-    assert_eq!(
-        out_diff
-            .output_a
-            .as_ref()
-            .and_then(|r| r.as_path.first().copied()),
-        Some(65_099)
-    );
-    assert_eq!(
-        out_diff
-            .output_b
-            .as_ref()
-            .and_then(|r| r.as_path.first().copied()),
-        Some(65_001)
-    );
+    assert_eq!(first_as(out_diff.output_a.as_ref()), Some(65_099));
+    assert_eq!(first_as(out_diff.output_b.as_ref()), Some(65_001));
 }
 
 #[test]
 fn issue_10108_auto_as_without_bgp_process_falls_back_cleanly() {
-    let mut cfg = NeutralConfig::default();
-    let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    stmt.set_as_path_prepend = vec![AUTO_AS_PLACEHOLDER];
-    insert_policy(&mut cfg, "AUTO_FALLBACK", vec![stmt]);
-
-    let w = search_route_policy_with_options(
-        &cfg,
-        "AUTO_FALLBACK",
-        &BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
-        None,
-        &PolicyEvalOptions::new(),
-    )
-    .expect("AutoAs without BGP process must fall back cleanly");
+    let cfg = prepend_cfg("AUTO_FALLBACK", vec![AUTO_AS_PLACEHOLDER]);
+    let w = search_permit(&cfg, "AUTO_FALLBACK", None, &PolicyEvalOptions::new())
+        .expect("AutoAs without BGP process must fall back cleanly");
     let out = w.output_route.expect("out");
     assert_eq!(out.as_path.len(), w.input_route.as_path.len() + 1);
     assert_ne!(out.as_path[0], AUTO_AS_PLACEHOLDER);
@@ -165,25 +169,23 @@ fn issue_8853_junos_read_intermediate_vs_cisco_ios_read_original_matches() {
     let lp_250 = BgpRouteConstraints::new().with_local_preference(250..=250);
 
     assert!(
-        SearchRoutePolicyQuery::new(
+        find_violation(
+            &cfg,
             "RMW_CONTINUE",
             BgpRouteConstraints::new(),
-            RoutePolicyAction::Permit
+            lp_250.clone(),
+            Some(junos_opts.clone())
         )
-        .with_violated_output(lp_250.clone())
-        .with_eval_options(junos_opts.clone())
-        .execute(&cfg)
         .is_none()
     );
 
-    let cisco_v = SearchRoutePolicyQuery::new(
+    let cisco_v = find_violation(
+        &cfg,
         "RMW_CONTINUE",
         BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
+        lp_250,
+        Some(cisco_opts.clone()),
     )
-    .with_violated_output(lp_250)
-    .with_eval_options(cisco_opts.clone())
-    .execute(&cfg)
     .expect("Cisco IOS ReadOriginalMatches must find counterexample with LP 150");
     assert!(!cisco_v.input_route.communities.contains("65000:100"));
     assert_eq!(
@@ -191,7 +193,7 @@ fn issue_8853_junos_read_intermediate_vs_cisco_ios_read_original_matches() {
         Some(150)
     );
 
-    let diff = compare_route_policies_with_options(
+    let diff = cmp_opts(
         &cfg,
         "RMW_CONTINUE",
         "RMW_CONTINUE",
@@ -241,7 +243,7 @@ fn issue_8853_read_original_all_vs_read_intermediate_additive_communities_and_me
         .with_med(10..=10)
         .with_forbidden_community("65000:100");
 
-    let diff = compare_route_policies_with_options(
+    let diff = cmp_opts(
         &cfg,
         "ADD_CHAIN",
         "ADD_CHAIN",
@@ -267,22 +269,12 @@ fn issue_8853_read_original_all_vs_read_intermediate_additive_communities_and_me
 
 #[test]
 fn issue_8173_as_path_prepend_long_regex_prefix_and_upper_bound_violation() {
-    let mut cfg = NeutralConfig::default();
-    let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    stmt.set_as_path_prepend = vec![65_001, 65_001];
-    insert_policy(&mut cfg, "PREPEND_2X", vec![stmt]);
+    let cfg = prepend_cfg("PREPEND_2X", vec![65_001, 65_001]);
 
     let out_re =
         BgpRouteConstraints::new().with_as_path_regex("^65001 65001 65002 65003 65004 65005$");
-    let w_re = search_route_policy_with_options(
-        &cfg,
-        "PREPEND_2X",
-        &BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
-        Some(&out_re),
-        &PolicyEvalOptions::new(),
-    )
-    .expect("must synthesize 4-ASN suffix");
+    let w_re = search_permit(&cfg, "PREPEND_2X", Some(&out_re), &PolicyEvalOptions::new())
+        .expect("must synthesize 4-ASN suffix");
     assert_eq!(
         w_re.input_route.as_path,
         vec![65_002, 65_003, 65_004, 65_005]
@@ -293,23 +285,23 @@ fn issue_8173_as_path_prepend_long_regex_prefix_and_upper_bound_violation() {
     );
 
     assert!(
-        SearchRoutePolicyQuery::new(
+        find_violation(
+            &cfg,
             "PREPEND_2X",
             BgpRouteConstraints::new(),
-            RoutePolicyAction::Permit
+            BgpRouteConstraints::new().with_as_path_prefix(vec![65_001, 65_001]),
+            None,
         )
-        .with_violated_output(BgpRouteConstraints::new().with_as_path_prefix(vec![65_001, 65_001]))
-        .execute(&cfg)
         .is_none()
     );
 
-    let len_v = SearchRoutePolicyQuery::new(
+    let len_v = find_violation(
+        &cfg,
         "PREPEND_2X",
         BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
+        BgpRouteConstraints::new().with_as_path_length(0..=5),
+        None,
     )
-    .with_violated_output(BgpRouteConstraints::new().with_as_path_length(0..=5))
-    .execute(&cfg)
     .expect("must synthesize input AS path length >= 4");
     assert!(len_v.output_route.expect("out").as_path.len() >= 6);
 }
@@ -333,7 +325,7 @@ fn issue_8173_as_path_prepend_last_as_vs_literal_and_replace_all() {
     );
     let opts_lit = PolicyEvalOptions::new();
 
-    let diff = compare_route_policies_with_options(
+    let diff = cmp_opts(
         &cfg,
         "POL_LAST_AS",
         "POL_LIT",
@@ -349,7 +341,7 @@ fn issue_8173_as_path_prepend_last_as_vs_literal_and_replace_all() {
 
     let constrained = BgpRouteConstraints::new().with_as_path_regex("^65001$");
     assert!(
-        compare_route_policies_with_options(
+        cmp_opts(
             &cfg,
             "POL_LAST_AS",
             "POL_LIT",
@@ -385,42 +377,24 @@ fn issue_8172_relative_local_pref_and_med_preimage_and_unsat() {
     let out_target = BgpRouteConstraints::new()
         .with_local_preference(200..=210)
         .with_med(30..=40);
-    let w = search_route_policy_with_options(
-        &cfg,
-        "REL_ARITH",
-        &BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
-        Some(&out_target),
-        &opts,
-    )
-    .expect("must synthesize input LP/MED");
+    let w = search_permit(&cfg, "REL_ARITH", Some(&out_target), &opts)
+        .expect("must synthesize input LP/MED");
     let out = w.output_route.expect("out");
     assert_eq!(out.local_preference, w.input_route.local_preference + 50);
     assert_eq!(out.med, w.input_route.med - 20);
     assert!((200..=210).contains(&out.local_preference) && (30..=40).contains(&out.med));
 
     let impossible = BgpRouteConstraints::new().with_local_preference(0..=49);
-    assert!(
-        search_route_policy_with_options(
-            &cfg,
-            "REL_ARITH",
-            &BgpRouteConstraints::new(),
-            RoutePolicyAction::Permit,
-            Some(&impossible),
-            &opts,
-        )
-        .is_none()
-    );
+    assert!(search_permit(&cfg, "REL_ARITH", Some(&impossible), &opts).is_none());
 
     assert!(
-        SearchRoutePolicyQuery::new(
+        find_violation(
+            &cfg,
             "REL_ARITH",
             BgpRouteConstraints::new().with_local_preference(100..=200),
-            RoutePolicyAction::Permit,
+            BgpRouteConstraints::new().with_local_preference(150..=250),
+            Some(opts),
         )
-        .with_violated_output(BgpRouteConstraints::new().with_local_preference(150..=250))
-        .with_eval_options(opts)
-        .execute(&cfg)
         .is_none()
     );
 }
@@ -462,13 +436,13 @@ fn issue_8172_relative_arithmetic_composition_and_saturation_boundary() {
         statement_extensions: exts_sum,
     };
     assert!(
-        compare_route_policies_with_options(
+        cmp_opts(
             &cfg,
             "TWO_STEP",
             "ONE_STEP",
             &BgpRouteConstraints::new(),
             &opts_sum,
-            &opts_sum,
+            &opts_sum
         )
         .is_none()
     );
@@ -492,7 +466,7 @@ fn issue_8172_relative_arithmetic_composition_and_saturation_boundary() {
 
     let safe = BgpRouteConstraints::new().with_med(0..=1_000);
     assert!(
-        compare_route_policies_with_options(
+        cmp_opts(
             &cfg,
             "ADD_SUB",
             "ONE_STEP",
@@ -503,7 +477,7 @@ fn issue_8172_relative_arithmetic_composition_and_saturation_boundary() {
         .is_none()
     );
 
-    let sat = compare_route_policies_with_options(
+    let sat = cmp_opts(
         &cfg,
         "ADD_SUB",
         "ONE_STEP",

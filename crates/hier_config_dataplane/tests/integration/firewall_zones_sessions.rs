@@ -13,29 +13,31 @@ use hier_config_dataplane::{
 };
 use hier_config_ir::{
     AclAction, FirewallSessionConfig, IpProtocol, NeutralConfig, NeutralDeviceConfig, PortRange,
-    SecurityZone, ZonePolicyRule,
+    ZonePolicyRule,
 };
-use hier_config_topology::{HostEndpoint, NetworkSnapshot};
+use hier_config_topology::NetworkSnapshot;
 
 use crate::common::{
-    bdd_dst_v4, bdd_src_v4, flow_with, from_model, icmp_flow_v4 as icmp_echo, ip_pfx, make_iface,
-    model_with_ifaces, parse_device, render_platform, tcp_flow_v4 as tcp_flow, v4_pfx, v6_addr,
+    add_zones, assert_trace_disp, bdd_dst_v4, bdd_src_v4, flow_with, from_model, host_v4,
+    icmp_flow_v4 as icmp_echo, ip_pfx, make_iface, model_with_ifaces, parse_device,
+    render_platform, tcp_flow_v4 as tcp_flow, v6_addr,
 };
 
 /// Builds a 3-node topology:
 /// `client` (192.0.2.10/24) <-> `fw` (port1: 192.0.2.1/24 [trust], port2: 198.51.100.1/24 [untrust]) <-> `server` (198.51.100.10/24)
 fn build_firewall_snapshot(fw_model: NeutralConfig) -> NetworkSnapshot {
-    let client = HostEndpoint::new("client", "eth0")
-        .with_ipv4(v4_pfx("192.0.2.10/24"))
-        .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1));
-    let server = HostEndpoint::new("server", "eth0")
-        .with_ipv4(v4_pfx("198.51.100.10/24"))
-        .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1));
-
     NetworkSnapshot::new()
         .with_device("fw", from_model(fw_model))
-        .with_host(client)
-        .with_host(server)
+        .with_host(host_v4(
+            "client",
+            "192.0.2.10/24",
+            Ipv4Addr::new(192, 0, 2, 1),
+        ))
+        .with_host(host_v4(
+            "server",
+            "198.51.100.10/24",
+            Ipv4Addr::new(198, 51, 100, 1),
+        ))
 }
 
 fn base_two_zone_fw_model() -> NeutralConfig {
@@ -43,14 +45,7 @@ fn base_two_zone_fw_model() -> NeutralConfig {
         "fw1",
         &[("port1", "192.0.2.1/24"), ("port2", "198.51.100.1/24")],
     );
-    fw.security_mut().security_zones.insert(
-        "trust".to_string(),
-        SecurityZone::new("trust").with_interface("port1"),
-    );
-    fw.security_mut().security_zones.insert(
-        "untrust".to_string(),
-        SecurityZone::new("untrust").with_interface("port2"),
-    );
+    add_zones(&mut fw, &[("trust", "port1"), ("untrust", "port2")]);
     // One-way stateful policy: trust -> untrust HTTPS only. No reverse policy!
     fw.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("allow-https-out", AclAction::Permit)
@@ -64,6 +59,32 @@ fn base_two_zone_fw_model() -> NeutralConfig {
             .with_log(true),
     ));
     fw
+}
+
+const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
+const SERVER_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
+
+fn assert_bidir_accepted(
+    dp: &Dataplane,
+    flow: Flow,
+) -> Vec<hier_config_dataplane::BidirectionalTraceResult> {
+    let bidir = TracerouteEngine::new(dp)
+        .trace_bidirectional(&StartLocation::node_vrf("client", "default"), flow);
+    assert_eq!(
+        bidir[0].forward_trace.disposition,
+        FlowDisposition::Accepted
+    );
+    assert_eq!(
+        bidir[0].reverse_traces[0].disposition,
+        FlowDisposition::Accepted
+    );
+    bidir
+}
+
+fn zone_count(ir: &NeutralDeviceConfig) -> usize {
+    ir.neutral
+        .security_zones()
+        .map_or(0, std::collections::BTreeMap::len)
 }
 
 fn roundtrip_fw(platform: Platform, raw: &str) -> NeutralDeviceConfig {
@@ -83,27 +104,14 @@ fn stateful_zone_permit_allows_return_flow_and_blocks_unsolicited_reverse() {
     let dp = Dataplane::from_snapshot(&build_firewall_snapshot(base_two_zone_fw_model()));
     let engine = TracerouteEngine::new(&dp);
 
-    let (client_ip, server_ip) = (
-        Ipv4Addr::new(192, 0, 2, 10),
-        Ipv4Addr::new(198, 51, 100, 10),
-    );
-    let https_flow = tcp_flow(client_ip, server_ip, 51500, 443);
+    let https_flow = tcp_flow(CLIENT_IP, SERVER_IP, 51500, 443);
 
     // 1. Bidirectional trace: forward HTTPS permitted -> creates session -> return succeeds!
-    let bidir =
-        engine.trace_bidirectional(&StartLocation::node_vrf("client", "default"), https_flow);
+    let bidir = assert_bidir_accepted(&dp, https_flow);
     assert_eq!(bidir.len(), 1);
-    assert_eq!(
-        bidir[0].forward_trace.disposition,
-        FlowDisposition::Accepted
-    );
     assert_eq!(bidir[0].sessions.len(), 1);
     assert_eq!(bidir[0].sessions.entries()[0].rule_name, "allow-https-out");
     assert_eq!(bidir[0].reverse_traces.len(), 1);
-    assert_eq!(
-        bidir[0].reverse_traces[0].disposition,
-        FlowDisposition::Accepted
-    );
 
     let fw_rev_hop = bidir[0].reverse_traces[0]
         .hops
@@ -142,22 +150,17 @@ fn stateful_zone_permit_allows_return_flow_and_blocks_unsolicited_reverse() {
     )));
 
     // 3. Disallowed port from trust -> untrust (TCP/22) is denied by implicit inter-zone deny.
-    let ssh_traces = engine.trace(
-        &StartLocation::node_vrf("client", "default"),
-        tcp_flow(client_ip, server_ip, 51501, 22),
+    assert_trace_disp(
+        &dp,
+        "client",
+        tcp_flow(CLIENT_IP, SERVER_IP, 51501, 22),
+        FlowDisposition::DeniedOut,
     );
-    assert_eq!(ssh_traces.len(), 1);
-    assert_eq!(ssh_traces[0].disposition, FlowDisposition::DeniedOut);
 }
 
 #[test]
 fn stateless_rule_and_disabled_session_config_block_return_flows() {
-    let flow = tcp_flow(
-        Ipv4Addr::new(192, 0, 2, 10),
-        Ipv4Addr::new(198, 51, 100, 10),
-        40000,
-        443,
-    );
+    let flow = tcp_flow(CLIENT_IP, SERVER_IP, 40000, 443);
 
     // Case A: rule has stateful = false -> forward succeeds, return denied.
     let mut fw_stateless = base_two_zone_fw_model();
@@ -201,9 +204,11 @@ fn intra_zone_action_and_symbolic_zone_policy_bdd_parity() {
     trust_zone.interfaces.insert("port3".to_string());
     trust_zone.intra_zone_action = AclAction::Deny;
 
-    let peer_trust = HostEndpoint::new("peer_trust", "eth0")
-        .with_ipv4(v4_pfx("203.0.113.10/24"))
-        .with_gateway_ipv4(Ipv4Addr::new(203, 0, 113, 1));
+    let peer_trust = host_v4(
+        "peer_trust",
+        "203.0.113.10/24",
+        Ipv4Addr::new(203, 0, 113, 1),
+    );
     let dp = Dataplane::from_snapshot(&build_firewall_snapshot(fw).with_host(peer_trust));
     let trace_engine = TracerouteEngine::new(&dp);
     let sym_engine = SymbolicReachabilityEngine::new(&dp);
@@ -276,33 +281,13 @@ config firewall policy
 end
 ";
     let ir = roundtrip_fw(Platform::FortinetFortios, raw);
-    assert_eq!(
-        ir.neutral
-            .security_zones()
-            .map_or(0, std::collections::BTreeMap::len),
-        2
-    );
+    assert_eq!(zone_count(&ir), 2);
     assert_eq!(ir.neutral.zone_policies().len(), 1);
     assert_eq!(ir.neutral.zone_policies()[0].name, "allow-https");
     assert!(ir.neutral.zone_policies()[0].applications.contains("HTTPS"));
 
     let dp = Dataplane::from_snapshot(&build_firewall_snapshot(ir.neutral));
-    let flow = tcp_flow(
-        Ipv4Addr::new(192, 0, 2, 10),
-        Ipv4Addr::new(198, 51, 100, 10),
-        52000,
-        443,
-    );
-    let bidir = TracerouteEngine::new(&dp)
-        .trace_bidirectional(&StartLocation::node_vrf("client", "default"), flow);
-    assert_eq!(
-        bidir[0].forward_trace.disposition,
-        FlowDisposition::Accepted
-    );
-    assert_eq!(
-        bidir[0].reverse_traces[0].disposition,
-        FlowDisposition::Accepted
-    );
+    assert_bidir_accepted(&dp, tcp_flow(CLIENT_IP, SERVER_IP, 52000, 443));
 }
 
 #[test]
@@ -326,12 +311,7 @@ zone-pair security allow-web source trust destination untrust
  service-policy type inspect allow-web-pmap
 ";
     let ir = roundtrip_fw(Platform::CiscoIos, raw);
-    assert_eq!(
-        ir.neutral
-            .security_zones()
-            .map_or(0, std::collections::BTreeMap::len),
-        2
-    );
+    assert_eq!(zone_count(&ir), 2);
     assert!(
         ir.neutral.security_zones().expect("zones")["trust"]
             .interfaces
@@ -342,12 +322,7 @@ zone-pair security allow-web source trust destination untrust
     assert!(ir.neutral.zone_policies()[0].stateful);
 
     let dp = Dataplane::from_snapshot(&build_firewall_snapshot(ir.neutral));
-    let flow = tcp_flow(
-        Ipv4Addr::new(192, 0, 2, 10),
-        Ipv4Addr::new(198, 51, 100, 10),
-        53000,
-        443,
-    );
+    let flow = tcp_flow(CLIENT_IP, SERVER_IP, 53000, 443);
     let mut sessions = FirewallSessionTable::new();
     let engine = TracerouteEngine::new(&dp);
     let fwd = engine.trace_with_sessions(
@@ -381,12 +356,7 @@ set security policies from-zone trust to-zone untrust policy allow-ssh then perm
 set security policies from-zone trust to-zone untrust policy allow-ssh then log session-init
 ";
     let ir = roundtrip_fw(Platform::JuniperJunos, raw);
-    assert_eq!(
-        ir.neutral
-            .security_zones()
-            .map_or(0, std::collections::BTreeMap::len),
-        2
-    );
+    assert_eq!(zone_count(&ir), 2);
     assert_eq!(ir.neutral.zone_policies().len(), 1);
     assert_eq!(ir.neutral.zone_policies()[0].name, "allow-ssh");
     assert!(
@@ -397,32 +367,12 @@ set security policies from-zone trust to-zone untrust policy allow-ssh then log 
     assert!(ir.neutral.zone_policies()[0].log);
 
     let dp = Dataplane::from_snapshot(&build_firewall_snapshot(ir.neutral));
-    let tr = TracerouteEngine::new(&dp);
-    let ssh_flow = tcp_flow(
-        Ipv4Addr::new(192, 0, 2, 10),
-        Ipv4Addr::new(198, 51, 100, 10),
-        54000,
-        22,
-    );
-    let bidir = tr.trace_bidirectional(&StartLocation::node_vrf("client", "default"), ssh_flow);
-    assert_eq!(
-        bidir[0].forward_trace.disposition,
-        FlowDisposition::Accepted
-    );
-    assert_eq!(
-        bidir[0].reverse_traces[0].disposition,
-        FlowDisposition::Accepted
-    );
-
-    let unsolicited = tcp_flow(
-        Ipv4Addr::new(198, 51, 100, 10),
-        Ipv4Addr::new(192, 0, 2, 10),
-        54001,
-        22,
-    );
-    assert_eq!(
-        tr.trace(&StartLocation::node_vrf("server", "default"), unsolicited)[0].disposition,
-        FlowDisposition::DeniedOut
+    assert_bidir_accepted(&dp, tcp_flow(CLIENT_IP, SERVER_IP, 54000, 22));
+    assert_trace_disp(
+        &dp,
+        "server",
+        tcp_flow(SERVER_IP, CLIENT_IP, 54001, 22),
+        FlowDisposition::DeniedOut,
     );
 }
 
@@ -595,21 +545,8 @@ fn dataplane_firewall_icmp_sessions_and_symbolic_app_rules() {
     assert!(!compiled.deny_bdd.is_false());
 
     let dp = Dataplane::from_snapshot(&build_firewall_snapshot(fw));
-    let ping = icmp_echo(
-        Ipv4Addr::new(192, 0, 2, 10),
-        Ipv4Addr::new(198, 51, 100, 10),
-    );
-    let bidir = TracerouteEngine::new(&dp)
-        .trace_bidirectional(&StartLocation::node_vrf("client", "default"), ping);
-    assert_eq!(
-        bidir[0].forward_trace.disposition,
-        FlowDisposition::Accepted
-    );
+    let bidir = assert_bidir_accepted(&dp, icmp_echo(CLIENT_IP, SERVER_IP));
     assert_eq!(bidir[0].reverse_flow.expect("rev").icmp_type, 0);
-    assert_eq!(
-        bidir[0].reverse_traces[0].disposition,
-        FlowDisposition::Accepted
-    );
 
     let icmpv6 = Flow {
         icmp_type: 128,
