@@ -97,11 +97,10 @@ fn leaf_pair_dp(
     l3_rt2: &str,
     macs: Option<(&str, IpAddr, &str, IpAddr)>,
 ) -> Dataplane {
-    let (m1, m2) = match macs {
-        Some((a, ai, b, bi)) => (Some((a, ai)), Some((b, bi))),
-        None => (None, None),
-    };
-    let leaf1 = build_leaf(
+    let (m1, m2) = macs.map_or((None, None), |(a, ai, b, bi)| {
+        (Some((a, ai)), Some((b, bi)))
+    });
+    let l1 = build_leaf(
         "192.0.2.11/32",
         "198.51.100.1/30",
         "192.0.2.12/32",
@@ -111,7 +110,7 @@ fn leaf_pair_dp(
         "65001:50001",
         m1,
     );
-    let leaf2 = build_leaf(
+    let l2 = build_leaf(
         "192.0.2.12/32",
         "198.51.100.2/30",
         "192.0.2.11/32",
@@ -121,7 +120,7 @@ fn leaf_pair_dp(
         l3_rt2,
         m2,
     );
-    dataplane_from_models([("leaf1", leaf1), ("leaf2", leaf2)])
+    dataplane_from_models([("leaf1", l1), ("leaf2", l2)])
 }
 
 #[test]

@@ -11,7 +11,7 @@ use hier_config_ir::{
 };
 
 use crate::common::{
-    dataplane_from_models, insert_acl, ip_pfx, ip4 as v4, make_iface, model_with_ifaces,
+    dataplane_from_models, insert_acl, ip_pfx, ip4 as v4, make_iface, model_with_ifaces, router_v4,
     static_ip_addr, v4_pfx,
 };
 
@@ -67,23 +67,19 @@ fn static_route_ad1(prefix: &str, nh: IpAddr) -> hier_config_ir::StaticRoute {
 fn vpn_vrf(name: &str, rd: &str, rt: &str) -> NeutralVrf {
     NeutralVrf {
         name: name.into(),
-        description: None,
         route_distinguisher: Some(rd.into()),
         import_route_targets: [rt.into()].into(),
         export_route_targets: [rt.into()].into(),
-        max_ecmp_paths: None,
-        leak_policy: None,
+        ..NeutralVrf::default()
     }
 }
 
 #[test]
 fn native_pim_sm_one_to_two_replication_rpt_and_spt() {
-    let mut r1 = model_with_ifaces(
+    let mut r1 = router_v4(
         "r1",
-        &[
-            ("Ethernet0", "192.168.1.1/24"),
-            ("Ethernet1", "10.0.12.1/30"),
-        ],
+        "Ethernet0=192.168.1.1/24; Ethernet1=10.0.12.1/30",
+        &[],
     );
     r1.routing
         .static_routes
@@ -100,15 +96,8 @@ fn native_pim_sm_one_to_two_replication_rpt_and_spt() {
             Some(1000),
         ));
 
-    let mut rp = model_with_ifaces(
-        "rp",
-        &[
-            ("Loopback0", "10.255.0.1/32"),
-            ("Ethernet1", "10.0.12.2/30"),
-            ("Ethernet2", "10.0.23.1/30"),
-            ("Ethernet3", "10.0.24.1/30"),
-        ],
-    );
+    let rp_ifs = "Loopback0=10.255.0.1/32; Ethernet1=10.0.12.2/30; Ethernet2=10.0.23.1/30; Ethernet3=10.0.24.1/30";
+    let mut rp = router_v4("rp", rp_ifs, &[]);
     rp.routing
         .static_routes
         .push(static_route_ad1("192.168.1.0/24", v4(10, 0, 12, 1)));
@@ -151,14 +140,12 @@ fn native_pim_sm_one_to_two_replication_rpt_and_spt() {
         dag.failure_reasons
     );
     assert_eq!(dag.delivered_receivers.len(), 2);
-    assert!(
-        dag.delivered_receivers
-            .contains(&("r3".into(), "Ethernet0".into()))
-    );
-    assert!(
-        dag.delivered_receivers
-            .contains(&("r4".into(), "Ethernet0".into()))
-    );
+    for node in ["r3", "r4"] {
+        assert!(
+            dag.delivered_receivers
+                .contains(&(node.into(), "Ethernet0".into()))
+        );
+    }
 }
 
 #[test]

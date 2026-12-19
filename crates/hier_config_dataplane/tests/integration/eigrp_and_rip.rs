@@ -62,9 +62,10 @@ fn build_l1_dp(
     Dataplane::from_snapshot(&snap)
 }
 
-fn eigrp_basic(ifaces: &[(&str, &str)], asn: u32, nets: &[&str]) -> NeutralConfig {
+fn eigrp_basic(spec: &str, asn: u32, nets: &[&str]) -> NeutralConfig {
     let mut cfg = NeutralConfig::new();
-    for &(name, ip) in ifaces {
+    for part in spec.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let (name, ip) = part.split_once('=').expect("if=cidr");
         cfg.interfaces
             .insert(name.into(), routed_iface(name, ip, None, None));
     }
@@ -74,44 +75,18 @@ fn eigrp_basic(ifaces: &[(&str, &str)], asn: u32, nets: &[&str]) -> NeutralConfi
 
 #[test]
 fn eigrp_adjacency_mismatch_as_kvalues_and_passive() {
-    let r1 = eigrp_basic(
-        &[
-            ("GigabitEthernet0/1", "192.0.2.1/30"),
-            ("GigabitEthernet0/2", "192.0.2.5/30"),
-            ("GigabitEthernet0/3", "192.0.2.9/30"),
-            ("GigabitEthernet0/4", "192.0.2.13/30"),
-        ],
-        100,
-        &["192.0.2.0/24"],
-    );
-    // r2: mismatched AS 200
-    let r2 = eigrp_basic(
-        &[("GigabitEthernet0/1", "192.0.2.2/30")],
-        200,
-        &["192.0.2.0/24"],
-    );
-    // r3: mismatched K-values
-    let mut r3 = eigrp_basic(
-        &[("GigabitEthernet0/1", "192.0.2.6/30")],
-        100,
-        &["192.0.2.0/24"],
-    );
+    let g1 = "GigabitEthernet0/1";
+    let r1_s = "GigabitEthernet0/1=192.0.2.1/30; GigabitEthernet0/2=192.0.2.5/30; GigabitEthernet0/3=192.0.2.9/30; GigabitEthernet0/4=192.0.2.13/30";
+    let r1 = eigrp_basic(r1_s, 100, &["192.0.2.0/24"]);
+    let r2 = eigrp_basic("GigabitEthernet0/1=192.0.2.2/30", 200, &["192.0.2.0/24"]);
+    let mut r3 = eigrp_basic("GigabitEthernet0/1=192.0.2.6/30", 100, &["192.0.2.0/24"]);
     r3.routing.eigrp_processes[0].k_values = EigrpKValues::new(1, 0, 2, 0, 0);
-    // r4: passive interface
-    let mut r4 = eigrp_basic(
-        &[("GigabitEthernet0/1", "192.0.2.10/30")],
-        100,
-        &["192.0.2.0/24"],
-    );
+    let mut r4 = eigrp_basic("GigabitEthernet0/1=192.0.2.10/30", 100, &["192.0.2.0/24"]);
     r4.routing.eigrp_processes[0]
         .passive_interfaces
-        .insert("GigabitEthernet0/1".into());
-    // r5: matching neighbor + passive loopback advertised into EIGRP
+        .insert(g1.into());
     let mut r5 = eigrp_basic(
-        &[
-            ("GigabitEthernet0/1", "192.0.2.14/30"),
-            ("Loopback0", "203.0.113.5/32"),
-        ],
+        "GigabitEthernet0/1=192.0.2.14/30; Loopback0=203.0.113.5/32",
         100,
         &["192.0.2.0/24", "203.0.113.5/32"],
     );
@@ -122,25 +97,23 @@ fn eigrp_adjacency_mismatch_as_kvalues_and_passive() {
     let dp = build_l1_dp(
         [("r1", r1), ("r2", r2), ("r3", r3), ("r4", r4), ("r5", r5)],
         &[
-            ("r1", "GigabitEthernet0/1", "r2", "GigabitEthernet0/1"),
-            ("r1", "GigabitEthernet0/2", "r3", "GigabitEthernet0/1"),
-            ("r1", "GigabitEthernet0/3", "r4", "GigabitEthernet0/1"),
-            ("r1", "GigabitEthernet0/4", "r5", "GigabitEthernet0/1"),
+            ("r1", g1, "r2", g1),
+            ("r1", "GigabitEthernet0/2", "r3", g1),
+            ("r1", "GigabitEthernet0/3", "r4", g1),
+            ("r1", "GigabitEthernet0/4", "r5", g1),
         ],
     );
     assert!(dp.report().converged);
     assert_eq!(dp.eigrp_adjacencies().len(), 2);
-    assert!(
-        dp.eigrp_adjacencies()
-            .iter()
-            .all(|a| (a.node == "r1" && a.remote_node == "r5")
-                || (a.node == "r5" && a.remote_node == "r1"))
-    );
-
+    assert!(dp.eigrp_adjacencies().iter().all(|a| {
+        (a.node == "r1" && a.remote_node == "r5") || (a.node == "r5" && a.remote_node == "r1")
+    }));
     let routes = rib_routes(&dp, "r1", "203.0.113.5/32");
     assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0].protocol, RouteProtocol::EigrpInternal);
-    assert_eq!(routes[0].admin_distance, EIGRP_INTERNAL_AD);
+    assert_eq!(
+        (routes[0].protocol, routes[0].admin_distance),
+        (RouteProtocol::EigrpInternal, EIGRP_INTERNAL_AD)
+    );
 }
 
 fn eigrp_router(ifaces: &[(&str, &str, u32, u32)], extra_nets: &[&str]) -> NeutralConfig {
@@ -235,49 +208,39 @@ fn eigrp_composite_metric_prefers_higher_bandwidth_lower_delay_and_supports_ecmp
 
 #[test]
 fn eigrp_internal_vs_external_admin_distance() {
+    let g1 = "GigabitEthernet0/1";
     let r1 = eigrp_basic(
-        &[
-            ("GigabitEthernet0/1", "192.0.2.1/30"),
-            ("GigabitEthernet0/2", "192.0.2.5/30"),
-        ],
+        "GigabitEthernet0/1=192.0.2.1/30; GigabitEthernet0/2=192.0.2.5/30",
         100,
         &["192.0.2.0/24"],
     );
-    let mut r2 = eigrp_basic(
-        &[("GigabitEthernet0/1", "192.0.2.2/30")],
-        100,
-        &["192.0.2.0/24"],
-    );
+    let mut r2 = eigrp_basic("GigabitEthernet0/1=192.0.2.2/30", 100, &["192.0.2.0/24"]);
     for pfx in ["198.51.100.0/24", "203.0.113.0/24"] {
         r2.routing
             .static_routes
             .push(static_route(DEFAULT_VRF, pfx, StaticRouteNextHop::Discard));
     }
     r2.routing.eigrp_processes[0].redistribute_static = true;
-
     let r3 = eigrp_basic(
-        &[
-            ("GigabitEthernet0/1", "192.0.2.6/30"),
-            ("Loopback0", "203.0.113.1/24"),
-        ],
+        "GigabitEthernet0/1=192.0.2.6/30; Loopback0=203.0.113.1/24",
         100,
         &["192.0.2.0/24", "203.0.113.0/24"],
     );
 
     let dp = build_l1_dp(
         [("r1", r1), ("r2", r2), ("r3", r3)],
-        &[
-            ("r1", "GigabitEthernet0/1", "r2", "GigabitEthernet0/1"),
-            ("r1", "GigabitEthernet0/2", "r3", "GigabitEthernet0/1"),
-        ],
+        &[("r1", g1, "r2", g1), ("r1", "GigabitEthernet0/2", "r3", g1)],
     );
-    let ext_routes = rib_routes(&dp, "r1", "198.51.100.0/24");
-    assert_eq!(ext_routes[0].protocol, RouteProtocol::EigrpExternal);
-    assert_eq!(ext_routes[0].admin_distance, EIGRP_EXTERNAL_AD);
-
-    let int_routes = rib_routes(&dp, "r1", "203.0.113.0/24");
-    assert_eq!(int_routes[0].protocol, RouteProtocol::EigrpInternal);
-    assert_eq!(int_routes[0].admin_distance, EIGRP_INTERNAL_AD);
+    let ext = &rib_routes(&dp, "r1", "198.51.100.0/24")[0];
+    assert_eq!(
+        (ext.protocol, ext.admin_distance),
+        (RouteProtocol::EigrpExternal, EIGRP_EXTERNAL_AD)
+    );
+    let int = &rib_routes(&dp, "r1", "203.0.113.0/24")[0];
+    assert_eq!(
+        (int.protocol, int.admin_distance),
+        (RouteProtocol::EigrpInternal, EIGRP_INTERNAL_AD)
+    );
 }
 
 fn rip_node(ifaces: &[(&str, &str)]) -> NeutralConfig {
@@ -295,43 +258,39 @@ fn rip_node(ifaces: &[(&str, &str)]) -> NeutralConfig {
 
 #[test]
 fn rip_hop_count_preference() {
+    let (g1, g2) = ("GigabitEthernet0/1", "GigabitEthernet0/2");
     let dp = build_l1_dp(
         [
             (
                 "r1",
-                rip_node(&[
-                    ("GigabitEthernet0/1", "192.0.2.1/30"),
-                    ("GigabitEthernet0/2", "192.0.2.5/30"),
-                ]),
+                rip_node(&[(g1, "192.0.2.1/30"), (g2, "192.0.2.5/30")]),
             ),
             (
                 "r2",
-                rip_node(&[
-                    ("GigabitEthernet0/1", "192.0.2.2/30"),
-                    ("GigabitEthernet0/2", "192.0.2.9/30"),
-                ]),
+                rip_node(&[(g1, "192.0.2.2/30"), (g2, "192.0.2.9/30")]),
             ),
             (
                 "r3",
                 rip_node(&[
-                    ("GigabitEthernet0/1", "192.0.2.6/30"),
-                    ("GigabitEthernet0/2", "192.0.2.10/30"),
+                    (g1, "192.0.2.6/30"),
+                    (g2, "192.0.2.10/30"),
                     ("Loopback0", "203.0.113.3/32"),
                 ]),
             ),
         ],
         &[
-            ("r1", "GigabitEthernet0/1", "r2", "GigabitEthernet0/1"),
-            ("r1", "GigabitEthernet0/2", "r3", "GigabitEthernet0/1"),
-            ("r2", "GigabitEthernet0/2", "r3", "GigabitEthernet0/2"),
+            ("r1", g1, "r2", g1),
+            ("r1", g2, "r3", g1),
+            ("r2", g2, "r3", g2),
         ],
     );
     assert!(dp.report().converged);
-    let r1_routes = rib_routes(&dp, "r1", "203.0.113.3/32");
-    assert_eq!(r1_routes.len(), 1);
-    assert_eq!(r1_routes[0].protocol, RouteProtocol::Rip);
-    assert_eq!(r1_routes[0].admin_distance, RIP_AD);
-    assert_eq!(r1_routes[0].metric, 1);
+    let r = rib_routes(&dp, "r1", "203.0.113.3/32");
+    assert_eq!(r.len(), 1);
+    assert_eq!(
+        (r[0].protocol, r[0].admin_distance, r[0].metric),
+        (RouteProtocol::Rip, RIP_AD, 1)
+    );
 }
 
 #[test]

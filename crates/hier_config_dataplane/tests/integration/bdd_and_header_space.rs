@@ -37,26 +37,22 @@ impl Expr {
         match self {
             Self::Const(false) => BddId::FALSE,
             Self::Const(true) => BddId::TRUE,
-            Self::Var(v) => arena.var(*v).expect("test arena should not hit limit"),
+            Self::Var(v) => arena.var(*v).expect("limit"),
             Self::Not(e) => {
                 let id = e.to_bdd(arena);
-                arena.not(id).expect("test arena should not hit limit")
+                arena.not(id).expect("limit")
             }
             Self::And(a, b) => {
-                let (lhs, rhs) = (a.to_bdd(arena), b.to_bdd(arena));
-                arena
-                    .and(lhs, rhs)
-                    .expect("test arena should not hit limit")
+                let (l, r) = (a.to_bdd(arena), b.to_bdd(arena));
+                arena.and(l, r).expect("limit")
             }
             Self::Or(a, b) => {
-                let (lhs, rhs) = (a.to_bdd(arena), b.to_bdd(arena));
-                arena.or(lhs, rhs).expect("test arena should not hit limit")
+                let (l, r) = (a.to_bdd(arena), b.to_bdd(arena));
+                arena.or(l, r).expect("limit")
             }
             Self::Xor(a, b) => {
-                let (lhs, rhs) = (a.to_bdd(arena), b.to_bdd(arena));
-                arena
-                    .xor(lhs, rhs)
-                    .expect("test arena should not hit limit")
+                let (l, r) = (a.to_bdd(arena), b.to_bdd(arena));
+                arena.xor(l, r).expect("limit")
             }
         }
     }
@@ -222,11 +218,10 @@ fn ipv4_and_ipv6_are_disjoint() {
 #[test]
 fn existential_quantification_projects_out_header_field() {
     let mut arena = BddArena::new();
-    let sport =
-        HeaderSpace::encode_src_port_range(&mut arena, PortRange::new(1024, 65535).unwrap())
-            .unwrap();
-    let dport =
-        HeaderSpace::encode_dst_port_range(&mut arena, PortRange::new(80, 443).unwrap()).unwrap();
+    let sr = PortRange::new(1024, 65535).unwrap();
+    let dr = PortRange::new(80, 443).unwrap();
+    let sport = HeaderSpace::encode_src_port_range(&mut arena, sr).unwrap();
+    let dport = HeaderSpace::encode_dst_port_range(&mut arena, dr).unwrap();
     let combined = arena.and(sport, dport).unwrap();
     assert_eq!(
         arena

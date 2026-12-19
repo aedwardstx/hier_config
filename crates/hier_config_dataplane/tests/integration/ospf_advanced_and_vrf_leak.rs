@@ -5,7 +5,6 @@
 //! cross-VRF FIB/traceroute resolution), plus `#[ignore]` upstream Batfish corpus tests.
 
 use std::fs;
-use std::net::Ipv4Addr;
 use std::path::Path;
 
 use hier_config_codecs::ospf_vrf_codecs::{junos_rib_name_to_vrf, vrf_to_junos_rib_name};
@@ -19,9 +18,10 @@ use hier_config_ir::{
 };
 
 use crate::common::{
-    assert_trace_disp, dataplane_from_configs, dataplane_from_devices,
-    find_upstream_batfish_corpus, icmp_flow_v4 as icmp_flow, ip_pfx, ip4, parse_device,
-    render_platform, rib_has, rib_has_vrf, rib_routes, rib_routes_vrf, trace_vrf,
+    assert_neutral_roundtrip, assert_rib_proto, assert_rib_proto_metric, assert_trace_disp,
+    corpus_dir, dataplane_from_configs, dataplane_from_devices, icmp_flow_v4 as icmp_flow,
+    ios_ospf, ip_pfx, ip4, parse_device, render_platform, rib_has, rib_has_vrf, rib_routes,
+    rib_routes_vrf, trace_vrf, v4a,
 };
 
 fn load_ios_config_file(path: &Path) -> NeutralDeviceConfig {
@@ -37,239 +37,156 @@ fn ios_corpus_dp(dir: &Path, names: &[&str]) -> Dataplane {
     )
 }
 
+fn ios_dp(nodes: &[(&str, &str)]) -> Dataplane {
+    let dp = dataplane_from_configs(Platform::CiscoIos, nodes.iter().copied());
+    assert!(dp.report().converged);
+    dp
+}
+
 #[test]
 fn ospf_stub_and_totally_stubby_filtering_and_abr_default_origination() {
-    let r_core = "\
-hostname r_core
-interface Loopback0
- ip address 192.0.2.1 255.255.255.255
-interface GigabitEthernet0/0
- ip address 198.51.100.1 255.255.255.252
- ip ospf cost 10
-router ospf 1
- router-id 192.0.2.1
- network 192.0.2.1 0.0.0.0 area 0
- network 198.51.100.0 0.0.0.3 area 0
- redistribute static subnets
-ip route 203.0.113.0 255.255.255.0 Null0
-";
-    let r_stub = "\
-hostname r_stub
-interface Loopback0
- ip address 192.0.2.3 255.255.255.255
-interface GigabitEthernet0/0
- ip address 198.51.100.6 255.255.255.252
- ip ospf cost 10
-router ospf 1
- router-id 192.0.2.3
- network 192.0.2.3 0.0.0.0 area 1
- network 198.51.100.4 0.0.0.3 area 1
- area 1 stub
-";
-    let r_abr_stub = "\
-hostname r_abr
-interface GigabitEthernet0/0
- ip address 198.51.100.2 255.255.255.252
- ip ospf cost 10
-interface GigabitEthernet0/1
- ip address 198.51.100.5 255.255.255.252
- ip ospf cost 10
-router ospf 1
- router-id 192.0.2.2
- network 198.51.100.0 0.0.0.3 area 0
- network 198.51.100.4 0.0.0.3 area 1
- area 1 stub
-";
-    // Case 1: Regular Stub area
-    let dp_stub = dataplane_from_configs(
-        Platform::CiscoIos,
-        [
-            ("r_core", r_core),
-            ("r_abr", r_abr_stub),
-            ("r_stub", r_stub),
-        ],
+    let r_core = ios_ospf(
+        "r_core",
+        "192.0.2.1",
+        "Lo0 192.0.2.1/32@0; Gi0/0 198.51.100.1/30:10@0",
+        " redistribute static subnets\nip route 203.0.113.0 255.255.255.0 Null0\n",
     );
-    assert!(dp_stub.report().converged);
+    let r_stub = ios_ospf(
+        "r_stub",
+        "192.0.2.3",
+        "Lo0 192.0.2.3/32@1; Gi0/0 198.51.100.6/30:10@1",
+        " area 1 stub\n",
+    );
+    let r_abr_stub = ios_ospf(
+        "r_abr",
+        "192.0.2.2",
+        "Gi0/0 198.51.100.2/30:10@0; Gi0/1 198.51.100.5/30:10@1",
+        " area 1 stub\n",
+    );
+    let dp_stub = ios_dp(&[
+        ("r_core", &r_core),
+        ("r_abr", &r_abr_stub),
+        ("r_stub", &r_stub),
+    ]);
     assert!(!rib_has(&dp_stub, "r_stub", "203.0.113.0/24"));
-    assert_eq!(
-        rib_routes(&dp_stub, "r_stub", "192.0.2.1/32")[0].protocol,
-        RouteProtocol::OspfInterArea
+    assert_rib_proto(
+        &dp_stub,
+        "r_stub",
+        "192.0.2.1/32",
+        RouteProtocol::OspfInterArea,
     );
-    assert_eq!(
-        rib_routes(&dp_stub, "r_stub", "0.0.0.0/0")[0].protocol,
-        RouteProtocol::OspfInterArea
+    assert_rib_proto(
+        &dp_stub,
+        "r_stub",
+        "0.0.0.0/0",
+        RouteProtocol::OspfInterArea,
     );
 
-    // Case 2: Totally Stubby area
     let r_abr_ts = r_abr_stub.replace("area 1 stub", "area 1 stub no-summary");
-    let dp_ts = dataplane_from_configs(
-        Platform::CiscoIos,
-        [
-            ("r_core", r_core),
-            ("r_abr", r_abr_ts.as_str()),
-            ("r_stub", r_stub),
-        ],
+    let dp_ts = ios_dp(&[
+        ("r_core", &r_core),
+        ("r_abr", &r_abr_ts),
+        ("r_stub", &r_stub),
+    ]);
+    assert!(
+        !rib_has(&dp_ts, "r_stub", "203.0.113.0/24") && !rib_has(&dp_ts, "r_stub", "192.0.2.1/32")
     );
-    assert!(dp_ts.report().converged);
-    assert!(!rib_has(&dp_ts, "r_stub", "203.0.113.0/24"));
-    assert!(!rib_has(&dp_ts, "r_stub", "192.0.2.1/32"));
-    assert_eq!(
-        rib_routes(&dp_ts, "r_stub", "0.0.0.0/0")[0].protocol,
-        RouteProtocol::OspfInterArea
-    );
-
+    assert_rib_proto(&dp_ts, "r_stub", "0.0.0.0/0", RouteProtocol::OspfInterArea);
     assert_trace_disp(
         &dp_ts,
         "r_stub",
-        icmp_flow(Ipv4Addr::new(192, 0, 2, 3), Ipv4Addr::new(192, 0, 2, 1)),
+        icmp_flow(v4a(192, 0, 2, 3), v4a(192, 0, 2, 1)),
         FlowDisposition::Accepted,
     );
 }
 
 #[test]
 fn ospf_nssa_type7_to_type5_translation_totally_nssa_and_no_redistribution() {
-    let r_core = "\
-hostname r_core
-interface Loopback0
- ip address 192.0.2.1 255.255.255.255
-interface GigabitEthernet0/0
- ip address 198.51.100.1 255.255.255.252
-router ospf 1
- router-id 192.0.2.1
- network 192.0.2.1 0.0.0.0 area 0
- network 198.51.100.0 0.0.0.3 area 0
- redistribute static subnets
-ip route 198.51.100.128 255.255.255.128 Null0
-";
-    let r_abr = "\
-hostname r_abr
-interface Loopback1
- ip address 192.0.2.2 255.255.255.255
-interface GigabitEthernet0/0
- ip address 198.51.100.2 255.255.255.252
-interface GigabitEthernet0/1
- ip address 198.51.100.5 255.255.255.252
-router ospf 1
- router-id 192.0.2.2
- network 198.51.100.0 0.0.0.3 area 0
- network 198.51.100.4 0.0.0.3 area 1
- area 1 nssa no-redistribution no-summary
- redistribute connected subnets
-";
-    let r_nssa = "\
-hostname r_nssa
-interface GigabitEthernet0/0
- ip address 198.51.100.6 255.255.255.252
-router ospf 1
- router-id 192.0.2.3
- network 198.51.100.4 0.0.0.3 area 1
- area 1 nssa
- redistribute static subnets
-ip route 203.0.113.0 255.255.255.0 Null0
-";
-    let dp = dataplane_from_configs(
-        Platform::CiscoIos,
-        [("r_core", r_core), ("r_abr", r_abr), ("r_nssa", r_nssa)],
+    let r_core = ios_ospf(
+        "r_core",
+        "192.0.2.1",
+        "Lo0 192.0.2.1/32@0; Gi0/0 198.51.100.1/30@0",
+        " redistribute static subnets\nip route 198.51.100.128 255.255.255.128 Null0\n",
     );
-    assert!(dp.report().converged);
-
-    assert_eq!(
-        rib_routes(&dp, "r_core", "203.0.113.0/24")[0].protocol,
-        RouteProtocol::OspfE2
+    let r_abr = ios_ospf(
+        "r_abr",
+        "192.0.2.2",
+        "Lo1 192.0.2.2/32; Gi0/0 198.51.100.2/30@0; Gi0/1 198.51.100.5/30@1",
+        " area 1 nssa no-redistribution no-summary\n redistribute connected subnets\n",
     );
+    let r_nssa = ios_ospf(
+        "r_nssa",
+        "192.0.2.3",
+        "Gi0/0 198.51.100.6/30@1",
+        " area 1 nssa\n redistribute static subnets\nip route 203.0.113.0 255.255.255.0 Null0\n",
+    );
+    let dp = ios_dp(&[("r_core", &r_core), ("r_abr", &r_abr), ("r_nssa", &r_nssa)]);
+    assert_rib_proto(&dp, "r_core", "203.0.113.0/24", RouteProtocol::OspfE2);
     assert!(rib_has(&dp, "r_core", "192.0.2.2/32"));
-
     for absent in ["198.51.100.128/25", "192.0.2.1/32", "192.0.2.2/32"] {
         assert!(!rib_has(&dp, "r_nssa", absent));
     }
-    assert_eq!(
-        rib_routes(&dp, "r_nssa", "0.0.0.0/0")[0].protocol,
-        RouteProtocol::OspfInterArea
-    );
+    assert_rib_proto(&dp, "r_nssa", "0.0.0.0/0", RouteProtocol::OspfInterArea);
 }
 
 #[test]
 fn ospf_e1_preferred_over_e2_and_e2_forwarder_cost_tie_breaker() {
-    let r1 = "\
-hostname r1
-interface GigabitEthernet0/0
- ip address 198.51.100.1 255.255.255.252
- ip ospf cost 10
-interface GigabitEthernet0/1
- ip address 198.51.100.5 255.255.255.252
- ip ospf cost 30
-router ospf 1
- router-id 192.0.2.1
- network 198.51.100.0 0.0.0.3 area 0
- network 198.51.100.4 0.0.0.3 area 0
-";
-    let asbr1 = "\
-hostname asbr1
-interface GigabitEthernet0/0
- ip address 198.51.100.2 255.255.255.252
- ip ospf cost 10
-ip prefix-list P_E1 seq 10 permit 203.0.113.0/24
-ip prefix-list P_E2 seq 10 permit 192.0.2.128/25
-route-map RM_STATIC permit 10
- match ip address prefix-list P_E1
- set metric 50
-route-map RM_STATIC permit 20
- match ip address prefix-list P_E2
- set metric 20
-router ospf 1
- router-id 192.0.2.2
- network 198.51.100.0 0.0.0.3 area 0
- redistribute static subnets metric-type 1 route-map RM_STATIC
-ip route 203.0.113.0 255.255.255.0 Null0
-ip route 192.0.2.128 255.255.255.128 Null0
-";
-    let make_e2_asbr = |name, ip, net, cost, rid, metric| {
-        format!(
-            "\
-hostname {name}
-interface GigabitEthernet0/0
- ip address {ip} 255.255.255.252
- ip ospf cost {cost}
-router ospf 1
- router-id {rid}
- network {net} 0.0.0.3 area 0
- redistribute static subnets metric {metric} metric-type 2
-ip route 203.0.113.0 255.255.255.0 Null0
-"
+    let r1 = ios_ospf(
+        "r1",
+        "192.0.2.1",
+        "Gi0/0 198.51.100.1/30:10@0; Gi0/1 198.51.100.5/30:30@0",
+        "",
+    );
+    let asbr1 = ios_ospf(
+        "asbr1",
+        "192.0.2.2",
+        "Gi0/0 198.51.100.2/30:10@0",
+        concat!(
+            " redistribute static subnets metric-type 1 route-map RM_STATIC\n",
+            "ip prefix-list P_E1 seq 10 permit 203.0.113.0/24\n",
+            "ip prefix-list P_E2 seq 10 permit 192.0.2.128/25\n",
+            "route-map RM_STATIC permit 10\n match ip address prefix-list P_E1\n set metric 50\n",
+            "route-map RM_STATIC permit 20\n match ip address prefix-list P_E2\n set metric 20\n",
+            "ip route 203.0.113.0 255.255.255.0 Null0\nip route 192.0.2.128 255.255.255.128 Null0\n",
+        ),
+    );
+    let e2_asbr = |name, rid, ip, cost, metric| {
+        ios_ospf(
+            name,
+            rid,
+            &format!("Gi0/0 {ip}/30:{cost}@0"),
+            &format!(
+                " redistribute static subnets metric {metric} metric-type 2\nip route 203.0.113.0 255.255.255.0 Null0\n"
+            ),
         )
     };
 
-    let asbr2_e1 = make_e2_asbr("asbr2", "198.51.100.6", "198.51.100.4", 30, "192.0.2.3", 5);
-    let dp = dataplane_from_configs(
-        Platform::CiscoIos,
-        [("r1", r1), ("asbr1", asbr1), ("asbr2", asbr2_e1.as_str())],
-    );
-    assert!(dp.report().converged);
+    let asbr2_e1 = e2_asbr("asbr2", "192.0.2.3", "198.51.100.6", 30, 5);
+    let dp = ios_dp(&[("r1", &r1), ("asbr1", &asbr1), ("asbr2", &asbr2_e1)]);
     let win_e1 = rib_routes(&dp, "r1", "203.0.113.0/24");
     assert_eq!(win_e1.len(), 1);
-    assert_eq!(win_e1[0].protocol, RouteProtocol::OspfE1);
-    assert_eq!(win_e1[0].admin_distance, OSPF_ADMIN_DISTANCE);
-    assert_eq!(win_e1[0].metric, 60);
-
-    let asbr1_e2 = make_e2_asbr("asbr1", "198.51.100.2", "198.51.100.0", 10, "192.0.2.2", 20);
-    let asbr2_e2 = make_e2_asbr("asbr2", "198.51.100.6", "198.51.100.4", 30, "192.0.2.3", 20);
-    let dp_e2 = dataplane_from_configs(
-        Platform::CiscoIos,
-        [
-            ("r1", r1),
-            ("asbr1", asbr1_e2.as_str()),
-            ("asbr2", asbr2_e2.as_str()),
-        ],
+    assert_eq!(
+        (
+            win_e1[0].protocol,
+            win_e1[0].admin_distance,
+            win_e1[0].metric
+        ),
+        (RouteProtocol::OspfE1, OSPF_ADMIN_DISTANCE, 60)
     );
+
+    let asbr1_e2 = e2_asbr("asbr1", "192.0.2.2", "198.51.100.2", 10, 20);
+    let asbr2_e2 = e2_asbr("asbr2", "192.0.2.3", "198.51.100.6", 30, 20);
+    let dp_e2 = ios_dp(&[("r1", &r1), ("asbr1", &asbr1_e2), ("asbr2", &asbr2_e2)]);
     let r1_e2 = rib_routes(&dp_e2, "r1", "203.0.113.0/24");
-    assert_eq!(r1_e2.len(), 1);
-    assert_eq!(r1_e2[0].protocol, RouteProtocol::OspfE2);
-    assert_eq!(r1_e2[0].metric, 20);
+    assert_eq!(
+        (r1_e2.len(), r1_e2[0].protocol, r1_e2[0].metric),
+        (1, RouteProtocol::OspfE2, 20)
+    );
     assert_eq!(
         r1_e2[0].next_hop,
         RibNextHop::InterfaceAndIp {
             interface: "GigabitEthernet0/0".to_string(),
-            address: ip4(198, 51, 100, 2),
+            address: ip4(198, 51, 100, 2)
         }
     );
 }
@@ -367,9 +284,7 @@ router ospf 1
     );
     assert!(rib_has(&dp, "r1", "203.0.113.0/24"));
 
-    let r1_def = rib_routes(&dp, "r1", "0.0.0.0/0");
-    assert_eq!(r1_def[0].protocol, RouteProtocol::OspfE1);
-    assert_eq!(r1_def[0].metric, 55);
+    assert_rib_proto_metric(&dp, "r1", "0.0.0.0/0", RouteProtocol::OspfE1, 55);
 }
 
 #[test]
@@ -448,7 +363,7 @@ ip route vrf {vrf} 0.0.0.0 0.0.0.0 {gw}
         &dp,
         "ce_a",
         "VRF_A",
-        icmp_flow(Ipv4Addr::new(192, 0, 2, 2), Ipv4Addr::new(198, 51, 100, 2)),
+        icmp_flow(v4a(192, 0, 2, 2), v4a(198, 51, 100, 2)),
     );
     assert_eq!(traces.len(), 1);
     assert_eq!(traces[0].disposition, FlowDisposition::Accepted);
@@ -470,24 +385,27 @@ ip route vrf {vrf} 0.0.0.0 0.0.0.0 {gw}
 
 #[test]
 fn junos_rib_groups_cross_vrf_leaking_and_traceroute() {
-    let junos_pe = "\
-set system host-name pe_junos
-set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/24
-set interfaces ge-0/0/1 unit 0 family inet address 198.51.100.1/24
-set interfaces lo0 unit 1 family inet address 203.0.113.1/32
-set routing-instances VRF_A instance-type virtual-router
-set routing-instances VRF_A interface ge-0/0/0.0
-set routing-instances VRF_A interface lo0.1
-set routing-instances VRF_B instance-type virtual-router
-set routing-instances VRF_B interface ge-0/0/1.0
-set policy-options prefix-list PL_192 192.0.2.0/24
-set policy-options policy-statement ONLY_192 term t1 from prefix-list PL_192
-set policy-options policy-statement ONLY_192 term t1 then accept
-set routing-options rib-groups LEAK_A_TO_B export-rib VRF_A.inet.0
-set routing-options rib-groups LEAK_A_TO_B import-rib [ VRF_A.inet.0 VRF_B.inet.0 ]
-set routing-options rib-groups LEAK_A_TO_B import-policy ONLY_192
-";
-    let dp = dataplane_from_configs(Platform::JuniperJunos, [("pe_junos", junos_pe)]);
+    let junos_pe = format!(
+        "set system host-name pe_junos\n{}{}{}{}{}",
+        crate::common::junos_set(
+            "interfaces",
+            "ge-0/0/0 unit 0 family inet address 192.0.2.1/24; ge-0/0/1 unit 0 family inet address 198.51.100.1/24; lo0 unit 1 family inet address 203.0.113.1/32"
+        ),
+        crate::common::junos_set(
+            "routing-instances",
+            "VRF_A instance-type virtual-router; VRF_A interface ge-0/0/0.0; VRF_A interface lo0.1; VRF_B instance-type virtual-router; VRF_B interface ge-0/0/1.0"
+        ),
+        "set policy-options prefix-list PL_192 192.0.2.0/24\n",
+        crate::common::junos_set(
+            "policy-options policy-statement ONLY_192 term t1",
+            "from prefix-list PL_192; then accept"
+        ),
+        crate::common::junos_set(
+            "routing-options rib-groups LEAK_A_TO_B",
+            "export-rib VRF_A.inet.0; import-rib [ VRF_A.inet.0 VRF_B.inet.0 ]; import-policy ONLY_192"
+        ),
+    );
+    let dp = dataplane_from_configs(Platform::JuniperJunos, [("pe_junos", junos_pe.as_str())]);
     assert!(dp.report().converged);
 
     assert_eq!(
@@ -512,7 +430,7 @@ set routing-options rib-groups LEAK_A_TO_B import-policy ONLY_192
         &dp,
         "pe_junos",
         "VRF_B",
-        icmp_flow(Ipv4Addr::new(198, 51, 100, 1), Ipv4Addr::new(192, 0, 2, 1)),
+        icmp_flow(v4a(198, 51, 100, 1), v4a(192, 0, 2, 1)),
     );
     assert_eq!(traces.len(), 1);
     assert_eq!(traces[0].disposition, FlowDisposition::Accepted);
@@ -578,11 +496,7 @@ vrf CUST_X
     let xr_vrf = xr_dev.neutral.vrfs.get("CUST_X").expect("CUST_X");
     assert!(xr_vrf.import_route_targets.contains("65001:10"));
     assert!(xr_vrf.export_route_targets.contains("65001:20"));
-    let xr_re = parse_device(
-        Platform::CiscoXr,
-        &render_platform(&xr_dev, Platform::CiscoXr),
-    );
-    assert_eq!(xr_dev.neutral, xr_re.neutral);
+    assert_neutral_roundtrip(&xr_dev, Platform::CiscoXr);
 
     let junos_raw = "\
 set system host-name r_junos
@@ -765,91 +679,69 @@ set protocols ospf area 0.0.0.2 interface ge-0/0/1.0 interface-type broadcast
 
 #[test]
 fn ospf_nssa_default_originate_and_default_route_map_gating() {
-    let r_abr = "\
-hostname r_abr
-interface GigabitEthernet0/0
- ip address 198.51.100.1 255.255.255.252
-interface GigabitEthernet0/1
- ip address 198.51.100.5 255.255.255.252
-ip prefix-list PL_DEF seq 10 permit 0.0.0.0/0
-route-map PERMIT_DEF permit 10
- match ip address prefix-list PL_DEF
-router ospf 1
- router-id 192.0.2.1
- network 198.51.100.0 0.0.0.3 area 0
- network 198.51.100.4 0.0.0.3 area 1
- area 1 nssa default-information-originate
- default-information originate always metric 7 route-map PERMIT_DEF
-";
-    let r_area0 = "\
-hostname r_area0
-interface GigabitEthernet0/0
- ip address 198.51.100.2 255.255.255.252
-router ospf 1
- router-id 192.0.2.2
- network 198.51.100.0 0.0.0.3 area 0
-";
-    let r_nssa = "\
-hostname r_nssa
-interface GigabitEthernet0/0
- ip address 198.51.100.6 255.255.255.252
-router ospf 1
- router-id 192.0.2.3
- network 198.51.100.4 0.0.0.3 area 1
- area 1 nssa
-";
-
-    let dp = dataplane_from_configs(
-        Platform::CiscoIos,
-        [("r_abr", r_abr), ("r_area0", r_area0), ("r_nssa", r_nssa)],
+    let r_abr = ios_ospf(
+        "r_abr",
+        "192.0.2.1",
+        "Gi0/0 198.51.100.1/30@0; Gi0/1 198.51.100.5/30@1",
+        concat!(
+            " area 1 nssa default-information-originate\n",
+            " default-information originate always metric 7 route-map PERMIT_DEF\n",
+            "ip prefix-list PL_DEF seq 10 permit 0.0.0.0/0\n",
+            "route-map PERMIT_DEF permit 10\n match ip address prefix-list PL_DEF\n",
+        ),
     );
-    assert!(dp.report().converged);
-
+    let r_area0 = ios_ospf("r_area0", "192.0.2.2", "Gi0/0 198.51.100.2/30@0", "");
+    let r_nssa = ios_ospf(
+        "r_nssa",
+        "192.0.2.3",
+        "Gi0/0 198.51.100.6/30@1",
+        " area 1 nssa\n",
+    );
+    let dp = ios_dp(&[
+        ("r_abr", &r_abr),
+        ("r_area0", &r_area0),
+        ("r_nssa", &r_nssa),
+    ]);
     for (node, expected_metric) in [("r_area0", 7u32), ("r_nssa", 1)] {
-        let def = rib_routes(&dp, node, "0.0.0.0/0");
-        assert_eq!(def[0].protocol, RouteProtocol::OspfE2);
-        assert_eq!(def[0].metric, expected_metric);
+        assert_rib_proto_metric(
+            &dp,
+            node,
+            "0.0.0.0/0",
+            RouteProtocol::OspfE2,
+            expected_metric,
+        );
     }
 }
 
-// ---------------------------------------------------------------------------
 // Upstream Batfish corpus parity tests (require `.cache/batfish-corpus/`)
-// ---------------------------------------------------------------------------
 
 #[test]
 #[ignore = "requires upstream Batfish corpus in .cache/batfish-corpus/"]
 fn upstream_batfish_ospf_edge() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!("skipping upstream_batfish_ospf_edge: .cache/batfish-corpus not found");
+    let Some(dir) = corpus_dir(
+        "upstream_batfish_ospf_edge",
+        "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/ospf-edge/configs",
+    ) else {
         return;
     };
-    let dir = corpus
-        .join("projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/ospf-edge/configs");
     let dp = ios_corpus_dp(&dir, &["A1", "A2", "FWL"]);
     assert!(dp.report().converged);
-
     for node in ["A1", "A2"] {
-        let routes = rib_routes(&dp, node, "0.0.0.0/0");
-        assert_eq!(routes[0].protocol, RouteProtocol::OspfE2);
-        assert_eq!(routes[0].metric, 1);
+        assert_rib_proto_metric(&dp, node, "0.0.0.0/0", RouteProtocol::OspfE2, 1);
     }
 }
 
 #[test]
 #[ignore = "requires upstream Batfish corpus in .cache/batfish-corpus/"]
 fn upstream_batfish_ospf_loopback_routes() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!(
-            "skipping upstream_batfish_ospf_loopback_routes: .cache/batfish-corpus not found"
-        );
+    let Some(dir) = corpus_dir(
+        "upstream_batfish_ospf_loopback_routes",
+        "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/ospf-loopback-routes/configs",
+    ) else {
         return;
     };
-    let dir = corpus.join(
-        "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/ospf-loopback-routes/configs",
-    );
     let dp = ios_corpus_dp(&dir, &["advertiser", "listener"]);
     assert!(dp.report().converged);
-
     assert!(rib_has(&dp, "listener", "192.168.61.4/32"));
     assert!(!rib_has(&dp, "listener", "192.168.61.0/24"));
 }
@@ -857,36 +749,31 @@ fn upstream_batfish_ospf_loopback_routes() {
 #[test]
 #[ignore = "requires upstream Batfish corpus in .cache/batfish-corpus/"]
 fn upstream_batfish_ios_ospf_passive() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!("skipping upstream_batfish_ios_ospf_passive: .cache/batfish-corpus not found");
+    let Some(dir) = corpus_dir(
+        "upstream_batfish_ios_ospf_passive",
+        "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/ios-ospf-passive/configs",
+    ) else {
         return;
     };
-    let dir = corpus.join(
-        "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/ios-ospf-passive/configs",
-    );
     let p1 = load_ios_config_file(&dir.join("ios-ospf-passive1"));
     let p2 = load_ios_config_file(&dir.join("ios-ospf-passive2"));
-
-    let ospf1 = &p1.neutral.routing.ospf_processes[0];
-    let ospf2 = &p2.neutral.routing.ospf_processes[0];
-    assert!(ospf1.is_interface_passive("Ethernet1"));
-    assert!(!ospf1.is_interface_passive("Ethernet2"));
-    assert!(!ospf2.is_interface_passive("Ethernet1"));
-    assert!(ospf2.is_interface_passive("Ethernet2"));
+    let (ospf1, ospf2) = (
+        &p1.neutral.routing.ospf_processes[0],
+        &p2.neutral.routing.ospf_processes[0],
+    );
+    assert!(ospf1.is_interface_passive("Ethernet1") && !ospf1.is_interface_passive("Ethernet2"));
+    assert!(!ospf2.is_interface_passive("Ethernet1") && ospf2.is_interface_passive("Ethernet2"));
 }
 
 #[test]
 #[ignore = "requires upstream Batfish corpus in .cache/batfish-corpus/"]
 fn upstream_batfish_ospf_default_originate() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!(
-            "skipping upstream_batfish_ospf_default_originate: .cache/batfish-corpus not found"
-        );
+    let Some(dir) = corpus_dir(
+        "upstream_batfish_ospf_default_originate",
+        "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/ospf-default-originate/configs",
+    ) else {
         return;
     };
-    let dir = corpus.join(
-        "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/ospf-default-originate/configs",
-    );
     for (orig, a0_has, nssa_has) in [
         ("originator-always", true, Some(false)),
         ("originator-static-route", true, None),
@@ -903,30 +790,17 @@ fn upstream_batfish_ospf_default_originate() {
 #[test]
 #[ignore = "requires upstream Batfish corpus in .cache/batfish-corpus/"]
 fn upstream_batfish_ospf_no_redistribution() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!(
-            "skipping upstream_batfish_ospf_no_redistribution: .cache/batfish-corpus not found"
-        );
+    let Some(dir) = corpus_dir(
+        "upstream_batfish_ospf_no_redistribution",
+        "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/ospf-no-redistribution/configs",
+    ) else {
         return;
     };
-    let dir = corpus.join(
-        "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testrigs/ospf-no-redistribution/configs",
-    );
-    let abr_lo = ip_pfx("10.10.10.10/32");
-
     for (abr, expect_nssa) in [("ios-abr", true), ("ios-abr-no-redistribution", false)] {
         let dp = ios_corpus_dp(&dir, &["ios-area-0", "ios-area-1-nssa", abr]);
-        assert!(
-            dp.vrf_rib("ios-area-0", DEFAULT_VRF)
-                .expect("rib")
-                .routes_for_prefix(abr_lo)
-                .is_some()
-        );
+        assert!(rib_has(&dp, "ios-area-0", "10.10.10.10/32"));
         assert_eq!(
-            dp.vrf_rib("ios-area-1-nssa", DEFAULT_VRF)
-                .expect("rib")
-                .routes_for_prefix(abr_lo)
-                .is_some(),
+            rib_has(&dp, "ios-area-1-nssa", "10.10.10.10/32"),
             expect_nssa
         );
     }

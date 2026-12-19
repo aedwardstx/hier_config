@@ -160,24 +160,25 @@ fn multi_backend_vip_fan_out_and_dnat() {
     let mut reached_members = BTreeSet::new();
     let mut final_nodes = BTreeSet::new();
     for trace in &traces {
-        for hop in &trace.hops {
-            for step in &hop.steps {
-                if let TraceHopStep::LoadBalanced {
-                    virtual_server,
-                    pool,
-                    vip,
-                    member_ip,
-                    member_port,
-                    snat_ip,
-                } = step
-                {
-                    assert_eq!(virtual_server, "web-vip");
-                    assert_eq!(pool, "web-pool");
-                    assert_eq!(*vip, v4(203, 0, 113, 10));
-                    assert_eq!(*member_port, 8080);
-                    assert_eq!(*snat_ip, None);
-                    reached_members.insert(*member_ip);
-                }
+        for step in trace.hops.iter().flat_map(|h| &h.steps) {
+            if let TraceHopStep::LoadBalanced {
+                virtual_server,
+                pool,
+                vip,
+                member_ip,
+                member_port,
+                snat_ip,
+            } = step
+            {
+                assert_eq!(
+                    (virtual_server.as_str(), pool.as_str()),
+                    ("web-vip", "web-pool")
+                );
+                assert_eq!(
+                    (*vip, *member_port, *snat_ip),
+                    (v4(203, 0, 113, 10), 8080, None)
+                );
+                reached_members.insert(*member_ip);
             }
         }
         final_nodes.insert(trace.hops.last().expect("final hop").node.clone());
@@ -227,7 +228,6 @@ fn snat_automap_and_snat_pool_rewrite_source_ip() {
     let start = StartLocation::interface("lb1", "Ethernet1");
     let flow = vip_flow(42);
 
-    // Without SNAT, backend ACL denies the client IP 192.0.2.42.
     let dp_no_snat = Dataplane::from_snapshot(&build_lb_topology(
         SnatMode::None,
         None,
@@ -241,7 +241,6 @@ fn snat_automap_and_snat_pool_rewrite_source_ip() {
             .all(|t| t.disposition == FlowDisposition::DeniedIn)
     );
 
-    // With SNAT Automap, source IP becomes Ethernet2's IP (198.51.100.1) -> Accepted!
     let dp_automap = Dataplane::from_snapshot(&build_lb_topology(
         SnatMode::Automap,
         None,
@@ -252,7 +251,6 @@ fn snat_automap_and_snat_pool_rewrite_source_ip() {
         v4(198, 51, 100, 1),
     );
 
-    // With SnatMode::Pool(198.51.100.250), verify snat_ip is recorded.
     let pool_snat_ip = v4(198, 51, 100, 250);
     let dp_pool =
         Dataplane::from_snapshot(&build_lb_topology(SnatMode::Pool(pool_snat_ip), None, None));
@@ -315,17 +313,15 @@ fn symbolic_bdd_equivalence_and_differential_failover() {
     .expect("diff");
     assert!(diff.increased_reachability.is_false());
     assert!(!diff.decreased_reachability.is_false());
-    let lost_flow = diff.decreased_witness(&arena).expect("lost flow witness");
+    let lost = diff.decreased_witness(&arena).expect("lost flow witness");
+    let t_ok = TracerouteEngine::new(&dp_healthy).trace(&start, lost);
+    let t_dn = TracerouteEngine::new(&dp_down).trace(&start, lost);
     assert!(
-        TracerouteEngine::new(&dp_healthy)
-            .trace(&start, lost_flow)
-            .iter()
+        t_ok.iter()
             .any(|t| t.disposition == FlowDisposition::Accepted)
     );
     assert!(
-        TracerouteEngine::new(&dp_down)
-            .trace(&start, lost_flow)
-            .iter()
+        t_dn.iter()
             .all(|t| t.disposition == FlowDisposition::NoRoute)
     );
 }
@@ -471,14 +467,8 @@ fn ipv6_vip_automap_and_unroutable_member_edge_cases() {
     let dp = Dataplane::from_snapshot(&snap);
     let start = StartLocation::interface("lb6", "Ethernet1");
 
-    let flow6 = flow_with(
-        IpAddr::V6(v6_addr("2001:db8:1::50")),
-        vip6,
-        6,
-        50000,
-        443,
-        TcpFlags::NONE,
-    );
+    let client_v6 = IpAddr::V6(v6_addr("2001:db8:1::50"));
+    let flow6 = flow_with(client_v6, vip6, 6, 50000, 443, TcpFlags::NONE);
     let traces = TracerouteEngine::new(&dp).trace(&start, flow6);
     assert_eq!(traces.len(), 2);
     assert!(

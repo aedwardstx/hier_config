@@ -88,22 +88,24 @@ fn assert_dataplanes_equivalent(expected: &Dataplane, actual: &Dataplane) {
         assert_eq!(
             expected
                 .vrf_fib(node, DEFAULT_VRF)
-                .expect("expected fib")
+                .expect("exp fib")
                 .lookup(dst),
             actual
                 .vrf_fib(node, DEFAULT_VRF)
-                .expect("actual fib")
+                .expect("act fib")
                 .lookup(dst)
         );
     }
     assert_eq!(expected.ribs(), actual.ribs());
     assert_eq!(
-        expected.memory_stats().total_rib_routes,
-        actual.memory_stats().total_rib_routes
-    );
-    assert_eq!(
-        expected.memory_stats().unique_prefixes,
-        actual.memory_stats().unique_prefixes
+        (
+            expected.memory_stats().total_rib_routes,
+            expected.memory_stats().unique_prefixes
+        ),
+        (
+            actual.memory_stats().total_rib_routes,
+            actual.memory_stats().unique_prefixes
+        )
     );
 }
 
