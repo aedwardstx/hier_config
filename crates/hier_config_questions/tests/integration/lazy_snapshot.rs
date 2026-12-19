@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use hier_config_codecs::lower_tree;
@@ -18,7 +18,7 @@ use hier_config_questions::{
 };
 use hier_config_topology::NetworkSnapshot;
 
-use crate::common::{TempDirGuard, parse_ios};
+use crate::common::{TempDirGuard, parse_ios, tcp_flow_str};
 
 fn two_site_configs() -> BTreeMap<String, String> {
     let mut cfgs = BTreeMap::new();
@@ -804,25 +804,10 @@ ip nat inside source static 10.50.2.10 198.51.100.10
     let mut lazy = LazySnapshot::from_map(lazy_map);
 
     // 1) IPv6-only Tier 2 traceroute
-    let v6_flow = Flow {
-        src_ip: IpAddr::V6("2001:db8:12::1".parse::<Ipv6Addr>().expect("src v6")),
-        dst_ip: IpAddr::V6("2001:db8:2::10".parse::<Ipv6Addr>().expect("dst v6")),
-        ip_protocol: 6,
-        src_port: 50_000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
+    let v6_flow = tcp_flow_str("2001:db8:12::1", "2001:db8:2::10", 50_000, 443);
     let lazy_v6 = lazy.traceroute("v6-r1", v6_flow).expect("lazy v6 trace");
-    let eager_v6 = TracerouteQuestion::new(
-        StartLocation::NodeVrf {
-            node: "v6-r1".to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-        },
-        v6_flow,
-    )
-    .execute(&eager_dp);
+    let eager_v6 = TracerouteQuestion::new(StartLocation::node_vrf("v6-r1", DEFAULT_VRF), v6_flow)
+        .execute(&eager_dp);
     assert_eq!(lazy_v6.rows(), eager_v6.rows());
     assert_eq!(
         lazy.stats().hydrated_devices,
@@ -831,40 +816,21 @@ ip nat inside source static 10.50.2.10 198.51.100.10
     );
 
     // 2) DNAT VIP Tier 2 traceroute + policy_path
-    let vip_flow = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(10, 50, 1, 1)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
-        ip_protocol: 6,
-        src_port: 49_152,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
+    let vip_flow = tcp_flow_str("10.50.1.1", "198.51.100.10", 49_152, 443);
     let lazy_vip = lazy
         .traceroute("nat-edge", vip_flow)
         .expect("lazy vip trace");
-    let eager_vip = TracerouteQuestion::new(
-        StartLocation::NodeVrf {
-            node: "nat-edge".to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-        },
-        vip_flow,
-    )
-    .execute(&eager_dp);
+    let eager_vip =
+        TracerouteQuestion::new(StartLocation::node_vrf("nat-edge", DEFAULT_VRF), vip_flow)
+            .execute(&eager_dp);
     assert_eq!(lazy_vip.rows(), eager_vip.rows());
 
     let lazy_pp = lazy
         .policy_path("nat-edge", vip_flow)
         .expect("lazy vip policy_path");
-    let eager_pp = PolicyPathQuestion::new(
-        StartLocation::NodeVrf {
-            node: "nat-edge".to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-        },
-        vip_flow,
-    )
-    .execute(&eager_dp);
+    let eager_pp =
+        PolicyPathQuestion::new(StartLocation::node_vrf("nat-edge", DEFAULT_VRF), vip_flow)
+            .execute(&eager_dp);
     assert_eq!(lazy_pp.forward_paths.len(), eager_pp.forward_paths.len());
     assert_eq!(
         lazy.stats().hydrated_devices,

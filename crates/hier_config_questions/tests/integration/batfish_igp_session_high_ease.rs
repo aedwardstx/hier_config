@@ -680,103 +680,92 @@ fn ospf_session_compatibility_validates_mtu_mask_network_type_and_timers() {
         )
     };
 
-    // Baseline compatible link -> UNIQUE_MATCH.
-    let (st, _) = check_link_status(&build_two_router_ospf_snapshot(
-        OspfAdvancedConfig::default(),
-        OspfAdvancedConfig::default(),
-        Some(1500),
-        Some(1500),
-        "10.0.12.1/30",
-        "10.0.12.2/30",
-    ));
-    assert_eq!(st, OspfSessionStatus::UniqueMatch.as_str());
-
-    // IP MTU mismatch -> INCOMPATIBLE.
-    let (st, reason) = check_link_status(&build_two_router_ospf_snapshot(
-        OspfAdvancedConfig::default(),
-        OspfAdvancedConfig::default(),
-        Some(1500),
-        Some(9000),
-        "10.0.12.1/30",
-        "10.0.12.2/30",
-    ));
-    assert_eq!(st, OspfSessionStatus::Incompatible.as_str());
-    assert!(reason.contains("MTU"), "unexpected reason: {reason}");
-
-    // Subnet mask mismatch (/24 vs /25) -> INCOMPATIBLE.
-    let (st, reason) = check_link_status(&build_two_router_ospf_snapshot(
-        OspfAdvancedConfig::default(),
-        OspfAdvancedConfig::default(),
-        None,
-        None,
-        "10.0.12.1/24",
-        "10.0.12.2/25",
-    ));
-    assert_eq!(st, OspfSessionStatus::Incompatible.as_str());
-    assert!(
-        reason.contains("subnet mask"),
-        "unexpected reason: {reason}"
-    );
-
-    // Network type mismatch (PointToPoint vs Broadcast) -> INCOMPATIBLE.
     let mut p2p = OspfAdvancedConfig::default();
-    p2p.ospf_network_type.insert(
-        "GigabitEthernet0/0".to_string(),
-        OspfNetworkType::PointToPoint,
-    );
-    let (st, reason) = check_link_status(&build_two_router_ospf_snapshot(
-        p2p,
-        OspfAdvancedConfig::default(),
-        None,
-        None,
-        "10.0.12.1/30",
-        "10.0.12.2/30",
-    ));
-    assert_eq!(st, OspfSessionStatus::Incompatible.as_str());
-    assert!(
-        reason.contains("network type"),
-        "unexpected reason: {reason}"
-    );
-
-    // Hello interval mismatch (5s vs default 10s) -> INCOMPATIBLE.
+    p2p.ospf_network_type
+        .insert("GigabitEthernet0/0".into(), OspfNetworkType::PointToPoint);
     let mut hello = OspfAdvancedConfig::default();
     hello
         .ospf_hello_interval
-        .insert("GigabitEthernet0/0".to_string(), 5);
+        .insert("GigabitEthernet0/0".into(), 5);
     hello
         .ospf_dead_interval
-        .insert("GigabitEthernet0/0".to_string(), 40);
-    let (st, reason) = check_link_status(&build_two_router_ospf_snapshot(
-        hello,
-        OspfAdvancedConfig::default(),
-        None,
-        None,
-        "10.0.12.1/30",
-        "10.0.12.2/30",
-    ));
-    assert_eq!(st, OspfSessionStatus::Incompatible.as_str());
-    assert!(
-        reason.contains("hello interval"),
-        "unexpected reason: {reason}"
-    );
-
-    // Dead interval mismatch (30s vs default 40s) -> INCOMPATIBLE.
+        .insert("GigabitEthernet0/0".into(), 40);
     let mut dead = OspfAdvancedConfig::default();
     dead.ospf_dead_interval
-        .insert("GigabitEthernet0/0".to_string(), 30);
-    let (st, reason) = check_link_status(&build_two_router_ospf_snapshot(
-        dead,
-        OspfAdvancedConfig::default(),
-        None,
-        None,
-        "10.0.12.1/30",
-        "10.0.12.2/30",
-    ));
-    assert_eq!(st, OspfSessionStatus::Incompatible.as_str());
-    assert!(
-        reason.contains("dead interval"),
-        "unexpected reason: {reason}"
-    );
+        .insert("GigabitEthernet0/0".into(), 30);
+
+    for (adv1, m1, m2, c1, c2, exp_status, reason_substr) in [
+        (
+            OspfAdvancedConfig::default(),
+            Some(1500),
+            Some(1500),
+            "10.0.12.1/30",
+            "10.0.12.2/30",
+            OspfSessionStatus::UniqueMatch,
+            "",
+        ),
+        (
+            OspfAdvancedConfig::default(),
+            Some(1500),
+            Some(9000),
+            "10.0.12.1/30",
+            "10.0.12.2/30",
+            OspfSessionStatus::Incompatible,
+            "MTU",
+        ),
+        (
+            OspfAdvancedConfig::default(),
+            None,
+            None,
+            "10.0.12.1/24",
+            "10.0.12.2/25",
+            OspfSessionStatus::Incompatible,
+            "subnet mask",
+        ),
+        (
+            p2p,
+            None,
+            None,
+            "10.0.12.1/30",
+            "10.0.12.2/30",
+            OspfSessionStatus::Incompatible,
+            "network type",
+        ),
+        (
+            hello,
+            None,
+            None,
+            "10.0.12.1/30",
+            "10.0.12.2/30",
+            OspfSessionStatus::Incompatible,
+            "hello interval",
+        ),
+        (
+            dead,
+            None,
+            None,
+            "10.0.12.1/30",
+            "10.0.12.2/30",
+            OspfSessionStatus::Incompatible,
+            "dead interval",
+        ),
+    ] {
+        let (st, reason) = check_link_status(&build_two_router_ospf_snapshot(
+            adv1,
+            OspfAdvancedConfig::default(),
+            m1,
+            m2,
+            c1,
+            c2,
+        ));
+        assert_eq!(st, exp_status.as_str());
+        if !reason_substr.is_empty() {
+            assert!(
+                reason.contains(reason_substr),
+                "unexpected reason: {reason}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -917,24 +906,47 @@ fn bgp_session_compatibility_checks_md5_password_direct_and_peer_group() {
         )
     };
 
-    // Matching direct MD5 passwords -> UNIQUE_MATCH.
-    let (st, _) = eval_r1(&build_bgp_snap(Some("s3cr3t"), Some("s3cr3t"), false));
-    assert_eq!(st, BgpSessionStatus::UniqueMatch.as_str());
-
-    // Password presence mismatch -> INCOMPATIBLE.
-    let (st, reason) = eval_r1(&build_bgp_snap(Some("s3cr3t"), None, false));
-    assert_eq!(st, BgpSessionStatus::Incompatible.as_str());
-    assert!(reason.contains("presence mismatch"));
-
-    // Password value mismatch -> INCOMPATIBLE.
-    let (st, reason) = eval_r1(&build_bgp_snap(Some("s3cr3t"), Some("other"), false));
-    assert_eq!(st, BgpSessionStatus::Incompatible.as_str());
-    assert!(reason.contains("value mismatch"));
-
-    // Peer-group inherited MD5 password matching & mismatching.
-    let (st, _) = eval_r1(&build_bgp_snap(Some("pg-key"), Some("pg-key"), true));
-    assert_eq!(st, BgpSessionStatus::UniqueMatch.as_str());
-    let (st, reason) = eval_r1(&build_bgp_snap(Some("pg-key"), Some("wrong"), true));
-    assert_eq!(st, BgpSessionStatus::Incompatible.as_str());
-    assert!(reason.contains("value mismatch"));
+    for (pw1, pw2, pg, exp_status, reason_substr) in [
+        (
+            Some("s3cr3t"),
+            Some("s3cr3t"),
+            false,
+            BgpSessionStatus::UniqueMatch,
+            "",
+        ),
+        (
+            Some("s3cr3t"),
+            None,
+            false,
+            BgpSessionStatus::Incompatible,
+            "presence mismatch",
+        ),
+        (
+            Some("s3cr3t"),
+            Some("other"),
+            false,
+            BgpSessionStatus::Incompatible,
+            "value mismatch",
+        ),
+        (
+            Some("pg-key"),
+            Some("pg-key"),
+            true,
+            BgpSessionStatus::UniqueMatch,
+            "",
+        ),
+        (
+            Some("pg-key"),
+            Some("wrong"),
+            true,
+            BgpSessionStatus::Incompatible,
+            "value mismatch",
+        ),
+    ] {
+        let (st, reason) = eval_r1(&build_bgp_snap(pw1, pw2, pg));
+        assert_eq!(st, exp_status.as_str());
+        if !reason_substr.is_empty() {
+            assert!(reason.contains(reason_substr));
+        }
+    }
 }

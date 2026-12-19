@@ -938,194 +938,128 @@ fn run_questions_deep_surface_invariants_check(
     let fail_report = diff_pass_suite.evaluate_differential(&ecmp_dp, &cand_dp);
     assert!(!fail_report.all_passed());
 
+    let dev = EndpointSelector::device;
+    let net = |s: &str| EndpointSelector::parse_network(s).expect("v4");
+    let v4_h = Some(HeaderConstraint::ipv4());
     let edge_audit_suite = NetworkAuditSuite::new()
         .with_assertion(
             "no-reg-missing-src",
             NetworkAssertion::NoConnectivityRegression {
-                protected_flows: vec![(
-                    EndpointSelector::device("ghost-src"),
-                    EndpointSelector::device("ecmp-r4"),
-                    None,
-                )],
+                protected_flows: vec![(dev("ghost-src"), dev("ecmp-r4"), None)],
             },
         )
         .with_assertion(
             "no-reg-missing-dst",
             NetworkAssertion::NoConnectivityRegression {
-                protected_flows: vec![(
-                    EndpointSelector::device("ecmp-r1"),
-                    EndpointSelector::device("ghost-dst"),
-                    None,
-                )],
+                protected_flows: vec![(dev("ecmp-r1"), dev("ghost-dst"), None)],
             },
         )
-        .with_assertion(
+        .assert_network_cannot_reach(
             "cannot-reach-violated",
-            NetworkAssertion::NetworkCannotReach {
-                src: EndpointSelector::device("ecmp-r1"),
-                dst: EndpointSelector::device("ecmp-r4"),
-                headers: Some(HeaderConstraint::ipv4()),
-            },
+            dev("ecmp-r1"),
+            dev("ecmp-r4"),
+            v4_h.clone(),
         )
-        .with_assertion(
+        .assert_network_cannot_reach(
             "cannot-reach-missing-src",
-            NetworkAssertion::NetworkCannotReach {
-                src: EndpointSelector::device("ghost-src"),
-                dst: EndpointSelector::device("ecmp-r4"),
-                headers: None,
-            },
+            dev("ghost-src"),
+            dev("ecmp-r4"),
+            None,
         )
-        .with_assertion(
+        .assert_network_can_reach(
             "can-reach-all-fail",
-            NetworkAssertion::NetworkCanReach {
-                src: EndpointSelector::device("ecmp-r1"),
-                dst: EndpointSelector::parse_network("10.41.0.0/24").expect("v4"),
-                headers: Some(HeaderConstraint::ipv4()),
-                require_all_headers: true,
-            },
+            dev("ecmp-r1"),
+            net("10.41.0.0/24"),
+            v4_h.clone(),
+            true,
         )
-        .with_assertion(
+        .assert_network_can_reach(
             "can-reach-any-fail",
-            NetworkAssertion::NetworkCanReach {
-                src: EndpointSelector::device("ecmp-r1"),
-                dst: EndpointSelector::parse_network("203.0.113.0/24").expect("v4"),
-                headers: Some(HeaderConstraint::ipv4()),
-                require_all_headers: false,
-            },
+            dev("ecmp-r1"),
+            net("203.0.113.0/24"),
+            v4_h.clone(),
+            false,
         )
-        .with_assertion(
+        .assert_network_can_reach(
             "can-reach-missing-dst",
-            NetworkAssertion::NetworkCanReach {
-                src: EndpointSelector::device("ecmp-r1"),
-                dst: EndpointSelector::device("ghost-dst"),
-                headers: None,
-                require_all_headers: false,
-            },
+            dev("ecmp-r1"),
+            dev("ghost-dst"),
+            None,
+            false,
         )
         .with_assertion(
             "mp-fail",
             NetworkAssertion::MultipathConsistency {
-                src: EndpointSelector::device("ecmp-r1"),
-                dst: EndpointSelector::parse_network("10.41.0.0/24").expect("v4"),
-                headers: Some(HeaderConstraint::ipv4()),
+                src: dev("ecmp-r1"),
+                dst: net("10.41.0.0/24"),
+                headers: v4_h.clone(),
             },
         )
-        .with_assertion(
-            "ospf-missing",
-            NetworkAssertion::OspfAdjacency {
-                device_a: "ecmp-r1".to_string(),
-                device_b: "ecmp-r2".to_string(),
-                expected_area: Some(0),
-            },
-        )
-        .with_assertion(
+        .assert_ospf_adjacency("ospf-missing", "ecmp-r1", "ecmp-r2", Some(0))
+        .assert_isis_adjacency(
             "isis-missing",
-            NetworkAssertion::IsisAdjacency {
-                device_a: "ecmp-r1".to_string(),
-                device_b: "ecmp-r2".to_string(),
-                expected_level: Some(IsisLevel::Level2),
-            },
+            "ecmp-r1",
+            "ecmp-r2",
+            Some(IsisLevel::Level2),
         );
-    let edge_report = edge_audit_suite.evaluate_differential(&ecmp_dp, &ecmp_dp);
-    assert!(!edge_report.all_passed());
+    assert!(
+        !edge_audit_suite
+            .evaluate_differential(&ecmp_dp, &ecmp_dp)
+            .all_passed()
+    );
 
     // OSPF area-match pass & wrong-area fail on main scenario dataplane
     let ospf_audit = NetworkAuditSuite::new()
-        .with_assertion(
-            "ospf-area-ok",
-            NetworkAssertion::OspfAdjacency {
-                device_a: "edge1".to_string(),
-                device_b: "core1".to_string(),
-                expected_area: Some(0),
-            },
-        )
-        .with_assertion(
-            "ospf-area-mismatch",
-            NetworkAssertion::OspfAdjacency {
-                device_a: "edge1".to_string(),
-                device_b: "core1".to_string(),
-                expected_area: Some(99),
-            },
-        )
-        .with_assertion(
+        .assert_ospf_adjacency("ospf-area-ok", "edge1", "core1", Some(0))
+        .assert_ospf_adjacency("ospf-area-mismatch", "edge1", "core1", Some(99))
+        .assert_network_can_reach(
             "can-reach-all-pass",
-            NetworkAssertion::NetworkCanReach {
-                src: EndpointSelector::device("edge1"),
-                dst: EndpointSelector::device("core1"),
-                headers: Some(HeaderConstraint::ipv4()),
-                require_all_headers: true,
-            },
+            dev("edge1"),
+            dev("core1"),
+            v4_h.clone(),
+            true,
         )
-        .with_assertion(
+        .assert_network_cannot_reach(
             "cannot-reach-net-pass",
-            NetworkAssertion::NetworkCannotReach {
-                src: EndpointSelector::parse_network("10.200.1.1/32").expect("v4"),
-                dst: EndpointSelector::parse_network("198.51.100.0/24").expect("v4"),
-                headers: Some(HeaderConstraint::ipv4()),
-            },
+            net("10.200.1.1/32"),
+            net("198.51.100.0/24"),
+            v4_h,
         )
         .with_assertion(
             "mp-missing-src",
             NetworkAssertion::MultipathConsistency {
-                src: EndpointSelector::device("ghost-src"),
-                dst: EndpointSelector::device("core1"),
+                src: dev("ghost-src"),
+                dst: dev("core1"),
                 headers: None,
             },
         )
         .with_assertion(
             "mp-missing-dst",
             NetworkAssertion::MultipathConsistency {
-                src: EndpointSelector::device("edge1"),
-                dst: EndpointSelector::device("ghost-dst"),
+                src: dev("edge1"),
+                dst: dev("ghost-dst"),
                 headers: None,
             },
         );
-    let ospf_audit_report = ospf_audit.evaluate(snapshot, dataplane);
-    assert!(!ospf_audit_report.all_passed());
+    assert!(!ospf_audit.evaluate(snapshot, dataplane).all_passed());
 
     // IS-IS adjacency pass + level-mismatch fail
-    let isis_r1 = concat!(
-        "hostname isis-r1\n",
-        "router isis CORE\n",
-        " net 49.0001.0000.0000.0001.00\n",
-        " is-type level-2-only\n",
-        "!\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.77.0.1 255.255.255.252\n",
-        " ip router isis CORE\n",
-        " no shutdown\n",
-    );
-    let isis_r2 = concat!(
-        "hostname isis-r2\n",
-        "router isis CORE\n",
-        " net 49.0001.0000.0000.0002.00\n",
-        " is-type level-2-only\n",
-        "!\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.77.0.2 255.255.255.252\n",
-        " ip router isis CORE\n",
-        " no shutdown\n",
-    );
-    let (isis_snap, isis_dp) = dp_from_ios(&[("isis-r1", isis_r1), ("isis-r2", isis_r2)]);
-    let isis_audit = NetworkAuditSuite::new()
-        .with_assertion(
-            "isis-l2-ok",
-            NetworkAssertion::IsisAdjacency {
-                device_a: "isis-r1".to_string(),
-                device_b: "isis-r2".to_string(),
-                expected_level: Some(IsisLevel::Level2),
-            },
+    let mk_isis = |i: u8| {
+        format!(
+            "hostname isis-r{i}\nrouter isis CORE\n net 49.0001.0000.0000.000{i}.00\n is-type level-2-only\n!\ninterface GigabitEthernet0/0\n ip address 10.77.0.{i} 255.255.255.252\n ip router isis CORE\n no shutdown\n"
         )
-        .with_assertion(
+    };
+    let (isis_r1, isis_r2) = (mk_isis(1), mk_isis(2));
+    let (isis_snap, isis_dp) = dp_from_ios(&[("isis-r1", &isis_r1), ("isis-r2", &isis_r2)]);
+    let isis_audit = NetworkAuditSuite::new()
+        .assert_isis_adjacency("isis-l2-ok", "isis-r1", "isis-r2", Some(IsisLevel::Level2))
+        .assert_isis_adjacency(
             "isis-l1-mismatch",
-            NetworkAssertion::IsisAdjacency {
-                device_a: "isis-r1".to_string(),
-                device_b: "isis-r2".to_string(),
-                expected_level: Some(IsisLevel::Level1),
-            },
+            "isis-r1",
+            "isis-r2",
+            Some(IsisLevel::Level1),
         );
-    let isis_report = isis_audit.evaluate(&isis_snap, &isis_dp);
-    assert!(!isis_report.all_passed());
+    assert!(!isis_audit.evaluate(&isis_snap, &isis_dp).all_passed());
 
     // ------------------------------------------------------------------
     // E. vrrp_and_compat_questions.rs: Layer3EdgesQuestion,
@@ -2651,68 +2585,44 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
     assert_eq!(seed_a.bgp_ribs, seed_b.bgp_ribs);
     assert_eq!(seed_a.bgp_multipath_ribs, seed_b.bgp_multipath_ribs);
 
-    // Assert export_active_rib_routes on r-peer:
-    let r_peer_bgp = seed_a
-        .bgp_ribs
-        .get(&("r-peer".to_string(), "default".to_string()))
-        .expect("r-peer bgp rib");
-    let active_static_pfx: IpPrefix = "198.51.100.0/24".parse().expect("active static");
-    let active_conn_pfx: IpPrefix = "10.10.1.0/24".parse().expect("active conn");
-    let denied_static_pfx: IpPrefix = "203.0.113.0/24".parse().expect("denied static");
+    // Assert export_active_rib_routes, conditional_injections, auto_summary,
+    // conditional_advertisements, advertise_external, and resolution_import_policy:
+    let bgp_rib = |dev: &str| {
+        seed_a
+            .bgp_ribs
+            .get(&(dev.to_string(), "default".to_string()))
+            .expect("bgp rib")
+    };
+    let r_peer_bgp = bgp_rib("r-peer");
     assert_eq!(
-        r_peer_bgp
-            .get(&active_static_pfx)
-            .expect("exported static route")
-            .origin,
+        r_peer_bgp[&"198.51.100.0/24".parse().expect("pfx")].origin,
         BgpOrigin::Incomplete
     );
     assert_eq!(
-        r_peer_bgp
-            .get(&active_conn_pfx)
-            .expect("exported connected route")
-            .origin,
+        r_peer_bgp[&"10.10.1.0/24".parse().expect("pfx")].origin,
         BgpOrigin::Igp
     );
-    assert!(!r_peer_bgp.contains_key(&denied_static_pfx));
-
-    // Assert conditional_injections & auto_summary on r-junos:
-    let r_junos_bgp = seed_a
-        .bgp_ribs
-        .get(&("r-junos".to_string(), "default".to_string()))
-        .expect("r-junos bgp rib");
-    let inj_copy: IpPrefix = "172.16.1.0/24".parse().expect("inj copy");
-    let inj_nocopy: IpPrefix = "172.16.2.0/24".parse().expect("inj nocopy");
-    let inj_nonspec: IpPrefix = "192.168.99.0/24".parse().expect("inj nonspec");
-    assert!(r_junos_bgp.contains_key(&inj_copy));
-    assert!(r_junos_bgp.contains_key(&inj_nocopy));
-    assert!(!r_junos_bgp.contains_key(&inj_nonspec));
-    assert!(r_junos_bgp.contains_key(&"10.0.0.0/8".parse().expect("class A summary")));
-    assert!(r_junos_bgp.contains_key(&"192.168.55.0/24".parse().expect("class C summary")));
-
-    // Assert conditional_advertisements on r-cond-peer:
-    let r_cond_peer_bgp = seed_a
-        .bgp_ribs
-        .get(&("r-cond-peer".to_string(), "default".to_string()))
-        .expect("r-cond-peer bgp rib");
-    assert!(r_cond_peer_bgp.contains_key(&"10.50.1.0/24".parse().expect("adv1")));
-    assert!(!r_cond_peer_bgp.contains_key(&"10.50.2.0/24".parse().expect("adv2")));
-    assert!(r_cond_peer_bgp.contains_key(&"10.50.3.0/24".parse().expect("adv3")));
-    assert!(!r_cond_peer_bgp.contains_key(&"10.50.4.0/24".parse().expect("adv4")));
-
-    // Assert advertise_external on r-core:
-    let r_core_bgp = seed_a
-        .bgp_ribs
-        .get(&("r-core".to_string(), "default".to_string()))
-        .expect("r-core bgp rib");
-    assert!(r_core_bgp.contains_key(&"192.0.2.0/24".parse().expect("adv external prefix")));
-
-    // Assert resolution_import_policy on r-res:
-    let r_res_bgp = seed_a
-        .bgp_ribs
-        .get(&("r-res".to_string(), "default".to_string()))
-        .expect("r-res bgp rib");
-    assert!(r_res_bgp.contains_key(&"10.77.10.0/24".parse().expect("res permitted")));
-    assert!(!r_res_bgp.contains_key(&"10.77.20.0/24".parse().expect("res denied")));
+    for (dev, pfx, present) in [
+        ("r-peer", "203.0.113.0/24", false),
+        ("r-junos", "172.16.1.0/24", true),
+        ("r-junos", "172.16.2.0/24", true),
+        ("r-junos", "192.168.99.0/24", false),
+        ("r-junos", "10.0.0.0/8", true),
+        ("r-junos", "192.168.55.0/24", true),
+        ("r-cond-peer", "10.50.1.0/24", true),
+        ("r-cond-peer", "10.50.2.0/24", false),
+        ("r-cond-peer", "10.50.3.0/24", true),
+        ("r-cond-peer", "10.50.4.0/24", false),
+        ("r-core", "192.0.2.0/24", true),
+        ("r-res", "10.77.10.0/24", true),
+        ("r-res", "10.77.20.0/24", false),
+    ] {
+        assert_eq!(
+            bgp_rib(dev).contains_key(&pfx.parse().expect("pfx")),
+            present,
+            "{dev} {pfx}"
+        );
+    }
 
     // Also verify missing resolution_import_policy rejects routes:
     let mut r_res_missing = lower_ios(concat!(
@@ -3430,410 +3340,12 @@ fn run_openconfig_codec_suite_check(scenario_name: &str) {
     //    IPv6 BGP AFIs, all ACL protocols/TCP flags/ICMP, routing-policy ext/as-path/community
     //    ADD/REMOVE/REPLACE, OSPF non-default area & passive, static DROP/interface-ref).
     let rich_unprefixed = r#"{
-        "system": {
-            "config": { "hostname": "oc-rich-1" },
-            "dns": { "servers": { "server": [{ "address": "1.1.1.1" }, { "address": "8.8.8.8" }] } },
-            "ntp": { "servers": { "server": [{ "address": "192.0.2.123" }] } }
-        },
-        "vlans": {
-            "vlan": [
-                { "vlan-id": 10, "config": { "vlan-id": 10, "name": "USERS", "status": "ACTIVE" } },
-                { "vlan-id": 20, "config": { "vlan-id": 20, "name": "SERVERS", "status": "ACTIVE" } },
-                { "vlan-id": 99, "config": { "vlan-id": 99, "name": "OLD", "status": "SUSPENDED" } }
-            ]
-        },
-        "interfaces": {
-            "interface": [
-                {
-                    "name": "Loopback0",
-                    "config": { "name": "Loopback0", "type": "iana-if-type:softwareLoopback", "enabled": true },
-                    "subinterfaces": {
-                        "subinterface": [{
-                            "index": 0,
-                            "ipv4": { "addresses": { "address": [{ "ip": "10.255.0.1", "config": { "ip": "10.255.0.1", "prefix-length": 32 } }] } },
-                            "ipv6": { "addresses": { "address": [{ "ip": "2001:db8:ff::1", "config": { "ip": "2001:db8:ff::1", "prefix-length": 128 } }] } }
-                        }]
-                    }
-                },
-                {
-                    "name": "Ethernet1",
-                    "config": { "name": "Ethernet1", "description": "Spine uplink", "mtu": 9216, "enabled": true },
-                    "subinterfaces": {
-                        "subinterface": [
-                            {
-                                "index": 0,
-                                "ipv4": { "addresses": { "address": [{ "ip": "10.0.0.1", "config": { "ip": "10.0.0.1", "prefix-length": 30 } }] } },
-                                "ipv6": { "addresses": { "address": [{ "ip": "2001:db8:1::1", "config": { "ip": "2001:db8:1::1", "prefix-length": 64 } }] } }
-                            },
-                            {
-                                "index": 100,
-                                "config": { "index": 100, "description": "Tenant-A", "enabled": true },
-                                "vlan": { "match": { "single-tagged": { "config": { "vlan-id": 100 } } } },
-                                "ipv4": { "addresses": { "address": [{ "ip": "10.100.0.1", "config": { "ip": "10.100.0.1", "prefix-length": 24 } }] } }
-                            }
-                        ]
-                    }
-                },
-                {
-                    "name": "Ethernet2",
-                    "config": { "name": "Ethernet2", "description": "LAG member", "enabled": true },
-                    "ethernet": {
-                        "config": { "aggregate-id": "Port-Channel1" },
-                        "switched-vlan": { "config": { "interface-mode": "ACCESS", "access-vlan": 10 } }
-                    }
-                },
-                {
-                    "name": "Port-Channel1",
-                    "config": { "name": "Port-Channel1", "type": "iana-if-type:ieee8023adLag", "enabled": true },
-                    "aggregation": {
-                        "switched-vlan": { "config": { "interface-mode": "TRUNK", "native-vlan": 10, "trunk-vlans": [10, "20..22"] } }
-                    }
-                },
-                {
-                    "name": "Vlan10",
-                    "config": { "name": "Vlan10", "type": "iana-if-type:l3ipvlan", "enabled": true },
-                    "routed-vlan": {
-                        "ipv4": { "addresses": { "address": [{ "ip": "10.10.0.1", "config": { "ip": "10.10.0.1", "prefix-length": 24 } }] } }
-                    }
-                },
-                {
-                    "name": "Ethernet9",
-                    "config": { "name": "Ethernet9" },
-                    "state": { "admin-status": "DOWN" }
-                }
-            ]
-        },
-        "network-instances": {
-            "network-instance": [
-                {
-                    "name": "default",
-                    "config": { "name": "default", "type": "DEFAULT_INSTANCE" },
-                    "protocols": {
-                        "protocol": [
-                            {
-                                "identifier": "STATIC",
-                                "name": "DEFAULT",
-                                "static-routes": {
-                                    "static": [
-                                        {
-                                            "prefix": "0.0.0.0/0",
-                                            "next-hops": { "next-hop": [{ "index": "0", "config": { "next-hop": "10.0.0.2", "metric": 10, "tag": 42 } }] }
-                                        },
-                                        {
-                                            "prefix": "198.51.100.0/24",
-                                            "next-hops": { "next-hop": [{ "index": "0", "config": { "next-hop": "DROP" } }] }
-                                        },
-                                        {
-                                            "prefix": "2001:db8:2::/48",
-                                            "next-hops": { "next-hop": [{ "index": "0", "config": { "next-hop": "2001:db8:1::2" }, "interface-ref": { "config": { "interface": "Ethernet1" } } }] }
-                                        }
-                                    ]
-                                }
-                            },
-                            {
-                                "identifier": "BGP",
-                                "name": "BGP",
-                                "bgp": {
-                                    "global": {
-                                        "config": { "as": 65001, "router-id": "10.255.0.1" },
-                                        "use-multiple-paths": {
-                                            "ebgp": { "config": { "maximum-paths": 4, "allow-multiple-as": true } },
-                                            "ibgp": { "config": { "maximum-paths": 2 } }
-                                        }
-                                    },
-                                    "peer-groups": {
-                                        "peer-group": [
-                                            {
-                                                "peer-group-name": "SPINES",
-                                                "config": {
-                                                    "peer-group-name": "SPINES",
-                                                    "peer-as": 65000,
-                                                    "send-community": "STANDARD",
-                                                    "remove-private-as": "PRIVATE_AS_REMOVE_ALL"
-                                                },
-                                                "transport": { "config": { "local-address": "Loopback0" } },
-                                                "ebgp-multihop": { "config": { "enabled": true, "multihop-ttl": 2 } },
-                                                "apply-policy": { "config": { "import-policy": ["SPINE_IN"], "export-policy": ["SPINE_OUT"] } }
-                                            },
-                                            {
-                                                "peer-group-name": "CUSTOMERS",
-                                                "config": {
-                                                    "peer-group-name": "CUSTOMERS",
-                                                    "peer-as": 65500,
-                                                    "send-community": "BOTH",
-                                                    "remove-private-as": "PRIVATE_AS_REPLACE_ALL"
-                                                }
-                                            }
-                                        ]
-                                    },
-                                    "neighbors": {
-                                        "neighbor": [
-                                            {
-                                                "neighbor-address": "10.0.0.2",
-                                                "config": {
-                                                    "neighbor-address": "10.0.0.2",
-                                                    "peer-as": 65000,
-                                                    "peer-group": "SPINES",
-                                                    "description": "spine-1",
-                                                    "enabled": true,
-                                                    "remove-private-as": "REMOVE_PRIVATE_AS"
-                                                },
-                                                "afi-safis": {
-                                                    "afi-safi": [
-                                                        { "afi-safi-name": "IPV4_UNICAST", "config": { "afi-safi-name": "IPV4_UNICAST", "enabled": true } }
-                                                    ]
-                                                }
-                                            },
-                                            {
-                                                "neighbor-address": "2001:db8:1::2",
-                                                "config": { "neighbor-address": "2001:db8:1::2", "peer-as": 65000, "enabled": true },
-                                                "afi-safis": {
-                                                    "afi-safi": [
-                                                        {
-                                                            "afi-safi-name": "IPV6_UNICAST",
-                                                            "config": { "afi-safi-name": "IPV6_UNICAST", "enabled": true },
-                                                            "apply-policy": { "config": { "import-policy": ["SPINE_IN"], "export-policy": ["SPINE_OUT"] } }
-                                                        }
-                                                    ]
-                                                }
-                                            }
-                                        ]
-                                    }
-                                }
-                            },
-                            {
-                                "identifier": "OSPF",
-                                "name": "1",
-                                "ospfv2": {
-                                    "global": { "config": { "router-id": "10.255.0.1" } },
-                                    "areas": {
-                                        "area": [
-                                            {
-                                                "identifier": "0.0.0.0",
-                                                "interfaces": {
-                                                    "interface": [
-                                                        { "id": "Ethernet1", "config": { "id": "Ethernet1", "metric": 10, "network-type": "POINT_TO_POINT_NETWORK", "passive": false } },
-                                                        { "id": "Loopback0", "config": { "id": "Loopback0", "passive": true } }
-                                                    ]
-                                                }
-                                            },
-                                            {
-                                                "identifier": 10,
-                                                "interfaces": {
-                                                    "interface": [
-                                                        { "id": "Vlan10", "config": { "id": "Vlan10", "metric": 20, "passive": true } }
-                                                    ]
-                                                }
-                                            }
-                                        ]
-                                    }
-                                }
-                            }
-                        ]
-                    }
-                },
-                {
-                    "name": "TENANT_A",
-                    "config": { "name": "TENANT_A", "type": "L3VRF", "route-distinguisher": "65001:100" },
-                    "inter-instance-policies": {
-                        "apply-policy": { "config": {} }
-                    },
-                    "interfaces": {
-                        "interface": [{ "id": "Ethernet1.100", "config": { "id": "Ethernet1.100", "interface": "Ethernet1", "subinterface": 100 } }]
-                    },
-                    "protocols": {
-                        "protocol": [{
-                            "identifier": "STATIC",
-                            "name": "DEFAULT",
-                            "static-routes": {
-                                "static": [{
-                                    "prefix": "172.16.0.0/16",
-                                    "next-hops": { "next-hop": [{ "index": "0", "config": { "next-hop": "10.100.0.2" } }] }
-                                }]
-                            }
-                        }]
-                    }
-                }
-            ]
-        },
-        "acl": {
-            "acl-sets": {
-                "acl-set": [
-                    {
-                        "name": "EDGE_V4",
-                        "type": "ACL_IPV4",
-                        "acl-entries": {
-                            "acl-entry": [
-                                {
-                                    "sequence-id": 10,
-                                    "config": { "sequence-id": 10, "description": "allow-https" },
-                                    "ipv4": { "config": { "source-address": "10.0.0.0/8", "destination-address": "192.0.2.0/24", "protocol": "IP_TCP" } },
-                                    "transport": { "config": { "source-port": "1024..65535", "destination-port": 443, "tcp-flags": ["TCP_SYN", "TCP_ACK", "TCP_FIN", "TCP_RST", "TCP_PSH", "TCP_URG"] } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT", "log-action": "LOG_SYSLOG" } }
-                                },
-                                {
-                                    "sequence-id": 20,
-                                    "ipv4": { "config": { "protocol": "IP_UDP" } },
-                                    "transport": { "config": { "destination-port": 53 } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                },
-                                {
-                                    "sequence-id": 30,
-                                    "ipv4": { "config": { "protocol": "IP_ICMP" } },
-                                    "icmp": { "config": { "type": 8, "code": 0 } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                },
-                                {
-                                    "sequence-id": 40,
-                                    "ipv4": { "config": { "protocol": "IP_GRE" } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                },
-                                {
-                                    "sequence-id": 50,
-                                    "ipv4": { "config": { "protocol": "IP_ESP" } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                },
-                                {
-                                    "sequence-id": 60,
-                                    "ipv4": { "config": { "protocol": "IP_AUTH" } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                },
-                                {
-                                    "sequence-id": 65,
-                                    "ipv4": { "config": { "protocol": "IP_IGMP" } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                },
-                                {
-                                    "sequence-id": 70,
-                                    "ipv4": { "config": { "protocol": "IP_OSPF" } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                },
-                                {
-                                    "sequence-id": 80,
-                                    "ipv4": { "config": { "protocol": 132 } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                },
-                                {
-                                    "sequence-id": 90,
-                                    "actions": { "config": { "forwarding-action": "DROP" } }
-                                }
-                            ]
-                        }
-                    },
-                    {
-                        "name": "EDGE_V6",
-                        "type": "ACL_IPV6",
-                        "acl-entries": {
-                            "acl-entry": [
-                                {
-                                    "sequence-id": 10,
-                                    "ipv6": { "config": { "source-address": "2001:db8::/32", "destination-address": "2001:db8:1::/48", "protocol": "IP_ICMPV6" } },
-                                    "actions": { "config": { "forwarding-action": "ACCEPT" } }
-                                }
-                            ]
-                        }
-                    }
-                ]
-            },
-            "interfaces": {
-                "interface": [{
-                    "id": "Ethernet1",
-                    "interface-ref": { "config": { "interface": "Ethernet1", "subinterface": 0 } },
-                    "ingress-acl-sets": {
-                        "ingress-acl-set": [
-                            { "set-name": "EDGE_V4", "type": "ACL_IPV4" },
-                            { "set-name": "EDGE_V6", "type": "ACL_IPV6" }
-                        ]
-                    },
-                    "egress-acl-sets": {
-                        "egress-acl-set": [
-                            { "set-name": "EDGE_V4", "type": "ACL_IPV4" },
-                            { "set-name": "EDGE_V6", "type": "ACL_IPV6" }
-                        ]
-                    }
-                }]
-            }
-        },
-        "routing-policy": {
-            "defined-sets": {
-                "prefix-sets": {
-                    "prefix-set": [{
-                        "name": "CORP_PFX",
-                        "prefixes": {
-                            "prefix": [
-                                { "ip-prefix": "10.0.0.0/16", "masklength-range": "24..32" },
-                                { "ip-prefix": "192.0.2.0/24", "masklength-range": "exact" }
-                            ]
-                        }
-                    }]
-                },
-                "bgp-defined-sets": {
-                    "community-sets": {
-                        "community-set": [{ "community-set-name": "GOLD", "config": { "community-set-name": "GOLD", "community-member": ["65001:100"] } }]
-                    },
-                    "ext-community-sets": {
-                        "ext-community-set": [{ "ext-community-set-name": "RT_100", "config": { "ext-community-set-name": "RT_100", "ext-community-member": ["route-target:65001:100"] } }]
-                    },
-                    "as-path-sets": {
-                        "as-path-set": [{ "as-path-set-name": "UPSTREAM_AS", "config": { "as-path-set-name": "UPSTREAM_AS", "as-path-set-member": ["^65000_"] } }]
-                    }
-                }
-            },
-            "policy-definitions": {
-                "policy-definition": [
-                    {
-                        "name": "SPINE_IN",
-                        "statements": {
-                            "statement": [
-                                {
-                                    "name": "accept-corp",
-                                    "conditions": {
-                                        "match-prefix-set": { "config": { "prefix-set": "CORP_PFX" } },
-                                        "bgp-conditions": {
-                                            "config": { "match-community-set": { "community-set": "GOLD" }, "match-as-path-set": { "as-path-set": "UPSTREAM_AS" } }
-                                        }
-                                    },
-                                    "actions": {
-                                        "config": { "policy-result": "ACCEPT_ROUTE" },
-                                        "bgp-actions": {
-                                            "config": { "set-local-pref": 250, "set-med": 50, "set-route-origin": "IGP", "set-next-hop": "10.0.0.2" },
-                                            "set-as-path-prepend": { "config": { "asn": 65001, "repeat-n": 2 } },
-                                            "set-community": { "config": { "options": "ADD" }, "inline": { "config": { "communities": ["65001:200"] } } }
-                                        }
-                                    }
-                                },
-                                {
-                                    "name": "replace-comm",
-                                    "actions": {
-                                        "config": { "policy-result": "ACCEPT_ROUTE" },
-                                        "bgp-actions": {
-                                            "config": { "set-route-origin": "EGP" },
-                                            "set-community": { "config": { "options": "REPLACE" }, "inline": { "config": { "communities": ["65001:300"] } } }
-                                        }
-                                    }
-                                },
-                                {
-                                    "name": "remove-comm",
-                                    "actions": {
-                                        "config": { "policy-result": "REJECT_ROUTE" },
-                                        "bgp-actions": {
-                                            "config": { "set-route-origin": "INCOMPLETE" },
-                                            "set-community": { "config": { "options": "REMOVE" }, "inline": { "config": { "communities": ["65001:100"] } } }
-                                        }
-                                    }
-                                }
-                            ]
-                        }
-                    },
-                    {
-                        "name": "SPINE_OUT",
-                        "statements": {
-                            "statement": [{ "name": "allow-all", "actions": { "config": { "policy-result": "ACCEPT_ROUTE" } } }]
-                        }
-                    }
-                ]
-            }
-        }
+        "system": {"config":{"hostname":"oc-rich-1"},"dns":{"servers":{"server":[{"address":"1.1.1.1"},{"address":"8.8.8.8"}]}},"ntp":{"servers":{"server":[{"address":"192.0.2.123"}]}}},
+        "vlans": {"vlan":[{"vlan-id":10,"config":{"vlan-id":10,"name":"USERS","status":"ACTIVE"}},{"vlan-id":20,"config":{"vlan-id":20,"name":"SERVERS","status":"ACTIVE"}},{"vlan-id":99,"config":{"vlan-id":99,"name":"OLD","status":"SUSPENDED"}}]},
+        "interfaces": {"interface":[{"name":"Loopback0","config":{"name":"Loopback0","type":"iana-if-type:softwareLoopback","enabled":true},"subinterfaces":{"subinterface":[{"index":0,"ipv4":{"addresses":{"address":[{"ip":"10.255.0.1","config":{"ip":"10.255.0.1","prefix-length":32}}]}},"ipv6":{"addresses":{"address":[{"ip":"2001:db8:ff::1","config":{"ip":"2001:db8:ff::1","prefix-length":128}}]}}}]}},{"name":"Ethernet1","config":{"name":"Ethernet1","description":"Spine uplink","mtu":9216,"enabled":true},"subinterfaces":{"subinterface":[{"index":0,"ipv4":{"addresses":{"address":[{"ip":"10.0.0.1","config":{"ip":"10.0.0.1","prefix-length":30}}]}},"ipv6":{"addresses":{"address":[{"ip":"2001:db8:1::1","config":{"ip":"2001:db8:1::1","prefix-length":64}}]}}},{"index":100,"config":{"index":100,"description":"Tenant-A","enabled":true},"vlan":{"match":{"single-tagged":{"config":{"vlan-id":100}}}},"ipv4":{"addresses":{"address":[{"ip":"10.100.0.1","config":{"ip":"10.100.0.1","prefix-length":24}}]}}}]}},{"name":"Ethernet2","config":{"name":"Ethernet2","description":"LAG member","enabled":true},"ethernet":{"config":{"aggregate-id":"Port-Channel1"},"switched-vlan":{"config":{"interface-mode":"ACCESS","access-vlan":10}}}},{"name":"Port-Channel1","config":{"name":"Port-Channel1","type":"iana-if-type:ieee8023adLag","enabled":true},"aggregation":{"switched-vlan":{"config":{"interface-mode":"TRUNK","native-vlan":10,"trunk-vlans":[10,"20..22"]}}}},{"name":"Vlan10","config":{"name":"Vlan10","type":"iana-if-type:l3ipvlan","enabled":true},"routed-vlan":{"ipv4":{"addresses":{"address":[{"ip":"10.10.0.1","config":{"ip":"10.10.0.1","prefix-length":24}}]}}}},{"name":"Ethernet9","config":{"name":"Ethernet9"},"state":{"admin-status":"DOWN"}}]},
+        "network-instances": {"network-instance":[{"name":"default","config":{"name":"default","type":"DEFAULT_INSTANCE"},"protocols":{"protocol":[{"identifier":"STATIC","name":"DEFAULT","static-routes":{"static":[{"prefix":"0.0.0.0/0","next-hops":{"next-hop":[{"index":"0","config":{"next-hop":"10.0.0.2","metric":10,"tag":42}}]}},{"prefix":"198.51.100.0/24","next-hops":{"next-hop":[{"index":"0","config":{"next-hop":"DROP"}}]}},{"prefix":"2001:db8:2::/48","next-hops":{"next-hop":[{"index":"0","config":{"next-hop":"2001:db8:1::2"},"interface-ref":{"config":{"interface":"Ethernet1"}}}]}}]}},{"identifier":"BGP","name":"BGP","bgp":{"global":{"config":{"as":65001,"router-id":"10.255.0.1"},"use-multiple-paths":{"ebgp":{"config":{"maximum-paths":4,"allow-multiple-as":true}},"ibgp":{"config":{"maximum-paths":2}}}},"peer-groups":{"peer-group":[{"peer-group-name":"SPINES","config":{"peer-group-name":"SPINES","peer-as":65000,"send-community":"STANDARD","remove-private-as":"PRIVATE_AS_REMOVE_ALL"},"transport":{"config":{"local-address":"Loopback0"}},"ebgp-multihop":{"config":{"enabled":true,"multihop-ttl":2}},"apply-policy":{"config":{"import-policy":["SPINE_IN"],"export-policy":["SPINE_OUT"]}}},{"peer-group-name":"CUSTOMERS","config":{"peer-group-name":"CUSTOMERS","peer-as":65500,"send-community":"BOTH","remove-private-as":"PRIVATE_AS_REPLACE_ALL"}}]},"neighbors":{"neighbor":[{"neighbor-address":"10.0.0.2","config":{"neighbor-address":"10.0.0.2","peer-as":65000,"peer-group":"SPINES","description":"spine-1","enabled":true,"remove-private-as":"REMOVE_PRIVATE_AS"},"afi-safis":{"afi-safi":[{"afi-safi-name":"IPV4_UNICAST","config":{"afi-safi-name":"IPV4_UNICAST","enabled":true}}]}},{"neighbor-address":"2001:db8:1::2","config":{"neighbor-address":"2001:db8:1::2","peer-as":65000,"enabled":true},"afi-safis":{"afi-safi":[{"afi-safi-name":"IPV6_UNICAST","config":{"afi-safi-name":"IPV6_UNICAST","enabled":true},"apply-policy":{"config":{"import-policy":["SPINE_IN"],"export-policy":["SPINE_OUT"]}}}]}}]}}},{"identifier":"OSPF","name":"1","ospfv2":{"global":{"config":{"router-id":"10.255.0.1"}},"areas":{"area":[{"identifier":"0.0.0.0","interfaces":{"interface":[{"id":"Ethernet1","config":{"id":"Ethernet1","metric":10,"network-type":"POINT_TO_POINT_NETWORK","passive":false}},{"id":"Loopback0","config":{"id":"Loopback0","passive":true}}]}},{"identifier":10,"interfaces":{"interface":[{"id":"Vlan10","config":{"id":"Vlan10","metric":20,"passive":true}}]}}]}}}]}},{"name":"TENANT_A","config":{"name":"TENANT_A","type":"L3VRF","route-distinguisher":"65001:100"},"inter-instance-policies":{"apply-policy":{"config":{}}},"interfaces":{"interface":[{"id":"Ethernet1.100","config":{"id":"Ethernet1.100","interface":"Ethernet1","subinterface":100}}]},"protocols":{"protocol":[{"identifier":"STATIC","name":"DEFAULT","static-routes":{"static":[{"prefix":"172.16.0.0/16","next-hops":{"next-hop":[{"index":"0","config":{"next-hop":"10.100.0.2"}}]}}]}}]}}]},
+        "acl": {"acl-sets":{"acl-set":[{"name":"EDGE_V4","type":"ACL_IPV4","acl-entries":{"acl-entry":[{"sequence-id":10,"config":{"sequence-id":10,"description":"allow-https"},"ipv4":{"config":{"source-address":"10.0.0.0/8","destination-address":"192.0.2.0/24","protocol":"IP_TCP"}},"transport":{"config":{"source-port":"1024..65535","destination-port":443,"tcp-flags":["TCP_SYN","TCP_ACK","TCP_FIN","TCP_RST","TCP_PSH","TCP_URG"]}},"actions":{"config":{"forwarding-action":"ACCEPT","log-action":"LOG_SYSLOG"}}},{"sequence-id":20,"ipv4":{"config":{"protocol":"IP_UDP"}},"transport":{"config":{"destination-port":53}},"actions":{"config":{"forwarding-action":"ACCEPT"}}},{"sequence-id":30,"ipv4":{"config":{"protocol":"IP_ICMP"}},"icmp":{"config":{"type":8,"code":0}},"actions":{"config":{"forwarding-action":"ACCEPT"}}},{"sequence-id":40,"ipv4":{"config":{"protocol":"IP_GRE"}},"actions":{"config":{"forwarding-action":"ACCEPT"}}},{"sequence-id":50,"ipv4":{"config":{"protocol":"IP_ESP"}},"actions":{"config":{"forwarding-action":"ACCEPT"}}},{"sequence-id":60,"ipv4":{"config":{"protocol":"IP_AUTH"}},"actions":{"config":{"forwarding-action":"ACCEPT"}}},{"sequence-id":65,"ipv4":{"config":{"protocol":"IP_IGMP"}},"actions":{"config":{"forwarding-action":"ACCEPT"}}},{"sequence-id":70,"ipv4":{"config":{"protocol":"IP_OSPF"}},"actions":{"config":{"forwarding-action":"ACCEPT"}}},{"sequence-id":80,"ipv4":{"config":{"protocol":132}},"actions":{"config":{"forwarding-action":"ACCEPT"}}},{"sequence-id":90,"actions":{"config":{"forwarding-action":"DROP"}}}]}},{"name":"EDGE_V6","type":"ACL_IPV6","acl-entries":{"acl-entry":[{"sequence-id":10,"ipv6":{"config":{"source-address":"2001:db8::/32","destination-address":"2001:db8:1::/48","protocol":"IP_ICMPV6"}},"actions":{"config":{"forwarding-action":"ACCEPT"}}}]}}]},"interfaces":{"interface":[{"id":"Ethernet1","interface-ref":{"config":{"interface":"Ethernet1","subinterface":0}},"ingress-acl-sets":{"ingress-acl-set":[{"set-name":"EDGE_V4","type":"ACL_IPV4"},{"set-name":"EDGE_V6","type":"ACL_IPV6"}]},"egress-acl-sets":{"egress-acl-set":[{"set-name":"EDGE_V4","type":"ACL_IPV4"},{"set-name":"EDGE_V6","type":"ACL_IPV6"}]}}]}},
+        "routing-policy": {"defined-sets":{"prefix-sets":{"prefix-set":[{"name":"CORP_PFX","prefixes":{"prefix":[{"ip-prefix":"10.0.0.0/16","masklength-range":"24..32"},{"ip-prefix":"192.0.2.0/24","masklength-range":"exact"}]}}]},"bgp-defined-sets":{"community-sets":{"community-set":[{"community-set-name":"GOLD","config":{"community-set-name":"GOLD","community-member":["65001:100"]}}]},"ext-community-sets":{"ext-community-set":[{"ext-community-set-name":"RT_100","config":{"ext-community-set-name":"RT_100","ext-community-member":["route-target:65001:100"]}}]},"as-path-sets":{"as-path-set":[{"as-path-set-name":"UPSTREAM_AS","config":{"as-path-set-name":"UPSTREAM_AS","as-path-set-member":["^65000_"]}}]}}},"policy-definitions":{"policy-definition":[{"name":"SPINE_IN","statements":{"statement":[{"name":"accept-corp","conditions":{"match-prefix-set":{"config":{"prefix-set":"CORP_PFX"}},"bgp-conditions":{"config":{"match-community-set":{"community-set":"GOLD"},"match-as-path-set":{"as-path-set":"UPSTREAM_AS"}}}},"actions":{"config":{"policy-result":"ACCEPT_ROUTE"},"bgp-actions":{"config":{"set-local-pref":250,"set-med":50,"set-route-origin":"IGP","set-next-hop":"10.0.0.2"},"set-as-path-prepend":{"config":{"asn":65001,"repeat-n":2}},"set-community":{"config":{"options":"ADD"},"inline":{"config":{"communities":["65001:200"]}}}}}},{"name":"replace-comm","actions":{"config":{"policy-result":"ACCEPT_ROUTE"},"bgp-actions":{"config":{"set-route-origin":"EGP"},"set-community":{"config":{"options":"REPLACE"},"inline":{"config":{"communities":["65001:300"]}}}}}},{"name":"remove-comm","actions":{"config":{"policy-result":"REJECT_ROUTE"},"bgp-actions":{"config":{"set-route-origin":"INCOMPLETE"},"set-community":{"config":{"options":"REMOVE"},"inline":{"config":{"communities":["65001:100"]}}}}}}]}},{"name":"SPINE_OUT","statements":{"statement":[{"name":"allow-all","actions":{"config":{"policy-result":"ACCEPT_ROUTE"}}}]}}]}}
     }"#;
     let parsed = parse_openconfig_json("fallback", rich_unprefixed).unwrap_or_else(|err| {
         panic!("scenario '{scenario_name}' [openconfig_codec_suite]: rich parse failed: {err}")
@@ -7242,209 +6754,15 @@ fn verify_engine_invariants() {
 const CORE_REMEDIATION_CASES_JSON: &str = r#####"[
   {
     "name": "core_remediation_formats_views_mcdc",
-    "hier_config_core_remediation": {
-      "cases": [
-        {
-          "platform": "cisco_ios",
-          "running": "hostname r1\ninterface GigabitEthernet0/0\n description old\n ip address 10.0.0.1 255.255.255.0\n shutdown\n",
-          "intended": "hostname r1\ninterface GigabitEthernet0/0\n description new\n ip address 10.0.0.1 255.255.255.0\n"
-        },
-        {
-          "platform": "arista_eos",
-          "running": "hostname eos1\ninterface Ethernet1\n description old\n mtu 1500\n",
-          "intended": "hostname eos1\ninterface Ethernet1\n description uplink\n mtu 9000\n"
-        },
-        {
-          "platform": "cisco_xr",
-          "running": "hostname xr1\ninterface GigabitEthernet0/0/0/0\n description old\n ipv4 address 10.0.0.1 255.255.255.0\n",
-          "intended": "hostname xr1\ninterface GigabitEthernet0/0/0/0\n description core\n ipv4 address 10.0.0.1 255.255.255.0\n"
-        },
-        {
-          "platform": "juniper_junos",
-          "verify_future": false,
-          "running": "set system host-name j1\nset interfaces ge-0/0/0 description old\n",
-          "intended": "set system host-name j1\nset interfaces ge-0/0/0 description uplink\n"
-        },
-        {
-          "platform": "fortinet_fortios",
-          "running": "config system global\n set hostname \"fg1\"\n set timezone 04\nend\n",
-          "intended": "config system global\n set hostname \"fg1\"\n set timezone 05\nend\n"
-        },
-        {
-          "platform": "huawei_vrp",
-          "running": "sysname vrp1\ninterface GigabitEthernet0/0/1\n description old\n shutdown\n",
-          "intended": "sysname vrp1\ninterface GigabitEthernet0/0/1\n description new\n"
-        },
-        {
-          "platform": "vyos",
-          "verify_future": false,
-          "running": "set system host-name v1\nset interfaces ethernet eth0 description old\n",
-          "intended": "set system host-name v1\nset interfaces ethernet eth0 description wan\n"
-        }
-      ]
-    },
-    "hier_config_core_formats": {
-      "xml_samples": [
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- header comment -->\n<config xmlns=\"urn:example:cfg\" xmlns:nc=\"urn:ietf:params:xml:ns:netconf:base:1.0\">\n  <system nc:operation=\"merge\" note=\"a &amp; b &lt;c&gt; &quot;q&quot; &apos;s&apos;\">\n    <host-name>rtr-1</host-name>\n    <banner><![CDATA[Hello <world> & friends]]></banner>\n    <empty-leaf/>\n  </system>\n</config>",
-        "<config><system><users><user><name>alice</name><role>admin</role></user><user><name>bob</name><role>viewer</role></user></users></system></config>"
-      ],
-      "json_samples": [
-        "{\"system\":{\"host-name\":\"rtr-1\",\"enabled\":true,\"disabled\":false,\"retries\":-3,\"ratio\":1.25,\"empty\":null,\"motd\":\"line1\\nline2\\t\\\"quoted\\\"\\\\slash\",\"interfaces\":[{\"name\":\"eth0\",\"mtu\":9000},{\"name\":\"eth1\",\"mtu\":1500}]}}"
-      ],
-      "set_samples": [
-        "system {\n    host-name j1;\n    services {\n        ssh;\n    }\n}\ninterfaces {\n    ge-0/0/0 {\n        description \"uplink\";\n    }\n}\n"
-      ]
-    },
-    "hier_config_core_views": {
-      "cases": [
-        {
-          "platform": "hp_procurve",
-          "expected_hostname": "hp-access-1",
-          "config": "hostname \"hp-access-1\"\nsnmp-server location \"Bldg1-IDF2\"\nip default-gateway 10.0.0.1\nstacking\n member 1 type \"J9726A\" mac-address 001122-334455\n member 2 type \"J9726A\" mac-address 001122-334456\n exit\ntrunk 1-2 trk1 lacp\ninterface 1\n name \"uplink-1\"\n speed-duplex auto-1000\n exit\ninterface 2\n speed-duplex 100-full\n exit\ninterface 3\n speed-duplex 10-half\n no power-over-ethernet\n exit\ninterface 4\n speed-duplex auto\n disable\n exit\nvlan 10\n name \"DATA\"\n untagged 3-4\n tagged Trk1\n ip address 10.10.0.1 255.255.255.0\n exit\nvlan 20\n name \"VOICE\"\n tagged 3,Trk1\n exit\naaa port-access authenticator 3\naaa port-access authenticator 3 client-limit 4\naaa port-access mac-based 3\naaa port-access mac-based 3 addr-limit 2\naaa port-access 3 controlled-direction in\n"
-        },
-        {
-          "platform": "aruba_aoscx",
-          "expected_hostname": "cx-core-1",
-          "config": "hostname cx-core-1\nsystem location \"DC-West\"\nvlan 10\n name DATA\nvlan 20\n name MGMT\ninterface lag 1\n no shutdown\n vlan trunk native 10\n vlan trunk allowed 10,20\ninterface 1/1/1\n description uplink-a\n no shutdown\n speed 10000\n lag 1\ninterface 1/1/2\n description access-nac\n no shutdown\n vlan access 10\n aaa authentication port-access auth-precedence mac-auth dot1x\n aaa authentication port-access client-limit 2\ninterface 1/1/3\n no shutdown\n ip address 10.20.0.1/24\ninterface 1/1/3.100\n encapsulation dot1q 100\n ip address 10.20.100.1/24\n"
-        },
-        {
-          "platform": "cisco_ios",
-          "expected_hostname": "ios-stack-1",
-          "config": "hostname ios-stack-1\nsnmp-server location \"Rack-A4\"\nip default-gateway 10.0.0.254\nswitch 1 provision ws-c3850-48p\nswitch 2 provision ws-c3850-48p\nvlan 10\n name USERS\nvlan 20\n name SERVERS\ninterface Port-channel1\n description core-lag\n switchport mode trunk\n switchport trunk native vlan 10\n switchport trunk allowed vlan 10,20\n no shutdown\ninterface GigabitEthernet1/0/1\n description lag-member\n channel-group 1 mode active\n speed 1000\n duplex full\n no shutdown\ninterface GigabitEthernet1/0/2\n description dot1x-port\n switchport mode access\n switchport access vlan 10\n authentication host-mode multi-domain\n authentication control-direction in\n authentication order mab dot1x\n no shutdown\ninterface GigabitEthernet1/0/3.100\n encapsulation dot1Q 100\n ip address 10.100.0.1 255.255.255.0\n no shutdown\ninterface Vlan10\n ip address 10.10.0.1 255.255.255.0\n no shutdown\n"
-        },
-        {
-          "platform": "cisco_xr",
-          "expected_hostname": "xr-edge-1",
-          "config": "hostname xr-edge-1\ninterface Bundle-Ether1\n description core-bundle\n ipv4 address 10.30.0.1 255.255.255.252\ninterface GigabitEthernet0/0/0/0\n bundle id 1 mode active\nrouter static\n address-family ipv4 unicast\n  0.0.0.0/0 10.30.0.2\n"
-        },
-        {
-          "platform": "arista_eos",
-          "expected_hostname": "eos-leaf-1",
-          "config": "hostname eos-leaf-1\nvrf instance prod\ninterface Ethernet1\n vrf prod\n ip address 10.40.0.1/24\n no shutdown\n"
-        }
-      ]
-    }
+    "hier_config_core_remediation": {"cases":[{"platform":"cisco_ios","running":"hostname r1\ninterface GigabitEthernet0/0\n description old\n ip address 10.0.0.1 255.255.255.0\n shutdown\n","intended":"hostname r1\ninterface GigabitEthernet0/0\n description new\n ip address 10.0.0.1 255.255.255.0\n"},{"platform":"arista_eos","running":"hostname eos1\ninterface Ethernet1\n description old\n mtu 1500\n","intended":"hostname eos1\ninterface Ethernet1\n description uplink\n mtu 9000\n"},{"platform":"cisco_xr","running":"hostname xr1\ninterface GigabitEthernet0/0/0/0\n description old\n ipv4 address 10.0.0.1 255.255.255.0\n","intended":"hostname xr1\ninterface GigabitEthernet0/0/0/0\n description core\n ipv4 address 10.0.0.1 255.255.255.0\n"},{"platform":"juniper_junos","verify_future":false,"running":"set system host-name j1\nset interfaces ge-0/0/0 description old\n","intended":"set system host-name j1\nset interfaces ge-0/0/0 description uplink\n"},{"platform":"fortinet_fortios","running":"config system global\n set hostname \"fg1\"\n set timezone 04\nend\n","intended":"config system global\n set hostname \"fg1\"\n set timezone 05\nend\n"},{"platform":"huawei_vrp","running":"sysname vrp1\ninterface GigabitEthernet0/0/1\n description old\n shutdown\n","intended":"sysname vrp1\ninterface GigabitEthernet0/0/1\n description new\n"},{"platform":"vyos","verify_future":false,"running":"set system host-name v1\nset interfaces ethernet eth0 description old\n","intended":"set system host-name v1\nset interfaces ethernet eth0 description wan\n"}]},
+    "hier_config_core_formats": {"xml_samples":["<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- header comment -->\n<config xmlns=\"urn:example:cfg\" xmlns:nc=\"urn:ietf:params:xml:ns:netconf:base:1.0\">\n  <system nc:operation=\"merge\" note=\"a &amp; b &lt;c&gt; &quot;q&quot; &apos;s&apos;\">\n    <host-name>rtr-1</host-name>\n    <banner><![CDATA[Hello <world> & friends]]></banner>\n    <empty-leaf/>\n  </system>\n</config>","<config><system><users><user><name>alice</name><role>admin</role></user><user><name>bob</name><role>viewer</role></user></users></system></config>"],"json_samples":["{\"system\":{\"host-name\":\"rtr-1\",\"enabled\":true,\"disabled\":false,\"retries\":-3,\"ratio\":1.25,\"empty\":null,\"motd\":\"line1\\nline2\\t\\\"quoted\\\"\\\\slash\",\"interfaces\":[{\"name\":\"eth0\",\"mtu\":9000},{\"name\":\"eth1\",\"mtu\":1500}]}}"],"set_samples":["system {\n    host-name j1;\n    services {\n        ssh;\n    }\n}\ninterfaces {\n    ge-0/0/0 {\n        description \"uplink\";\n    }\n}\n"]},
+    "hier_config_core_views": {"cases":[{"platform":"hp_procurve","expected_hostname":"hp-access-1","config":"hostname \"hp-access-1\"\nsnmp-server location \"Bldg1-IDF2\"\nip default-gateway 10.0.0.1\nstacking\n member 1 type \"J9726A\" mac-address 001122-334455\n member 2 type \"J9726A\" mac-address 001122-334456\n exit\ntrunk 1-2 trk1 lacp\ninterface 1\n name \"uplink-1\"\n speed-duplex auto-1000\n exit\ninterface 2\n speed-duplex 100-full\n exit\ninterface 3\n speed-duplex 10-half\n no power-over-ethernet\n exit\ninterface 4\n speed-duplex auto\n disable\n exit\nvlan 10\n name \"DATA\"\n untagged 3-4\n tagged Trk1\n ip address 10.10.0.1 255.255.255.0\n exit\nvlan 20\n name \"VOICE\"\n tagged 3,Trk1\n exit\naaa port-access authenticator 3\naaa port-access authenticator 3 client-limit 4\naaa port-access mac-based 3\naaa port-access mac-based 3 addr-limit 2\naaa port-access 3 controlled-direction in\n"},{"platform":"aruba_aoscx","expected_hostname":"cx-core-1","config":"hostname cx-core-1\nsystem location \"DC-West\"\nvlan 10\n name DATA\nvlan 20\n name MGMT\ninterface lag 1\n no shutdown\n vlan trunk native 10\n vlan trunk allowed 10,20\ninterface 1/1/1\n description uplink-a\n no shutdown\n speed 10000\n lag 1\ninterface 1/1/2\n description access-nac\n no shutdown\n vlan access 10\n aaa authentication port-access auth-precedence mac-auth dot1x\n aaa authentication port-access client-limit 2\ninterface 1/1/3\n no shutdown\n ip address 10.20.0.1/24\ninterface 1/1/3.100\n encapsulation dot1q 100\n ip address 10.20.100.1/24\n"},{"platform":"cisco_ios","expected_hostname":"ios-stack-1","config":"hostname ios-stack-1\nsnmp-server location \"Rack-A4\"\nip default-gateway 10.0.0.254\nswitch 1 provision ws-c3850-48p\nswitch 2 provision ws-c3850-48p\nvlan 10\n name USERS\nvlan 20\n name SERVERS\ninterface Port-channel1\n description core-lag\n switchport mode trunk\n switchport trunk native vlan 10\n switchport trunk allowed vlan 10,20\n no shutdown\ninterface GigabitEthernet1/0/1\n description lag-member\n channel-group 1 mode active\n speed 1000\n duplex full\n no shutdown\ninterface GigabitEthernet1/0/2\n description dot1x-port\n switchport mode access\n switchport access vlan 10\n authentication host-mode multi-domain\n authentication control-direction in\n authentication order mab dot1x\n no shutdown\ninterface GigabitEthernet1/0/3.100\n encapsulation dot1Q 100\n ip address 10.100.0.1 255.255.255.0\n no shutdown\ninterface Vlan10\n ip address 10.10.0.1 255.255.255.0\n no shutdown\n"},{"platform":"cisco_xr","expected_hostname":"xr-edge-1","config":"hostname xr-edge-1\ninterface Bundle-Ether1\n description core-bundle\n ipv4 address 10.30.0.1 255.255.255.252\ninterface GigabitEthernet0/0/0/0\n bundle id 1 mode active\nrouter static\n address-family ipv4 unicast\n  0.0.0.0/0 10.30.0.2\n"},{"platform":"arista_eos","expected_hostname":"eos-leaf-1","config":"hostname eos-leaf-1\nvrf instance prod\ninterface Ethernet1\n vrf prod\n ip address 10.40.0.1/24\n no shutdown\n"}]}
   },
   {
     "name": "topology_ir_core_w3_mcdc",
-    "hier_config_core_remediation": {
-      "cases": [
-        {
-          "platform": "cisco_ios",
-          "running": "hostname   r1\nno logging console\ndefault interface GigabitEthernet0/1\nbanner motd ^C\nWelcome caf\u00e9\n^C\nip access-list extended ACL_SEQ\n 10 permit tcp any any eq 443\n 20 deny ip any any\ninterface GigabitEthernet0/0\n description   old   desc\n ip address 10.0.0.1 255.255.255.0\n shutdown\n",
-          "intended": "hostname r1\nbanner motd ^C\nWelcome new\n^C\nip access-list extended ACL_SEQ\n 10 permit tcp any any eq 443\n 20 permit icmp any any\n 30 deny ip any any\ninterface GigabitEthernet0/0\n description new desc\n ip address 10.0.0.1 255.255.255.0\n no shutdown\n",
-          "verify_future": false
-        },
-        {
-          "platform": "cisco_ios",
-          "verify_future": false,
-          "running": "hostname r1\u2028interface GigabitEthernet0/0\n description a\n",
-          "intended": "hostname r1\ninterface GigabitEthernet0/0\n description a\ninterface GigabitEthernet0/2\n description added-section\n ip address 10.9.9.1 255.255.255.0\n"
-        },
-        {
-          "platform": "cisco_nxos",
-          "running": "hostname nx1\nvlan 10\n name OLD\ninterface Ethernet1/1\n description old\n mtu 1500\n shutdown\n",
-          "intended": "hostname nx1\nvlan 10\n name NEW\ninterface Ethernet1/1\n description new\n mtu 9216\n no shutdown\n",
-          "verify_future": false
-        },
-        {
-          "platform": "aruba_aoscx",
-          "running": "hostname cx1\nvlan 10\n name OLD\ninterface 1/1/1\n description old\n shutdown\n",
-          "intended": "hostname cx1\nvlan 10\n name NEW\ninterface 1/1/1\n description new\n no shutdown\n",
-          "verify_future": false
-        },
-        {
-          "platform": "hp_comware5",
-          "running": "sysname cw1\ninterface GigabitEthernet1/0/1\n description old\n shutdown\n",
-          "intended": "sysname cw1\ninterface GigabitEthernet1/0/1\n description new\n undo shutdown\n",
-          "verify_future": false
-        },
-        {
-          "platform": "hp_procurve",
-          "running": "hostname \"hp1\"\nvlan 10\n name \"OLD\"\n untagged Trk1-Trk2\n tagged 1/1-1/2\n exit\n",
-          "intended": "hostname \"hp1\"\nvlan 10\n name \"NEW\"\n untagged Trk1-Trk3\n tagged 1/1-1/4,2/A1-2/A2\n exit\n",
-          "verify_future": false
-        },
-        {
-          "platform": "nokia_srl",
-          "verify_future": false,
-          "running": "set / system name host-name srl1\nset / interface ethernet-1/1 description old\n",
-          "intended": "set / system name host-name srl1\nset / interface ethernet-1/1 description new\n"
-        },
-        {
-          "platform": "ruckus_fastiron",
-          "running": "hostname fi1\nvlan 10 name OLD\ninterface ethernet 1/1/1\n port-name old\n disable\n",
-          "intended": "hostname fi1\nvlan 10 name NEW\ninterface ethernet 1/1/1\n port-name new\n enable\n",
-          "verify_future": false
-        },
-        {
-          "platform": "huawei_vrp",
-          "running": "sysname vrp1\ninterface GigabitEthernet0/0/1\n undo shutdown\n description old\n",
-          "intended": "sysname vrp1\ninterface GigabitEthernet0/0/1\n shutdown\n description new\n",
-          "verify_future": false
-        },
-        {
-          "platform": "generic",
-          "running": "hostname g1\nsection alpha\n key old\n",
-          "intended": "hostname g1\nsection alpha\n key new\nsection beta\n child 1\n"
-        },
-        {
-          "platform": "cisco_ios",
-          "verify_future": false,
-          "running": "hostname r-neg\nlogging console informational\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.0\n",
-          "intended": "hostname r-neg\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.0\n"
-        },
-        {
-          "platform": "arista_eos",
-          "verify_future": false,
-          "running": "hostname eos-neg\ninterface Ethernet1\n logging event link-status\n mtu 1500\n",
-          "intended": "hostname eos-neg\ninterface Ethernet1\n mtu 9000\n"
-        },
-        {
-          "platform": "huawei_vrp",
-          "verify_future": false,
-          "running": "sysname vrp-swap\nalias old-alias\nremark old-remark\nsnmp-agent community read cipher mysecret mib-view all\ninterface GigabitEthernet0/0/1\n description old\n",
-          "intended": "sysname vrp-swap\ninterface GigabitEthernet0/0/1\n description new\n"
-        },
-        {
-          "platform": "hp_procurve",
-          "verify_future": false,
-          "running": "hostname \"hp-neg\"\ninterface 1\n disable\n exit\n",
-          "intended": "hostname \"hp-neg\"\ninterface 1\n exit\n"
-        }
-      ]
-    },
-    "hier_config_core_formats": {
-      "xml_samples": [
-        "<root xmlns:xml=\"http://www.w3.org/XML/1998/namespace\" xmlns:h=\"http://www.w3.org/1999/xhtml\" xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:w=\"http://schemas.xmlsoap.org/wsdl/\" xmlns:x=\"http://www.w3.org/2001/XMLSchema\" xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:d=\"http://purl.org/dc/elements/1.1/\"><h:div r:about=\"x\" w:name=\"y\" x:type=\"string\" i:nil=\"false\" d:title=\"doc\">&#65;&#x42;&amp;&lt;&gt;</h:div></root>",
-        "<?xml version=\"1.0\"?><?pi target?><config><interfaces><interface><name>eth0</name><mtu>1500</mtu></interface><interface><name>eth1</name><mtu>9000</mtu></interface></interfaces></config>"
-      ],
-      "json_samples": [
-        "{\"system\":{\"host-name\":\"caf\\u00e9-\\ud83d\\ude80\",\"note\":\"r\\u00e9sum\\u00e9 \\ud83d\\udd25 \\b\\f\\n\\r\\t\",\"nums\":[0,-42,3.14159],\"flags\":[true,false,null]}}"
-      ],
-      "set_samples": [
-        "/* block comment */\nsystem {\n    # hash comment\n    host-name \"junos-core\";\n    ntp {\n        server [ 10.0.0.1 10.0.0.2 ];\n    }\n}\ninactive: interfaces {\n    ge-0/0/0 {\n        unit 0 {\n            family inet {\n                address 10.0.0.1/30;\n            }\n        }\n    }\n}\n"
-      ]
-    },
-    "hier_config_core_views": {
-      "cases": [
-        {
-          "platform": "hp_procurve",
-          "expected_hostname": "hp-core-ranges",
-          "config": "hostname \"hp-core-ranges\"\nsnmp-server location \"DC-East\"\nip default-gateway 10.0.0.1\ntrunk 1/1-1/2 trk1 lacp\ntrunk 1/3-1/4 trk2 lacp\ntrunk 2/A1-2/A2 trk3 lacp\ninterface 1/1\n speed-duplex 10-full\n exit\ninterface 1/2\n speed-duplex 100-half\n exit\ninterface 1/3\n speed-duplex 1000-full\n exit\ninterface 1/4\n speed-duplex auto-10\n exit\ninterface 2/A1\n speed-duplex auto-100\n exit\ninterface 2/A2\n speed-duplex auto-10g\n exit\nvlan 10\n name \"TRK_VLAN\"\n untagged Trk1-Trk3\n tagged 1/1-1/4,2/A1-2/A4,2/B1-2/B2\n exit\ninterface 1/5\n speed-duplex auto-10-100\n exit\n"
-        },
-        {
-          "platform": "cisco_nxos",
-          "expected_hostname": "nxos-leaf-1",
-          "config": "hostname nxos-leaf-1\nsnmp-server location \"Row3-Cab2\"\nvlan 10\n name APP\nvlan 20\n name DB\ninterface port-channel10\n description vpc-peer\n switchport mode trunk\n switchport trunk native vlan 10\n switchport trunk allowed vlan 10,20\n no shutdown\ninterface Ethernet1/1\n description lag-member\n channel-group 10 mode active\n speed 10000\n duplex full\n no shutdown\ninterface Ethernet1/2\n description access-port\n switchport mode access\n switchport access vlan 10\n no shutdown\ninterface Ethernet1/3.100\n encapsulation dot1q 100\n ip address 10.100.1.1/24\n no shutdown\ninterface Vlan10\n ip address 10.10.1.1/24\n no shutdown\ninterface loopback0\n ip address 192.0.2.99/32\n"
-        },
-        {
-          "platform": "arista_eos",
-          "expected_hostname": "eos-agg-1",
-          "config": "hostname eos-agg-1\nvlan 10,20\ninterface Port-Channel10\n switchport mode trunk\n switchport trunk native vlan 10\n switchport trunk allowed vlan 10,20,99\n no shutdown\ninterface Ethernet1\n channel-group 10 mode active\n no shutdown\ninterface Ethernet2.100\n encapsulation dot1q vlan 100\n ip address 10.100.2.1/24\ninterface Vlan10\n ip address 10.10.2.1/24\ninterface Loopback0\n ip address 192.0.2.88/32\n"
-        }
-      ]
-    }
+    "hier_config_core_remediation": {"cases":[{"platform":"cisco_ios","running":"hostname   r1\nno logging console\ndefault interface GigabitEthernet0/1\nbanner motd ^C\nWelcome caf\u00e9\n^C\nip access-list extended ACL_SEQ\n 10 permit tcp any any eq 443\n 20 deny ip any any\ninterface GigabitEthernet0/0\n description   old   desc\n ip address 10.0.0.1 255.255.255.0\n shutdown\n","intended":"hostname r1\nbanner motd ^C\nWelcome new\n^C\nip access-list extended ACL_SEQ\n 10 permit tcp any any eq 443\n 20 permit icmp any any\n 30 deny ip any any\ninterface GigabitEthernet0/0\n description new desc\n ip address 10.0.0.1 255.255.255.0\n no shutdown\n","verify_future":false},{"platform":"cisco_ios","verify_future":false,"running":"hostname r1\u2028interface GigabitEthernet0/0\n description a\n","intended":"hostname r1\ninterface GigabitEthernet0/0\n description a\ninterface GigabitEthernet0/2\n description added-section\n ip address 10.9.9.1 255.255.255.0\n"},{"platform":"cisco_nxos","running":"hostname nx1\nvlan 10\n name OLD\ninterface Ethernet1/1\n description old\n mtu 1500\n shutdown\n","intended":"hostname nx1\nvlan 10\n name NEW\ninterface Ethernet1/1\n description new\n mtu 9216\n no shutdown\n","verify_future":false},{"platform":"aruba_aoscx","running":"hostname cx1\nvlan 10\n name OLD\ninterface 1/1/1\n description old\n shutdown\n","intended":"hostname cx1\nvlan 10\n name NEW\ninterface 1/1/1\n description new\n no shutdown\n","verify_future":false},{"platform":"hp_comware5","running":"sysname cw1\ninterface GigabitEthernet1/0/1\n description old\n shutdown\n","intended":"sysname cw1\ninterface GigabitEthernet1/0/1\n description new\n undo shutdown\n","verify_future":false},{"platform":"hp_procurve","running":"hostname \"hp1\"\nvlan 10\n name \"OLD\"\n untagged Trk1-Trk2\n tagged 1/1-1/2\n exit\n","intended":"hostname \"hp1\"\nvlan 10\n name \"NEW\"\n untagged Trk1-Trk3\n tagged 1/1-1/4,2/A1-2/A2\n exit\n","verify_future":false},{"platform":"nokia_srl","verify_future":false,"running":"set / system name host-name srl1\nset / interface ethernet-1/1 description old\n","intended":"set / system name host-name srl1\nset / interface ethernet-1/1 description new\n"},{"platform":"ruckus_fastiron","running":"hostname fi1\nvlan 10 name OLD\ninterface ethernet 1/1/1\n port-name old\n disable\n","intended":"hostname fi1\nvlan 10 name NEW\ninterface ethernet 1/1/1\n port-name new\n enable\n","verify_future":false},{"platform":"huawei_vrp","running":"sysname vrp1\ninterface GigabitEthernet0/0/1\n undo shutdown\n description old\n","intended":"sysname vrp1\ninterface GigabitEthernet0/0/1\n shutdown\n description new\n","verify_future":false},{"platform":"generic","running":"hostname g1\nsection alpha\n key old\n","intended":"hostname g1\nsection alpha\n key new\nsection beta\n child 1\n"},{"platform":"cisco_ios","verify_future":false,"running":"hostname r-neg\nlogging console informational\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.0\n","intended":"hostname r-neg\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.0\n"},{"platform":"arista_eos","verify_future":false,"running":"hostname eos-neg\ninterface Ethernet1\n logging event link-status\n mtu 1500\n","intended":"hostname eos-neg\ninterface Ethernet1\n mtu 9000\n"},{"platform":"huawei_vrp","verify_future":false,"running":"sysname vrp-swap\nalias old-alias\nremark old-remark\nsnmp-agent community read cipher mysecret mib-view all\ninterface GigabitEthernet0/0/1\n description old\n","intended":"sysname vrp-swap\ninterface GigabitEthernet0/0/1\n description new\n"},{"platform":"hp_procurve","verify_future":false,"running":"hostname \"hp-neg\"\ninterface 1\n disable\n exit\n","intended":"hostname \"hp-neg\"\ninterface 1\n exit\n"}]},
+    "hier_config_core_formats": {"xml_samples":["<root xmlns:xml=\"http://www.w3.org/XML/1998/namespace\" xmlns:h=\"http://www.w3.org/1999/xhtml\" xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:w=\"http://schemas.xmlsoap.org/wsdl/\" xmlns:x=\"http://www.w3.org/2001/XMLSchema\" xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:d=\"http://purl.org/dc/elements/1.1/\"><h:div r:about=\"x\" w:name=\"y\" x:type=\"string\" i:nil=\"false\" d:title=\"doc\">&#65;&#x42;&amp;&lt;&gt;</h:div></root>","<?xml version=\"1.0\"?><?pi target?><config><interfaces><interface><name>eth0</name><mtu>1500</mtu></interface><interface><name>eth1</name><mtu>9000</mtu></interface></interfaces></config>"],"json_samples":["{\"system\":{\"host-name\":\"caf\\u00e9-\\ud83d\\ude80\",\"note\":\"r\\u00e9sum\\u00e9 \\ud83d\\udd25 \\b\\f\\n\\r\\t\",\"nums\":[0,-42,3.14159],\"flags\":[true,false,null]}}"],"set_samples":["/* block comment */\nsystem {\n    # hash comment\n    host-name \"junos-core\";\n    ntp {\n        server [ 10.0.0.1 10.0.0.2 ];\n    }\n}\ninactive: interfaces {\n    ge-0/0/0 {\n        unit 0 {\n            family inet {\n                address 10.0.0.1/30;\n            }\n        }\n    }\n}\n"]},
+    "hier_config_core_views": {"cases":[{"platform":"hp_procurve","expected_hostname":"hp-core-ranges","config":"hostname \"hp-core-ranges\"\nsnmp-server location \"DC-East\"\nip default-gateway 10.0.0.1\ntrunk 1/1-1/2 trk1 lacp\ntrunk 1/3-1/4 trk2 lacp\ntrunk 2/A1-2/A2 trk3 lacp\ninterface 1/1\n speed-duplex 10-full\n exit\ninterface 1/2\n speed-duplex 100-half\n exit\ninterface 1/3\n speed-duplex 1000-full\n exit\ninterface 1/4\n speed-duplex auto-10\n exit\ninterface 2/A1\n speed-duplex auto-100\n exit\ninterface 2/A2\n speed-duplex auto-10g\n exit\nvlan 10\n name \"TRK_VLAN\"\n untagged Trk1-Trk3\n tagged 1/1-1/4,2/A1-2/A4,2/B1-2/B2\n exit\ninterface 1/5\n speed-duplex auto-10-100\n exit\n"},{"platform":"cisco_nxos","expected_hostname":"nxos-leaf-1","config":"hostname nxos-leaf-1\nsnmp-server location \"Row3-Cab2\"\nvlan 10\n name APP\nvlan 20\n name DB\ninterface port-channel10\n description vpc-peer\n switchport mode trunk\n switchport trunk native vlan 10\n switchport trunk allowed vlan 10,20\n no shutdown\ninterface Ethernet1/1\n description lag-member\n channel-group 10 mode active\n speed 10000\n duplex full\n no shutdown\ninterface Ethernet1/2\n description access-port\n switchport mode access\n switchport access vlan 10\n no shutdown\ninterface Ethernet1/3.100\n encapsulation dot1q 100\n ip address 10.100.1.1/24\n no shutdown\ninterface Vlan10\n ip address 10.10.1.1/24\n no shutdown\ninterface loopback0\n ip address 192.0.2.99/32\n"},{"platform":"arista_eos","expected_hostname":"eos-agg-1","config":"hostname eos-agg-1\nvlan 10,20\ninterface Port-Channel10\n switchport mode trunk\n switchport trunk native vlan 10\n switchport trunk allowed vlan 10,20,99\n no shutdown\ninterface Ethernet1\n channel-group 10 mode active\n no shutdown\ninterface Ethernet2.100\n encapsulation dot1q vlan 100\n ip address 10.100.2.1/24\ninterface Vlan10\n ip address 10.10.2.1/24\ninterface Loopback0\n ip address 192.0.2.88/32\n"}]}
   }
 ]"#####;
 

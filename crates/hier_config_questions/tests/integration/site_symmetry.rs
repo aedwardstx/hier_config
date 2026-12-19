@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use crate::common::{row_bool, row_list, row_str};
+use crate::common::{ipv4_line, nat_rule, row_bool, row_list, row_str, static_route_ip, v4_str};
 use hier_config_ir::{
     AclAction, AclLine, BgpNeighbor, BgpPeerGroup, BgpProcess, DEFAULT_VRF, FhrpProtocol,
     FirstHopRedundancyGroup, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix, NatDirection, NatKind,
@@ -118,97 +118,47 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
     bgp.neighbors.insert(peer_ip, nbr);
     model.routing.bgp_processes.push(bgp);
 
-    model.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.to_string(),
-        prefix: "0.0.0.0/0".parse::<IpPrefix>().expect("default route"),
-        next_hop: StaticRouteNextHop::Ip { address: peer_ip },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    model.routing.static_routes.push(static_route_ip(
+        DEFAULT_VRF,
+        "0.0.0.0/0",
+        &peer_ip.to_string(),
+    ));
 
     model.security_mut().ipv4_acls.insert(
-        "WAN-INGRESS".to_string(),
+        "WAN-INGRESS".into(),
         IpAccessList {
-            name: "WAN-INGRESS".to_string(),
+            name: "WAN-INGRESS".into(),
             lines: vec![
                 AclLine {
-                    name: None,
                     sequence: Some(10),
-                    action: AclAction::Permit,
-                    protocol: IpProtocol::Tcp,
-                    src_prefix: None,
-                    dst_prefix: Some(
-                        format!("10.{site_idx}.0.0/16")
-                            .parse::<Ipv4Prefix>()
-                            .expect("dst"),
-                    ),
-                    src_ports: Vec::new(),
-                    dst_ports: Vec::new(),
-                    tcp_flags: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    log: false,
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
+                    dst_prefix: Some(v4_str(&format!("10.{site_idx}.0.0/16"))),
+                    ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
                 },
                 AclLine {
-                    name: None,
                     sequence: Some(20),
-                    action: AclAction::Deny,
-                    protocol: IpProtocol::Any,
-                    src_prefix: None,
-                    dst_prefix: None,
-                    src_ports: Vec::new(),
-                    dst_ports: Vec::new(),
-                    tcp_flags: None,
-                    icmp_type: None,
-                    icmp_code: None,
                     log: true,
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
+                    ..ipv4_line(AclAction::Deny, IpProtocol::Any)
                 },
             ],
         },
     );
 
-    model.policy_mut().route_policies.insert(
-        "RM-HUB-IN".to_string(),
-        RoutePolicy {
-            name: "RM-HUB-IN".to_string(),
-            statements: vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
-        },
-    );
-    model.policy_mut().route_policies.insert(
-        "RM-HUB-OUT".to_string(),
-        RoutePolicy {
-            name: "RM-HUB-OUT".to_string(),
-            statements: vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
-        },
-    );
+    for name in ["RM-HUB-IN", "RM-HUB-OUT"] {
+        model.policy_mut().route_policies.insert(
+            name.into(),
+            RoutePolicy {
+                name: name.into(),
+                statements: vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
+            },
+        );
+    }
 
-    model
-        .security_mut()
-        .security_zones
-        .insert("inside".to_string(), SecurityZone::new("inside"));
-    model
-        .security_mut()
-        .security_zones
-        .insert("outside".to_string(), SecurityZone::new("outside"));
+    for zone in ["inside", "outside"] {
+        model
+            .security_mut()
+            .security_zones
+            .insert(zone.into(), SecurityZone::new(zone));
+    }
     model
         .security_mut()
         .zone_policies
@@ -217,30 +167,18 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
             AclAction::Permit,
         )));
 
+    let pat_src = format!("10.{site_idx}.0.0/16");
+    let pat_dst = format!("198.51.100.{}/32", u16::from(site_idx) * 4 + 1);
     model.security_mut().nat_rules.push(NatRule {
-        name: "PAT-OUT".to_string(),
-        direction: NatDirection::Source,
-        kind: NatKind::DynamicPool,
-        match_acl: None,
-        match_prefix: Some(
-            format!("10.{site_idx}.0.0/16")
-                .parse::<IpPrefix>()
-                .expect("nat match prefix"),
-        ),
-        translated_prefix: Some(
-            format!("198.51.100.{}/32", u16::from(site_idx) * 4 + 1)
-                .parse::<IpPrefix>()
-                .expect("nat translated prefix"),
-        ),
-        ip_protocol: None,
-        match_port: None,
-        translated_port: None,
-        pool_name: None,
-        interface: Some("GigabitEthernet0/0".to_string()),
-        vrf: None,
+        interface: Some("GigabitEthernet0/0".into()),
         overload: true,
-        match_route_map: None,
-        reversible: false,
+        ..nat_rule(
+            "PAT-OUT",
+            NatDirection::Source,
+            NatKind::DynamicPool,
+            Some(&pat_src),
+            Some(&pat_dst),
+        )
     });
     model.switching_mut().stp = Some(StpConfig::new(StpMode::RapidPvst).with_bridge_priority(4096));
     model

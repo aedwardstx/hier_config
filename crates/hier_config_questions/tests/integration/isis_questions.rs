@@ -74,97 +74,57 @@ router isis CORE
  is-type level-1-2
 ";
 
-    let r2 = "\
-hostname r2
-interface Ethernet1
- no switchport
- ip address 198.51.100.2/30
- isis enable CORE
- isis network point-to-point
- isis authentication key SharedSecret
-router isis CORE
- net 49.0001.0000.0000.0002.00
- is-type level-1-2
-";
-
-    let r3 = "\
-hostname r3
-interface Ethernet1
- no switchport
- ip address 198.51.100.6/30
- isis enable CORE
- isis circuit-type level-1
-router isis CORE
- net 49.0002.0000.0000.0003.00
- is-type level-1
-";
-
-    let r4 = "\
-hostname r4
-interface Ethernet1
- no switchport
- ip address 198.51.100.10/30
- isis enable CORE
- isis circuit-type level-2
-router isis CORE
- net 49.0001.0000.0000.0004.00
- is-type level-2
-";
-
-    let r5 = "\
-hostname r5
-interface Ethernet1
- no switchport
- ip address 198.51.100.14/30
- isis enable CORE
-router isis CORE
- net 49.0001.0000.0000.0005.00
- is-type level-1-2
-";
-
-    let r6 = "\
-hostname r6
-interface Ethernet1
- no switchport
- ip address 198.51.100.18/30
- isis enable CORE
- isis authentication key KeyB
-router isis CORE
- net 49.0001.0000.0000.0006.00
- is-type level-1-2
-";
-
-    let r7 = "\
-hostname r7
-interface Ethernet1
- no switchport
- ip address 198.51.100.22/30
-";
-
-    let r8 = "\
-hostname r8
-interface Ethernet1
- no switchport
- ip address 198.51.100.26/30
- isis enable CORE
- isis passive
-router isis CORE
- net 49.0001.0000.0000.0008.00
- is-type level-1-2
-";
-
-    let mut snapshot = NetworkSnapshot::new();
-    for (name, cfg) in [
-        ("r1", r1),
-        ("r2", r2),
-        ("r3", r3),
-        ("r4", r4),
-        ("r5", r5),
-        ("r6", r6),
-        ("r7", r7),
-        ("r8", r8),
+    let mut snapshot =
+        NetworkSnapshot::new().with_device("r1", parse_device(Platform::AristaEos, r1));
+    for (idx, ip, extra, isis) in [
+        (
+            2u8,
+            "198.51.100.2/30",
+            " isis enable CORE\n isis network point-to-point\n isis authentication key SharedSecret\n",
+            Some(("0001", "level-1-2")),
+        ),
+        (
+            3,
+            "198.51.100.6/30",
+            " isis enable CORE\n isis circuit-type level-1\n",
+            Some(("0002", "level-1")),
+        ),
+        (
+            4,
+            "198.51.100.10/30",
+            " isis enable CORE\n isis circuit-type level-2\n",
+            Some(("0001", "level-2")),
+        ),
+        (
+            5,
+            "198.51.100.14/30",
+            " isis enable CORE\n",
+            Some(("0001", "level-1-2")),
+        ),
+        (
+            6,
+            "198.51.100.18/30",
+            " isis enable CORE\n isis authentication key KeyB\n",
+            Some(("0001", "level-1-2")),
+        ),
+        (7, "198.51.100.22/30", "", None),
+        (
+            8,
+            "198.51.100.26/30",
+            " isis enable CORE\n isis passive\n",
+            Some(("0001", "level-1-2")),
+        ),
     ] {
-        snapshot = snapshot.with_device(name, parse_device(Platform::AristaEos, cfg));
+        let name = format!("r{idx}");
+        let mut cfg = format!(
+            "hostname {name}\ninterface Ethernet1\n no switchport\n ip address {ip}\n{extra}"
+        );
+        if let Some((area, is_type)) = isis {
+            cfg.push_str(&format!(
+                "router isis CORE\n net 49.{area}.0000.0000.000{idx}.00\n is-type {is_type}\n"
+            ));
+        }
+        snapshot = snapshot.with_device(name, parse_device(Platform::AristaEos, &cfg));
     }
 
     let dp = Dataplane::from_snapshot(&snapshot);
