@@ -143,6 +143,8 @@ pub fn detect_platform_with_confidence(text: &str) -> PlatformDetection {
 
         // 4. Unambiguous Cisco IOS-XR markers.
         if lower.starts_with("!! ios xr configuration")
+            || lower.starts_with("!! building configuration...")
+            || lower.starts_with("!! last configuration change at")
             || lower == "end-set"
             || lower == "end-policy"
             || (is_top_level
@@ -762,6 +764,12 @@ mod tests {
         );
         assert_eq!(
             detect_platform_from_text("!! IOS XR Configuration 7.5.2\nhostname xr-pe1\n"),
+            Platform::CiscoXr
+        );
+        assert_eq!(
+            detect_platform_from_text(
+                "!! Building configuration...\n!! Last configuration change at Tue Jul 14 11:09:57 2026\nhostname xr-wan-1\n"
+            ),
             Platform::CiscoXr
         );
         assert_eq!(
