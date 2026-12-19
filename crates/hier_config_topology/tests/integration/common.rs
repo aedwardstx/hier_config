@@ -17,7 +17,7 @@ pub(crate) fn v6(s: &str) -> Ipv6Prefix {
     s.parse().expect("valid IPv6 prefix")
 }
 
-pub(crate) fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+pub(crate) const fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(a, b, c, d))
 }
 

@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use hier_config_batfish_compat::{
     BATFISH_QUESTION_CATALOG, BatfishRefTestRunner, CaseStatus, GrammarHarness, TemplateRegistry,
@@ -21,7 +21,7 @@ use hier_config_batfish_compat::{
 use hier_config_codecs::lower_tree;
 use hier_config_core::{Driver, Platform, parse_tree};
 use hier_config_dataplane::{
-    BgpRouteConstraints, Flow, FlowDisposition, Ipv4Prefix as HsIpv4Prefix, StartLocation, TcpFlags,
+    BgpRouteConstraints, FlowDisposition, Ipv4Prefix as HsIpv4Prefix, StartLocation,
 };
 use hier_config_ir::{AclAction, DEFAULT_VRF, IpPrefix, RoutePolicyAction, RoutePolicyContext};
 use hier_config_questions::{
@@ -55,10 +55,16 @@ use serde_json::Value;
 
 // ── Corpus discovery & JSON helpers ──────────────────────────────────────────
 
-use crate::common::{find_corpus_with_subdir, load_and_converge};
+use crate::common::{find_corpus_with_subdir, icmp_flow, load_and_converge, tcp_flow};
 
-fn find_upstream_batfish_corpus() -> Option<PathBuf> {
-    find_corpus_with_subdir(None)
+macro_rules! require_corpus {
+    ($name:expr) => {{
+        let Some(corpus) = find_corpus_with_subdir(None) else {
+            eprintln!("skipping {}: corpus not found", $name);
+            return;
+        };
+        corpus
+    }};
 }
 
 fn load_json(path: &Path) -> Value {
@@ -69,18 +75,15 @@ fn load_json(path: &Path) -> Value {
 }
 
 fn list_ref_files(dir: &Path) -> Vec<String> {
-    let mut names = Vec::new();
-    let entries =
-        fs::read_dir(dir).unwrap_or_else(|err| panic!("failed to list {}: {err}", dir.display()));
-    for entry in entries {
-        let entry = entry.expect("dir entry");
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("ref")
-            && let Some(name) = path.file_name().and_then(|n| n.to_str())
-        {
-            names.push(name.to_string());
-        }
-    }
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap_or_else(|err| panic!("failed to list {}: {err}", dir.display()))
+        .filter_map(|entry| {
+            let path = entry.expect("dir entry").path();
+            (path.extension().and_then(|e| e.to_str()) == Some("ref"))
+                .then(|| path.file_name()?.to_str().map(str::to_string))
+                .flatten()
+        })
+        .collect();
     names.sort();
     names
 }
@@ -92,23 +95,14 @@ fn row_str<'a>(row: &'a AnswerRow, col: &str) -> Option<&'a str> {
     }
 }
 
-const fn make_ipv4_flow(
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
-    ip_protocol: u8,
-    src_port: u16,
-    dst_port: u16,
-) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol,
-        src_port,
-        dst_port,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::from_bits(0),
-    }
+fn col_set(rows: &[AnswerRow], col: &str) -> BTreeSet<String> {
+    rows.iter()
+        .filter_map(|r| row_str(r, col).map(str::to_string))
+        .collect()
+}
+
+fn count_format(formats: &serde_json::Map<String, Value>, fmt: &str) -> usize {
+    formats.values().filter(|v| v.as_str() == Some(fmt)).count()
 }
 
 fn extract_table_rows(val: &Value) -> &[Value] {
@@ -117,6 +111,86 @@ fn extract_table_rows(val: &Value) -> &[Value] {
         .and_then(|el| el.get("rows"))
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
+}
+
+fn validate_question_template_dir(
+    corpus: &Path,
+    label: &str,
+    rel_dir: &str,
+    expected_count: usize,
+    class_prefix: &str,
+    require_description: bool,
+    error_stem: Option<&str>,
+) -> (usize, usize) {
+    let dir = corpus.join(rel_dir);
+    let ref_files = list_ref_files(&dir);
+    assert_eq!(
+        ref_files.len(),
+        expected_count,
+        "expected {expected_count} golden .ref files in {rel_dir}"
+    );
+    let (mut validated_templates, mut validated_error_refs) = (0usize, 0usize);
+    for ref_name in &ref_files {
+        let stem = ref_name.strip_suffix(".ref").expect("strip .ref");
+        let val = load_json(&dir.join(ref_name));
+        if error_stem == Some(stem) {
+            let raw = serde_json::to_string(&val).expect("serialize error ref");
+            assert!(
+                raw.contains("perPath") || raw.contains("pathOption") || raw.contains("ERROR"),
+                "{ref_name} should describe deprecated parameter error"
+            );
+            validated_error_refs += 1;
+            continue;
+        }
+        let obj = val
+            .as_object()
+            .unwrap_or_else(|| panic!("{label}/{ref_name} must be a JSON object"));
+        let class = obj
+            .get("class")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("{label}/{ref_name} missing string 'class'"));
+        assert!(
+            class.starts_with(class_prefix),
+            "{label}/{ref_name} unexpected class '{class}'"
+        );
+        assert!(
+            obj.get("differential").and_then(Value::as_bool).is_some(),
+            "{label}/{ref_name} missing boolean 'differential'"
+        );
+        let instance = obj
+            .get("instance")
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("{label}/{ref_name} missing 'instance' object"));
+        if require_description {
+            assert!(
+                instance
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()),
+                "{label}/{ref_name} missing non-empty description"
+            );
+        }
+        if let Some(vars) = instance.get("variables") {
+            assert!(
+                vars.is_object(),
+                "{label}/{ref_name} 'variables' must be a JSON object when present"
+            );
+        }
+        assert!(
+            lookup_catalog_entry(stem).is_some(),
+            "{label}/{ref_name} ('{stem}') missing from BATFISH_QUESTION_CATALOG"
+        );
+        validated_templates += 1;
+    }
+
+    let registry = TemplateRegistry::load_from_corpus(corpus).expect("load templates");
+    let mut report = registry.validate_all();
+    registry
+        .validate_commands_file(&dir.join("commands"), corpus, &mut report)
+        .unwrap_or_else(|e| panic!("validate {label}/commands: {e}"));
+    assert_eq!(report.commands_checked, expected_count);
+    assert_eq!(report.commands_failed, 0, "{:?}", report.command_failures);
+    (validated_templates, validated_error_refs)
 }
 
 fn map_batfish_format_to_platform(fmt: &str) -> Option<Platform> {
@@ -135,68 +209,20 @@ fn map_batfish_format_to_platform(fmt: &str) -> Option<Platform> {
 // ── Group 1: tests/questions/stable/*.ref (27 files) ─────────────────────────
 
 #[test]
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn golden_stable_question_template_refs() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!("skipping golden_stable_question_template_refs: corpus not found");
-        return;
-    };
-
+    let corpus = require_corpus!("golden_stable_question_template_refs");
     let stable_dir = corpus.join("tests/questions/stable");
-    let ref_files = list_ref_files(&stable_dir);
-    assert_eq!(
-        ref_files.len(),
+    validate_question_template_dir(
+        &corpus,
+        "stable",
+        "tests/questions/stable",
         27,
-        "expected 27 golden .ref files in tests/questions/stable"
+        "org.batfish.question.",
+        true,
+        None,
     );
 
-    // 1. Validate all 27 stable .ref files directly against their JSON structure
-    //    and cross-check each against BATFISH_QUESTION_CATALOG.
-    for ref_name in &ref_files {
-        let stem = ref_name.strip_suffix(".ref").expect("strip .ref");
-        let val = load_json(&stable_dir.join(ref_name));
-        let obj = val
-            .as_object()
-            .unwrap_or_else(|| panic!("stable/{ref_name} must be a JSON object"));
-
-        let class = obj
-            .get("class")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| panic!("stable/{ref_name} missing string 'class'"));
-        assert!(
-            class.starts_with("org.batfish.question."),
-            "stable/{ref_name} unexpected class '{class}'"
-        );
-        assert!(
-            obj.get("differential").and_then(Value::as_bool).is_some(),
-            "stable/{ref_name} missing boolean 'differential'"
-        );
-
-        let instance = obj
-            .get("instance")
-            .and_then(Value::as_object)
-            .unwrap_or_else(|| panic!("stable/{ref_name} missing 'instance' object"));
-        assert!(
-            instance
-                .get("description")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty()),
-            "stable/{ref_name} missing non-empty description"
-        );
-        if let Some(vars) = instance.get("variables") {
-            assert!(
-                vars.is_object(),
-                "stable/{ref_name} 'variables' must be a JSON object when present"
-            );
-        }
-
-        assert!(
-            lookup_catalog_entry(stem).is_some(),
-            "stable/{ref_name} ('{stem}') missing from BATFISH_QUESTION_CATALOG"
-        );
-    }
-
-    // 2. Spot-check exact golden parameter normalization in stable .ref files.
+    // Spot-check exact golden parameter normalization in stable .ref files.
     let bgp_rib_ref = load_json(&stable_dir.join("bgpRib.ref"));
     assert_eq!(bgp_rib_ref["rib"], "BGP");
     assert_eq!(bgp_rib_ref["network"], "1.1.1.0/24");
@@ -210,24 +236,12 @@ fn golden_stable_question_template_refs() {
     let routes_ref = load_json(&stable_dir.join("routes.ref"));
     assert_eq!(routes_ref["rib"], "MAIN");
     assert_eq!(routes_ref["protocols"], "igp");
-
-    // 3. Validate commands file via TemplateRegistry.
-    let registry = TemplateRegistry::load_from_corpus(&corpus).expect("load templates");
-    let mut report = registry.validate_all();
-    registry
-        .validate_commands_file(&stable_dir.join("commands"), &corpus, &mut report)
-        .expect("validate stable/commands");
-    assert_eq!(report.commands_checked, 27);
-    assert_eq!(report.commands_failed, 0, "{:?}", report.command_failures);
 }
 
 #[test]
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn golden_stable_questions_live_execution_parity() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!("skipping golden_stable_questions_live_execution_parity: corpus not found");
-        return;
-    };
+    let corpus = require_corpus!("golden_stable_questions_live_execution_parity");
 
     let (loaded, dp) = load_and_converge(&corpus, "networks/example/live");
     let snap = &loaded.snapshot;
@@ -261,11 +275,7 @@ fn golden_stable_questions_live_execution_parity() {
     let bgp_rib = BgpRibQuestion::new()
         .with_nodes(vec!["as1border1".to_string()])
         .execute(&dp);
-    let actual_bgp_prefixes: BTreeSet<String> = bgp_rib
-        .rows()
-        .iter()
-        .filter_map(|r| row_str(r, "network").map(str::to_string))
-        .collect();
+    let actual_bgp_prefixes = col_set(bgp_rib.rows(), "network");
     for pfx in &golden_bgp_prefixes_as1border1 {
         assert!(
             actual_bgp_prefixes.contains(pfx),
@@ -273,28 +283,19 @@ fn golden_stable_questions_live_execution_parity() {
         );
     }
 
-    // 2. evpnRib (example/live has no EVPN)
-    let evpn_rib = EvpnRibQuestion::new().execute(&dp);
+    // 2-6. Protocol edges & empty overlay checks
     assert!(
-        evpn_rib.is_empty(),
-        "example/live should have 0 EVPN routes"
-    );
-
-    // 3. bgpEdges (via BgpSessionCompatibilityQuestion)
-    let bgp_edges = BgpSessionCompatibilityQuestion::new().execute(&dp);
-    assert!(
-        !bgp_edges.is_empty(),
+        !BgpSessionCompatibilityQuestion::new()
+            .execute(&dp)
+            .is_empty(),
         "example/live must produce BGP peering edges"
     );
-
-    // 4. ospfEdges (via OspfSessionCompatibilityQuestion)
-    let ospf_edges = OspfSessionCompatibilityQuestion::new().execute(&dp);
     assert!(
-        !ospf_edges.is_empty(),
+        !OspfSessionCompatibilityQuestion::new()
+            .execute(&dp)
+            .is_empty(),
         "example/live must produce OSPF adjacency edges"
     );
-
-    // 5. layer3Edges (compared against topology.ref)
     let topo_ref = load_json(&corpus.join("tests/basic/topology.ref"));
     let golden_l3_edge_count = topo_ref["links"].as_array().map_or(0, Vec::len);
     let l3_edges = EdgesQuestion::new(EdgeType::Layer3).execute_dataplane(&dp);
@@ -303,23 +304,24 @@ fn golden_stable_questions_live_execution_parity() {
         "expected non-empty L3 edges (golden={golden_l3_edge_count}, actual={})",
         l3_edges.len()
     );
-
-    // 6. layer1Edges, userProvidedLayer1Edges, eigrpEdges, isisEdges, vxlanEdges, ipsecEdges, ipsecSessionStatus
     let _l1 = EdgesQuestion::new(EdgeType::Layer1).execute_dataplane(&dp);
     let _user_l1 = UserProvidedLayer1EdgesQuestion::new().execute(snap);
-    let eigrp_edges = EigrpEdgesQuestion::new().execute(&dp);
-    assert!(eigrp_edges.is_empty(), "example/live has no EIGRP");
-    let isis_edges = IsisEdgesQuestion::new().execute(&dp);
-    assert!(isis_edges.is_empty(), "example/live has no IS-IS");
-    let vxlan_edges = VxlanEdgesQuestion::new().execute(&dp);
-    assert!(vxlan_edges.is_empty(), "example/live has no VXLAN");
-    let ipsec_edges = IpsecEdgesQuestion::new().execute(&dp);
-    assert!(ipsec_edges.is_empty(), "example/live has no IPsec");
-    let ipsec_status = IpsecSessionStatusQuestion::new().execute(&dp);
-    assert!(
-        ipsec_status.is_empty(),
-        "example/live has no IPsec sessions"
-    );
+    for (label, is_empty) in [
+        (
+            "EVPN routes",
+            EvpnRibQuestion::new().execute(&dp).is_empty(),
+        ),
+        ("EIGRP", EigrpEdgesQuestion::new().execute(&dp).is_empty()),
+        ("IS-IS", IsisEdgesQuestion::new().execute(&dp).is_empty()),
+        ("VXLAN", VxlanEdgesQuestion::new().execute(&dp).is_empty()),
+        ("IPsec", IpsecEdgesQuestion::new().execute(&dp).is_empty()),
+        (
+            "IPsec sessions",
+            IpsecSessionStatusQuestion::new().execute(&dp).is_empty(),
+        ),
+    ] {
+        assert!(is_empty, "example/live should have 0 {label}");
+    }
 
     // 7. ipOwners — verify exact duplicate IP 2.1.1.2 from uniqueIpAssignments.ref
     let ip_owners = IpOwnersQuestion::new().execute(&dp);
@@ -353,13 +355,8 @@ fn golden_stable_questions_live_execution_parity() {
     );
 
     // 10. testfilters — host1/host2 filters from testfilters.ref
-    let flow = make_ipv4_flow(
-        Ipv4Addr::new(10, 0, 0, 1),
-        Ipv4Addr::new(1, 1, 1, 1),
-        6,
-        12345,
-        80,
-    );
+    let mut flow = tcp_flow(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(1, 1, 1, 1), 80);
+    flow.src_port = 12345;
     let tf = TestFiltersQuestion::new(flow)
         .with_nodes(vec!["as1border1".to_string()])
         .execute(snap);
@@ -372,11 +369,7 @@ fn golden_stable_questions_live_execution_parity() {
     let defined = DefinedStructuresQuestion::new()
         .with_nodes(vec!["as1border1".to_string()])
         .execute(snap);
-    let defined_names: BTreeSet<String> = defined
-        .rows()
-        .iter()
-        .filter_map(|r| row_str(r, "structure_name").map(str::to_string))
-        .collect();
+    let defined_names = col_set(defined.rows(), "structure_name");
     for acl in ["101", "102", "103"] {
         assert!(
             defined_names.contains(acl),
@@ -421,71 +414,18 @@ fn golden_stable_questions_live_execution_parity() {
 // ── Group 2: tests/questions/experimental/*.ref (46 files) ───────────────────
 
 #[test]
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn golden_experimental_question_template_refs() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!("skipping golden_experimental_question_template_refs: corpus not found");
-        return;
-    };
-
+    let corpus = require_corpus!("golden_experimental_question_template_refs");
     let exp_dir = corpus.join("tests/questions/experimental");
-    let ref_files = list_ref_files(&exp_dir);
-    assert_eq!(
-        ref_files.len(),
+    let (validated_templates, validated_error_refs) = validate_question_template_dir(
+        &corpus,
+        "experimental",
+        "tests/questions/experimental",
         45,
-        "expected 45 golden .ref files in tests/questions/experimental"
+        "org.batfish.",
+        false,
+        Some("searchRoutePoliciesDeprecated"),
     );
-
-    let mut validated_templates = 0usize;
-    let mut validated_error_refs = 0usize;
-
-    for ref_name in &ref_files {
-        let stem = ref_name.strip_suffix(".ref").expect("strip .ref");
-        let val = load_json(&exp_dir.join(ref_name));
-
-        if stem == "searchRoutePoliciesDeprecated" {
-            // Negative -error ref test: asserts Batfish rejects conflicting perPath + pathOption.
-            let raw = serde_json::to_string(&val).expect("serialize error ref");
-            assert!(
-                raw.contains("perPath") || raw.contains("pathOption") || raw.contains("ERROR"),
-                "searchRoutePoliciesDeprecated.ref should describe deprecated parameter error"
-            );
-            validated_error_refs += 1;
-            continue;
-        }
-
-        let obj = val
-            .as_object()
-            .unwrap_or_else(|| panic!("experimental/{ref_name} must be a JSON object"));
-        let class = obj
-            .get("class")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| panic!("experimental/{ref_name} missing string 'class'"));
-        assert!(
-            class.starts_with("org.batfish."),
-            "experimental/{ref_name} unexpected class '{class}'"
-        );
-        assert!(
-            obj.get("differential").and_then(Value::as_bool).is_some(),
-            "experimental/{ref_name} missing boolean 'differential'"
-        );
-        let instance = obj
-            .get("instance")
-            .and_then(Value::as_object)
-            .unwrap_or_else(|| panic!("experimental/{ref_name} missing 'instance'"));
-        if let Some(vars) = instance.get("variables") {
-            assert!(
-                vars.is_object(),
-                "experimental/{ref_name} 'variables' must be a JSON object when present"
-            );
-        }
-        assert!(
-            lookup_catalog_entry(stem).is_some(),
-            "experimental/{ref_name} ('{stem}') missing from BATFISH_QUESTION_CATALOG"
-        );
-        validated_templates += 1;
-    }
-
     assert_eq!(validated_templates, 44);
     assert_eq!(validated_error_refs, 1);
 
@@ -498,37 +438,20 @@ fn golden_experimental_question_template_refs() {
         load_json(&exp_dir.join("differentialReachability.ref"))["differential"],
         true
     );
-
-    // Validate commands file via TemplateRegistry
-    let registry = TemplateRegistry::load_from_corpus(&corpus).expect("load templates");
-    let mut report = registry.validate_all();
-    registry
-        .validate_commands_file(&exp_dir.join("commands"), &corpus, &mut report)
-        .expect("validate experimental/commands");
-    assert_eq!(report.commands_checked, 45);
-    assert_eq!(report.commands_failed, 0, "{:?}", report.command_failures);
 }
 
 #[test]
 #[allow(clippy::too_many_lines)]
 fn golden_experimental_dataplane_and_filter_questions() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!("skipping golden_experimental_dataplane_and_filter_questions: corpus not found");
-        return;
-    };
+    let corpus = require_corpus!("golden_experimental_dataplane_and_filter_questions");
 
     let (live, live_dp) = load_and_converge(&corpus, "networks/example/live");
     let (cand, cand_dp) = load_and_converge(&corpus, "networks/example/candidate");
     let (_ba, ba_dp) = load_and_converge(&corpus, "networks/example/live-with-bgp-announcements");
 
     // 1. traceroute & bidirectionalTraceroute (host2 -> 1.0.1.1 per traceroute-2-1.ref)
-    let flow_to_as1 = make_ipv4_flow(
-        Ipv4Addr::new(2, 128, 1, 101),
-        Ipv4Addr::new(1, 0, 1, 1),
-        1,
-        0,
-        0,
-    );
+    let mut flow_to_as1 = icmp_flow(Ipv4Addr::new(2, 128, 1, 101), Ipv4Addr::new(1, 0, 1, 1));
+    flow_to_as1.icmp_type = 0;
     let tr = TracerouteQuestion::new(StartLocation::node_vrf("host2", DEFAULT_VRF), flow_to_as1)
         .execute_traces(&live_dp);
     assert!(
@@ -696,61 +619,66 @@ fn golden_experimental_dataplane_and_filter_questions() {
 #[test]
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn golden_experimental_protocol_property_and_specifier_questions() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!(
-            "skipping golden_experimental_protocol_property_and_specifier_questions: corpus not found"
-        );
-        return;
-    };
+    let corpus = require_corpus!("golden_experimental_protocol_property_and_specifier_questions");
 
     let (loaded, dp) = load_and_converge(&corpus, "networks/example/live");
     let snap = &loaded.snapshot;
     let vi_model = load_json(&corpus.join("tests/basic/viModel.ref"));
     let vi_nodes = vi_model[0]["nodes"].as_object().expect("viModel nodes");
 
-    // 1. bgpProcessConfiguration & bgpPeerConfiguration & bgpSessionCompatibility & bgpSessionStatus
+    // 1-2. BGP & OSPF process/peer/area/interface/session questions
     let bgp_proc = BgpProcessConfigurationQuestion::new().execute(snap);
     assert!(
         bgp_proc.len() >= 9,
         "example/live has >= 9 BGP-speaking routers, got {}",
         bgp_proc.len()
     );
-    let bgp_peer = BgpPeerConfigurationQuestion::new().execute(snap);
-    assert!(!bgp_peer.is_empty(), "expected BGP peer configurations");
-    let bgp_compat = BgpSessionCompatibilityQuestion::new().execute(&dp);
-    assert!(
-        !bgp_compat.is_empty(),
-        "expected BGP session compatibility rows"
-    );
-    let bgp_status = BgpSessionStatusQuestion::new().execute(&dp);
-    assert!(!bgp_status.is_empty(), "expected BGP session status rows");
-
-    // 2. ospfProcessConfiguration, ospfAreaConfiguration, ospfInterfaceConfiguration, ospfSessionCompatibility
-    let ospf_proc = OspfProcessConfigurationQuestion::new().execute(snap);
-    assert!(
-        !ospf_proc.is_empty(),
-        "expected OSPF process configurations"
-    );
-    let ospf_area = OspfAreaConfigurationQuestion::new().execute(snap);
-    assert!(!ospf_area.is_empty(), "expected OSPF area configurations");
-    let ospf_iface = OspfInterfaceConfigurationQuestion::new().execute(snap);
-    assert!(
-        !ospf_iface.is_empty(),
-        "expected OSPF interface configurations"
-    );
-    let ospf_compat = OspfSessionCompatibilityQuestion::new().execute(&dp);
-    assert!(
-        !ospf_compat.is_empty(),
-        "expected OSPF session compatibility rows"
-    );
+    for (label, non_empty) in [
+        (
+            "BGP peer configurations",
+            !BgpPeerConfigurationQuestion::new().execute(snap).is_empty(),
+        ),
+        (
+            "BGP session compatibility rows",
+            !BgpSessionCompatibilityQuestion::new()
+                .execute(&dp)
+                .is_empty(),
+        ),
+        (
+            "BGP session status rows",
+            !BgpSessionStatusQuestion::new().execute(&dp).is_empty(),
+        ),
+        (
+            "OSPF process configurations",
+            !OspfProcessConfigurationQuestion::new()
+                .execute(snap)
+                .is_empty(),
+        ),
+        (
+            "OSPF area configurations",
+            !OspfAreaConfigurationQuestion::new()
+                .execute(snap)
+                .is_empty(),
+        ),
+        (
+            "OSPF interface configurations",
+            !OspfInterfaceConfigurationQuestion::new()
+                .execute(snap)
+                .is_empty(),
+        ),
+        (
+            "OSPF session compatibility rows",
+            !OspfSessionCompatibilityQuestion::new()
+                .execute(&dp)
+                .is_empty(),
+        ),
+    ] {
+        assert!(non_empty, "expected {label}");
+    }
 
     // 3. nodeProperties — compare exact router node set against viModel.ref
     let node_props = NodePropertiesQuestion::new().execute(snap);
-    let actual_nodes: BTreeSet<String> = node_props
-        .rows()
-        .iter()
-        .filter_map(|r| row_str(r, "node").map(str::to_string))
-        .collect();
+    let actual_nodes = col_set(node_props.rows(), "node");
     let expected_routers: BTreeSet<String> = vi_nodes
         .iter()
         .filter(|(_, v)| v["configurationFormat"] == "CISCO_IOS")
@@ -771,11 +699,7 @@ fn golden_experimental_protocol_property_and_specifier_questions() {
         .keys()
         .cloned()
         .collect();
-    let actual_ifaces: BTreeSet<String> = iface_props
-        .rows()
-        .iter()
-        .filter_map(|r| row_str(r, "interface").map(str::to_string))
-        .collect();
+    let actual_ifaces = col_set(iface_props.rows(), "interface");
     assert_eq!(
         actual_ifaces, expected_ifaces,
         "interfaceProperties on as1border1 must match exact interfaces in viModel.ref"
@@ -837,10 +761,7 @@ fn golden_experimental_protocol_property_and_specifier_questions() {
 
 #[test]
 fn golden_basic_commands_and_differential_refs() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!("skipping golden_basic_commands_and_differential_refs: corpus not found");
-        return;
-    };
+    let corpus = require_corpus!("golden_basic_commands_and_differential_refs");
 
     // 1. Run tests/basic/commands end-to-end via BatfishRefTestRunner
     //    Covers: bgpSessionStatus.ref, filterLineReachability.ref, ospfStatus.ref,
@@ -931,12 +852,7 @@ fn golden_basic_commands_and_differential_refs() {
 #[test]
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn golden_basic_init_parse_status_gendp_vimodel_and_iptables_refs() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!(
-            "skipping golden_basic_init_parse_status_gendp_vimodel_and_iptables_refs: corpus not found"
-        );
-        return;
-    };
+    let corpus = require_corpus!("golden_basic_init_parse_status_gendp_vimodel_and_iptables_refs");
 
     // 1. init.ref, init-candidate.ref, init-with-ba.ref
     for (ref_name, snap_rel) in [
@@ -956,22 +872,14 @@ fn golden_basic_init_parse_status_gendp_vimodel_and_iptables_refs() {
             .unwrap_or_else(|| panic!("{ref_name} missing fileFormats"));
         let (loaded, _dp) = load_and_converge(&corpus, snap_rel);
 
-        let expected_ios_count = file_formats
-            .values()
-            .filter(|v| v.as_str() == Some("CISCO_IOS"))
-            .count();
-        let expected_host_count = file_formats
-            .values()
-            .filter(|v| v.as_str() == Some("HOST"))
-            .count();
         assert_eq!(
             loaded.snapshot.devices().len(),
-            expected_ios_count,
+            count_format(file_formats, "CISCO_IOS"),
             "{ref_name}: router count mismatch"
         );
         assert_eq!(
             loaded.snapshot.hosts().len(),
-            expected_host_count,
+            count_format(file_formats, "HOST"),
             "{ref_name}: host count mismatch"
         );
         for name in loaded.snapshot.devices().keys() {
@@ -1079,14 +987,8 @@ fn golden_basic_init_parse_status_gendp_vimodel_and_iptables_refs() {
     let ipt_formats = ipt_ref["answerElements"][0]["fileFormats"]
         .as_object()
         .expect("iptables fileFormats");
-    let expected_ipt_routers = ipt_formats
-        .values()
-        .filter(|v| v.as_str() == Some("CISCO_IOS"))
-        .count();
-    let expected_ipt_hosts = ipt_formats
-        .values()
-        .filter(|v| v.as_str() == Some("HOST"))
-        .count();
+    let expected_ipt_routers = count_format(ipt_formats, "CISCO_IOS");
+    let expected_ipt_hosts = count_format(ipt_formats, "HOST");
     assert_eq!(expected_ipt_routers, 5);
     assert_eq!(expected_ipt_hosts, 7);
 
@@ -1106,10 +1008,7 @@ fn golden_basic_init_parse_status_gendp_vimodel_and_iptables_refs() {
 
 #[test]
 fn golden_basic_compare_same_name_and_outliers_refs() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!("skipping golden_basic_compare_same_name_and_outliers_refs: corpus not found");
-        return;
-    };
+    let corpus = require_corpus!("golden_basic_compare_same_name_and_outliers_refs");
 
     let (live, _dp) = load_and_converge(&corpus, "networks/example/live");
     let snap = &live.snapshot;
@@ -1221,12 +1120,7 @@ fn golden_basic_compare_same_name_and_outliers_refs() {
 
 #[test]
 fn golden_parsing_tests_example_juniper_and_srx_testbed_refs() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!(
-            "skipping golden_parsing_tests_example_juniper_and_srx_testbed_refs: corpus not found"
-        );
-        return;
-    };
+    let corpus = require_corpus!("golden_parsing_tests_example_juniper_and_srx_testbed_refs");
 
     // 1. example-juniper.ref
     let ej_ref = load_json(&corpus.join("tests/parsing-tests/example-juniper.ref"));
@@ -1283,10 +1177,7 @@ fn golden_parsing_tests_example_juniper_and_srx_testbed_refs() {
 #[test]
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn golden_parsing_tests_unit_tests_refs() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!("skipping golden_parsing_tests_unit_tests_refs: corpus not found");
-        return;
-    };
+    let corpus = require_corpus!("golden_parsing_tests_unit_tests_refs");
 
     // Parse all 5 unit-tests golden .ref files directly from disk
     let ut_init = load_json(&corpus.join("tests/parsing-tests/unit-tests.ref"));
@@ -1384,22 +1275,14 @@ fn golden_parsing_tests_unit_tests_refs() {
         .iter()
         .filter_map(|r| r["Ref_Name"].as_str().map(str::to_string))
         .collect();
-    let actual_undef_names: BTreeSet<String> = actual_undef
-        .rows()
-        .iter()
-        .filter_map(|r| row_str(r, "structure_name").map(str::to_string))
-        .collect();
+    let actual_undef_names = col_set(actual_undef.rows(), "structure_name");
     let undef_overlap = golden_undef_names.intersection(&actual_undef_names).count();
 
     let golden_unused_names: BTreeSet<String> = golden_unused_rows
         .iter()
         .filter_map(|r| r["Structure_Name"].as_str().map(str::to_string))
         .collect();
-    let actual_unused_names: BTreeSet<String> = actual_unused
-        .rows()
-        .iter()
-        .filter_map(|r| row_str(r, "structure_name").map(str::to_string))
-        .collect();
+    let actual_unused_names = col_set(actual_unused.rows(), "structure_name");
     let unused_overlap = golden_unused_names
         .intersection(&actual_unused_names)
         .count();
@@ -1444,10 +1327,7 @@ fn golden_parsing_tests_unit_tests_refs() {
 
 #[test]
 fn golden_ref_coverage_inventory() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!("skipping golden_ref_coverage_inventory: corpus not found");
-        return;
-    };
+    let corpus = require_corpus!("golden_ref_coverage_inventory");
 
     let dirs = [
         ("tests/questions/stable", 27usize),
