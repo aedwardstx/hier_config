@@ -1,0 +1,485 @@
+{
+  "schema_version": 1,
+  "name": "boost3_dataplane_ospf_evpn_v6_nat_mcdc",
+  "description": "Dataplane coverage boost scenario 2: Transparent NFV bridge with FortiOS zone policies (concrete + symbolic permit/deny), SD-WAN SLA fallbacks + no-policy + v4/v6 prefix policies, reversible pool & interface SNAT probed inbound + negated firewall address objects, EVPN cross-L3VNI RT fallback + underlay UDP 4789 block perturbation + mixed-family VTEP underlay check, OSPF+EIGRP redistribution into normal & NSSA areas + virtual-link + stub/NSSA no-summary + max-metric + default-information originate, and OSPFv3 multi-area + MP-BGP IPv6 unicast.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "nfv-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname nfv-r1\ninterface GigabitEthernet0/0\n  ip address 10.30.1.1 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.30.10.1 255.255.255.0\nip route 10.30.20.0 255.255.255.0 10.30.1.2\n"
+    },
+    {
+      "name": "nfv-zone-fw",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n    set hostname \"nfv-zone-fw\"\nend\nconfig system interface\n    edit \"port1\"\n        set status up\n    next\n    edit \"port2\"\n        set status up\n    next\nend\nconfig system zone\n    edit \"TRUST\"\n        set interface \"port1\"\n    next\n    edit \"UNTRUST\"\n        set interface \"port2\"\n    next\nend\nconfig firewall address\n    edit \"BLOCKED_NET\"\n        set subnet 10.30.99.0 255.255.255.0\n    next\n    edit \"CORP_SRC\"\n        set subnet 10.30.10.0 255.255.255.0\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"deny-telnet-nfv\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set action deny\n        set service \"TELNET\"\n    next\n    edit 2\n        set name \"allow-https-negate\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"BLOCKED_NET\"\n        set srcaddr-negate enable\n        set dstaddr \"BLOCKED_NET\"\n        set dstaddr-negate enable\n        set action accept\n        set service \"HTTPS\"\n    next\nend\n",
+      "transparent_bridges": [
+        {
+          "name": "zone-inline-wire",
+          "ingress_iface": "port1",
+          "egress_iface": "port2",
+          "fail_open": false
+        }
+      ]
+    },
+    {
+      "name": "nfv-r2",
+      "platform": "CISCO_IOS",
+      "config": "hostname nfv-r2\ninterface GigabitEthernet0/0\n  ip address 10.30.1.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.30.20.1 255.255.255.0\nip route 10.30.10.0 255.255.255.0 10.30.1.1\n"
+    },
+    {
+      "name": "sdwan-a",
+      "platform": "CISCO_IOS",
+      "config": "hostname sdwan-a\ninterface Loopback0\n  ip address 192.0.2.61 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 172.26.1.1 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 172.26.2.1 255.255.255.252\n",
+      "sdwan_overlay": {
+        "site_id": 100,
+        "system_ip": "192.0.2.61",
+        "topology_mode": { "mode": "full_mesh" },
+        "tunnel_colors": {
+          "GigabitEthernet0/0": "mpls",
+          "GigabitEthernet0/1": "biz-internet"
+        },
+        "sla_classes": {
+          "ultra-strict": {
+            "name": "ultra-strict",
+            "max_latency_ms": 1,
+            "max_loss_pct_x100": 0,
+            "max_jitter_ms": 1
+          }
+        },
+        "path_policies": [
+          {
+            "name": "v4-prefix-policy",
+            "match_dst_prefixes": ["10.90.1.0/24"],
+            "sla_class": "ultra-strict",
+            "preferred_colors": ["lte"],
+            "backup_colors": ["biz-internet"]
+          },
+          {
+            "name": "v6-prefix-policy",
+            "match_dst_prefixes": ["2001:db8:90::/64"],
+            "sla_class": "ultra-strict",
+            "preferred_colors": ["satellite"],
+            "backup_colors": ["mpls"]
+          }
+        ]
+      }
+    },
+    {
+      "name": "sdwan-b",
+      "platform": "CISCO_IOS",
+      "config": "hostname sdwan-b\ninterface Loopback0\n  ip address 192.0.2.62 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 172.26.1.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 172.26.2.2 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 172.26.3.1 255.255.255.252\n",
+      "sdwan_overlay": {
+        "site_id": 200,
+        "system_ip": "192.0.2.62",
+        "topology_mode": { "mode": "full_mesh" },
+        "tunnel_colors": {
+          "GigabitEthernet0/0": "mpls",
+          "GigabitEthernet0/1": "biz-internet",
+          "GigabitEthernet0/2": "mpls"
+        }
+      }
+    },
+    {
+      "name": "sdwan-c",
+      "platform": "CISCO_IOS",
+      "config": "hostname sdwan-c\ninterface Loopback0\n  ip address 192.0.2.63 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 172.26.3.2 255.255.255.252\n",
+      "sdwan_overlay": {
+        "site_id": 300,
+        "system_ip": "192.0.2.63",
+        "topology_mode": { "mode": "full_mesh" },
+        "tunnel_colors": {
+          "GigabitEthernet0/0": "mpls"
+        }
+      }
+    },
+    {
+      "name": "nat-gw",
+      "platform": "CISCO_IOS",
+      "config": "hostname nat-gw\ninterface GigabitEthernet0/0\n  ip address 10.50.1.1 255.255.255.0\n  ip nat inside\ninterface GigabitEthernet0/1\n  ip address 198.51.100.1 255.255.255.0\n  ip nat outside\ninterface GigabitEthernet0/2\n  ip address 198.51.101.1 255.255.255.0\n  ip nat outside\nip access-list extended ACL_NAT_POOL\n  permit ip 10.50.1.0 0.0.0.127 any\nip access-list extended ACL_NAT_IF\n  permit ip 10.50.1.128 0.0.0.127 any\nroute-map RM_NAT_REV permit 10\n  match ip address ACL_NAT_POOL\n  match interface GigabitEthernet0/1\nip nat pool POOL_REV 198.51.100.10 198.51.100.15 netmask 255.255.255.0\nip nat inside source route-map RM_NAT_REV pool POOL_REV overload reversible\nip nat inside source list ACL_NAT_IF interface GigabitEthernet0/1 overload reversible\nip route 0.0.0.0 0.0.0.0 198.51.100.2\n"
+    },
+    {
+      "name": "nat-ext",
+      "platform": "CISCO_IOS",
+      "config": "hostname nat-ext\ninterface GigabitEthernet0/0\n  ip address 198.51.100.2 255.255.255.0\ninterface GigabitEthernet0/1\n  ip address 203.0.113.1 255.255.255.0\nip route 198.51.100.0 255.255.255.0 198.51.100.1\n"
+    },
+    {
+      "name": "evpn-spine",
+      "platform": "ARISTA_EOS",
+      "config": "hostname evpn-spine\nip routing\ninterface Loopback0\n  ip address 10.255.60.1/32\ninterface Ethernet1\n  no switchport\n  ip address 10.60.11.1/30\ninterface Ethernet2\n  no switchport\n  ip address 10.60.12.1/30\ninterface Ethernet3\n  no switchport\n  ip address 10.60.13.1/30\n  ipv6 address 2001:db8:60:13::1/64\nrouter bgp 65060\n  router-id 10.255.60.1\n  neighbor 10.60.11.2 remote-as 65061\n  neighbor 10.60.12.2 remote-as 65062\n  neighbor 10.60.13.2 remote-as 65063\n  neighbor 10.255.60.11 remote-as 65061\n  neighbor 10.255.60.11 update-source Loopback0\n  neighbor 10.255.60.11 ebgp-multihop 3\n  neighbor 10.255.60.12 remote-as 65062\n  neighbor 10.255.60.12 update-source Loopback0\n  neighbor 10.255.60.12 ebgp-multihop 3\n  address-family evpn\n    neighbor 10.255.60.11 activate\n    neighbor 10.255.60.12 activate\n  address-family ipv4\n    network 10.255.60.1/32\n"
+    },
+    {
+      "name": "evpn-leaf1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname evpn-leaf1\nvrf instance TENANT\nip routing\nip routing vrf TENANT\ninterface Loopback0\n  ip address 10.255.60.11/32\ninterface Loopback1\n  ip address 10.255.61.11/32\ninterface Ethernet1\n  no switchport\n  ip address 10.60.11.2/30\ninterface Vlan10\n  vrf TENANT\n  ip address 10.60.1.1/24\ninterface Vxlan1\n  vxlan source-interface Loopback1\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n  vxlan vrf TENANT vni 50001\nrouter bgp 65061\n  router-id 10.255.60.11\n  neighbor 10.60.11.1 remote-as 65060\n  neighbor 10.255.60.1 remote-as 65060\n  neighbor 10.255.60.1 update-source Loopback0\n  neighbor 10.255.60.1 ebgp-multihop 3\n  address-family evpn\n    neighbor 10.255.60.1 activate\n  address-family ipv4\n    network 10.255.60.11/32\n    network 10.255.61.11/32\n  vrf TENANT\n    rd 10.255.60.11:50001\n    route-target import evpn 65100:500\n    route-target export evpn 65100:500\n    redistribute connected\n"
+    },
+    {
+      "name": "evpn-leaf2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname evpn-leaf2\nvrf instance TENANT\nip routing\nip routing vrf TENANT\ninterface Loopback0\n  ip address 10.255.60.12/32\ninterface Loopback1\n  ip address 10.255.61.12/32\ninterface Ethernet1\n  no switchport\n  ip address 10.60.12.2/30\ninterface Vlan20\n  vrf TENANT\n  ip address 10.60.2.1/24\ninterface Vxlan1\n  vxlan source-interface Loopback1\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n  vxlan vrf TENANT vni 50002\nrouter bgp 65062\n  router-id 10.255.60.12\n  neighbor 10.60.12.1 remote-as 65060\n  neighbor 10.255.60.1 remote-as 65060\n  neighbor 10.255.60.1 update-source Loopback0\n  neighbor 10.255.60.1 ebgp-multihop 3\n  address-family evpn\n    neighbor 10.255.60.1 activate\n  address-family ipv4\n    network 10.255.60.12/32\n    network 10.255.61.12/32\n  vrf TENANT\n    rd 10.255.60.12:50002\n    route-target import evpn 65100:500\n    route-target export evpn 65100:500\n    redistribute connected\n"
+    },
+    {
+      "name": "evpn-leaf3",
+      "platform": "ARISTA_EOS",
+      "config": "hostname evpn-leaf3\nip routing\nipv6 unicast-routing\ninterface Loopback0\n  ip address 10.255.60.13/32\ninterface Loopback1\n  ipv6 address 2001:db8:61::13/128\ninterface Ethernet1\n  no switchport\n  ip address 10.60.13.2/30\n  ipv6 address 2001:db8:60:13::2/64\ninterface Vxlan1\n  vxlan source-interface Loopback1\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n"
+    },
+    {
+      "name": "ospf-eigrp-asbr",
+      "platform": "CISCO_IOS",
+      "config": "hostname ospf-eigrp-asbr\ninterface Loopback0\n  ip address 192.0.2.11 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.40.1.1 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.40.3.1 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 10.40.50.1 255.255.255.0\nip prefix-list PL_EIGRP seq 10 permit 10.40.50.0/24\nroute-map RM_EIGRP_TO_OSPF permit 10\n  match ip address prefix-list PL_EIGRP\nrouter eigrp 10\n  network 10.40.50.0 0.0.0.255\nrouter ospf 1\n  router-id 192.0.2.11\n  area 3 nssa\n  network 10.40.1.0 0.0.0.3 area 0\n  network 10.40.3.0 0.0.0.3 area 3\n  redistribute eigrp 10 subnets route-map RM_EIGRP_TO_OSPF\n"
+    },
+    {
+      "name": "ospf-abr",
+      "platform": "CISCO_IOS",
+      "config": "hostname ospf-abr\ninterface Loopback0\n  ip address 192.0.2.12 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.40.1.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.40.2.1 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 10.40.10.1 255.255.255.0\nip prefix-list PL_DEF_OSPF seq 10 permit 10.40.10.0/24\nroute-map RM_OSPF_DEF permit 10\n  match ip address prefix-list PL_DEF_OSPF\nrouter ospf 1\n  router-id 192.0.2.12\n  max-metric router-lsa include-stub summary-lsa\n  area 1 virtual-link 192.0.2.13\n  area 1 range 10.40.10.0 255.255.255.0\n  area 2 stub no-summary\n  default-information originate always route-map RM_OSPF_DEF\n  network 10.40.1.0 0.0.0.3 area 0\n  network 10.40.2.0 0.0.0.3 area 2\n  network 10.40.10.0 0.0.0.255 area 1\n"
+    },
+    {
+      "name": "ospf-stub",
+      "platform": "CISCO_IOS",
+      "config": "hostname ospf-stub\ninterface Loopback0\n  ip address 192.0.2.13 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.40.2.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.40.20.1 255.255.255.0\nrouter ospf 1\n  router-id 192.0.2.13\n  area 2 stub\n  network 10.40.2.0 0.0.0.3 area 2\n  network 10.40.20.0 0.0.0.255 area 2\n"
+    },
+    {
+      "name": "ospf-nssa",
+      "platform": "CISCO_IOS",
+      "config": "hostname ospf-nssa\ninterface Loopback0\n  ip address 192.0.2.14 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.40.3.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.40.30.1 255.255.255.0\nrouter ospf 1\n  router-id 192.0.2.14\n  area 3 nssa\n  network 10.40.3.0 0.0.0.3 area 3\n  network 10.40.30.0 0.0.0.255 area 3\n"
+    },
+    {
+      "name": "eigrp-peer",
+      "platform": "CISCO_IOS",
+      "config": "hostname eigrp-peer\ninterface GigabitEthernet0/0\n  ip address 10.40.50.2 255.255.255.0\ninterface GigabitEthernet0/1\n  ip address 10.40.51.1 255.255.255.0\nrouter eigrp 10\n  network 10.40.50.0 0.0.0.255\n  network 10.40.51.0 0.0.0.255\n"
+    },
+    {
+      "name": "v6-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname v6-r1\nipv6 unicast-routing\ninterface Loopback0\n  ip address 192.0.2.21 255.255.255.255\n  ipv6 address 2001:db8:300::1/128\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/0\n  ipv6 address 2001:db8:301::1/64\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/1\n  ipv6 address 2001:db8:300:1::1/64\n  ipv6 ospf 1 area 0\nipv6 route 2001:db8:399::/48 Null0\nipv6 router ospf 1\n  router-id 192.0.2.21\n  redistribute static\n  redistribute connected\nrouter bgp 65301\n  bgp router-id 192.0.2.21\n  neighbor 2001:db8:301::2 remote-as 65302\n  address-family ipv6 unicast\n    neighbor 2001:db8:301::2 activate\n    network 2001:db8:300:1::/64\n    aggregate-address 2001:db8:300::/48 summary-only\n"
+    },
+    {
+      "name": "v6-r2",
+      "platform": "CISCO_IOS",
+      "config": "hostname v6-r2\nipv6 unicast-routing\ninterface Loopback0\n  ip address 192.0.2.22 255.255.255.255\n  ipv6 address 2001:db8:300::2/128\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/0\n  ipv6 address 2001:db8:301::2/64\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/1\n  ipv6 address 2001:db8:302::1/64\n  ipv6 ospf 1 area 1\nipv6 router ospf 1\n  router-id 192.0.2.22\n  redistribute bgp 65302\nrouter bgp 65302\n  bgp router-id 192.0.2.22\n  neighbor 2001:db8:301::1 remote-as 65301\n  neighbor 2001:db8:302::2 remote-as 65302\n  address-family ipv6 unicast\n    neighbor 2001:db8:301::1 activate\n    neighbor 2001:db8:302::2 activate\n    neighbor 2001:db8:302::2 next-hop-self\n"
+    },
+    {
+      "name": "v6-r3",
+      "platform": "CISCO_IOS",
+      "config": "hostname v6-r3\nipv6 unicast-routing\ninterface Loopback0\n  ip address 192.0.2.23 255.255.255.255\n  ipv6 address 2001:db8:300::3/128\n  ipv6 ospf 1 area 1\ninterface GigabitEthernet0/0\n  ipv6 address 2001:db8:302::2/64\n  ipv6 ospf 1 area 1\ninterface GigabitEthernet0/1\n  ipv6 address 2001:db8:303::1/64\n  ipv6 ospf 1 area 1\nipv6 router ospf 1\n  router-id 192.0.2.23\nrouter bgp 65302\n  bgp router-id 192.0.2.23\n  neighbor 2001:db8:302::1 remote-as 65302\n  address-family ipv6 unicast\n    neighbor 2001:db8:302::1 activate\n    network 2001:db8:303::/64\n"
+    }
+  ],
+  "hosts": [
+    {
+      "name": "nfv-client",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.30.10.10/24"],
+      "gateway_ipv4": "10.30.10.1"
+    },
+    {
+      "name": "nfv-server",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.30.20.10/24"],
+      "gateway_ipv4": "10.30.20.1"
+    },
+    {
+      "name": "nat-inside-host",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.50.1.10/24"],
+      "gateway_ipv4": "10.50.1.1"
+    },
+    {
+      "name": "nat-outside-host",
+      "interface": "eth0",
+      "ipv4_addresses": ["203.0.113.10/24"],
+      "gateway_ipv4": "203.0.113.1"
+    },
+    {
+      "name": "evpn-host1",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.60.1.10/24"],
+      "gateway_ipv4": "10.60.1.1"
+    },
+    {
+      "name": "evpn-host2",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.60.2.10/24"],
+      "gateway_ipv4": "10.60.2.1"
+    }
+  ],
+  "layer1_edges": [
+    { "node1": "nfv-client", "iface1": "eth0", "node2": "nfv-r1", "iface2": "GigabitEthernet0/1" },
+    { "node1": "nfv-r1", "iface1": "GigabitEthernet0/0", "node2": "nfv-zone-fw", "iface2": "port1" },
+    { "node1": "nfv-zone-fw", "iface1": "port2", "node2": "nfv-r2", "iface2": "GigabitEthernet0/0" },
+    { "node1": "nfv-r2", "iface1": "GigabitEthernet0/1", "node2": "nfv-server", "iface2": "eth0" },
+    { "node1": "sdwan-a", "iface1": "GigabitEthernet0/0", "node2": "sdwan-b", "iface2": "GigabitEthernet0/0" },
+    { "node1": "sdwan-a", "iface1": "GigabitEthernet0/1", "node2": "sdwan-b", "iface2": "GigabitEthernet0/1" },
+    { "node1": "sdwan-b", "iface1": "GigabitEthernet0/2", "node2": "sdwan-c", "iface2": "GigabitEthernet0/0" },
+    { "node1": "nat-inside-host", "iface1": "eth0", "node2": "nat-gw", "iface2": "GigabitEthernet0/0" },
+    { "node1": "nat-gw", "iface1": "GigabitEthernet0/1", "node2": "nat-ext", "iface2": "GigabitEthernet0/0" },
+    { "node1": "nat-ext", "iface1": "GigabitEthernet0/1", "node2": "nat-outside-host", "iface2": "eth0" },
+    { "node1": "evpn-spine", "iface1": "Ethernet1", "node2": "evpn-leaf1", "iface2": "Ethernet1" },
+    { "node1": "evpn-spine", "iface1": "Ethernet2", "node2": "evpn-leaf2", "iface2": "Ethernet1" },
+    { "node1": "evpn-spine", "iface1": "Ethernet3", "node2": "evpn-leaf3", "iface2": "Ethernet1" },
+    { "node1": "evpn-host1", "iface1": "eth0", "node2": "evpn-leaf1", "iface2": "Vlan10" },
+    { "node1": "evpn-host2", "iface1": "eth0", "node2": "evpn-leaf2", "iface2": "Vlan20" },
+    { "node1": "ospf-eigrp-asbr", "iface1": "GigabitEthernet0/0", "node2": "ospf-abr", "iface2": "GigabitEthernet0/0" },
+    { "node1": "ospf-eigrp-asbr", "iface1": "GigabitEthernet0/1", "node2": "ospf-nssa", "iface2": "GigabitEthernet0/0" },
+    { "node1": "ospf-eigrp-asbr", "iface1": "GigabitEthernet0/2", "node2": "eigrp-peer", "iface2": "GigabitEthernet0/0" },
+    { "node1": "ospf-abr", "iface1": "GigabitEthernet0/1", "node2": "ospf-stub", "iface2": "GigabitEthernet0/0" },
+    { "node1": "v6-r1", "iface1": "GigabitEthernet0/0", "node2": "v6-r2", "iface2": "GigabitEthernet0/0" },
+    { "node1": "v6-r2", "iface1": "GigabitEthernet0/1", "node2": "v6-r3", "iface2": "GigabitEthernet0/0" }
+  ],
+  "checks": [
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "nfv-r1",
+        "src_ip": "10.30.10.10",
+        "dst_ip": "10.30.20.10",
+        "ip_protocol": "tcp",
+        "src_port": 55000,
+        "dst_port": 443
+      },
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "nfv-r1",
+        "src_ip": "10.30.10.10",
+        "dst_ip": "10.30.20.10",
+        "ip_protocol": "tcp",
+        "src_port": 55001,
+        "dst_port": 23
+      },
+      "expect": {
+        "mode": "subset",
+        "rows": [{ "disposition": "denied_in" }]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "src_nodes": ["nfv-r1"],
+        "dst_ips": ["10.30.20.10/32"],
+        "ip_protocols": ["tcp"],
+        "dst_ports": ["443"]
+      },
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "src_nodes": ["nfv-r1"],
+        "dst_ips": ["10.30.20.10/32"],
+        "ip_protocols": ["tcp"],
+        "dst_ports": ["23"]
+      },
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "nfv_chains",
+      "params": {},
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "sdwan_paths",
+      "params": {
+        "dst_ip": "10.90.1.50"
+      },
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "sdwan_paths",
+      "params": {
+        "dst_ip": "2001:db8:90::50"
+      },
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "sdwan_paths",
+      "params": {
+        "dst_ip": "10.99.99.99"
+      },
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "nat-ext",
+        "src_ip": "203.0.113.10",
+        "dst_ip": "198.51.100.10",
+        "ip_protocol": "tcp",
+        "src_port": 56000,
+        "dst_port": 443
+      },
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "src_nodes": ["nat-ext"],
+        "dst_ips": ["198.51.100.10/32"],
+        "ip_protocols": ["tcp"],
+        "dst_ports": ["443"]
+      },
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "src_nodes": ["nat-ext"],
+        "dst_ips": ["198.51.100.1/32"],
+        "ip_protocols": ["tcp"],
+        "dst_ports": ["443"]
+      },
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "nat-gw",
+        "src_ip": "10.50.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 56001,
+        "dst_port": 443
+      },
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "evpn-leaf1",
+        "start_vrf": "TENANT",
+        "src_ip": "10.60.1.10",
+        "dst_ip": "10.60.2.10",
+        "ip_protocol": "tcp",
+        "src_port": 57000,
+        "dst_port": 443
+      },
+      "expect": {
+        "mode": "subset",
+        "rows": [{ "disposition": "accepted" }]
+      }
+    },
+    {
+      "question": "evpn_rib",
+      "params": { "nodes": ["evpn-leaf1", "evpn-leaf2"] },
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "vxlan_edges",
+      "params": {},
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "vxlan_vni_properties",
+      "params": {},
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "evpn_l3_vni_properties",
+      "params": {},
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "vxlan_underlay_reachability",
+      "params": {},
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "ospf_session_compatibility",
+      "params": {},
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "ospf_edges",
+      "params": {},
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "ospf_process_configuration",
+      "params": {},
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "ospf_area_configuration",
+      "params": {},
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "ospf_interface_configuration",
+      "params": {},
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "eigrp_edges",
+      "params": {},
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["ospf-eigrp-asbr", "ospf-abr", "ospf-stub", "ospf-nssa"] },
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["v6-r1", "v6-r2", "v6-r3"] },
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "bgp_rib",
+      "params": { "nodes": ["v6-r1", "v6-r2", "v6-r3"] },
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "v6-r1",
+        "src_ip": "2001:db8:300:1::10",
+        "dst_ip": "2001:db8:303::10",
+        "ip_protocol": "tcp",
+        "src_port": 58000,
+        "dst_port": 443
+      },
+      "expect": { "mode": "non_empty" }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "src_nodes": ["v6-r1"],
+        "dst_ips": ["2001:db8:303::10/128"],
+        "ip_protocols": ["tcp"],
+        "dst_ports": ["443"]
+      },
+      "expect": { "mode": "non_empty" }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "block_vxlan_underlay_udp_4789",
+      "condition": "Block UDP 4789 on evpn-spine to exercise EVPN underlay unreachable branch in traceroute.rs.",
+      "replace_cli": {
+        "device": "evpn-spine",
+        "target": "interface Ethernet1\n  no switchport\n  ip address 10.60.11.1/30",
+        "replacement": "ip access-list BLOCK_VXLAN\n  10 deny udp any any eq 4789\n  20 permit ip any any\ninterface Ethernet1\n  no switchport\n  ip address 10.60.11.1/30\n  ip access-group BLOCK_VXLAN in"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "evpn-leaf1",
+            "start_vrf": "TENANT",
+            "src_ip": "10.60.1.10",
+            "dst_ip": "10.60.2.10",
+            "ip_protocol": "tcp",
+            "src_port": 57001,
+            "dst_port": 443
+          },
+          "expect": { "mode": "non_empty" }
+        }
+      ]
+    }
+  ]
+}

@@ -26,26 +26,26 @@ from typing import Literal, cast
 Mode = Literal["pure", "combined"]
 
 # Floors ratcheted ~0.5-0.8% below measured baselines for deterministic CI.
-PURE_AGGREGATE_FLOOR: float = 84.2
+PURE_AGGREGATE_FLOOR: float = 86.5
 PURE_CRATE_FLOORS: dict[str, float] = {
-    "hier_config_cloud": 91.8,
-    "hier_config_codecs": 89.2,
-    "hier_config_dataplane": 82.0,
-    "hier_config_ir": 76.9,
-    "hier_config_questions": 76.2,
-    "hier_config_topology": 80.7,
+    "hier_config_cloud": 92.0,
+    "hier_config_codecs": 90.9,
+    "hier_config_dataplane": 83.2,
+    "hier_config_ir": 78.5,
+    "hier_config_questions": 84.0,
+    "hier_config_topology": 81.4,
 }
 
-COMBINED_AGGREGATE_FLOOR: float = 87.4
+COMBINED_AGGREGATE_FLOOR: float = 89.4
 COMBINED_CRATE_FLOORS: dict[str, float] = {
-    "hier_config_cloud": 91.8,
-    "hier_config_codecs": 89.6,
+    "hier_config_cloud": 92.0,
+    "hier_config_codecs": 91.2,
     "hier_config_core": 91.5,
-    "hier_config_dataplane": 86.7,
-    "hier_config_ir": 83.9,
-    "hier_config_questions": 81.3,
+    "hier_config_dataplane": 87.8,
+    "hier_config_ir": 85.4,
+    "hier_config_questions": 88.5,
     "hier_config_simd": 77.6,
-    "hier_config_topology": 89.9,
+    "hier_config_topology": 90.4,
 }
 
 

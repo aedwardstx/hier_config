@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "name": "boost3_codecs_junos_xr_nxos_ios_mcdc",
+  "description": "High-leverage declarative codec coverage boost for juniper_junos, cisco_xr, cisco_nxos, cisco_ios, ios_family, mpls_codecs, aaa_snmp_codecs, and cross-vendor render_targets across all core platforms.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "junos-mcdc1",
+      "platform": "JUNIPER_JUNOS",
+      "render_targets": [
+        "CISCO_IOS",
+        "CISCO_XR",
+        "CISCO_NXOS",
+        "ARISTA_EOS",
+        "ARUBA_AOSCX",
+        "HP_PROCURVE",
+        "NOKIA_SRL",
+        "VYOS"
+      ],
+      "config": "set system host-name junos-mcdc1\nset system authentication-order [ tacplus password ]\nset snmp community corp_ro authorization read-only\nset snmp community corp_ro clients 10.1.0.0/24\nset snmp community corp_rw authorization read-write\nset chassis aggregated-devices ethernet device-count 16\nset event-options policy EV1 events SYSTEM\nset interfaces lo0 unit 0 family inet address 10.255.1.1/32\nset interfaces lo0 unit 0 family inet6 address 2001:db8:ff::1/128\nset interfaces lo0 unit 0 family iso address 49.0001.0102.5500.1001.00\nset interfaces ge-0/0/0 unit 0 family inet address 10.1.0.1/30\nset interfaces ge-0/0/0 unit 0 family inet rpf-check\nset interfaces ge-0/0/0 unit 0 family inet filter input filter-name FILT_V4\nset interfaces ge-0/0/0 unit 0 family inet filter output filter-name FILT_V4_OUT\nset interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:1::1/64\nset interfaces ge-0/0/0 unit 0 family inet6 rpf-check mode loose\nset interfaces ge-0/0/0 unit 0 family inet6 filter input filter-name FILT_V6\nset interfaces ge-0/0/0 unit 0 family inet6 filter output filter-name FILT_V6_OUT\nset interfaces ge-0/0/0 unit 0 family iso\nset interfaces ge-0/0/2 unit 0 encapsulation frame-relay\nset interfaces ae0 esi auto-derive\nset interfaces ae0 esi single-active\nset interfaces ae1 esi 00:11:22:33:44:55:66:77:88:99\nset interfaces ae1 esi all-active\nset interfaces irb unit 10 family inet address 10.10.10.2/24 virtual-gateway-address 10.10.10.1\nset interfaces irb unit 10 family inet6 address 2001:db8:10::2/64 virtual-gateway-address 2001:db8:10::1\nset firewall family inet filter FILT_V4 term t1 from dscp [ ef af41 ]\nset firewall family inet filter FILT_V4 term t1 from interface ge-0/0/0.0\nset firewall family inet filter FILT_V4 term t1 from interface-group 1\nset firewall family inet filter FILT_V4 term t1 from interface-group-except 2\nset firewall family inet filter FILT_V4 term t1 from tcp-flags syn\nset firewall family inet filter FILT_V4 term t1 from icmp-type 8\nset firewall family inet filter FILT_V4 term t1 from icmp-code 0\nset firewall family inet filter FILT_V4 term t1 then log\nset firewall family inet filter FILT_V4 term t1 then accept\nset firewall family inet filter FILT_V4_OUT term t1 from destination-port 443\nset firewall family inet filter FILT_V4_OUT term t1 then discard\nset firewall family inet6 filter FILT_V6 term t1 from traffic-class [ ef af21 ]\nset firewall family inet6 filter FILT_V6 term t1 then accept\nset firewall family inet6 filter FILT_V6_OUT term t1 then accept\nset routing-options router-id 10.255.1.1\nset routing-options autonomous-system 65001\nset routing-options static defaults no-resolve\nset routing-options static route 10.90.0.0/24 next-hop 10.1.0.2\nset policy-options condition COND_CORE if-route-exists 10.99.0.0/24\nset policy-options condition COND_CORE if-route-exists table inet.0\nset policy-options policy-statement POL_COND term t1 from condition COND_CORE\nset policy-options policy-statement POL_COND term t1 then accept\nset policy-options policy-statement POL_COND then default-action reject\nset routing-instances CUST_EVPN instance-type vrf\nset routing-instances CUST_EVPN vrf-table-label\nset routing-instances CUST_EVPN route-distinguisher 65001:100\nset routing-instances CUST_EVPN vrf-target target:65001:100\nset routing-instances CUST_EVPN protocols evpn ip-prefix-routes advertise direct-nexthop\nset routing-instances CUST_EVPN protocols evpn irb-symmetric-routing\nset protocols bgp group EBGP type external\nset protocols bgp group EBGP extended-nexthop\nset protocols bgp group EBGP neighbor 10.1.0.2 peer-as 65002\nset protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0\nset protocols ospf3 realm ipv6-multicast area 0.0.0.0 interface ge-0/0/0.0\nset protocols isis interface ge-0/0/0.0 bfd-liveness-detection minimum-receive-interval 50\nset protocols isis interface ge-0/0/0.0 bfd-liveness-detection transmit-interval minimum-interval 50\nset protocols isis interface ge-0/0/0.0 bfd-liveness-detection multiplier 3\nset protocols mpls interface ge-0/0/0.0\nset protocols mpls interface ge-0/0/0.0 te-metric 50\nset protocols mpls interface ge-0/0/0.0 srlg FIBER_A\nset protocols mpls label-switched-path LSP_1 to 10.255.2.1\nset protocols mpls label-switched-path LSP_1 bandwidth 100000\nset protocols mpls label-switched-path LSP_1 priority 3 3\nset protocols rsvp interface ge-0/0/0.0\nset protocols rsvp interface ge-0/0/0.0 bandwidth 100000\nset protocols ldp interface ge-0/0/0.0\nset protocols ldp transport-address 10.255.1.1\nset protocols source-packet-routing srgb start-label 16000\nset protocols source-packet-routing srgb index-range 8000\n"
+    },
+    {
+      "name": "xr-mcdc1",
+      "platform": "CISCO_XR",
+      "render_targets": [
+        "CISCO_IOS",
+        "CISCO_NXOS",
+        "ARISTA_EOS",
+        "JUNIPER_JUNOS",
+        "ARUBA_AOSCX",
+        "NOKIA_SRL",
+        "HUAWEI_VRP",
+        "HP_COMWARE5",
+        "FORTINET_FORTIOS",
+        "VYOS",
+        "RUCKUS_FASTIRON"
+      ],
+      "config": "hostname xr-mcdc1\nhw-module profile tcam format access-list ipv4\nfpd auto-upgrade enable\ncdp\naaa accounting update newinfo\nflow exporter-map FEM1\n  version v9\nextcommunity-set rt EC_RT\n  65002:100\nend-set\nextcommunity-set soo EC_SOO\n  65002:200\nend-set\nextcommunity-set opaque EC_OPQ\n  100\nend-set\nextcommunity-set cost EC_COST\n  igp:1:100\nend-set\nextcommunity-set bandwidth EC_BW\n  65002:1000\nend-set\nclass-map match-any CM_XR_PREC\n  match precedence routine\n  match precedence flash-override\n  end-class-map\ninterface Loopback0\n  ipv4 address 10.255.2.1 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n  ipv4 address 10.1.0.2 255.255.255.252\n  no shutdown\ninterface TenGigE0/0/0/1\n  ipv4 address 10.1.1.1 255.255.255.252\n  no shutdown\ninterface TwentyFiveGigE0/0/0/2\n  ipv4 address 10.1.2.1 255.255.255.252\n  no shutdown\ninterface FortyGigE0/0/0/3\n  ipv4 address 10.1.3.1 255.255.255.252\n  no shutdown\ninterface HundredGigE0/0/0/4\n  ipv4 address 10.1.4.1 255.255.255.252\n  no shutdown\ninterface Bundle-Ether1\n  ipv4 address 10.1.5.1 255.255.255.252\n  no shutdown\ninterface MgmtEth0/RP0/CPU0/0\n  ipv4 address 192.168.100.2 255.255.255.0\n  no shutdown\nrouter ospf 1\n  router-id 10.255.2.1\n  area 0\n    interface GigabitEthernet0/0/0/0\n      mtu-ignore enable\nrouter bgp 65002\n  bgp router-id 10.255.2.1\n  address-family ipv4 unicast\n    network 10.255.2.1/32\n  address-family vpnv6 unicast\n  neighbor 10.1.0.1\n    remote-as 65001\n    capability extended-nexthop\n    address-family ipv4 unicast\n      send-community-ebgp\n      send-extended-community-ebgp\n      soft-reconfiguration inbound always\nrouter isis CORE\n  net 49.0001.0102.5500.2001.00\n  address-family ipv4 unicast\n    segment-routing mpls sr-prefer\n  interface Loopback0\n    address-family ipv4 unicast\n      prefix-sid index 10 strict-spf no-php-flag n-flag-clear\n  interface GigabitEthernet0/0/0/0\n    address-family ipv4 unicast\n      fast-reroute per-prefix\n        ti-lfa enable\n        tiebreaker lowest-backup-metric index 10\n        tiebreaker linecard-disjoint index 20\nsegment-routing\n  global-block 16000 23999\n  traffic-eng\n    segment-list SL1\n      index 10 mpls label 16010\n      index 20 mpls node-sid ipv4 10.255.1.1\n    policy POL_SR1\n      color 100 end-point ipv4 10.255.1.1\n      candidate-paths\n        preference 100\n          explicit segment-list SL1\n        preference 200\n          dynamic\n            metric\n              type te\n    on-demand color 200\n      dynamic\n        metric\n          type latency\nmpls ldp\n  router-id 10.255.2.1\n  interface GigabitEthernet0/0/0/0\nrsvp\n  interface GigabitEthernet0/0/0/0\n    bandwidth 100000\nexplicit-path name EP_XR1\n  index 10 next-address strict ipv4 unicast 10.1.0.1\n  index 20 next-address loose ipv4 unicast 10.255.1.1\ninterface tunnel-te1\n  ipv4 unnumbered Loopback0\n  destination 10.255.1.1\n  signalled-bandwidth 50000\n  priority 3 3\n  autoroute announce\n  fast-reroute\n  path-option 10 explicit name EP_XR1\n  path-option 20 dynamic\nsrlg\n  interface GigabitEthernet0/0/0/0\n    value 100\nperformance-measurement\n  interface GigabitEthernet0/0/0/0\n    delay-measurement\n"
+    },
+    {
+      "name": "nxos-mcdc1",
+      "platform": "CISCO_NXOS",
+      "render_targets": [
+        "CISCO_IOS",
+        "CISCO_XR",
+        "ARISTA_EOS",
+        "JUNIPER_JUNOS"
+      ],
+      "config": "hostname nxos-mcdc1\nfeature bgp\nfeature ospf\nsystem jumbomtu 9216\nhardware access-list tcam region racl 512\ninterface breakout module 1 port 1 map 10g-4x\nvsan database\n  vsan 10 name SAN_A\naaa authentication login error-enable\ncfs eth distribute\nno feature telnet\nspanning-tree loopguard default\ninterface loopback0\n  ip address 10.255.3.1/32\ninterface port-channel10\n  switchport\n  switchport mode trunk\n  switchport trunk mode on\ninterface Ethernet1/1\n  no switchport\n  ip address 10.2.0.1/30\n  isis passive-interface\n  ip verify unicast reverse-path\n  no shutdown\nrouter bgp 65003\n  router-id 10.255.3.1\n  neighbor 10.2.0.2\n    remote-as 65004\n    capability extended-nexthop\n    address-family ipv4 unicast\n      soft-reconfiguration inbound always\n"
+    },
+    {
+      "name": "ios-mcdc1",
+      "platform": "CISCO_IOS",
+      "render_targets": [
+        "CISCO_XR",
+        "CISCO_NXOS",
+        "ARISTA_EOS",
+        "JUNIPER_JUNOS",
+        "ARUBA_AOSCX",
+        "HP_PROCURVE",
+        "HP_COMWARE5",
+        "HUAWEI_VRP",
+        "NOKIA_SRL",
+        "FORTINET_FORTIOS",
+        "VYOS",
+        "RUCKUS_FASTIRON"
+      ],
+      "config": "hostname ios-mcdc1\nservice timestamps debug datetime msec\nsdm prefer routing\nsystem mtu jumbo 9000\naaa new-model\ntacacs-server directed-request\nlldp run\nlogin on-success log\nswitch 1 provision ws-c3850-48p\nevent manager applet EEM_TEST\n  event none\n  action 1.0 syslog msg \"hi\"\nwsma agent exec\n  profile P1\nvrf definition CUST_STITCH\n  rd 65004:100\n  address-family ipv4\n    route-target import 65004:100 stitching\n    route-target export 65004:100 stitching\nmpls ip\nmpls label range 16000 23999\nmpls ldp explicit-null\nmpls ldp\n  no shutdown\n  router-id 10.255.4.1\n  explicit-null\nsegment-routing mpls\n  global-block 16000 23999\nip explicit-path name EP_IOS1\n  index 10 next-address strict 10.2.0.1\n  index 20 next-address loose 10.255.3.1\nip access-list extended ACL_V4_IN\n  permit tcp 10.2.0.0 0.0.0.255 any eq nicname\n  permit ip any any\nip access-list extended ACL_V4_OUT\n  permit ip any any\nipv6 access-list ACL_V6_IN\n  permit ipv6 any any\nipv6 access-list ACL_V6_OUT\n  permit ipv6 any any\nip community-list standard CL1 permit 65004:100\nroute-map RM_EXACT permit 10\n  match community CL1 exact-match\nroute-map RM_ADV permit 10\n  match ip address ACL_V4_IN\nroute-map RM_NONEXIST permit 10\n  match ip address ACL_V4_OUT\ninterface Loopback0\n  ip address 10.255.4.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.2.0.2 255.255.255.252\n  snmp trap link-status\n  nmsp attachment suppress\n  ip verify unicast reverse-path\n  ip verify unicast source reachable-via rx allow-default\n  ip access-group ACL_V4_IN in\n  ip access-group ACL_V4_OUT out\n  ipv6 traffic-filter ACL_V6_IN in\n  ipv6 traffic-filter ACL_V6_OUT out\n  mpls ip\n  mpls traffic-eng tunnels\n  mpls traffic-eng administrative-weight 50\n  ip rsvp bandwidth 100000\n  isis mpls ldp sync\n  isis address-family fast-reroute ti-lfa mode node-protection\n  no shutdown\ninterface TenGigabitEthernet0/1\n  ip address 10.2.1.1 255.255.255.252\n  isis address-family fast-reroute ti-lfa mode link-protection\n  no shutdown\ninterface Port-channel1\n  no shutdown\nrouter bgp 65004\n  bgp router-id 10.255.4.1\n  neighbor 10.2.0.1 remote-as 65003\n  neighbor 10.2.0.1 capability extended-nexthop\n  neighbor 10.2.0.1 advertise-map RM_ADV non-exist-map RM_NONEXIST\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "junos-mcdc1",
+      "iface1": "ge-0/0/0.0",
+      "node2": "xr-mcdc1",
+      "iface2": "GigabitEthernet0/0/0/0"
+    },
+    {
+      "node1": "nxos-mcdc1",
+      "iface1": "Ethernet1/1",
+      "node2": "ios-mcdc1",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "node_properties",
+      "expect": { "min_rows": 4 }
+    },
+    {
+      "question": "interface_properties",
+      "expect": { "min_rows": 12 }
+    },
+    {
+      "question": "bgp_session_status",
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "ospf_process_configuration",
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "routes",
+      "expect": { "min_rows": 8 }
+    },
+    {
+      "question": "vendor_extensions",
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "management_posture",
+      "expect": { "min_rows": 1 }
+    }
+  ]
+}
