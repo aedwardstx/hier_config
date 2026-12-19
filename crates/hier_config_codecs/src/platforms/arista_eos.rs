@@ -2135,24 +2135,7 @@ fn lower_bgp_stanza(
             child_text,
             "address-family ipv4" | "address-family ipv4 unicast"
         ) {
-            let mut all_consumed = true;
-            for af_cid in tree.arena[cid].children.iter() {
-                if let Some(af_child) = tree.get(af_cid)
-                    && af_child.is_leaf()
-                    && lower_eos_bgp_child(
-                        af_child.text.trim(),
-                        &mut default_proc,
-                        model.structure_references_mut(),
-                    )
-                {
-                    consumed.mark(af_cid);
-                } else {
-                    all_consumed = false;
-                }
-            }
-            if all_consumed {
-                consumed.mark(cid);
-            }
+            lower_eos_bgp_ipv4_af_children(tree, cid, &mut default_proc, model, consumed);
             continue;
         }
         if let Some(vlan_s) = child_text.strip_prefix("vlan ").map(str::trim)
@@ -2788,8 +2771,41 @@ fn parse_import_localpref_policy(name: Option<&str>) -> Option<u32> {
 /// Populates `model.aaa_servers` and VRF structure references from EOS
 /// `aaa group server tacacs+ <group>` (`server <ip> [vrf <vrf>]`) and
 /// `tacacs-server host <ip> [vrf <vrf>]` directives (#8156).
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn lower_eos_tacacs_vrf_refs(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
+    fn add_tacacs_server(
+        model: &mut NeutralConfig,
+        group_name: &str,
+        addr: &str,
+        vrf_opt: Option<&str>,
+    ) {
+        let grp = model
+            .management_mut()
+            .aaa
+            .server_groups
+            .entry(group_name.to_string())
+            .or_insert_with(|| hier_config_ir::AaaServerGroup {
+                name: group_name.to_string(),
+                protocol: hier_config_ir::AaaGroupProtocol::TacacsPlus,
+                vrf: vrf_opt.map(ToString::to_string),
+                source_iface: None,
+                servers: Vec::new(),
+            });
+        if grp.vrf.is_none()
+            && let Some(v) = vrf_opt
+        {
+            grp.vrf = Some(v.to_string());
+        }
+        if !grp.servers.iter().any(|s| s.host == addr) {
+            grp.servers.push(hier_config_ir::AaaGroupMember {
+                host: addr.to_string(),
+                port: None,
+                key: None,
+                timeout_secs: None,
+                ..hier_config_ir::AaaGroupMember::default()
+            });
+        }
+    }
+
     for top_id in tree.arena[tree.root].children.iter() {
         let text = tree.arena[top_id].text.trim();
         if let Some(group_name) = text
@@ -2807,30 +2823,10 @@ fn lower_eos_tacacs_vrf_refs(tree: &Tree, model: &mut NeutralConfig, consumed: &
                 let tokens: Vec<&str> = line.split_whitespace().collect();
                 match tokens.as_slice() {
                     ["server", addr] => {
-                        let grp = model
-                            .management_mut()
-                            .aaa
-                            .server_groups
-                            .entry(group_name.to_string())
-                            .or_insert_with(|| hier_config_ir::AaaServerGroup {
-                                name: group_name.to_string(),
-                                protocol: hier_config_ir::AaaGroupProtocol::TacacsPlus,
-                                vrf: None,
-                                source_iface: None,
-                                servers: Vec::new(),
-                            });
-                        if !grp.servers.iter().any(|s| s.host == *addr) {
-                            grp.servers.push(hier_config_ir::AaaGroupMember {
-                                host: (*addr).to_string(),
-                                port: None,
-                                key: None,
-                                timeout_secs: None,
-                                ..hier_config_ir::AaaGroupMember::default()
-                            });
-                        }
+                        add_tacacs_server(model, group_name, addr, None);
                         consumed.mark(cid);
                     }
-                    ["server", addr, "vrf", vrf_name] => {
+                    ["server", addr, "vrf", vrf_name, rest @ ..] => {
                         ios_family::push_ref(
                             model.structure_references_mut(),
                             StructureKind::Vrf,
@@ -2838,69 +2834,14 @@ fn lower_eos_tacacs_vrf_refs(tree: &Tree, model: &mut NeutralConfig, consumed: &
                             format!("aaa group server tacacs+ {group_name} server"),
                             line,
                         );
-                        let grp = model
-                            .management_mut()
-                            .aaa
-                            .server_groups
-                            .entry(group_name.to_string())
-                            .or_insert_with(|| hier_config_ir::AaaServerGroup {
-                                name: group_name.to_string(),
-                                protocol: hier_config_ir::AaaGroupProtocol::TacacsPlus,
-                                vrf: Some((*vrf_name).to_string()),
-                                source_iface: None,
-                                servers: Vec::new(),
-                            });
-                        if grp.vrf.is_none() {
-                            grp.vrf = Some((*vrf_name).to_string());
+                        add_tacacs_server(model, group_name, addr, Some(vrf_name));
+                        if rest.is_empty() {
+                            consumed.mark(cid);
+                        } else {
+                            all_children_clean = false;
                         }
-                        if !grp.servers.iter().any(|s| s.host == *addr) {
-                            grp.servers.push(hier_config_ir::AaaGroupMember {
-                                host: (*addr).to_string(),
-                                port: None,
-                                key: None,
-                                timeout_secs: None,
-                                ..hier_config_ir::AaaGroupMember::default()
-                            });
-                        }
-                        consumed.mark(cid);
                     }
-                    ["server", addr, "vrf", vrf_name, ..] => {
-                        ios_family::push_ref(
-                            model.structure_references_mut(),
-                            StructureKind::Vrf,
-                            *vrf_name,
-                            format!("aaa group server tacacs+ {group_name} server"),
-                            line,
-                        );
-                        let grp = model
-                            .management_mut()
-                            .aaa
-                            .server_groups
-                            .entry(group_name.to_string())
-                            .or_insert_with(|| hier_config_ir::AaaServerGroup {
-                                name: group_name.to_string(),
-                                protocol: hier_config_ir::AaaGroupProtocol::TacacsPlus,
-                                vrf: Some((*vrf_name).to_string()),
-                                source_iface: None,
-                                servers: Vec::new(),
-                            });
-                        if grp.vrf.is_none() {
-                            grp.vrf = Some((*vrf_name).to_string());
-                        }
-                        if !grp.servers.iter().any(|s| s.host == *addr) {
-                            grp.servers.push(hier_config_ir::AaaGroupMember {
-                                host: (*addr).to_string(),
-                                port: None,
-                                key: None,
-                                timeout_secs: None,
-                                ..hier_config_ir::AaaGroupMember::default()
-                            });
-                        }
-                        all_children_clean = false;
-                    }
-                    _ => {
-                        all_children_clean = false;
-                    }
+                    _ => all_children_clean = false,
                 }
             }
             if all_children_clean {
@@ -2914,33 +2855,15 @@ fn lower_eos_tacacs_vrf_refs(tree: &Tree, model: &mut NeutralConfig, consumed: &
                     .position(|&t| t == "vrf")
                     .and_then(|pos| tokens.get(pos + 1).copied());
                 if let Some(vrf_name) = vrf_opt {
-                    model.structure_references_mut().push(StructureRef {
-                        target: StructureId::new(StructureKind::Vrf, vrf_name),
-                        context: "tacacs-server host vrf".to_string(),
-                        line_text: Some(text.to_string()),
-                    });
+                    ios_family::push_ref(
+                        model.structure_references_mut(),
+                        StructureKind::Vrf,
+                        vrf_name,
+                        "tacacs-server host vrf".to_string(),
+                        text,
+                    );
                 }
-                let grp = model
-                    .management_mut()
-                    .aaa
-                    .server_groups
-                    .entry("tacacs+".to_string())
-                    .or_insert_with(|| hier_config_ir::AaaServerGroup {
-                        name: "tacacs+".to_string(),
-                        protocol: hier_config_ir::AaaGroupProtocol::TacacsPlus,
-                        vrf: vrf_opt.map(ToString::to_string),
-                        source_iface: None,
-                        servers: Vec::new(),
-                    });
-                if !grp.servers.iter().any(|s| s.host == addr) {
-                    grp.servers.push(hier_config_ir::AaaGroupMember {
-                        host: addr.to_string(),
-                        port: None,
-                        key: None,
-                        timeout_secs: None,
-                        ..hier_config_ir::AaaGroupMember::default()
-                    });
-                }
+                add_tacacs_server(model, "tacacs+", addr, vrf_opt);
             }
         }
     }
