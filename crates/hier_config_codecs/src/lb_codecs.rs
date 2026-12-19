@@ -161,59 +161,34 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
             let (block, next_idx) = collect_brace_block(&lines, idx);
             parse_f5_standalone_snat(&name, &block, model);
             idx = next_idx;
-        } else if let Some(rest) = trimmed.strip_prefix("ltm monitor ") {
-            let header = rest.trim_end_matches('{').trim();
-            let mut parts = header.split_whitespace();
+        } else if let Some((kind_tag, rest)) = trimmed
+            .strip_prefix("ltm monitor ")
+            .map(|r| ("monitor", r))
+            .or_else(|| trimmed.strip_prefix("ltm profile ").map(|r| ("profile", r)))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("ltm persistence ")
+                    .map(|r| ("persistence", r))
+            })
+        {
+            let mut parts = rest.trim_end_matches('{').split_whitespace();
             if let (Some(kind), Some(raw_name)) = (parts.next(), parts.next()) {
-                let mon_name = strip_f5_partition(raw_name).to_string();
-                model.defined_structures_mut().insert(StructureId::new(
-                    StructureKind::ServiceObjectGroup,
-                    format!("f5-monitor:{mon_name}"),
-                ));
-                monitors.insert(mon_name, kind.to_ascii_lowercase());
-            }
-            let (_block, next_idx) = if trimmed.contains('{') {
-                collect_brace_block(&lines, idx)
-            } else {
-                (Vec::new(), idx + 1)
-            };
-            idx = next_idx;
-        } else if let Some(rest) = trimmed.strip_prefix("ltm profile ") {
-            let header = rest.trim_end_matches('{').trim();
-            let mut parts = header.split_whitespace();
-            if let (Some(_kind), Some(raw_name)) = (parts.next(), parts.next()) {
-                let prof_name = strip_f5_partition(raw_name);
-                if !prof_name.is_empty() {
+                let obj_name = strip_f5_partition(raw_name);
+                if !obj_name.is_empty() {
                     model.defined_structures_mut().insert(StructureId::new(
                         StructureKind::ServiceObjectGroup,
-                        format!("f5-profile:{prof_name}"),
+                        format!("f5-{kind_tag}:{obj_name}"),
                     ));
+                    if kind_tag == "monitor" {
+                        monitors.insert(obj_name.to_string(), kind.to_ascii_lowercase());
+                    }
                 }
             }
-            let (_block, next_idx) = if trimmed.contains('{') {
-                collect_brace_block(&lines, idx)
+            idx = if trimmed.contains('{') {
+                collect_brace_block(&lines, idx).1
             } else {
-                (Vec::new(), idx + 1)
+                idx + 1
             };
-            idx = next_idx;
-        } else if let Some(rest) = trimmed.strip_prefix("ltm persistence ") {
-            let header = rest.trim_end_matches('{').trim();
-            let mut parts = header.split_whitespace();
-            if let (Some(_kind), Some(raw_name)) = (parts.next(), parts.next()) {
-                let pers_name = strip_f5_partition(raw_name);
-                if !pers_name.is_empty() {
-                    model.defined_structures_mut().insert(StructureId::new(
-                        StructureKind::ServiceObjectGroup,
-                        format!("f5-persistence:{pers_name}"),
-                    ));
-                }
-            }
-            let (_block, next_idx) = if trimmed.contains('{') {
-                collect_brace_block(&lines, idx)
-            } else {
-                (Vec::new(), idx + 1)
-            };
-            idx = next_idx;
         } else if let Some(rest) = trimmed.strip_prefix("ltm rule ") {
             let name = strip_f5_partition(rest.trim_end_matches('{').trim()).to_string();
             let (block, next_idx) = collect_brace_block(&lines, idx);
@@ -757,21 +732,16 @@ fn parse_a10_bgp(asn: u32, children: &[&str], model: &mut NeutralConfig) -> bool
                 proc.maximum_paths = Some(mp);
             }
         } else if let Some(rest) = line.strip_prefix("network ") {
-            if let Some(pfx) = parse_a10_ipv4_address(rest) {
+            let pfx_opt = parse_a10_ipv4_address(rest).or_else(|| {
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                (toks.len() >= 3 && toks[1] == "mask")
+                    .then(|| parse_a10_ipv4_address(&format!("{} {}", toks[0], toks[2])))
+                    .flatten()
+            });
+            if let Some(pfx) = pfx_opt {
                 let ip_pfx = IpPrefix::V4(pfx);
                 if !proc.networks.contains(&ip_pfx) {
                     proc.networks.push(ip_pfx);
-                }
-            } else {
-                let toks: Vec<&str> = rest.split_whitespace().collect();
-                if toks.len() >= 3
-                    && toks[1] == "mask"
-                    && let Some(pfx) = parse_a10_ipv4_address(&format!("{} {}", toks[0], toks[2]))
-                {
-                    let ip_pfx = IpPrefix::V4(pfx);
-                    if !proc.networks.contains(&ip_pfx) {
-                        proc.networks.push(ip_pfx);
-                    }
                 }
             }
         } else if let Some(rest) = line.strip_prefix("aggregate-address ") {
@@ -806,19 +776,15 @@ fn parse_a10_bgp(asn: u32, children: &[&str], model: &mut NeutralConfig) -> bool
                             nbr.update_source = Some((*src).to_string());
                         }
                     }
-                    Some(["filter-list", fl, "in"]) => {
-                        nbr.filter_list_in = Some((*fl).to_string());
+                    Some(["filter-list", fl, dir @ ("in" | "out")]) => {
+                        if *dir == "in" {
+                            nbr.filter_list_in = Some((*fl).to_string());
+                        } else {
+                            nbr.filter_list_out = Some((*fl).to_string());
+                        }
                         model.structure_references_mut().push(StructureRef {
                             target: StructureId::new(StructureKind::AsPathAccessList, *fl),
-                            context: format!("bgp neighbor {peer_ip} filter-list in"),
-                            line_text: None,
-                        });
-                    }
-                    Some(["filter-list", fl, "out"]) => {
-                        nbr.filter_list_out = Some((*fl).to_string());
-                        model.structure_references_mut().push(StructureRef {
-                            target: StructureId::new(StructureKind::AsPathAccessList, *fl),
-                            context: format!("bgp neighbor {peer_ip} filter-list out"),
+                            context: format!("bgp neighbor {peer_ip} filter-list {dir}"),
                             line_text: None,
                         });
                     }

@@ -101,6 +101,50 @@ fn populate_builtin_asa_service_objects(model: &mut NeutralConfig) {
 }
 
 /// Parses a Cisco ASA running configuration into a [`NeutralConfig`].
+fn ensure_asa_network_group(model: &mut NeutralConfig, gname: &str) {
+    model
+        .security_mut()
+        .network_object_groups
+        .entry(gname.to_string())
+        .or_insert_with(|| Arc::new(NetworkObjectGroup::new(gname)));
+    model
+        .defined_structures_mut()
+        .insert(StructureId::new(StructureKind::NetworkObjectGroup, gname));
+}
+
+fn ensure_asa_service_group(model: &mut NeutralConfig, gname: &str) {
+    model
+        .security_mut()
+        .service_object_groups
+        .entry(gname.to_string())
+        .or_insert_with(|| Arc::new(ServiceObjectGroup::new(gname)));
+    model
+        .defined_structures_mut()
+        .insert(StructureId::new(StructureKind::ServiceObjectGroup, gname));
+}
+
+fn parse_ip_mask_prefix(ip_tok: &str, mask_tok: &str) -> Option<Ipv4Prefix> {
+    let (ip, mask) = (
+        ip_tok.parse::<Ipv4Addr>().ok()?,
+        mask_tok.parse::<Ipv4Addr>().ok()?,
+    );
+    Ipv4Prefix::new(ip, mask_to_prefix_len(mask)?).ok()
+}
+
+fn push_asa_ref(
+    model: &mut NeutralConfig,
+    kind: StructureKind,
+    target: impl Into<String>,
+    context: impl Into<String>,
+    line: &str,
+) {
+    model.structure_references_mut().push(StructureRef {
+        target: StructureId::new(kind, target),
+        context: context.into(),
+        line_text: Some(line.to_string()),
+    });
+}
+
 #[must_use]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
@@ -157,37 +201,19 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                 current_stanza = Some(AsaStanza::Interface(ifname));
                 continue;
             }
-            if let Some(rest) = trimmed.strip_prefix("object-group network ") {
-                let gname = rest.trim().to_string();
-                model
-                    .security_mut()
-                    .network_object_groups
-                    .entry(gname.clone())
-                    .or_insert_with(|| Arc::new(NetworkObjectGroup::new(gname.clone())));
-                model.defined_structures_mut().insert(StructureId::new(
-                    StructureKind::NetworkObjectGroup,
-                    gname.clone(),
-                ));
+            if let Some((gname, is_single_object)) = trimmed
+                .strip_prefix("object-group network ")
+                .map(|r| (r.trim().to_string(), false))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix("object network ")
+                        .map(|r| (r.trim().to_string(), true))
+                })
+            {
+                ensure_asa_network_group(&mut model, &gname);
                 current_stanza = Some(AsaStanza::NetworkObjectGroup {
                     name: gname,
-                    is_single_object: false,
-                });
-                continue;
-            }
-            if let Some(rest) = trimmed.strip_prefix("object network ") {
-                let gname = rest.trim().to_string();
-                model
-                    .security_mut()
-                    .network_object_groups
-                    .entry(gname.clone())
-                    .or_insert_with(|| Arc::new(NetworkObjectGroup::new(gname.clone())));
-                model.defined_structures_mut().insert(StructureId::new(
-                    StructureKind::NetworkObjectGroup,
-                    gname.clone(),
-                ));
-                current_stanza = Some(AsaStanza::NetworkObjectGroup {
-                    name: gname,
-                    is_single_object: true,
+                    is_single_object,
                 });
                 continue;
             }
@@ -201,15 +227,7 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                         Some("tcp-udp") => AsaServiceGroupProto::TcpUdp,
                         _ => AsaServiceGroupProto::Untyped,
                     };
-                    model
-                        .security_mut()
-                        .service_object_groups
-                        .entry(gname.clone())
-                        .or_insert_with(|| Arc::new(ServiceObjectGroup::new(gname.clone())));
-                    model.defined_structures_mut().insert(StructureId::new(
-                        StructureKind::ServiceObjectGroup,
-                        gname.clone(),
-                    ));
+                    ensure_asa_service_group(&mut model, &gname);
                     current_stanza = Some(AsaStanza::ServiceObjectGroup { name: gname, proto });
                 }
                 continue;
@@ -217,15 +235,7 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
             if let Some(rest) = trimmed.strip_prefix("object service ") {
                 let gname = rest.trim().to_string();
                 if !gname.is_empty() {
-                    model
-                        .security_mut()
-                        .service_object_groups
-                        .entry(gname.clone())
-                        .or_insert_with(|| Arc::new(ServiceObjectGroup::new(gname.clone())));
-                    model.defined_structures_mut().insert(StructureId::new(
-                        StructureKind::ServiceObjectGroup,
-                        gname.clone(),
-                    ));
+                    ensure_asa_service_group(&mut model, &gname);
                     current_stanza = Some(AsaStanza::ServiceObjectGroup {
                         name: gname,
                         proto: AsaServiceGroupProto::Untyped,
@@ -237,15 +247,7 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                 let gname = rest.trim().to_string();
                 if !gname.is_empty() {
                     protocol_object_groups.entry(gname.clone()).or_default();
-                    model
-                        .security_mut()
-                        .service_object_groups
-                        .entry(gname.clone())
-                        .or_insert_with(|| Arc::new(ServiceObjectGroup::new(gname.clone())));
-                    model.defined_structures_mut().insert(StructureId::new(
-                        StructureKind::ServiceObjectGroup,
-                        gname.clone(),
-                    ));
+                    ensure_asa_service_group(&mut model, &gname);
                     current_stanza = Some(AsaStanza::ProtocolObjectGroup(gname));
                 }
                 continue;
@@ -331,10 +333,7 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                 } else if let Some(rest) = trimmed.strip_prefix("ip address ") {
                     let toks: Vec<&str> = rest.split_whitespace().collect();
                     if toks.len() >= 2
-                        && let (Ok(ip), Ok(mask)) =
-                            (toks[0].parse::<Ipv4Addr>(), toks[1].parse::<Ipv4Addr>())
-                        && let Some(plen) = mask_to_prefix_len(mask)
-                        && let Ok(pfx) = Ipv4Prefix::new(ip, plen)
+                        && let Some(pfx) = parse_ip_mask_prefix(toks[0], toks[1])
                         && let Some(iface) = model.interfaces.get_mut(ifname)
                         && !iface.ipv4_addresses().contains(&pfx)
                     {
@@ -416,11 +415,7 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                             }
                         }
                         Some("subnet") if toks.len() >= 3 => {
-                            if let (Ok(ip), Ok(mask)) =
-                                (toks[1].parse::<Ipv4Addr>(), toks[2].parse::<Ipv4Addr>())
-                                && let Some(plen) = mask_to_prefix_len(mask)
-                                && let Ok(pfx) = Ipv4Prefix::new(ip, plen)
-                            {
+                            if let Some(pfx) = parse_ip_mask_prefix(toks[1], toks[2]) {
                                 grp.prefixes.push(pfx);
                             }
                         }
@@ -432,11 +427,7 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                                 grp.prefixes.push(pfx);
                             } else if toks[1].eq_ignore_ascii_case("object") {
                                 grp.nested_groups.push(toks[2].to_string());
-                            } else if let (Ok(ip), Ok(mask)) =
-                                (toks[1].parse::<Ipv4Addr>(), toks[2].parse::<Ipv4Addr>())
-                                && let Some(plen) = mask_to_prefix_len(mask)
-                                && let Ok(pfx) = Ipv4Prefix::new(ip, plen)
-                            {
+                            } else if let Some(pfx) = parse_ip_mask_prefix(toks[1], toks[2]) {
                                 grp.prefixes.push(pfx);
                             }
                         }
@@ -980,29 +971,28 @@ fn parse_asa_acl_line(
 
     let log = toks[cursor..].iter().any(|t| t.eq_ignore_ascii_case("log"));
 
-    if let Some(og) = &src_og {
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::NetworkObjectGroup, og),
-            context: format!("access-list {acl_name} src"),
-            line_text: Some(line.to_string()),
-        });
-    }
-    if let Some(og) = &dst_og {
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::NetworkObjectGroup, og),
-            context: format!("access-list {acl_name} dst"),
-            line_text: Some(line.to_string()),
-        });
+    for (og_opt, dir) in [(&src_og, "src"), (&dst_og, "dst")] {
+        if let Some(og) = og_opt {
+            push_asa_ref(
+                model,
+                StructureKind::NetworkObjectGroup,
+                og,
+                format!("access-list {acl_name} {dir}"),
+                line,
+            );
+        }
     }
     for svc_ref in [&proto_obj_ref, &src_port_og, &dst_port_og]
         .into_iter()
         .flatten()
     {
-        model.structure_references_mut().push(StructureRef {
-            target: StructureId::new(StructureKind::ServiceObjectGroup, svc_ref),
-            context: format!("access-list {acl_name} service"),
-            line_text: Some(line.to_string()),
-        });
+        push_asa_ref(
+            model,
+            StructureKind::ServiceObjectGroup,
+            svc_ref,
+            format!("access-list {acl_name} service"),
+            line,
+        );
     }
 
     if let Some(sp_og) = &src_port_og
@@ -1113,9 +1103,7 @@ fn parse_asa_addr(toks: &[&str]) -> (Option<Ipv4Prefix>, Option<String>, usize) 
         return (None, None, 2);
     }
     if toks.len() >= 2
-        && let (Ok(ip), Ok(mask)) = (first.parse::<Ipv4Addr>(), toks[1].parse::<Ipv4Addr>())
-        && let Some(plen) = mask_to_prefix_len(mask)
-        && let Ok(pfx) = Ipv4Prefix::new(ip, plen)
+        && let Some(pfx) = parse_ip_mask_prefix(first, toks[1])
     {
         return (Some(pfx), None, 2);
     }
@@ -1254,11 +1242,63 @@ fn parse_asa_nat_interfaces(tok: &str) -> Option<(String, String)> {
     Some((src.trim().to_string(), dst.trim().to_string()))
 }
 
+const fn parse_asa_nat_kind(tok: &str) -> Option<NatKind> {
+    if tok.eq_ignore_ascii_case("static") {
+        Some(NatKind::Static)
+    } else if tok.eq_ignore_ascii_case("dynamic") {
+        Some(NatKind::DynamicPool)
+    } else {
+        None
+    }
+}
+
+fn parse_asa_nat_mapped(
+    toks: &[&str],
+    cursor: &mut usize,
+    src_kind: NatKind,
+    skip_ip_as_pool: bool,
+) -> Option<(String, bool, Option<String>)> {
+    let mut src_overload = false;
+    let mut src_pool_name = None;
+    let src_mapped = if toks
+        .get(*cursor)
+        .is_some_and(|t| t.eq_ignore_ascii_case("pat-pool"))
+    {
+        *cursor += 1;
+        src_overload = true;
+        let pool = (*toks.get(*cursor)?).to_string();
+        src_pool_name = Some(pool.clone());
+        *cursor += 1;
+        pool
+    } else {
+        let mapped = (*toks.get(*cursor)?).to_string();
+        *cursor += 1;
+        if src_kind == NatKind::DynamicPool {
+            if mapped.eq_ignore_ascii_case("interface") {
+                src_overload = true;
+            } else if !skip_ip_as_pool
+                || (mapped.parse::<Ipv4Addr>().is_err() && mapped.parse::<Ipv4Prefix>().is_err())
+            {
+                src_pool_name = Some(mapped.clone());
+            }
+        }
+        mapped
+    };
+    if src_kind == NatKind::DynamicPool
+        && toks
+            .get(*cursor)
+            .is_some_and(|t| t.eq_ignore_ascii_case("interface"))
+    {
+        src_overload = true;
+        *cursor += 1;
+    }
+    Some((src_mapped, src_overload, src_pool_name))
+}
+
 /// Parses a top-level manual Twice-NAT line:
 /// `nat (<src_if>,<dst_if>) [after-auto] [<line>] source static|dynamic <real> <mapped> [destination static <dst_mapped> <dst_real>] [service <svc> <mapped_svc>]`
 ///
 /// Returns `(is_after_auto, PendingAsaNat)`.
-#[allow(clippy::too_many_lines)]
 fn parse_asa_manual_nat_line(line: &str) -> Option<(bool, PendingAsaNat)> {
     let toks: Vec<&str> = line.split_whitespace().collect();
     if toks.len() < 5 || !toks[0].eq_ignore_ascii_case("nat") {
@@ -1266,16 +1306,12 @@ fn parse_asa_manual_nat_line(line: &str) -> Option<(bool, PendingAsaNat)> {
     }
     let (src_if, dst_if) = parse_asa_nat_interfaces(toks[1])?;
     let mut cursor = 2;
-    let mut is_after_auto = false;
-
-    if toks
+    let is_after_auto = toks
         .get(cursor)
-        .is_some_and(|t| t.eq_ignore_ascii_case("after-auto"))
-    {
-        is_after_auto = true;
+        .is_some_and(|t| t.eq_ignore_ascii_case("after-auto"));
+    if is_after_auto {
         cursor += 1;
     }
-    // Optional explicit line number before `source`.
     if toks.get(cursor).is_some_and(|t| t.parse::<u32>().is_ok()) {
         cursor += 1;
     }
@@ -1287,55 +1323,13 @@ fn parse_asa_manual_nat_line(line: &str) -> Option<(bool, PendingAsaNat)> {
     }
     cursor += 1;
 
-    let kind_tok = toks.get(cursor)?;
-    let src_kind = if kind_tok.eq_ignore_ascii_case("static") {
-        NatKind::Static
-    } else if kind_tok.eq_ignore_ascii_case("dynamic") {
-        NatKind::DynamicPool
-    } else {
-        return None;
-    };
+    let src_kind = parse_asa_nat_kind(toks.get(cursor)?)?;
     cursor += 1;
-
     let src_real = (*toks.get(cursor)?).to_string();
     cursor += 1;
+    let (src_mapped, src_overload, src_pool_name) =
+        parse_asa_nat_mapped(&toks, &mut cursor, src_kind, false)?;
 
-    let mut src_overload = false;
-    let mut src_pool_name = None;
-    let src_mapped = if toks
-        .get(cursor)
-        .is_some_and(|t| t.eq_ignore_ascii_case("pat-pool"))
-    {
-        cursor += 1;
-        src_overload = true;
-        let pool = (*toks.get(cursor)?).to_string();
-        src_pool_name = Some(pool.clone());
-        cursor += 1;
-        pool
-    } else {
-        let mapped = (*toks.get(cursor)?).to_string();
-        cursor += 1;
-        if src_kind == NatKind::DynamicPool {
-            if mapped.eq_ignore_ascii_case("interface") {
-                src_overload = true;
-            } else {
-                src_pool_name = Some(mapped.clone());
-            }
-        }
-        mapped
-    };
-
-    // Optional trailing `interface` PAT fallback after dynamic mapped object.
-    if src_kind == NatKind::DynamicPool
-        && toks
-            .get(cursor)
-            .is_some_and(|t| t.eq_ignore_ascii_case("interface"))
-    {
-        src_overload = true;
-        cursor += 1;
-    }
-
-    // Optional `[destination static <dst_mapped> <dst_real>]`.
     let mut dst_mapped = None;
     let mut dst_real = None;
     if let Some(dst_pos) = toks[cursor..]
@@ -1382,48 +1376,11 @@ fn parse_asa_object_auto_nat_line(obj_name: &str, line: &str) -> Option<PendingA
         return None;
     }
     let (src_if, dst_if) = parse_asa_nat_interfaces(toks[1])?;
-    let src_kind = if toks[2].eq_ignore_ascii_case("static") {
-        NatKind::Static
-    } else if toks[2].eq_ignore_ascii_case("dynamic") {
-        NatKind::DynamicPool
-    } else {
-        return None;
-    };
-
+    let src_kind = parse_asa_nat_kind(toks[2])?;
     let mut cursor = 3;
-    let mut src_overload = false;
-    let mut src_pool_name = None;
-    let src_mapped = if toks[cursor].eq_ignore_ascii_case("pat-pool") {
-        cursor += 1;
-        src_overload = true;
-        let pool = (*toks.get(cursor)?).to_string();
-        src_pool_name = Some(pool.clone());
-        cursor += 1;
-        pool
-    } else {
-        let mapped = toks[cursor].to_string();
-        cursor += 1;
-        if src_kind == NatKind::DynamicPool {
-            if mapped.eq_ignore_ascii_case("interface") {
-                src_overload = true;
-            } else if mapped.parse::<Ipv4Addr>().is_err() && mapped.parse::<Ipv4Prefix>().is_err() {
-                src_pool_name = Some(mapped.clone());
-            }
-        }
-        mapped
-    };
+    let (src_mapped, src_overload, src_pool_name) =
+        parse_asa_nat_mapped(&toks, &mut cursor, src_kind, true)?;
 
-    // Optional trailing `interface` PAT fallback after dynamic mapped object.
-    if src_kind == NatKind::DynamicPool
-        && toks
-            .get(cursor)
-            .is_some_and(|t| t.eq_ignore_ascii_case("interface"))
-    {
-        src_overload = true;
-        cursor += 1;
-    }
-
-    // Optional `service tcp|udp <real_port> <mapped_port>` for static port-forwarding.
     let mut service_proto = None;
     let mut real_port = None;
     let mut mapped_port = None;
@@ -1526,6 +1483,33 @@ fn resolve_asa_iface(nameif: &str, nameif_to_iface: &BTreeMap<String, String>) -
     }
 }
 
+fn new_asa_nat_rule(
+    name: String,
+    direction: NatDirection,
+    kind: NatKind,
+    match_prefix: Option<Ipv4Prefix>,
+    translated_prefix: Option<Ipv4Prefix>,
+    interface: Option<String>,
+) -> NatRule {
+    NatRule {
+        name,
+        direction,
+        kind,
+        match_acl: None,
+        match_prefix: match_prefix.map(IpPrefix::V4),
+        translated_prefix: translated_prefix.map(IpPrefix::V4),
+        ip_protocol: None,
+        match_port: None,
+        translated_port: None,
+        pool_name: None,
+        interface,
+        vrf: None,
+        overload: false,
+        match_route_map: None,
+        reversible: false,
+    }
+}
+
 fn materialize_asa_nat_section(
     section_tag: &str,
     entries: &[PendingAsaNat],
@@ -1541,28 +1525,25 @@ fn materialize_asa_nat_section(
             resolve_asa_nat_token(&entry.src_real, &entry.src_if, nameif_to_iface, model);
         let translated_prefix =
             resolve_asa_nat_token(&entry.src_mapped, &entry.dst_if, nameif_to_iface, model);
-        model.security_mut().nat_rules.push(NatRule {
-            name: base_name.clone(),
-            direction: NatDirection::Source,
-            kind: entry.src_kind,
-            match_acl: None,
-            match_prefix: match_prefix.map(IpPrefix::V4),
-            translated_prefix: translated_prefix.map(IpPrefix::V4),
-            ip_protocol: entry.service_proto,
-            match_port: entry.real_port,
-            translated_port: entry.mapped_port,
-            pool_name: entry.src_pool_name.clone(),
-            interface: resolve_asa_iface(&entry.dst_if, nameif_to_iface),
-            vrf: None,
-            overload: entry.src_overload,
-            match_route_map: None,
-            reversible: false,
-        });
+        let dst_iface_name = resolve_asa_iface(&entry.dst_if, nameif_to_iface);
+        let mut src_rule = new_asa_nat_rule(
+            base_name.clone(),
+            NatDirection::Source,
+            entry.src_kind,
+            match_prefix,
+            translated_prefix,
+            dst_iface_name.clone(),
+        );
+        src_rule.ip_protocol = entry.service_proto;
+        src_rule.match_port = entry.real_port;
+        src_rule.translated_port = entry.mapped_port;
+        src_rule.pool_name.clone_from(&entry.src_pool_name);
+        src_rule.overload = entry.src_overload;
+        model.security_mut().nat_rules.push(src_rule);
 
         // ASA Static Object Auto-NAT is bidirectional: when port-forwarding (`service`)
         // or an ingress ACL on `dst_if` is present, emit the inbound pre-ACL DNAT rule
         // so pre-NAT -> post-NAT ingress ACL evaluation works accurately (#3086).
-        let dst_iface_name = resolve_asa_iface(&entry.dst_if, nameif_to_iface);
         let dst_has_ingress_acl = dst_iface_name
             .as_deref()
             .and_then(|ifn| model.interfaces.get(ifn))
@@ -1571,45 +1552,31 @@ fn materialize_asa_nat_section(
             && entry.src_kind == NatKind::Static
             && (entry.service_proto.is_some() || dst_has_ingress_acl)
         {
-            model.security_mut().nat_rules.push(NatRule {
-                name: format!("{base_name}-inbound-dnat"),
-                direction: NatDirection::Destination,
-                kind: NatKind::Static,
-                match_acl: None,
-                match_prefix: translated_prefix.map(IpPrefix::V4),
-                translated_prefix: match_prefix.map(IpPrefix::V4),
-                ip_protocol: entry.service_proto,
-                match_port: entry.mapped_port,
-                translated_port: entry.real_port,
-                pool_name: None,
-                interface: dst_iface_name,
-                vrf: None,
-                overload: false,
-                match_route_map: None,
-                reversible: false,
-            });
+            let mut dnat = new_asa_nat_rule(
+                format!("{base_name}-inbound-dnat"),
+                NatDirection::Destination,
+                NatKind::Static,
+                translated_prefix,
+                match_prefix,
+                dst_iface_name,
+            );
+            dnat.ip_protocol = entry.service_proto;
+            dnat.match_port = entry.mapped_port;
+            dnat.translated_port = entry.real_port;
+            model.security_mut().nat_rules.push(dnat);
         }
 
         if let (Some(dst_mapped), Some(dst_real)) = (&entry.dst_mapped, &entry.dst_real) {
             let d_match = resolve_asa_nat_token(dst_mapped, &entry.dst_if, nameif_to_iface, model);
             let d_trans = resolve_asa_nat_token(dst_real, &entry.src_if, nameif_to_iface, model);
-            model.security_mut().nat_rules.push(NatRule {
-                name: format!("{base_name}-dst"),
-                direction: NatDirection::Destination,
-                kind: NatKind::Static,
-                match_acl: None,
-                match_prefix: d_match.map(IpPrefix::V4),
-                translated_prefix: d_trans.map(IpPrefix::V4),
-                ip_protocol: None,
-                match_port: None,
-                translated_port: None,
-                pool_name: None,
-                interface: resolve_asa_iface(&entry.src_if, nameif_to_iface),
-                vrf: None,
-                overload: false,
-                match_route_map: None,
-                reversible: false,
-            });
+            model.security_mut().nat_rules.push(new_asa_nat_rule(
+                format!("{base_name}-dst"),
+                NatDirection::Destination,
+                NatKind::Static,
+                d_match,
+                d_trans,
+                resolve_asa_iface(&entry.src_if, nameif_to_iface),
+            ));
         }
     }
 }

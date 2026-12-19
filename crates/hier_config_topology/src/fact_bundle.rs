@@ -298,6 +298,22 @@ fn apply_oper_status_overrides(
     }
 }
 
+fn resolve_lldp_pair(
+    snapshot: &NetworkSnapshot,
+    local_dev: &str,
+    nbr: &LldpNeighborEntry,
+) -> Option<(NodeInterface, NodeInterface)> {
+    let local_iface = snapshot.resolve_interface_name(local_dev, &nbr.interface)?;
+    let remote_dev = snapshot.resolve_device_name(&nbr.neighbor_hostname)?;
+    let remote_iface = snapshot.resolve_interface_name(remote_dev, &nbr.neighbor_interface)?;
+    let ep1 = NodeInterface::new(local_dev, local_iface);
+    let ep2 = NodeInterface::new(remote_dev, remote_iface);
+    if ep1 == ep2 {
+        return None;
+    }
+    Some(if ep1 <= ep2 { (ep1, ep2) } else { (ep2, ep1) })
+}
+
 fn apply_lldp_neighbors(
     snapshot: &mut NetworkSnapshot,
     bundle: &OperationalFactBundle,
@@ -311,36 +327,11 @@ fn apply_lldp_neighbors(
             continue;
         };
         for nbr in &facts.lldp_neighbors {
-            let Some(local_iface) = snapshot
-                .resolve_interface_name(&local_dev, &nbr.interface)
-                .map(str::to_string)
-            else {
+            if let Some(pair) = resolve_lldp_pair(snapshot, &local_dev, nbr) {
+                resolved_pairs.insert(pair);
+            } else {
                 report.lldp_entries_unresolved += 1;
-                continue;
-            };
-            let Some(remote_dev) = snapshot
-                .resolve_device_name(&nbr.neighbor_hostname)
-                .map(str::to_string)
-            else {
-                report.lldp_entries_unresolved += 1;
-                continue;
-            };
-            let Some(remote_iface) = snapshot
-                .resolve_interface_name(&remote_dev, &nbr.neighbor_interface)
-                .map(str::to_string)
-            else {
-                report.lldp_entries_unresolved += 1;
-                continue;
-            };
-
-            let ep1 = NodeInterface::new(local_dev.clone(), local_iface);
-            let ep2 = NodeInterface::new(remote_dev, remote_iface);
-            if ep1 == ep2 {
-                report.lldp_entries_unresolved += 1;
-                continue;
             }
-            let pair = if ep1 <= ep2 { (ep1, ep2) } else { (ep2, ep1) };
-            resolved_pairs.insert(pair);
         }
     }
 
@@ -354,6 +345,17 @@ fn apply_lldp_neighbors(
     }
     snapshot.set_layer1(l1);
     report.lldp_links_added = resolved_pairs.len();
+}
+
+fn resolve_device_or_raw(snapshot: &NetworkSnapshot, raw: &str) -> String {
+    snapshot.resolve_device_name(raw).unwrap_or(raw).to_string()
+}
+
+fn resolve_iface_or_raw(snapshot: &NetworkSnapshot, dev: &str, raw: &str) -> String {
+    snapshot
+        .resolve_interface_name(dev, raw)
+        .unwrap_or(raw)
+        .to_string()
 }
 
 fn build_uplink_set(snapshot: &NetworkSnapshot) -> BTreeSet<(String, String)> {
@@ -386,13 +388,9 @@ fn index_mac_table(
     let mut by_mac: BTreeMap<String, Vec<ResolvedMacEntry>> = BTreeMap::new();
 
     for (raw_dev, facts) in &bundle.devices {
-        let dev_name = snapshot
-            .resolve_device_name(raw_dev)
-            .map_or_else(|| raw_dev.clone(), str::to_string);
+        let dev_name = resolve_device_or_raw(snapshot, raw_dev);
         for entry in &facts.mac_table {
-            let iface_name = snapshot
-                .resolve_interface_name(&dev_name, &entry.interface)
-                .map_or_else(|| entry.interface.clone(), str::to_string);
+            let iface_name = resolve_iface_or_raw(snapshot, &dev_name, &entry.interface);
             let is_uplink =
                 uplinks.contains(&(dev_name.clone(), canonicalize_interface_name(&iface_name)));
             let mac = canonicalize_mac_address(&entry.mac);
@@ -408,32 +406,23 @@ fn index_mac_table(
     by_mac
 }
 
+fn prefer_subset(
+    entries: Vec<&ResolvedMacEntry>,
+    pred: impl Fn(&ResolvedMacEntry) -> bool,
+) -> Vec<&ResolvedMacEntry> {
+    let matched: Vec<_> = entries.iter().copied().filter(|e| pred(e)).collect();
+    if matched.is_empty() { entries } else { matched }
+}
+
 fn select_mac_candidates(
     entries: &[ResolvedMacEntry],
     arp_vlan: Option<u16>,
 ) -> Vec<&ResolvedMacEntry> {
-    let vlan_filtered: Vec<&ResolvedMacEntry> = match arp_vlan {
-        Some(v) => {
-            let matching: Vec<&ResolvedMacEntry> = entries.iter().filter(|e| e.vlan == v).collect();
-            if matching.is_empty() {
-                entries.iter().collect()
-            } else {
-                matching
-            }
-        }
-        None => entries.iter().collect(),
-    };
-
-    let edge_ports: Vec<&ResolvedMacEntry> = vlan_filtered
-        .iter()
-        .copied()
-        .filter(|e| !e.is_uplink)
-        .collect();
-    if edge_ports.is_empty() {
-        vlan_filtered
-    } else {
-        edge_ports
+    let mut candidates: Vec<&ResolvedMacEntry> = entries.iter().collect();
+    if let Some(v) = arp_vlan {
+        candidates = prefer_subset(candidates, |e| e.vlan == v);
     }
+    prefer_subset(candidates, |e| !e.is_uplink)
 }
 
 fn correlate_arp_and_mac(
@@ -445,9 +434,7 @@ fn correlate_arp_and_mac(
     let mut locations: BTreeSet<EndpointLocation> = BTreeSet::new();
 
     for (raw_dev, facts) in &bundle.devices {
-        let arp_dev = snapshot
-            .resolve_device_name(raw_dev)
-            .map_or_else(|| raw_dev.clone(), str::to_string);
+        let arp_dev = resolve_device_or_raw(snapshot, raw_dev);
         for arp in &facts.arp_table {
             let mac = canonicalize_mac_address(&arp.mac);
             let arp_vlan = parse_svi_vlan(&arp.interface);
@@ -463,9 +450,7 @@ fn correlate_arp_and_mac(
                     });
                 }
             } else {
-                let arp_iface = snapshot
-                    .resolve_interface_name(&arp_dev, &arp.interface)
-                    .map_or_else(|| arp.interface.clone(), str::to_string);
+                let arp_iface = resolve_iface_or_raw(snapshot, &arp_dev, &arp.interface);
                 locations.insert(EndpointLocation {
                     ip: arp.ip,
                     mac,

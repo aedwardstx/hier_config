@@ -308,6 +308,34 @@ pub struct FortiManagerDevice {
 // Public JSON parsers
 // ---------------------------------------------------------------------------
 
+fn parse_named_map<T>(
+    val: Option<&Value>,
+    label: &str,
+    parse_item: fn(&Value, Option<&str>) -> Result<T, serde_json::Error>,
+    key_of: fn(&T) -> &str,
+) -> Result<BTreeMap<String, T>, serde_json::Error> {
+    let Some(v) = val else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    match v {
+        Value::Object(map) => {
+            for (key, item) in map {
+                let parsed = parse_item(item, Some(key))?;
+                out.insert(key_of(&parsed).to_string(), parsed);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                let parsed = parse_item(item, None)?;
+                out.insert(key_of(&parsed).to_string(), parsed);
+            }
+        }
+        _ => return Err(json_err(format!("{label} must be an object or array"))),
+    }
+    Ok(out)
+}
+
 /// Parses a Palo Alto Panorama JSON export into a [`PanoramaExport`].
 ///
 /// Supports both object-map and array representations for `device_groups` and
@@ -324,51 +352,18 @@ pub fn parse_panorama_export_json(input: &str) -> Result<PanoramaExport, serde_j
     let root: Value = serde_json::from_str(input)?;
     let obj = require_object(&root, "PanoramaExport root")?;
 
-    let mut device_groups = BTreeMap::new();
-    if let Some(dgs_val) = obj.get("device_groups") {
-        match dgs_val {
-            Value::Object(map) => {
-                for (key, val) in map {
-                    let dg = parse_panorama_dg(val, Some(key))?;
-                    device_groups.insert(dg.name.clone(), dg);
-                }
-            }
-            Value::Array(arr) => {
-                for val in arr {
-                    let dg = parse_panorama_dg(val, None)?;
-                    device_groups.insert(dg.name.clone(), dg);
-                }
-            }
-            _ => {
-                return Err(json_err(
-                    "PanoramaExport.device_groups must be an object or array",
-                ));
-            }
-        }
-    }
-
-    let mut devices = BTreeMap::new();
-    if let Some(devs_val) = obj.get("devices") {
-        match devs_val {
-            Value::Object(map) => {
-                for (key, val) in map {
-                    let dev = parse_panorama_device(val, Some(key))?;
-                    devices.insert(dev.name.clone(), dev);
-                }
-            }
-            Value::Array(arr) => {
-                for val in arr {
-                    let dev = parse_panorama_device(val, None)?;
-                    devices.insert(dev.name.clone(), dev);
-                }
-            }
-            _ => {
-                return Err(json_err(
-                    "PanoramaExport.devices must be an object or array",
-                ));
-            }
-        }
-    }
+    let device_groups = parse_named_map(
+        obj.get("device_groups"),
+        "PanoramaExport.device_groups",
+        parse_panorama_dg,
+        |dg| &dg.name,
+    )?;
+    let devices = parse_named_map(
+        obj.get("devices"),
+        "PanoramaExport.devices",
+        parse_panorama_device,
+        |d| &d.name,
+    )?;
 
     let ha_role = opt_str_field(obj, &["ha_role", "ha_state", "ha-role", "ha-state"]);
     let ha_peer = opt_str_field(obj, &["ha_peer", "ha-peer"]);
@@ -398,52 +393,18 @@ pub fn parse_fortimanager_adom_json(input: &str) -> Result<FortiManagerAdom, ser
     let addresses = parse_fmg_address_list(obj.get("addresses"))?;
     let header_policies = parse_fmg_policy_list(obj.get("header_policies"))?;
     let footer_policies = parse_fmg_policy_list(obj.get("footer_policies"))?;
-
-    let mut policy_packages = BTreeMap::new();
-    if let Some(pkgs_val) = obj.get("policy_packages") {
-        match pkgs_val {
-            Value::Object(map) => {
-                for (key, val) in map {
-                    let pkg = parse_fmg_package(val, Some(key))?;
-                    policy_packages.insert(pkg.name.clone(), pkg);
-                }
-            }
-            Value::Array(arr) => {
-                for val in arr {
-                    let pkg = parse_fmg_package(val, None)?;
-                    policy_packages.insert(pkg.name.clone(), pkg);
-                }
-            }
-            _ => {
-                return Err(json_err(
-                    "FortiManagerAdom.policy_packages must be an object or array",
-                ));
-            }
-        }
-    }
-
-    let mut devices = BTreeMap::new();
-    if let Some(devs_val) = obj.get("devices") {
-        match devs_val {
-            Value::Object(map) => {
-                for (key, val) in map {
-                    let dev = parse_fmg_device(val, Some(key))?;
-                    devices.insert(dev.name.clone(), dev);
-                }
-            }
-            Value::Array(arr) => {
-                for val in arr {
-                    let dev = parse_fmg_device(val, None)?;
-                    devices.insert(dev.name.clone(), dev);
-                }
-            }
-            _ => {
-                return Err(json_err(
-                    "FortiManagerAdom.devices must be an object or array",
-                ));
-            }
-        }
-    }
+    let policy_packages = parse_named_map(
+        obj.get("policy_packages"),
+        "FortiManagerAdom.policy_packages",
+        parse_fmg_package,
+        |p| &p.name,
+    )?;
+    let devices = parse_named_map(
+        obj.get("devices"),
+        "FortiManagerAdom.devices",
+        parse_fmg_device,
+        |d| &d.name,
+    )?;
 
     Ok(FortiManagerAdom {
         name,
@@ -589,21 +550,13 @@ fn apply_panorama_dg_chain_to_model(
     populate_panorama_app_groups(model, &resolved_app_groups);
 
     // Exact Panorama rulebase evaluation order:
-    // 1. Ancestor pre_rules from root (Shared) down to leaf DeviceGroup
-    for dg in &chain {
-        for rule in &dg.pre_rules {
-            if !rule.disabled {
-                let mut lowered =
-                    lower_panorama_rule(rule, &resolved_addrs, &resolved_groups, &resolved_svcs);
-                if let Some(vsys) = vsys_prefix {
-                    lowered.name = format!("{vsys}::{}", lowered.name);
-                }
-                model.security_mut().zone_policies.push(Arc::new(lowered));
-            }
-        }
-    }
-    // 2. Device-local rules
-    for rule in &device.local_rules {
+    // 1. Ancestor pre_rules (root -> leaf), 2. Device-local rules, 3. Ancestor post_rules (leaf -> root)
+    let ordered_rules = chain
+        .iter()
+        .flat_map(|dg| &dg.pre_rules)
+        .chain(&device.local_rules)
+        .chain(chain.iter().rev().flat_map(|dg| &dg.post_rules));
+    for rule in ordered_rules {
         if !rule.disabled {
             let mut lowered =
                 lower_panorama_rule(rule, &resolved_addrs, &resolved_groups, &resolved_svcs);
@@ -611,19 +564,6 @@ fn apply_panorama_dg_chain_to_model(
                 lowered.name = format!("{vsys}::{}", lowered.name);
             }
             model.security_mut().zone_policies.push(Arc::new(lowered));
-        }
-    }
-    // 3. Ancestor post_rules from leaf DeviceGroup up to root (Shared)
-    for dg in chain.iter().rev() {
-        for rule in &dg.post_rules {
-            if !rule.disabled {
-                let mut lowered =
-                    lower_panorama_rule(rule, &resolved_addrs, &resolved_groups, &resolved_svcs);
-                if let Some(vsys) = vsys_prefix {
-                    lowered.name = format!("{vsys}::{}", lowered.name);
-                }
-                model.security_mut().zone_policies.push(Arc::new(lowered));
-            }
         }
     }
 
@@ -782,36 +722,13 @@ pub fn flatten_fortimanager_device_with_base(
     }
 
     // Exact FortiManager ADOM evaluation order:
-    // 1. Global ADOM header_policies (enabled only)
-    for policy in &adom.header_policies {
-        if policy.enabled {
-            model
-                .security_mut()
-                .zone_policies
-                .push(Arc::new(lower_fortimanager_policy(
-                    policy,
-                    &resolved_addrs,
-                    &device.dynamic_mappings,
-                )));
-        }
-    }
-    // 2. Policy-package policies (parent -> leaf, enabled only)
-    for pkg in &pkg_chain {
-        for policy in &pkg.policies {
-            if policy.enabled {
-                model
-                    .security_mut()
-                    .zone_policies
-                    .push(Arc::new(lower_fortimanager_policy(
-                        policy,
-                        &resolved_addrs,
-                        &device.dynamic_mappings,
-                    )));
-            }
-        }
-    }
-    // 3. Global ADOM footer_policies (enabled only)
-    for policy in &adom.footer_policies {
+    // 1. Global ADOM header_policies, 2. Policy-package policies (parent -> leaf), 3. Global ADOM footer_policies
+    let ordered_policies = adom
+        .header_policies
+        .iter()
+        .chain(pkg_chain.iter().flat_map(|pkg| &pkg.policies))
+        .chain(&adom.footer_policies);
+    for policy in ordered_policies {
         if policy.enabled {
             model
                 .security_mut()
@@ -848,6 +765,34 @@ pub fn flatten_fortimanager_all(
 // Panorama inheritance & lowering internals
 // ---------------------------------------------------------------------------
 
+fn resolve_parent_chain<'a, T>(
+    map: &'a BTreeMap<String, T>,
+    leaf_name: &str,
+    hierarchy_label: &str,
+    item_label: &str,
+    next_parent: impl Fn(&'a T) -> Option<&'a str>,
+) -> Result<Vec<&'a T>, String> {
+    let mut chain: Vec<&'a T> = Vec::new();
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let mut current = Some(leaf_name);
+
+    while let Some(name) = current {
+        if !visited.insert(name) {
+            return Err(format!(
+                "cycle detected in {hierarchy_label} hierarchy involving '{name}'"
+            ));
+        }
+        let item = map
+            .get(name)
+            .ok_or_else(|| format!("unknown {item_label} '{name}'"))?;
+        chain.push(item);
+        current = next_parent(item);
+    }
+
+    chain.reverse();
+    Ok(chain)
+}
+
 /// Walks the Panorama `DeviceGroup` parent chain from `leaf_name` up to the
 /// root, checking for missing groups and cycles, and returns the chain ordered
 /// from **root down to leaf**.
@@ -855,32 +800,19 @@ fn resolve_panorama_chain<'a>(
     export: &'a PanoramaExport,
     leaf_name: &str,
 ) -> Result<Vec<&'a PanoramaDeviceGroup>, String> {
-    let mut chain: Vec<&'a PanoramaDeviceGroup> = Vec::new();
-    let mut visited: BTreeSet<&str> = BTreeSet::new();
-    let mut current = Some(leaf_name);
-
-    while let Some(name) = current {
-        if !visited.insert(name) {
-            return Err(format!(
-                "cycle detected in Panorama device-group hierarchy involving '{name}'"
-            ));
-        }
-        let dg = export
-            .device_groups
-            .get(name)
-            .ok_or_else(|| format!("unknown Panorama device group '{name}'"))?;
-        chain.push(dg);
-        current = match dg.parent.as_deref() {
+    resolve_parent_chain(
+        &export.device_groups,
+        leaf_name,
+        "Panorama device-group",
+        "Panorama device group",
+        |dg| match dg.parent.as_deref() {
             Some(p) => Some(p),
             None if dg.name != "Shared" && export.device_groups.contains_key("Shared") => {
                 Some("Shared")
             }
             None => None,
-        };
-    }
-
-    chain.reverse();
-    Ok(chain)
+        },
+    )
 }
 
 type ResolvedPanoramaObjects = (
@@ -1168,26 +1100,13 @@ fn resolve_fortimanager_package_chain<'a>(
     adom: &'a FortiManagerAdom,
     leaf_name: &str,
 ) -> Result<Vec<&'a FortiManagerPolicyPackage>, String> {
-    let mut chain: Vec<&'a FortiManagerPolicyPackage> = Vec::new();
-    let mut visited: BTreeSet<&str> = BTreeSet::new();
-    let mut current = Some(leaf_name);
-
-    while let Some(name) = current {
-        if !visited.insert(name) {
-            return Err(format!(
-                "cycle detected in FortiManager policy-package hierarchy involving '{name}'"
-            ));
-        }
-        let pkg = adom
-            .policy_packages
-            .get(name)
-            .ok_or_else(|| format!("unknown FortiManager policy package '{name}'"))?;
-        chain.push(pkg);
-        current = pkg.parent.as_deref();
-    }
-
-    chain.reverse();
-    Ok(chain)
+    resolve_parent_chain(
+        &adom.policy_packages,
+        leaf_name,
+        "FortiManager policy-package",
+        "FortiManager policy package",
+        |pkg| pkg.parent.as_deref(),
+    )
 }
 
 /// Resolves all `FortiManager` address objects for `device`, applying:
@@ -1743,84 +1662,100 @@ fn parse_panorama_addr_list(
     Ok(out)
 }
 
-fn parse_panorama_addr_group_list(
+fn req_name(
+    obj: &Map<String, Value>,
+    key_name: Option<&str>,
+    label: &str,
+) -> Result<String, serde_json::Error> {
+    opt_str_field(obj, &["name"])
+        .or_else(|| key_name.map(ToOwned::to_owned))
+        .ok_or_else(|| json_err(format!("{label} missing 'name'")))
+}
+
+fn parse_obj_array<T>(
     val: Option<&Value>,
-) -> Result<Vec<PanoramaAddressGroup>, serde_json::Error> {
+    list_label: &str,
+    item_label: &str,
+    strict_array: bool,
+    parse: impl Fn(&Map<String, Value>) -> Result<T, serde_json::Error>,
+) -> Result<Vec<T>, serde_json::Error> {
     let Some(v) = val else {
         return Ok(Vec::new());
     };
-    let mut out = Vec::new();
-    if let Some(arr) = v.as_array() {
-        for item in arr {
-            let obj = require_object(item, "PanoramaAddressGroup")?;
-            let name = opt_str_field(obj, &["name"])
-                .ok_or_else(|| json_err("PanoramaAddressGroup missing 'name'"))?;
-            let members = str_list_field(obj, &["members", "static"]);
-            let description = opt_str_field(obj, &["description"]);
-            out.push(PanoramaAddressGroup {
-                name,
-                members,
-                description,
-            });
-        }
+    let Some(arr) = v.as_array() else {
+        return if strict_array {
+            Err(json_err(format!("{list_label} must be an array")))
+        } else {
+            Ok(Vec::new())
+        };
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(parse(require_object(item, item_label)?)?);
     }
     Ok(out)
+}
+
+fn parse_panorama_addr_group_list(
+    val: Option<&Value>,
+) -> Result<Vec<PanoramaAddressGroup>, serde_json::Error> {
+    parse_obj_array(
+        val,
+        "Panorama address_groups",
+        "PanoramaAddressGroup",
+        false,
+        |obj| {
+            Ok(PanoramaAddressGroup {
+                name: req_name(obj, None, "PanoramaAddressGroup")?,
+                members: str_list_field(obj, &["members", "static"]),
+                description: opt_str_field(obj, &["description"]),
+            })
+        },
+    )
 }
 
 fn parse_panorama_service_list(
     val: Option<&Value>,
 ) -> Result<Vec<PanoramaServiceObject>, serde_json::Error> {
-    let Some(v) = val else {
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::new();
-    if let Some(arr) = v.as_array() {
-        for item in arr {
-            let obj = require_object(item, "PanoramaServiceObject")?;
-            let name = opt_str_field(obj, &["name"])
-                .ok_or_else(|| json_err("PanoramaServiceObject missing 'name'"))?;
-            let protocol = opt_str_field(obj, &["protocol"]).unwrap_or_else(|| "tcp".to_string());
-            let dst_ports = str_list_field(obj, &["dst_ports", "destination_port", "port"]);
-            let src_ports = str_list_field(obj, &["src_ports", "source_port"]);
-            out.push(PanoramaServiceObject {
-                name,
-                protocol,
-                dst_ports,
-                src_ports,
-            });
-        }
-    }
-    Ok(out)
+    parse_obj_array(
+        val,
+        "Panorama services",
+        "PanoramaServiceObject",
+        false,
+        |obj| {
+            Ok(PanoramaServiceObject {
+                name: req_name(obj, None, "PanoramaServiceObject")?,
+                protocol: opt_str_field(obj, &["protocol"]).unwrap_or_else(|| "tcp".to_string()),
+                dst_ports: str_list_field(obj, &["dst_ports", "destination_port", "port"]),
+                src_ports: str_list_field(obj, &["src_ports", "source_port"]),
+            })
+        },
+    )
 }
 
 fn parse_panorama_rule_list(
     val: Option<&Value>,
 ) -> Result<Vec<PanoramaSecurityRule>, serde_json::Error> {
-    let Some(v) = val else {
-        return Ok(Vec::new());
-    };
-    let arr = v
-        .as_array()
-        .ok_or_else(|| json_err("Panorama rule list must be an array"))?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let obj = require_object(item, "PanoramaSecurityRule")?;
-        let name = opt_str_field(obj, &["name"])
-            .ok_or_else(|| json_err("PanoramaSecurityRule missing 'name'"))?;
-        out.push(PanoramaSecurityRule {
-            name,
-            src_zones: str_list_field(obj, &["src_zones", "from"]),
-            dst_zones: str_list_field(obj, &["dst_zones", "to"]),
-            src_addresses: str_list_field(obj, &["src_addresses", "source"]),
-            dst_addresses: str_list_field(obj, &["dst_addresses", "destination"]),
-            services: str_list_field(obj, &["services", "service"]),
-            applications: str_list_field(obj, &["applications", "application"]),
-            action: opt_str_field(obj, &["action"]).unwrap_or_else(|| "deny".to_string()),
-            disabled: bool_field(obj, &["disabled"], false),
-            log: bool_field(obj, &["log", "log_end", "log_start"], false),
-        });
-    }
-    Ok(out)
+    parse_obj_array(
+        val,
+        "Panorama rule list",
+        "PanoramaSecurityRule",
+        true,
+        |obj| {
+            Ok(PanoramaSecurityRule {
+                name: req_name(obj, None, "PanoramaSecurityRule")?,
+                src_zones: str_list_field(obj, &["src_zones", "from"]),
+                dst_zones: str_list_field(obj, &["dst_zones", "to"]),
+                src_addresses: str_list_field(obj, &["src_addresses", "source"]),
+                dst_addresses: str_list_field(obj, &["dst_addresses", "destination"]),
+                services: str_list_field(obj, &["services", "service"]),
+                applications: str_list_field(obj, &["applications", "application"]),
+                action: opt_str_field(obj, &["action"]).unwrap_or_else(|| "deny".to_string()),
+                disabled: bool_field(obj, &["disabled"], false),
+                log: bool_field(obj, &["log", "log_end", "log_start"], false),
+            })
+        },
+    )
 }
 
 fn parse_panorama_device(
@@ -1878,61 +1813,51 @@ fn parse_str_map_field(val: Option<&Value>) -> BTreeMap<String, String> {
 fn parse_fmg_address_list(
     val: Option<&Value>,
 ) -> Result<Vec<FortiManagerAddress>, serde_json::Error> {
-    let Some(v) = val else {
-        return Ok(Vec::new());
-    };
-    let arr = v
-        .as_array()
-        .ok_or_else(|| json_err("FortiManager addresses must be an array"))?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let obj = require_object(item, "FortiManagerAddress")?;
-        let name = opt_str_field(obj, &["name"])
-            .ok_or_else(|| json_err("FortiManagerAddress missing 'name'"))?;
-        let default_prefixes = str_list_field(obj, &["default_prefixes", "subnets", "subnet"]);
-        let dynamic_mappings = str_list_map_field(obj, "dynamic_mappings");
-        out.push(FortiManagerAddress {
-            name,
-            default_prefixes,
-            dynamic_mappings,
-        });
-    }
-    Ok(out)
+    parse_obj_array(
+        val,
+        "FortiManager addresses",
+        "FortiManagerAddress",
+        true,
+        |obj| {
+            Ok(FortiManagerAddress {
+                name: req_name(obj, None, "FortiManagerAddress")?,
+                default_prefixes: str_list_field(obj, &["default_prefixes", "subnets", "subnet"]),
+                dynamic_mappings: str_list_map_field(obj, "dynamic_mappings"),
+            })
+        },
+    )
 }
 
 fn parse_fmg_policy_list(
     val: Option<&Value>,
 ) -> Result<Vec<FortiManagerPolicy>, serde_json::Error> {
-    let Some(v) = val else {
-        return Ok(Vec::new());
-    };
-    let arr = v
-        .as_array()
-        .ok_or_else(|| json_err("FortiManager policy list must be an array"))?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let obj = require_object(item, "FortiManagerPolicy")?;
-        let id = obj
-            .get("id")
-            .or_else(|| obj.get("policyid"))
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(0);
-        let name = opt_str_field(obj, &["name"]).unwrap_or_else(|| format!("policy-{id}"));
-        out.push(FortiManagerPolicy {
-            id,
-            name,
-            src_interfaces: str_list_field(obj, &["src_interfaces", "srcintf", "src_zones"]),
-            dst_interfaces: str_list_field(obj, &["dst_interfaces", "dstintf", "dst_zones"]),
-            src_addresses: str_list_field(obj, &["src_addresses", "srcaddr"]),
-            dst_addresses: str_list_field(obj, &["dst_addresses", "dstaddr"]),
-            services: str_list_field(obj, &["services", "service"]),
-            action: opt_str_field(obj, &["action"]).unwrap_or_else(|| "deny".to_string()),
-            enabled: bool_field(obj, &["enabled", "status"], true),
-            log: bool_field(obj, &["log", "logtraffic"], false),
-        });
-    }
-    Ok(out)
+    parse_obj_array(
+        val,
+        "FortiManager policy list",
+        "FortiManagerPolicy",
+        true,
+        |obj| {
+            let id = obj
+                .get("id")
+                .or_else(|| obj.get("policyid"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            let name = opt_str_field(obj, &["name"]).unwrap_or_else(|| format!("policy-{id}"));
+            Ok(FortiManagerPolicy {
+                id,
+                name,
+                src_interfaces: str_list_field(obj, &["src_interfaces", "srcintf", "src_zones"]),
+                dst_interfaces: str_list_field(obj, &["dst_interfaces", "dstintf", "dst_zones"]),
+                src_addresses: str_list_field(obj, &["src_addresses", "srcaddr"]),
+                dst_addresses: str_list_field(obj, &["dst_addresses", "dstaddr"]),
+                services: str_list_field(obj, &["services", "service"]),
+                action: opt_str_field(obj, &["action"]).unwrap_or_else(|| "deny".to_string()),
+                enabled: bool_field(obj, &["enabled", "status"], true),
+                log: bool_field(obj, &["log", "logtraffic"], false),
+            })
+        },
+    )
 }
 
 fn parse_fmg_package(

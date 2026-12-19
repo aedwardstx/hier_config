@@ -7,16 +7,18 @@ use hier_config_ir::{
     AaaLoginMethodList, ConsumedNodes, NeutralConfig, RenderError, SecretValue, SnmpCommunity,
 };
 
+fn add_root(tree: &mut Tree, line: &str) -> Result<(), RenderError> {
+    tree.add_child(tree.root, line, false, false)?;
+    Ok(())
+}
+
 /// Lowers top-level Cisco IOS / NX-OS / Arista EOS `aaa authentication login`
 /// and `snmp-server community` lines from `tree` into `model`.
 pub fn lower_cisco_aaa_snmp(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
     for top_id in tree.arena[tree.root].children.iter() {
-        let Some(node) = tree.get(top_id) else {
+        let Some(node) = tree.get(top_id).filter(|n| n.is_leaf()) else {
             continue;
         };
-        if !node.is_leaf() {
-            continue;
-        }
         let line = node.text.trim();
         let tokens: Vec<&str> = line.split_whitespace().collect();
         if tokens.len() >= 5
@@ -34,57 +36,47 @@ pub fn lower_cisco_aaa_snmp(tree: &Tree, model: &mut NeutralConfig, consumed: &m
                     source_line: Some(line.to_string()),
                 });
             consumed.mark(top_id);
-            continue;
-        }
-
-        if tokens.len() >= 3
+        } else if tokens.len() >= 3
             && tokens[0].eq_ignore_ascii_case("snmp-server")
             && tokens[1].eq_ignore_ascii_case("community")
+            && let Some(comm) = parse_cisco_snmp_community(&tokens[2..])
         {
-            let community = tokens[2];
-            let mut mode = "ro".to_string();
-            let mut filter: Option<String> = None;
-            let mut supported = true;
-            let mut idx = 3;
-            while idx < tokens.len() {
-                let tok = tokens[idx];
-                if tok.eq_ignore_ascii_case("ro") || tok.eq_ignore_ascii_case("rw") {
-                    mode = tok.to_ascii_lowercase();
-                    idx += 1;
-                } else if tok.eq_ignore_ascii_case("ipv4") || tok.eq_ignore_ascii_case("ipv6") {
-                    if idx + 1 < tokens.len() {
-                        filter = Some(tokens[idx + 1].to_string());
-                        idx += 2;
-                    } else {
-                        supported = false;
-                        break;
-                    }
-                } else if tok.eq_ignore_ascii_case("view") {
-                    supported = false;
-                    break;
-                } else if filter.is_none() {
-                    filter = Some(tok.to_string());
-                    idx += 1;
-                } else {
-                    supported = false;
-                    break;
-                }
-            }
-            if supported {
-                model
-                    .management_mut()
-                    .observability
-                    .snmp
-                    .communities
-                    .push(SnmpCommunity {
-                        community: SecretValue::new(community),
-                        access_mode: mode,
-                        client_filter: filter,
-                    });
-                consumed.mark(top_id);
-            }
+            model
+                .management_mut()
+                .observability
+                .snmp
+                .communities
+                .push(comm);
+            consumed.mark(top_id);
         }
     }
+}
+
+fn parse_cisco_snmp_community(tokens: &[&str]) -> Option<SnmpCommunity> {
+    let community = tokens[0];
+    let mut mode = "ro".to_string();
+    let mut filter: Option<String> = None;
+    let mut idx = 1;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok.eq_ignore_ascii_case("ro") || tok.eq_ignore_ascii_case("rw") {
+            mode = tok.to_ascii_lowercase();
+            idx += 1;
+        } else if tok.eq_ignore_ascii_case("ipv4") || tok.eq_ignore_ascii_case("ipv6") {
+            filter = Some((*tokens.get(idx + 1)?).to_string());
+            idx += 2;
+        } else if tok.eq_ignore_ascii_case("view") || filter.is_some() {
+            return None;
+        } else {
+            filter = Some(tok.to_string());
+            idx += 1;
+        }
+    }
+    Some(SnmpCommunity {
+        community: SecretValue::new(community),
+        access_mode: mode,
+        client_filter: filter,
+    })
 }
 
 /// Emits Cisco IOS / NX-OS / Arista EOS `aaa authentication login` and
@@ -97,15 +89,16 @@ pub fn emit_cisco_aaa_snmp(tree: &mut Tree, model: &NeutralConfig) -> Result<(),
         return Ok(());
     };
     for entry in &mgmt.aaa.login_lists {
-        if entry.methods.is_empty() {
-            continue;
+        if !entry.methods.is_empty() {
+            add_root(
+                tree,
+                &format!(
+                    "aaa authentication login {} {}",
+                    entry.list_name,
+                    entry.methods.join(" ")
+                ),
+            )?;
         }
-        let line = format!(
-            "aaa authentication login {} {}",
-            entry.list_name,
-            entry.methods.join(" ")
-        );
-        tree.add_child(tree.root, &line, false, false)?;
     }
     for entry in &mgmt.observability.snmp.communities {
         let mode = if entry.access_mode.eq_ignore_ascii_case("rw") {
@@ -113,14 +106,12 @@ pub fn emit_cisco_aaa_snmp(tree: &mut Tree, model: &NeutralConfig) -> Result<(),
         } else {
             "RO"
         };
+        let comm = entry.community.reveal();
         let line = match &entry.client_filter {
-            Some(filter) => format!(
-                "snmp-server community {} {mode} {filter}",
-                entry.community.reveal()
-            ),
-            None => format!("snmp-server community {} {mode}", entry.community.reveal()),
+            Some(filter) => format!("snmp-server community {comm} {mode} {filter}"),
+            None => format!("snmp-server community {comm} {mode}"),
         };
-        tree.add_child(tree.root, &line, false, false)?;
+        add_root(tree, &line)?;
     }
     Ok(())
 }
@@ -222,8 +213,7 @@ pub fn emit_junos_aaa_snmp(tree: &mut Tree, model: &NeutralConfig) -> Result<(),
     };
     for entry in &mgmt.aaa.login_lists {
         for method in &entry.methods {
-            let line = format!("set system authentication-order {method}");
-            tree.add_child(tree.root, &line, false, false)?;
+            add_root(tree, &format!("set system authentication-order {method}"))?;
         }
     }
     for entry in &mgmt.observability.snmp.communities {
@@ -232,17 +222,13 @@ pub fn emit_junos_aaa_snmp(tree: &mut Tree, model: &NeutralConfig) -> Result<(),
         } else {
             "read-only"
         };
-        let auth_line = format!(
-            "set snmp community {} authorization {auth}",
-            entry.community.reveal()
-        );
-        tree.add_child(tree.root, &auth_line, false, false)?;
+        let comm = entry.community.reveal();
+        add_root(
+            tree,
+            &format!("set snmp community {comm} authorization {auth}"),
+        )?;
         if let Some(filter) = &entry.client_filter {
-            let client_line = format!(
-                "set snmp community {} clients {filter}",
-                entry.community.reveal()
-            );
-            tree.add_child(tree.root, &client_line, false, false)?;
+            add_root(tree, &format!("set snmp community {comm} clients {filter}"))?;
         }
     }
     Ok(())

@@ -16,6 +16,39 @@ use hier_config_ir::{
     StructureKind, StructureRef, VendorExtension, VrfLeakConfig, parse_ospf_area,
 };
 
+fn add_node(
+    tree: &mut Tree,
+    parent: NodeId,
+    text: &str,
+    idemp: bool,
+) -> Result<NodeId, RenderError> {
+    Ok(tree.add_child(parent, text, idemp, idemp)?)
+}
+
+fn add_raw(tree: &mut Tree, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
+    add_node(tree, parent, text, false)
+}
+
+fn ensure_ospf_area(proc: &mut OspfProcess, area_id: u32) -> &mut OspfArea {
+    proc.areas.entry(area_id).or_insert(OspfArea {
+        id: area_id,
+        stub: false,
+        nssa: false,
+    })
+}
+
+const fn bfd_flag(enabled: bool) -> InterfaceBfdConfig {
+    InterfaceBfdConfig {
+        enabled,
+        timers: None,
+        profile: None,
+    }
+}
+
+fn parse_bfd_triplet(tx_s: &str, rx_s: &str, m_s: &str) -> Option<(u32, u32, u8)> {
+    Some((tx_s.parse().ok()?, rx_s.parse().ok()?, m_s.parse().ok()?))
+}
+
 fn subnet_mask_to_prefix_len(mask: Ipv4Addr) -> Option<u8> {
     let bits = u32::from(mask);
     let ones = bits.leading_ones();
@@ -65,11 +98,7 @@ fn record_virtual_link(transit_id: u32, peer_s: &str, proc: &mut OspfProcess) ->
     let Ok(peer_router_id) = peer_s.parse::<Ipv4Addr>() else {
         return false;
     };
-    let transit_area = *proc.areas.entry(transit_id).or_insert(OspfArea {
-        id: transit_id,
-        stub: false,
-        nssa: false,
-    });
+    let transit_area = *ensure_ospf_area(proc, transit_id);
     upsert_virtual_link(
         proc.advanced_mut(),
         OspfVirtualLink {
@@ -125,11 +154,7 @@ fn lower_ios_eos_area_range(area_id: u32, tokens: &[&str], proc: &mut OspfProces
             _ => return false,
         }
     }
-    proc.areas.entry(area_id).or_insert(OspfArea {
-        id: area_id,
-        stub: false,
-        nssa: false,
-    });
+    ensure_ospf_area(proc, area_id);
     upsert_area_range(
         proc.advanced_mut(),
         OspfAreaRange {
@@ -154,11 +179,7 @@ fn record_junos_area_range(
     let Ok(pfx) = pfx_s.parse::<Ipv4Prefix>() else {
         return false;
     };
-    proc.areas.entry(area_id).or_insert(OspfArea {
-        id: area_id,
-        stub: false,
-        nssa: false,
-    });
+    ensure_ospf_area(proc, area_id);
     upsert_area_range(
         proc.advanced_mut(),
         OspfAreaRange {
@@ -293,14 +314,7 @@ fn lower_ios_eos_area_line(rest: &str, proc: &mut OspfProcess) -> bool {
             if tokens.len() > 2 && !no_summary {
                 return false;
             }
-            proc.areas
-                .entry(area_id)
-                .or_insert(OspfArea {
-                    id: area_id,
-                    stub: false,
-                    nssa: false,
-                })
-                .stub = true;
+            ensure_ospf_area(proc, area_id).stub = true;
             if no_summary {
                 proc.advanced_mut()
                     .area_types
@@ -320,14 +334,7 @@ fn lower_ios_eos_area_line(rest: &str, proc: &mut OspfProcess) -> bool {
                     _ => return false,
                 }
             }
-            proc.areas
-                .entry(area_id)
-                .or_insert(OspfArea {
-                    id: area_id,
-                    stub: false,
-                    nssa: false,
-                })
-                .nssa = true;
+            ensure_ospf_area(proc, area_id).nssa = true;
             if no_summary || no_redistribution || default_originate {
                 let adv = proc.advanced_mut();
                 if no_summary {
@@ -348,6 +355,65 @@ fn lower_ios_eos_area_line(rest: &str, proc: &mut OspfProcess) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn parse_ospf_external_opt(
+    tokens: &[&str],
+    idx: &mut usize,
+    metric: &mut Option<u32>,
+    metric_type: &mut OspfExternalMetricType,
+    route_map: &mut Option<String>,
+    model: &mut NeutralConfig,
+    context: &str,
+    full_line: &str,
+) -> Option<bool> {
+    match tokens[*idx] {
+        "metric" => {
+            let Some(val) = tokens.get(*idx + 1).and_then(|s| s.parse::<u32>().ok()) else {
+                return Some(false);
+            };
+            *metric = Some(val);
+            *idx += 2;
+            Some(true)
+        }
+        "metric-type" => {
+            *metric_type = match tokens.get(*idx + 1).copied() {
+                Some("1") => OspfExternalMetricType::E1,
+                Some("2") => OspfExternalMetricType::E2,
+                _ => return Some(false),
+            };
+            *idx += 2;
+            Some(true)
+        }
+        "route-map" => {
+            let Some(&rm) = tokens.get(*idx + 1) else {
+                return Some(false);
+            };
+            *route_map = Some(rm.to_string());
+            record_route_policy_ref(model, rm, context.to_string(), full_line);
+            *idx += 2;
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+fn append_ospf_external_opts(
+    line: &mut String,
+    metric: Option<u32>,
+    metric_type: OspfExternalMetricType,
+    route_map: Option<&str>,
+) {
+    if let Some(m) = metric {
+        let _ = write!(line, " metric {m}");
+    }
+    if metric_type == OspfExternalMetricType::E1 {
+        line.push_str(" metric-type 1");
+    }
+    if let Some(rm) = route_map {
+        let _ = write!(line, " route-map {rm}");
+    }
+}
+
 fn lower_default_information_originate(
     child: &str,
     proc: &mut OspfProcess,
@@ -359,48 +425,30 @@ fn lower_default_information_originate(
         .trim();
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     let mut cfg = OspfDefaultOriginate::default();
+    let context = format!(
+        "router ospf {} default-information originate",
+        proc.process_id
+    );
     let mut idx = 0;
     while idx < tokens.len() {
-        match tokens[idx] {
-            "always" => {
-                cfg.always = true;
-                idx += 1;
+        if tokens[idx] == "always" {
+            cfg.always = true;
+            idx += 1;
+        } else if let Some(ok) = parse_ospf_external_opt(
+            &tokens,
+            &mut idx,
+            &mut cfg.metric,
+            &mut cfg.metric_type,
+            &mut cfg.route_map,
+            model,
+            &context,
+            child,
+        ) {
+            if !ok {
+                return false;
             }
-            "metric" => {
-                let Some(val) = tokens.get(idx + 1).and_then(|s| s.parse::<u32>().ok()) else {
-                    return false;
-                };
-                cfg.metric = Some(val);
-                idx += 2;
-            }
-            "metric-type" => {
-                let Some(&mt) = tokens.get(idx + 1) else {
-                    return false;
-                };
-                cfg.metric_type = match mt {
-                    "1" => OspfExternalMetricType::E1,
-                    "2" => OspfExternalMetricType::E2,
-                    _ => return false,
-                };
-                idx += 2;
-            }
-            "route-map" => {
-                let Some(&rm) = tokens.get(idx + 1) else {
-                    return false;
-                };
-                cfg.route_map = Some(rm.to_string());
-                record_route_policy_ref(
-                    model,
-                    rm,
-                    format!(
-                        "router ospf {} default-information originate",
-                        proc.process_id
-                    ),
-                    child,
-                );
-                idx += 2;
-            }
-            _ => return false,
+        } else {
+            return false;
         }
     }
     proc.advanced_mut().default_information_originate = Some(cfg);
@@ -444,42 +492,26 @@ fn lower_ospf_redistribute(
         metric: None,
         metric_type: OspfExternalMetricType::E2,
     };
+    let context = format!("router ospf {} redistribute {src_tok}", proc.process_id);
 
     while idx < tokens.len() {
-        match tokens[idx] {
-            "subnets" => idx += 1,
-            "metric" => {
-                let Some(val) = tokens.get(idx + 1).and_then(|s| s.parse::<u32>().ok()) else {
-                    return false;
-                };
-                policy.metric = Some(val);
-                idx += 2;
+        if tokens[idx] == "subnets" {
+            idx += 1;
+        } else if let Some(ok) = parse_ospf_external_opt(
+            &tokens,
+            &mut idx,
+            &mut policy.metric,
+            &mut policy.metric_type,
+            &mut policy.route_map,
+            model,
+            &context,
+            full_line,
+        ) {
+            if !ok {
+                return false;
             }
-            "metric-type" => {
-                let Some(&mt) = tokens.get(idx + 1) else {
-                    return false;
-                };
-                policy.metric_type = match mt {
-                    "1" => OspfExternalMetricType::E1,
-                    "2" => OspfExternalMetricType::E2,
-                    _ => return false,
-                };
-                idx += 2;
-            }
-            "route-map" => {
-                let Some(&rm) = tokens.get(idx + 1) else {
-                    return false;
-                };
-                policy.route_map = Some(rm.to_string());
-                record_route_policy_ref(
-                    model,
-                    rm,
-                    format!("router ospf {} redistribute {src_tok}", proc.process_id),
-                    full_line,
-                );
-                idx += 2;
-            }
-            _ => return false,
+        } else {
+            return false;
         }
     }
 
@@ -512,6 +544,41 @@ fn lower_ospf_redistribute(
     true
 }
 
+enum OspfIfaceAttr {
+    NetworkType(OspfNetworkType),
+    NonBroadcast,
+    Priority(u8),
+    Hello(u16),
+    Dead(u16),
+    MtuIgnore,
+    Bfd(bool),
+}
+
+fn parse_ios_eos_ospf_iface_attr(child: &str) -> Option<OspfIfaceAttr> {
+    match child {
+        "ip ospf network point-to-point" => {
+            Some(OspfIfaceAttr::NetworkType(OspfNetworkType::PointToPoint))
+        }
+        "ip ospf network broadcast" => Some(OspfIfaceAttr::NetworkType(OspfNetworkType::Broadcast)),
+        "ip ospf network loopback" => Some(OspfIfaceAttr::NetworkType(OspfNetworkType::Loopback)),
+        "ip ospf network non-broadcast" => Some(OspfIfaceAttr::NonBroadcast),
+        "ip ospf mtu-ignore" => Some(OspfIfaceAttr::MtuIgnore),
+        "ip ospf bfd" => Some(OspfIfaceAttr::Bfd(true)),
+        "ip ospf bfd disable" => Some(OspfIfaceAttr::Bfd(false)),
+        _ => {
+            if let Some(s) = child.strip_prefix("ip ospf priority ") {
+                s.trim().parse().ok().map(OspfIfaceAttr::Priority)
+            } else if let Some(s) = child.strip_prefix("ip ospf hello-interval ") {
+                s.trim().parse().ok().map(OspfIfaceAttr::Hello)
+            } else if let Some(s) = child.strip_prefix("ip ospf dead-interval ") {
+                s.trim().parse().ok().map(OspfIfaceAttr::Dead)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Scans `interface <name>` stanzas in an IOS or EOS tree for `ip ospf network <type>`
 /// and attaches them to the matching [`OspfAdvancedConfig`].
 pub fn lower_ios_eos_ospf_interface_network_types(
@@ -521,45 +588,14 @@ pub fn lower_ios_eos_ospf_interface_network_types(
     canonicalize_iface: fn(&str) -> String,
 ) {
     for top_id in tree.arena[tree.root].children.iter() {
-        let top_text = tree.arena[top_id].text.as_ref();
-        let Some(raw_name) = top_text.strip_prefix("interface ") else {
+        let Some(raw_name) = tree.arena[top_id].text.strip_prefix("interface ") else {
             continue;
         };
         let mut iface_name_cache: Option<String> = None;
         for child_id in tree.arena[top_id].children.iter() {
-            let child = tree.arena[child_id].text.trim();
-            let net_type = match child {
-                "ip ospf network point-to-point" => Some(OspfNetworkType::PointToPoint),
-                "ip ospf network broadcast" => Some(OspfNetworkType::Broadcast),
-                "ip ospf network loopback" => Some(OspfNetworkType::Loopback),
-                _ => None,
-            };
-            let is_non_broadcast = child == "ip ospf network non-broadcast";
-            let priority = child
-                .strip_prefix("ip ospf priority ")
-                .and_then(|s| s.trim().parse::<u8>().ok());
-            let hello_interval = child
-                .strip_prefix("ip ospf hello-interval ")
-                .and_then(|s| s.trim().parse::<u16>().ok());
-            let dead_interval = child
-                .strip_prefix("ip ospf dead-interval ")
-                .and_then(|s| s.trim().parse::<u16>().ok());
-            let is_mtu_ignore = child == "ip ospf mtu-ignore";
-            let ospf_bfd = match child {
-                "ip ospf bfd" => Some(true),
-                "ip ospf bfd disable" => Some(false),
-                _ => None,
-            };
-            if net_type.is_none()
-                && !is_non_broadcast
-                && priority.is_none()
-                && hello_interval.is_none()
-                && dead_interval.is_none()
-                && !is_mtu_ignore
-                && ospf_bfd.is_none()
-            {
+            let Some(attr) = parse_ios_eos_ospf_iface_attr(tree.arena[child_id].text.trim()) else {
                 continue;
-            }
+            };
             let iface_name =
                 iface_name_cache.get_or_insert_with(|| canonicalize_iface(raw_name.trim()));
             if iface_name.is_empty() {
@@ -578,33 +614,29 @@ pub fn lower_ios_eos_ospf_interface_network_types(
                 .find(|p| p.vrf == iface_vrf)
             {
                 let adv = proc.advanced_mut();
-                if let Some(nt) = net_type {
-                    adv.ospf_network_type.insert(iface_name.clone(), nt);
-                }
-                if is_non_broadcast {
-                    adv.ospf_non_broadcast_interfaces.insert(iface_name.clone());
-                }
-                if let Some(prio) = priority {
-                    adv.ospf_priority.insert(iface_name.clone(), prio);
-                }
-                if let Some(hello) = hello_interval {
-                    adv.ospf_hello_interval.insert(iface_name.clone(), hello);
-                }
-                if let Some(dead) = dead_interval {
-                    adv.ospf_dead_interval.insert(iface_name.clone(), dead);
-                }
-                if is_mtu_ignore {
-                    adv.ospf_mtu_ignore.insert(iface_name.clone());
-                }
-                if let Some(enabled) = ospf_bfd {
-                    adv.bfd_interfaces.insert(
-                        iface_name.clone(),
-                        InterfaceBfdConfig {
-                            enabled,
-                            timers: None,
-                            profile: None,
-                        },
-                    );
+                match attr {
+                    OspfIfaceAttr::NetworkType(nt) => {
+                        adv.ospf_network_type.insert(iface_name.clone(), nt);
+                    }
+                    OspfIfaceAttr::NonBroadcast => {
+                        adv.ospf_non_broadcast_interfaces.insert(iface_name.clone());
+                    }
+                    OspfIfaceAttr::Priority(p) => {
+                        adv.ospf_priority.insert(iface_name.clone(), p);
+                    }
+                    OspfIfaceAttr::Hello(h) => {
+                        adv.ospf_hello_interval.insert(iface_name.clone(), h);
+                    }
+                    OspfIfaceAttr::Dead(d) => {
+                        adv.ospf_dead_interval.insert(iface_name.clone(), d);
+                    }
+                    OspfIfaceAttr::MtuIgnore => {
+                        adv.ospf_mtu_ignore.insert(iface_name.clone());
+                    }
+                    OspfIfaceAttr::Bfd(enabled) => {
+                        adv.bfd_interfaces
+                            .insert(iface_name.clone(), bfd_flag(enabled));
+                    }
                 }
                 consumed.mark(child_id);
             }
@@ -635,22 +667,19 @@ pub fn emit_ios_eos_ospf_advanced_children(
             if def.always {
                 line.push_str(" always");
             }
-            if let Some(m) = def.metric {
-                let _ = write!(line, " metric {m}");
-            }
-            if def.metric_type == OspfExternalMetricType::E1 {
-                line.push_str(" metric-type 1");
-            }
-            if let Some(rm) = &def.route_map {
-                let _ = write!(line, " route-map {rm}");
-            }
-            tree.add_child(ospf_id, &line, check_idempotency, check_idempotency)?;
+            append_ospf_external_opts(
+                &mut line,
+                def.metric,
+                def.metric_type,
+                def.route_map.as_deref(),
+            );
+            add_node(tree, ospf_id, &line, check_idempotency)?;
         }
         if let Some(metric) = a.default_metric {
-            tree.add_child(
+            add_node(
+                tree,
                 ospf_id,
                 &format!("default-metric {metric}"),
-                check_idempotency,
                 check_idempotency,
             )?;
         }
@@ -662,15 +691,10 @@ pub fn emit_ios_eos_ospf_advanced_children(
             if let Some(cost) = a.max_metric_summary_lsa {
                 let _ = write!(line, " summary-lsa {cost}");
             }
-            tree.add_child(ospf_id, &line, check_idempotency, check_idempotency)?;
+            add_node(tree, ospf_id, &line, check_idempotency)?;
         }
         if a.bfd_all_interfaces {
-            tree.add_child(
-                ospf_id,
-                "bfd all-interfaces",
-                check_idempotency,
-                check_idempotency,
-            )?;
+            add_node(tree, ospf_id, "bfd all-interfaces", check_idempotency)?;
         }
     }
 
@@ -684,30 +708,27 @@ fn emit_ios_eos_ospf_redistribute_lines(
     adv: Option<&OspfAdvancedConfig>,
     check_idempotency: bool,
 ) -> Result<(), RenderError> {
-    emit_redistribute_line(
-        tree,
-        ospf_id,
-        "connected",
-        proc.redistribute_connected,
-        adv.and_then(|a| {
-            a.redistribute_policies
-                .get(&OspfRedistributeSource::Connected)
-        }),
-        check_idempotency,
-    )?;
-    emit_redistribute_line(
-        tree,
-        ospf_id,
-        "static",
-        proc.redistribute_static,
-        adv.and_then(|a| a.redistribute_policies.get(&OspfRedistributeSource::Static)),
-        check_idempotency,
-    )?;
-    if let Some(bgp_pol) =
-        adv.and_then(|a| a.redistribute_policies.get(&OspfRedistributeSource::Bgp))
-        && bgp_pol.enabled
-    {
-        emit_redistribute_line(tree, ospf_id, "bgp", true, Some(bgp_pol), check_idempotency)?;
+    for (name, enabled, source) in [
+        (
+            "connected",
+            proc.redistribute_connected,
+            OspfRedistributeSource::Connected,
+        ),
+        (
+            "static",
+            proc.redistribute_static,
+            OspfRedistributeSource::Static,
+        ),
+        ("bgp", false, OspfRedistributeSource::Bgp),
+    ] {
+        emit_redistribute_line(
+            tree,
+            ospf_id,
+            name,
+            enabled,
+            adv.and_then(|a| a.redistribute_policies.get(&source)),
+            check_idempotency,
+        )?;
     }
     if let Some(a) = adv {
         for (&asn, eigrp_pol) in &a.redistribute_eigrp {
@@ -756,18 +777,18 @@ fn emit_ios_eos_ospf_area_lines(
         match ty {
             OspfAreaType::Normal => {}
             OspfAreaType::Stub => {
-                tree.add_child(
+                add_node(
+                    tree,
                     ospf_id,
                     &format!("area {area_id} stub"),
-                    check_idempotency,
                     check_idempotency,
                 )?;
             }
             OspfAreaType::TotallyStubby => {
-                tree.add_child(
+                add_node(
+                    tree,
                     ospf_id,
                     &format!("area {area_id} stub no-summary"),
-                    check_idempotency,
                     check_idempotency,
                 )?;
             }
@@ -782,19 +803,19 @@ fn emit_ios_eos_ospf_area_lines(
                 if adv.is_some_and(|a| a.nssa_default_originate.contains(&area_id)) {
                     line.push_str(" default-information-originate");
                 }
-                tree.add_child(ospf_id, &line, check_idempotency, check_idempotency)?;
+                add_node(tree, ospf_id, &line, check_idempotency)?;
             }
         }
     }
     if let Some(a) = adv {
         for vl in &a.virtual_links {
-            tree.add_child(
+            add_node(
+                tree,
                 ospf_id,
                 &format!(
                     "area {} virtual-link {}",
                     vl.transit_area.id, vl.peer_router_id
                 ),
-                check_idempotency,
                 check_idempotency,
             )?;
         }
@@ -811,7 +832,7 @@ fn emit_ios_eos_ospf_area_lines(
             if let Some(c) = range.cost {
                 let _ = write!(line, " cost {c}");
             }
-            tree.add_child(ospf_id, &line, check_idempotency, check_idempotency)?;
+            add_node(tree, ospf_id, &line, check_idempotency)?;
         }
     }
     Ok(())
@@ -830,17 +851,14 @@ fn emit_redistribute_line(
     }
     let mut line = format!("redistribute {source_name}");
     if let Some(pol) = policy {
-        if let Some(m) = pol.metric {
-            let _ = write!(line, " metric {m}");
-        }
-        if pol.metric_type == OspfExternalMetricType::E1 {
-            line.push_str(" metric-type 1");
-        }
-        if let Some(rm) = &pol.route_map {
-            let _ = write!(line, " route-map {rm}");
-        }
+        append_ospf_external_opts(
+            &mut line,
+            pol.metric,
+            pol.metric_type,
+            pol.route_map.as_deref(),
+        );
     }
-    tree.add_child(ospf_id, &line, check_idempotency, check_idempotency)?;
+    add_node(tree, ospf_id, &line, check_idempotency)?;
     Ok(())
 }
 
@@ -871,57 +889,52 @@ pub fn emit_ios_eos_interface_ospf_network_type(
                 OspfNetworkType::Broadcast => "broadcast",
                 OspfNetworkType::Loopback => "loopback",
             };
-            tree.add_child(
+            add_node(
+                tree,
                 iface_id,
                 &format!("ip ospf network {suffix}"),
-                check_idempotency,
                 check_idempotency,
             )?;
             emitted_any = true;
         }
         if adv.ospf_non_broadcast_interfaces.contains(iface_name) {
-            tree.add_child(
+            add_node(
+                tree,
                 iface_id,
                 "ip ospf network non-broadcast",
-                check_idempotency,
                 check_idempotency,
             )?;
             emitted_any = true;
         }
         if let Some(&prio) = adv.ospf_priority.get(iface_name) {
-            tree.add_child(
+            add_node(
+                tree,
                 iface_id,
                 &format!("ip ospf priority {prio}"),
-                check_idempotency,
                 check_idempotency,
             )?;
             emitted_any = true;
         }
         if let Some(&hello) = adv.ospf_hello_interval.get(iface_name) {
-            tree.add_child(
+            add_node(
+                tree,
                 iface_id,
                 &format!("ip ospf hello-interval {hello}"),
-                check_idempotency,
                 check_idempotency,
             )?;
             emitted_any = true;
         }
         if let Some(&dead) = adv.ospf_dead_interval.get(iface_name) {
-            tree.add_child(
+            add_node(
+                tree,
                 iface_id,
                 &format!("ip ospf dead-interval {dead}"),
-                check_idempotency,
                 check_idempotency,
             )?;
             emitted_any = true;
         }
         if adv.ospf_mtu_ignore.contains(iface_name) {
-            tree.add_child(
-                iface_id,
-                "ip ospf mtu-ignore",
-                check_idempotency,
-                check_idempotency,
-            )?;
+            add_node(tree, iface_id, "ip ospf mtu-ignore", check_idempotency)?;
             emitted_any = true;
         }
         if let Some(bfd_cfg) = adv.bfd_interfaces.get(iface_name) {
@@ -930,7 +943,7 @@ pub fn emit_ios_eos_interface_ospf_network_type(
             } else {
                 "ip ospf bfd disable"
             };
-            tree.add_child(iface_id, line, check_idempotency, check_idempotency)?;
+            add_node(tree, iface_id, line, check_idempotency)?;
             emitted_any = true;
         }
         if emitted_any {
@@ -970,41 +983,64 @@ pub fn lower_ios_vrf_leak_children(
     }
 }
 
+fn insert_vrf_rt(
+    model: &mut NeutralConfig,
+    vrf_name: &str,
+    rt: &str,
+    import: bool,
+    export: bool,
+    also_leak: bool,
+) {
+    let vrf = ensure_vrf(model, vrf_name);
+    if import {
+        vrf.import_route_targets.insert(rt.to_string());
+    }
+    if export {
+        vrf.export_route_targets.insert(rt.to_string());
+    }
+    if also_leak {
+        let leak = vrf.leak_policy_mut();
+        if import {
+            leak.import_route_targets.insert(rt.to_string());
+        }
+        if export {
+            leak.export_route_targets.insert(rt.to_string());
+        }
+    }
+}
+
+fn set_vrf_route_map(
+    model: &mut NeutralConfig,
+    vrf_name: &str,
+    rm: &str,
+    is_import: bool,
+    label: &str,
+    line: &str,
+) {
+    let leak = ensure_vrf_leak(model, vrf_name);
+    if is_import {
+        leak.import_route_map = Some(rm.to_string());
+    } else {
+        leak.export_route_map = Some(rm.to_string());
+    }
+    record_route_policy_ref(model, rm, format!("vrf {vrf_name} {label}"), line);
+}
+
 fn lower_vrf_leak_leaf(text: &str, vrf_name: &str, model: &mut NeutralConfig) -> bool {
     if let Some(rt) = text.strip_prefix("route-target import ") {
-        let trimmed = rt.trim().to_string();
-        ensure_vrf(model, vrf_name)
-            .import_route_targets
-            .insert(trimmed);
-        return true;
+        insert_vrf_rt(model, vrf_name, rt.trim(), true, false, false);
+    } else if let Some(rt) = text.strip_prefix("route-target export ") {
+        insert_vrf_rt(model, vrf_name, rt.trim(), false, true, false);
+    } else if let Some(rt) = text.strip_prefix("route-target both ") {
+        insert_vrf_rt(model, vrf_name, rt.trim(), true, true, false);
+    } else if let Some(rm) = text.strip_prefix("import map ") {
+        set_vrf_route_map(model, vrf_name, rm.trim(), true, "import map", text);
+    } else if let Some(rm) = text.strip_prefix("export map ") {
+        set_vrf_route_map(model, vrf_name, rm.trim(), false, "export map", text);
+    } else {
+        return false;
     }
-    if let Some(rt) = text.strip_prefix("route-target export ") {
-        let trimmed = rt.trim().to_string();
-        ensure_vrf(model, vrf_name)
-            .export_route_targets
-            .insert(trimmed);
-        return true;
-    }
-    if let Some(rt) = text.strip_prefix("route-target both ") {
-        let trimmed = rt.trim().to_string();
-        let vrf = ensure_vrf(model, vrf_name);
-        vrf.import_route_targets.insert(trimmed.clone());
-        vrf.export_route_targets.insert(trimmed);
-        return true;
-    }
-    if let Some(rm) = text.strip_prefix("import map ") {
-        let rm_name = rm.trim().to_string();
-        ensure_vrf_leak(model, vrf_name).import_route_map = Some(rm_name.clone());
-        record_route_policy_ref(model, &rm_name, format!("vrf {vrf_name} import map"), text);
-        return true;
-    }
-    if let Some(rm) = text.strip_prefix("export map ") {
-        let rm_name = rm.trim().to_string();
-        ensure_vrf_leak(model, vrf_name).export_route_map = Some(rm_name.clone());
-        record_route_policy_ref(model, &rm_name, format!("vrf {vrf_name} export map"), text);
-        return true;
-    }
-    false
+    true
 }
 
 /// Emits IOS `import map` / `export map` under a `vrf definition` stanza.
@@ -1024,10 +1060,10 @@ pub fn emit_ios_vrf_leak_children(
         .and_then(|v| v.leak_policy.as_deref())
     {
         if let Some(rm) = &leak.import_route_map {
-            tree.add_child(vrf_id, &format!("import map {rm}"), true, true)?;
+            add_node(tree, vrf_id, &format!("import map {rm}"), true)?;
         }
         if let Some(rm) = &leak.export_route_map {
-            tree.add_child(vrf_id, &format!("export map {rm}"), true, true)?;
+            add_node(tree, vrf_id, &format!("export map {rm}"), true)?;
         }
     }
     Ok(())
@@ -1042,37 +1078,21 @@ pub fn lower_eos_bgp_vrf_route_targets(
     consumed: &mut ConsumedNodes,
 ) {
     for cid in tree.arena[vrf_node_id].children.iter() {
-        let text = tree.arena[cid].text.trim();
-        let tokens: Vec<&str> = text.split_whitespace().collect();
-        match tokens.as_slice() {
-            ["route-target", "import", rt] | ["route-target", "import", "ipv4" | "evpn", rt] => {
-                ensure_vrf(model, vrf_name)
-                    .import_route_targets
-                    .insert((*rt).to_string());
-                ensure_vrf_leak(model, vrf_name)
-                    .import_route_targets
-                    .insert((*rt).to_string());
-                consumed.mark(cid);
+        let tokens: Vec<&str> = tree.arena[cid].text.split_whitespace().collect();
+        let dir_rt = match tokens.as_slice() {
+            ["route-target", dir, rt] | ["route-target", dir, "ipv4" | "evpn", rt] => {
+                Some((*dir, *rt))
             }
-            ["route-target", "export", rt] | ["route-target", "export", "ipv4" | "evpn", rt] => {
-                ensure_vrf(model, vrf_name)
-                    .export_route_targets
-                    .insert((*rt).to_string());
-                ensure_vrf_leak(model, vrf_name)
-                    .export_route_targets
-                    .insert((*rt).to_string());
-                consumed.mark(cid);
+            _ => None,
+        };
+        if let Some((dir, rt)) = dir_rt {
+            match dir {
+                "import" => insert_vrf_rt(model, vrf_name, rt, true, false, true),
+                "export" => insert_vrf_rt(model, vrf_name, rt, false, true, true),
+                "both" => insert_vrf_rt(model, vrf_name, rt, true, true, true),
+                _ => continue,
             }
-            ["route-target", "both", rt] | ["route-target", "both", "ipv4" | "evpn", rt] => {
-                let vrf = ensure_vrf(model, vrf_name);
-                vrf.import_route_targets.insert((*rt).to_string());
-                vrf.export_route_targets.insert((*rt).to_string());
-                let leak = ensure_vrf_leak(model, vrf_name);
-                leak.import_route_targets.insert((*rt).to_string());
-                leak.export_route_targets.insert((*rt).to_string());
-                consumed.mark(cid);
-            }
-            _ => {}
+            consumed.mark(cid);
         }
     }
 }
@@ -1094,69 +1114,39 @@ pub fn lower_xr_vrf_leak_children(
         let mut all_ok = true;
         for af_id in tree.arena[child_id].children.iter() {
             let af_text = tree.arena[af_id].text.trim();
-            if af_text == "import route-target" {
+            if af_text == "import route-target" || af_text == "export route-target" {
+                let is_import = af_text.starts_with("import");
                 for rt_id in tree.arena[af_id].children.iter() {
-                    let rt = tree.arena[rt_id].text.trim().to_string();
+                    let rt = tree.arena[rt_id].text.trim();
                     if !rt.is_empty() {
-                        ensure_vrf(model, vrf_name)
-                            .import_route_targets
-                            .insert(rt.clone());
-                        ensure_vrf_leak(model, vrf_name)
-                            .import_route_targets
-                            .insert(rt);
-                        consumed.mark(rt_id);
-                    }
-                }
-                consumed.mark(af_id);
-            } else if af_text == "export route-target" {
-                for rt_id in tree.arena[af_id].children.iter() {
-                    let rt = tree.arena[rt_id].text.trim().to_string();
-                    if !rt.is_empty() {
-                        ensure_vrf(model, vrf_name)
-                            .export_route_targets
-                            .insert(rt.clone());
-                        ensure_vrf_leak(model, vrf_name)
-                            .export_route_targets
-                            .insert(rt);
+                        insert_vrf_rt(model, vrf_name, rt, is_import, !is_import, true);
                         consumed.mark(rt_id);
                     }
                 }
                 consumed.mark(af_id);
             } else if let Some(rt) = af_text.strip_prefix("import route-target ") {
-                let trimmed = rt.trim().to_string();
-                ensure_vrf(model, vrf_name)
-                    .import_route_targets
-                    .insert(trimmed.clone());
-                ensure_vrf_leak(model, vrf_name)
-                    .import_route_targets
-                    .insert(trimmed);
+                insert_vrf_rt(model, vrf_name, rt.trim(), true, false, true);
                 consumed.mark(af_id);
             } else if let Some(rt) = af_text.strip_prefix("export route-target ") {
-                let trimmed = rt.trim().to_string();
-                ensure_vrf(model, vrf_name)
-                    .export_route_targets
-                    .insert(trimmed.clone());
-                ensure_vrf_leak(model, vrf_name)
-                    .export_route_targets
-                    .insert(trimmed);
+                insert_vrf_rt(model, vrf_name, rt.trim(), false, true, true);
                 consumed.mark(af_id);
             } else if let Some(pol) = af_text.strip_prefix("import route-policy ") {
-                let pol_name = pol.trim().to_string();
-                ensure_vrf_leak(model, vrf_name).import_route_map = Some(pol_name.clone());
-                record_route_policy_ref(
+                set_vrf_route_map(
                     model,
-                    &pol_name,
-                    format!("vrf {vrf_name} import route-policy"),
+                    vrf_name,
+                    pol.trim(),
+                    true,
+                    "import route-policy",
                     af_text,
                 );
                 consumed.mark(af_id);
             } else if let Some(pol) = af_text.strip_prefix("export route-policy ") {
-                let pol_name = pol.trim().to_string();
-                ensure_vrf_leak(model, vrf_name).export_route_map = Some(pol_name.clone());
-                record_route_policy_ref(
+                set_vrf_route_map(
                     model,
-                    &pol_name,
-                    format!("vrf {vrf_name} export route-policy"),
+                    vrf_name,
+                    pol.trim(),
+                    false,
+                    "export route-policy",
                     af_text,
                 );
                 consumed.mark(af_id);
@@ -1188,25 +1178,24 @@ pub fn emit_xr_vrf_leak_children(
     if !has_rts && !has_pols {
         return Ok(());
     }
-    let af_id = tree.add_child(vrf_id, "address-family ipv4 unicast", false, false)?;
-    if !vrf.import_route_targets.is_empty() {
-        let imp_id = tree.add_child(af_id, "import route-target", false, false)?;
-        for rt in &vrf.import_route_targets {
-            tree.add_child(imp_id, rt, false, false)?;
-        }
-    }
-    if !vrf.export_route_targets.is_empty() {
-        let exp_id = tree.add_child(af_id, "export route-target", false, false)?;
-        for rt in &vrf.export_route_targets {
-            tree.add_child(exp_id, rt, false, false)?;
+    let af_id = add_raw(tree, vrf_id, "address-family ipv4 unicast")?;
+    for (header, rts) in [
+        ("import route-target", &vrf.import_route_targets),
+        ("export route-target", &vrf.export_route_targets),
+    ] {
+        if !rts.is_empty() {
+            let block = add_raw(tree, af_id, header)?;
+            for rt in rts {
+                add_raw(tree, block, rt)?;
+            }
         }
     }
     if let Some(l) = leak {
         if let Some(pol) = &l.import_route_map {
-            tree.add_child(af_id, &format!("import route-policy {pol}"), false, false)?;
+            add_raw(tree, af_id, &format!("import route-policy {pol}"))?;
         }
         if let Some(pol) = &l.export_route_map {
-            tree.add_child(af_id, &format!("export route-policy {pol}"), false, false)?;
+            add_raw(tree, af_id, &format!("export route-policy {pol}"))?;
         }
     }
     Ok(())
@@ -1227,14 +1216,7 @@ pub fn lower_junos_ospf_advanced_tokens(
             let Some(area) = parse_ospf_area(area_s) else {
                 return false;
             };
-            proc.areas
-                .entry(area)
-                .or_insert(OspfArea {
-                    id: area,
-                    stub: false,
-                    nssa: false,
-                })
-                .stub = true;
+            ensure_ospf_area(proc, area).stub = true;
             proc.advanced_mut()
                 .area_types
                 .insert(area, OspfAreaType::TotallyStubby);
@@ -1244,14 +1226,7 @@ pub fn lower_junos_ospf_advanced_tokens(
             let Some(area) = parse_ospf_area(area_s) else {
                 return false;
             };
-            proc.areas
-                .entry(area)
-                .or_insert(OspfArea {
-                    id: area,
-                    stub: false,
-                    nssa: false,
-                })
-                .nssa = true;
+            ensure_ospf_area(proc, area).nssa = true;
             proc.advanced_mut()
                 .area_types
                 .insert(area, OspfAreaType::TotallyNssa);
@@ -1261,14 +1236,7 @@ pub fn lower_junos_ospf_advanced_tokens(
             let Some(area) = parse_ospf_area(area_s) else {
                 return false;
             };
-            proc.areas
-                .entry(area)
-                .or_insert(OspfArea {
-                    id: area,
-                    stub: false,
-                    nssa: false,
-                })
-                .nssa = true;
+            ensure_ospf_area(proc, area).nssa = true;
             let adv = proc.advanced_mut();
             adv.area_types.entry(area).or_insert(OspfAreaType::Nssa);
             adv.nssa_default_originate.insert(area);
@@ -1284,11 +1252,7 @@ pub fn lower_junos_ospf_advanced_tokens(
                 _ => return false,
             };
             proc.interface_areas.insert((*iface).to_string(), area);
-            proc.areas.entry(area).or_insert(OspfArea {
-                id: area,
-                stub: false,
-                nssa: false,
-            });
+            ensure_ospf_area(proc, area);
             proc.advanced_mut()
                 .ospf_network_type
                 .insert((*iface).to_string(), nt);
@@ -1347,6 +1311,21 @@ pub fn vrf_to_junos_rib_name(vrf: &str) -> String {
     }
 }
 
+fn ensure_junos_rib_group<'a>(
+    vendor_ext: &'a mut Option<Box<VendorExtension>>,
+    name: &str,
+) -> &'a mut RibGroup {
+    vendor_ext
+        .get_or_insert_with(|| Box::new(VendorExtension::for_platform(Platform::JuniperJunos)))
+        .data_mut()
+        .rib_groups
+        .entry(name.to_string())
+        .or_insert_with(|| RibGroup {
+            name: name.to_string(),
+            ..RibGroup::default()
+        })
+}
+
 /// Lowers Junos `set routing-options rib-groups ...` and `interface-routes rib-group ...` tokens.
 pub fn lower_junos_rib_group_tokens(
     rest: &[&str],
@@ -1356,32 +1335,12 @@ pub fn lower_junos_rib_group_tokens(
 ) -> bool {
     match rest {
         ["rib-groups", name, "export-rib", rib] => {
-            let rg = vendor_ext
-                .get_or_insert_with(|| {
-                    Box::new(VendorExtension::for_platform(Platform::JuniperJunos))
-                })
-                .data_mut()
-                .rib_groups
-                .entry((*name).to_string())
-                .or_insert_with(|| RibGroup {
-                    name: (*name).to_string(),
-                    ..RibGroup::default()
-                });
-            rg.source_vrf = Some(junos_rib_name_to_vrf(rib).to_string());
+            ensure_junos_rib_group(vendor_ext, name).source_vrf =
+                Some(junos_rib_name_to_vrf(rib).to_string());
             true
         }
         ["rib-groups", name, "import-rib", ribs @ ..] if !ribs.is_empty() => {
-            let rg = vendor_ext
-                .get_or_insert_with(|| {
-                    Box::new(VendorExtension::for_platform(Platform::JuniperJunos))
-                })
-                .data_mut()
-                .rib_groups
-                .entry((*name).to_string())
-                .or_insert_with(|| RibGroup {
-                    name: (*name).to_string(),
-                    ..RibGroup::default()
-                });
+            let rg = ensure_junos_rib_group(vendor_ext, name);
             for &tok in ribs {
                 let cleaned = tok.trim_matches(|c| c == '[' || c == ']');
                 if cleaned.is_empty() {
@@ -1399,18 +1358,7 @@ pub fn lower_junos_rib_group_tokens(
             true
         }
         ["rib-groups", name, "import-policy", pol] => {
-            let rg = vendor_ext
-                .get_or_insert_with(|| {
-                    Box::new(VendorExtension::for_platform(Platform::JuniperJunos))
-                })
-                .data_mut()
-                .rib_groups
-                .entry((*name).to_string())
-                .or_insert_with(|| RibGroup {
-                    name: (*name).to_string(),
-                    ..RibGroup::default()
-                });
-            rg.import_policy = Some((*pol).to_string());
+            ensure_junos_rib_group(vendor_ext, name).import_policy = Some((*pol).to_string());
             record_route_policy_ref(
                 model,
                 pol,
@@ -1430,40 +1378,15 @@ pub fn lower_junos_vrf_target_tokens(
     rest: &[&str],
     model: &mut NeutralConfig,
 ) -> bool {
-    let strip_target = |raw: &str| raw.strip_prefix("target:").unwrap_or(raw).to_string();
-    match rest {
-        ["vrf-target", rt] => {
-            let clean = strip_target(rt);
-            let vrf = ensure_vrf(model, vrf_name);
-            vrf.import_route_targets.insert(clean.clone());
-            vrf.export_route_targets.insert(clean.clone());
-            let leak = ensure_vrf_leak(model, vrf_name);
-            leak.import_route_targets.insert(clean.clone());
-            leak.export_route_targets.insert(clean);
-            true
-        }
-        ["vrf-target", "import", rt] => {
-            let clean = strip_target(rt);
-            ensure_vrf(model, vrf_name)
-                .import_route_targets
-                .insert(clean.clone());
-            ensure_vrf_leak(model, vrf_name)
-                .import_route_targets
-                .insert(clean);
-            true
-        }
-        ["vrf-target", "export", rt] => {
-            let clean = strip_target(rt);
-            ensure_vrf(model, vrf_name)
-                .export_route_targets
-                .insert(clean.clone());
-            ensure_vrf_leak(model, vrf_name)
-                .export_route_targets
-                .insert(clean);
-            true
-        }
-        _ => false,
-    }
+    let (rt, import, export) = match rest {
+        ["vrf-target", rt] => (*rt, true, true),
+        ["vrf-target", "import", rt] => (*rt, true, false),
+        ["vrf-target", "export", rt] => (*rt, false, true),
+        _ => return false,
+    };
+    let clean = rt.strip_prefix("target:").unwrap_or(rt);
+    insert_vrf_rt(model, vrf_name, clean, import, export, true);
+    true
 }
 
 /// Emits Junos `set routing-options rib-groups ...` lines.
@@ -1479,49 +1402,18 @@ pub fn emit_junos_rib_groups(
         return Ok(());
     };
     for rg in ext.data().rib_groups.values() {
+        let pfx = format!("set routing-options rib-groups {}", rg.name);
         if let Some(src) = &rg.source_vrf {
             let exp_rib = vrf_to_junos_rib_name(src);
-            tree.add_child(
-                tree.root,
-                &format!(
-                    "set routing-options rib-groups {} export-rib {exp_rib}",
-                    rg.name
-                ),
-                false,
-                false,
-            )?;
-            tree.add_child(
-                tree.root,
-                &format!(
-                    "set routing-options rib-groups {} import-rib {exp_rib}",
-                    rg.name
-                ),
-                false,
-                false,
-            )?;
+            add_raw(tree, tree.root, &format!("{pfx} export-rib {exp_rib}"))?;
+            add_raw(tree, tree.root, &format!("{pfx} import-rib {exp_rib}"))?;
         }
         for target in &rg.target_vrfs {
             let imp_rib = vrf_to_junos_rib_name(target);
-            tree.add_child(
-                tree.root,
-                &format!(
-                    "set routing-options rib-groups {} import-rib {imp_rib}",
-                    rg.name
-                ),
-                false,
-                false,
-            )?;
+            add_raw(tree, tree.root, &format!("{pfx} import-rib {imp_rib}"))?;
         }
         if let Some(pol) = &rg.import_policy {
-            tree.add_child(
-                tree.root,
-                &format!(
-                    "set routing-options rib-groups {} import-policy {pol}",
-                    rg.name
-                ),
-                false,
-                false,
-            )?;
+            add_raw(tree, tree.root, &format!("{pfx} import-policy {pol}"))?;
         }
     }
     Ok(())
@@ -1542,25 +1434,16 @@ pub fn emit_junos_ospf_advanced(
     };
     for (&area_id, &ty) in &adv.area_types {
         let dotted = hier_config_ir::format_ospf_area_dotted(area_id);
-        match ty {
-            OspfAreaType::TotallyStubby => {
-                tree.add_child(
-                    tree.root,
-                    &format!("set protocols ospf area {dotted} stub no-summaries"),
-                    false,
-                    false,
-                )?;
-            }
-            OspfAreaType::TotallyNssa => {
-                tree.add_child(
-                    tree.root,
-                    &format!("set protocols ospf area {dotted} nssa no-summaries"),
-                    false,
-                    false,
-                )?;
-            }
-            _ => {}
-        }
+        let suffix = match ty {
+            OspfAreaType::TotallyStubby => "stub no-summaries",
+            OspfAreaType::TotallyNssa => "nssa no-summaries",
+            _ => continue,
+        };
+        add_raw(
+            tree,
+            tree.root,
+            &format!("set protocols ospf area {dotted} {suffix}"),
+        )?;
     }
     for (iface, &nt) in &adv.ospf_network_type {
         if let Some(&area_id) = proc.interface_areas.get(iface) {
@@ -1570,41 +1453,40 @@ pub fn emit_junos_ospf_advanced(
                 OspfNetworkType::Broadcast => "broadcast",
                 OspfNetworkType::Loopback => continue,
             };
-            tree.add_child(
+            add_raw(
+                tree,
                 tree.root,
                 &format!(
                     "set protocols ospf area {dotted} interface {iface} interface-type {ty_s}"
                 ),
-                false,
-                false,
             )?;
         }
     }
     for vl in &adv.virtual_links {
         let dotted = hier_config_ir::format_ospf_area_dotted(vl.transit_area.id);
-        tree.add_child(
+        add_raw(
+            tree,
             tree.root,
             &format!(
                 "set protocols ospf area {dotted} virtual-link neighbor-id {}",
                 vl.peer_router_id
             ),
-            false,
-            false,
         )?;
     }
     for range in &adv.area_ranges {
         let dotted = hier_config_ir::format_ospf_area_dotted(range.area_id);
-        let mut line = format!(
-            "set protocols ospf area {dotted} area-range {}",
-            range.prefix
-        );
-        if range.not_advertise {
-            line.push_str(" restrict");
-        }
-        tree.add_child(tree.root, &line, false, false)?;
+        let restrict = if range.not_advertise { " restrict" } else { "" };
+        add_raw(
+            tree,
+            tree.root,
+            &format!(
+                "set protocols ospf area {dotted} area-range {}{restrict}",
+                range.prefix
+            ),
+        )?;
     }
     if adv.max_metric_router_lsa {
-        tree.add_child(tree.root, "set protocols ospf overload", false, false)?;
+        add_raw(tree, tree.root, "set protocols ospf overload")?;
     }
     Ok(())
 }
@@ -1688,18 +1570,12 @@ fn lower_single_bfd_profile_node(
                 rx_s,
                 "multiplier",
                 m_s,
-            ] => {
-                if let (Ok(tx), Ok(rx), Ok(m)) =
-                    (tx_s.parse::<u32>(), rx_s.parse::<u32>(), m_s.parse::<u8>())
-                {
-                    timers.desired_min_tx_ms = tx;
-                    timers.required_min_rx_ms = rx;
-                    timers.detect_multiplier = m;
-                    true
-                } else {
-                    false
-                }
-            }
+            ] => parse_bfd_triplet(tx_s, rx_s, m_s).is_some_and(|(tx, rx, m)| {
+                timers.desired_min_tx_ms = tx;
+                timers.required_min_rx_ms = rx;
+                timers.detect_multiplier = m;
+                true
+            }),
             [
                 "interval",
                 "microseconds",
@@ -1709,20 +1585,12 @@ fn lower_single_bfd_profile_node(
                 rx_us_s,
                 "multiplier",
                 m_s,
-            ] => {
-                if let (Ok(tx_us), Ok(rx_us), Ok(m)) = (
-                    tx_us_s.parse::<u32>(),
-                    rx_us_s.parse::<u32>(),
-                    m_s.parse::<u8>(),
-                ) {
-                    timers.desired_min_tx_ms = (tx_us / 1000).max(1);
-                    timers.required_min_rx_ms = (rx_us / 1000).max(1);
-                    timers.detect_multiplier = m;
-                    true
-                } else {
-                    false
-                }
-            }
+            ] => parse_bfd_triplet(tx_us_s, rx_us_s, m_s).is_some_and(|(tx_us, rx_us, m)| {
+                timers.desired_min_tx_ms = (tx_us / 1000).max(1);
+                timers.required_min_rx_ms = (rx_us / 1000).max(1);
+                timers.detect_multiplier = m;
+                true
+            }),
             ["echo"] => {
                 timers.echo_mode = true;
                 true
@@ -1787,29 +1655,15 @@ fn lower_interface_bfd_children(
                 rx_s,
                 "multiplier",
                 m_s,
-            ] => {
-                if let (Ok(tx), Ok(rx), Ok(m)) =
-                    (tx_s.parse::<u32>(), rx_s.parse::<u32>(), m_s.parse::<u8>())
-                {
-                    let cfg = bfd_cfg.get_or_insert(InterfaceBfdConfig {
-                        enabled: true,
-                        timers: None,
-                        profile: None,
-                    });
-                    let prev_echo = cfg.timers.is_some_and(|t| t.echo_mode);
-                    cfg.enabled = true;
-                    cfg.timers = Some(BfdTimers::new(tx, rx, m, prev_echo));
-                    true
-                } else {
-                    false
-                }
-            }
+            ] => parse_bfd_triplet(tx_s, rx_s, m_s).is_some_and(|(tx, rx, m)| {
+                let cfg = bfd_cfg.get_or_insert_with(|| bfd_flag(true));
+                let prev_echo = cfg.timers.is_some_and(|t| t.echo_mode);
+                cfg.enabled = true;
+                cfg.timers = Some(BfdTimers::new(tx, rx, m, prev_echo));
+                true
+            }),
             ["bfd", "template" | "profile", prof_name] => {
-                let cfg = bfd_cfg.get_or_insert(InterfaceBfdConfig {
-                    enabled: true,
-                    timers: None,
-                    profile: None,
-                });
+                let cfg = bfd_cfg.get_or_insert_with(|| bfd_flag(true));
                 cfg.enabled = true;
                 cfg.profile = Some((*prof_name).to_string());
                 bfd_refs.push(StructureRef {
@@ -1820,11 +1674,7 @@ fn lower_interface_bfd_children(
                 true
             }
             ["bfd", "echo"] => {
-                let cfg = bfd_cfg.get_or_insert(InterfaceBfdConfig {
-                    enabled: true,
-                    timers: None,
-                    profile: None,
-                });
+                let cfg = bfd_cfg.get_or_insert_with(|| bfd_flag(true));
                 let mut t = cfg.timers.unwrap_or_default();
                 t.echo_mode = true;
                 cfg.timers = Some(t);
@@ -1861,12 +1711,7 @@ fn lower_interface_bfd_children(
             iface.protocols_mut().bfd = Some(cfg);
         }
         if let Some(enabled) = isis_bfd {
-            let isis_cfg = iface.protocols_mut().isis.get_or_insert_default();
-            isis_cfg.bfd = Some(InterfaceBfdConfig {
-                enabled,
-                timers: None,
-                profile: None,
-            });
+            iface.protocols_mut().isis.get_or_insert_default().bfd = Some(bfd_flag(enabled));
         }
     }
 }
@@ -1882,30 +1727,30 @@ pub fn emit_ios_eos_bfd_templates(
     check_idempotency: bool,
 ) -> Result<(), RenderError> {
     for prof in model.routing.bfd_profiles.values() {
-        let header_id = tree.add_child(
+        let header_id = add_node(
+            tree,
             tree.root,
             &format!("bfd-template single-hop {}", prof.name),
             check_idempotency,
-            check_idempotency,
         )?;
         let t = prof.timers;
-        tree.add_child(
+        add_node(
+            tree,
             header_id,
             &format!(
                 "interval min-tx {} min-rx {} multiplier {}",
                 t.desired_min_tx_ms, t.required_min_rx_ms, t.detect_multiplier
             ),
             check_idempotency,
-            check_idempotency,
         )?;
         if t.echo_mode {
-            tree.add_child(header_id, "echo", check_idempotency, check_idempotency)?;
+            add_node(tree, header_id, "echo", check_idempotency)?;
         }
         if let Some(key) = &prof.authentication_key {
-            tree.add_child(
+            add_node(
+                tree,
                 header_id,
                 &format!("authentication sha-1 keychain {key}"),
-                check_idempotency,
                 check_idempotency,
             )?;
         }
@@ -1928,25 +1773,25 @@ pub fn emit_ios_eos_interface_bfd(
         && bfd.enabled
     {
         if let Some(prof) = &bfd.profile {
-            tree.add_child(
+            add_node(
+                tree,
                 iface_id,
                 &format!("bfd template {prof}"),
-                check_idempotency,
                 check_idempotency,
             )?;
         }
         if let Some(t) = bfd.timers {
-            tree.add_child(
+            add_node(
+                tree,
                 iface_id,
                 &format!(
                     "bfd interval {} min_rx {} multiplier {}",
                     t.desired_min_tx_ms, t.required_min_rx_ms, t.detect_multiplier
                 ),
                 check_idempotency,
-                check_idempotency,
             )?;
             if t.echo_mode {
-                tree.add_child(iface_id, "bfd echo", check_idempotency, check_idempotency)?;
+                add_node(tree, iface_id, "bfd echo", check_idempotency)?;
             }
         }
     }
@@ -1958,7 +1803,7 @@ pub fn emit_ios_eos_interface_bfd(
         } else {
             "isis bfd disable"
         };
-        tree.add_child(iface_id, line, check_idempotency, check_idempotency)?;
+        add_node(tree, iface_id, line, check_idempotency)?;
     }
     Ok(())
 }
