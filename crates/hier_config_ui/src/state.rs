@@ -56,6 +56,12 @@ pub struct StudioQuery {
     /// Optional trace destination port.
     #[serde(default)]
     pub trace_port: Option<u16>,
+    /// Optional 1-based page number for paginated device & relationship lists.
+    #[serde(default)]
+    pub page: Option<usize>,
+    /// Optional device search filter for large-fleet pagination.
+    #[serde(default)]
+    pub device_q: Option<String>,
 }
 
 impl StudioQuery {
@@ -117,6 +123,12 @@ impl StudioQuery {
         }
         if let Some(v) = self.coi_hops {
             pairs.push(("coi_hops", v.to_string()));
+        }
+        if let Some(v) = self.page {
+            pairs.push(("page", v.to_string()));
+        }
+        if let Some(v) = &self.device_q {
+            pairs.push(("device_q", v.clone()));
         }
         pairs
             .into_iter()

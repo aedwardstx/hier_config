@@ -72,6 +72,20 @@ pub struct GraphQuery {
     pub format: Option<String>,
 }
 
+/// Optional pagination and search filter parameters for list endpoints.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PaginationQuery {
+    /// Optional case-insensitive substring search filter.
+    #[serde(default)]
+    pub q: Option<String>,
+    /// Zero-based item offset (default `0`).
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// Maximum number of items to return (omit for all items).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
 /// Query parameters for `POST /api/v1/snapshots/{id}/audit`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AuditQuery {
@@ -381,9 +395,20 @@ async fn list_devices(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
+    Query(page): Query<PaginationQuery>,
 ) -> Result<Json<Vec<String>>, ServerError> {
     let svc = ApplicationService::new(Arc::clone(&state.registry));
-    Ok(Json(svc.list_devices(&principal, &id)?))
+    if page.q.is_some() || page.offset.is_some() || page.limit.is_some() {
+        Ok(Json(svc.list_devices_filtered(
+            &principal,
+            &id,
+            page.q.as_deref(),
+            page.offset.unwrap_or(0),
+            page.limit,
+        )?))
+    } else {
+        Ok(Json(svc.list_devices(&principal, &id)?))
+    }
 }
 
 #[utoipa::path(
@@ -522,9 +547,36 @@ async fn get_assertions(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
+    Query(page): Query<PaginationQuery>,
 ) -> Result<Json<AssertionsResponse>, ServerError> {
     let svc = ApplicationService::new(Arc::clone(&state.registry));
-    Ok(Json(svc.evaluate_assertions(&principal, &id, None)?))
+    let mut resp = svc.evaluate_assertions(&principal, &id, None)?;
+    if page.q.is_some() || page.offset.is_some() || page.limit.is_some() {
+        let needle = page
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let offset = page.offset.unwrap_or(0);
+        let mut items: Vec<_> = resp
+            .assertions
+            .into_iter()
+            .filter(|item| {
+                needle.as_deref().is_none_or(|n| {
+                    item.name.to_ascii_lowercase().contains(n)
+                        || item.category.to_ascii_lowercase().contains(n)
+                        || item.summary.to_ascii_lowercase().contains(n)
+                })
+            })
+            .skip(offset)
+            .collect();
+        if let Some(limit) = page.limit {
+            items.truncate(limit);
+        }
+        resp.assertions = items;
+    }
+    Ok(Json(resp))
 }
 
 #[utoipa::path(
@@ -577,9 +629,37 @@ async fn get_relationships(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
+    Query(page): Query<PaginationQuery>,
 ) -> Result<Json<RelationshipsResponse>, ServerError> {
     let svc = ApplicationService::new(Arc::clone(&state.registry));
-    Ok(Json(svc.get_relationships(&principal, &id)?))
+    let mut resp = svc.get_relationships(&principal, &id)?;
+    if page.q.is_some() || page.offset.is_some() || page.limit.is_some() {
+        let needle = page
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let offset = page.offset.unwrap_or(0);
+        let mut items: Vec<_> = resp
+            .relationships
+            .into_iter()
+            .filter(|rel| {
+                needle.as_deref().is_none_or(|n| {
+                    rel.source.to_ascii_lowercase().contains(n)
+                        || rel.target.to_ascii_lowercase().contains(n)
+                        || rel.kind.to_ascii_lowercase().contains(n)
+                        || rel.status.to_ascii_lowercase().contains(n)
+                })
+            })
+            .skip(offset)
+            .collect();
+        if let Some(limit) = page.limit {
+            items.truncate(limit);
+        }
+        resp.relationships = items;
+    }
+    Ok(Json(resp))
 }
 
 #[utoipa::path(

@@ -8,9 +8,12 @@ pub mod builder;
 pub mod export;
 pub mod model;
 
-pub use builder::{build_visual_graph, build_visual_graph_from_snapshot};
+pub use builder::{
+    build_lazy_overview_graph, build_visual_graph, build_visual_graph_from_snapshot,
+};
 pub use model::{
-    EdgeStatus, GraphOptions, Lens, NodeKind, VisualEdge, VisualGraph, VisualGraphStats,
+    EdgeStatus, GraphOptions, LARGE_FLEET_FOLD_THRESHOLD, LazyDeviceSummary, Lens,
+    MAX_AUTO_FOLD_EDGES, MAX_AUTO_FOLD_NODES, NodeKind, VisualEdge, VisualGraph, VisualGraphStats,
     VisualGroup, VisualNode, VizError,
 };
 
@@ -244,6 +247,7 @@ mod tests {
         let empty = VisualGraph {
             lens: Lens::L3Routing,
             folded: false,
+            auto_folded: false,
             coi_roots: Vec::new(),
             nodes: Vec::new(),
             edges: Vec::new(),
@@ -254,6 +258,46 @@ mod tests {
         assert!(svg.starts_with("<svg "));
         assert!(svg.contains("No visible nodes in this projection"));
         assert!(svg.contains("</svg>"));
+    }
+
+    #[test]
+    fn lazy_overview_graph_auto_folds_4600_devices_into_bounded_cohorts_fast() {
+        let mut summaries = Vec::with_capacity(4600);
+        for i in 0..4600_usize {
+            let site = format!("site{:03}", i % 150);
+            let role = match i % 4 {
+                0 => "router",
+                1 => "switch",
+                2 => "firewall",
+                _ => "load_balancer",
+            };
+            summaries.push(LazyDeviceSummary {
+                id: format!("{site}-{role}-{i:04}"),
+                platform: Some("CiscoIos".to_string()),
+                site,
+                role: role.to_string(),
+            });
+        }
+        let started = std::time::Instant::now();
+        let graph = build_lazy_overview_graph(&summaries, &GraphOptions::default());
+        let elapsed = started.elapsed();
+
+        assert!(graph.auto_folded);
+        assert!(graph.folded);
+        assert_eq!(graph.stats.total_devices, 4600);
+        assert!(
+            graph.nodes.len() <= MAX_AUTO_FOLD_NODES,
+            "visible cohort nodes {} exceeded cap {}",
+            graph.nodes.len(),
+            MAX_AUTO_FOLD_NODES
+        );
+        assert!(graph.edges.len() <= MAX_AUTO_FOLD_EDGES);
+        let svg = graph.to_svg();
+        assert!(svg.starts_with("<svg "));
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "4600-device lazy overview took too long: {elapsed:?}"
+        );
     }
 
     #[test]

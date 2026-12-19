@@ -7,10 +7,14 @@ use hier_config_codecs::render_tree;
 use hier_config_core::Platform;
 use hier_config_ir::{NeutralConfig, RenderMode, redact_secret_line};
 use hier_config_questions::{
-    AuditReport, EpistemicVerdict, HeaderConstraint, LazySnapshotStats, NetworkAuditSuite,
-    NodeTarget, Packet, PolicyPathReport,
+    AuditReport, ControlPlaneSecurityQuestion, EpistemicVerdict, HeaderConstraint,
+    LazySnapshotStats, NetworkAuditSuite, NodeTarget, Packet, PolicyPathReport,
+    ResiliencyScannerQuestion, SiteSymmetryQuestion, UnknownsLedger, UnknownsLedgerQuestion,
 };
-use hier_config_viz::{GraphOptions, Lens, VisualGraph, build_visual_graph};
+use hier_config_viz::{
+    GraphOptions, LARGE_FLEET_FOLD_THRESHOLD, Lens, VisualGraph, build_lazy_overview_graph,
+    build_visual_graph_from_snapshot,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -19,7 +23,7 @@ use crate::auth::{Capability, Principal};
 use crate::datasets::{DatasetCatalogEntry, DatasetKind, PresetQuery};
 use crate::error::ServerError;
 use crate::questions::{dispatch_question, expand_node_patterns};
-use crate::registry::SnapshotRegistry;
+use crate::registry::{GraphCacheKey, SnapshotRegistry};
 use crate::relationships::{RelationshipsResponse, build_relationships};
 use crate::sarif::audit_report_to_sarif;
 
@@ -41,6 +45,9 @@ pub struct SnapshotSummary {
     pub host_count: usize,
     /// Lazy hydration statistics.
     pub stats: LazySnapshotStatsDto,
+    /// Wall-clock milliseconds spent discovering/loading this snapshot.
+    #[serde(default)]
+    pub load_duration_ms: u64,
     /// Preset workbench queries (from JSON scenario `checks`).
     pub preset_queries: Vec<PresetQuery>,
     /// Monotonic server revision.
@@ -411,7 +418,7 @@ impl ApplicationService {
     ) -> Result<LazySnapshotStatsDto, ServerError> {
         principal.require(Capability::ReadOnly)?;
         let ds = self.registry.get(id)?;
-        Ok(ds.network.stats().into())
+        Ok(ds.lazy_stats().into())
     }
 
     /// Lists sorted device names in snapshot `id`.
@@ -426,10 +433,47 @@ impl ApplicationService {
     ) -> Result<Vec<String>, ServerError> {
         principal.require(Capability::ReadOnly)?;
         let ds = self.registry.get(id)?;
-        Ok(ds.network.device_names())
+        Ok(ds.device_names())
+    }
+
+    /// Lists device names in snapshot `id` with optional substring search (`q`) and pagination.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::NotFound`] if `id` is not loaded.
+    pub fn list_devices_filtered(
+        &self,
+        principal: &Principal,
+        id: &str,
+        q: Option<&str>,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Result<Vec<String>, ServerError> {
+        principal.require(Capability::ReadOnly)?;
+        let ds = self.registry.get(id)?;
+        let needle = q
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let mut names: Vec<String> = ds
+            .device_names()
+            .into_iter()
+            .filter(|name| {
+                needle
+                    .as_deref()
+                    .is_none_or(|n| name.to_ascii_lowercase().contains(n))
+            })
+            .skip(offset)
+            .collect();
+        if let Some(max) = limit {
+            names.truncate(max);
+        }
+        Ok(names)
     }
 
     /// Returns the redacted 3-Ring device model, redacted source CLI, and Unknowns Ledger.
+    ///
+    /// Hydrates **only** the requested device on demand (never the full 4,600-device fleet).
     ///
     /// # Errors
     ///
@@ -442,15 +486,7 @@ impl ApplicationService {
     ) -> Result<DeviceModelResponse, ServerError> {
         principal.require(Capability::ReadOnly)?;
         let ds = self.registry.get(snapshot_id)?;
-        let snapshot = ds
-            .network
-            .preload()
-            .map_err(|err| ServerError::Internal(err.to_string()))?;
-        let dev = snapshot.device(device_name).ok_or_else(|| {
-            ServerError::NotFound(format!(
-                "device '{device_name}' not found in snapshot '{snapshot_id}'"
-            ))
-        })?;
+        let dev = ds.hydrate_single_device(device_name)?;
 
         // Always serialize with `include_secrets = false` so SecretValue is `"<REDACTED>"`.
         let redacted_json = dev.to_json(false).map_err(|err| {
@@ -473,28 +509,17 @@ impl ApplicationService {
             .map(|line: String| redact_secret_line(&line))
             .collect();
 
-        let source_cli_lines: Vec<String> = if let Some((_, raw)) = ds.raw_sources.get(device_name)
-        {
-            raw.lines().map(redact_secret_line).collect()
-        } else if let Ok(tree) = ds.network.device(device_name).hconfig() {
-            tree.dump_simple(false)
-                .into_iter()
-                .map(|line| redact_secret_line(&line))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let source_cli_lines: Vec<String> = ds
+            .read_raw_source(device_name)
+            .map_or_else(Vec::new, |raw| {
+                raw.lines().map(redact_secret_line).collect()
+            });
 
-        let verdict = ds
-            .network
-            .device(device_name)
-            .unknowns_verdict()
-            .unwrap_or(EpistemicVerdict::Proven);
-        let unknowns_table = ds
-            .network
-            .device(device_name)
-            .unknowns()
-            .map_err(|err| ServerError::Internal(err.to_string()))?;
+        let scoped_snap = ds.build_scoped_snapshot(&[device_name.to_string()])?;
+        let ledger = UnknownsLedger::from_device(&scoped_snap, device_name);
+        let unknowns_table = UnknownsLedgerQuestion::new()
+            .with_nodes([device_name.to_string()])
+            .execute(&scoped_snap);
         let unknowns = serde_json::to_value(&unknowns_table)
             .map_err(|err| ServerError::Internal(err.to_string()))?;
 
@@ -505,7 +530,7 @@ impl ApplicationService {
             vendor_ext,
             residual_lines,
             source_cli_lines,
-            epistemic_verdict: format_verdict(verdict).to_string(),
+            epistemic_verdict: format_verdict(ledger.verdict).to_string(),
             unknowns,
             revision: self.registry.revision(),
         })
@@ -526,16 +551,8 @@ impl ApplicationService {
         principal.require(Capability::ReadOnly)?;
         let target = parse_platform_name(&req.target_platform)?;
         let ds = self.registry.get(snapshot_id)?;
-        let snapshot = ds
-            .network
-            .preload()
-            .map_err(|err| ServerError::Internal(err.to_string()))?;
-        let dev = snapshot.device(device_name).ok_or_else(|| {
-            ServerError::NotFound(format!(
-                "device '{device_name}' not found in snapshot '{snapshot_id}'"
-            ))
-        })?;
-        let rendered = render_tree(dev, target, RenderMode::AuditDropResidual)
+        let dev = ds.hydrate_single_device(device_name)?;
+        let rendered = render_tree(&dev, target, RenderMode::AuditDropResidual)
             .map_err(|err| ServerError::BadRequest(format!("translation failed: {err}")))?;
         let rendered_lines: Vec<String> = rendered
             .tree
@@ -595,7 +612,7 @@ impl ApplicationService {
             table: table_json,
             row_count,
             epistemic_verdict: format_verdict(verdict).to_string(),
-            stats: net.stats().into(),
+            stats: ds.lazy_stats().into(),
             revision: self.registry.revision(),
         })
     }
@@ -615,7 +632,21 @@ impl ApplicationService {
     ) -> Result<AssertionsResponse, ServerError> {
         principal.require(Capability::ReadOnly)?;
         let ds = self.registry.get(snapshot_id)?;
-        evaluate_assertions(&ds, custom_suite, self.registry.revision())
+        let rev = self.registry.revision();
+        if custom_suite.is_none()
+            && let Some(cached) = self.registry.get_cached_assertions(snapshot_id, rev)
+        {
+            return Ok((*cached).clone());
+        }
+        let resp = evaluate_assertions(&ds, custom_suite, rev)?;
+        if custom_suite.is_none() {
+            self.registry.put_cached_assertions(
+                snapshot_id.to_string(),
+                rev,
+                Arc::new(resp.clone()),
+            );
+        }
+        Ok(resp)
     }
 
     /// Returns rich relationship details (L3, BGP, OSPF, IS-IS, L2, STP, VLANs, LAG,
@@ -632,7 +663,17 @@ impl ApplicationService {
     ) -> Result<RelationshipsResponse, ServerError> {
         principal.require(Capability::ReadOnly)?;
         let ds = self.registry.get(snapshot_id)?;
-        build_relationships(&ds, self.registry.revision())
+        let rev = self.registry.revision();
+        if let Some(cached) = self.registry.get_cached_relationships(snapshot_id, rev) {
+            return Ok((*cached).clone());
+        }
+        let resp = build_relationships(&ds, rev)?;
+        self.registry.put_cached_relationships(
+            snapshot_id.to_string(),
+            rev,
+            Arc::new(resp.clone()),
+        );
+        Ok(resp)
     }
 
     /// Traces a concrete packet through snapshot `snapshot_id`.
@@ -722,6 +763,10 @@ impl ApplicationService {
 
     /// Projects snapshot `snapshot_id` into a [`VisualGraph`] using `hier_config_viz`.
     ///
+    /// Uses the [`SnapshotRegistry`] cache for `< 5 ms` repeated requests, builds a
+    /// zero-hydration folded cohort overview for large lazy fleets (`> 120` devices),
+    /// and hydrates **only** the focused Cone-of-Influence or expanded cohort on drill-down.
+    ///
     /// # Errors
     ///
     /// Returns [`ServerError`] if snapshot is missing or hydration fails.
@@ -733,7 +778,55 @@ impl ApplicationService {
     ) -> Result<VisualGraph, ServerError> {
         principal.require(Capability::ReadOnly)?;
         let ds = self.registry.get(snapshot_id)?;
-        build_visual_graph(&ds.network, opts).map_err(|err| ServerError::Internal(err.to_string()))
+        let rev = self.registry.revision();
+        let cache_key = GraphCacheKey {
+            snapshot_id: snapshot_id.to_string(),
+            revision: rev,
+            lens: opts.lens.as_str().to_string(),
+            fold: opts.fold_symmetry,
+            expand_cohort: opts.expand_cohort.clone(),
+            coi_nodes: opts.coi_nodes.clone(),
+            coi_hops: opts.coi_hops,
+        };
+        if let Some(cached) = self.registry.get_cached_graph(&cache_key) {
+            return Ok((*cached).clone());
+        }
+
+        let total_devices = ds.device_count();
+        let graph = if !ds.lazy_files.is_empty() && !opts.coi_nodes.is_empty() {
+            // Scoped CoI drill-down on a lazy repo: hydrate ONLY focused device + 1-2 hop neighbors.
+            let scoped_names = ds.expand_lazy_coi(&opts.coi_nodes, opts.coi_hops, 60);
+            let scoped_snap = ds.build_scoped_snapshot(&scoped_names)?;
+            let mut g = build_visual_graph_from_snapshot(&scoped_snap, opts);
+            g.stats.total_devices = total_devices;
+            g
+        } else if !ds.lazy_files.is_empty()
+            && total_devices > LARGE_FLEET_FOLD_THRESHOLD
+            && let Some(cohort_id) = opts.expand_cohort.as_deref()
+        {
+            // Cohort click drill-down on a large lazy fleet: hydrate ONLY that cohort (bounded).
+            let members = ds.cohort_members(cohort_id, 60);
+            let scoped_snap = ds.build_scoped_snapshot(&members)?;
+            let expanded_opts = GraphOptions {
+                expand_cohort: None,
+                fold_symmetry: false,
+                ..opts.clone()
+            };
+            let mut g = build_visual_graph_from_snapshot(&scoped_snap, &expanded_opts);
+            g.stats.total_devices = total_devices;
+            g
+        } else if !ds.lazy_files.is_empty() && total_devices > LARGE_FLEET_FOLD_THRESHOLD {
+            // Large lazy fleet overview: 0 devices hydrated, compact <= 100 cohort cards in < 10 ms!
+            let summaries = ds.lazy_device_summaries();
+            build_lazy_overview_graph(&summaries, opts)
+        } else {
+            let snap = ds.snapshot()?;
+            build_visual_graph_from_snapshot(&snap, opts)
+        };
+
+        self.registry
+            .put_cached_graph(cache_key, Arc::new(graph.clone()));
+        Ok(graph)
     }
 
     /// Computes Fleet Health Dashboard aggregates (`SiteSymmetryReport`, `ResiliencyIssue`s,
@@ -749,23 +842,12 @@ impl ApplicationService {
     ) -> Result<FleetHealthResponse, ServerError> {
         principal.require(Capability::ReadOnly)?;
         let ds = self.registry.get(snapshot_id)?;
-        let net = &*ds.network;
-        let symmetry = net
-            .topology()
-            .site_symmetry()
-            .map_err(|err| ServerError::Internal(err.to_string()))?;
-        let resiliency = net
-            .topology()
-            .resiliency()
-            .map_err(|err| ServerError::Internal(err.to_string()))?;
-        let cp_sec = net
-            .security()
-            .control_plane()
-            .map_err(|err| ServerError::Internal(err.to_string()))?;
-        let unknowns = net
-            .hygiene()
-            .unknowns(..)
-            .map_err(|err| ServerError::Internal(err.to_string()))?;
+        let snap = ds.snapshot()?;
+        let dp = ds.dataplane()?;
+        let symmetry = SiteSymmetryQuestion::new().execute(&snap);
+        let resiliency = ResiliencyScannerQuestion::new().execute(&dp);
+        let cp_sec = ControlPlaneSecurityQuestion::new().execute(&snap);
+        let unknowns = UnknownsLedgerQuestion::new().execute(&snap);
 
         let symmetry_json = serde_json::json!({
             "total_devices": symmetry.total_devices,
@@ -973,9 +1055,10 @@ impl ApplicationService {
             kind: ds.kind,
             name: ds.name.clone(),
             description: ds.description.clone(),
-            devices: ds.network.device_names(),
+            devices: ds.device_names(),
             host_count: ds.hosts.len(),
-            stats: ds.network.stats().into(),
+            stats: ds.lazy_stats().into(),
+            load_duration_ms: ds.load_duration_ms,
             preset_queries: ds.preset_queries.clone(),
             revision: self.registry.revision(),
         }

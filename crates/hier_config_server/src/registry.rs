@@ -8,17 +8,41 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use hier_config_questions::StagedNetwork;
+use hier_config_viz::VisualGraph;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use utoipa::ToSchema;
 
+use crate::assertions::AssertionsResponse;
 use crate::auth::AuthConfig;
 use crate::datasets::{
     DatasetCatalogEntry, LoadedDataset, discover_examples, discover_repo_dirs, discover_scenarios,
     load_config_dir, load_example_dir, load_repo_subdir, load_scenario_by_stem,
 };
 use crate::error::ServerError;
+use crate::relationships::RelationshipsResponse;
 use crate::sandbox::resolve_allowed_directory;
+
+const MAX_GRAPH_CACHE_ENTRIES: usize = 128;
+
+/// Cache key uniquely identifying a [`VisualGraph`] projection at a specific server revision.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GraphCacheKey {
+    /// Snapshot identifier.
+    pub snapshot_id: String,
+    /// Monotonic server revision.
+    pub revision: u64,
+    /// Semantic lens slug.
+    pub lens: String,
+    /// Symmetry folding flag.
+    pub fold: bool,
+    /// Optional expanded cohort identifier.
+    pub expand_cohort: Option<String>,
+    /// Cone-of-Influence root device names.
+    pub coi_nodes: Vec<String>,
+    /// Cone-of-Influence hop radius.
+    pub coi_hops: usize,
+}
 
 /// Default TTL for ephemeral in-memory `StagedNetwork` sessions (30 minutes).
 pub const DEFAULT_STAGE_TTL: Duration = Duration::from_mins(30);
@@ -75,6 +99,9 @@ pub struct StageSession {
 pub struct SnapshotRegistry {
     snapshots: RwLock<BTreeMap<String, Arc<LoadedDataset>>>,
     stages: RwLock<BTreeMap<String, StageSession>>,
+    graph_cache: RwLock<BTreeMap<GraphCacheKey, Arc<VisualGraph>>>,
+    relationships_cache: RwLock<BTreeMap<(String, u64), Arc<RelationshipsResponse>>>,
+    assertions_cache: RwLock<BTreeMap<(String, u64), Arc<AssertionsResponse>>>,
     examples_dir: Option<PathBuf>,
     scenarios_dir: Option<PathBuf>,
     repos_dirs: Vec<PathBuf>,
@@ -102,6 +129,9 @@ impl SnapshotRegistry {
         Self {
             snapshots: RwLock::new(BTreeMap::new()),
             stages: RwLock::new(BTreeMap::new()),
+            graph_cache: RwLock::new(BTreeMap::new()),
+            relationships_cache: RwLock::new(BTreeMap::new()),
+            assertions_cache: RwLock::new(BTreeMap::new()),
             examples_dir,
             scenarios_dir,
             repos_dirs: Vec::new(),
@@ -166,12 +196,95 @@ impl SnapshotRegistry {
         if let Ok(mut guard) = self.snapshots.write() {
             guard.insert(id.clone(), Arc::clone(&arc));
         }
+        self.invalidate_caches_for(&id);
         let rev = self.bump_revision();
         let _ = self.events.send(ModelEvent::SnapshotReloaded {
             snapshot_id: id,
             revision: rev,
         });
         arc
+    }
+
+    fn invalidate_caches_for(&self, snapshot_id: &str) {
+        if let Ok(mut g) = self.graph_cache.write() {
+            g.retain(|k, _| k.snapshot_id != snapshot_id);
+        }
+        if let Ok(mut r) = self.relationships_cache.write() {
+            r.retain(|(id, _), _| id != snapshot_id);
+        }
+        if let Ok(mut a) = self.assertions_cache.write() {
+            a.retain(|(id, _), _| id != snapshot_id);
+        }
+    }
+
+    /// Looks up a cached [`VisualGraph`] projection by [`GraphCacheKey`].
+    #[must_use]
+    pub fn get_cached_graph(&self, key: &GraphCacheKey) -> Option<Arc<VisualGraph>> {
+        self.graph_cache.read().ok()?.get(key).cloned()
+    }
+
+    /// Stores a [`VisualGraph`] projection in the bounded in-memory cache.
+    pub fn put_cached_graph(&self, key: GraphCacheKey, graph: Arc<VisualGraph>) {
+        if let Ok(mut guard) = self.graph_cache.write() {
+            if guard.len() >= MAX_GRAPH_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(key, graph);
+        }
+    }
+
+    /// Looks up a cached [`RelationshipsResponse`] for `(snapshot_id, revision)`.
+    #[must_use]
+    pub fn get_cached_relationships(
+        &self,
+        snapshot_id: &str,
+        revision: u64,
+    ) -> Option<Arc<RelationshipsResponse>> {
+        self.relationships_cache
+            .read()
+            .ok()?
+            .get(&(snapshot_id.to_string(), revision))
+            .cloned()
+    }
+
+    /// Stores a [`RelationshipsResponse`] in the in-memory cache.
+    pub fn put_cached_relationships(
+        &self,
+        snapshot_id: String,
+        revision: u64,
+        resp: Arc<RelationshipsResponse>,
+    ) {
+        if let Ok(mut guard) = self.relationships_cache.write() {
+            guard.retain(|(id, _), _| id != &snapshot_id);
+            guard.insert((snapshot_id, revision), resp);
+        }
+    }
+
+    /// Looks up a cached [`AssertionsResponse`] for `(snapshot_id, revision)`.
+    #[must_use]
+    pub fn get_cached_assertions(
+        &self,
+        snapshot_id: &str,
+        revision: u64,
+    ) -> Option<Arc<AssertionsResponse>> {
+        self.assertions_cache
+            .read()
+            .ok()?
+            .get(&(snapshot_id.to_string(), revision))
+            .cloned()
+    }
+
+    /// Stores an [`AssertionsResponse`] in the in-memory cache.
+    pub fn put_cached_assertions(
+        &self,
+        snapshot_id: String,
+        revision: u64,
+        resp: Arc<AssertionsResponse>,
+    ) {
+        if let Ok(mut guard) = self.assertions_cache.write() {
+            guard.retain(|(id, _), _| id != &snapshot_id);
+            guard.insert((snapshot_id, revision), resp);
+        }
     }
 
     /// Looks up a loaded snapshot by ID.

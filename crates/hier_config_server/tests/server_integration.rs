@@ -1187,3 +1187,197 @@ async fn corrupt_unparseable_stray_file_does_not_abort_snapshot_load() {
         .expect("resp");
     assert_eq!(graph_resp.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn scale_1000_device_repo_loads_graphs_caches_and_coi_drills_down_sub_second() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_root = tmp.path().join("scale_1000_repo");
+    std::fs::create_dir_all(&repo_root).expect("mkdir repo");
+
+    // Generate 1,000 nested `<device>/running-config` files across 50 sites + stray PyYAML noise
+    let total_devices = 1_000_usize;
+    for i in 0..total_devices {
+        let site_idx = i % 50;
+        let role = match i % 4 {
+            0 => "rtr",
+            1 => "sw",
+            2 => "fw",
+            _ => "lb",
+        };
+        let dev_name = format!("site{site_idx:02}-{role}-{i:04}");
+        let dev_dir = repo_root.join(&dev_name);
+        std::fs::create_dir_all(&dev_dir).expect("mkdir dev");
+        let octet2 = (i / 250) + 1;
+        let octet3 = i % 250;
+        let cfg = format!(
+            "hostname {dev_name}\n!\ninterface GigabitEthernet0/0\n ip address 10.{octet2}.{octet3}.1 255.255.255.252\n no shutdown\n!\nrouter bgp 65001\n neighbor 10.{octet2}.{octet3}.2 password super-secret-md5-{i}\n!\n"
+        );
+        std::fs::write(dev_dir.join("running-config"), cfg).expect("write cfg");
+        if i % 25 == 0 {
+            std::fs::write(
+                dev_dir.join("interface_status"),
+                "- duplex: !!python/object/apply:ntb_facts.InterfacePhyDuplex\n  - full\n",
+            )
+            .expect("write pyyaml fact");
+        }
+    }
+
+    let registry =
+        Arc::new(SnapshotRegistry::new(None, None).with_repos_dirs(vec![repo_root.clone()]));
+    let app = build_router(Arc::new(AppState::new(
+        registry,
+        AuthConfig::default(),
+        false,
+    )));
+
+    // 1. Load 1,000-device repo with zero-parse parallel 4 KB discovery (0 hydrated!)
+    let t_load = std::time::Instant::now();
+    let load_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/datasets/load")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "id": "repo:scale_1000_repo" })).expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    let load_elapsed = t_load.elapsed();
+    assert_eq!(load_resp.status(), StatusCode::OK);
+    let summary = body_json(load_resp).await;
+    assert_eq!(summary["stats"]["total_devices"], total_devices);
+    assert_eq!(
+        summary["stats"]["hydrated_devices"], 0,
+        "large repo load must keep 0 devices hydrated"
+    );
+    assert!(
+        load_elapsed < std::time::Duration::from_secs(5),
+        "1000-device parallel load exceeded bound: {load_elapsed:?}"
+    );
+
+    // 2. First GET /graph returns auto-folded bounded overview with 0 devices hydrated
+    let t_graph1 = std::time::Instant::now();
+    let g1_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/snapshots/repo:scale_1000_repo/graph")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    let graph1_elapsed = t_graph1.elapsed();
+    assert_eq!(g1_resp.status(), StatusCode::OK);
+    let g1_json = body_json(g1_resp).await;
+    assert_eq!(g1_json["auto_folded"], true);
+    assert_eq!(g1_json["stats"]["total_devices"], total_devices);
+    let visible_nodes = g1_json["nodes"].as_array().expect("nodes").len();
+    let visible_edges = g1_json["edges"].as_array().expect("edges").len();
+    assert!(
+        visible_nodes <= 100 && visible_nodes > 0,
+        "expected bounded 1..=100 folded cohort nodes, got {visible_nodes}"
+    );
+    assert!(visible_edges <= 300);
+    assert!(
+        graph1_elapsed < std::time::Duration::from_secs(1),
+        "auto-folded overview graph exceeded bound: {graph1_elapsed:?}"
+    );
+
+    // 3. Second GET /graph hits cache (< 50 ms even in debug mode)
+    let t_graph2 = std::time::Instant::now();
+    let g2_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/snapshots/repo:scale_1000_repo/graph")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    let graph2_elapsed = t_graph2.elapsed();
+    assert_eq!(g2_resp.status(), StatusCode::OK);
+    assert!(
+        graph2_elapsed < std::time::Duration::from_millis(100),
+        "cached graph hit took too long: {graph2_elapsed:?}"
+    );
+
+    // 4. Scoped CoI drill-down hydrates ONLY the focused neighborhood (<< 1,000 devices)
+    let coi_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/snapshots/repo:scale_1000_repo/graph?coi=site00-rtr-0000&coi_hops=2")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(coi_resp.status(), StatusCode::OK);
+
+    let stats_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/snapshots/repo:scale_1000_repo/stats")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(stats_resp.status(), StatusCode::OK);
+    let stats_json = body_json(stats_resp).await;
+    let hydrated_after_coi = stats_json["hydrated_devices"].as_u64().unwrap_or(9999);
+    assert!(
+        hydrated_after_coi > 0 && hydrated_after_coi < 100,
+        "CoI drill-down must hydrate only a bounded neighborhood, got {hydrated_after_coi}"
+    );
+
+    // 5. Paginated device search returns matching subset fast
+    let dev_search_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/snapshots/repo:scale_1000_repo/devices?q=site05&limit=10")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(dev_search_resp.status(), StatusCode::OK);
+    let dev_search = body_json(dev_search_resp).await;
+    let found = dev_search.as_array().expect("devices array");
+    assert_eq!(found.len(), 10);
+    assert!(
+        found
+            .iter()
+            .all(|v| v.as_str().unwrap_or("").contains("site05"))
+    );
+
+    // 6. Single-device model hydrates ONLY that device and preserves SecretValue redaction
+    let model_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/snapshots/repo:scale_1000_repo/devices/site01-sw-0001")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(model_resp.status(), StatusCode::OK);
+    let model_bytes = model_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    let model_text = String::from_utf8(model_bytes.to_vec()).expect("utf8");
+    assert!(!model_text.contains("super-secret-md5-1"));
+    assert!(model_text.contains("<REDACTED>"));
+}

@@ -13,6 +13,51 @@ use leptos::prelude::*;
 use crate::assets::{STUDIO_CSS, STUDIO_JS};
 use crate::state::{AssertionItem, NEUTRAL_DOMAINS, StudioQuery};
 
+const UI_PAGE_SIZE: usize = 100;
+const LARGE_FLEET_UI_THRESHOLD: usize = 200;
+
+fn format_count(n: usize) -> String {
+    let raw = n.to_string();
+    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
+    for (idx, ch) in raw.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+fn paginate_devices(
+    devices: &[String],
+    device_q: Option<&str>,
+    page: usize,
+) -> (Vec<String>, usize, usize) {
+    let needle = device_q
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let filtered: Vec<&String> = devices
+        .iter()
+        .filter(|d| {
+            needle
+                .as_deref()
+                .is_none_or(|n| d.to_ascii_lowercase().contains(n))
+        })
+        .collect();
+    let total = filtered.len();
+    let total_pages = total.div_ceil(UI_PAGE_SIZE).max(1);
+    let clamped_page = page.clamp(1, total_pages);
+    let start = (clamped_page - 1) * UI_PAGE_SIZE;
+    let slice = filtered
+        .into_iter()
+        .skip(start)
+        .take(UI_PAGE_SIZE)
+        .cloned()
+        .collect();
+    (slice, total, total_pages)
+}
+
 /// Complete view-model passed to the Leptos SSR root component.
 #[derive(Debug, Clone)]
 pub struct StudioPageData {
@@ -95,11 +140,18 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
         || "No snapshot loaded".to_string(),
         |s| {
             format!(
-                "Hydrated {}/{} · rev {}",
-                s.stats.hydrated_devices, s.stats.total_devices, s.revision
+                "Hydrated: {} / {} devices • {} ms",
+                format_count(s.stats.hydrated_devices),
+                format_count(s.stats.total_devices),
+                s.load_duration_ms
             )
         },
     );
+    let total_devices = data
+        .active_snapshot
+        .as_ref()
+        .map_or(0, |s| s.stats.total_devices.max(s.devices.len()));
+    let is_large_fleet = total_devices > LARGE_FLEET_UI_THRESHOLD;
 
     let tab_href = |tab: &str| -> String {
         let mut q = data.query.clone();
@@ -128,6 +180,8 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
         "lens": data.query.active_lens(),
         "domain": data.query.active_domain(),
         "readOnly": data.read_only,
+        "totalDevices": total_devices,
+        "largeFleet": is_large_fleet,
     }));
     let graph_json = data
         .graph
@@ -409,7 +463,16 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
             g.stats.snowflake_count
         )
     });
-    let devices = snap.devices.clone();
+    let current_page = data.query.page.unwrap_or(1).max(1);
+    let (paged_devices, total_matched_devices, device_pages) =
+        paginate_devices(&snap.devices, data.query.device_q.as_deref(), current_page);
+    let auto_folded = data.graph.as_ref().is_some_and(|g| g.auto_folded);
+    let visible_nodes_count = data.graph.as_ref().map_or(0, |g| g.stats.visible_nodes);
+    let total_snap_devices = snap.stats.total_devices.max(snap.devices.len());
+    let total_edges = edges.len();
+    let edge_pages = total_edges.div_ceil(UI_PAGE_SIZE).max(1);
+    let edge_page = current_page.min(edge_pages);
+    let edge_start = (edge_page - 1) * UI_PAGE_SIZE;
     let stage_result = data.stage_result.clone();
 
     let mermaid_href =
@@ -448,7 +511,7 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                     </label>
                     <input type="text" name="coi" list="topo-nodes" value=coi placeholder="CoI root device..." style="width:190px;"/>
                     <datalist id="topo-nodes">
-                        {devices.iter().map(|d| view! { <option value=d.clone()/> }).collect_view()}
+                        {paged_devices.iter().map(|d| view! { <option value=d.clone()/> }).collect_view()}
                     </datalist>
                     <select name="coi_hops" aria-label="CoI Hops">
                         <option value="1" selected=coi_hops == 1>"1 hop"</option>
@@ -486,6 +549,28 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                             }).collect_view()}
                         </div>
                     }.into_any())
+                }}
+
+                {if auto_folded {
+                    Some(view! {
+                        <div class="epistemic-banner" data-testid="large-fleet-banner" style="margin-bottom:10px;">
+                            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+                                <div>
+                                    <strong style="font-size:13px;">"Showing folded fleet cohorts — click any cohort or press ⌘K to focus a device"</strong>
+                                    <div class="muted" style="font-size:12px;margin-top:2px;">
+                                        {format!(
+                                            "{} devices auto-folded into {} compact cohort cards for instant canvas rendering.",
+                                            format_count(total_snap_devices),
+                                            format_count(visible_nodes_count)
+                                        )}
+                                    </div>
+                                </div>
+                                <span class="pill pill-accent mono">{format!("Auto-Folded · {} devs", format_count(total_snap_devices))}</span>
+                            </div>
+                        </div>
+                    })
+                } else {
+                    None
                 }}
 
                 {if active_lens == "epistemic_trust" {
@@ -577,7 +662,7 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                             <option value="policy_path">"Policy Path"</option>
                         </select>
                         <select name="trace_src_node">
-                            {devices.iter().map(|d| view! { <option value=d.clone()>{d.clone()}</option> }).collect_view()}
+                            {paged_devices.iter().map(|d| view! { <option value=d.clone()>{d.clone()}</option> }).collect_view()}
                         </select>
                         <input type="text" name="trace_src_ip" placeholder="src IP (10.1.0.1)" style="width:130px;"/>
                         <input type="text" name="trace_dst_ip" placeholder="dst IP (198.51.100.1)" style="width:145px;"/>
@@ -590,7 +675,7 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                                 <tr><th>"Source"</th><th>"Target"</th><th>"Protocol"</th><th>"Status"</th><th>"Relationship"</th></tr>
                             </thead>
                             <tbody>
-                                {edges.into_iter().take(120).map(|e| {
+                                {edges.into_iter().skip(edge_start).take(UI_PAGE_SIZE).map(|e| {
                                     let is_prob = e.status.is_problem();
                                     let row_cls = if is_prob { "is-problem-row" } else { "" };
                                     let status_str = format!("{:?}", e.status).to_ascii_lowercase();
@@ -614,10 +699,33 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                             </tbody>
                         </table>
                     </div>
+                    {if edge_pages > 1 || device_pages > 1 {
+                        let prev_page = current_page.saturating_sub(1).max(1);
+                        let next_page = (current_page + 1).min(edge_pages.max(device_pages));
+                        let prev_href = format!("/?snapshot={snap_id}&tab=topology&lens={active_lens}&fold={fold}&page={prev_page}");
+                        let next_href = format!("/?snapshot={snap_id}&tab=topology&lens={active_lens}&fold={fold}&page={next_page}");
+                        Some(view! {
+                            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;font-size:12px;" data-testid="topology-pagination">
+                                <span class="muted mono">
+                                    {format!(
+                                        "Page {current_page} · {} devices matched · {} relationships",
+                                        format_count(total_matched_devices),
+                                        format_count(total_edges)
+                                    )}
+                                </span>
+                                <div style="display:flex;gap:6px;">
+                                    <a class="btn btn-ghost btn-sm" href=prev_href>"← Prev"</a>
+                                    <a class="btn btn-ghost btn-sm" href=next_href>"Next →"</a>
+                                </div>
+                            </div>
+                        })
+                    } else {
+                        None
+                    }}
                 </div>
 
                 {if can_mutate {
-                    Some(render_whatif_card(&snap_id, &devices, stage_result))
+                    Some(render_whatif_card(&snap_id, &paged_devices, stage_result))
                 } else {
                     None
                 }}
@@ -811,7 +919,13 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
         )
     });
 
-    let devices = snap.devices.clone();
+    let current_page = data.query.page.unwrap_or(1).max(1);
+    let device_q = data.query.device_q.clone().unwrap_or_default();
+    let (mut devices, total_matched, total_pages) =
+        paginate_devices(&snap.devices, data.query.device_q.as_deref(), current_page);
+    if !active_device.is_empty() && !devices.contains(&active_device) {
+        devices.insert(0, active_device.clone());
+    }
 
     view! {
         <div class="card">
@@ -819,6 +933,13 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
                 <input type="hidden" name="snapshot" value=snap_id.clone()/>
                 <input type="hidden" name="tab" value="explorer"/>
                 <input type="hidden" name="domain" id="explorer-domain-input" value=active_domain.clone()/>
+                {if snap.devices.len() > UI_PAGE_SIZE {
+                    Some(view! {
+                        <input type="text" name="device_q" value=device_q placeholder="Filter devices..." style="width:160px;"/>
+                    })
+                } else {
+                    None
+                }}
                 <label class="muted">"Device"</label>
                 <select name="device">
                     {devices.into_iter().map(|dev| {
@@ -827,6 +948,13 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
                         view! { <option value=val selected=sel>{dev}</option> }
                     }).collect_view()}
                 </select>
+                {if total_pages > 1 {
+                    Some(view! {
+                        <span class="pill mono">{format!("Page {current_page}/{total_pages} ({} devs)", format_count(total_matched))}</span>
+                    })
+                } else {
+                    None
+                }}
                 <label class="muted">"Translate to"</label>
                 <select name="translate_to">
                     <option value="">"-- none --"</option>
@@ -958,7 +1086,11 @@ fn render_workbench_section(data: &StudioPageData) -> impl IntoView {
         .clone()
         .unwrap_or_else(|| "routes".to_string());
     let node_filter = data.query.node_filter.clone().unwrap_or_default();
-    let devices = snap.devices.clone();
+    let (devices, _, _) = paginate_devices(
+        &snap.devices,
+        data.query.device_q.as_deref(),
+        data.query.page.unwrap_or(1).max(1),
+    );
     let presets = snap.preset_queries.clone();
 
     let rust_snippet = format!(
