@@ -8,6 +8,13 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_lines, clippy::cognitive_complexity, unused_imports)]
 
+mod common;
+
+use common::{
+    dp_from_ios, flow, hs_v4, iface_v4, ipv4_line, nat_rule, parse_device, parse_ios,
+    snapshot_from_ios, static_route_ip, static_route_v4, tcp_syn_flow, v4,
+};
+
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
@@ -173,11 +180,7 @@ fn run_answer_and_questions_invariants_check(
             10 + (i % 200)
         );
     }
-    let tree = Tree::from_str(Platform::CiscoIos, &cfg).expect("parse bulk routes config");
-    let ndc = lower_tree(&tree).expect("lower bulk routes config");
-    let mut bulk_snap = NetworkSnapshot::new();
-    bulk_snap.insert_devices([("bulk-rtr".to_string(), ndc)]);
-    let bulk_dp = Dataplane::from_snapshot(&bulk_snap);
+    let (_, bulk_dp) = dp_from_ios(&[("bulk-rtr", &cfg)]);
 
     let lazy_table = RoutesQuestion::new().execute(&bulk_dp);
     assert!(
@@ -371,28 +374,28 @@ fn run_answer_and_questions_invariants_check(
         .expect("differential reachability execute_snapshots");
 
     if let Some((first_node, _)) = snapshot.devices().iter().next() {
-        let btr = BidirectionalTracerouteQuestion::new(
+        let _ = BidirectionalTracerouteQuestion::new(
             StartLocation::node_vrf(first_node, "default"),
-            Flow {
-                src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-                dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-                ip_protocol: 6,
-                src_port: 40000,
-                dst_port: 443,
-                icmp_type: 0,
-                icmp_code: 0,
-                tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
-            },
+            tcp_syn_flow(
+                Ipv4Addr::new(10, 0, 0, 1),
+                Ipv4Addr::new(10, 0, 0, 2),
+                40000,
+                443,
+            ),
         )
-        .with_max_hops(12);
-        let _ = btr.execute(dataplane);
+        .with_max_hops(12)
+        .execute(dataplane);
     }
 
     let topo = dataplane.topology();
-    let _ = EdgesQuestion::new(EdgeType::Layer1).execute_with_topology(snapshot, topo);
-    let _ = EdgesQuestion::new(EdgeType::Layer2).execute_with_topology(snapshot, topo);
-    let _ = EdgesQuestion::new(EdgeType::Layer3).execute_with_topology(snapshot, topo);
-    let _ = EdgesQuestion::new(EdgeType::Eigrp).execute_with_topology(snapshot, topo);
+    for et in [
+        EdgeType::Layer1,
+        EdgeType::Layer2,
+        EdgeType::Layer3,
+        EdgeType::Eigrp,
+    ] {
+        let _ = EdgesQuestion::new(et).execute_with_topology(snapshot, topo);
+    }
     let _ = EdgesQuestion::new(EdgeType::Eigrp)
         .with_limit(5)
         .execute_dataplane(dataplane);
@@ -467,16 +470,8 @@ fn run_questions_deep_surface_invariants_check(
         "ip route 198.51.100.0 255.255.255.0 10.99.0.1\n",
         "ipv6 route 2001:db8:dead::/48 2001:db8:99::1\n",
     );
-    let r1_ndc =
-        lower_tree(&Tree::from_str(Platform::CiscoIos, &r1_cfg).expect("r1")).expect("r1 ndc");
-    let r2_ndc =
-        lower_tree(&Tree::from_str(Platform::CiscoIos, r2_cfg).expect("r2")).expect("r2 ndc");
-    let mut bulk_snap = NetworkSnapshot::new();
-    bulk_snap.insert_devices([
-        ("bulk-r1".to_string(), r1_ndc),
-        ("bulk-r2".to_string(), r2_ndc),
-    ]);
-    let bulk_dp = Dataplane::from_snapshot(&bulk_snap);
+    let (bulk_snap, bulk_dp) = dp_from_ios(&[("bulk-r1", &r1_cfg), ("bulk-r2", r2_cfg)]);
+    let _ = &bulk_snap;
 
     let loops_tbl = DetectLoopsQuestion::new()
         .execute(&bulk_dp)
@@ -645,18 +640,12 @@ fn run_questions_deep_surface_invariants_check(
         "ip route 10.1.1.1 255.255.255.255 10.24.0.1\n",
         "ip route 10.12.0.0 255.255.255.252 10.24.0.1\n",
     );
-    let mut ecmp_snap = NetworkSnapshot::new();
-    for (name, text) in [
+    let (ecmp_snap, ecmp_dp) = dp_from_ios(&[
         ("ecmp-r1", d_r1),
         ("ecmp-r2", d_r2),
         ("ecmp-r3", d_r3),
         ("ecmp-r4", d_r4),
-    ] {
-        let ndc = lower_tree(&Tree::from_str(Platform::CiscoIos, text).expect("ecmp parse"))
-            .expect("ecmp lower");
-        ecmp_snap.insert_devices([(name.to_string(), ndc)]);
-    }
-    let ecmp_dp = Dataplane::from_snapshot(&ecmp_snap);
+    ]);
 
     let mp_all = MultipathConsistencyQuestion::new()
         .execute(&ecmp_dp)
@@ -691,16 +680,12 @@ fn run_questions_deep_surface_invariants_check(
         .expect("bidirectional reachability");
 
     // BidirectionalTracerouteQuestion success + forward-fail + reverse-fail
-    let fwd_ok = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 4, 4, 4)),
-        ip_protocol: 6,
-        src_port: 50000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
-    };
+    let fwd_ok = tcp_syn_flow(
+        Ipv4Addr::new(10, 1, 1, 1),
+        Ipv4Addr::new(10, 4, 4, 4),
+        50000,
+        443,
+    );
     let bi_ok =
         BidirectionalTracerouteQuestion::new(StartLocation::node_vrf("ecmp-r1", "default"), fwd_ok)
             .execute(&ecmp_dp);
@@ -757,73 +742,45 @@ fn run_questions_deep_surface_invariants_check(
         " permit ip any 10.0.0.0 0.0.0.255\n",
         "!\n",
     );
-    let mut snap_acl_a = NetworkSnapshot::new();
-    snap_acl_a.insert_devices([(
-        "fw-a".to_string(),
-        lower_tree(&Tree::from_str(Platform::CiscoIos, acl_cfg_a).expect("acl a"))
-            .expect("acl a ndc"),
-    )]);
-    let mut snap_acl_b = NetworkSnapshot::new();
-    snap_acl_b.insert_devices([(
-        "fw-a".to_string(),
-        lower_tree(&Tree::from_str(Platform::CiscoIos, acl_cfg_b).expect("acl b"))
-            .expect("acl b ndc"),
-    )]);
+    let snap_acl_a = snapshot_from_ios(&[("fw-a", acl_cfg_a)]);
+    let snap_acl_b = snapshot_from_ios(&[("fw-a", acl_cfg_b)]);
 
-    // SearchFiltersQuestion IPv4 BDD fallback: Permit after leading Deny,
+    // SearchFiltersQuestion IPv4 & IPv6 BDD fallback: Permit after leading Deny,
     // Deny hitting implicit deny after Permit, Deny unsat after Permit.
-    let v4_24 = HeaderConstraint::ipv4()
-        .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24).expect("v4"));
-    let v4_23 = HeaderConstraint::ipv4()
-        .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 23).expect("v4"));
-    let v4_32 = HeaderConstraint::ipv4()
-        .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(10, 0, 0, 2), 32).expect("v4"));
-    let sf_v4_permit = SearchFiltersQuestion::new(AclAction::Permit)
-        .with_headers(v4_24)
-        .with_filters(vec!["EDGE-V4".to_string()])
-        .execute(&snap_acl_a)
-        .expect("search v4 permit");
-    assert_eq!(sf_v4_permit.len(), 1);
-    let sf_v4_imp_deny = SearchFiltersQuestion::new(AclAction::Deny)
-        .with_headers(v4_23)
-        .with_filters(vec!["EDGE-V4".to_string()])
-        .execute(&snap_acl_a)
-        .expect("search v4 implicit deny");
-    assert_eq!(sf_v4_imp_deny.len(), 1);
-    let sf_v4_unsat = SearchFiltersQuestion::new(AclAction::Deny)
-        .with_headers(v4_32)
-        .with_filters(vec!["EDGE-V4".to_string()])
-        .execute(&snap_acl_a)
-        .expect("search v4 unsat deny");
-    assert!(sf_v4_unsat.is_empty());
-
-    // SearchFiltersQuestion IPv6 BDD fallback: Permit after leading Deny,
-    // Deny hitting implicit deny after Permit, Deny unsat after Permit.
-    let v6_64 = HeaderConstraint::ipv6()
-        .with_dst_ipv6(HsIpv6Prefix::new("2001:db8:1::".parse().expect("v6"), 64).expect("v6 pfx"));
-    let v6_48 = HeaderConstraint::ipv6()
-        .with_dst_ipv6(HsIpv6Prefix::new("2001:db8::".parse().expect("v6"), 48).expect("v6 pfx"));
-    let v6_128 = HeaderConstraint::ipv6().with_dst_ipv6(
-        HsIpv6Prefix::new("2001:db8:1::2".parse().expect("v6"), 128).expect("v6 pfx"),
-    );
-    let sf_v6_permit = SearchFiltersQuestion::new(AclAction::Permit)
-        .with_headers(v6_64)
-        .with_filters(vec!["EDGE-V6".to_string()])
-        .execute(&snap_acl_a)
-        .expect("search v6 permit");
-    assert_eq!(sf_v6_permit.len(), 1);
-    let sf_v6_imp_deny = SearchFiltersQuestion::new(AclAction::Deny)
-        .with_headers(v6_48)
-        .with_filters(vec!["EDGE-V6".to_string()])
-        .execute(&snap_acl_a)
-        .expect("search v6 implicit deny");
-    assert_eq!(sf_v6_imp_deny.len(), 1);
-    let sf_v6_unsat = SearchFiltersQuestion::new(AclAction::Deny)
-        .with_headers(v6_128)
-        .with_filters(vec!["EDGE-V6".to_string()])
-        .execute(&snap_acl_a)
-        .expect("search v6 unsat deny");
-    assert!(sf_v6_unsat.is_empty());
+    let v6_hdr = |ip: &str, len: u8| {
+        HeaderConstraint::ipv6()
+            .with_dst_ipv6(HsIpv6Prefix::new(ip.parse().expect("v6"), len).expect("v6 pfx"))
+    };
+    for (action, hdr, filter, expected_len) in [
+        (
+            AclAction::Permit,
+            HeaderConstraint::ipv4().with_dst_ipv4(hs_v4(10, 0, 0, 0, 24)),
+            "EDGE-V4",
+            1,
+        ),
+        (
+            AclAction::Deny,
+            HeaderConstraint::ipv4().with_dst_ipv4(hs_v4(10, 0, 0, 0, 23)),
+            "EDGE-V4",
+            1,
+        ),
+        (
+            AclAction::Deny,
+            HeaderConstraint::ipv4().with_dst_ipv4(hs_v4(10, 0, 0, 2, 32)),
+            "EDGE-V4",
+            0,
+        ),
+        (AclAction::Permit, v6_hdr("2001:db8:1::", 64), "EDGE-V6", 1),
+        (AclAction::Deny, v6_hdr("2001:db8::", 48), "EDGE-V6", 1),
+        (AclAction::Deny, v6_hdr("2001:db8:1::2", 128), "EDGE-V6", 0),
+    ] {
+        let tbl = SearchFiltersQuestion::new(action)
+            .with_headers(hdr)
+            .with_filters(vec![filter.to_string()])
+            .execute(&snap_acl_a)
+            .expect("search filters");
+        assert_eq!(tbl.len(), expected_len);
+    }
 
     // CompareFiltersQuestion: error paths + same-snapshot + differential
     assert!(
@@ -948,11 +905,7 @@ fn run_questions_deep_surface_invariants_check(
         " no shutdown\n",
         "!\n",
     );
-    cand_snap.insert_devices([(
-        "ecmp-r4".to_string(),
-        lower_tree(&Tree::from_str(Platform::CiscoIos, blocked_r4).expect("blocked r4"))
-            .expect("blocked r4 ndc"),
-    )]);
+    cand_snap.insert_devices([("ecmp-r4".to_string(), parse_ios(blocked_r4))]);
     let cand_dp = Dataplane::from_snapshot(&cand_snap);
 
     let empty_suite = NetworkAuditSuite::new();
@@ -1153,20 +1106,7 @@ fn run_questions_deep_surface_invariants_check(
         " ip router isis CORE\n",
         " no shutdown\n",
     );
-    let mut isis_snap = NetworkSnapshot::new();
-    isis_snap.insert_devices([
-        (
-            "isis-r1".to_string(),
-            lower_tree(&Tree::from_str(Platform::CiscoIos, isis_r1).expect("isis r1"))
-                .expect("isis r1 ndc"),
-        ),
-        (
-            "isis-r2".to_string(),
-            lower_tree(&Tree::from_str(Platform::CiscoIos, isis_r2).expect("isis r2"))
-                .expect("isis r2 ndc"),
-        ),
-    ]);
-    let isis_dp = Dataplane::from_snapshot(&isis_snap);
+    let (isis_snap, isis_dp) = dp_from_ios(&[("isis-r1", isis_r1), ("isis-r2", isis_r2)]);
     let isis_audit = NetworkAuditSuite::new()
         .with_assertion(
             "isis-l2-ok",
@@ -1302,22 +1242,13 @@ fn run_questions_deep_surface_invariants_check(
         "    pool /Common/MISSING-POOL\n",
         "}\n",
     );
-    let mut intro_snap = NetworkSnapshot::new();
-    for (name, text) in [
+    let mut intro_snap = snapshot_from_ios(&[
         ("cohort-1", res_cfg_1),
         ("cohort-2", res_cfg_2),
         ("cohort-3", res_cfg_3),
-    ] {
-        let ndc = lower_tree(&Tree::from_str(Platform::CiscoIos, text).expect("cohort parse"))
-            .expect("cohort lower");
-        intro_snap.insert_devices([(name.to_string(), ndc)]);
-    }
-    let fgt_ndc =
-        lower_tree(&Tree::from_str(Platform::FortinetFortios, fgt_runtime_unk).expect("fgt parse"))
-            .expect("fgt lower");
-    let mut f5_ndc =
-        lower_tree(&Tree::from_str(Platform::Generic, "hostname f5-orphan\n").expect("f5 generic"))
-            .expect("f5 ndc");
+    ]);
+    let fgt_ndc = parse_device(Platform::FortinetFortios, fgt_runtime_unk);
+    let mut f5_ndc = parse_device(Platform::Generic, "hostname f5-orphan\n");
     parse_f5_bigip_lb(f5_undef_pool, &mut f5_ndc.neutral);
     intro_snap.insert_devices([
         ("fgt-unk".to_string(), fgt_ndc),
@@ -2331,23 +2262,8 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         StaticRouteNextHop,
     };
 
-    let mk_flow = |src_ip: IpAddr, dst_ip: IpAddr| Flow {
-        src_ip,
-        dst_ip,
-        ip_protocol: 0,
-        src_port: 0,
-        dst_port: 0,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::default(),
-    };
-
-    let lower_ios = |cfg: &str| -> NeutralDeviceConfig {
-        let tree = Tree::from_str(Platform::CiscoIos, cfg)
-            .unwrap_or_else(|e| panic!("scenario '{scenario_name}': parse IOS failed: {e}"));
-        lower_tree(&tree)
-            .unwrap_or_else(|e| panic!("scenario '{scenario_name}': lower IOS failed: {e}"))
-    };
+    let mk_flow = flow;
+    let lower_ios = parse_ios;
 
     // =========================================================================
     // 1. control_plane.rs Wave 2 IR-only BGP/VRF paths:
@@ -2435,28 +2351,21 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
     {
         bgp.export_active_rib_routes = true;
         bgp.auto_summary = true;
-        bgp.conditional_injections = vec![
-            BgpConditionalInjection {
-                inject_map: "RM-INJ-COPY".to_string(),
-                exist_map: "RM-AGG-EXIST".to_string(),
-                copy_attributes: true,
+        bgp.conditional_injections = [
+            ("RM-INJ-COPY", "RM-AGG-EXIST", true),
+            ("RM-INJ-NOCOPY", "RM-AGG-EXIST", false),
+            ("RM-INJ-NONSPEC", "RM-AGG-EXIST", false),
+            ("RM-INJ-COPY", "MISSING-EXIST-MAP", true),
+        ]
+        .into_iter()
+        .map(
+            |(inject_map, exist_map, copy_attributes)| BgpConditionalInjection {
+                inject_map: inject_map.to_string(),
+                exist_map: exist_map.to_string(),
+                copy_attributes,
             },
-            BgpConditionalInjection {
-                inject_map: "RM-INJ-NOCOPY".to_string(),
-                exist_map: "RM-AGG-EXIST".to_string(),
-                copy_attributes: false,
-            },
-            BgpConditionalInjection {
-                inject_map: "RM-INJ-NONSPEC".to_string(),
-                exist_map: "RM-AGG-EXIST".to_string(),
-                copy_attributes: false,
-            },
-            BgpConditionalInjection {
-                inject_map: "RM-INJ-COPY".to_string(),
-                exist_map: "MISSING-EXIST-MAP".to_string(),
-                copy_attributes: true,
-            },
-        ];
+        )
+        .collect();
     }
     // Add StaticRouteNextHop::NextVrf from default -> BLUE:
     r_junos.neutral.routing.static_routes.push(StaticRoute {
@@ -2550,38 +2459,22 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             .neighbors
             .get_mut(&IpAddr::V4(Ipv4Addr::new(10, 50, 12, 2)))
     {
-        nbr.conditional_advertisements = vec![
-            // exist-map present -> advertise 10.50.1.0/24
-            BgpConditionalAdvertisement {
-                advertise_map: "RM-ADV-1".to_string(),
-                condition_map: "RM-COND-TRIGGER".to_string(),
-                advertise_when_exists: true,
+        nbr.conditional_advertisements = [
+            ("RM-ADV-1", "RM-COND-TRIGGER", true),
+            ("RM-ADV-2", "RM-COND-TRIGGER", false),
+            ("RM-ADV-3", "RM-COND-ABSENT", false),
+            ("RM-ADV-4", "RM-COND-ABSENT", true),
+            ("MISSING-ADV-MAP", "RM-COND-TRIGGER", true),
+        ]
+        .into_iter()
+        .map(
+            |(advertise_map, condition_map, advertise_when_exists)| BgpConditionalAdvertisement {
+                advertise_map: advertise_map.to_string(),
+                condition_map: condition_map.to_string(),
+                advertise_when_exists,
             },
-            // non-exist-map present -> suppress 10.50.2.0/24
-            BgpConditionalAdvertisement {
-                advertise_map: "RM-ADV-2".to_string(),
-                condition_map: "RM-COND-TRIGGER".to_string(),
-                advertise_when_exists: false,
-            },
-            // non-exist-map absent -> advertise 10.50.3.0/24
-            BgpConditionalAdvertisement {
-                advertise_map: "RM-ADV-3".to_string(),
-                condition_map: "RM-COND-ABSENT".to_string(),
-                advertise_when_exists: false,
-            },
-            // exist-map absent -> suppress 10.50.4.0/24
-            BgpConditionalAdvertisement {
-                advertise_map: "RM-ADV-4".to_string(),
-                condition_map: "RM-COND-ABSENT".to_string(),
-                advertise_when_exists: true,
-            },
-            // missing advertise_map -> ignored gracefully
-            BgpConditionalAdvertisement {
-                advertise_map: "MISSING-ADV-MAP".to_string(),
-                condition_map: "RM-COND-TRIGGER".to_string(),
-                advertise_when_exists: true,
-            },
-        ];
+        )
+        .collect();
     }
 
     let r_cond_peer = lower_ios(concat!(
@@ -2913,541 +2806,295 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             prefix_len: 24,
         },
     );
+    let (src, dst) = (NatDirection::Source, NatDirection::Destination);
+    let (st, dyn_p) = (NatKind::Static, NatKind::DynamicPool);
     nat_cfg.security_mut().nat_rules = vec![
-        // Rule 0: VRF-scoped rule that will be skipped for "default"
+        // Rule 0: VRF-scoped rule skipped for "default"
         NatRule {
-            name: "other-vrf".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("10.1.0.0/24".parse().expect("v4")),
-            translated_prefix: Some("198.51.100.0/24".parse().expect("v4")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
             vrf: Some("OTHER".to_string()),
-            overload: false,
-            match_route_map: None,
-            reversible: false,
+            ..nat_rule(
+                "other-vrf",
+                src,
+                st,
+                Some("10.1.0.0/24"),
+                Some("198.51.100.0/24"),
+            )
         },
-        // Rule 1: Empty match rule (neither acl nor prefix) -> false in symbolic
-        NatRule {
-            name: "empty-match".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: None,
-            translated_prefix: Some("198.51.100.0/24".parse().expect("v4")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
+        // Rule 1: Empty match rule -> false in symbolic
+        nat_rule("empty-match", src, st, None, Some("198.51.100.0/24")),
         // Rule 2: IPv4 Static /24 SNAT with L4 port translation
         NatRule {
-            name: "snat-v4-port".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("10.2.0.0/24".parse().expect("v4")),
-            translated_prefix: Some("198.51.100.0/24".parse().expect("v4")),
             ip_protocol: Some(6),
             match_port: Some(12345),
             translated_port: Some(54321),
-            pool_name: None,
             interface: Some("GigabitEthernet0/0".to_string()),
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
+            ..nat_rule(
+                "snat-v4-port",
+                src,
+                st,
+                Some("10.2.0.0/24"),
+                Some("198.51.100.0/24"),
+            )
         },
         // Rule 3: IPv4 DynamicPool SNAT via ACL + object-group
         NatRule {
-            name: "snat-v4-pool".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::DynamicPool,
             match_acl: Some("ACL-SNAT-V4".to_string()),
-            match_prefix: None,
-            translated_prefix: None,
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
             pool_name: Some("POOL-V4".to_string()),
-            interface: None,
-            vrf: None,
             overload: true,
-            match_route_map: None,
-            reversible: false,
+            ..nat_rule("snat-v4-pool", src, dyn_p, None, None)
         },
         // Rule 4: IPv4 Static /0 identity SNAT
-        NatRule {
-            name: "snat-v4-zero".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("10.3.0.0/24".parse().expect("v4")),
-            translated_prefix: Some("0.0.0.0/0".parse().expect("v4 zero")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
+        nat_rule(
+            "snat-v4-zero",
+            src,
+            st,
+            Some("10.3.0.0/24"),
+            Some("0.0.0.0/0"),
+        ),
         // Rule 5: IPv4 interface-overload SNAT
         NatRule {
-            name: "snat-v4-iface".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::DynamicPool,
-            match_acl: None,
-            match_prefix: Some("10.4.0.0/24".parse().expect("v4")),
-            translated_prefix: None,
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
             interface: Some("GigabitEthernet0/0".to_string()),
-            vrf: None,
             overload: true,
-            match_route_map: None,
-            reversible: false,
+            ..nat_rule("snat-v4-iface", src, dyn_p, Some("10.4.0.0/24"), None)
         },
         // Rule 6: IPv4 DNAT port-forwarding (/32 host)
         NatRule {
-            name: "dnat-v4-port".to_string(),
-            direction: NatDirection::Destination,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("198.51.100.50/32".parse().expect("v4")),
-            translated_prefix: Some("10.1.0.50/32".parse().expect("v4")),
             ip_protocol: Some(6),
             match_port: Some(443),
             translated_port: Some(8443),
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
+            ..nat_rule(
+                "dnat-v4-port",
+                dst,
+                st,
+                Some("198.51.100.50/32"),
+                Some("10.1.0.50/32"),
+            )
         },
         // Rule 7: NAT66 Static /64 prefix (NPTv6) + IPv6 ACL
         NatRule {
-            name: "nat66-prefix".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::Static,
             match_acl: Some("ACL-NAT66".to_string()),
-            match_prefix: Some("2001:db8:1::/64".parse().expect("v6")),
-            translated_prefix: Some("2001:db8:2::/64".parse().expect("v6")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
+            ..nat_rule(
+                "nat66-prefix",
+                src,
+                st,
+                Some("2001:db8:1::/64"),
+                Some("2001:db8:2::/64"),
+            )
         },
-        // Rule 8: NAT66 Static /128 host + DynamicPool + /0 identity + interface IPv6
+        // Rules 8-10: NAT66 host, /0 identity, interface IPv6
+        nat_rule(
+            "nat66-host",
+            src,
+            st,
+            Some("2001:db8:3::1/128"),
+            Some("2001:db8:4::9/128"),
+        ),
+        nat_rule("nat66-zero", src, st, Some("2001:db8:5::/64"), Some("::/0")),
         NatRule {
-            name: "nat66-host".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("2001:db8:3::1/128".parse().expect("v6")),
-            translated_prefix: Some("2001:db8:4::9/128".parse().expect("v6")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
-        NatRule {
-            name: "nat66-zero".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("2001:db8:5::/64".parse().expect("v6")),
-            translated_prefix: Some("::/0".parse().expect("v6 zero")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
-        NatRule {
-            name: "nat66-iface".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::DynamicPool,
-            match_acl: None,
-            match_prefix: Some("2001:db8:6::/64".parse().expect("v6")),
-            translated_prefix: None,
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
             interface: Some("GigabitEthernet0/1".to_string()),
-            vrf: None,
             overload: true,
-            match_route_map: None,
-            reversible: false,
+            ..nat_rule("nat66-iface", src, dyn_p, Some("2001:db8:6::/64"), None)
         },
-        // Rule 11: NAT64 RFC 6052 prefix (/24)
-        NatRule {
-            name: "nat64-prefix".to_string(),
-            direction: NatDirection::Destination,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("64:ff9b::/96".parse().expect("nat64 v6")),
-            translated_prefix: Some("198.51.100.0/24".parse().expect("nat64 v4")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
-        // Rule 12: NAT64 host (/32)
-        NatRule {
-            name: "nat64-host".to_string(),
-            direction: NatDirection::Destination,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("2001:db8:64::1/128".parse().expect("nat64 host v6")),
-            translated_prefix: Some("203.0.113.64/32".parse().expect("nat64 host v4")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
-        // Rule 13: NAT46 RFC 6052 /96 prefix
-        NatRule {
-            name: "nat46-prefix".to_string(),
-            direction: NatDirection::Destination,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("10.46.0.0/16".parse().expect("nat46 v4")),
-            translated_prefix: Some("64:ff9b::/96".parse().expect("nat46 v6")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
-        // Rule 14: NAT46 /0 prefix and /128 host
-        NatRule {
-            name: "nat46-zero".to_string(),
-            direction: NatDirection::Destination,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("10.47.0.0/24".parse().expect("nat46 zero v4")),
-            translated_prefix: Some("::/0".parse().expect("nat46 zero v6")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
-        NatRule {
-            name: "nat46-host".to_string(),
-            direction: NatDirection::Destination,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some("10.48.0.1/32".parse().expect("nat46 host v4")),
-            translated_prefix: Some("2001:db8:46::1/128".parse().expect("nat46 host v6")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
+        // Rules 11-12: NAT64 RFC 6052 prefix (/24) & host (/32)
+        nat_rule(
+            "nat64-prefix",
+            dst,
+            st,
+            Some("64:ff9b::/96"),
+            Some("198.51.100.0/24"),
+        ),
+        nat_rule(
+            "nat64-host",
+            dst,
+            st,
+            Some("2001:db8:64::1/128"),
+            Some("203.0.113.64/32"),
+        ),
+        // Rules 13-15: NAT46 RFC 6052 /96 prefix, /0 prefix, /128 host
+        nat_rule(
+            "nat46-prefix",
+            dst,
+            st,
+            Some("10.46.0.0/16"),
+            Some("64:ff9b::/96"),
+        ),
+        nat_rule("nat46-zero", dst, st, Some("10.47.0.0/24"), Some("::/0")),
+        nat_rule(
+            "nat46-host",
+            dst,
+            st,
+            Some("10.48.0.1/32"),
+            Some("2001:db8:46::1/128"),
+        ),
         // Rule 16: Missing ACL guard
         NatRule {
-            name: "missing-acl".to_string(),
-            direction: NatDirection::Source,
-            kind: NatKind::Static,
             match_acl: Some("NO-SUCH-ACL".to_string()),
-            match_prefix: None,
-            translated_prefix: Some("198.51.100.99/32".parse().expect("v4")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
+            ..nat_rule("missing-acl", src, st, None, Some("198.51.100.99/32"))
         },
     ];
 
-    // Concrete NAT assertions:
-    let mut f_snat_port = mk_flow(
-        IpAddr::V4(Ipv4Addr::new(10, 2, 0, 7)),
-        IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
-    );
-    f_snat_port.ip_protocol = 6;
-    f_snat_port.src_port = 12345;
-    let r_snat_port = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        Some("GigabitEthernet0/0"),
-        NatDirection::Source,
-        f_snat_port,
-    )
-    .expect("snat-v4-port");
-    assert_eq!(
-        r_snat_port.translated_ip,
-        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))
-    );
-    assert_eq!(r_snat_port.flow.src_port, 54321);
-
-    let r_snat_pool = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        Some("GigabitEthernet0/0"),
-        NatDirection::Source,
-        mk_flow(
-            IpAddr::V4(Ipv4Addr::new(10, 1, 0, 5)),
-            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+    // Concrete NAT assertions (IPv4 SNAT/DNAT, NAT66, NAT64, NAT46):
+    let nat_cases: &[(
+        &str,
+        Option<&str>,
+        NatDirection,
+        &str,
+        &str,
+        Option<(u16, u16, u16, bool)>,
+        &str,
+    )] = &[
+        (
+            "snat-v4-port",
+            Some("GigabitEthernet0/0"),
+            src,
+            "10.2.0.7",
+            "8.8.8.8",
+            Some((12345, 0, 54321, true)),
+            "198.51.100.7",
         ),
-    )
-    .expect("snat-v4-pool");
-    assert_eq!(
-        r_snat_pool.translated_ip,
-        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))
-    );
-
-    let r_snat_zero = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Source,
-        mk_flow(
-            IpAddr::V4(Ipv4Addr::new(10, 3, 0, 9)),
-            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+        (
+            "snat-v4-pool",
+            Some("GigabitEthernet0/0"),
+            src,
+            "10.1.0.5",
+            "8.8.8.8",
+            None,
+            "203.0.113.10",
         ),
-    )
-    .expect("snat-v4-zero");
-    assert_eq!(
-        r_snat_zero.translated_ip,
-        IpAddr::V4(Ipv4Addr::new(10, 3, 0, 9))
-    );
-
-    let r_snat_iface = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        Some("GigabitEthernet0/0"),
-        NatDirection::Source,
-        mk_flow(
-            IpAddr::V4(Ipv4Addr::new(10, 4, 0, 9)),
-            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+        (
+            "snat-v4-zero",
+            None,
+            src,
+            "10.3.0.9",
+            "8.8.8.8",
+            None,
+            "10.3.0.9",
         ),
-    )
-    .expect("snat-v4-iface");
-    assert_eq!(
-        r_snat_iface.translated_ip,
-        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))
-    );
-
-    let mut f_dnat_port = mk_flow(
-        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
-        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50)),
-    );
-    f_dnat_port.ip_protocol = 6;
-    f_dnat_port.dst_port = 443;
-    let r_dnat_port = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Destination,
-        f_dnat_port,
-    )
-    .expect("dnat-v4-port");
-    assert_eq!(
-        r_dnat_port.translated_ip,
-        IpAddr::V4(Ipv4Addr::new(10, 1, 0, 50))
-    );
-    assert_eq!(r_dnat_port.flow.dst_port, 8443);
-
-    // NAT66: prefix, host, zero, interface IPv6
-    let r_nat66_pfx = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Source,
-        mk_flow(
-            IpAddr::V6("2001:db8:1::beef".parse().expect("v6")),
-            IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
+        (
+            "snat-v4-iface",
+            Some("GigabitEthernet0/0"),
+            src,
+            "10.4.0.9",
+            "8.8.8.8",
+            None,
+            "198.51.100.1",
         ),
-    )
-    .expect("nat66-prefix");
-    assert_eq!(
-        r_nat66_pfx.translated_ip,
-        IpAddr::V6("2001:db8:2::beef".parse().expect("v6"))
-    );
-    let r_nat66_host = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Source,
-        mk_flow(
-            IpAddr::V6("2001:db8:3::1".parse().expect("v6")),
-            IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
+        (
+            "dnat-v4-port",
+            None,
+            dst,
+            "192.0.2.10",
+            "198.51.100.50",
+            Some((0, 443, 8443, false)),
+            "10.1.0.50",
         ),
-    )
-    .expect("nat66-host");
-    assert_eq!(
-        r_nat66_host.translated_ip,
-        IpAddr::V6("2001:db8:4::9".parse().expect("v6"))
-    );
-    let r_nat66_zero = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Source,
-        mk_flow(
-            IpAddr::V6("2001:db8:5::42".parse().expect("v6")),
-            IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
+        (
+            "nat66-prefix",
+            None,
+            src,
+            "2001:db8:1::beef",
+            "2001:db8:99::1",
+            None,
+            "2001:db8:2::beef",
         ),
-    )
-    .expect("nat66-zero");
-    assert_eq!(
-        r_nat66_zero.translated_ip,
-        IpAddr::V6("2001:db8:5::42".parse().expect("v6"))
-    );
-    let r_nat66_iface = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        Some("GigabitEthernet0/1"),
-        NatDirection::Source,
-        mk_flow(
-            IpAddr::V6("2001:db8:6::77".parse().expect("v6")),
-            IpAddr::V6("2001:db8:99::1".parse().expect("v6")),
+        (
+            "nat66-host",
+            None,
+            src,
+            "2001:db8:3::1",
+            "2001:db8:99::1",
+            None,
+            "2001:db8:4::9",
         ),
-    )
-    .expect("nat66-iface");
-    assert_eq!(
-        r_nat66_iface.translated_ip,
-        IpAddr::V6("2001:db8:eeee::1".parse().expect("v6"))
-    );
-
-    // NAT64: RFC 6052 prefix + host
-    let r_nat64_pfx = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Destination,
-        mk_flow(
-            IpAddr::V6("2001:db8:1::1".parse().expect("v6")),
-            IpAddr::V6("64:ff9b::c000:0205".parse().expect("v6")),
+        (
+            "nat66-zero",
+            None,
+            src,
+            "2001:db8:5::42",
+            "2001:db8:99::1",
+            None,
+            "2001:db8:5::42",
         ),
-    )
-    .expect("nat64-prefix");
-    assert_eq!(
-        r_nat64_pfx.translated_ip,
-        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5))
-    );
-    let r_nat64_host = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Destination,
-        mk_flow(
-            IpAddr::V6("2001:db8:1::1".parse().expect("v6")),
-            IpAddr::V6("2001:db8:64::1".parse().expect("v6")),
+        (
+            "nat66-iface",
+            Some("GigabitEthernet0/1"),
+            src,
+            "2001:db8:6::77",
+            "2001:db8:99::1",
+            None,
+            "2001:db8:eeee::1",
         ),
-    )
-    .expect("nat64-host");
-    assert_eq!(
-        r_nat64_host.translated_ip,
-        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 64))
-    );
-
-    // NAT46: RFC 6052 /96 prefix, /0 prefix, /128 host
-    let r_nat46_pfx = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Destination,
-        mk_flow(
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(10, 46, 1, 2)),
+        (
+            "nat64-prefix",
+            None,
+            dst,
+            "2001:db8:1::1",
+            "64:ff9b::c000:0205",
+            None,
+            "198.51.100.5",
         ),
-    )
-    .expect("nat46-prefix");
-    assert_eq!(
-        r_nat46_pfx.translated_ip,
-        IpAddr::V6("64:ff9b::a2e:102".parse().expect("v6"))
-    );
-    let r_nat46_zero = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Destination,
-        mk_flow(
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(10, 47, 0, 5)),
+        (
+            "nat64-host",
+            None,
+            dst,
+            "2001:db8:1::1",
+            "2001:db8:64::1",
+            None,
+            "203.0.113.64",
         ),
-    )
-    .expect("nat46-zero");
-    assert_eq!(
-        r_nat46_zero.translated_ip,
-        IpAddr::V6("::a2f:5".parse().expect("v6"))
-    );
-    let r_nat46_host = apply_concrete_nat(
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Destination,
-        mk_flow(
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(10, 48, 0, 1)),
+        (
+            "nat46-prefix",
+            None,
+            dst,
+            "10.0.0.1",
+            "10.46.1.2",
+            None,
+            "64:ff9b::a2e:102",
         ),
-    )
-    .expect("nat46-host");
-    assert_eq!(
-        r_nat46_host.translated_ip,
-        IpAddr::V6("2001:db8:46::1".parse().expect("v6"))
-    );
+        (
+            "nat46-zero",
+            None,
+            dst,
+            "10.0.0.1",
+            "10.47.0.5",
+            None,
+            "::a2f:5",
+        ),
+        (
+            "nat46-host",
+            None,
+            dst,
+            "10.0.0.1",
+            "10.48.0.1",
+            None,
+            "2001:db8:46::1",
+        ),
+    ];
+    for &(label, iface, dir, s_ip, d_ip, tcp_ports, expected_ip) in nat_cases {
+        let mut f = mk_flow(s_ip.parse().expect("src"), d_ip.parse().expect("dst"));
+        if let Some((sp, dp, _, _)) = tcp_ports {
+            f.ip_protocol = 6;
+            f.src_port = sp;
+            f.dst_port = dp;
+        }
+        let res = apply_concrete_nat(nat_cfg, "default", iface, dir, f).expect(label);
+        assert_eq!(
+            res.translated_ip,
+            expected_ip.parse::<IpAddr>().expect("exp"),
+            "{label}"
+        );
+        if let Some((_, _, exp_port, check_src)) = tcp_ports {
+            assert_eq!(
+                if check_src {
+                    res.flow.src_port
+                } else {
+                    res.flow.dst_port
+                },
+                exp_port,
+                "{label}"
+            );
+        }
+    }
 
     // Symbolic NAT partitioning + rewrite/preimage (IPv4 & IPv6):
     let mut arena = BddArena::new();
@@ -4916,24 +4563,8 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
         SecurityZone, StaticRoute, StaticRouteNextHop, TcpFlags as IrTcpFlags, ZonePolicyRule,
     };
 
-    let mk_if = |name: &str, cidr: &str| {
-        let mut iface = NeutralInterface::new(name);
-        iface
-            .l3_mut()
-            .ipv4_addresses
-            .push(cidr.parse().expect("v4"));
-        iface
-    };
-    let tcp_syn = |src: Ipv4Addr, dst: Ipv4Addr, sp: u16, dp: u16| Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: 6,
-        src_port: sp,
-        dst_port: dp,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
-    };
+    let mk_if = iface_v4;
+    let tcp_syn = tcp_syn_flow;
 
     // 1. #8859 & #8904: Bidirectional trace with DNAT + SNAT and TCP SYN -> SYN-ACK/ACK established ACL
     let mut fw = NeutralConfig::new();
@@ -4950,44 +4581,13 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
                 AclLine {
                     name: Some("allow-syn-ack".into()),
                     sequence: Some(10),
-                    action: AclAction::Permit,
-                    protocol: IpProtocol::Tcp,
-                    src_prefix: None,
-                    dst_prefix: None,
-                    src_ports: Vec::new(),
-                    dst_ports: Vec::new(),
                     tcp_flags: Some(IrTcpFlags::require_all(IrTcpFlags::ACK)),
-                    icmp_type: None,
-                    icmp_code: None,
-                    log: false,
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
+                    ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
                 },
                 AclLine {
                     name: Some("deny-rest".into()),
                     sequence: Some(20),
-                    action: AclAction::Deny,
-                    protocol: IpProtocol::Any,
-                    src_prefix: None,
-                    dst_prefix: None,
-                    src_ports: Vec::new(),
-                    dst_ports: Vec::new(),
-                    tcp_flags: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    log: false,
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
+                    ..ipv4_line(AclAction::Deny, IpProtocol::Any)
                 },
             ],
         },
@@ -5008,40 +4608,32 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
             .with_dst_port(PortRange::single(8443))
             .with_stateful(true),
     ));
-    fw.security_mut().nat_rules.push(NatRule {
-        name: "dnat-vip".into(),
-        vrf: None,
-        interface: Some("eth0".into()),
-        direction: NatDirection::Destination,
-        kind: NatKind::Static,
-        match_prefix: Some(IpPrefix::V4("203.0.113.10/32".parse().expect("v4"))),
-        match_acl: None,
-        translated_prefix: Some(IpPrefix::V4("192.168.10.20/32".parse().expect("v4"))),
-        pool_name: None,
-        ip_protocol: Some(6),
-        match_port: Some(443),
-        translated_port: Some(8443),
-        overload: false,
-        match_route_map: None,
-        reversible: false,
-    });
-    fw.security_mut().nat_rules.push(NatRule {
-        name: "snat-dmz".into(),
-        vrf: None,
-        interface: Some("eth1".into()),
-        direction: NatDirection::Source,
-        kind: NatKind::DynamicPool,
-        match_prefix: Some(IpPrefix::V4("10.0.1.0/24".parse().expect("v4"))),
-        match_acl: None,
-        translated_prefix: Some(IpPrefix::V4("192.168.10.1/32".parse().expect("v4"))),
-        pool_name: None,
-        ip_protocol: None,
-        match_port: None,
-        translated_port: None,
-        overload: true,
-        match_route_map: None,
-        reversible: false,
-    });
+    fw.security_mut().nat_rules.extend([
+        NatRule {
+            interface: Some("eth0".into()),
+            ip_protocol: Some(6),
+            match_port: Some(443),
+            translated_port: Some(8443),
+            ..nat_rule(
+                "dnat-vip",
+                NatDirection::Destination,
+                NatKind::Static,
+                Some("203.0.113.10/32"),
+                Some("192.168.10.20/32"),
+            )
+        },
+        NatRule {
+            interface: Some("eth1".into()),
+            overload: true,
+            ..nat_rule(
+                "snat-dmz",
+                NatDirection::Source,
+                NatKind::DynamicPool,
+                Some("10.0.1.0/24"),
+                Some("192.168.10.1/32"),
+            )
+        },
+    ]);
     let client = HostEndpoint::new("client", "eth0")
         .with_ipv4("10.0.1.10/24".parse().expect("v4"))
         .with_gateway_ipv4(Ipv4Addr::new(10, 0, 1, 1));
@@ -5093,40 +4685,13 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
             lines: vec![AclLine {
                 name: Some("deny".into()),
                 sequence: Some(10),
-                action: AclAction::Deny,
-                protocol: IpProtocol::Any,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: Vec::new(),
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
+                ..ipv4_line(AclAction::Deny, IpProtocol::Any)
             }],
         },
     );
-    r1.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.into(),
-        prefix: IpPrefix::V4("198.51.100.0/24".parse().expect("v4")),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    r1.routing
+        .static_routes
+        .push(static_route_ip(DEFAULT_VRF, "198.51.100.0/24", "10.0.2.2"));
     let mut r2 = NeutralConfig::new();
     r2.interfaces
         .insert("eth0".into(), mk_if("eth0", "10.0.2.2/24"));
@@ -5216,44 +4781,13 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
             AclLine {
                 name: Some("allow-ssh".into()),
                 sequence: Some(10),
-                action: AclAction::Permit,
-                protocol: IpProtocol::Tcp,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
                 dst_ports: vec![PortRange::single(22)],
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
+                ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
             },
             AclLine {
                 name: Some("deny-all".into()),
                 sequence: Some(20),
-                action: AclAction::Deny,
-                protocol: IpProtocol::Any,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: Vec::new(),
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
+                ..ipv4_line(AclAction::Deny, IpProtocol::Any)
             },
         ],
     };
@@ -5424,20 +4958,10 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
         "Loopback0".into(),
         mk_if("Loopback0", Ipv4Addr::new(10, 10, 0, 1), 24),
     );
-    d_r1.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.into(),
-        prefix: IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 20, 0, 10), 32).expect("v4")),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    d_r1.routing.static_routes.push(static_route_v4(
+        v4(10, 20, 0, 10, 32),
+        Ipv4Addr::new(10, 0, 0, 2),
+    ));
     let mut d_r2 = NeutralConfig::new();
     d_r2.system.hostname = Some("r2".into());
     let mut d_r2_g0 = mk_if("GigabitEthernet0/0", Ipv4Addr::new(10, 0, 0, 2), 30);
@@ -5455,46 +4979,15 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
                 AclLine {
                     sequence: Some(10),
                     name: Some("allow-https".into()),
-                    action: AclAction::Permit,
-                    protocol: IpProtocol::Tcp,
-                    src_prefix: Some(Ipv4Prefix::new(Ipv4Addr::new(10, 10, 0, 0), 24).expect("v4")),
-                    dst_prefix: Some(
-                        Ipv4Prefix::new(Ipv4Addr::new(10, 20, 0, 10), 32).expect("v4"),
-                    ),
-                    src_ports: Vec::new(),
+                    src_prefix: Some(v4(10, 10, 0, 0, 24)),
+                    dst_prefix: Some(v4(10, 20, 0, 10, 32)),
                     dst_ports: vec![PortRange::single(443)],
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    tcp_flags: None,
-                    log: false,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
+                    ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
                 },
                 AclLine {
                     sequence: Some(20),
                     name: Some("deny-all".into()),
-                    action: AclAction::Deny,
-                    protocol: IpProtocol::Any,
-                    src_prefix: None,
-                    dst_prefix: None,
-                    src_ports: Vec::new(),
-                    dst_ports: Vec::new(),
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    tcp_flags: None,
-                    log: false,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
+                    ..ipv4_line(AclAction::Deny, IpProtocol::Any)
                 },
             ],
         },
@@ -7585,108 +7078,72 @@ fn verify_engine_invariants() {
     assert!(fail_res.to_string().starts_with("[FAIL]"));
     assert!(fail_res.into_result().is_err());
 
-    assert!(
-        Assertion::NoFlowsAccepted
-            .evaluate(&denied_table)
-            .is_passed()
-    );
-    assert!(
-        Assertion::NoFlowsAccepted
-            .evaluate(&accepted_table)
-            .is_failed()
-    );
-    assert!(
-        Assertion::DispositionEquals {
-            expected: FlowDisposition::Accepted
-        }
-        .evaluate(&accepted_table)
-        .is_passed()
-    );
-    assert!(
-        Assertion::DispositionEquals {
-            expected: FlowDisposition::DeniedIn
-        }
-        .evaluate(&accepted_table)
-        .is_failed()
-    );
-    assert!(
-        Assertion::NoShadowedFilterLines
-            .evaluate(&empty_table)
-            .is_passed()
-    );
-    assert!(
-        Assertion::NoShadowedFilterLines
-            .evaluate(&accepted_table)
-            .is_failed()
-    );
-    assert!(
-        Assertion::ZeroUndefinedReferences
-            .evaluate(&empty_table)
-            .is_passed()
-    );
-    assert!(
-        Assertion::ZeroUndefinedReferences
-            .evaluate(&accepted_table)
-            .is_failed()
-    );
-    assert!(
-        Assertion::NoReachabilityDiff
-            .evaluate(&empty_table)
-            .is_passed()
-    );
-    assert!(
-        Assertion::NoReachabilityDiff
-            .evaluate(&accepted_table)
-            .is_failed()
-    );
-    assert!(
-        Assertion::RowCount { expected: 1 }
-            .evaluate(&accepted_table)
-            .is_passed()
-    );
-    assert!(
-        Assertion::RowCount { expected: 2 }
-            .evaluate(&accepted_table)
-            .is_failed()
-    );
-    assert!(
-        Assertion::RowCountAtLeast { min: 1 }
-            .evaluate(&accepted_table)
-            .is_passed()
-    );
-    assert!(
-        Assertion::RowCountAtLeast { min: 2 }
-            .evaluate(&accepted_table)
-            .is_failed()
-    );
-    assert!(
-        Assertion::RowCountAtMost { max: 1 }
-            .evaluate(&accepted_table)
-            .is_passed()
-    );
-    assert!(
-        Assertion::RowCountAtMost { max: 0 }
-            .evaluate(&accepted_table)
-            .is_failed()
-    );
-
-    let composed_and =
-        Assertion::RowCountAtLeast { min: 1 }.and(Assertion::RowCountAtMost { max: 2 });
-    assert!(composed_and.evaluate(&accepted_table).is_passed());
-    let composed_and_fail =
-        Assertion::RowCountAtLeast { min: 1 }.and(Assertion::RowCount { expected: 99 });
-    assert!(composed_and_fail.evaluate(&accepted_table).is_failed());
-
-    let composed_or = Assertion::RowCount { expected: 99 }.or(Assertion::RowCount { expected: 1 });
-    assert!(composed_or.evaluate(&accepted_table).is_passed());
-    let composed_or_fail =
-        Assertion::RowCount { expected: 99 }.or(Assertion::RowCount { expected: 42 });
-    assert!(composed_or_fail.evaluate(&accepted_table).is_failed());
-
-    let negated_pass = Assertion::RowCount { expected: 99 }.negate();
-    assert!(negated_pass.evaluate(&accepted_table).is_passed());
-    let negated_fail = Assertion::RowCount { expected: 1 }.negate();
-    assert!(negated_fail.evaluate(&accepted_table).is_failed());
+    for (assertion, tbl, expect_pass) in [
+        (Assertion::NoFlowsAccepted, &denied_table, true),
+        (Assertion::NoFlowsAccepted, &accepted_table, false),
+        (
+            Assertion::DispositionEquals {
+                expected: FlowDisposition::Accepted,
+            },
+            &accepted_table,
+            true,
+        ),
+        (
+            Assertion::DispositionEquals {
+                expected: FlowDisposition::DeniedIn,
+            },
+            &accepted_table,
+            false,
+        ),
+        (Assertion::NoShadowedFilterLines, &empty_table, true),
+        (Assertion::NoShadowedFilterLines, &accepted_table, false),
+        (Assertion::ZeroUndefinedReferences, &empty_table, true),
+        (Assertion::ZeroUndefinedReferences, &accepted_table, false),
+        (Assertion::NoReachabilityDiff, &empty_table, true),
+        (Assertion::NoReachabilityDiff, &accepted_table, false),
+        (Assertion::RowCount { expected: 1 }, &accepted_table, true),
+        (Assertion::RowCount { expected: 2 }, &accepted_table, false),
+        (Assertion::RowCountAtLeast { min: 1 }, &accepted_table, true),
+        (
+            Assertion::RowCountAtLeast { min: 2 },
+            &accepted_table,
+            false,
+        ),
+        (Assertion::RowCountAtMost { max: 1 }, &accepted_table, true),
+        (Assertion::RowCountAtMost { max: 0 }, &accepted_table, false),
+        (
+            Assertion::RowCountAtLeast { min: 1 }.and(Assertion::RowCountAtMost { max: 2 }),
+            &accepted_table,
+            true,
+        ),
+        (
+            Assertion::RowCountAtLeast { min: 1 }.and(Assertion::RowCount { expected: 99 }),
+            &accepted_table,
+            false,
+        ),
+        (
+            Assertion::RowCount { expected: 99 }.or(Assertion::RowCount { expected: 1 }),
+            &accepted_table,
+            true,
+        ),
+        (
+            Assertion::RowCount { expected: 99 }.or(Assertion::RowCount { expected: 42 }),
+            &accepted_table,
+            false,
+        ),
+        (
+            Assertion::RowCount { expected: 99 }.negate(),
+            &accepted_table,
+            true,
+        ),
+        (
+            Assertion::RowCount { expected: 1 }.negate(),
+            &accepted_table,
+            false,
+        ),
+    ] {
+        assert_eq!(assertion.evaluate(tbl).is_passed(), expect_pass);
+    }
 
     let manual = AssertionResult::fail("custom", "mismatch", vec![]);
     assert!(manual.is_failed());

@@ -3,19 +3,15 @@
 
 use std::net::Ipv4Addr;
 
-use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, Tree};
+use hier_config_core::Platform;
 use hier_config_dataplane::{Dataplane, FlowDisposition, PortRange};
-use hier_config_ir::{IpPrefix, Ipv4Prefix, IsisLevel, NeutralDeviceConfig};
+use hier_config_ir::{IpPrefix, Ipv4Prefix, IsisLevel};
 use hier_config_questions::{
     AdjacencyProtocol, EndpointSelector, HeaderConstraint, NetworkAuditSuite,
 };
 use hier_config_topology::{HostEndpoint, NetworkSnapshot};
 
-fn parse_device(platform: Platform, raw: &str) -> NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, raw).expect("parse config");
-    lower_tree(&tree).expect("lower config")
-}
+use crate::common::parse_device;
 
 /// Builds a two-router topology with Network A (`192.0.2.0/25`), Network Z (`198.51.100.0/24`),
 /// and isolated Network X (`203.0.113.0/24`) using RFC 5737 documentation prefixes.

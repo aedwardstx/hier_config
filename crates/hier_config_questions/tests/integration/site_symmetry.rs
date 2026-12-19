@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
+use crate::common::{row_bool, row_list, row_str};
 use hier_config_ir::{
     AclAction, AclLine, BgpNeighbor, BgpPeerGroup, BgpProcess, DEFAULT_VRF, FhrpProtocol,
     FirstHopRedundancyGroup, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix, NatDirection, NatKind,
@@ -444,20 +445,11 @@ fn explicit_site_map_vs_automatic_prefix_and_deterministic_answer_table() {
     let chi_row = table_1
         .rows()
         .iter()
-        .find(|r| r.get("site").and_then(AnswerValue::as_str) == Some("chi"))
+        .find(|r| row_str(r, "site") == Some("chi"))
         .expect("chi row present");
-    assert_eq!(
-        chi_row.get("is_snowflake").and_then(AnswerValue::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        chi_row.get("nearest_cohort").and_then(AnswerValue::as_str),
-        Some("cohort-1")
-    );
-    let extra = chi_row
-        .get("extra_features")
-        .and_then(AnswerValue::as_list)
-        .expect("extra_features list");
+    assert_eq!(row_bool(chi_row, "is_snowflake"), Some(true));
+    assert_eq!(row_str(chi_row, "nearest_cohort"), Some("cohort-1"));
+    let extra = row_list(chi_row, "extra_features").expect("extra_features list");
     assert!(
         extra
             .iter()

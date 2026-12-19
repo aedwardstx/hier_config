@@ -1,20 +1,15 @@
 //! Integration tests for [`BgpSessionCompatibilityQuestion`],
 //! [`OspfSessionCompatibilityQuestion`], and dynamic [`RoutesQuestion`] output.
 
-use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, Tree};
+use hier_config_core::Platform;
 use hier_config_dataplane::{Dataplane, RouteProtocol};
-use hier_config_ir::NeutralDeviceConfig;
 use hier_config_questions::{
     BgpSessionCompatibilityQuestion, BgpSessionStatus, OspfSessionCompatibilityQuestion,
     OspfSessionStatus, RoutesQuestion,
 };
 use hier_config_topology::NetworkSnapshot;
 
-fn parse_device(platform: Platform, raw: &str) -> NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, raw).expect("parse config");
-    lower_tree(&tree).expect("lower config")
-}
+use crate::common::parse_device;
 
 #[test]
 #[allow(clippy::too_many_lines)]

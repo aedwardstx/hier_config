@@ -18,11 +18,11 @@ use hier_config_dataplane::{Dataplane, RouteProtocol};
 use hier_config_ir::vrf_leak::OspfAreaRange;
 use hier_config_ir::{
     BgpIpv6Neighbor, BgpIpv6UnicastConfig, BgpNeighbor, BgpPeerGroup, BgpProcess, DEFAULT_VRF,
-    EigrpNetwork, EigrpProcess, EigrpRedistributeEntry, EigrpSeedMetric, IpPrefix, Ipv4Prefix,
-    Ipv6Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface, OspfAdvancedConfig,
-    OspfDefaultOriginate, OspfExternalMetricType, OspfNetworkType, OspfProcess,
-    OspfRedistributePolicy, OspfRedistributeSource, SecretValue, StaticRoute, StaticRouteNextHop,
-    SwitchportMode, VrfLeakConfig, VxlanVniConfig, infer_ospf_router_id,
+    EigrpNetwork, EigrpProcess, EigrpRedistributeEntry, EigrpSeedMetric, IpPrefix, NeutralConfig,
+    NeutralDeviceConfig, OspfAdvancedConfig, OspfDefaultOriginate, OspfExternalMetricType,
+    OspfNetworkType, OspfProcess, OspfRedistributePolicy, OspfRedistributeSource, SecretValue,
+    StaticRoute, StaticRouteNextHop, SwitchportMode, VrfLeakConfig, VxlanVniConfig,
+    infer_ospf_router_id,
 };
 use hier_config_questions::{
     AnswerValue, BgpPeerConfigurationQuestion, BgpSessionCompatibilityQuestion, BgpSessionStatus,
@@ -31,19 +31,8 @@ use hier_config_questions::{
 };
 use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
 
-fn v4(s: &str) -> Ipv4Prefix {
-    s.parse().expect("valid IPv4 prefix")
-}
-
-fn v6(s: &str) -> Ipv6Prefix {
-    s.parse().expect("valid IPv6 prefix")
-}
-
-fn iface_v4(name: &str, cidr: &str) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l3_mut().ipv4_addresses.push(v4(cidr));
-    iface
-}
+use crate::common::row_str;
+use crate::common::{iface_v4, v4_str as v4, v6_str as v6};
 
 fn build_two_router_ospf_snapshot(
     r1_adv: OspfAdvancedConfig,
@@ -53,46 +42,29 @@ fn build_two_router_ospf_snapshot(
     r1_link_cidr: &str,
     r2_link_cidr: &str,
 ) -> NetworkSnapshot {
-    let mut r1 = NeutralConfig::new();
-    let mut r1_eth = iface_v4("GigabitEthernet0/0", r1_link_cidr);
-    r1_eth.mtu = r1_mtu;
-    r1.interfaces.insert(r1_eth.name.clone(), r1_eth);
-    let r1_lo = iface_v4("Loopback0", "10.1.0.1/32");
-    r1.interfaces.insert(r1_lo.name.clone(), r1_lo);
-    let mut ospf1 = OspfProcess::new("1");
-    ospf1
-        .interface_areas
-        .insert("GigabitEthernet0/0".to_string(), 0);
-    ospf1.interface_areas.insert("Loopback0".to_string(), 0);
-    if !r1_adv.is_empty() {
-        ospf1.advanced = Some(Box::new(r1_adv));
-    }
-    r1.routing.ospf_processes.push(ospf1);
-
-    let mut r2 = NeutralConfig::new();
-    let mut r2_eth = iface_v4("GigabitEthernet0/0", r2_link_cidr);
-    r2_eth.mtu = r2_mtu;
-    r2.interfaces.insert(r2_eth.name.clone(), r2_eth);
-    let r2_lo = iface_v4("Loopback0", "10.2.0.1/32");
-    r2.interfaces.insert(r2_lo.name.clone(), r2_lo);
-    let mut ospf2 = OspfProcess::new("1");
-    ospf2
-        .interface_areas
-        .insert("GigabitEthernet0/0".to_string(), 0);
-    ospf2.interface_areas.insert("Loopback0".to_string(), 0);
-    if !r2_adv.is_empty() {
-        ospf2.advanced = Some(Box::new(r2_adv));
-    }
-    r2.routing.ospf_processes.push(ospf2);
-
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2))
+    let mk_rtr = |link_cidr: &str, lo_cidr: &str, mtu: Option<u32>, adv: OspfAdvancedConfig| {
+        let mut r = NeutralConfig::new();
+        let mut eth = iface_v4("GigabitEthernet0/0", link_cidr);
+        eth.mtu = mtu;
+        r.interfaces.insert(eth.name.clone(), eth);
+        let lo = iface_v4("Loopback0", lo_cidr);
+        r.interfaces.insert(lo.name.clone(), lo);
+        let mut ospf = OspfProcess::new("1");
+        ospf.interface_areas.insert("GigabitEthernet0/0".into(), 0);
+        ospf.interface_areas.insert("Loopback0".into(), 0);
+        if !adv.is_empty() {
+            ospf.advanced = Some(Box::new(adv));
+        }
+        r.routing.ospf_processes.push(ospf);
+        NeutralDeviceConfig::from_model(r)
+    };
+    NetworkSnapshot::new()
+        .with_device("r1", mk_rtr(r1_link_cidr, "10.1.0.1/32", r1_mtu, r1_adv))
+        .with_device("r2", mk_rtr(r2_link_cidr, "10.2.0.1/32", r2_mtu, r2_adv))
         .with_layer1(Layer1Topology::new().with_bidirectional_edge(
             NodeInterface::new("r1", "GigabitEthernet0/0"),
             NodeInterface::new("r2", "GigabitEthernet0/0"),
-        ));
-    snap
+        ))
 }
 
 #[test]
@@ -114,16 +86,14 @@ fn ospf_priority_zero_blocks_dr_election_on_broadcast_and_nbma_but_allows_p2p() 
     let link_row = compat
         .rows()
         .iter()
-        .find(|r| r.get("interface").and_then(AnswerValue::as_str) == Some("GigabitEthernet0/0"))
+        .find(|r| row_str(r, "interface") == Some("GigabitEthernet0/0"))
         .expect("r1 link row");
     assert_eq!(
-        link_row.get("status").and_then(AnswerValue::as_str),
+        row_str(link_row, "status"),
         Some(OspfSessionStatus::Incompatible.as_str())
     );
     assert!(
-        link_row
-            .get("reason")
-            .and_then(AnswerValue::as_str)
+        row_str(link_row, "reason")
             .unwrap_or_default()
             .contains("priority 0")
     );
@@ -260,33 +230,20 @@ fn ospf_default_metric_applies_to_redistribute_connected_with_default_20() {
             .with_device("r2", NeutralDeviceConfig::from_model(r2))
     };
 
-    // Unset default_metric -> default seed metric 20.
-    let dp_default = Dataplane::from_snapshot(&make_snap(None, None));
-    let route_default = &dp_default
-        .vrf_rib("r2", DEFAULT_VRF)
-        .expect("r2 rib")
-        .routes_for_prefix(IpPrefix::V4(v4("192.0.2.0/24")))
-        .expect("redistributed connected route")[0];
-    assert_eq!(route_default.protocol, RouteProtocol::OspfE2);
-    assert_eq!(route_default.metric, 20);
-
-    // Configured default_metric = 55 -> redistributed connected carries 55.
-    let dp_seed = Dataplane::from_snapshot(&make_snap(Some(55), None));
-    let route_seed = &dp_seed
-        .vrf_rib("r2", DEFAULT_VRF)
-        .expect("r2 rib")
-        .routes_for_prefix(IpPrefix::V4(v4("192.0.2.0/24")))
-        .expect("redistributed connected route")[0];
-    assert_eq!(route_seed.metric, 55);
-
-    // Per-source explicit metric = 88 overrides default_metric = 55.
-    let dp_override = Dataplane::from_snapshot(&make_snap(Some(55), Some(88)));
-    let route_override = &dp_override
-        .vrf_rib("r2", DEFAULT_VRF)
-        .expect("r2 rib")
-        .routes_for_prefix(IpPrefix::V4(v4("192.0.2.0/24")))
-        .expect("redistributed connected route")[0];
-    assert_eq!(route_override.metric, 88);
+    for (default_metric, explicit_metric, expected_metric) in [
+        (None, None, 20),
+        (Some(55), None, 55),
+        (Some(55), Some(88), 88),
+    ] {
+        let dp = Dataplane::from_snapshot(&make_snap(default_metric, explicit_metric));
+        let route = &dp
+            .vrf_rib("r2", DEFAULT_VRF)
+            .expect("r2 rib")
+            .routes_for_prefix(IpPrefix::V4(v4("192.0.2.0/24")))
+            .expect("redistributed connected route")[0];
+        assert_eq!(route.protocol, RouteProtocol::OspfE2);
+        assert_eq!(route.metric, expected_metric);
+    }
 }
 
 #[test]
@@ -592,21 +549,15 @@ fn ospf_automatic_router_id_inference_highest_loopback_else_highest_non_loopback
     let r1_row = table
         .rows()
         .iter()
-        .find(|r| r.get("node").and_then(AnswerValue::as_str) == Some("xr1"))
+        .find(|r| row_str(r, "node") == Some("xr1"))
         .expect("xr1 row");
-    assert_eq!(
-        r1_row.get("router_id").and_then(AnswerValue::as_str),
-        Some("10.0.0.9")
-    );
+    assert_eq!(row_str(r1_row, "router_id"), Some("10.0.0.9"));
     let r2_row = table
         .rows()
         .iter()
-        .find(|r| r.get("node").and_then(AnswerValue::as_str) == Some("xr2"))
+        .find(|r| row_str(r, "node") == Some("xr2"))
         .expect("xr2 row");
-    assert_eq!(
-        r2_row.get("router_id").and_then(AnswerValue::as_str),
-        Some("172.16.9.1")
-    );
+    assert_eq!(row_str(r2_row, "router_id"), Some("172.16.9.1"));
 }
 
 #[test]
@@ -721,19 +672,11 @@ fn ospf_session_compatibility_validates_mtu_mask_network_type_and_timers() {
         let row = table
             .rows()
             .iter()
-            .find(|r| {
-                r.get("interface").and_then(AnswerValue::as_str) == Some("GigabitEthernet0/0")
-            })
+            .find(|r| row_str(r, "interface") == Some("GigabitEthernet0/0"))
             .expect("r1 GigabitEthernet0/0 row");
         (
-            row.get("status")
-                .and_then(AnswerValue::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            row.get("reason")
-                .and_then(AnswerValue::as_str)
-                .unwrap_or_default()
-                .to_string(),
+            row_str(row, "status").unwrap_or_default().to_string(),
+            row_str(row, "reason").unwrap_or_default().to_string(),
         )
     };
 
@@ -897,7 +840,7 @@ fn bgp_peer_configuration_reports_enabled_address_families() {
     let v4_row = table
         .rows()
         .iter()
-        .find(|r| r.get("remote_ip").and_then(AnswerValue::as_str) == Some("10.0.12.2"))
+        .find(|r| row_str(r, "remote_ip") == Some("10.0.12.2"))
         .expect("v4 peer row");
     assert_eq!(
         v4_row.get("address_families"),
@@ -911,7 +854,7 @@ fn bgp_peer_configuration_reports_enabled_address_families() {
     let v6_row = table
         .rows()
         .iter()
-        .find(|r| r.get("remote_ip").and_then(AnswerValue::as_str) == Some("2001:db8:12::2"))
+        .find(|r| row_str(r, "remote_ip") == Some("2001:db8:12::2"))
         .expect("v6 peer row");
     assert_eq!(
         v6_row.get("address_families"),
@@ -969,14 +912,8 @@ fn bgp_session_compatibility_checks_md5_password_direct_and_peer_group() {
             .execute(&dp);
         let row = &table.rows()[0];
         (
-            row.get("status")
-                .and_then(AnswerValue::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            row.get("reason")
-                .and_then(AnswerValue::as_str)
-                .unwrap_or_default()
-                .to_string(),
+            row_str(row, "status").unwrap_or_default().to_string(),
+            row_str(row, "reason").unwrap_or_default().to_string(),
         )
     };
 

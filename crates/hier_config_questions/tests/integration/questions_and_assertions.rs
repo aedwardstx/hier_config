@@ -6,6 +6,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
+use crate::common::{row_bool, row_str, row_u64};
 use hier_config_codecs::lower_tree;
 use hier_config_core::{Platform, config_from_text};
 use hier_config_dataplane::{
@@ -208,9 +209,7 @@ fn static_l3_ios_eos_junos_edges_routes_and_interfaces() {
         .execute(&dataplane);
     assert!(assert_row_count(&r2_null_routes, 1).is_passed());
     assert_eq!(
-        r2_null_routes.rows()[0]
-            .get("next_hop_type")
-            .and_then(AnswerValue::as_str),
+        row_str(&r2_null_routes.rows()[0], "next_hop_type"),
         Some("discard")
     );
 
@@ -248,12 +247,7 @@ fn static_l3_ios_eos_junos_traceroute_and_reachability() {
     assert!(assert_all_flows_accepted(&tr_table).is_passed());
     assert!(assert_disposition_equals(&tr_table, FlowDisposition::Accepted).is_passed());
     assert!(assert_no_flows_accepted(&tr_table).is_failed());
-    assert_eq!(
-        tr_table.rows()[0]
-            .get("hop_count")
-            .and_then(AnswerValue::as_u64),
-        Some(5)
-    );
+    assert_eq!(row_u64(&tr_table.rows()[0], "hop_count"), Some(5));
 
     let bidir_table = BidirectionalTracerouteQuestion::new(
         StartLocation::node_vrf("host1", "default"),
@@ -263,9 +257,7 @@ fn static_l3_ios_eos_junos_traceroute_and_reachability() {
     .execute(&dataplane);
     assert!(assert_row_count(&bidir_table, 1).is_passed());
     assert_eq!(
-        bidir_table.rows()[0]
-            .get("bidirectional_success")
-            .and_then(AnswerValue::as_bool),
+        row_bool(&bidir_table.rows()[0], "bidirectional_success"),
         Some(true)
     );
 
@@ -287,9 +279,7 @@ fn static_l3_ios_eos_junos_traceroute_and_reachability() {
     )
     .execute(&dataplane);
     assert_eq!(
-        null_bidir.rows()[0]
-            .get("bidirectional_success")
-            .and_then(AnswerValue::as_bool),
+        row_bool(&null_bidir.rows()[0], "bidirectional_success"),
         Some(false)
     );
     assert!(
@@ -380,22 +370,13 @@ fn differential_reachability_detects_remediation_breaking_and_fixing_connectivit
             .is_failed()
     );
     assert!(assert_row_count(&break_diff, 1).is_passed());
+    assert_eq!(row_str(&break_diff.rows()[0], "change"), Some("decreased"));
     assert_eq!(
-        break_diff.rows()[0]
-            .get("change")
-            .and_then(AnswerValue::as_str),
-        Some("decreased")
-    );
-    assert_eq!(
-        break_diff.rows()[0]
-            .get("reference_disposition")
-            .and_then(AnswerValue::as_str),
+        row_str(&break_diff.rows()[0], "reference_disposition"),
         Some("accepted")
     );
     assert_eq!(
-        break_diff.rows()[0]
-            .get("candidate_disposition")
-            .and_then(AnswerValue::as_str),
+        row_str(&break_diff.rows()[0], "candidate_disposition"),
         Some("no_route")
     );
 
@@ -414,22 +395,13 @@ fn differential_reachability_detects_remediation_breaking_and_fixing_connectivit
         .execute_snapshots(&broken_snapshot, &fixed_snapshot)
         .expect("fix diff");
     assert!(assert_row_count(&fix_diff, 1).is_passed());
+    assert_eq!(row_str(&fix_diff.rows()[0], "change"), Some("increased"));
     assert_eq!(
-        fix_diff.rows()[0]
-            .get("change")
-            .and_then(AnswerValue::as_str),
-        Some("increased")
-    );
-    assert_eq!(
-        fix_diff.rows()[0]
-            .get("reference_disposition")
-            .and_then(AnswerValue::as_str),
+        row_str(&fix_diff.rows()[0], "reference_disposition"),
         Some("no_route")
     );
     assert_eq!(
-        fix_diff.rows()[0]
-            .get("candidate_disposition")
-            .and_then(AnswerValue::as_str),
+        row_str(&fix_diff.rows()[0], "candidate_disposition"),
         Some("accepted")
     );
 }
@@ -454,9 +426,7 @@ fn acl_shadowing_ios_filter_line_reachability_and_test_filters() {
         .expect("ext shadowed");
     assert!(assert_row_count(&ext_only, 1).is_passed());
     assert_eq!(
-        ext_only.rows()[0]
-            .get("unreachable_line_index")
-            .and_then(AnswerValue::as_u64),
+        row_u64(&ext_only.rows()[0], "unreachable_line_index"),
         Some(2)
     );
 
@@ -472,18 +442,8 @@ fn acl_shadowing_ios_filter_line_reachability_and_test_filters() {
         .with_filters(vec!["EXT_EDGE_IN".to_string()])
         .execute(&snapshot);
     assert!(assert_row_count(&tf_https, 1).is_passed());
-    assert_eq!(
-        tf_https.rows()[0]
-            .get("action")
-            .and_then(AnswerValue::as_str),
-        Some("permit")
-    );
-    assert_eq!(
-        tf_https.rows()[0]
-            .get("matched_line")
-            .and_then(AnswerValue::as_u64),
-        Some(0)
-    );
+    assert_eq!(row_str(&tf_https.rows()[0], "action"), Some("permit"));
+    assert_eq!(row_u64(&tf_https.rows()[0], "matched_line"), Some(0));
 
     let plaintext_http_flow = tcp_v4_flow(
         Ipv4Addr::new(192, 0, 2, 10),
@@ -494,18 +454,8 @@ fn acl_shadowing_ios_filter_line_reachability_and_test_filters() {
     let tf_http = TestFiltersQuestion::new(plaintext_http_flow)
         .with_filters(vec!["EXT_EDGE_IN".to_string()])
         .execute(&snapshot);
-    assert_eq!(
-        tf_http.rows()[0]
-            .get("action")
-            .and_then(AnswerValue::as_str),
-        Some("deny")
-    );
-    assert_eq!(
-        tf_http.rows()[0]
-            .get("matched_line")
-            .and_then(AnswerValue::as_u64),
-        Some(1)
-    );
+    assert_eq!(row_str(&tf_http.rows()[0], "action"), Some("deny"));
+    assert_eq!(row_u64(&tf_http.rows()[0], "matched_line"), Some(1));
 
     let v6_https_flow = tcp_v6_flow(
         "2001:db8:1::10".parse().expect("v6"),
@@ -517,10 +467,7 @@ fn acl_shadowing_ios_filter_line_reachability_and_test_filters() {
         .with_filters(vec!["V6_EDGE_IN".to_string()])
         .execute(&snapshot);
     assert!(assert_row_count(&tf_v6, 1).is_passed());
-    assert_eq!(
-        tf_v6.rows()[0].get("action").and_then(AnswerValue::as_str),
-        Some("permit")
-    );
+    assert_eq!(row_str(&tf_v6.rows()[0], "action"), Some("permit"));
 }
 
 #[test]
@@ -539,12 +486,7 @@ fn acl_shadowing_ios_search_filters_and_references() {
         .execute(&snapshot)
         .expect("search v4");
     assert!(assert_row_count(&search_v4, 1).is_passed());
-    assert_eq!(
-        search_v4.rows()[0]
-            .get("action")
-            .and_then(AnswerValue::as_str),
-        Some("permit")
-    );
+    assert_eq!(row_str(&search_v4.rows()[0], "action"), Some("permit"));
 
     let search_v4_http_permit = SearchFiltersQuestion::new(AclAction::Permit)
         .with_filters(vec!["EXT_EDGE_IN".to_string()])
@@ -677,9 +619,7 @@ end";
     assert!(assert_zero_undefined_references(&undef).is_failed());
     assert!(assert_row_count(&undef, 1).is_passed());
     assert_eq!(
-        undef.rows()[0]
-            .get("structure_name")
-            .and_then(AnswerValue::as_str),
+        row_str(&undef.rows()[0], "structure_name"),
         Some("MISSING_ACL")
     );
 
@@ -689,9 +629,7 @@ end";
         .execute(&snapshot);
     assert!(assert_row_count(&unused, 1).is_passed());
     assert_eq!(
-        unused.rows()[0]
-            .get("structure_name")
-            .and_then(AnswerValue::as_str),
+        row_str(&unused.rows()[0], "structure_name"),
         Some("ORPHAN_ACL")
     );
 
@@ -813,11 +751,7 @@ fn dual_stack_reachability_question_dispatches_ipv6_and_merges_v4_v6_witnesses()
     let v6_disps: std::collections::BTreeSet<String> = v6_table
         .rows()
         .iter()
-        .filter_map(|r| {
-            r.get("disposition")
-                .and_then(AnswerValue::as_str)
-                .map(str::to_owned)
-        })
+        .filter_map(|r| row_str(r, "disposition").map(str::to_owned))
         .collect();
     for expected in [
         "accepted",
@@ -842,17 +776,9 @@ fn dual_stack_reachability_question_dispatches_ipv6_and_merges_v4_v6_witnesses()
         .expect("dual-stack reachability");
     let mut by_disp: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for row in dual_table.rows() {
-        let disp = row
-            .get("disposition")
-            .and_then(AnswerValue::as_str)
-            .expect("disp")
-            .to_owned();
+        let disp = row_str(row, "disposition").expect("disp").to_owned();
         let dst_ip = match row.get("witness_flow") {
-            Some(AnswerValue::Map(m)) => m
-                .get("dst_ip")
-                .and_then(AnswerValue::as_str)
-                .expect("dst_ip")
-                .to_owned(),
+            Some(AnswerValue::Map(m)) => row_str(m, "dst_ip").expect("dst_ip").to_owned(),
             other => panic!("unexpected witness_flow: {other:?}"),
         };
         assert!(
@@ -964,19 +890,13 @@ fn edges_layer2_summary_mode_returns_compact_broadcast_domains() {
     let mut vlans: Vec<Option<u64>> = summary
         .rows()
         .iter()
-        .map(|row| row.get("Vlan").and_then(AnswerValue::as_u64))
+        .map(|row| row_u64(row, "Vlan"))
         .collect();
     vlans.sort_unstable();
     assert_eq!(vlans, vec![Some(10), Some(20)]);
     for row in summary.rows() {
-        assert_eq!(
-            row.get("Endpoint_Count").and_then(AnswerValue::as_u64),
-            Some(3)
-        );
-        let sample = row
-            .get("Sample_Endpoints")
-            .and_then(AnswerValue::as_str)
-            .expect("sample endpoints");
+        assert_eq!(row_u64(row, "Endpoint_Count"), Some(3));
+        let sample = row_str(row, "Sample_Endpoints").expect("sample endpoints");
         assert!(sample.contains("sw1:GigabitEthernet0/1"));
         assert!(sample.contains("sw2:GigabitEthernet0/1"));
     }

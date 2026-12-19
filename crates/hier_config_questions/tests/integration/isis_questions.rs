@@ -1,20 +1,16 @@
 //! Integration tests for [`IsisEdgesQuestion`],
 //! [`IsisSessionCompatibilityQuestion`], and IS-IS [`RoutesQuestion`] filtering.
 
-use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, Tree};
+use crate::common::{row_bool, row_str, row_u64};
+use hier_config_core::Platform;
 use hier_config_dataplane::{Dataplane, RouteProtocol};
-use hier_config_ir::NeutralDeviceConfig;
 use hier_config_questions::{
-    AnswerValue, IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus,
+    IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus,
     OspfSessionCompatibilityQuestion, RoutesQuestion,
 };
 use hier_config_topology::NetworkSnapshot;
 
-fn parse_device(platform: Platform, raw: &str) -> NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, raw).expect("parse config");
-    lower_tree(&tree).expect("lower config")
-}
+use crate::common::parse_device;
 
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -340,52 +336,22 @@ set protocols isis interface ge-0/0/0.0 bfd-liveness-detection minimum-interval 
     let row_j1 = table
         .rows()
         .iter()
-        .find(|r| {
-            r.get("node").and_then(AnswerValue::as_str) == Some("j1")
-                && r.get("interface").and_then(AnswerValue::as_str) == Some("ge-0/0/0.0")
-        })
+        .find(|r| row_str(r, "node") == Some("j1") && row_str(r, "interface") == Some("ge-0/0/0.0"))
         .expect("j1 row");
-    assert_eq!(
-        row_j1.get("status").and_then(AnswerValue::as_str),
-        Some("UNIQUE_MATCH")
-    );
-    assert_eq!(
-        row_j1.get("is_dis").and_then(AnswerValue::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        row_j1.get("hold_time").and_then(AnswerValue::as_u64),
-        Some(9)
-    );
-    assert_eq!(
-        row_j1.get("priority").and_then(AnswerValue::as_u64),
-        Some(100)
-    );
-    assert_eq!(
-        row_j1.get("bfd_enabled").and_then(AnswerValue::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        row_j1.get("bfd_compatible").and_then(AnswerValue::as_bool),
-        Some(true)
-    );
+    assert_eq!(row_str(row_j1, "status"), Some("UNIQUE_MATCH"));
+    assert_eq!(row_bool(row_j1, "is_dis"), Some(true));
+    assert_eq!(row_u64(row_j1, "hold_time"), Some(9));
+    assert_eq!(row_u64(row_j1, "priority"), Some(100));
+    assert_eq!(row_bool(row_j1, "bfd_enabled"), Some(true));
+    assert_eq!(row_bool(row_j1, "bfd_compatible"), Some(true));
 
     let row_j2 = table
         .rows()
         .iter()
-        .find(|r| {
-            r.get("node").and_then(AnswerValue::as_str) == Some("j2")
-                && r.get("interface").and_then(AnswerValue::as_str) == Some("ge-0/0/0.0")
-        })
+        .find(|r| row_str(r, "node") == Some("j2") && row_str(r, "interface") == Some("ge-0/0/0.0"))
         .expect("j2 row");
-    assert_eq!(
-        row_j2.get("is_dis").and_then(AnswerValue::as_bool),
-        Some(false)
-    );
-    assert_eq!(
-        row_j2.get("hold_time").and_then(AnswerValue::as_u64),
-        Some(27)
-    );
+    assert_eq!(row_bool(row_j2, "is_dis"), Some(false));
+    assert_eq!(row_u64(row_j2, "hold_time"), Some(27));
 
     // LV#39 & #7868: OspfSessionCompatibilityQuestion enforces asymmetric `ip ospf mtu-ignore`
     // and IOS-XR LowestLoopbackIndex router-id collision check.
@@ -432,14 +398,8 @@ router ospf 1
     let xr1_row = ospf_tbl
         .rows()
         .iter()
-        .find(|r| r.get("node").and_then(AnswerValue::as_str) == Some("xr1"))
+        .find(|r| row_str(r, "node") == Some("xr1"))
         .expect("xr1 ospf row");
-    assert_eq!(
-        xr1_row.get("status").and_then(AnswerValue::as_str),
-        Some("INCOMPATIBLE")
-    );
-    assert_eq!(
-        xr1_row.get("reason").and_then(AnswerValue::as_str),
-        Some("OSPF IP MTU mismatch")
-    );
+    assert_eq!(row_str(xr1_row, "status"), Some("INCOMPATIBLE"));
+    assert_eq!(row_str(xr1_row, "reason"), Some("OSPF IP MTU mismatch"));
 }

@@ -3,41 +3,18 @@
 //! `NetworkAuditSuite`.
 
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 
-use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, Tree};
+use crate::common::{icmp_flow, row_str, snapshot_from_ios};
+use hier_config_core::Platform;
 use hier_config_dataplane::{
-    Dataplane, Flow, FlowDisposition, Ipv4Prefix as HsIpv4Prefix, StartLocation, TcpFlags,
+    Dataplane, FlowDisposition, Ipv4Prefix as HsIpv4Prefix, StartLocation,
 };
 use hier_config_questions::{
-    AnswerValue, EndpointSelector, EpistemicVerdict, HeaderConstraint, NetworkAuditSuite,
-    ReachabilityQuestion, TracerouteQuestion, UnknownsLedger, epistemic_verdict_for_devices,
+    EndpointSelector, EpistemicVerdict, HeaderConstraint, NetworkAuditSuite, ReachabilityQuestion,
+    TracerouteQuestion, UnknownsLedger, epistemic_verdict_for_devices,
 };
-use hier_config_topology::{DeviceSource, NetworkSnapshot};
-
-fn snapshot_from_ios(configs: &[(&str, &str)]) -> NetworkSnapshot {
-    let mut snap = NetworkSnapshot::new();
-    for (name, cfg) in configs {
-        let tree = Tree::from_str(Platform::CiscoIos, cfg).expect("parse ios config");
-        let dev = lower_tree(&tree).expect("lower ios config");
-        snap = snap.with_device((*name).to_string(), dev);
-    }
-    snap
-}
-
-fn icmp_flow(src: Ipv4Addr, dst: Ipv4Addr) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: 1,
-        src_port: 0,
-        dst_port: 0,
-        icmp_type: 8,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::default(),
-    }
-}
+use hier_config_topology::DeviceSource;
 
 #[test]
 fn modeling_coverage_clean_configs_report_100_percent() {
@@ -315,9 +292,7 @@ fn path_scoped_epistemic_verdict_proven_when_only_untraversed_sibling_has_unknow
     assert_eq!(tr_table.len(), 1);
     assert_eq!(tr_ledger.verdict, EpistemicVerdict::Proven);
     assert_eq!(
-        tr_table.rows()[0]
-            .get("epistemic_verdict")
-            .and_then(AnswerValue::as_str),
+        row_str(&tr_table.rows()[0], "epistemic_verdict"),
         Some("proven")
     );
     let (tr_verdict, tr_reasons) = tr_q.epistemic_verdict_for_trace(&dp);
@@ -336,9 +311,7 @@ fn path_scoped_epistemic_verdict_proven_when_only_untraversed_sibling_has_unknow
     assert_eq!(reach_table.len(), 1);
     assert_eq!(reach_ledger.verdict, EpistemicVerdict::Proven);
     assert_eq!(
-        reach_table.rows()[0]
-            .get("epistemic_verdict")
-            .and_then(AnswerValue::as_str),
+        row_str(&reach_table.rows()[0], "epistemic_verdict"),
         Some("proven")
     );
 
@@ -410,9 +383,7 @@ fn path_scoped_epistemic_verdict_downgrades_to_conditional_when_traversed_device
     assert_eq!(tr_table.len(), 1);
     assert_eq!(tr_ledger.verdict, EpistemicVerdict::Conditional);
     assert_eq!(
-        tr_table.rows()[0]
-            .get("epistemic_verdict")
-            .and_then(AnswerValue::as_str),
+        row_str(&tr_table.rows()[0], "epistemic_verdict"),
         Some("conditional")
     );
     let (tr_verdict, tr_reasons) = tr_q.epistemic_verdict_for_trace(&dp);
@@ -434,9 +405,7 @@ fn path_scoped_epistemic_verdict_downgrades_to_conditional_when_traversed_device
     assert_eq!(reach_table.len(), 1);
     assert_eq!(reach_ledger.verdict, EpistemicVerdict::Conditional);
     assert_eq!(
-        reach_table.rows()[0]
-            .get("epistemic_verdict")
-            .and_then(AnswerValue::as_str),
+        row_str(&reach_table.rows()[0], "epistemic_verdict"),
         Some("conditional")
     );
 
