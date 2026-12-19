@@ -8,6 +8,7 @@ mod batfish_golden_refs;
 mod batfish_grammar_and_questions;
 mod batfish_parity;
 mod batfish_vendor_corpus_sweep;
+mod common;
 mod tier4_and_isp_suite;
 mod upstream_batfish_suite;
 mod vendor_codecs_parity;

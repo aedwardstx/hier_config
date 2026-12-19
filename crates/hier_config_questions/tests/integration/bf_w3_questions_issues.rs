@@ -21,10 +21,9 @@ use hier_config_dataplane::{
 use hier_config_ir::{
     AclAction, AclLine, AsPathAccessList, AsPathAccessListEntry, BgpNeighbor, BgpProcess,
     CommunityList, CommunityListEntry, DEFAULT_VRF, IpAccessList, IpPrefix as IrIpPrefix,
-    IpProtocol, Ipv4Prefix as IrIpv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
+    IpProtocol, Ipv4Prefix as IrIpv4Prefix, NeutralDeviceConfig, NeutralInterface,
     PortRange as IrPortRange, PrefixList, PrefixListEntry, ResidualConfig, RoutePolicy,
-    RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
-    TcpFlags as IrTcpFlags, TunnelConfig,
+    RoutePolicyAction, RoutePolicyStatement, TcpFlags as IrTcpFlags, TunnelConfig,
 };
 use hier_config_questions::{
     AnswerValue, BgpPeerConfigurationQuestion, BgpRibQuestion, BidirectionalTracerouteQuestion,
@@ -34,15 +33,13 @@ use hier_config_questions::{
     UndefinedReferencesQuestion, UnusedStructuresQuestion,
 };
 use hier_config_topology::{
-    HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
-    SnapshotFileParseStatus,
+    Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface, SnapshotFileParseStatus,
 };
 
-fn named_config(hostname: &str) -> NeutralConfig {
-    let mut cfg = NeutralConfig::new();
-    cfg.system.hostname = Some(hostname.to_string());
-    cfg
-}
+use crate::common::{
+    add_v4, col_strs, find_row, flow, host_v4, hs_v4, ipv4_line, named_config, row_bool, row_str,
+    snap_from_models, static_route_v4, tcp_flow, v4,
+};
 
 fn v4_iface(name: &str, ip: Ipv4Addr, plen: u8) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
@@ -71,22 +68,10 @@ fn bf_5147_destination_reachability_allowlist_complement() {
         "Loopback0".to_string(),
         v4_iface("Loopback0", Ipv4Addr::new(10, 10, 0, 1), 24),
     );
-    r1.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.to_string(),
-        prefix: IrIpPrefix::V4(
-            IrIpv4Prefix::new(Ipv4Addr::new(10, 20, 0, 10), 32).expect("dst prefix"),
-        ),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    r1.routing.static_routes.push(static_route_v4(
+        v4(10, 20, 0, 10, 32),
+        Ipv4Addr::new(10, 0, 0, 2),
+    ));
 
     let mut r2 = named_config("r2");
     let mut r2_gi0 = v4_iface("GigabitEthernet0/0", Ipv4Addr::new(10, 0, 0, 2), 30);
@@ -105,48 +90,15 @@ fn bf_5147_destination_reachability_allowlist_complement() {
                 AclLine {
                     sequence: Some(10),
                     name: Some("allow-https".to_string()),
-                    action: AclAction::Permit,
-                    protocol: IpProtocol::Tcp,
-                    src_prefix: Some(
-                        IrIpv4Prefix::new(Ipv4Addr::new(10, 10, 0, 0), 24).expect("src"),
-                    ),
-                    dst_prefix: Some(
-                        IrIpv4Prefix::new(Ipv4Addr::new(10, 20, 0, 10), 32).expect("dst"),
-                    ),
-                    src_ports: Vec::new(),
+                    src_prefix: Some(v4(10, 10, 0, 0, 24)),
+                    dst_prefix: Some(v4(10, 20, 0, 10, 32)),
                     dst_ports: vec![IrPortRange::single(443)],
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    tcp_flags: None,
-                    log: false,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
+                    ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
                 },
                 AclLine {
                     sequence: Some(20),
                     name: Some("deny-all".to_string()),
-                    action: AclAction::Deny,
-                    protocol: IpProtocol::Any,
-                    src_prefix: None,
-                    dst_prefix: None,
-                    src_ports: Vec::new(),
-                    dst_ports: Vec::new(),
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    tcp_flags: None,
-                    log: false,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
+                    ..ipv4_line(AclAction::Deny, IpProtocol::Any)
                 },
             ],
         },
@@ -202,14 +154,8 @@ fn bf_5147_destination_reachability_allowlist_complement() {
     );
     assert!(!violation_q.is_compliant(&dp).expect("is_compliant"));
     let row = &violation_table.rows()[0];
-    assert_eq!(
-        row.get("status").and_then(AnswerValue::as_str),
-        Some("UNAUTHORIZED_REACHABLE")
-    );
-    assert_eq!(
-        row.get("disposition").and_then(AnswerValue::as_str),
-        Some("accepted")
-    );
+    assert_eq!(row_str(row, "status"), Some("UNAUTHORIZED_REACHABLE"));
+    assert_eq!(row_str(row, "disposition"), Some("accepted"));
 }
 
 // ============================================================================
@@ -265,43 +211,24 @@ fn bf_8926_f5_bigip_trunk_structure_hygiene() {
 
     // Defined structures include both trunk1 and unused_trunk.
     let defined = DefinedStructuresQuestion::new().execute(&snap);
-    let defined_names: Vec<&str> = defined
-        .rows()
-        .iter()
-        .filter_map(|r| r.get("structure_name").and_then(AnswerValue::as_str))
-        .collect();
+    let defined_names = col_strs(&defined, "structure_name");
     assert!(defined_names.contains(&"trunk1"));
     assert!(defined_names.contains(&"unused_trunk"));
 
     // Unused structures reports unused_trunk, NOT trunk1.
     let unused = UnusedStructuresQuestion::new().execute(&snap);
-    let unused_names: Vec<&str> = unused
-        .rows()
-        .iter()
-        .filter_map(|r| r.get("structure_name").and_then(AnswerValue::as_str))
-        .collect();
-    assert_eq!(unused_names, vec!["unused_trunk"]);
+    assert_eq!(col_strs(&unused, "structure_name"), vec!["unused_trunk"]);
 
     // Undefined references reports ghost_trunk, NOT trunk1 and NOT physical port 1.4.
     let undef = UndefinedReferencesQuestion::new().execute(&snap);
-    let undef_names: Vec<&str> = undef
-        .rows()
-        .iter()
-        .filter_map(|r| r.get("structure_name").and_then(AnswerValue::as_str))
-        .collect();
-    assert_eq!(undef_names, vec!["ghost_trunk"]);
+    assert_eq!(col_strs(&undef, "structure_name"), vec!["ghost_trunk"]);
 
     // Referenced structures shows trunk1 (defined=true) and ghost_trunk (defined=false).
     let refs = ReferencedStructuresQuestion::new().execute(&snap);
     let ref_pairs: Vec<(&str, bool)> = refs
         .rows()
         .iter()
-        .filter_map(|r| {
-            Some((
-                r.get("structure_name").and_then(AnswerValue::as_str)?,
-                r.get("is_defined").and_then(AnswerValue::as_bool)?,
-            ))
-        })
+        .filter_map(|r| Some((row_str(r, "structure_name")?, row_bool(r, "is_defined")?)))
         .collect();
     assert!(ref_pairs.contains(&("trunk1", true)));
     assert!(ref_pairs.contains(&("ghost_trunk", false)));
@@ -314,33 +241,26 @@ fn bf_8926_f5_bigip_trunk_structure_hygiene() {
 #[test]
 fn bf_8653_catalyst_system_cpp_acls_not_undefined() {
     let mut model = named_config("cat9300");
-    model.management_mut().copp.host_protect_acl_v4 = Some("system-cpp-police-data".to_string());
-    model.management_mut().copp.host_protect_acl_v6 = Some("SYSTEM-CPP-DEFAULT".to_string());
-    let mut gi1 = NeutralInterface::new("GigabitEthernet1/0/1");
-    gi1.security_mut().ingress_ipv4_acl = Some("MISSING_CUSTOM_ACL".to_string());
-    model.interfaces.insert(gi1.name.clone(), gi1);
+    let mut cpp = NeutralInterface::new("ControlPlane0");
+    cpp.security_mut().ingress_ipv4_acl = Some("system-cpp-police-data".to_string());
+    cpp.security_mut().ingress_ipv6_acl = Some("SYSTEM-CPP-DEFAULT".to_string());
+    model.interfaces.insert(cpp.name.clone(), cpp);
 
-    let snap =
-        NetworkSnapshot::new().with_device("cat9300", NeutralDeviceConfig::from_model(model));
+    let mut g1 = NeutralInterface::new("GigabitEthernet1/0/1");
+    g1.security_mut().ingress_ipv4_acl = Some("MISSING_CUSTOM_ACL".to_string());
+    model.interfaces.insert(g1.name.clone(), g1);
 
+    let snap = snap_from_models([("cat9300", model)]);
     let undef = UndefinedReferencesQuestion::new().execute(&snap);
-    let undef_names: Vec<&str> = undef
-        .rows()
-        .iter()
-        .filter_map(|r| r.get("structure_name").and_then(AnswerValue::as_str))
-        .collect();
-    assert_eq!(undef_names, vec!["MISSING_CUSTOM_ACL"]);
+    assert_eq!(
+        col_strs(&undef, "structure_name"),
+        vec!["MISSING_CUSTOM_ACL"]
+    );
 
     let refs = ReferencedStructuresQuestion::new().execute(&snap);
     for row in refs.rows() {
-        let name = row
-            .get("structure_name")
-            .and_then(AnswerValue::as_str)
-            .expect("name");
-        let is_def = row
-            .get("is_defined")
-            .and_then(AnswerValue::as_bool)
-            .expect("is_defined");
+        let name = row_str(row, "structure_name").expect("name");
+        let is_def = row_bool(row, "is_defined").expect("is_defined");
         if name.to_ascii_lowercase().starts_with("system-cpp-") {
             assert!(is_def, "{name} should be recognized as system-predefined");
         } else {
@@ -352,7 +272,7 @@ fn bf_8653_catalyst_system_cpp_acls_not_undefined() {
     let undef_init_count = init
         .rows()
         .iter()
-        .filter(|r| r.get("type").and_then(AnswerValue::as_str) == Some("undefined_reference"))
+        .filter(|r| row_str(r, "type") == Some("undefined_reference"))
         .count();
     assert_eq!(undef_init_count, 1);
 }
@@ -389,13 +309,9 @@ fn bf_5829_interface_properties_exposes_interface_type() {
     let table = InterfacePropertiesQuestion::new().execute(&snap);
 
     for (name, expected_type) in cases {
-        let row = table
-            .rows()
-            .iter()
-            .find(|r| r.get("interface").and_then(AnswerValue::as_str) == Some(name))
-            .unwrap_or_else(|| panic!("missing row for {name}"));
+        let row = find_row(&table, "interface", name);
         assert_eq!(
-            row.get("interface_type").and_then(AnswerValue::as_str),
+            row_str(row, "interface_type"),
             Some(expected_type),
             "interface {name} should have interface_type={expected_type}"
         );
@@ -416,23 +332,7 @@ fn bf_5053_test_filters_port_without_protocol_diagnostics() {
             lines: vec![AclLine {
                 sequence: Some(10),
                 name: Some("permit-any".to_string()),
-                action: AclAction::Permit,
-                protocol: IpProtocol::Any,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: Vec::new(),
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                icmp_type: None,
-                icmp_code: None,
-                tcp_flags: None,
-                log: false,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
+                ..ipv4_line(AclAction::Permit, IpProtocol::Any)
             }],
         },
     );
@@ -440,14 +340,11 @@ fn bf_5053_test_filters_port_without_protocol_diagnostics() {
 
     // Port specified with ip_protocol=0 (unconstrained / non-port-bearing).
     let bad_flow = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-        ip_protocol: 0,
-        src_port: 0,
         dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::default(),
+        ..flow(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        )
     };
     let bad_q = TestFiltersQuestion::new(bad_flow);
     let err = bad_q.validate().expect_err("expected validation error");
@@ -458,10 +355,7 @@ fn bf_5053_test_filters_port_without_protocol_diagnostics() {
 
     let table = bad_q.execute(&snap);
     assert_eq!(table.len(), 1);
-    let diag = table.rows()[0]
-        .get("diagnostic")
-        .and_then(AnswerValue::as_str)
-        .expect("diagnostic populated");
+    let diag = row_str(&table.rows()[0], "diagnostic").expect("diagnostic populated");
     assert!(diag.contains("dst_port=443") && diag.contains("TCP (6)"));
 
     // Valid TCP, UDP, and SCTP flows with ports pass cleanly with null diagnostic.
@@ -502,40 +396,25 @@ fn bf_4187_bgp_rib_best_path_indicator_with_ecmp() {
     //   - r2 (AS 65002, 10.0.12.2) advertising 10.99.0.0/24
     //   - r3 (AS 65002, 10.0.13.2) advertising 10.99.0.0/24 (equal cost -> ECMP!)
     let mut r1 = named_config("r1");
-    r1.interfaces.insert(
-        "GigabitEthernet0/0".to_string(),
-        v4_iface("GigabitEthernet0/0", Ipv4Addr::new(10, 0, 12, 1), 30),
-    );
-    r1.interfaces.insert(
-        "GigabitEthernet0/1".to_string(),
-        v4_iface("GigabitEthernet0/1", Ipv4Addr::new(10, 0, 13, 1), 30),
-    );
+    add_v4(&mut r1, "GigabitEthernet0/0", "10.0.12.1/30");
+    add_v4(&mut r1, "GigabitEthernet0/1", "10.0.13.1/30");
     let mut bgp1 = BgpProcess::new(65001);
     bgp1.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
     bgp1.maximum_paths = Some(2);
-    let mut n12 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)));
-    n12.remote_as = Some(65002);
-    bgp1.neighbors.insert(n12.peer_ip, n12);
-    let mut n13 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 13, 2)));
-    n13.remote_as = Some(65002);
-    bgp1.neighbors.insert(n13.peer_ip, n13);
+    for ip_oct in [12, 13] {
+        let mut n = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, ip_oct, 2)));
+        n.remote_as = Some(65002);
+        bgp1.neighbors.insert(n.peer_ip, n);
+    }
     r1.routing.bgp_processes.push(bgp1);
 
-    let make_peer = |name: &str, link_ip: Ipv4Addr, rid: Ipv4Addr, peer_ip: Ipv4Addr| {
+    let make_peer = |name: &str, link_cidr: &str, rid: Ipv4Addr, peer_ip: Ipv4Addr| {
         let mut cfg = named_config(name);
-        cfg.interfaces.insert(
-            "GigabitEthernet0/0".to_string(),
-            v4_iface("GigabitEthernet0/0", link_ip, 30),
-        );
-        cfg.interfaces.insert(
-            "Loopback0".to_string(),
-            v4_iface("Loopback0", Ipv4Addr::new(10, 99, 0, 1), 24),
-        );
+        add_v4(&mut cfg, "GigabitEthernet0/0", link_cidr);
+        add_v4(&mut cfg, "Loopback0", "10.99.0.1/24");
         let mut bgp = BgpProcess::new(65002);
         bgp.router_id = Some(rid);
-        bgp.networks.push(IrIpPrefix::V4(
-            IrIpv4Prefix::new(Ipv4Addr::new(10, 99, 0, 0), 24).expect("net"),
-        ));
+        bgp.networks.push(IrIpPrefix::V4(v4(10, 99, 0, 0, 24)));
         let mut nbr = BgpNeighbor::new(IpAddr::V4(peer_ip));
         nbr.remote_as = Some(65001);
         bgp.neighbors.insert(nbr.peer_ip, nbr);
@@ -545,13 +424,13 @@ fn bf_4187_bgp_rib_best_path_indicator_with_ecmp() {
 
     let r2 = make_peer(
         "r2",
-        Ipv4Addr::new(10, 0, 12, 2),
+        "10.0.12.2/30",
         Ipv4Addr::new(2, 2, 2, 2),
         Ipv4Addr::new(10, 0, 12, 1),
     );
     let r3 = make_peer(
         "r3",
-        Ipv4Addr::new(10, 0, 13, 2),
+        "10.0.13.2/30",
         Ipv4Addr::new(3, 3, 3, 3),
         Ipv4Addr::new(10, 0, 13, 1),
     );
@@ -582,16 +461,16 @@ fn bf_4187_bgp_rib_best_path_indicator_with_ecmp() {
     let best_rows: Vec<_> = rib
         .rows()
         .iter()
-        .filter(|r| r.get("status").and_then(AnswerValue::as_str) == Some("BEST"))
+        .filter(|r| row_str(r, "status") == Some("BEST"))
         .collect();
     assert_eq!(best_rows.len(), 2, "expected 2 ECMP BEST rows on r1");
     let true_count = best_rows
         .iter()
-        .filter(|r| r.get("best_path").and_then(AnswerValue::as_bool) == Some(true))
+        .filter(|r| row_bool(r, "best_path") == Some(true))
         .count();
     let false_count = best_rows
         .iter()
-        .filter(|r| r.get("best_path").and_then(AnswerValue::as_bool) == Some(false))
+        .filter(|r| row_bool(r, "best_path") == Some(false))
         .count();
     assert_eq!(
         true_count, 1,
@@ -628,6 +507,7 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
             }],
         },
     );
+
     model.policy_mut().prefix_lists.insert(
         "PL_UNUSED".to_string(),
         PrefixList {
@@ -694,12 +574,7 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
     let mut undef_pairs: Vec<(&str, &str)> = undef
         .rows()
         .iter()
-        .filter_map(|r| {
-            Some((
-                r.get("structure_kind").and_then(AnswerValue::as_str)?,
-                r.get("structure_name").and_then(AnswerValue::as_str)?,
-            ))
-        })
+        .filter_map(|r| Some((row_str(r, "structure_kind")?, row_str(r, "structure_name")?)))
         .collect();
     undef_pairs.sort_unstable();
     assert_eq!(
@@ -715,11 +590,7 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
     // Unused structures must report PL_UNUSED (and EXPORT_POLICY, which is never bound to a peer),
     // while none of the 4 referenced structures (PL_DEF, ASP_DEF, CL_DEF, ACL_DEF) are reported.
     let unused = UnusedStructuresQuestion::new().execute(&snap);
-    let mut unused_names: Vec<&str> = unused
-        .rows()
-        .iter()
-        .filter_map(|r| r.get("structure_name").and_then(AnswerValue::as_str))
-        .collect();
+    let mut unused_names = col_strs(&unused, "structure_name");
     unused_names.sort_unstable();
     assert_eq!(unused_names, vec!["EXPORT_POLICY", "PL_UNUSED"]);
 
@@ -728,21 +599,20 @@ fn bf_3367_route_policy_tracks_all_referenced_structure_types() {
     let ref_pairs: Vec<(&str, bool)> = refs
         .rows()
         .iter()
-        .filter_map(|r| {
-            Some((
-                r.get("structure_name").and_then(AnswerValue::as_str)?,
-                r.get("is_defined").and_then(AnswerValue::as_bool)?,
-            ))
-        })
+        .filter_map(|r| Some((row_str(r, "structure_name")?, row_bool(r, "is_defined")?)))
         .collect();
-    assert!(ref_pairs.contains(&("PL_DEF", true)));
-    assert!(ref_pairs.contains(&("ASP_DEF", true)));
-    assert!(ref_pairs.contains(&("CL_DEF", true)));
-    assert!(ref_pairs.contains(&("ACL_DEF", true)));
-    assert!(ref_pairs.contains(&("PL_MISS", false)));
-    assert!(ref_pairs.contains(&("ASP_MISS", false)));
-    assert!(ref_pairs.contains(&("CL_MISS", false)));
-    assert!(ref_pairs.contains(&("ACL_MISS", false)));
+    for pair in [
+        ("PL_DEF", true),
+        ("ASP_DEF", true),
+        ("CL_DEF", true),
+        ("ACL_DEF", true),
+        ("PL_MISS", false),
+        ("ASP_MISS", false),
+        ("CL_MISS", false),
+        ("ACL_MISS", false),
+    ] {
+        assert!(ref_pairs.contains(&pair));
+    }
 }
 
 // ============================================================================
@@ -777,31 +647,12 @@ fn bf_2646_bgp_peer_configuration_local_interface_only_when_explicit() {
     let table = BgpPeerConfigurationQuestion::new().execute(&snap);
     assert_eq!(table.len(), 2);
 
-    let explicit_row = table
-        .rows()
-        .iter()
-        .find(|r| r.get("remote_ip").and_then(AnswerValue::as_str) == Some("2.2.2.2"))
-        .expect("explicit peer row");
-    assert_eq!(
-        explicit_row
-            .get("local_interface")
-            .and_then(AnswerValue::as_str),
-        Some("Loopback0")
-    );
-    assert_eq!(
-        explicit_row.get("local_ip").and_then(AnswerValue::as_str),
-        Some("1.1.1.1")
-    );
+    let explicit_row = find_row(&table, "remote_ip", "2.2.2.2");
+    assert_eq!(row_str(explicit_row, "local_interface"), Some("Loopback0"));
+    assert_eq!(row_str(explicit_row, "local_ip"), Some("1.1.1.1"));
 
-    let inferred_row = table
-        .rows()
-        .iter()
-        .find(|r| r.get("remote_ip").and_then(AnswerValue::as_str) == Some("10.0.0.2"))
-        .expect("inferred peer row");
-    assert_eq!(
-        inferred_row.get("local_ip").and_then(AnswerValue::as_str),
-        Some("10.0.0.1")
-    );
+    let inferred_row = find_row(&table, "remote_ip", "10.0.0.2");
+    assert_eq!(row_str(inferred_row, "local_ip"), Some("10.0.0.1"));
     assert_eq!(
         inferred_row.get("local_interface"),
         Some(&AnswerValue::Null),
@@ -832,42 +683,20 @@ fn bf_2719_file_parse_status_includes_snapshot_cloud_statuses() {
     let full = FileParseStatusQuestion::new().execute(&snap);
     assert_eq!(full.len(), 3);
 
-    let aws_row = full
-        .rows()
-        .iter()
-        .find(|r| {
-            r.get("File_Name").and_then(AnswerValue::as_str) == Some("aws/us-east-1/vpcs.json")
-        })
-        .expect("AWS row");
-    assert_eq!(
-        aws_row.get("Status").and_then(AnswerValue::as_str),
-        Some("PASSED")
-    );
-    assert_eq!(
-        aws_row.get("File_Format").and_then(AnswerValue::as_str),
-        Some("AWS")
-    );
+    let aws_row = find_row(&full, "File_Name", "aws/us-east-1/vpcs.json");
+    assert_eq!(row_str(aws_row, "Status"), Some("PASSED"));
+    assert_eq!(row_str(aws_row, "File_Format"), Some("AWS"));
     assert_eq!(
         aws_row.get("Nodes"),
         Some(&AnswerValue::List(vec![AnswerValue::from("vpc-1")]))
     );
     assert_eq!(aws_row.get("Error_Message"), Some(&AnswerValue::Null));
 
-    let azure_row = full
-        .rows()
-        .iter()
-        .find(|r| r.get("File_Name").and_then(AnswerValue::as_str) == Some("azure/malformed.json"))
-        .expect("Azure row");
+    let azure_row = find_row(&full, "File_Name", "azure/malformed.json");
+    assert_eq!(row_str(azure_row, "Status"), Some("FAILED"));
+    assert_eq!(row_str(azure_row, "File_Format"), Some("AZURE"));
     assert_eq!(
-        azure_row.get("Status").and_then(AnswerValue::as_str),
-        Some("FAILED")
-    );
-    assert_eq!(
-        azure_row.get("File_Format").and_then(AnswerValue::as_str),
-        Some("AZURE")
-    );
-    assert_eq!(
-        azure_row.get("Error_Message").and_then(AnswerValue::as_str),
+        row_str(azure_row, "Error_Message"),
         Some("unexpected EOF while parsing JSON")
     );
 
@@ -877,9 +706,7 @@ fn bf_2719_file_parse_status_includes_snapshot_cloud_statuses() {
         .execute(&snap);
     assert_eq!(filtered.len(), 1);
     assert_eq!(
-        filtered.rows()[0]
-            .get("File_Name")
-            .and_then(AnswerValue::as_str),
+        row_str(&filtered.rows()[0], "File_Name"),
         Some("aws/us-east-1/vpcs.json")
     );
 }
@@ -913,23 +740,8 @@ fn audit_question_wiring_for_8904_7884_5233_and_2292() {
             lines: vec![AclLine {
                 sequence: Some(10),
                 name: Some("allow-443".to_string()),
-                action: AclAction::Permit,
-                protocol: IpProtocol::Tcp,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
                 dst_ports: vec![IrPortRange::single(443)],
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                icmp_type: None,
-                icmp_code: None,
-                tcp_flags: None,
-                log: false,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
+                ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
             }],
         },
     );
@@ -940,52 +752,26 @@ fn audit_question_wiring_for_8904_7884_5233_and_2292() {
             lines: vec![AclLine {
                 sequence: Some(10),
                 name: Some("allow-ack".to_string()),
-                action: AclAction::Permit,
-                protocol: IpProtocol::Tcp,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: Vec::new(),
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                icmp_type: None,
-                icmp_code: None,
                 tcp_flags: Some(IrTcpFlags::require_all(TcpFlags::ACK)),
-                log: false,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
+                ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
             }],
         },
     );
 
-    let client = HostEndpoint::new("client", "eth0")
-        .with_ipv4(IrIpv4Prefix::new(Ipv4Addr::new(10, 0, 1, 10), 24).expect("client"))
-        .with_gateway_ipv4(Ipv4Addr::new(10, 0, 1, 1));
-    let server = HostEndpoint::new("server", "eth0")
-        .with_ipv4(IrIpv4Prefix::new(Ipv4Addr::new(10, 0, 2, 10), 24).expect("server"))
-        .with_gateway_ipv4(Ipv4Addr::new(10, 0, 2, 1));
-
     let snap = NetworkSnapshot::new()
         .with_device("fw", NeutralDeviceConfig::from_model(fw))
-        .with_host(client)
-        .with_host(server);
+        .with_host(host_v4("client", "eth0", "10.0.1.10/24", "10.0.1.1"))
+        .with_host(host_v4("server", "eth0", "10.0.2.10/24", "10.0.2.1"));
     let dp = Dataplane::from_snapshot(&snap);
 
     // #8904: BidirectionalTracerouteQuestion transforms unflagged TCP (TcpFlags::NONE)
     // into return ACK so ESTABLISHED_ONLY permits the reverse flow.
-    let unflagged_tcp = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 10)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 10)),
-        ip_protocol: 6,
-        src_port: 50000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
+    let unflagged_tcp = tcp_flow(
+        Ipv4Addr::new(10, 0, 1, 10),
+        Ipv4Addr::new(10, 0, 2, 10),
+        50000,
+        443,
+    );
     let bidir = BidirectionalTracerouteQuestion::new(
         StartLocation::node_vrf("client", DEFAULT_VRF),
         unflagged_tcp,
@@ -1041,10 +827,7 @@ fn audit_question_wiring_for_8904_7884_5233_and_2292() {
     assert!(!reach_http_ignored.is_empty());
 
     // #5233: ReachabilityQuestion enforces required_transit_node / forbidden_transit_node.
-    let mut dst_server = HeaderConstraint::ipv4();
-    dst_server.dst_prefixes.push(HsIpPrefix::V4(
-        HsIpv4Prefix::new(Ipv4Addr::new(10, 0, 2, 10), 32).expect("server dst"),
-    ));
+    let dst_server = HeaderConstraint::ipv4().with_dst_ipv4(hs_v4(10, 0, 2, 10, 32));
     let reach_req_fw = ReachabilityQuestion::new()
         .with_start_location(StartLocation::node_vrf("client", DEFAULT_VRF))
         .with_headers(dst_server.clone())
@@ -1077,9 +860,7 @@ fn audit_question_wiring_for_8904_7884_5233_and_2292() {
     let inferred_table = inferred_q.execute(&dp);
     assert_eq!(inferred_table.len(), 1);
     assert_eq!(
-        inferred_table.rows()[0]
-            .get("disposition")
-            .and_then(AnswerValue::as_str),
+        row_str(&inferred_table.rows()[0], "disposition"),
         Some("accepted")
     );
 }
@@ -1108,35 +889,19 @@ set interfaces reth0 unit 0 family inet address 10.0.0.1/24
         table
             .rows()
             .iter()
-            .find(|r| {
-                r.get("node").and_then(AnswerValue::as_str) == Some(node)
-                    && r.get("interface").and_then(AnswerValue::as_str) == Some(iface)
-            })
+            .find(|r| row_str(r, "node") == Some(node) && row_str(r, "interface") == Some(iface))
             .unwrap_or_else(|| panic!("missing row ({node}, {iface})"))
     };
 
     let reth_red = find_row("srx-red", "reth0");
-    assert_eq!(
-        reth_red.get("interface_type").and_then(AnswerValue::as_str),
-        Some("lag")
-    );
+    assert_eq!(row_str(reth_red, "interface_type"), Some("lag"));
     assert_eq!(
         reth_red.get("bandwidth").and_then(AnswerValue::as_i64),
         Some(1_000_000)
     );
-    assert_eq!(
-        reth_red
-            .get("snmp_trap_link_status")
-            .and_then(AnswerValue::as_bool),
-        Some(false)
-    );
+    assert_eq!(row_bool(reth_red, "snmp_trap_link_status"), Some(false));
     let ge7_red = find_row("srx-red", "ge-7/0/0");
-    assert_eq!(
-        ge7_red
-            .get("snmp_trap_link_status")
-            .and_then(AnswerValue::as_bool),
-        Some(true)
-    );
+    assert_eq!(row_bool(ge7_red, "snmp_trap_link_status"), Some(true));
 
     let reth_inc = find_row("srx-inc", "reth0");
     assert_eq!(
@@ -1145,10 +910,5 @@ set interfaces reth0 unit 0 family inet address 10.0.0.1/24
     );
 
     let ge0_red = find_row("srx-red", "ge-0/0/0");
-    assert_eq!(
-        ge0_red
-            .get("snmp_trap_link_status")
-            .and_then(AnswerValue::as_bool),
-        Some(false)
-    );
+    assert_eq!(row_bool(ge0_red, "snmp_trap_link_status"), Some(false));
 }

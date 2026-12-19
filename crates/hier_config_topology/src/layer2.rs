@@ -3,7 +3,7 @@
 
 use crate::advanced::{match_vlan_rewrite_pairs, mlag_member_l2_edges, synthesize_mlag_pairs};
 use crate::layer1::{Layer1Topology, canonical_interfaces_match, canonicalize_interface_name};
-use crate::snapshot::{NetworkSnapshot, NodeInterface};
+use crate::snapshot::{NetworkSnapshot, NodeInterface, device_vlan_is_active, is_stp_arc_empty};
 use crate::stp::StpTopology;
 use hier_config_ir::{NeutralInterface, SwitchportMode, VlanSet};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -92,15 +92,16 @@ pub struct BroadcastDomainBoundary {
 /// LAG bundle, not configured in `Access` or `Trunk` switchport mode, and is
 /// explicitly `Routed`, carries at least one IPv4/IPv6 address, or terminates a
 /// tunnel.
-#[must_use]
-pub fn is_l3_boundary_interface(iface: &NeutralInterface) -> bool {
-    if !iface.is_enabled() || iface.bundle_id.is_some() {
-        return false;
-    }
-    if matches!(
+pub(crate) fn is_switchport_l2(iface: &NeutralInterface) -> bool {
+    matches!(
         iface.switchport_mode(),
         Some(SwitchportMode::Access | SwitchportMode::Trunk)
-    ) {
+    )
+}
+
+#[must_use]
+pub fn is_l3_boundary_interface(iface: &NeutralInterface) -> bool {
+    if !iface.is_enabled() || iface.bundle_id.is_some() || is_switchport_l2(iface) {
         return false;
     }
     matches!(iface.switchport_mode(), Some(SwitchportMode::Routed))
@@ -224,12 +225,8 @@ struct Layer2TopologySerde {
     broadcast_domains: Vec<BTreeSet<NodeInterface>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     broadcast_domain_vlans: Vec<Option<u16>>,
-    #[serde(default, skip_serializing_if = "is_stp_empty")]
+    #[serde(default, skip_serializing_if = "is_stp_arc_empty")]
     stp: Arc<StpTopology>,
-}
-
-fn is_stp_empty(stp: &Arc<StpTopology>) -> bool {
-    stp.is_empty()
 }
 
 impl Serialize for Layer2Topology {
@@ -289,57 +286,26 @@ impl<'de> Deserialize<'de> for Layer2Topology {
         }
 
         let (endpoints, remap) = interner.into_sorted();
-
-        for edge in &mut raw_edges {
-            edge.src = remap[edge.src as usize];
-            edge.dst = remap[edge.dst as usize];
-        }
-        raw_edges.sort_unstable();
-        raw_edges.dedup();
-        raw_edges.shrink_to_fit();
-
-        let mut logical_interfaces: Vec<(u32, u32)> = raw_logical
-            .into_iter()
-            .map(|(phys, log)| (remap[phys as usize], remap[log as usize]))
-            .collect();
-        logical_interfaces.sort_unstable_by_key(|&(phys, _)| phys);
-        logical_interfaces.shrink_to_fit();
-
-        let mut domain_offsets = Vec::new();
-        let mut domain_members = Vec::new();
-        if !raw_domains.is_empty() {
-            domain_offsets.reserve(raw_domains.len() + 1);
-            domain_offsets.push(0);
-            for mut members in raw_domains {
-                for id in &mut members {
-                    *id = remap[*id as usize];
-                }
-                members.sort_unstable();
-                members.dedup();
-                domain_members.extend_from_slice(&members);
-                domain_offsets.push(
-                    u32::try_from(domain_members.len())
-                        .expect("Layer2 domain member count exceeds u32"),
-                );
+        let mapped_domains = raw_domains.into_iter().map(|mut members| {
+            for id in &mut members {
+                *id = remap[*id as usize];
             }
-        }
-        domain_offsets.shrink_to_fit();
-        domain_members.shrink_to_fit();
+            members.sort_unstable();
+            members.dedup();
+            members
+        });
+        let (domain_offsets, domain_members) = pack_domains_csr(mapped_domains);
 
-        let (endpoint_domain_offsets, endpoint_domain_ids) =
-            build_endpoint_domain_csr(endpoints.len(), &domain_offsets, &domain_members);
-
-        Ok(Self {
+        Ok(build_layer2_from_parts(
             endpoints,
-            edges: raw_edges,
-            logical_interfaces,
+            &remap,
+            raw_edges,
+            raw_logical,
             domain_offsets,
             domain_members,
-            broadcast_domain_vlans: wire.broadcast_domain_vlans,
-            stp: wire.stp,
-            endpoint_domain_offsets,
-            endpoint_domain_ids,
-        })
+            wire.broadcast_domain_vlans,
+            wire.stp,
+        ))
     }
 }
 
@@ -458,16 +424,7 @@ impl Layer2Topology {
             if blocked1 || blocked2 {
                 continue;
             }
-            uf.union(
-                CompactL2Node {
-                    endpoint: edge.src,
-                    vlan: edge.src_vlan,
-                },
-                CompactL2Node {
-                    endpoint: edge.dst,
-                    vlan: edge.dst_vlan,
-                },
-            );
+            uf.union_edge(edge);
             active_edges.push(edge);
         }
 
@@ -479,24 +436,13 @@ impl Layer2Topology {
         {
             let mlag_pairs = synthesize_mlag_pairs(snapshot, active_l1);
             for mlag_edge in mlag_member_l2_edges(snapshot, &mlag_pairs) {
-                let src = interner.intern(mlag_edge.node1.node_interface());
-                let dst = interner.intern(mlag_edge.node2.node_interface());
                 let compact = CompactL2Edge {
-                    src,
+                    src: interner.intern(mlag_edge.node1.node_interface()),
                     src_vlan: mlag_edge.node1.vlan,
-                    dst,
+                    dst: interner.intern(mlag_edge.node2.node_interface()),
                     dst_vlan: mlag_edge.node2.vlan,
                 };
-                uf.union(
-                    CompactL2Node {
-                        endpoint: src,
-                        vlan: compact.src_vlan,
-                    },
-                    CompactL2Node {
-                        endpoint: dst,
-                        vlan: compact.dst_vlan,
-                    },
-                );
+                uf.union_edge(compact);
                 active_edges.push(compact);
             }
         }
@@ -744,38 +690,38 @@ fn synthesize_stp_from_compact(
     StpTopology::synthesize_from_pairs(snapshot, &stp_pairs)
 }
 
-fn finalize_layer2_topology(
-    interner: EndpointInterner,
-    mut active_edges: Vec<CompactL2Edge>,
-    logical_interfaces_raw: HashMap<u32, u32>,
-    uf: UnionFind,
+#[allow(clippy::too_many_arguments)]
+fn build_layer2_from_parts(
+    endpoints: Vec<NodeInterface>,
+    remap: &[u32],
+    mut edges: Vec<CompactL2Edge>,
+    logical_raw: impl IntoIterator<Item = (u32, u32)>,
+    domain_offsets: Vec<u32>,
+    domain_members: Vec<u32>,
+    broadcast_domain_vlans: Vec<Option<u16>>,
     stp: Arc<StpTopology>,
 ) -> Layer2Topology {
-    let (endpoints, remap) = interner.into_sorted();
-
-    for edge in &mut active_edges {
+    for edge in &mut edges {
         edge.src = remap[edge.src as usize];
         edge.dst = remap[edge.dst as usize];
     }
-    active_edges.sort_unstable();
-    active_edges.dedup();
-    active_edges.shrink_to_fit();
+    edges.sort_unstable();
+    edges.dedup();
+    edges.shrink_to_fit();
 
-    let mut logical_interfaces: Vec<(u32, u32)> = logical_interfaces_raw
+    let mut logical_interfaces: Vec<(u32, u32)> = logical_raw
         .into_iter()
         .map(|(phys, log)| (remap[phys as usize], remap[log as usize]))
         .collect();
     logical_interfaces.sort_unstable_by_key(|&(phys, _)| phys);
     logical_interfaces.shrink_to_fit();
 
-    let (domain_offsets, domain_members, broadcast_domain_vlans) =
-        uf.into_csr_broadcast_domains_with_vlans(&remap);
     let (endpoint_domain_offsets, endpoint_domain_ids) =
         build_endpoint_domain_csr(endpoints.len(), &domain_offsets, &domain_members);
 
     Layer2Topology {
         endpoints,
-        edges: active_edges,
+        edges,
         logical_interfaces,
         domain_offsets,
         domain_members,
@@ -784,6 +730,28 @@ fn finalize_layer2_topology(
         endpoint_domain_offsets,
         endpoint_domain_ids,
     }
+}
+
+fn finalize_layer2_topology(
+    interner: EndpointInterner,
+    active_edges: Vec<CompactL2Edge>,
+    logical_interfaces_raw: HashMap<u32, u32>,
+    uf: UnionFind,
+    stp: Arc<StpTopology>,
+) -> Layer2Topology {
+    let (endpoints, remap) = interner.into_sorted();
+    let (domain_offsets, domain_members, broadcast_domain_vlans) =
+        uf.into_csr_broadcast_domains_with_vlans(&remap);
+    build_layer2_from_parts(
+        endpoints,
+        &remap,
+        active_edges,
+        logical_interfaces_raw,
+        domain_offsets,
+        domain_members,
+        broadcast_domain_vlans,
+        stp,
+    )
 }
 
 fn is_effective_l3_interface(
@@ -837,6 +805,22 @@ fn collect_domain_routed_perimeter(
         }
     }
     perimeter
+}
+
+fn pack_domains_csr(domains: impl IntoIterator<Item = Vec<u32>>) -> (Vec<u32>, Vec<u32>) {
+    let mut iter = domains.into_iter().peekable();
+    if iter.peek().is_none() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut offsets = vec![0u32];
+    let mut members = Vec::new();
+    for dom in iter {
+        members.extend_from_slice(&dom);
+        offsets.push(u32::try_from(members.len()).expect("Layer2 domain member count exceeds u32"));
+    }
+    offsets.shrink_to_fit();
+    members.shrink_to_fit();
+    (offsets, members)
 }
 
 fn build_endpoint_domain_csr(
@@ -921,26 +905,23 @@ pub fn effective_switchport_settings(
     endpoint: &NodeInterface,
 ) -> Option<EffectiveSwitchportSettings> {
     let (_, iface) = snapshot.resolve_interface(endpoint)?;
-    if let Some(bundle_name) = iface.bundle_id() {
-        let bundle_ep = NodeInterface::new(endpoint.node.clone(), bundle_name.to_string());
-        if let Some((parent_name, parent)) = snapshot.resolve_interface(&bundle_ep)
-            && parent.switchport_mode().is_some()
-        {
-            return Some(EffectiveSwitchportSettings {
-                switchport_mode: parent.switchport_mode(),
-                access_vlan: parent.access_vlan(),
-                native_vlan: parent.native_vlan(),
-                allowed_vlans: parent.allowed_vlans().cloned().unwrap_or_default(),
-                inherited_from: Some(parent_name.to_string()),
-            });
-        }
-    }
+    let (src, inherited_from) = iface
+        .bundle_id()
+        .and_then(|bundle_name| {
+            let bundle_ep = NodeInterface::new(endpoint.node.clone(), bundle_name.to_string());
+            snapshot
+                .resolve_interface(&bundle_ep)
+                .filter(|(_, parent)| parent.switchport_mode().is_some())
+        })
+        .map_or((iface, None), |(parent_name, parent)| {
+            (parent, Some(parent_name.to_string()))
+        });
     Some(EffectiveSwitchportSettings {
-        switchport_mode: iface.switchport_mode(),
-        access_vlan: iface.access_vlan(),
-        native_vlan: iface.native_vlan(),
-        allowed_vlans: iface.allowed_vlans().cloned().unwrap_or_default(),
-        inherited_from: None,
+        switchport_mode: src.switchport_mode(),
+        access_vlan: src.access_vlan(),
+        native_vlan: src.native_vlan(),
+        allowed_vlans: src.allowed_vlans().cloned().unwrap_or_default(),
+        inherited_from,
     })
 }
 
@@ -1097,18 +1078,21 @@ fn port_framing(snapshot: &NetworkSnapshot, endpoint: &NodeInterface) -> Option<
     interface_framing(snapshot, &endpoint.node, iface)
 }
 
+pub(crate) fn split_numeric_subinterface(name: &str) -> Option<(&str, &str)> {
+    if parse_svi_vlan(name).is_some() {
+        return None;
+    }
+    let (parent, unit) = name.rsplit_once('.')?;
+    (!parent.is_empty() && !unit.is_empty() && unit.bytes().all(|b| b.is_ascii_digit()))
+        .then_some((parent, unit))
+}
+
 fn parse_dot1q_subinterface(iface: &NeutralInterface) -> Option<(&str, u16)> {
     if !matches!(iface.switchport_mode(), None | Some(SwitchportMode::Routed)) {
         return None;
     }
-    if parse_svi_vlan(&iface.name).is_some() {
-        return None;
-    }
     let vlan = iface.native_vlan()?;
-    let (parent, unit) = iface.name.rsplit_once('.')?;
-    if parent.is_empty() || unit.is_empty() || !unit.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
+    let (parent, _) = split_numeric_subinterface(&iface.name)?;
     Some((parent, vlan))
 }
 
@@ -1146,24 +1130,49 @@ fn dot1q_subinterface_vlans(
     vlans
 }
 
-fn device_vlan_is_active(
-    device: &hier_config_ir::NeutralDeviceConfig,
+pub(crate) fn active_trunk_vlans(
+    device: Option<&hier_config_ir::NeutralDeviceConfig>,
     explicit_vlans: bool,
-    vlan_id: u16,
-) -> bool {
-    if explicit_vlans {
-        device
-            .neutral
-            .vlans()
-            .and_then(|vs| vs.get(&vlan_id))
-            .is_some_and(hier_config_ir::NeutralVlan::is_active)
+    allowed: Option<&VlanSet>,
+    exclude_vlan: Option<u16>,
+) -> BTreeSet<u16> {
+    if let Some(allowed) = allowed {
+        allowed
+            .iter()
+            .filter(|&v| {
+                Some(v) != exclude_vlan
+                    && device.is_none_or(|d| device_vlan_is_active(d, explicit_vlans, v))
+            })
+            .collect()
     } else {
         device
-            .neutral
-            .vlans()
-            .and_then(|vs| vs.get(&vlan_id))
-            .is_none_or(hier_config_ir::NeutralVlan::is_active)
+            .and_then(|dev| dev.neutral.vlans())
+            .map_or_default(|vlans| {
+                vlans
+                    .values()
+                    .filter(|v| v.is_active() && Some(v.id) != exclude_vlan)
+                    .map(|v| v.id)
+                    .collect()
+            })
     }
+}
+
+pub(crate) fn resolve_trunk_framing(
+    device: Option<&hier_config_ir::NeutralDeviceConfig>,
+    explicit_vlans: bool,
+    iface: &NeutralInterface,
+) -> (Option<u16>, BTreeSet<u16>) {
+    let raw_native = iface.native_vlan().unwrap_or(1);
+    let allowed = iface.allowed_vlans();
+    let native_vlan = if allowed.is_none_or(|a| a.contains(&raw_native)) {
+        device
+            .is_none_or(|d| device_vlan_is_active(d, explicit_vlans, raw_native))
+            .then_some(raw_native)
+    } else {
+        None
+    };
+    let tagged_vlans = active_trunk_vlans(device, explicit_vlans, allowed, native_vlan);
+    (native_vlan, tagged_vlans)
 }
 
 fn interface_framing(
@@ -1201,36 +1210,7 @@ fn interface_framing_with_device(
             active.then_some(PortFraming::Access { vlan })
         }
         Some(SwitchportMode::Trunk) => {
-            let raw_native = iface.native_vlan().unwrap_or(1);
-            let allowed = iface.allowed_vlans();
-            let native_vlan = if allowed.is_none_or(|a| a.contains(&raw_native)) {
-                device
-                    .is_none_or(|d| device_vlan_is_active(d, explicit_vlans, raw_native))
-                    .then_some(raw_native)
-            } else {
-                None
-            };
-
-            let tagged_vlans = if let Some(allowed) = allowed {
-                allowed
-                    .iter()
-                    .filter(|&v| {
-                        Some(v) != native_vlan
-                            && device.is_none_or(|d| device_vlan_is_active(d, explicit_vlans, v))
-                    })
-                    .collect()
-            } else {
-                device
-                    .and_then(|dev| dev.neutral.vlans())
-                    .map_or_default(|vlans| {
-                        vlans
-                            .values()
-                            .filter(|v| v.is_active() && Some(v.id) != native_vlan)
-                            .map(|v| v.id)
-                            .collect()
-                    })
-            };
-
+            let (native_vlan, tagged_vlans) = resolve_trunk_framing(device, explicit_vlans, iface);
             Some(PortFraming::Trunk {
                 native_vlan,
                 tagged_vlans,
@@ -1260,28 +1240,37 @@ fn register_dot1q_subinterface(
         vlan: Some(sub_vlan),
     };
     uf.ensure(sub_node);
-    if let Some((parent_name, parent_iface)) =
-        snapshot.resolve_interface(&NodeInterface::new(device_name, parent))
-    {
-        if parent_iface.is_enabled() && parent_iface.bundle_id.is_none() {
-            let parent_ep = interner.intern(NodeInterface::new(device_name, parent_name));
-            let parent_node = CompactL2Node {
+    // Bind to resolved enabled parent, or inferred parent when omitted from `model.interfaces`.
+    let bind_parent = match snapshot.resolve_interface(&NodeInterface::new(device_name, parent)) {
+        Some((parent_name, parent_iface)) => {
+            (parent_iface.is_enabled() && parent_iface.bundle_id.is_none()).then_some(parent_name)
+        }
+        None => Some(parent),
+    };
+    if let Some(parent_name) = bind_parent {
+        let parent_ep = interner.intern(NodeInterface::new(device_name, parent_name));
+        uf.union(
+            sub_node,
+            CompactL2Node {
                 endpoint: parent_ep,
                 vlan: Some(sub_vlan),
-            };
-            uf.union(sub_node, parent_node);
-        }
-    } else {
-        // Parent interface (e.g. `Port-Channel1` for `Port-Channel1.1`) was
-        // omitted from `model.interfaces`; still bind the subinterface to its
-        // inferred parent so L1/L2 links on the parent reach the subinterface.
-        let parent_ep = interner.intern(NodeInterface::new(device_name, parent));
-        let parent_node = CompactL2Node {
-            endpoint: parent_ep,
-            vlan: Some(sub_vlan),
-        };
-        uf.union(sub_node, parent_node);
+            },
+        );
     }
+}
+
+fn register_vlan_member(
+    ep: u32,
+    vlan: u16,
+    uf: &mut UnionFind,
+    vlan_members: &mut BTreeMap<u16, Vec<CompactL2Node>>,
+) {
+    let node = CompactL2Node {
+        endpoint: ep,
+        vlan: Some(vlan),
+    };
+    uf.ensure(node);
+    vlan_members.entry(vlan).or_default().push(node);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1299,12 +1288,7 @@ fn register_switchport_vlans(
     {
         Some(PortFraming::Access { vlan }) => {
             let ep = interner.intern(NodeInterface::new(device_name, iface.name.as_str()));
-            let node = CompactL2Node {
-                endpoint: ep,
-                vlan: Some(vlan),
-            };
-            uf.ensure(node);
-            vlan_members.entry(vlan).or_default().push(node);
+            register_vlan_member(ep, vlan, uf, vlan_members);
         }
         Some(PortFraming::Trunk {
             native_vlan,
@@ -1315,12 +1299,7 @@ fn register_switchport_vlans(
             }
             let ep = interner.intern(NodeInterface::new(device_name, iface.name.as_str()));
             for vlan in native_vlan.into_iter().chain(tagged_vlans) {
-                let node = CompactL2Node {
-                    endpoint: ep,
-                    vlan: Some(vlan),
-                };
-                uf.ensure(node);
-                vlan_members.entry(vlan).or_default().push(node);
+                register_vlan_member(ep, vlan, uf, vlan_members);
             }
         }
         Some(PortFraming::Untagged) | None => {}
@@ -1344,12 +1323,7 @@ fn register_intra_device_vlans(
             if let Some(svi_vlan) = parse_svi_vlan(&iface.name) {
                 if device_vlan_is_active(device, explicit_vlans, svi_vlan) {
                     let ep = interner.intern(NodeInterface::new(device_name, iface.name.as_str()));
-                    let node = CompactL2Node {
-                        endpoint: ep,
-                        vlan: Some(svi_vlan),
-                    };
-                    uf.ensure(node);
-                    vlan_members.entry(svi_vlan).or_default().push(node);
+                    register_vlan_member(ep, svi_vlan, uf, &mut vlan_members);
                 }
                 continue;
             }
@@ -1367,10 +1341,7 @@ fn register_intra_device_vlans(
                 continue;
             }
 
-            if matches!(
-                iface.switchport_mode(),
-                Some(SwitchportMode::Access | SwitchportMode::Trunk)
-            ) {
+            if is_switchport_l2(iface) {
                 register_switchport_vlans(
                     snapshot,
                     device_name,
@@ -1437,71 +1408,36 @@ fn connect_logical_link(
         return;
     }
 
-    match (f1, f2) {
-        (PortFraming::Untagged, PortFraming::Untagged) => add_pair(None, None),
-        (PortFraming::Untagged, PortFraming::Access { vlan }) => add_pair(None, Some(vlan)),
-        (PortFraming::Access { vlan }, PortFraming::Untagged) => add_pair(Some(vlan), None),
-        (
-            PortFraming::Untagged,
-            PortFraming::Trunk {
-                native_vlan: Some(nv),
-                ..
-            },
-        ) => {
-            add_pair(None, Some(nv));
+    if let (
+        PortFraming::Trunk {
+            native_vlan: nv1,
+            tagged_vlans: t1,
+        },
+        PortFraming::Trunk {
+            native_vlan: nv2,
+            tagged_vlans: t2,
+        },
+    ) = (&f1, &f2)
+    {
+        // Native VLANs on a trunk-to-trunk link bridge untagged traffic only
+        // when both ends agree on the same native VLAN.
+        if let (Some(n1), Some(n2)) = (nv1, nv2)
+            && n1 == n2
+        {
+            add_pair(Some(*n1), Some(*n2));
         }
-        (
-            PortFraming::Trunk {
-                native_vlan: Some(nv),
-                ..
-            },
-            PortFraming::Untagged,
-        ) => {
-            add_pair(Some(nv), None);
+        for &vlan in t1.intersection(t2) {
+            add_pair(Some(vlan), Some(vlan));
         }
-        (PortFraming::Access { vlan: v1 }, PortFraming::Access { vlan: v2 }) => {
-            add_pair(Some(v1), Some(v2));
+    } else {
+        let untagged = |f: &PortFraming| match *f {
+            PortFraming::Untagged => Some(None),
+            PortFraming::Access { vlan } => Some(Some(vlan)),
+            PortFraming::Trunk { native_vlan, .. } => native_vlan.map(Some),
+        };
+        if let (Some(v1), Some(v2)) = (untagged(&f1), untagged(&f2)) {
+            add_pair(v1, v2);
         }
-        (
-            PortFraming::Access { vlan: v1 },
-            PortFraming::Trunk {
-                native_vlan: Some(nv2),
-                ..
-            },
-        ) => {
-            add_pair(Some(v1), Some(nv2));
-        }
-        (
-            PortFraming::Trunk {
-                native_vlan: Some(nv1),
-                ..
-            },
-            PortFraming::Access { vlan: v2 },
-        ) => {
-            add_pair(Some(nv1), Some(v2));
-        }
-        (
-            PortFraming::Trunk {
-                native_vlan: nv1,
-                tagged_vlans: t1,
-            },
-            PortFraming::Trunk {
-                native_vlan: nv2,
-                tagged_vlans: t2,
-            },
-        ) => {
-            // Native VLANs on a trunk-to-trunk link bridge untagged traffic only
-            // when both ends agree on the same native VLAN.
-            if let (Some(n1), Some(n2)) = (nv1, nv2)
-                && n1 == n2
-            {
-                add_pair(Some(n1), Some(n2));
-            }
-            for &vlan in t1.intersection(&t2) {
-                add_pair(Some(vlan), Some(vlan));
-            }
-        }
-        _ => {}
     }
 }
 
@@ -1532,6 +1468,19 @@ impl UnionFind {
             id = grand;
         }
         id
+    }
+
+    fn union_edge(&mut self, edge: CompactL2Edge) {
+        self.union(
+            CompactL2Node {
+                endpoint: edge.src,
+                vlan: edge.src_vlan,
+            },
+            CompactL2Node {
+                endpoint: edge.dst,
+                vlan: edge.dst_vlan,
+            },
+        );
     }
 
     fn union(&mut self, a: CompactL2Node, b: CompactL2Node) {
@@ -1578,19 +1527,9 @@ impl UnionFind {
             .collect();
         domains.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-        let total_members: usize = domains.iter().map(|(m, _)| m.len()).sum();
-        let mut domain_offsets = Vec::with_capacity(domains.len() + 1);
-        let mut domain_members = Vec::with_capacity(total_members);
-        let mut domain_vlans = Vec::with_capacity(domains.len());
-        domain_offsets.push(0);
-        for (members, vlan) in domains {
-            domain_members.extend_from_slice(&members);
-            domain_offsets.push(
-                u32::try_from(domain_members.len())
-                    .expect("Layer2 domain member count exceeds u32"),
-            );
-            domain_vlans.push(vlan);
-        }
+        let (members_list, domain_vlans): (Vec<Vec<u32>>, Vec<Option<u16>>) =
+            domains.into_iter().unzip();
+        let (domain_offsets, domain_members) = pack_domains_csr(members_list);
         (domain_offsets, domain_members, domain_vlans)
     }
 }

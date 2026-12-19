@@ -24,8 +24,8 @@ Commercial platforms and `hier_config` start from opposite—and complementary�
 
 - **Why it matters:** Financial trading fabrics, media/broadcast networks, defense enclaves, industrial/OT networks, and service-provider cores depend heavily on multicast. Unlike unicast forwarding (which selects a single next-hop or ECMP group toward a destination), multicast builds **reverse-path-validated (`RPF`) `1-to-N` replication trees** (`(*,G)` shared trees, `(S,G)` shortest-path trees, and MPLS/VXLAN provider tunnels) where a single missing interface flag, RP mismatch, or unicast/multicast route divergence silently blackholes receivers or causes duplicate traffic storms.
 - **What commercial twins model:** `PIM-SM`/`SSM`/`Bidir`/`DM`, `IGMPv1/v2/v3` & `MLDv1/v2` snooping, Static/`Auto-RP`/`BSR`/`Anycast-RP` + `MSDP`, `RPF` checks, and `MVPN` / `VXLAN` underlay replication.
-- **How `hier_config` should model it:** Build a full multi-layer multicast control and replication-tree engine spanning native IPv4/IPv6 `PIM`, **BGP Next-Generation MVPN (`RFC 6513` / `RFC 6514` Route Types 1–7)**, **MPLS P2MP transport (`mLDP RFC 6388`, `RSVP-TE P2MP RFC 4875`, `SR Tree-SID RFC 9524`, `BIER RFC 8279`)**, and **EVPN Selective Multicast (`RFC 9251` Type-6 `SMET` + IGMP/MLD proxy)**.
-  - *Detailed execution plan:* `docs/plans/multicast-mpls-bgp-mvpn.md`.
+- **How `hier_config` models it (Shipped):** Full multi-layer multicast control and replication-tree engine spanning native IPv4/IPv6 `PIM`, **BGP Next-Generation MVPN (`RFC 6513` / `RFC 6514` Route Types 1–7)**, **MPLS P2MP transport (`mLDP RFC 6388` + `MoFRR RFC 7431`, `RSVP-TE P2MP RFC 4875`, `SR Tree-SID RFC 9524`, `BIER RFC 8279`)**, and **EVPN Selective Multicast (`RFC 9251` Type-6 `SMET` + `OISM RFC 9572`/`9625`)**.
+  - *Archived execution plan:* `docs/plans/archived/multicast-mpls-bgp-mvpn.md`.
 
 ---
 
@@ -143,7 +143,7 @@ Before scheduling engineering work on any of the eight gaps above, we audited al
 Based on **engineering leverage**, **alignment with `hier_config`'s config-first + closed-loop remediation identity**, and **artifact sufficiency**:
 
 1. **Wave 1 (Ready Now — High Artifact Sufficiency & High Enterprise Differentiation):**
-   - **Rich IP, MPLS & BGP Multicast (`PIM`, `NG-MVPN`, `mLDP`, `RSVP-TE P2MP`, `BIER`, `EVPN SMET`)** — closes a major gap where upstream Batfish has zero dataplane support and Forward Networks excels (`docs/plans/multicast-mpls-bgp-mvpn.md`).
+   - **Rich IP, MPLS & BGP Multicast (`PIM`, `NG-MVPN`, `mLDP`, `RSVP-TE P2MP`, `BIER`, `EVPN SMET`)** — *(Shipped)* closes a major gap where upstream Batfish has zero dataplane support and Forward Networks excels (`docs/plans/archived/multicast-mpls-bgp-mvpn.md`).
    - **Declarative `NQE-Lite` Query Engine & Built-in STIG/CIS Compliance Packs** — unlocks arbitrary operator/auditor queries over `NeutralConfig`, `ManagementConfig`, and `Dataplane`.
    - **CVE Config-Aware Exposure Triager, Zone Posture Matrix & Compromised-Host Blast Radius** — combines `ManagementConfig` feature checks with symbolic ROBDD reachability + `WorkflowRemediation` auto-mitigation.
 2. **Wave 2 (Ready via Open Upstream Schemas):**

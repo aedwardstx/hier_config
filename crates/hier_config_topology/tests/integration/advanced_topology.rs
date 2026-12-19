@@ -5,201 +5,163 @@
 //! - GRE / `IPsec` tunnel overlay edges and L3 synthesis
 //! - VXLAN L2 / L3 VNI overlay edges (`VxlanEdge`)
 
+use crate::common::{
+    access_iface, bundle_member_iface, ip4, l1_bidir, model_with_interfaces, ni,
+    routed_iface1 as routed_iface, trunk_iface as common_trunk_iface,
+};
 use hier_config_ir::{
     DEFAULT_VRF, FhrpProtocol, FirstHopRedundancyGroup, MlagDomain, NeutralConfig,
-    NeutralDeviceConfig, NeutralInterface, NeutralVlan, SecretValue, SwitchportMode, TunnelConfig,
-    VlanRewrite, VxlanVniConfig,
+    NeutralDeviceConfig, NeutralInterface, SecretValue, TunnelConfig, VlanRewrite, VxlanVniConfig,
 };
-use hier_config_topology::{
-    Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface, synthesize_tunnel_edges,
-    synthesize_vxlan_edges,
-};
+use hier_config_topology::{NetworkSnapshot, synthesize_tunnel_edges, synthesize_vxlan_edges};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
-fn routed_iface(name: &str, ipv4: &str) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Routed);
-    iface
-        .l3_mut()
-        .ipv4_addresses
-        .push(ipv4.parse().expect("valid ipv4"));
-    iface
-}
-
 fn trunk_iface(name: &str, allowed: &[u16]) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Trunk);
-    iface.l2_mut().allowed_vlans = allowed.iter().copied().collect();
+    common_trunk_iface(name, None, allowed)
+}
+
+fn make_tunnel_iface(
+    name: &str,
+    cidr: &str,
+    src: Option<IpAddr>,
+    dst: Option<IpAddr>,
+    key: Option<u32>,
+    ipsec: Option<(&str, &str)>,
+) -> NeutralInterface {
+    let mut t = routed_iface(name, cidr);
+    t.tunnel = Some(Box::new(TunnelConfig {
+        source_ip: src,
+        destination_ip: dst,
+        tunnel_key: key,
+        ipsec_profile: ipsec.map(|(p, _)| p.to_string()),
+        pre_shared_key: ipsec.map(|(_, k)| SecretValue::new(k)),
+    }));
+    t
+}
+
+fn fhrp_iface(
+    name: &str,
+    cidr: &str,
+    protocol: FhrpProtocol,
+    group_id: u16,
+    virtual_ip: IpAddr,
+    priority: u16,
+    preempt: bool,
+) -> NeutralInterface {
+    let mut iface = routed_iface(name, cidr);
+    iface
+        .protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol,
+            group_id,
+            virtual_ip,
+            priority,
+            preempt,
+            virtual_mac: None,
+            auth: None,
+        });
     iface
 }
 
-fn access_iface(name: &str, vlan: u16) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Access);
-    iface.l2_mut().access_vlan = Some(vlan);
-    iface
+fn snap_models(devs: impl IntoIterator<Item = (&'static str, NeutralConfig)>) -> NetworkSnapshot {
+    let mut snap = NetworkSnapshot::new();
+    for (name, cfg) in devs {
+        snap = snap.with_device(name, NeutralDeviceConfig::from_model(cfg));
+    }
+    snap
 }
 
 #[test]
 fn vlan_rewrite_swap_push_and_pop_connect_l2_and_l3_domains() {
-    // Switch A translates wire VLAN 200 <-> local VLAN 100 on Ethernet1.
-    // Switch B carries wire VLAN 200 on Ethernet1, plus SVI Vlan200.
-    // Switch A also has SVI Vlan100 -> they must share an L2 broadcast domain & peer at L3.
-    let mut sw_a = NeutralConfig::new();
-    sw_a.switching_mut()
-        .vlans
-        .insert(100, NeutralVlan::new(100));
     let mut a_eth1 = trunk_iface("Ethernet1", &[100]);
     a_eth1.l2_mut().vlan_rewrite = Some(VlanRewrite::Swap(200, 100));
-    sw_a.interfaces.insert("Ethernet1".to_string(), a_eth1);
-    sw_a.interfaces.insert(
-        "Vlan100".to_string(),
-        routed_iface("Vlan100", "192.0.2.1/24"),
-    );
-
-    // Also test Push(300) on Ethernet2 facing untagged Ethernet2 on sw_b.
-    sw_a.switching_mut()
-        .vlans
-        .insert(300, NeutralVlan::new(300));
     let mut a_eth2 = trunk_iface("Ethernet2", &[300]);
     a_eth2.l2_mut().vlan_rewrite = Some(VlanRewrite::Push(300));
-    sw_a.interfaces.insert("Ethernet2".to_string(), a_eth2);
-
-    // Also test Pop on Ethernet3 facing trunk VLAN 400 on sw_b.
-    sw_a.switching_mut()
-        .vlans
-        .insert(400, NeutralVlan::new(400));
     let mut a_eth3 = access_iface("Ethernet3", 400);
     a_eth3.l2_mut().vlan_rewrite = Some(VlanRewrite::Pop);
-    sw_a.interfaces.insert("Ethernet3".to_string(), a_eth3);
 
-    let mut sw_b = NeutralConfig::new();
-    sw_b.switching_mut()
-        .vlans
-        .insert(200, NeutralVlan::new(200));
-    sw_b.switching_mut()
-        .vlans
-        .insert(400, NeutralVlan::new(400));
-    sw_b.interfaces
-        .insert("Ethernet1".to_string(), trunk_iface("Ethernet1", &[200]));
-    sw_b.interfaces.insert(
-        "Vlan200".to_string(),
-        routed_iface("Vlan200", "192.0.2.2/24"),
+    let sw_a = model_with_interfaces(
+        None,
+        &[100, 300, 400],
+        [
+            a_eth1,
+            routed_iface("Vlan100", "192.0.2.1/24"),
+            a_eth2,
+            a_eth3,
+        ],
     );
-    sw_b.interfaces.insert(
-        "Ethernet2".to_string(),
-        routed_iface("Ethernet2", "198.51.100.2/24"),
-    );
-    sw_b.interfaces
-        .insert("Ethernet3".to_string(), trunk_iface("Ethernet3", &[400]));
-
-    let mut l1 = Layer1Topology::new();
-    l1.add_bidirectional_edge(
-        NodeInterface::new("sw-a", "Ethernet1"),
-        NodeInterface::new("sw-b", "Ethernet1"),
-    );
-    l1.add_bidirectional_edge(
-        NodeInterface::new("sw-a", "Ethernet2"),
-        NodeInterface::new("sw-b", "Ethernet2"),
-    );
-    l1.add_bidirectional_edge(
-        NodeInterface::new("sw-a", "Ethernet3"),
-        NodeInterface::new("sw-b", "Ethernet3"),
+    let sw_b = model_with_interfaces(
+        None,
+        &[200, 400],
+        [
+            trunk_iface("Ethernet1", &[200]),
+            routed_iface("Vlan200", "192.0.2.2/24"),
+            routed_iface("Ethernet2", "198.51.100.2/24"),
+            trunk_iface("Ethernet3", &[400]),
+        ],
     );
 
-    let snapshot = NetworkSnapshot::new()
-        .with_device("sw-a", NeutralDeviceConfig::from_model(sw_a))
-        .with_device("sw-b", NeutralDeviceConfig::from_model(sw_b))
-        .with_layer1(l1);
+    let topo = snap_models([("sw-a", sw_a), ("sw-b", sw_b)])
+        .with_layer1(l1_bidir(&[
+            ("sw-a", "Ethernet1", "sw-b", "Ethernet1"),
+            ("sw-a", "Ethernet2", "sw-b", "Ethernet2"),
+            ("sw-a", "Ethernet3", "sw-b", "Ethernet3"),
+        ]))
+        .synthesize();
 
-    let topo = snapshot.synthesize();
-
-    // Swap(200, 100) bridges sw-a[Vlan100] and sw-b[Vlan200] into one broadcast domain and L3 edge.
-    assert!(topo.layer2.in_same_broadcast_domain(
-        &NodeInterface::new("sw-a", "Vlan100"),
-        &NodeInterface::new("sw-b", "Vlan200"),
-    ));
-    assert!(topo.layer3.contains_endpoints(
-        &NodeInterface::new("sw-a", "Vlan100"),
-        &NodeInterface::new("sw-b", "Vlan200"),
-    ));
-
-    // Push(300) bridges untagged sw-b[Ethernet2] to sw-a[Ethernet2] VLAN 300.
-    assert!(topo.layer2.in_same_broadcast_domain(
-        &NodeInterface::new("sw-a", "Ethernet2"),
-        &NodeInterface::new("sw-b", "Ethernet2"),
-    ));
-
-    // Pop bridges tagged VLAN 400 on sw-b[Ethernet3] to sw-a[Ethernet3].
-    assert!(topo.layer2.in_same_broadcast_domain(
-        &NodeInterface::new("sw-a", "Ethernet3"),
-        &NodeInterface::new("sw-b", "Ethernet3"),
-    ));
+    assert!(
+        topo.layer2
+            .in_same_broadcast_domain(&ni("sw-a", "Vlan100"), &ni("sw-b", "Vlan200"))
+    );
+    assert!(
+        topo.layer3
+            .contains_endpoints(&ni("sw-a", "Vlan100"), &ni("sw-b", "Vlan200"))
+    );
+    assert!(
+        topo.layer2
+            .in_same_broadcast_domain(&ni("sw-a", "Ethernet2"), &ni("sw-b", "Ethernet2"))
+    );
+    assert!(
+        topo.layer2
+            .in_same_broadcast_domain(&ni("sw-a", "Ethernet3"), &ni("sw-b", "Ethernet3"))
+    );
 }
 
 #[test]
 fn mlag_peer_link_merges_member_lag_broadcast_domains() {
-    let mut leaf1 = NeutralConfig::new();
-    leaf1.switching_mut().vlans.insert(10, NeutralVlan::new(10));
-    let mut l1_eth1 = trunk_iface("Ethernet1", &[10]);
-    l1_eth1.set_bundle_id("Port-Channel1000".to_string());
-    leaf1.interfaces.insert("Ethernet1".to_string(), l1_eth1);
-    leaf1.interfaces.insert(
-        "Port-Channel1000".to_string(),
-        trunk_iface("Port-Channel1000", &[10]),
-    );
-    leaf1.interfaces.insert(
-        "Port-Channel10".to_string(),
-        trunk_iface("Port-Channel10", &[10]),
-    );
-    leaf1.switching_mut().mlag = Some(MlagDomain {
-        domain_id: "MLAG-PAIR-1".to_string(),
-        local_interface: Some("Vlan4094".to_string()),
-        peer_address: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
-        peer_link: Some("Port-Channel1000".to_string()),
-        member_lags: BTreeMap::from([(10, "Port-Channel10".to_string())]),
-        ..MlagDomain::default()
-    });
+    let make_leaf = |peer_ip: IpAddr| {
+        let mut eth1 = bundle_member_iface("Ethernet1", "Port-Channel1000");
+        eth1.l2_mut().mode = Some(hier_config_ir::SwitchportMode::Trunk);
+        eth1.l2_mut().allowed_vlans.insert(10);
+        let mut leaf = model_with_interfaces(
+            None,
+            &[10],
+            [
+                eth1,
+                trunk_iface("Port-Channel1000", &[10]),
+                trunk_iface("Port-Channel10", &[10]),
+            ],
+        );
+        leaf.switching_mut().mlag = Some(MlagDomain {
+            domain_id: "MLAG-PAIR-1".to_string(),
+            local_interface: Some("Vlan4094".to_string()),
+            peer_address: Some(peer_ip),
+            peer_link: Some("Port-Channel1000".to_string()),
+            member_lags: BTreeMap::from([(10, "Port-Channel10".to_string())]),
+            ..MlagDomain::default()
+        });
+        leaf
+    };
 
-    let mut leaf2 = NeutralConfig::new();
-    leaf2.switching_mut().vlans.insert(10, NeutralVlan::new(10));
-    let mut l2_eth1 = trunk_iface("Ethernet1", &[10]);
-    l2_eth1.set_bundle_id("Port-Channel1000".to_string());
-    leaf2.interfaces.insert("Ethernet1".to_string(), l2_eth1);
-    leaf2.interfaces.insert(
-        "Port-Channel1000".to_string(),
-        trunk_iface("Port-Channel1000", &[10]),
-    );
-    leaf2.interfaces.insert(
-        "Port-Channel10".to_string(),
-        trunk_iface("Port-Channel10", &[10]),
-    );
-    leaf2.switching_mut().mlag = Some(MlagDomain {
-        domain_id: "MLAG-PAIR-1".to_string(),
-        local_interface: Some("Vlan4094".to_string()),
-        peer_address: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        peer_link: Some("Port-Channel1000".to_string()),
-        member_lags: BTreeMap::from([(10, "Port-Channel10".to_string())]),
-        ..MlagDomain::default()
-    });
+    let topo = snap_models([
+        ("leaf1", make_leaf(ip4(192, 0, 2, 2))),
+        ("leaf2", make_leaf(ip4(192, 0, 2, 1))),
+    ])
+    .with_layer1(l1_bidir(&[("leaf1", "Ethernet1", "leaf2", "Ethernet1")]))
+    .synthesize();
 
-    let mut l1 = Layer1Topology::new();
-    l1.add_edge(Layer1Edge::new(
-        NodeInterface::new("leaf1", "Ethernet1"),
-        NodeInterface::new("leaf2", "Ethernet1"),
-    ));
-    l1.add_edge(Layer1Edge::new(
-        NodeInterface::new("leaf2", "Ethernet1"),
-        NodeInterface::new("leaf1", "Ethernet1"),
-    ));
-
-    let snapshot = NetworkSnapshot::new()
-        .with_device("leaf1", NeutralDeviceConfig::from_model(leaf1))
-        .with_device("leaf2", NeutralDeviceConfig::from_model(leaf2))
-        .with_layer1(l1);
-
-    let topo = snapshot.synthesize();
     assert_eq!(topo.mlag_pairs.len(), 1);
     assert_eq!(topo.mlag_pairs[0].domain_id, "MLAG-PAIR-1");
     assert_eq!(
@@ -211,155 +173,124 @@ fn mlag_peer_link_merges_member_lag_broadcast_domains() {
         )]
     );
     assert!(topo.layer2.in_same_broadcast_domain(
-        &NodeInterface::new("leaf1", "Port-Channel10"),
-        &NodeInterface::new("leaf2", "Port-Channel10"),
+        &ni("leaf1", "Port-Channel10"),
+        &ni("leaf2", "Port-Channel10")
     ));
 }
 
 #[test]
 fn fhrp_vrrp_and_hsrp_active_owner_resolution_with_priority_and_ip_tiebreak() {
-    // VRRP group 10: r1 priority 120 vs r2 priority 100 -> r1 wins.
-    // HSRP group 20: r1 priority 110 (198.51.100.2) vs r2 priority 110 (198.51.100.3) -> r2 wins by IP tie-break.
-    let mut r1 = NeutralConfig::new();
-    let mut r1_v10 = routed_iface("Vlan10", "192.0.2.2/24");
-    r1_v10
-        .protocols_mut()
-        .fhrp_groups
-        .push(FirstHopRedundancyGroup {
-            protocol: FhrpProtocol::Vrrp,
-            group_id: 10,
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            priority: 120,
-            preempt: true,
-            virtual_mac: None,
-            auth: None,
-        });
-    let mut r1_v20 = routed_iface("Vlan20", "198.51.100.2/24");
-    r1_v20
-        .protocols_mut()
-        .fhrp_groups
-        .push(FirstHopRedundancyGroup {
-            protocol: FhrpProtocol::Hsrp,
-            group_id: 20,
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-            priority: 110,
-            preempt: true,
-            virtual_mac: None,
-            auth: None,
-        });
-    r1.interfaces.insert("Vlan10".to_string(), r1_v10);
-    r1.interfaces.insert("Vlan20".to_string(), r1_v20);
-
-    let mut r2 = NeutralConfig::new();
-    let mut r2_v10 = routed_iface("Vlan10", "192.0.2.3/24");
-    r2_v10
-        .protocols_mut()
-        .fhrp_groups
-        .push(FirstHopRedundancyGroup {
-            protocol: FhrpProtocol::Vrrp,
-            group_id: 10,
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            priority: 100,
-            preempt: false,
-            virtual_mac: None,
-            auth: None,
-        });
-    let mut r2_v20 = routed_iface("Vlan20", "198.51.100.3/24");
-    r2_v20
-        .protocols_mut()
-        .fhrp_groups
-        .push(FirstHopRedundancyGroup {
-            protocol: FhrpProtocol::Hsrp,
-            group_id: 20,
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-            priority: 110,
-            preempt: true,
-            virtual_mac: None,
-            auth: None,
-        });
-    r2.interfaces.insert("Vlan10".to_string(), r2_v10);
-    r2.interfaces.insert("Vlan20".to_string(), r2_v20);
-
-    let snapshot = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2));
-
-    let topo = snapshot.synthesize();
-    let vrrp_owners = topo
-        .ip_owners
-        .owners_of(DEFAULT_VRF, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
-        .expect("VRRP VIP owner");
-    assert_eq!(
-        vrrp_owners,
-        &BTreeSet::from([NodeInterface::new("r1", "Vlan10")])
+    let r1 = model_with_interfaces(
+        None,
+        &[],
+        [
+            fhrp_iface(
+                "Vlan10",
+                "192.0.2.2/24",
+                FhrpProtocol::Vrrp,
+                10,
+                ip4(192, 0, 2, 1),
+                120,
+                true,
+            ),
+            fhrp_iface(
+                "Vlan20",
+                "198.51.100.2/24",
+                FhrpProtocol::Hsrp,
+                20,
+                ip4(198, 51, 100, 1),
+                110,
+                true,
+            ),
+        ],
+    );
+    let r2 = model_with_interfaces(
+        None,
+        &[],
+        [
+            fhrp_iface(
+                "Vlan10",
+                "192.0.2.3/24",
+                FhrpProtocol::Vrrp,
+                10,
+                ip4(192, 0, 2, 1),
+                100,
+                false,
+            ),
+            fhrp_iface(
+                "Vlan20",
+                "198.51.100.3/24",
+                FhrpProtocol::Hsrp,
+                20,
+                ip4(198, 51, 100, 1),
+                110,
+                true,
+            ),
+        ],
     );
 
-    let hsrp_owners = topo
-        .ip_owners
-        .owners_of(DEFAULT_VRF, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)))
-        .expect("HSRP VIP owner");
+    let topo = snap_models([("r1", r1), ("r2", r2)]).synthesize();
     assert_eq!(
-        hsrp_owners,
-        &BTreeSet::from([NodeInterface::new("r2", "Vlan20")])
+        topo.ip_owners.owners_of(DEFAULT_VRF, ip4(192, 0, 2, 1)),
+        Some(&BTreeSet::from([ni("r1", "Vlan10")]))
+    );
+    assert_eq!(
+        topo.ip_owners.owners_of(DEFAULT_VRF, ip4(198, 51, 100, 1)),
+        Some(&BTreeSet::from([ni("r2", "Vlan20")]))
     );
 }
 
 #[test]
 fn gre_and_ipsec_tunnel_overlay_edges_and_mismatch_rejection() {
-    let mut r1 = NeutralConfig::new();
-    r1.interfaces.insert(
-        "Loopback0".to_string(),
-        routed_iface("Loopback0", "192.0.2.1/32"),
-    );
-    let mut t1 = routed_iface("Tunnel0", "203.0.113.1/30");
-    t1.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
-        tunnel_key: Some(42),
-        ipsec_profile: Some("IPSEC-PROF".to_string()),
-        pre_shared_key: Some(SecretValue::new("shared-secret-key")),
-    }));
-    r1.interfaces.insert("Tunnel0".to_string(), t1);
-
-    // Second tunnel with mismatched PSK must NOT form an edge.
-    let mut t1_bad = routed_iface("Tunnel1", "203.0.113.5/30");
-    t1_bad.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
-        tunnel_key: Some(99),
-        ipsec_profile: Some("IPSEC-PROF".to_string()),
-        pre_shared_key: Some(SecretValue::new("key-a")),
-    }));
-    r1.interfaces.insert("Tunnel1".to_string(), t1_bad);
-
-    let mut r2 = NeutralConfig::new();
-    r2.interfaces.insert(
-        "Loopback0".to_string(),
-        routed_iface("Loopback0", "192.0.2.2/32"),
-    );
-    let mut t2 = routed_iface("Tunnel0", "203.0.113.2/30");
-    t2.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        tunnel_key: Some(42),
-        ipsec_profile: Some("IPSEC-PROF".to_string()),
-        pre_shared_key: Some(SecretValue::new("shared-secret-key")),
-    }));
-    r2.interfaces.insert("Tunnel0".to_string(), t2);
-
-    let mut t2_bad = routed_iface("Tunnel1", "203.0.113.6/30");
-    t2_bad.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        tunnel_key: Some(99),
-        ipsec_profile: Some("IPSEC-PROF".to_string()),
-        pre_shared_key: Some(SecretValue::new("key-b")),
-    }));
-    r2.interfaces.insert("Tunnel1".to_string(), t2_bad);
-
-    let snapshot = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2));
+    let make = |lo_cidr, src, dst, t0_cidr, t1_cidr, bad_key| {
+        model_with_interfaces(
+            None,
+            &[],
+            [
+                routed_iface("Loopback0", lo_cidr),
+                make_tunnel_iface(
+                    "Tunnel0",
+                    t0_cidr,
+                    Some(src),
+                    Some(dst),
+                    Some(42),
+                    Some(("IPSEC-PROF", "shared-secret-key")),
+                ),
+                make_tunnel_iface(
+                    "Tunnel1",
+                    t1_cidr,
+                    Some(src),
+                    Some(dst),
+                    Some(99),
+                    Some(("IPSEC-PROF", bad_key)),
+                ),
+            ],
+        )
+    };
+    let snapshot = snap_models([
+        (
+            "r1",
+            make(
+                "192.0.2.1/32",
+                ip4(192, 0, 2, 1),
+                ip4(192, 0, 2, 2),
+                "203.0.113.1/30",
+                "203.0.113.5/30",
+                "key-a",
+            ),
+        ),
+        (
+            "r2",
+            make(
+                "192.0.2.2/32",
+                ip4(192, 0, 2, 2),
+                ip4(192, 0, 2, 1),
+                "203.0.113.2/30",
+                "203.0.113.6/30",
+                "key-b",
+            ),
+        ),
+    ]);
 
     let tunnel_edges = synthesize_tunnel_edges(&snapshot);
     assert_eq!(tunnel_edges.len(), 2);
@@ -370,57 +301,37 @@ fn gre_and_ipsec_tunnel_overlay_edges_and_mismatch_rejection() {
     );
 
     let topo = snapshot.synthesize();
-    assert!(topo.layer3.contains_endpoints(
-        &NodeInterface::new("r1", "Tunnel0"),
-        &NodeInterface::new("r2", "Tunnel0"),
-    ));
-    assert!(!topo.layer3.contains_endpoints(
-        &NodeInterface::new("r1", "Tunnel1"),
-        &NodeInterface::new("r2", "Tunnel1"),
-    ));
+    assert!(
+        topo.layer3
+            .contains_endpoints(&ni("r1", "Tunnel0"), &ni("r2", "Tunnel0"))
+    );
+    assert!(
+        !topo
+            .layer3
+            .contains_endpoints(&ni("r1", "Tunnel1"), &ni("r2", "Tunnel1"))
+    );
 }
 
 #[test]
 fn vxlan_l2_and_l3_vni_overlay_edges_respect_rts_and_flood_lists() {
-    let mut leaf1 = NeutralConfig::new();
-    leaf1.interfaces.insert(
-        "Loopback1".to_string(),
-        routed_iface("Loopback1", "192.0.2.11/32"),
-    );
-    let mut vni_10010 = VxlanVniConfig::l2(10010, 10);
-    vni_10010.source_interface = Some("Loopback1".to_string());
-    vni_10010
-        .flood_vteps
-        .insert(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12)));
-    leaf1.overlays_mut().vxlan_vnis.insert(10010, vni_10010);
+    let make_vtep = |lo_cidr, peer_vtep| {
+        let mut leaf = model_with_interfaces(None, &[], [routed_iface("Loopback1", lo_cidr)]);
+        let mut vni_l2 = VxlanVniConfig::l2(10010, 10);
+        vni_l2.source_interface = Some("Loopback1".to_string());
+        vni_l2.flood_vteps.insert(peer_vtep);
+        leaf.overlays_mut().vxlan_vnis.insert(10010, vni_l2);
 
-    let mut vni_50001 = VxlanVniConfig::l3(50001, "TENANT_A");
-    vni_50001.source_interface = Some("Loopback1".to_string());
-    vni_50001.import_rts.insert("65001:50001".to_string());
-    vni_50001.export_rts.insert("65001:50001".to_string());
-    leaf1.overlays_mut().vxlan_vnis.insert(50001, vni_50001);
-
-    let mut leaf2 = NeutralConfig::new();
-    leaf2.interfaces.insert(
-        "Loopback1".to_string(),
-        routed_iface("Loopback1", "192.0.2.12/32"),
-    );
-    let mut vni_10010_b = VxlanVniConfig::l2(10010, 10);
-    vni_10010_b.source_interface = Some("Loopback1".to_string());
-    vni_10010_b
-        .flood_vteps
-        .insert(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)));
-    leaf2.overlays_mut().vxlan_vnis.insert(10010, vni_10010_b);
-
-    let mut vni_50001_b = VxlanVniConfig::l3(50001, "TENANT_A");
-    vni_50001_b.source_interface = Some("Loopback1".to_string());
-    vni_50001_b.import_rts.insert("65001:50001".to_string());
-    vni_50001_b.export_rts.insert("65001:50001".to_string());
-    leaf2.overlays_mut().vxlan_vnis.insert(50001, vni_50001_b);
-
-    let snapshot = NetworkSnapshot::new()
-        .with_device("leaf1", NeutralDeviceConfig::from_model(leaf1))
-        .with_device("leaf2", NeutralDeviceConfig::from_model(leaf2));
+        let mut vni_l3 = VxlanVniConfig::l3(50001, "TENANT_A");
+        vni_l3.source_interface = Some("Loopback1".to_string());
+        vni_l3.import_rts.insert("65001:50001".to_string());
+        vni_l3.export_rts.insert("65001:50001".to_string());
+        leaf.overlays_mut().vxlan_vnis.insert(50001, vni_l3);
+        leaf
+    };
+    let snapshot = snap_models([
+        ("leaf1", make_vtep("192.0.2.11/32", ip4(192, 0, 2, 12))),
+        ("leaf2", make_vtep("192.0.2.12/32", ip4(192, 0, 2, 11))),
+    ]);
 
     let vxlan_edges = synthesize_vxlan_edges(&snapshot);
     assert_eq!(vxlan_edges.len(), 4);
@@ -441,79 +352,66 @@ fn vxlan_l2_and_l3_vni_overlay_edges_respect_rts_and_flood_lists() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn multipoint_gre_dmvpn_tunnels_synthesize_edges_without_explicit_destination() {
-    // DMVPN Hub: multipoint GRE (destination_ip = None) with IPsec protection.
-    let mut hub = NeutralConfig::new();
-    hub.interfaces.insert(
-        "Loopback0".to_string(),
-        routed_iface("Loopback0", "192.0.2.1/32"),
-    );
-    let mut hub_tun = routed_iface("Tunnel0", "10.255.0.1/24");
-    hub_tun.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        destination_ip: None,
-        tunnel_key: Some(100),
-        ipsec_profile: Some("DMVPN-PROF".to_string()),
-        pre_shared_key: Some(SecretValue::new("dmvpn-psk")),
-    }));
-    hub.interfaces.insert("Tunnel0".to_string(), hub_tun);
-
-    // Phase 1 P2P Spoke pointing explicitly to Hub's underlay source IP.
-    let mut spoke1 = NeutralConfig::new();
-    spoke1.interfaces.insert(
-        "Loopback0".to_string(),
-        routed_iface("Loopback0", "192.0.2.2/32"),
-    );
-    let mut s1_tun = routed_iface("Tunnel0", "10.255.0.2/24");
-    s1_tun.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        tunnel_key: Some(100),
-        ipsec_profile: Some("DMVPN-PROF".to_string()),
-        pre_shared_key: Some(SecretValue::new("dmvpn-psk")),
-    }));
-    spoke1.interfaces.insert("Tunnel0".to_string(), s1_tun);
-
-    // Phase 2/3 Multipoint Spoke (destination_ip = None) sharing overlay subnet 10.255.0.0/24.
-    let mut spoke2 = NeutralConfig::new();
-    spoke2.interfaces.insert(
-        "Loopback0".to_string(),
-        routed_iface("Loopback0", "192.0.2.3/32"),
-    );
-    let mut s2_tun = routed_iface("Tunnel0", "10.255.0.3/24");
-    s2_tun.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3))),
-        destination_ip: None,
-        tunnel_key: Some(100),
-        ipsec_profile: Some("DMVPN-PROF".to_string()),
-        pre_shared_key: Some(SecretValue::new("dmvpn-psk")),
-    }));
-    spoke2.interfaces.insert("Tunnel0".to_string(), s2_tun);
-
-    // Misconfigured multipoint spoke with mismatched PSK must NOT peer.
-    let mut spoke_bad = NeutralConfig::new();
-    spoke_bad.interfaces.insert(
-        "Loopback0".to_string(),
-        routed_iface("Loopback0", "192.0.2.4/32"),
-    );
-    let mut s_bad_tun = routed_iface("Tunnel0", "10.255.0.4/24");
-    s_bad_tun.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 4))),
-        destination_ip: None,
-        tunnel_key: Some(100),
-        ipsec_profile: Some("DMVPN-PROF".to_string()),
-        pre_shared_key: Some(SecretValue::new("wrong-psk")),
-    }));
-    spoke_bad
-        .interfaces
-        .insert("Tunnel0".to_string(), s_bad_tun);
-
-    let snapshot = NetworkSnapshot::new()
-        .with_device("hub", NeutralDeviceConfig::from_model(hub))
-        .with_device("spoke1", NeutralDeviceConfig::from_model(spoke1))
-        .with_device("spoke2", NeutralDeviceConfig::from_model(spoke2))
-        .with_device("spoke-bad", NeutralDeviceConfig::from_model(spoke_bad));
+    let make_dmvpn = |lo_cidr, tun_cidr, src, dst, psk| {
+        model_with_interfaces(
+            None,
+            &[],
+            [
+                routed_iface("Loopback0", lo_cidr),
+                make_tunnel_iface(
+                    "Tunnel0",
+                    tun_cidr,
+                    Some(src),
+                    dst,
+                    Some(100),
+                    Some(("DMVPN-PROF", psk)),
+                ),
+            ],
+        )
+    };
+    let snapshot = snap_models([
+        (
+            "hub",
+            make_dmvpn(
+                "192.0.2.1/32",
+                "10.255.0.1/24",
+                ip4(192, 0, 2, 1),
+                None,
+                "dmvpn-psk",
+            ),
+        ),
+        (
+            "spoke1",
+            make_dmvpn(
+                "192.0.2.2/32",
+                "10.255.0.2/24",
+                ip4(192, 0, 2, 2),
+                Some(ip4(192, 0, 2, 1)),
+                "dmvpn-psk",
+            ),
+        ),
+        (
+            "spoke2",
+            make_dmvpn(
+                "192.0.2.3/32",
+                "10.255.0.3/24",
+                ip4(192, 0, 2, 3),
+                None,
+                "dmvpn-psk",
+            ),
+        ),
+        (
+            "spoke-bad",
+            make_dmvpn(
+                "192.0.2.4/32",
+                "10.255.0.4/24",
+                ip4(192, 0, 2, 4),
+                None,
+                "wrong-psk",
+            ),
+        ),
+    ]);
 
     let tunnel_edges = synthesize_tunnel_edges(&snapshot);
     // hub <-> spoke1 (2 directed) + hub <-> spoke2 (2 directed) = 4 directed edges.
@@ -526,84 +424,72 @@ fn multipoint_gre_dmvpn_tunnels_synthesize_edges_without_explicit_destination() 
     }));
 
     let topo = snapshot.synthesize();
-    assert!(topo.layer3.contains_endpoints(
-        &NodeInterface::new("hub", "Tunnel0"),
-        &NodeInterface::new("spoke1", "Tunnel0"),
-    ));
-    assert!(topo.layer3.contains_endpoints(
-        &NodeInterface::new("hub", "Tunnel0"),
-        &NodeInterface::new("spoke2", "Tunnel0"),
-    ));
-    assert!(!topo.layer3.contains_endpoints(
-        &NodeInterface::new("hub", "Tunnel0"),
-        &NodeInterface::new("spoke-bad", "Tunnel0"),
-    ));
+    assert!(
+        topo.layer3
+            .contains_endpoints(&ni("hub", "Tunnel0"), &ni("spoke1", "Tunnel0"))
+    );
+    assert!(
+        topo.layer3
+            .contains_endpoints(&ni("hub", "Tunnel0"), &ni("spoke2", "Tunnel0"))
+    );
+    assert!(
+        !topo
+            .layer3
+            .contains_endpoints(&ni("hub", "Tunnel0"), &ni("spoke-bad", "Tunnel0"))
+    );
 }
 
 #[test]
 fn wildcard_zero_ikev2_keyring_and_incomplete_tunnels_handled_gracefully() {
-    // Hub configured with wildcard 0.0.0.0 IKEv2 keyring peer address.
-    let mut hub = NeutralConfig::new();
-    hub.interfaces.insert(
-        "Loopback0".to_string(),
-        routed_iface("Loopback0", "198.51.100.1/32"),
+    let unspec = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let ike = Some(("IKEV2-WILD", "wild-psk"));
+    let hub = model_with_interfaces(
+        None,
+        &[],
+        [
+            routed_iface("Loopback0", "198.51.100.1/32"),
+            make_tunnel_iface(
+                "Tunnel0",
+                "10.200.0.1/24",
+                Some(ip4(198, 51, 100, 1)),
+                Some(unspec),
+                None,
+                ike,
+            ),
+        ],
     );
-    let mut hub_tun = routed_iface("Tunnel0", "10.200.0.1/24");
-    hub_tun.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-        tunnel_key: None,
-        ipsec_profile: Some("IKEV2-WILD".to_string()),
-        pre_shared_key: Some(SecretValue::new("wild-psk")),
-    }));
-    hub.interfaces.insert("Tunnel0".to_string(), hub_tun);
-
-    // Spoke peering with the wildcard hub.
-    let mut spoke = NeutralConfig::new();
-    spoke.interfaces.insert(
-        "Loopback0".to_string(),
-        routed_iface("Loopback0", "198.51.100.2/32"),
+    let spoke = model_with_interfaces(
+        None,
+        &[],
+        [
+            routed_iface("Loopback0", "198.51.100.2/32"),
+            make_tunnel_iface(
+                "Tunnel0",
+                "10.200.0.2/24",
+                Some(ip4(198, 51, 100, 2)),
+                Some(ip4(198, 51, 100, 1)),
+                None,
+                ike,
+            ),
+        ],
     );
-    let mut spoke_tun = routed_iface("Tunnel0", "10.200.0.2/24");
-    spoke_tun.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2))),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))),
-        tunnel_key: None,
-        ipsec_profile: Some("IKEV2-WILD".to_string()),
-        pre_shared_key: Some(SecretValue::new("wild-psk")),
-    }));
-    spoke.interfaces.insert("Tunnel0".to_string(), spoke_tun);
+    let incomplete = model_with_interfaces(
+        None,
+        &[],
+        [
+            make_tunnel_iface(
+                "Tunnel0",
+                "10.200.0.3/24",
+                Some(unspec),
+                Some(unspec),
+                None,
+                ike,
+            ),
+            make_tunnel_iface("Tunnel1", "10.200.0.4/24", None, None, None, None),
+        ],
+    );
 
-    // Router with unspecified 0.0.0.0 source and missing source tunnels must not panic.
-    let mut incomplete = NeutralConfig::new();
-    let mut t_zero_src = routed_iface("Tunnel0", "10.200.0.3/24");
-    t_zero_src.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
-        tunnel_key: None,
-        ipsec_profile: Some("IKEV2-WILD".to_string()),
-        pre_shared_key: Some(SecretValue::new("wild-psk")),
-    }));
-    incomplete
-        .interfaces
-        .insert("Tunnel0".to_string(), t_zero_src);
-    let mut t_no_src = routed_iface("Tunnel1", "10.200.0.4/24");
-    t_no_src.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: None,
-        destination_ip: None,
-        tunnel_key: None,
-        ipsec_profile: None,
-        pre_shared_key: None,
-    }));
-    incomplete
-        .interfaces
-        .insert("Tunnel1".to_string(), t_no_src);
-
-    let snapshot = NetworkSnapshot::new()
-        .with_device("hub", NeutralDeviceConfig::from_model(hub))
-        .with_device("spoke", NeutralDeviceConfig::from_model(spoke))
-        .with_device("incomplete", NeutralDeviceConfig::from_model(incomplete));
-
+    let snapshot = snap_models([("hub", hub), ("spoke", spoke), ("incomplete", incomplete)]);
     let tunnel_edges = synthesize_tunnel_edges(&snapshot);
     assert_eq!(tunnel_edges.len(), 2, "got edges: {tunnel_edges:?}");
     assert!(tunnel_edges.iter().all(|e| {
@@ -614,12 +500,13 @@ fn wildcard_zero_ikev2_keyring_and_incomplete_tunnels_handled_gracefully() {
     }));
 
     let topo = snapshot.synthesize();
-    assert!(topo.layer3.contains_endpoints(
-        &NodeInterface::new("hub", "Tunnel0"),
-        &NodeInterface::new("spoke", "Tunnel0"),
-    ));
-    assert!(!topo.layer3.contains_endpoints(
-        &NodeInterface::new("hub", "Tunnel0"),
-        &NodeInterface::new("incomplete", "Tunnel0"),
-    ));
+    assert!(
+        topo.layer3
+            .contains_endpoints(&ni("hub", "Tunnel0"), &ni("spoke", "Tunnel0"))
+    );
+    assert!(
+        !topo
+            .layer3
+            .contains_endpoints(&ni("hub", "Tunnel0"), &ni("incomplete", "Tunnel0"))
+    );
 }

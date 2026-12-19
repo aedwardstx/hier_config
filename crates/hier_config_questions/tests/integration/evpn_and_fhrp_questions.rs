@@ -3,8 +3,8 @@
 use hier_config_dataplane::Dataplane;
 use hier_config_ir::{
     DEFAULT_VRF, EvpnType2Route, FhrpProtocol, FirstHopRedundancyGroup, MlagDomain, NeutralConfig,
-    NeutralDeviceConfig, NeutralInterface, NeutralVlan, SecretValue, StaticRoute,
-    StaticRouteNextHop, SwitchportMode, TunnelConfig, VxlanVniConfig,
+    NeutralDeviceConfig, NeutralVlan, SecretValue, StaticRoute, StaticRouteNextHop, TunnelConfig,
+    VxlanVniConfig,
 };
 use hier_config_questions::{
     AnswerValue, EvpnRibQuestion, IpsecEdgesQuestion, MlagPropertiesQuestion, RoutesQuestion,
@@ -14,16 +14,7 @@ use hier_config_topology::NetworkSnapshot;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
-fn routed_iface(name: &str, ipv4: &str, vrf: Option<&str>) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Routed);
-    iface.l3_mut().vrf = vrf.map(str::to_string);
-    iface
-        .l3_mut()
-        .ipv4_addresses
-        .push(ipv4.parse().expect("valid ipv4"));
-    iface
-}
+use crate::common::{routed_iface, static_route_ip};
 
 #[allow(clippy::too_many_lines)]
 fn build_fabric_snapshot() -> NetworkSnapshot {
@@ -60,20 +51,11 @@ fn build_fabric_snapshot() -> NetworkSnapshot {
         pre_shared_key: Some(SecretValue::new("top-secret-psk")),
     }));
     leaf1.interfaces.insert("Tunnel0".to_string(), l1_tun);
-    leaf1.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.to_string(),
-        prefix: "192.0.2.12/32".parse().expect("prefix"),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    leaf1.routing.static_routes.push(static_route_ip(
+        DEFAULT_VRF,
+        "192.0.2.12/32",
+        "198.51.100.2",
+    ));
 
     let mut l1_vni_l2 = VxlanVniConfig::l2(10010, 10);
     l1_vni_l2.source_interface = Some("Loopback1".to_string());

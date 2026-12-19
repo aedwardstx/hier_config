@@ -4,6 +4,11 @@
 
 #![forbid(unsafe_code)]
 
+#[macro_use]
+mod dsl;
+#[cfg(test)]
+mod test_support;
+
 pub mod analysis_questions;
 pub mod answer;
 pub mod assertions;

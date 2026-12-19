@@ -6,17 +6,13 @@
 //! All test IP addresses strictly use RFC 5737 (`192.0.2.0/24`, `198.51.100.0/24`,
 //! `203.0.113.0/24`) and RFC 3849 (`2001:db8::/32`) documentation ranges.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 
-use hier_config_dataplane::{
-    Dataplane, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix, PortRange as HsPortRange,
-    StartLocation,
-};
+use hier_config_dataplane::{Dataplane, PortRange as HsPortRange, StartLocation};
 use hier_config_ir::{
     AclAction, AclLine, BgpNeighbor, BgpProcess, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol,
-    Ipv4Prefix, Ipv6AccessList, Ipv6AclLine, Ipv6Prefix, NeutralConfig, NeutralDeviceConfig,
-    NeutralInterface, PortRange, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction,
-    RoutePolicyStatement, SecurityZone, StaticRoute, StaticRouteNextHop, ZonePolicyRule,
+    Ipv6AccessList, NeutralConfig, NeutralDeviceConfig, PortRange, PrefixList, PrefixListEntry,
+    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, SecurityZone, ZonePolicyRule,
 };
 use hier_config_questions::{
     AnswerValue, BidirectionalReachabilityQuestion, CompareFiltersQuestion, DetectLoopsQuestion,
@@ -26,69 +22,10 @@ use hier_config_questions::{
 };
 use hier_config_topology::{HostEndpoint, NetworkSnapshot};
 
-fn v4(a: u8, b: u8, c: u8, d: u8, len: u8) -> Ipv4Prefix {
-    Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), len).expect("valid ipv4 prefix")
-}
-
-fn hs_v4(a: u8, b: u8, c: u8, d: u8, len: u8) -> HsIpv4Prefix {
-    HsIpv4Prefix::new(Ipv4Addr::new(a, b, c, d), len).expect("valid hs ipv4 prefix")
-}
-
-fn v6(segments: [u16; 8], len: u8) -> Ipv6Prefix {
-    Ipv6Prefix::new(Ipv6Addr::from(segments), len).expect("valid ipv6 prefix")
-}
-
-fn hs_v6(segments: [u16; 8], len: u8) -> HsIpv6Prefix {
-    HsIpv6Prefix::new(Ipv6Addr::from(segments), len).expect("valid hs ipv6 prefix")
-}
-
-const fn ipv4_line(action: AclAction, proto: IpProtocol) -> AclLine {
-    AclLine {
-        name: None,
-        sequence: None,
-        action,
-        protocol: proto,
-        src_prefix: None,
-        dst_prefix: None,
-        src_ports: Vec::new(),
-        dst_ports: Vec::new(),
-        tcp_flags: None,
-        icmp_type: None,
-        icmp_code: None,
-        log: false,
-        src_object_group: None,
-        dst_object_group: None,
-        service_object_group: None,
-        dscps: Vec::new(),
-        ttl: None,
-        tracked: false,
-        interface_match: None,
-    }
-}
-
-const fn ipv6_line(action: AclAction, proto: IpProtocol) -> Ipv6AclLine {
-    Ipv6AclLine {
-        name: None,
-        sequence: None,
-        action,
-        protocol: proto,
-        src_prefix: None,
-        dst_prefix: None,
-        src_ports: Vec::new(),
-        dst_ports: Vec::new(),
-        tcp_flags: None,
-        icmp_type: None,
-        icmp_code: None,
-        log: false,
-        src_object_group: None,
-        dst_object_group: None,
-        service_object_group: None,
-        dscps: Vec::new(),
-        ttl: None,
-        tracked: false,
-        interface_match: None,
-    }
-}
+use crate::common::{
+    add_v4, host_v4, hs_v4, hs_v6, iface_v4, ipv4_line, ipv6_line, row_bool, row_list, row_str,
+    row_u64, snap_from_models, static_route_v4, v4, v6,
+};
 
 // ============================================================================
 // 1. DetectLoopsQuestion
@@ -96,51 +33,30 @@ const fn ipv6_line(action: AclAction, proto: IpProtocol) -> Ipv6AclLine {
 
 fn build_loop_snapshot(create_loop: bool) -> NetworkSnapshot {
     let mut r1 = NeutralConfig::new();
-    let mut r1_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r1_e0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 1, 30));
-    r1.interfaces
-        .insert("GigabitEthernet0/0".to_string(), r1_e0);
-    r1.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.to_string(),
-        prefix: IpPrefix::V4(v4(203, 0, 113, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    r1.interfaces.insert(
+        "GigabitEthernet0/0".into(),
+        iface_v4("GigabitEthernet0/0", "192.0.2.1/30"),
+    );
+    r1.routing.static_routes.push(static_route_v4(
+        v4(203, 0, 113, 0, 24),
+        Ipv4Addr::new(192, 0, 2, 2),
+    ));
 
     let mut r2 = NeutralConfig::new();
-    let mut r2_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r2_e0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 2, 30));
-    r2.interfaces
-        .insert("GigabitEthernet0/0".to_string(), r2_e0);
-
+    r2.interfaces.insert(
+        "GigabitEthernet0/0".into(),
+        iface_v4("GigabitEthernet0/0", "192.0.2.2/30"),
+    );
     if create_loop {
-        r2.routing.static_routes.push(StaticRoute {
-            vrf: DEFAULT_VRF.to_string(),
-            prefix: IpPrefix::V4(v4(203, 0, 113, 0, 24)),
-            next_hop: StaticRouteNextHop::Ip {
-                address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            },
-            admin_distance: None,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
+        r2.routing.static_routes.push(static_route_v4(
+            v4(203, 0, 113, 0, 24),
+            Ipv4Addr::new(192, 0, 2, 1),
+        ));
     } else {
-        let mut r2_e1 = NeutralInterface::new("GigabitEthernet0/1");
-        r2_e1.l3_mut().ipv4_addresses.push(v4(203, 0, 113, 1, 24));
-        r2.interfaces
-            .insert("GigabitEthernet0/1".to_string(), r2_e1);
+        r2.interfaces.insert(
+            "GigabitEthernet0/1".into(),
+            iface_v4("GigabitEthernet0/1", "203.0.113.1/24"),
+        );
     }
 
     NetworkSnapshot::new()
@@ -166,15 +82,9 @@ fn detect_loops_finds_forwarding_loop_and_returns_empty_when_loop_free() {
     assert!(!table.is_empty(), "expected at least one loop witness");
 
     for row in table.rows() {
-        let trace_count = row
-            .get("TraceCount")
-            .and_then(AnswerValue::as_u64)
-            .expect("TraceCount integer");
+        let trace_count = row_u64(row, "TraceCount").expect("TraceCount integer");
         assert!(trace_count >= 1);
-        let traces = row
-            .get("Traces")
-            .and_then(AnswerValue::as_list)
-            .expect("Traces list");
+        let traces = row_list(row, "Traces").expect("Traces list");
         assert_eq!(traces.len() as u64, trace_count);
         for trace in traces {
             let disp = trace
@@ -210,118 +120,68 @@ fn detect_loops_finds_forwarding_loop_and_returns_empty_when_loop_free() {
 ///   r1 --(192.0.2.4/30)--> r3 --(198.51.100.4/30)--> r4
 /// When `block_on_r3 == true`, r3 drops traffic on ingress ACL, causing ECMP inconsistency.
 fn build_diamond_ecmp_snapshot(block_on_r3: bool) -> NetworkSnapshot {
-    let mut r1 = NeutralConfig::new();
-    let mut r1_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r1_e0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 1, 30));
-    r1.interfaces
-        .insert("GigabitEthernet0/0".to_string(), r1_e0);
-
-    let mut r1_e1 = NeutralInterface::new("GigabitEthernet0/1");
-    r1_e1.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 5, 30));
-    r1.interfaces
-        .insert("GigabitEthernet0/1".to_string(), r1_e1);
-
-    // Two equal-cost static routes on r1 to r4's loopback and connected subnet.
-    for dst in [v4(203, 0, 113, 4, 32), v4(203, 0, 113, 128, 25)] {
-        for nh in [Ipv4Addr::new(192, 0, 2, 2), Ipv4Addr::new(192, 0, 2, 6)] {
-            r1.routing.static_routes.push(StaticRoute {
-                vrf: DEFAULT_VRF.to_string(),
-                prefix: IpPrefix::V4(dst),
-                next_hop: StaticRouteNextHop::Ip {
-                    address: IpAddr::V4(nh),
-                },
-                admin_distance: None,
-                tag: None,
-                track_id: None,
-                as_path: Vec::new(),
-                color: None,
-                color2: None,
-                no_resolve: false,
-            });
+    let dsts = [v4(203, 0, 113, 4, 32), v4(203, 0, 113, 128, 25)];
+    let mk_router = |ifaces: &[(&str, &str)], nhs: &[Ipv4Addr]| {
+        let mut cfg = NeutralConfig::new();
+        for &(name, cidr) in ifaces {
+            cfg.interfaces.insert(name.into(), iface_v4(name, cidr));
         }
-    }
+        for &dst in &dsts {
+            for &nh in nhs {
+                cfg.routing.static_routes.push(static_route_v4(dst, nh));
+            }
+        }
+        cfg
+    };
 
-    let mut r2 = NeutralConfig::new();
-    let mut r2_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r2_e0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 2, 30));
-    r2.interfaces
-        .insert("GigabitEthernet0/0".to_string(), r2_e0);
-    let mut r2_e1 = NeutralInterface::new("GigabitEthernet0/1");
-    r2_e1.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 1, 30));
-    r2.interfaces
-        .insert("GigabitEthernet0/1".to_string(), r2_e1);
-    for dst in [v4(203, 0, 113, 4, 32), v4(203, 0, 113, 128, 25)] {
-        r2.routing.static_routes.push(StaticRoute {
-            vrf: DEFAULT_VRF.to_string(),
-            prefix: IpPrefix::V4(dst),
-            next_hop: StaticRouteNextHop::Ip {
-                address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
-            },
-            admin_distance: None,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
-    }
-
-    let mut r3 = NeutralConfig::new();
-    let mut r3_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r3_e0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 6, 30));
+    let r1 = mk_router(
+        &[
+            ("GigabitEthernet0/0", "192.0.2.1/30"),
+            ("GigabitEthernet0/1", "192.0.2.5/30"),
+        ],
+        &[Ipv4Addr::new(192, 0, 2, 2), Ipv4Addr::new(192, 0, 2, 6)],
+    );
+    let r2 = mk_router(
+        &[
+            ("GigabitEthernet0/0", "192.0.2.2/30"),
+            ("GigabitEthernet0/1", "198.51.100.1/30"),
+        ],
+        &[Ipv4Addr::new(198, 51, 100, 2)],
+    );
+    let mut r3 = mk_router(
+        &[
+            ("GigabitEthernet0/0", "192.0.2.6/30"),
+            ("GigabitEthernet0/1", "198.51.100.5/30"),
+        ],
+        &[Ipv4Addr::new(198, 51, 100, 6)],
+    );
     if block_on_r3 {
-        r3_e0.security_mut().ingress_ipv4_acl = Some("BLOCK_DST".to_string());
-        let mut deny_line = ipv4_line(AclAction::Deny, IpProtocol::Any);
-        deny_line.dst_prefix = Some(v4(203, 0, 113, 0, 24));
-        let permit_any = ipv4_line(AclAction::Permit, IpProtocol::Any);
+        r3.interfaces
+            .get_mut("GigabitEthernet0/0")
+            .expect("gi0/0")
+            .security_mut()
+            .ingress_ipv4_acl = Some("BLOCK_DST".into());
+        let deny_line = AclLine {
+            dst_prefix: Some(v4(203, 0, 113, 0, 24)),
+            ..ipv4_line(AclAction::Deny, IpProtocol::Any)
+        };
         r3.security_mut().ipv4_acls.insert(
-            "BLOCK_DST".to_string(),
+            "BLOCK_DST".into(),
             IpAccessList {
-                name: "BLOCK_DST".to_string(),
-                lines: vec![deny_line, permit_any],
+                name: "BLOCK_DST".into(),
+                lines: vec![deny_line, ipv4_line(AclAction::Permit, IpProtocol::Any)],
             },
         );
     }
-    r3.interfaces
-        .insert("GigabitEthernet0/0".to_string(), r3_e0);
-    let mut r3_e1 = NeutralInterface::new("GigabitEthernet0/1");
-    r3_e1.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 5, 30));
-    r3.interfaces
-        .insert("GigabitEthernet0/1".to_string(), r3_e1);
-    for dst in [v4(203, 0, 113, 4, 32), v4(203, 0, 113, 128, 25)] {
-        r3.routing.static_routes.push(StaticRoute {
-            vrf: DEFAULT_VRF.to_string(),
-            prefix: IpPrefix::V4(dst),
-            next_hop: StaticRouteNextHop::Ip {
-                address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 6)),
-            },
-            admin_distance: None,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
-    }
-
-    let mut r4 = NeutralConfig::new();
-    let mut r4_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r4_e0.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 2, 30));
-    r4.interfaces
-        .insert("GigabitEthernet0/0".to_string(), r4_e0);
-    let mut r4_e1 = NeutralInterface::new("GigabitEthernet0/1");
-    r4_e1.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 6, 30));
-    r4.interfaces
-        .insert("GigabitEthernet0/1".to_string(), r4_e1);
-    let mut r4_lo = NeutralInterface::new("Loopback0");
-    r4_lo.l3_mut().ipv4_addresses.push(v4(203, 0, 113, 4, 32));
-    r4.interfaces.insert("Loopback0".to_string(), r4_lo);
-    let mut r4_e2 = NeutralInterface::new("GigabitEthernet0/2");
-    r4_e2.l3_mut().ipv4_addresses.push(v4(203, 0, 113, 129, 25));
-    r4.interfaces
-        .insert("GigabitEthernet0/2".to_string(), r4_e2);
+    let r4 = mk_router(
+        &[
+            ("GigabitEthernet0/0", "198.51.100.2/30"),
+            ("GigabitEthernet0/1", "198.51.100.6/30"),
+            ("Loopback0", "203.0.113.4/32"),
+            ("GigabitEthernet0/2", "203.0.113.129/25"),
+        ],
+        &[],
+    );
 
     NetworkSnapshot::new()
         .with_device("r1", NeutralDeviceConfig::from_model(r1))
@@ -344,15 +204,9 @@ fn multipath_consistency_questions_detect_asymmetric_ecmp_and_pass_when_consiste
         .expect("multipathConsistency");
     assert_eq!(mp.question(), "multipath_consistency");
     assert_eq!(mp.len(), 1);
-    let traces = mp.rows()[0]
-        .get("Traces")
-        .and_then(AnswerValue::as_list)
-        .expect("Traces list");
+    let traces = row_list(&mp.rows()[0], "Traces").expect("Traces list");
     assert_eq!(traces.len(), 2);
-    assert_eq!(
-        mp.rows()[0].get("TraceCount").and_then(AnswerValue::as_u64),
-        Some(2)
-    );
+    assert_eq!(row_u64(&mp.rows()[0], "TraceCount"), Some(2));
     let disps: Vec<&str> = traces
         .iter()
         .filter_map(|t| {
@@ -504,17 +358,14 @@ fn compare_filters_detects_action_changes_same_snapshot_and_differential() {
     let line_indices: Vec<Option<u64>> = diff
         .rows()
         .iter()
-        .map(|r| r.get("Line_Index").and_then(AnswerValue::as_u64))
+        .map(|r| row_u64(r, "Line_Index"))
         .collect();
     assert_eq!(line_indices, vec![Some(1), Some(2)]);
 
     let ref_contents: Vec<Option<&str>> = diff
         .rows()
         .iter()
-        .map(|r| {
-            r.get("Reference_Line_Content")
-                .and_then(AnswerValue::as_str)
-        })
+        .map(|r| row_str(r, "Reference_Line_Content"))
         .collect();
     assert_eq!(ref_contents[0], Some("implicit deny"));
     assert!(ref_contents[1].is_some_and(|s| s.contains("permit icmp")));
@@ -538,39 +389,15 @@ fn compare_filters_detects_action_changes_same_snapshot_and_differential() {
     ));
 
     // Differential across two snapshots (current has EDGE_V2 renamed to EDGE, reference has EDGE_V1 as EDGE).
-    let mut cur_cfg = NeutralConfig::new();
-    let mut v2 = snap
-        .device("r1")
-        .expect("r1")
-        .neutral
-        .ipv4_acls_or_empty()
-        .get("EDGE_V2")
-        .expect("v2")
-        .clone();
-    v2.name = "EDGE".to_string();
-    cur_cfg
-        .security_mut()
-        .ipv4_acls
-        .insert("EDGE".to_string(), v2);
-    let cur_snap =
-        NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(cur_cfg));
-
-    let mut ref_cfg = NeutralConfig::new();
-    let mut v1 = snap
-        .device("r1")
-        .expect("r1")
-        .neutral
-        .ipv4_acls_or_empty()
-        .get("EDGE_V1")
-        .expect("v1")
-        .clone();
-    v1.name = "EDGE".to_string();
-    ref_cfg
-        .security_mut()
-        .ipv4_acls
-        .insert("EDGE".to_string(), v1);
-    let ref_snap =
-        NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(ref_cfg));
+    let renamed_snap = |src_name: &str| {
+        let mut cfg = NeutralConfig::new();
+        let mut acl = snap.device("r1").expect("r1").neutral.ipv4_acls_or_empty()[src_name].clone();
+        acl.name = "EDGE".to_string();
+        cfg.security_mut().ipv4_acls.insert("EDGE".to_string(), acl);
+        snap_from_models([("r1", cfg)])
+    };
+    let cur_snap = renamed_snap("EDGE_V2");
+    let ref_snap = renamed_snap("EDGE_V1");
 
     let cross_diff = CompareFiltersQuestion::new()
         .with_filters(vec!["EDGE".to_string()])
@@ -645,18 +472,8 @@ fn find_matching_filter_lines_matches_ipv4_ipv6_and_action_filters() {
         .expect("findMatchingFilterLines ipv4");
     assert_eq!(https_res.question(), "find_matching_filter_lines");
     assert_eq!(https_res.len(), 1);
-    assert_eq!(
-        https_res.rows()[0]
-            .get("Line_Index")
-            .and_then(AnswerValue::as_u64),
-        Some(0)
-    );
-    assert_eq!(
-        https_res.rows()[0]
-            .get("Action")
-            .and_then(AnswerValue::as_str),
-        Some("permit")
-    );
+    assert_eq!(row_u64(&https_res.rows()[0], "Line_Index"), Some(0));
+    assert_eq!(row_str(&https_res.rows()[0], "Action"), Some("permit"));
 
     // Filter by Deny action only.
     let deny_res = FindMatchingFilterLinesQuestion::new()
@@ -665,18 +482,8 @@ fn find_matching_filter_lines_matches_ipv4_ipv6_and_action_filters() {
         .execute(&snap)
         .expect("findMatchingFilterLines deny");
     assert_eq!(deny_res.len(), 1);
-    assert_eq!(
-        deny_res.rows()[0]
-            .get("Line_Index")
-            .and_then(AnswerValue::as_u64),
-        Some(1)
-    );
-    assert_eq!(
-        deny_res.rows()[0]
-            .get("Action")
-            .and_then(AnswerValue::as_str),
-        Some("deny")
-    );
+    assert_eq!(row_u64(&deny_res.rows()[0], "Line_Index"), Some(1));
+    assert_eq!(row_str(&deny_res.rows()[0], "Action"), Some("deny"));
 
     // Match IPv6 line.
     let v6_res = FindMatchingFilterLinesQuestion::new()
@@ -689,10 +496,7 @@ fn find_matching_filter_lines_matches_ipv4_ipv6_and_action_filters() {
         .execute(&snap)
         .expect("findMatchingFilterLines ipv6");
     assert_eq!(v6_res.len(), 1);
-    assert_eq!(
-        v6_res.rows()[0].get("Filter").and_then(AnswerValue::as_str),
-        Some("INBOUND_V6")
-    );
+    assert_eq!(row_str(&v6_res.rows()[0], "Filter"), Some("INBOUND_V6"));
 
     // Negative case: UDP/9999 matches nothing.
     let none_res = FindMatchingFilterLinesQuestion::new()
@@ -712,13 +516,8 @@ fn find_matching_filter_lines_matches_ipv4_ipv6_and_action_filters() {
 
 fn build_stateful_firewall_snapshot(include_return_route: bool) -> NetworkSnapshot {
     let mut fw = NeutralConfig::new();
-    let mut p1 = NeutralInterface::new("port1");
-    p1.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 1, 24));
-    fw.interfaces.insert("port1".to_string(), p1);
-
-    let mut p2 = NeutralInterface::new("port2");
-    p2.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 1, 24));
-    fw.interfaces.insert("port2".to_string(), p2);
+    add_v4(&mut fw, "port1", "192.0.2.1/24");
+    add_v4(&mut fw, "port2", "198.51.100.1/24");
 
     fw.security_mut().security_zones.insert(
         "trust".to_string(),
@@ -750,11 +549,7 @@ fn build_stateful_firewall_snapshot(include_return_route: bool) -> NetworkSnapsh
 
     NetworkSnapshot::new()
         .with_device("fw1", NeutralDeviceConfig::from_model(fw))
-        .with_host(
-            HostEndpoint::new("client", "eth0")
-                .with_ipv4(v4(192, 0, 2, 10, 24))
-                .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1)),
-        )
+        .with_host(host_v4("client", "eth0", "192.0.2.10/24", "192.0.2.1"))
         .with_host(server)
 }
 
@@ -779,30 +574,18 @@ fn bidirectional_reachability_supports_stateful_firewall_and_detects_return_fail
     assert_eq!(ok_table.question(), "bidirectional_reachability");
     assert_eq!(ok_table.len(), 1);
     assert_eq!(
-        ok_table.rows()[0]
-            .get("Bidirectional_Success")
-            .and_then(AnswerValue::as_bool),
+        row_bool(&ok_table.rows()[0], "Bidirectional_Success"),
         Some(true)
     );
     assert_eq!(
-        ok_table.rows()[0]
-            .get("Forward_Disposition")
-            .and_then(AnswerValue::as_str),
+        row_str(&ok_table.rows()[0], "Forward_Disposition"),
         Some("accepted")
     );
     assert_eq!(
-        ok_table.rows()[0]
-            .get("Reverse_Disposition")
-            .and_then(AnswerValue::as_str),
+        row_str(&ok_table.rows()[0], "Reverse_Disposition"),
         Some("accepted")
     );
-    assert!(
-        ok_table.rows()[0]
-            .get("Sessions_Created")
-            .and_then(AnswerValue::as_u64)
-            .unwrap_or(0)
-            >= 1
-    );
+    assert!(row_u64(&ok_table.rows()[0], "Sessions_Created").unwrap_or(0) >= 1);
 
     // Negative / asymmetric case: server lacks a return gateway, so forward succeeds but return fails.
     let asym_dp = Dataplane::from_snapshot(&build_stateful_firewall_snapshot(false));
@@ -822,15 +605,11 @@ fn bidirectional_reachability_supports_stateful_firewall_and_detects_return_fail
         .expect("bidirectionalReachability asym failure filter");
     assert_eq!(only_failures.len(), 1);
     assert_eq!(
-        only_failures.rows()[0]
-            .get("Bidirectional_Success")
-            .and_then(AnswerValue::as_bool),
+        row_bool(&only_failures.rows()[0], "Bidirectional_Success"),
         Some(false)
     );
     assert_eq!(
-        only_failures.rows()[0]
-            .get("Reverse_Disposition")
-            .and_then(AnswerValue::as_str),
+        row_str(&only_failures.rows()[0], "Reverse_Disposition"),
         Some("no_route")
     );
 }
@@ -841,20 +620,13 @@ fn bidirectional_reachability_supports_stateful_firewall_and_detects_return_fail
 
 fn build_bgp_r1_config(target: IpPrefix) -> NeutralConfig {
     let mut r1 = NeutralConfig::new();
-    let mut r1_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r1_e0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 1, 30));
-    r1.interfaces
-        .insert("GigabitEthernet0/0".to_string(), r1_e0);
-
-    let mut r1_e1 = NeutralInterface::new("GigabitEthernet0/1");
-    r1_e1.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 5, 30));
-    r1.interfaces
-        .insert("GigabitEthernet0/1".to_string(), r1_e1);
-
-    let mut r1_lan = NeutralInterface::new("GigabitEthernet0/2");
-    r1_lan.l3_mut().ipv4_addresses.push(v4(203, 0, 113, 1, 24));
-    r1.interfaces
-        .insert("GigabitEthernet0/2".to_string(), r1_lan);
+    for (n, c) in [
+        ("GigabitEthernet0/0", "192.0.2.1/30"),
+        ("GigabitEthernet0/1", "192.0.2.5/30"),
+        ("GigabitEthernet0/2", "203.0.113.1/24"),
+    ] {
+        add_v4(&mut r1, n, c);
+    }
 
     r1.policy_mut().prefix_lists.insert(
         "PL_TARGET".to_string(),
@@ -869,42 +641,32 @@ fn build_bgp_r1_config(target: IpPrefix) -> NeutralConfig {
             }],
         },
     );
-    r1.policy_mut().route_policies.insert(
-        "EXPORT_PERMIT".to_string(),
-        RoutePolicy {
-            name: "EXPORT_PERMIT".to_string(),
-            statements: vec![RoutePolicyStatement {
-                sequence: Some(10),
-                match_prefix_lists: vec!["PL_TARGET".to_string()],
-                ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-            }],
-        },
-    );
-    r1.policy_mut().route_policies.insert(
-        "EXPORT_DENY".to_string(),
-        RoutePolicy {
-            name: "EXPORT_DENY".to_string(),
-            statements: vec![RoutePolicyStatement {
-                sequence: Some(10),
-                match_prefix_lists: vec!["PL_TARGET".to_string()],
-                ..RoutePolicyStatement::new(RoutePolicyAction::Deny)
-            }],
-        },
-    );
+    for (name, action) in [
+        ("EXPORT_PERMIT", RoutePolicyAction::Permit),
+        ("EXPORT_DENY", RoutePolicyAction::Deny),
+    ] {
+        r1.policy_mut().route_policies.insert(
+            name.to_string(),
+            RoutePolicy {
+                name: name.to_string(),
+                statements: vec![RoutePolicyStatement {
+                    sequence: Some(10),
+                    match_prefix_lists: vec!["PL_TARGET".to_string()],
+                    ..RoutePolicyStatement::new(action)
+                }],
+            },
+        );
+    }
 
     let mut bgp1 = BgpProcess::new(65_001);
     bgp1.router_id = Some(Ipv4Addr::new(192, 0, 2, 1));
     bgp1.networks.push(target);
-
-    let mut n_r2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)));
-    n_r2.remote_as = Some(65_002);
-    n_r2.export_policy = Some("EXPORT_PERMIT".to_string());
-    bgp1.neighbors.insert(n_r2.peer_ip, n_r2);
-
-    let mut n_r3 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 6)));
-    n_r3.remote_as = Some(65_003);
-    n_r3.export_policy = Some("EXPORT_DENY".to_string());
-    bgp1.neighbors.insert(n_r3.peer_ip, n_r3);
+    for (peer_oct, ras, pol) in [(2, 65_002, "EXPORT_PERMIT"), (6, 65_003, "EXPORT_DENY")] {
+        let mut n = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, peer_oct)));
+        n.remote_as = Some(ras);
+        n.export_policy = Some(pol.to_string());
+        bgp1.neighbors.insert(n.peer_ip, n);
+    }
     r1.routing.bgp_processes.push(bgp1);
     r1
 }
@@ -914,10 +676,7 @@ fn build_bgp_prefix_tracer_snapshot() -> NetworkSnapshot {
     let r1 = build_bgp_r1_config(target);
 
     let mut r2 = NeutralConfig::new();
-    let mut r2_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r2_e0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 2, 30));
-    r2.interfaces
-        .insert("GigabitEthernet0/0".to_string(), r2_e0);
+    add_v4(&mut r2, "GigabitEthernet0/0", "192.0.2.2/30");
     r2.policy_mut().route_policies.insert(
         "IMPORT_ALL".to_string(),
         RoutePolicy {
@@ -937,25 +696,11 @@ fn build_bgp_prefix_tracer_snapshot() -> NetworkSnapshot {
     r2.routing.bgp_processes.push(bgp2);
 
     let mut r3 = NeutralConfig::new();
-    let mut r3_e0 = NeutralInterface::new("GigabitEthernet0/0");
-    r3_e0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 6, 30));
-    r3.interfaces
-        .insert("GigabitEthernet0/0".to_string(), r3_e0);
-    // Unresolved static route on r3 (next-hop 198.51.100.254 has no route) -> rejected.
-    r3.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.to_string(),
-        prefix: target,
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 254)),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    add_v4(&mut r3, "GigabitEthernet0/0", "192.0.2.6/30");
+    r3.routing.static_routes.push(static_route_v4(
+        v4(203, 0, 113, 0, 24),
+        Ipv4Addr::new(198, 51, 100, 254),
+    ));
     let mut bgp3 = BgpProcess::new(65_003);
     bgp3.router_id = Some(Ipv4Addr::new(192, 0, 2, 6));
     let mut n_r1_from_r3 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5)));
@@ -963,10 +708,7 @@ fn build_bgp_prefix_tracer_snapshot() -> NetworkSnapshot {
     bgp3.neighbors.insert(n_r1_from_r3.peer_ip, n_r1_from_r3);
     r3.routing.bgp_processes.push(bgp3);
 
-    NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2))
-        .with_device("r3", NeutralDeviceConfig::from_model(r3))
+    snap_from_models([("r1", r1), ("r2", r2), ("r3", r3)])
 }
 
 #[test]
@@ -987,42 +729,24 @@ fn prefix_tracer_reports_installed_routes_and_bgp_policy_decisions() {
         ]
     );
 
-    // r1 connected route installed.
-    assert!(table.rows().iter().any(|r| {
-        r.get("Node").and_then(AnswerValue::as_str) == Some("r1")
-            && r.get("Protocol").and_then(AnswerValue::as_str) == Some("connected")
-            && r.get("Decision").and_then(AnswerValue::as_str) == Some("installed")
-    }));
-    // r1 export policy permitted to r2 (192.0.2.2) and denied to r3 (192.0.2.6).
-    assert!(table.rows().iter().any(|r| {
-        r.get("Node").and_then(AnswerValue::as_str) == Some("r1")
-            && r.get("Protocol").and_then(AnswerValue::as_str) == Some("bgp_export")
-            && r.get("Next_Hop").and_then(AnswerValue::as_str) == Some("192.0.2.2")
-            && r.get("Decision").and_then(AnswerValue::as_str) == Some("permitted")
-    }));
-    assert!(table.rows().iter().any(|r| {
-        r.get("Node").and_then(AnswerValue::as_str) == Some("r1")
-            && r.get("Protocol").and_then(AnswerValue::as_str) == Some("bgp_export")
-            && r.get("Next_Hop").and_then(AnswerValue::as_str) == Some("192.0.2.6")
-            && r.get("Decision").and_then(AnswerValue::as_str) == Some("denied")
-    }));
-    // r2 installed eBGP route and permitted import policy.
-    assert!(table.rows().iter().any(|r| {
-        r.get("Node").and_then(AnswerValue::as_str) == Some("r2")
-            && r.get("Protocol").and_then(AnswerValue::as_str) == Some("ebgp")
-            && r.get("Decision").and_then(AnswerValue::as_str) == Some("installed")
-    }));
-    assert!(table.rows().iter().any(|r| {
-        r.get("Node").and_then(AnswerValue::as_str) == Some("r2")
-            && r.get("Protocol").and_then(AnswerValue::as_str) == Some("bgp_import")
-            && r.get("Decision").and_then(AnswerValue::as_str) == Some("permitted")
-    }));
-    // r3 rejected unresolved static route.
-    assert!(table.rows().iter().any(|r| {
-        r.get("Node").and_then(AnswerValue::as_str) == Some("r3")
-            && r.get("Protocol").and_then(AnswerValue::as_str) == Some("static")
-            && r.get("Decision").and_then(AnswerValue::as_str) == Some("rejected")
-    }));
+    for (node, proto, nh, decision) in [
+        ("r1", "connected", None, "installed"),
+        ("r1", "bgp_export", Some("192.0.2.2"), "permitted"),
+        ("r1", "bgp_export", Some("192.0.2.6"), "denied"),
+        ("r2", "ebgp", None, "installed"),
+        ("r2", "bgp_import", None, "permitted"),
+        ("r3", "static", None, "rejected"),
+    ] {
+        assert!(
+            table.rows().iter().any(|r| {
+                row_str(r, "Node") == Some(node)
+                    && row_str(r, "Protocol") == Some(proto)
+                    && row_str(r, "Decision") == Some(decision)
+                    && nh.is_none_or(|exp| row_str(r, "Next_Hop") == Some(exp))
+            }),
+            "missing prefix_tracer row ({node}, {proto}, {nh:?}, {decision})"
+        );
+    }
 
     // Node filter restricts output.
     let r2_only = PrefixTracerQuestion::new(target)
@@ -1033,7 +757,7 @@ fn prefix_tracer_reports_installed_routes_and_bgp_policy_decisions() {
         r2_only
             .rows()
             .iter()
-            .all(|r| r.get("Node").and_then(AnswerValue::as_str) == Some("r2"))
+            .all(|r| row_str(r, "Node") == Some("r2"))
     );
 
     // Negative case: unadvertised prefix yields 0 rows.
@@ -1061,16 +785,8 @@ fn filter_table_projects_columns_and_evaluates_eq_ne_regex_predicates() {
     assert_eq!(eq_table.columns()[0].name, "Node");
     assert_eq!(eq_table.columns()[1].name, "Next_Hop");
     assert_eq!(eq_table.len(), 1);
-    assert_eq!(
-        eq_table.rows()[0].get("Node").and_then(AnswerValue::as_str),
-        Some("r1")
-    );
-    assert_eq!(
-        eq_table.rows()[0]
-            .get("Next_Hop")
-            .and_then(AnswerValue::as_str),
-        Some("192.0.2.6")
-    );
+    assert_eq!(row_str(&eq_table.rows()[0], "Node"), Some("r1"));
+    assert_eq!(row_str(&eq_table.rows()[0], "Next_Hop"), Some("192.0.2.6"));
 
     // Filter with `!=` and structured predicate.
     let ne_table = FilterTableQuestion::new()
@@ -1087,7 +803,7 @@ fn filter_table_projects_columns_and_evaluates_eq_ne_regex_predicates() {
         ne_table
             .rows()
             .iter()
-            .all(|r| r.get("Node").and_then(AnswerValue::as_str) != Some("r1"))
+            .all(|r| row_str(r, "Node") != Some("r1"))
     );
 
     // Filter with `~=` regex.
@@ -1096,12 +812,12 @@ fn filter_table_projects_columns_and_evaluates_eq_ne_regex_predicates() {
         .execute(&base)
         .expect("filterTable ~=");
     assert!(!re_table.is_empty());
-    assert!(re_table.rows().iter().all(|r| {
-        matches!(
-            r.get("Protocol").and_then(AnswerValue::as_str),
-            Some("bgp_export" | "bgp_import")
-        )
-    }));
+    assert!(
+        re_table
+            .rows()
+            .iter()
+            .all(|r| { matches!(row_str(r, "Protocol"), Some("bgp_export" | "bgp_import")) })
+    );
 }
 
 #[test]
@@ -1109,24 +825,12 @@ fn filter_table_rejects_invalid_predicates_regex_and_columns() {
     let dp = Dataplane::from_snapshot(&build_bgp_prefix_tracer_snapshot());
     let base = PrefixTracerQuestion::new(IpPrefix::V4(v4(203, 0, 113, 0, 24))).execute(&dp);
 
-    assert!(matches!(
-        FilterTableQuestion::new()
-            .with_filter("Node contains r1")
-            .execute(&base),
-        Err(QuestionError::InvalidParameter(_))
-    ));
-    assert!(matches!(
-        FilterTableQuestion::new()
-            .with_filter("== r1")
-            .execute(&base),
-        Err(QuestionError::InvalidParameter(_))
-    ));
-    assert!(matches!(
-        FilterTableQuestion::new()
-            .with_filter("Node ~= [unclosed")
-            .execute(&base),
-        Err(QuestionError::InvalidParameter(_))
-    ));
+    for bad in ["Node contains r1", "== r1", "Node ~= [unclosed"] {
+        assert!(matches!(
+            FilterTableQuestion::new().with_filter(bad).execute(&base),
+            Err(QuestionError::InvalidParameter(_))
+        ));
+    }
     assert!(matches!(
         FilterTableQuestion::new()
             .with_columns(vec!["NonExistent".to_string()])

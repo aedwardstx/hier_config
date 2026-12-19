@@ -20,10 +20,10 @@ use std::sync::Arc;
 use hier_config_core::regex_cache::MatchRegex;
 use hier_config_dataplane::{
     BddArena, BddId, BddLimitError, BgpRoute, CompactNextHop, DEFAULT_MAX_BDD_NODES, Dataplane,
-    FibAction, Flow, FlowDisposition, HeaderSpace, IpPrefix as HsIpPrefix,
-    Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix, MAX_TRACEROUTE_HOPS, PrefixId,
-    RouteProtocol, StartLocation, SymbolicReachabilityEngine, Trace, TracerouteEngine, VrfFib,
-    canonical_prefix, compile_acl_to_bdds, compile_ipv6_acl_to_bdds, expand_object_groups_cow,
+    FibAction, FlowDisposition, HeaderSpace, IpPrefix as HsIpPrefix, Ipv4Prefix as HsIpv4Prefix,
+    Ipv6Prefix as HsIpv6Prefix, MAX_TRACEROUTE_HOPS, PrefixId, RouteProtocol, StartLocation,
+    SymbolicReachabilityEngine, Trace, TracerouteEngine, VrfFib, canonical_prefix,
+    compile_acl_to_bdds, compile_ipv6_acl_to_bdds, expand_object_groups_cow,
 };
 use hier_config_ir::{
     AclAction, AclLine, BgpNeighbor, BgpProcess, DEFAULT_VRF, IpAccessList, IpPrefix as IrIpPrefix,
@@ -33,7 +33,11 @@ use hier_config_ir::{
 };
 use hier_config_topology::NetworkSnapshot;
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerColumn, AnswerRow, AnswerTable, AnswerValue};
+use crate::dsl::{
+    acl_action_name, all_snapshot_start_locations, flow_to_value, format_start_location,
+    matches_filter as matches_filter_list, trace_to_value, traces_to_value,
+};
 use crate::questions::{HeaderConstraint, QuestionError, disposition_name};
 use crate::unknowns::UnknownsLedger;
 
@@ -56,107 +60,12 @@ const FAILURE_DISPOSITIONS: [FlowDisposition; 6] = [
 // Shared formatting and collection helpers
 // ============================================================================
 
-const fn acl_action_name(action: AclAction) -> &'static str {
-    match action {
-        AclAction::Permit => "permit",
-        AclAction::Deny => "deny",
-    }
-}
-
 const fn route_protocol_name(protocol: RouteProtocol) -> &'static str {
     match protocol {
-        RouteProtocol::Connected => "connected",
-        RouteProtocol::Static => "static",
-        RouteProtocol::Ospf => "ospf",
-        RouteProtocol::OspfInterArea => "ospf_inter_area",
-        RouteProtocol::OspfE1 => "ospf_e1",
-        RouteProtocol::OspfE2 => "ospf_e2",
-        RouteProtocol::IsisL1 => "isis_l1",
-        RouteProtocol::IsisL2 => "isis_l2",
-        RouteProtocol::Ebgp => "ebgp",
-        RouteProtocol::Ibgp => "ibgp",
-        RouteProtocol::EvpnType5 => "evpn_type5",
         RouteProtocol::EigrpInternal => "eigrp",
         RouteProtocol::EigrpExternal => "eigrpEX",
-        RouteProtocol::Rip => "rip",
+        other => crate::dsl::route_protocol_name(other),
     }
-}
-
-fn format_start_location(start: &StartLocation) -> String {
-    match start {
-        StartLocation::NodeVrf { node, vrf } => format!("{node}[vrf={vrf}]"),
-        StartLocation::Interface { node, interface } => format!("{node}[{interface}]"),
-    }
-}
-
-fn matches_filter_list(allowed: &[String], candidate: &str) -> bool {
-    allowed.is_empty() || allowed.iter().any(|item| item == candidate)
-}
-
-fn flow_to_value(flow: Flow) -> AnswerValue {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "src_ip".to_string(),
-        AnswerValue::from(flow.src_ip.to_string()),
-    );
-    map.insert(
-        "dst_ip".to_string(),
-        AnswerValue::from(flow.dst_ip.to_string()),
-    );
-    map.insert(
-        "ip_protocol".to_string(),
-        AnswerValue::from(flow.ip_protocol),
-    );
-    map.insert("src_port".to_string(), AnswerValue::from(flow.src_port));
-    map.insert("dst_port".to_string(), AnswerValue::from(flow.dst_port));
-    map.insert("icmp_type".to_string(), AnswerValue::from(flow.icmp_type));
-    map.insert("icmp_code".to_string(), AnswerValue::from(flow.icmp_code));
-    map.insert(
-        "tcp_flags".to_string(),
-        AnswerValue::from(flow.tcp_flags.bits()),
-    );
-    AnswerValue::Map(map)
-}
-
-fn trace_to_value(trace: &Trace) -> AnswerValue {
-    let hops = trace
-        .hops
-        .iter()
-        .map(|h| AnswerValue::from(format!("{}({})", h.node, h.vrf)))
-        .collect();
-    let mut map = BTreeMap::new();
-    map.insert(
-        "disposition".to_string(),
-        AnswerValue::from(disposition_name(trace.disposition)),
-    );
-    map.insert("hops".to_string(), AnswerValue::List(hops));
-    AnswerValue::Map(map)
-}
-
-fn traces_to_value(traces: &[Trace]) -> AnswerValue {
-    AnswerValue::List(traces.iter().map(trace_to_value).collect())
-}
-
-fn all_snapshot_start_locations(snapshot: &NetworkSnapshot) -> Vec<StartLocation> {
-    let mut locs = BTreeSet::new();
-    for (node, device) in snapshot.devices() {
-        locs.insert(StartLocation::node_vrf(node.clone(), DEFAULT_VRF));
-        for vrf in device.neutral.vrfs.keys() {
-            locs.insert(StartLocation::node_vrf(node.clone(), vrf.clone()));
-        }
-        for iface in device.neutral.interfaces.values() {
-            if let Some(vrf) = iface.vrf() {
-                locs.insert(StartLocation::node_vrf(node.clone(), vrf.to_string()));
-            }
-        }
-    }
-    for (host_name, host) in snapshot.hosts() {
-        locs.insert(StartLocation::node_vrf(
-            host_name.clone(),
-            host.effective_vrf(),
-        ));
-    }
-    locs.into_iter().collect()
 }
 
 fn format_ip_protocol(proto: IpProtocol) -> String {
@@ -190,74 +99,75 @@ fn format_port_ranges(ports: &[hier_config_ir::PortRange]) -> String {
     out
 }
 
-fn format_ipv4_acl_line(line: &AclLine) -> String {
+#[allow(clippy::too_many_arguments)]
+fn format_acl_line_common<P: std::fmt::Display>(
+    sequence: Option<u32>,
+    name: Option<&str>,
+    action: AclAction,
+    protocol: IpProtocol,
+    src_prefix: Option<P>,
+    src_ports: &[hier_config_ir::PortRange],
+    dst_prefix: Option<P>,
+    dst_ports: &[hier_config_ir::PortRange],
+) -> String {
     let mut out = String::new();
-    if let Some(seq) = line.sequence {
+    if let Some(seq) = sequence {
         let _ = write!(out, "{seq} ");
     }
-    if let Some(name) = &line.name {
-        let _ = write!(out, "[{name}] ");
+    if let Some(n) = name {
+        let _ = write!(out, "[{n}] ");
     }
     let _ = write!(
         out,
         "{} {}",
-        acl_action_name(line.action),
-        format_ip_protocol(line.protocol)
+        acl_action_name(action),
+        format_ip_protocol(protocol)
     );
-    match line.src_prefix {
+    match src_prefix {
         Some(p) => {
             let _ = write!(out, " {p}");
         }
         None => out.push_str(" any"),
     }
-    if !line.src_ports.is_empty() {
-        let _ = write!(out, " sport {}", format_port_ranges(&line.src_ports));
+    if !src_ports.is_empty() {
+        let _ = write!(out, " sport {}", format_port_ranges(src_ports));
     }
-    match line.dst_prefix {
+    match dst_prefix {
         Some(p) => {
             let _ = write!(out, " {p}");
         }
         None => out.push_str(" any"),
     }
-    if !line.dst_ports.is_empty() {
-        let _ = write!(out, " dport {}", format_port_ranges(&line.dst_ports));
+    if !dst_ports.is_empty() {
+        let _ = write!(out, " dport {}", format_port_ranges(dst_ports));
     }
     out
 }
 
+fn format_ipv4_acl_line(line: &AclLine) -> String {
+    format_acl_line_common(
+        line.sequence,
+        line.name.as_deref(),
+        line.action,
+        line.protocol,
+        line.src_prefix,
+        &line.src_ports,
+        line.dst_prefix,
+        &line.dst_ports,
+    )
+}
+
 fn format_ipv6_acl_line(line: &Ipv6AclLine) -> String {
-    let mut out = String::new();
-    if let Some(seq) = line.sequence {
-        let _ = write!(out, "{seq} ");
-    }
-    if let Some(name) = &line.name {
-        let _ = write!(out, "[{name}] ");
-    }
-    let _ = write!(
-        out,
-        "{} {}",
-        acl_action_name(line.action),
-        format_ip_protocol(line.protocol)
-    );
-    match line.src_prefix {
-        Some(p) => {
-            let _ = write!(out, " {p}");
-        }
-        None => out.push_str(" any"),
-    }
-    if !line.src_ports.is_empty() {
-        let _ = write!(out, " sport {}", format_port_ranges(&line.src_ports));
-    }
-    match line.dst_prefix {
-        Some(p) => {
-            let _ = write!(out, " {p}");
-        }
-        None => out.push_str(" any"),
-    }
-    if !line.dst_ports.is_empty() {
-        let _ = write!(out, " dport {}", format_port_ranges(&line.dst_ports));
-    }
-    out
+    format_acl_line_common(
+        line.sequence,
+        line.name.as_deref(),
+        line.action,
+        line.protocol,
+        line.src_prefix,
+        &line.src_ports,
+        line.dst_prefix,
+        &line.dst_ports,
+    )
 }
 
 fn format_static_next_hop(nh: &StaticRouteNextHop) -> String {
@@ -273,11 +183,7 @@ fn format_static_next_hop(nh: &StaticRouteNextHop) -> String {
 }
 
 fn flow_traces_columns() -> Vec<AnswerColumn> {
-    vec![
-        AnswerColumn::new("Flow", AnswerColumnType::Object),
-        AnswerColumn::new("Traces", AnswerColumnType::List),
-        AnswerColumn::new("TraceCount", AnswerColumnType::Integer),
-    ]
+    answer_columns! { "Flow": Obj, "Traces": List, "TraceCount": Int }
 }
 
 // ============================================================================
@@ -299,41 +205,15 @@ pub struct DetectLoopsQuestion {
     pub max_bdd_nodes: Option<usize>,
 }
 
+impl_question_builders!(DetectLoopsQuestion {
+    new_default,
+    push start_locations: StartLocation => with_start_location,
+    set headers: HeaderConstraint => with_headers,
+    const_some max_hops: usize => with_max_hops,
+    const_some max_bdd_nodes: usize => with_max_bdd_nodes,
+});
+
 impl DetectLoopsQuestion {
-    /// Creates a new [`DetectLoopsQuestion`] inspecting all snapshot VRFs and headers.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Adds a [`StartLocation`] to inspect.
-    #[must_use]
-    pub fn with_start_location(mut self, start: StartLocation) -> Self {
-        self.start_locations.push(start);
-        self
-    }
-
-    /// Sets the [`HeaderConstraint`] restricting analyzed packets.
-    #[must_use]
-    pub fn with_headers(mut self, headers: HeaderConstraint) -> Self {
-        self.headers = headers;
-        self
-    }
-
-    /// Overrides the maximum hop count per path.
-    #[must_use]
-    pub const fn with_max_hops(mut self, max_hops: usize) -> Self {
-        self.max_hops = Some(max_hops);
-        self
-    }
-
-    /// Overrides the BDD node budget.
-    #[must_use]
-    pub const fn with_max_bdd_nodes(mut self, max_bdd_nodes: usize) -> Self {
-        self.max_bdd_nodes = Some(max_bdd_nodes);
-        self
-    }
-
-    /// Executes loop detection over `dataplane`, returning an [`AnswerTable`] with
     /// columns `Flow`, `Traces`, and `TraceCount`.
     ///
     /// # Errors
@@ -392,46 +272,18 @@ impl DetectLoopsQuestion {
                             .into_iter()
                             .filter(|t| t.disposition == FlowDisposition::Loop)
                             .collect();
-                        local_rows.push(
-                            AnswerRow::new()
-                                .with_value("Flow", flow_to_value(witness))
-                                .with_value("Traces", traces_to_value(&loop_traces))
-                                .with_value("TraceCount", loop_traces.len()),
-                        );
+                        local_rows.push(answer_row! {
+                            "Flow" => flow_to_value(witness),
+                            "Traces" => traces_to_value(&loop_traces),
+                            "TraceCount" => loop_traces.len(),
+                        });
                     }
                 }
             }
             Ok(local_rows)
         };
 
-        let workers = if starts.len() >= 16 {
-            std::thread::available_parallelism()
-                .map_or(1, std::num::NonZeroUsize::get)
-                .min(starts.len() / 8)
-                .max(1)
-        } else {
-            1
-        };
-
-        let rows = if workers <= 1 {
-            eval_chunk(&starts)?
-        } else {
-            let chunk_len = starts.len().div_ceil(workers);
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = starts
-                    .chunks(chunk_len)
-                    .map(|chunk| scope.spawn(move || eval_chunk(chunk)))
-                    .collect();
-                let mut combined = Vec::new();
-                for handle in handles {
-                    let part = handle
-                        .join()
-                        .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
-                    combined.extend(part);
-                }
-                Ok::<Vec<AnswerRow>, QuestionError>(combined)
-            })?
-        };
+        let rows = crate::dsl::parallel_eval_chunks(&starts, eval_chunk)?;
 
         Ok(AnswerTable::new("detect_loops", flow_traces_columns()).with_rows(rows))
     }
@@ -708,6 +560,32 @@ fn sweep_bucket_events(
         let mut graph_changed = false;
         let mut edge_added_or_modified = false;
 
+        let update_stack = |stack: &mut Vec<(u8, u32)>,
+                            is_enter: bool,
+                            plen: u8,
+                            action_id: u32,
+                            old_act: u32,
+                            non_empty: &mut usize|
+         -> (i8, u32) {
+            if is_enter {
+                stack.push((plen, action_id));
+            } else if let Some(pos_in_stack) =
+                stack.iter().rposition(|&item| item == (plen, action_id))
+            {
+                stack.swap_remove(pos_in_stack);
+            }
+            let (new_plen, new_act) = stack
+                .iter()
+                .max_by_key(|&&(l, _)| l)
+                .map_or((-1i8, 0u32), |&(l, id)| (i8::try_from(l).unwrap_or(32), id));
+            if old_act == 0 && new_act != 0 {
+                *non_empty += 1;
+            } else if old_act != 0 && new_act == 0 {
+                *non_empty -= 1;
+            }
+            (new_plen, new_act)
+        };
+
         while idx < events.len() && events[idx].pos() == pos {
             let ev = events[idx];
             if ev.slot_idx != u32::MAX {
@@ -717,47 +595,25 @@ fn sweep_bucket_events(
                 if slot < num_vrfs {
                     let vrf_idx = slot;
                     let g = vrf_to_group[vrf_idx];
-                    let old_eff = if g == u32::MAX {
-                        local_cur_action[vrf_idx]
-                    } else {
-                        let g_idx = g as usize;
-                        if local_cur_plen[vrf_idx] >= group_cur_plen[g_idx] {
-                            local_cur_action[vrf_idx]
+                    let eff = |l_plen: i8, l_act: u32| -> u32 {
+                        if g == u32::MAX || l_plen >= group_cur_plen[g as usize] {
+                            l_act
                         } else {
-                            group_cur_action[g_idx]
+                            group_cur_action[g as usize]
                         }
                     };
-                    let stack = &mut local_stacks[vrf_idx];
-                    if ev.is_enter() {
-                        stack.push((plen, action_id));
-                    } else if let Some(pos_in_stack) =
-                        stack.iter().rposition(|&item| item == (plen, action_id))
-                    {
-                        stack.swap_remove(pos_in_stack);
-                    }
-                    let (new_plen, new_act) = stack
-                        .iter()
-                        .max_by_key(|&&(l, _)| l)
-                        .map_or((-1i8, 0u32), |&(l, id)| (i8::try_from(l).unwrap_or(32), id));
-                    let old_local_act = local_cur_action[vrf_idx];
-                    if old_local_act == 0 && new_act != 0 {
-                        non_empty_local += 1;
-                    } else if old_local_act != 0 && new_act == 0 {
-                        non_empty_local -= 1;
-                    }
+                    let old_eff = eff(local_cur_plen[vrf_idx], local_cur_action[vrf_idx]);
+                    let (new_plen, new_act) = update_stack(
+                        &mut local_stacks[vrf_idx],
+                        ev.is_enter(),
+                        plen,
+                        action_id,
+                        local_cur_action[vrf_idx],
+                        &mut non_empty_local,
+                    );
                     local_cur_plen[vrf_idx] = new_plen;
                     local_cur_action[vrf_idx] = new_act;
-
-                    let new_eff = if g == u32::MAX {
-                        new_act
-                    } else {
-                        let g_idx = g as usize;
-                        if new_plen >= group_cur_plen[g_idx] {
-                            new_act
-                        } else {
-                            group_cur_action[g_idx]
-                        }
-                    };
+                    let new_eff = eff(new_plen, new_act);
                     if new_eff != old_eff {
                         graph_changed = true;
                         if new_eff != 0 {
@@ -766,26 +622,17 @@ fn sweep_bucket_events(
                     }
                 } else {
                     let g_idx = slot - num_vrfs;
-                    let stack = &mut group_stacks[g_idx];
-                    if ev.is_enter() {
-                        stack.push((plen, action_id));
-                    } else if let Some(pos_in_stack) =
-                        stack.iter().rposition(|&item| item == (plen, action_id))
-                    {
-                        stack.swap_remove(pos_in_stack);
-                    }
-                    let (new_plen, new_act) = stack
-                        .iter()
-                        .max_by_key(|&&(l, _)| l)
-                        .map_or((-1i8, 0u32), |&(l, id)| (i8::try_from(l).unwrap_or(32), id));
                     let old_plen = group_cur_plen[g_idx];
                     let old_act = group_cur_action[g_idx];
+                    let (new_plen, new_act) = update_stack(
+                        &mut group_stacks[g_idx],
+                        ev.is_enter(),
+                        plen,
+                        action_id,
+                        old_act,
+                        &mut non_empty_groups,
+                    );
                     if new_plen != old_plen || new_act != old_act {
-                        if old_act == 0 && new_act != 0 {
-                            non_empty_groups += 1;
-                        } else if old_act != 0 && new_act == 0 {
-                            non_empty_groups -= 1;
-                        }
                         group_cur_plen[g_idx] = new_plen;
                         group_cur_action[g_idx] = new_act;
                         graph_changed = true;
@@ -932,27 +779,10 @@ fn prune_loop_free_ipv4_intervals(dataplane: &Dataplane, max_hops: usize) -> Opt
 
     // Precompute IPv4 Layer 3 adjacency lookup `node1 -> Vec<(iface1, peer_v4_bits, dst_vrf_idx)>`
     // sorted by `peer_v4_bits` for O(log deg) lookup without per-FIB allocations.
-    let mut l3_ipv4_by_node: HashMap<&str, Vec<(&str, u32, usize)>> =
-        HashMap::with_capacity(dataplane.fibs().len());
-    for edge in dataplane.topology().layer3.edges() {
-        let IpAddr::V4(peer_v4) = edge.ip2 else {
-            continue;
-        };
-        let dst_vrf = snapshot
-            .device(&edge.node2.node)
-            .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
-            .and_then(|i| i.vrf())
-            .unwrap_or(DEFAULT_VRF);
-        if let Some(&dst_idx) = vrf_indices.get(&(edge.node2.node.as_str(), dst_vrf)) {
-            l3_ipv4_by_node
-                .entry(edge.node1.node.as_str())
-                .or_default()
-                .push((edge.node1.interface.as_str(), peer_v4.to_bits(), dst_idx));
-        }
-    }
-    for nbrs in l3_ipv4_by_node.values_mut() {
-        nbrs.sort_unstable_by_key(|x| x.1);
-    }
+    let l3_ipv4_by_node = build_l3_neighbors_by_node(dataplane, &vrf_indices, |ip| match ip {
+        IpAddr::V4(v4) => Some(v4.to_bits()),
+        IpAddr::V6(_) => None,
+    });
 
     // Group VRFs by `(Arc::as_ptr(relative_fib), resolved_shared_action_ids)` so each
     // equivalence class of shared `RelativeVrfFib` tries is walked and swept ONCE, while
@@ -1329,30 +1159,13 @@ fn collect_suspect_ipv6_prefixes(
     }
 
     const NO_TARGET: u32 = u32::MAX;
-    let snapshot = dataplane.snapshot();
     let num_vrfs = vrf_list.len();
     let num_vrfs_u32 = u32::try_from(num_vrfs).unwrap_or(u32::MAX - 1);
 
-    let mut l3_v6_by_node: HashMap<&str, Vec<(&str, u128, usize)>> = HashMap::new();
-    for edge in dataplane.topology().layer3.edges() {
-        let IpAddr::V6(peer_v6) = edge.ip2 else {
-            continue;
-        };
-        let dst_vrf = snapshot
-            .device(&edge.node2.node)
-            .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
-            .and_then(|i| i.vrf())
-            .unwrap_or(DEFAULT_VRF);
-        if let Some(&dst_idx) = vrf_indices.get(&(edge.node2.node.as_str(), dst_vrf)) {
-            l3_v6_by_node
-                .entry(edge.node1.node.as_str())
-                .or_default()
-                .push((edge.node1.interface.as_str(), peer_v6.to_bits(), dst_idx));
-        }
-    }
-    for nbrs in l3_v6_by_node.values_mut() {
-        nbrs.sort_unstable_by_key(|x| x.1);
-    }
+    let l3_v6_by_node = build_l3_neighbors_by_node(dataplane, vrf_indices, |ip| match ip {
+        IpAddr::V6(v6) => Some(v6.to_bits()),
+        IpAddr::V4(_) => None,
+    });
 
     let mut multi_targets: Vec<Vec<usize>> = Vec::new();
     let mut multi_intern: HashMap<Vec<usize>, u32> = HashMap::new();
@@ -1785,7 +1598,7 @@ fn forwarding_graph_has_loop_or_exceeds_hops(
     false
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 fn dfs_check_node(
     u: usize,
     graph: SweepGraph<'_>,
@@ -1800,48 +1613,32 @@ fn dfs_check_node(
     let mut max_child_depth = 0usize;
     let num_vrfs = graph.num_vrfs();
 
+    let mut visit_child = |v: usize, fast_leaf: bool, max_d: &mut usize| -> bool {
+        if fast_leaf && graph.action(v) == 0 && peer_extra.is_none() {
+            *max_d = (*max_d).max(1);
+            return *max_d >= max_hops;
+        }
+        let st = state[v];
+        if st == visiting
+            || (st != done
+                && dfs_check_node(v, graph, peer_extra, max_hops, state, depth, visiting, done))
+        {
+            return true;
+        }
+        *max_d = (*max_d).max(depth[v] + 1);
+        *max_d >= max_hops
+    };
+
     let act_id = graph.action(u);
     if act_id != 0 {
         let act_usize = act_id as usize;
         if act_usize <= num_vrfs {
-            let v = act_usize - 1;
-            if graph.action(v) == 0 && peer_extra.is_none() {
-                max_child_depth = max_child_depth.max(1);
-            } else {
-                let st = state[v];
-                if st == visiting {
-                    return true;
-                }
-                if st != done
-                    && dfs_check_node(v, graph, peer_extra, max_hops, state, depth, visiting, done)
-                {
-                    return true;
-                }
-                max_child_depth = max_child_depth.max(depth[v] + 1);
-            }
-            if max_child_depth >= max_hops {
+            if visit_child(act_usize - 1, true, &mut max_child_depth) {
                 return true;
             }
         } else {
             for &v in &graph.multi_targets[act_usize - 1 - num_vrfs] {
-                if graph.action(v) == 0 && peer_extra.is_none() {
-                    max_child_depth = max_child_depth.max(1);
-                    if max_child_depth >= max_hops {
-                        return true;
-                    }
-                    continue;
-                }
-                let st = state[v];
-                if st == visiting {
-                    return true;
-                }
-                if st != done
-                    && dfs_check_node(v, graph, peer_extra, max_hops, state, depth, visiting, done)
-                {
-                    return true;
-                }
-                max_child_depth = max_child_depth.max(depth[v] + 1);
-                if max_child_depth >= max_hops {
+                if visit_child(v, true, &mut max_child_depth) {
                     return true;
                 }
             }
@@ -1850,20 +1647,7 @@ fn dfs_check_node(
 
     if let Some(extras) = peer_extra {
         for &(src, v) in extras {
-            if src != u {
-                continue;
-            }
-            let st = state[v];
-            if st == visiting {
-                return true;
-            }
-            if st != done
-                && dfs_check_node(v, graph, peer_extra, max_hops, state, depth, visiting, done)
-            {
-                return true;
-            }
-            max_child_depth = max_child_depth.max(depth[v] + 1);
-            if max_child_depth >= max_hops {
+            if src == u && visit_child(v, false, &mut max_child_depth) {
                 return true;
             }
         }
@@ -1951,8 +1735,51 @@ fn is_policy_free_transit_hop(
 
 /// Checks whether an ECMP FIB entry `(node, vrf, dst_ip, actions)` is provably
 /// disposition-symmetric: every branch traverses only policy-free L3 hops and
+fn resolve_single_policy_free_hop(
+    dataplane: &Dataplane,
+    node: &str,
+    egress_iface: &str,
+    arp_ip: Option<IpAddr>,
+    is_v6: bool,
+) -> Option<(String, String)> {
+    let l3 = &dataplane.topology().layer3;
+    let ep = hier_config_topology::NodeInterface::new(node, egress_iface);
+    let mut peers = l3.neighbors(&ep).into_iter().filter(|edge| {
+        edge.ip2.is_ipv6() == arp_ip.map_or(is_v6, |nh| nh.is_ipv6())
+            && arp_ip.is_none_or(|nh| {
+                dataplane
+                    .snapshot()
+                    .device(&edge.node2.node)
+                    .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
+                    .is_some_and(|i| match nh {
+                        IpAddr::V4(v4) => i.ipv4_addresses().iter().any(|a| a.addr() == v4),
+                        IpAddr::V6(v6) => i.ipv6_addresses().iter().any(|a| a.addr() == v6),
+                    })
+            })
+    });
+    let edge = peers.next()?;
+    if peers.next().is_some()
+        || !is_policy_free_transit_hop(
+            dataplane,
+            node,
+            egress_iface,
+            &edge.node2.node,
+            &edge.node2.interface,
+        )
+    {
+        return None;
+    }
+    let peer_node = edge.node2.node.clone();
+    let peer_vrf = dataplane
+        .snapshot()
+        .device(&peer_node)
+        .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
+        .and_then(|i| i.vrf().map(str::to_owned))
+        .unwrap_or_else(|| DEFAULT_VRF.to_owned());
+    Some((peer_node, peer_vrf))
+}
+
 /// reconverges at a common `(target_node, target_vrf)` with equal hop count.
-#[allow(clippy::too_many_lines)]
 fn is_symmetric_ecmp_entry(
     dataplane: &Dataplane,
     node: &str,
@@ -1962,127 +1789,12 @@ fn is_symmetric_ecmp_entry(
     if actions.len() < 2 {
         return true;
     }
-    let l3 = &dataplane.topology().layer3;
-    let mut branch_paths: Vec<Vec<(String, String)>> = Vec::with_capacity(actions.len());
-    for action in actions {
-        let FibAction::Forward {
-            egress_iface,
-            arp_ip,
-        } = action
-        else {
-            return false;
-        };
-        let ep = hier_config_topology::NodeInterface::new(node, egress_iface);
-        let mut peer_candidates = l3.neighbors(&ep).into_iter().filter(|edge| {
-            edge.ip2.is_ipv6() == arp_ip.map_or_else(|| dst_ip.is_ipv6(), |nh| nh.is_ipv6())
-                && arp_ip.is_none_or(|nh| {
-                    dataplane
-                        .snapshot()
-                        .device(&edge.node2.node)
-                        .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
-                        .is_some_and(|i| match nh {
-                            IpAddr::V4(v4) => i.ipv4_addresses().iter().any(|a| a.addr() == v4),
-                            IpAddr::V6(v6) => i.ipv6_addresses().iter().any(|a| a.addr() == v6),
-                        })
-                })
-        });
-        let Some(first_edge) = peer_candidates.next() else {
-            return false;
-        };
-        if peer_candidates.next().is_some() {
-            return false;
-        }
-        if !is_policy_free_transit_hop(
-            dataplane,
-            node,
-            egress_iface,
-            &first_edge.node2.node,
-            &first_edge.node2.interface,
-        ) {
-            return false;
-        }
-        let mut cur_node = first_edge.node2.node.clone();
-        let mut cur_vrf = dataplane
-            .snapshot()
-            .device(&cur_node)
-            .and_then(|d| d.neutral.interfaces.get(&first_edge.node2.interface))
-            .and_then(|i| i.vrf().map(str::to_owned))
-            .unwrap_or_else(|| DEFAULT_VRF.to_owned());
-        let mut path = vec![(cur_node.clone(), cur_vrf.clone())];
-        let mut visited = BTreeSet::new();
-        visited.insert(node.to_owned());
-        visited.insert(cur_node.clone());
-        for _ in 0..16 {
-            let Some(fib) = dataplane
-                .fibs()
-                .get(&cur_node)
-                .and_then(|m| m.get(&cur_vrf))
-            else {
-                break;
-            };
-            let Some(next_actions) = fib.lookup(dst_ip) else {
-                break;
-            };
-            if next_actions.len() != 1 {
-                break;
-            }
-            let FibAction::Forward {
-                egress_iface: next_if,
-                arp_ip: next_nh,
-            } = &next_actions[0]
-            else {
-                break;
-            };
-            let next_ep = hier_config_topology::NodeInterface::new(&cur_node, next_if);
-            let mut peers = l3.neighbors(&next_ep).into_iter().filter(|edge| {
-                edge.ip2.is_ipv6() == next_nh.map_or_else(|| dst_ip.is_ipv6(), |nh| nh.is_ipv6())
-                    && next_nh.is_none_or(|nh| {
-                        dataplane
-                            .snapshot()
-                            .device(&edge.node2.node)
-                            .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
-                            .is_some_and(|i| match nh {
-                                IpAddr::V4(v4) => i.ipv4_addresses().iter().any(|a| a.addr() == v4),
-                                IpAddr::V6(v6) => i.ipv6_addresses().iter().any(|a| a.addr() == v6),
-                            })
-                    })
-            });
-            let Some(edge) = peers.next() else {
-                break;
-            };
-            if peers.next().is_some()
-                || !visited.insert(edge.node2.node.clone())
-                || !is_policy_free_transit_hop(
-                    dataplane,
-                    &cur_node,
-                    next_if,
-                    &edge.node2.node,
-                    &edge.node2.interface,
-                )
-            {
-                break;
-            }
-            cur_node = edge.node2.node.clone();
-            cur_vrf = dataplane
-                .snapshot()
-                .device(&cur_node)
-                .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
-                .and_then(|i| i.vrf().map(str::to_owned))
-                .unwrap_or_else(|| DEFAULT_VRF.to_owned());
-            path.push((cur_node.clone(), cur_vrf.clone()));
-        }
-        branch_paths.push(path);
-    }
-
-    // Check if there is a common (node, vrf) at the same hop index across all branches.
-    let min_len = branch_paths.iter().map(Vec::len).min().unwrap_or(0);
-    for hop_idx in 0..min_len {
-        let candidate = &branch_paths[0][hop_idx];
-        if branch_paths[1..].iter().all(|p| &p[hop_idx] == candidate) {
-            return true;
-        }
-    }
-    false
+    let Some(first_hops) =
+        resolve_policy_free_ecmp_first_hops(dataplane, node, dst_ip.is_ipv6(), actions)
+    else {
+        return false;
+    };
+    ecmp_reconvergence_node(dataplane, Some(node), dst_ip, &first_hops).is_some()
 }
 
 /// Resolves the first-hop `(peer_node, peer_vrf)` for each ECMP branch in `actions`
@@ -2096,7 +1808,6 @@ fn resolve_policy_free_ecmp_first_hops(
     if actions.len() <= 1 {
         return None;
     }
-    let l3 = &dataplane.topology().layer3;
     let mut hops = Vec::with_capacity(actions.len());
     for action in actions {
         let FibAction::Forward {
@@ -2106,41 +1817,13 @@ fn resolve_policy_free_ecmp_first_hops(
         else {
             return None;
         };
-        let ep = hier_config_topology::NodeInterface::new(node, egress_iface);
-        let mut peer_candidates = l3.neighbors(&ep).into_iter().filter(|edge| {
-            edge.ip2.is_ipv6() == arp_ip.map_or(is_v6, |nh| nh.is_ipv6())
-                && arp_ip.is_none_or(|nh| {
-                    dataplane
-                        .snapshot()
-                        .device(&edge.node2.node)
-                        .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
-                        .is_some_and(|i| match nh {
-                            IpAddr::V4(v4) => i.ipv4_addresses().iter().any(|a| a.addr() == v4),
-                            IpAddr::V6(v6) => i.ipv6_addresses().iter().any(|a| a.addr() == v6),
-                        })
-                })
-        });
-        let first_edge = peer_candidates.next()?;
-        if peer_candidates.next().is_some() {
-            return None;
-        }
-        if !is_policy_free_transit_hop(
+        hops.push(resolve_single_policy_free_hop(
             dataplane,
             node,
             egress_iface,
-            &first_edge.node2.node,
-            &first_edge.node2.interface,
-        ) {
-            return None;
-        }
-        let peer_node = first_edge.node2.node.clone();
-        let peer_vrf = dataplane
-            .snapshot()
-            .device(&peer_node)
-            .and_then(|d| d.neutral.interfaces.get(&first_edge.node2.interface))
-            .and_then(|i| i.vrf().map(str::to_owned))
-            .unwrap_or_else(|| DEFAULT_VRF.to_owned());
-        hops.push((peer_node, peer_vrf));
+            *arp_ip,
+            is_v6,
+        )?);
     }
     Some(hops)
 }
@@ -2153,7 +1836,6 @@ fn ecmp_reconvergence_node(
     dst_ip: IpAddr,
     first_hops: &[(String, String)],
 ) -> Option<String> {
-    let l3 = &dataplane.topology().layer3;
     let mut branch_paths: Vec<Vec<(String, String)>> = Vec::with_capacity(first_hops.len());
     for (first_node, first_vrf) in first_hops {
         let mut cur_node = first_node.clone();
@@ -2185,42 +1867,20 @@ fn ecmp_reconvergence_node(
             else {
                 break;
             };
-            let next_ep = hier_config_topology::NodeInterface::new(&cur_node, next_if);
-            let mut peers = l3.neighbors(&next_ep).into_iter().filter(|edge| {
-                edge.ip2.is_ipv6() == next_nh.map_or_else(|| dst_ip.is_ipv6(), |nh| nh.is_ipv6())
-                    && next_nh.is_none_or(|nh| {
-                        dataplane
-                            .snapshot()
-                            .device(&edge.node2.node)
-                            .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
-                            .is_some_and(|i| match nh {
-                                IpAddr::V4(v4) => i.ipv4_addresses().iter().any(|a| a.addr() == v4),
-                                IpAddr::V6(v6) => i.ipv6_addresses().iter().any(|a| a.addr() == v6),
-                            })
-                    })
-            });
-            let Some(edge) = peers.next() else {
+            let Some((peer_node, peer_vrf)) = resolve_single_policy_free_hop(
+                dataplane,
+                &cur_node,
+                next_if,
+                *next_nh,
+                dst_ip.is_ipv6(),
+            ) else {
                 break;
             };
-            if peers.next().is_some()
-                || !visited.insert(edge.node2.node.clone())
-                || !is_policy_free_transit_hop(
-                    dataplane,
-                    &cur_node,
-                    next_if,
-                    &edge.node2.node,
-                    &edge.node2.interface,
-                )
-            {
+            if !visited.insert(peer_node.clone()) {
                 break;
             }
-            cur_node = edge.node2.node.clone();
-            cur_vrf = dataplane
-                .snapshot()
-                .device(&cur_node)
-                .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
-                .and_then(|i| i.vrf().map(str::to_owned))
-                .unwrap_or_else(|| DEFAULT_VRF.to_owned());
+            cur_node = peer_node;
+            cur_vrf = peer_vrf;
             path.push((cur_node.clone(), cur_vrf.clone()));
         }
         branch_paths.push(path);
@@ -2480,15 +2140,6 @@ fn run_multipath_consistency(
 
     let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(hops);
     let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(hops);
-    let workers = if starts.len() >= 16 {
-        std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(starts.len() / 8)
-            .max(1)
-    } else {
-        1
-    };
-
     let eval_chunk = |chunk: &[StartLocation]| -> Result<Vec<AnswerRow>, QuestionError> {
         let mut local_rows = Vec::new();
         for subchunk in chunk.chunks(MP_BATCH_SIZE) {
@@ -2514,12 +2165,11 @@ fn run_multipath_consistency(
                         .iter()
                         .any(|t| FAILURE_DISPOSITIONS.contains(&t.disposition));
                     if has_success && has_failure {
-                        local_rows.push(
-                            AnswerRow::new()
-                                .with_value("Flow", flow_to_value(witness))
-                                .with_value("Traces", traces_to_value(&traces))
-                                .with_value("TraceCount", traces.len()),
-                        );
+                        local_rows.push(answer_row! {
+                            "Flow" => flow_to_value(witness),
+                            "Traces" => traces_to_value(&traces),
+                            "TraceCount" => traces.len(),
+                        });
                     }
                 }
             }
@@ -2527,25 +2177,7 @@ fn run_multipath_consistency(
         Ok(local_rows)
     };
 
-    let rows = if workers <= 1 {
-        eval_chunk(&starts)?
-    } else {
-        let chunk_len = starts.len().div_ceil(workers);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = starts
-                .chunks(chunk_len)
-                .map(|chunk| scope.spawn(move || eval_chunk(chunk)))
-                .collect();
-            let mut combined = Vec::new();
-            for handle in handles {
-                let part = handle
-                    .join()
-                    .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
-                combined.extend(part);
-            }
-            Ok::<Vec<AnswerRow>, QuestionError>(combined)
-        })?
-    };
+    let rows = crate::dsl::parallel_eval_chunks(&starts, eval_chunk)?;
 
     Ok(AnswerTable::new(question_name, flow_traces_columns()).with_rows(rows))
 }
@@ -2565,41 +2197,15 @@ pub struct MultipathConsistencyQuestion {
     pub max_bdd_nodes: Option<usize>,
 }
 
+impl_question_builders!(MultipathConsistencyQuestion {
+    new_default,
+    push start_locations: StartLocation => with_start_location,
+    set headers: HeaderConstraint => with_headers,
+    const_some max_hops: usize => with_max_hops,
+    const_some max_bdd_nodes: usize => with_max_bdd_nodes,
+});
+
 impl MultipathConsistencyQuestion {
-    /// Creates a new [`MultipathConsistencyQuestion`].
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Adds a [`StartLocation`] to inspect.
-    #[must_use]
-    pub fn with_start_location(mut self, start: StartLocation) -> Self {
-        self.start_locations.push(start);
-        self
-    }
-
-    /// Sets the [`HeaderConstraint`] restricting analyzed packets.
-    #[must_use]
-    pub fn with_headers(mut self, headers: HeaderConstraint) -> Self {
-        self.headers = headers;
-        self
-    }
-
-    /// Overrides the maximum hop count per path.
-    #[must_use]
-    pub const fn with_max_hops(mut self, max_hops: usize) -> Self {
-        self.max_hops = Some(max_hops);
-        self
-    }
-
-    /// Overrides the BDD node budget.
-    #[must_use]
-    pub const fn with_max_bdd_nodes(mut self, max_bdd_nodes: usize) -> Self {
-        self.max_bdd_nodes = Some(max_bdd_nodes);
-        self
-    }
-
-    /// Executes multipath consistency analysis over `dataplane`.
     ///
     /// # Errors
     /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
@@ -2615,209 +2221,135 @@ impl MultipathConsistencyQuestion {
     }
 }
 
-/// Batfish-analogous `loopbackMultipathConsistency` question checking ECMP
-/// disposition consistency for traffic destined to loopback interface IP addresses.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LoopbackMultipathConsistencyQuestion {
-    /// Start locations to inspect (empty defaults to all devices/VRFs and hosts).
-    pub start_locations: Vec<StartLocation>,
-    /// Optional destination device filter whose loopbacks are targeted (empty = all).
-    pub target_nodes: Vec<String>,
-    /// Optional hop-count cap override.
-    pub max_hops: Option<usize>,
-    /// Optional BDD node budget override.
-    pub max_bdd_nodes: Option<usize>,
+define_question! {
+    /// Batfish-analogous `loopbackMultipathConsistency` question checking ECMP
+    /// disposition consistency for traffic destined to loopback interface IP addresses.
+    pub struct LoopbackMultipathConsistencyQuestion {
+        /// Start locations to inspect (empty defaults to all devices/VRFs and hosts).
+        start_locations: Vec<StartLocation> => push(StartLocation) with_start_location,
+        /// Optional destination device filter whose loopbacks are targeted (empty = all).
+        target_nodes: Vec<String> => set with_target_nodes,
+        /// Optional hop-count cap override.
+        max_hops: Option<usize> => const_some(usize) with_max_hops,
+        /// Optional BDD node budget override.
+        max_bdd_nodes: Option<usize> => const_some(usize) with_max_bdd_nodes,
+    }
+}
+
+fn push_hs_addr_prefixes(
+    v4s: &[hier_config_ir::Ipv4Prefix],
+    v6s: &[hier_config_ir::Ipv6Prefix],
+    host_only: bool,
+    out: &mut Vec<HsIpPrefix>,
+) {
+    for a in v4s {
+        if let Ok(p) = HsIpv4Prefix::new(a.addr(), if host_only { 32 } else { a.prefix_len() }) {
+            out.push(HsIpPrefix::V4(p));
+        }
+    }
+    for a in v6s {
+        if let Ok(p) = HsIpv6Prefix::new(a.addr(), if host_only { 128 } else { a.prefix_len() }) {
+            out.push(HsIpPrefix::V6(p));
+        }
+    }
+}
+
+fn run_target_multipath_consistency(
+    question_name: &str,
+    dataplane: &Dataplane,
+    start_locations: &[StartLocation],
+    target_nodes: &[String],
+    loopbacks_only: bool,
+    max_hops: Option<usize>,
+    max_bdd_nodes: Option<usize>,
+) -> Result<AnswerTable, QuestionError> {
+    let mut dst_prefixes = Vec::new();
+    for (_, device) in crate::dsl::filtered_devices(dataplane.snapshot(), target_nodes) {
+        for iface in device.neutral.interfaces.values() {
+            if iface.is_enabled() && is_loopback_interface_name(&iface.name) == loopbacks_only {
+                push_hs_addr_prefixes(
+                    iface.ipv4_addresses(),
+                    iface.ipv6_addresses(),
+                    loopbacks_only,
+                    &mut dst_prefixes,
+                );
+            }
+        }
+    }
+    if !loopbacks_only {
+        for (host_name, host) in dataplane.snapshot().hosts() {
+            if matches_filter_list(target_nodes, host_name) {
+                push_hs_addr_prefixes(
+                    &host.ipv4_addresses,
+                    &host.ipv6_addresses,
+                    false,
+                    &mut dst_prefixes,
+                );
+            }
+        }
+    }
+    if dst_prefixes.is_empty() {
+        return Ok(AnswerTable::new(question_name, flow_traces_columns()));
+    }
+    let headers = HeaderConstraint {
+        dst_prefixes,
+        ..HeaderConstraint::default()
+    };
+    run_multipath_consistency(
+        question_name,
+        dataplane,
+        start_locations,
+        &headers,
+        max_hops,
+        max_bdd_nodes,
+    )
 }
 
 impl LoopbackMultipathConsistencyQuestion {
-    /// Creates a new [`LoopbackMultipathConsistencyQuestion`].
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Adds a [`StartLocation`] to inspect.
-    #[must_use]
-    pub fn with_start_location(mut self, start: StartLocation) -> Self {
-        self.start_locations.push(start);
-        self
-    }
-
-    /// Restricts target loopback destinations to the given device names.
-    #[must_use]
-    pub fn with_target_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.target_nodes = nodes;
-        self
-    }
-
-    /// Overrides the maximum hop count per path.
-    #[must_use]
-    pub const fn with_max_hops(mut self, max_hops: usize) -> Self {
-        self.max_hops = Some(max_hops);
-        self
-    }
-
-    /// Overrides the BDD node budget.
-    #[must_use]
-    pub const fn with_max_bdd_nodes(mut self, max_bdd_nodes: usize) -> Self {
-        self.max_bdd_nodes = Some(max_bdd_nodes);
-        self
-    }
-
-    /// Executes loopback multipath consistency analysis over `dataplane`.
+    /// Executes `loopbackMultipathConsistency` over `dataplane`.
     ///
     /// # Errors
     /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
     pub fn execute(&self, dataplane: &Dataplane) -> Result<AnswerTable, QuestionError> {
-        let mut dst_prefixes = Vec::new();
-        for (node_name, device) in dataplane.snapshot().devices() {
-            if !matches_filter_list(&self.target_nodes, node_name) {
-                continue;
-            }
-            for iface in device.neutral.interfaces.values() {
-                if !iface.is_enabled() || !is_loopback_interface_name(&iface.name) {
-                    continue;
-                }
-                for addr in iface.ipv4_addresses() {
-                    if let Ok(p) = HsIpv4Prefix::new(addr.addr(), 32) {
-                        dst_prefixes.push(HsIpPrefix::V4(p));
-                    }
-                }
-                for addr in iface.ipv6_addresses() {
-                    if let Ok(p) = HsIpv6Prefix::new(addr.addr(), 128) {
-                        dst_prefixes.push(HsIpPrefix::V6(p));
-                    }
-                }
-            }
-        }
-
-        if dst_prefixes.is_empty() {
-            return Ok(AnswerTable::new(
-                "loopback_multipath_consistency",
-                flow_traces_columns(),
-            ));
-        }
-
-        let headers = HeaderConstraint {
-            dst_prefixes,
-            ..HeaderConstraint::default()
-        };
-        run_multipath_consistency(
+        run_target_multipath_consistency(
             "loopback_multipath_consistency",
             dataplane,
             &self.start_locations,
-            &headers,
+            &self.target_nodes,
+            true,
             self.max_hops,
             self.max_bdd_nodes,
         )
     }
 }
 
-/// Batfish-analogous `subnetMultipathConsistency` question checking ECMP
-/// disposition consistency for traffic destined to non-loopback interface subnets.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SubnetMultipathConsistencyQuestion {
-    /// Start locations to inspect (empty defaults to all devices/VRFs and hosts).
-    pub start_locations: Vec<StartLocation>,
-    /// Optional destination device/host filter whose subnets are targeted (empty = all).
-    pub target_nodes: Vec<String>,
-    /// Optional hop-count cap override.
-    pub max_hops: Option<usize>,
-    /// Optional BDD node budget override.
-    pub max_bdd_nodes: Option<usize>,
+define_question! {
+    /// Batfish-analogous `subnetMultipathConsistency` question checking ECMP
+    /// disposition consistency for traffic destined to non-loopback interface subnets.
+    pub struct SubnetMultipathConsistencyQuestion {
+        /// Start locations to inspect (empty defaults to all devices/VRFs and hosts).
+        start_locations: Vec<StartLocation> => push(StartLocation) with_start_location,
+        /// Optional destination device/host filter whose subnets are targeted (empty = all).
+        target_nodes: Vec<String> => set with_target_nodes,
+        /// Optional hop-count cap override.
+        max_hops: Option<usize> => const_some(usize) with_max_hops,
+        /// Optional BDD node budget override.
+        max_bdd_nodes: Option<usize> => const_some(usize) with_max_bdd_nodes,
+    }
 }
 
 impl SubnetMultipathConsistencyQuestion {
-    /// Creates a new [`SubnetMultipathConsistencyQuestion`].
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Adds a [`StartLocation`] to inspect.
-    #[must_use]
-    pub fn with_start_location(mut self, start: StartLocation) -> Self {
-        self.start_locations.push(start);
-        self
-    }
-
-    /// Restricts target subnet destinations to the given device/host names.
-    #[must_use]
-    pub fn with_target_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.target_nodes = nodes;
-        self
-    }
-
-    /// Overrides the maximum hop count per path.
-    #[must_use]
-    pub const fn with_max_hops(mut self, max_hops: usize) -> Self {
-        self.max_hops = Some(max_hops);
-        self
-    }
-
-    /// Overrides the BDD node budget.
-    #[must_use]
-    pub const fn with_max_bdd_nodes(mut self, max_bdd_nodes: usize) -> Self {
-        self.max_bdd_nodes = Some(max_bdd_nodes);
-        self
-    }
-
-    /// Executes subnet multipath consistency analysis over `dataplane`.
+    /// Executes `subnetMultipathConsistency` over `dataplane`.
     ///
     /// # Errors
     /// Returns [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
     pub fn execute(&self, dataplane: &Dataplane) -> Result<AnswerTable, QuestionError> {
-        let mut dst_prefixes = Vec::new();
-        for (node_name, device) in dataplane.snapshot().devices() {
-            if !matches_filter_list(&self.target_nodes, node_name) {
-                continue;
-            }
-            for iface in device.neutral.interfaces.values() {
-                if !iface.is_enabled() || is_loopback_interface_name(&iface.name) {
-                    continue;
-                }
-                for addr in iface.ipv4_addresses() {
-                    if let Ok(p) = HsIpv4Prefix::new(addr.addr(), addr.prefix_len()) {
-                        dst_prefixes.push(HsIpPrefix::V4(p));
-                    }
-                }
-                for addr in iface.ipv6_addresses() {
-                    if let Ok(p) = HsIpv6Prefix::new(addr.addr(), addr.prefix_len()) {
-                        dst_prefixes.push(HsIpPrefix::V6(p));
-                    }
-                }
-            }
-        }
-        for (host_name, host) in dataplane.snapshot().hosts() {
-            if !matches_filter_list(&self.target_nodes, host_name) {
-                continue;
-            }
-            for addr in &host.ipv4_addresses {
-                if let Ok(p) = HsIpv4Prefix::new(addr.addr(), addr.prefix_len()) {
-                    dst_prefixes.push(HsIpPrefix::V4(p));
-                }
-            }
-            for addr in &host.ipv6_addresses {
-                if let Ok(p) = HsIpv6Prefix::new(addr.addr(), addr.prefix_len()) {
-                    dst_prefixes.push(HsIpPrefix::V6(p));
-                }
-            }
-        }
-
-        if dst_prefixes.is_empty() {
-            return Ok(AnswerTable::new(
-                "subnet_multipath_consistency",
-                flow_traces_columns(),
-            ));
-        }
-
-        let headers = HeaderConstraint {
-            dst_prefixes,
-            ..HeaderConstraint::default()
-        };
-        run_multipath_consistency(
+        run_target_multipath_consistency(
             "subnet_multipath_consistency",
             dataplane,
             &self.start_locations,
-            &headers,
+            &self.target_nodes,
+            false,
             self.max_hops,
             self.max_bdd_nodes,
         )
@@ -2828,28 +2360,24 @@ impl SubnetMultipathConsistencyQuestion {
 // 3. CompareFiltersQuestion (`compareFilters`)
 // ============================================================================
 
-/// Batfish-analogous `compareFilters` question comparing two named IPv4 ACLs
-/// (within a single snapshot or across two snapshots) using BDD compilation and
-/// `BddArena::diff`, returning lines in filter A whose matched header space
-/// changed action in filter B.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CompareFiltersQuestion {
-    /// Device name filter (empty matches all devices).
-    pub nodes: Vec<String>,
-    /// Candidate (filter A) ACL name filter (empty matches all IPv4 ACLs in differential mode).
-    pub filters: Vec<String>,
-    /// Optional explicit reference (filter B) ACL name (required for same-snapshot comparison).
-    pub reference_filter: Option<String>,
-    /// Optional BDD node budget override.
-    pub max_bdd_nodes: Option<usize>,
+define_question! {
+    /// Batfish-analogous `compareFilters` question comparing two named IPv4 ACLs
+    /// (within a single snapshot or across two snapshots) using BDD compilation and
+    /// `BddArena::diff`, returning lines in filter A whose matched header space
+    /// changed action in filter B.
+    pub struct CompareFiltersQuestion {
+        /// Device name filter (empty matches all devices).
+        nodes: Vec<String> => set with_nodes,
+        /// Candidate (filter A) ACL name filter (empty matches all IPv4 ACLs in differential mode).
+        filters: Vec<String> => set with_filters,
+        /// Optional explicit reference (filter B) ACL name (required for same-snapshot comparison).
+        reference_filter: Option<String> => some_into with_reference_filter,
+        /// Optional BDD node budget override.
+        max_bdd_nodes: Option<usize> => const_some(usize) with_max_bdd_nodes,
+    }
 }
 
 impl CompareFiltersQuestion {
-    /// Creates a new [`CompareFiltersQuestion`].
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Creates a [`CompareFiltersQuestion`] comparing `filter_a` against `filter_b`.
     pub fn pair(filter_a: impl Into<String>, filter_b: impl Into<String>) -> Self {
         Self {
@@ -2860,34 +2388,9 @@ impl CompareFiltersQuestion {
         }
     }
 
-    /// Restricts comparison to the given device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Restricts comparison to the given candidate ACL names.
-    #[must_use]
-    pub fn with_filters(mut self, filters: Vec<String>) -> Self {
-        self.filters = filters;
-        self
-    }
-
     /// Sets the explicit reference ACL name.
-    #[must_use]
-    pub fn with_reference_filter(mut self, filter_name: impl Into<String>) -> Self {
-        self.reference_filter = Some(filter_name.into());
-        self
-    }
-
     /// Overrides the BDD node budget.
-    #[must_use]
-    pub const fn with_max_bdd_nodes(mut self, max_bdd_nodes: usize) -> Self {
-        self.max_bdd_nodes = Some(max_bdd_nodes);
-        self
-    }
-
     /// Compares filter(s) in `self.filters` against `self.reference_filter` within a
     /// single [`NetworkSnapshot`].
     ///
@@ -2989,14 +2492,10 @@ impl CompareFiltersQuestion {
 }
 
 fn compare_filters_columns() -> Vec<AnswerColumn> {
-    vec![
-        AnswerColumn::new("Node", AnswerColumnType::String),
-        AnswerColumn::new("Filter_Name", AnswerColumnType::String),
-        AnswerColumn::new("Line_Index", AnswerColumnType::Integer),
-        AnswerColumn::new("Line_Content", AnswerColumnType::String),
-        AnswerColumn::new("Reference_Line_Index", AnswerColumnType::Integer),
-        AnswerColumn::new("Reference_Line_Content", AnswerColumnType::String),
-    ]
+    answer_columns! {
+        "Node": Str, "Filter_Name": Str, "Line_Index": Int, "Line_Content": Str,
+        "Reference_Line_Index": Int, "Reference_Line_Content": Str,
+    }
 }
 
 fn union_bdds(arena: &mut BddArena, bdds: &[BddId]) -> Result<BddId, BddLimitError> {
@@ -3088,29 +2587,23 @@ fn emit_changed_reference_matches(
     for (idx_b, line_b) in acl_b.lines.iter().enumerate() {
         let overlap = arena.and(changed, eff_b_lines[idx_b])?;
         if !overlap.is_false() {
-            rows.push(
-                AnswerRow::new()
-                    .with_value("Node", node_name)
-                    .with_value("Filter_Name", filter_name)
-                    .with_value("Line_Index", line_index)
-                    .with_value("Line_Content", line_content)
-                    .with_value("Reference_Line_Index", Some(idx_b))
-                    .with_value("Reference_Line_Content", format_ipv4_acl_line(line_b)),
-            );
+            rows.push(answer_row! {
+                "Node" => node_name, "Filter_Name" => filter_name,
+                "Line_Index" => line_index, "Line_Content" => line_content,
+                "Reference_Line_Index" => Some(idx_b),
+                "Reference_Line_Content" => format_ipv4_acl_line(line_b),
+            });
         }
     }
 
     let implicit_overlap = arena.and(changed, implicit_deny_b)?;
     if !implicit_overlap.is_false() {
-        rows.push(
-            AnswerRow::new()
-                .with_value("Node", node_name)
-                .with_value("Filter_Name", filter_name)
-                .with_value("Line_Index", line_index)
-                .with_value("Line_Content", line_content)
-                .with_value("Reference_Line_Index", AnswerValue::Null)
-                .with_value("Reference_Line_Content", "implicit deny"),
-        );
+        rows.push(answer_row! {
+            "Node" => node_name, "Filter_Name" => filter_name,
+            "Line_Index" => line_index, "Line_Content" => line_content,
+            "Reference_Line_Index" => AnswerValue::Null,
+            "Reference_Line_Content" => "implicit deny",
+        });
     }
 
     Ok(())
@@ -3120,65 +2613,25 @@ fn emit_changed_reference_matches(
 // 4. FindMatchingFilterLinesQuestion (`findMatchingFilterLines`)
 // ============================================================================
 
-/// Batfish-analogous `findMatchingFilterLines` question finding every ACL line
-/// whose header space intersects a [`HeaderConstraint`] (optionally filtered by
-/// [`AclAction`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FindMatchingFilterLinesQuestion {
-    /// Device name filter (empty matches all devices).
-    pub nodes: Vec<String>,
-    /// ACL name filter (empty matches all IPv4 and IPv6 ACLs).
-    pub filters: Vec<String>,
-    /// Query packet header constraint.
-    pub headers: HeaderConstraint,
-    /// Optional ACL action filter (`Permit` or `Deny`).
-    pub action: Option<AclAction>,
-    /// Optional BDD node budget override.
-    pub max_bdd_nodes: Option<usize>,
+define_question! {
+    /// Batfish-analogous `findMatchingFilterLines` question finding every ACL line
+    /// whose header space intersects a [`HeaderConstraint`] (optionally filtered by
+    /// [`AclAction`]).
+    pub struct FindMatchingFilterLinesQuestion {
+        /// Device name filter (empty matches all devices).
+        nodes: Vec<String> => set with_nodes,
+        /// ACL name filter (empty matches all IPv4 and IPv6 ACLs).
+        filters: Vec<String> => set with_filters,
+        /// Query packet header constraint.
+        headers: HeaderConstraint => set with_headers,
+        /// Optional ACL action filter (`Permit` or `Deny`).
+        action: Option<AclAction> => const_some(AclAction) with_action,
+        /// Optional BDD node budget override.
+        max_bdd_nodes: Option<usize> => const_some(usize) with_max_bdd_nodes,
+    }
 }
 
 impl FindMatchingFilterLinesQuestion {
-    /// Creates a new [`FindMatchingFilterLinesQuestion`] with unconstrained headers.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts search to the given device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Restricts search to the given ACL names.
-    #[must_use]
-    pub fn with_filters(mut self, filters: Vec<String>) -> Self {
-        self.filters = filters;
-        self
-    }
-
-    /// Sets the [`HeaderConstraint`] to intersect with ACL lines.
-    #[must_use]
-    pub fn with_headers(mut self, headers: HeaderConstraint) -> Self {
-        self.headers = headers;
-        self
-    }
-
-    /// Restricts results to lines matching `action`.
-    #[must_use]
-    pub const fn with_action(mut self, action: AclAction) -> Self {
-        self.action = Some(action);
-        self
-    }
-
-    /// Overrides the BDD node budget.
-    #[must_use]
-    pub const fn with_max_bdd_nodes(mut self, max_bdd_nodes: usize) -> Self {
-        self.max_bdd_nodes = Some(max_bdd_nodes);
-        self
-    }
-
-    /// Executes the query against `snapshot`, returning an [`AnswerTable`] with
     /// columns `Node`, `Filter`, `Line`, `Line_Index`, and `Action`.
     ///
     /// # Errors
@@ -3188,13 +2641,9 @@ impl FindMatchingFilterLinesQuestion {
             BddArena::with_max_nodes(self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES));
         let query_bdd = self.headers.encode(&mut arena)?;
 
-        let columns = vec![
-            AnswerColumn::new("Node", AnswerColumnType::String),
-            AnswerColumn::new("Filter", AnswerColumnType::String),
-            AnswerColumn::new("Line", AnswerColumnType::String),
-            AnswerColumn::new("Line_Index", AnswerColumnType::Integer),
-            AnswerColumn::new("Action", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "Node": Str, "Filter": Str, "Line": Str, "Line_Index": Int, "Action": Str,
+        };
 
         let mut rows = Vec::new();
         for (node_name, device) in snapshot.devices() {
@@ -3213,14 +2662,13 @@ impl FindMatchingFilterLinesQuestion {
                     }
                     let overlap = arena.and(compiled.line_bdds[idx], query_bdd)?;
                     if !overlap.is_false() {
-                        rows.push(
-                            AnswerRow::new()
-                                .with_value("Node", node_name.clone())
-                                .with_value("Filter", acl_name.clone())
-                                .with_value("Line", format_ipv4_acl_line(line))
-                                .with_value("Line_Index", idx)
-                                .with_value("Action", acl_action_name(line.action)),
-                        );
+                        rows.push(answer_row! {
+                            "Node" => node_name.clone(),
+                            "Filter" => acl_name.clone(),
+                            "Line" => format_ipv4_acl_line(line),
+                            "Line_Index" => idx,
+                            "Action" => acl_action_name(line.action),
+                        });
                     }
                 }
             }
@@ -3235,14 +2683,13 @@ impl FindMatchingFilterLinesQuestion {
                     }
                     let overlap = arena.and(compiled.line_bdds[idx], query_bdd)?;
                     if !overlap.is_false() {
-                        rows.push(
-                            AnswerRow::new()
-                                .with_value("Node", node_name.clone())
-                                .with_value("Filter", acl_name.clone())
-                                .with_value("Line", format_ipv6_acl_line(line))
-                                .with_value("Line_Index", idx)
-                                .with_value("Action", acl_action_name(line.action)),
-                        );
+                        rows.push(answer_row! {
+                            "Node" => node_name.clone(),
+                            "Filter" => acl_name.clone(),
+                            "Line" => format_ipv6_acl_line(line),
+                            "Line_Index" => idx,
+                            "Action" => acl_action_name(line.action),
+                        });
                     }
                 }
             }
@@ -3276,48 +2723,16 @@ pub struct BidirectionalReachabilityQuestion {
     pub max_bdd_nodes: Option<usize>,
 }
 
+impl_question_builders!(BidirectionalReachabilityQuestion {
+    new_default,
+    push start_locations: StartLocation => with_start_location,
+    set headers: HeaderConstraint => with_headers,
+    const_some require_return_success: bool => with_require_return_success,
+    const_some max_hops: usize => with_max_hops,
+    const_some max_bdd_nodes: usize => with_max_bdd_nodes,
+});
+
 impl BidirectionalReachabilityQuestion {
-    /// Creates a new [`BidirectionalReachabilityQuestion`].
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Adds a [`StartLocation`] to analyze.
-    #[must_use]
-    pub fn with_start_location(mut self, start: StartLocation) -> Self {
-        self.start_locations.push(start);
-        self
-    }
-
-    /// Sets the forward [`HeaderConstraint`].
-    #[must_use]
-    pub fn with_headers(mut self, headers: HeaderConstraint) -> Self {
-        self.headers = headers;
-        self
-    }
-
-    /// Filters results by whether the return path succeeded (`true`) or failed (`false`).
-    #[must_use]
-    pub const fn with_require_return_success(mut self, require_success: bool) -> Self {
-        self.require_return_success = Some(require_success);
-        self
-    }
-
-    /// Overrides the maximum hop count per path.
-    #[must_use]
-    pub const fn with_max_hops(mut self, max_hops: usize) -> Self {
-        self.max_hops = Some(max_hops);
-        self
-    }
-
-    /// Overrides the BDD node budget.
-    #[must_use]
-    pub const fn with_max_bdd_nodes(mut self, max_bdd_nodes: usize) -> Self {
-        self.max_bdd_nodes = Some(max_bdd_nodes);
-        self
-    }
-
-    /// Executes symbolic forward reachability followed by stateful bidirectional
     /// return-path verification.
     ///
     /// # Errors
@@ -3337,17 +2752,12 @@ impl BidirectionalReachabilityQuestion {
         let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
         let results = sym_engine.reachability_many(&mut arena, &starts, header_bdd)?;
 
-        let columns = vec![
-            AnswerColumn::new("Start_Location", AnswerColumnType::String),
-            AnswerColumn::new("Forward_Flow", AnswerColumnType::Object),
-            AnswerColumn::new("Reverse_Flow", AnswerColumnType::Object),
-            AnswerColumn::new("Forward_Disposition", AnswerColumnType::String),
-            AnswerColumn::new("Reverse_Disposition", AnswerColumnType::String),
-            AnswerColumn::new("Bidirectional_Success", AnswerColumnType::Boolean),
-            AnswerColumn::new("Sessions_Created", AnswerColumnType::Integer),
-            AnswerColumn::new("Forward_Traces", AnswerColumnType::List),
-            AnswerColumn::new("Reverse_Traces", AnswerColumnType::List),
-        ];
+        let columns = answer_columns! {
+            "Start_Location": Str, "Forward_Flow": Obj, "Reverse_Flow": Obj,
+            "Forward_Disposition": Str, "Reverse_Disposition": Str,
+            "Bidirectional_Success": Bool, "Sessions_Created": Int,
+            "Forward_Traces": List, "Reverse_Traces": List,
+        };
 
         let mut rows = Vec::new();
         for (start, result) in starts.iter().zip(results.iter()) {
@@ -3378,22 +2788,17 @@ impl BidirectionalReachabilityQuestion {
                         .first()
                         .map(|r| disposition_name(r.disposition));
                     rows.push(
-                        AnswerRow::new()
-                            .with_value("Start_Location", start_label.clone())
-                            .with_value("Forward_Flow", flow_to_value(bt.forward_flow))
-                            .with_value("Reverse_Flow", bt.reverse_flow.map(flow_to_value))
-                            .with_value(
-                                "Forward_Disposition",
-                                disposition_name(bt.forward_trace.disposition),
-                            )
-                            .with_value("Reverse_Disposition", rev_disp)
-                            .with_value("Bidirectional_Success", rev_ok)
-                            .with_value("Sessions_Created", bt.sessions.len())
-                            .with_value(
-                                "Forward_Traces",
-                                AnswerValue::List(vec![trace_to_value(&bt.forward_trace)]),
-                            )
-                            .with_value("Reverse_Traces", traces_to_value(&bt.reverse_traces)),
+                        answer_row! {
+                            "Start_Location" => start_label.clone(),
+                            "Forward_Flow" => flow_to_value(bt.forward_flow),
+                            "Reverse_Flow" => bt.reverse_flow.map(flow_to_value),
+                            "Forward_Disposition" => disposition_name(bt.forward_trace.disposition),
+                            "Reverse_Disposition" => rev_disp,
+                            "Bidirectional_Success" => rev_ok,
+                            "Sessions_Created" => bt.sessions.len(),
+                            "Forward_Traces" => AnswerValue::List(vec![trace_to_value(&bt.forward_trace)]),
+                            "Reverse_Traces" => traces_to_value(&bt.reverse_traces),
+                        },
                     );
                 }
             }
@@ -3420,6 +2825,11 @@ pub struct PrefixTracerQuestion {
     pub vrfs: Vec<String>,
 }
 
+impl_question_builders!(PrefixTracerQuestion {
+    set nodes: Vec<String> => with_nodes,
+    set vrfs: Vec<String> => with_vrfs,
+});
+
 impl PrefixTracerQuestion {
     /// Creates a new [`PrefixTracerQuestion`] for `prefix`.
     pub const fn new(prefix: IrIpPrefix) -> Self {
@@ -3430,35 +2840,17 @@ impl PrefixTracerQuestion {
         }
     }
 
-    /// Restricts inspection to the given device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Restricts inspection to the given VRF names.
-    #[must_use]
-    pub fn with_vrfs(mut self, vrfs: Vec<String>) -> Self {
-        self.vrfs = vrfs;
-        self
-    }
-
     /// Executes prefix tracing over `dataplane`, returning an [`AnswerTable`] with
     /// columns `Node`, `VRF`, `Prefix`, `Protocol`, `Next_Hop`, `Decision`, and `Reason`.
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
         let target = canonical_prefix(self.prefix);
         let target_str = target.to_string();
 
-        let columns = vec![
-            AnswerColumn::new("Node", AnswerColumnType::String),
-            AnswerColumn::new("VRF", AnswerColumnType::String),
-            AnswerColumn::new("Prefix", AnswerColumnType::String),
-            AnswerColumn::new("Protocol", AnswerColumnType::String),
-            AnswerColumn::new("Next_Hop", AnswerColumnType::String),
-            AnswerColumn::new("Decision", AnswerColumnType::String),
-            AnswerColumn::new("Reason", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "Node": Str, "VRF": Str, "Prefix": Str, "Protocol": Str, "Next_Hop": Str,
+            "Decision": Str, "Reason": Str,
+        };
 
         let mut rows = Vec::new();
         for (node_name, device) in dataplane.snapshot().devices() {
@@ -3487,6 +2879,54 @@ impl PrefixTracerQuestion {
 
         AnswerTable::new("prefix_tracer", columns).with_rows(rows)
     }
+}
+
+fn build_l3_neighbors_by_node<'a, K: Ord + Copy>(
+    dataplane: &'a Dataplane,
+    vrf_indices: &HashMap<(&str, &str), usize>,
+    extract_bits: impl Fn(IpAddr) -> Option<K>,
+) -> HashMap<&'a str, Vec<(&'a str, K, usize)>> {
+    let snapshot = dataplane.snapshot();
+    let mut by_node: HashMap<&'a str, Vec<(&'a str, K, usize)>> =
+        HashMap::with_capacity(dataplane.fibs().len());
+    for edge in dataplane.topology().layer3.edges() {
+        let Some(bits) = extract_bits(edge.ip2) else {
+            continue;
+        };
+        let dst_vrf = snapshot
+            .device(&edge.node2.node)
+            .and_then(|d| d.neutral.interfaces.get(&edge.node2.interface))
+            .and_then(|i| i.vrf())
+            .unwrap_or(DEFAULT_VRF);
+        if let Some(&dst_idx) = vrf_indices.get(&(edge.node2.node.as_str(), dst_vrf)) {
+            by_node.entry(edge.node1.node.as_str()).or_default().push((
+                edge.node1.interface.as_str(),
+                bits,
+                dst_idx,
+            ));
+        }
+    }
+    for nbrs in by_node.values_mut() {
+        nbrs.sort_unstable_by_key(|x| x.1);
+    }
+    by_node
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_prefix_tracer_row(
+    rows: &mut Vec<AnswerRow>,
+    node: &str,
+    vrf: &str,
+    prefix: &str,
+    protocol: &str,
+    next_hop: impl Into<AnswerValue>,
+    decision: &str,
+    reason: &str,
+) {
+    rows.push(answer_row! {
+        "Node" => node, "VRF" => vrf, "Prefix" => prefix, "Protocol" => protocol,
+        "Next_Hop" => next_hop.into(), "Decision" => decision, "Reason" => reason,
+    });
 }
 
 const fn rib_install_reason(protocol: RouteProtocol) -> &'static str {
@@ -3532,15 +2972,15 @@ fn trace_backup_bgp_for_vrf(
     };
     for bgp_route in candidates.iter().skip(1) {
         let proto = if bgp_route.is_ebgp { "ebgp" } else { "ibgp" };
-        rows.push(
-            AnswerRow::new()
-                .with_value("Node", node_name)
-                .with_value("VRF", vrf)
-                .with_value("Prefix", target_str)
-                .with_value("Protocol", proto)
-                .with_value("Next_Hop", bgp_route.next_hop.to_string())
-                .with_value("Decision", "backup")
-                .with_value("Reason", "lost_bgp_best_path"),
+        push_prefix_tracer_row(
+            rows,
+            node_name,
+            vrf,
+            target_str,
+            proto,
+            bgp_route.next_hop.to_string(),
+            "backup",
+            "lost_bgp_best_path",
         );
     }
 }
@@ -3616,15 +3056,15 @@ fn trace_rib_routes_for_node(
                             if proto == RouteProtocol::Static {
                                 installed_static_vrfs.insert(vrf.clone());
                             }
-                            rows.push(
-                                AnswerRow::new()
-                                    .with_value("Node", node_name)
-                                    .with_value("VRF", vrf.as_str())
-                                    .with_value("Prefix", target_str)
-                                    .with_value("Protocol", route_protocol_name(proto))
-                                    .with_value("Next_Hop", nh_str)
-                                    .with_value("Decision", "installed")
-                                    .with_value("Reason", rib_install_reason(proto)),
+                            push_prefix_tracer_row(
+                                rows,
+                                node_name,
+                                vrf.as_str(),
+                                target_str,
+                                route_protocol_name(proto),
+                                nh_str,
+                                "installed",
+                                rib_install_reason(proto),
                             );
                         }
                     }
@@ -3657,15 +3097,15 @@ fn trace_rib_routes_for_node(
             } else {
                 "superseded_or_unresolved"
             };
-            rows.push(
-                AnswerRow::new()
-                    .with_value("Node", node_name)
-                    .with_value("VRF", vrf)
-                    .with_value("Prefix", target_str)
-                    .with_value("Protocol", "static")
-                    .with_value("Next_Hop", format_static_next_hop(&sr.next_hop))
-                    .with_value("Decision", "rejected")
-                    .with_value("Reason", reason),
+            push_prefix_tracer_row(
+                rows,
+                node_name,
+                vrf,
+                target_str,
+                "static",
+                format_static_next_hop(&sr.next_hop),
+                "rejected",
+                reason,
             );
         }
     }
@@ -3680,56 +3120,37 @@ fn resolve_neighbor_policies(
         .peer_group
         .as_deref()
         .and_then(|name| bgp.peer_groups.get(name));
-
-    let (chain, single, dist) = if is_export {
-        let chain = if !neighbor.export_policy_chain.is_empty() {
-            neighbor.export_policy_chain.clone()
-        } else if let Some(group) = pg
-            && !group.export_policy_chain.is_empty()
-        {
-            group.export_policy_chain.clone()
-        } else {
-            Vec::new()
-        };
-        let single = neighbor
-            .export_policy
-            .clone()
-            .or_else(|| pg.and_then(|g| g.export_policy.clone()));
-        let dist = neighbor
-            .distribute_list_out
-            .clone()
-            .or_else(|| pg.and_then(|g| g.distribute_list_out.clone()));
-        (chain, single, dist)
+    let (n_chain, n_single, n_dist, pg_chain, pg_single, pg_dist) = if is_export {
+        (
+            &neighbor.export_policy_chain,
+            &neighbor.export_policy,
+            &neighbor.distribute_list_out,
+            pg.map(|g| g.export_policy_chain.as_slice()),
+            pg.and_then(|g| g.export_policy.as_ref()),
+            pg.and_then(|g| g.distribute_list_out.as_ref()),
+        )
     } else {
-        let chain = if !neighbor.import_policy_chain.is_empty() {
-            neighbor.import_policy_chain.clone()
-        } else if let Some(group) = pg
-            && !group.import_policy_chain.is_empty()
-        {
-            group.import_policy_chain.clone()
-        } else {
-            Vec::new()
-        };
-        let single = neighbor
-            .import_policy
-            .clone()
-            .or_else(|| pg.and_then(|g| g.import_policy.clone()));
-        let dist = neighbor
-            .distribute_list_in
-            .clone()
-            .or_else(|| pg.and_then(|g| g.distribute_list_in.clone()));
-        (chain, single, dist)
+        (
+            &neighbor.import_policy_chain,
+            &neighbor.import_policy,
+            &neighbor.distribute_list_in,
+            pg.map(|g| g.import_policy_chain.as_slice()),
+            pg.and_then(|g| g.import_policy.as_ref()),
+            pg.and_then(|g| g.distribute_list_in.as_ref()),
+        )
     };
-
-    let policies = if !chain.is_empty() {
-        chain
-    } else if let Some(pol) = single {
-        vec![pol]
+    let policies = if !n_chain.is_empty() {
+        n_chain.clone()
+    } else if let Some(gc) = pg_chain
+        && !gc.is_empty()
+    {
+        gc.to_vec()
+    } else if let Some(pol) = n_single.as_ref().or(pg_single) {
+        vec![pol.clone()]
     } else {
         Vec::new()
     };
-
-    (policies, dist)
+    (policies, n_dist.as_ref().or(pg_dist).cloned())
 }
 
 fn bgp_route_to_policy_context(route: &BgpRoute) -> RoutePolicyContext {
@@ -3849,15 +3270,15 @@ fn trace_bgp_policies_for_node(
                     &mut ctx,
                     "export",
                 );
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("Node", node_name)
-                        .with_value("VRF", bgp.vrf.as_str())
-                        .with_value("Prefix", target_str)
-                        .with_value("Protocol", "bgp_export")
-                        .with_value("Next_Hop", neighbor.peer_ip.to_string())
-                        .with_value("Decision", decision)
-                        .with_value("Reason", reason),
+                push_prefix_tracer_row(
+                    rows,
+                    node_name,
+                    bgp.vrf.as_str(),
+                    target_str,
+                    "bgp_export",
+                    neighbor.peer_ip.to_string(),
+                    decision,
+                    &reason,
                 );
             }
 
@@ -3874,16 +3295,12 @@ fn trace_bgp_policies_for_node(
                     &mut ctx,
                     "import",
                 );
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("Node", node_name)
-                        .with_value("VRF", bgp.vrf.as_str())
-                        .with_value("Prefix", target_str)
-                        .with_value("Protocol", "bgp_import")
-                        .with_value("Next_Hop", neighbor.peer_ip.to_string())
-                        .with_value("Decision", decision)
-                        .with_value("Reason", reason),
-                );
+                rows.push(answer_row! {
+                    "Node" => node_name, "VRF" => bgp.vrf.as_str(),
+                    "Prefix" => target_str, "Protocol" => "bgp_import",
+                    "Next_Hop" => neighbor.peer_ip.to_string(),
+                    "Decision" => decision, "Reason" => reason,
+                });
             }
         }
     }
@@ -3983,47 +3400,21 @@ fn strip_matching_quotes(s: &str) -> &str {
     }
 }
 
-/// Batfish-analogous `filterTable` generic post-processor over any [`AnswerTable`],
-/// supporting column projection (`columns`) and simple predicate filtering
-/// (`column == value`, `column != value`, `column ~= regex`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FilterTableQuestion {
-    /// Ordered list of columns to project (empty keeps all original columns).
-    pub columns: Vec<String>,
-    /// Optional predicate expression string (`column == value`, `column != value`, `column ~= regex`).
-    pub filter_expr: Option<String>,
-    /// Optional additional structured predicates (AND-combined with `filter_expr`).
-    pub predicates: Vec<TablePredicate>,
+define_question! {
+    /// Batfish-analogous `filterTable` generic post-processor over any [`AnswerTable`],
+    /// supporting column projection (`columns`) and simple predicate filtering
+    /// (`column == value`, `column != value`, `column ~= regex`).
+    pub struct FilterTableQuestion {
+        /// Ordered list of columns to project (empty keeps all original columns).
+        columns: Vec<String> => set with_columns,
+        /// Optional predicate expression string (`column == value`, `column != value`, `column ~= regex`).
+        filter_expr: Option<String> => some_into with_filter,
+        /// Optional additional structured predicates (AND-combined with `filter_expr`).
+        predicates: Vec<TablePredicate> => push(TablePredicate) with_predicate,
+    }
 }
 
 impl FilterTableQuestion {
-    /// Creates a new [`FilterTableQuestion`] with no projection or filter.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Sets the projected output column names.
-    #[must_use]
-    pub fn with_columns(mut self, columns: Vec<String>) -> Self {
-        self.columns = columns;
-        self
-    }
-
-    /// Sets a predicate expression string (`column == value`, `column != value`, `column ~= regex`).
-    #[must_use]
-    pub fn with_filter(mut self, expr: impl Into<String>) -> Self {
-        self.filter_expr = Some(expr.into());
-        self
-    }
-
-    /// Appends a structured [`TablePredicate`] (AND-combined with other predicates).
-    #[must_use]
-    pub fn with_predicate(mut self, predicate: TablePredicate) -> Self {
-        self.predicates.push(predicate);
-        self
-    }
-
-    /// Applies predicate filtering and column projection to `table`.
     ///
     /// # Errors
     /// Returns [`QuestionError::InvalidParameter`] if a predicate expression or regex is
@@ -4136,8 +3527,17 @@ pub struct DestinationReachabilityQuestion {
     pub max_bdd_nodes: Option<usize>,
 }
 
+impl_question_builders!(DestinationReachabilityQuestion {
+    push allowed_flows: HeaderConstraint => with_allowed_flow,
+    set allowed_flows: Vec<HeaderConstraint> => with_allowed_flows,
+    push start_locations: StartLocation => with_start_location,
+    set start_locations: Vec<StartLocation> => with_start_locations,
+    set success_dispositions: Vec<FlowDisposition> => with_success_dispositions,
+    const_some max_hops: usize => with_max_hops,
+    const_some max_bdd_nodes: usize => with_max_bdd_nodes,
+});
+
 impl DestinationReachabilityQuestion {
-    /// Creates a new [`DestinationReachabilityQuestion`] protecting `destination`
     /// with an initially empty allowlist (meaning no flow is allowed until added).
     #[must_use]
     pub const fn new(destination: HeaderConstraint) -> Self {
@@ -4151,55 +3551,12 @@ impl DestinationReachabilityQuestion {
         }
     }
 
-    /// Adds an explicitly allowed flow constraint to the destination allowlist.
-    #[must_use]
-    pub fn with_allowed_flow(mut self, allowed: HeaderConstraint) -> Self {
-        self.allowed_flows.push(allowed);
-        self
-    }
-
     /// Sets the list of explicitly allowed flow constraints.
-    #[must_use]
-    pub fn with_allowed_flows(mut self, allowed: Vec<HeaderConstraint>) -> Self {
-        self.allowed_flows = allowed;
-        self
-    }
-
     /// Adds a [`StartLocation`] to inspect.
-    #[must_use]
-    pub fn with_start_location(mut self, start: StartLocation) -> Self {
-        self.start_locations.push(start);
-        self
-    }
-
     /// Sets the list of [`StartLocation`]s to inspect.
-    #[must_use]
-    pub fn with_start_locations(mut self, starts: Vec<StartLocation>) -> Self {
-        self.start_locations = starts;
-        self
-    }
-
     /// Overrides which [`FlowDisposition`]s count as reaching the destination.
-    #[must_use]
-    pub fn with_success_dispositions(mut self, dispositions: Vec<FlowDisposition>) -> Self {
-        self.success_dispositions = dispositions;
-        self
-    }
-
     /// Overrides the maximum hop count per symbolic path.
-    #[must_use]
-    pub const fn with_max_hops(mut self, max_hops: usize) -> Self {
-        self.max_hops = Some(max_hops);
-        self
-    }
-
     /// Overrides the BDD node allocation budget.
-    #[must_use]
-    pub const fn with_max_bdd_nodes(mut self, max_bdd_nodes: usize) -> Self {
-        self.max_bdd_nodes = Some(max_bdd_nodes);
-        self
-    }
-
     /// Returns `true` when zero unauthorized flows can reach [`Self::destination`].
     ///
     /// # Errors
@@ -4214,15 +3571,11 @@ impl DestinationReachabilityQuestion {
     /// Returns [`QuestionError::Header`] on invalid header constraints or
     /// [`QuestionError::BddLimit`] if BDD allocation exceeds the configured budget.
     pub fn execute(&self, dataplane: &Dataplane) -> Result<AnswerTable, QuestionError> {
-        let columns = vec![
-            AnswerColumn::new("start_location", AnswerColumnType::String),
-            AnswerColumn::new("disposition", AnswerColumnType::String),
-            AnswerColumn::new("status", AnswerColumnType::String),
-            AnswerColumn::new("witness_flow", AnswerColumnType::Object),
-            AnswerColumn::new("traces", AnswerColumnType::List),
-            AnswerColumn::new("trace_count", AnswerColumnType::Integer),
-            AnswerColumn::new("epistemic_verdict", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "start_location": Str, "disposition": Str, "status": Str,
+            "witness_flow": Obj, "traces": List, "trace_count": Int,
+            "epistemic_verdict": Str,
+        };
 
         let max_hops = self.max_hops.unwrap_or(MAX_TRACEROUTE_HOPS);
         let max_bdd_nodes = self.max_bdd_nodes.unwrap_or(DEFAULT_MAX_BDD_NODES);
@@ -4275,16 +3628,15 @@ impl DestinationReachabilityQuestion {
                     } else {
                         matching_traces
                     };
-                    rows.push(
-                        AnswerRow::new()
-                            .with_value("start_location", start_label.clone())
-                            .with_value("disposition", disposition_name(disp))
-                            .with_value("status", "UNAUTHORIZED_REACHABLE")
-                            .with_value("witness_flow", flow_to_value(witness))
-                            .with_value("traces", traces_to_value(&reported_traces))
-                            .with_value("trace_count", reported_traces.len())
-                            .with_value("epistemic_verdict", verdict.as_str()),
-                    );
+                    rows.push(answer_row! {
+                        "start_location" => start_label.clone(),
+                        "disposition" => disposition_name(disp),
+                        "status" => "UNAUTHORIZED_REACHABLE",
+                        "witness_flow" => flow_to_value(witness),
+                        "traces" => traces_to_value(&reported_traces),
+                        "trace_count" => reported_traces.len(),
+                        "epistemic_verdict" => verdict.as_str(),
+                    });
                 }
             }
         }
@@ -4296,111 +3648,39 @@ impl DestinationReachabilityQuestion {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hier_config_ir::{
-        AclAction, AclLine, IpAccessList, IpPrefix as IrIpPrefix, IpProtocol,
-        Ipv4Prefix as IrIpv4Prefix, NeutralDeviceConfig, NeutralInterface, StaticRoute,
+    use crate::test_support::{
+        add_v4_iface, deny_all_acl, push_static_discard, push_static_iface_ip,
     };
+    use hier_config_ir::NeutralDeviceConfig;
 
-    fn make_v4_iface(name: &str, ip: Ipv4Addr, plen: u8) -> NeutralInterface {
-        let mut iface = NeutralInterface::new(name);
-        iface
-            .l3_mut()
-            .ipv4_addresses
-            .push(IrIpv4Prefix::new(ip, plen).expect("valid v4 prefix"));
-        iface
-    }
-
-    fn push_v4_static(
-        cfg: &mut NeutralConfig,
-        net: Ipv4Addr,
-        plen: u8,
-        egress_iface: &str,
-        next_hop: Ipv4Addr,
-    ) {
-        cfg.routing.static_routes.push(StaticRoute {
-            vrf: DEFAULT_VRF.to_string(),
-            prefix: IrIpPrefix::V4(IrIpv4Prefix::new(net, plen).expect("valid v4 prefix")),
-            next_hop: StaticRouteNextHop::InterfaceAndIp {
-                interface: egress_iface.to_string(),
-                address: IpAddr::V4(next_hop),
-            },
-            admin_distance: None,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
+    fn suspect_contains_ip(prefixes: &[HsIpv4Prefix], ip: Ipv4Addr) -> bool {
+        prefixes.iter().any(|p| {
+            let mask = if p.prefix_len() == 0 {
+                0
+            } else {
+                !0u32 << (32 - p.prefix_len())
+            };
+            (ip.to_bits() & mask) == (p.addr().to_bits() & mask)
+        })
     }
 
     #[test]
     fn detect_loops_shared_leaf_spine_default_route_accept_override_and_loop() {
-        // 4 symmetric leaves under a single spine, sharing one Arc<RelativeVrfFib>.
-        // - All leaves have a shared 0.0.0.0/0 -> spine route.
-        // - Spine has 10.254.0.0/24 -> leaf-1 (creates a loop for unowned 10.254.0.x,
-        //   EXCEPT 10.254.0.1/32 which leaf-1 owns locally as Accept!).
-        // - Spine has 172.16.0.0/16 -> Null0 (loop-free).
         let mut snap = NetworkSnapshot::new();
-
         let mut spine = NeutralConfig::new();
         for i in 1u8..=4 {
-            spine.interfaces.insert(
-                format!("eth{i}"),
-                make_v4_iface(&format!("eth{i}"), Ipv4Addr::new(10, 100, i, 1), 30),
-            );
+            add_v4_iface(&mut spine, &format!("eth{i}"), &format!("10.100.{i}.1/30"));
         }
-        // Spine loops 10.254.0.0/24 back to leaf-1 (10.100.1.2).
-        push_v4_static(
-            &mut spine,
-            Ipv4Addr::new(10, 254, 0, 0),
-            24,
-            "eth1",
-            Ipv4Addr::new(10, 100, 1, 2),
-        );
-        // Spine blackholes 172.16.0.0/16 so that prefix is provably loop-free.
-        spine.routing.static_routes.push(StaticRoute {
-            vrf: DEFAULT_VRF.to_string(),
-            prefix: IrIpPrefix::V4(
-                IrIpv4Prefix::new(Ipv4Addr::new(172, 16, 0, 0), 16).expect("v4"),
-            ),
-            next_hop: StaticRouteNextHop::Discard,
-            admin_distance: None,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
+        push_static_iface_ip(&mut spine, "10.254.0.0/24", "eth1", "10.100.1.2");
+        push_static_discard(&mut spine, "172.16.0.0/16");
         snap = snap.with_device("spine", NeutralDeviceConfig::from_model(spine));
 
         for i in 1u8..=4 {
             let mut leaf = NeutralConfig::new();
-            leaf.interfaces.insert(
-                "eth0".to_string(),
-                make_v4_iface("eth0", Ipv4Addr::new(10, 100, i, 2), 30),
-            );
-            leaf.interfaces.insert(
-                "Loopback0".to_string(),
-                make_v4_iface("Loopback0", Ipv4Addr::new(10, 254, 0, i), 32),
-            );
-            // Shared /0 default route -> spine
-            push_v4_static(
-                &mut leaf,
-                Ipv4Addr::UNSPECIFIED,
-                0,
-                "eth0",
-                Ipv4Addr::new(10, 100, i, 1),
-            );
-            // Shared /16 route -> spine
-            push_v4_static(
-                &mut leaf,
-                Ipv4Addr::new(172, 16, 0, 0),
-                16,
-                "eth0",
-                Ipv4Addr::new(10, 100, i, 1),
-            );
+            add_v4_iface(&mut leaf, "eth0", &format!("10.100.{i}.2/30"));
+            add_v4_iface(&mut leaf, "Loopback0", &format!("10.254.0.{i}/32"));
+            push_static_iface_ip(&mut leaf, "0.0.0.0/0", "eth0", &format!("10.100.{i}.1"));
+            push_static_iface_ip(&mut leaf, "172.16.0.0/16", "eth0", &format!("10.100.{i}.1"));
             snap = snap.with_device(format!("leaf-{i}"), NeutralDeviceConfig::from_model(leaf));
         }
 
@@ -4415,30 +3695,18 @@ mod tests {
 
         let plan = prune_loop_free_ipv4_intervals(&dp, MAX_TRACEROUTE_HOPS).expect("prune plan");
         assert!(plan.suspect_v6_prefixes.is_empty());
-        let contains_ip = |ip: Ipv4Addr| {
-            plan.suspect_v4_prefixes.iter().any(|p| {
-                let net = p.addr().to_bits();
-                let prefix_len = p.prefix_len();
-                let mask = if prefix_len == 0 {
-                    0
-                } else {
-                    !0u32 << (32 - prefix_len)
-                };
-                (ip.to_bits() & mask) == (net & mask)
-            })
-        };
-        // 10.254.0.1 is locally Accepted on leaf-1 (overrides shared /0!) -> MUST NOT be suspect!
         assert!(
-            !contains_ip(Ipv4Addr::new(10, 254, 0, 1)),
+            !suspect_contains_ip(&plan.suspect_v4_prefixes, Ipv4Addr::new(10, 254, 0, 1)),
             "leaf-1 local /32 Accept must override shared /0 and avoid false loop"
         );
-        // 10.254.0.99 bounces spine <-> leaf-1 -> MUST be suspect!
         assert!(
-            contains_ip(Ipv4Addr::new(10, 254, 0, 99)),
+            suspect_contains_ip(&plan.suspect_v4_prefixes, Ipv4Addr::new(10, 254, 0, 99)),
             "10.254.0.99 must be detected as a loop"
         );
-        // 172.16.1.1 is NullRouted on spine -> MUST NOT be suspect!
-        assert!(!contains_ip(Ipv4Addr::new(172, 16, 1, 1)));
+        assert!(!suspect_contains_ip(
+            &plan.suspect_v4_prefixes,
+            Ipv4Addr::new(172, 16, 1, 1)
+        ));
 
         let table = DetectLoopsQuestion::new()
             .with_start_location(StartLocation::node_vrf("spine", DEFAULT_VRF))
@@ -4452,37 +3720,22 @@ mod tests {
         let mut snap = NetworkSnapshot::new();
         let mut spine = NeutralConfig::new();
         for i in 1u8..=3 {
-            spine.interfaces.insert(
-                format!("eth{i}"),
-                make_v4_iface(&format!("eth{i}"), Ipv4Addr::new(10, 10, i, 1), 30),
-            );
-            push_v4_static(
+            let iface = format!("eth{i}");
+            add_v4_iface(&mut spine, &iface, &format!("10.10.{i}.1/30"));
+            push_static_iface_ip(
                 &mut spine,
-                Ipv4Addr::new(10, 200, i, 0),
-                24,
-                &format!("eth{i}"),
-                Ipv4Addr::new(10, 10, i, 2),
+                &format!("10.200.{i}.0/24"),
+                &iface,
+                &format!("10.10.{i}.2"),
             );
         }
         snap = snap.with_device("spine", NeutralDeviceConfig::from_model(spine));
 
         for i in 1u8..=3 {
             let mut leaf = NeutralConfig::new();
-            leaf.interfaces.insert(
-                "eth0".to_string(),
-                make_v4_iface("eth0", Ipv4Addr::new(10, 10, i, 2), 30),
-            );
-            leaf.interfaces.insert(
-                "eth1".to_string(),
-                make_v4_iface("eth1", Ipv4Addr::new(10, 200, i, 1), 24),
-            );
-            push_v4_static(
-                &mut leaf,
-                Ipv4Addr::UNSPECIFIED,
-                0,
-                "eth0",
-                Ipv4Addr::new(10, 10, i, 1),
-            );
+            add_v4_iface(&mut leaf, "eth0", &format!("10.10.{i}.2/30"));
+            add_v4_iface(&mut leaf, "eth1", &format!("10.200.{i}.1/24"));
+            push_static_iface_ip(&mut leaf, "0.0.0.0/0", "eth0", &format!("10.10.{i}.1"));
             snap = snap.with_device(format!("leaf-{i}"), NeutralDeviceConfig::from_model(leaf));
         }
 
@@ -4490,78 +3743,42 @@ mod tests {
         let plan = prune_loop_free_ipv4_intervals(&dp, MAX_TRACEROUTE_HOPS).expect("prune plan");
         assert_eq!(plan.suspect_v4_prefixes, Vec::<HsIpv4Prefix>::new());
         assert!(plan.suspect_v6_prefixes.is_empty());
-        let table = DetectLoopsQuestion::new()
-            .execute(&dp)
-            .expect("detect loops");
-        assert!(table.is_empty());
-
-        // With max_hops = 2, dst 10.10.1.2 takes leaf-2 -> spine (Forward) -> leaf-1
-        // (DeliverToSubnet peer hop) = 2 hops >= max_hops, so it MUST be flagged suspect,
-        // while unowned 10.10.1.3 stops at spine (1 hop) and MUST NOT be suspect.
-        let tight_plan = prune_loop_free_ipv4_intervals(&dp, 2).expect("tight prune plan");
-        let tight_contains = |ip: Ipv4Addr| {
-            tight_plan.suspect_v4_prefixes.iter().any(|p| {
-                let net = p.addr().to_bits();
-                let prefix_len = p.prefix_len();
-                let mask = if prefix_len == 0 {
-                    0
-                } else {
-                    !0u32 << (32 - prefix_len)
-                };
-                (ip.to_bits() & mask) == (net & mask)
-            })
-        };
         assert!(
-            tight_contains(Ipv4Addr::new(10, 10, 1, 2)),
+            DetectLoopsQuestion::new()
+                .execute(&dp)
+                .expect("detect loops")
+                .is_empty()
+        );
+
+        let tight_plan = prune_loop_free_ipv4_intervals(&dp, 2).expect("tight prune plan");
+        assert!(
+            suspect_contains_ip(&tight_plan.suspect_v4_prefixes, Ipv4Addr::new(10, 10, 1, 2)),
             "DeliverToSubnet peer hop must contribute to hop-depth check"
         );
         assert!(
-            !tight_contains(Ipv4Addr::new(10, 10, 1, 3)),
+            !suspect_contains_ip(&tight_plan.suspect_v4_prefixes, Ipv4Addr::new(10, 10, 1, 3)),
             "non-peer address in connected subnet must not trigger peer hop"
         );
     }
 
     #[test]
     fn detect_loops_parallel_bounded_wave_path_matches_exact_loop_prefix() {
-        // Build > 4,096 shared prefixes so the parallel Phase 1-3 bounded-wave path executes.
         let mut snap = NetworkSnapshot::new();
         let mut spine = NeutralConfig::new();
-        spine.interfaces.insert(
-            "eth1".to_string(),
-            make_v4_iface("eth1", Ipv4Addr::new(10, 0, 1, 1), 30),
-        );
-        spine.interfaces.insert(
-            "eth2".to_string(),
-            make_v4_iface("eth2", Ipv4Addr::new(10, 0, 2, 1), 30),
-        );
-        // Spine loops 198.18.0.0/24 back to leaf-1.
-        push_v4_static(
-            &mut spine,
-            Ipv4Addr::new(198, 18, 0, 0),
-            24,
-            "eth1",
-            Ipv4Addr::new(10, 0, 1, 2),
-        );
+        add_v4_iface(&mut spine, "eth1", "10.0.1.1/30");
+        add_v4_iface(&mut spine, "eth2", "10.0.2.1/30");
+        push_static_iface_ip(&mut spine, "198.18.0.0/24", "eth1", "10.0.1.2");
         snap = snap.with_device("spine", NeutralDeviceConfig::from_model(spine));
 
         for i in 1u8..=2 {
             let mut leaf = NeutralConfig::new();
-            leaf.interfaces.insert(
-                "eth0".to_string(),
-                make_v4_iface("eth0", Ipv4Addr::new(10, 0, i, 2), 30),
-            );
-            // Insert 4,200 /24 prefixes pointing to spine so est_fib_entries >= 4,096.
+            add_v4_iface(&mut leaf, "eth0", &format!("10.0.{i}.2/30"));
+            let gw = format!("10.0.{i}.1");
             for idx in 0u16..4_200 {
                 let b1 = 198u8 + u8::try_from(idx / 256).expect("fits u8") % 2;
                 let b2 = 18u8 + u8::try_from((idx / 256) / 2).expect("fits u8");
                 let b3 = u8::try_from(idx % 256).expect("fits u8");
-                push_v4_static(
-                    &mut leaf,
-                    Ipv4Addr::new(b1, b2, b3, 0),
-                    24,
-                    "eth0",
-                    Ipv4Addr::new(10, 0, i, 1),
-                );
+                push_static_iface_ip(&mut leaf, &format!("{b1}.{b2}.{b3}.0/24"), "eth0", &gw);
             }
             snap = snap.with_device(format!("leaf-{i}"), NeutralDeviceConfig::from_model(leaf));
         }
@@ -4576,129 +3793,57 @@ mod tests {
 
     #[test]
     fn multipath_consistency_fast_skips_non_ecmp() {
-        let mut clean_snap = NetworkSnapshot::new();
         let mut r1 = NeutralConfig::new();
-        r1.interfaces.insert(
-            "eth0".to_string(),
-            make_v4_iface("eth0", Ipv4Addr::new(10, 0, 0, 1), 30),
-        );
-        push_v4_static(
-            &mut r1,
-            Ipv4Addr::new(10, 99, 0, 0),
-            24,
-            "eth0",
-            Ipv4Addr::new(10, 0, 0, 2),
-        );
+        add_v4_iface(&mut r1, "eth0", "10.0.0.1/30");
+        push_static_iface_ip(&mut r1, "10.99.0.0/24", "eth0", "10.0.0.2");
         let mut r2 = NeutralConfig::new();
-        r2.interfaces.insert(
-            "eth0".to_string(),
-            make_v4_iface("eth0", Ipv4Addr::new(10, 0, 0, 2), 30),
+        add_v4_iface(&mut r2, "eth0", "10.0.0.2/30");
+        let dp = Dataplane::from_snapshot(
+            &NetworkSnapshot::new()
+                .with_device("r1", NeutralDeviceConfig::from_model(r1))
+                .with_device("r2", NeutralDeviceConfig::from_model(r2)),
         );
-        clean_snap = clean_snap
-            .with_device("r1", NeutralDeviceConfig::from_model(r1))
-            .with_device("r2", NeutralDeviceConfig::from_model(r2));
-        let clean_dp = Dataplane::from_snapshot(&clean_snap);
+        assert!(!dp.vrf_fib("r1", DEFAULT_VRF).expect("r1 fib").has_ecmp());
         assert!(
-            !clean_dp
-                .vrf_fib("r1", DEFAULT_VRF)
-                .expect("r1 fib")
-                .has_ecmp()
+            MultipathConsistencyQuestion::new()
+                .execute(&dp)
+                .expect("multipath clean")
+                .is_empty()
         );
-        let clean_table = MultipathConsistencyQuestion::new()
-            .execute(&clean_dp)
-            .expect("multipath clean");
-        assert!(clean_table.is_empty());
     }
 
     #[test]
     fn multipath_consistency_detects_asymmetric_ecmp() {
-        // Asymmetric ECMP topology: src has 2 ECMP paths to 10.99.0.1 (via p1 and p2),
-        // and p2 has an ingress deny-all ACL.
-        let mut ecmp_snap = NetworkSnapshot::new();
         let mut src = NeutralConfig::new();
-        src.interfaces.insert(
-            "eth1".to_string(),
-            make_v4_iface("eth1", Ipv4Addr::new(10, 1, 0, 1), 30),
-        );
-        src.interfaces.insert(
-            "eth2".to_string(),
-            make_v4_iface("eth2", Ipv4Addr::new(10, 2, 0, 1), 30),
-        );
-        push_v4_static(
-            &mut src,
-            Ipv4Addr::new(10, 99, 0, 0),
-            24,
-            "eth1",
-            Ipv4Addr::new(10, 1, 0, 2),
-        );
-        push_v4_static(
-            &mut src,
-            Ipv4Addr::new(10, 99, 0, 0),
-            24,
-            "eth2",
-            Ipv4Addr::new(10, 2, 0, 2),
-        );
-        ecmp_snap = ecmp_snap.with_device("src", NeutralDeviceConfig::from_model(src));
+        add_v4_iface(&mut src, "eth1", "10.1.0.1/30");
+        add_v4_iface(&mut src, "eth2", "10.2.0.1/30");
+        push_static_iface_ip(&mut src, "10.99.0.0/24", "eth1", "10.1.0.2");
+        push_static_iface_ip(&mut src, "10.99.0.0/24", "eth2", "10.2.0.2");
 
         let mut p1 = NeutralConfig::new();
-        p1.interfaces.insert(
-            "eth0".to_string(),
-            make_v4_iface("eth0", Ipv4Addr::new(10, 1, 0, 2), 30),
-        );
-        p1.interfaces.insert(
-            "Loopback0".to_string(),
-            make_v4_iface("Loopback0", Ipv4Addr::new(10, 99, 0, 1), 32),
-        );
-        ecmp_snap = ecmp_snap.with_device("p1", NeutralDeviceConfig::from_model(p1));
+        add_v4_iface(&mut p1, "eth0", "10.1.0.2/30");
+        add_v4_iface(&mut p1, "Loopback0", "10.99.0.1/32");
 
         let mut p2 = NeutralConfig::new();
-        let mut p2_eth0 = make_v4_iface("eth0", Ipv4Addr::new(10, 2, 0, 2), 30);
-        p2_eth0.security_mut().ingress_ipv4_acl = Some("BLOCK".to_string());
-        p2.interfaces.insert("eth0".to_string(), p2_eth0);
-        p2.interfaces.insert(
-            "Loopback0".to_string(),
-            make_v4_iface("Loopback0", Ipv4Addr::new(10, 99, 0, 1), 32),
-        );
-        p2.security_mut().ipv4_acls.insert(
-            "BLOCK".to_string(),
-            IpAccessList {
-                name: "BLOCK".to_string(),
-                lines: vec![AclLine {
-                    sequence: Some(10),
-                    name: None,
-                    action: AclAction::Deny,
-                    protocol: IpProtocol::Any,
-                    src_prefix: None,
-                    src_object_group: None,
-                    dst_prefix: None,
-                    dst_object_group: None,
-                    src_ports: Vec::new(),
-                    dst_ports: Vec::new(),
-                    service_object_group: None,
-                    tcp_flags: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    log: false,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
-                }],
-            },
-        );
-        ecmp_snap = ecmp_snap.with_device("p2", NeutralDeviceConfig::from_model(p2));
+        add_v4_iface(&mut p2, "eth0", "10.2.0.2/30")
+            .security_mut()
+            .ingress_ipv4_acl = Some("BLOCK".to_string());
+        add_v4_iface(&mut p2, "Loopback0", "10.99.0.1/32");
+        p2.security_mut()
+            .ipv4_acls
+            .insert("BLOCK".to_string(), deny_all_acl("BLOCK"));
 
-        let ecmp_dp = Dataplane::from_snapshot(&ecmp_snap);
-        assert!(
-            ecmp_dp
-                .vrf_fib("src", DEFAULT_VRF)
-                .expect("src fib")
-                .has_ecmp()
+        let dp = Dataplane::from_snapshot(
+            &NetworkSnapshot::new()
+                .with_device("src", NeutralDeviceConfig::from_model(src))
+                .with_device("p1", NeutralDeviceConfig::from_model(p1))
+                .with_device("p2", NeutralDeviceConfig::from_model(p2)),
         );
-        let ecmp_table = MultipathConsistencyQuestion::new()
+        assert!(dp.vrf_fib("src", DEFAULT_VRF).expect("src fib").has_ecmp());
+        let table = MultipathConsistencyQuestion::new()
             .with_start_location(StartLocation::node_vrf("src", DEFAULT_VRF))
-            .execute(&ecmp_dp)
+            .execute(&dp)
             .expect("multipath asym");
-        assert_eq!(ecmp_table.len(), 1);
+        assert_eq!(table.len(), 1);
     }
 }

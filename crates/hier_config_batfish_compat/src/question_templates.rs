@@ -107,462 +107,201 @@ pub const KNOWN_BATFISH_PARAM_TYPES: &[&str] = &[
     "vxlanVniPropertySpec",
 ];
 
+const fn s_entry(
+    name: &'static str,
+    hier_config_equivalent: &'static str,
+    status: QuestionMappingStatus,
+) -> QuestionCatalogEntry {
+    QuestionCatalogEntry {
+        name,
+        tier: TemplateTier::Stable,
+        hier_config_equivalent,
+        status,
+    }
+}
+
+const fn e_entry(
+    name: &'static str,
+    hier_config_equivalent: &'static str,
+    status: QuestionMappingStatus,
+) -> QuestionCatalogEntry {
+    QuestionCatalogEntry {
+        name,
+        tier: TemplateTier::Experimental,
+        hier_config_equivalent,
+        status,
+    }
+}
+
 /// Exhaustive static catalog of all 75 upstream Batfish question templates
 /// (`27` stable + `48` experimental).
-pub const BATFISH_QUESTION_CATALOG: &[QuestionCatalogEntry] = &[
-    // ── Stable (27) ──────────────────────────────────────────────────────────
-    QuestionCatalogEntry {
-        name: "aaaAuthenticationLogin",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "AaaAuthenticationLoginQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "bgpEdges",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "EdgesQuestion(EdgeType::Bgp)",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "bgpRib",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "BgpRibQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "definedStructures",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "DefinedStructuresQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "edges",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "EdgesQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "eigrpEdges",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "EigrpEdgesQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "evpnRib",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "EvpnRibQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "fileParseStatus",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "FileParseStatusQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "initIssues",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "InitIssuesQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "ipOwners",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "IpOwnersQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "ipsecEdges",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "IpsecEdgesQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "ipsecSessionStatus",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "IpsecSessionStatusQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "isisEdges",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "IsisEdgesQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "layer1Edges",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "EdgesQuestion(EdgeType::Layer1)",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "layer3Edges",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "EdgesQuestion(EdgeType::Layer3)",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "lpmRoutes",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "LpmRoutesQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "ospfEdges",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "EdgesQuestion(EdgeType::Ospf)",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "parseWarning",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "ParseWarningQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "referencedStructures",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "ReferencedStructuresQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "routes",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "RoutesQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "testFilters",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "TestFiltersQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "undefinedReferences",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "UndefinedReferencesQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "unusedStructures",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "UnusedStructuresQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "userProvidedLayer1Edges",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "UserProvidedLayer1EdgesQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "viConversionStatus",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "ViConversionStatusQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "viConversionWarning",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "ViConversionWarningQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "vxlanEdges",
-        tier: TemplateTier::Stable,
-        hier_config_equivalent: "VxlanEdgesQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    // ── Experimental (48) ────────────────────────────────────────────────────
-    QuestionCatalogEntry {
-        name: "a10VirtualServerConfiguration",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "VirtualServersQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "bgpPeerConfiguration",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "BgpPeerConfigurationQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "bgpProcessConfiguration",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "BgpProcessConfigurationQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "bgpSessionCompatibility",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "BgpSessionCompatibilityQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "bgpSessionStatus",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "BgpSessionStatusQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "bidirectionalReachability",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "BidirectionalReachabilityQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "bidirectionalTraceroute",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "BidirectionalTracerouteQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "compareFilters",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "CompareFiltersQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "comparePeerGroupPolicies",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "ComparePeerGroupPoliciesQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "compareRoutePolicies",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "CompareRoutePoliciesQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "detectLoops",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "DetectLoopsQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "differentialReachability",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "DifferentialReachabilityQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "evpnL3VniProperties",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "VxlanVniPropertiesQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "f5BigipVipConfiguration",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "VirtualServersQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "filterLineReachability",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "FilterLineReachabilityQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "filterTable",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "FilterTableQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "findMatchingFilterLines",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "FindMatchingFilterLinesQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "hsrpProperties",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "VrrpHsrpPropertiesQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "interfaceMtu",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "InterfaceMtuQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "interfaceProperties",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "InterfacePropertiesQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "loopbackMultipathConsistency",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "LoopbackMultipathConsistencyQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "mlagProperties",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "MlagPropertiesQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "multipathConsistency",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "MultipathConsistencyQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "namedStructures",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "NamedStructuresQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "nodeProperties",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "NodePropertiesQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "ospfAreaConfiguration",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "OspfAreaConfigurationQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "ospfInterfaceConfiguration",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "OspfInterfaceConfigurationQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "ospfProcessConfiguration",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "OspfProcessConfigurationQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "ospfSessionCompatibility",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "OspfSessionCompatibilityQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "prefixTracer",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "PrefixTracerQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "reachability",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "ReachabilityQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "resolveFilterSpecifier",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "ResolveFilterSpecifierQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "resolveInterfaceSpecifier",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "ResolveInterfaceSpecifierQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "resolveIpSpecifier",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "ResolveIpSpecifierQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "resolveIpsOfLocationSpecifier",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "ResolveIpsOfLocationSpecifierQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "resolveLocationSpecifier",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "ResolveLocationSpecifierQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "resolveNodeSpecifier",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "ResolveNodeSpecifierQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "searchFilters",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "SearchFiltersQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "searchRoutePolicies",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "SearchRoutePoliciesQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "snmpCommunityClients",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "SnmpCommunityClientsQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "subnetMultipathConsistency",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "SubnetMultipathConsistencyQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "switchedVlanProperties",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "SwitchedVlanPropertiesQuestion",
-        status: QuestionMappingStatus::Planned,
-    },
-    QuestionCatalogEntry {
-        name: "testRoutePolicies",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "TestRoutePoliciesQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "traceroute",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "TracerouteQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "transferBDDValidation",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "BatfishInternal(MinesweeperBDD)",
-        status: QuestionMappingStatus::BatfishInternal,
-    },
-    QuestionCatalogEntry {
-        name: "viModel",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "NeutralDeviceConfig",
-        status: QuestionMappingStatus::BatfishInternal,
-    },
-    QuestionCatalogEntry {
-        name: "vrrpProperties",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "VrrpHsrpPropertiesQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-    QuestionCatalogEntry {
-        name: "vxlanVniProperties",
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent: "VxlanVniPropertiesQuestion",
-        status: QuestionMappingStatus::Implemented,
-    },
-];
+pub const BATFISH_QUESTION_CATALOG: &[QuestionCatalogEntry] = {
+    use QuestionMappingStatus::{BatfishInternal as B, Implemented as I, Planned as P};
+    use {e_entry as e, s_entry as s};
+    &[
+        // ── Stable (27) ──────────────────────────────────────────────────────
+        s(
+            "aaaAuthenticationLogin",
+            "AaaAuthenticationLoginQuestion",
+            P,
+        ),
+        s("bgpEdges", "EdgesQuestion(EdgeType::Bgp)", I),
+        s("bgpRib", "BgpRibQuestion", I),
+        s("definedStructures", "DefinedStructuresQuestion", P),
+        s("edges", "EdgesQuestion", I),
+        s("eigrpEdges", "EigrpEdgesQuestion", P),
+        s("evpnRib", "EvpnRibQuestion", I),
+        s("fileParseStatus", "FileParseStatusQuestion", P),
+        s("initIssues", "InitIssuesQuestion", P),
+        s("ipOwners", "IpOwnersQuestion", I),
+        s("ipsecEdges", "IpsecEdgesQuestion", I),
+        s("ipsecSessionStatus", "IpsecSessionStatusQuestion", P),
+        s("isisEdges", "IsisEdgesQuestion", I),
+        s("layer1Edges", "EdgesQuestion(EdgeType::Layer1)", I),
+        s("layer3Edges", "EdgesQuestion(EdgeType::Layer3)", I),
+        s("lpmRoutes", "LpmRoutesQuestion", I),
+        s("ospfEdges", "EdgesQuestion(EdgeType::Ospf)", I),
+        s("parseWarning", "ParseWarningQuestion", P),
+        s("referencedStructures", "ReferencedStructuresQuestion", P),
+        s("routes", "RoutesQuestion", I),
+        s("testFilters", "TestFiltersQuestion", I),
+        s("undefinedReferences", "UndefinedReferencesQuestion", I),
+        s("unusedStructures", "UnusedStructuresQuestion", I),
+        s(
+            "userProvidedLayer1Edges",
+            "UserProvidedLayer1EdgesQuestion",
+            P,
+        ),
+        s("viConversionStatus", "ViConversionStatusQuestion", P),
+        s("viConversionWarning", "ViConversionWarningQuestion", P),
+        s("vxlanEdges", "VxlanEdgesQuestion", I),
+        // ── Experimental (48) ────────────────────────────────────────────────
+        e("a10VirtualServerConfiguration", "VirtualServersQuestion", I),
+        e("bgpPeerConfiguration", "BgpPeerConfigurationQuestion", P),
+        e(
+            "bgpProcessConfiguration",
+            "BgpProcessConfigurationQuestion",
+            P,
+        ),
+        e(
+            "bgpSessionCompatibility",
+            "BgpSessionCompatibilityQuestion",
+            I,
+        ),
+        e("bgpSessionStatus", "BgpSessionStatusQuestion", P),
+        e(
+            "bidirectionalReachability",
+            "BidirectionalReachabilityQuestion",
+            P,
+        ),
+        e(
+            "bidirectionalTraceroute",
+            "BidirectionalTracerouteQuestion",
+            I,
+        ),
+        e("compareFilters", "CompareFiltersQuestion", P),
+        e(
+            "comparePeerGroupPolicies",
+            "ComparePeerGroupPoliciesQuestion",
+            P,
+        ),
+        e("compareRoutePolicies", "CompareRoutePoliciesQuestion", P),
+        e("detectLoops", "DetectLoopsQuestion", P),
+        e(
+            "differentialReachability",
+            "DifferentialReachabilityQuestion",
+            I,
+        ),
+        e("evpnL3VniProperties", "VxlanVniPropertiesQuestion", I),
+        e("f5BigipVipConfiguration", "VirtualServersQuestion", I),
+        e(
+            "filterLineReachability",
+            "FilterLineReachabilityQuestion",
+            I,
+        ),
+        e("filterTable", "FilterTableQuestion", P),
+        e(
+            "findMatchingFilterLines",
+            "FindMatchingFilterLinesQuestion",
+            P,
+        ),
+        e("hsrpProperties", "VrrpHsrpPropertiesQuestion", I),
+        e("interfaceMtu", "InterfaceMtuQuestion", P),
+        e("interfaceProperties", "InterfacePropertiesQuestion", I),
+        e(
+            "loopbackMultipathConsistency",
+            "LoopbackMultipathConsistencyQuestion",
+            P,
+        ),
+        e("mlagProperties", "MlagPropertiesQuestion", I),
+        e("multipathConsistency", "MultipathConsistencyQuestion", P),
+        e("namedStructures", "NamedStructuresQuestion", P),
+        e("nodeProperties", "NodePropertiesQuestion", P),
+        e("ospfAreaConfiguration", "OspfAreaConfigurationQuestion", P),
+        e(
+            "ospfInterfaceConfiguration",
+            "OspfInterfaceConfigurationQuestion",
+            P,
+        ),
+        e(
+            "ospfProcessConfiguration",
+            "OspfProcessConfigurationQuestion",
+            P,
+        ),
+        e(
+            "ospfSessionCompatibility",
+            "OspfSessionCompatibilityQuestion",
+            I,
+        ),
+        e("prefixTracer", "PrefixTracerQuestion", P),
+        e("reachability", "ReachabilityQuestion", I),
+        e(
+            "resolveFilterSpecifier",
+            "ResolveFilterSpecifierQuestion",
+            P,
+        ),
+        e(
+            "resolveInterfaceSpecifier",
+            "ResolveInterfaceSpecifierQuestion",
+            P,
+        ),
+        e("resolveIpSpecifier", "ResolveIpSpecifierQuestion", P),
+        e(
+            "resolveIpsOfLocationSpecifier",
+            "ResolveIpsOfLocationSpecifierQuestion",
+            P,
+        ),
+        e(
+            "resolveLocationSpecifier",
+            "ResolveLocationSpecifierQuestion",
+            P,
+        ),
+        e("resolveNodeSpecifier", "ResolveNodeSpecifierQuestion", P),
+        e("searchFilters", "SearchFiltersQuestion", I),
+        e("searchRoutePolicies", "SearchRoutePoliciesQuestion", P),
+        e("snmpCommunityClients", "SnmpCommunityClientsQuestion", P),
+        e(
+            "subnetMultipathConsistency",
+            "SubnetMultipathConsistencyQuestion",
+            P,
+        ),
+        e(
+            "switchedVlanProperties",
+            "SwitchedVlanPropertiesQuestion",
+            P,
+        ),
+        e("testRoutePolicies", "TestRoutePoliciesQuestion", I),
+        e("traceroute", "TracerouteQuestion", I),
+        e(
+            "transferBDDValidation",
+            "BatfishInternal(MinesweeperBDD)",
+            B,
+        ),
+        e("viModel", "NeutralDeviceConfig", B),
+        e("vrrpProperties", "VrrpHsrpPropertiesQuestion", I),
+        e("vxlanVniProperties", "VxlanVniPropertiesQuestion", I),
+    ]
+};
 
 /// Returns the exhaustive static catalog of all upstream Batfish question templates.
 pub const fn question_catalog() -> &'static [QuestionCatalogEntry] {
@@ -722,6 +461,30 @@ impl fmt::Display for TemplateError {
 
 impl Error for TemplateError {}
 
+impl TemplateError {
+    fn io(path: &Path, err: impl fmt::Display) -> Self {
+        Self::Io {
+            path: path.to_path_buf(),
+            message: err.to_string(),
+        }
+    }
+
+    fn parse(path: &Path, message: impl Into<String>) -> Self {
+        Self::Parse {
+            path: path.to_path_buf(),
+            message: message.into(),
+        }
+    }
+
+    fn syntax(path: &Path, line: usize, message: impl Into<String>) -> Self {
+        Self::CommandsSyntax {
+            path: path.to_path_buf(),
+            line,
+            message: message.into(),
+        }
+    }
+}
+
 /// Single `validate-template` invocation parsed from
 /// `tests/questions/{stable,experimental}/commands`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -830,17 +593,9 @@ impl TemplateRegistry {
         dir: &Path,
         tier: TemplateTier,
     ) -> Result<usize, TemplateError> {
-        let entries = fs::read_dir(dir).map_err(|err| TemplateError::Io {
-            path: dir.to_path_buf(),
-            message: err.to_string(),
-        })?;
         let mut paths = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|err| TemplateError::Io {
-                path: dir.to_path_buf(),
-                message: err.to_string(),
-            })?;
-            let path = entry.path();
+        for entry in fs::read_dir(dir).map_err(|err| TemplateError::io(dir, err))? {
+            let path = entry.map_err(|err| TemplateError::io(dir, err))?.path();
             if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
                 paths.push(path);
             }
@@ -849,10 +604,7 @@ impl TemplateRegistry {
 
         let mut loaded = 0usize;
         for path in paths {
-            let content = fs::read_to_string(&path).map_err(|err| TemplateError::Io {
-                path: path.clone(),
-                message: err.to_string(),
-            })?;
+            let content = fs::read_to_string(&path).map_err(|err| TemplateError::io(&path, err))?;
             let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -941,10 +693,8 @@ impl TemplateRegistry {
         corpus_root: &Path,
         report: &mut TemplateSuiteReport,
     ) -> Result<(), TemplateError> {
-        let content = fs::read_to_string(commands_path).map_err(|err| TemplateError::Io {
-            path: commands_path.to_path_buf(),
-            message: err.to_string(),
-        })?;
+        let content = fs::read_to_string(commands_path)
+            .map_err(|err| TemplateError::io(commands_path, err))?;
         let commands = parse_validate_template_commands(&content, commands_path)?;
 
         for cmd in commands {
@@ -1052,24 +802,19 @@ pub fn parse_template_json(
     json_text: &str,
     source_path: &Path,
 ) -> Result<QuestionTemplate, TemplateError> {
-    let raw: Value = serde_json::from_str(json_text).map_err(|err| TemplateError::Parse {
-        path: source_path.to_path_buf(),
-        message: err.to_string(),
-    })?;
+    let raw: Value = serde_json::from_str(json_text)
+        .map_err(|err| TemplateError::parse(source_path, err.to_string()))?;
     let Some(obj) = raw.as_object() else {
-        return Err(TemplateError::Parse {
-            path: source_path.to_path_buf(),
-            message: "template root must be a JSON object".to_owned(),
-        });
+        return Err(TemplateError::parse(
+            source_path,
+            "template root must be a JSON object",
+        ));
     };
 
     let class = obj
         .get("class")
         .and_then(Value::as_str)
-        .ok_or_else(|| TemplateError::Parse {
-            path: source_path.to_path_buf(),
-            message: "missing string field 'class'".to_owned(),
-        })?
+        .ok_or_else(|| TemplateError::parse(source_path, "missing string field 'class'"))?
         .to_owned();
 
     let differential = obj
@@ -1077,14 +822,12 @@ pub fn parse_template_json(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let instance_val = obj.get("instance").ok_or_else(|| TemplateError::Parse {
-        path: source_path.to_path_buf(),
-        message: "missing object field 'instance'".to_owned(),
-    })?;
+    let instance_val = obj
+        .get("instance")
+        .ok_or_else(|| TemplateError::parse(source_path, "missing object field 'instance'"))?;
     let instance: TemplateInstance =
-        serde_json::from_value(instance_val.clone()).map_err(|err| TemplateError::Parse {
-            path: source_path.to_path_buf(),
-            message: format!("invalid 'instance' block: {err}"),
+        serde_json::from_value(instance_val.clone()).map_err(|err| {
+            TemplateError::parse(source_path, format!("invalid 'instance' block: {err}"))
         })?;
 
     let mut body_fields = BTreeMap::new();
@@ -1301,11 +1044,11 @@ pub fn parse_validate_template_commands(
         }
 
         let Some(ref_path) = ref_path else {
-            return Err(TemplateError::CommandsSyntax {
-                path: source_path.to_path_buf(),
-                line: line_number,
-                message: "missing .ref path before validate-template".to_owned(),
-            });
+            return Err(TemplateError::syntax(
+                source_path,
+                line_number,
+                "missing .ref path before validate-template",
+            ));
         };
 
         let rest_trimmed = rest.trim();
@@ -1315,11 +1058,11 @@ pub fn parse_validate_template_commands(
         };
 
         if template_name.is_empty() {
-            return Err(TemplateError::CommandsSyntax {
-                path: source_path.to_path_buf(),
-                line: line_number,
-                message: "missing template name after validate-template".to_owned(),
-            });
+            return Err(TemplateError::syntax(
+                source_path,
+                line_number,
+                "missing template name after validate-template",
+            ));
         }
 
         let supplied_params = parse_template_kv_args(params_str);
@@ -1510,34 +1253,21 @@ mod tests {
     #[test]
     fn parse_template_json_error_branches_and_display() {
         let p = Path::new("broken.json");
-        let err1 = parse_template_json("x", TemplateTier::Stable, "{not json", p).unwrap_err();
-        assert!(err1.to_string().contains("failed to parse template"));
-
-        let err2 = parse_template_json("x", TemplateTier::Stable, "[]", p).unwrap_err();
-        assert!(err2.to_string().contains("JSON object"));
-
-        let err3 = parse_template_json("x", TemplateTier::Stable, "{}", p).unwrap_err();
-        assert!(err3.to_string().contains("class"));
-
-        let err4 =
-            parse_template_json("x", TemplateTier::Stable, r#"{"class":"org.batfish.X"}"#, p)
-                .unwrap_err();
-        assert!(err4.to_string().contains("instance"));
-
-        let err5 = parse_template_json(
-            "x",
-            TemplateTier::Stable,
-            r#"{"class":"org.batfish.X","instance":123}"#,
-            p,
-        )
-        .unwrap_err();
-        assert!(err5.to_string().contains("instance"));
-
-        let io_err = TemplateError::Io {
-            path: p.to_path_buf(),
-            message: "boom".to_owned(),
-        };
-        assert!(io_err.to_string().contains("I/O error"));
+        for (input, expected_substr) in [
+            ("{not json", "failed to parse template"),
+            ("[]", "JSON object"),
+            ("{}", "class"),
+            (r#"{"class":"org.batfish.X"}"#, "instance"),
+            (r#"{"class":"org.batfish.X","instance":123}"#, "instance"),
+        ] {
+            let err = parse_template_json("x", TemplateTier::Stable, input, p).unwrap_err();
+            assert!(err.to_string().contains(expected_substr), "{input}: {err}");
+        }
+        assert!(
+            TemplateError::io(p, "boom")
+                .to_string()
+                .contains("I/O error")
+        );
     }
 
     #[test]

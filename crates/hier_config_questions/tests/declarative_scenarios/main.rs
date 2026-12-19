@@ -1881,32 +1881,20 @@ ntp server 192.0.2.11
     );
 
     // Exercise extended CodecRegistry adapters (OpenConfig, Palo Alto, Linux) lower + emit.
-    let oc_pid = PlatformId::parse("openconfig");
-    let oc_json = registry
-        .emit_text(&oc_pid, &base_dev, RenderMode::AuditDropResidual)
-        .expect("emit OpenConfig JSON via registry");
-    let oc_dev = registry
-        .lower_text(&oc_pid, &oc_json, LoweringOptions::default())
-        .expect("lower OpenConfig JSON via registry");
-    assert_eq!(oc_dev.neutral.hostname(), Some("leaf-base"));
-
-    let pan_pid = PlatformId::parse("palo_alto");
-    let pan_set = registry
-        .emit_text(&pan_pid, &base_dev, RenderMode::AuditDropResidual)
-        .expect("emit Palo Alto set via registry");
-    let pan_dev = registry
-        .lower_text(&pan_pid, &pan_set, LoweringOptions::default())
-        .expect("lower Palo Alto set via registry");
-    assert!(!pan_dev.neutral.interfaces.is_empty());
-
-    let linux_pid = PlatformId::parse("linux");
-    let linux_cfg = registry
-        .emit_text(&linux_pid, &base_dev, RenderMode::AuditDropResidual)
-        .expect("emit Linux config via registry");
-    let linux_dev = registry
-        .lower_text(&linux_pid, &linux_cfg, LoweringOptions::default())
-        .expect("lower Linux config via registry");
-    assert!(!linux_dev.neutral.interfaces.is_empty());
+    for (id, check_hostname) in [("openconfig", true), ("palo_alto", false), ("linux", false)] {
+        let pid = PlatformId::parse(id);
+        let text = registry
+            .emit_text(&pid, &base_dev, RenderMode::AuditDropResidual)
+            .expect(id);
+        let dev = registry
+            .lower_text(&pid, &text, LoweringOptions::default())
+            .expect(id);
+        if check_hostname {
+            assert_eq!(dev.neutral.hostname(), Some("leaf-base"));
+        } else {
+            assert!(!dev.neutral.interfaces.is_empty());
+        }
+    }
 
     // Wave B cohesion: AOS-CX multicast/active-gateway/vendor_ext, NX-OS HSRP auth/FEX, IOS extra flags, EOS PIM local-interface.
     let aoscx_pid = PlatformId::parse("aruba_aoscx");
@@ -2013,4 +2001,488 @@ fn qos_class_map_evaluation_hooks() {
     assert!(cm_all.matches(0, Some(5), None, 6, None, no_acl));
     let empty_cm = QosClassMap::new("class-default", QosClassMatchMode::MatchAny);
     assert!(empty_cm.matches(0, None, None, 6, None, no_acl));
+}
+
+#[test]
+fn neutral_v2_builders_merge_diff_and_multicast_codec_hooks() {
+    use hier_config_codecs::{device_from_text, device_to_text};
+    use hier_config_core::Platform;
+    use hier_config_ir::{
+        AclAction, AclLine, BgpNeighbor, BgpProcess, FhrpProtocol, FirstHopRedundancyGroup,
+        IpAccessList, Ipv4Prefix, Ipv6Prefix, IsisProcess, LoweringOptions, NeutralConfig,
+        NeutralInterface, NeutralVrf, OspfArea, OspfProcess, RenderMode,
+    };
+    use std::net::{IpAddr, Ipv4Addr};
+
+    // 1. Fluent builders + deep identity-keyed merge + keyed semantic_diff + JSON schema.
+    let vrf_a = NeutralVrf::new("CORP")
+        .with_description("Corp VRF")
+        .with_route_distinguisher("65001:100")
+        .with_import_route_target("65001:100")
+        .with_export_route_target("65001:100");
+    let iface_a = NeutralInterface::new("Ethernet1")
+        .with_description("base-uplink")
+        .with_mtu(9000)
+        .with_vrf("CORP")
+        .with_enabled(false)
+        .with_ipv4_address("10.0.0.1/30".parse::<Ipv4Prefix>().expect("v4"))
+        .with_ipv6_address("2001:db8::1/64".parse::<Ipv6Prefix>().expect("v6"));
+    let mut nbr1 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+    nbr1.remote_as = Some(65002);
+    let bgp_a = BgpProcess::new(65001)
+        .with_vrf("CORP")
+        .with_router_id(Ipv4Addr::new(10, 255, 0, 1))
+        .with_neighbor(nbr1);
+    let mut base = NeutralConfig::new()
+        .with_hostname("r1-base")
+        .with_vrf(vrf_a)
+        .with_interface(iface_a)
+        .with_bgp_process(bgp_a);
+    let mut ospf_a = OspfProcess::new("1");
+    ospf_a.areas.insert(
+        0,
+        OspfArea {
+            id: 0,
+            stub: false,
+            nssa: false,
+        },
+    );
+    base.routing.ospf_processes.push(ospf_a);
+    base.routing.isis_processes.push(IsisProcess::new("CORE"));
+    base.interfaces
+        .get_mut("Ethernet1")
+        .expect("eth1")
+        .protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol: FhrpProtocol::Hsrp,
+            group_id: 10,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 254)),
+            priority: 100,
+            preempt: false,
+            auth: None,
+            virtual_mac: None,
+        });
+    base.security_mut().ipv4_acls.insert(
+        "nft_input".to_string(),
+        IpAccessList {
+            name: "nft_input".to_string(),
+            lines: vec![
+                AclLine {
+                    sequence: Some(10),
+                    protocol: IpProtocol::Tcp,
+                    src_prefix: Some("10.0.0.0/24".parse::<Ipv4Prefix>().expect("v4")),
+                    dst_prefix: Some("192.0.2.0/24".parse::<Ipv4Prefix>().expect("v4")),
+                    dst_ports: vec![PortRange::single(443)],
+                    ..AclLine::new(AclAction::Permit)
+                },
+                AclLine {
+                    sequence: Some(20),
+                    name: Some("nft_policy:drop".to_string()),
+                    log: true,
+                    ..AclLine::new(AclAction::Deny)
+                },
+            ],
+        },
+    );
+    base.security_mut().ipv6_acls.insert(
+        "nft_input".to_string(),
+        hier_config_ir::Ipv6AccessList {
+            name: "nft_input".to_string(),
+            lines: vec![
+                hier_config_ir::Ipv6AclLine {
+                    sequence: Some(10),
+                    protocol: IpProtocol::Tcp,
+                    src_prefix: Some("2001:db8::/32".parse::<Ipv6Prefix>().expect("v6")),
+                    dst_ports: vec![PortRange::single(443)],
+                    ..hier_config_ir::Ipv6AclLine::new(AclAction::Permit)
+                },
+                hier_config_ir::Ipv6AclLine {
+                    sequence: Some(20),
+                    ..hier_config_ir::Ipv6AclLine::new(AclAction::Deny)
+                },
+            ],
+        },
+    );
+    let nft = hier_config_codecs::linux_codecs::emit_nftables_ruleset(&base);
+    assert!(nft.contains("table inet filter"));
+
+    let mut overlay = NeutralConfig::new().with_hostname("r1-overlay");
+    let mut ov_if = NeutralInterface::new("Ethernet1").with_mtu(9216);
+    ov_if
+        .protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol: FhrpProtocol::Hsrp,
+            group_id: 10,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 254)),
+            priority: 120,
+            preempt: true,
+            auth: None,
+            virtual_mac: None,
+        });
+    overlay.interfaces.insert("Ethernet1".to_string(), ov_if);
+    let mut nbr2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 6)));
+    nbr2.remote_as = Some(65003);
+    overlay
+        .routing
+        .bgp_processes
+        .push(BgpProcess::new(65001).with_vrf("CORP").with_neighbor(nbr2));
+    let mut ospf_b = OspfProcess::new("1");
+    ospf_b.areas.insert(
+        1,
+        OspfArea {
+            id: 1,
+            stub: true,
+            nssa: false,
+        },
+    );
+    overlay.routing.ospf_processes.push(ospf_b);
+    overlay
+        .routing
+        .isis_processes
+        .push(IsisProcess::new("CORE"));
+    overlay.security_mut().ipv4_acls.insert(
+        "EDGE".to_string(),
+        IpAccessList {
+            name: "EDGE".to_string(),
+            lines: vec![AclLine {
+                sequence: Some(20),
+                ..AclLine::new(AclAction::Deny)
+            }],
+        },
+    );
+
+    let merged = base.merge(&overlay);
+    assert!(!merged.interfaces["Ethernet1"].is_enabled());
+    assert_eq!(merged.interfaces["Ethernet1"].mtu, Some(9216));
+    assert_eq!(merged.routing.bgp_processes.len(), 1);
+    assert_eq!(merged.routing.bgp_processes[0].neighbors.len(), 2);
+    assert_eq!(merged.routing.ospf_processes.len(), 1);
+    assert_eq!(merged.routing.isis_processes.len(), 1);
+    assert!(base.semantic_diff(&base).is_empty());
+    assert!(!base.semantic_diff(&merged).is_empty());
+    assert!(hier_config_ir::NEUTRAL_CONFIG_SCHEMA_V1.contains("\"$defs\""));
+
+    // 2. Multi-vendor multicast codec lowering + strict/audit emission coverage.
+    let samples: &[(Platform, &str)] = &[
+        (
+            Platform::CiscoIos,
+            "\
+hostname ios-mc
+ip multicast-routing
+ip pim rp-address 10.255.0.1
+ip pim ssm default
+ip pim bsr-candidate Loopback0 0 100
+ip pim rp-candidate Loopback0 interval 60 priority 192
+ip pim send-rp-announce Loopback0 scope 16
+ip pim send-rp-discovery Loopback0 scope 16
+ip msdp peer 10.255.0.2 connect-source Loopback0
+ip msdp originator-id Loopback0
+ip igmp snooping
+interface Loopback0
+ ip address 10.255.0.1 255.255.255.255
+ ip pim sparse-mode
+interface GigabitEthernet0/1
+ ip address 10.0.1.1 255.255.255.0
+ ip pim sparse-mode
+ ip igmp version 3
+ ip igmp join-group 239.1.1.1
+ ip igmp static-group 239.2.2.2 source 192.0.2.10
+ ipv6 pim
+ ipv6 mld join-group ff3e::1
+",
+        ),
+        (
+            Platform::CiscoNxos,
+            "\
+hostname nxos-mc
+feature pim
+ip pim rp-address 10.255.0.1 group-list 224.0.0.0/4
+ip pim ssm range 232.0.0.0/8
+ip pim anycast-rp 10.255.0.10 10.255.0.1
+ip pim anycast-rp 10.255.0.10 10.255.0.2
+ip igmp snooping
+interface Ethernet1/1
+ no switchport
+ ip address 10.0.1.1/24
+ ip pim sparse-mode
+ ip igmp version 3
+ ip igmp static-oif 239.1.1.1 source 192.0.2.10
+",
+        ),
+        (
+            Platform::CiscoXr,
+            "\
+hostname xr-mc
+multicast-routing
+ address-family ipv4
+  interface all enable
+  multipath
+ !
+ address-family ipv6
+  interface all enable
+ !
+!
+router pim
+ address-family ipv4
+  rp-address 10.255.0.1
+  ssm range 232.0.0.0/8
+  bsr candidate-bsr 10.255.0.1 hash-mask-len 30 priority 100
+  bsr candidate-rp 10.255.0.1 priority 192
+  interface GigabitEthernet0/0/0/0
+   enable
+   dr-priority 200
+  !
+ !
+!
+router igmp
+ interface GigabitEthernet0/0/0/0
+  version 3
+  static-group 239.1.1.1 192.0.2.10
+ !
+!
+router msdp
+ originator-id Loopback0
+ peer 10.255.0.2
+  connect-source Loopback0
+ !
+!
+",
+        ),
+        (
+            Platform::AristaEos,
+            "\
+hostname eos-mc
+ip routing
+router multicast
+ ipv4
+  routing
+  multipath deterministic
+router pim sparse-mode
+ ipv4
+  rp address 10.255.0.1 224.0.0.0/4
+  ssm range standard
+  anycast-rp 10.255.0.10 10.255.0.1
+interface Ethernet1
+ no switchport
+ ip address 10.0.1.1/24
+ pim ipv4 sparse-mode
+ ip igmp version 3
+ ip igmp static-group 239.1.1.1 source 192.0.2.10
+",
+        ),
+        (
+            Platform::JuniperJunos,
+            "\
+set system host-name junos-mc
+set protocols pim rp local address 10.255.0.1
+set protocols pim rp static address 10.255.0.2 group-ranges 239.0.0.0/8
+set protocols pim interface ge-0/0/0.0 mode sparse
+set protocols pim interface ge-0/0/0.0 priority 150
+set protocols igmp interface ge-0/0/0.0 version 3
+set protocols igmp interface ge-0/0/0.0 static group 239.1.1.1 source 192.0.2.10
+set protocols mld interface ge-0/0/0.0 version 2
+set protocols msdp local-address 10.255.0.1
+set protocols msdp peer 10.255.0.2 local-address 10.255.0.1
+set protocols igmp-snooping vlan all
+",
+        ),
+        (
+            Platform::FortinetFortios,
+            "\
+config system global
+ set hostname fortios-mc
+end
+config router multicast
+ set multicast-routing enable
+ config pim-sm-global
+  config rp-address
+   edit 1
+    set ip-address 10.255.0.1
+   next
+  end
+ end
+ config interface
+  edit \"port1\"
+   set pim-mode sparse-mode
+   set dr-priority 100
+  next
+ end
+end
+",
+        ),
+    ];
+    for &(platform, cfg) in samples {
+        let dev = device_from_text(platform, cfg, LoweringOptions::default())
+            .unwrap_or_else(|e| panic!("lower {platform:?} multicast: {e}"));
+        let text = device_to_text(&dev, platform, RenderMode::AuditDropResidual)
+            .unwrap_or_else(|e| panic!("emit {platform:?} multicast: {e}"));
+        assert!(!text.is_empty(), "empty multicast emit for {platform:?}");
+    }
+
+    // 3. MVPN, mLDP, BIER, EVPN-SMET, FRR, SROS, VRP, and VyOS multicast lowering + emission.
+    let extra_multicast: &[(Platform, &str)] = &[
+        (
+            Platform::CiscoIos,
+            "\
+ip multicast-routing
+ip multicast multipath s-g-hash
+ip pim rp-address 10.255.0.1 RP_ACL override
+ip pim ssm default
+ip pim bsr-candidate Loopback0 30 64
+ip pim rp-candidate Loopback0 group-list RP_ACL priority 100
+ip pim anycast-rp 10.255.0.1 10.0.0.2
+ip mroute 192.168.10.0/24 10.0.12.2 GigabitEthernet0/1 10
+ip msdp originator-id Loopback0
+ip msdp peer 10.0.0.2 connect-source Loopback0
+ip msdp mesh-group ANYCAST 10.0.0.2
+ip msdp password peer 10.0.0.2 msdp-secret-key
+ip igmp snooping vlan 100 querier address 10.100.0.1
+ip igmp snooping vlan 100 mrouter interface GigabitEthernet0/1
+mpls mldp
+interface GigabitEthernet0/1
+ ip pim sparse-mode
+ ip pim dr-priority 100
+ ip pim bfd
+ ip multicast boundary BOUNDARY_ACL
+ ip igmp version 3
+ ip igmp static-group 232.1.1.1 source 192.168.10.5
+vrf definition CUST_A
+ mdt default mpls mldp
+ mdt overlay use-bgp
+ mdt data ingress-replication threshold 500 list HIGH_RATE
+router bgp 65001
+ address-family ipv4 multicast
+  network 192.168.10.0/24
+  neighbor 10.0.12.2 activate
+  neighbor 10.0.12.2 route-map MBGP_IN in
+ address-family ipv4 mvpn
+  retain route-target all
+  neighbor 10.0.0.2 activate
+  neighbor 10.0.0.2 route-reflector-client
+",
+        ),
+        (
+            Platform::CiscoXr,
+            "\
+multicast-routing
+ address-family ipv4
+ vrf CUST_B
+  address-family ipv4
+   mdt default bier sub-domain 0 bsl 256
+   mdt overlay use-bgp
+mpls ldp
+ mldp
+  mofrr
+  recursive-forwarding
+bier
+ sub-domain 0
+  bfr-id 1
+  bfr-prefix 10.0.0.1/32
+  bit-string-length 256
+  encapsulation mpls 16000 16015
+",
+        ),
+        (
+            Platform::CiscoNxos,
+            "\
+feature pim
+feature ngmvpn
+ip pim rp-address 10.255.0.1
+evpn
+ igmp-snooping proxy smet
+ oism
+",
+        ),
+        (
+            Platform::JuniperJunos,
+            "\
+set routing-instances CUST_C protocols mvpn
+set routing-instances CUST_C provider-tunnel ldp-p2mp
+set protocols bier sub-domain 0 bfr-id 1
+",
+        ),
+        (
+            Platform::HuaweiVrp,
+            "\
+sysname vrp-mc
+multicast routing-enable
+pim
+ static-rp 10.255.0.1
+interface GigabitEthernet0/0/1
+ ip address 10.0.1.1 255.255.255.0
+ pim sm
+ igmp enable
+ igmp version 3
+",
+        ),
+        (
+            Platform::Vyos,
+            "\
+set system host-name vyos-mc
+set protocols pim rp address 10.255.0.1 group 224.0.0.0/4
+set protocols pim interface eth0
+set protocols igmp interface eth0 version 3
+set protocols igmp interface eth0 join 239.1.1.1
+",
+        ),
+    ];
+    for &(platform, cfg) in extra_multicast {
+        let dev = device_from_text(platform, cfg, LoweringOptions::default())
+            .unwrap_or_else(|e| panic!("lower {platform:?} extra multicast: {e}"));
+        let text = device_to_text(&dev, platform, RenderMode::AuditDropResidual)
+            .unwrap_or_else(|e| panic!("emit {platform:?} extra multicast: {e}"));
+        assert!(
+            !text.is_empty(),
+            "empty extra multicast emit for {platform:?}"
+        );
+    }
+    let mut frr_model = NeutralConfig::new();
+    hier_config_codecs::multicast_codecs::lower_frr_multicast_lines(
+        "ip pim rp-address 10.255.0.1\ninterface eth0\n ip pim\n ip igmp\n ip igmp join 239.1.1.1\n",
+        &mut frr_model,
+    );
+    let frr_out = hier_config_codecs::multicast_codecs::emit_frr_multicast_lines(&frr_model);
+    assert!(!frr_out.is_empty());
+    let mut sros_model = NeutralConfig::new();
+    hier_config_codecs::multicast_codecs::lower_sros_multicast_lines(
+        "vprn 100\n pim\n  address 10.255.0.1\n exit\n mvpn\n  mldp\n exit\n",
+        &mut sros_model,
+    );
+    assert!(sros_model.multicast().is_some());
+
+    // 4. Cisco IOS AAA + SNMP + Junos virtual-gateway-address + XR OSPF interface timers.
+    let aaa_ios = "\
+hostname ios-aaa
+aaa new-model
+aaa authentication login default group tacacs+ local
+aaa authorization exec default group tacacs+ local
+aaa accounting exec default start-stop group tacacs+
+tacacs server TAC1
+ address ipv4 10.255.1.10
+ key 7 01100F175804
+radius server RAD1
+ address ipv4 10.255.1.20 auth-port 1812 acct-port 1813
+ key 7 01100F175804
+snmp-server community PUBLIC RO 10
+snmp-server community PRIVATE RW
+snmp-server host 10.255.1.30 version 2c PUBLIC
+";
+    let aaa_dev =
+        device_from_text(Platform::CiscoIos, aaa_ios, LoweringOptions::default()).expect("aaa");
+    let aaa_out =
+        device_to_text(&aaa_dev, Platform::CiscoIos, RenderMode::AuditDropResidual).expect("emit");
+    assert!(aaa_out.contains("snmp-server community"));
+    let junos_vga = "\
+set interfaces irb unit 10 family inet address 10.10.10.2/24 virtual-gateway-address 10.10.10.1
+set interfaces irb unit 10 virtual-gateway-v4-mac 00:00:5e:00:01:01
+";
+    let jv_dev = device_from_text(
+        Platform::JuniperJunos,
+        junos_vga,
+        LoweringOptions::default(),
+    )
+    .expect("junos vga");
+    assert!(!jv_dev.neutral.interfaces.is_empty());
 }

@@ -1047,10 +1047,7 @@ fn apply_recursive_prefix_updates(
     }
 }
 
-fn collect_device_vrf_names(
-    config: &NeutralConfig,
-    dynamic_by_vrf: &BTreeMap<String, Vec<RibRoute>>,
-) -> BTreeSet<String> {
+pub(crate) fn collect_base_device_vrf_names(config: &NeutralConfig) -> BTreeSet<String> {
     let mut vrf_names: BTreeSet<String> = BTreeSet::new();
     vrf_names.insert(DEFAULT_VRF.to_string());
     vrf_names.extend(config.vrfs.keys().cloned());
@@ -1064,6 +1061,14 @@ fn collect_device_vrf_names(
     vrf_names.extend(config.routing.ospf_processes.iter().map(|p| p.vrf.clone()));
     vrf_names.extend(config.routing.isis_processes.iter().map(|p| p.vrf.clone()));
     vrf_names.extend(config.routing.bgp_processes.iter().map(|p| p.vrf.clone()));
+    vrf_names
+}
+
+fn collect_device_vrf_names(
+    config: &NeutralConfig,
+    dynamic_by_vrf: &BTreeMap<String, Vec<RibRoute>>,
+) -> BTreeSet<String> {
+    let mut vrf_names = collect_base_device_vrf_names(config);
     vrf_names.extend(dynamic_by_vrf.keys().cloned());
     vrf_names
 }

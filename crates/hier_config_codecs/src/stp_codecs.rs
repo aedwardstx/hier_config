@@ -7,6 +7,35 @@ use hier_config_ir::codec::RenderError;
 use hier_config_ir::schema::{NeutralConfig, NeutralInterface};
 use hier_config_ir::stp::{StpConfig, StpInterfaceConfig, StpMode};
 
+fn add_line(tree: &mut Tree, parent: NodeId, line: &str) -> Result<NodeId, RenderError> {
+    Ok(tree.add_child(parent, line, false, false)?)
+}
+
+fn ensure_global_stp(model: &mut NeutralConfig, default_mode: StpMode) -> &mut StpConfig {
+    model
+        .switching_mut()
+        .stp
+        .get_or_insert_with(|| StpConfig::new(default_mode))
+}
+
+fn ensure_iface_stp(iface: &mut NeutralInterface) -> &mut StpInterfaceConfig {
+    iface
+        .protocols_mut()
+        .stp
+        .get_or_insert_with(StpInterfaceConfig::default)
+}
+
+fn ensure_named_iface_stp<'a>(
+    model: &'a mut NeutralConfig,
+    iface_name: &str,
+) -> &'a mut StpInterfaceConfig {
+    let iface = model
+        .interfaces
+        .entry(iface_name.to_string())
+        .or_insert_with(|| NeutralInterface::new(iface_name));
+    ensure_iface_stp(iface)
+}
+
 // ---------------------------------------------------------------------------
 // Cisco IOS / Arista EOS / Cisco NX-OS global STP helpers
 // ---------------------------------------------------------------------------
@@ -25,9 +54,7 @@ fn parse_stp_vlan_list(spec: &str) -> Option<Vec<u16>> {
             if start == 0 || end > 4094 || start > end {
                 return None;
             }
-            for vid in start..=end {
-                vlans.push(vid);
-            }
+            vlans.extend(start..=end);
         } else {
             let vid = part.parse::<u16>().ok()?;
             if vid == 0 || vid > 4094 {
@@ -46,19 +73,11 @@ fn parse_stp_vlan_list(spec: &str) -> Option<Vec<u16>> {
 pub fn lower_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
     let trimmed = text.trim();
     if trimmed == "no spanning-tree" {
-        let stp = model
-            .switching_mut()
-            .stp
-            .get_or_insert_with(|| StpConfig::new(StpMode::Disabled));
-        stp.mode = StpMode::Disabled;
+        ensure_global_stp(model, StpMode::Disabled).mode = StpMode::Disabled;
         return true;
     }
 
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    if tokens.first() != Some(&"spanning-tree") {
-        return false;
-    }
-
     match tokens.as_slice() {
         ["spanning-tree", "mode", mode_str] => {
             let mode = match mode_str.to_ascii_lowercase().as_str() {
@@ -68,29 +87,23 @@ pub fn lower_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
                 "none" | "disabled" => StpMode::Disabled,
                 _ => return false,
             };
-            let stp = model
-                .switching_mut()
-                .stp
-                .get_or_insert_with(|| StpConfig::new(mode));
-            stp.mode = mode;
+            ensure_global_stp(model, mode).mode = mode;
             true
         }
         ["spanning-tree", "priority", prio_str] => {
             let Ok(prio) = prio_str.parse::<u16>() else {
                 return false;
             };
-            let stp = model
+            model
                 .switching_mut()
                 .stp
-                .get_or_insert_with(StpConfig::default);
-            stp.bridge_priority = Some(prio);
+                .get_or_insert_with(StpConfig::default)
+                .bridge_priority = Some(prio);
             true
         }
         ["spanning-tree", "vlan", vlan_spec, "priority", prio_str] => {
-            let Some(vlans) = parse_stp_vlan_list(vlan_spec) else {
-                return false;
-            };
-            let Ok(prio) = prio_str.parse::<u16>() else {
+            let (Some(vlans), Ok(prio)) = (parse_stp_vlan_list(vlan_spec), prio_str.parse::<u16>())
+            else {
                 return false;
             };
             let stp = model
@@ -128,26 +141,15 @@ pub fn emit_stp_global(
         StpMode::Mstp => "mst",
         StpMode::Disabled => "none",
     };
-    tree.add_child(
-        tree.root,
-        &format!("spanning-tree mode {mode_str}"),
-        false,
-        false,
-    )?;
+    add_line(tree, tree.root, &format!("spanning-tree mode {mode_str}"))?;
     if let Some(prio) = stp.bridge_priority {
-        tree.add_child(
-            tree.root,
-            &format!("spanning-tree priority {prio}"),
-            false,
-            false,
-        )?;
+        add_line(tree, tree.root, &format!("spanning-tree priority {prio}"))?;
     }
     for (&vlan, &prio) in &stp.vlan_priorities {
-        tree.add_child(
+        add_line(
+            tree,
             tree.root,
             &format!("spanning-tree vlan {vlan} priority {prio}"),
-            false,
-            false,
         )?;
     }
     Ok(())
@@ -164,65 +166,37 @@ pub fn emit_stp_global(
 /// Returns `true` if the line was recognized and consumed into `iface.stp`.
 pub fn lower_stp_interface_line(text: &str, iface: &mut NeutralInterface) -> bool {
     let tokens: Vec<&str> = text.split_whitespace().collect();
-    if tokens.first() != Some(&"spanning-tree") {
-        return false;
-    }
-
     match tokens.as_slice() {
         ["spanning-tree", "cost", cost_str] => {
             let Ok(cost) = cost_str.parse::<u32>() else {
                 return false;
             };
-            iface
-                .protocols_mut()
-                .stp
-                .get_or_insert_with(StpInterfaceConfig::default)
-                .cost = Some(cost);
+            ensure_iface_stp(iface).cost = Some(cost);
             true
         }
         ["spanning-tree", "port-priority", prio_str] => {
             let Ok(prio) = prio_str.parse::<u8>() else {
                 return false;
             };
-            iface
-                .protocols_mut()
-                .stp
-                .get_or_insert_with(StpInterfaceConfig::default)
-                .port_priority = Some(prio);
+            ensure_iface_stp(iface).port_priority = Some(prio);
             true
         }
         ["spanning-tree", "portfast"]
         | ["spanning-tree", "portfast", "edge"]
         | ["spanning-tree", "port", "type", "edge"] => {
-            iface
-                .protocols_mut()
-                .stp
-                .get_or_insert_with(StpInterfaceConfig::default)
-                .portfast = true;
+            ensure_iface_stp(iface).portfast = true;
             true
         }
         ["spanning-tree", "portfast", "trunk"] => {
-            iface
-                .protocols_mut()
-                .stp
-                .get_or_insert_with(StpInterfaceConfig::default)
-                .portfast_trunk = true;
+            ensure_iface_stp(iface).portfast_trunk = true;
             true
         }
         ["spanning-tree", "bpduguard"] | ["spanning-tree", "bpduguard", "enable"] => {
-            iface
-                .protocols_mut()
-                .stp
-                .get_or_insert_with(StpInterfaceConfig::default)
-                .bpdu_guard = true;
+            ensure_iface_stp(iface).bpdu_guard = true;
             true
         }
         ["spanning-tree", "bpdufilter"] | ["spanning-tree", "bpdufilter", "enable"] => {
-            iface
-                .protocols_mut()
-                .stp
-                .get_or_insert_with(StpInterfaceConfig::default)
-                .bpdu_filter = true;
+            ensure_iface_stp(iface).bpdu_filter = true;
             true
         }
         ["spanning-tree", "bpdufilter", "disable"] => {
@@ -231,22 +205,10 @@ pub fn lower_stp_interface_line(text: &str, iface: &mut NeutralInterface) -> boo
             }
             true
         }
-        ["spanning-tree", "guard", "root"] => {
-            let stp = iface
-                .protocols_mut()
-                .stp
-                .get_or_insert_with(StpInterfaceConfig::default);
-            stp.root_guard = true;
-            stp.loop_guard = false;
-            true
-        }
-        ["spanning-tree", "guard", "loop"] => {
-            let stp = iface
-                .protocols_mut()
-                .stp
-                .get_or_insert_with(StpInterfaceConfig::default);
-            stp.loop_guard = true;
-            stp.root_guard = false;
+        ["spanning-tree", "guard", kind @ ("root" | "loop")] => {
+            let stp = ensure_iface_stp(iface);
+            stp.root_guard = *kind == "root";
+            stp.loop_guard = *kind == "loop";
             true
         }
         _ => false,
@@ -267,36 +229,23 @@ pub fn emit_stp_interface_lines(
         return Ok(());
     };
     if let Some(cost) = stp.cost {
-        tree.add_child(parent, &format!("spanning-tree cost {cost}"), false, false)?;
+        add_line(tree, parent, &format!("spanning-tree cost {cost}"))?;
     }
     if let Some(prio) = stp.port_priority {
-        tree.add_child(
-            parent,
-            &format!("spanning-tree port-priority {prio}"),
-            false,
-            false,
-        )?;
+        add_line(tree, parent, &format!("spanning-tree port-priority {prio}"))?;
     }
-    if stp.portfast {
-        tree.add_child(parent, "spanning-tree portfast", false, false)?;
-    }
-    if stp.portfast_trunk {
-        tree.add_child(parent, "spanning-tree portfast trunk", false, false)?;
-    }
-    if stp.bpdu_guard {
-        tree.add_child(parent, "spanning-tree bpduguard enable", false, false)?;
-    }
-    if stp.bpdu_filter {
-        tree.add_child(parent, "spanning-tree bpdufilter enable", false, false)?;
-    }
-    if stp.root_guard {
-        tree.add_child(parent, "spanning-tree guard root", false, false)?;
-    }
-    if stp.loop_guard {
-        tree.add_child(parent, "spanning-tree guard loop", false, false)?;
-    }
-    if stp.network_port {
-        tree.add_child(parent, "spanning-tree port type network", false, false)?;
+    for (enabled, cmd) in [
+        (stp.portfast, "spanning-tree portfast"),
+        (stp.portfast_trunk, "spanning-tree portfast trunk"),
+        (stp.bpdu_guard, "spanning-tree bpduguard enable"),
+        (stp.bpdu_filter, "spanning-tree bpdufilter enable"),
+        (stp.root_guard, "spanning-tree guard root"),
+        (stp.loop_guard, "spanning-tree guard loop"),
+        (stp.network_port, "spanning-tree port type network"),
+    ] {
+        if enabled {
+            add_line(tree, parent, cmd)?;
+        }
     }
     Ok(())
 }
@@ -306,9 +255,8 @@ pub fn emit_stp_interface_lines(
 // ---------------------------------------------------------------------------
 
 fn parse_junos_bridge_priority(raw: &str) -> Option<u16> {
-    if let Some(k_str) = raw.strip_suffix('k').or_else(|| raw.strip_suffix('K')) {
-        let k = k_str.parse::<u16>().ok()?;
-        return k.checked_mul(1024);
+    if let Some(k_str) = raw.strip_suffix(['k', 'K']) {
+        return k_str.parse::<u16>().ok()?.checked_mul(1024);
     }
     raw.parse::<u16>().ok()
 }
@@ -319,13 +267,8 @@ fn parse_junos_bridge_priority(raw: &str) -> Option<u16> {
 /// Returns `true` if the tokens were recognized and consumed.
 pub fn lower_junos_stp_tokens(tokens: &[&str], model: &mut NeutralConfig) -> bool {
     match tokens {
-        ["protocols", proto @ ("stp" | "rstp" | "mstp"), "disable"] => {
-            let _ = proto;
-            let stp = model
-                .switching_mut()
-                .stp
-                .get_or_insert_with(|| StpConfig::new(StpMode::Disabled));
-            stp.mode = StpMode::Disabled;
+        ["protocols", "stp" | "rstp" | "mstp", "disable"] => {
+            ensure_global_stp(model, StpMode::Disabled).mode = StpMode::Disabled;
             true
         }
         [
@@ -342,10 +285,7 @@ pub fn lower_junos_stp_tokens(tokens: &[&str], model: &mut NeutralConfig) -> boo
                 "mstp" => StpMode::Mstp,
                 _ => StpMode::RapidPvst,
             };
-            let stp = model
-                .switching_mut()
-                .stp
-                .get_or_insert_with(|| StpConfig::new(mode));
+            let stp = ensure_global_stp(model, mode);
             stp.mode = mode;
             stp.bridge_priority = Some(prio);
             true
@@ -358,17 +298,15 @@ pub fn lower_junos_stp_tokens(tokens: &[&str], model: &mut NeutralConfig) -> boo
             "bridge-priority",
             prio_str,
         ] => {
-            let Ok(vid) = vid_str.parse::<u16>() else {
+            let (Ok(vid), Some(prio)) = (
+                vid_str.parse::<u16>(),
+                parse_junos_bridge_priority(prio_str),
+            ) else {
                 return false;
             };
-            let Some(prio) = parse_junos_bridge_priority(prio_str) else {
-                return false;
-            };
-            let stp = model
-                .switching_mut()
-                .stp
-                .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
-            stp.vlan_priorities.insert(vid, prio);
+            ensure_global_stp(model, StpMode::RapidPvst)
+                .vlan_priorities
+                .insert(vid, prio);
             true
         }
         [
@@ -385,15 +323,7 @@ pub fn lower_junos_stp_tokens(tokens: &[&str], model: &mut NeutralConfig) -> boo
             "interface",
             iface_name,
         ] => {
-            let iface = model
-                .interfaces
-                .entry((*iface_name).to_string())
-                .or_insert_with(|| NeutralInterface::new(*iface_name));
-            iface
-                .protocols_mut()
-                .stp
-                .get_or_insert_with(StpInterfaceConfig::default)
-                .bpdu_guard = true;
+            ensure_named_iface_stp(model, iface_name).bpdu_guard = true;
             true
         }
         _ => false,
@@ -414,38 +344,22 @@ fn lower_junos_stp_interface_tokens(
             let Ok(cost) = cost_str.parse::<u32>() else {
                 return false;
             };
-            iface
-                .protocols_mut()
-                .stp
-                .get_or_insert_with(StpInterfaceConfig::default)
-                .cost = Some(cost);
+            ensure_iface_stp(iface).cost = Some(cost);
             true
         }
         ["priority", prio_str] => {
             let Ok(prio) = prio_str.parse::<u8>() else {
                 return false;
             };
-            iface
-                .protocols_mut()
-                .stp
-                .get_or_insert_with(StpInterfaceConfig::default)
-                .port_priority = Some(prio);
+            ensure_iface_stp(iface).port_priority = Some(prio);
             true
         }
         ["edge"] => {
-            iface
-                .protocols_mut()
-                .stp
-                .get_or_insert_with(StpInterfaceConfig::default)
-                .portfast = true;
+            ensure_iface_stp(iface).portfast = true;
             true
         }
         ["no-root-port"] => {
-            iface
-                .protocols_mut()
-                .stp
-                .get_or_insert_with(StpInterfaceConfig::default)
-                .root_guard = true;
+            ensure_iface_stp(iface).root_guard = true;
             true
         }
         _ => false,
@@ -466,22 +380,20 @@ pub fn emit_junos_stp(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rend
 
     if let Some(stp) = model.stp() {
         if stp.mode == StpMode::Disabled {
-            tree.add_child(tree.root, "set protocols rstp disable", false, false)?;
+            add_line(tree, tree.root, "set protocols rstp disable")?;
         } else {
             if let Some(prio) = stp.bridge_priority {
-                tree.add_child(
+                add_line(
+                    tree,
                     tree.root,
                     &format!("set protocols {proto} bridge-priority {prio}"),
-                    false,
-                    false,
                 )?;
             }
             for (&vlan, &prio) in &stp.vlan_priorities {
-                tree.add_child(
+                add_line(
+                    tree,
                     tree.root,
                     &format!("set protocols vstp vlan {vlan} bridge-priority {prio}"),
-                    false,
-                    false,
                 )?;
             }
         }
@@ -491,44 +403,23 @@ pub fn emit_junos_stp(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rend
         let Some(stp) = iface.stp() else {
             continue;
         };
+        let prefix = format!("set protocols {proto} interface {iface_name}");
         if let Some(cost) = stp.cost {
-            tree.add_child(
-                tree.root,
-                &format!("set protocols {proto} interface {iface_name} cost {cost}"),
-                false,
-                false,
-            )?;
+            add_line(tree, tree.root, &format!("{prefix} cost {cost}"))?;
         }
         if let Some(prio) = stp.port_priority {
-            tree.add_child(
-                tree.root,
-                &format!("set protocols {proto} interface {iface_name} priority {prio}"),
-                false,
-                false,
-            )?;
+            add_line(tree, tree.root, &format!("{prefix} priority {prio}"))?;
         }
-        if stp.portfast {
-            tree.add_child(
-                tree.root,
-                &format!("set protocols {proto} interface {iface_name} edge"),
-                false,
-                false,
-            )?;
-        }
-        if stp.root_guard {
-            tree.add_child(
-                tree.root,
-                &format!("set protocols {proto} interface {iface_name} no-root-port"),
-                false,
-                false,
-            )?;
+        for (enabled, suffix) in [(stp.portfast, "edge"), (stp.root_guard, "no-root-port")] {
+            if enabled {
+                add_line(tree, tree.root, &format!("{prefix} {suffix}"))?;
+            }
         }
         if stp.bpdu_guard {
-            tree.add_child(
+            add_line(
+                tree,
                 tree.root,
                 &format!("set protocols layer2-control bpdu-block interface {iface_name}"),
-                false,
-                false,
             )?;
         }
     }

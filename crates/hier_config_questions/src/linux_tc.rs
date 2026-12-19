@@ -12,7 +12,7 @@
 
 use hier_config_dataplane::{Dataplane, Flow, classify_tc_qos};
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerTable, AnswerValue};
 use crate::assertions::AssertionResult;
 
 /// Question that classifies a concrete flow through a Linux device interface's
@@ -61,19 +61,11 @@ impl LinuxTcQosQuestion {
     /// Executes the `tc` `QoS` classification query against `dataplane`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("interface", AnswerColumnType::String),
-            AnswerColumn::new("qdisc", AnswerColumnType::String),
-            AnswerColumn::new("leaf_qdisc", AnswerColumnType::String),
-            AnswerColumn::new("class_handle", AnswerColumnType::String),
-            AnswerColumn::new("rate_bps", AnswerColumnType::Integer),
-            AnswerColumn::new("ceil_bps", AnswerColumnType::Integer),
-            AnswerColumn::new("priority", AnswerColumnType::Integer),
-            AnswerColumn::new("dscp", AnswerColumnType::Integer),
-            AnswerColumn::new("fwmark", AnswerColumnType::Integer),
-            AnswerColumn::new("dropped", AnswerColumnType::Boolean),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "interface": Str, "qdisc": Str, "leaf_qdisc": Str,
+            "class_handle": Str, "rate_bps": Int, "ceil_bps": Int, "priority": Int,
+            "dscp": Int, "fwmark": Int, "dropped": Bool,
+        };
 
         let mut rows = Vec::new();
         if let Some(device) = dataplane.snapshot().device(&self.node)
@@ -81,36 +73,19 @@ impl LinuxTcQosQuestion {
                 classify_tc_qos(device, &self.interface, self.flow, self.dscp, self.fwmark)
         {
             rows.push(
-                AnswerRow::new()
-                    .with_value("node", self.node.as_str())
-                    .with_value("interface", res.interface.as_str())
-                    .with_value("qdisc", res.qdisc.as_str())
-                    .with_value(
-                        "leaf_qdisc",
-                        res.leaf_qdisc
-                            .map_or(AnswerValue::Null, AnswerValue::String),
-                    )
-                    .with_value(
-                        "class_handle",
-                        res.class_handle
-                            .map_or(AnswerValue::Null, AnswerValue::String),
-                    )
-                    .with_value(
-                        "rate_bps",
-                        res.rate_bps.map_or(AnswerValue::Null, AnswerValue::UInt),
-                    )
-                    .with_value(
-                        "ceil_bps",
-                        res.ceil_bps.map_or(AnswerValue::Null, AnswerValue::UInt),
-                    )
-                    .with_value(
-                        "priority",
-                        res.priority
-                            .map_or(AnswerValue::Null, |p| AnswerValue::UInt(u64::from(p))),
-                    )
-                    .with_value("dscp", AnswerValue::UInt(u64::from(res.dscp)))
-                    .with_value("fwmark", AnswerValue::UInt(u64::from(res.fwmark)))
-                    .with_value("dropped", res.dropped),
+                answer_row! {
+                    "node" => self.node.as_str(),
+                    "interface" => res.interface.as_str(),
+                    "qdisc" => res.qdisc.as_str(),
+                    "leaf_qdisc" => res.leaf_qdisc .map_or(AnswerValue::Null, AnswerValue::String),
+                    "class_handle" => res.class_handle .map_or(AnswerValue::Null, AnswerValue::String),
+                    "rate_bps" => res.rate_bps.map_or(AnswerValue::Null, AnswerValue::UInt),
+                    "ceil_bps" => res.ceil_bps.map_or(AnswerValue::Null, AnswerValue::UInt),
+                    "priority" => res.priority .map_or(AnswerValue::Null, |p| AnswerValue::UInt(u64::from(p))),
+                    "dscp" => AnswerValue::UInt(u64::from(res.dscp)),
+                    "fwmark" => AnswerValue::UInt(u64::from(res.fwmark)),
+                    "dropped" => res.dropped,
+                },
             );
         }
 

@@ -1,72 +1,16 @@
-use hier_config_ir::{
-    Ipv4Prefix, Ipv6Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface, SwitchportMode,
-    TunnelConfig,
+use crate::common::{
+    access_iface, device_with_interfaces, dot1q_subiface, routed_iface1 as routed_iface, svi_iface,
+    trunk_iface, v6,
 };
+use hier_config_ir::{NeutralInterface, SwitchportMode, TunnelConfig};
 use hier_config_topology::{
     BroadcastDomainBoundary, Layer1Topology, NetworkSnapshot, NodeInterface,
     is_l3_boundary_interface,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-fn v4(s: &str) -> Ipv4Prefix {
-    s.parse().expect("valid IPv4 prefix")
-}
-
-fn v6(s: &str) -> Ipv6Prefix {
-    s.parse().expect("valid IPv6 prefix")
-}
-
-fn access_iface(name: &str, vlan: u16) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Access);
-    iface.l2_mut().access_vlan = Some(vlan);
-    iface
-}
-
-fn trunk_iface(name: &str, native: Option<u16>, allowed: &[u16]) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Trunk);
-    iface.l2_mut().native_vlan = native;
-    iface.l2_mut().allowed_vlans = allowed.iter().copied().collect();
-    iface
-}
-
-fn svi_iface(name: &str, ipv4: &str) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l3_mut().ipv4_addresses.push(v4(ipv4));
-    iface
-}
-
-fn routed_iface(name: &str, ipv4: &str) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Routed);
-    iface.l3_mut().ipv4_addresses.push(v4(ipv4));
-    iface
-}
-
-fn dot1q_subiface(name: &str, vlan: u16, ipv4: &str) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().native_vlan = Some(vlan);
-    iface.l3_mut().ipv4_addresses.push(v4(ipv4));
-    iface
-}
-
 fn loopback_iface(name: &str, ipv4: &str) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l3_mut().ipv4_addresses.push(v4(ipv4));
-    iface
-}
-
-fn device_with_interfaces(
-    hostname: &str,
-    interfaces: impl IntoIterator<Item = NeutralInterface>,
-) -> NeutralDeviceConfig {
-    let mut cfg = NeutralConfig::new();
-    cfg.system.hostname = Some(hostname.to_string());
-    for iface in interfaces {
-        cfg.interfaces.insert(iface.name.clone(), iface);
-    }
-    NeutralDeviceConfig::from_model(cfg)
+    svi_iface(name, ipv4)
 }
 
 fn build_multi_site_snapshot(site_count: u8, vlans: &[u16]) -> NetworkSnapshot {

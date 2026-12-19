@@ -10,7 +10,9 @@ pub mod fortinet_fortios;
 pub mod hp_comware5;
 pub mod hp_procurve;
 pub mod huawei_vrp;
+pub(crate) mod ios_family;
 pub mod juniper_junos;
+pub(crate) mod vrp_comware_common;
 pub mod vyos;
 
 pub use arista_eos::{ARISTA_EOS_CODEC, AristaEosCodec};

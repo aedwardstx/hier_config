@@ -440,21 +440,16 @@ fn pool_id_sets_equal<T: Eq + Hash>(
     new_ids: &[u32],
     same_pool: bool,
 ) -> bool {
+    fn to_set<'a, T: Eq + Hash>(pool: &'a [T], ids: &[u32]) -> FxHashSet<&'a T> {
+        ids.iter().filter_map(|&id| pool.get(id as usize)).collect()
+    }
     if old_ids.len() != new_ids.len() {
         return false;
     }
     if same_pool {
         return old_ids == new_ids;
     }
-    let old_set: FxHashSet<&T> = old_ids
-        .iter()
-        .filter_map(|&id| old_pool.get(id as usize))
-        .collect();
-    let new_set: FxHashSet<&T> = new_ids
-        .iter()
-        .filter_map(|&id| new_pool.get(id as usize))
-        .collect();
-    old_set == new_set
+    to_set(old_pool, old_ids) == to_set(new_pool, new_ids)
 }
 
 type Type5RouteKey<'a> = (
@@ -492,26 +487,22 @@ fn type5_entry_sets_equal(
     new_entries: &[(u32, String)],
     same_pool: bool,
 ) -> bool {
+    fn build<'a>(
+        pool: &'a [EvpnType5Route],
+        entries: &'a [(u32, String)],
+    ) -> FxHashSet<Type5RouteKey<'a>> {
+        entries
+            .iter()
+            .filter_map(|(id, dst_vrf)| {
+                pool.get(*id as usize)
+                    .map(|r5| type5_route_key(r5, dst_vrf.as_str()))
+            })
+            .collect()
+    }
     if same_pool {
         return old_entries == new_entries;
     }
-    let old_set: FxHashSet<Type5RouteKey<'_>> = old_entries
-        .iter()
-        .filter_map(|(id, dst_vrf)| {
-            old_pool
-                .get(*id as usize)
-                .map(|r5| type5_route_key(r5, dst_vrf.as_str()))
-        })
-        .collect();
-    let new_set: FxHashSet<Type5RouteKey<'_>> = new_entries
-        .iter()
-        .filter_map(|(id, dst_vrf)| {
-            new_pool
-                .get(*id as usize)
-                .map(|r5| type5_route_key(r5, dst_vrf.as_str()))
-        })
-        .collect();
-    old_set == new_set
+    build(old_pool, old_entries) == build(new_pool, new_entries)
 }
 
 fn originate_evpn_routes(
@@ -622,6 +613,29 @@ fn originate_l2_vni_routes(
     }
 }
 
+const fn protocol_redistributed_by_flags(
+    protocol: RouteProtocol,
+    connected: bool,
+    static_routes: bool,
+    ospf: bool,
+) -> bool {
+    match protocol {
+        RouteProtocol::Ebgp | RouteProtocol::Ibgp => true,
+        RouteProtocol::Connected => connected,
+        RouteProtocol::Static => static_routes,
+        RouteProtocol::Ospf
+        | RouteProtocol::OspfInterArea
+        | RouteProtocol::OspfE1
+        | RouteProtocol::OspfE2 => ospf,
+        RouteProtocol::IsisL1
+        | RouteProtocol::IsisL2
+        | RouteProtocol::EigrpInternal
+        | RouteProtocol::EigrpExternal
+        | RouteProtocol::Rip
+        | RouteProtocol::EvpnType5 => false,
+    }
+}
+
 fn is_route_exported_by_vrf_bgp(
     bgp: &hier_config_ir::BgpProcess,
     protocol: RouteProtocol,
@@ -632,44 +646,22 @@ fn is_route_exported_by_vrf_bgp(
     }
     if let IpPrefix::V6(v6_pfx) = prefix
         && let Some(v6) = &bgp.ipv6_unicast
+        && (v6.networks.contains(&v6_pfx)
+            || protocol_redistributed_by_flags(
+                protocol,
+                v6.redistribute_connected,
+                v6.redistribute_static,
+                bgp.redistribute_ospf,
+            ))
     {
-        if v6.networks.contains(&v6_pfx) {
-            return true;
-        }
-        let v6_redist = match protocol {
-            RouteProtocol::Ebgp | RouteProtocol::Ibgp => true,
-            RouteProtocol::Connected => v6.redistribute_connected,
-            RouteProtocol::Static => v6.redistribute_static,
-            RouteProtocol::Ospf
-            | RouteProtocol::OspfInterArea
-            | RouteProtocol::OspfE1
-            | RouteProtocol::OspfE2 => bgp.redistribute_ospf,
-            RouteProtocol::IsisL1
-            | RouteProtocol::IsisL2
-            | RouteProtocol::EigrpInternal
-            | RouteProtocol::EigrpExternal
-            | RouteProtocol::Rip
-            | RouteProtocol::EvpnType5 => false,
-        };
-        if v6_redist {
-            return true;
-        }
+        return true;
     }
-    match protocol {
-        RouteProtocol::Ebgp | RouteProtocol::Ibgp => true,
-        RouteProtocol::Connected => bgp.redistribute_connected,
-        RouteProtocol::Static => bgp.redistribute_static,
-        RouteProtocol::Ospf
-        | RouteProtocol::OspfInterArea
-        | RouteProtocol::OspfE1
-        | RouteProtocol::OspfE2 => bgp.redistribute_ospf,
-        RouteProtocol::IsisL1
-        | RouteProtocol::IsisL2
-        | RouteProtocol::EigrpInternal
-        | RouteProtocol::EigrpExternal
-        | RouteProtocol::Rip
-        | RouteProtocol::EvpnType5 => false,
-    }
+    protocol_redistributed_by_flags(
+        protocol,
+        bgp.redistribute_connected,
+        bgp.redistribute_static,
+        bgp.redistribute_ospf,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -818,6 +810,23 @@ fn import_evpn_routes(
     }
 }
 
+fn push_matching_vni_ids<T>(
+    by_vni: &FxHashMap<u32, Vec<u32>>,
+    pool: &[T],
+    vni: u32,
+    import_rts: &BTreeSet<String>,
+    rts_of: impl Fn(&T) -> &BTreeSet<String>,
+    dst: &mut Vec<u32>,
+) {
+    if let Some(ids) = by_vni.get(&vni) {
+        for &id in ids {
+            if !rts_of(&pool[id as usize]).is_disjoint(import_rts) {
+                dst.push(id);
+            }
+        }
+    }
+}
+
 fn import_vni_routes(
     vni: u32,
     cfg: &VxlanVniConfig,
@@ -829,26 +838,22 @@ fn import_vni_routes(
         if let Some(explicit_rd) = &cfg.route_distinguisher {
             evpn_rib.local_type3_rds.insert(vni, explicit_rd.clone());
         }
-        if let Some(ids) = originated.by_vni_type2.get(&vni) {
-            for &id in ids {
-                if !originated.pool_type2[id as usize]
-                    .route_targets
-                    .is_disjoint(import_rts)
-                {
-                    evpn_rib.type2_ids.push(id);
-                }
-            }
-        }
-        if let Some(ids) = originated.by_vni_type3.get(&vni) {
-            for &id in ids {
-                if !originated.pool_type3[id as usize]
-                    .route_targets
-                    .is_disjoint(import_rts)
-                {
-                    evpn_rib.type3_ids.push(id);
-                }
-            }
-        }
+        push_matching_vni_ids(
+            &originated.by_vni_type2,
+            &originated.pool_type2,
+            vni,
+            import_rts,
+            |r| &r.route_targets,
+            &mut evpn_rib.type2_ids,
+        );
+        push_matching_vni_ids(
+            &originated.by_vni_type3,
+            &originated.pool_type3,
+            vni,
+            import_rts,
+            |r| &r.route_targets,
+            &mut evpn_rib.type3_ids,
+        );
     } else if let Some(dst_vrf) = &cfg.vrf {
         let is_synth_l3vpn = vni >= SYNTHETIC_L3VPN_VNI_BASE;
         for rt in import_rts {
@@ -884,33 +889,27 @@ pub(crate) fn append_evpn_type5_rib_routes(
         let Some(r5) = evpn_tables.pool_type5.get(*id as usize) else {
             continue;
         };
-        if r5.origin_node == device_name {
+        let next_hop = if r5.origin_node == device_name {
             if r5.vrf == *dst_vrf {
                 continue;
             }
-            dynamic_by_vrf
-                .entry(dst_vrf.clone())
-                .or_default()
-                .push(RibRoute {
-                    prefix: r5.prefix,
-                    protocol: RouteProtocol::EvpnType5,
-                    admin_distance: EVPN_ADMIN_DISTANCE,
-                    metric: r5.metric,
-                    next_hop: RibNextHop::NextVrf {
-                        vrf: r5.vrf.clone(),
-                    },
-                    tag: Some(r5.vni),
-                });
-            continue;
-        }
-        let egress_iface = underlay_vtep_cache
-            .entry(r5.vtep_ip)
-            .or_insert_with(|| {
-                resolve_underlay_egress_packed(underlay_rib, route_arena, r5.vtep_ip)
-            })
-            .clone();
-        let Some(egress_iface) = egress_iface else {
-            continue;
+            RibNextHop::NextVrf {
+                vrf: r5.vrf.clone(),
+            }
+        } else {
+            let Some(egress_iface) = underlay_vtep_cache
+                .entry(r5.vtep_ip)
+                .or_insert_with(|| {
+                    resolve_underlay_egress_packed(underlay_rib, route_arena, r5.vtep_ip)
+                })
+                .clone()
+            else {
+                continue;
+            };
+            RibNextHop::InterfaceAndIp {
+                interface: egress_iface,
+                address: r5.vtep_ip,
+            }
         };
         dynamic_by_vrf
             .entry(dst_vrf.clone())
@@ -920,10 +919,7 @@ pub(crate) fn append_evpn_type5_rib_routes(
                 protocol: RouteProtocol::EvpnType5,
                 admin_distance: EVPN_ADMIN_DISTANCE,
                 metric: r5.metric,
-                next_hop: RibNextHop::InterfaceAndIp {
-                    interface: egress_iface,
-                    address: r5.vtep_ip,
-                },
+                next_hop,
                 tag: Some(r5.vni),
             });
     }
@@ -1038,44 +1034,44 @@ pub(crate) fn resolve_remote_vtep_vrf(
     model.vrfs.contains_key(&r5.vrf).then(|| r5.vrf.clone())
 }
 
-fn effective_export_rts(model: &NeutralConfig, cfg: &VxlanVniConfig) -> BTreeSet<String> {
-    if !cfg.export_rts.is_empty() {
-        return cfg.export_rts.clone();
+fn resolve_directional_rts(
+    model: &NeutralConfig,
+    cfg: &VxlanVniConfig,
+    is_export: bool,
+) -> BTreeSet<String> {
+    let (primary, other) = if is_export {
+        (&cfg.export_rts, &cfg.import_rts)
+    } else {
+        (&cfg.import_rts, &cfg.export_rts)
+    };
+    if !primary.is_empty() {
+        return primary.clone();
     }
-    if !cfg.import_rts.is_empty() {
+    if !other.is_empty() {
         return BTreeSet::new();
     }
-    if let Some(vrf_name) = &cfg.vrf
-        && let Some(vrf) = model.vrfs.get(vrf_name)
-    {
-        if !vrf.export_route_targets.is_empty() {
-            return vrf.export_route_targets.clone();
+    if let Some(vrf) = cfg.vrf.as_ref().and_then(|name| model.vrfs.get(name)) {
+        let (vrf_primary, vrf_other) = if is_export {
+            (&vrf.export_route_targets, &vrf.import_route_targets)
+        } else {
+            (&vrf.import_route_targets, &vrf.export_route_targets)
+        };
+        if !vrf_primary.is_empty() {
+            return vrf_primary.clone();
         }
-        if !vrf.import_route_targets.is_empty() {
+        if !vrf_other.is_empty() {
             return BTreeSet::new();
         }
     }
     BTreeSet::from([format!("auto:{}", cfg.vni)])
 }
 
+fn effective_export_rts(model: &NeutralConfig, cfg: &VxlanVniConfig) -> BTreeSet<String> {
+    resolve_directional_rts(model, cfg, true)
+}
+
 fn effective_import_rts(model: &NeutralConfig, cfg: &VxlanVniConfig) -> BTreeSet<String> {
-    if !cfg.import_rts.is_empty() {
-        return cfg.import_rts.clone();
-    }
-    if !cfg.export_rts.is_empty() {
-        return BTreeSet::new();
-    }
-    if let Some(vrf_name) = &cfg.vrf
-        && let Some(vrf) = model.vrfs.get(vrf_name)
-    {
-        if !vrf.import_route_targets.is_empty() {
-            return vrf.import_route_targets.clone();
-        }
-        if !vrf.export_route_targets.is_empty() {
-            return BTreeSet::new();
-        }
-    }
-    BTreeSet::from([format!("auto:{}", cfg.vni)])
+    resolve_directional_rts(model, cfg, false)
 }
 
 /// VXLAN + UDP + outer IPv4 + inner Ethernet encapsulation overhead in bytes (RFC 7348).
@@ -1336,25 +1332,38 @@ fn verify_single_vxlan_edge(
 ) -> VxlanUnderlayPairResult {
     let encap_overhead_bytes = vxlan_encap_overhead_bytes(edge.vtep2);
     let required_outer_mtu = inner_mtu.saturating_add(encap_overhead_bytes);
+    let build_result = |dispositions,
+                        symbolic_dispositions,
+                        reachable,
+                        blocked_by_acls,
+                        mtu_violations,
+                        traces| VxlanUnderlayPairResult {
+        vni: edge.vni,
+        is_l3: edge.is_l3,
+        src_node: edge.node1.clone(),
+        src_vtep_ip: edge.vtep1,
+        dst_node: edge.node2.clone(),
+        dst_vtep_ip: edge.vtep2,
+        udp_port: edge.udp_port,
+        encap_overhead_bytes,
+        required_outer_mtu,
+        dispositions,
+        symbolic_dispositions,
+        reachable,
+        blocked_by_acls,
+        mtu_violations,
+        traces,
+    };
 
     if edge.vtep1.is_ipv4() != edge.vtep2.is_ipv4() {
-        return VxlanUnderlayPairResult {
-            vni: edge.vni,
-            is_l3: edge.is_l3,
-            src_node: edge.node1.clone(),
-            src_vtep_ip: edge.vtep1,
-            dst_node: edge.node2.clone(),
-            dst_vtep_ip: edge.vtep2,
-            udp_port: edge.udp_port,
-            encap_overhead_bytes,
-            required_outer_mtu,
-            dispositions: BTreeSet::from([FlowDisposition::InsufficientInfo]),
-            symbolic_dispositions: BTreeSet::new(),
-            reachable: false,
-            blocked_by_acls: Vec::new(),
-            mtu_violations: Vec::new(),
-            traces: Vec::new(),
-        };
+        return build_result(
+            BTreeSet::from([FlowDisposition::InsufficientInfo]),
+            BTreeSet::new(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
     }
 
     let underlay_vrf = resolve_underlay_vrf(dataplane.snapshot(), &edge.node1, edge.vni);
@@ -1407,29 +1416,31 @@ fn verify_single_vxlan_edge(
         && acl_blocks.is_empty()
         && mtu_violations.is_empty();
 
-    VxlanUnderlayPairResult {
-        vni: edge.vni,
-        is_l3: edge.is_l3,
-        src_node: edge.node1.clone(),
-        src_vtep_ip: edge.vtep1,
-        dst_node: edge.node2.clone(),
-        dst_vtep_ip: edge.vtep2,
-        udp_port: edge.udp_port,
-        encap_overhead_bytes,
-        required_outer_mtu,
+    build_result(
         dispositions,
         symbolic_dispositions,
         reachable,
-        blocked_by_acls: acl_blocks.into_iter().collect(),
-        mtu_violations: mtu_violations.into_iter().collect(),
+        acl_blocks.into_iter().collect(),
+        mtu_violations.into_iter().collect(),
         traces,
-    }
+    )
 }
 
 fn collect_trace_acl_blocks(trace: &Trace, out: &mut BTreeSet<VxlanUnderlayAclBlock>) {
     for hop in &trace.hops {
         let mut entered_iface: Option<&str> = None;
         let mut egress_iface: Option<&str> = None;
+        let mut push_block =
+            |interface: Option<&str>, acl_name: String, direction: &str, matched_line| {
+                out.insert(VxlanUnderlayAclBlock {
+                    node: hop.node.clone(),
+                    vrf: hop.vrf.clone(),
+                    interface: interface.map(str::to_string),
+                    acl_name,
+                    direction: direction.to_string(),
+                    matched_line,
+                });
+            };
         for step in &hop.steps {
             match step {
                 TraceHopStep::EnteredInterface { interface } => {
@@ -1439,59 +1450,32 @@ fn collect_trace_acl_blocks(trace: &Trace, out: &mut BTreeSet<VxlanUnderlayAclBl
                     action:
                         FibAction::Forward {
                             egress_iface: e, ..
-                        },
+                        }
+                        | FibAction::DeliverToSubnet { iface: e },
                     ..
                 } => {
                     egress_iface = Some(e.as_str());
                 }
-                TraceHopStep::Routed {
-                    action: FibAction::DeliverToSubnet { iface },
-                    ..
-                } => {
-                    egress_iface = Some(iface.as_str());
-                }
                 TraceHopStep::DeniedByIngressAcl {
                     acl_name,
                     matched_line,
-                } => {
-                    out.insert(VxlanUnderlayAclBlock {
-                        node: hop.node.clone(),
-                        vrf: hop.vrf.clone(),
-                        interface: entered_iface.map(str::to_string),
-                        acl_name: acl_name.clone(),
-                        direction: "ingress".to_string(),
-                        matched_line: *matched_line,
-                    });
-                }
+                } => push_block(entered_iface, acl_name.clone(), "ingress", *matched_line),
                 TraceHopStep::DeniedByEgressAcl {
                     acl_name,
                     matched_line,
-                } => {
-                    out.insert(VxlanUnderlayAclBlock {
-                        node: hop.node.clone(),
-                        vrf: hop.vrf.clone(),
-                        interface: egress_iface.map(str::to_string),
-                        acl_name: acl_name.clone(),
-                        direction: "egress".to_string(),
-                        matched_line: *matched_line,
-                    });
-                }
+                } => push_block(egress_iface, acl_name.clone(), "egress", *matched_line),
                 TraceHopStep::DeniedByZonePolicy {
                     src_zone,
                     dst_zone,
                     rule_name,
-                } => {
-                    out.insert(VxlanUnderlayAclBlock {
-                        node: hop.node.clone(),
-                        vrf: hop.vrf.clone(),
-                        interface: egress_iface.or(entered_iface).map(str::to_string),
-                        acl_name: rule_name
-                            .clone()
-                            .unwrap_or_else(|| format!("{src_zone}->{dst_zone}")),
-                        direction: "zone_policy".to_string(),
-                        matched_line: None,
-                    });
-                }
+                } => push_block(
+                    egress_iface.or(entered_iface),
+                    rule_name
+                        .clone()
+                        .unwrap_or_else(|| format!("{src_zone}->{dst_zone}")),
+                    "zone_policy",
+                    None,
+                ),
                 _ => {}
             }
         }
@@ -1619,14 +1603,20 @@ pub fn elect_evpn_esi_designated_forwarders(
             if let Some(vid) = iface.access_vlan().or_else(|| iface.native_vlan()) {
                 entry.services.insert(u32::from(vid));
             }
-            if let Some(vlans) = iface.allowed_vlans() {
-                for vid in vlans {
-                    entry.services.insert(u32::from(vid));
-                }
-            }
-            for &vni in model.vxlan_vnis().into_iter().flat_map(BTreeMap::keys) {
-                entry.services.insert(vni);
-            }
+            entry.services.extend(
+                iface
+                    .allowed_vlans()
+                    .into_iter()
+                    .flatten()
+                    .map(u32::from)
+                    .chain(
+                        model
+                            .vxlan_vnis()
+                            .into_iter()
+                            .flat_map(BTreeMap::keys)
+                            .copied(),
+                    ),
+            );
         }
     }
 
@@ -1705,24 +1695,18 @@ mod tests {
             }
             cfg.vrfs.insert("tenant".to_string(), vrf);
 
-            let mut lo0 = NeutralInterface::new("Loopback0");
-            lo0.l3_mut()
-                .ipv4_addresses
-                .push(vtep.parse().expect("vtep"));
-            cfg.interfaces.insert("Loopback0".into(), lo0);
-
-            let mut eth1 = NeutralInterface::new("Ethernet1/1");
-            eth1.l3_mut()
-                .ipv4_addresses
-                .push(underlay_ip.parse().expect("underlay"));
-            cfg.interfaces.insert("Ethernet1/1".into(), eth1);
-
-            let mut eth2 = NeutralInterface::new("Ethernet1/2");
-            eth2.l3_mut().vrf = Some("tenant".into());
-            eth2.l3_mut()
-                .ipv4_addresses
-                .push(tenant_ip.parse().expect("tenant"));
-            cfg.interfaces.insert("Ethernet1/2".into(), eth2);
+            let add_v4_if =
+                |cfg: &mut NeutralConfig, name: &str, vrf_opt: Option<&str>, ip: &str| {
+                    let mut iface = NeutralInterface::new(name);
+                    if let Some(v) = vrf_opt {
+                        iface.l3_mut().vrf = Some(v.into());
+                    }
+                    iface.l3_mut().ipv4_addresses.push(ip.parse().expect("ip"));
+                    cfg.interfaces.insert(name.into(), iface);
+                };
+            add_v4_if(&mut cfg, "Loopback0", None, vtep);
+            add_v4_if(&mut cfg, "Ethernet1/1", None, underlay_ip);
+            add_v4_if(&mut cfg, "Ethernet1/2", Some("tenant"), tenant_ip);
 
             cfg.routing.static_routes.push(StaticRoute {
                 vrf: DEFAULT_VRF.into(),

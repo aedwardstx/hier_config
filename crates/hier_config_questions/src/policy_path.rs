@@ -18,7 +18,7 @@ use hier_config_ir::NatDirection;
 use hier_config_topology::NetworkSnapshot;
 use serde::{Deserialize, Serialize};
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
 use crate::questions::disposition_name;
 use crate::unknowns::{EpistemicVerdict, UnknownsLedger};
 
@@ -101,24 +101,12 @@ pub enum PolicyHopAction {
     Skipped,
 }
 
-impl PolicyHopAction {
-    /// Canonical lowercase string label.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Permit => "permit",
-            Self::SessionPermit => "session_permit",
-            Self::Deny => "deny",
-            Self::Skipped => "skipped",
-        }
-    }
-}
-
-impl fmt::Display for PolicyHopAction {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_str_enum!(PolicyHopAction {
+    Permit => "permit",
+    SessionPermit => "session_permit",
+    Deny => "deny",
+    Skipped => "skipped",
+});
 
 /// A single router or firewall hop along a concrete policy-path trace, annotated
 /// with VRF, ingress/egress interfaces and security zones, pre-/post-NAT 5-tuples,
@@ -248,29 +236,16 @@ impl PolicyPathReport {
     /// Renders this report into a deterministic tabular [`AnswerTable`].
     #[must_use]
     pub fn to_answer_table(&self) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("direction", AnswerColumnType::String),
-            AnswerColumn::new("path_index", AnswerColumnType::Integer),
-            AnswerColumn::new("hop_index", AnswerColumnType::Integer),
-            AnswerColumn::new("disposition", AnswerColumnType::String),
-            AnswerColumn::new("device", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("ingress_interface", AnswerColumnType::String),
-            AnswerColumn::new("egress_interface", AnswerColumnType::String),
-            AnswerColumn::new("ingress_zone", AnswerColumnType::String),
-            AnswerColumn::new("egress_zone", AnswerColumnType::String),
-            AnswerColumn::new("pre_nat_src", AnswerColumnType::String),
-            AnswerColumn::new("pre_nat_dst", AnswerColumnType::String),
-            AnswerColumn::new("post_nat_src", AnswerColumnType::String),
-            AnswerColumn::new("post_nat_dst", AnswerColumnType::String),
-            AnswerColumn::new("nat_applied", AnswerColumnType::Boolean),
-            AnswerColumn::new("matched_policy", AnswerColumnType::String),
-            AnswerColumn::new("policy_action", AnswerColumnType::String),
-            AnswerColumn::new("is_enforcement_point", AnswerColumnType::Boolean),
-            AnswerColumn::new("asymmetric_return_risk", AnswerColumnType::Boolean),
-            AnswerColumn::new("minimal_enforcement_cut_set", AnswerColumnType::List),
-            AnswerColumn::new("epistemic_verdict", AnswerColumnType::String),
-        ];
+        let columns = answer_columns! {
+            "direction": Str, "path_index": Int, "hop_index": Int, "disposition": Str,
+            "device": Str, "vrf": Str, "ingress_interface": Str,
+            "egress_interface": Str, "ingress_zone": Str, "egress_zone": Str,
+            "pre_nat_src": Str, "pre_nat_dst": Str, "post_nat_src": Str,
+            "post_nat_dst": Str, "nat_applied": Bool, "matched_policy": Str,
+            "policy_action": Str, "is_enforcement_point": Bool,
+            "asymmetric_return_risk": Bool, "minimal_enforcement_cut_set": List,
+            "epistemic_verdict": Str,
+        };
 
         let cut_set_val = AnswerValue::List(
             self.minimal_enforcement_cut_set
@@ -310,67 +285,48 @@ impl PolicyPathReport {
         for (path_idx, path) in paths.iter().enumerate() {
             let disp = disposition_name(path.disposition);
             if path.hops.is_empty() {
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("direction", direction)
-                        .with_value("path_index", path_idx)
-                        .with_value("hop_index", 0usize)
-                        .with_value("disposition", disp)
-                        .with_value("device", "")
-                        .with_value("vrf", "")
-                        .with_value("ingress_interface", AnswerValue::Null)
-                        .with_value("egress_interface", AnswerValue::Null)
-                        .with_value("ingress_zone", AnswerValue::Null)
-                        .with_value("egress_zone", AnswerValue::Null)
-                        .with_value("pre_nat_src", path.initial_flow.format_src())
-                        .with_value("pre_nat_dst", path.initial_flow.format_dst())
-                        .with_value("post_nat_src", path.final_flow.format_src())
-                        .with_value("post_nat_dst", path.final_flow.format_dst())
-                        .with_value("nat_applied", false)
-                        .with_value("matched_policy", AnswerValue::Null)
-                        .with_value("policy_action", AnswerValue::Null)
-                        .with_value("is_enforcement_point", false)
-                        .with_value("asymmetric_return_risk", self.asymmetric_return_risk)
-                        .with_value("minimal_enforcement_cut_set", cut_set_val.clone())
-                        .with_value("epistemic_verdict", verdict_str),
-                );
+                rows.push(answer_row! {
+                    "direction" => direction, "path_index" => path_idx,
+                    "hop_index" => 0usize, "disposition" => disp, "device" => "",
+                    "vrf" => "", "ingress_interface" => AnswerValue::Null,
+                    "egress_interface" => AnswerValue::Null,
+                    "ingress_zone" => AnswerValue::Null,
+                    "egress_zone" => AnswerValue::Null,
+                    "pre_nat_src" => path.initial_flow.format_src(),
+                    "pre_nat_dst" => path.initial_flow.format_dst(),
+                    "post_nat_src" => path.final_flow.format_src(),
+                    "post_nat_dst" => path.final_flow.format_dst(),
+                    "nat_applied" => false, "matched_policy" => AnswerValue::Null,
+                    "policy_action" => AnswerValue::Null,
+                    "is_enforcement_point" => false,
+                    "asymmetric_return_risk" => self.asymmetric_return_risk,
+                    "minimal_enforcement_cut_set" => cut_set_val.clone(),
+                    "epistemic_verdict" => verdict_str,
+                });
                 continue;
             }
 
             for (hop_idx, hop) in path.hops.iter().enumerate() {
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("direction", direction)
-                        .with_value("path_index", path_idx)
-                        .with_value("hop_index", hop_idx)
-                        .with_value("disposition", disp)
-                        .with_value("device", hop.device.clone())
-                        .with_value("vrf", hop.vrf.clone())
-                        .with_value(
-                            "ingress_interface",
-                            opt_str_val(hop.ingress_interface.as_deref()),
-                        )
-                        .with_value(
-                            "egress_interface",
-                            opt_str_val(hop.egress_interface.as_deref()),
-                        )
-                        .with_value("ingress_zone", opt_str_val(hop.ingress_zone.as_deref()))
-                        .with_value("egress_zone", opt_str_val(hop.egress_zone.as_deref()))
-                        .with_value("pre_nat_src", hop.pre_nat_flow.format_src())
-                        .with_value("pre_nat_dst", hop.pre_nat_flow.format_dst())
-                        .with_value("post_nat_src", hop.post_nat_flow.format_src())
-                        .with_value("post_nat_dst", hop.post_nat_flow.format_dst())
-                        .with_value("nat_applied", hop.nat_applied())
-                        .with_value("matched_policy", opt_str_val(hop.matched_policy.as_deref()))
-                        .with_value(
-                            "policy_action",
-                            opt_str_val(hop.policy_action.map(PolicyHopAction::as_str)),
-                        )
-                        .with_value("is_enforcement_point", hop.is_enforcement_point)
-                        .with_value("asymmetric_return_risk", self.asymmetric_return_risk)
-                        .with_value("minimal_enforcement_cut_set", cut_set_val.clone())
-                        .with_value("epistemic_verdict", verdict_str),
-                );
+                rows.push(answer_row! {
+                    "direction" => direction, "path_index" => path_idx,
+                    "hop_index" => hop_idx, "disposition" => disp,
+                    "device" => hop.device.clone(), "vrf" => hop.vrf.clone(),
+                    "ingress_interface" => opt_str_val(hop.ingress_interface.as_deref()),
+                    "egress_interface" => opt_str_val(hop.egress_interface.as_deref()),
+                    "ingress_zone" => opt_str_val(hop.ingress_zone.as_deref()),
+                    "egress_zone" => opt_str_val(hop.egress_zone.as_deref()),
+                    "pre_nat_src" => hop.pre_nat_flow.format_src(),
+                    "pre_nat_dst" => hop.pre_nat_flow.format_dst(),
+                    "post_nat_src" => hop.post_nat_flow.format_src(),
+                    "post_nat_dst" => hop.post_nat_flow.format_dst(),
+                    "nat_applied" => hop.nat_applied(),
+                    "matched_policy" => opt_str_val(hop.matched_policy.as_deref()),
+                    "policy_action" => opt_str_val(hop.policy_action.map(PolicyHopAction::as_str)),
+                    "is_enforcement_point" => hop.is_enforcement_point,
+                    "asymmetric_return_risk" => self.asymmetric_return_risk,
+                    "minimal_enforcement_cut_set" => cut_set_val.clone(),
+                    "epistemic_verdict" => verdict_str,
+                });
             }
         }
     }
@@ -398,6 +354,14 @@ pub struct PolicyPathQuestion {
     pub ignore_filters: bool,
 }
 
+impl_question_builders!(PolicyPathQuestion {
+    set start_location: StartLocation => with_start_location,
+    const_set flow: Flow => with_flow,
+    const_set bidirectional: bool => with_bidirectional,
+    const_some max_hops: usize => with_max_hops,
+    const_set ignore_filters: bool => with_ignore_filters,
+});
+
 impl PolicyPathQuestion {
     /// Creates a new [`PolicyPathQuestion`] for `flow` starting at `start_location`.
     #[must_use]
@@ -411,41 +375,10 @@ impl PolicyPathQuestion {
         }
     }
 
-    /// Replaces the origin [`StartLocation`].
-    #[must_use]
-    pub fn with_start_location(mut self, start_location: StartLocation) -> Self {
-        self.start_location = start_location;
-        self
-    }
-
     /// Replaces the concrete [`Flow`].
-    #[must_use]
-    pub const fn with_flow(mut self, flow: Flow) -> Self {
-        self.flow = flow;
-        self
-    }
-
     /// Enables or disables bidirectional return-path tracing and stateful asymmetry checks.
-    #[must_use]
-    pub const fn with_bidirectional(mut self, bidirectional: bool) -> Self {
-        self.bidirectional = bidirectional;
-        self
-    }
-
     /// Overrides the maximum hop count per trace branch.
-    #[must_use]
-    pub const fn with_max_hops(mut self, max_hops: usize) -> Self {
-        self.max_hops = Some(max_hops);
-        self
-    }
-
     /// Configures whether ACLs and zone policies are bypassed during tracing.
-    #[must_use]
-    pub const fn with_ignore_filters(mut self, ignore_filters: bool) -> Self {
-        self.ignore_filters = ignore_filters;
-        self
-    }
-
     /// Executes the policy-path analysis against `dataplane`, returning a structured
     /// [`PolicyPathReport`].
     #[must_use]
@@ -1071,34 +1004,25 @@ fn greedy_hitting_set(sets: &[Vec<usize>], universe: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{add_v4_iface, ip_pfx, tcp_flow, v4_ip, v4_pfx};
     use hier_config_dataplane::TcpFlags;
     use hier_config_ir::{
-        AclAction, IpPrefix, IpProtocol, Ipv4Prefix, NatKind, NatRule, NeutralConfig,
-        NeutralDeviceConfig, NeutralInterface, PortRange, SecurityZone, ZonePolicyRule,
+        AclAction, IpProtocol, NatKind, NatRule, NeutralConfig, NeutralDeviceConfig, PortRange,
+        SecurityZone, ZonePolicyRule,
     };
     use hier_config_topology::HostEndpoint;
     use std::net::Ipv4Addr;
     use std::sync::Arc;
 
-    fn v4(a: u8, b: u8, c: u8, d: u8, len: u8) -> Ipv4Prefix {
-        Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), len).expect("valid prefix")
-    }
-
-    fn tcp_syn(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16) -> Flow {
-        Flow {
-            src_ip: IpAddr::V4(src),
-            dst_ip: IpAddr::V4(dst),
-            ip_protocol: 6,
-            src_port,
-            dst_port,
-            icmp_type: 0,
-            icmp_code: 0,
-            tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
-        }
-    }
-
     #[test]
     fn minimal_cut_set_finds_single_choke_point_and_multi_fw_cut() {
+        let tuple = PolicyFlowTuple {
+            src_ip: v4_ip("192.0.2.10"),
+            dst_ip: v4_ip("198.51.100.10"),
+            ip_protocol: 6,
+            src_port: 50000,
+            dst_port: 443,
+        };
         let make_hop = |dev: &str| PolicyPathHop {
             device: dev.to_string(),
             vrf: "default".to_string(),
@@ -1106,52 +1030,32 @@ mod tests {
             egress_interface: None,
             ingress_zone: None,
             egress_zone: None,
-            pre_nat_flow: PolicyFlowTuple {
-                src_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
-                dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
-                ip_protocol: 6,
-                src_port: 50000,
-                dst_port: 443,
-            },
-            post_nat_flow: PolicyFlowTuple {
-                src_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
-                dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
-                ip_protocol: 6,
-                src_port: 50000,
-                dst_port: 443,
-            },
+            pre_nat_flow: tuple,
+            post_nat_flow: tuple,
             matched_policy: Some("allow".to_string()),
             policy_action: Some(PolicyHopAction::Permit),
             nat_rules: Vec::new(),
             is_enforcement_point: true,
             is_stateful_firewall: true,
         };
-
         let make_path = |devs: &[&str]| PolicyTracePath {
             disposition: FlowDisposition::Accepted,
-            initial_flow: make_hop("x").pre_nat_flow,
-            final_flow: make_hop("x").post_nat_flow,
+            initial_flow: tuple,
+            final_flow: tuple,
             hops: devs.iter().map(|d| make_hop(d)).collect(),
         };
 
-        // Shared hub firewall covers both ECMP branches with cut size 1.
-        let shared = vec![
-            make_path(&["fw-hub", "fw-a"]),
-            make_path(&["fw-hub", "fw-b"]),
-        ];
         assert_eq!(
-            compute_minimal_enforcement_cut_set(&shared),
+            compute_minimal_enforcement_cut_set(&[
+                make_path(&["fw-hub", "fw-a"]),
+                make_path(&["fw-hub", "fw-b"]),
+            ]),
             vec!["fw-hub".to_string()]
         );
-
-        // Disjoint ECMP firewalls require both firewalls in the cut set.
-        let disjoint = vec![make_path(&["fw-a"]), make_path(&["fw-b"])];
         assert_eq!(
-            compute_minimal_enforcement_cut_set(&disjoint),
+            compute_minimal_enforcement_cut_set(&[make_path(&["fw-a"]), make_path(&["fw-b"])]),
             vec!["fw-a".to_string(), "fw-b".to_string()]
         );
-
-        // Unprotected bypass path means no complete enforcement cut exists.
         let mut bypass = make_path(&["r-bypass"]);
         bypass.hops[0].is_enforcement_point = false;
         assert!(compute_minimal_enforcement_cut_set(&[make_path(&["fw-a"]), bypass]).is_empty());
@@ -1160,28 +1064,19 @@ mod tests {
     #[test]
     fn zone_firewall_with_snat_records_zones_and_pre_post_nat_tuples() {
         let mut fw = NeutralConfig::new();
-        let mut p1 = NeutralInterface::new("port1");
-        p1.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 1, 24));
-        fw.interfaces.insert("port1".to_string(), p1);
-
-        let mut p2 = NeutralInterface::new("port2");
-        p2.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 1, 24));
-        fw.interfaces.insert("port2".to_string(), p2);
-
-        fw.security_mut().security_zones.insert(
-            "trust".to_string(),
-            SecurityZone::new("trust").with_interface("port1"),
-        );
-        fw.security_mut().security_zones.insert(
-            "untrust".to_string(),
-            SecurityZone::new("untrust").with_interface("port2"),
-        );
+        add_v4_iface(&mut fw, "port1", "192.0.2.1/24");
+        add_v4_iface(&mut fw, "port2", "198.51.100.1/24");
+        for (z, iface) in [("trust", "port1"), ("untrust", "port2")] {
+            fw.security_mut()
+                .security_zones
+                .insert(z.to_string(), SecurityZone::new(z).with_interface(iface));
+        }
         fw.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("allow-https", AclAction::Permit)
                 .with_src_zone("trust")
                 .with_dst_zone("untrust")
-                .with_src_prefix(IpPrefix::V4(v4(192, 0, 2, 0, 24)))
-                .with_dst_prefix(IpPrefix::V4(v4(198, 51, 100, 0, 24)))
+                .with_src_prefix(ip_pfx("192.0.2.0/24"))
+                .with_dst_prefix(ip_pfx("198.51.100.0/24"))
                 .with_ip_protocol(IpProtocol::Tcp)
                 .with_dst_port(PortRange::single(443)),
         ));
@@ -1190,8 +1085,8 @@ mod tests {
             direction: NatDirection::Source,
             kind: NatKind::Static,
             match_acl: None,
-            match_prefix: Some(IpPrefix::V4(v4(192, 0, 2, 0, 24))),
-            translated_prefix: Some(IpPrefix::V4(v4(203, 0, 113, 250, 32))),
+            match_prefix: Some(ip_pfx("192.0.2.0/24")),
+            translated_prefix: Some(ip_pfx("203.0.113.250/32")),
             ip_protocol: None,
             match_port: None,
             translated_port: None,
@@ -1203,25 +1098,27 @@ mod tests {
             reversible: false,
         });
 
-        let snap = NetworkSnapshot::new()
-            .with_device("fw1", NeutralDeviceConfig::from_model(fw))
-            .with_host(
-                HostEndpoint::new("client", "eth0")
-                    .with_ipv4(v4(192, 0, 2, 10, 24))
-                    .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1)),
-            )
-            .with_host(
-                HostEndpoint::new("server", "eth0")
-                    .with_ipv4(v4(198, 51, 100, 10, 24))
-                    .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1)),
-            );
-        let dp = Dataplane::from_snapshot(&snap);
+        let dp = Dataplane::from_snapshot(
+            &NetworkSnapshot::new()
+                .with_device("fw1", NeutralDeviceConfig::from_model(fw))
+                .with_host(
+                    HostEndpoint::new("client", "eth0")
+                        .with_ipv4(v4_pfx("192.0.2.10/24"))
+                        .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1)),
+                )
+                .with_host(
+                    HostEndpoint::new("server", "eth0")
+                        .with_ipv4(v4_pfx("198.51.100.10/24"))
+                        .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1)),
+                ),
+        );
 
-        let flow = tcp_syn(
-            Ipv4Addr::new(192, 0, 2, 10),
-            Ipv4Addr::new(198, 51, 100, 10),
+        let flow = tcp_flow(
+            "192.0.2.10",
+            "198.51.100.10",
             50_000,
             443,
+            TcpFlags::from_bits(TcpFlags::SYN),
         );
         let report = PolicyPathQuestion::new(StartLocation::node_vrf("client", "default"), flow)
             .with_bidirectional(true)
@@ -1246,28 +1143,18 @@ mod tests {
         assert!(fw_hop.is_stateful_firewall);
         assert_eq!(fw_hop.ingress_zone.as_deref(), Some("trust"));
         assert_eq!(fw_hop.egress_zone.as_deref(), Some("untrust"));
-        assert_eq!(
-            fw_hop.pre_nat_flow.src_ip,
-            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))
-        );
-        assert_eq!(
-            fw_hop.post_nat_flow.src_ip,
-            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 250))
-        );
+        assert_eq!(fw_hop.pre_nat_flow.src_ip, v4_ip("192.0.2.10"));
+        assert_eq!(fw_hop.post_nat_flow.src_ip, v4_ip("203.0.113.250"));
         assert_eq!(fw_hop.matched_policy.as_deref(), Some("allow-https"));
         assert_eq!(fw_hop.policy_action, Some(PolicyHopAction::Permit));
         assert!(fw_hop.nat_applied());
 
-        // Downstream server hop sees the post-NAT source IP.
         let srv_hop = report.forward_paths[0]
             .hops
             .iter()
             .find(|h| h.device == "server")
             .expect("server hop present");
-        assert_eq!(
-            srv_hop.pre_nat_flow.src_ip,
-            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 250))
-        );
+        assert_eq!(srv_hop.pre_nat_flow.src_ip, v4_ip("203.0.113.250"));
 
         let table = report.to_answer_table();
         assert_eq!(table.question(), "policy_path");
@@ -1276,18 +1163,9 @@ mod tests {
 
     #[test]
     fn builder_mutators_override_start_location_and_flow() {
-        let initial = tcp_syn(
-            Ipv4Addr::new(192, 0, 2, 10),
-            Ipv4Addr::new(198, 51, 100, 10),
-            12_345,
-            80,
-        );
-        let updated = tcp_syn(
-            Ipv4Addr::new(192, 0, 2, 20),
-            Ipv4Addr::new(198, 51, 100, 20),
-            54_321,
-            443,
-        );
+        let syn = TcpFlags::from_bits(TcpFlags::SYN);
+        let initial = tcp_flow("192.0.2.10", "198.51.100.10", 12_345, 80, syn);
+        let updated = tcp_flow("192.0.2.20", "198.51.100.20", 54_321, 443, syn);
         let q = PolicyPathQuestion::new(StartLocation::node_vrf("r1", "default"), initial)
             .with_start_location(StartLocation::interface("r2", "eth0"))
             .with_flow(updated)

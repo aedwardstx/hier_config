@@ -1,20 +1,16 @@
 //! Integration tests for [`IsisEdgesQuestion`],
 //! [`IsisSessionCompatibilityQuestion`], and IS-IS [`RoutesQuestion`] filtering.
 
-use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, Tree};
+use crate::common::{row_bool, row_str, row_u64};
+use hier_config_core::Platform;
 use hier_config_dataplane::{Dataplane, RouteProtocol};
-use hier_config_ir::NeutralDeviceConfig;
 use hier_config_questions::{
-    AnswerValue, IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus,
+    IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus,
     OspfSessionCompatibilityQuestion, RoutesQuestion,
 };
 use hier_config_topology::NetworkSnapshot;
 
-fn parse_device(platform: Platform, raw: &str) -> NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, raw).expect("parse config");
-    lower_tree(&tree).expect("lower config")
-}
+use crate::common::parse_device;
 
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -78,97 +74,57 @@ router isis CORE
  is-type level-1-2
 ";
 
-    let r2 = "\
-hostname r2
-interface Ethernet1
- no switchport
- ip address 198.51.100.2/30
- isis enable CORE
- isis network point-to-point
- isis authentication key SharedSecret
-router isis CORE
- net 49.0001.0000.0000.0002.00
- is-type level-1-2
-";
-
-    let r3 = "\
-hostname r3
-interface Ethernet1
- no switchport
- ip address 198.51.100.6/30
- isis enable CORE
- isis circuit-type level-1
-router isis CORE
- net 49.0002.0000.0000.0003.00
- is-type level-1
-";
-
-    let r4 = "\
-hostname r4
-interface Ethernet1
- no switchport
- ip address 198.51.100.10/30
- isis enable CORE
- isis circuit-type level-2
-router isis CORE
- net 49.0001.0000.0000.0004.00
- is-type level-2
-";
-
-    let r5 = "\
-hostname r5
-interface Ethernet1
- no switchport
- ip address 198.51.100.14/30
- isis enable CORE
-router isis CORE
- net 49.0001.0000.0000.0005.00
- is-type level-1-2
-";
-
-    let r6 = "\
-hostname r6
-interface Ethernet1
- no switchport
- ip address 198.51.100.18/30
- isis enable CORE
- isis authentication key KeyB
-router isis CORE
- net 49.0001.0000.0000.0006.00
- is-type level-1-2
-";
-
-    let r7 = "\
-hostname r7
-interface Ethernet1
- no switchport
- ip address 198.51.100.22/30
-";
-
-    let r8 = "\
-hostname r8
-interface Ethernet1
- no switchport
- ip address 198.51.100.26/30
- isis enable CORE
- isis passive
-router isis CORE
- net 49.0001.0000.0000.0008.00
- is-type level-1-2
-";
-
-    let mut snapshot = NetworkSnapshot::new();
-    for (name, cfg) in [
-        ("r1", r1),
-        ("r2", r2),
-        ("r3", r3),
-        ("r4", r4),
-        ("r5", r5),
-        ("r6", r6),
-        ("r7", r7),
-        ("r8", r8),
+    let mut snapshot =
+        NetworkSnapshot::new().with_device("r1", parse_device(Platform::AristaEos, r1));
+    for (idx, ip, extra, isis) in [
+        (
+            2u8,
+            "198.51.100.2/30",
+            " isis enable CORE\n isis network point-to-point\n isis authentication key SharedSecret\n",
+            Some(("0001", "level-1-2")),
+        ),
+        (
+            3,
+            "198.51.100.6/30",
+            " isis enable CORE\n isis circuit-type level-1\n",
+            Some(("0002", "level-1")),
+        ),
+        (
+            4,
+            "198.51.100.10/30",
+            " isis enable CORE\n isis circuit-type level-2\n",
+            Some(("0001", "level-2")),
+        ),
+        (
+            5,
+            "198.51.100.14/30",
+            " isis enable CORE\n",
+            Some(("0001", "level-1-2")),
+        ),
+        (
+            6,
+            "198.51.100.18/30",
+            " isis enable CORE\n isis authentication key KeyB\n",
+            Some(("0001", "level-1-2")),
+        ),
+        (7, "198.51.100.22/30", "", None),
+        (
+            8,
+            "198.51.100.26/30",
+            " isis enable CORE\n isis passive\n",
+            Some(("0001", "level-1-2")),
+        ),
     ] {
-        snapshot = snapshot.with_device(name, parse_device(Platform::AristaEos, cfg));
+        let name = format!("r{idx}");
+        let mut cfg = format!(
+            "hostname {name}\ninterface Ethernet1\n no switchport\n ip address {ip}\n{extra}"
+        );
+        if let Some((area, is_type)) = isis {
+            cfg.push_str(&format!(
+                "router isis CORE\n net 49.{area}.0000.0000.000{idx}.00\n is-type {is_type}\n"
+            ));
+        }
+        snapshot = snapshot.with_device(name, parse_device(Platform::AristaEos, &cfg));
     }
 
     let dp = Dataplane::from_snapshot(&snapshot);
@@ -340,52 +296,22 @@ set protocols isis interface ge-0/0/0.0 bfd-liveness-detection minimum-interval 
     let row_j1 = table
         .rows()
         .iter()
-        .find(|r| {
-            r.get("node").and_then(AnswerValue::as_str) == Some("j1")
-                && r.get("interface").and_then(AnswerValue::as_str) == Some("ge-0/0/0.0")
-        })
+        .find(|r| row_str(r, "node") == Some("j1") && row_str(r, "interface") == Some("ge-0/0/0.0"))
         .expect("j1 row");
-    assert_eq!(
-        row_j1.get("status").and_then(AnswerValue::as_str),
-        Some("UNIQUE_MATCH")
-    );
-    assert_eq!(
-        row_j1.get("is_dis").and_then(AnswerValue::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        row_j1.get("hold_time").and_then(AnswerValue::as_u64),
-        Some(9)
-    );
-    assert_eq!(
-        row_j1.get("priority").and_then(AnswerValue::as_u64),
-        Some(100)
-    );
-    assert_eq!(
-        row_j1.get("bfd_enabled").and_then(AnswerValue::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        row_j1.get("bfd_compatible").and_then(AnswerValue::as_bool),
-        Some(true)
-    );
+    assert_eq!(row_str(row_j1, "status"), Some("UNIQUE_MATCH"));
+    assert_eq!(row_bool(row_j1, "is_dis"), Some(true));
+    assert_eq!(row_u64(row_j1, "hold_time"), Some(9));
+    assert_eq!(row_u64(row_j1, "priority"), Some(100));
+    assert_eq!(row_bool(row_j1, "bfd_enabled"), Some(true));
+    assert_eq!(row_bool(row_j1, "bfd_compatible"), Some(true));
 
     let row_j2 = table
         .rows()
         .iter()
-        .find(|r| {
-            r.get("node").and_then(AnswerValue::as_str) == Some("j2")
-                && r.get("interface").and_then(AnswerValue::as_str) == Some("ge-0/0/0.0")
-        })
+        .find(|r| row_str(r, "node") == Some("j2") && row_str(r, "interface") == Some("ge-0/0/0.0"))
         .expect("j2 row");
-    assert_eq!(
-        row_j2.get("is_dis").and_then(AnswerValue::as_bool),
-        Some(false)
-    );
-    assert_eq!(
-        row_j2.get("hold_time").and_then(AnswerValue::as_u64),
-        Some(27)
-    );
+    assert_eq!(row_bool(row_j2, "is_dis"), Some(false));
+    assert_eq!(row_u64(row_j2, "hold_time"), Some(27));
 
     // LV#39 & #7868: OspfSessionCompatibilityQuestion enforces asymmetric `ip ospf mtu-ignore`
     // and IOS-XR LowestLoopbackIndex router-id collision check.
@@ -432,14 +358,8 @@ router ospf 1
     let xr1_row = ospf_tbl
         .rows()
         .iter()
-        .find(|r| r.get("node").and_then(AnswerValue::as_str) == Some("xr1"))
+        .find(|r| row_str(r, "node") == Some("xr1"))
         .expect("xr1 ospf row");
-    assert_eq!(
-        xr1_row.get("status").and_then(AnswerValue::as_str),
-        Some("INCOMPATIBLE")
-    );
-    assert_eq!(
-        xr1_row.get("reason").and_then(AnswerValue::as_str),
-        Some("OSPF IP MTU mismatch")
-    );
+    assert_eq!(row_str(xr1_row, "status"), Some("INCOMPATIBLE"));
+    assert_eq!(row_str(xr1_row, "reason"), Some("OSPF IP MTU mismatch"));
 }

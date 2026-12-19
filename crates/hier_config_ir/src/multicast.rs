@@ -1165,27 +1165,34 @@ impl MulticastConfig {
     #[must_use]
     pub fn collect_structure_refs(&self) -> Vec<StructureRef> {
         let mut refs = Vec::new();
+        let mut push = |kind: StructureKind, name: &str, context: String| {
+            refs.push(StructureRef {
+                target: StructureId::new(kind, name),
+                context,
+                line_text: None,
+            });
+        };
         for (vrf_name, vrf) in &self.vrfs {
             if vrf_name != DEFAULT_VRF {
-                refs.push(StructureRef {
-                    target: StructureId::new(StructureKind::Vrf, vrf_name.clone()),
-                    context: format!("multicast vrf {vrf_name}"),
-                    line_text: None,
-                });
+                push(
+                    StructureKind::Vrf,
+                    vrf_name,
+                    format!("multicast vrf {vrf_name}"),
+                );
             }
             if let SptThreshold::InfinityAcl(acl) = &vrf.spt_switchover {
-                refs.push(StructureRef {
-                    target: StructureId::new(StructureKind::Ipv4Acl, acl.clone()),
-                    context: format!("multicast vrf {vrf_name} spt_switchover"),
-                    line_text: None,
-                });
+                push(
+                    StructureKind::Ipv4Acl,
+                    acl,
+                    format!("multicast vrf {vrf_name} spt_switchover"),
+                );
             }
             if let Some(acl) = &vrf.ssm_policy_acl {
-                refs.push(StructureRef {
-                    target: StructureId::new(StructureKind::Ipv4Acl, acl.clone()),
-                    context: format!("multicast vrf {vrf_name} ssm_policy_acl"),
-                    line_text: None,
-                });
+                push(
+                    StructureKind::Ipv4Acl,
+                    acl,
+                    format!("multicast vrf {vrf_name} ssm_policy_acl"),
+                );
             }
             for rp in &vrf.rp_config.static_rps {
                 if let Some(acl) = &rp.group_acl {
@@ -1194,116 +1201,112 @@ impl MulticastConfig {
                     } else {
                         StructureKind::Ipv4Acl
                     };
-                    refs.push(StructureRef {
-                        target: StructureId::new(kind, acl.clone()),
-                        context: format!("multicast vrf {vrf_name} static_rp {}", rp.rp_addr),
-                        line_text: None,
-                    });
+                    push(
+                        kind,
+                        acl,
+                        format!("multicast vrf {vrf_name} static_rp {}", rp.rp_addr),
+                    );
                 }
             }
             for cand in vrf
                 .rp_config
                 .rp_candidates
                 .iter()
-                .chain(vrf.rp_config.auto_rp_candidates.iter())
+                .chain(&vrf.rp_config.auto_rp_candidates)
             {
                 if let Some(acl) = &cand.group_acl {
-                    refs.push(StructureRef {
-                        target: StructureId::new(StructureKind::Ipv4Acl, acl.clone()),
-                        context: format!(
+                    push(
+                        StructureKind::Ipv4Acl,
+                        acl,
+                        format!(
                             "multicast vrf {vrf_name} rp_candidate {}",
                             cand.source_iface
                         ),
-                        line_text: None,
-                    });
+                    );
                 }
             }
             if let Some(msdp) = &vrf.msdp {
                 for peer in &msdp.peers {
-                    if let Some(acl) = &peer.sa_filter_in {
-                        refs.push(StructureRef {
-                            target: StructureId::new(StructureKind::Ipv4Acl, acl.clone()),
-                            context: format!(
-                                "multicast vrf {vrf_name} msdp peer {} sa_filter_in",
-                                peer.peer_ip
-                            ),
-                            line_text: None,
-                        });
-                    }
-                    if let Some(acl) = &peer.sa_filter_out {
-                        refs.push(StructureRef {
-                            target: StructureId::new(StructureKind::Ipv4Acl, acl.clone()),
-                            context: format!(
-                                "multicast vrf {vrf_name} msdp peer {} sa_filter_out",
-                                peer.peer_ip
-                            ),
-                            line_text: None,
-                        });
+                    for (acl, dir) in [
+                        (&peer.sa_filter_in, "sa_filter_in"),
+                        (&peer.sa_filter_out, "sa_filter_out"),
+                    ] {
+                        if let Some(acl) = acl {
+                            push(
+                                StructureKind::Ipv4Acl,
+                                acl,
+                                format!(
+                                    "multicast vrf {vrf_name} msdp peer {} {dir}",
+                                    peer.peer_ip
+                                ),
+                            );
+                        }
                     }
                 }
             }
             if let Some(mvpn) = &vrf.mvpn {
                 for spmsi in &mvpn.data_mdt_or_spmsi {
                     if let Some(acl) = &spmsi.acl_match {
-                        refs.push(StructureRef {
-                            target: StructureId::new(StructureKind::Ipv4Acl, acl.clone()),
-                            context: format!("multicast vrf {vrf_name} s_pmsi {}", spmsi.name),
-                            line_text: None,
-                        });
+                        push(
+                            StructureKind::Ipv4Acl,
+                            acl,
+                            format!("multicast vrf {vrf_name} s_pmsi {}", spmsi.name),
+                        );
                     }
                 }
             }
         }
         for (iface, cfg) in &self.interfaces {
             if let Some(acl) = &cfg.boundary_acl {
-                refs.push(StructureRef {
-                    target: StructureId::new(StructureKind::Ipv4Acl, acl.clone()),
-                    context: format!("interface {iface} multicast_boundary"),
-                    line_text: None,
-                });
+                push(
+                    StructureKind::Ipv4Acl,
+                    acl,
+                    format!("interface {iface} multicast_boundary"),
+                );
             }
             for ssm_map in &cfg.ssm_maps {
-                refs.push(StructureRef {
-                    target: StructureId::new(StructureKind::Ipv4Acl, ssm_map.group_acl.clone()),
-                    context: format!("interface {iface} igmp_ssm_map"),
-                    line_text: None,
-                });
+                push(
+                    StructureKind::Ipv4Acl,
+                    &ssm_map.group_acl,
+                    format!("interface {iface} igmp_ssm_map"),
+                );
             }
         }
+        let mut push_bgp_nbr =
+            |family: &str, ip: IpAddr, pin: &Option<String>, pout: &Option<String>| {
+                if let Some(pol) = pin {
+                    push(
+                        StructureKind::RoutePolicy,
+                        pol,
+                        format!("bgp {family} neighbor {ip} in"),
+                    );
+                }
+                if let Some(pol) = pout {
+                    push(
+                        StructureKind::RoutePolicy,
+                        pol,
+                        format!("bgp {family} neighbor {ip} out"),
+                    );
+                }
+            };
         if let Some(mbgp) = &self.mbgp {
             for nbr in &mbgp.neighbors {
-                if let Some(pol) = &nbr.route_policy_in {
-                    refs.push(StructureRef {
-                        target: StructureId::new(StructureKind::RoutePolicy, pol.clone()),
-                        context: format!("bgp mbgp neighbor {} in", nbr.peer_ip),
-                        line_text: None,
-                    });
-                }
-                if let Some(pol) = &nbr.route_policy_out {
-                    refs.push(StructureRef {
-                        target: StructureId::new(StructureKind::RoutePolicy, pol.clone()),
-                        context: format!("bgp mbgp neighbor {} out", nbr.peer_ip),
-                        line_text: None,
-                    });
-                }
+                push_bgp_nbr(
+                    "mbgp",
+                    nbr.peer_ip,
+                    &nbr.route_policy_in,
+                    &nbr.route_policy_out,
+                );
             }
         }
         if let Some(mvpn_bgp) = &self.mvpn_bgp {
             for nbr in &mvpn_bgp.neighbors {
-                if let Some(pol) = &nbr.route_policy_in {
-                    refs.push(StructureRef {
-                        target: StructureId::new(StructureKind::RoutePolicy, pol.clone()),
-                        context: format!("bgp mvpn neighbor {} in", nbr.peer_ip),
-                        line_text: None,
-                    });
-                }
-                if let Some(pol) = &nbr.route_policy_out {
-                    refs.push(StructureRef {
-                        target: StructureId::new(StructureKind::RoutePolicy, pol.clone()),
-                        context: format!("bgp mvpn neighbor {} out", nbr.peer_ip),
-                        line_text: None,
-                    });
-                }
+                push_bgp_nbr(
+                    "mvpn",
+                    nbr.peer_ip,
+                    &nbr.route_policy_in,
+                    &nbr.route_policy_out,
+                );
             }
         }
         refs

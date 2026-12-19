@@ -368,36 +368,6 @@ impl From<String> for NodeSelector {
     }
 }
 
-impl From<&[&str]> for NodeSelector {
-    fn from(patterns: &[&str]) -> Self {
-        if patterns.is_empty() {
-            Self::All
-        } else {
-            Self::Patterns(patterns.iter().map(|s| (*s).to_string()).collect())
-        }
-    }
-}
-
-impl<const N: usize> From<[&str; N]> for NodeSelector {
-    fn from(patterns: [&str; N]) -> Self {
-        if patterns.is_empty() {
-            Self::All
-        } else {
-            Self::Patterns(patterns.into_iter().map(str::to_string).collect())
-        }
-    }
-}
-
-impl From<&[String]> for NodeSelector {
-    fn from(patterns: &[String]) -> Self {
-        if patterns.is_empty() {
-            Self::All
-        } else {
-            Self::Patterns(patterns.to_vec())
-        }
-    }
-}
-
 impl From<Vec<String>> for NodeSelector {
     fn from(patterns: Vec<String>) -> Self {
         if patterns.is_empty() {
@@ -405,6 +375,29 @@ impl From<Vec<String>> for NodeSelector {
         } else {
             Self::Patterns(patterns)
         }
+    }
+}
+
+impl From<&[&str]> for NodeSelector {
+    fn from(patterns: &[&str]) -> Self {
+        Self::from(
+            patterns
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>(),
+        )
+    }
+}
+
+impl<const N: usize> From<[&str; N]> for NodeSelector {
+    fn from(patterns: [&str; N]) -> Self {
+        Self::from(patterns.as_slice())
+    }
+}
+
+impl From<&[String]> for NodeSelector {
+    fn from(patterns: &[String]) -> Self {
+        Self::from(patterns.to_vec())
     }
 }
 
@@ -461,11 +454,7 @@ impl NodeTarget {
 
 impl From<&str> for NodeTarget {
     fn from(node: &str) -> Self {
-        Self {
-            node: node.to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-            interface: None,
-        }
+        Self::from(node.to_string())
     }
 }
 
@@ -547,6 +536,20 @@ impl ReachabilityDiff {
         self.added_count > 0
     }
 
+    fn format_preview(records: &[FlowChangeRecord]) -> String {
+        records
+            .iter()
+            .take(3)
+            .map(|r| {
+                format!(
+                    "{} [{}]: {} -> {}",
+                    r.start_location, r.flow, r.reference_disposition, r.candidate_disposition
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
     /// Returns `Err(QuestionError::InvalidParameter)` with concrete broken flow
     /// details when any flow regressed from accepted to dropped.
     ///
@@ -555,22 +558,11 @@ impl ReachabilityDiff {
     /// Returns [`QuestionError::InvalidParameter`] if `self.has_regressions()`.
     pub fn ensure_no_regressions(&self) -> Result<(), QuestionError> {
         if self.has_regressions() {
-            let preview: Vec<String> = self
-                .regressions
-                .iter()
-                .take(3)
-                .map(|r| {
-                    format!(
-                        "{} [{}]: {} -> {}",
-                        r.start_location, r.flow, r.reference_disposition, r.candidate_disposition
-                    )
-                })
-                .collect();
             return Err(QuestionError::InvalidParameter(format!(
                 "staged network introduced {} reachability regression(s) ({} total changed flow classes): {}",
                 self.dropped_count,
                 self.changed_flow_count,
-                preview.join("; ")
+                Self::format_preview(&self.regressions)
             )));
         }
         Ok(())
@@ -584,21 +576,10 @@ impl ReachabilityDiff {
     /// Returns [`QuestionError::InvalidParameter`] if `self.has_new_exposures()`.
     pub fn ensure_no_new_exposures(&self) -> Result<(), QuestionError> {
         if self.has_new_exposures() {
-            let preview: Vec<String> = self
-                .exposures
-                .iter()
-                .take(3)
-                .map(|r| {
-                    format!(
-                        "{} [{}]: {} -> {}",
-                        r.start_location, r.flow, r.reference_disposition, r.candidate_disposition
-                    )
-                })
-                .collect();
             return Err(QuestionError::InvalidParameter(format!(
                 "staged network introduced {} newly exposed flow class(es): {}",
                 self.added_count,
-                preview.join("; ")
+                Self::format_preview(&self.exposures)
             )));
         }
         Ok(())
@@ -682,43 +663,32 @@ impl Network {
         }
     }
 
-    /// Attaches an explicit [`Layer1Topology`].
-    #[must_use]
-    pub fn with_layer1(self, topology: Layer1Topology) -> Self {
+    fn map_lazy(self, f: impl FnOnce(LazySnapshot) -> LazySnapshot) -> Self {
         let lazy = self
             .lazy
             .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .with_layer1_topology(topology);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self {
-            lazy: Mutex::new(lazy),
+            lazy: Mutex::new(f(lazy)),
         }
+    }
+
+    /// Attaches an explicit [`Layer1Topology`].
+    #[must_use]
+    pub fn with_layer1(self, topology: Layer1Topology) -> Self {
+        self.map_lazy(|l| l.with_layer1_topology(topology))
     }
 
     /// Attaches an explicit [`OperationalFactBundle`].
     #[must_use]
     pub fn with_facts(self, facts: OperationalFactBundle) -> Self {
-        let lazy = self
-            .lazy
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .with_facts(facts);
-        Self {
-            lazy: Mutex::new(lazy),
-        }
+        self.map_lazy(|l| l.with_facts(facts))
     }
 
     /// Sets the default [`LoweringMode`] used when hydrating devices.
     #[must_use]
     pub fn with_lowering_mode(self, mode: LoweringMode) -> Self {
-        let lazy = self
-            .lazy
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .with_lowering_mode(mode);
-        Self {
-            lazy: Mutex::new(lazy),
-        }
+        self.map_lazy(|l| l.with_lowering_mode(mode))
     }
 
     /// Eagerly hydrates all devices in this network into memory.
@@ -1049,25 +1019,6 @@ impl DeviceHandle<'_> {
         })
     }
 
-    /// Returns the Tier 0 Unknowns Ledger for this device.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn unknowns(&self) -> Result<AnswerTable, QuestionError> {
-        self.net.hygiene().unknowns(self.name.as_str())
-    }
-
-    /// Returns the Tier 0 epistemic verdict (`Proven`, `Conditional`, `Unverifiable`)
-    /// for this device.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn unknowns_verdict(&self) -> Result<EpistemicVerdict, QuestionError> {
-        self.net.hygiene().unknowns_verdict(self.name.as_str())
-    }
-
     /// Performs longest-prefix-match lookup for `ip` on this device.
     ///
     /// # Errors
@@ -1076,42 +1027,6 @@ impl DeviceHandle<'_> {
     pub fn lpm(&self, ip: IpAddr, vrf: Option<&str>) -> Result<AnswerTable, QuestionError> {
         let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
         guard.lpm_routes(ip, Some(&self.name), vrf)
-    }
-
-    /// Returns converged RIB routes for this device.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn routes(&self) -> Result<AnswerTable, QuestionError> {
-        self.net.routing().routes(self.name.as_str())
-    }
-
-    /// Evaluates BGP session compatibility for this device (Tier 1).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn bgp_sessions(&self) -> Result<AnswerTable, QuestionError> {
-        self.net.routing().bgp_sessions(self.name.as_str())
-    }
-
-    /// Finds shadowed / unreachable ACL lines on this device (Tier 0).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration or BDD analysis fails.
-    pub fn shadowed_rules(&self) -> Result<AnswerTable, QuestionError> {
-        self.net.security().shadowed_rules(self.name.as_str())
-    }
-
-    /// Returns interface properties for this device (Tier 0).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn interfaces(&self) -> Result<AnswerTable, QuestionError> {
-        self.net.topology().interfaces(self.name.as_str())
     }
 
     /// Traces a concrete [`Packet`] (or [`Flow`]) originating from this device (Tier 2).
@@ -1124,6 +1039,93 @@ impl DeviceHandle<'_> {
     }
 }
 
+macro_rules! device_handle_forwards {
+    ( $( $( #[doc = $doc:literal] )* $ns:ident :: $method:ident -> $ret:ty; )* ) => {
+        impl DeviceHandle<'_> {
+            $(
+                $( #[doc = $doc] )*
+                ///
+                /// # Errors
+                ///
+                /// Returns [`QuestionError`] if hydration or evaluation fails.
+                pub fn $method(&self) -> Result<$ret, QuestionError> {
+                    self.net.$ns().$method(self.name.as_str())
+                }
+            )*
+        }
+    };
+}
+
+device_handle_forwards! {
+    /// Returns the Tier 0 Unknowns Ledger for this device.
+    hygiene::unknowns -> AnswerTable;
+    /// Returns the Tier 0 epistemic verdict (`Proven`, `Conditional`, `Unverifiable`) for this device.
+    hygiene::unknowns_verdict -> EpistemicVerdict;
+    /// Returns converged RIB routes for this device.
+    routing::routes -> AnswerTable;
+    /// Evaluates BGP session compatibility for this device (Tier 1).
+    routing::bgp_sessions -> AnswerTable;
+    /// Finds shadowed / unreachable ACL lines on this device (Tier 0).
+    security::shadowed_rules -> AnswerTable;
+    /// Returns interface properties for this device (Tier 0).
+    topology::interfaces -> AnswerTable;
+}
+
+/// Generates forwarding methods on a domain namespace (`RoutingApi`, `SecurityApi`,
+/// `TopologyApi`, `HygieneApi`) delegating to [`LazySnapshot`].
+macro_rules! forward_lazy_api {
+    () => {};
+    (
+        $( #[doc = $doc:literal] )*
+        nodes $method:ident => $target:ident -> $ret:ty;
+        $( $rest:tt )*
+    ) => {
+        $( #[doc = $doc] )*
+        ///
+        /// # Errors
+        ///
+        /// Returns [`QuestionError`] if hydration or evaluation fails.
+        pub fn $method(&self, nodes: impl Into<NodeSelector>) -> Result<$ret, QuestionError> {
+            let resolved = self.net.resolve_selector(&nodes.into())?;
+            let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+            guard.$target(&resolved)
+        }
+        forward_lazy_api! { $( $rest )* }
+    };
+    (
+        $( #[doc = $doc:literal] )*
+        unit $method:ident => $target:ident -> $ret:ty;
+        $( $rest:tt )*
+    ) => {
+        $( #[doc = $doc] )*
+        ///
+        /// # Errors
+        ///
+        /// Returns [`QuestionError`] if hydration or evaluation fails.
+        pub fn $method(&self) -> Result<$ret, QuestionError> {
+            let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+            guard.$target()
+        }
+        forward_lazy_api! { $( $rest )* }
+    };
+    (
+        $( #[doc = $doc:literal] )*
+        args $method:ident ( $( $arg:ident : $aty:ty ),* ) => $target:ident -> $ret:ty;
+        $( $rest:tt )*
+    ) => {
+        $( #[doc = $doc] )*
+        ///
+        /// # Errors
+        ///
+        /// Returns [`QuestionError`] if hydration or evaluation fails.
+        pub fn $method(&self, $( $arg : $aty ),*) -> Result<$ret, QuestionError> {
+            let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
+            guard.$target( $( $arg ),* )
+        }
+        forward_lazy_api! { $( $rest )* }
+    };
+}
+
 /// Routing analysis namespace (`net.routing()`).
 #[derive(Debug)]
 pub struct RoutingApi<'a> {
@@ -1131,329 +1133,59 @@ pub struct RoutingApi<'a> {
 }
 
 impl RoutingApi<'_> {
-    /// Returns converged RIB routes (optionally filtered via `nodes`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn routes(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.routes(&resolved)
-    }
+    forward_lazy_api! {
+        /// Returns converged RIB routes (optionally filtered via `nodes`).
+        nodes routes => routes -> AnswerTable;
+        /// Evaluates BGP session compatibility (Tier 1 when `nodes` is non-empty).
+        nodes bgp_sessions => bgp_session_compatibility -> AnswerTable;
+        /// Evaluates OSPF session compatibility (Tier 1 when `nodes` is non-empty).
+        nodes ospf_sessions => ospf_session_compatibility -> AnswerTable;
+        /// Evaluates IS-IS session compatibility (Tier 1 when `nodes` is non-empty).
+        nodes isis_sessions => isis_session_compatibility -> AnswerTable;
+        /// Returns established IS-IS neighbor adjacencies (Tier 1 when `nodes` is non-empty).
+        nodes isis_edges => isis_edges -> AnswerTable;
+        /// Returns IS-IS process configuration including SR-MPLS, SRGB, Flex-Algos, and TI-LFA (Tier 1).
+        nodes isis_process_config => isis_process_config -> AnswerTable;
+        /// Returns converged MPLS LFIB entries (SR-MPLS, LDP, RSVP-TE, SR-TE BSID) (Tier 3).
+        nodes mpls_lfib => mpls_lfib -> AnswerTable;
+        /// Returns pre-computed RFC 9855 TI-LFA backup paths and loop-freedom verification (Tier 3).
+        nodes ti_lfa_backups => ti_lfa_backups -> AnswerTable;
+        /// Returns resolved RSVP-TE tunnels, SR-TE policies, and ODN tunnels (Tier 3).
+        nodes mpls_te_tunnels => mpls_te_tunnels -> AnswerTable;
+        /// Returns configured `SRv6` locators across devices.
+        nodes srv6_locators => srv6_locators -> AnswerTable;
+        /// Returns converged `SRv6` Local SID Table (`MySID`) entries.
+        nodes srv6_sid_table => srv6_sid_table -> AnswerTable;
+        /// Returns resolved `SRv6` SR-TE policies and compressed `uSID` carriers.
+        nodes srv6_te_policies => srv6_te_policies -> AnswerTable;
+        /// Returns pre-computed RFC 9855 `SRv6` TI-LFA backups and loop-freedom verification.
+        nodes srv6_ti_lfa_backups => srv6_ti_lfa_backups -> AnswerTable;
+        /// Audits multicast RPF failures, unicast-vs-PIM blackholes, and BIER anomalies.
+        nodes multicast_rpf_audit => multicast_rpf_audit -> AnswerTable;
+        /// Audits elected RP mappings, BSR/Auto-RP/Static conflicts, and MSDP SA counts.
+        nodes multicast_rp_status => multicast_rp_status -> AnswerTable;
+        /// Audits BGP NG-MVPN (`SAFI 5`) PMSI tunnel bindings (`I-PMSI` / `S-PMSI`) and leaf PEs.
+        nodes mvpn_pmsi_status => mvpn_pmsi_status -> AnswerTable;
+        /// Compares EVPN Type-3 `IMET` flood VTEPs against Type-6 `SMET` selective VTEPs.
+        nodes evpn_multicast_smet => evpn_multicast_smet -> AnswerTable;
 
-    /// Evaluates BGP session compatibility (Tier 1 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn bgp_sessions(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.bgp_session_compatibility(&resolved)
-    }
+        /// Detects forwarding loops across the network (Tier 3).
+        unit loops => detect_loops -> AnswerTable;
+        /// Checks ECMP multipath consistency across the network (Tier 3).
+        unit multipath => multipath_consistency -> AnswerTable;
+        /// Returns established EIGRP neighbor adjacencies (Tier 3).
+        unit eigrp_edges => eigrp_edges -> AnswerTable;
 
-    /// Evaluates OSPF session compatibility (Tier 1 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn ospf_sessions(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.ospf_session_compatibility(&resolved)
-    }
-
-    /// Detects forwarding loops across the network (Tier 3).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration or loop detection fails.
-    pub fn loops(&self) -> Result<AnswerTable, QuestionError> {
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.detect_loops()
-    }
-
-    /// Checks ECMP multipath consistency across the network (Tier 3).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration or BDD evaluation fails.
-    pub fn multipath(&self) -> Result<AnswerTable, QuestionError> {
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.multipath_consistency()
-    }
-
-    /// Evaluates IS-IS session compatibility (Tier 1 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn isis_sessions(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.isis_session_compatibility(&resolved)
-    }
-
-    /// Returns established IS-IS neighbor adjacencies (Tier 1 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn isis_edges(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.isis_edges(&resolved)
-    }
-
-    /// Returns IS-IS process configuration including SR-MPLS, SRGB, Flex-Algos, and TI-LFA (Tier 1).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn isis_process_config(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.isis_process_config(&resolved)
-    }
-
-    /// Returns converged MPLS LFIB entries (SR-MPLS, LDP, RSVP-TE, SR-TE BSID) (Tier 3).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn mpls_lfib(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.mpls_lfib(&resolved)
-    }
-
-    /// Returns pre-computed RFC 9855 TI-LFA backup paths and loop-freedom verification (Tier 3).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn ti_lfa_backups(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.ti_lfa_backups(&resolved)
-    }
-
-    /// Returns resolved RSVP-TE tunnels, SR-TE policies, and ODN tunnels (Tier 3).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn mpls_te_tunnels(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.mpls_te_tunnels(&resolved)
-    }
-
-    /// Returns configured `SRv6` locators across devices.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn srv6_locators(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.srv6_locators(&resolved)
-    }
-
-    /// Returns converged `SRv6` Local SID Table (`MySID`) entries.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn srv6_sid_table(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.srv6_sid_table(&resolved)
-    }
-
-    /// Returns resolved `SRv6` SR-TE policies and compressed `uSID` carriers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn srv6_te_policies(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.srv6_te_policies(&resolved)
-    }
-
-    /// Returns pre-computed RFC 9855 `SRv6` TI-LFA backups and loop-freedom verification.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn srv6_ti_lfa_backups(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.srv6_ti_lfa_backups(&resolved)
-    }
-
-    /// Traces a `1-to-N` multicast replication tree (`ReplicationDag`) for `(source, group)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails or parameters are invalid.
-    pub fn multicast_tree(
-        &self,
-        start_node: &str,
-        source: &str,
-        group: &str,
-        vrf: Option<&str>,
-        phase: Option<&str>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.multicast_tree(start_node, source, group, vrf, phase)
-    }
-
-    /// Audits multicast RPF failures, unicast-vs-PIM blackholes, and BIER anomalies.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn multicast_rpf_audit(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.multicast_rpf_audit(&resolved)
-    }
-
-    /// Audits elected RP mappings, BSR/Auto-RP/Static conflicts, and MSDP SA counts.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn multicast_rp_status(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.multicast_rp_status(&resolved)
-    }
-
-    /// Audits BGP NG-MVPN (`SAFI 5`) PMSI tunnel bindings (`I-PMSI` / `S-PMSI`) and leaf PEs.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn mvpn_pmsi_status(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.mvpn_pmsi_status(&resolved)
-    }
-
-    /// Compares EVPN Type-3 `IMET` flood VTEPs against Type-6 `SMET` selective VTEPs.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn evpn_multicast_smet(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.evpn_multicast_smet(&resolved)
-    }
-
-    /// Returns converged EVPN RIB routes (Tier 3).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn evpn_rib(&self, node: Option<&str>) -> Result<AnswerTable, QuestionError> {
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.evpn_rib(node)
-    }
-
-    /// Returns converged BGP Loc-RIB routes (Tier 3).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn bgp_rib(
-        &self,
-        node: Option<&str>,
-        vrf: Option<&str>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.bgp_rib(node, vrf)
-    }
-
-    /// Returns established EIGRP neighbor adjacencies (Tier 3).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn eigrp_edges(&self) -> Result<AnswerTable, QuestionError> {
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.eigrp_edges()
-    }
-
-    /// Traces routing installation and BGP propagation decisions for `prefix` (Tier 3).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if `prefix` is invalid or hydration fails.
-    pub fn prefix_tracer(&self, prefix: &str) -> Result<AnswerTable, QuestionError> {
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.prefix_tracer(prefix)
-    }
-
-    /// Symbolically proves semantic equivalence of two BGP route policies on `node` (Tier 0).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn compare_route_policies(
-        &self,
-        node: &str,
-        policy_a: &str,
-        policy_b: &str,
-    ) -> Result<AnswerTable, QuestionError> {
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.compare_route_policies(node, policy_a, policy_b)
+        /// Traces a `1-to-N` multicast replication tree (`ReplicationDag`) for `(source, group)`.
+        args multicast_tree(start_node: &str, source: &str, group: &str, vrf: Option<&str>, phase: Option<&str>) => multicast_tree -> AnswerTable;
+        /// Returns converged EVPN RIB routes (Tier 3).
+        args evpn_rib(node: Option<&str>) => evpn_rib -> AnswerTable;
+        /// Returns converged BGP Loc-RIB routes (Tier 3).
+        args bgp_rib(node: Option<&str>, vrf: Option<&str>) => bgp_rib -> AnswerTable;
+        /// Traces routing installation and BGP propagation decisions for `prefix` (Tier 3).
+        args prefix_tracer(prefix: &str) => prefix_tracer -> AnswerTable;
+        /// Symbolically proves semantic equivalence of two BGP route policies on `node` (Tier 0).
+        args compare_route_policies(node: &str, policy_a: &str, policy_b: &str) => compare_route_policies -> AnswerTable;
     }
 }
 
@@ -1464,18 +1196,19 @@ pub struct SecurityApi<'a> {
 }
 
 impl SecurityApi<'_> {
-    /// Finds shadowed / unreachable ACL lines (Tier 0 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration or BDD analysis fails.
-    pub fn shadowed_rules(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.filter_line_reachability(&resolved)
+    forward_lazy_api! {
+        /// Finds shadowed / unreachable ACL lines (Tier 0 when `nodes` is non-empty).
+        nodes shadowed_rules => filter_line_reachability -> AnswerTable;
+        /// Lists configured NAT rules (Tier 0 when `nodes` is non-empty).
+        nodes nat_rules => nat_rules -> AnswerTable;
+        /// Lists modeled security-zone firewall policies (Tier 0 when `nodes` is non-empty).
+        nodes zone_policies => zone_policies -> AnswerTable;
+
+        /// Runs control-plane security posture assertions (Tier 3).
+        unit control_plane => control_plane_security -> Vec<ControlPlaneSecurityFinding>;
+
+        /// Compares two IPv4 ACLs on `node` via symbolic BDD equivalence (Tier 0).
+        args compare_filters(node: &str, filter_a: &str, filter_b: &str) => compare_filters -> AnswerTable;
     }
 
     /// Tests configured filters against a concrete [`Packet`] / [`Flow`] (Tier 0 when `nodes` is non-empty).
@@ -1510,56 +1243,6 @@ impl SecurityApi<'_> {
         let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
         guard.search_filters(&resolved, filter_name, action, headers.into())
     }
-
-    /// Lists configured NAT rules (Tier 0 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn nat_rules(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.nat_rules(&resolved)
-    }
-
-    /// Runs control-plane security posture assertions (Tier 3).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn control_plane(&self) -> Result<Vec<ControlPlaneSecurityFinding>, QuestionError> {
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.control_plane_security()
-    }
-
-    /// Lists modeled security-zone firewall policies (Tier 0 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn zone_policies(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.zone_policies(&resolved)
-    }
-
-    /// Compares two IPv4 ACLs on `node` via symbolic BDD equivalence (Tier 0).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration or BDD comparison fails.
-    pub fn compare_filters(
-        &self,
-        node: &str,
-        filter_a: &str,
-        filter_b: &str,
-    ) -> Result<AnswerTable, QuestionError> {
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.compare_filters(node, filter_a, filter_b)
-    }
 }
 
 /// Topology analysis namespace (`net.topology()`).
@@ -1569,18 +1252,32 @@ pub struct TopologyApi<'a> {
 }
 
 impl TopologyApi<'_> {
-    /// Returns synthesized Layer 3 adjacencies (Tier 1 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn layer3_edges(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.layer3_edges(&resolved)
+    forward_lazy_api! {
+        /// Returns synthesized Layer 3 adjacencies (Tier 1 when `nodes` is non-empty).
+        nodes layer3_edges => layer3_edges -> AnswerTable;
+        /// Returns interface properties (Tier 0 when `nodes` is non-empty).
+        nodes interfaces => interface_properties -> AnswerTable;
+        /// Returns Spanning Tree Protocol topology (Tier 1 when `nodes` is non-empty).
+        nodes stp => stp_topology -> AnswerTable;
+        /// Returns active IP ownership across interfaces (Tier 1 when `nodes` is non-empty).
+        nodes ip_owners => ip_owners -> AnswerTable;
+        /// Returns MLAG/vPC domain properties (Tier 1 when `nodes` is non-empty).
+        nodes mlag => mlag_properties -> AnswerTable;
+        /// Returns VRRP/HSRP group configuration and election state (Tier 1 when `nodes` is non-empty).
+        nodes vrrp_hsrp => vrrp_hsrp_properties -> AnswerTable;
+        /// Returns directed `IPsec` tunnel overlay edges (Tier 1 when `nodes` is non-empty).
+        nodes ipsec_edges => ipsec_edges -> AnswerTable;
+        /// Returns configured load-balancer virtual servers (Tier 0 when `nodes` is non-empty).
+        nodes virtual_servers => virtual_servers -> AnswerTable;
+
+        /// Clusters isomorphic sites and flags structural snowflakes (Tier 3).
+        unit site_symmetry => site_symmetry -> SiteSymmetryReport;
+        /// Runs zero-config resiliency scanning (SPOFs, MLAG orphans, timers) (Tier 3).
+        unit resiliency => find_resiliency_issues -> Vec<ResiliencyIssue>;
+        /// Returns directed VXLAN overlay edges (Tier 3).
+        unit vxlan_edges => vxlan_edges -> AnswerTable;
+        /// Returns active SD-WAN overlay paths (Tier 3).
+        unit sdwan_paths => sdwan_paths -> AnswerTable;
     }
 
     /// Alias for [`TopologyApi::layer3_edges`] matching Python's `net.topology.layer3_links()`.
@@ -1594,129 +1291,6 @@ impl TopologyApi<'_> {
     ) -> Result<AnswerTable, QuestionError> {
         self.layer3_edges(nodes)
     }
-
-    /// Returns interface properties (Tier 0 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn interfaces(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.interface_properties(&resolved)
-    }
-
-    /// Returns Spanning Tree Protocol topology (Tier 1 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn stp(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.stp_topology(&resolved)
-    }
-
-    /// Clusters isomorphic sites and flags structural snowflakes (Tier 3).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn site_symmetry(&self) -> Result<SiteSymmetryReport, QuestionError> {
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.site_symmetry()
-    }
-
-    /// Runs zero-config resiliency scanning (SPOFs, MLAG orphans, timers) (Tier 3).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn resiliency(&self) -> Result<Vec<ResiliencyIssue>, QuestionError> {
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.find_resiliency_issues()
-    }
-
-    /// Returns active IP ownership across interfaces (Tier 1 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn ip_owners(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.ip_owners(&resolved)
-    }
-
-    /// Returns MLAG/vPC domain properties (Tier 1 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn mlag(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.mlag_properties(&resolved)
-    }
-
-    /// Returns VRRP/HSRP group configuration and election state (Tier 1 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn vrrp_hsrp(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.vrrp_hsrp_properties(&resolved)
-    }
-
-    /// Returns directed VXLAN overlay edges (Tier 3).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn vxlan_edges(&self) -> Result<AnswerTable, QuestionError> {
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.vxlan_edges()
-    }
-
-    /// Returns directed `IPsec` tunnel overlay edges (Tier 1 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn ipsec_edges(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.ipsec_edges(&resolved)
-    }
-
-    /// Returns configured load-balancer virtual servers (Tier 0 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn virtual_servers(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.virtual_servers(&resolved)
-    }
-
-    /// Returns active SD-WAN overlay paths (Tier 3).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn sdwan_paths(&self) -> Result<AnswerTable, QuestionError> {
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.sdwan_paths()
-    }
 }
 
 /// Config hygiene namespace (`net.hygiene()`).
@@ -1726,32 +1300,26 @@ pub struct HygieneApi<'a> {
 }
 
 impl HygieneApi<'_> {
-    /// Lists unused named structures (Tier 0 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn unused_structures(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.unused_structures(&resolved)
-    }
+    forward_lazy_api! {
+        /// Lists unused named structures (Tier 0 when `nodes` is non-empty).
+        nodes unused_structures => unused_structures -> AnswerTable;
+        /// Lists undefined structure references (Tier 0 when `nodes` is non-empty).
+        nodes undefined_references => undefined_references -> AnswerTable;
+        /// Inventories programmatic APIs, flow exporters, streaming telemetry, and Ring 2 telemetry agents.
+        nodes telemetry_and_flow => telemetry_and_flow -> AnswerTable;
+        /// Inventories Ring 2 vendor extensions and cross-vendor portability dispositions.
+        nodes vendor_extensions => vendor_extensions -> AnswerTable;
+        /// Lists all defined named structures (Tier 0 when `nodes` is non-empty).
+        nodes defined_structures => defined_structures -> AnswerTable;
+        /// Returns the Unknowns Ledger of unmodeled residual commands (Tier 0 when `nodes` is non-empty).
+        nodes unknowns => unknowns_ledger -> AnswerTable;
+        /// Returns the epistemic verdict (`Proven`, `Conditional`, `Unverifiable`) for `nodes`.
+        nodes unknowns_verdict => unknowns_verdict -> EpistemicVerdict;
+        /// Reports per-node configuration properties (Tier 0 when `nodes` is non-empty).
+        nodes node_properties => node_properties -> AnswerTable;
 
-    /// Lists undefined structure references (Tier 0 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn undefined_references(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.undefined_references(&resolved)
+        /// Detects devices whose global configuration properties deviate from fleet majority (Tier 3).
+        unit outliers => outliers -> AnswerTable;
     }
 
     /// Evaluates Ring 1b management-plane security & operational posture.
@@ -1766,96 +1334,6 @@ impl HygieneApi<'_> {
         let resolved = self.net.resolve_selector(&nodes.into())?;
         let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
         guard.management_posture(&resolved, failures_only)
-    }
-
-    /// Inventories programmatic APIs, flow exporters, streaming telemetry, and Ring 2 telemetry agents.
-    ///
-    /// # Errors
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn telemetry_and_flow(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.telemetry_and_flow(&resolved)
-    }
-
-    /// Inventories Ring 2 vendor extensions and cross-vendor portability dispositions.
-    ///
-    /// # Errors
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn vendor_extensions(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.vendor_extensions(&resolved)
-    }
-
-    /// Lists all defined named structures (Tier 0 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn defined_structures(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.defined_structures(&resolved)
-    }
-
-    /// Returns the Unknowns Ledger of unmodeled residual commands (Tier 0 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn unknowns(&self, nodes: impl Into<NodeSelector>) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.unknowns_ledger(&resolved)
-    }
-
-    /// Returns the epistemic verdict (`Proven`, `Conditional`, `Unverifiable`)
-    /// for `nodes` (Tier 0 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn unknowns_verdict(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<EpistemicVerdict, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.unknowns_verdict(&resolved)
-    }
-
-    /// Reports per-node configuration properties (Tier 0 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn node_properties(
-        &self,
-        nodes: impl Into<NodeSelector>,
-    ) -> Result<AnswerTable, QuestionError> {
-        let resolved = self.net.resolve_selector(&nodes.into())?;
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.node_properties(&resolved)
-    }
-
-    /// Detects devices whose global configuration properties deviate from fleet majority (Tier 3).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn outliers(&self) -> Result<AnswerTable, QuestionError> {
-        let mut guard = self.net.lazy.lock().map_err(|e| lock_err(&e))?;
-        guard.outliers()
     }
 }
 

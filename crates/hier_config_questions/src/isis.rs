@@ -14,7 +14,7 @@ use hier_config_dataplane::{
 use hier_config_topology::NodeInterface;
 use serde::{Deserialize, Serialize};
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
 
 /// Canonical compatibility status for an IS-IS interface adjacency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -58,199 +58,82 @@ impl IsisSessionStatus {
     }
 }
 
-/// Batfish-analogous IS-IS edges question returning established L1/L2 IS-IS adjacencies.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct IsisEdgesQuestion {
-    /// Optional device name filter (empty inspects all devices).
-    pub nodes: Vec<String>,
-}
-
-impl IsisEdgesQuestion {
-    /// Creates a new [`IsisEdgesQuestion`] covering all devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned edges to those originating from the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Executes the IS-IS edges query over `dataplane` and returns a sorted [`AnswerTable`].
-    #[must_use]
-    pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("interface", AnswerColumnType::String),
-            AnswerColumn::new("ip", AnswerColumnType::String),
-            AnswerColumn::new("area_id", AnswerColumnType::String),
-            AnswerColumn::new("system_id", AnswerColumnType::String),
-            AnswerColumn::new("remote_node", AnswerColumnType::String),
-            AnswerColumn::new("remote_interface", AnswerColumnType::String),
-            AnswerColumn::new("remote_ip", AnswerColumnType::String),
-            AnswerColumn::new("remote_area_id", AnswerColumnType::String),
-            AnswerColumn::new("remote_system_id", AnswerColumnType::String),
-            AnswerColumn::new("level", AnswerColumnType::String),
-            AnswerColumn::new("network_type", AnswerColumnType::String),
-        ];
-
-        let mut rows = Vec::new();
+define_table_question! {
+    /// Batfish-analogous IS-IS edges question returning established L1/L2 IS-IS adjacencies.
+    pub struct IsisEdgesQuestion(nodes);
+    table = "isis_edges",
+    input(self, dataplane: &Dataplane),
+    columns = {
+        "node": Str, "vrf": Str, "interface": Str, "ip": Str, "area_id": Str,
+        "system_id": Str, "remote_node": Str, "remote_interface": Str,
+        "remote_ip": Str, "remote_area_id": Str, "remote_system_id": Str,
+        "level": Str, "network_type": Str,
+    },
+    rows(rows) {
         for adj in dataplane.isis_adjacencies() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == &adj.node) {
-                continue;
-            }
-            rows.push(
-                AnswerRow::new()
-                    .with_value("node", adj.node.as_str())
-                    .with_value("vrf", adj.vrf.as_str())
-                    .with_value("interface", adj.interface.as_str())
-                    .with_value("ip", adj.ip.map(|ip| ip.to_string()))
-                    .with_value("area_id", adj.area_id.as_str())
-                    .with_value("system_id", adj.system_id.as_str())
-                    .with_value("remote_node", adj.remote_node.as_str())
-                    .with_value("remote_interface", adj.remote_interface.as_str())
-                    .with_value("remote_ip", adj.remote_ip.map(|ip| ip.to_string()))
-                    .with_value("remote_area_id", adj.remote_area_id.as_str())
-                    .with_value("remote_system_id", adj.remote_system_id.as_str())
-                    .with_value("level", adj.level.as_str())
-                    .with_value("network_type", adj.network_type.as_str()),
-            );
+            if !crate::dsl::matches_filter(&self.nodes, &adj.node) { continue; }
+            rows.push(answer_row! {
+                "node" => adj.node.as_str(), "vrf" => adj.vrf.as_str(),
+                "interface" => adj.interface.as_str(), "ip" => adj.ip.map(|ip| ip.to_string()),
+                "area_id" => adj.area_id.as_str(), "system_id" => adj.system_id.as_str(),
+                "remote_node" => adj.remote_node.as_str(),
+                "remote_interface" => adj.remote_interface.as_str(),
+                "remote_ip" => adj.remote_ip.map(|ip| ip.to_string()),
+                "remote_area_id" => adj.remote_area_id.as_str(),
+                "remote_system_id" => adj.remote_system_id.as_str(),
+                "level" => adj.level.as_str(), "network_type" => adj.network_type.as_str(),
+            });
         }
-
-        AnswerTable::new("isis_edges", columns).with_rows(rows)
     }
 }
 
-/// Batfish-analogous IS-IS session compatibility question.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct IsisSessionCompatibilityQuestion {
-    /// Optional device name filter (empty inspects all devices).
-    pub nodes: Vec<String>,
-}
-
-impl IsisSessionCompatibilityQuestion {
-    /// Creates a new [`IsisSessionCompatibilityQuestion`] covering all devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts evaluation to the specified device names.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
-    /// Evaluates IS-IS interface adjacency compatibility across `dataplane` and returns
-    /// a deterministic [`AnswerTable`].
-    #[must_use]
-    pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("interface", AnswerColumnType::String),
-            AnswerColumn::new("area_id", AnswerColumnType::String),
-            AnswerColumn::new("level", AnswerColumnType::String),
-            AnswerColumn::new("network_type", AnswerColumnType::String),
-            AnswerColumn::new("remote_node", AnswerColumnType::String),
-            AnswerColumn::new("remote_interface", AnswerColumnType::String),
-            AnswerColumn::new("remote_area_id", AnswerColumnType::String),
-            AnswerColumn::new("remote_level", AnswerColumnType::String),
-            AnswerColumn::new("remote_network_type", AnswerColumnType::String),
-            AnswerColumn::new("status", AnswerColumnType::String),
-            AnswerColumn::new("reason", AnswerColumnType::String),
-            AnswerColumn::new("hold_time", AnswerColumnType::Integer),
-            AnswerColumn::new("priority", AnswerColumnType::Integer),
-            AnswerColumn::new("is_dis", AnswerColumnType::Boolean),
-            AnswerColumn::new("bfd_enabled", AnswerColumnType::Boolean),
-            AnswerColumn::new("bfd_compatible", AnswerColumnType::Boolean),
-        ];
-
+define_table_question! {
+    /// Batfish-analogous IS-IS session compatibility question.
+    pub struct IsisSessionCompatibilityQuestion(nodes);
+    table = "isis_session_compatibility",
+    input(self, dataplane: &Dataplane),
+    columns = {
+        "node": Str, "vrf": Str, "interface": Str, "area_id": Str, "level": Str,
+        "network_type": Str, "remote_node": Str, "remote_interface": Str,
+        "remote_area_id": Str, "remote_level": Str, "remote_network_type": Str,
+        "status": Str, "reason": Str, "hold_time": Int, "priority": Int,
+        "is_dis": Bool, "bfd_enabled": Bool, "bfd_compatible": Bool,
+    },
+    rows(rows) {
         let snapshot = dataplane.snapshot();
         let established = dataplane.isis_adjacencies();
-        let mut rows = Vec::new();
-
-        for (device_name, device) in snapshot.devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == device_name) {
-                continue;
-            }
+        for (device_name, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for iface in device.neutral.interfaces.values() {
-                let Some(local) = resolve_isis_interface_binding(&device.neutral, &iface.name)
-                else {
-                    continue;
-                };
-                let peers =
-                    collect_neighbor_endpoints(dataplane, device_name, &iface.name, local.vrf);
-
+                let Some(local) = resolve_isis_interface_binding(&device.neutral, &iface.name) else { continue };
+                let peers = collect_neighbor_endpoints(dataplane, device_name, &iface.name, local.vrf);
                 if peers.is_empty() {
                     let (status, reason) = if local.passive {
                         (IsisSessionStatus::Passive, "interface is passive")
                     } else {
-                        (
-                            IsisSessionStatus::Incompatible,
-                            "no Layer 3 or Layer 1 adjacency on interface",
-                        )
+                        (IsisSessionStatus::Incompatible, "no Layer 3 or Layer 1 adjacency on interface")
                     };
                     let bfd_en = resolve_isis_bfd_endpoint(&device.neutral, &local).is_some();
-                    rows.push(make_session_row(
-                        device_name,
-                        &local,
-                        None,
-                        None,
-                        None,
-                        status,
-                        reason,
-                        None,
-                        bfd_en,
-                        !bfd_en,
-                    ));
+                    rows.push(make_session_row(device_name, &local, None, None, None, status, reason, None, bfd_en, !bfd_en));
                     continue;
                 }
-
                 for (remote_node, remote_iface) in peers {
                     let remote_dev = snapshot.devices().get(&remote_node);
-                    let remote_binding = remote_dev
-                        .and_then(|d| resolve_isis_interface_binding(&d.neutral, &remote_iface));
+                    let remote_binding = remote_dev.and_then(|d| resolve_isis_interface_binding(&d.neutral, &remote_iface));
                     let (bfd_enabled, bfd_compatible) = evaluate_isis_bfd_compatibility(
-                        &device.neutral,
-                        &local,
-                        remote_dev.map(|d| &d.neutral),
-                        remote_binding.as_ref(),
+                        &device.neutral, &local, remote_dev.map(|d| &d.neutral), remote_binding.as_ref(),
                     );
-                    let (status, reason) = evaluate_isis_pair(
-                        &local,
-                        remote_binding.as_ref(),
-                        bfd_enabled,
-                        bfd_compatible,
-                    );
+                    let (status, reason) = evaluate_isis_pair(&local, remote_binding.as_ref(), bfd_enabled, bfd_compatible);
                     let adj_match = established.iter().find(|a| {
-                        a.node == *device_name
-                            && a.interface == iface.name
-                            && a.remote_node == remote_node
-                            && a.remote_interface == remote_iface
+                        a.node == *device_name && a.interface == iface.name
+                            && a.remote_node == remote_node && a.remote_interface == remote_iface
                     });
                     rows.push(make_session_row(
-                        device_name,
-                        &local,
-                        Some(&remote_node),
-                        Some(&remote_iface),
-                        remote_binding.as_ref(),
-                        status,
-                        reason,
-                        adj_match,
-                        bfd_enabled,
-                        bfd_compatible,
+                        device_name, &local, Some(&remote_node), Some(&remote_iface),
+                        remote_binding.as_ref(), status, reason, adj_match, bfd_enabled, bfd_compatible,
                     ));
                 }
             }
         }
-
-        AnswerTable::new("isis_session_compatibility", columns).with_rows(rows)
     }
 }
 
@@ -397,72 +280,40 @@ fn make_session_row(
         AnswerValue::from(r.network_type.as_str())
     });
 
-    AnswerRow::new()
-        .with_value("node", node)
-        .with_value("vrf", local.vrf)
-        .with_value("interface", local.interface.name.as_str())
-        .with_value("area_id", local.process.area_id().map(str::to_string))
-        .with_value("level", local_level)
-        .with_value("network_type", local.network_type.as_str())
-        .with_value("remote_node", remote_node.map(str::to_string))
-        .with_value("remote_interface", remote_iface.map(str::to_string))
-        .with_value("remote_area_id", remote_area)
-        .with_value("remote_level", remote_level)
-        .with_value("remote_network_type", remote_net_type)
-        .with_value("status", status.as_str())
-        .with_value("reason", reason)
-        .with_value("hold_time", u64::from(hold_time))
-        .with_value("priority", u64::from(priority))
-        .with_value("is_dis", is_dis)
-        .with_value("bfd_enabled", bfd_enabled)
-        .with_value("bfd_compatible", bfd_compatible)
+    answer_row! {
+        "node" => node, "vrf" => local.vrf,
+        "interface" => local.interface.name.as_str(),
+        "area_id" => local.process.area_id().map(str::to_string),
+        "level" => local_level, "network_type" => local.network_type.as_str(),
+        "remote_node" => remote_node.map(str::to_string),
+        "remote_interface" => remote_iface.map(str::to_string),
+        "remote_area_id" => remote_area, "remote_level" => remote_level,
+        "remote_network_type" => remote_net_type, "status" => status.as_str(),
+        "reason" => reason, "hold_time" => u64::from(hold_time),
+        "priority" => u64::from(priority), "is_dis" => is_dis,
+        "bfd_enabled" => bfd_enabled, "bfd_compatible" => bfd_compatible,
+    }
 }
 
-/// Returns IS-IS process-level configuration properties including SR-MPLS, SRGB, Flex-Algos,
-/// microloop avoidance, and TI-LFA defaults (`#10136`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct IsisProcessConfigQuestion {
-    /// Optional device hostname filter (empty inspects all devices).
-    pub nodes: Vec<String>,
+define_question! {
+    /// Returns IS-IS process-level configuration properties including SR-MPLS, SRGB, Flex-Algos,
+    /// microloop avoidance, and TI-LFA defaults (`#10136`).
+    pub struct IsisProcessConfigQuestion(nodes);
 }
 
 impl IsisProcessConfigQuestion {
-    /// Creates a new [`IsisProcessConfigQuestion`] covering all devices.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Restricts returned rows to the given device hostnames.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: Vec<String>) -> Self {
-        self.nodes = nodes;
-        self
-    }
-
     /// Executes the IS-IS process configuration query over `dataplane`.
     #[must_use]
     pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("tag", AnswerColumnType::String),
-            AnswerColumn::new("vrf", AnswerColumnType::String),
-            AnswerColumn::new("net_address", AnswerColumnType::String),
-            AnswerColumn::new("level", AnswerColumnType::String),
-            AnswerColumn::new("metric_style", AnswerColumnType::String),
-            AnswerColumn::new("sr_mpls_enabled", AnswerColumnType::Boolean),
-            AnswerColumn::new("sr_mpls_prefer", AnswerColumnType::Boolean),
-            AnswerColumn::new("microloop_avoidance_sr", AnswerColumnType::Boolean),
-            AnswerColumn::new("srgb", AnswerColumnType::String),
-            AnswerColumn::new("flex_algos", AnswerColumnType::List),
-            AnswerColumn::new("ti_lfa_enabled", AnswerColumnType::Boolean),
-        ];
+        let columns = answer_columns! {
+            "node": Str, "tag": Str, "vrf": Str, "net_address": Str, "level": Str,
+            "metric_style": Str, "sr_mpls_enabled": Bool, "sr_mpls_prefer": Bool,
+            "microloop_avoidance_sr": Bool, "srgb": Str, "flex_algos": List,
+            "ti_lfa_enabled": Bool,
+        };
 
         let mut rows = Vec::new();
-        for (hostname, dev_cfg) in dataplane.snapshot().devices() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == hostname) {
-                continue;
-            }
+        for (hostname, dev_cfg) in crate::dsl::filtered_devices(dataplane.snapshot(), &self.nodes) {
             let dev = &dev_cfg.neutral;
             for proc in &dev.routing.isis_processes {
                 let srgb = proc
@@ -480,24 +331,18 @@ impl IsisProcessConfigQuestion {
                             ic.frr_ti_lfa || ic.ti_lfa.as_ref().is_some_and(|t| t.enabled)
                         })
                     });
-                rows.push(
-                    AnswerRow::new()
-                        .with_value("node", hostname.as_str())
-                        .with_value("tag", proc.tag.as_str())
-                        .with_value("vrf", proc.vrf.as_str())
-                        .with_value(
-                            "net_address",
-                            proc.net_address.as_ref().map(|n| n.raw.clone()),
-                        )
-                        .with_value("level", format!("{:?}", proc.level))
-                        .with_value("metric_style", format!("{:?}", proc.metric_style))
-                        .with_value("sr_mpls_enabled", proc.sr_mpls_enabled)
-                        .with_value("sr_mpls_prefer", proc.sr_mpls_prefer)
-                        .with_value("microloop_avoidance_sr", proc.microloop_avoidance_sr)
-                        .with_value("srgb", srgb)
-                        .with_value("flex_algos", AnswerValue::List(flex_ids))
-                        .with_value("ti_lfa_enabled", ti_lfa_on),
-                );
+                rows.push(answer_row! {
+                    "node" => hostname.as_str(), "tag" => proc.tag.as_str(),
+                    "vrf" => proc.vrf.as_str(),
+                    "net_address" => proc.net_address.as_ref().map(|n| n.raw.clone()),
+                    "level" => format!("{:?}", proc.level),
+                    "metric_style" => format!("{:?}", proc.metric_style),
+                    "sr_mpls_enabled" => proc.sr_mpls_enabled,
+                    "sr_mpls_prefer" => proc.sr_mpls_prefer,
+                    "microloop_avoidance_sr" => proc.microloop_avoidance_sr,
+                    "srgb" => srgb, "flex_algos" => AnswerValue::List(flex_ids),
+                    "ti_lfa_enabled" => ti_lfa_on,
+                });
             }
         }
         AnswerTable::new("isisProcessConfig", columns).with_rows(rows)

@@ -1,6 +1,7 @@
 //! Lossless round-trip tests for Spanning Tree Protocol (STP / RSTP / MSTP)
 //! lowering and emission across Cisco IOS, Arista EOS, Cisco NX-OS, and Juniper Junos.
 
+use crate::common::{lower_raw, tree_lines};
 use hier_config_codecs::{lower_tree, render_tree};
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{RenderMode, StpMode};
@@ -11,7 +12,7 @@ fn assert_stp_roundtrip(platform: Platform, raw: &str, expected_mode: StpMode) {
     assert!(
         ir1.residual.is_empty(),
         "expected zero residual lines for {platform:?}, got: {:?}",
-        ir1.residual.tree.lines(ir1.residual.tree.root, false)
+        tree_lines(&ir1.residual.tree)
     );
     let stp = ir1.neutral.stp().expect("model.stp populated");
     assert_eq!(stp.mode, expected_mode);
@@ -22,7 +23,7 @@ fn assert_stp_roundtrip(platform: Platform, raw: &str, expected_mode: StpMode) {
         ir1.neutral,
         ir2.neutral,
         "lossless STP round-trip mismatch on {platform:?}:\n{:?}",
-        rendered.tree.lines(rendered.tree.root, false)
+        tree_lines(&rendered.tree)
     );
 }
 
@@ -50,8 +51,7 @@ interface GigabitEthernet0/2
 ";
     assert_stp_roundtrip(Platform::CiscoIos, cfg, StpMode::RapidPvst);
 
-    let tree = Tree::from_str(Platform::CiscoIos, cfg).expect("parse");
-    let ir = lower_tree(&tree).expect("lower");
+    let ir = lower_raw(Platform::CiscoIos, cfg);
     let stp = ir.neutral.stp().expect("stp");
     assert_eq!(stp.bridge_priority, Some(8192));
     assert_eq!(stp.vlan_priorities.get(&10), Some(&4096));

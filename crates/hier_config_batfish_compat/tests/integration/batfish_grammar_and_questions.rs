@@ -10,7 +10,6 @@
 //!   `tests/parsing-tests/` (291 configs) and `tests/parsing-errors-tests/`
 //!   (23 files), and 24 Tier-3 upstream grammar/control-plane testrigs.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use hier_config_batfish_compat::{
@@ -20,39 +19,10 @@ use hier_config_batfish_compat::{
 };
 use hier_config_dataplane::Dataplane;
 
+use crate::common::find_corpus_with_subdir;
+
 fn find_upstream_batfish_corpus() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("BATFISH_CORPUS_DIR") {
-        let p = PathBuf::from(env_path);
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .ok()?;
-    let direct = workspace_root.join(".cache/batfish-corpus");
-    if direct.is_dir() {
-        return Some(direct);
-    }
-    let dot_git = workspace_root.join(".git");
-    if dot_git.is_file()
-        && let Ok(content) = fs::read_to_string(&dot_git)
-        && let Some(gitdir) = content.trim().strip_prefix("gitdir:").map(str::trim)
-    {
-        let gitdir_path = PathBuf::from(gitdir);
-        if let Some(main_repo) = gitdir_path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-        {
-            let candidate = main_repo.join(".cache/batfish-corpus");
-            if candidate.is_dir() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    find_corpus_with_subdir(None)
 }
 
 // ── Non-ignored Offline Tests (always run in `cargo test`) ───────────────────

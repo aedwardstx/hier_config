@@ -617,6 +617,28 @@ pub(crate) fn assert_table_expectation(
     }
 }
 
+pub(crate) fn param_str<'a>(params: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    params.get(key).and_then(serde_json::Value::as_str)
+}
+
+pub(crate) fn param_bool(params: &serde_json::Value, key: &str) -> Option<bool> {
+    params.get(key).and_then(serde_json::Value::as_bool)
+}
+
+pub(crate) fn param_usize(params: &serde_json::Value, key: &str) -> Option<usize> {
+    params
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+pub(crate) fn param_u32(params: &serde_json::Value, key: &str) -> Option<u32> {
+    params
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
 pub(crate) fn param_str_list(params: &serde_json::Value, key: &str) -> Vec<String> {
     params
         .get(key)

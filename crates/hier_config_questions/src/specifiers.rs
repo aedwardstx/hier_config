@@ -19,13 +19,13 @@
 //! - [`ResolveIpsOfLocationSpecifierQuestion`]
 //! - [`ResolveFilterSpecifierQuestion`]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use hier_config_ir::{DEFAULT_VRF, Ipv4Prefix, Ipv6Prefix, NeutralInterface};
 use hier_config_topology::{HostEndpoint, NetworkSnapshot};
 
-use crate::answer::{AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue};
+use crate::answer::{AnswerRow, AnswerTable};
 use crate::questions::QuestionError;
 
 // ---------------------------------------------------------------------------
@@ -949,6 +949,30 @@ fn device_has_vrf(snapshot: &NetworkSnapshot, node: &str, matched_vrfs: &BTreeSe
         .is_some_and(|h| matched_vrfs.contains(h.effective_vrf()))
 }
 
+fn eval_set_op<T: Ord + Clone>(
+    expr: &SpecifierExpr,
+    eval: impl Fn(&SpecifierExpr) -> Result<BTreeSet<T>, QuestionError>,
+) -> Option<Result<BTreeSet<T>, QuestionError>> {
+    match expr {
+        SpecifierExpr::Union(a, b) => Some((|| {
+            let mut res = eval(a)?;
+            res.extend(eval(b)?);
+            Ok(res)
+        })()),
+        SpecifierExpr::Intersection(a, b) => Some((|| {
+            let lhs = eval(a)?;
+            let rhs = eval(b)?;
+            Ok(lhs.intersection(&rhs).cloned().collect())
+        })()),
+        SpecifierExpr::Difference(a, b) => Some((|| {
+            let lhs = eval(a)?;
+            let rhs = eval(b)?;
+            Ok(lhs.difference(&rhs).cloned().collect())
+        })()),
+        _ => None,
+    }
+}
+
 /// Evaluates a node specifier AST against `snapshot`, returning sorted matching node names.
 ///
 /// # Errors
@@ -958,6 +982,9 @@ pub fn resolve_nodes(
     expr: &SpecifierExpr,
     snapshot: &NetworkSnapshot,
 ) -> Result<BTreeSet<String>, QuestionError> {
+    if let Some(res) = eval_set_op(expr, |e| resolve_nodes(e, snapshot)) {
+        return res;
+    }
     let all_nodes = all_snapshot_nodes(snapshot);
     match expr {
         SpecifierExpr::Exact(_) | SpecifierExpr::Regex(_) => match_name_expr(expr, &all_nodes),
@@ -986,24 +1013,14 @@ pub fn resolve_nodes(
         }
         SpecifierExpr::Bracket { node, .. } => resolve_nodes(node, snapshot),
         SpecifierExpr::Enter(inner) => resolve_nodes(inner, snapshot),
-        SpecifierExpr::Union(a, b) => {
-            let mut res = resolve_nodes(a, snapshot)?;
-            res.extend(resolve_nodes(b, snapshot)?);
-            Ok(res)
-        }
-        SpecifierExpr::Intersection(a, b) => {
-            let lhs = resolve_nodes(a, snapshot)?;
-            let rhs = resolve_nodes(b, snapshot)?;
-            Ok(lhs.intersection(&rhs).cloned().collect())
-        }
-        SpecifierExpr::Difference(a, b) => {
-            let lhs = resolve_nodes(a, snapshot)?;
-            let rhs = resolve_nodes(b, snapshot)?;
-            Ok(lhs.difference(&rhs).cloned().collect())
-        }
         SpecifierExpr::In(_) | SpecifierExpr::Out(_) => Err(QuestionError::InvalidParameter(
             "@in/@out is not valid in a node specifier".to_string(),
         )),
+        SpecifierExpr::Union(..)
+        | SpecifierExpr::Intersection(..)
+        | SpecifierExpr::Difference(..) => {
+            unreachable!()
+        }
     }
 }
 
@@ -1047,6 +1064,9 @@ pub fn resolve_interfaces(
     expr: &SpecifierExpr,
     snapshot: &NetworkSnapshot,
 ) -> Result<BTreeSet<(String, String)>, QuestionError> {
+    if let Some(res) = eval_set_op(expr, |e| resolve_interfaces(e, snapshot)) {
+        return res;
+    }
     let all_ifaces = all_snapshot_interfaces(snapshot);
     match expr {
         SpecifierExpr::Exact(lit) => {
@@ -1103,24 +1123,14 @@ pub fn resolve_interfaces(
                 .collect())
         }
         SpecifierExpr::Enter(inner) => resolve_interfaces(inner, snapshot),
-        SpecifierExpr::Union(a, b) => {
-            let mut res = resolve_interfaces(a, snapshot)?;
-            res.extend(resolve_interfaces(b, snapshot)?);
-            Ok(res)
-        }
-        SpecifierExpr::Intersection(a, b) => {
-            let lhs = resolve_interfaces(a, snapshot)?;
-            let rhs = resolve_interfaces(b, snapshot)?;
-            Ok(lhs.intersection(&rhs).cloned().collect())
-        }
-        SpecifierExpr::Difference(a, b) => {
-            let lhs = resolve_interfaces(a, snapshot)?;
-            let rhs = resolve_interfaces(b, snapshot)?;
-            Ok(lhs.difference(&rhs).cloned().collect())
-        }
         SpecifierExpr::In(_) | SpecifierExpr::Out(_) => Err(QuestionError::InvalidParameter(
             "@in/@out is not valid in an interface specifier".to_string(),
         )),
+        SpecifierExpr::Union(..)
+        | SpecifierExpr::Intersection(..)
+        | SpecifierExpr::Difference(..) => {
+            unreachable!()
+        }
     }
 }
 
@@ -1133,45 +1143,21 @@ pub fn resolve_locations(
     expr: &SpecifierExpr,
     snapshot: &NetworkSnapshot,
 ) -> Result<BTreeSet<ResolvedLocation>, QuestionError> {
-    match expr {
-        SpecifierExpr::Enter(inner) => {
-            let ifaces = resolve_interfaces(inner, snapshot)?;
-            Ok(ifaces
-                .into_iter()
-                .map(|(node, interface)| ResolvedLocation {
-                    node,
-                    interface,
-                    is_enter: true,
-                })
-                .collect())
-        }
-        SpecifierExpr::Union(a, b) => {
-            let mut res = resolve_locations(a, snapshot)?;
-            res.extend(resolve_locations(b, snapshot)?);
-            Ok(res)
-        }
-        SpecifierExpr::Intersection(a, b) => {
-            let lhs = resolve_locations(a, snapshot)?;
-            let rhs = resolve_locations(b, snapshot)?;
-            Ok(lhs.intersection(&rhs).cloned().collect())
-        }
-        SpecifierExpr::Difference(a, b) => {
-            let lhs = resolve_locations(a, snapshot)?;
-            let rhs = resolve_locations(b, snapshot)?;
-            Ok(lhs.difference(&rhs).cloned().collect())
-        }
-        other => {
-            let ifaces = resolve_interfaces(other, snapshot)?;
-            Ok(ifaces
-                .into_iter()
-                .map(|(node, interface)| ResolvedLocation {
-                    node,
-                    interface,
-                    is_enter: false,
-                })
-                .collect())
-        }
+    if let Some(res) = eval_set_op(expr, |e| resolve_locations(e, snapshot)) {
+        return res;
     }
+    let (inner, is_enter) = match expr {
+        SpecifierExpr::Enter(inner) => (inner.as_ref(), true),
+        other => (other, false),
+    };
+    Ok(resolve_interfaces(inner, snapshot)?
+        .into_iter()
+        .map(|(node, interface)| ResolvedLocation {
+            node,
+            interface,
+            is_enter,
+        })
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -1236,22 +1222,22 @@ impl IpSpaceSet {
 
     fn union(&self, other: &Self) -> Self {
         Self {
-            v4: merge_u32_intervals(&self.v4, &other.v4),
-            v6: merge_u128_intervals(&self.v6, &other.v6),
+            v4: merge_intervals(&self.v4, &other.v4),
+            v6: merge_intervals(&self.v6, &other.v6),
         }
     }
 
     fn intersection(&self, other: &Self) -> Self {
         Self {
-            v4: intersect_u32_intervals(&self.v4, &other.v4),
-            v6: intersect_u128_intervals(&self.v6, &other.v6),
+            v4: intersect_intervals(&self.v4, &other.v4),
+            v6: intersect_intervals(&self.v6, &other.v6),
         }
     }
 
     fn difference(&self, other: &Self) -> Self {
         Self {
-            v4: diff_u32_intervals(&self.v4, &other.v4),
-            v6: diff_u128_intervals(&self.v6, &other.v6),
+            v4: diff_intervals(&self.v4, &other.v4),
+            v6: diff_intervals(&self.v6, &other.v6),
         }
     }
 
@@ -1297,15 +1283,45 @@ fn format_v6_interval(lo: u128, hi: u128) -> String {
     format!("{}-{}", Ipv6Addr::from_bits(lo), Ipv6Addr::from_bits(hi))
 }
 
-fn merge_u32_intervals(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+trait IntervalInt: Copy + Ord {
+    fn sat_add_one(self) -> Self;
+    fn sub_one(self) -> Self;
+    fn add_one(self) -> Self;
+}
+
+impl IntervalInt for u32 {
+    fn sat_add_one(self) -> Self {
+        self.saturating_add(1)
+    }
+    fn sub_one(self) -> Self {
+        self - 1
+    }
+    fn add_one(self) -> Self {
+        self + 1
+    }
+}
+
+impl IntervalInt for u128 {
+    fn sat_add_one(self) -> Self {
+        self.saturating_add(1)
+    }
+    fn sub_one(self) -> Self {
+        self - 1
+    }
+    fn add_one(self) -> Self {
+        self + 1
+    }
+}
+
+fn merge_intervals<T: IntervalInt>(a: &[(T, T)], b: &[(T, T)]) -> Vec<(T, T)> {
     let mut all = Vec::with_capacity(a.len() + b.len());
     all.extend_from_slice(a);
     all.extend_from_slice(b);
     all.sort_unstable();
-    let mut merged: Vec<(u32, u32)> = Vec::new();
+    let mut merged: Vec<(T, T)> = Vec::new();
     for (lo, hi) in all {
         if let Some(last) = merged.last_mut()
-            && lo <= last.1.saturating_add(1)
+            && lo <= last.1.sat_add_one()
         {
             if hi > last.1 {
                 last.1 = hi;
@@ -1317,7 +1333,7 @@ fn merge_u32_intervals(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
     merged
 }
 
-fn intersect_u32_intervals(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+fn intersect_intervals<T: IntervalInt>(a: &[(T, T)], b: &[(T, T)]) -> Vec<(T, T)> {
     let mut out = Vec::new();
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
@@ -1335,7 +1351,7 @@ fn intersect_u32_intervals(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)
     out
 }
 
-fn diff_u32_intervals(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+fn diff_intervals<T: IntervalInt>(a: &[(T, T)], b: &[(T, T)]) -> Vec<(T, T)> {
     let mut out = Vec::new();
     for &(mut lo, hi) in a {
         let mut empty = false;
@@ -1347,78 +1363,13 @@ fn diff_u32_intervals(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
                 break;
             }
             if blo > lo {
-                out.push((lo, blo - 1));
+                out.push((lo, blo.sub_one()));
             }
             if bhi >= hi {
                 empty = true;
                 break;
             }
-            lo = bhi + 1;
-        }
-        if !empty && lo <= hi {
-            out.push((lo, hi));
-        }
-    }
-    out
-}
-
-fn merge_u128_intervals(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
-    let mut all = Vec::with_capacity(a.len() + b.len());
-    all.extend_from_slice(a);
-    all.extend_from_slice(b);
-    all.sort_unstable();
-    let mut merged: Vec<(u128, u128)> = Vec::new();
-    for (lo, hi) in all {
-        if let Some(last) = merged.last_mut()
-            && lo <= last.1.saturating_add(1)
-        {
-            if hi > last.1 {
-                last.1 = hi;
-            }
-            continue;
-        }
-        merged.push((lo, hi));
-    }
-    merged
-}
-
-fn intersect_u128_intervals(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
-    let mut out = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        let lo = a[i].0.max(b[j].0);
-        let hi = a[i].1.min(b[j].1);
-        if lo <= hi {
-            out.push((lo, hi));
-        }
-        if a[i].1 < b[j].1 {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    out
-}
-
-fn diff_u128_intervals(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
-    let mut out = Vec::new();
-    for &(mut lo, hi) in a {
-        let mut empty = false;
-        for &(blo, bhi) in b {
-            if bhi < lo {
-                continue;
-            }
-            if blo > hi {
-                break;
-            }
-            if blo > lo {
-                out.push((lo, blo - 1));
-            }
-            if bhi >= hi {
-                empty = true;
-                break;
-            }
-            lo = bhi + 1;
+            lo = bhi.add_one();
         }
         if !empty && lo <= hi {
             out.push((lo, hi));
@@ -1479,38 +1430,21 @@ fn resolve_ip_space(
     snapshot: &NetworkSnapshot,
 ) -> Result<IpSpaceSet, QuestionError> {
     match expr {
-        SpecifierExpr::Exact(lit) => {
-            if let Some(ip_set) = parse_ip_literal(lit) {
-                return Ok(ip_set);
-            }
-            let ifaces = resolve_interfaces(expr, snapshot)?;
-            let mut acc = IpSpaceSet::default();
-            for (node, iface) in ifaces {
-                for ip in ips_of_interface(snapshot, &node, &iface) {
-                    acc = acc.union(&IpSpaceSet::from_ip(ip));
-                }
-            }
-            Ok(acc)
+        SpecifierExpr::Exact(lit) if parse_ip_literal(lit).is_some() => {
+            Ok(parse_ip_literal(lit).unwrap_or_default())
         }
         SpecifierExpr::Union(a, b) => {
-            let lhs = resolve_ip_space(a, snapshot)?;
-            let rhs = resolve_ip_space(b, snapshot)?;
-            Ok(lhs.union(&rhs))
+            Ok(resolve_ip_space(a, snapshot)?.union(&resolve_ip_space(b, snapshot)?))
         }
         SpecifierExpr::Intersection(a, b) => {
-            let lhs = resolve_ip_space(a, snapshot)?;
-            let rhs = resolve_ip_space(b, snapshot)?;
-            Ok(lhs.intersection(&rhs))
+            Ok(resolve_ip_space(a, snapshot)?.intersection(&resolve_ip_space(b, snapshot)?))
         }
         SpecifierExpr::Difference(a, b) => {
-            let lhs = resolve_ip_space(a, snapshot)?;
-            let rhs = resolve_ip_space(b, snapshot)?;
-            Ok(lhs.difference(&rhs))
+            Ok(resolve_ip_space(a, snapshot)?.difference(&resolve_ip_space(b, snapshot)?))
         }
         other => {
-            let ifaces = resolve_interfaces(other, snapshot)?;
             let mut acc = IpSpaceSet::default();
-            for (node, iface) in ifaces {
+            for (node, iface) in resolve_interfaces(other, snapshot)? {
                 for ip in ips_of_interface(snapshot, &node, &iface) {
                     acc = acc.union(&IpSpaceSet::from_ip(ip));
                 }
@@ -1586,6 +1520,9 @@ fn resolve_filters(
     expr: &SpecifierExpr,
     snapshot: &NetworkSnapshot,
 ) -> Result<BTreeSet<ResolvedFilter>, QuestionError> {
+    if let Some(res) = eval_set_op(expr, |e| resolve_filters(e, snapshot)) {
+        return res;
+    }
     let all = all_snapshot_filters(snapshot);
     match expr {
         SpecifierExpr::Exact(lit) => {
@@ -1638,15 +1575,8 @@ fn resolve_filters(
             }
             Ok(result)
         }
-        SpecifierExpr::Role(role_expr) => {
-            let matched_nodes = resolve_nodes(&SpecifierExpr::Role(role_expr.clone()), snapshot)?;
-            Ok(all
-                .into_iter()
-                .filter(|f| matched_nodes.contains(&f.node))
-                .collect())
-        }
-        SpecifierExpr::Vrf(vrf_expr) => {
-            let matched_nodes = resolve_nodes(&SpecifierExpr::Vrf(vrf_expr.clone()), snapshot)?;
+        SpecifierExpr::Role(_) | SpecifierExpr::Vrf(_) => {
+            let matched_nodes = resolve_nodes(expr, snapshot)?;
             Ok(all
                 .into_iter()
                 .filter(|f| matched_nodes.contains(&f.node))
@@ -1655,20 +1585,10 @@ fn resolve_filters(
         SpecifierExpr::Enter(_) => Err(QuestionError::InvalidParameter(
             "@enter(...) is not valid in a filter specifier".to_string(),
         )),
-        SpecifierExpr::Union(a, b) => {
-            let mut res = resolve_filters(a, snapshot)?;
-            res.extend(resolve_filters(b, snapshot)?);
-            Ok(res)
-        }
-        SpecifierExpr::Intersection(a, b) => {
-            let lhs = resolve_filters(a, snapshot)?;
-            let rhs = resolve_filters(b, snapshot)?;
-            Ok(lhs.intersection(&rhs).cloned().collect())
-        }
-        SpecifierExpr::Difference(a, b) => {
-            let lhs = resolve_filters(a, snapshot)?;
-            let rhs = resolve_filters(b, snapshot)?;
-            Ok(lhs.difference(&rhs).cloned().collect())
+        SpecifierExpr::Union(..)
+        | SpecifierExpr::Intersection(..)
+        | SpecifierExpr::Difference(..) => {
+            unreachable!()
         }
     }
 }
@@ -1677,283 +1597,215 @@ fn resolve_filters(
 // 6 Batfish Specifier Resolution Questions
 // ---------------------------------------------------------------------------
 
-/// Batfish-analogous `resolveNodeSpecifier` question.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolveNodeSpecifierQuestion {
-    /// Node specifier expression (e.g. `"/.*edge.*/, r1 \\ @role(firewall)"`).
-    pub nodes: String,
+macro_rules! define_specifier_question {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            $(#[$fmeta:meta])*
+            pub $field:ident: String,
+        }
+        table = $table:literal,
+        columns = { $( $col:literal : $cty:ident ),* $(,)? },
+        exec($self:ident, $snap:ident) $body:block
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct $name {
+            $(#[$fmeta])*
+            pub $field: String,
+        }
+        impl $name {
+            /// Creates a new specifier resolution question.
+            #[must_use]
+            pub fn new($field: impl Into<String>) -> Self {
+                Self { $field: $field.into() }
+            }
+            /// Evaluates the specifier against `snapshot` and returns a sorted [`AnswerTable`].
+            ///
+            /// # Errors
+            /// Returns [`QuestionError::InvalidParameter`] if the specifier expression is invalid.
+            pub fn execute(&$self, $snap: &NetworkSnapshot) -> Result<AnswerTable, QuestionError> {
+                let rows: Vec<AnswerRow> = $body;
+                Ok(AnswerTable::new($table, answer_columns! { $( $col: $cty ),* }).with_rows(rows))
+            }
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            $(#[$fmeta:meta])*
+            pub $field:ident: String,
+            $(#[$nmeta:meta])*
+            pub nodes: Option<String>,
+        }
+        table = $table:literal,
+        columns = { $( $col:literal : $cty:ident ),* $(,)? },
+        exec($self:ident, $snap:ident) $body:block
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct $name {
+            $(#[$fmeta])*
+            pub $field: String,
+            $(#[$nmeta])*
+            pub nodes: Option<String>,
+        }
+        impl $name {
+            /// Creates a new specifier resolution question.
+            #[must_use]
+            pub fn new($field: impl Into<String>) -> Self {
+                Self { $field: $field.into(), nodes: None }
+            }
+            /// Restricts resolved items to nodes matching `nodes` specifier.
+            #[must_use]
+            pub fn with_nodes(mut self, nodes: impl Into<String>) -> Self {
+                self.nodes = Some(nodes.into());
+                self
+            }
+            /// Evaluates the specifier against `snapshot` and returns a sorted [`AnswerTable`].
+            ///
+            /// # Errors
+            /// Returns [`QuestionError::InvalidParameter`] if any specifier expression is invalid.
+            pub fn execute(&$self, $snap: &NetworkSnapshot) -> Result<AnswerTable, QuestionError> {
+                let rows: Vec<AnswerRow> = $body;
+                Ok(AnswerTable::new($table, answer_columns! { $( $col: $cty ),* }).with_rows(rows))
+            }
+        }
+    };
 }
 
-impl ResolveNodeSpecifierQuestion {
-    /// Creates a new [`ResolveNodeSpecifierQuestion`] for the given specifier expression.
-    #[must_use]
-    pub fn new(nodes: impl Into<String>) -> Self {
-        Self {
-            nodes: nodes.into(),
-        }
+fn filter_by_optional_nodes<T: Ord>(
+    items: &mut BTreeSet<T>,
+    nodes: Option<&str>,
+    snapshot: &NetworkSnapshot,
+    node_of: impl Fn(&T) -> &str,
+) -> Result<(), QuestionError> {
+    if let Some(node_spec) = nodes {
+        let allowed = resolve_nodes(&parse_specifier(node_spec)?, snapshot)?;
+        items.retain(|item| allowed.contains(node_of(item)));
     }
+    Ok(())
+}
 
-    /// Evaluates the node specifier against `snapshot` and returns a sorted [`AnswerTable`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError::InvalidParameter`] if `self.nodes` is not a valid specifier.
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> Result<AnswerTable, QuestionError> {
-        let expr = parse_specifier(&self.nodes)?;
-        let resolved = resolve_nodes(&expr, snapshot)?;
-        let columns = vec![AnswerColumn::new("node", AnswerColumnType::String)];
-        let rows: Vec<AnswerRow> = resolved
+define_specifier_question! {
+    /// Batfish-analogous `resolveNodeSpecifier` question.
+    pub struct ResolveNodeSpecifierQuestion {
+        /// Node specifier expression (e.g. `"/.*edge.*/, r1 \\ @role(firewall)"`).
+        pub nodes: String,
+    }
+    table = "resolve_node_specifier",
+    columns = { "node": Str },
+    exec(self, snapshot) {
+        resolve_nodes(&parse_specifier(&self.nodes)?, snapshot)?
             .into_iter()
-            .map(|node| AnswerRow::new().with_value("node", node))
-            .collect();
-        Ok(AnswerTable::new("resolve_node_specifier", columns).with_rows(rows))
+            .map(|node| answer_row! { "node" => node })
+            .collect()
     }
 }
 
-/// Batfish-analogous `resolveInterfaceSpecifier` question.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolveInterfaceSpecifierQuestion {
-    /// Interface specifier expression (e.g. `"r1[/Gi.*/], @vrf(BLUE)"`).
-    pub interfaces: String,
-    /// Optional node specifier filter further scoping matched interfaces.
-    pub nodes: Option<String>,
-}
-
-impl ResolveInterfaceSpecifierQuestion {
-    /// Creates a new [`ResolveInterfaceSpecifierQuestion`].
-    #[must_use]
-    pub fn new(interfaces: impl Into<String>) -> Self {
-        Self {
-            interfaces: interfaces.into(),
-            nodes: None,
-        }
+define_specifier_question! {
+    /// Batfish-analogous `resolveInterfaceSpecifier` question.
+    pub struct ResolveInterfaceSpecifierQuestion {
+        /// Interface specifier expression (e.g. `"r1[/Gi.*/], @vrf(BLUE)"`).
+        pub interfaces: String,
+        /// Optional node specifier filter further scoping matched interfaces.
+        pub nodes: Option<String>,
     }
-
-    /// Restricts resolved interfaces to nodes matching `nodes` specifier.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: impl Into<String>) -> Self {
-        self.nodes = Some(nodes.into());
-        self
-    }
-
-    /// Evaluates the interface specifier against `snapshot` and returns a sorted [`AnswerTable`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError::InvalidParameter`] if any specifier expression is invalid.
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> Result<AnswerTable, QuestionError> {
-        let expr = parse_specifier(&self.interfaces)?;
-        let mut resolved = resolve_interfaces(&expr, snapshot)?;
-        if let Some(node_spec) = &self.nodes {
-            let node_expr = parse_specifier(node_spec)?;
-            let allowed_nodes = resolve_nodes(&node_expr, snapshot)?;
-            resolved.retain(|(node, _)| allowed_nodes.contains(node));
-        }
-
-        let columns = vec![
-            AnswerColumn::new("interface", AnswerColumnType::String),
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("interface_name", AnswerColumnType::String),
-        ];
-        let rows: Vec<AnswerRow> = resolved
+    table = "resolve_interface_specifier",
+    columns = { "interface": Str, "node": Str, "interface_name": Str },
+    exec(self, snapshot) {
+        let mut resolved = resolve_interfaces(&parse_specifier(&self.interfaces)?, snapshot)?;
+        filter_by_optional_nodes(&mut resolved, self.nodes.as_deref(), snapshot, |(n, _)| n)?;
+        resolved
             .into_iter()
-            .map(|(node, iface)| {
-                AnswerRow::new()
-                    .with_value("interface", format!("{node}[{iface}]"))
-                    .with_value("node", node)
-                    .with_value("interface_name", iface)
+            .map(|(node, iface)| answer_row! {
+                "interface" => format!("{node}[{iface}]"), "node" => node, "interface_name" => iface,
             })
-            .collect();
-        Ok(AnswerTable::new("resolve_interface_specifier", columns).with_rows(rows))
+            .collect()
     }
 }
 
-/// Batfish-analogous `resolveIpSpecifier` question.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolveIpSpecifierQuestion {
-    /// IP space specifier expression (IPs, CIDRs, ranges, nodes, interfaces, and set ops).
-    pub ips: String,
-}
-
-impl ResolveIpSpecifierQuestion {
-    /// Creates a new [`ResolveIpSpecifierQuestion`].
-    #[must_use]
-    pub fn new(ips: impl Into<String>) -> Self {
-        Self { ips: ips.into() }
+define_specifier_question! {
+    /// Batfish-analogous `resolveIpSpecifier` question.
+    pub struct ResolveIpSpecifierQuestion {
+        /// IP space specifier expression (IPs, CIDRs, ranges, nodes, interfaces, and set ops).
+        pub ips: String,
     }
-
-    /// Evaluates the IP specifier against `snapshot` and returns a sorted [`AnswerTable`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError::InvalidParameter`] if `self.ips` is not a valid specifier.
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> Result<AnswerTable, QuestionError> {
-        let expr = parse_specifier(&self.ips)?;
-        let ip_space = resolve_ip_space(&expr, snapshot)?;
-        let columns = vec![AnswerColumn::new("ip_space", AnswerColumnType::String)];
-        let rows: Vec<AnswerRow> = ip_space
+    table = "resolve_ip_specifier",
+    columns = { "ip_space": Str },
+    exec(self, snapshot) {
+        resolve_ip_space(&parse_specifier(&self.ips)?, snapshot)?
             .to_canonical_strings()
             .into_iter()
-            .map(|entry| AnswerRow::new().with_value("ip_space", entry))
-            .collect();
-        Ok(AnswerTable::new("resolve_ip_specifier", columns).with_rows(rows))
+            .map(|entry| answer_row! { "ip_space" => entry })
+            .collect()
     }
 }
 
-/// Batfish-analogous `resolveLocationSpecifier` question.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolveLocationSpecifierQuestion {
-    /// Location specifier expression (e.g. `"@enter(r1[Gi0/0]), r2"`).
-    pub locations: String,
+define_specifier_question! {
+    /// Batfish-analogous `resolveLocationSpecifier` question.
+    pub struct ResolveLocationSpecifierQuestion {
+        /// Location specifier expression (e.g. `"@enter(r1[Gi0/0]), r2"`).
+        pub locations: String,
+    }
+    table = "resolve_location_specifier",
+    columns = { "location": Str, "location_type": Str, "node": Str, "interface": Str },
+    exec(self, snapshot) {
+        resolve_locations(&parse_specifier(&self.locations)?, snapshot)?
+            .into_iter()
+            .map(|loc| answer_row! {
+                "location" => loc.format(), "location_type" => loc.location_type(),
+                "node" => loc.node, "interface" => loc.interface,
+            })
+            .collect()
+    }
 }
 
-impl ResolveLocationSpecifierQuestion {
-    /// Creates a new [`ResolveLocationSpecifierQuestion`].
-    #[must_use]
-    pub fn new(locations: impl Into<String>) -> Self {
-        Self {
-            locations: locations.into(),
-        }
+define_specifier_question! {
+    /// Batfish-analogous `resolveIpsOfLocationSpecifier` question.
+    pub struct ResolveIpsOfLocationSpecifierQuestion {
+        /// Location specifier expression whose owned IP addresses are resolved.
+        pub locations: String,
     }
-
-    /// Evaluates the location specifier against `snapshot` and returns a sorted [`AnswerTable`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError::InvalidParameter`] if `self.locations` is not a valid specifier.
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> Result<AnswerTable, QuestionError> {
-        let expr = parse_specifier(&self.locations)?;
-        let resolved = resolve_locations(&expr, snapshot)?;
-        let columns = vec![
-            AnswerColumn::new("location", AnswerColumnType::String),
-            AnswerColumn::new("location_type", AnswerColumnType::String),
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("interface", AnswerColumnType::String),
-        ];
-        let rows: Vec<AnswerRow> = resolved
+    table = "resolve_ips_of_location_specifier",
+    columns = { "location": Str, "node": Str, "interface": Str, "ips": List },
+    exec(self, snapshot) {
+        resolve_locations(&parse_specifier(&self.locations)?, snapshot)?
             .into_iter()
             .map(|loc| {
-                AnswerRow::new()
-                    .with_value("location", loc.format())
-                    .with_value("location_type", loc.location_type())
-                    .with_value("node", loc.node)
-                    .with_value("interface", loc.interface)
+                let mut ips: Vec<String> = ips_of_interface(snapshot, &loc.node, &loc.interface)
+                    .into_iter()
+                    .map(|ip| ip.to_string())
+                    .collect();
+                ips.sort();
+                ips.dedup();
+                answer_row! {
+                    "location" => loc.format(), "node" => loc.node,
+                    "interface" => loc.interface, "ips" => crate::dsl::str_list(ips),
+                }
             })
-            .collect();
-        Ok(AnswerTable::new("resolve_location_specifier", columns).with_rows(rows))
+            .collect()
     }
 }
 
-/// Batfish-analogous `resolveIpsOfLocationSpecifier` question.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolveIpsOfLocationSpecifierQuestion {
-    /// Location specifier expression whose owned IP addresses are resolved.
-    pub locations: String,
-}
-
-impl ResolveIpsOfLocationSpecifierQuestion {
-    /// Creates a new [`ResolveIpsOfLocationSpecifierQuestion`].
-    #[must_use]
-    pub fn new(locations: impl Into<String>) -> Self {
-        Self {
-            locations: locations.into(),
-        }
+define_specifier_question! {
+    /// Batfish-analogous `resolveFilterSpecifier` question.
+    pub struct ResolveFilterSpecifierQuestion {
+        /// Filter specifier expression (e.g. `"/.*INGRESS.*/, @in(r1[Gi0/0])"`).
+        pub filters: String,
+        /// Optional node specifier filter scoping returned filters.
+        pub nodes: Option<String>,
     }
-
-    /// Resolves locations and their owned IP addresses from `snapshot`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError::InvalidParameter`] if `self.locations` is not a valid specifier.
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> Result<AnswerTable, QuestionError> {
-        let expr = parse_specifier(&self.locations)?;
-        let resolved = resolve_locations(&expr, snapshot)?;
-        let columns = vec![
-            AnswerColumn::new("location", AnswerColumnType::String),
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("interface", AnswerColumnType::String),
-            AnswerColumn::new("ips", AnswerColumnType::List),
-        ];
-        let mut grouped: BTreeMap<ResolvedLocation, Vec<String>> = BTreeMap::new();
-        for loc in resolved {
-            let mut ips: Vec<String> = ips_of_interface(snapshot, &loc.node, &loc.interface)
-                .into_iter()
-                .map(|ip| ip.to_string())
-                .collect();
-            ips.sort();
-            ips.dedup();
-            grouped.insert(loc, ips);
-        }
-
-        let rows: Vec<AnswerRow> = grouped
+    table = "resolve_filter_specifier",
+    columns = { "node": Str, "filter_name": Str, "ip_version": Str },
+    exec(self, snapshot) {
+        let mut resolved = resolve_filters(&parse_specifier(&self.filters)?, snapshot)?;
+        filter_by_optional_nodes(&mut resolved, self.nodes.as_deref(), snapshot, |f| &f.node)?;
+        resolved
             .into_iter()
-            .map(|(loc, ips)| {
-                let ip_list = AnswerValue::List(ips.into_iter().map(AnswerValue::String).collect());
-                AnswerRow::new()
-                    .with_value("location", loc.format())
-                    .with_value("node", loc.node)
-                    .with_value("interface", loc.interface)
-                    .with_value("ips", ip_list)
+            .map(|f| answer_row! {
+                "node" => f.node, "filter_name" => f.filter_name, "ip_version" => f.ip_version,
             })
-            .collect();
-        Ok(AnswerTable::new("resolve_ips_of_location_specifier", columns).with_rows(rows))
-    }
-}
-
-/// Batfish-analogous `resolveFilterSpecifier` question.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolveFilterSpecifierQuestion {
-    /// Filter specifier expression (e.g. `"/.*INGRESS.*/, @in(r1[Gi0/0])"`).
-    pub filters: String,
-    /// Optional node specifier filter scoping returned filters.
-    pub nodes: Option<String>,
-}
-
-impl ResolveFilterSpecifierQuestion {
-    /// Creates a new [`ResolveFilterSpecifierQuestion`].
-    #[must_use]
-    pub fn new(filters: impl Into<String>) -> Self {
-        Self {
-            filters: filters.into(),
-            nodes: None,
-        }
-    }
-
-    /// Restricts resolved filters to nodes matching `nodes` specifier.
-    #[must_use]
-    pub fn with_nodes(mut self, nodes: impl Into<String>) -> Self {
-        self.nodes = Some(nodes.into());
-        self
-    }
-
-    /// Evaluates the filter specifier against `snapshot` and returns a sorted [`AnswerTable`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError::InvalidParameter`] if any specifier expression is invalid.
-    pub fn execute(&self, snapshot: &NetworkSnapshot) -> Result<AnswerTable, QuestionError> {
-        let expr = parse_specifier(&self.filters)?;
-        let mut resolved = resolve_filters(&expr, snapshot)?;
-        if let Some(node_spec) = &self.nodes {
-            let node_expr = parse_specifier(node_spec)?;
-            let allowed_nodes = resolve_nodes(&node_expr, snapshot)?;
-            resolved.retain(|f| allowed_nodes.contains(&f.node));
-        }
-
-        let columns = vec![
-            AnswerColumn::new("node", AnswerColumnType::String),
-            AnswerColumn::new("filter_name", AnswerColumnType::String),
-            AnswerColumn::new("ip_version", AnswerColumnType::String),
-        ];
-        let rows: Vec<AnswerRow> = resolved
-            .into_iter()
-            .map(|f| {
-                AnswerRow::new()
-                    .with_value("node", f.node)
-                    .with_value("filter_name", f.filter_name)
-                    .with_value("ip_version", f.ip_version)
-            })
-            .collect();
-        Ok(AnswerTable::new("resolve_filter_specifier", columns).with_rows(rows))
+            .collect()
     }
 }

@@ -8,16 +8,15 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
-use hier_config_core::{Driver, Platform, Tree};
+use hier_config_core::Platform;
 use hier_config_dataplane::Dataplane;
 use hier_config_ir::{
     AaaLoginMethodList, AclAction, AclLine, BgpDynamicPeerRange, BgpNeighbor, BgpProcess,
-    DeviceRole, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6AccessList, Ipv6AclLine,
-    Ipv6Prefix, LbAlgorithm, LoadBalancerPool, NeutralConfig, NeutralDeviceConfig,
-    NeutralInterface, NeutralVlan, NeutralVrf, OspfArea, OspfNetwork, OspfProcess, PoolMember,
-    PrefixList, PrefixListEntry, ResidualConfig, RoutePolicy, RoutePolicyAction,
-    RoutePolicyStatement, SecretValue, SnatMode, SnmpCommunity, StpConfig, StpMode, SwitchportMode,
-    TunnelConfig, VirtualServer, VxlanVniConfig,
+    DeviceRole, IpAccessList, IpPrefix, IpProtocol, Ipv6AccessList, Ipv6AclLine, LbAlgorithm,
+    LoadBalancerPool, NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVlan,
+    NeutralVrf, OspfArea, OspfNetwork, OspfProcess, PoolMember, PrefixList, PrefixListEntry,
+    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, SecretValue, SnatMode, SnmpCommunity,
+    StpConfig, StpMode, SwitchportMode, TunnelConfig, VirtualServer, VxlanVniConfig,
 };
 use hier_config_questions::{
     A10VirtualServerConfigurationQuestion, AaaAuthenticationLoginQuestion, AnswerValue,
@@ -38,26 +37,27 @@ use hier_config_topology::{
     HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
 };
 
-fn v4(a: u8, b: u8, c: u8, d: u8, len: u8) -> Ipv4Prefix {
-    Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), len).expect("valid IPv4 prefix")
-}
+use crate::common::{
+    add_v4, col_strs, dp_from_models, find_row, ipv4_line, ipv6_line, residual_from_lines,
+    row_bool, row_str, row_u64, v4, v6_str as v6,
+};
 
-fn v6(s: &str) -> Ipv6Prefix {
-    s.parse().expect("valid IPv6 prefix")
-}
-
-fn residual_from_lines(platform: Platform, lines: &[&str]) -> ResidualConfig {
-    let driver = (*Driver::cached_for_platform(platform)).clone();
-    let mut tree = Tree::new(driver);
-    for line in lines {
-        tree.add_child(tree.root, line, false, false)
-            .expect("add residual line");
-    }
-    ResidualConfig {
-        source_platform: Some(platform),
-        tree: Box::new(tree),
-        dormant_roots: std::collections::BTreeSet::new(),
-    }
+fn tunnel_iface(
+    name: &str,
+    src: Option<&str>,
+    dst: Option<&str>,
+    profile: Option<&str>,
+    psk: Option<&str>,
+) -> NeutralInterface {
+    let mut iface = NeutralInterface::new(name);
+    iface.tunnel = Some(Box::new(TunnelConfig {
+        source_ip: src.map(|s| s.parse().expect("valid src")),
+        destination_ip: dst.map(|s| s.parse().expect("valid dst")),
+        tunnel_key: None,
+        ipsec_profile: profile.map(str::to_string),
+        pre_shared_key: psk.map(SecretValue::new),
+    }));
+    iface
 }
 
 #[allow(clippy::too_many_lines)]
@@ -124,25 +124,9 @@ fn build_rich_snapshot() -> NetworkSnapshot {
     let acl_in = IpAccessList {
         name: "EDGE_IN".to_string(),
         lines: vec![AclLine {
-            name: None,
             sequence: Some(10),
-            action: AclAction::Permit,
-            protocol: IpProtocol::Tcp,
             src_prefix: Some(v4(192, 0, 2, 0, 24)),
-            dst_prefix: None,
-            src_ports: Vec::new(),
-            dst_ports: Vec::new(),
-            tcp_flags: None,
-            icmp_type: None,
-            icmp_code: None,
-            log: false,
-            src_object_group: None,
-            dst_object_group: None,
-            service_object_group: None,
-            dscps: Vec::new(),
-            ttl: None,
-            tracked: false,
-            interface_match: None,
+            ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
         }],
     };
     r1.security_mut()
@@ -160,25 +144,9 @@ fn build_rich_snapshot() -> NetworkSnapshot {
         Ipv6AccessList {
             name: "EDGE_V6_IN".to_string(),
             lines: vec![Ipv6AclLine {
-                name: None,
                 sequence: Some(10),
-                action: AclAction::Permit,
-                protocol: IpProtocol::Any,
                 src_prefix: Some(v6("2001:db8::/32")),
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: Vec::new(),
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
+                ..ipv6_line(AclAction::Permit, IpProtocol::Any)
             }],
         },
     );
@@ -202,12 +170,11 @@ fn build_rich_snapshot() -> NetworkSnapshot {
             statements: vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
         },
     );
-    if let Some(gi0) = r1.interfaces.get_mut("GigabitEthernet0/0") {
-        gi0.security_mut().ingress_ipv4_acl = Some("EDGE_IN".to_string());
-    }
-    if let Some(gi1) = r1.interfaces.get_mut("GigabitEthernet0/1") {
-        gi1.security_mut().ingress_ipv4_acl = Some("MISSING_ACL".to_string());
-    }
+    r1.interfaces
+        .entry("GigabitEthernet0/1".to_string())
+        .or_insert_with(|| NeutralInterface::new("GigabitEthernet0/1"))
+        .security_mut()
+        .ingress_ipv4_acl = Some("MISSING_ACL".to_string());
 
     // BGP on r1
     let mut bgp1 = BgpProcess::new(65001);
@@ -515,38 +482,19 @@ fn specifier_parser_invalid_expressions() {
 fn resolve_node_specifier_all_operators() {
     let snap = build_rich_snapshot();
 
-    // Regex
-    let t = ResolveNodeSpecifierQuestion::new("/.*edge.*/")
-        .execute(&snap)
-        .expect("regex node spec");
-    let nodes: Vec<&str> = t
-        .rows()
-        .iter()
-        .filter_map(|r| r.get("node").and_then(AnswerValue::as_str))
-        .collect();
-    assert_eq!(nodes, vec!["edge-r1", "edge-r2", "edge-r3"]);
-
-    // Union + difference + role
-    let t2 = ResolveNodeSpecifierQuestion::new("@role(router) \\ edge-r3, @role(firewall)")
-        .execute(&snap)
-        .expect("role + diff + union");
-    let nodes2: Vec<&str> = t2
-        .rows()
-        .iter()
-        .filter_map(|r| r.get("node").and_then(AnswerValue::as_str))
-        .collect();
-    assert_eq!(nodes2, vec!["core-fw1", "edge-r1", "edge-r2"]);
-
-    // Intersection with @vrf
-    let t3 = ResolveNodeSpecifierQuestion::new("/.*edge.*/ & @vrf(BLUE)")
-        .execute(&snap)
-        .expect("intersection with @vrf");
-    let nodes3: Vec<&str> = t3
-        .rows()
-        .iter()
-        .filter_map(|r| r.get("node").and_then(AnswerValue::as_str))
-        .collect();
-    assert_eq!(nodes3, vec!["edge-r1"]);
+    for (spec, expected) in [
+        ("/.*edge.*/", vec!["edge-r1", "edge-r2", "edge-r3"]),
+        (
+            "@role(router) \\ edge-r3, @role(firewall)",
+            vec!["core-fw1", "edge-r1", "edge-r2"],
+        ),
+        ("/.*edge.*/ & @vrf(BLUE)", vec!["edge-r1"]),
+    ] {
+        let t = ResolveNodeSpecifierQuestion::new(spec)
+            .execute(&snap)
+            .expect(spec);
+        assert_eq!(col_strs(&t, "node"), expected);
+    }
 
     // @in is invalid in node specifier
     assert!(
@@ -565,13 +513,8 @@ fn resolve_interface_and_location_specifiers() {
         .with_nodes("edge-r1, edge-r2")
         .execute(&snap)
         .expect("interface spec");
-    let ifaces: Vec<&str> = t
-        .rows()
-        .iter()
-        .filter_map(|r| r.get("interface").and_then(AnswerValue::as_str))
-        .collect();
     assert_eq!(
-        ifaces,
+        col_strs(&t, "interface"),
         vec![
             "edge-r1[GigabitEthernet0/0]",
             "edge-r1[GigabitEthernet0/1]",
@@ -583,13 +526,8 @@ fn resolve_interface_and_location_specifiers() {
     let t_vrf = ResolveInterfaceSpecifierQuestion::new("@vrf(BLUE)")
         .execute(&snap)
         .expect("vrf iface spec");
-    let vrf_ifaces: Vec<&str> = t_vrf
-        .rows()
-        .iter()
-        .filter_map(|r| r.get("interface").and_then(AnswerValue::as_str))
-        .collect();
     assert_eq!(
-        vrf_ifaces,
+        col_strs(&t_vrf, "interface"),
         vec!["edge-r1[GigabitEthernet0/1]", "host1[eth0]"]
     );
 
@@ -605,12 +543,8 @@ fn resolve_interface_and_location_specifiers() {
         .iter()
         .map(|r| {
             (
-                r.get("location")
-                    .and_then(AnswerValue::as_str)
-                    .unwrap_or(""),
-                r.get("location_type")
-                    .and_then(AnswerValue::as_str)
-                    .unwrap_or(""),
+                row_str(r, "location").unwrap_or(""),
+                row_str(r, "location_type").unwrap_or(""),
             )
         })
         .collect();
@@ -624,13 +558,8 @@ fn resolve_interface_and_location_specifiers() {
     .execute(&snap)
     .expect("ips of location");
     assert_eq!(ips_loc.len(), 2);
-    let lo_row = ips_loc
-        .rows()
-        .iter()
-        .find(|r| r.get("interface").and_then(AnswerValue::as_str) == Some("Loopback0"))
-        .expect("Loopback0 row");
     assert_eq!(
-        lo_row.get("ips"),
+        find_row(&ips_loc, "interface", "Loopback0").get("ips"),
         Some(&AnswerValue::List(vec![AnswerValue::String(
             "203.0.113.1".to_string()
         )]))
@@ -647,12 +576,10 @@ fn resolve_ip_and_filter_specifiers() {
     )
     .execute(&snap)
     .expect("ip spec");
-    let spaces: Vec<&str> = ip_t
-        .rows()
-        .iter()
-        .filter_map(|r| r.get("ip_space").and_then(AnswerValue::as_str))
-        .collect();
-    assert_eq!(spaces, vec!["192.0.2.0/31", "2001:db8:1::1"]);
+    assert_eq!(
+        col_strs(&ip_t, "ip_space"),
+        vec!["192.0.2.0/31", "2001:db8:1::1"]
+    );
 
     // IPv6 range difference
     let v6_diff = ResolveIpSpecifierQuestion::new("2001:db8::1-2001:db8::4 \\ 2001:db8::2")
@@ -670,12 +597,7 @@ fn resolve_ip_and_filter_specifiers() {
         .execute(&snap)
         .expect("filter @out");
     assert_eq!(f_out.len(), 1);
-    assert_eq!(
-        f_out.rows()[0]
-            .get("filter_name")
-            .and_then(AnswerValue::as_str),
-        Some("EDGE_OUT")
-    );
+    assert_eq!(row_str(&f_out.rows()[0], "filter_name"), Some("EDGE_OUT"));
 
     let f_regex = ResolveFilterSpecifierQuestion::new("/EDGE_.*/ \\ edge-r2[EDGE_IN]")
         .with_nodes("edge-r1")
@@ -706,40 +628,16 @@ fn diagnostics_and_unknowns_ledger_questions() {
         .with_file_names(custom_names)
         .execute(&snap);
     assert_eq!(fps.len(), 4);
-    let r1_row = fps
-        .rows()
-        .iter()
-        .find(|r| r.get("File_Name").and_then(AnswerValue::as_str) == Some("routers/edge-r1.cfg"))
-        .expect("edge-r1 row");
-    assert_eq!(
-        r1_row.get("Status").and_then(AnswerValue::as_str),
-        Some("PARTIALLY_UNRECOGNIZED")
-    );
-    assert_eq!(
-        r1_row.get("Residual_Lines").and_then(AnswerValue::as_u64),
-        Some(4)
-    );
-    let r2_row = fps
-        .rows()
-        .iter()
-        .find(|r| r.get("File_Name").and_then(AnswerValue::as_str) == Some("configs/edge-r2.cfg"))
-        .expect("edge-r2 row");
-    assert_eq!(
-        r2_row.get("Status").and_then(AnswerValue::as_str),
-        Some("PASSED")
-    );
-    assert_eq!(
-        r2_row.get("Residual_Lines").and_then(AnswerValue::as_u64),
-        Some(0)
-    );
+    let r1_row = find_row(&fps, "File_Name", "routers/edge-r1.cfg");
+    assert_eq!(row_str(r1_row, "Status"), Some("PARTIALLY_UNRECOGNIZED"));
+    assert_eq!(row_u64(r1_row, "Residual_Lines"), Some(4));
+    let r2_row = find_row(&fps, "File_Name", "configs/edge-r2.cfg");
+    assert_eq!(row_str(r2_row, "Status"), Some("PASSED"));
+    assert_eq!(row_u64(r2_row, "Residual_Lines"), Some(0));
 
     // 2. InitIssuesQuestion
     let issues = InitIssuesQuestion::new().execute(&snap);
-    let issue_types: Vec<&str> = issues
-        .rows()
-        .iter()
-        .filter_map(|r| r.get("type").and_then(AnswerValue::as_str))
-        .collect();
+    let issue_types = col_strs(&issues, "type");
     assert!(issue_types.contains(&"parse_warning"));
     assert!(issue_types.contains(&"undefined_reference"));
     assert!(issue_types.contains(&"layer1_unknown_endpoint"));
@@ -753,32 +651,18 @@ fn diagnostics_and_unknowns_ledger_questions() {
     // 4. ViConversionStatusQuestion
     let vcs = ViConversionStatusQuestion::new().execute(&snap);
     assert_eq!(vcs.len(), 4);
-    let r3_vcs = vcs
-        .rows()
-        .iter()
-        .find(|r| r.get("node").and_then(AnswerValue::as_str) == Some("edge-r3"))
-        .expect("edge-r3 vi status");
     assert_eq!(
-        r3_vcs.get("status").and_then(AnswerValue::as_str),
+        row_str(find_row(&vcs, "node", "edge-r3"), "status"),
         Some("PASS")
     );
-    let r1_vcs = vcs
-        .rows()
-        .iter()
-        .find(|r| r.get("node").and_then(AnswerValue::as_str) == Some("edge-r1"))
-        .expect("edge-r1 vi status");
     assert_eq!(
-        r1_vcs.get("status").and_then(AnswerValue::as_str),
+        row_str(find_row(&vcs, "node", "edge-r1"), "status"),
         Some("PASS_WITH_WARNINGS")
     );
 
     // 5. ViConversionWarningQuestion
     let vcw = ViConversionWarningQuestion::new().execute(&snap);
-    let warn_types: Vec<&str> = vcw
-        .rows()
-        .iter()
-        .filter_map(|r| r.get("type").and_then(AnswerValue::as_str))
-        .collect();
+    let warn_types = col_strs(&vcw, "type");
     assert!(warn_types.contains(&"unmodeled_residual_line"));
     assert!(warn_types.contains(&"bgp_missing_remote_as"));
 }
@@ -804,12 +688,11 @@ fn structures_and_properties_questions() {
         .execute(&snap);
     assert!(refs.len() >= 2);
     assert!(refs.rows().iter().any(|r| {
-        r.get("structure_name").and_then(AnswerValue::as_str) == Some("EDGE_IN")
-            && r.get("is_defined").and_then(AnswerValue::as_bool) == Some(true)
+        row_str(r, "structure_name") == Some("EDGE_IN") && row_bool(r, "is_defined") == Some(true)
     }));
     assert!(refs.rows().iter().any(|r| {
-        r.get("structure_name").and_then(AnswerValue::as_str) == Some("MISSING_ACL")
-            && r.get("is_defined").and_then(AnswerValue::as_bool) == Some(false)
+        row_str(r, "structure_name") == Some("MISSING_ACL")
+            && row_bool(r, "is_defined") == Some(false)
     }));
 
     // 8. NamedStructuresQuestion
@@ -824,18 +707,8 @@ fn structures_and_properties_questions() {
         .with_nodes(vec!["edge-r1".to_string()])
         .execute(&snap);
     assert_eq!(np.len(), 1);
-    assert_eq!(
-        np.rows()[0]
-            .get("device_role")
-            .and_then(AnswerValue::as_str),
-        Some("router")
-    );
-    assert_eq!(
-        np.rows()[0]
-            .get("bgp_process_count")
-            .and_then(AnswerValue::as_u64),
-        Some(1)
-    );
+    assert_eq!(row_str(&np.rows()[0], "device_role"), Some("router"));
+    assert_eq!(row_u64(&np.rows()[0], "bgp_process_count"), Some(1));
 }
 
 #[test]
@@ -854,18 +727,13 @@ fn interface_mtu_vlan_evpn_and_layer1_questions() {
     let lt_1500 = InterfaceMtuQuestion::new(1500, MtuComparator::Lt).execute(&snap);
     assert_eq!(lt_1500.len(), 1);
     assert_eq!(
-        lt_1500.rows()[0]
-            .get("interface")
-            .and_then(AnswerValue::as_str),
+        row_str(&lt_1500.rows()[0], "interface"),
         Some("edge-r2[Ethernet1]")
     );
 
     let gt_1500 = InterfaceMtuQuestion::new(1500, MtuComparator::Gt).execute(&snap);
     assert_eq!(gt_1500.len(), 1);
-    assert_eq!(
-        gt_1500.rows()[0].get("mtu").and_then(AnswerValue::as_u64),
-        Some(9000)
-    );
+    assert_eq!(row_u64(&gt_1500.rows()[0], "mtu"), Some(9000));
 
     let eq_9000 = InterfaceMtuQuestion::new(9000, MtuComparator::Eq)
         .with_default_mtu(1500)
@@ -882,30 +750,16 @@ fn vlan_evpn_and_layer1_questions() {
         .with_vlans(vec![10])
         .execute(&snap);
     assert_eq!(svlan.len(), 1);
-    assert_eq!(
-        svlan.rows()[0].get("svi").and_then(AnswerValue::as_str),
-        Some("Vlan10")
-    );
-    assert_eq!(
-        svlan.rows()[0]
-            .get("vxlan_vni")
-            .and_then(AnswerValue::as_u64),
-        Some(10010)
-    );
+    assert_eq!(row_str(&svlan.rows()[0], "svi"), Some("Vlan10"));
+    assert_eq!(row_u64(&svlan.rows()[0], "vxlan_vni"), Some(10010));
 
     // 12. EvpnL3VniPropertiesQuestion
     let l3vni = EvpnL3VniPropertiesQuestion::new()
         .with_vnis(vec![50100])
         .execute(&snap);
     assert_eq!(l3vni.len(), 1);
-    assert_eq!(
-        l3vni.rows()[0].get("vtep_ip").and_then(AnswerValue::as_str),
-        Some("203.0.113.1")
-    );
-    assert_eq!(
-        l3vni.rows()[0].get("vrf").and_then(AnswerValue::as_str),
-        Some("BLUE")
-    );
+    assert_eq!(row_str(&l3vni.rows()[0], "vtep_ip"), Some("203.0.113.1"));
+    assert_eq!(row_str(&l3vni.rows()[0], "vrf"), Some("BLUE"));
 
     // 13. UserProvidedLayer1EdgesQuestion
     let l1_q = UserProvidedLayer1EdgesQuestion::new().execute(&snap);
@@ -913,7 +767,7 @@ fn vlan_evpn_and_layer1_questions() {
     let active_count = l1_q
         .rows()
         .iter()
-        .filter(|r| r.get("active").and_then(AnswerValue::as_bool) == Some(true))
+        .filter(|r| row_bool(r, "active") == Some(true))
         .count();
     assert_eq!(active_count, 2); // bidirectional edge between r1 Gi0/0 and r2 Gi0/0
 }
@@ -936,22 +790,17 @@ fn protocol_and_appliance_questions() {
         .with_nodes(vec!["edge-r1".to_string()])
         .execute(&snap);
     assert_eq!(bgp_peer.len(), 1);
-    assert_eq!(
-        bgp_peer.rows()[0]
-            .get("has_password")
-            .and_then(AnswerValue::as_bool),
-        Some(true)
-    );
+    assert_eq!(row_bool(&bgp_peer.rows()[0], "has_password"), Some(true));
 
     // 16. BgpSessionStatusQuestion
     let bgp_status = BgpSessionStatusQuestion::new().execute(&dp);
     assert!(bgp_status.rows().iter().any(|r| {
-        r.get("node").and_then(AnswerValue::as_str) == Some("edge-r1")
-            && r.get("established_status").and_then(AnswerValue::as_str) == Some("ESTABLISHED")
+        row_str(r, "node") == Some("edge-r1")
+            && row_str(r, "established_status") == Some("ESTABLISHED")
     }));
     assert!(bgp_status.rows().iter().any(|r| {
-        r.get("node").and_then(AnswerValue::as_str) == Some("edge-r2")
-            && r.get("established_status").and_then(AnswerValue::as_str) == Some("NOT_COMPATIBLE")
+        row_str(r, "node") == Some("edge-r2")
+            && row_str(r, "established_status") == Some("NOT_COMPATIBLE")
     }));
 
     // 17-19. OSPF Process / Area / Interface Configuration
@@ -961,15 +810,14 @@ fn protocol_and_appliance_questions() {
     let ospf_area = OspfAreaConfigurationQuestion::new().execute(&snap);
     assert_eq!(ospf_area.len(), 2);
     assert!(ospf_area.rows().iter().any(|r| {
-        r.get("area").and_then(AnswerValue::as_str) == Some("0.0.0.10")
-            && r.get("area_type").and_then(AnswerValue::as_str) == Some("STUB")
+        row_str(r, "area") == Some("0.0.0.10") && row_str(r, "area_type") == Some("STUB")
     }));
 
     let ospf_iface = OspfInterfaceConfigurationQuestion::new().execute(&snap);
     assert_eq!(ospf_iface.len(), 2);
     assert!(ospf_iface.rows().iter().any(|r| {
-        r.get("interface").and_then(AnswerValue::as_str) == Some("edge-r1[GigabitEthernet0/0]")
-            && r.get("ospf_cost").and_then(AnswerValue::as_u64) == Some(20)
+        row_str(r, "interface") == Some("edge-r1[GigabitEthernet0/0]")
+            && row_u64(r, "ospf_cost") == Some(20)
     }));
 }
 
@@ -984,144 +832,117 @@ fn appliance_aaa_and_snmp_questions() {
         .execute(&dp);
     assert_eq!(f5.len(), 1);
     assert_eq!(
-        f5.rows()[0]
-            .get("virtual_endpoint")
-            .and_then(AnswerValue::as_str),
+        row_str(&f5.rows()[0], "virtual_endpoint"),
         Some("203.0.113.50:443")
     );
-    assert_eq!(
-        f5.rows()[0].get("snat").and_then(AnswerValue::as_str),
-        Some("automap")
-    );
+    assert_eq!(row_str(&f5.rows()[0], "snat"), Some("automap"));
 
     let a10 = A10VirtualServerConfigurationQuestion::new().execute(&dp);
     assert_eq!(a10.len(), 1);
-    assert_eq!(
-        a10.rows()[0]
-            .get("virtual_server_type")
-            .and_then(AnswerValue::as_str),
-        Some("tcp")
-    );
-    assert_eq!(
-        a10.rows()[0]
-            .get("service_group")
-            .and_then(AnswerValue::as_str),
-        Some("web-pool")
-    );
+    assert_eq!(row_str(&a10.rows()[0], "virtual_server_type"), Some("tcp"));
+    assert_eq!(row_str(&a10.rows()[0], "service_group"), Some("web-pool"));
 
     // 23. AaaAuthenticationLoginQuestion
     let aaa = AaaAuthenticationLoginQuestion::new().execute(&snap);
     assert_eq!(aaa.len(), 3);
     assert!(aaa.rows().iter().any(|r| {
-        r.get("node").and_then(AnswerValue::as_str) == Some("edge-r1")
-            && r.get("list_name").and_then(AnswerValue::as_str) == Some("CONSOLE")
-            && r.get("allows_none").and_then(AnswerValue::as_bool) == Some(true)
+        row_str(r, "node") == Some("edge-r1")
+            && row_str(r, "list_name") == Some("CONSOLE")
+            && row_bool(r, "allows_none") == Some(true)
     }));
     assert!(aaa.rows().iter().any(|r| {
-        r.get("node").and_then(AnswerValue::as_str) == Some("core-fw1")
-            && r.get("allows_none").and_then(AnswerValue::as_bool) == Some(false)
+        row_str(r, "node") == Some("core-fw1") && row_bool(r, "allows_none") == Some(false)
     }));
 
     // 24. SnmpCommunityClientsQuestion
     let snmp_table = SnmpCommunityClientsQuestion::new().execute(&snap);
     assert_eq!(snmp_table.len(), 3);
     assert!(snmp_table.rows().iter().any(|r| {
-        r.get("community").and_then(AnswerValue::as_str) == Some("private")
-            && r.get("access_mode").and_then(AnswerValue::as_str) == Some("rw")
-            && r.get("unrestricted").and_then(AnswerValue::as_bool) == Some(true)
+        row_str(r, "community") == Some("private")
+            && row_str(r, "access_mode") == Some("rw")
+            && row_bool(r, "unrestricted") == Some(true)
     }));
     assert!(snmp_table.rows().iter().any(|r| {
-        r.get("community").and_then(AnswerValue::as_str) == Some("corp-ro")
-            && r.get("client_filter").and_then(AnswerValue::as_str) == Some("192.0.2.0/24")
-            && r.get("unrestricted").and_then(AnswerValue::as_bool) == Some(false)
+        row_str(r, "community") == Some("corp-ro")
+            && row_str(r, "client_filter") == Some("192.0.2.0/24")
+            && row_bool(r, "unrestricted") == Some(false)
     }));
 }
 
 #[test]
 fn ipsec_session_status_established_mismatch_and_missing() {
     let mut a = NeutralConfig::new();
-    let mut a_wan = NeutralInterface::new("GigabitEthernet0/0");
-    a_wan.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 1, 30));
-    a.interfaces.insert("GigabitEthernet0/0".to_string(), a_wan);
-
-    let mut a_tun0 = NeutralInterface::new("Tunnel0");
+    add_v4(&mut a, "GigabitEthernet0/0", "192.0.2.1/30");
+    let mut a_tun0 = tunnel_iface(
+        "Tunnel0",
+        Some("192.0.2.1"),
+        Some("192.0.2.2"),
+        Some("PROF1"),
+        Some("shared-psk"),
+    );
     a_tun0.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 1, 30));
-    a_tun0.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
-        tunnel_key: None,
-        ipsec_profile: Some("PROF1".to_string()),
-        pre_shared_key: Some(SecretValue::new("shared-psk")),
-    }));
-    a.interfaces.insert("Tunnel0".to_string(), a_tun0);
-
-    let mut a_tun1 = NeutralInterface::new("Tunnel1");
-    a_tun1.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99))),
-        tunnel_key: None,
-        ipsec_profile: Some("PROF1".to_string()),
-        pre_shared_key: Some(SecretValue::new("orphan-psk")),
-    }));
-    a.interfaces.insert("Tunnel1".to_string(), a_tun1);
-
-    let mut a_tun2 = NeutralInterface::new("Tunnel2");
-    a_tun2.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 6))),
-        tunnel_key: None,
-        ipsec_profile: Some("PROF1".to_string()),
-        pre_shared_key: Some(SecretValue::new("psk-alpha")),
-    }));
-    a.interfaces.insert("Tunnel2".to_string(), a_tun2);
+    a.interfaces.insert("Tunnel0".into(), a_tun0);
+    a.interfaces.insert(
+        "Tunnel1".into(),
+        tunnel_iface(
+            "Tunnel1",
+            Some("192.0.2.1"),
+            Some("203.0.113.99"),
+            Some("PROF1"),
+            Some("orphan-psk"),
+        ),
+    );
+    a.interfaces.insert(
+        "Tunnel2".into(),
+        tunnel_iface(
+            "Tunnel2",
+            Some("192.0.2.1"),
+            Some("192.0.2.6"),
+            Some("PROF1"),
+            Some("psk-alpha"),
+        ),
+    );
 
     let mut b = NeutralConfig::new();
-    let mut b_wan = NeutralInterface::new("GigabitEthernet0/0");
-    b_wan.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 2, 30));
-    b.interfaces.insert("GigabitEthernet0/0".to_string(), b_wan);
-
-    let mut b_tun0 = NeutralInterface::new("Tunnel0");
+    add_v4(&mut b, "GigabitEthernet0/0", "192.0.2.2/30");
+    let mut b_tun0 = tunnel_iface(
+        "Tunnel0",
+        Some("192.0.2.2"),
+        Some("192.0.2.1"),
+        Some("PROF1"),
+        Some("shared-psk"),
+    );
     b_tun0.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 2, 30));
-    b_tun0.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        tunnel_key: None,
-        ipsec_profile: Some("PROF1".to_string()),
-        pre_shared_key: Some(SecretValue::new("shared-psk")),
-    }));
-    b.interfaces.insert("Tunnel0".to_string(), b_tun0);
+    b.interfaces.insert("Tunnel0".into(), b_tun0);
 
     let mut c = NeutralConfig::new();
-    let mut c_tun2 = NeutralInterface::new("Tunnel2");
-    c_tun2.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 6))),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        tunnel_key: None,
-        ipsec_profile: Some("PROF1".to_string()),
-        pre_shared_key: Some(SecretValue::new("psk-beta")),
-    }));
-    c.interfaces.insert("Tunnel2".to_string(), c_tun2);
+    c.interfaces.insert(
+        "Tunnel2".into(),
+        tunnel_iface(
+            "Tunnel2",
+            Some("192.0.2.6"),
+            Some("192.0.2.1"),
+            Some("PROF1"),
+            Some("psk-beta"),
+        ),
+    );
 
-    let snap = NetworkSnapshot::new()
-        .with_device("gw-a", NeutralDeviceConfig::from_model(a))
-        .with_device("gw-b", NeutralDeviceConfig::from_model(b))
-        .with_device("gw-c", NeutralDeviceConfig::from_model(c));
-    let dp = Dataplane::from_snapshot(&snap);
+    let (_, dp) = dp_from_models([("gw-a", a), ("gw-b", b), ("gw-c", c)]);
 
     let res = IpsecSessionStatusQuestion::new()
         .with_nodes(vec!["gw-a".to_string()])
         .execute(&dp);
     assert_eq!(res.len(), 3);
-
-    let status_for = |iface: &str| -> Option<&str> {
-        res.rows()
-            .iter()
-            .find(|r| r.get("node_interface").and_then(AnswerValue::as_str) == Some(iface))
-            .and_then(|r| r.get("status").and_then(AnswerValue::as_str))
-    };
-    assert_eq!(status_for("Tunnel0"), Some("IPSEC_SESSION_ESTABLISHED"));
-    assert_eq!(status_for("Tunnel1"), Some("MISSING_END_POINT"));
-    assert_eq!(status_for("Tunnel2"), Some("IKE_PHASE1_FAILED"));
+    for (iface, expected) in [
+        ("Tunnel0", "IPSEC_SESSION_ESTABLISHED"),
+        ("Tunnel1", "MISSING_END_POINT"),
+        ("Tunnel2", "IKE_PHASE1_FAILED"),
+    ] {
+        assert_eq!(
+            row_str(find_row(&res, "node_interface", iface), "status"),
+            Some(expected)
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1142,18 +963,9 @@ fn outliers_and_compare_same_name_questions() {
         .execute(&snap);
     assert_eq!(outliers.len(), 3);
     for row in outliers.rows() {
-        assert_eq!(
-            row.get("node").and_then(AnswerValue::as_str),
-            Some("core-fw1")
-        );
-        assert_eq!(
-            row.get("majority_count").and_then(AnswerValue::as_u64),
-            Some(3)
-        );
-        assert_eq!(
-            row.get("cohort_size").and_then(AnswerValue::as_u64),
-            Some(4)
-        );
+        assert_eq!(row_str(row, "node"), Some("core-fw1"));
+        assert_eq!(row_u64(row, "majority_count"), Some(3));
+        assert_eq!(row_u64(row, "cohort_size"), Some(4));
     }
 
     // Cohort smaller than min_cohort_size returns empty
@@ -1171,21 +983,12 @@ fn outliers_and_compare_same_name_questions() {
         .execute(&snap);
     assert_eq!(diff_only.len(), 1);
     assert_eq!(
-        diff_only.rows()[0]
-            .get("structure_name")
-            .and_then(AnswerValue::as_str),
+        row_str(&diff_only.rows()[0], "structure_name"),
         Some("EDGE_IN")
     );
+    assert_eq!(row_bool(&diff_only.rows()[0], "consistent"), Some(false));
     assert_eq!(
-        diff_only.rows()[0]
-            .get("consistent")
-            .and_then(AnswerValue::as_bool),
-        Some(false)
-    );
-    assert_eq!(
-        diff_only.rows()[0]
-            .get("equivalence_class_count")
-            .and_then(AnswerValue::as_u64),
+        row_u64(&diff_only.rows()[0], "equivalence_class_count"),
         Some(2)
     );
 }
@@ -1466,68 +1269,61 @@ fn introspection_builder_filters_and_edge_branches() {
 #[test]
 fn ipsec_session_status_shutdown_and_non_ipsec_remote() {
     let mut a = NeutralConfig::new();
-    let mut t_missing = NeutralInterface::new("Tunnel0");
-    t_missing.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: None,
-        destination_ip: None,
-        tunnel_key: None,
-        ipsec_profile: Some("P1".to_string()),
-        pre_shared_key: None,
-    }));
-    a.interfaces.insert("Tunnel0".to_string(), t_missing);
-
-    let mut t_down = NeutralInterface::new("Tunnel1");
+    a.interfaces.insert(
+        "Tunnel0".into(),
+        tunnel_iface("Tunnel0", None, None, Some("P1"), None),
+    );
+    let mut t_down = tunnel_iface(
+        "Tunnel1",
+        Some("192.0.2.10"),
+        Some("192.0.2.11"),
+        Some("P1"),
+        None,
+    );
     t_down.enabled = Some(false);
-    t_down.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11))),
-        tunnel_key: None,
-        ipsec_profile: Some("P1".to_string()),
-        pre_shared_key: None,
-    }));
-    a.interfaces.insert("Tunnel1".to_string(), t_down);
-
-    let mut t_rem_down = NeutralInterface::new("Tunnel2");
-    t_rem_down.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12))),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 13))),
-        tunnel_key: None,
-        ipsec_profile: Some("P1".to_string()),
-        pre_shared_key: None,
-    }));
-    a.interfaces.insert("Tunnel2".to_string(), t_rem_down);
-
-    let mut t_rem_gre = NeutralInterface::new("Tunnel3");
-    t_rem_gre.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 14))),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 15))),
-        tunnel_key: None,
-        ipsec_profile: Some("P1".to_string()),
-        pre_shared_key: None,
-    }));
-    a.interfaces.insert("Tunnel3".to_string(), t_rem_gre);
+    a.interfaces.insert("Tunnel1".into(), t_down);
+    a.interfaces.insert(
+        "Tunnel2".into(),
+        tunnel_iface(
+            "Tunnel2",
+            Some("192.0.2.12"),
+            Some("192.0.2.13"),
+            Some("P1"),
+            None,
+        ),
+    );
+    a.interfaces.insert(
+        "Tunnel3".into(),
+        tunnel_iface(
+            "Tunnel3",
+            Some("192.0.2.14"),
+            Some("192.0.2.15"),
+            Some("P1"),
+            None,
+        ),
+    );
 
     let mut b = NeutralConfig::new();
-    let mut b_down = NeutralInterface::new("Tunnel2");
+    let mut b_down = tunnel_iface(
+        "Tunnel2",
+        Some("192.0.2.13"),
+        Some("192.0.2.12"),
+        Some("P1"),
+        None,
+    );
     b_down.enabled = Some(false);
-    b_down.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 13))),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12))),
-        tunnel_key: None,
-        ipsec_profile: Some("P1".to_string()),
-        pre_shared_key: None,
-    }));
-    b.interfaces.insert("Tunnel2".to_string(), b_down);
-
-    let mut b_gre = NeutralInterface::new("Tunnel3");
-    b_gre.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 15))),
-        destination_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 14))),
-        tunnel_key: Some(42),
-        ipsec_profile: None,
-        pre_shared_key: None,
-    }));
-    b.interfaces.insert("Tunnel3".to_string(), b_gre);
+    b.interfaces.insert("Tunnel2".into(), b_down);
+    let mut b_gre = tunnel_iface(
+        "Tunnel3",
+        Some("192.0.2.15"),
+        Some("192.0.2.14"),
+        None,
+        None,
+    );
+    if let Some(t) = b_gre.tunnel.as_deref_mut() {
+        t.tunnel_key = Some(42);
+    }
+    b.interfaces.insert("Tunnel3".into(), b_gre);
 
     let snap = NetworkSnapshot::new()
         .with_device("a", NeutralDeviceConfig::from_model(a))

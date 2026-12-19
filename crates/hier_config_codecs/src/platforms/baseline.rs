@@ -94,49 +94,26 @@ impl PlatformCodec for NokiaSrlCodec {
     ) -> Result<Tree, RenderError> {
         let mut tree = Tree::for_platform(Platform::NokiaSrl);
         if let Some(hostname) = &model.system.hostname {
-            tree.add_child(
-                tree.root,
-                &format!("set system name host-name {hostname}"),
-                false,
-                false,
-            )?;
+            add_root_line(&mut tree, &format!("set system name host-name {hostname}"))?;
         }
         for iface in model.interfaces.values() {
             let (base, sub) = split_srl_interface_name(&iface.name);
+            let iface_prefix = match sub {
+                Some(idx) => format!("set interface {base} subinterface {idx}"),
+                None => format!("set interface {base}"),
+            };
             if let Some(desc) = &iface.description {
-                let line = match sub {
-                    Some(idx) => {
-                        format!("set interface {base} subinterface {idx} description {desc}")
-                    }
-                    None => format!("set interface {base} description {desc}"),
-                };
-                tree.add_child(tree.root, &line, false, false)?;
+                add_root_line(&mut tree, &format!("{iface_prefix} description {desc}"))?;
             }
             if !iface.is_enabled() {
-                let line = match sub {
-                    Some(idx) => {
-                        format!("set interface {base} subinterface {idx} admin-state disable")
-                    }
-                    None => format!("set interface {base} admin-state disable"),
-                };
-                tree.add_child(tree.root, &line, false, false)?;
+                add_root_line(&mut tree, &format!("{iface_prefix} admin-state disable"))?;
             }
-            let sub_idx = sub.unwrap_or("0");
+            let sub_prefix = format!("set interface {base} subinterface {}", sub.unwrap_or("0"));
             for addr in iface.ipv4_addresses() {
-                tree.add_child(
-                    tree.root,
-                    &format!("set interface {base} subinterface {sub_idx} ipv4 address {addr}"),
-                    false,
-                    false,
-                )?;
+                add_root_line(&mut tree, &format!("{sub_prefix} ipv4 address {addr}"))?;
             }
             for addr in iface.ipv6_addresses() {
-                tree.add_child(
-                    tree.root,
-                    &format!("set interface {base} subinterface {sub_idx} ipv6 address {addr}"),
-                    false,
-                    false,
-                )?;
+                add_root_line(&mut tree, &format!("{sub_prefix} ipv6 address {addr}"))?;
             }
         }
         crate::emit_platform_management_and_ext(self.platform(), model, vendor_ext, &mut tree)?;
@@ -158,95 +135,53 @@ fn ensure_iface<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut Neutral
         .or_insert_with(|| NeutralInterface::new(name))
 }
 
+fn add_line(tree: &mut Tree, parent: NodeId, line: &str) -> Result<NodeId, RenderError> {
+    Ok(tree.add_child(parent, line, false, false)?)
+}
+
+fn add_root_line(tree: &mut Tree, line: &str) -> Result<NodeId, RenderError> {
+    add_line(tree, tree.root, line)
+}
+
 fn lower_nokia_srl_line(text: &str, model: &mut NeutralConfig) -> bool {
     let tokens: Vec<&str> = text.split_whitespace().collect();
-    match tokens.as_slice() {
+    let (iface_name, rest, is_sub) = match tokens.as_slice() {
         ["set", "system", "name", "host-name", host] => {
             model.system.hostname = Some((*host).to_string());
+            return true;
+        }
+        ["set", "interface", iface, "subinterface", idx, rest @ ..] => {
+            (format!("{iface}.{idx}"), rest, true)
+        }
+        ["set", "interface", iface, rest @ ..] => ((*iface).to_string(), rest, false),
+        _ => return false,
+    };
+    match rest {
+        ["admin-state", "disable"] => {
+            ensure_iface(model, &iface_name).enabled = Some(false);
             true
         }
-        ["set", "interface", iface, "admin-state", "disable"] => {
-            ensure_iface(model, iface).enabled = Some(false);
-            true
-        }
-        ["set", "interface", iface, "description", ..] => {
-            if let Some(desc) = text.split_once(" description ").map(|(_, d)| d.trim()) {
-                ensure_iface(model, iface).set_description(desc);
-                return true;
-            }
-            false
-        }
-        [
-            "set",
-            "interface",
-            iface,
-            "subinterface",
-            idx,
-            "admin-state",
-            "disable",
-        ] => {
-            let logical = format!("{iface}.{idx}");
-            ensure_iface(model, &logical).enabled = Some(false);
-            true
-        }
-        [
-            "set",
-            "interface",
-            iface,
-            "subinterface",
-            idx,
-            "description",
-            ..,
-        ] => {
-            if let Some(desc) = text.split_once(" description ").map(|(_, d)| d.trim()) {
-                let logical = format!("{iface}.{idx}");
-                ensure_iface(model, &logical).set_description(desc);
-                return true;
-            }
-            false
-        }
-        [
-            "set",
-            "interface",
-            iface,
-            "subinterface",
-            idx,
-            "ipv4",
-            "address",
-            cidr,
-        ] => {
-            if let Ok(prefix) = cidr.parse::<Ipv4Prefix>() {
-                let logical = format!("{iface}.{idx}");
-                ensure_iface(model, &logical)
-                    .l3_mut()
-                    .ipv4_addresses
-                    .push(prefix);
+        ["description", ..] => text
+            .split_once(" description ")
+            .map(|(_, d)| d.trim())
+            .is_some_and(|desc| {
+                ensure_iface(model, &iface_name).set_description(desc);
                 true
-            } else {
-                false
-            }
-        }
-        [
-            "set",
-            "interface",
-            iface,
-            "subinterface",
-            idx,
-            "ipv6",
-            "address",
-            cidr,
-        ] => {
-            if let Ok(prefix) = cidr.parse::<Ipv6Prefix>() {
-                let logical = format!("{iface}.{idx}");
-                ensure_iface(model, &logical)
-                    .l3_mut()
-                    .ipv6_addresses
-                    .push(prefix);
-                true
-            } else {
-                false
-            }
-        }
+            }),
+        ["ipv4", "address", cidr] if is_sub => cidr.parse::<Ipv4Prefix>().is_ok_and(|p| {
+            ensure_iface(model, &iface_name)
+                .l3_mut()
+                .ipv4_addresses
+                .push(p);
+            true
+        }),
+        ["ipv6", "address", cidr] if is_sub => cidr.parse::<Ipv6Prefix>().is_ok_and(|p| {
+            ensure_iface(model, &iface_name)
+                .l3_mut()
+                .ipv6_addresses
+                .push(p);
+            true
+        }),
         _ => false,
     }
 }
@@ -262,19 +197,10 @@ enum Ipv4Format {
 }
 
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
-enum QuoteStyle {
-    Plain,
-    Quoted,
-}
-
-#[derive(Debug, Clone, Copy)]
 struct HierarchicalSyntax {
     platform: Platform,
     hostname_kw: &'static str,
-    hostname_quote: QuoteStyle,
     desc_kw: &'static str,
-    desc_quote: QuoteStyle,
     disable_kw: &'static str,
     enable_kw: &'static str,
     ipv4_format: Ipv4Format,
@@ -285,9 +211,7 @@ struct HierarchicalSyntax {
 const RUCKUS_FASTIRON_SYNTAX: HierarchicalSyntax = HierarchicalSyntax {
     platform: Platform::RuckusFastiron,
     hostname_kw: "hostname",
-    hostname_quote: QuoteStyle::Plain,
     desc_kw: "port-name",
-    desc_quote: QuoteStyle::Plain,
     disable_kw: "disable",
     enable_kw: "enable",
     ipv4_format: Ipv4Format::Mask,
@@ -298,9 +222,7 @@ const RUCKUS_FASTIRON_SYNTAX: HierarchicalSyntax = HierarchicalSyntax {
 const GENERIC_SYNTAX: HierarchicalSyntax = HierarchicalSyntax {
     platform: Platform::Generic,
     hostname_kw: "hostname",
-    hostname_quote: QuoteStyle::Plain,
     desc_kw: "description",
-    desc_quote: QuoteStyle::Plain,
     disable_kw: "shutdown",
     enable_kw: "no shutdown",
     ipv4_format: Ipv4Format::Cidr,
@@ -357,13 +279,6 @@ fn strip_quotes(s: &str) -> &str {
         .strip_prefix('"')
         .and_then(|inner| inner.strip_suffix('"'))
         .unwrap_or(trimmed)
-}
-
-fn format_maybe_quoted(value: &str, style: QuoteStyle) -> String {
-    match style {
-        QuoteStyle::Quoted => format!("\"{value}\""),
-        QuoteStyle::Plain => value.to_string(),
-    }
 }
 
 fn format_ipv4_cmd(prefix: Ipv4Prefix, fmt: Ipv4Format) -> String {
@@ -433,12 +348,12 @@ fn canonicalize_hierarchical(tree: &Tree, syntax: &HierarchicalSyntax) -> Result
         if let Some(rest) = text.strip_prefix(&host_prefix) {
             let host = strip_quotes(rest);
             if !host.is_empty() {
-                let line = format!(
-                    "{} {}",
-                    syntax.hostname_kw,
-                    format_maybe_quoted(host, syntax.hostname_quote)
-                );
-                out.add_child(out.root, &line, false, false)?;
+                out.add_child(
+                    out.root,
+                    &format!("{} {host}", syntax.hostname_kw),
+                    false,
+                    false,
+                )?;
                 continue;
             }
         }
@@ -473,11 +388,7 @@ fn canonicalize_hierarchical_iface(
             continue;
         }
         let canonical = if let Some(rest) = text.strip_prefix(&desc_prefix) {
-            format!(
-                "{} {}",
-                syntax.desc_kw,
-                format_maybe_quoted(strip_quotes(rest), syntax.desc_quote)
-            )
+            format!("{} {}", syntax.desc_kw, strip_quotes(rest))
         } else if let Some(prefix) = parse_ipv4_cmd(text) {
             format_ipv4_cmd(prefix, syntax.ipv4_format)
         } else if syntax.supports_ipv6
@@ -494,6 +405,36 @@ fn canonicalize_hierarchical_iface(
         }
     }
     Ok(())
+}
+
+fn lower_hierarchical_iface_leaf(
+    ltext: &str,
+    desc_prefix: &str,
+    syntax: &HierarchicalSyntax,
+    iface: &mut NeutralInterface,
+) -> bool {
+    if let Some(desc_rest) = ltext.strip_prefix(desc_prefix) {
+        iface.set_description(strip_quotes(desc_rest).to_string());
+    } else if ltext == syntax.disable_kw {
+        iface.enabled = Some(false);
+    } else if ltext == syntax.enable_kw {
+        iface.enabled = None;
+    } else if let Some(prefix) = parse_ipv4_cmd(ltext) {
+        iface.l3_mut().ipv4_addresses.push(prefix);
+    } else if syntax.supports_ipv6
+        && let Some(v6_rest) = ltext.strip_prefix("ipv6 address ")
+        && let Ok(prefix) = v6_rest.trim().parse::<Ipv6Prefix>()
+    {
+        iface.l3_mut().ipv6_addresses.push(prefix);
+    } else if syntax.supports_mtu
+        && let Some(mtu_rest) = ltext.strip_prefix("mtu ")
+        && let Ok(mtu) = mtu_rest.trim().parse::<u32>()
+    {
+        iface.mtu = Some(mtu);
+    } else {
+        return false;
+    }
+    true
 }
 
 fn lower_hierarchical(
@@ -530,36 +471,10 @@ fn lower_hierarchical(
                 continue;
             }
             for leaf_id in children {
-                let Some(leaf) = canonical_tree.get(leaf_id) else {
-                    continue;
-                };
-                if !leaf.is_leaf() {
-                    continue;
-                }
-                let ltext = leaf.text.trim();
-                if let Some(desc_rest) = ltext.strip_prefix(&desc_prefix) {
-                    iface.set_description(strip_quotes(desc_rest).to_string());
-                    consumed.mark(leaf_id);
-                } else if ltext == syntax.disable_kw {
-                    iface.enabled = Some(false);
-                    consumed.mark(leaf_id);
-                } else if ltext == syntax.enable_kw {
-                    iface.enabled = Some(true);
-                    consumed.mark(leaf_id);
-                } else if let Some(prefix) = parse_ipv4_cmd(ltext) {
-                    iface.l3_mut().ipv4_addresses.push(prefix);
-                    consumed.mark(leaf_id);
-                } else if syntax.supports_ipv6
-                    && let Some(v6_rest) = ltext.strip_prefix("ipv6 address ")
-                    && let Ok(prefix) = v6_rest.trim().parse::<Ipv6Prefix>()
+                if let Some(leaf) = canonical_tree.get(leaf_id)
+                    && leaf.is_leaf()
+                    && lower_hierarchical_iface_leaf(leaf.text.trim(), &desc_prefix, syntax, iface)
                 {
-                    iface.l3_mut().ipv6_addresses.push(prefix);
-                    consumed.mark(leaf_id);
-                } else if syntax.supports_mtu
-                    && let Some(mtu_rest) = ltext.strip_prefix("mtu ")
-                    && let Ok(mtu) = mtu_rest.trim().parse::<u32>()
-                {
-                    iface.mtu = Some(mtu);
                     consumed.mark(leaf_id);
                 }
             }
@@ -575,49 +490,29 @@ fn emit_hierarchical(
 ) -> Result<Tree, RenderError> {
     let mut tree = Tree::for_platform(syntax.platform);
     if let Some(hostname) = &model.system.hostname {
-        let line = format!(
-            "{} {}",
-            syntax.hostname_kw,
-            format_maybe_quoted(hostname, syntax.hostname_quote)
-        );
-        tree.add_child(tree.root, &line, false, false)?;
+        add_root_line(&mut tree, &format!("{} {hostname}", syntax.hostname_kw))?;
     }
 
     for iface in model.interfaces.values() {
-        let node = tree.add_child(
-            tree.root,
-            &format!("interface {}", iface.name),
-            false,
-            false,
-        )?;
+        let node = add_root_line(&mut tree, &format!("interface {}", iface.name))?;
         if let Some(desc) = &iface.description {
-            let line = format!(
-                "{} {}",
-                syntax.desc_kw,
-                format_maybe_quoted(desc, syntax.desc_quote)
-            );
-            tree.add_child(node, &line, false, false)?;
+            add_line(&mut tree, node, &format!("{} {desc}", syntax.desc_kw))?;
         }
         if syntax.supports_mtu
             && let Some(mtu) = iface.mtu
         {
-            tree.add_child(node, &format!("mtu {mtu}"), false, false)?;
+            add_line(&mut tree, node, &format!("mtu {mtu}"))?;
         }
         for addr in iface.ipv4_addresses() {
-            tree.add_child(
-                node,
-                &format_ipv4_cmd(*addr, syntax.ipv4_format),
-                false,
-                false,
-            )?;
+            add_line(&mut tree, node, &format_ipv4_cmd(*addr, syntax.ipv4_format))?;
         }
         if syntax.supports_ipv6 {
             for addr in iface.ipv6_addresses() {
-                tree.add_child(node, &format!("ipv6 address {addr}"), false, false)?;
+                add_line(&mut tree, node, &format!("ipv6 address {addr}"))?;
             }
         }
         if !iface.is_enabled() {
-            tree.add_child(node, syntax.disable_kw, false, false)?;
+            add_line(&mut tree, node, syntax.disable_kw)?;
         }
     }
 

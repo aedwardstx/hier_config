@@ -30,6 +30,16 @@ pub struct LdpSession {
     pub remote_iface: String,
 }
 
+fn device_has_ldp(dev: &hier_config_ir::NeutralConfig) -> bool {
+    dev.mpls()
+        .and_then(|m| m.ldp.as_ref())
+        .is_some_and(|l| l.enabled)
+        || dev
+            .interfaces
+            .values()
+            .any(|i| i.mpls().and_then(|m| m.ldp_enabled).unwrap_or(false))
+}
+
 /// Computes active link-LDP sessions, deterministic per-router FEC label bindings,
 /// LDP LFIB/FTN entries, and detects LDP blackholes on non-LDP IGP transit links.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
@@ -69,15 +79,7 @@ pub fn compute_ldp_tables(
     let mut router_fecs: Vec<(String, IpPrefix, bool)> = Vec::new();
     for (hostname, dev_cfg) in snapshot.devices() {
         let dev = &dev_cfg.neutral;
-        let ldp_on = dev
-            .mpls()
-            .and_then(|m| m.ldp.as_ref())
-            .is_some_and(|l| l.enabled)
-            || dev
-                .interfaces
-                .values()
-                .any(|i| i.mpls().and_then(|m| m.ldp_enabled).unwrap_or(false));
-        if !ldp_on {
+        if !device_has_ldp(dev) {
             continue;
         }
         let explicit_null = dev
@@ -115,15 +117,7 @@ pub fn compute_ldp_tables(
     // 4. Populate LDP LFIB & FTN along Algo-0 IGP shortest paths.
     for (hostname, dev_cfg) in snapshot.devices() {
         let dev = &dev_cfg.neutral;
-        let has_ldp = dev
-            .mpls()
-            .and_then(|m| m.ldp.as_ref())
-            .is_some_and(|l| l.enabled)
-            || dev
-                .interfaces
-                .values()
-                .any(|i| i.mpls().and_then(|m| m.ldp_enabled).unwrap_or(false));
-        if !has_ldp {
+        if !device_has_ldp(dev) {
             continue;
         }
         let lfib = lfibs.entry(hostname.clone()).or_default();
@@ -165,66 +159,38 @@ pub fn compute_ldp_tables(
                     continue;
                 }
 
-                if nh.next_hop_node == *fec_owner {
-                    // Penultimate hop: PHP unless egress advertised Explicit-Null.
+                let out_label = if nh.next_hop_node == *fec_owner {
                     if *owner_explicit_null {
-                        lfib_actions.push(NhlfeAction::Swap {
-                            out_label: MPLS_EXPLICIT_NULL_V4,
-                            egress_iface: nh.egress_iface.clone(),
-                            next_hop_ip: nh.next_hop_ip,
-                            next_hop_node: Some(nh.next_hop_node.clone()),
-                        });
-                        ftn_actions.push(NhlfeAction::Push {
-                            labels: vec![MPLS_EXPLICIT_NULL_V4],
-                            egress_iface: nh.egress_iface.clone(),
-                            next_hop_ip: nh.next_hop_ip,
-                            next_hop_node: Some(nh.next_hop_node.clone()),
-                        });
+                        Some(MPLS_EXPLICIT_NULL_V4)
                     } else {
-                        lfib_actions.push(NhlfeAction::PopForward {
-                            egress_iface: nh.egress_iface.clone(),
-                            next_hop_ip: nh.next_hop_ip,
-                            next_hop_node: Some(nh.next_hop_node.clone()),
-                        });
+                        lfib_actions.push(NhlfeAction::pop_to(nh));
+                        None
                     }
-                } else if let Some(&remote_label) =
-                    local_labels.get(&(nh.next_hop_node.clone(), *pfx))
-                {
-                    lfib_actions.push(NhlfeAction::Swap {
-                        out_label: remote_label,
-                        egress_iface: nh.egress_iface.clone(),
-                        next_hop_ip: nh.next_hop_ip,
-                        next_hop_node: Some(nh.next_hop_node.clone()),
-                    });
-                    ftn_actions.push(NhlfeAction::Push {
-                        labels: vec![remote_label],
-                        egress_iface: nh.egress_iface.clone(),
-                        next_hop_ip: nh.next_hop_ip,
-                        next_hop_node: Some(nh.next_hop_node.clone()),
-                    });
+                } else {
+                    local_labels.get(&(nh.next_hop_node.clone(), *pfx)).copied()
+                };
+                if let Some(lbl) = out_label {
+                    lfib_actions.push(NhlfeAction::swap_to(lbl, nh));
+                    ftn_actions.push(NhlfeAction::push_to(vec![lbl], nh));
                 }
             }
 
             if !lfib_actions.is_empty() {
-                lfib.insert(LfibEntry {
+                lfib.insert(LfibEntry::new(
                     in_label,
-                    fec: format!("{pfx} (ldp)"),
-                    protocol: MplsProtocol::Ldp,
-                    algorithm: 0,
-                    primary: lfib_actions,
-                    backup_frr: Vec::new(),
-                });
+                    format!("{pfx} (ldp)"),
+                    MplsProtocol::Ldp,
+                    0,
+                    lfib_actions,
+                ));
             }
             if !ftn_actions.is_empty() {
-                ftn.upsert(FtnEntry {
-                    prefix: *pfx,
-                    vrf: "default".to_string(),
-                    protocol: MplsProtocol::Ldp,
-                    algorithm: 0,
-                    color: None,
-                    primary: ftn_actions,
-                    backup_frr: Vec::new(),
-                });
+                ftn.upsert(FtnEntry::default_vrf(
+                    *pfx,
+                    MplsProtocol::Ldp,
+                    None,
+                    ftn_actions,
+                ));
             }
         }
     }

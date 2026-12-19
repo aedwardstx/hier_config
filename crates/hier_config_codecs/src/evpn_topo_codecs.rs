@@ -14,6 +14,48 @@ use hier_config_ir::secret::SecretValue;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
+fn add_line(tree: &mut Tree, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
+    Ok(tree.add_child(parent, text, false, false)?)
+}
+
+fn tunnel_mut(iface: &mut NeutralInterface) -> &mut TunnelConfig {
+    iface
+        .tunnel
+        .get_or_insert_with(|| Box::new(TunnelConfig::default()))
+}
+
+fn parse_ip_list(tokens: &[&str]) -> Vec<IpAddr> {
+    tokens
+        .iter()
+        .filter_map(|t| t.parse::<IpAddr>().ok())
+        .collect()
+}
+
+fn parse_ip_or_prefix(s: &str) -> Option<IpAddr> {
+    s.parse::<IpAddr>().ok().or_else(|| {
+        s.parse::<hier_config_ir::primitives::IpPrefix>()
+            .ok()
+            .map(hier_config_ir::primitives::IpPrefix::addr)
+    })
+}
+
+fn for_each_leaf_child(tree: &Tree, node_id: NodeId, mut f: impl FnMut(NodeId, &str)) {
+    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
+    for child_id in children {
+        if let Some(child) = tree.get(child_id)
+            && child.is_leaf()
+        {
+            f(child_id, child.text.trim());
+        }
+    }
+}
+
+fn mark_if_empty(tree: &Tree, node_id: NodeId, consumed: &mut ConsumedNodes) {
+    if tree.arena[node_id].children.is_empty() {
+        consumed.mark(node_id);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // FHRP (VRRP / HSRP) helpers (IOS / EOS / NX-OS)
 // ---------------------------------------------------------------------------
@@ -112,27 +154,20 @@ pub fn emit_fhrp_lines(
             FhrpProtocol::Hsrp => ("standby", "ip", "priority"),
             FhrpProtocol::ActiveGateway => continue,
         };
-        tree.add_child(
+        add_line(
+            tree,
             parent,
             &format!("{kw} {} {ip_kw} {}", g.group_id, g.virtual_ip),
-            false,
-            false,
         )?;
         if g.priority != DEFAULT_FHRP_PRIORITY {
-            tree.add_child(
+            add_line(
+                tree,
                 parent,
                 &format!("{kw} {} {prio_kw} {}", g.group_id, g.priority),
-                false,
-                false,
             )?;
         }
         if g.preempt {
-            tree.add_child(
-                parent,
-                &format!("{kw} {} preempt", g.group_id),
-                false,
-                false,
-            )?;
+            add_line(tree, parent, &format!("{kw} {} preempt", g.group_id))?;
         }
     }
     Ok(())
@@ -147,42 +182,27 @@ pub fn emit_fhrp_lines(
 /// Preserves pre-shared keys inside [`SecretValue`] for redaction by default.
 pub fn lower_tunnel_line(text: &str, iface: &mut NeutralInterface) -> bool {
     if let Some(rest) = text.strip_prefix("tunnel source ") {
-        if let Ok(ip) = rest.trim().parse::<IpAddr>() {
-            iface
-                .tunnel
-                .get_or_insert_with(|| Box::new(TunnelConfig::default()))
-                .source_ip = Some(ip);
-            return true;
-        }
-        return false;
+        return rest.trim().parse::<IpAddr>().is_ok_and(|ip| {
+            tunnel_mut(iface).source_ip = Some(ip);
+            true
+        });
     }
     if let Some(rest) = text.strip_prefix("tunnel destination ") {
-        if let Ok(ip) = rest.trim().parse::<IpAddr>() {
-            iface
-                .tunnel
-                .get_or_insert_with(|| Box::new(TunnelConfig::default()))
-                .destination_ip = Some(ip);
-            return true;
-        }
-        return false;
+        return rest.trim().parse::<IpAddr>().is_ok_and(|ip| {
+            tunnel_mut(iface).destination_ip = Some(ip);
+            true
+        });
     }
     if let Some(rest) = text.strip_prefix("tunnel key ") {
-        if let Ok(key) = rest.trim().parse::<u32>() {
-            iface
-                .tunnel
-                .get_or_insert_with(|| Box::new(TunnelConfig::default()))
-                .tunnel_key = Some(key);
-            return true;
-        }
-        return false;
+        return rest.trim().parse::<u32>().is_ok_and(|key| {
+            tunnel_mut(iface).tunnel_key = Some(key);
+            true
+        });
     }
     if let Some(rest) = text.strip_prefix("tunnel protection ipsec profile ") {
         let profile = rest.trim();
         if !profile.is_empty() {
-            iface
-                .tunnel
-                .get_or_insert_with(|| Box::new(TunnelConfig::default()))
-                .ipsec_profile = Some(profile.to_string());
+            tunnel_mut(iface).ipsec_profile = Some(profile.to_string());
             return true;
         }
         return false;
@@ -193,13 +213,9 @@ pub fn lower_tunnel_line(text: &str, iface: &mut NeutralInterface) -> bool {
     {
         let psk = rest.trim();
         if !psk.is_empty() {
-            iface
-                .tunnel
-                .get_or_insert_with(|| Box::new(TunnelConfig::default()))
-                .pre_shared_key = Some(SecretValue::new(psk));
+            tunnel_mut(iface).pre_shared_key = Some(SecretValue::new(psk));
             return true;
         }
-        return false;
     }
     false
 }
@@ -218,28 +234,26 @@ pub fn emit_tunnel_lines(
         return Ok(());
     };
     if let Some(src) = tun.source_ip {
-        tree.add_child(parent, &format!("tunnel source {src}"), false, false)?;
+        add_line(tree, parent, &format!("tunnel source {src}"))?;
     }
     if let Some(dst) = tun.destination_ip {
-        tree.add_child(parent, &format!("tunnel destination {dst}"), false, false)?;
+        add_line(tree, parent, &format!("tunnel destination {dst}"))?;
     }
     if let Some(key) = tun.tunnel_key {
-        tree.add_child(parent, &format!("tunnel key {key}"), false, false)?;
+        add_line(tree, parent, &format!("tunnel key {key}"))?;
     }
     if let Some(profile) = &tun.ipsec_profile {
-        tree.add_child(
+        add_line(
+            tree,
             parent,
             &format!("tunnel protection ipsec profile {profile}"),
-            false,
-            false,
         )?;
     }
     if let Some(psk) = &tun.pre_shared_key {
-        tree.add_child(
+        add_line(
+            tree,
             parent,
             &format!("tunnel ipsec pre-shared-key {}", psk.reveal()),
-            false,
-            false,
         )?;
     }
     Ok(())
@@ -252,59 +266,40 @@ pub fn emit_tunnel_lines(
 /// Attempts to lower a CLI interface line for 802.1Q VLAN tag push/pop/swap.
 pub fn lower_vlan_rewrite_line(text: &str, iface: &mut NeutralInterface) -> bool {
     let tokens: Vec<&str> = text.split_whitespace().collect();
-    // `switchport vlan mapping <from> <to>`
-    if tokens.len() == 5
-        && tokens[0] == "switchport"
-        && tokens[1] == "vlan"
-        && tokens[2] == "mapping"
-        && let (Ok(from), Ok(to)) = (tokens[3].parse::<u16>(), tokens[4].parse::<u16>())
-    {
-        iface.l2_mut().vlan_rewrite = Some(VlanRewrite::Swap(from, to));
-        return true;
-    }
-    // `switchport vlan mapping dot1q-tunnel <vid>`
-    if tokens.len() == 5
-        && tokens[0] == "switchport"
-        && tokens[1] == "vlan"
-        && tokens[2] == "mapping"
-        && tokens[3] == "dot1q-tunnel"
-        && let Ok(vid) = tokens[4].parse::<u16>()
-    {
-        iface.l2_mut().vlan_rewrite = Some(VlanRewrite::Push(vid));
-        return true;
-    }
-    // `rewrite ingress tag push dot1q <vid> [symmetric]`
-    if tokens.len() >= 6
-        && tokens[0] == "rewrite"
-        && tokens[1] == "ingress"
-        && tokens[2] == "tag"
-        && tokens[3] == "push"
-        && tokens[4].eq_ignore_ascii_case("dot1q")
-        && let Ok(vid) = tokens[5].parse::<u16>()
-    {
-        iface.l2_mut().vlan_rewrite = Some(VlanRewrite::Push(vid));
-        return true;
-    }
-    // `rewrite ingress tag pop 1 [symmetric]`
-    if tokens.len() >= 5
-        && tokens[0] == "rewrite"
-        && tokens[1] == "ingress"
-        && tokens[2] == "tag"
-        && tokens[3] == "pop"
-    {
-        iface.l2_mut().vlan_rewrite = Some(VlanRewrite::Pop);
-        return true;
-    }
-    // `rewrite ingress tag translate 1-to-1 dot1q <from> <to> [symmetric]`
-    if tokens.len() >= 8
-        && tokens[0] == "rewrite"
-        && tokens[1] == "ingress"
-        && tokens[2] == "tag"
-        && tokens[3] == "translate"
-        && tokens[5].eq_ignore_ascii_case("dot1q")
-        && let (Ok(from), Ok(to)) = (tokens[6].parse::<u16>(), tokens[7].parse::<u16>())
-    {
-        iface.l2_mut().vlan_rewrite = Some(VlanRewrite::Swap(from, to));
+    let rewrite = match tokens.as_slice() {
+        ["switchport", "vlan", "mapping", "dot1q-tunnel", vid] => {
+            vid.parse::<u16>().ok().map(VlanRewrite::Push)
+        }
+        ["switchport", "vlan", "mapping", from, to] => from
+            .parse::<u16>()
+            .ok()
+            .zip(to.parse::<u16>().ok())
+            .map(|(f, t)| VlanRewrite::Swap(f, t)),
+        ["rewrite", "ingress", "tag", "push", proto, vid, ..]
+            if proto.eq_ignore_ascii_case("dot1q") =>
+        {
+            vid.parse::<u16>().ok().map(VlanRewrite::Push)
+        }
+        ["rewrite", "ingress", "tag", "pop", _, ..] => Some(VlanRewrite::Pop),
+        [
+            "rewrite",
+            "ingress",
+            "tag",
+            "translate",
+            _,
+            proto,
+            from,
+            to,
+            ..,
+        ] if proto.eq_ignore_ascii_case("dot1q") => from
+            .parse::<u16>()
+            .ok()
+            .zip(to.parse::<u16>().ok())
+            .map(|(f, t)| VlanRewrite::Swap(f, t)),
+        _ => None,
+    };
+    if let Some(rw) = rewrite {
+        iface.l2_mut().vlan_rewrite = Some(rw);
         return true;
     }
     false
@@ -333,7 +328,7 @@ pub fn emit_vlan_rewrite_line(
         (VlanRewrite::Push(vid), false) => format!("switchport vlan mapping dot1q-tunnel {vid}"),
         (VlanRewrite::Swap(from, to), false) => format!("switchport vlan mapping {from} {to}"),
     };
-    tree.add_child(parent, &line, false, false)?;
+    add_line(tree, parent, &line)?;
     Ok(())
 }
 
@@ -390,10 +385,7 @@ fn lower_eos_vxlan_leaf(text: &str, model: &mut NeutralConfig, acc: &mut EosVxla
             }
         }
         ["vxlan", "flood", "vtep", rest @ ..] => {
-            let ips: Vec<IpAddr> = rest
-                .iter()
-                .filter_map(|t| t.parse::<IpAddr>().ok())
-                .collect();
+            let ips = parse_ip_list(rest);
             if !ips.is_empty() {
                 acc.global_flood_vteps.extend(ips);
                 return true;
@@ -401,10 +393,7 @@ fn lower_eos_vxlan_leaf(text: &str, model: &mut NeutralConfig, acc: &mut EosVxla
         }
         ["vxlan", "vlan", vlan_s, "flood", "vtep", rest @ ..] => {
             if let Ok(vlan) = vlan_s.parse::<u16>() {
-                let ips: Vec<IpAddr> = rest
-                    .iter()
-                    .filter_map(|t| t.parse::<IpAddr>().ok())
-                    .collect();
+                let ips = parse_ip_list(rest);
                 if !ips.is_empty() {
                     acc.per_vlan_flood.push((vlan, ips));
                     return true;
@@ -428,15 +417,11 @@ pub fn lower_eos_vxlan_stanza(
         ..EosVxlanAccum::default()
     };
 
-    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
-    for child_id in children {
-        let Some(child) = tree.get(child_id) else {
-            continue;
-        };
-        if child.is_leaf() && lower_eos_vxlan_leaf(child.text.trim(), model, &mut acc) {
+    for_each_leaf_child(tree, node_id, |child_id, text| {
+        if lower_eos_vxlan_leaf(text, model, &mut acc) {
             consumed.mark(child_id);
         }
-    }
+    });
 
     for vni in acc.created_vnis {
         if let Some(cfg) = model.overlays_mut().vxlan_vnis.get_mut(&vni) {
@@ -457,9 +442,7 @@ pub fn lower_eos_vxlan_stanza(
         }
     }
 
-    if tree.arena[node_id].children.is_empty() {
-        consumed.mark(node_id);
-    }
+    mark_if_empty(tree, node_id, consumed);
 }
 
 /// Emits an Arista EOS `interface Vxlan1` stanza if `model.vxlan_vnis` is non-empty.
@@ -474,49 +457,33 @@ pub fn emit_eos_vxlan(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rend
     if vxlan_vnis.is_empty() {
         return Ok(());
     }
-    let parent = tree.add_child(tree.root, "interface Vxlan1", false, false)?;
+    let parent = add_line(tree, tree.root, "interface Vxlan1")?;
     if let Some(src) = vxlan_vnis
         .values()
         .find_map(|v| v.source_interface.as_deref())
     {
-        tree.add_child(
-            parent,
-            &format!("vxlan source-interface {src}"),
-            false,
-            false,
-        )?;
+        add_line(tree, parent, &format!("vxlan source-interface {src}"))?;
     }
     let udp_port = vxlan_vnis
         .values()
         .map(|v| v.udp_port)
         .next()
         .unwrap_or(DEFAULT_VXLAN_UDP_PORT);
-    tree.add_child(parent, &format!("vxlan udp-port {udp_port}"), false, false)?;
+    add_line(tree, parent, &format!("vxlan udp-port {udp_port}"))?;
 
     for cfg in vxlan_vnis.values() {
         if cfg.is_l3 {
             if let Some(vrf) = &cfg.vrf {
-                tree.add_child(
-                    parent,
-                    &format!("vxlan vrf {vrf} vni {}", cfg.vni),
-                    false,
-                    false,
-                )?;
+                add_line(tree, parent, &format!("vxlan vrf {vrf} vni {}", cfg.vni))?;
             }
         } else if let Some(vlan) = cfg.vlan {
-            tree.add_child(
-                parent,
-                &format!("vxlan vlan {vlan} vni {}", cfg.vni),
-                false,
-                false,
-            )?;
+            add_line(tree, parent, &format!("vxlan vlan {vlan} vni {}", cfg.vni))?;
             if !cfg.flood_vteps.is_empty() {
                 let vteps: Vec<String> = cfg.flood_vteps.iter().map(ToString::to_string).collect();
-                tree.add_child(
+                add_line(
+                    tree,
                     parent,
                     &format!("vxlan vlan {vlan} flood vtep {}", vteps.join(" ")),
-                    false,
-                    false,
                 )?;
             }
         }
@@ -535,37 +502,32 @@ pub fn lower_eos_mlag_stanza(
         .switching_mut()
         .mlag
         .get_or_insert_with(MlagDomain::default);
-    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
-    for child_id in children {
-        let Some(child) = tree.get(child_id) else {
-            continue;
-        };
-        if !child.is_leaf() {
-            continue;
-        }
-        let text = child.text.trim();
-        if let Some(id) = text.strip_prefix("domain-id ") {
+    for_each_leaf_child(tree, node_id, |child_id, text| {
+        let matched = if let Some(id) = text.strip_prefix("domain-id ") {
             mlag.domain_id = id.trim().to_string();
-            consumed.mark(child_id);
+            true
         } else if let Some(iface) = text.strip_prefix("local-interface ") {
             mlag.local_interface = Some(iface.trim().to_string());
-            consumed.mark(child_id);
+            true
         } else if let Some(addr) = text.strip_prefix("peer-address ")
             && let Ok(ip) = addr.trim().parse::<IpAddr>()
         {
             mlag.peer_address = Some(ip);
-            consumed.mark(child_id);
+            true
         } else if let Some(link) = text.strip_prefix("peer-link ") {
             mlag.peer_link = Some(link.trim().to_string());
-            consumed.mark(child_id);
+            true
         } else if text == "reload-delay mode lacp standby" {
             mlag.reload_delay_lacp_standby = true;
+            true
+        } else {
+            false
+        };
+        if matched {
             consumed.mark(child_id);
         }
-    }
-    if tree.arena[node_id].children.is_empty() {
-        consumed.mark(node_id);
-    }
+    });
+    mark_if_empty(tree, node_id, consumed);
 }
 
 /// Emits an Arista EOS `mlag configuration` stanza when `model.mlag` is present.
@@ -577,26 +539,21 @@ pub fn emit_eos_mlag(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
     let Some(mlag) = model.mlag() else {
         return Ok(());
     };
-    let parent = tree.add_child(tree.root, "mlag configuration", false, false)?;
+    let parent = add_line(tree, tree.root, "mlag configuration")?;
     if !mlag.domain_id.is_empty() {
-        tree.add_child(
-            parent,
-            &format!("domain-id {}", mlag.domain_id),
-            false,
-            false,
-        )?;
+        add_line(tree, parent, &format!("domain-id {}", mlag.domain_id))?;
     }
     if let Some(local_if) = &mlag.local_interface {
-        tree.add_child(parent, &format!("local-interface {local_if}"), false, false)?;
+        add_line(tree, parent, &format!("local-interface {local_if}"))?;
     }
     if let Some(peer_ip) = mlag.peer_address {
-        tree.add_child(parent, &format!("peer-address {peer_ip}"), false, false)?;
+        add_line(tree, parent, &format!("peer-address {peer_ip}"))?;
     }
     if let Some(peer_link) = &mlag.peer_link {
-        tree.add_child(parent, &format!("peer-link {peer_link}"), false, false)?;
+        add_line(tree, parent, &format!("peer-link {peer_link}"))?;
     }
     if mlag.reload_delay_lacp_standby {
-        tree.add_child(parent, "reload-delay mode lacp standby", false, false)?;
+        add_line(tree, parent, "reload-delay mode lacp standby")?;
     }
     Ok(())
 }
@@ -667,9 +624,7 @@ pub fn lower_nxos_nve_stanza(
                     }
                     // `ingress-replication ...` has no IR field yet; keep in residual for lossless round-trip.
                 }
-                if tree.arena[child_id].children.is_empty() {
-                    consumed.mark(child_id);
-                }
+                mark_if_empty(tree, child_id, consumed);
             }
             touched_vnis.push(vni);
         }
@@ -683,9 +638,7 @@ pub fn lower_nxos_nve_stanza(
         }
     }
 
-    if tree.arena[node_id].children.is_empty() {
-        consumed.mark(node_id);
-    }
+    mark_if_empty(tree, node_id, consumed);
 }
 
 /// Emits a Cisco NX-OS `interface nve1` stanza when `model.vxlan_vnis` is non-empty.
@@ -700,26 +653,24 @@ pub fn emit_nxos_nve(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
     if vxlan_vnis.is_empty() {
         return Ok(());
     }
-    let parent = tree.add_child(tree.root, "interface nve1", false, false)?;
+    let parent = add_line(tree, tree.root, "interface nve1")?;
     if let Some(src) = vxlan_vnis
         .values()
         .find_map(|v| v.source_interface.as_deref())
     {
-        tree.add_child(parent, &format!("source-interface {src}"), false, false)?;
+        add_line(tree, parent, &format!("source-interface {src}"))?;
     }
     for cfg in vxlan_vnis.values() {
         if cfg.is_l3 {
-            tree.add_child(
+            add_line(
+                tree,
                 parent,
                 &format!("member vni {} associate-vrf", cfg.vni),
-                false,
-                false,
             )?;
         } else {
-            let member =
-                tree.add_child(parent, &format!("member vni {}", cfg.vni), false, false)?;
+            let member = add_line(tree, parent, &format!("member vni {}", cfg.vni))?;
             for vtep in &cfg.flood_vteps {
-                tree.add_child(member, &format!("peer-ip {vtep}"), false, false)?;
+                add_line(tree, member, &format!("peer-ip {vtep}"))?;
             }
         }
     }
@@ -740,26 +691,18 @@ pub fn lower_nxos_vpc_domain(
         .get_or_insert_with(MlagDomain::default);
     mlag.domain_id = domain_id.trim().to_string();
 
-    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
-    for child_id in children {
-        let Some(child) = tree.get(child_id) else {
-            continue;
-        };
-        if !child.is_leaf() {
-            continue;
+    for_each_leaf_child(tree, node_id, |child_id, text| {
+        if let Some(rest) = text.strip_prefix("peer-keepalive destination ")
+            && let Some(ip) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|t| t.parse::<IpAddr>().ok())
+        {
+            mlag.peer_address = Some(ip);
+            consumed.mark(child_id);
         }
-        let text = child.text.trim();
-        if let Some(rest) = text.strip_prefix("peer-keepalive destination ") {
-            let tokens: Vec<&str> = rest.split_whitespace().collect();
-            if let Some(ip) = tokens.first().and_then(|t| t.parse::<IpAddr>().ok()) {
-                mlag.peer_address = Some(ip);
-                consumed.mark(child_id);
-            }
-        }
-    }
-    if tree.arena[node_id].children.is_empty() {
-        consumed.mark(node_id);
-    }
+    });
+    mark_if_empty(tree, node_id, consumed);
 }
 
 /// Emits a Cisco NX-OS `vpc domain <id>` stanza when `model.mlag` is present.
@@ -774,18 +717,12 @@ pub fn emit_nxos_vpc_domain(tree: &mut Tree, model: &NeutralConfig) -> Result<()
     if mlag.domain_id.is_empty() {
         return Ok(());
     }
-    let parent = tree.add_child(
-        tree.root,
-        &format!("vpc domain {}", mlag.domain_id),
-        false,
-        false,
-    )?;
+    let parent = add_line(tree, tree.root, &format!("vpc domain {}", mlag.domain_id))?;
     if let Some(peer_ip) = mlag.peer_address {
-        tree.add_child(
+        add_line(
+            tree,
             parent,
             &format!("peer-keepalive destination {peer_ip}"),
-            false,
-            false,
         )?;
     }
     Ok(())
@@ -837,39 +774,20 @@ pub fn lower_junos_unit_evpn_topo(rest: &[&str], iface: &mut NeutralInterface) -
     // `tunnel source <ip>` / `tunnel destination <ip>` / `tunnel key <u32>`
     match rest {
         ["tunnel", "source", ip_s] => {
-            let parsed_ip = ip_s.parse::<IpAddr>().ok().or_else(|| {
-                ip_s.parse::<hier_config_ir::primitives::IpPrefix>()
-                    .ok()
-                    .map(hier_config_ir::primitives::IpPrefix::addr)
-            });
-            if let Some(ip) = parsed_ip {
-                iface
-                    .tunnel
-                    .get_or_insert_with(|| Box::new(TunnelConfig::default()))
-                    .source_ip = Some(ip);
+            if let Some(ip) = parse_ip_or_prefix(ip_s) {
+                tunnel_mut(iface).source_ip = Some(ip);
                 return true;
             }
         }
         ["tunnel", "destination", ip_s] => {
-            let parsed_ip = ip_s.parse::<IpAddr>().ok().or_else(|| {
-                ip_s.parse::<hier_config_ir::primitives::IpPrefix>()
-                    .ok()
-                    .map(hier_config_ir::primitives::IpPrefix::addr)
-            });
-            if let Some(ip) = parsed_ip {
-                iface
-                    .tunnel
-                    .get_or_insert_with(|| Box::new(TunnelConfig::default()))
-                    .destination_ip = Some(ip);
+            if let Some(ip) = parse_ip_or_prefix(ip_s) {
+                tunnel_mut(iface).destination_ip = Some(ip);
                 return true;
             }
         }
         ["tunnel", "key", key_s] => {
             if let Ok(key) = key_s.parse::<u32>() {
-                iface
-                    .tunnel
-                    .get_or_insert_with(|| Box::new(TunnelConfig::default()))
-                    .tunnel_key = Some(key);
+                tunnel_mut(iface).tunnel_key = Some(key);
                 return true;
             }
         }
@@ -906,76 +824,64 @@ pub fn emit_junos_unit_evpn_topo(
     unit: &str,
     iface: &NeutralInterface,
 ) -> Result<(), RenderError> {
+    let unit_prefix = format!("set interfaces {phys} unit {unit}");
     let mut groups = iface.fhrp_groups().to_vec();
     groups.sort_by_key(|g| (g.protocol, g.group_id, g.virtual_ip));
     for g in groups {
         if g.group_id == 0 {
-            emit_junos_unit_vga(tree, phys, unit, iface, g.virtual_ip)?;
+            emit_junos_unit_vga(tree, &unit_prefix, iface, g.virtual_ip)?;
             continue;
         }
         if let Some(first_v4) = iface.ipv4_addresses().first() {
             let base = format!(
-                "set interfaces {phys} unit {unit} family inet address {first_v4} vrrp-group {}",
+                "{unit_prefix} family inet address {first_v4} vrrp-group {}",
                 g.group_id
             );
-            tree.add_child(
+            add_line(
+                tree,
                 tree.root,
                 &format!("{base} virtual-address {}", g.virtual_ip),
-                false,
-                false,
             )?;
             if g.priority != DEFAULT_FHRP_PRIORITY {
-                tree.add_child(
-                    tree.root,
-                    &format!("{base} priority {}", g.priority),
-                    false,
-                    false,
-                )?;
+                add_line(tree, tree.root, &format!("{base} priority {}", g.priority))?;
             }
             if g.preempt {
-                tree.add_child(tree.root, &format!("{base} preempt"), false, false)?;
+                add_line(tree, tree.root, &format!("{base} preempt"))?;
             }
         }
     }
 
     if let Some(tun) = &iface.tunnel {
         if let Some(src) = tun.source_ip {
-            tree.add_child(
+            add_line(
+                tree,
                 tree.root,
-                &format!("set interfaces {phys} unit {unit} tunnel source {src}"),
-                false,
-                false,
+                &format!("{unit_prefix} tunnel source {src}"),
             )?;
         }
         if let Some(dst) = tun.destination_ip {
-            tree.add_child(
+            add_line(
+                tree,
                 tree.root,
-                &format!("set interfaces {phys} unit {unit} tunnel destination {dst}"),
-                false,
-                false,
+                &format!("{unit_prefix} tunnel destination {dst}"),
             )?;
         }
         if let Some(key) = tun.tunnel_key {
-            tree.add_child(
-                tree.root,
-                &format!("set interfaces {phys} unit {unit} tunnel key {key}"),
-                false,
-                false,
-            )?;
+            add_line(tree, tree.root, &format!("{unit_prefix} tunnel key {key}"))?;
         }
     }
 
     if let Some(rw) = iface.vlan_rewrite() {
-        let line = match rw {
-            VlanRewrite::Pop => format!("set interfaces {phys} unit {unit} input-vlan-map pop"),
-            VlanRewrite::Push(vid) => {
-                format!("set interfaces {phys} unit {unit} input-vlan-map push vlan-id {vid}")
-            }
-            VlanRewrite::Swap(from, to) => {
-                format!("set interfaces {phys} unit {unit} input-vlan-map swap vlan-id {from} {to}")
-            }
+        let suffix = match rw {
+            VlanRewrite::Pop => "pop".to_string(),
+            VlanRewrite::Push(vid) => format!("push vlan-id {vid}"),
+            VlanRewrite::Swap(from, to) => format!("swap vlan-id {from} {to}"),
         };
-        tree.add_child(tree.root, &line, false, false)?;
+        add_line(
+            tree,
+            tree.root,
+            &format!("{unit_prefix} input-vlan-map {suffix}"),
+        )?;
     }
 
     Ok(())
@@ -983,46 +889,30 @@ pub fn emit_junos_unit_evpn_topo(
 
 fn emit_junos_unit_vga(
     tree: &mut Tree,
-    phys: &str,
-    unit: &str,
+    unit_prefix: &str,
     iface: &NeutralInterface,
     vip: IpAddr,
 ) -> Result<(), RenderError> {
-    match vip {
-        IpAddr::V4(vip4) => {
-            if let Some(addr4) = iface
-                .ipv4_addresses()
-                .iter()
-                .find(|p| p.contains(vip4))
-                .or_else(|| iface.ipv4_addresses().first())
-            {
-                tree.add_child(
-                    tree.root,
-                    &format!(
-                        "set interfaces {phys} unit {unit} family inet address {addr4} virtual-gateway-address {vip4}"
-                    ),
-                    false,
-                    false,
-                )?;
-            }
-        }
-        IpAddr::V6(vip6) => {
-            if let Some(addr6) = iface
-                .ipv6_addresses()
-                .iter()
-                .find(|p| p.contains(vip6))
-                .or_else(|| iface.ipv6_addresses().first())
-            {
-                tree.add_child(
-                    tree.root,
-                    &format!(
-                        "set interfaces {phys} unit {unit} family inet6 address {addr6} virtual-gateway-address {vip6}"
-                    ),
-                    false,
-                    false,
-                )?;
-            }
-        }
+    let entry = match vip {
+        IpAddr::V4(vip4) => iface
+            .ipv4_addresses()
+            .iter()
+            .find(|p| p.contains(vip4))
+            .or_else(|| iface.ipv4_addresses().first())
+            .map(|a| ("inet", a.to_string())),
+        IpAddr::V6(vip6) => iface
+            .ipv6_addresses()
+            .iter()
+            .find(|p| p.contains(vip6))
+            .or_else(|| iface.ipv6_addresses().first())
+            .map(|a| ("inet6", a.to_string())),
+    };
+    if let Some((family, addr)) = entry {
+        add_line(
+            tree,
+            tree.root,
+            &format!("{unit_prefix} family {family} address {addr} virtual-gateway-address {vip}"),
+        )?;
     }
     Ok(())
 }

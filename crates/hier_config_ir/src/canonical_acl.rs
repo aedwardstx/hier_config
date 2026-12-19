@@ -87,208 +87,258 @@ const fn pack_extended_acl_meta(
     (dscp, ttl_start, ttl_end)
 }
 
+macro_rules! impl_packed_acl_line {
+    (
+        $packed:ty,
+        $from_fn:ident,
+        $line_ty:ty,
+        $prefix_ty:ty,
+        $zero_ip:expr,
+        $encode_ip:expr,
+        $decode_ip:expr
+    ) => {
+        impl $packed {
+            /// Packs hot match fields from an ACL line.
+            pub fn $from_fn(line: &$line_ty) -> Self {
+                let mut flags = 0u16;
+                if line.action == AclAction::Deny {
+                    flags |= FLAG_DENY;
+                }
+                if line.log {
+                    flags |= FLAG_LOG;
+                }
+                let protocol = line.protocol.to_number().map_or(0, |num| {
+                    flags |= FLAG_HAS_PROTOCOL;
+                    num
+                });
+                let encode_ip = $encode_ip;
+                let (src_ip, src_prefix_len) = line
+                    .src_prefix
+                    .map_or(($zero_ip, PREFIX_NONE), |p| (encode_ip(p), p.prefix_len()));
+                let (dst_ip, dst_prefix_len) = line
+                    .dst_prefix
+                    .map_or(($zero_ip, PREFIX_NONE), |p| (encode_ip(p), p.prefix_len()));
+                let (src_port_start, src_port_end) = line.src_ports.first().map_or((0, 0), |r| {
+                    flags |= FLAG_HAS_SRC_PORT;
+                    (r.start(), r.end())
+                });
+                let (dst_port_start, dst_port_end) = line.dst_ports.first().map_or((0, 0), |r| {
+                    flags |= FLAG_HAS_DST_PORT;
+                    (r.start(), r.end())
+                });
+                let (tcp_flags_mask, tcp_flags_value) = line.tcp_flags.map_or((0, 0), |f| {
+                    flags |= FLAG_HAS_TCP_FLAGS;
+                    (f.mask, f.value)
+                });
+                let icmp_type = line.icmp_type.map_or(0, |t| {
+                    flags |= FLAG_HAS_ICMP_TYPE;
+                    t
+                });
+                let icmp_code = line.icmp_code.map_or(0, |c| {
+                    flags |= FLAG_HAS_ICMP_CODE;
+                    c
+                });
+                let sequence = line.sequence.map_or(0, |seq| {
+                    flags |= FLAG_HAS_SEQUENCE;
+                    seq
+                });
+                let (dscp, ttl_start, ttl_end) =
+                    pack_extended_acl_meta(line.tracked, &line.dscps, line.ttl, &mut flags);
+
+                Self {
+                    src_ip,
+                    dst_ip,
+                    sequence,
+                    src_port_start,
+                    src_port_end,
+                    dst_port_start,
+                    dst_port_end,
+                    flags,
+                    src_prefix_len,
+                    dst_prefix_len,
+                    protocol,
+                    tcp_flags_mask,
+                    tcp_flags_value,
+                    icmp_type,
+                    icmp_code,
+                    dscp,
+                    ttl_start,
+                    ttl_end,
+                }
+            }
+
+            /// Returns the rule's [`AclAction`].
+            pub const fn action(self) -> AclAction {
+                if (self.flags & FLAG_DENY) != 0 {
+                    AclAction::Deny
+                } else {
+                    AclAction::Permit
+                }
+            }
+
+            /// Returns `true` if matches are logged.
+            pub const fn log(self) -> bool {
+                (self.flags & FLAG_LOG) != 0
+            }
+
+            /// Returns the optional sequence number.
+            pub const fn sequence(self) -> Option<u32> {
+                if (self.flags & FLAG_HAS_SEQUENCE) != 0 {
+                    Some(self.sequence)
+                } else {
+                    None
+                }
+            }
+
+            /// Returns the IP protocol selector.
+            pub const fn protocol(self) -> IpProtocol {
+                if (self.flags & FLAG_HAS_PROTOCOL) != 0 {
+                    IpProtocol::from_number(self.protocol)
+                } else {
+                    IpProtocol::Any
+                }
+            }
+
+            /// Returns the optional source prefix.
+            pub const fn src_prefix(self) -> Option<$prefix_ty> {
+                if self.src_prefix_len == PREFIX_NONE {
+                    return None;
+                }
+                match <$prefix_ty>::new($decode_ip(self.src_ip), self.src_prefix_len) {
+                    Ok(p) => Some(p),
+                    Err(_) => None,
+                }
+            }
+
+            /// Returns the optional destination prefix.
+            pub const fn dst_prefix(self) -> Option<$prefix_ty> {
+                if self.dst_prefix_len == PREFIX_NONE {
+                    return None;
+                }
+                match <$prefix_ty>::new($decode_ip(self.dst_ip), self.dst_prefix_len) {
+                    Ok(p) => Some(p),
+                    Err(_) => None,
+                }
+            }
+
+            /// Returns the first inline source port range, if present.
+            pub const fn first_src_port(self) -> Option<PortRange> {
+                if (self.flags & FLAG_HAS_SRC_PORT) == 0 {
+                    return None;
+                }
+                match PortRange::new(self.src_port_start, self.src_port_end) {
+                    Ok(r) => Some(r),
+                    Err(_) => None,
+                }
+            }
+
+            /// Returns the first inline destination port range, if present.
+            pub const fn first_dst_port(self) -> Option<PortRange> {
+                if (self.flags & FLAG_HAS_DST_PORT) == 0 {
+                    return None;
+                }
+                match PortRange::new(self.dst_port_start, self.dst_port_end) {
+                    Ok(r) => Some(r),
+                    Err(_) => None,
+                }
+            }
+
+            /// Returns the optional TCP flags matcher.
+            pub const fn tcp_flags(self) -> Option<TcpFlags> {
+                if (self.flags & FLAG_HAS_TCP_FLAGS) != 0 {
+                    Some(TcpFlags {
+                        mask: self.tcp_flags_mask,
+                        value: self.tcp_flags_value,
+                    })
+                } else {
+                    None
+                }
+            }
+
+            /// Returns the optional ICMP type selector.
+            pub const fn icmp_type(self) -> Option<u8> {
+                if (self.flags & FLAG_HAS_ICMP_TYPE) != 0 {
+                    Some(self.icmp_type)
+                } else {
+                    None
+                }
+            }
+
+            /// Returns the optional ICMP code selector.
+            pub const fn icmp_code(self) -> Option<u8> {
+                if (self.flags & FLAG_HAS_ICMP_CODE) != 0 {
+                    Some(self.icmp_code)
+                } else {
+                    None
+                }
+            }
+
+            /// Returns `true` if `tracked` session matching is required.
+            pub const fn tracked(self) -> bool {
+                (self.flags & FLAG_TRACKED) != 0
+            }
+
+            /// Returns the first inline DSCP match value, if present.
+            pub const fn first_dscp(self) -> Option<u8> {
+                if (self.flags & FLAG_HAS_DSCP) != 0 {
+                    Some(self.dscp)
+                } else {
+                    None
+                }
+            }
+
+            /// Returns the inline TTL / Hop-Limit match condition, if present.
+            pub const fn ttl(self) -> Option<TtlMatch> {
+                if (self.flags & FLAG_HAS_TTL) != 0 {
+                    Some(TtlMatch {
+                        start: self.ttl_start,
+                        end: self.ttl_end,
+                        negated: (self.flags & FLAG_TTL_NEGATED) != 0,
+                    })
+                } else {
+                    None
+                }
+            }
+
+            #[inline]
+            fn feed_tail_hash(self, hasher: &mut Fnv1a128) {
+                hasher.mix_u64(u64::from_le_bytes([
+                    self.src_prefix_len,
+                    self.dst_prefix_len,
+                    self.protocol,
+                    self.tcp_flags_mask,
+                    self.tcp_flags_value,
+                    self.icmp_type,
+                    self.icmp_code,
+                    self.dscp,
+                ]));
+                if (self.flags & FLAG_HAS_TTL) != 0 {
+                    hasher.mix_u64((u64::from(self.ttl_start) << 8) | u64::from(self.ttl_end));
+                }
+            }
+        }
+    };
+}
+
+const fn decode_ipv4(bits: u32) -> Ipv4Addr {
+    Ipv4Addr::from_bits(bits)
+}
+
+const fn decode_ipv6(octets: [u8; 16]) -> Ipv6Addr {
+    Ipv6Addr::from_bits(u128::from_be_bytes(octets))
+}
+
+impl_packed_acl_line!(
+    PackedIpv4AclLine,
+    from_acl_line,
+    AclLine,
+    Ipv4Prefix,
+    0u32,
+    |p: Ipv4Prefix| p.addr().to_bits(),
+    decode_ipv4
+);
+
 impl PackedIpv4AclLine {
-    /// Packs hot match fields from an [`AclLine`].
-    pub fn from_acl_line(line: &AclLine) -> Self {
-        let mut flags = 0u16;
-        if line.action == AclAction::Deny {
-            flags |= FLAG_DENY;
-        }
-        if line.log {
-            flags |= FLAG_LOG;
-        }
-        let protocol = line.protocol.to_number().map_or(0, |num| {
-            flags |= FLAG_HAS_PROTOCOL;
-            num
-        });
-        let (src_ip, src_prefix_len) = line
-            .src_prefix
-            .map_or((0, PREFIX_NONE), |p| (p.addr().to_bits(), p.prefix_len()));
-        let (dst_ip, dst_prefix_len) = line
-            .dst_prefix
-            .map_or((0, PREFIX_NONE), |p| (p.addr().to_bits(), p.prefix_len()));
-        let (src_port_start, src_port_end) = line.src_ports.first().map_or((0, 0), |r| {
-            flags |= FLAG_HAS_SRC_PORT;
-            (r.start(), r.end())
-        });
-        let (dst_port_start, dst_port_end) = line.dst_ports.first().map_or((0, 0), |r| {
-            flags |= FLAG_HAS_DST_PORT;
-            (r.start(), r.end())
-        });
-        let (tcp_flags_mask, tcp_flags_value) = line.tcp_flags.map_or((0, 0), |f| {
-            flags |= FLAG_HAS_TCP_FLAGS;
-            (f.mask, f.value)
-        });
-        let icmp_type = line.icmp_type.map_or(0, |t| {
-            flags |= FLAG_HAS_ICMP_TYPE;
-            t
-        });
-        let icmp_code = line.icmp_code.map_or(0, |c| {
-            flags |= FLAG_HAS_ICMP_CODE;
-            c
-        });
-        let sequence = line.sequence.map_or(0, |seq| {
-            flags |= FLAG_HAS_SEQUENCE;
-            seq
-        });
-        let (dscp, ttl_start, ttl_end) =
-            pack_extended_acl_meta(line.tracked, &line.dscps, line.ttl, &mut flags);
-
-        Self {
-            src_ip,
-            dst_ip,
-            sequence,
-            src_port_start,
-            src_port_end,
-            dst_port_start,
-            dst_port_end,
-            flags,
-            src_prefix_len,
-            dst_prefix_len,
-            protocol,
-            tcp_flags_mask,
-            tcp_flags_value,
-            icmp_type,
-            icmp_code,
-            dscp,
-            ttl_start,
-            ttl_end,
-        }
-    }
-
-    /// Returns the rule's [`AclAction`].
-    pub const fn action(self) -> AclAction {
-        if (self.flags & FLAG_DENY) != 0 {
-            AclAction::Deny
-        } else {
-            AclAction::Permit
-        }
-    }
-
-    /// Returns `true` if matches are logged.
-    pub const fn log(self) -> bool {
-        (self.flags & FLAG_LOG) != 0
-    }
-
-    /// Returns the optional sequence number.
-    pub const fn sequence(self) -> Option<u32> {
-        if (self.flags & FLAG_HAS_SEQUENCE) != 0 {
-            Some(self.sequence)
-        } else {
-            None
-        }
-    }
-
-    /// Returns the IP protocol selector.
-    pub const fn protocol(self) -> IpProtocol {
-        if (self.flags & FLAG_HAS_PROTOCOL) != 0 {
-            IpProtocol::from_number(self.protocol)
-        } else {
-            IpProtocol::Any
-        }
-    }
-
-    /// Returns the optional source IPv4 prefix.
-    pub const fn src_prefix(self) -> Option<Ipv4Prefix> {
-        if self.src_prefix_len == PREFIX_NONE {
-            return None;
-        }
-        match Ipv4Prefix::new(Ipv4Addr::from_bits(self.src_ip), self.src_prefix_len) {
-            Ok(p) => Some(p),
-            Err(_) => None,
-        }
-    }
-
-    /// Returns the optional destination IPv4 prefix.
-    pub const fn dst_prefix(self) -> Option<Ipv4Prefix> {
-        if self.dst_prefix_len == PREFIX_NONE {
-            return None;
-        }
-        match Ipv4Prefix::new(Ipv4Addr::from_bits(self.dst_ip), self.dst_prefix_len) {
-            Ok(p) => Some(p),
-            Err(_) => None,
-        }
-    }
-
-    /// Returns the first inline source port range, if present.
-    pub const fn first_src_port(self) -> Option<PortRange> {
-        if (self.flags & FLAG_HAS_SRC_PORT) == 0 {
-            return None;
-        }
-        match PortRange::new(self.src_port_start, self.src_port_end) {
-            Ok(r) => Some(r),
-            Err(_) => None,
-        }
-    }
-
-    /// Returns the first inline destination port range, if present.
-    pub const fn first_dst_port(self) -> Option<PortRange> {
-        if (self.flags & FLAG_HAS_DST_PORT) == 0 {
-            return None;
-        }
-        match PortRange::new(self.dst_port_start, self.dst_port_end) {
-            Ok(r) => Some(r),
-            Err(_) => None,
-        }
-    }
-
-    /// Returns the optional TCP flags matcher.
-    pub const fn tcp_flags(self) -> Option<TcpFlags> {
-        if (self.flags & FLAG_HAS_TCP_FLAGS) != 0 {
-            Some(TcpFlags {
-                mask: self.tcp_flags_mask,
-                value: self.tcp_flags_value,
-            })
-        } else {
-            None
-        }
-    }
-
-    /// Returns the optional ICMP type selector.
-    pub const fn icmp_type(self) -> Option<u8> {
-        if (self.flags & FLAG_HAS_ICMP_TYPE) != 0 {
-            Some(self.icmp_type)
-        } else {
-            None
-        }
-    }
-
-    /// Returns the optional ICMP code selector.
-    pub const fn icmp_code(self) -> Option<u8> {
-        if (self.flags & FLAG_HAS_ICMP_CODE) != 0 {
-            Some(self.icmp_code)
-        } else {
-            None
-        }
-    }
-
-    /// Returns `true` if `tracked` session matching is required.
-    pub const fn tracked(self) -> bool {
-        (self.flags & FLAG_TRACKED) != 0
-    }
-
-    /// Returns the first inline DSCP match value, if present.
-    pub const fn first_dscp(self) -> Option<u8> {
-        if (self.flags & FLAG_HAS_DSCP) != 0 {
-            Some(self.dscp)
-        } else {
-            None
-        }
-    }
-
-    /// Returns the inline TTL match condition, if present.
-    pub const fn ttl(self) -> Option<TtlMatch> {
-        if (self.flags & FLAG_HAS_TTL) != 0 {
-            Some(TtlMatch {
-                start: self.ttl_start,
-                end: self.ttl_end,
-                negated: (self.flags & FLAG_TTL_NEGATED) != 0,
-            })
-        } else {
-            None
-        }
-    }
-
     #[inline]
     fn feed_hash(self, hasher: &mut Fnv1a128) {
         hasher.mix_u64((u64::from(self.src_ip) << 32) | u64::from(self.dst_ip));
@@ -302,19 +352,7 @@ impl PackedIpv4AclLine {
                 | (u64::from(self.dst_port_end) << 16)
                 | u64::from(self.flags),
         );
-        hasher.mix_u64(u64::from_le_bytes([
-            self.src_prefix_len,
-            self.dst_prefix_len,
-            self.protocol,
-            self.tcp_flags_mask,
-            self.tcp_flags_value,
-            self.icmp_type,
-            self.icmp_code,
-            self.dscp,
-        ]));
-        if (self.flags & FLAG_HAS_TTL) != 0 {
-            hasher.mix_u64((u64::from(self.ttl_start) << 8) | u64::from(self.ttl_end));
-        }
+        self.feed_tail_hash(hasher);
     }
 }
 
@@ -343,214 +381,17 @@ pub struct PackedIpv6AclLine {
 
 const _: () = assert!(size_of::<PackedIpv6AclLine>() <= 56);
 
+impl_packed_acl_line!(
+    PackedIpv6AclLine,
+    from_ipv6_acl_line,
+    Ipv6AclLine,
+    Ipv6Prefix,
+    [0u8; 16],
+    |p: Ipv6Prefix| p.addr().octets(),
+    decode_ipv6
+);
+
 impl PackedIpv6AclLine {
-    /// Packs hot match fields from an [`Ipv6AclLine`].
-    pub fn from_ipv6_acl_line(line: &Ipv6AclLine) -> Self {
-        let mut flags = 0u16;
-        if line.action == AclAction::Deny {
-            flags |= FLAG_DENY;
-        }
-        if line.log {
-            flags |= FLAG_LOG;
-        }
-        let protocol = line.protocol.to_number().map_or(0, |num| {
-            flags |= FLAG_HAS_PROTOCOL;
-            num
-        });
-        let (src_ip, src_prefix_len) = line.src_prefix.map_or(([0u8; 16], PREFIX_NONE), |p| {
-            (p.addr().octets(), p.prefix_len())
-        });
-        let (dst_ip, dst_prefix_len) = line.dst_prefix.map_or(([0u8; 16], PREFIX_NONE), |p| {
-            (p.addr().octets(), p.prefix_len())
-        });
-        let (src_port_start, src_port_end) = line.src_ports.first().map_or((0, 0), |r| {
-            flags |= FLAG_HAS_SRC_PORT;
-            (r.start(), r.end())
-        });
-        let (dst_port_start, dst_port_end) = line.dst_ports.first().map_or((0, 0), |r| {
-            flags |= FLAG_HAS_DST_PORT;
-            (r.start(), r.end())
-        });
-        let (tcp_flags_mask, tcp_flags_value) = line.tcp_flags.map_or((0, 0), |f| {
-            flags |= FLAG_HAS_TCP_FLAGS;
-            (f.mask, f.value)
-        });
-        let icmp_type = line.icmp_type.map_or(0, |t| {
-            flags |= FLAG_HAS_ICMP_TYPE;
-            t
-        });
-        let icmp_code = line.icmp_code.map_or(0, |c| {
-            flags |= FLAG_HAS_ICMP_CODE;
-            c
-        });
-        let sequence = line.sequence.map_or(0, |seq| {
-            flags |= FLAG_HAS_SEQUENCE;
-            seq
-        });
-        let (dscp, ttl_start, ttl_end) =
-            pack_extended_acl_meta(line.tracked, &line.dscps, line.ttl, &mut flags);
-
-        Self {
-            sequence,
-            src_port_start,
-            src_port_end,
-            dst_port_start,
-            dst_port_end,
-            flags,
-            src_ip,
-            dst_ip,
-            src_prefix_len,
-            dst_prefix_len,
-            protocol,
-            tcp_flags_mask,
-            tcp_flags_value,
-            icmp_type,
-            icmp_code,
-            dscp,
-            ttl_start,
-            ttl_end,
-        }
-    }
-
-    /// Returns the rule's [`AclAction`].
-    pub const fn action(self) -> AclAction {
-        if (self.flags & FLAG_DENY) != 0 {
-            AclAction::Deny
-        } else {
-            AclAction::Permit
-        }
-    }
-
-    /// Returns `true` if matches are logged.
-    pub const fn log(self) -> bool {
-        (self.flags & FLAG_LOG) != 0
-    }
-
-    /// Returns the optional sequence number.
-    pub const fn sequence(self) -> Option<u32> {
-        if (self.flags & FLAG_HAS_SEQUENCE) != 0 {
-            Some(self.sequence)
-        } else {
-            None
-        }
-    }
-
-    /// Returns the IP protocol selector.
-    pub const fn protocol(self) -> IpProtocol {
-        if (self.flags & FLAG_HAS_PROTOCOL) != 0 {
-            IpProtocol::from_number(self.protocol)
-        } else {
-            IpProtocol::Any
-        }
-    }
-
-    /// Returns the optional source IPv6 prefix.
-    pub const fn src_prefix(self) -> Option<Ipv6Prefix> {
-        if self.src_prefix_len == PREFIX_NONE {
-            return None;
-        }
-        match Ipv6Prefix::new(
-            Ipv6Addr::from_bits(u128::from_be_bytes(self.src_ip)),
-            self.src_prefix_len,
-        ) {
-            Ok(p) => Some(p),
-            Err(_) => None,
-        }
-    }
-
-    /// Returns the optional destination IPv6 prefix.
-    pub const fn dst_prefix(self) -> Option<Ipv6Prefix> {
-        if self.dst_prefix_len == PREFIX_NONE {
-            return None;
-        }
-        match Ipv6Prefix::new(
-            Ipv6Addr::from_bits(u128::from_be_bytes(self.dst_ip)),
-            self.dst_prefix_len,
-        ) {
-            Ok(p) => Some(p),
-            Err(_) => None,
-        }
-    }
-
-    /// Returns the first inline source port range, if present.
-    pub const fn first_src_port(self) -> Option<PortRange> {
-        if (self.flags & FLAG_HAS_SRC_PORT) == 0 {
-            return None;
-        }
-        match PortRange::new(self.src_port_start, self.src_port_end) {
-            Ok(r) => Some(r),
-            Err(_) => None,
-        }
-    }
-
-    /// Returns the first inline destination port range, if present.
-    pub const fn first_dst_port(self) -> Option<PortRange> {
-        if (self.flags & FLAG_HAS_DST_PORT) == 0 {
-            return None;
-        }
-        match PortRange::new(self.dst_port_start, self.dst_port_end) {
-            Ok(r) => Some(r),
-            Err(_) => None,
-        }
-    }
-
-    /// Returns the optional TCP flags matcher.
-    pub const fn tcp_flags(self) -> Option<TcpFlags> {
-        if (self.flags & FLAG_HAS_TCP_FLAGS) != 0 {
-            Some(TcpFlags {
-                mask: self.tcp_flags_mask,
-                value: self.tcp_flags_value,
-            })
-        } else {
-            None
-        }
-    }
-
-    /// Returns the optional `ICMPv6` type selector.
-    pub const fn icmp_type(self) -> Option<u8> {
-        if (self.flags & FLAG_HAS_ICMP_TYPE) != 0 {
-            Some(self.icmp_type)
-        } else {
-            None
-        }
-    }
-
-    /// Returns the optional `ICMPv6` code selector.
-    pub const fn icmp_code(self) -> Option<u8> {
-        if (self.flags & FLAG_HAS_ICMP_CODE) != 0 {
-            Some(self.icmp_code)
-        } else {
-            None
-        }
-    }
-
-    /// Returns `true` if `tracked` session matching is required.
-    pub const fn tracked(self) -> bool {
-        (self.flags & FLAG_TRACKED) != 0
-    }
-
-    /// Returns the first inline DSCP match value, if present.
-    pub const fn first_dscp(self) -> Option<u8> {
-        if (self.flags & FLAG_HAS_DSCP) != 0 {
-            Some(self.dscp)
-        } else {
-            None
-        }
-    }
-
-    /// Returns the inline Hop-Limit / TTL match condition, if present.
-    pub const fn ttl(self) -> Option<TtlMatch> {
-        if (self.flags & FLAG_HAS_TTL) != 0 {
-            Some(TtlMatch {
-                start: self.ttl_start,
-                end: self.ttl_end,
-                negated: (self.flags & FLAG_TTL_NEGATED) != 0,
-            })
-        } else {
-            None
-        }
-    }
-
     #[inline]
     fn feed_hash(self, hasher: &mut Fnv1a128) {
         hasher.mix_u64(
@@ -563,59 +404,16 @@ impl PackedIpv6AclLine {
                 | (u64::from(self.dst_port_end) << 16)
                 | u64::from(self.flags),
         );
-        hasher.mix_u64(u64::from_le_bytes([
-            self.src_ip[0],
-            self.src_ip[1],
-            self.src_ip[2],
-            self.src_ip[3],
-            self.src_ip[4],
-            self.src_ip[5],
-            self.src_ip[6],
-            self.src_ip[7],
-        ]));
-        hasher.mix_u64(u64::from_le_bytes([
-            self.src_ip[8],
-            self.src_ip[9],
-            self.src_ip[10],
-            self.src_ip[11],
-            self.src_ip[12],
-            self.src_ip[13],
-            self.src_ip[14],
-            self.src_ip[15],
-        ]));
-        hasher.mix_u64(u64::from_le_bytes([
-            self.dst_ip[0],
-            self.dst_ip[1],
-            self.dst_ip[2],
-            self.dst_ip[3],
-            self.dst_ip[4],
-            self.dst_ip[5],
-            self.dst_ip[6],
-            self.dst_ip[7],
-        ]));
-        hasher.mix_u64(u64::from_le_bytes([
-            self.dst_ip[8],
-            self.dst_ip[9],
-            self.dst_ip[10],
-            self.dst_ip[11],
-            self.dst_ip[12],
-            self.dst_ip[13],
-            self.dst_ip[14],
-            self.dst_ip[15],
-        ]));
-        hasher.mix_u64(u64::from_le_bytes([
-            self.src_prefix_len,
-            self.dst_prefix_len,
-            self.protocol,
-            self.tcp_flags_mask,
-            self.tcp_flags_value,
-            self.icmp_type,
-            self.icmp_code,
-            self.dscp,
-        ]));
-        if (self.flags & FLAG_HAS_TTL) != 0 {
-            hasher.mix_u64((u64::from(self.ttl_start) << 8) | u64::from(self.ttl_end));
+        for bytes in [self.src_ip, self.dst_ip] {
+            let (lo, hi) = bytes.split_at(8);
+            hasher.mix_u64(u64::from_le_bytes([
+                lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7],
+            ]));
+            hasher.mix_u64(u64::from_le_bytes([
+                hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7],
+            ]));
         }
+        self.feed_tail_hash(hasher);
     }
 }
 
@@ -743,148 +541,188 @@ pub struct CanonicalIpv4Acl {
     pub cold_meta: Box<[AclLineMeta]>,
 }
 
+macro_rules! impl_canonical_acl {
+    (
+        $canonical:ty,
+        $packed:ty,
+        $acl_ty:ident,
+        $line_ty:ident,
+        $from_acl_fn:ident,
+        $to_acl_fn:ident,
+        $pack_line_fn:ident,
+        $version_byte:expr
+    ) => {
+        impl $canonical {
+            /// Converts an access list into a lossless canonical ACL.
+            pub fn $from_acl_fn(acl: &$acl_ty) -> Self {
+                let name: Box<str> = acl.name.as_str().into();
+                let mut hot_lines = Vec::with_capacity(acl.lines.len());
+                let mut has_cold = false;
+                for line in &acl.lines {
+                    hot_lines.push(<$packed>::$pack_line_fn(line));
+                    if line.name.is_some()
+                        || line.src_object_group.is_some()
+                        || line.dst_object_group.is_some()
+                        || line.service_object_group.is_some()
+                        || line.src_ports.len() > 1
+                        || line.dst_ports.len() > 1
+                        || line.dscps.len() > 1
+                        || line.interface_match.is_some()
+                    {
+                        has_cold = true;
+                    }
+                }
+                let cold_meta: Box<[AclLineMeta]> = if has_cold {
+                    acl.lines
+                        .iter()
+                        .map(|line| AclLineMeta {
+                            name: line.name.as_deref().map(Into::into),
+                            sequence: line.sequence,
+                            src_object_group: line.src_object_group.as_deref().map(Into::into),
+                            dst_object_group: line.dst_object_group.as_deref().map(Into::into),
+                            service_object_group: line
+                                .service_object_group
+                                .as_deref()
+                                .map(Into::into),
+                            extra_src_ports: slice_tail_box(&line.src_ports),
+                            extra_dst_ports: slice_tail_box(&line.dst_ports),
+                            extra_dscps: slice_tail_box(&line.dscps),
+                            interface_match: line.interface_match.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice()
+                } else {
+                    Box::default()
+                };
+                let hot_lines = hot_lines.into_boxed_slice();
+                let content_hash =
+                    hash_canonical_acl($version_byte, &name, &hot_lines, &cold_meta, |l, h| {
+                        l.feed_hash(h);
+                    });
+                Self {
+                    name,
+                    content_hash,
+                    hot_lines,
+                    cold_meta,
+                }
+            }
+
+            /// Reconstructs an exact access list from this canonical ACL.
+            pub fn $to_acl_fn(&self) -> $acl_ty {
+                let mut lines = Vec::with_capacity(self.hot_lines.len());
+                for (idx, &hot) in self.hot_lines.iter().enumerate() {
+                    let meta = self.cold_meta.get(idx);
+                    lines.push($line_ty {
+                        name: meta.and_then(|m| m.name.as_deref().map(ToOwned::to_owned)),
+                        sequence: hot.sequence().or_else(|| meta.and_then(|m| m.sequence)),
+                        action: hot.action(),
+                        protocol: hot.protocol(),
+                        src_prefix: hot.src_prefix(),
+                        dst_prefix: hot.dst_prefix(),
+                        src_ports: combine_inline_and_extra(
+                            hot.first_src_port(),
+                            meta.map(|m| &*m.extra_src_ports),
+                        ),
+                        dst_ports: combine_inline_and_extra(
+                            hot.first_dst_port(),
+                            meta.map(|m| &*m.extra_dst_ports),
+                        ),
+                        tcp_flags: hot.tcp_flags(),
+                        icmp_type: hot.icmp_type(),
+                        icmp_code: hot.icmp_code(),
+                        log: hot.log(),
+                        src_object_group: meta
+                            .and_then(|m| m.src_object_group.as_deref().map(ToOwned::to_owned)),
+                        dst_object_group: meta
+                            .and_then(|m| m.dst_object_group.as_deref().map(ToOwned::to_owned)),
+                        service_object_group: meta
+                            .and_then(|m| m.service_object_group.as_deref().map(ToOwned::to_owned)),
+                        dscps: combine_inline_and_extra(
+                            hot.first_dscp(),
+                            meta.map(|m| &*m.extra_dscps),
+                        ),
+                        ttl: hot.ttl(),
+                        tracked: hot.tracked(),
+                        interface_match: meta.and_then(|m| m.interface_match.clone()),
+                    });
+                }
+                $acl_ty {
+                    name: self.name.to_string(),
+                    lines,
+                }
+            }
+
+            /// Returns the number of ACL lines.
+            pub const fn len(&self) -> usize {
+                self.hot_lines.len()
+            }
+
+            /// Returns `true` if this ACL has zero lines.
+            pub const fn is_empty(&self) -> bool {
+                self.hot_lines.is_empty()
+            }
+
+            /// Returns the estimated total memory footprint of this canonical ACL in bytes.
+            pub fn heap_bytes(&self) -> usize {
+                size_of::<Self>()
+                    + self.name.len()
+                    + self.hot_lines.len() * size_of::<$packed>()
+                    + self
+                        .cold_meta
+                        .iter()
+                        .map(AclLineMeta::total_bytes)
+                        .sum::<usize>()
+            }
+        }
+
+        impl CanonicalAclEntry for $canonical {
+            fn content_hash(&self) -> u128 {
+                self.content_hash
+            }
+
+            fn heap_bytes(&self) -> usize {
+                Self::heap_bytes(self)
+            }
+        }
+    };
+}
+
+trait CanonicalAclEntry: Eq {
+    fn content_hash(&self) -> u128;
+    fn heap_bytes(&self) -> usize;
+}
+
+fn slice_tail_box<T: Clone>(slice: &[T]) -> Box<[T]> {
+    if slice.len() > 1 {
+        slice[1..].into()
+    } else {
+        Box::default()
+    }
+}
+
+fn combine_inline_and_extra<T: Copy>(first: Option<T>, extra: Option<&[T]>) -> Vec<T> {
+    let mut out = Vec::new();
+    if let Some(f) = first {
+        out.push(f);
+    }
+    if let Some(e) = extra {
+        out.extend_from_slice(e);
+    }
+    out
+}
+
+impl_canonical_acl!(
+    CanonicalIpv4Acl,
+    PackedIpv4AclLine,
+    IpAccessList,
+    AclLine,
+    from_ip_access_list,
+    to_ip_access_list,
+    from_acl_line,
+    4
+);
+
 impl CanonicalIpv4Acl {
-    /// Converts an [`IpAccessList`] into a lossless [`CanonicalIpv4Acl`].
-    pub fn from_ip_access_list(acl: &IpAccessList) -> Self {
-        let name: Box<str> = acl.name.as_str().into();
-        let mut hot_lines = Vec::with_capacity(acl.lines.len());
-        let mut has_cold = false;
-        for line in &acl.lines {
-            hot_lines.push(PackedIpv4AclLine::from_acl_line(line));
-            if line.name.is_some()
-                || line.src_object_group.is_some()
-                || line.dst_object_group.is_some()
-                || line.service_object_group.is_some()
-                || line.src_ports.len() > 1
-                || line.dst_ports.len() > 1
-                || line.dscps.len() > 1
-                || line.interface_match.is_some()
-            {
-                has_cold = true;
-            }
-        }
-
-        let cold_meta: Box<[AclLineMeta]> = if has_cold {
-            acl.lines
-                .iter()
-                .map(|line| AclLineMeta {
-                    name: line.name.as_deref().map(Into::into),
-                    sequence: line.sequence,
-                    src_object_group: line.src_object_group.as_deref().map(Into::into),
-                    dst_object_group: line.dst_object_group.as_deref().map(Into::into),
-                    service_object_group: line.service_object_group.as_deref().map(Into::into),
-                    extra_src_ports: if line.src_ports.len() > 1 {
-                        line.src_ports[1..].into()
-                    } else {
-                        Box::default()
-                    },
-                    extra_dst_ports: if line.dst_ports.len() > 1 {
-                        line.dst_ports[1..].into()
-                    } else {
-                        Box::default()
-                    },
-                    extra_dscps: if line.dscps.len() > 1 {
-                        line.dscps[1..].into()
-                    } else {
-                        Box::default()
-                    },
-                    interface_match: line.interface_match.clone(),
-                })
-                .collect::<Vec<_>>()
-                .into_boxed_slice()
-        } else {
-            Box::default()
-        };
-
-        let hot_lines = hot_lines.into_boxed_slice();
-        let content_hash = hash_ipv4_acl(&name, &hot_lines, &cold_meta);
-        Self {
-            name,
-            content_hash,
-            hot_lines,
-            cold_meta,
-        }
-    }
-
-    /// Reconstructs an exact [`IpAccessList`] from this canonical ACL.
-    pub fn to_ip_access_list(&self) -> IpAccessList {
-        let mut lines = Vec::with_capacity(self.hot_lines.len());
-        for (idx, &hot) in self.hot_lines.iter().enumerate() {
-            let meta = self.cold_meta.get(idx);
-            let mut src_ports = Vec::new();
-            if let Some(first) = hot.first_src_port() {
-                src_ports.push(first);
-            }
-            if let Some(m) = meta {
-                src_ports.extend_from_slice(&m.extra_src_ports);
-            }
-            let mut dst_ports = Vec::new();
-            if let Some(first) = hot.first_dst_port() {
-                dst_ports.push(first);
-            }
-            if let Some(m) = meta {
-                dst_ports.extend_from_slice(&m.extra_dst_ports);
-            }
-            let mut dscps = Vec::new();
-            if let Some(first) = hot.first_dscp() {
-                dscps.push(first);
-            }
-            if let Some(m) = meta {
-                dscps.extend_from_slice(&m.extra_dscps);
-            }
-            lines.push(AclLine {
-                name: meta.and_then(|m| m.name.as_deref().map(ToOwned::to_owned)),
-                sequence: hot.sequence().or_else(|| meta.and_then(|m| m.sequence)),
-                action: hot.action(),
-                protocol: hot.protocol(),
-                src_prefix: hot.src_prefix(),
-                dst_prefix: hot.dst_prefix(),
-                src_ports,
-                dst_ports,
-                tcp_flags: hot.tcp_flags(),
-                icmp_type: hot.icmp_type(),
-                icmp_code: hot.icmp_code(),
-                log: hot.log(),
-                src_object_group: meta
-                    .and_then(|m| m.src_object_group.as_deref().map(ToOwned::to_owned)),
-                dst_object_group: meta
-                    .and_then(|m| m.dst_object_group.as_deref().map(ToOwned::to_owned)),
-                service_object_group: meta
-                    .and_then(|m| m.service_object_group.as_deref().map(ToOwned::to_owned)),
-                dscps,
-                ttl: hot.ttl(),
-                tracked: hot.tracked(),
-                interface_match: meta.and_then(|m| m.interface_match.clone()),
-            });
-        }
-        IpAccessList {
-            name: self.name.to_string(),
-            lines,
-        }
-    }
-
-    /// Returns the number of ACL lines.
-    pub const fn len(&self) -> usize {
-        self.hot_lines.len()
-    }
-
-    /// Returns `true` if this ACL has zero lines.
-    pub const fn is_empty(&self) -> bool {
-        self.hot_lines.is_empty()
-    }
-
-    /// Returns the estimated total memory footprint of this canonical ACL in bytes.
-    pub fn heap_bytes(&self) -> usize {
-        size_of::<Self>()
-            + self.name.len()
-            + self.hot_lines.len() * size_of::<PackedIpv4AclLine>()
-            + self
-                .cold_meta
-                .iter()
-                .map(AclLineMeta::total_bytes)
-                .sum::<usize>()
-    }
-
     /// Builds an 8-wide Structure-of-Arrays (`SoA`) SIMD batch matcher over this
     /// canonical IPv4 ACL's 5-tuple fields.
     pub fn to_soa_matcher(&self) -> SoaIpv4AclMatcher {
@@ -1086,148 +924,16 @@ pub struct CanonicalIpv6Acl {
     pub cold_meta: Box<[AclLineMeta]>,
 }
 
-impl CanonicalIpv6Acl {
-    /// Converts an [`Ipv6AccessList`] into a lossless [`CanonicalIpv6Acl`].
-    pub fn from_ipv6_access_list(acl: &Ipv6AccessList) -> Self {
-        let name: Box<str> = acl.name.as_str().into();
-        let mut hot_lines = Vec::with_capacity(acl.lines.len());
-        let mut has_cold = false;
-        for line in &acl.lines {
-            hot_lines.push(PackedIpv6AclLine::from_ipv6_acl_line(line));
-            if line.name.is_some()
-                || line.src_object_group.is_some()
-                || line.dst_object_group.is_some()
-                || line.service_object_group.is_some()
-                || line.src_ports.len() > 1
-                || line.dst_ports.len() > 1
-                || line.dscps.len() > 1
-                || line.interface_match.is_some()
-            {
-                has_cold = true;
-            }
-        }
-
-        let cold_meta: Box<[AclLineMeta]> = if has_cold {
-            acl.lines
-                .iter()
-                .map(|line| AclLineMeta {
-                    name: line.name.as_deref().map(Into::into),
-                    sequence: line.sequence,
-                    src_object_group: line.src_object_group.as_deref().map(Into::into),
-                    dst_object_group: line.dst_object_group.as_deref().map(Into::into),
-                    service_object_group: line.service_object_group.as_deref().map(Into::into),
-                    extra_src_ports: if line.src_ports.len() > 1 {
-                        line.src_ports[1..].into()
-                    } else {
-                        Box::default()
-                    },
-                    extra_dst_ports: if line.dst_ports.len() > 1 {
-                        line.dst_ports[1..].into()
-                    } else {
-                        Box::default()
-                    },
-                    extra_dscps: if line.dscps.len() > 1 {
-                        line.dscps[1..].into()
-                    } else {
-                        Box::default()
-                    },
-                    interface_match: line.interface_match.clone(),
-                })
-                .collect::<Vec<_>>()
-                .into_boxed_slice()
-        } else {
-            Box::default()
-        };
-
-        let hot_lines = hot_lines.into_boxed_slice();
-        let content_hash = hash_ipv6_acl(&name, &hot_lines, &cold_meta);
-        Self {
-            name,
-            content_hash,
-            hot_lines,
-            cold_meta,
-        }
-    }
-
-    /// Reconstructs an exact [`Ipv6AccessList`] from this canonical ACL.
-    pub fn to_ipv6_access_list(&self) -> Ipv6AccessList {
-        let mut lines = Vec::with_capacity(self.hot_lines.len());
-        for (idx, &hot) in self.hot_lines.iter().enumerate() {
-            let meta = self.cold_meta.get(idx);
-            let mut src_ports = Vec::new();
-            if let Some(first) = hot.first_src_port() {
-                src_ports.push(first);
-            }
-            if let Some(m) = meta {
-                src_ports.extend_from_slice(&m.extra_src_ports);
-            }
-            let mut dst_ports = Vec::new();
-            if let Some(first) = hot.first_dst_port() {
-                dst_ports.push(first);
-            }
-            if let Some(m) = meta {
-                dst_ports.extend_from_slice(&m.extra_dst_ports);
-            }
-            let mut dscps = Vec::new();
-            if let Some(first) = hot.first_dscp() {
-                dscps.push(first);
-            }
-            if let Some(m) = meta {
-                dscps.extend_from_slice(&m.extra_dscps);
-            }
-            lines.push(Ipv6AclLine {
-                name: meta.and_then(|m| m.name.as_deref().map(ToOwned::to_owned)),
-                sequence: hot.sequence().or_else(|| meta.and_then(|m| m.sequence)),
-                action: hot.action(),
-                protocol: hot.protocol(),
-                src_prefix: hot.src_prefix(),
-                dst_prefix: hot.dst_prefix(),
-                src_ports,
-                dst_ports,
-                tcp_flags: hot.tcp_flags(),
-                icmp_type: hot.icmp_type(),
-                icmp_code: hot.icmp_code(),
-                log: hot.log(),
-                src_object_group: meta
-                    .and_then(|m| m.src_object_group.as_deref().map(ToOwned::to_owned)),
-                dst_object_group: meta
-                    .and_then(|m| m.dst_object_group.as_deref().map(ToOwned::to_owned)),
-                service_object_group: meta
-                    .and_then(|m| m.service_object_group.as_deref().map(ToOwned::to_owned)),
-                dscps,
-                ttl: hot.ttl(),
-                tracked: hot.tracked(),
-                interface_match: meta.and_then(|m| m.interface_match.clone()),
-            });
-        }
-        Ipv6AccessList {
-            name: self.name.to_string(),
-            lines,
-        }
-    }
-
-    /// Returns the number of ACL lines.
-    pub const fn len(&self) -> usize {
-        self.hot_lines.len()
-    }
-
-    /// Returns `true` if this ACL has zero lines.
-    pub const fn is_empty(&self) -> bool {
-        self.hot_lines.is_empty()
-    }
-
-    /// Returns the estimated total memory footprint of this canonical ACL in bytes.
-    pub fn heap_bytes(&self) -> usize {
-        size_of::<Self>()
-            + self.name.len()
-            + self.hot_lines.len() * size_of::<PackedIpv6AclLine>()
-            + self
-                .cold_meta
-                .iter()
-                .map(AclLineMeta::total_bytes)
-                .sum::<usize>()
-    }
-}
+impl_canonical_acl!(
+    CanonicalIpv6Acl,
+    PackedIpv6AclLine,
+    Ipv6AccessList,
+    Ipv6AclLine,
+    from_ipv6_access_list,
+    to_ipv6_access_list,
+    from_ipv6_acl_line,
+    6
+);
 
 /// Content-addressed interning store for deduplicating identical IPv4 and IPv6
 /// ACL templates across a fleet of devices.
@@ -1264,47 +970,24 @@ impl AclStore {
 
     /// Interns an already-constructed [`CanonicalIpv4Acl`].
     pub fn intern_canonical_ipv4(&mut self, candidate: CanonicalIpv4Acl) -> Arc<CanonicalIpv4Acl> {
-        let hash = candidate.content_hash;
-        let bucket = self.ipv4_by_hash.entry(hash).or_default();
-        for existing in bucket.iter() {
-            if existing.as_ref() == &candidate {
-                return Arc::clone(existing);
-            }
-        }
-        self.total_bytes += candidate.heap_bytes();
-        self.unique_v4 += 1;
-        let arc = Arc::new(candidate);
-        bucket.push(Arc::clone(&arc));
-        arc
+        intern_canonical_in(
+            &mut self.ipv4_by_hash,
+            &mut self.unique_v4,
+            &mut self.total_bytes,
+            candidate,
+        )
     }
 
     /// Interns a shared [`Arc<CanonicalIpv4Acl>`] without re-packing or re-hashing,
     /// fast-pathing identical pointer identity and previously aliased `Arc`s in `O(1)`.
     pub fn intern_arc_ipv4(&mut self, candidate: &Arc<CanonicalIpv4Acl>) -> Arc<CanonicalIpv4Acl> {
-        let ptr_key = Arc::as_ptr(candidate) as usize;
-        if let Some((weak, canonical)) = self.ptr_alias_v4.get(&ptr_key)
-            && weak.strong_count() > 0
-            && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(candidate))
-        {
-            return Arc::clone(canonical);
-        }
-        let bucket = self.ipv4_by_hash.entry(candidate.content_hash).or_default();
-        for existing in bucket.iter() {
-            if Arc::ptr_eq(existing, candidate) {
-                return Arc::clone(existing);
-            }
-            if existing.as_ref() == candidate.as_ref() {
-                let res = Arc::clone(existing);
-                self.ptr_alias_v4
-                    .insert(ptr_key, (Arc::downgrade(candidate), Arc::clone(&res)));
-                return res;
-            }
-        }
-        self.total_bytes += candidate.heap_bytes();
-        self.unique_v4 += 1;
-        let arc = Arc::clone(candidate);
-        bucket.push(Arc::clone(&arc));
-        arc
+        intern_arc_in(
+            &mut self.ipv4_by_hash,
+            &mut self.ptr_alias_v4,
+            &mut self.unique_v4,
+            &mut self.total_bytes,
+            candidate,
+        )
     }
 
     /// Interns an [`Ipv6AccessList`], returning a shared [`Arc<CanonicalIpv6Acl>`].
@@ -1315,47 +998,24 @@ impl AclStore {
 
     /// Interns an already-constructed [`CanonicalIpv6Acl`].
     pub fn intern_canonical_ipv6(&mut self, candidate: CanonicalIpv6Acl) -> Arc<CanonicalIpv6Acl> {
-        let hash = candidate.content_hash;
-        let bucket = self.ipv6_by_hash.entry(hash).or_default();
-        for existing in bucket.iter() {
-            if existing.as_ref() == &candidate {
-                return Arc::clone(existing);
-            }
-        }
-        self.total_bytes += candidate.heap_bytes();
-        self.unique_v6 += 1;
-        let arc = Arc::new(candidate);
-        bucket.push(Arc::clone(&arc));
-        arc
+        intern_canonical_in(
+            &mut self.ipv6_by_hash,
+            &mut self.unique_v6,
+            &mut self.total_bytes,
+            candidate,
+        )
     }
 
     /// Interns a shared [`Arc<CanonicalIpv6Acl>`] without re-packing or re-hashing,
     /// fast-pathing identical pointer identity and previously aliased `Arc`s in `O(1)`.
     pub fn intern_arc_ipv6(&mut self, candidate: &Arc<CanonicalIpv6Acl>) -> Arc<CanonicalIpv6Acl> {
-        let ptr_key = Arc::as_ptr(candidate) as usize;
-        if let Some((weak, canonical)) = self.ptr_alias_v6.get(&ptr_key)
-            && weak.strong_count() > 0
-            && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(candidate))
-        {
-            return Arc::clone(canonical);
-        }
-        let bucket = self.ipv6_by_hash.entry(candidate.content_hash).or_default();
-        for existing in bucket.iter() {
-            if Arc::ptr_eq(existing, candidate) {
-                return Arc::clone(existing);
-            }
-            if existing.as_ref() == candidate.as_ref() {
-                let res = Arc::clone(existing);
-                self.ptr_alias_v6
-                    .insert(ptr_key, (Arc::downgrade(candidate), Arc::clone(&res)));
-                return res;
-            }
-        }
-        self.total_bytes += candidate.heap_bytes();
-        self.unique_v6 += 1;
-        let arc = Arc::clone(candidate);
-        bucket.push(Arc::clone(&arc));
-        arc
+        intern_arc_in(
+            &mut self.ipv6_by_hash,
+            &mut self.ptr_alias_v6,
+            &mut self.unique_v6,
+            &mut self.total_bytes,
+            candidate,
+        )
     }
 
     /// Returns the number of unique interned IPv4 ACLs.
@@ -1477,28 +1137,70 @@ impl Fnv1a128 {
     }
 }
 
-fn hash_ipv4_acl(name: &str, hot: &[PackedIpv4AclLine], cold: &[AclLineMeta]) -> u128 {
-    let mut hasher = Fnv1a128::new();
-    hasher.write_bytes(&[4]);
-    hasher.write_str(name);
-    hasher.write_usize(hot.len());
-    for &line in hot {
-        line.feed_hash(&mut hasher);
+fn intern_canonical_in<T: CanonicalAclEntry>(
+    by_hash: &mut BTreeMap<u128, Vec<Arc<T>>>,
+    unique: &mut usize,
+    total_bytes: &mut usize,
+    candidate: T,
+) -> Arc<T> {
+    let bucket = by_hash.entry(candidate.content_hash()).or_default();
+    for existing in bucket.iter() {
+        if existing.as_ref() == &candidate {
+            return Arc::clone(existing);
+        }
     }
-    hasher.write_usize(cold.len());
-    for meta in cold {
-        meta.feed_hash(&mut hasher);
-    }
-    hasher.finish()
+    *total_bytes += candidate.heap_bytes();
+    *unique += 1;
+    let arc = Arc::new(candidate);
+    bucket.push(Arc::clone(&arc));
+    arc
 }
 
-fn hash_ipv6_acl(name: &str, hot: &[PackedIpv6AclLine], cold: &[AclLineMeta]) -> u128 {
+fn intern_arc_in<T: CanonicalAclEntry>(
+    by_hash: &mut BTreeMap<u128, Vec<Arc<T>>>,
+    ptr_alias: &mut BTreeMap<usize, (Weak<T>, Arc<T>)>,
+    unique: &mut usize,
+    total_bytes: &mut usize,
+    candidate: &Arc<T>,
+) -> Arc<T> {
+    let ptr_key = Arc::as_ptr(candidate) as usize;
+    if let Some((weak, canonical)) = ptr_alias.get(&ptr_key)
+        && weak.strong_count() > 0
+        && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(candidate))
+    {
+        return Arc::clone(canonical);
+    }
+    let bucket = by_hash.entry(candidate.content_hash()).or_default();
+    for existing in bucket.iter() {
+        if Arc::ptr_eq(existing, candidate) {
+            return Arc::clone(existing);
+        }
+        if existing.as_ref() == candidate.as_ref() {
+            let res = Arc::clone(existing);
+            ptr_alias.insert(ptr_key, (Arc::downgrade(candidate), Arc::clone(&res)));
+            return res;
+        }
+    }
+    *total_bytes += candidate.heap_bytes();
+    *unique += 1;
+    let arc = Arc::clone(candidate);
+    bucket.push(Arc::clone(&arc));
+    arc
+}
+
+fn hash_canonical_acl<T: Copy>(
+    version: u8,
+    name: &str,
+    hot: &[T],
+    cold: &[AclLineMeta],
+    feed_hot: impl Fn(T, &mut Fnv1a128),
+) -> u128 {
     let mut hasher = Fnv1a128::new();
-    hasher.write_bytes(&[6]);
+    hasher.write_bytes(&[version]);
     hasher.write_str(name);
     hasher.write_usize(hot.len());
     for &line in hot {
-        line.feed_hash(&mut hasher);
+        feed_hot(line, &mut hasher);
     }
     hasher.write_usize(cold.len());
     for meta in cold {

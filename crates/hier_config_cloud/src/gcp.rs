@@ -18,19 +18,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
+use crate::cloud_common::{
+    acl_named as implied_acl_line, acl_rule, add_p2p_iface_with_plen as add_p2p_iface,
+    flush_l1_edges, nh_v4, parse_cloud_proto as parse_gcp_proto, parse_port_range_token,
+    push_l1_edge, push_unique_static_route, register_cloud_device, static_route_v4_with_ad,
+};
 use hier_config_ir::load_balancer::{
     LbAlgorithm, LoadBalancerPool, PoolMember, SnatMode, VirtualServer,
 };
 use hier_config_ir::policy_fwd::{NatDirection, NatKind, NatRule};
-use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, PortRange};
+use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix, PortRange};
 use hier_config_ir::routing::{BgpNeighbor, BgpProcess};
 use hier_config_ir::schema::{
-    AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig, NeutralDeviceConfig,
-    NeutralInterface, StaticRoute, StaticRouteNextHop,
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig, NeutralInterface,
+    StaticRouteNextHop,
 };
-use hier_config_topology::{
-    HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
-};
+use hier_config_topology::{HostEndpoint, Layer1Edge, NetworkSnapshot, NodeInterface};
 use serde::{Deserialize, Serialize};
 
 const fn default_firewall_priority() -> u32 {
@@ -678,10 +681,7 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
             }
             peering_next_hop.insert((a.clone(), b.clone()), ip_b);
             peering_next_hop.insert((b.clone(), a.clone()), ip_a);
-            extra_l1.push(Layer1Edge::new(
-                NodeInterface::new(a.clone(), iface_a),
-                NodeInterface::new(b.clone(), iface_b),
-            ));
+            push_l1_edge(&mut extra_l1, a.clone(), iface_a, b.clone(), iface_b);
         }
 
         // Automatic subnet route exchange from b -> a (and a -> b if reciprocal).
@@ -690,13 +690,7 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
             && let Some(vpc_a) = vpc_models.get_mut(&a)
         {
             for &pfx in b_subs {
-                push_unique_static_route(
-                    vpc_a,
-                    pfx,
-                    StaticRouteNextHop::Ip {
-                        address: IpAddr::V4(nh_b),
-                    },
-                );
+                push_unique_static_route(vpc_a, pfx, nh_v4(nh_b));
             }
         }
         if let Some(&nh_a) = peering_next_hop.get(&(b.clone(), a.clone()))
@@ -704,13 +698,7 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
             && let Some(vpc_b) = vpc_models.get_mut(&b)
         {
             for &pfx in a_subs {
-                push_unique_static_route(
-                    vpc_b,
-                    pfx,
-                    StaticRouteNextHop::Ip {
-                        address: IpAddr::V4(nh_a),
-                    },
-                );
+                push_unique_static_route(vpc_b, pfx, nh_v4(nh_a));
             }
         }
     }
@@ -735,19 +723,20 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
             let peer_iface = format!("vpn-{tunnel_name}");
             if let Some(pv) = vpc_models.get_mut(&peer_vpc) {
                 add_p2p_iface(pv, &peer_iface, peer_ip, 31);
-                extra_l1.push(Layer1Edge::new(
-                    NodeInterface::new(vpc_name.clone(), vpc_iface),
-                    NodeInterface::new(peer_vpc.clone(), peer_iface),
-                ));
+                push_l1_edge(
+                    &mut extra_l1,
+                    vpc_name.clone(),
+                    vpc_iface,
+                    peer_vpc.clone(),
+                    peer_iface,
+                );
             }
         } else {
             let gw_name = format!("gcp-vpn-{tunnel_name}");
             let mut gw_m = NeutralConfig::new();
             gw_m.system.hostname = Some(gw_name.clone());
             add_p2p_iface(&mut gw_m, &vpc_name, peer_ip, 31);
-            snapshot
-                .devices_mut()
-                .insert(gw_name.clone(), NeutralDeviceConfig::from_model(gw_m));
+            register_cloud_device(snapshot, gw_name.clone(), gw_m);
             extra_l1.push(Layer1Edge::new(
                 NodeInterface::new(vpc_name.clone(), vpc_iface),
                 NodeInterface::new(gw_name, vpc_name.clone()),
@@ -757,13 +746,7 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
         if let Some(vpc) = vpc_models.get_mut(&vpc_name) {
             for sel in &vpn.remote_traffic_selectors {
                 if let Ok(pfx) = sel.parse::<Ipv4Prefix>() {
-                    push_unique_static_route(
-                        vpc,
-                        pfx,
-                        StaticRouteNextHop::Ip {
-                            address: IpAddr::V4(peer_ip),
-                        },
-                    );
+                    push_unique_static_route(vpc, pfx, nh_v4(peer_ip));
                 }
             }
         }
@@ -833,13 +816,7 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
         bgp.router_id = Some(cr_ip);
         if let Some(subs) = vpc_subnets.get(&vpc_name) {
             for &pfx in subs {
-                push_unique_static_route(
-                    &mut cr_model,
-                    pfx,
-                    StaticRouteNextHop::Ip {
-                        address: IpAddr::V4(vpc_ip),
-                    },
-                );
+                push_unique_static_route(&mut cr_model, pfx, nh_v4(vpc_ip));
                 bgp.networks.push(IpPrefix::V4(pfx));
             }
         }
@@ -898,9 +875,7 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
         }
 
         cr_model.routing.bgp_processes.push(bgp);
-        snapshot
-            .devices_mut()
-            .insert(router_name, NeutralDeviceConfig::from_model(cr_model));
+        register_cloud_device(snapshot, router_name, cr_model);
     }
 
     // 9. Custom VPC Static Routes (sorted by priority so lower-priority routes win).
@@ -922,31 +897,21 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
         let next_hop = if let Some(ip_str) = &route.next_hop_ip
             && let Ok(ip) = ip_str.parse::<Ipv4Addr>()
         {
-            StaticRouteNextHop::Ip {
-                address: IpAddr::V4(ip),
-            }
+            nh_v4(ip)
         } else if let Some(inst_raw) = &route.next_hop_instance
             && let Some(&ip) = instance_primary_ip.get(short_name(inst_raw))
         {
-            StaticRouteNextHop::Ip {
-                address: IpAddr::V4(ip),
-            }
+            nh_v4(ip)
         } else if let Some(vpn_raw) = &route.next_hop_vpn_tunnel
             && let Some(&ip) =
                 vpn_next_hop.get(&(vpc_name.clone(), short_name(vpn_raw).to_string()))
         {
-            StaticRouteNextHop::Ip {
-                address: IpAddr::V4(ip),
-            }
+            nh_v4(ip)
         } else if let Some(ilb_raw) = &route.next_hop_ilb {
             if let Ok(ip) = ilb_raw.parse::<Ipv4Addr>() {
-                StaticRouteNextHop::Ip {
-                    address: IpAddr::V4(ip),
-                }
+                nh_v4(ip)
             } else if let Some(&ip) = ilb_vip_by_name.get(short_name(ilb_raw)) {
-                StaticRouteNextHop::Ip {
-                    address: IpAddr::V4(ip),
-                }
+                nh_v4(ip)
             } else {
                 continue;
             }
@@ -967,18 +932,14 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
                     let mut igw_m = NeutralConfig::new();
                     igw_m.system.hostname = Some(igw_name.clone());
                     add_p2p_iface(&mut igw_m, &vpc_name, igw_ip, 31);
-                    snapshot
-                        .devices_mut()
-                        .insert(igw_name.clone(), NeutralDeviceConfig::from_model(igw_m));
+                    register_cloud_device(snapshot, igw_name.clone(), igw_m);
                     extra_l1.push(Layer1Edge::new(
                         NodeInterface::new(vpc_name.clone(), igw_name.clone()),
                         NodeInterface::new(igw_name, vpc_name.clone()),
                     ));
                     igw_ip
                 });
-                StaticRouteNextHop::Ip {
-                    address: IpAddr::V4(nh_ip),
-                }
+                nh_v4(nh_ip)
             }
         } else {
             StaticRouteNextHop::Discard
@@ -988,18 +949,9 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
             // Map GCP route priority (0..65535) to a monotonically increasing AD (1..=254)
             // so lower-priority routes always beat higher-priority routes on the same prefix.
             let ad = u8::try_from((route.priority / 256).clamp(1, 254)).unwrap_or(254);
-            vpc.routing.static_routes.push(StaticRoute {
-                vrf: DEFAULT_VRF.to_string(),
-                prefix: IpPrefix::V4(dest_pfx),
-                next_hop,
-                admin_distance: Some(ad),
-                tag: None,
-                track_id: None,
-                as_path: Vec::new(),
-                color: None,
-                color2: None,
-                no_resolve: false,
-            });
+            vpc.routing
+                .static_routes
+                .push(static_route_v4_with_ad(dest_pfx, next_hop, Some(ad)));
             vpc_custom_routes
                 .entry(vpc_name)
                 .or_default()
@@ -1037,22 +989,14 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
             && let Some(dst_model) = vpc_models.get_mut(dst_vpc)
         {
             for &pfx in custom_pfxs {
-                push_unique_static_route(
-                    dst_model,
-                    pfx,
-                    StaticRouteNextHop::Ip {
-                        address: IpAddr::V4(nh_ip),
-                    },
-                );
+                push_unique_static_route(dst_model, pfx, nh_v4(nh_ip));
             }
         }
     }
 
     // Insert all VPC router devices into the snapshot.
     for (vpc_name, model) in vpc_models {
-        snapshot
-            .devices_mut()
-            .insert(vpc_name, NeutralDeviceConfig::from_model(model));
+        register_cloud_device(snapshot, vpc_name, model);
     }
 
     // 11. Compute Engine VM Instances -> HostEndpoints wired to their Subnetwork interface.
@@ -1075,24 +1019,18 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
                     HostEndpoint::new(host_id.clone(), iface_name.clone()).with_ipv4(host_pfx);
                 host.gateway_ipv4 = Some(*gw_ip);
                 *snapshot = std::mem::take(snapshot).with_host(host);
-                extra_l1.push(Layer1Edge::new(
-                    NodeInterface::new(host_id, iface_name),
-                    NodeInterface::new(vpc_name.clone(), sub_name),
-                ));
+                push_l1_edge(
+                    &mut extra_l1,
+                    host_id,
+                    iface_name,
+                    vpc_name.clone(),
+                    sub_name,
+                );
             }
         }
     }
 
-    if !extra_l1.is_empty() {
-        let mut l1 = snapshot
-            .raw_layer1()
-            .cloned()
-            .unwrap_or_else(Layer1Topology::new);
-        for e in extra_l1 {
-            l1.add_edge(e);
-        }
-        *snapshot = std::mem::take(snapshot).with_layer1(l1);
-    }
+    flush_l1_edges(snapshot, extra_l1);
 }
 
 fn resolve_instance_nics(inst: &GcpInstance) -> Vec<GcpNetworkInterface> {
@@ -1283,85 +1221,25 @@ fn expand_firewall_rule_lines(
         let dst_ports = parse_gcp_ports(&spec.ports);
         for &src_prefix in src_pfxs {
             for &dst_prefix in dst_pfxs {
-                out.push(AclLine {
-                    name: Some(rule.name.clone()),
-                    sequence: Some(rule.priority),
+                out.push(acl_rule(
+                    Some(rule.name.clone()),
+                    Some(rule.priority),
                     action,
                     protocol,
                     src_prefix,
                     dst_prefix,
-                    src_ports: Vec::new(),
-                    dst_ports: dst_ports.clone(),
-                    tcp_flags: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    log: false,
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
-                });
+                    dst_ports.clone(),
+                ));
             }
         }
-    }
-}
-
-fn implied_acl_line(name: &str, sequence: u32, action: AclAction) -> AclLine {
-    AclLine {
-        name: Some(name.to_string()),
-        sequence: Some(sequence),
-        action,
-        protocol: IpProtocol::Any,
-        src_prefix: None,
-        dst_prefix: None,
-        src_ports: Vec::new(),
-        dst_ports: Vec::new(),
-        tcp_flags: None,
-        icmp_type: None,
-        icmp_code: None,
-        log: false,
-        src_object_group: None,
-        dst_object_group: None,
-        service_object_group: None,
-        dscps: Vec::new(),
-        ttl: None,
-        tracked: false,
-        interface_match: None,
-    }
-}
-
-fn parse_gcp_proto(raw: &str) -> IpProtocol {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "tcp" | "6" => IpProtocol::Tcp,
-        "udp" | "17" => IpProtocol::Udp,
-        "icmp" | "1" => IpProtocol::Icmp,
-        "all" | "ip" | "-1" => IpProtocol::Any,
-        other => other
-            .parse::<u8>()
-            .map_or(IpProtocol::Any, IpProtocol::Number),
     }
 }
 
 fn parse_gcp_ports(ports: &[String]) -> Vec<PortRange> {
-    let mut out = Vec::new();
-    for entry in ports {
-        let trimmed = entry.trim();
-        if let Some((a, b)) = trimmed.split_once('-') {
-            if let (Ok(s), Ok(e)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>())
-                && let Ok(range) = PortRange::new(s, e)
-            {
-                out.push(range);
-            }
-        } else if let Ok(p) = trimmed.parse::<u16>()
-            && let Ok(range) = PortRange::new(p, p)
-        {
-            out.push(range);
-        }
-    }
-    out
+    ports
+        .iter()
+        .filter_map(|entry| parse_port_range_token(entry))
+        .collect()
 }
 
 fn parse_forwarding_rule_port(fr: &GcpForwardingRule) -> Option<u16> {
@@ -1383,40 +1261,4 @@ const fn alloc_gcp_p2p(counter: &mut u16) -> (Ipv4Addr, Ipv4Addr) {
         Ipv4Addr::new(169, 254, third, fourth),
         Ipv4Addr::new(169, 254, third, fourth + 1),
     )
-}
-
-fn add_p2p_iface(model: &mut NeutralConfig, name: &str, ip: Ipv4Addr, prefix_len: u8) {
-    let mut iface = NeutralInterface::new(name);
-    if let Ok(pfx) = Ipv4Prefix::new(ip, prefix_len) {
-        iface.l3_mut().ipv4_addresses.push(pfx);
-    }
-    model.interfaces.insert(name.to_string(), iface);
-}
-
-fn push_unique_static_route(
-    model: &mut NeutralConfig,
-    prefix: Ipv4Prefix,
-    next_hop: StaticRouteNextHop,
-) {
-    let ip_pfx = IpPrefix::V4(prefix);
-    if model
-        .routing
-        .static_routes
-        .iter()
-        .any(|r| r.vrf == DEFAULT_VRF && r.prefix == ip_pfx && r.next_hop == next_hop)
-    {
-        return;
-    }
-    model.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.to_string(),
-        prefix: ip_pfx,
-        next_hop,
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
 }

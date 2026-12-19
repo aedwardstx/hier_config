@@ -229,6 +229,24 @@ pub type EigrpTables = BTreeMap<(String, String), BTreeMap<(u32, IpPrefix), Vec<
 /// Per-`(node, vrf)` RIP routing table indexed by `prefix` -> ECMP best routes.
 pub type RipTables = BTreeMap<(String, String), BTreeMap<IpPrefix, Vec<RipRouteEntry>>>;
 
+fn apply_k4_k5(base: u64, reliability: u8, k_values: EigrpKValues) -> u64 {
+    if k_values.k5 != 0 {
+        let rel_denom = u64::from(reliability)
+            .saturating_add(u64::from(k_values.k4))
+            .max(1);
+        base.saturating_mul(u64::from(k_values.k5)) / rel_denom
+    } else {
+        base
+    }
+}
+
+fn k1_k2_bw_sum(scaled_bw: u64, load: u8, k_values: EigrpKValues) -> u64 {
+    let bw_term = u64::from(k_values.k1).saturating_mul(scaled_bw);
+    let load_denom = 256u64.saturating_sub(u64::from(load)).max(1);
+    let load_term = u64::from(k_values.k2).saturating_mul(scaled_bw) / load_denom;
+    bw_term.saturating_add(load_term)
+}
+
 /// Computes the full RFC 7868 §5.5 classic EIGRP composite metric using K1–K5 weights,
 /// link `load` (`1..=255`, default `1`), and link `reliability` (`1..=255`, default `255`):
 ///
@@ -243,22 +261,10 @@ pub fn eigrp_composite_metric_full(
     reliability: u8,
     k_values: EigrpKValues,
 ) -> u32 {
-    let bw = u64::from(min_bw_kbps.max(1));
-    let scaled_bw = 10_000_000 / bw;
-    let bw_term = u64::from(k_values.k1).saturating_mul(scaled_bw);
-    let load_denom = 256u64.saturating_sub(u64::from(load)).max(1);
-    let load_term = u64::from(k_values.k2).saturating_mul(scaled_bw) / load_denom;
+    let scaled_bw = 10_000_000 / u64::from(min_bw_kbps.max(1));
     let delay_term = u64::from(k_values.k3).saturating_mul(u64::from(total_delay_tens_usec));
-    let base = bw_term.saturating_add(load_term).saturating_add(delay_term);
-    let scaled = if k_values.k5 != 0 {
-        let rel_denom = u64::from(reliability)
-            .saturating_add(u64::from(k_values.k4))
-            .max(1);
-        base.saturating_mul(u64::from(k_values.k5)) / rel_denom
-    } else {
-        base
-    };
-    let raw = 256u64.saturating_mul(scaled);
+    let base = k1_k2_bw_sum(scaled_bw, load, k_values).saturating_add(delay_term);
+    let raw = 256u64.saturating_mul(apply_k4_k5(base, reliability, k_values));
     u32::try_from(raw).unwrap_or(u32::MAX)
 }
 
@@ -294,26 +300,15 @@ pub fn eigrp_wide_composite_metric(
     k_values: EigrpKValues,
     k6: u8,
 ) -> u64 {
-    let bw = u64::from(min_bw_kbps.max(1));
-    let max_throughput = (10_000_000u64.saturating_mul(EIGRP_WIDE_SCALE)) / bw;
-    let bw_term = u64::from(k_values.k1).saturating_mul(max_throughput);
-    let load_denom = 256u64.saturating_sub(u64::from(load)).max(1);
-    let load_term = u64::from(k_values.k2).saturating_mul(max_throughput) / load_denom;
+    let max_throughput =
+        (10_000_000u64.saturating_mul(EIGRP_WIDE_SCALE)) / u64::from(min_bw_kbps.max(1));
     let latency = total_delay_psec.saturating_mul(EIGRP_WIDE_SCALE) / 1_000_000;
     let delay_term = u64::from(k_values.k3).saturating_mul(latency);
     let ext_term = u64::from(k6).saturating_mul(extended_attr);
-    let base = bw_term
-        .saturating_add(load_term)
+    let base = k1_k2_bw_sum(max_throughput, load, k_values)
         .saturating_add(delay_term)
         .saturating_add(ext_term);
-    if k_values.k5 != 0 {
-        let rel_denom = u64::from(reliability)
-            .saturating_add(u64::from(k_values.k4))
-            .max(1);
-        base.saturating_mul(u64::from(k_values.k5)) / rel_denom
-    } else {
-        base
-    }
+    apply_k4_k5(base, reliability, k_values)
 }
 
 /// Validates whether two EIGRP neighbors have compatible K1–K6 metric weights (RFC 7868 §5.5).
@@ -469,22 +464,17 @@ fn matching_eigrp_processes<'a>(
         .collect()
 }
 
-/// Computes all established directed EIGRP neighbor adjacencies across active
-/// Layer 3 edges in `snapshot` and `topology`.
-///
-/// An adjacency forms when both endpoints:
-/// - Are distinct devices on an active Layer 3 edge in the same VRF
-/// - Participate in an EIGRP process with the same AS number
-/// - Have identical [`EigrpKValues`]
-/// - Are both non-passive
-#[must_use]
-pub fn compute_eigrp_adjacencies(
+fn for_each_ipv4_l3_edge_pair(
     snapshot: &NetworkSnapshot,
     topology: &SynthesizedTopology,
-) -> Vec<EigrpAdjacency> {
-    let mut adjacencies = Vec::new();
-    let mut seen: BTreeSet<(String, String, u32, String, String)> = BTreeSet::new();
-
+    mut f: impl FnMut(
+        &hier_config_topology::Layer3Edge,
+        &NeutralConfig,
+        &NeutralInterface,
+        &NeutralConfig,
+        &NeutralInterface,
+    ),
+) {
     for edge in topology.layer3.edges() {
         if edge.node1.node == edge.node2.node || !edge.ip1.is_ipv4() || !edge.ip2.is_ipv4() {
             continue;
@@ -501,46 +491,71 @@ pub fn compute_eigrp_adjacencies(
         ) else {
             continue;
         };
-
-        let procs1 = matching_eigrp_processes(&dev1.neutral, iface1);
-        let procs2 = matching_eigrp_processes(&dev2.neutral, iface2);
-        let (bw1, delay1) = effective_interface_bw_delay(iface1);
-
-        for p1 in &procs1 {
-            if p1.is_interface_passive(&iface1.name, iface1.eigrp()) {
-                continue;
-            }
-            for p2 in &procs2 {
-                if p1.vrf != p2.vrf || p1.asn != p2.asn || p1.k_values != p2.k_values {
-                    continue;
-                }
-                if p2.is_interface_passive(&iface2.name, iface2.eigrp()) {
-                    continue;
-                }
-                let key = (
-                    edge.node1.node.clone(),
-                    edge.node1.interface.clone(),
-                    p1.asn,
-                    edge.node2.node.clone(),
-                    edge.node2.interface.clone(),
-                );
-                if seen.insert(key) {
-                    adjacencies.push(EigrpAdjacency {
-                        node: edge.node1.node.clone(),
-                        vrf: p1.vrf.clone(),
-                        interface: edge.node1.interface.clone(),
-                        ip: edge.ip1,
-                        asn: p1.asn,
-                        remote_node: edge.node2.node.clone(),
-                        remote_interface: edge.node2.interface.clone(),
-                        remote_ip: edge.ip2,
-                        bandwidth_kbps: bw1,
-                        delay_tens_usec: delay1,
-                    });
-                }
-            }
-        }
+        f(edge, &dev1.neutral, iface1, &dev2.neutral, iface2);
     }
+}
+
+/// Computes all established directed EIGRP neighbor adjacencies across active
+/// Layer 3 edges in `snapshot` and `topology`.
+///
+/// An adjacency forms when both endpoints:
+/// - Are distinct devices on an active Layer 3 edge in the same VRF
+/// - Participate in an EIGRP process with the same AS number
+/// - Have identical [`EigrpKValues`]
+/// - Are both non-passive
+#[must_use]
+pub fn compute_eigrp_adjacencies(
+    snapshot: &NetworkSnapshot,
+    topology: &SynthesizedTopology,
+) -> Vec<EigrpAdjacency> {
+    let mut adjacencies = Vec::new();
+    let mut seen: BTreeSet<(String, String, u32, String, String)> = BTreeSet::new();
+
+    for_each_ipv4_l3_edge_pair(
+        snapshot,
+        topology,
+        |edge, model1, iface1, model2, iface2| {
+            let procs1 = matching_eigrp_processes(model1, iface1);
+            let procs2 = matching_eigrp_processes(model2, iface2);
+            let (bw1, delay1) = effective_interface_bw_delay(iface1);
+
+            for p1 in &procs1 {
+                if p1.is_interface_passive(&iface1.name, iface1.eigrp()) {
+                    continue;
+                }
+                for p2 in &procs2 {
+                    if p1.vrf != p2.vrf
+                        || p1.asn != p2.asn
+                        || p1.k_values != p2.k_values
+                        || p2.is_interface_passive(&iface2.name, iface2.eigrp())
+                    {
+                        continue;
+                    }
+                    let key = (
+                        edge.node1.node.clone(),
+                        edge.node1.interface.clone(),
+                        p1.asn,
+                        edge.node2.node.clone(),
+                        edge.node2.interface.clone(),
+                    );
+                    if seen.insert(key) {
+                        adjacencies.push(EigrpAdjacency {
+                            node: edge.node1.node.clone(),
+                            vrf: p1.vrf.clone(),
+                            interface: edge.node1.interface.clone(),
+                            ip: edge.ip1,
+                            asn: p1.asn,
+                            remote_node: edge.node2.node.clone(),
+                            remote_interface: edge.node2.interface.clone(),
+                            remote_ip: edge.ip2,
+                            bandwidth_kbps: bw1,
+                            delay_tens_usec: delay1,
+                        });
+                    }
+                }
+            }
+        },
+    );
 
     adjacencies.sort();
     adjacencies.dedup();
@@ -556,7 +571,7 @@ pub fn compute_next_eigrp_tables(
     ribs: &BTreeMap<String, BTreeMap<String, VrfRib>>,
     prev: &EigrpTables,
 ) -> EigrpTables {
-    compute_next_eigrp_tables_with_source(snapshot, adjacencies, ribs, prev)
+    compute_next_eigrp_tables_with_source(snapshot, adjacencies, ribs, prev, None)
 }
 
 fn compute_next_eigrp_tables_with_source<S: V4RedistRibSource>(
@@ -564,18 +579,105 @@ fn compute_next_eigrp_tables_with_source<S: V4RedistRibSource>(
     adjacencies: &[EigrpAdjacency],
     ribs: &S,
     prev: &EigrpTables,
+    dirty_filter: Option<&FxHashSet<(String, String)>>,
 ) -> EigrpTables {
     let mut candidates: EigrpTables = BTreeMap::new();
-    let proc_index = originate_eigrp_routes(snapshot, ribs, prev, None, &mut candidates);
+    let proc_index = originate_eigrp_routes(snapshot, ribs, prev, dirty_filter, &mut candidates);
     propagate_eigrp_routes(
         snapshot,
         adjacencies,
         &proc_index,
         prev,
-        None,
+        dirty_filter,
         &mut candidates,
     );
     select_best_eigrp_routes(candidates)
+}
+
+pub(crate) fn diff_replace_full<V: PartialEq>(
+    tables: &mut BTreeMap<(String, String), V>,
+    next: BTreeMap<(String, String), V>,
+) -> FxHashSet<(String, String)> {
+    let mut changed = FxHashSet::default();
+    for (key, val) in &next {
+        if tables.get(key) != Some(val) {
+            changed.insert(key.clone());
+        }
+    }
+    for key in tables.keys() {
+        if !next.contains_key(key) {
+            changed.insert(key.clone());
+        }
+    }
+    *tables = next;
+    changed
+}
+
+pub(crate) fn diff_replace_dirty<V: PartialEq>(
+    tables: &mut BTreeMap<(String, String), V>,
+    dirty_keys: FxHashSet<(String, String)>,
+    mut ranked: BTreeMap<(String, String), V>,
+) -> FxHashSet<(String, String)> {
+    let mut changed = FxHashSet::default();
+    for key in dirty_keys {
+        let next_entry = ranked.remove(&key);
+        if tables.get(&key) != next_entry.as_ref() {
+            changed.insert(key.clone());
+            if let Some(val) = next_entry {
+                tables.insert(key, val);
+            } else {
+                tables.remove(&key);
+            }
+        }
+    }
+    changed
+}
+
+pub(crate) fn select_best_routes<K: Ord, R: Ord, M: Ord>(
+    candidates: BTreeMap<(String, String), BTreeMap<K, Vec<R>>>,
+    rank_key: impl Fn(&R) -> M,
+    same_nh: impl Fn(&R, &R) -> bool,
+) -> BTreeMap<(String, String), BTreeMap<K, Vec<R>>> {
+    let mut next = BTreeMap::new();
+    for (node_vrf, prefix_map) in candidates {
+        let mut selected = BTreeMap::new();
+        for (key, mut entries) in prefix_map {
+            let Some(best_key) = entries.iter().map(&rank_key).min() else {
+                continue;
+            };
+            entries.retain(|r| rank_key(r) == best_key);
+            entries.sort();
+            entries.dedup_by(|a, b| same_nh(a, b));
+            selected.insert(key, entries);
+        }
+        if !selected.is_empty() {
+            next.insert(node_vrf, selected);
+        }
+    }
+    next
+}
+
+pub(crate) fn append_vrf_rib_routes<K, R>(
+    device_name: &str,
+    tables: &BTreeMap<(String, String), BTreeMap<K, Vec<R>>>,
+    dynamic_by_vrf: &mut BTreeMap<String, Vec<RibRoute>>,
+    to_rib_route: impl Fn(&R) -> Option<RibRoute>,
+) {
+    let lower = (device_name.to_string(), String::new());
+    for ((node, vrf), routes_by_key) in tables
+        .range(lower..)
+        .take_while(|((n, _), _)| n == device_name)
+    {
+        debug_assert_eq!(node, device_name);
+        let out = dynamic_by_vrf.entry(vrf.clone()).or_default();
+        for routes in routes_by_key.values() {
+            for r in routes {
+                if let Some(rib_route) = to_rib_route(r) {
+                    out.push(rib_route);
+                }
+            }
+        }
+    }
 }
 
 /// Incrementally advances `eigrp_tables` in place for dirty `(node, vrf)` pairs only,
@@ -593,21 +695,14 @@ pub(crate) fn step_eigrp_tables_dirty(
 ) -> FxHashSet<(String, String)> {
     let rib_source = (packed_ribs, route_arena);
     if iter == 1 {
-        let next =
-            compute_next_eigrp_tables_with_source(snapshot, adjacencies, &rib_source, eigrp_tables);
-        let mut changed = FxHashSet::default();
-        for (key, val) in &next {
-            if eigrp_tables.get(key) != Some(val) {
-                changed.insert(key.clone());
-            }
-        }
-        for key in eigrp_tables.keys() {
-            if !next.contains_key(key) {
-                changed.insert(key.clone());
-            }
-        }
-        *eigrp_tables = next;
-        return changed;
+        let next = compute_next_eigrp_tables_with_source(
+            snapshot,
+            adjacencies,
+            &rib_source,
+            eigrp_tables,
+            None,
+        );
+        return diff_replace_full(eigrp_tables, next);
     }
 
     let dirty_keys = collect_dirty_eigrp_keys(
@@ -620,37 +715,43 @@ pub(crate) fn step_eigrp_tables_dirty(
         return FxHashSet::default();
     }
 
-    let mut candidates: EigrpTables = BTreeMap::new();
-    let proc_index = originate_eigrp_routes(
+    let ranked = compute_next_eigrp_tables_with_source(
         snapshot,
+        adjacencies,
         &rib_source,
         eigrp_tables,
         Some(&dirty_keys),
-        &mut candidates,
     );
-    propagate_eigrp_routes(
-        snapshot,
-        adjacencies,
-        &proc_index,
-        eigrp_tables,
-        Some(&dirty_keys),
-        &mut candidates,
-    );
-    let mut ranked = select_best_eigrp_routes(candidates);
+    diff_replace_dirty(eigrp_tables, dirty_keys, ranked)
+}
 
-    let mut changed = FxHashSet::default();
-    for key in dirty_keys {
-        let next_entry = ranked.remove(&key);
-        if eigrp_tables.get(&key) != next_entry.as_ref() {
-            changed.insert(key.clone());
-            if let Some(val) = next_entry {
-                eigrp_tables.insert(key, val);
-            } else {
-                eigrp_tables.remove(&key);
+pub(crate) fn collect_dirty_vrf_keys<'a, A>(
+    snapshot: &NetworkSnapshot,
+    prev_dirty_rib_vrfs: &FxHashSet<(String, String)>,
+    prev_dirty_proto_vrfs: &FxHashSet<(String, String)>,
+    adjacencies: &'a [A],
+    rib_affects_vrf: impl Fn(&NeutralConfig, &str) -> bool,
+    adj_endpoints: impl Fn(&'a A) -> (&'a str, &'a str, &'a str),
+) -> FxHashSet<(String, String)> {
+    let mut dirty_keys = FxHashSet::default();
+    for key in prev_dirty_rib_vrfs {
+        if snapshot
+            .devices()
+            .get(&key.0)
+            .is_some_and(|dev| rib_affects_vrf(&dev.neutral, &key.1))
+        {
+            dirty_keys.insert(key.clone());
+        }
+    }
+    if !prev_dirty_proto_vrfs.is_empty() {
+        for adj in adjacencies {
+            let (local_node, remote_node, vrf) = adj_endpoints(adj);
+            if prev_dirty_proto_vrfs.contains(&(remote_node.to_string(), vrf.to_string())) {
+                dirty_keys.insert((local_node.to_string(), vrf.to_string()));
             }
         }
     }
-    changed
+    dirty_keys
 }
 
 fn collect_dirty_eigrp_keys(
@@ -659,37 +760,37 @@ fn collect_dirty_eigrp_keys(
     prev_dirty_rib_vrfs: &FxHashSet<(String, String)>,
     prev_dirty_eigrp_vrfs: &FxHashSet<(String, String)>,
 ) -> FxHashSet<(String, String)> {
-    let mut dirty_keys: FxHashSet<(String, String)> = FxHashSet::default();
-    for key in prev_dirty_rib_vrfs {
-        if let Some(dev) = snapshot.devices().get(&key.0)
-            && dev.neutral.routing.eigrp_processes.iter().any(|p| {
-                p.vrf == key.1
+    let mut dirty_keys = collect_dirty_vrf_keys(
+        snapshot,
+        prev_dirty_rib_vrfs,
+        prev_dirty_eigrp_vrfs,
+        adjacencies,
+        |neutral, vrf| {
+            neutral.routing.eigrp_processes.iter().any(|p| {
+                p.vrf == vrf
                     && (p.redistribute_connected
                         || p.redistribute_static
                         || p.redistribute_bgp
                         || p.redistribute_ospf)
             })
-        {
+        },
+        |adj| {
+            (
+                adj.node.as_str(),
+                adj.remote_node.as_str(),
+                adj.vrf.as_str(),
+            )
+        },
+    );
+    for key in prev_dirty_eigrp_vrfs {
+        if snapshot.devices().get(&key.0).is_some_and(|dev| {
+            dev.neutral
+                .routing
+                .eigrp_processes
+                .iter()
+                .any(|p| p.vrf == key.1 && !p.redistribute_eigrp.is_empty())
+        }) {
             dirty_keys.insert(key.clone());
-        }
-    }
-    if !prev_dirty_eigrp_vrfs.is_empty() {
-        for key in prev_dirty_eigrp_vrfs {
-            if let Some(dev) = snapshot.devices().get(&key.0)
-                && dev
-                    .neutral
-                    .routing
-                    .eigrp_processes
-                    .iter()
-                    .any(|p| p.vrf == key.1 && !p.redistribute_eigrp.is_empty())
-            {
-                dirty_keys.insert(key.clone());
-            }
-        }
-        for adj in adjacencies {
-            if prev_dirty_eigrp_vrfs.contains(&(adj.remote_node.clone(), adj.vrf.clone())) {
-                dirty_keys.insert((adj.node.clone(), adj.vrf.clone()));
-            }
         }
     }
     dirty_keys
@@ -761,6 +862,53 @@ fn classful_major_prefix(prefix: IpPrefix) -> Option<IpPrefix> {
         .map(IpPrefix::V4)
 }
 
+const fn eigrp_local_entry(
+    prefix: IpPrefix,
+    is_external: bool,
+    admin_distance: u8,
+    min_bw_kbps: u32,
+    total_delay_tens_usec: u32,
+    metric: u32,
+) -> EigrpRouteEntry {
+    EigrpRouteEntry {
+        prefix,
+        is_external,
+        admin_distance,
+        min_bw_kbps,
+        total_delay_tens_usec,
+        metric,
+        egress_iface: None,
+        next_hop_ip: None,
+        advertiser_node: None,
+    }
+}
+
+fn eigrp_stored_delay(proc: &EigrpProcess, delay_tens_usec: u32, delay_psec: u64) -> u32 {
+    if proc.wide_metrics {
+        u32::try_from(delay_psec / 1_000).unwrap_or(u32::MAX)
+    } else {
+        delay_tens_usec
+    }
+}
+
+fn eigrp_seed_params(
+    proc: &EigrpProcess,
+    override_metric: Option<hier_config_ir::EigrpSeedMetric>,
+) -> (u32, u32, u32) {
+    let seed = proc.effective_seed_metric(override_metric);
+    let seed_delay_psec = u64::from(seed.delay_tens_usec).saturating_mul(10_000_000);
+    let stored_seed_delay = eigrp_stored_delay(proc, seed.delay_tens_usec, seed_delay_psec);
+    let seed_metric = compute_eigrp_route_metric(
+        proc,
+        seed.bandwidth_kbps,
+        seed.delay_tens_usec,
+        seed_delay_psec,
+        seed.load,
+        seed.reliability,
+    );
+    (seed.bandwidth_kbps, stored_seed_delay, seed_metric)
+}
+
 fn originate_eigrp_internal(
     model: &NeutralConfig,
     proc: &EigrpProcess,
@@ -773,11 +921,7 @@ fn originate_eigrp_internal(
         }
         let (bw, delay) = effective_interface_bw_delay(iface);
         let delay_psec = effective_interface_delay_psec(iface, bw);
-        let stored_delay = if proc.wide_metrics {
-            u32::try_from(delay_psec / 1_000).unwrap_or(u32::MAX)
-        } else {
-            delay
-        };
+        let stored_delay = eigrp_stored_delay(proc, delay, delay_psec);
         let metric = compute_eigrp_route_metric(
             proc,
             bw,
@@ -786,41 +930,27 @@ fn originate_eigrp_internal(
             DEFAULT_EIGRP_LOAD,
             DEFAULT_EIGRP_RELIABILITY,
         );
+        let mut push_int = |pfx: IpPrefix| {
+            internal_prefixes.insert(pfx);
+            table
+                .entry((proc.asn, pfx))
+                .or_default()
+                .push(eigrp_local_entry(
+                    pfx,
+                    false,
+                    proc.internal_ad,
+                    bw,
+                    stored_delay,
+                    metric,
+                ));
+        };
         for addr in iface.ipv4_addresses() {
             let prefix = canonical_prefix(IpPrefix::V4(*addr));
-            internal_prefixes.insert(prefix);
-            table
-                .entry((proc.asn, prefix))
-                .or_default()
-                .push(EigrpRouteEntry {
-                    prefix,
-                    is_external: false,
-                    admin_distance: proc.internal_ad,
-                    min_bw_kbps: bw,
-                    total_delay_tens_usec: stored_delay,
-                    metric,
-                    egress_iface: None,
-                    next_hop_ip: None,
-                    advertiser_node: None,
-                });
+            push_int(prefix);
             if proc.auto_summary
                 && let Some(summary) = classful_major_prefix(prefix)
             {
-                internal_prefixes.insert(summary);
-                table
-                    .entry((proc.asn, summary))
-                    .or_default()
-                    .push(EigrpRouteEntry {
-                        prefix: summary,
-                        is_external: false,
-                        admin_distance: proc.internal_ad,
-                        min_bw_kbps: bw,
-                        total_delay_tens_usec: stored_delay,
-                        metric,
-                        egress_iface: None,
-                        next_hop_ip: None,
-                        advertiser_node: None,
-                    });
+                push_int(summary);
             }
         }
     }
@@ -849,21 +979,7 @@ fn originate_eigrp_external<S: V4RedistRibSource>(
                 && bgp_allows_redistribute_internal(model, &proc.vrf),
             ospf: proc.redistribute_ospf,
         };
-        let seed = proc.effective_seed_metric(None);
-        let seed_delay_psec = u64::from(seed.delay_tens_usec).saturating_mul(10_000_000);
-        let stored_seed_delay = if proc.wide_metrics {
-            u32::try_from(seed_delay_psec / 1_000).unwrap_or(u32::MAX)
-        } else {
-            seed.delay_tens_usec
-        };
-        let seed_metric = compute_eigrp_route_metric(
-            proc,
-            seed.bandwidth_kbps,
-            seed.delay_tens_usec,
-            seed_delay_psec,
-            seed.load,
-            seed.reliability,
-        );
+        let (seed_bw, stored_seed_delay, seed_metric) = eigrp_seed_params(proc, None);
         ribs.for_each_redist_v4(
             device_name,
             &proc.vrf,
@@ -891,17 +1007,14 @@ fn originate_eigrp_external<S: V4RedistRibSource>(
                 table
                     .entry((proc.asn, prefix))
                     .or_default()
-                    .push(EigrpRouteEntry {
+                    .push(eigrp_local_entry(
                         prefix,
-                        is_external: true,
-                        admin_distance: proc.external_ad,
-                        min_bw_kbps: seed.bandwidth_kbps,
-                        total_delay_tens_usec: stored_seed_delay,
-                        metric: eff_metric,
-                        egress_iface: None,
-                        next_hop_ip: None,
-                        advertiser_node: None,
-                    });
+                        true,
+                        proc.external_ad,
+                        seed_bw,
+                        stored_seed_delay,
+                        eff_metric,
+                    ));
             },
         );
     }
@@ -999,6 +1112,16 @@ fn collect_eigrp_source_as_prefixes(
     prev_node_table: Option<&BTreeMap<(u32, IpPrefix), Vec<EigrpRouteEntry>>>,
 ) -> BTreeMap<IpPrefix, (u32, bool)> {
     let mut src_candidates: BTreeMap<IpPrefix, (u32, bool)> = BTreeMap::new();
+    let mut record = |prefix: IpPrefix, metric: u32, is_ext: bool| {
+        src_candidates
+            .entry(prefix)
+            .and_modify(|cur| {
+                if (is_ext, metric) < (cur.1, cur.0) {
+                    *cur = (metric, is_ext);
+                }
+            })
+            .or_insert((metric, is_ext));
+    };
 
     // 1. Connected/network-statement prefixes owned by the source EIGRP AS process.
     for src_proc in &model.routing.eigrp_processes {
@@ -1020,15 +1143,7 @@ fn collect_eigrp_source_as_prefixes(
                 DEFAULT_EIGRP_RELIABILITY,
             );
             for addr in iface.ipv4_addresses() {
-                let prefix = canonical_prefix(IpPrefix::V4(*addr));
-                src_candidates
-                    .entry(prefix)
-                    .and_modify(|cur| {
-                        if (false, m) < (cur.1, cur.0) {
-                            *cur = (m, false);
-                        }
-                    })
-                    .or_insert((m, false));
+                record(canonical_prefix(IpPrefix::V4(*addr)), m, false);
             }
         }
     }
@@ -1036,18 +1151,10 @@ fn collect_eigrp_source_as_prefixes(
     // 2. Learned (internal and external) routes from the source EIGRP AS table.
     if let Some(prev_map) = prev_node_table {
         for ((asn, prefix), routes) in prev_map {
-            if *asn != src_asn {
-                continue;
-            }
-            if let Some(best_r) = routes.iter().min_by_key(|r| (r.is_external, r.metric)) {
-                src_candidates
-                    .entry(*prefix)
-                    .and_modify(|cur| {
-                        if (best_r.is_external, best_r.metric) < (cur.1, cur.0) {
-                            *cur = (best_r.metric, best_r.is_external);
-                        }
-                    })
-                    .or_insert((best_r.metric, best_r.is_external));
+            if *asn == src_asn
+                && let Some(best_r) = routes.iter().min_by_key(|r| (r.is_external, r.metric))
+            {
+                record(*prefix, best_r.metric, best_r.is_external);
             }
         }
     }
@@ -1070,72 +1177,39 @@ fn originate_eigrp_inter_as_redistribution(
         }
         let src_candidates =
             collect_eigrp_source_as_prefixes(model, &proc.vrf, src_asn, prev_node_table);
-        let seed = proc.effective_seed_metric(entry.metric);
-        let seed_delay_psec = u64::from(seed.delay_tens_usec).saturating_mul(10_000_000);
-        let stored_seed_delay = if proc.wide_metrics {
-            u32::try_from(seed_delay_psec / 1_000).unwrap_or(u32::MAX)
-        } else {
-            seed.delay_tens_usec
-        };
-        let seed_metric = compute_eigrp_route_metric(
-            proc,
-            seed.bandwidth_kbps,
-            seed.delay_tens_usec,
-            seed_delay_psec,
-            seed.load,
-            seed.reliability,
-        );
+        let (seed_bw, stored_seed_delay, seed_metric) = eigrp_seed_params(proc, entry.metric);
 
         for (prefix, (src_metric, src_is_ext)) in src_candidates {
             if internal_prefixes.contains(&prefix) {
                 continue;
             }
-            let mut eff_metric = seed_metric;
-            if let Some(rm_name) = entry.route_map.as_deref() {
-                let Some(policy) = model.policy.route_policies.get(rm_name) else {
-                    continue;
-                };
-                let mut ctx = RoutePolicyContext::new(prefix);
-                ctx.metric = src_metric;
-                ctx.source_protocol = Some(if src_is_ext {
-                    EigrpSourceProtocol::EigrpExternal
-                } else {
-                    EigrpSourceProtocol::EigrpInternal
-                });
-                ctx.is_external_route = src_is_ext;
-                if !evaluate_route_policy_with_acls(
-                    policy,
-                    &mut ctx,
-                    &model.policy.prefix_lists,
-                    &model.policy.community_lists,
-                    &model.policy.as_path_lists,
-                    model.ipv4_acls_or_empty(),
-                ) {
-                    continue;
-                }
-                if ctx.metric != src_metric
-                    || policy
-                        .statements
-                        .iter()
-                        .any(|s| s.set_metric == Some(src_metric))
-                {
-                    eff_metric = ctx.metric;
-                }
-            }
+            let src_proto = if src_is_ext {
+                EigrpSourceProtocol::EigrpExternal
+            } else {
+                EigrpSourceProtocol::EigrpInternal
+            };
+            let Some(eff_metric) = eval_eigrp_redist_policy(
+                model,
+                entry.route_map.as_deref(),
+                prefix,
+                src_metric,
+                src_proto,
+                src_is_ext,
+                seed_metric,
+            ) else {
+                continue;
+            };
             table
                 .entry((proc.asn, prefix))
                 .or_default()
-                .push(EigrpRouteEntry {
+                .push(eigrp_local_entry(
                     prefix,
-                    is_external: true,
-                    admin_distance: proc.external_ad,
-                    min_bw_kbps: seed.bandwidth_kbps,
-                    total_delay_tens_usec: stored_seed_delay,
-                    metric: eff_metric,
-                    egress_iface: None,
-                    next_hop_ip: None,
-                    advertiser_node: None,
-                });
+                    true,
+                    proc.external_ad,
+                    seed_bw,
+                    stored_seed_delay,
+                    eff_metric,
+                ));
         }
     }
 }
@@ -1257,29 +1331,11 @@ fn propagate_eigrp_routes(
 }
 
 fn select_best_eigrp_routes(candidates: EigrpTables) -> EigrpTables {
-    let mut next: EigrpTables = BTreeMap::new();
-    for (node_vrf, prefix_map) in candidates {
-        let mut selected = BTreeMap::new();
-        for (asn_prefix, mut entries) in prefix_map {
-            let Some(best_key) = entries
-                .iter()
-                .map(|r| (r.is_external, r.admin_distance, r.metric))
-                .min()
-            else {
-                continue;
-            };
-            entries.retain(|r| (r.is_external, r.admin_distance, r.metric) == best_key);
-            entries.sort();
-            entries.dedup_by(|a, b| {
-                a.egress_iface == b.egress_iface && a.next_hop_ip == b.next_hop_ip
-            });
-            selected.insert(asn_prefix, entries);
-        }
-        if !selected.is_empty() {
-            next.insert(node_vrf, selected);
-        }
-    }
-    next
+    select_best_routes(
+        candidates,
+        |r| (r.is_external, r.admin_distance, r.metric),
+        |a, b| a.egress_iface == b.egress_iface && a.next_hop_ip == b.next_hop_ip,
+    )
 }
 
 /// Appends remote EIGRP routes for `device_name` into `dynamic_by_vrf`.
@@ -1288,36 +1344,26 @@ pub fn append_eigrp_rib_routes(
     tables: &EigrpTables,
     dynamic_by_vrf: &mut BTreeMap<String, Vec<RibRoute>>,
 ) {
-    let lower = (device_name.to_string(), String::new());
-    for ((node, vrf), routes_by_key) in tables
-        .range(lower..)
-        .take_while(|((n, _), _)| n == device_name)
-    {
-        debug_assert_eq!(node, device_name);
-        let out = dynamic_by_vrf.entry(vrf.clone()).or_default();
-        for routes in routes_by_key.values() {
-            for r in routes {
-                let (Some(iface), Some(nh_ip)) = (&r.egress_iface, r.next_hop_ip) else {
-                    continue;
-                };
-                out.push(RibRoute {
-                    prefix: r.prefix,
-                    protocol: if r.is_external {
-                        RouteProtocol::EigrpExternal
-                    } else {
-                        RouteProtocol::EigrpInternal
-                    },
-                    admin_distance: r.admin_distance,
-                    metric: r.metric,
-                    next_hop: RibNextHop::InterfaceAndIp {
-                        interface: iface.clone(),
-                        address: nh_ip,
-                    },
-                    tag: None,
-                });
-            }
-        }
-    }
+    append_vrf_rib_routes(device_name, tables, dynamic_by_vrf, |r| {
+        let (Some(iface), Some(nh_ip)) = (&r.egress_iface, r.next_hop_ip) else {
+            return None;
+        };
+        Some(RibRoute {
+            prefix: r.prefix,
+            protocol: if r.is_external {
+                RouteProtocol::EigrpExternal
+            } else {
+                RouteProtocol::EigrpInternal
+            },
+            admin_distance: r.admin_distance,
+            metric: r.metric,
+            next_hop: RibNextHop::InterfaceAndIp {
+                interface: iface.clone(),
+                address: nh_ip,
+            },
+            tag: None,
+        })
+    });
 }
 
 /// Directed RIP neighbor link between two non-passive RIP interfaces in the same VRF.
@@ -1335,45 +1381,31 @@ pub(crate) fn compute_rip_peerings(
     topology: &SynthesizedTopology,
 ) -> Vec<RipPeering> {
     let mut peerings = Vec::new();
-    for edge in topology.layer3.edges() {
-        if edge.node1.node == edge.node2.node || !edge.ip1.is_ipv4() || !edge.ip2.is_ipv4() {
-            continue;
-        }
-        let (Some(dev1), Some(dev2)) = (
-            snapshot.devices().get(&edge.node1.node),
-            snapshot.devices().get(&edge.node2.node),
-        ) else {
-            continue;
-        };
-        let (Some(iface1), Some(iface2)) = (
-            dev1.neutral.interfaces.get(&edge.node1.interface),
-            dev2.neutral.interfaces.get(&edge.node2.interface),
-        ) else {
-            continue;
-        };
-        let vrf1 = iface1.vrf().unwrap_or(DEFAULT_VRF);
-        let vrf2 = iface2.vrf().unwrap_or(DEFAULT_VRF);
-        if vrf1 != vrf2 {
-            continue;
-        }
-
-        let active1 = dev1.neutral.routing.rip_processes.iter().any(|p| {
-            interface_matches_rip_process(iface1, p) && !p.is_interface_passive(&iface1.name)
-        });
-        let active2 = dev2.neutral.routing.rip_processes.iter().any(|p| {
-            interface_matches_rip_process(iface2, p) && !p.is_interface_passive(&iface2.name)
-        });
-
-        if active1 && active2 {
-            peerings.push(RipPeering {
-                node: edge.node1.node.clone(),
-                vrf: vrf1.to_string(),
-                interface: edge.node1.interface.clone(),
-                remote_node: edge.node2.node.clone(),
-                remote_ip: edge.ip2,
+    for_each_ipv4_l3_edge_pair(
+        snapshot,
+        topology,
+        |edge, model1, iface1, model2, iface2| {
+            let vrf1 = iface1.vrf().unwrap_or(DEFAULT_VRF);
+            if vrf1 != iface2.vrf().unwrap_or(DEFAULT_VRF) {
+                return;
+            }
+            let active1 = model1.routing.rip_processes.iter().any(|p| {
+                interface_matches_rip_process(iface1, p) && !p.is_interface_passive(&iface1.name)
             });
-        }
-    }
+            let active2 = model2.routing.rip_processes.iter().any(|p| {
+                interface_matches_rip_process(iface2, p) && !p.is_interface_passive(&iface2.name)
+            });
+            if active1 && active2 {
+                peerings.push(RipPeering {
+                    node: edge.node1.node.clone(),
+                    vrf: vrf1.to_string(),
+                    interface: edge.node1.interface.clone(),
+                    remote_node: edge.node2.node.clone(),
+                    remote_ip: edge.ip2,
+                });
+            }
+        },
+    );
     peerings.sort();
     peerings.dedup();
     peerings
@@ -1391,6 +1423,32 @@ pub fn compute_next_rip_tables(
     compute_next_rip_tables_with_default_metric(snapshot, topology, ribs, prev, None)
 }
 
+fn compute_next_rip_tables_filtered<S: V4RedistRibSource>(
+    snapshot: &NetworkSnapshot,
+    peerings: &[RipPeering],
+    ribs: &S,
+    prev: &RipTables,
+    dirty_filter: Option<&FxHashSet<(String, String)>>,
+    default_metric_by_node_vrf: Option<&BTreeMap<(String, String), u32>>,
+) -> RipTables {
+    let mut candidates: RipTables = BTreeMap::new();
+    let ad_by_node_vrf = originate_rip_routes(
+        snapshot,
+        ribs,
+        dirty_filter,
+        default_metric_by_node_vrf,
+        &mut candidates,
+    );
+    propagate_rip_routes(
+        peerings,
+        &ad_by_node_vrf,
+        prev,
+        dirty_filter,
+        &mut candidates,
+    );
+    select_best_rip_routes(candidates)
+}
+
 /// Computes one fixed-point Bellman-Ford iteration of RIP routing tables with optional
 /// per-`(device, vrf)` `default-metric` overrides for redistributed routes.
 #[must_use]
@@ -1401,17 +1459,15 @@ pub fn compute_next_rip_tables_with_default_metric(
     prev: &RipTables,
     default_metric_by_node_vrf: Option<&BTreeMap<(String, String), u32>>,
 ) -> RipTables {
-    let mut candidates: RipTables = BTreeMap::new();
-    let ad_by_node_vrf = originate_rip_routes(
+    let peerings = compute_rip_peerings(snapshot, topology);
+    compute_next_rip_tables_filtered(
         snapshot,
+        &peerings,
         ribs,
+        prev,
         None,
         default_metric_by_node_vrf,
-        &mut candidates,
-    );
-    let peerings = compute_rip_peerings(snapshot, topology);
-    propagate_rip_routes(&peerings, &ad_by_node_vrf, prev, None, &mut candidates);
-    select_best_rip_routes(candidates)
+    )
 }
 
 /// Incrementally advances `rip_tables` in place for dirty `(node, vrf)` pairs only,
@@ -1429,80 +1485,50 @@ pub(crate) fn step_rip_tables_dirty(
 ) -> FxHashSet<(String, String)> {
     let rib_source = (packed_ribs, route_arena);
     if iter == 1 {
-        let mut candidates: RipTables = BTreeMap::new();
-        let ad_by_node_vrf =
-            originate_rip_routes(snapshot, &rib_source, None, None, &mut candidates);
-        propagate_rip_routes(peerings, &ad_by_node_vrf, rip_tables, None, &mut candidates);
-        let next = select_best_rip_routes(candidates);
-        let mut changed = FxHashSet::default();
-        for (key, val) in &next {
-            if rip_tables.get(key) != Some(val) {
-                changed.insert(key.clone());
-            }
-        }
-        for key in rip_tables.keys() {
-            if !next.contains_key(key) {
-                changed.insert(key.clone());
-            }
-        }
-        *rip_tables = next;
-        return changed;
+        let next = compute_next_rip_tables_filtered(
+            snapshot,
+            peerings,
+            &rib_source,
+            rip_tables,
+            None,
+            None,
+        );
+        return diff_replace_full(rip_tables, next);
     }
 
-    let mut dirty_keys: FxHashSet<(String, String)> = FxHashSet::default();
-    for key in prev_dirty_rib_vrfs {
-        if let Some(dev) = snapshot.devices().get(&key.0)
-            && dev
-                .neutral
+    let dirty_keys = collect_dirty_vrf_keys(
+        snapshot,
+        prev_dirty_rib_vrfs,
+        prev_rip_changed_keys,
+        peerings,
+        |neutral, vrf| {
+            neutral
                 .routing
                 .rip_processes
                 .iter()
-                .any(|p| p.vrf == key.1 && (p.redistribute_connected || p.redistribute_static))
-        {
-            dirty_keys.insert(key.clone());
-        }
-    }
-    if !prev_rip_changed_keys.is_empty() {
-        for peer in peerings {
-            if prev_rip_changed_keys.contains(&(peer.remote_node.clone(), peer.vrf.clone())) {
-                dirty_keys.insert((peer.node.clone(), peer.vrf.clone()));
-            }
-        }
-    }
+                .any(|p| p.vrf == vrf && (p.redistribute_connected || p.redistribute_static))
+        },
+        |peer| {
+            (
+                peer.node.as_str(),
+                peer.remote_node.as_str(),
+                peer.vrf.as_str(),
+            )
+        },
+    );
     if dirty_keys.is_empty() {
         return FxHashSet::default();
     }
 
-    let mut candidates: RipTables = BTreeMap::new();
-    let ad_by_node_vrf = originate_rip_routes(
+    let ranked = compute_next_rip_tables_filtered(
         snapshot,
-        &rib_source,
-        Some(&dirty_keys),
-        None,
-        &mut candidates,
-    );
-    propagate_rip_routes(
         peerings,
-        &ad_by_node_vrf,
+        &rib_source,
         rip_tables,
         Some(&dirty_keys),
-        &mut candidates,
+        None,
     );
-    let mut ranked = select_best_rip_routes(candidates);
-
-    let mut changed = FxHashSet::default();
-    for key in dirty_keys {
-        let next_entry = ranked.remove(&key);
-        if rip_tables.get(&key) != next_entry.as_ref() {
-            changed.insert(key.clone());
-            if let Some(val) = next_entry {
-                rip_tables.insert(key, val);
-            } else {
-                rip_tables.remove(&key);
-            }
-        }
-    }
-    changed
+    diff_replace_dirty(rip_tables, dirty_keys, ranked)
 }
 
 fn originate_rip_routes<'a, S: V4RedistRibSource>(
@@ -1531,6 +1557,16 @@ fn originate_rip_routes<'a, S: V4RedistRibSource>(
             );
             let table = candidates.entry(key).or_default();
 
+            let mut push_local = |prefix: IpPrefix, hops: u32| {
+                table.entry(prefix).or_default().push(RipRouteEntry {
+                    prefix,
+                    admin_distance: proc.admin_distance,
+                    hops,
+                    egress_iface: None,
+                    next_hop_ip: None,
+                    advertiser_node: None,
+                });
+            };
             let mut internal_prefixes = BTreeSet::new();
             for iface in device.neutral.interfaces.values() {
                 if !interface_matches_rip_process(iface, proc) {
@@ -1539,14 +1575,7 @@ fn originate_rip_routes<'a, S: V4RedistRibSource>(
                 for addr in iface.ipv4_addresses() {
                     let prefix = canonical_prefix(IpPrefix::V4(*addr));
                     internal_prefixes.insert(prefix);
-                    table.entry(prefix).or_default().push(RipRouteEntry {
-                        prefix,
-                        admin_distance: proc.admin_distance,
-                        hops: 0,
-                        egress_iface: None,
-                        next_hop_ip: None,
-                        advertiser_node: None,
-                    });
+                    push_local(prefix, 0);
                 }
             }
 
@@ -1564,17 +1593,9 @@ fn originate_rip_routes<'a, S: V4RedistRibSource>(
                         ospf: false,
                     },
                     |prefix, _proto, _metric| {
-                        if internal_prefixes.contains(&prefix) {
-                            return;
+                        if !internal_prefixes.contains(&prefix) {
+                            push_local(prefix, seed_hops);
                         }
-                        table.entry(prefix).or_default().push(RipRouteEntry {
-                            prefix,
-                            admin_distance: proc.admin_distance,
-                            hops: seed_hops,
-                            egress_iface: None,
-                            next_hop_ip: None,
-                            advertiser_node: None,
-                        });
                     },
                 );
             }
@@ -1629,25 +1650,11 @@ fn propagate_rip_routes(
 }
 
 fn select_best_rip_routes(candidates: RipTables) -> RipTables {
-    let mut next: RipTables = BTreeMap::new();
-    for (node_vrf, prefix_map) in candidates {
-        let mut selected = BTreeMap::new();
-        for (prefix, mut entries) in prefix_map {
-            let Some(best_key) = entries.iter().map(|r| (r.hops, r.admin_distance)).min() else {
-                continue;
-            };
-            entries.retain(|r| (r.hops, r.admin_distance) == best_key);
-            entries.sort();
-            entries.dedup_by(|a, b| {
-                a.egress_iface == b.egress_iface && a.next_hop_ip == b.next_hop_ip
-            });
-            selected.insert(prefix, entries);
-        }
-        if !selected.is_empty() {
-            next.insert(node_vrf, selected);
-        }
-    }
-    next
+    select_best_routes(
+        candidates,
+        |r| (r.hops, r.admin_distance),
+        |a, b| a.egress_iface == b.egress_iface && a.next_hop_ip == b.next_hop_ip,
+    )
 }
 
 /// Appends remote RIP routes (`hops >= 1`) for `device_name` into `dynamic_by_vrf`.
@@ -1656,30 +1663,20 @@ pub fn append_rip_rib_routes(
     tables: &RipTables,
     dynamic_by_vrf: &mut BTreeMap<String, Vec<RibRoute>>,
 ) {
-    let lower = (device_name.to_string(), String::new());
-    for ((node, vrf), routes_by_prefix) in tables
-        .range(lower..)
-        .take_while(|((n, _), _)| n == device_name)
-    {
-        debug_assert_eq!(node, device_name);
-        let out = dynamic_by_vrf.entry(vrf.clone()).or_default();
-        for routes in routes_by_prefix.values() {
-            for r in routes {
-                let (Some(iface), Some(nh_ip)) = (&r.egress_iface, r.next_hop_ip) else {
-                    continue;
-                };
-                out.push(RibRoute {
-                    prefix: r.prefix,
-                    protocol: RouteProtocol::Rip,
-                    admin_distance: r.admin_distance,
-                    metric: r.hops,
-                    next_hop: RibNextHop::InterfaceAndIp {
-                        interface: iface.clone(),
-                        address: nh_ip,
-                    },
-                    tag: None,
-                });
-            }
-        }
-    }
+    append_vrf_rib_routes(device_name, tables, dynamic_by_vrf, |r| {
+        let (Some(iface), Some(nh_ip)) = (&r.egress_iface, r.next_hop_ip) else {
+            return None;
+        };
+        Some(RibRoute {
+            prefix: r.prefix,
+            protocol: RouteProtocol::Rip,
+            admin_distance: r.admin_distance,
+            metric: r.hops,
+            next_hop: RibNextHop::InterfaceAndIp {
+                interface: iface.clone(),
+                address: nh_ip,
+            },
+            tag: None,
+        })
+    });
 }

@@ -7,46 +7,51 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, Tree};
-use hier_config_dataplane::{Dataplane, Flow, StartLocation, TcpFlags};
+use hier_config_core::Platform;
+use hier_config_dataplane::{Dataplane, StartLocation};
 use hier_config_ir::{
     AclAction, DeviceRole, EigrpInterfaceConfig, FhrpProtocol, FirstHopRedundancyGroup, IpPrefix,
-    Ipv4Prefix, MlagDomain, NeutralConfig, NeutralDeviceConfig, NeutralInterface, SecurityZone,
-    StaticRoute, StaticRouteNextHop, StpConfig, SwitchportMode, ZonePolicyRule,
+    Ipv4Prefix, MlagDomain, NeutralDeviceConfig, NeutralInterface, SecurityZone, StaticRoute,
+    StpConfig, SwitchportMode, ZonePolicyRule,
 };
 use hier_config_questions::{
     ControlPlaneSecurityKind, ControlPlaneSecurityQuestion, RecoverySloPolicy, ResiliencyIssueKind,
     ResiliencyProbeFlow, ResiliencyScannerQuestion, RouteLeakScenario, RouteLeakSimulationQuestion,
     find_resiliency_issues,
 };
-use hier_config_topology::{HostEndpoint, Layer1Topology, NetworkSnapshot, NodeInterface};
+use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
 
-fn parse_device(platform: Platform, raw: &str) -> NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, raw).expect("parse config");
-    lower_tree(&tree).expect("lower config")
-}
-
-fn ipv4(a: u8, b: u8, c: u8, d: u8, len: u8) -> Ipv4Prefix {
-    Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), len).expect("valid ipv4 prefix")
-}
+use crate::common::{
+    add_v4, host_v4, iface_v4, named_config, parse_device, static_route_v4_ad,
+    tcp_syn_flow as tcp_flow, v4 as ipv4,
+};
 
 fn make_dev(hostname: &str) -> NeutralDeviceConfig {
-    let mut dev = NeutralDeviceConfig::from_model(NeutralConfig::new());
-    dev.neutral.system.hostname = Some(hostname.to_string());
-    dev
+    NeutralDeviceConfig::from_model(named_config(hostname))
 }
 
-fn tcp_flow(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, src_port: u16, dst_port: u16) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src_ip),
-        dst_ip: IpAddr::V4(dst_ip),
-        ip_protocol: 6,
-        src_port,
-        dst_port,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::from_bits(0x02),
+fn issues_of(
+    dp: &Dataplane,
+    kind: ResiliencyIssueKind,
+) -> Vec<hier_config_questions::ResiliencyIssue> {
+    find_resiliency_issues(dp)
+        .into_iter()
+        .filter(|i| i.kind == kind)
+        .collect()
+}
+
+fn make_zone(name: &str, ifaces: &[&str]) -> SecurityZone {
+    SecurityZone {
+        name: name.to_string(),
+        interfaces: ifaces.iter().map(|s| (*s).to_string()).collect(),
+        intra_zone_action: AclAction::Permit,
+    }
+}
+
+fn tracked_route(prefix: Ipv4Prefix, nh: Ipv4Addr, ad: u8, track_id: u32) -> StaticRoute {
+    StaticRoute {
+        track_id: Some(track_id),
+        ..static_route_v4_ad(prefix, nh, Some(ad))
     }
 }
 
@@ -123,11 +128,10 @@ fn mlag_orphan_port_detected_and_cleared_when_remediated() {
         .insert("Ethernet10".to_string(), orphan);
 
     let snap_broken = NetworkSnapshot::new().with_device("leaf1", leaf.clone());
-    let dp_broken = Dataplane::from_snapshot(&snap_broken);
-    let broken_orphans: Vec<_> = find_resiliency_issues(&dp_broken)
-        .into_iter()
-        .filter(|i| i.kind == ResiliencyIssueKind::MlagOrphanPort)
-        .collect();
+    let broken_orphans = issues_of(
+        &Dataplane::from_snapshot(&snap_broken),
+        ResiliencyIssueKind::MlagOrphanPort,
+    );
     assert_eq!(broken_orphans.len(), 1);
     assert_eq!(broken_orphans[0].resource.as_deref(), Some("Ethernet10"));
 
@@ -138,12 +142,13 @@ fn mlag_orphan_port_detected_and_cleared_when_remediated() {
         .expect("eth10")
         .set_bundle_id("Port-Channel20");
     let snap_fixed = NetworkSnapshot::new().with_device("leaf1", leaf);
-    let dp_fixed = Dataplane::from_snapshot(&snap_fixed);
-    let fixed_orphans: Vec<_> = find_resiliency_issues(&dp_fixed)
-        .into_iter()
-        .filter(|i| i.kind == ResiliencyIssueKind::MlagOrphanPort)
-        .collect();
-    assert!(fixed_orphans.is_empty());
+    assert!(
+        issues_of(
+            &Dataplane::from_snapshot(&snap_fixed),
+            ResiliencyIssueKind::MlagOrphanPort
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -157,108 +162,85 @@ ip route 198.51.100.0/24 192.0.2.2
 ";
     let mut dev = parse_device(Platform::AristaEos, raw_untracked);
     let snap_broken = NetworkSnapshot::new().with_device("edge1", dev.clone());
-    let dp_broken = Dataplane::from_snapshot(&snap_broken);
-    let untracked: Vec<_> = find_resiliency_issues(&dp_broken)
-        .into_iter()
-        .filter(|i| i.kind == ResiliencyIssueKind::UntrackedStaticRoute)
-        .collect();
-    assert_eq!(untracked.len(), 1);
+    assert_eq!(
+        issues_of(
+            &Dataplane::from_snapshot(&snap_broken),
+            ResiliencyIssueKind::UntrackedStaticRoute
+        )
+        .len(),
+        1
+    );
 
     // Remediate: attach track_id = Some(1)
     for r in &mut dev.neutral.routing.static_routes {
         r.track_id = Some(1);
     }
     let snap_fixed = NetworkSnapshot::new().with_device("edge1", dev);
-    let dp_fixed = Dataplane::from_snapshot(&snap_fixed);
-    let fixed: Vec<_> = find_resiliency_issues(&dp_fixed)
-        .into_iter()
-        .filter(|i| i.kind == ResiliencyIssueKind::UntrackedStaticRoute)
-        .collect();
-    assert!(fixed.is_empty());
+    assert!(
+        issues_of(
+            &Dataplane::from_snapshot(&snap_fixed),
+            ResiliencyIssueKind::UntrackedStaticRoute
+        )
+        .is_empty()
+    );
 }
 
 #[test]
 fn fhrp_stp_trombone_detected_and_cleared_when_aligned() {
+    let mk_sw = |name: &str, stp_prio: u16, cidr: &str, vrrp_prio: u16| {
+        let mut sw = make_dev(name);
+        sw.neutral.switching_mut().stp = Some(StpConfig {
+            bridge_priority: Some(stp_prio),
+            ..StpConfig::default()
+        });
+        let mut e1 = NeutralInterface::new("Ethernet1");
+        e1.l2_mut().mode = Some(SwitchportMode::Trunk);
+        e1.l2_mut().allowed_vlans.insert(20);
+        sw.neutral.interfaces.insert("Ethernet1".to_string(), e1);
+        let mut v20 = iface_v4("Vlan20", cidr);
+        v20.protocols_mut()
+            .fhrp_groups
+            .push(FirstHopRedundancyGroup {
+                protocol: FhrpProtocol::Vrrp,
+                group_id: 20,
+                virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)),
+                priority: vrrp_prio,
+                preempt: true,
+                auth: None,
+                virtual_mac: None,
+            });
+        sw.neutral.interfaces.insert("Vlan20".to_string(), v20);
+        sw
+    };
     let build_pair = |sw1_vrrp_prio: u16, sw2_vrrp_prio: u16| {
-        let mut sw1 = make_dev("sw1");
-        sw1.neutral.switching_mut().stp = Some(StpConfig {
-            bridge_priority: Some(4096),
-            ..StpConfig::default()
-        });
-        let mut sw1_e1 = NeutralInterface::new("Ethernet1");
-        sw1_e1.l2_mut().mode = Some(SwitchportMode::Trunk);
-        sw1_e1.l2_mut().allowed_vlans.insert(20);
-        sw1.neutral
-            .interfaces
-            .insert("Ethernet1".to_string(), sw1_e1);
-        let mut sw1_v20 = NeutralInterface::new("Vlan20");
-        sw1_v20.l3_mut().ipv4_addresses.push(ipv4(10, 20, 0, 2, 24));
-        sw1_v20
-            .protocols_mut()
-            .fhrp_groups
-            .push(FirstHopRedundancyGroup {
-                protocol: FhrpProtocol::Vrrp,
-                group_id: 20,
-                virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)),
-                priority: sw1_vrrp_prio,
-                preempt: true,
-                virtual_mac: None,
-                auth: None,
-            });
-        sw1.neutral.interfaces.insert("Vlan20".to_string(), sw1_v20);
-
-        let mut sw2 = make_dev("sw2");
-        sw2.neutral.switching_mut().stp = Some(StpConfig {
-            bridge_priority: Some(32_768),
-            ..StpConfig::default()
-        });
-        let mut sw2_e1 = NeutralInterface::new("Ethernet1");
-        sw2_e1.l2_mut().mode = Some(SwitchportMode::Trunk);
-        sw2_e1.l2_mut().allowed_vlans.insert(20);
-        sw2.neutral
-            .interfaces
-            .insert("Ethernet1".to_string(), sw2_e1);
-        let mut sw2_v20 = NeutralInterface::new("Vlan20");
-        sw2_v20.l3_mut().ipv4_addresses.push(ipv4(10, 20, 0, 3, 24));
-        sw2_v20
-            .protocols_mut()
-            .fhrp_groups
-            .push(FirstHopRedundancyGroup {
-                protocol: FhrpProtocol::Vrrp,
-                group_id: 20,
-                virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)),
-                priority: sw2_vrrp_prio,
-                preempt: true,
-                virtual_mac: None,
-                auth: None,
-            });
-        sw2.neutral.interfaces.insert("Vlan20".to_string(), sw2_v20);
-
         let l1 = Layer1Topology::new().with_bidirectional_edge(
             NodeInterface::new("sw1", "Ethernet1"),
             NodeInterface::new("sw2", "Ethernet1"),
         );
         NetworkSnapshot::new()
-            .with_device("sw1", sw1)
-            .with_device("sw2", sw2)
+            .with_device("sw1", mk_sw("sw1", 4096, "10.20.0.2/24", sw1_vrrp_prio))
+            .with_device("sw2", mk_sw("sw2", 32_768, "10.20.0.3/24", sw2_vrrp_prio))
             .with_layer1(l1)
     };
 
     // Misaligned: sw1 is STP root, sw2 is VRRP active.
-    let dp_bad = Dataplane::from_snapshot(&build_pair(100, 200));
-    let bad: Vec<_> = find_resiliency_issues(&dp_bad)
-        .into_iter()
-        .filter(|i| i.kind == ResiliencyIssueKind::FhrpStpTrombone)
-        .collect();
-    assert_eq!(bad.len(), 1);
+    assert_eq!(
+        issues_of(
+            &Dataplane::from_snapshot(&build_pair(100, 200)),
+            ResiliencyIssueKind::FhrpStpTrombone
+        )
+        .len(),
+        1
+    );
 
     // Aligned: sw1 is both STP root and VRRP active.
-    let dp_ok = Dataplane::from_snapshot(&build_pair(200, 100));
-    let ok: Vec<_> = find_resiliency_issues(&dp_ok)
-        .into_iter()
-        .filter(|i| i.kind == ResiliencyIssueKind::FhrpStpTrombone)
-        .collect();
-    assert!(ok.is_empty());
+    assert!(
+        issues_of(
+            &Dataplane::from_snapshot(&build_pair(200, 100)),
+            ResiliencyIssueKind::FhrpStpTrombone
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -279,52 +261,17 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
     //   - reverse on r-right loses its primary route via 10.2.3.1 (AD 10) and fails over to fw-b (10.2.2.1, AD 20),
     //     where fw-b has NO session for the return packet -> stateful drop + asymmetric firewall bypass!
     let mut r_left = make_dev("r-left");
-    let mut rl_lan = NeutralInterface::new("Ethernet0");
-    rl_lan.l3_mut().ipv4_addresses.push(ipv4(192, 0, 2, 1, 24));
-    let mut rl_fwa = NeutralInterface::new("Ethernet1");
-    rl_fwa.l3_mut().ipv4_addresses.push(ipv4(10, 1, 1, 1, 30));
-    let mut rl_fwb = NeutralInterface::new("Ethernet2");
-    rl_fwb.l3_mut().ipv4_addresses.push(ipv4(10, 1, 2, 1, 30));
-    r_left
-        .neutral
-        .interfaces
-        .insert("Ethernet0".to_string(), rl_lan);
-    r_left
-        .neutral
-        .interfaces
-        .insert("Ethernet1".to_string(), rl_fwa);
-    r_left
-        .neutral
-        .interfaces
-        .insert("Ethernet2".to_string(), rl_fwb);
-    r_left.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 1, 1, 2)),
-        },
-        admin_distance: Some(10),
-        tag: None,
-        track_id: Some(1),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-    r_left.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 1, 2, 2)),
-        },
-        admin_distance: Some(20),
-        tag: None,
-        track_id: Some(2),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    for (n, c) in [
+        ("Ethernet0", "192.0.2.1/24"),
+        ("Ethernet1", "10.1.1.1/30"),
+        ("Ethernet2", "10.1.2.1/30"),
+    ] {
+        add_v4(&mut r_left.neutral, n, c);
+    }
+    r_left.neutral.routing.static_routes.extend([
+        tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 1, 1, 2), 10, 1),
+        tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 1, 2, 2), 20, 2),
+    ]);
 
     let allow_trust_to_untrust = Arc::new(
         ZonePolicyRule::new("allow-outbound", AclAction::Permit)
@@ -332,209 +279,77 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
             .with_dst_zone("untrust"),
     );
 
-    let mut fw_a = make_dev("fw-a");
-    fw_a.neutral.system.device_role = Some(DeviceRole::Firewall);
-    let mut fwa_e1 = NeutralInterface::new("Ethernet1");
-    fwa_e1.l3_mut().ipv4_addresses.push(ipv4(10, 1, 1, 2, 30));
-    let mut fwa_e2 = NeutralInterface::new("Ethernet2");
-    fwa_e2.l3_mut().ipv4_addresses.push(ipv4(10, 2, 1, 1, 30));
-    let mut fwa_e3 = NeutralInterface::new("Ethernet3");
-    fwa_e3.l3_mut().ipv4_addresses.push(ipv4(10, 2, 3, 1, 30));
-    fw_a.neutral
-        .interfaces
-        .insert("Ethernet1".to_string(), fwa_e1);
-    fw_a.neutral
-        .interfaces
-        .insert("Ethernet2".to_string(), fwa_e2);
-    fw_a.neutral
-        .interfaces
-        .insert("Ethernet3".to_string(), fwa_e3);
-    fw_a.neutral.security_mut().security_zones.insert(
-        "trust".to_string(),
-        SecurityZone {
-            name: "trust".to_string(),
-            interfaces: ["Ethernet1".to_string()].into_iter().collect(),
-            intra_zone_action: AclAction::Permit,
-        },
+    let mk_fw =
+        |name: &str, ifaces: &[(&str, &str)], untrust_ifs: &[&str], routes: [StaticRoute; 2]| {
+            let mut fw = make_dev(name);
+            fw.neutral.system.device_role = Some(DeviceRole::Firewall);
+            for &(n, c) in ifaces {
+                add_v4(&mut fw.neutral, n, c);
+            }
+            fw.neutral
+                .security_mut()
+                .security_zones
+                .insert("trust".to_string(), make_zone("trust", &["Ethernet1"]));
+            fw.neutral
+                .security_mut()
+                .security_zones
+                .insert("untrust".to_string(), make_zone("untrust", untrust_ifs));
+            fw.neutral
+                .security_mut()
+                .zone_policies
+                .push(Arc::clone(&allow_trust_to_untrust));
+            fw.neutral.routing.static_routes.extend(routes);
+            fw
+        };
+    let fw_a = mk_fw(
+        "fw-a",
+        &[
+            ("Ethernet1", "10.1.1.2/30"),
+            ("Ethernet2", "10.2.1.1/30"),
+            ("Ethernet3", "10.2.3.1/30"),
+        ],
+        &["Ethernet2", "Ethernet3"],
+        [
+            tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 2, 1, 2), 10, 1),
+            tracked_route(ipv4(192, 0, 2, 0, 24), Ipv4Addr::new(10, 1, 1, 1), 10, 1),
+        ],
     );
-    fw_a.neutral.security_mut().security_zones.insert(
-        "untrust".to_string(),
-        SecurityZone {
-            name: "untrust".to_string(),
-            interfaces: ["Ethernet2".to_string(), "Ethernet3".to_string()]
-                .into_iter()
-                .collect(),
-            intra_zone_action: AclAction::Permit,
-        },
+    let fw_b = mk_fw(
+        "fw-b",
+        &[("Ethernet1", "10.1.2.2/30"), ("Ethernet2", "10.2.2.1/30")],
+        &["Ethernet2"],
+        [
+            tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 2, 2, 2), 10, 1),
+            tracked_route(ipv4(192, 0, 2, 0, 24), Ipv4Addr::new(10, 1, 2, 1), 10, 1),
+        ],
     );
-    fw_a.neutral
-        .security_mut()
-        .zone_policies
-        .push(Arc::clone(&allow_trust_to_untrust));
-    fw_a.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 2, 1, 2)),
-        },
-        admin_distance: Some(10),
-        tag: None,
-        track_id: Some(1),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-    fw_a.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(192, 0, 2, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1)),
-        },
-        admin_distance: Some(10),
-        tag: None,
-        track_id: Some(1),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-
-    let mut fw_b = make_dev("fw-b");
-    fw_b.neutral.system.device_role = Some(DeviceRole::Firewall);
-    let mut fwb_e1 = NeutralInterface::new("Ethernet1");
-    fwb_e1.l3_mut().ipv4_addresses.push(ipv4(10, 1, 2, 2, 30));
-    let mut fwb_e2 = NeutralInterface::new("Ethernet2");
-    fwb_e2.l3_mut().ipv4_addresses.push(ipv4(10, 2, 2, 1, 30));
-    fw_b.neutral
-        .interfaces
-        .insert("Ethernet1".to_string(), fwb_e1);
-    fw_b.neutral
-        .interfaces
-        .insert("Ethernet2".to_string(), fwb_e2);
-    fw_b.neutral.security_mut().security_zones.insert(
-        "trust".to_string(),
-        SecurityZone {
-            name: "trust".to_string(),
-            interfaces: ["Ethernet1".to_string()].into_iter().collect(),
-            intra_zone_action: AclAction::Permit,
-        },
-    );
-    fw_b.neutral.security_mut().security_zones.insert(
-        "untrust".to_string(),
-        SecurityZone {
-            name: "untrust".to_string(),
-            interfaces: ["Ethernet2".to_string()].into_iter().collect(),
-            intra_zone_action: AclAction::Permit,
-        },
-    );
-    fw_b.neutral
-        .security_mut()
-        .zone_policies
-        .push(allow_trust_to_untrust);
-    fw_b.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 2, 2, 2)),
-        },
-        admin_distance: Some(10),
-        tag: None,
-        track_id: Some(1),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-    fw_b.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(192, 0, 2, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 1, 2, 1)),
-        },
-        admin_distance: Some(10),
-        tag: None,
-        track_id: Some(1),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
 
     let mut r_right = make_dev("r-right");
-    let mut rr_lan = NeutralInterface::new("Ethernet0");
-    rr_lan
-        .l3_mut()
-        .ipv4_addresses
-        .push(ipv4(198, 51, 100, 1, 24));
-    let mut rr_fwa = NeutralInterface::new("Ethernet1");
-    rr_fwa.l3_mut().ipv4_addresses.push(ipv4(10, 2, 1, 2, 30));
-    let mut rr_fwb = NeutralInterface::new("Ethernet2");
-    rr_fwb.l3_mut().ipv4_addresses.push(ipv4(10, 2, 2, 2, 30));
-    let mut rr_fwa_ret = NeutralInterface::new("Ethernet3");
-    rr_fwa_ret
-        .l3_mut()
-        .ipv4_addresses
-        .push(ipv4(10, 2, 3, 2, 30));
-    r_right
-        .neutral
-        .interfaces
-        .insert("Ethernet0".to_string(), rr_lan);
-    r_right
-        .neutral
-        .interfaces
-        .insert("Ethernet1".to_string(), rr_fwa);
-    r_right
-        .neutral
-        .interfaces
-        .insert("Ethernet2".to_string(), rr_fwb);
-    r_right
-        .neutral
-        .interfaces
-        .insert("Ethernet3".to_string(), rr_fwa_ret);
-    r_right.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(192, 0, 2, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 2, 3, 1)),
-        },
-        admin_distance: Some(10),
-        tag: None,
-        track_id: Some(1),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-    r_right.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(192, 0, 2, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 2, 2, 1)),
-        },
-        admin_distance: Some(20),
-        tag: None,
-        track_id: Some(2),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-
-    let host_a = HostEndpoint::new("host-a", "eth0")
-        .with_ipv4(ipv4(192, 0, 2, 10, 24))
-        .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1));
-    let host_b = HostEndpoint::new("host-b", "eth0")
-        .with_ipv4(ipv4(198, 51, 100, 10, 24))
-        .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1));
+    for (n, c) in [
+        ("Ethernet0", "198.51.100.1/24"),
+        ("Ethernet1", "10.2.1.2/30"),
+        ("Ethernet2", "10.2.2.2/30"),
+        ("Ethernet3", "10.2.3.2/30"),
+    ] {
+        add_v4(&mut r_right.neutral, n, c);
+    }
+    r_right.neutral.routing.static_routes.extend([
+        tracked_route(ipv4(192, 0, 2, 0, 24), Ipv4Addr::new(10, 2, 3, 1), 10, 1),
+        tracked_route(ipv4(192, 0, 2, 0, 24), Ipv4Addr::new(10, 2, 2, 1), 20, 2),
+    ]);
 
     let snap = NetworkSnapshot::new()
         .with_device("r-left", r_left)
         .with_device("fw-a", fw_a)
         .with_device("fw-b", fw_b)
         .with_device("r-right", r_right)
-        .with_host(host_a)
-        .with_host(host_b);
+        .with_host(host_v4("host-a", "eth0", "192.0.2.10/24", "192.0.2.1"))
+        .with_host(host_v4(
+            "host-b",
+            "eth0",
+            "198.51.100.10/24",
+            "198.51.100.1",
+        ));
     let dp = Dataplane::from_snapshot(&snap);
 
     let flow = tcp_flow(
@@ -616,91 +431,48 @@ router bgp 65001
 
 #[test]
 fn post_failover_capacity_violation_detects_10g_to_100m_backup_failover() {
+    let mk_bw_if = |name: &str, cidr: &str, bw_kbps: u32| {
+        let mut i = iface_v4(name, cidr);
+        i.protocols_mut().eigrp = Some(EigrpInterfaceConfig {
+            bandwidth_kbps: Some(bw_kbps),
+            ..EigrpInterfaceConfig::default()
+        });
+        i
+    };
     let mut r1 = make_dev("r1");
-    let mut r1_pri = NeutralInterface::new("TenGigabitEthernet0/1");
-    r1_pri.l3_mut().ipv4_addresses.push(ipv4(10, 0, 1, 1, 30));
-    r1_pri.protocols_mut().eigrp = Some(EigrpInterfaceConfig {
-        bandwidth_kbps: Some(10_000_000), // 10 Gbps
-        ..EigrpInterfaceConfig::default()
-    });
-    let mut r1_bak = NeutralInterface::new("FastEthernet0/1");
-    r1_bak.l3_mut().ipv4_addresses.push(ipv4(10, 0, 2, 1, 30));
-    r1_bak.protocols_mut().eigrp = Some(EigrpInterfaceConfig {
-        bandwidth_kbps: Some(100_000), // 100 Mbps
-        ..EigrpInterfaceConfig::default()
-    });
-    let mut r1_lan = NeutralInterface::new("Ethernet0");
-    r1_lan.l3_mut().ipv4_addresses.push(ipv4(192, 0, 2, 1, 24));
-    r1.neutral
-        .interfaces
-        .insert("TenGigabitEthernet0/1".to_string(), r1_pri);
-    r1.neutral
-        .interfaces
-        .insert("FastEthernet0/1".to_string(), r1_bak);
-    r1.neutral
-        .interfaces
-        .insert("Ethernet0".to_string(), r1_lan);
-    r1.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)),
-        },
-        admin_distance: Some(10),
-        tag: None,
-        track_id: Some(1),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-    r1.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)),
-        },
-        admin_distance: Some(20),
-        tag: None,
-        track_id: Some(2),
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    r1.neutral.interfaces.insert(
+        "TenGigabitEthernet0/1".into(),
+        mk_bw_if("TenGigabitEthernet0/1", "10.0.1.1/30", 10_000_000),
+    );
+    r1.neutral.interfaces.insert(
+        "FastEthernet0/1".into(),
+        mk_bw_if("FastEthernet0/1", "10.0.2.1/30", 100_000),
+    );
+    add_v4(&mut r1.neutral, "Ethernet0", "192.0.2.1/24");
+    r1.neutral.routing.static_routes.extend([
+        tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 0, 1, 2), 10, 1),
+        tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 0, 2, 2), 20, 2),
+    ]);
 
     let mut r2 = make_dev("r2");
-    let mut r2_pri = NeutralInterface::new("TenGigabitEthernet0/1");
-    r2_pri.l3_mut().ipv4_addresses.push(ipv4(10, 0, 1, 2, 30));
-    let mut r2_bak = NeutralInterface::new("FastEthernet0/1");
-    r2_bak.l3_mut().ipv4_addresses.push(ipv4(10, 0, 2, 2, 30));
-    let mut r2_lan = NeutralInterface::new("Ethernet0");
-    r2_lan
-        .l3_mut()
-        .ipv4_addresses
-        .push(ipv4(198, 51, 100, 1, 24));
-    r2.neutral
-        .interfaces
-        .insert("TenGigabitEthernet0/1".to_string(), r2_pri);
-    r2.neutral
-        .interfaces
-        .insert("FastEthernet0/1".to_string(), r2_bak);
-    r2.neutral
-        .interfaces
-        .insert("Ethernet0".to_string(), r2_lan);
-
-    let host_a = HostEndpoint::new("host-a", "eth0")
-        .with_ipv4(ipv4(192, 0, 2, 10, 24))
-        .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1));
-    let host_b = HostEndpoint::new("host-b", "eth0")
-        .with_ipv4(ipv4(198, 51, 100, 10, 24))
-        .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1));
+    for (n, c) in [
+        ("TenGigabitEthernet0/1", "10.0.1.2/30"),
+        ("FastEthernet0/1", "10.0.2.2/30"),
+        ("Ethernet0", "198.51.100.1/24"),
+    ] {
+        add_v4(&mut r2.neutral, n, c);
+    }
 
     let snap = NetworkSnapshot::new()
         .with_device("r1", r1)
         .with_device("r2", r2)
-        .with_host(host_a)
-        .with_host(host_b);
+        .with_host(host_v4("host-a", "eth0", "192.0.2.10/24", "192.0.2.1"))
+        .with_host(host_v4(
+            "host-b",
+            "eth0",
+            "198.51.100.10/24",
+            "198.51.100.1",
+        ));
     let dp = Dataplane::from_snapshot(&snap);
 
     let flow = tcp_flow(

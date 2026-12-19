@@ -133,6 +133,49 @@ pub struct ZonePolicyRule {
     pub match_all_selectors: bool,
 }
 
+macro_rules! impl_zone_builders {
+    (insert_str: $($(#[$m:meta])* $fn_name:ident => $field:ident),* $(,)?) => {
+        $(
+            $(#[$m])*
+            #[must_use]
+            pub fn $fn_name(mut self, val: impl Into<String>) -> Self {
+                self.$field.insert(val.into());
+                self
+            }
+        )*
+    };
+    (push_str: $($(#[$m:meta])* $fn_name:ident => $field:ident),* $(,)?) => {
+        $(
+            $(#[$m])*
+            #[must_use]
+            pub fn $fn_name(mut self, val: impl Into<String>) -> Self {
+                self.$field.push(val.into());
+                self
+            }
+        )*
+    };
+    (push_val: $($(#[$m:meta])* $fn_name:ident => $field:ident : $ty:ty),* $(,)?) => {
+        $(
+            $(#[$m])*
+            #[must_use]
+            pub fn $fn_name(mut self, val: $ty) -> Self {
+                self.$field.push(val);
+                self
+            }
+        )*
+    };
+    (set_bool: $($(#[$m:meta])* $fn_name:ident => $field:ident),* $(,)?) => {
+        $(
+            $(#[$m])*
+            #[must_use]
+            pub const fn $fn_name(mut self, val: bool) -> Self {
+                self.$field = val;
+                self
+            }
+        )*
+    };
+}
+
 impl ZonePolicyRule {
     /// Creates a new stateful [`ZonePolicyRule`] with the given name and action.
     pub fn new(name: impl Into<String>, action: AclAction) -> Self {
@@ -162,143 +205,60 @@ impl ZonePolicyRule {
         }
     }
 
-    /// Adds a source zone selector.
-    #[must_use]
-    pub fn with_src_zone(mut self, zone: impl Into<String>) -> Self {
-        self.src_zones.insert(zone.into());
-        self
-    }
+    impl_zone_builders!(insert_str:
+        /// Adds a source zone selector.
+        with_src_zone => src_zones,
+        /// Adds a destination zone selector.
+        with_dst_zone => dst_zones,
+        /// Adds a named application/service selector.
+        with_application => applications,
+        /// Adds a source network object-group reference.
+        with_src_object_group => src_object_groups,
+        /// Adds a destination network object-group reference.
+        with_dst_object_group => dst_object_groups,
+        /// Adds an Internet Service Database (ISDB) selector.
+        with_internet_service => internet_services,
+    );
 
-    /// Adds a destination zone selector.
-    #[must_use]
-    pub fn with_dst_zone(mut self, zone: impl Into<String>) -> Self {
-        self.dst_zones.insert(zone.into());
-        self
-    }
+    impl_zone_builders!(push_val:
+        /// Adds a source IP prefix selector.
+        with_src_prefix => src_prefixes: IpPrefix,
+        /// Adds a destination IP prefix selector.
+        with_dst_prefix => dst_prefixes: IpPrefix,
+        /// Adds an IP protocol selector.
+        with_ip_protocol => ip_protocols: IpProtocol,
+        /// Adds a destination port range selector.
+        with_dst_port => dst_ports: PortRange,
+    );
 
-    /// Adds a source IP prefix selector.
-    #[must_use]
-    pub fn with_src_prefix(mut self, prefix: IpPrefix) -> Self {
-        self.src_prefixes.push(prefix);
-        self
-    }
+    impl_zone_builders!(push_str:
+        /// Attaches an IPv4 ACL name (`match access-group [name] <acl>`) to this rule (#1260).
+        with_match_ipv4_acl => match_ipv4_acls,
+        /// Attaches an IPv6 ACL name (`match ipv6 access-group <acl>`) to this rule (#1260).
+        with_match_ipv6_acl => match_ipv6_acls,
+    );
 
-    /// Adds a destination IP prefix selector.
-    #[must_use]
-    pub fn with_dst_prefix(mut self, prefix: IpPrefix) -> Self {
-        self.dst_prefixes.push(prefix);
-        self
-    }
-
-    /// Adds an IP protocol selector.
-    #[must_use]
-    pub fn with_ip_protocol(mut self, protocol: IpProtocol) -> Self {
-        self.ip_protocols.push(protocol);
-        self
-    }
-
-    /// Adds a destination port range selector.
-    #[must_use]
-    pub fn with_dst_port(mut self, port: PortRange) -> Self {
-        self.dst_ports.push(port);
-        self
-    }
-
-    /// Adds a named application/service selector.
-    #[must_use]
-    pub fn with_application(mut self, app: impl Into<String>) -> Self {
-        self.applications.insert(app.into());
-        self
-    }
-
-    /// Adds a source network object-group reference.
-    #[must_use]
-    pub fn with_src_object_group(mut self, group: impl Into<String>) -> Self {
-        self.src_object_groups.insert(group.into());
-        self
-    }
-
-    /// Adds a destination network object-group reference.
-    #[must_use]
-    pub fn with_dst_object_group(mut self, group: impl Into<String>) -> Self {
-        self.dst_object_groups.insert(group.into());
-        self
-    }
-
-    /// Adds an Internet Service Database (ISDB) selector.
-    #[must_use]
-    pub fn with_internet_service(mut self, service: impl Into<String>) -> Self {
-        self.internet_services.insert(service.into());
-        self
-    }
+    impl_zone_builders!(set_bool:
+        /// Sets whether the source address selector is negated (`srcaddr-negate`).
+        with_negate_src_addresses => negate_src_addresses,
+        /// Sets whether the destination address selector is negated (`dstaddr-negate`).
+        with_negate_dst_addresses => negate_dst_addresses,
+        /// Sets whether the service/application selector is negated (`service-negate`).
+        with_negate_services => negate_services,
+        /// Sets the administrative enabled status of this rule.
+        with_enabled => enabled,
+        /// Sets whether this rule installs stateful return-flow sessions on permit.
+        with_stateful => stateful,
+        /// Sets whether rule matches are logged.
+        with_log => log,
+        /// Sets `match-all` vs `match-any` selector conjunction on this rule (#1260).
+        with_match_all_selectors => match_all_selectors,
+    );
 
     /// Attaches an L7 webfilter / URL-filter profile name to this rule.
     #[must_use]
     pub fn with_webfilter_profile(mut self, profile: impl Into<String>) -> Self {
         self.webfilter_profile = Some(profile.into());
-        self
-    }
-
-    /// Sets whether the source address selector is negated (`srcaddr-negate`).
-    #[must_use]
-    pub const fn with_negate_src_addresses(mut self, negate: bool) -> Self {
-        self.negate_src_addresses = negate;
-        self
-    }
-
-    /// Sets whether the destination address selector is negated (`dstaddr-negate`).
-    #[must_use]
-    pub const fn with_negate_dst_addresses(mut self, negate: bool) -> Self {
-        self.negate_dst_addresses = negate;
-        self
-    }
-
-    /// Sets whether the service/application selector is negated (`service-negate`).
-    #[must_use]
-    pub const fn with_negate_services(mut self, negate: bool) -> Self {
-        self.negate_services = negate;
-        self
-    }
-
-    /// Sets the administrative enabled status of this rule.
-    #[must_use]
-    pub const fn with_enabled(mut self, enabled: bool) -> Self {
-        self.enabled = enabled;
-        self
-    }
-
-    /// Sets whether this rule installs stateful return-flow sessions on permit.
-    #[must_use]
-    pub const fn with_stateful(mut self, stateful: bool) -> Self {
-        self.stateful = stateful;
-        self
-    }
-
-    /// Sets whether rule matches are logged.
-    #[must_use]
-    pub const fn with_log(mut self, log: bool) -> Self {
-        self.log = log;
-        self
-    }
-
-    /// Attaches an IPv4 ACL name (`match access-group [name] <acl>`) to this rule (#1260).
-    #[must_use]
-    pub fn with_match_ipv4_acl(mut self, acl: impl Into<String>) -> Self {
-        self.match_ipv4_acls.push(acl.into());
-        self
-    }
-
-    /// Attaches an IPv6 ACL name (`match ipv6 access-group <acl>`) to this rule (#1260).
-    #[must_use]
-    pub fn with_match_ipv6_acl(mut self, acl: impl Into<String>) -> Self {
-        self.match_ipv6_acls.push(acl.into());
-        self
-    }
-
-    /// Sets `match-all` vs `match-any` selector conjunction on this rule (#1260).
-    #[must_use]
-    pub const fn with_match_all_selectors(mut self, match_all: bool) -> Self {
-        self.match_all_selectors = match_all;
         self
     }
 
@@ -600,6 +560,22 @@ pub struct FilterInterfaceMatch {
     pub named_interface_group_except: BTreeSet<String>,
 }
 
+fn group_set_matches(
+    num_set: &BTreeSet<u8>,
+    named_set: &BTreeSet<String>,
+    filter_group: Option<&str>,
+    parsed_fg_u8: Option<u8>,
+    iface_groups: Option<&BTreeSet<u8>>,
+) -> bool {
+    let num_hit = iface_groups.is_some_and(|groups| groups.iter().any(|g| num_set.contains(g)))
+        || parsed_fg_u8.is_some_and(|g| num_set.contains(&g));
+    let name_hit = filter_group
+        .is_some_and(|fg| named_set.iter().any(|cand| cand.eq_ignore_ascii_case(fg)))
+        || iface_groups
+            .is_some_and(|groups| groups.iter().any(|g| named_set.contains(&g.to_string())));
+    num_hit || name_hit
+}
+
 impl FilterInterfaceMatch {
     /// Creates an empty (unconstrained) [`FilterInterfaceMatch`].
     #[must_use]
@@ -692,46 +668,29 @@ impl FilterInterfaceMatch {
                 return false;
             }
         }
-
         let parsed_fg_u8 = filter_group.and_then(|fg| fg.parse::<u8>().ok());
-        if !self.interface_groups.is_empty() || !self.named_interface_groups.is_empty() {
-            let num_ok = iface_groups
-                .is_some_and(|groups| groups.iter().any(|g| self.interface_groups.contains(g)))
-                || parsed_fg_u8.is_some_and(|g| self.interface_groups.contains(&g));
-            let name_ok = filter_group.is_some_and(|fg| {
-                self.named_interface_groups
-                    .iter()
-                    .any(|cand| cand.eq_ignore_ascii_case(fg))
-            }) || iface_groups.is_some_and(|groups| {
-                groups
-                    .iter()
-                    .any(|g| self.named_interface_groups.contains(&g.to_string()))
-            });
-            if !num_ok && !name_ok {
-                return false;
-            }
-        }
-
-        if !self.interface_group_except.is_empty() || !self.named_interface_group_except.is_empty()
+        if (!self.interface_groups.is_empty() || !self.named_interface_groups.is_empty())
+            && !group_set_matches(
+                &self.interface_groups,
+                &self.named_interface_groups,
+                filter_group,
+                parsed_fg_u8,
+                iface_groups,
+            )
         {
-            let num_excl = iface_groups.is_some_and(|groups| {
-                groups
-                    .iter()
-                    .any(|g| self.interface_group_except.contains(g))
-            }) || parsed_fg_u8
-                .is_some_and(|g| self.interface_group_except.contains(&g));
-            let name_excl = filter_group.is_some_and(|fg| {
-                self.named_interface_group_except
-                    .iter()
-                    .any(|cand| cand.eq_ignore_ascii_case(fg))
-            }) || iface_groups.is_some_and(|groups| {
-                groups
-                    .iter()
-                    .any(|g| self.named_interface_group_except.contains(&g.to_string()))
-            });
-            if num_excl || name_excl {
-                return false;
-            }
+            return false;
+        }
+        if (!self.interface_group_except.is_empty()
+            || !self.named_interface_group_except.is_empty())
+            && group_set_matches(
+                &self.interface_group_except,
+                &self.named_interface_group_except,
+                filter_group,
+                parsed_fg_u8,
+                iface_groups,
+            )
+        {
+            return false;
         }
         true
     }

@@ -1,12 +1,55 @@
 //! Bidirectional lowering and emission helpers for Network Access Control
 //! (NAC / 802.1X / MAB) configuration across HP `ProCurve` and Cisco IOS codecs.
 
+use std::fmt::Display;
+use std::str::FromStr;
+
 use crate::platforms::expand_procurve_port_list;
 use hier_config_core::{NodeId, Tree};
 use hier_config_ir::codec::RenderError;
 use hier_config_ir::nac::{NacPortControl, NacUserRole, SwitchportNacPolicy};
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::schema::{NeutralConfig, NeutralInterface, StructureId, StructureKind};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcurveNacMode {
+    Authenticator,
+    MacBased,
+    Shared,
+}
+
+struct Emitter<'a> {
+    tree: &'a mut Tree,
+    parent: NodeId,
+    check_dup: bool,
+}
+
+impl Emitter<'_> {
+    fn line(&mut self, text: &str) -> Result<NodeId, RenderError> {
+        Ok(self
+            .tree
+            .add_child(self.parent, text, self.check_dup, self.check_dup)?)
+    }
+
+    fn opt<T: Display>(&mut self, prefix: &str, val: Option<T>) -> Result<(), RenderError> {
+        if let Some(v) = val {
+            self.line(&format!("{prefix} {v}"))?;
+        }
+        Ok(())
+    }
+
+    fn kv<T: Display>(
+        &mut self,
+        prefix: &str,
+        key: &str,
+        val: Option<T>,
+    ) -> Result<(), RenderError> {
+        if let Some(v) = val {
+            self.line(&format!("{prefix} {key} {v}"))?;
+        }
+        Ok(())
+    }
+}
 
 fn unquote(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -33,15 +76,50 @@ fn looks_like_procurve_port_list(spec: &str) -> bool {
     })
 }
 
+fn ensure_iface_nac(iface: &mut NeutralInterface) -> &mut SwitchportNacPolicy {
+    iface
+        .protocols_mut()
+        .nac_policy
+        .get_or_insert_with(SwitchportNacPolicy::default)
+}
+
 fn ensure_port_nac<'a>(model: &'a mut NeutralConfig, port: &str) -> &'a mut SwitchportNacPolicy {
     let iface = model
         .interfaces
         .entry(port.to_string())
         .or_insert_with(|| NeutralInterface::new(port.to_string()));
-    iface
-        .protocols_mut()
-        .nac_policy
-        .get_or_insert_with(SwitchportNacPolicy::default)
+    ensure_iface_nac(iface)
+}
+
+fn apply_to_ports(
+    model: &mut NeutralConfig,
+    ports: &[String],
+    mode: ProcurveNacMode,
+    mut f: impl FnMut(&mut SwitchportNacPolicy),
+) {
+    for port in ports {
+        let nac = ensure_port_nac(model, port);
+        match mode {
+            ProcurveNacMode::Authenticator => nac.dot1x_enabled = true,
+            ProcurveNacMode::MacBased => nac.mab_enabled = true,
+            ProcurveNacMode::Shared => {}
+        }
+        f(nac);
+    }
+}
+
+fn parse_and_apply<T: FromStr + Copy>(
+    model: &mut NeutralConfig,
+    ports: &[String],
+    mode: ProcurveNacMode,
+    val: &str,
+    mut f: impl FnMut(&mut SwitchportNacPolicy, T),
+) -> bool {
+    let Ok(parsed) = val.parse::<T>() else {
+        return false;
+    };
+    apply_to_ports(model, ports, mode, |nac| f(nac, parsed));
+    true
 }
 
 fn parse_port_control(raw: &str) -> Option<NacPortControl> {
@@ -85,18 +163,22 @@ pub fn lower_procurve_nac_global_leaf(text: &str, model: &mut NeutralConfig) -> 
     }
 
     if tokens[0].eq_ignore_ascii_case("authenticator") {
-        return lower_procurve_authenticator(&tokens[1..], model);
+        return lower_procurve_mode_command(&tokens[1..], ProcurveNacMode::Authenticator, model);
     }
     if tokens[0].eq_ignore_ascii_case("mac-based") {
-        return lower_procurve_mac_based(&tokens[1..], model);
+        return lower_procurve_mode_command(&tokens[1..], ProcurveNacMode::MacBased, model);
     }
 
     lower_procurve_port_access_shared(&tokens, model)
 }
 
-fn lower_procurve_authenticator(tokens: &[&str], model: &mut NeutralConfig) -> bool {
+fn lower_procurve_mode_command(
+    tokens: &[&str],
+    mode: ProcurveNacMode,
+    model: &mut NeutralConfig,
+) -> bool {
     match tokens {
-        [kw] if kw.eq_ignore_ascii_case("active") => {
+        [kw] if mode == ProcurveNacMode::Authenticator && kw.eq_ignore_ascii_case("active") => {
             model.services_mut().nac_global_enabled = true;
             true
         }
@@ -105,9 +187,7 @@ fn lower_procurve_authenticator(tokens: &[&str], model: &mut NeutralConfig) -> b
             if ports.is_empty() {
                 return false;
             }
-            for port in ports {
-                ensure_port_nac(model, &port).dot1x_enabled = true;
-            }
+            apply_to_ports(model, &ports, mode, |_| {});
             true
         }
         [port_spec, subcmd, val] if looks_like_procurve_port_list(port_spec) => {
@@ -115,257 +195,76 @@ fn lower_procurve_authenticator(tokens: &[&str], model: &mut NeutralConfig) -> b
             if ports.is_empty() {
                 return false;
             }
-            apply_procurve_authenticator_setting(&ports, subcmd, val, model)
+            apply_procurve_single_val_setting(&ports, mode, subcmd, val, model)
         }
         _ => false,
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn apply_procurve_authenticator_setting(
+fn apply_procurve_single_val_setting(
     ports: &[String],
+    mode: ProcurveNacMode,
     subcmd: &str,
     val: &str,
     model: &mut NeutralConfig,
 ) -> bool {
     match subcmd.to_ascii_lowercase().as_str() {
-        "tx-period" => {
-            let Ok(secs) = val.parse::<u16>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.dot1x_enabled = true;
-                nac.tx_period_secs = Some(secs);
+        "reauth-period" => parse_and_apply::<u32>(model, ports, mode, val, |nac, secs| {
+            nac.reauth_period_secs = Some(secs);
+            if secs > 0 {
+                nac.periodic_reauth = true;
             }
-            true
-        }
-        "server-timeout" => {
-            let Ok(secs) = val.parse::<u16>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.dot1x_enabled = true;
+        }),
+        "cached-reauth-period" => parse_and_apply::<u32>(model, ports, mode, val, |nac, secs| {
+            nac.cached_reauth_period_secs = Some(secs);
+        }),
+        "unauth-vid" => parse_and_apply::<u16>(model, ports, mode, val, |nac, vid| {
+            nac.unauth_vlan = Some(vid);
+        }),
+        "auth-vid" => parse_and_apply::<u16>(model, ports, mode, val, |nac, vid| {
+            nac.auth_vlan = Some(vid);
+        }),
+        "server-timeout" if mode != ProcurveNacMode::Shared => {
+            parse_and_apply::<u16>(model, ports, mode, val, |nac, secs| {
                 nac.server_timeout_secs = Some(secs);
-            }
-            true
+            })
         }
-        "max-requests" => {
-            let Ok(count) = val.parse::<u8>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.dot1x_enabled = true;
+        "max-requests" if mode != ProcurveNacMode::Shared => {
+            parse_and_apply::<u8>(model, ports, mode, val, |nac, count| {
                 nac.max_reauth_req = Some(count);
-            }
-            true
+            })
         }
-        "reauth-period" => {
-            let Ok(secs) = val.parse::<u32>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.dot1x_enabled = true;
-                nac.reauth_period_secs = Some(secs);
-                if secs > 0 {
-                    nac.periodic_reauth = true;
-                }
-            }
-            true
+        "tx-period" if mode == ProcurveNacMode::Authenticator => {
+            parse_and_apply::<u16>(model, ports, mode, val, |nac, secs| {
+                nac.tx_period_secs = Some(secs);
+            })
         }
-        "cached-reauth-period" => {
-            let Ok(secs) = val.parse::<u32>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.dot1x_enabled = true;
-                nac.cached_reauth_period_secs = Some(secs);
-            }
-            true
+        "supplicant-timeout" if mode == ProcurveNacMode::Authenticator => {
+            parse_and_apply::<u16>(model, ports, mode, val, |nac, secs| {
+                nac.supplicant_timeout_secs = Some(secs);
+            })
         }
-        "unauth-vid" => {
-            let Ok(vid) = val.parse::<u16>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.dot1x_enabled = true;
-                nac.unauth_vlan = Some(vid);
-            }
-            true
+        "client-limit" if mode == ProcurveNacMode::Authenticator => {
+            parse_and_apply::<u16>(model, ports, mode, val, |nac, limit| {
+                nac.client_limit = Some(limit);
+            })
         }
-        "auth-vid" => {
-            let Ok(vid) = val.parse::<u16>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.dot1x_enabled = true;
-                nac.auth_vlan = Some(vid);
-            }
-            true
-        }
-        "control" => {
+        "control" if mode == ProcurveNacMode::Authenticator => {
             let Some(ctrl) = parse_port_control(val) else {
                 return false;
             };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.dot1x_enabled = true;
-                nac.port_control = Some(ctrl);
-            }
+            apply_to_ports(model, ports, mode, |nac| nac.port_control = Some(ctrl));
             true
         }
-        "supplicant-timeout" => {
-            let Ok(secs) = val.parse::<u16>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.dot1x_enabled = true;
-                nac.supplicant_timeout_secs = Some(secs);
-            }
-            true
-        }
-        "client-limit" => {
-            let Ok(limit) = val.parse::<u16>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.dot1x_enabled = true;
-                nac.client_limit = Some(limit);
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
-fn lower_procurve_mac_based(tokens: &[&str], model: &mut NeutralConfig) -> bool {
-    match tokens {
-        [port_spec] if looks_like_procurve_port_list(port_spec) => {
-            let ports = expand_procurve_port_list(port_spec);
-            if ports.is_empty() {
-                return false;
-            }
-            for port in ports {
-                ensure_port_nac(model, &port).mab_enabled = true;
-            }
-            true
-        }
-        [port_spec, subcmd, val] if looks_like_procurve_port_list(port_spec) => {
-            let ports = expand_procurve_port_list(port_spec);
-            if ports.is_empty() {
-                return false;
-            }
-            apply_procurve_mac_based_setting(&ports, subcmd, val, model)
-        }
-        _ => false,
-    }
-}
-
-fn apply_procurve_mac_based_setting(
-    ports: &[String],
-    subcmd: &str,
-    val: &str,
-    model: &mut NeutralConfig,
-) -> bool {
-    match subcmd.to_ascii_lowercase().as_str() {
-        "reauth-period" => {
-            let Ok(secs) = val.parse::<u32>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.mab_enabled = true;
-                nac.reauth_period_secs = Some(secs);
-                if secs > 0 {
-                    nac.periodic_reauth = true;
-                }
-            }
-            true
-        }
-        "cached-reauth-period" => {
-            let Ok(secs) = val.parse::<u32>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.mab_enabled = true;
-                nac.cached_reauth_period_secs = Some(secs);
-            }
-            true
-        }
-        "unauth-vid" => {
-            let Ok(vid) = val.parse::<u16>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.mab_enabled = true;
-                nac.unauth_vlan = Some(vid);
-            }
-            true
-        }
-        "auth-vid" => {
-            let Ok(vid) = val.parse::<u16>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.mab_enabled = true;
-                nac.auth_vlan = Some(vid);
-            }
-            true
-        }
-        "server-timeout" => {
-            let Ok(secs) = val.parse::<u16>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.mab_enabled = true;
-                nac.server_timeout_secs = Some(secs);
-            }
-            true
-        }
-        "max-requests" => {
-            let Ok(count) = val.parse::<u8>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.mab_enabled = true;
-                nac.max_reauth_req = Some(count);
-            }
-            true
-        }
-        "logoff-period" => {
-            let Ok(secs) = val.parse::<u32>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.mab_enabled = true;
+        "logoff-period" if mode == ProcurveNacMode::MacBased => {
+            parse_and_apply::<u32>(model, ports, mode, val, |nac, secs| {
                 nac.logoff_period_secs = Some(secs);
-            }
-            true
+            })
         }
-        "addr-limit" => {
-            let Ok(limit) = val.parse::<u16>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, port);
-                nac.mab_enabled = true;
+        "addr-limit" if mode == ProcurveNacMode::MacBased => {
+            parse_and_apply::<u16>(model, ports, mode, val, |nac, limit| {
                 nac.addr_limit = Some(limit);
-            }
-            true
+            })
         }
         _ => false,
     }
@@ -388,66 +287,27 @@ fn lower_procurve_port_access_shared(tokens: &[&str], model: &mut NeutralConfig)
             if norm != "in" && norm != "both" {
                 return false;
             }
-            for port in ports {
-                ensure_port_nac(model, &port).controlled_direction = Some(norm.clone());
-            }
-            true
-        }
-        ("cached-reauth-period", [val]) => {
-            let Ok(secs) = val.parse::<u32>() else {
-                return false;
-            };
-            for port in ports {
-                ensure_port_nac(model, &port).cached_reauth_period_secs = Some(secs);
-            }
-            true
-        }
-        ("reauth-period", [val]) => {
-            let Ok(secs) = val.parse::<u32>() else {
-                return false;
-            };
-            for port in ports {
-                let nac = ensure_port_nac(model, &port);
-                nac.reauth_period_secs = Some(secs);
-                if secs > 0 {
-                    nac.periodic_reauth = true;
-                }
-            }
+            apply_to_ports(model, &ports, ProcurveNacMode::Shared, |nac| {
+                nac.controlled_direction = Some(norm.clone());
+            });
             true
         }
         ("auth-priority" | "auth-order", methods) if !methods.is_empty() => {
             let prio: Vec<String> = methods.iter().map(|m| m.to_ascii_lowercase()).collect();
-            for port in ports {
-                ensure_port_nac(model, &port)
-                    .auth_priority
-                    .clone_from(&prio);
-            }
+            apply_to_ports(model, &ports, ProcurveNacMode::Shared, |nac| {
+                nac.auth_priority.clone_from(&prio);
+            });
             true
         }
         ("critical-auth", action_tokens) if !action_tokens.is_empty() => {
             let action = action_tokens.join(" ");
-            for port in ports {
-                ensure_port_nac(model, &port).critical_auth_action = Some(action.clone());
-            }
+            apply_to_ports(model, &ports, ProcurveNacMode::Shared, |nac| {
+                nac.critical_auth_action = Some(action.clone());
+            });
             true
         }
-        ("unauth-vid", [val]) => {
-            let Ok(vid) = val.parse::<u16>() else {
-                return false;
-            };
-            for port in ports {
-                ensure_port_nac(model, &port).unauth_vlan = Some(vid);
-            }
-            true
-        }
-        ("auth-vid", [val]) => {
-            let Ok(vid) = val.parse::<u16>() else {
-                return false;
-            };
-            for port in ports {
-                ensure_port_nac(model, &port).auth_vlan = Some(vid);
-            }
-            true
+        (cmd, [val]) => {
+            apply_procurve_single_val_setting(&ports, ProcurveNacMode::Shared, cmd, val, model)
         }
         _ => false,
     }
@@ -488,34 +348,26 @@ pub fn lower_procurve_nac_section(
         };
         let line = child.text.trim();
         let handled = if let Some(vid_s) = line.strip_prefix("vlan-id ") {
-            if let Ok(vid) = vid_s.trim().parse::<u16>() {
-                role.vlan_id = Some(vid);
-                true
-            } else {
-                false
-            }
+            vid_s
+                .trim()
+                .parse::<u16>()
+                .map(|vid| role.vlan_id = Some(vid))
+                .is_ok()
         } else if let Some(pol_s) = line.strip_prefix("policy ") {
             let pol = unquote(pol_s);
-            if pol.is_empty() {
-                false
-            } else {
-                role.policy = Some(pol);
-                true
-            }
+            (!pol.is_empty()).then(|| role.policy = Some(pol)).is_some()
         } else if let Some(reauth_s) = line.strip_prefix("reauth-period ") {
-            if let Ok(secs) = reauth_s.trim().parse::<u32>() {
-                role.reauth_period_secs = Some(secs);
-                true
-            } else {
-                false
-            }
+            reauth_s
+                .trim()
+                .parse::<u32>()
+                .map(|secs| role.reauth_period_secs = Some(secs))
+                .is_ok()
         } else if let Some(creauth_s) = line.strip_prefix("cached-reauth-period ") {
-            if let Ok(secs) = creauth_s.trim().parse::<u32>() {
-                role.cached_reauth_period_secs = Some(secs);
-                true
-            } else {
-                false
-            }
+            creauth_s
+                .trim()
+                .parse::<u32>()
+                .map(|secs| role.cached_reauth_period_secs = Some(secs))
+                .is_ok()
         } else {
             false
         };
@@ -551,18 +403,17 @@ pub fn emit_procurve_nac(
                 false,
                 false,
             )?;
-            if let Some(vid) = role.vlan_id {
-                tree.add_child(hdr, &format!("vlan-id {vid}"), false, false)?;
-            }
+            let mut re = Emitter {
+                tree,
+                parent: hdr,
+                check_dup: false,
+            };
+            re.opt("vlan-id", role.vlan_id)?;
             if let Some(policy) = &role.policy {
-                tree.add_child(hdr, &format!("policy \"{policy}\""), false, false)?;
+                re.line(&format!("policy \"{policy}\""))?;
             }
-            if let Some(secs) = role.reauth_period_secs {
-                tree.add_child(hdr, &format!("reauth-period {secs}"), false, false)?;
-            }
-            if let Some(secs) = role.cached_reauth_period_secs {
-                tree.add_child(hdr, &format!("cached-reauth-period {secs}"), false, false)?;
-            }
+            re.opt("reauth-period", role.reauth_period_secs)?;
+            re.opt("cached-reauth-period", role.cached_reauth_period_secs)?;
         }
 
         if svc.nac_global_enabled {
@@ -570,250 +421,100 @@ pub fn emit_procurve_nac(
         }
     }
 
+    let mut emit = Emitter {
+        tree,
+        parent: root,
+        check_dup: false,
+    };
     for (port, iface) in &model.interfaces {
-        let Some(nac) = iface.nac_policy() else {
+        let Some(nac) = iface.nac_policy().filter(|n| !n.is_empty()) else {
             continue;
         };
-        if nac.is_empty() {
-            continue;
-        }
-        emit_procurve_port_nac(tree, root, port, nac)?;
+        emit_procurve_port_nac(&mut emit, port, nac)?;
     }
 
     Ok(())
 }
 
 fn emit_procurve_port_nac(
-    tree: &mut Tree,
-    root: NodeId,
+    emit: &mut Emitter<'_>,
     port: &str,
     nac: &SwitchportNacPolicy,
 ) -> Result<(), RenderError> {
     if nac.dot1x_enabled {
-        emit_procurve_port_authenticator(tree, root, port, nac)?;
+        emit_procurve_port_authenticator(emit, port, nac)?;
     }
     if nac.mab_enabled {
-        emit_procurve_port_mac_based(tree, root, port, nac)?;
+        emit_procurve_port_mac_based(emit, port, nac)?;
     }
-    emit_procurve_port_shared(tree, root, port, nac)
+    emit_procurve_port_shared(emit, port, nac)
+}
+
+fn emit_procurve_common_auth_fields(
+    emit: &mut Emitter<'_>,
+    prefix: &str,
+    nac: &SwitchportNacPolicy,
+) -> Result<(), RenderError> {
+    emit.kv(prefix, "server-timeout", nac.server_timeout_secs)?;
+    emit.kv(prefix, "max-requests", nac.max_reauth_req)?;
+    emit.kv(prefix, "unauth-vid", nac.unauth_vlan)?;
+    emit.kv(prefix, "auth-vid", nac.auth_vlan)
 }
 
 fn emit_procurve_port_authenticator(
-    tree: &mut Tree,
-    root: NodeId,
+    emit: &mut Emitter<'_>,
     port: &str,
     nac: &SwitchportNacPolicy,
 ) -> Result<(), RenderError> {
-    tree.add_child(
-        root,
-        &format!("aaa port-access authenticator {port}"),
-        false,
-        false,
-    )?;
-    if let Some(ctrl) = nac.port_control {
-        let ctrl_s = match ctrl {
-            NacPortControl::Auto => "auto",
-            NacPortControl::ForceAuthorized => "authorized",
-            NacPortControl::ForceUnauthorized => "unauthorized",
-        };
-        tree.add_child(
-            root,
-            &format!("aaa port-access authenticator {port} control {ctrl_s}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(secs) = nac.tx_period_secs {
-        tree.add_child(
-            root,
-            &format!("aaa port-access authenticator {port} tx-period {secs}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(secs) = nac.server_timeout_secs {
-        tree.add_child(
-            root,
-            &format!("aaa port-access authenticator {port} server-timeout {secs}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(max_req) = nac.max_reauth_req {
-        tree.add_child(
-            root,
-            &format!("aaa port-access authenticator {port} max-requests {max_req}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(vid) = nac.unauth_vlan {
-        tree.add_child(
-            root,
-            &format!("aaa port-access authenticator {port} unauth-vid {vid}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(vid) = nac.auth_vlan {
-        tree.add_child(
-            root,
-            &format!("aaa port-access authenticator {port} auth-vid {vid}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(secs) = nac.supplicant_timeout_secs {
-        tree.add_child(
-            root,
-            &format!("aaa port-access authenticator {port} supplicant-timeout {secs}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(limit) = nac.client_limit {
-        tree.add_child(
-            root,
-            &format!("aaa port-access authenticator {port} client-limit {limit}"),
-            false,
-            false,
-        )?;
-    }
-    Ok(())
+    let pfx = format!("aaa port-access authenticator {port}");
+    emit.line(&pfx)?;
+    let ctrl_s = nac.port_control.map(|ctrl| match ctrl {
+        NacPortControl::Auto => "auto",
+        NacPortControl::ForceAuthorized => "authorized",
+        NacPortControl::ForceUnauthorized => "unauthorized",
+    });
+    emit.kv(&pfx, "control", ctrl_s)?;
+    emit.kv(&pfx, "tx-period", nac.tx_period_secs)?;
+    emit_procurve_common_auth_fields(emit, &pfx, nac)?;
+    emit.kv(&pfx, "supplicant-timeout", nac.supplicant_timeout_secs)?;
+    emit.kv(&pfx, "client-limit", nac.client_limit)
 }
 
 fn emit_procurve_port_mac_based(
-    tree: &mut Tree,
-    root: NodeId,
+    emit: &mut Emitter<'_>,
     port: &str,
     nac: &SwitchportNacPolicy,
 ) -> Result<(), RenderError> {
-    tree.add_child(
-        root,
-        &format!("aaa port-access mac-based {port}"),
-        false,
-        false,
-    )?;
-    if let Some(secs) = nac.logoff_period_secs {
-        tree.add_child(
-            root,
-            &format!("aaa port-access mac-based {port} logoff-period {secs}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(limit) = nac.addr_limit {
-        tree.add_child(
-            root,
-            &format!("aaa port-access mac-based {port} addr-limit {limit}"),
-            false,
-            false,
-        )?;
-    }
-    if nac.dot1x_enabled {
-        return Ok(());
-    }
-    if let Some(secs) = nac.server_timeout_secs {
-        tree.add_child(
-            root,
-            &format!("aaa port-access mac-based {port} server-timeout {secs}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(max_req) = nac.max_reauth_req {
-        tree.add_child(
-            root,
-            &format!("aaa port-access mac-based {port} max-requests {max_req}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(vid) = nac.unauth_vlan {
-        tree.add_child(
-            root,
-            &format!("aaa port-access mac-based {port} unauth-vid {vid}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(vid) = nac.auth_vlan {
-        tree.add_child(
-            root,
-            &format!("aaa port-access mac-based {port} auth-vid {vid}"),
-            false,
-            false,
-        )?;
+    let pfx = format!("aaa port-access mac-based {port}");
+    emit.line(&pfx)?;
+    emit.kv(&pfx, "logoff-period", nac.logoff_period_secs)?;
+    emit.kv(&pfx, "addr-limit", nac.addr_limit)?;
+    if !nac.dot1x_enabled {
+        emit_procurve_common_auth_fields(emit, &pfx, nac)?;
     }
     Ok(())
 }
 
 fn emit_procurve_port_shared(
-    tree: &mut Tree,
-    root: NodeId,
+    emit: &mut Emitter<'_>,
     port: &str,
     nac: &SwitchportNacPolicy,
 ) -> Result<(), RenderError> {
-    if let Some(dir) = &nac.controlled_direction {
-        tree.add_child(
-            root,
-            &format!("aaa port-access {port} controlled-direction {dir}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(secs) = nac.reauth_period_secs {
-        tree.add_child(
-            root,
-            &format!("aaa port-access {port} reauth-period {secs}"),
-            false,
-            false,
-        )?;
-    }
-    if let Some(secs) = nac.cached_reauth_period_secs {
-        tree.add_child(
-            root,
-            &format!("aaa port-access {port} cached-reauth-period {secs}"),
-            false,
-            false,
-        )?;
-    }
+    let pfx = format!("aaa port-access {port}");
+    emit.kv(
+        &pfx,
+        "controlled-direction",
+        nac.controlled_direction.as_deref(),
+    )?;
+    emit.kv(&pfx, "reauth-period", nac.reauth_period_secs)?;
+    emit.kv(&pfx, "cached-reauth-period", nac.cached_reauth_period_secs)?;
     if !nac.auth_priority.is_empty() {
-        tree.add_child(
-            root,
-            &format!(
-                "aaa port-access {port} auth-priority {}",
-                nac.auth_priority.join(" ")
-            ),
-            false,
-            false,
-        )?;
+        emit.kv(&pfx, "auth-priority", Some(nac.auth_priority.join(" ")))?;
     }
-    if let Some(action) = &nac.critical_auth_action {
-        tree.add_child(
-            root,
-            &format!("aaa port-access {port} critical-auth {action}"),
-            false,
-            false,
-        )?;
-    }
+    emit.kv(&pfx, "critical-auth", nac.critical_auth_action.as_deref())?;
     if !nac.dot1x_enabled && !nac.mab_enabled {
-        if let Some(vid) = nac.unauth_vlan {
-            tree.add_child(
-                root,
-                &format!("aaa port-access {port} unauth-vid {vid}"),
-                false,
-                false,
-            )?;
-        }
-        if let Some(vid) = nac.auth_vlan {
-            tree.add_child(
-                root,
-                &format!("aaa port-access {port} auth-vid {vid}"),
-                false,
-                false,
-            )?;
-        }
+        emit.kv(&pfx, "unauth-vid", nac.unauth_vlan)?;
+        emit.kv(&pfx, "auth-vid", nac.auth_vlan)?;
     }
     Ok(())
 }
@@ -856,27 +557,22 @@ pub fn emit_ios_nac_global(tree: &mut Tree, model: &NeutralConfig) -> Result<(),
 ///
 /// Returns `true` if recognized and consumed into `iface.nac_policy`.
 pub fn lower_ios_nac_interface_line(text: &str, iface: &mut NeutralInterface) -> bool {
-    let trimmed = text.trim();
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    if tokens.is_empty() {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let Some(&head) = tokens.first() else {
         return false;
-    }
+    };
 
-    if tokens[0].eq_ignore_ascii_case("dot1x") {
+    if head.eq_ignore_ascii_case("dot1x") {
         return lower_ios_dot1x_line(&tokens, iface);
     }
-    if tokens[0].eq_ignore_ascii_case("mab") {
+    if head.eq_ignore_ascii_case("mab") {
         if tokens.len() == 1 || (tokens.len() == 2 && tokens[1].eq_ignore_ascii_case("eap")) {
-            iface
-                .protocols_mut()
-                .nac_policy
-                .get_or_insert_with(SwitchportNacPolicy::default)
-                .mab_enabled = true;
+            ensure_iface_nac(iface).mab_enabled = true;
             return true;
         }
         return false;
     }
-    if tokens[0].eq_ignore_ascii_case("authentication") {
+    if head.eq_ignore_ascii_case("authentication") {
         return lower_ios_authentication_line(&tokens, iface);
     }
     false
@@ -887,50 +583,28 @@ fn lower_ios_dot1x_line(tokens: &[&str], iface: &mut NeutralInterface) -> bool {
         [_, pae, auth]
             if pae.eq_ignore_ascii_case("pae") && auth.eq_ignore_ascii_case("authenticator") =>
         {
-            iface
-                .protocols_mut()
-                .nac_policy
-                .get_or_insert_with(SwitchportNacPolicy::default)
-                .dot1x_enabled = true;
+            ensure_iface_nac(iface).dot1x_enabled = true;
             true
         }
-        [_, timeout, kind, val]
-            if timeout.eq_ignore_ascii_case("timeout")
-                && kind.eq_ignore_ascii_case("server-timeout") =>
-        {
+        [_, timeout, kind, val] if timeout.eq_ignore_ascii_case("timeout") => {
             let Ok(secs) = val.parse::<u16>() else {
                 return false;
             };
-            iface
-                .protocols_mut()
-                .nac_policy
-                .get_or_insert_with(SwitchportNacPolicy::default)
-                .server_timeout_secs = Some(secs);
-            true
-        }
-        [_, timeout, kind, val]
-            if timeout.eq_ignore_ascii_case("timeout")
-                && kind.eq_ignore_ascii_case("tx-period") =>
-        {
-            let Ok(secs) = val.parse::<u16>() else {
-                return false;
-            };
-            iface
-                .protocols_mut()
-                .nac_policy
-                .get_or_insert_with(SwitchportNacPolicy::default)
-                .tx_period_secs = Some(secs);
-            true
+            if kind.eq_ignore_ascii_case("server-timeout") {
+                ensure_iface_nac(iface).server_timeout_secs = Some(secs);
+                true
+            } else if kind.eq_ignore_ascii_case("tx-period") {
+                ensure_iface_nac(iface).tx_period_secs = Some(secs);
+                true
+            } else {
+                false
+            }
         }
         [_, max_req, val] if max_req.eq_ignore_ascii_case("max-reauth-req") => {
             let Ok(count) = val.parse::<u8>() else {
                 return false;
             };
-            iface
-                .protocols_mut()
-                .nac_policy
-                .get_or_insert_with(SwitchportNacPolicy::default)
-                .max_reauth_req = Some(count);
+            ensure_iface_nac(iface).max_reauth_req = Some(count);
             true
         }
         _ => false,
@@ -946,47 +620,27 @@ fn lower_ios_authentication_line(tokens: &[&str], iface: &mut NeutralInterface) 
             let Some(ctrl) = parse_port_control(tokens[2]) else {
                 return false;
             };
-            iface
-                .protocols_mut()
-                .nac_policy
-                .get_or_insert_with(SwitchportNacPolicy::default)
-                .port_control = Some(ctrl);
+            ensure_iface_nac(iface).port_control = Some(ctrl);
             true
         }
         "periodic" if tokens.len() == 2 => {
-            iface
-                .protocols_mut()
-                .nac_policy
-                .get_or_insert_with(SwitchportNacPolicy::default)
-                .periodic_reauth = true;
+            ensure_iface_nac(iface).periodic_reauth = true;
             true
         }
         "timer" if tokens.len() == 4 && tokens[2].eq_ignore_ascii_case("reauthenticate") => {
             if tokens[3].eq_ignore_ascii_case("server") {
-                iface
-                    .protocols_mut()
-                    .nac_policy
-                    .get_or_insert_with(SwitchportNacPolicy::default)
-                    .reauth_server = true;
+                ensure_iface_nac(iface).reauth_server = true;
                 return true;
             }
             let Ok(secs) = tokens[3].parse::<u32>() else {
                 return false;
             };
-            iface
-                .protocols_mut()
-                .nac_policy
-                .get_or_insert_with(SwitchportNacPolicy::default)
-                .reauth_period_secs = Some(secs);
+            ensure_iface_nac(iface).reauth_period_secs = Some(secs);
             true
         }
         "order" if tokens.len() >= 3 => {
-            let order: Vec<String> = tokens[2..].iter().map(|t| t.to_ascii_lowercase()).collect();
-            iface
-                .protocols_mut()
-                .nac_policy
-                .get_or_insert_with(SwitchportNacPolicy::default)
-                .auth_order = order;
+            ensure_iface_nac(iface).auth_order =
+                tokens[2..].iter().map(|t| t.to_ascii_lowercase()).collect();
             true
         }
         "host-mode" if tokens.len() == 3 => {
@@ -995,23 +649,15 @@ fn lower_ios_authentication_line(tokens: &[&str], iface: &mut NeutralInterface) 
                 mode.as_str(),
                 "multi-auth" | "multi-domain" | "multi-host" | "single-host"
             ) {
-                iface
-                    .protocols_mut()
-                    .nac_policy
-                    .get_or_insert_with(SwitchportNacPolicy::default)
-                    .host_mode = Some(mode);
+                ensure_iface_nac(iface).host_mode = Some(mode);
                 true
             } else {
                 false
             }
         }
         "priority" if tokens.len() >= 3 => {
-            let prio: Vec<String> = tokens[2..].iter().map(|t| t.to_ascii_lowercase()).collect();
-            iface
-                .protocols_mut()
-                .nac_policy
-                .get_or_insert_with(SwitchportNacPolicy::default)
-                .auth_priority = prio;
+            ensure_iface_nac(iface).auth_priority =
+                tokens[2..].iter().map(|t| t.to_ascii_lowercase()).collect();
             true
         }
         "event" => lower_ios_authentication_event(&tokens[2..], iface),
@@ -1020,45 +666,26 @@ fn lower_ios_authentication_line(tokens: &[&str], iface: &mut NeutralInterface) 
 }
 
 fn lower_ios_authentication_event(tokens: &[&str], iface: &mut NeutralInterface) -> bool {
-    if tokens.len() >= 4
-        && tokens[0].eq_ignore_ascii_case("server")
-        && tokens[1].eq_ignore_ascii_case("dead")
-        && tokens[2].eq_ignore_ascii_case("action")
-    {
-        iface
-            .protocols_mut()
-            .nac_policy
-            .get_or_insert_with(SwitchportNacPolicy::default)
-            .critical_auth_action = Some(tokens[3..].join(" "));
-        return true;
+    let lower: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
+    let refs: Vec<&str> = lower.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        ["server", "dead", "action", ..] if tokens.len() >= 4 => {
+            ensure_iface_nac(iface).critical_auth_action = Some(tokens[3..].join(" "));
+            true
+        }
+        ["server", "alive", "action", ..] if tokens.len() >= 4 => {
+            ensure_iface_nac(iface).server_alive_action = Some(tokens[3..].join(" "));
+            true
+        }
+        ["no-response", "action", "authorize", "vlan", _] => {
+            let Ok(vid) = tokens[4].parse::<u16>() else {
+                return false;
+            };
+            ensure_iface_nac(iface).unauth_vlan = Some(vid);
+            true
+        }
+        _ => false,
     }
-    if tokens.len() >= 4
-        && tokens[0].eq_ignore_ascii_case("server")
-        && tokens[1].eq_ignore_ascii_case("alive")
-        && tokens[2].eq_ignore_ascii_case("action")
-    {
-        iface
-            .protocols_mut()
-            .nac_policy
-            .get_or_insert_with(SwitchportNacPolicy::default)
-            .server_alive_action = Some(tokens[3..].join(" "));
-        return true;
-    }
-    if tokens.len() == 5
-        && tokens[0].eq_ignore_ascii_case("no-response")
-        && tokens[1].eq_ignore_ascii_case("action")
-        && tokens[2].eq_ignore_ascii_case("authorize")
-        && tokens[3].eq_ignore_ascii_case("vlan")
-        && let Ok(vid) = tokens[4].parse::<u16>()
-    {
-        iface
-            .protocols_mut()
-            .nac_policy
-            .get_or_insert_with(SwitchportNacPolicy::default)
-            .unauth_vlan = Some(vid);
-        return true;
-    }
-    false
 }
 
 /// Emits per-interface Cisco IOS IBNS / 802.1X / MAB lines from `iface.nac_policy`.
@@ -1066,129 +693,69 @@ fn lower_ios_authentication_event(tokens: &[&str], iface: &mut NeutralInterface)
 /// # Errors
 ///
 /// Propagates [`RenderError`] if tree insertion fails.
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub fn emit_ios_nac_interface_lines(
     tree: &mut Tree,
     iface_id: NodeId,
     iface: &NeutralInterface,
 ) -> Result<(), RenderError> {
-    let Some(nac) = iface.nac_policy() else {
+    let Some(nac) = iface.nac_policy().filter(|n| !n.is_empty()) else {
         return Ok(());
     };
-    if nac.is_empty() {
-        return Ok(());
-    }
+    let mut emit = Emitter {
+        tree,
+        parent: iface_id,
+        check_dup: true,
+    };
 
-    if let Some(action) = &nac.critical_auth_action {
-        tree.add_child(
-            iface_id,
-            &format!("authentication event server dead action {action}"),
-            true,
-            true,
-        )?;
-    }
-    if let Some(action) = &nac.server_alive_action {
-        tree.add_child(
-            iface_id,
-            &format!("authentication event server alive action {action}"),
-            true,
-            true,
-        )?;
-    }
-    if let Some(vid) = nac.unauth_vlan {
-        tree.add_child(
-            iface_id,
-            &format!("authentication event no-response action authorize vlan {vid}"),
-            true,
-            true,
-        )?;
-    }
-    if let Some(ctrl) = nac.port_control {
-        let ctrl_s = match ctrl {
-            NacPortControl::Auto => "auto",
-            NacPortControl::ForceAuthorized => "force-authorized",
-            NacPortControl::ForceUnauthorized => "force-unauthorized",
-        };
-        tree.add_child(
-            iface_id,
-            &format!("authentication port-control {ctrl_s}"),
-            true,
-            true,
-        )?;
-    }
+    emit.opt(
+        "authentication event server dead action",
+        nac.critical_auth_action.as_deref(),
+    )?;
+    emit.opt(
+        "authentication event server alive action",
+        nac.server_alive_action.as_deref(),
+    )?;
+    emit.opt(
+        "authentication event no-response action authorize vlan",
+        nac.unauth_vlan,
+    )?;
+    let ctrl_s = nac.port_control.map(|ctrl| match ctrl {
+        NacPortControl::Auto => "auto",
+        NacPortControl::ForceAuthorized => "force-authorized",
+        NacPortControl::ForceUnauthorized => "force-unauthorized",
+    });
+    emit.opt("authentication port-control", ctrl_s)?;
     if !nac.auth_order.is_empty() {
-        tree.add_child(
-            iface_id,
-            &format!("authentication order {}", nac.auth_order.join(" ")),
-            true,
-            true,
-        )?;
+        emit.opt("authentication order", Some(nac.auth_order.join(" ")))?;
     }
-    if let Some(mode) = &nac.host_mode {
-        tree.add_child(
-            iface_id,
-            &format!("authentication host-mode {mode}"),
-            true,
-            true,
-        )?;
-    }
+    emit.opt("authentication host-mode", nac.host_mode.as_deref())?;
     if !nac.auth_priority.is_empty() {
-        tree.add_child(
-            iface_id,
-            &format!("authentication priority {}", nac.auth_priority.join(" ")),
-            true,
-            true,
-        )?;
+        emit.opt("authentication priority", Some(nac.auth_priority.join(" ")))?;
     }
-    if nac.periodic_reauth {
-        tree.add_child(iface_id, "authentication periodic", true, true)?;
-    }
-    if nac.reauth_server {
-        tree.add_child(
-            iface_id,
+    for (enabled, cmd) in [
+        (nac.periodic_reauth, "authentication periodic"),
+        (
+            nac.reauth_server,
             "authentication timer reauthenticate server",
-            true,
-            true,
-        )?;
+        ),
+    ] {
+        if enabled {
+            emit.line(cmd)?;
+        }
     }
-    if let Some(secs) = nac.reauth_period_secs {
-        tree.add_child(
-            iface_id,
-            &format!("authentication timer reauthenticate {secs}"),
-            true,
-            true,
-        )?;
+    emit.opt(
+        "authentication timer reauthenticate",
+        nac.reauth_period_secs,
+    )?;
+    for (enabled, cmd) in [
+        (nac.mab_enabled, "mab"),
+        (nac.dot1x_enabled, "dot1x pae authenticator"),
+    ] {
+        if enabled {
+            emit.line(cmd)?;
+        }
     }
-    if nac.mab_enabled {
-        tree.add_child(iface_id, "mab", true, true)?;
-    }
-    if nac.dot1x_enabled {
-        tree.add_child(iface_id, "dot1x pae authenticator", true, true)?;
-    }
-    if let Some(secs) = nac.server_timeout_secs {
-        tree.add_child(
-            iface_id,
-            &format!("dot1x timeout server-timeout {secs}"),
-            true,
-            true,
-        )?;
-    }
-    if let Some(secs) = nac.tx_period_secs {
-        tree.add_child(
-            iface_id,
-            &format!("dot1x timeout tx-period {secs}"),
-            true,
-            true,
-        )?;
-    }
-    if let Some(max_req) = nac.max_reauth_req {
-        tree.add_child(
-            iface_id,
-            &format!("dot1x max-reauth-req {max_req}"),
-            true,
-            true,
-        )?;
-    }
-
-    Ok(())
+    emit.opt("dot1x timeout server-timeout", nac.server_timeout_secs)?;
+    emit.opt("dot1x timeout tx-period", nac.tx_period_secs)?;
+    emit.opt("dot1x max-reauth-req", nac.max_reauth_req)
 }

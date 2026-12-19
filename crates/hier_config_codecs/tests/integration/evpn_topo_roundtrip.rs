@@ -2,10 +2,10 @@
 //! VRRP/HSRP, GRE/`IPsec` tunnels, and VLAN tag rewrite codecs across EOS, NX-OS,
 //! IOS, and Junos.
 
-use hier_config_codecs::{lower_tree, render_tree};
+use crate::common::{ip4, render_and_relower};
+use hier_config_codecs::lower_tree;
 use hier_config_core::{Platform, Tree};
-use hier_config_ir::{FhrpProtocol, REDACTION_PLACEHOLDER, RenderMode, VlanRewrite};
-use std::net::{IpAddr, Ipv4Addr};
+use hier_config_ir::{FhrpProtocol, REDACTION_PLACEHOLDER, VlanRewrite};
 
 #[test]
 fn eos_vxlan_mlag_vrrp_tunnel_and_vlan_swap_roundtrip() {
@@ -89,8 +89,7 @@ mlag configuration
     assert!(redacted_json.contains(REDACTION_PLACEHOLDER));
 
     // Lossless round-trip: emit -> re-lower -> identical model.
-    let rendered = render_tree(&ir, Platform::AristaEos, RenderMode::Strict).expect("render EOS");
-    let re_ir = lower_tree(&rendered.tree).expect("re-lower EOS");
+    let (_, re_ir) = render_and_relower(&ir, Platform::AristaEos);
     assert_eq!(ir.neutral, re_ir.neutral);
 }
 
@@ -134,8 +133,7 @@ interface nve1
         Some("port-channel10")
     );
 
-    let rendered = render_tree(&ir, Platform::CiscoNxos, RenderMode::Strict).expect("render NX-OS");
-    let re_ir = lower_tree(&rendered.tree).expect("re-lower NX-OS");
+    let (_, re_ir) = render_and_relower(&ir, Platform::CiscoNxos);
     assert_eq!(ir.neutral, re_ir.neutral);
 }
 
@@ -172,8 +170,7 @@ interface Tunnel0
     let json = ir.to_json(false).expect("json");
     assert!(!json.contains("ios-psk-secret"));
 
-    let rendered = render_tree(&ir, Platform::CiscoIos, RenderMode::Strict).expect("render IOS");
-    let re_ir = lower_tree(&rendered.tree).expect("re-lower IOS");
+    let (_, re_ir) = render_and_relower(&ir, Platform::CiscoIos);
     assert_eq!(ir.neutral, re_ir.neutral);
 }
 
@@ -200,7 +197,7 @@ set interfaces gr-0/0/0 unit 0 tunnel key 55
     );
     assert_eq!(
         ir.neutral.interfaces["ge-0/0/0.0"].fhrp_groups()[0].virtual_ip,
-        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))
+        ip4(192, 0, 2, 1)
     );
     let tun = ir.neutral.interfaces["gr-0/0/0.0"]
         .tunnel
@@ -208,8 +205,6 @@ set interfaces gr-0/0/0 unit 0 tunnel key 55
         .expect("tunnel");
     assert_eq!(tun.tunnel_key, Some(55));
 
-    let rendered =
-        render_tree(&ir, Platform::JuniperJunos, RenderMode::Strict).expect("render Junos");
-    let re_ir = lower_tree(&rendered.tree).expect("re-lower Junos");
+    let (_, re_ir) = render_and_relower(&ir, Platform::JuniperJunos);
     assert_eq!(ir.neutral, re_ir.neutral);
 }

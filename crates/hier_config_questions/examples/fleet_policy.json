@@ -1,0 +1,198 @@
+{
+  "policy_id": "dc1-prod-fabric-v1",
+  "description": "Production multi-vendor fabric compliance policy (26 rules across reachability, isolation, ECMP, BGP/OSPF/IS-IS hygiene, loops, ACLs, undefined refs, management posture, and differential change gating).",
+  "baseline_suite": {
+    "max_hops": 32,
+    "assertions": [
+      {
+        "name": "01_corp_to_app_https",
+        "type": "network_can_reach",
+        "src": { "type": "network", "value": "10.10.1.0/24" },
+        "dst": { "type": "network", "value": "10.20.1.0/24" },
+        "headers": { "ip_version": "v4", "ip_protocols": [6], "dst_ports": [443] },
+        "require_all_headers": true
+      },
+      {
+        "name": "02_corp_to_db_postgres",
+        "type": "network_can_reach",
+        "src": { "type": "network", "value": "10.10.1.0/24" },
+        "dst": { "type": "network", "value": "10.30.1.0/24" },
+        "headers": { "ip_version": "v4", "ip_protocols": [6], "dst_ports": [5432] },
+        "require_all_headers": true
+      },
+      {
+        "name": "03_dmz_to_app_https",
+        "type": "network_can_reach",
+        "src": { "type": "network", "value": "172.16.10.0/24" },
+        "dst": { "type": "network", "value": "10.20.1.0/24" },
+        "headers": { "ip_version": "v4", "ip_protocols": [6], "dst_ports": [443] },
+        "require_all_headers": true
+      },
+      {
+        "name": "04_corp_to_app_icmp",
+        "type": "network_can_reach",
+        "src": { "type": "network", "value": "10.10.1.0/24" },
+        "dst": { "type": "network", "value": "10.20.1.0/24" },
+        "headers": { "ip_version": "v4", "ip_protocols": [1] }
+      },
+      {
+        "name": "05_corp_telnet_to_app_blocked",
+        "type": "network_cannot_reach",
+        "src": { "type": "network", "value": "10.10.1.0/24" },
+        "dst": { "type": "network", "value": "10.20.1.0/24" },
+        "headers": { "ip_version": "v4", "ip_protocols": [6], "dst_ports": [23] }
+      },
+      {
+        "name": "06_corp_telnet_to_db_blocked",
+        "type": "network_cannot_reach",
+        "src": { "type": "network", "value": "10.10.1.0/24" },
+        "dst": { "type": "network", "value": "10.30.1.0/24" },
+        "headers": { "ip_version": "v4", "ip_protocols": [6], "dst_ports": [23] }
+      },
+      {
+        "name": "07_dmz_isolated_from_db",
+        "type": "network_cannot_reach",
+        "src": { "type": "network", "value": "172.16.10.0/24" },
+        "dst": { "type": "network", "value": "10.30.1.0/24" }
+      },
+      {
+        "name": "08_dmz_ssh_to_corp_blocked",
+        "type": "network_cannot_reach",
+        "src": { "type": "network", "value": "172.16.10.0/24" },
+        "dst": { "type": "network", "value": "10.10.1.0/24" },
+        "headers": { "ip_version": "v4", "ip_protocols": [6], "dst_ports": [22] }
+      },
+      {
+        "name": "09_ecmp_corp_to_app_https",
+        "type": "multipath_consistency",
+        "src": { "type": "network", "value": "10.10.1.0/24" },
+        "dst": { "type": "network", "value": "10.20.1.0/24" },
+        "headers": { "ip_version": "v4", "ip_protocols": [6], "dst_ports": [443] }
+      },
+      {
+        "name": "10_ecmp_corp_to_db_postgres",
+        "type": "multipath_consistency",
+        "src": { "type": "network", "value": "10.10.1.0/24" },
+        "dst": { "type": "network", "value": "10.30.1.0/24" },
+        "headers": { "ip_version": "v4", "ip_protocols": [6], "dst_ports": [5432] }
+      },
+      {
+        "name": "11_bgp_leaf_a_spine_1",
+        "type": "bgp_adjacency",
+        "device_a": "leaf-a",
+        "device_b": "spine-1",
+        "expected_as_pair": [65001, 65000]
+      },
+      {
+        "name": "12_bgp_leaf_a_spine_2",
+        "type": "bgp_adjacency",
+        "device_a": "leaf-a",
+        "device_b": "spine-2",
+        "expected_as_pair": [65001, 65000]
+      },
+      {
+        "name": "13_bgp_leaf_b_spine_1",
+        "type": "bgp_adjacency",
+        "device_a": "leaf-b",
+        "device_b": "spine-1",
+        "expected_as_pair": [65002, 65000]
+      },
+      {
+        "name": "14_bgp_leaf_b_spine_2",
+        "type": "bgp_adjacency",
+        "device_a": "leaf-b",
+        "device_b": "spine-2",
+        "expected_as_pair": [65002, 65000]
+      },
+      {
+        "name": "15_ospf_leaf_a_spine_1",
+        "type": "ospf_adjacency",
+        "device_a": "leaf-a",
+        "device_b": "spine-1",
+        "expected_area": 0
+      },
+      {
+        "name": "16_ospf_spine_1_wan_gw",
+        "type": "ospf_adjacency",
+        "device_a": "spine-1",
+        "device_b": "wan-gw",
+        "expected_area": 0
+      },
+      {
+        "name": "17_isis_spine_backbone",
+        "type": "isis_adjacency",
+        "device_a": "spine-1",
+        "device_b": "spine-2",
+        "expected_level": "level2"
+      },
+      {
+        "name": "18_l3_wan_gw_dmz_edge",
+        "type": "l3_adjacency",
+        "device_a": "wan-gw",
+        "device_b": "dmz-edge"
+      },
+      {
+        "name": "19_no_rogue_bgp_dmz_spine_1",
+        "type": "no_protocol_adjacency",
+        "protocol": "bgp",
+        "device_a": "dmz-edge",
+        "device_b": "spine-1"
+      },
+      {
+        "name": "20_no_rogue_ospf_leaf_a_dmz",
+        "type": "no_protocol_adjacency",
+        "protocol": "ospf",
+        "device_a": "leaf-a",
+        "device_b": "dmz-edge"
+      },
+      {
+        "name": "21_fabric_loop_free",
+        "type": "no_forwarding_loops"
+      },
+      {
+        "name": "22_zero_shadowed_acl_lines",
+        "type": "no_shadowed_acls"
+      },
+      {
+        "name": "23_zero_undefined_references",
+        "type": "zero_undefined_references"
+      }
+    ]
+  },
+  "management_posture": {
+    "nodes": ["leaf-a", "spine-1", "spine-2", "dmz-edge"],
+    "required_checks": ["ssh_hardening", "ntp_configured", "syslog_configured"]
+  },
+  "differential_suite": {
+    "max_hops": 32,
+    "assertions": [
+      {
+        "name": "25_diff_protect_corp_https_and_db",
+        "type": "no_connectivity_regression",
+        "protected_flows": [
+          [
+            { "type": "network", "value": "10.10.1.0/24" },
+            { "type": "network", "value": "10.20.1.0/24" },
+            { "ip_version": "v4", "ip_protocols": [6], "dst_ports": [443] }
+          ],
+          [
+            { "type": "network", "value": "10.10.1.0/24" },
+            { "type": "network", "value": "10.30.1.0/24" },
+            { "ip_version": "v4", "ip_protocols": [6], "dst_ports": [5432] }
+          ]
+        ]
+      },
+      {
+        "name": "26_diff_protect_dmz_https",
+        "type": "no_connectivity_regression",
+        "protected_flows": [
+          [
+            { "type": "network", "value": "172.16.10.0/24" },
+            { "type": "network", "value": "10.20.1.0/24" },
+            { "ip_version": "v4", "ip_protocols": [6], "dst_ports": [443] }
+          ]
+        ]
+      }
+    ]
+  }
+}

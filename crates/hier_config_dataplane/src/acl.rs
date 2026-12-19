@@ -19,9 +19,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::bdd::{BddArena, BddId, BddLimitError};
 use crate::header_space::{
-    Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
-    PortRange as HsPortRange, TcpFlagsMatch,
+    Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix, PortRange as HsPortRange, TcpFlagsMatch,
 };
+use crate::ip_family::{IpFamily, Ipv4, Ipv6};
 use crate::linux_tc::PacketMeta;
 use crate::nat_pbr::expand_object_groups_cow;
 
@@ -66,6 +66,24 @@ pub struct ShadowedLine {
     pub independently_unmatchable: bool,
 }
 
+impl FilterResult {
+    const fn implicit_deny() -> Self {
+        Self {
+            action: AclAction::Deny,
+            matched_line: None,
+            matched_line_name: None,
+        }
+    }
+
+    const fn from_match(action: AclAction, idx: usize, name: Option<String>) -> Self {
+        Self {
+            action,
+            matched_line: Some(idx),
+            matched_line_name: name,
+        }
+    }
+}
+
 /// Evaluates a concrete IPv4 [`Flow`] against an [`IpAccessList`].
 ///
 /// Returns the first matching line's action and index, or an implicit [`AclAction::Deny`]
@@ -74,58 +92,77 @@ pub fn test_filter(acl: &IpAccessList, flow: Flow) -> FilterResult {
     test_filter_with_meta(acl, flow, PacketMeta::default())
 }
 
-/// Evaluates a concrete IPv4 [`Flow`] and [`PacketMeta`] (`dscp`, `ttl`, `tracked`)
-/// against an [`IpAccessList`].
-pub fn test_filter_with_meta(acl: &IpAccessList, flow: Flow, meta: PacketMeta) -> FilterResult {
-    let (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) = (flow.src_ip, flow.dst_ip) else {
-        return FilterResult {
-            action: AclAction::Deny,
-            matched_line: None,
-            matched_line_name: None,
-        };
-    };
-
-    let (chunks, remainder) = acl.lines.as_chunks::<8>();
+fn eval_filter_chunked<F: IpFamily, const N: usize>(
+    lines: &[F::AclLine],
+    flow: Flow,
+    meta: PacketMeta,
+    is_pure: impl Fn(&F::AclLine) -> bool,
+    match_chunk: impl Fn(&[F::AclLine; N]) -> Option<usize>,
+) -> FilterResult {
+    let (chunks, remainder) = lines.as_chunks::<N>();
     for (chunk_idx, chunk) in chunks.iter().enumerate() {
-        let base = chunk_idx * 8;
-        if chunk.iter().all(is_pure_five_tuple_line) {
-            if let Some(hit) = match_ipv4_chunk_simd(chunk, src_ip, dst_ip, flow) {
+        let base = chunk_idx * N;
+        if chunk.iter().all(&is_pure) {
+            if let Some(hit) = match_chunk(chunk) {
                 let idx = base + hit;
-                let line = &acl.lines[idx];
-                return FilterResult {
-                    action: line.action,
-                    matched_line: Some(idx),
-                    matched_line_name: line.name.clone(),
-                };
+                let line = &lines[idx];
+                return FilterResult::from_match(
+                    F::line_action(line),
+                    idx,
+                    F::line_name(line).map(str::to_owned),
+                );
             }
             continue;
         }
         for (offset, line) in chunk.iter().enumerate() {
-            if ipv4_line_matches(line, flow, meta) {
-                return FilterResult {
-                    action: line.action,
-                    matched_line: Some(base + offset),
-                    matched_line_name: line.name.clone(),
-                };
+            if line_matches::<F>(line, flow, meta) {
+                return FilterResult::from_match(
+                    F::line_action(line),
+                    base + offset,
+                    F::line_name(line).map(str::to_owned),
+                );
             }
         }
     }
-
-    let rem_base = chunks.len() * 8;
+    let rem_base = chunks.len() * N;
     for (offset, line) in remainder.iter().enumerate() {
-        if ipv4_line_matches(line, flow, meta) {
-            return FilterResult {
-                action: line.action,
-                matched_line: Some(rem_base + offset),
-                matched_line_name: line.name.clone(),
-            };
+        if line_matches::<F>(line, flow, meta) {
+            return FilterResult::from_match(
+                F::line_action(line),
+                rem_base + offset,
+                F::line_name(line).map(str::to_owned),
+            );
         }
     }
-    FilterResult {
-        action: AclAction::Deny,
-        matched_line: None,
-        matched_line_name: None,
-    }
+    FilterResult::implicit_deny()
+}
+
+fn is_pure_five_tuple<F: IpFamily>(line: &F::AclLine, has_iface_match: bool) -> bool {
+    F::line_tcp_flags(line).is_none()
+        && F::line_icmp_type(line).is_none()
+        && F::line_icmp_code(line).is_none()
+        && F::line_dscps(line).is_empty()
+        && F::line_ttl(line).is_none()
+        && !F::line_tracked(line)
+        && !has_iface_match
+        && F::line_src_ports(line).len() <= 1
+        && F::line_dst_ports(line).len() <= 1
+        && F::line_protocol(line).to_number() != Some(0)
+}
+
+/// Evaluates a concrete IPv4 [`Flow`] and [`PacketMeta`] (`dscp`, `ttl`, `tracked`)
+/// against an [`IpAccessList`].
+pub fn test_filter_with_meta(acl: &IpAccessList, flow: Flow, meta: PacketMeta) -> FilterResult {
+    let (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) = (flow.src_ip, flow.dst_ip) else {
+        return FilterResult::implicit_deny();
+    };
+    eval_filter_chunked::<Ipv4, 8>(
+        &acl.lines,
+        flow,
+        meta,
+        |line| is_pure_five_tuple::<Ipv4>(line, line.interface_match.is_some()),
+        |chunk| match_ipv4_chunk_simd(chunk, src_ip, dst_ip, flow),
+    )
 }
 
 /// Evaluates a concrete IPv4 [`Flow`] against a precompiled [`SoaIpv4AclMatcher`]
@@ -135,11 +172,7 @@ pub fn test_filter_with_meta(acl: &IpAccessList, flow: Flow, meta: PacketMeta) -
 /// matches or if `flow` is not IPv4.
 pub fn test_soa_filter(matcher: &SoaIpv4AclMatcher, flow: Flow) -> FilterResult {
     let (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) = (flow.src_ip, flow.dst_ip) else {
-        return FilterResult {
-            action: AclAction::Deny,
-            matched_line: None,
-            matched_line_name: None,
-        };
+        return FilterResult::implicit_deny();
     };
     if let Some((idx, action)) = matcher.first_match(
         src_ip.to_bits(),
@@ -148,30 +181,13 @@ pub fn test_soa_filter(matcher: &SoaIpv4AclMatcher, flow: Flow) -> FilterResult 
         flow.src_port,
         flow.dst_port,
     ) {
-        return FilterResult {
+        return FilterResult::from_match(
             action,
-            matched_line: Some(idx),
-            matched_line_name: matcher.line_name(idx).map(ToOwned::to_owned),
-        };
+            idx,
+            matcher.line_name(idx).map(ToOwned::to_owned),
+        );
     }
-    FilterResult {
-        action: AclAction::Deny,
-        matched_line: None,
-        matched_line_name: None,
-    }
-}
-
-fn is_pure_five_tuple_line(line: &AclLine) -> bool {
-    line.tcp_flags.is_none()
-        && line.icmp_type.is_none()
-        && line.icmp_code.is_none()
-        && line.dscps.is_empty()
-        && line.ttl.is_none()
-        && !line.tracked
-        && line.interface_match.is_none()
-        && line.src_ports.len() <= 1
-        && line.dst_ports.len() <= 1
-        && line.protocol.to_number() != Some(0)
+    FilterResult::implicit_deny()
 }
 
 fn match_ipv4_chunk_simd(
@@ -251,11 +267,7 @@ pub fn test_filter_full(
     ctx: Option<&InterfaceFilterContext>,
 ) -> FilterResult {
     if !matches!((flow.src_ip, flow.dst_ip), (IpAddr::V4(_), IpAddr::V4(_))) {
-        return FilterResult {
-            action: AclAction::Deny,
-            matched_line: None,
-            matched_line_name: None,
-        };
+        return FilterResult::implicit_deny();
     }
     for (idx, line) in acl.lines.iter().enumerate() {
         if !line_interface_allowed(
@@ -268,24 +280,15 @@ pub fn test_filter_full(
         ) {
             continue;
         }
-        let matched = if let Some(cfg) = config {
-            ipv4_line_matches_with_config(cfg, line, flow, meta)
-        } else {
-            ipv4_line_matches(line, flow, meta)
-        };
+        let matched = config.map_or_else(
+            || line_matches::<Ipv4>(line, flow, meta),
+            |cfg| ipv4_line_matches_with_config(cfg, line, flow, meta),
+        );
         if matched {
-            return FilterResult {
-                action: line.action,
-                matched_line: Some(idx),
-                matched_line_name: line.name.clone(),
-            };
+            return FilterResult::from_match(line.action, idx, line.name.clone());
         }
     }
-    FilterResult {
-        action: AclAction::Deny,
-        matched_line: None,
-        matched_line_name: None,
-    }
+    FilterResult::implicit_deny()
 }
 
 /// Evaluates a concrete IPv4 [`Flow`] against an [`IpAccessList`] applied to `iface`,
@@ -336,11 +339,7 @@ pub fn test_ipv6_filter_full(
     ctx: Option<&InterfaceFilterContext>,
 ) -> FilterResult {
     if !matches!((flow.src_ip, flow.dst_ip), (IpAddr::V6(_), IpAddr::V6(_))) {
-        return FilterResult {
-            action: AclAction::Deny,
-            matched_line: None,
-            matched_line_name: None,
-        };
+        return FilterResult::implicit_deny();
     }
     let expanded_cow = config.map(|cfg| crate::nat_pbr::expand_ipv6_object_groups_cow(cfg, acl));
     let target_acl: &Ipv6AccessList = expanded_cow.as_deref().unwrap_or(acl);
@@ -355,19 +354,11 @@ pub fn test_ipv6_filter_full(
         ) {
             continue;
         }
-        if ipv6_line_matches(line, flow, meta) {
-            return FilterResult {
-                action: line.action,
-                matched_line: Some(idx),
-                matched_line_name: line.name.clone(),
-            };
+        if line_matches::<Ipv6>(line, flow, meta) {
+            return FilterResult::from_match(line.action, idx, line.name.clone());
         }
     }
-    FilterResult {
-        action: AclAction::Deny,
-        matched_line: None,
-        matched_line_name: None,
-    }
+    FilterResult::implicit_deny()
 }
 
 fn line_interface_allowed(
@@ -410,54 +401,23 @@ pub fn compile_acl_to_bdds_for_interface(
     compile_acl_to_bdds_with_config_for_interface(arena, None, acl, iface, Some(ctx))
 }
 
-/// Compiles an IPv4 [`IpAccessList`] for a specific `iface`, resolving object groups
-/// and honoring both `line.interface_match` (`config.interfaces[iface].filter_group`)
-/// and optional `InterfaceFilterContext` (#6186).
-///
-/// # Errors
-/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
-pub fn compile_acl_to_bdds_with_config_for_interface(
+fn compile_acl_bdds_with<'a, L>(
     arena: &mut BddArena,
-    config: Option<&NeutralConfig>,
-    acl: &IpAccessList,
-    iface: &str,
-    ctx: Option<&InterfaceFilterContext>,
+    family_bdd: BddId,
+    lines: &'a [L],
+    mut action_of: impl FnMut(&L) -> AclAction,
+    mut encode: impl FnMut(&mut BddArena, usize, &'a L) -> Result<BddId, BddLimitError>,
 ) -> Result<CompiledAcl, BddLimitError> {
-    let family_bdd = HeaderSpace::encode_ipv4_only(arena)?;
-    let mut net_og_cache: FxHashMap<(&str, bool), BddId> = FxHashMap::default();
-    let mut svc_og_cache: FxHashMap<&str, BddId> = FxHashMap::default();
-    let mut line_bdds = Vec::with_capacity(acl.lines.len());
-    let mut effective_line_bdds = Vec::with_capacity(acl.lines.len());
+    let mut line_bdds = Vec::with_capacity(lines.len());
+    let mut effective_line_bdds = Vec::with_capacity(lines.len());
     let mut matched = BddId::FALSE;
     let mut permit_bdd = BddId::FALSE;
     let mut deny_bdd = BddId::FALSE;
 
-    for (idx, line) in acl.lines.iter().enumerate() {
-        let line_bdd = if line_interface_allowed(
-            &acl.name,
-            idx,
-            line.interface_match.as_ref(),
-            config,
-            Some(iface),
-            ctx,
-        ) {
-            if let Some(cfg) = config {
-                encode_ipv4_line_with_config(
-                    arena,
-                    cfg,
-                    line,
-                    family_bdd,
-                    &mut net_og_cache,
-                    &mut svc_og_cache,
-                )?
-            } else {
-                encode_ipv4_line(arena, line)?
-            }
-        } else {
-            BddId::FALSE
-        };
+    for (idx, line) in lines.iter().enumerate() {
+        let line_bdd = encode(arena, idx, line)?;
         let effective = arena.diff(line_bdd, matched)?;
-        match line.action {
+        match action_of(line) {
             AclAction::Permit => permit_bdd = arena.or(permit_bdd, effective)?,
             AclAction::Deny => deny_bdd = arena.or(deny_bdd, effective)?,
         }
@@ -475,6 +435,54 @@ pub fn compile_acl_to_bdds_with_config_for_interface(
         line_bdds,
         effective_line_bdds,
     })
+}
+
+/// Compiles an IPv4 [`IpAccessList`] for a specific `iface`, resolving object groups
+/// and honoring both `line.interface_match` (`config.interfaces[iface].filter_group`)
+/// and optional `InterfaceFilterContext` (#6186).
+///
+/// # Errors
+/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+pub fn compile_acl_to_bdds_with_config_for_interface(
+    arena: &mut BddArena,
+    config: Option<&NeutralConfig>,
+    acl: &IpAccessList,
+    iface: &str,
+    ctx: Option<&InterfaceFilterContext>,
+) -> Result<CompiledAcl, BddLimitError> {
+    let family_bdd = HeaderSpace::encode_ipv4_only(arena)?;
+    let mut net_og_cache: FxHashMap<(&str, bool), BddId> = FxHashMap::default();
+    let mut svc_og_cache: FxHashMap<&str, BddId> = FxHashMap::default();
+    compile_acl_bdds_with(
+        arena,
+        family_bdd,
+        &acl.lines,
+        |l| l.action,
+        |arena, idx, line| {
+            if !line_interface_allowed(
+                &acl.name,
+                idx,
+                line.interface_match.as_ref(),
+                config,
+                Some(iface),
+                ctx,
+            ) {
+                return Ok(BddId::FALSE);
+            }
+            if let Some(cfg) = config {
+                encode_ipv4_line_with_config(
+                    arena,
+                    cfg,
+                    line,
+                    family_bdd,
+                    &mut net_og_cache,
+                    &mut svc_og_cache,
+                )
+            } else {
+                encode_line::<Ipv4>(arena, line)
+            }
+        },
+    )
 }
 
 /// Compiles an IPv6 [`Ipv6AccessList`] for a specific `iface`, honoring Junos `from interface`
@@ -507,44 +515,26 @@ pub fn compile_ipv6_acl_to_bdds_with_config_for_interface(
     let family_bdd = HeaderSpace::encode_ipv6_only(arena)?;
     let expanded_cow = config.map(|cfg| crate::nat_pbr::expand_ipv6_object_groups_cow(cfg, acl));
     let target_acl: &Ipv6AccessList = expanded_cow.as_deref().unwrap_or(acl);
-    let mut line_bdds = Vec::with_capacity(target_acl.lines.len());
-    let mut effective_line_bdds = Vec::with_capacity(target_acl.lines.len());
-    let mut matched = BddId::FALSE;
-    let mut permit_bdd = BddId::FALSE;
-    let mut deny_bdd = BddId::FALSE;
-
-    for (idx, line) in target_acl.lines.iter().enumerate() {
-        let line_bdd = if line_interface_allowed(
-            &target_acl.name,
-            idx,
-            line.interface_match.as_ref(),
-            config,
-            Some(iface),
-            ctx,
-        ) {
-            encode_ipv6_line(arena, line)?
-        } else {
-            BddId::FALSE
-        };
-        let effective = arena.diff(line_bdd, matched)?;
-        match line.action {
-            AclAction::Permit => permit_bdd = arena.or(permit_bdd, effective)?,
-            AclAction::Deny => deny_bdd = arena.or(deny_bdd, effective)?,
-        }
-        matched = arena.or(matched, line_bdd)?;
-        line_bdds.push(line_bdd);
-        effective_line_bdds.push(effective);
-    }
-
-    let implicit_deny = arena.diff(family_bdd, matched)?;
-    deny_bdd = arena.or(deny_bdd, implicit_deny)?;
-
-    Ok(CompiledAcl {
-        permit_bdd,
-        deny_bdd,
-        line_bdds,
-        effective_line_bdds,
-    })
+    compile_acl_bdds_with(
+        arena,
+        family_bdd,
+        &target_acl.lines,
+        |l| l.action,
+        |arena, idx, line| {
+            if line_interface_allowed(
+                &target_acl.name,
+                idx,
+                line.interface_match.as_ref(),
+                config,
+                Some(iface),
+                ctx,
+            ) {
+                encode_line::<Ipv6>(arena, line)
+            } else {
+                Ok(BddId::FALSE)
+            }
+        },
+    )
 }
 
 /// Evaluates a concrete IPv6 [`Flow`] against an [`Ipv6AccessList`].
@@ -562,69 +552,16 @@ pub fn test_ipv6_filter_with_meta(
     meta: PacketMeta,
 ) -> FilterResult {
     let (IpAddr::V6(src_ip), IpAddr::V6(dst_ip)) = (flow.src_ip, flow.dst_ip) else {
-        return FilterResult {
-            action: AclAction::Deny,
-            matched_line: None,
-            matched_line_name: None,
-        };
+        return FilterResult::implicit_deny();
     };
-
-    let src_bits = src_ip.to_bits();
-    let dst_bits = dst_ip.to_bits();
-    let (pairs, remainder) = acl.lines.as_chunks::<2>();
-    for (pair_idx, pair) in pairs.iter().enumerate() {
-        let base = pair_idx * 2;
-        if pair.iter().all(is_pure_five_tuple_v6_line) {
-            if let Some(hit) = match_ipv6_pair_simd(pair, src_bits, dst_bits, flow) {
-                let idx = base + hit;
-                let line = &acl.lines[idx];
-                return FilterResult {
-                    action: line.action,
-                    matched_line: Some(idx),
-                    matched_line_name: line.name.clone(),
-                };
-            }
-            continue;
-        }
-        for (offset, line) in pair.iter().enumerate() {
-            if ipv6_line_matches(line, flow, meta) {
-                return FilterResult {
-                    action: line.action,
-                    matched_line: Some(base + offset),
-                    matched_line_name: line.name.clone(),
-                };
-            }
-        }
-    }
-
-    let rem_base = pairs.len() * 2;
-    for (offset, line) in remainder.iter().enumerate() {
-        if ipv6_line_matches(line, flow, meta) {
-            return FilterResult {
-                action: line.action,
-                matched_line: Some(rem_base + offset),
-                matched_line_name: line.name.clone(),
-            };
-        }
-    }
-    FilterResult {
-        action: AclAction::Deny,
-        matched_line: None,
-        matched_line_name: None,
-    }
-}
-
-fn is_pure_five_tuple_v6_line(line: &Ipv6AclLine) -> bool {
-    line.tcp_flags.is_none()
-        && line.icmp_type.is_none()
-        && line.icmp_code.is_none()
-        && line.dscps.is_empty()
-        && line.ttl.is_none()
-        && !line.tracked
-        && line.interface_match.is_none()
-        && line.src_ports.len() <= 1
-        && line.dst_ports.len() <= 1
-        && line.protocol.to_number() != Some(0)
+    let (src_bits, dst_bits) = (src_ip.to_bits(), dst_ip.to_bits());
+    eval_filter_chunked::<Ipv6, 2>(
+        &acl.lines,
+        flow,
+        meta,
+        |line| is_pure_five_tuple::<Ipv6>(line, line.interface_match.is_some()),
+        |pair| match_ipv6_pair_simd(pair, src_bits, dst_bits, flow),
+    )
 }
 
 fn match_ipv6_pair_simd(
@@ -681,6 +618,16 @@ fn match_ipv6_pair_simd(
     )
 }
 
+fn compile_acl_family<F: IpFamily>(
+    arena: &mut BddArena,
+    lines: &[F::AclLine],
+) -> Result<CompiledAcl, BddLimitError> {
+    let family_bdd = F::encode_family_bdd(arena)?;
+    compile_acl_bdds_with(arena, family_bdd, lines, F::line_action, |a, _, l| {
+        encode_line::<F>(a, l)
+    })
+}
+
 /// Compiles an IPv4 [`IpAccessList`] into header-space BDDs in a single top-down pass.
 ///
 /// # Errors
@@ -689,34 +636,7 @@ pub fn compile_acl_to_bdds(
     arena: &mut BddArena,
     acl: &IpAccessList,
 ) -> Result<CompiledAcl, BddLimitError> {
-    let family_bdd = HeaderSpace::encode_ipv4_only(arena)?;
-    let mut line_bdds = Vec::with_capacity(acl.lines.len());
-    let mut effective_line_bdds = Vec::with_capacity(acl.lines.len());
-    let mut matched = BddId::FALSE;
-    let mut permit_bdd = BddId::FALSE;
-    let mut deny_bdd = BddId::FALSE;
-
-    for line in &acl.lines {
-        let line_bdd = encode_ipv4_line(arena, line)?;
-        let effective = arena.diff(line_bdd, matched)?;
-        match line.action {
-            AclAction::Permit => permit_bdd = arena.or(permit_bdd, effective)?,
-            AclAction::Deny => deny_bdd = arena.or(deny_bdd, effective)?,
-        }
-        matched = arena.or(matched, line_bdd)?;
-        line_bdds.push(line_bdd);
-        effective_line_bdds.push(effective);
-    }
-
-    let implicit_deny = arena.diff(family_bdd, matched)?;
-    deny_bdd = arena.or(deny_bdd, implicit_deny)?;
-
-    Ok(CompiledAcl {
-        permit_bdd,
-        deny_bdd,
-        line_bdds,
-        effective_line_bdds,
-    })
+    compile_acl_family::<Ipv4>(arena, &acl.lines)
 }
 
 /// Compiles an IPv4 [`IpAccessList`] into header-space BDDs, resolving any
@@ -733,40 +653,22 @@ pub fn compile_acl_to_bdds_with_config(
     let family_bdd = HeaderSpace::encode_ipv4_only(arena)?;
     let mut net_og_cache: FxHashMap<(&str, bool), BddId> = FxHashMap::default();
     let mut svc_og_cache: FxHashMap<&str, BddId> = FxHashMap::default();
-    let mut line_bdds = Vec::with_capacity(acl.lines.len());
-    let mut effective_line_bdds = Vec::with_capacity(acl.lines.len());
-    let mut matched = BddId::FALSE;
-    let mut permit_bdd = BddId::FALSE;
-    let mut deny_bdd = BddId::FALSE;
-
-    for line in &acl.lines {
-        let line_bdd = encode_ipv4_line_with_config(
-            arena,
-            config,
-            line,
-            family_bdd,
-            &mut net_og_cache,
-            &mut svc_og_cache,
-        )?;
-        let effective = arena.diff(line_bdd, matched)?;
-        match line.action {
-            AclAction::Permit => permit_bdd = arena.or(permit_bdd, effective)?,
-            AclAction::Deny => deny_bdd = arena.or(deny_bdd, effective)?,
-        }
-        matched = arena.or(matched, line_bdd)?;
-        line_bdds.push(line_bdd);
-        effective_line_bdds.push(effective);
-    }
-
-    let implicit_deny = arena.diff(family_bdd, matched)?;
-    deny_bdd = arena.or(deny_bdd, implicit_deny)?;
-
-    Ok(CompiledAcl {
-        permit_bdd,
-        deny_bdd,
-        line_bdds,
-        effective_line_bdds,
-    })
+    compile_acl_bdds_with(
+        arena,
+        family_bdd,
+        &acl.lines,
+        |l| l.action,
+        |a, _, l| {
+            encode_ipv4_line_with_config(
+                a,
+                config,
+                l,
+                family_bdd,
+                &mut net_og_cache,
+                &mut svc_og_cache,
+            )
+        },
+    )
 }
 
 /// Compiles an IPv6 [`Ipv6AccessList`] into header-space BDDs in a single top-down pass.
@@ -777,44 +679,17 @@ pub fn compile_ipv6_acl_to_bdds(
     arena: &mut BddArena,
     acl: &Ipv6AccessList,
 ) -> Result<CompiledAcl, BddLimitError> {
-    let family_bdd = HeaderSpace::encode_ipv6_only(arena)?;
-    let mut line_bdds = Vec::with_capacity(acl.lines.len());
-    let mut effective_line_bdds = Vec::with_capacity(acl.lines.len());
-    let mut matched = BddId::FALSE;
-    let mut permit_bdd = BddId::FALSE;
-    let mut deny_bdd = BddId::FALSE;
-
-    for line in &acl.lines {
-        let line_bdd = encode_ipv6_line(arena, line)?;
-        let effective = arena.diff(line_bdd, matched)?;
-        match line.action {
-            AclAction::Permit => permit_bdd = arena.or(permit_bdd, effective)?,
-            AclAction::Deny => deny_bdd = arena.or(deny_bdd, effective)?,
-        }
-        matched = arena.or(matched, line_bdd)?;
-        line_bdds.push(line_bdd);
-        effective_line_bdds.push(effective);
-    }
-
-    let implicit_deny = arena.diff(family_bdd, matched)?;
-    deny_bdd = arena.or(deny_bdd, implicit_deny)?;
-
-    Ok(CompiledAcl {
-        permit_bdd,
-        deny_bdd,
-        line_bdds,
-        effective_line_bdds,
-    })
+    compile_acl_family::<Ipv6>(arena, &acl.lines)
 }
 
-/// Exact per-line bounding box for fast IPv4 ACL overlap filtering.
+/// Exact per-line bounding box for fast IPv4/IPv6 ACL overlap filtering.
 #[derive(Debug, Clone, Copy)]
-struct Ipv4LineBbox {
+struct LineBbox<F: IpFamily> {
     proto: Option<u8>,
-    src_lo: u32,
-    src_hi: u32,
-    dst_lo: u32,
-    dst_hi: u32,
+    src_lo: F::Bits,
+    src_hi: F::Bits,
+    dst_lo: F::Bits,
+    dst_hi: F::Bits,
     src_port_lo: u16,
     src_port_hi: u16,
     dst_port_lo: u16,
@@ -828,48 +703,35 @@ const fn is_empty_ttl_match(t: TtlMatch) -> bool {
     t.start > t.end || full_range_negated
 }
 
-impl Ipv4LineBbox {
-    fn from_line(line: &AclLine) -> Self {
+impl<F: IpFamily> LineBbox<F> {
+    fn from_line(line: &F::AclLine) -> Self {
         let mut invalid_field = false;
-        let (src_lo, src_hi) = match line.src_prefix {
-            Some(pfx) if pfx.prefix_len() <= 32 => {
-                let net = pfx.network().to_bits();
-                let host_mask = !pfx.mask_bits();
-                (net, net | host_mask)
-            }
-            Some(_) => {
-                invalid_field = true;
-                (0, 0)
-            }
-            None => (0, u32::MAX),
+        let bounds = |pfx: Option<F::IrPrefix>, invalid: &mut bool| match pfx {
+            Some(p) => F::ir_prefix_bounds(p).unwrap_or_else(|| {
+                *invalid = true;
+                (F::zero_bits(), F::zero_bits())
+            }),
+            None => (F::zero_bits(), F::max_bits()),
         };
-        let (dst_lo, dst_hi) = match line.dst_prefix {
-            Some(pfx) if pfx.prefix_len() <= 32 => {
-                let net = pfx.network().to_bits();
-                let host_mask = !pfx.mask_bits();
-                (net, net | host_mask)
-            }
-            Some(_) => {
-                invalid_field = true;
-                (0, 0)
-            }
-            None => (0, u32::MAX),
+        let (src_lo, src_hi) = bounds(F::line_src_prefix(line), &mut invalid_field);
+        let (dst_lo, dst_hi) = bounds(F::line_dst_prefix(line), &mut invalid_field);
+        let src_ports = F::line_src_ports(line);
+        let dst_ports = F::line_dst_ports(line);
+        let (src_port_lo, src_port_hi) = port_list_bounds(src_ports);
+        let (dst_port_lo, dst_port_hi) = port_list_bounds(dst_ports);
+        let exact_dst_port = if dst_ports.len() == 1 && dst_ports[0].start() == dst_ports[0].end() {
+            Some(dst_ports[0].start())
+        } else {
+            None
         };
-        let (src_port_lo, src_port_hi) = port_list_bounds(&line.src_ports);
-        let (dst_port_lo, dst_port_hi) = port_list_bounds(&line.dst_ports);
-        let exact_dst_port =
-            if line.dst_ports.len() == 1 && line.dst_ports[0].start() == line.dst_ports[0].end() {
-                Some(line.dst_ports[0].start())
-            } else {
-                None
-            };
-        if line.ttl.is_some_and(is_empty_ttl_match)
-            || (!line.dscps.is_empty() && line.dscps.iter().all(|&d| d > 63))
+        let dscps = F::line_dscps(line);
+        if F::line_ttl(line).is_some_and(is_empty_ttl_match)
+            || (!dscps.is_empty() && dscps.iter().all(|&d| d > 63))
         {
             invalid_field = true;
         }
         Self {
-            proto: line.protocol.to_number(),
+            proto: F::line_protocol(line).to_number(),
             src_lo,
             src_hi,
             dst_lo,
@@ -884,7 +746,7 @@ impl Ipv4LineBbox {
     }
 
     #[inline]
-    const fn overlaps(self, other: Self) -> bool {
+    fn overlaps(self, other: Self) -> bool {
         if let (Some(a), Some(b)) = (self.proto, other.proto)
             && a != b
         {
@@ -924,22 +786,22 @@ const fn all_protos_seen(bits: &[u64; 4]) -> bool {
     bits[0] == u64::MAX && bits[1] == u64::MAX && bits[2] == u64::MAX && bits[3] == u64::MAX
 }
 
-fn get_or_encode_ipv4_line(
+fn get_or_encode_line<F: IpFamily>(
     arena: &mut BddArena,
-    lines: &[AclLine],
+    lines: &[F::AclLine],
     cache: &mut [Option<BddId>],
     idx: usize,
 ) -> Result<BddId, BddLimitError> {
     if let Some(bdd) = cache[idx] {
         return Ok(bdd);
     }
-    let bdd = encode_ipv4_line(arena, &lines[idx])?;
+    let bdd = encode_line::<F>(arena, &lines[idx])?;
     cache[idx] = Some(bdd);
     Ok(bdd)
 }
 
-struct Ipv4ReachabilityIndex {
-    bboxes: Vec<Ipv4LineBbox>,
+struct ReachabilityIndex<F: IpFamily> {
+    bboxes: Vec<LineBbox<F>>,
     exact_buckets: FxHashMap<(u8, u16), Vec<usize>>,
     proto_exact_ports: FxHashMap<u8, Vec<usize>>,
     proto_wildcard_port: FxHashMap<u8, Vec<usize>>,
@@ -947,9 +809,9 @@ struct Ipv4ReachabilityIndex {
     proto_seen: [u64; 4],
 }
 
-impl Ipv4ReachabilityIndex {
-    fn new(lines: &[AclLine]) -> Self {
-        let bboxes = lines.iter().map(Ipv4LineBbox::from_line).collect();
+impl<F: IpFamily> ReachabilityIndex<F> {
+    fn new(lines: &[F::AclLine]) -> Self {
+        let bboxes = lines.iter().map(LineBbox::<F>::from_line).collect();
         Self {
             bboxes,
             exact_buckets: FxHashMap::default(),
@@ -960,7 +822,7 @@ impl Ipv4ReachabilityIndex {
         }
     }
 
-    fn extend_overlapping(&self, list: &[usize], bbox: Ipv4LineBbox, out: &mut Vec<usize>) {
+    fn extend_overlapping(&self, list: &[usize], bbox: LineBbox<F>, out: &mut Vec<usize>) {
         for &j in list {
             if self.bboxes[j].overlaps(bbox) {
                 out.push(j);
@@ -1018,39 +880,31 @@ impl Ipv4ReachabilityIndex {
     }
 }
 
-/// Identifies shadowed or unreachable lines in an IPv4 [`IpAccessList`]
-/// (`filterLineReachability`).
-///
-/// Uses exact protocol/port/prefix bounding-box indexing so non-overlapping
-/// lines are proven reachable in `O(1)` without BDD allocation, while
-/// overlapping candidates are verified with exact restricted ROBDD differences
-/// yielding bit-for-bit identical `blocking_lines`.
-///
-/// # Errors
-/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
-pub fn filter_line_reachability(
+fn filter_line_reachability_impl<F: IpFamily>(
     arena: &mut BddArena,
-    acl: &IpAccessList,
+    acl: &F::Acl,
 ) -> Result<Vec<ShadowedLine>, BddLimitError> {
-    if acl.lines.is_empty() {
+    let lines = F::acl_lines(acl);
+    if lines.is_empty() {
         return Ok(Vec::new());
     }
-    let mut index = Ipv4ReachabilityIndex::new(&acl.lines);
-    let mut encoded_cache: Vec<Option<BddId>> = vec![None; acl.lines.len()];
+    let mut index = ReachabilityIndex::<F>::new(lines);
+    let mut encoded_cache: Vec<Option<BddId>> = vec![None; lines.len()];
     let mut candidates: Vec<usize> = Vec::new();
     let mut shadowed = Vec::new();
 
-    for (idx, line) in acl.lines.iter().enumerate() {
+    for (idx, line) in lines.iter().enumerate() {
         let bbox = index.bboxes[idx];
+        let unmatchable = || ShadowedLine {
+            line_index: idx,
+            line_name: F::line_name(line).map(str::to_owned),
+            blocking_lines: Vec::new(),
+            independently_unmatchable: true,
+        };
         if bbox.invalid_field {
-            let raw = get_or_encode_ipv4_line(arena, &acl.lines, &mut encoded_cache, idx)?;
+            let raw = get_or_encode_line::<F>(arena, lines, &mut encoded_cache, idx)?;
             if !arena.is_sat(raw) {
-                shadowed.push(ShadowedLine {
-                    line_index: idx,
-                    line_name: line.name.clone(),
-                    blocking_lines: Vec::new(),
-                    independently_unmatchable: true,
-                });
+                shadowed.push(unmatchable());
                 continue;
             }
         }
@@ -1058,21 +912,15 @@ pub fn filter_line_reachability(
         let might_be_shadowed = index.collect_candidates(idx, &mut candidates);
         if might_be_shadowed && !candidates.is_empty() {
             candidates.sort_unstable();
-            let raw_i = get_or_encode_ipv4_line(arena, &acl.lines, &mut encoded_cache, idx)?;
+            let raw_i = get_or_encode_line::<F>(arena, lines, &mut encoded_cache, idx)?;
             if !arena.is_sat(raw_i) {
-                shadowed.push(ShadowedLine {
-                    line_index: idx,
-                    line_name: line.name.clone(),
-                    blocking_lines: Vec::new(),
-                    independently_unmatchable: true,
-                });
+                shadowed.push(unmatchable());
                 continue;
             }
             let mut remaining = raw_i;
             let mut local_blockers: Vec<usize> = Vec::new();
             for &earlier_idx in &candidates {
-                let raw_j =
-                    get_or_encode_ipv4_line(arena, &acl.lines, &mut encoded_cache, earlier_idx)?;
+                let raw_j = get_or_encode_line::<F>(arena, lines, &mut encoded_cache, earlier_idx)?;
                 let hit = arena.and(raw_j, remaining)?;
                 if arena.is_sat(hit) {
                     local_blockers.push(earlier_idx);
@@ -1085,7 +933,7 @@ pub fn filter_line_reachability(
             if !arena.is_sat(remaining) {
                 shadowed.push(ShadowedLine {
                     line_index: idx,
-                    line_name: line.name.clone(),
+                    line_name: F::line_name(line).map(str::to_owned),
                     blocking_lines: local_blockers,
                     independently_unmatchable: false,
                 });
@@ -1101,12 +949,29 @@ pub fn filter_line_reachability(
     Ok(shadowed)
 }
 
+/// Identifies shadowed or unreachable lines in an IPv4 [`IpAccessList`]
+/// (`filterLineReachability`).
+///
+/// Uses exact protocol/port/prefix bounding-box indexing so non-overlapping
+/// lines are proven reachable in `O(1)` without BDD allocation, while
+/// overlapping candidates are verified with exact restricted ROBDD differences
+/// yielding bit-for-bit identical `blocking_lines`.
+///
+/// # Errors
+/// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
+pub fn filter_line_reachability(
+    arena: &mut BddArena,
+    acl: &IpAccessList,
+) -> Result<Vec<ShadowedLine>, BddLimitError> {
+    filter_line_reachability_impl::<Ipv4>(arena, acl)
+}
+
 /// Encodes a single IPv4 [`AclLine`] into a header-space [`BddId`].
 ///
 /// # Errors
 /// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
 pub fn encode_ipv4_acl_line(arena: &mut BddArena, line: &AclLine) -> Result<BddId, BddLimitError> {
-    encode_ipv4_line(arena, line)
+    encode_line::<Ipv4>(arena, line)
 }
 
 /// Encodes a single IPv6 [`Ipv6AclLine`] into a header-space [`BddId`].
@@ -1117,7 +982,7 @@ pub fn encode_ipv6_acl_line(
     arena: &mut BddArena,
     line: &Ipv6AclLine,
 ) -> Result<BddId, BddLimitError> {
-    encode_ipv6_line(arena, line)
+    encode_line::<Ipv6>(arena, line)
 }
 
 /// Identifies shadowed or unreachable lines in an IPv4 [`IpAccessList`] after
@@ -1160,193 +1025,6 @@ pub fn ipv6_filter_line_reachability_with_config(
     ipv6_filter_line_reachability(arena, &expanded)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Ipv6LineBbox {
-    proto: Option<u8>,
-    src_lo: u128,
-    src_hi: u128,
-    dst_lo: u128,
-    dst_hi: u128,
-    src_port_lo: u16,
-    src_port_hi: u16,
-    dst_port_lo: u16,
-    dst_port_hi: u16,
-    exact_dst_port: Option<u16>,
-    invalid_field: bool,
-}
-
-impl Ipv6LineBbox {
-    fn from_line(line: &Ipv6AclLine) -> Self {
-        let mut invalid_field = false;
-        let (src_lo, src_hi) = match line.src_prefix {
-            Some(pfx) if pfx.prefix_len() <= 128 => {
-                let net = pfx.canonical().addr().to_bits();
-                let mask = if pfx.prefix_len() == 0 {
-                    0u128
-                } else {
-                    !0u128 << (128 - pfx.prefix_len())
-                };
-                (net, net | !mask)
-            }
-            Some(_) => {
-                invalid_field = true;
-                (0, 0)
-            }
-            None => (0, u128::MAX),
-        };
-        let (dst_lo, dst_hi) = match line.dst_prefix {
-            Some(pfx) if pfx.prefix_len() <= 128 => {
-                let net = pfx.canonical().addr().to_bits();
-                let mask = if pfx.prefix_len() == 0 {
-                    0u128
-                } else {
-                    !0u128 << (128 - pfx.prefix_len())
-                };
-                (net, net | !mask)
-            }
-            Some(_) => {
-                invalid_field = true;
-                (0, 0)
-            }
-            None => (0, u128::MAX),
-        };
-        let (src_port_lo, src_port_hi) = port_list_bounds(&line.src_ports);
-        let (dst_port_lo, dst_port_hi) = port_list_bounds(&line.dst_ports);
-        let exact_dst_port =
-            if line.dst_ports.len() == 1 && line.dst_ports[0].start() == line.dst_ports[0].end() {
-                Some(line.dst_ports[0].start())
-            } else {
-                None
-            };
-        if line.ttl.is_some_and(is_empty_ttl_match)
-            || (!line.dscps.is_empty() && line.dscps.iter().all(|&d| d > 63))
-        {
-            invalid_field = true;
-        }
-        Self {
-            proto: line.protocol.to_number(),
-            src_lo,
-            src_hi,
-            dst_lo,
-            dst_hi,
-            src_port_lo,
-            src_port_hi,
-            dst_port_lo,
-            dst_port_hi,
-            exact_dst_port,
-            invalid_field,
-        }
-    }
-
-    #[inline]
-    const fn overlaps(self, other: Self) -> bool {
-        if let (Some(a), Some(b)) = (self.proto, other.proto)
-            && a != b
-        {
-            return false;
-        }
-        self.src_lo <= other.src_hi
-            && other.src_lo <= self.src_hi
-            && self.dst_lo <= other.dst_hi
-            && other.dst_lo <= self.dst_hi
-            && self.dst_port_lo <= other.dst_port_hi
-            && other.dst_port_lo <= self.dst_port_hi
-            && self.src_port_lo <= other.src_port_hi
-            && other.src_port_lo <= self.src_port_hi
-    }
-}
-
-fn get_or_encode_ipv6_line(
-    arena: &mut BddArena,
-    lines: &[Ipv6AclLine],
-    cache: &mut [Option<BddId>],
-    idx: usize,
-) -> Result<BddId, BddLimitError> {
-    if let Some(bdd) = cache[idx] {
-        return Ok(bdd);
-    }
-    let bdd = encode_ipv6_line(arena, &lines[idx])?;
-    cache[idx] = Some(bdd);
-    Ok(bdd)
-}
-
-struct Ipv6ReachabilityIndex {
-    bboxes: Vec<Ipv6LineBbox>,
-    exact_buckets: FxHashMap<(u8, u16), Vec<usize>>,
-    proto_exact_ports: FxHashMap<u8, Vec<usize>>,
-    proto_wildcard_port: FxHashMap<u8, Vec<usize>>,
-    any_proto_lines: Vec<usize>,
-    proto_seen: [u64; 4],
-}
-
-impl Ipv6ReachabilityIndex {
-    fn new(lines: &[Ipv6AclLine]) -> Self {
-        let bboxes = lines.iter().map(Ipv6LineBbox::from_line).collect();
-        Self {
-            bboxes,
-            exact_buckets: FxHashMap::default(),
-            proto_exact_ports: FxHashMap::default(),
-            proto_wildcard_port: FxHashMap::default(),
-            any_proto_lines: Vec::new(),
-            proto_seen: [0u64; 4],
-        }
-    }
-
-    fn extend_overlapping(&self, list: &[usize], bbox: Ipv6LineBbox, out: &mut Vec<usize>) {
-        for &j in list {
-            if self.bboxes[j].overlaps(bbox) {
-                out.push(j);
-            }
-        }
-    }
-
-    fn collect_candidates(&self, idx: usize, out: &mut Vec<usize>) -> bool {
-        out.clear();
-        let bbox = self.bboxes[idx];
-        if let Some(proto) = bbox.proto {
-            self.extend_overlapping(&self.any_proto_lines, bbox, out);
-            if let Some(list) = self.proto_wildcard_port.get(&proto) {
-                self.extend_overlapping(list, bbox, out);
-            }
-            if let Some(port) = bbox.exact_dst_port {
-                if let Some(list) = self.exact_buckets.get(&(proto, port)) {
-                    self.extend_overlapping(list, bbox, out);
-                }
-            } else if let Some(list) = self.proto_exact_ports.get(&proto) {
-                self.extend_overlapping(list, bbox, out);
-            }
-        } else {
-            if self.any_proto_lines.is_empty() && !all_protos_seen(&self.proto_seen) {
-                return false;
-            }
-            for (j, earlier) in self.bboxes.iter().enumerate().take(idx) {
-                if earlier.overlaps(bbox) {
-                    out.push(j);
-                }
-            }
-        }
-        true
-    }
-
-    fn insert(&mut self, idx: usize) {
-        let bbox = self.bboxes[idx];
-        if let Some(proto) = bbox.proto {
-            mark_proto_seen(&mut self.proto_seen, proto);
-            if let Some(port) = bbox.exact_dst_port {
-                self.exact_buckets
-                    .entry((proto, port))
-                    .or_default()
-                    .push(idx);
-                self.proto_exact_ports.entry(proto).or_default().push(idx);
-            } else {
-                self.proto_wildcard_port.entry(proto).or_default().push(idx);
-            }
-        } else {
-            self.any_proto_lines.push(idx);
-        }
-    }
-}
-
 /// Identifies shadowed or unreachable lines in an IPv6 [`Ipv6AccessList`].
 ///
 /// Mirrors [`filter_line_reachability`] with exact 128-bit prefix and
@@ -1358,161 +1036,50 @@ pub fn ipv6_filter_line_reachability(
     arena: &mut BddArena,
     acl: &Ipv6AccessList,
 ) -> Result<Vec<ShadowedLine>, BddLimitError> {
-    if acl.lines.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut index = Ipv6ReachabilityIndex::new(&acl.lines);
-    let mut encoded_cache: Vec<Option<BddId>> = vec![None; acl.lines.len()];
-    let mut candidates: Vec<usize> = Vec::new();
-    let mut shadowed = Vec::new();
-
-    for (idx, line) in acl.lines.iter().enumerate() {
-        let bbox = index.bboxes[idx];
-        if bbox.invalid_field {
-            let raw = get_or_encode_ipv6_line(arena, &acl.lines, &mut encoded_cache, idx)?;
-            if !arena.is_sat(raw) {
-                shadowed.push(ShadowedLine {
-                    line_index: idx,
-                    line_name: line.name.clone(),
-                    blocking_lines: Vec::new(),
-                    independently_unmatchable: true,
-                });
-                continue;
-            }
-        }
-
-        let might_be_shadowed = index.collect_candidates(idx, &mut candidates);
-        if might_be_shadowed && !candidates.is_empty() {
-            candidates.sort_unstable();
-            let raw_i = get_or_encode_ipv6_line(arena, &acl.lines, &mut encoded_cache, idx)?;
-            if !arena.is_sat(raw_i) {
-                shadowed.push(ShadowedLine {
-                    line_index: idx,
-                    line_name: line.name.clone(),
-                    blocking_lines: Vec::new(),
-                    independently_unmatchable: true,
-                });
-                continue;
-            }
-            let mut remaining = raw_i;
-            let mut local_blockers: Vec<usize> = Vec::new();
-            for &earlier_idx in &candidates {
-                let raw_j =
-                    get_or_encode_ipv6_line(arena, &acl.lines, &mut encoded_cache, earlier_idx)?;
-                let hit = arena.and(raw_j, remaining)?;
-                if arena.is_sat(hit) {
-                    local_blockers.push(earlier_idx);
-                    remaining = arena.diff(remaining, hit)?;
-                    if !arena.is_sat(remaining) {
-                        break;
-                    }
-                }
-            }
-            if !arena.is_sat(remaining) {
-                shadowed.push(ShadowedLine {
-                    line_index: idx,
-                    line_name: line.name.clone(),
-                    blocking_lines: local_blockers,
-                    independently_unmatchable: false,
-                });
-                continue;
-            }
-        }
-
-        index.insert(idx);
-    }
-
-    Ok(shadowed)
+    filter_line_reachability_impl::<Ipv6>(arena, acl)
 }
 
-fn ipv4_line_matches(line: &AclLine, flow: Flow, meta: PacketMeta) -> bool {
-    let (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) = (flow.src_ip, flow.dst_ip) else {
+fn line_matches<F: IpFamily>(line: &F::AclLine, flow: Flow, meta: PacketMeta) -> bool {
+    let (Some(src_ip), Some(dst_ip)) = (F::flow_src(flow), F::flow_dst(flow)) else {
         return false;
     };
-    if let Some(src_prefix) = line.src_prefix
-        && !src_prefix.contains(src_ip)
+    if let Some(src_prefix) = F::line_src_prefix(line)
+        && !F::ir_prefix_contains(src_prefix, src_ip)
     {
         return false;
     }
-    if let Some(dst_prefix) = line.dst_prefix
-        && !dst_prefix.contains(dst_ip)
+    if let Some(dst_prefix) = F::line_dst_prefix(line)
+        && !F::ir_prefix_contains(dst_prefix, dst_ip)
     {
         return false;
     }
-    if !extended_meta_matches(&line.dscps, line.ttl, line.tracked, meta) {
+    if !extended_meta_matches(
+        F::line_dscps(line),
+        F::line_ttl(line),
+        F::line_tracked(line),
+        meta,
+    ) {
         return false;
     }
+    let protocol = F::line_protocol(line);
     let effective_tcp_flags = if flow.ip_protocol != 6
-        && line.protocol == IpProtocol::Any
-        && line
-            .name
-            .as_deref()
-            .is_some_and(|n| n.contains("ESTABLISHED") || n.contains("RELATED"))
+        && protocol == IpProtocol::Any
+        && F::line_name(line).is_some_and(|n| n.contains("ESTABLISHED") || n.contains("RELATED"))
     {
         if !meta.tracked {
             return false;
         }
         None
     } else {
-        line.tcp_flags
+        F::line_tcp_flags(line)
     };
     common_l4_matches(
-        line.protocol,
-        &line.src_ports,
-        &line.dst_ports,
+        protocol,
+        F::line_src_ports(line),
+        F::line_dst_ports(line),
         effective_tcp_flags,
-        line.icmp_type,
-        line.icmp_code,
-        flow,
-    )
-}
-
-fn ipv6_line_matches(line: &Ipv6AclLine, flow: Flow, meta: PacketMeta) -> bool {
-    let (IpAddr::V6(src_ip), IpAddr::V6(dst_ip)) = (flow.src_ip, flow.dst_ip) else {
-        return false;
-    };
-    if let Some(src_prefix) = line.src_prefix
-        && !hier_config_simd::ipv6_prefix_matches_simd(
-            src_ip.to_bits(),
-            src_prefix.addr().to_bits(),
-            src_prefix.prefix_len(),
-        )
-    {
-        return false;
-    }
-    if let Some(dst_prefix) = line.dst_prefix
-        && !hier_config_simd::ipv6_prefix_matches_simd(
-            dst_ip.to_bits(),
-            dst_prefix.addr().to_bits(),
-            dst_prefix.prefix_len(),
-        )
-    {
-        return false;
-    }
-    if !extended_meta_matches(&line.dscps, line.ttl, line.tracked, meta) {
-        return false;
-    }
-    let effective_tcp_flags = if flow.ip_protocol != 6
-        && line.protocol == IpProtocol::Any
-        && line
-            .name
-            .as_deref()
-            .is_some_and(|n| n.contains("ESTABLISHED") || n.contains("RELATED"))
-    {
-        if !meta.tracked {
-            return false;
-        }
-        None
-    } else {
-        line.tcp_flags
-    };
-    common_l4_matches(
-        line.protocol,
-        &line.src_ports,
-        &line.dst_ports,
-        effective_tcp_flags,
-        line.icmp_type,
-        line.icmp_code,
+        F::line_icmp_type(line),
+        F::line_icmp_code(line),
         flow,
     )
 }
@@ -1572,62 +1139,42 @@ fn common_l4_matches(
     true
 }
 
-fn encode_ipv4_line(arena: &mut BddArena, line: &AclLine) -> Result<BddId, BddLimitError> {
-    let mut acc = HeaderSpace::encode_ipv4_only(arena)?;
-    if let Some(src) = line.src_prefix {
-        let Ok(hs) = HsIpv4Prefix::new(src.addr(), src.prefix_len()) else {
+fn encode_line<F: IpFamily>(
+    arena: &mut BddArena,
+    line: &F::AclLine,
+) -> Result<BddId, BddLimitError> {
+    let mut acc = F::encode_family_bdd(arena)?;
+    if let Some(src) = F::line_src_prefix(line) {
+        let Ok(hs) = F::ir_prefix_to_dp(src) else {
             return Ok(BddId::FALSE);
         };
-        let bdd = HeaderSpace::encode_src_ipv4_prefix(arena, hs)?;
+        let bdd = F::encode_src_prefix_bdd(arena, hs)?;
         acc = arena.and(acc, bdd)?;
     }
-    if let Some(dst) = line.dst_prefix {
-        let Ok(hs) = HsIpv4Prefix::new(dst.addr(), dst.prefix_len()) else {
+    if let Some(dst) = F::line_dst_prefix(line) {
+        let Ok(hs) = F::ir_prefix_to_dp(dst) else {
             return Ok(BddId::FALSE);
         };
-        let bdd = HeaderSpace::encode_dst_ipv4_prefix(arena, hs)?;
-        acc = arena.and(acc, bdd)?;
-    }
-    let acc = encode_common_l4(
-        arena,
-        acc,
-        line.protocol,
-        &line.src_ports,
-        &line.dst_ports,
-        line.tcp_flags,
-        line.icmp_type,
-        line.icmp_code,
-    )?;
-    encode_extended_meta(arena, acc, &line.dscps, line.ttl, line.tracked)
-}
-
-fn encode_ipv6_line(arena: &mut BddArena, line: &Ipv6AclLine) -> Result<BddId, BddLimitError> {
-    let mut acc = HeaderSpace::encode_ipv6_only(arena)?;
-    if let Some(src) = line.src_prefix {
-        let Ok(hs) = HsIpv6Prefix::new(src.addr(), src.prefix_len()) else {
-            return Ok(BddId::FALSE);
-        };
-        let bdd = HeaderSpace::encode_src_ipv6_prefix(arena, hs)?;
-        acc = arena.and(acc, bdd)?;
-    }
-    if let Some(dst) = line.dst_prefix {
-        let Ok(hs) = HsIpv6Prefix::new(dst.addr(), dst.prefix_len()) else {
-            return Ok(BddId::FALSE);
-        };
-        let bdd = HeaderSpace::encode_dst_ipv6_prefix(arena, hs)?;
+        let bdd = F::encode_dst_prefix_bdd(arena, hs)?;
         acc = arena.and(acc, bdd)?;
     }
     let acc = encode_common_l4(
         arena,
         acc,
-        line.protocol,
-        &line.src_ports,
-        &line.dst_ports,
-        line.tcp_flags,
-        line.icmp_type,
-        line.icmp_code,
+        F::line_protocol(line),
+        F::line_src_ports(line),
+        F::line_dst_ports(line),
+        F::line_tcp_flags(line),
+        F::line_icmp_type(line),
+        F::line_icmp_code(line),
     )?;
-    encode_extended_meta(arena, acc, &line.dscps, line.ttl, line.tracked)
+    encode_extended_meta(
+        arena,
+        acc,
+        F::line_dscps(line),
+        F::line_ttl(line),
+        F::line_tracked(line),
+    )
 }
 
 fn encode_extended_meta(
@@ -1674,25 +1221,21 @@ fn encode_common_l4(
         let proto_bdd = HeaderSpace::encode_ip_protocol(arena, proto_num)?;
         acc = arena.and(acc, proto_bdd)?;
     }
-    if !src_ports.is_empty() {
-        let mut union = BddId::FALSE;
-        for range in src_ports {
-            if let Ok(hs) = HsPortRange::new(range.start(), range.end()) {
-                let bdd = HeaderSpace::encode_src_port_range(arena, hs)?;
-                union = arena.or(union, bdd)?;
+    for (ports, is_src) in [(src_ports, true), (dst_ports, false)] {
+        if !ports.is_empty() {
+            let mut union = BddId::FALSE;
+            for range in ports {
+                if let Ok(hs) = HsPortRange::new(range.start(), range.end()) {
+                    let bdd = if is_src {
+                        HeaderSpace::encode_src_port_range(arena, hs)?
+                    } else {
+                        HeaderSpace::encode_dst_port_range(arena, hs)?
+                    };
+                    union = arena.or(union, bdd)?;
+                }
             }
+            acc = arena.and(acc, union)?;
         }
-        acc = arena.and(acc, union)?;
-    }
-    if !dst_ports.is_empty() {
-        let mut union = BddId::FALSE;
-        for range in dst_ports {
-            if let Ok(hs) = HsPortRange::new(range.start(), range.end()) {
-                let bdd = HeaderSpace::encode_dst_port_range(arena, hs)?;
-                union = arena.or(union, bdd)?;
-            }
-        }
-        acc = arena.and(acc, union)?;
     }
     if let Some(flags) = tcp_flags {
         let flags_bdd =
@@ -1710,6 +1253,23 @@ fn encode_common_l4(
     Ok(acc)
 }
 
+fn ipv4_addr_matches_with_config(
+    config: &NeutralConfig,
+    og: Option<&str>,
+    prefix: Option<IrIpv4Prefix>,
+    ip: Ipv4Addr,
+) -> bool {
+    if let Some(group_name) = og {
+        let mut visited = FxHashSet::default();
+        return if let Some(base) = group_name.strip_prefix('!') {
+            !network_og_contains(config, base, ip, &mut visited)
+        } else {
+            network_og_contains(config, group_name, ip, &mut visited)
+        };
+    }
+    prefix.is_none_or(|p| p.contains(ip))
+}
+
 fn ipv4_line_matches_with_config(
     config: &NeutralConfig,
     line: &AclLine,
@@ -1720,42 +1280,24 @@ fn ipv4_line_matches_with_config(
         && line.dst_object_group.is_none()
         && line.service_object_group.is_none()
     {
-        return ipv4_line_matches(line, flow, meta);
+        return line_matches::<Ipv4>(line, flow, meta);
     }
     let (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) = (flow.src_ip, flow.dst_ip) else {
         return false;
     };
-    if !extended_meta_matches(&line.dscps, line.ttl, line.tracked, meta) {
-        return false;
-    }
-    if let Some(ref group_name) = line.src_object_group {
-        let mut visited = FxHashSet::default();
-        let matched = if let Some(base) = group_name.strip_prefix('!') {
-            !network_og_contains(config, base, src_ip, &mut visited)
-        } else {
-            network_og_contains(config, group_name, src_ip, &mut visited)
-        };
-        if !matched {
-            return false;
-        }
-    } else if let Some(src_prefix) = line.src_prefix
-        && !src_prefix.contains(src_ip)
-    {
-        return false;
-    }
-
-    if let Some(ref group_name) = line.dst_object_group {
-        let mut visited = FxHashSet::default();
-        let matched = if let Some(base) = group_name.strip_prefix('!') {
-            !network_og_contains(config, base, dst_ip, &mut visited)
-        } else {
-            network_og_contains(config, group_name, dst_ip, &mut visited)
-        };
-        if !matched {
-            return false;
-        }
-    } else if let Some(dst_prefix) = line.dst_prefix
-        && !dst_prefix.contains(dst_ip)
+    if !extended_meta_matches(&line.dscps, line.ttl, line.tracked, meta)
+        || !ipv4_addr_matches_with_config(
+            config,
+            line.src_object_group.as_deref(),
+            line.src_prefix,
+            src_ip,
+        )
+        || !ipv4_addr_matches_with_config(
+            config,
+            line.dst_object_group.as_deref(),
+            line.dst_prefix,
+            dst_ip,
+        )
     {
         return false;
     }
@@ -1864,37 +1406,31 @@ fn encode_ipv4_line_with_config<'a>(
         && line.dst_object_group.is_none()
         && line.service_object_group.is_none()
     {
-        return encode_ipv4_line(arena, line);
+        return encode_line::<Ipv4>(arena, line);
     }
 
     let mut acc = family_bdd;
-
-    if let Some(group_name) = line.src_object_group.as_deref() {
-        let src_bdd = compile_network_og_bdd(arena, config, group_name, true, net_og_cache)?;
-        acc = arena.and(acc, src_bdd)?;
-    } else if let Some(src) = line.src_prefix {
-        let Ok(hs) = HsIpv4Prefix::new(src.addr(), src.prefix_len()) else {
+    for (og, prefix, is_src) in [
+        (line.src_object_group.as_deref(), line.src_prefix, true),
+        (line.dst_object_group.as_deref(), line.dst_prefix, false),
+    ] {
+        if let Some(group_name) = og {
+            let og_bdd = compile_network_og_bdd(arena, config, group_name, is_src, net_og_cache)?;
+            acc = arena.and(acc, og_bdd)?;
+        } else if let Some(p) = prefix {
+            let Ok(hs) = HsIpv4Prefix::new(p.addr(), p.prefix_len()) else {
+                return Ok(BddId::FALSE);
+            };
+            let bdd = if is_src {
+                HeaderSpace::encode_src_ipv4_prefix(arena, hs)?
+            } else {
+                HeaderSpace::encode_dst_ipv4_prefix(arena, hs)?
+            };
+            acc = arena.and(acc, bdd)?;
+        }
+        if acc.is_false() {
             return Ok(BddId::FALSE);
-        };
-        let bdd = HeaderSpace::encode_src_ipv4_prefix(arena, hs)?;
-        acc = arena.and(acc, bdd)?;
-    }
-    if acc.is_false() {
-        return Ok(BddId::FALSE);
-    }
-
-    if let Some(group_name) = line.dst_object_group.as_deref() {
-        let dst_bdd = compile_network_og_bdd(arena, config, group_name, false, net_og_cache)?;
-        acc = arena.and(acc, dst_bdd)?;
-    } else if let Some(dst) = line.dst_prefix {
-        let Ok(hs) = HsIpv4Prefix::new(dst.addr(), dst.prefix_len()) else {
-            return Ok(BddId::FALSE);
-        };
-        let bdd = HeaderSpace::encode_dst_ipv4_prefix(arena, hs)?;
-        acc = arena.and(acc, bdd)?;
-    }
-    if acc.is_false() {
-        return Ok(BddId::FALSE);
+        }
     }
 
     if let Some(group_name) = line.service_object_group.as_deref() {

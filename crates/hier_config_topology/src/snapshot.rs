@@ -11,7 +11,7 @@ use crate::fact_bundle::{
 use crate::layer1::{Layer1Topology, canonical_interfaces_match, canonicalize_interface_name};
 use crate::layer2::{
     EffectiveSwitchportSettings, Layer2Topology, effective_switchport_settings,
-    is_svi_operationally_up, parse_svi_vlan,
+    is_svi_operationally_up, split_numeric_subinterface,
 };
 use crate::layer3::Layer3Topology;
 use crate::nfv_sdwan::{SdWanOverlayEdge, synthesize_sdwan_overlay_edges};
@@ -236,8 +236,29 @@ pub struct InterfaceDependency {
     pub inferred_parent: bool,
 }
 
-fn is_stp_arc_empty(stp: &Arc<StpTopology>) -> bool {
+pub(crate) fn is_stp_arc_empty(stp: &Arc<StpTopology>) -> bool {
     stp.is_empty()
+}
+
+pub(crate) fn dormant_structure_count(device: &NeutralDeviceConfig) -> usize {
+    device
+        .neutral
+        .dormant_structures
+        .as_deref()
+        .map_or(0, BTreeSet::len)
+}
+
+pub(crate) fn device_vlan_is_active(
+    device: &NeutralDeviceConfig,
+    explicit_vlans: bool,
+    vlan_id: u16,
+) -> bool {
+    let vlan = device.neutral.vlans().and_then(|vs| vs.get(&vlan_id));
+    if explicit_vlans {
+        vlan.is_some_and(hier_config_ir::NeutralVlan::is_active)
+    } else {
+        vlan.is_none_or(hier_config_ir::NeutralVlan::is_active)
+    }
 }
 
 /// External BGP route announcement injected into a snapshot (Batfish
@@ -457,32 +478,35 @@ impl RuntimeResolutions {
         self.fqdn_resolutions.is_empty() && self.isdb_resolutions.is_empty()
     }
 
+    fn insert_normalized<V>(map: &mut BTreeMap<String, V>, key: impl Into<String>, value: V) {
+        let key = key.into().trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            map.insert(key, value);
+        }
+    }
+
+    fn resolve_normalized<'a, V>(map: &'a BTreeMap<String, Vec<V>>, key: &str) -> Option<&'a [V]> {
+        map.get(&key.trim().to_ascii_lowercase()).map(Vec::as_slice)
+    }
+
     /// Registers resolved IP prefixes for `fqdn` (case-insensitive).
     pub fn insert_fqdn(&mut self, fqdn: impl Into<String>, prefixes: Vec<IpPrefix>) {
-        let key = fqdn.into().trim().to_ascii_lowercase();
-        if !key.is_empty() {
-            self.fqdn_resolutions.insert(key, prefixes);
-        }
+        Self::insert_normalized(&mut self.fqdn_resolutions, fqdn, prefixes);
     }
 
     /// Registers resolved ISDB endpoints for `service` (case-insensitive).
     pub fn insert_isdb(&mut self, service: impl Into<String>, endpoints: Vec<IsdbServiceEndpoint>) {
-        let key = service.into().trim().to_ascii_lowercase();
-        if !key.is_empty() {
-            self.isdb_resolutions.insert(key, endpoints);
-        }
+        Self::insert_normalized(&mut self.isdb_resolutions, service, endpoints);
     }
 
     /// Looks up resolved IP prefixes for `fqdn` (case-insensitive).
     pub fn resolve_fqdn(&self, fqdn: &str) -> Option<&[IpPrefix]> {
-        let key = fqdn.trim().to_ascii_lowercase();
-        self.fqdn_resolutions.get(&key).map(Vec::as_slice)
+        Self::resolve_normalized(&self.fqdn_resolutions, fqdn)
     }
 
     /// Looks up resolved ISDB endpoints for `service` (case-insensitive).
     pub fn resolve_isdb(&self, service: &str) -> Option<&[IsdbServiceEndpoint]> {
-        let key = service.trim().to_ascii_lowercase();
-        self.isdb_resolutions.get(&key).map(Vec::as_slice)
+        Self::resolve_normalized(&self.isdb_resolutions, service)
     }
 }
 
@@ -859,16 +883,8 @@ impl NetworkSnapshot {
         }
         if !data.policy_cache.is_empty() {
             let mut stats = data.policy_cache.memory_stats();
-            stats.dormant_structures_count = data
-                .devices
-                .values()
-                .map(|d| {
-                    d.neutral
-                        .dormant_structures
-                        .as_deref()
-                        .map_or(0, BTreeSet::len)
-                })
-                .sum();
+            stats.dormant_structures_count =
+                data.devices.values().map(dormant_structure_count).sum();
             return stats;
         }
         let mut stats = FleetPolicyStats::default();
@@ -877,11 +893,7 @@ impl NetworkSnapshot {
                 stats.total_object_group_bindings += sec.network_object_groups.len();
                 stats.total_service_group_bindings += sec.service_object_groups.len();
             }
-            stats.dormant_structures_count += dev
-                .neutral
-                .dormant_structures
-                .as_deref()
-                .map_or(0, BTreeSet::len);
+            stats.dormant_structures_count += dormant_structure_count(dev);
         }
         stats
     }
@@ -921,14 +933,7 @@ impl NetworkSnapshot {
                     "device '{device_name}' not found in snapshot"
                 )));
             };
-            (
-                device
-                    .neutral
-                    .dormant_structures
-                    .as_deref()
-                    .map_or(0, BTreeSet::len),
-                !device.residual.is_empty(),
-            )
+            (dormant_structure_count(device), !device.residual.is_empty())
         };
         if dormant_count == 0 {
             return Ok(0);
@@ -1054,21 +1059,30 @@ impl NetworkSnapshot {
             .map(String::as_str)
     }
 
-    /// Resolves `interface_name` on `device_name` to its exact key in
-    /// `device.neutral.interfaces`, using canonical interface-name normalization
-    /// (e.g., `Gi1/0/1` -> `GigabitEthernet1/0/1`) when an exact key is absent.
-    pub fn resolve_interface_name(&self, device_name: &str, interface_name: &str) -> Option<&str> {
+    fn resolve_interface_parts(
+        &self,
+        device_name: &str,
+        interface_name: &str,
+    ) -> Option<(&str, &NeutralInterface)> {
         let device = self.devices().get(device_name)?;
-        if let Some((key, _)) = device.neutral.interfaces.get_key_value(interface_name) {
-            return Some(key.as_str());
+        if let Some((key, iface)) = device.neutral.interfaces.get_key_value(interface_name) {
+            return Some((key.as_str(), iface));
         }
         let target = canonicalize_interface_name(interface_name);
         device
             .neutral
             .interfaces
-            .keys()
-            .find(|key| canonical_interfaces_match(&target, &canonicalize_interface_name(key)))
-            .map(String::as_str)
+            .iter()
+            .find(|(key, _)| canonical_interfaces_match(&target, &canonicalize_interface_name(key)))
+            .map(|(key, iface)| (key.as_str(), iface))
+    }
+
+    /// Resolves `interface_name` on `device_name` to its exact key in
+    /// `device.neutral.interfaces`, using canonical interface-name normalization
+    /// (e.g., `Gi1/0/1` -> `GigabitEthernet1/0/1`) when an exact key is absent.
+    pub fn resolve_interface_name(&self, device_name: &str, interface_name: &str) -> Option<&str> {
+        self.resolve_interface_parts(device_name, interface_name)
+            .map(|(key, _)| key)
     }
 
     /// Resolves `endpoint` to its canonical `(interface_name, &NeutralInterface)`
@@ -1077,17 +1091,7 @@ impl NetworkSnapshot {
         &self,
         endpoint: &NodeInterface,
     ) -> Option<(&str, &NeutralInterface)> {
-        let device = self.devices().get(&endpoint.node)?;
-        if let Some((key, iface)) = device.neutral.interfaces.get_key_value(&endpoint.interface) {
-            return Some((key.as_str(), iface));
-        }
-        let target = canonicalize_interface_name(&endpoint.interface);
-        device
-            .neutral
-            .interfaces
-            .iter()
-            .find(|(key, _)| canonical_interfaces_match(&target, &canonicalize_interface_name(key)))
-            .map(|(key, iface)| (key.as_str(), iface))
+        self.resolve_interface_parts(&endpoint.node, &endpoint.interface)
     }
 
     /// Resolves `endpoint` to a canonical enabled [`NodeInterface`] (matching
@@ -1179,18 +1183,11 @@ impl NetworkSnapshot {
         let Some(device) = self.devices().get(device_name) else {
             return true;
         };
-        if self.device_requires_explicit_vlan_definition(device_name, device) {
-            return device
-                .neutral
-                .vlans()
-                .and_then(|vs| vs.get(&vlan_id))
-                .is_some_and(hier_config_ir::NeutralVlan::is_active);
-        }
-        device
-            .neutral
-            .vlans()
-            .and_then(|vs| vs.get(&vlan_id))
-            .is_none_or(hier_config_ir::NeutralVlan::is_active)
+        device_vlan_is_active(
+            device,
+            self.device_requires_explicit_vlan_definition(device_name, device),
+            vlan_id,
+        )
     }
 
     /// Returns `true` if `vlan_id` is explicitly declared with `active = false`.
@@ -1233,12 +1230,7 @@ impl NetworkSnapshot {
         };
         let mut deps = BTreeSet::new();
         for iface in device.neutral.interfaces.values() {
-            if parse_svi_vlan(&iface.name).is_none()
-                && let Some((parent, unit)) = iface.name.rsplit_once('.')
-                && !parent.is_empty()
-                && !unit.is_empty()
-                && unit.bytes().all(|b| b.is_ascii_digit())
-            {
+            if let Some((parent, _)) = split_numeric_subinterface(&iface.name) {
                 let resolved = self.resolve_interface_name(device_name, parent);
                 deps.insert(InterfaceDependency {
                     dependent: iface.name.clone(),
@@ -1286,33 +1278,21 @@ impl NetworkSnapshot {
     pub fn synthesize(&self) -> SynthesizedTopology {
         let layer1 = self.synthesize_layer1();
         let layer2 = Layer2Topology::synthesize(self, layer1.as_ref());
-        let mut has_tunnels = false;
-        let mut has_vxlan = false;
-        let mut has_mlag = false;
-        let mut has_sdwan = false;
+        let (mut has_tunnels, mut has_vxlan, mut has_mlag, mut has_sdwan) =
+            (false, false, false, false);
         for d in self.devices().values() {
-            if !has_tunnels
-                && d.neutral
-                    .interfaces
-                    .values()
-                    .any(|i| i.is_enabled() && i.tunnel.is_some())
-            {
-                has_tunnels = true;
-            }
-            if !has_vxlan && d.neutral.vxlan_vnis().is_some_and(|v| !v.is_empty()) {
-                has_vxlan = true;
-            }
-            if !has_mlag && d.neutral.mlag().is_some() {
-                has_mlag = true;
-            }
-            if !has_sdwan
-                && d.neutral
-                    .overlays
-                    .as_deref()
-                    .is_some_and(|o| o.sdwan_overlay.is_some())
-            {
-                has_sdwan = true;
-            }
+            has_tunnels |= d
+                .neutral
+                .interfaces
+                .values()
+                .any(|i| i.is_enabled() && i.tunnel.is_some());
+            has_vxlan |= d.neutral.vxlan_vnis().is_some_and(|v| !v.is_empty());
+            has_mlag |= d.neutral.mlag().is_some();
+            has_sdwan |= d
+                .neutral
+                .overlays
+                .as_deref()
+                .is_some_and(|o| o.sdwan_overlay.is_some());
         }
         let tunnel_edges = if has_tunnels {
             synthesize_tunnel_edges(self)
@@ -1535,105 +1515,60 @@ fn estimate_interface_lines(iface: &NeutralInterface) -> usize {
         + usize::from(iface.nac_policy().is_some())
 }
 
+fn sum_with_header<T>(iter: impl IntoIterator<Item = T>, f: impl Fn(T) -> usize) -> usize {
+    iter.into_iter().map(|item| 1 + f(item)).sum()
+}
+
 fn estimate_modeled_lines(model: &NeutralConfig) -> usize {
     let mut count = usize::from(model.system.hostname.is_some())
         + usize::from(model.system.ip_forwarding.is_some())
         + usize::from(model.stp().is_some())
+        + usize::from(model.mlag().is_some())
         + model.vrfs.len()
-        + model.vlans().map_or(0, BTreeMap::len);
-
-    count += model
-        .interfaces
-        .values()
-        .map(estimate_interface_lines)
-        .sum::<usize>();
+        + model.vlans().map_or(0, BTreeMap::len)
+        + model
+            .interfaces
+            .values()
+            .map(estimate_interface_lines)
+            .sum::<usize>();
 
     if let Some(sec) = model.security.as_deref() {
-        count += sec
-            .ipv4_acls
-            .values()
-            .map(|a| 1 + a.lines.len())
-            .sum::<usize>();
-        count += sec
-            .ipv6_acls
-            .values()
-            .map(|a| 1 + a.lines.len())
-            .sum::<usize>();
-        count += sec.network_object_groups.len();
-        count += sec.service_object_groups.len();
-        count += sec.nat_pools.len();
-        count += sec.nat_rules.len();
-        count += sec.security_zones.len();
-        count += sec.zone_policies.len();
+        count += sum_with_header(sec.ipv4_acls.values(), |a| a.lines.len())
+            + sum_with_header(sec.ipv6_acls.values(), |a| a.lines.len())
+            + sec.network_object_groups.len()
+            + sec.service_object_groups.len()
+            + sec.nat_pools.len()
+            + sec.nat_rules.len()
+            + sec.security_zones.len()
+            + sec.zone_policies.len();
     }
     if let Some(ovl) = model.overlays.as_deref() {
-        count += ovl
-            .pbr_policies
-            .values()
-            .map(|p| 1 + p.entries.len())
-            .sum::<usize>();
-        count += ovl.vxlan_vnis.len();
+        count +=
+            sum_with_header(ovl.pbr_policies.values(), |p| p.entries.len()) + ovl.vxlan_vnis.len();
     }
-    count += model
-        .policy
-        .prefix_lists
-        .values()
-        .map(|p| 1 + p.entries.len())
-        .sum::<usize>();
-    count += model
-        .policy
-        .community_lists
-        .values()
-        .map(|c| 1 + c.entries.len())
-        .sum::<usize>();
-    count += model
-        .policy
-        .as_path_lists
-        .values()
-        .map(|a| 1 + a.entries.len())
-        .sum::<usize>();
-    count += model
-        .policy
-        .route_policies
-        .values()
-        .map(|r| 1 + r.statements.len())
-        .sum::<usize>();
-    count += model
-        .routing
-        .ospf_processes
-        .iter()
-        .map(|p| 1 + p.networks.len() + p.areas.len())
-        .sum::<usize>();
-    count += model.routing.ospfv3_processes.len();
-    count += model.routing.isis_processes.len();
-    count += model
-        .routing
-        .eigrp_processes
-        .iter()
-        .map(|p| 1 + p.networks.len())
-        .sum::<usize>();
-    count += model
-        .routing
-        .rip_processes
-        .iter()
-        .map(|p| 1 + p.networks.len())
-        .sum::<usize>();
-    count += model
-        .routing
-        .bgp_processes
-        .iter()
-        .map(|p| 1 + p.neighbors.len() + p.networks.len() + p.aggregates.len())
-        .sum::<usize>();
-    count += model.routing.static_routes.len();
-    count += model.routing.track_objects.len();
-    count += usize::from(model.mlag().is_some());
+    let pol = &model.policy;
+    count += sum_with_header(pol.prefix_lists.values(), |p| p.entries.len())
+        + sum_with_header(pol.community_lists.values(), |c| c.entries.len())
+        + sum_with_header(pol.as_path_lists.values(), |a| a.entries.len())
+        + sum_with_header(pol.route_policies.values(), |r| r.statements.len());
+
+    let rt = &model.routing;
+    count += sum_with_header(&rt.ospf_processes, |p| p.networks.len() + p.areas.len())
+        + rt.ospfv3_processes.len()
+        + rt.isis_processes.len()
+        + sum_with_header(&rt.eigrp_processes, |p| p.networks.len())
+        + sum_with_header(&rt.rip_processes, |p| p.networks.len())
+        + sum_with_header(&rt.bgp_processes, |p| {
+            p.neighbors.len() + p.networks.len() + p.aggregates.len()
+        })
+        + rt.static_routes.len()
+        + rt.track_objects.len();
+
     if let Some(svc) = model.services.as_deref() {
-        count += svc.lb_pools.len();
-        count += svc.virtual_servers.len();
+        count += svc.lb_pools.len() + svc.virtual_servers.len();
     }
     if let Some(mgmt) = model.management.as_deref() {
-        count += mgmt.aaa.login_lists.len();
-        count += mgmt.observability.snmp.communities.len();
+        count += mgmt.aaa.login_lists.len() + mgmt.observability.snmp.communities.len();
     }
     count
 }

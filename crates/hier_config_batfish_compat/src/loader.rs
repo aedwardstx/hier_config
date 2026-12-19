@@ -209,6 +209,29 @@ impl fmt::Display for SnapshotLoadError {
 
 impl Error for SnapshotLoadError {}
 
+impl SnapshotLoadError {
+    fn io(path: &Path, err: impl fmt::Display) -> Self {
+        Self::Io {
+            path: path.to_path_buf(),
+            message: err.to_string(),
+        }
+    }
+
+    fn json(path: &Path, err: impl fmt::Display) -> Self {
+        Self::Json {
+            path: path.to_path_buf(),
+            message: err.to_string(),
+        }
+    }
+}
+
+fn parse_json_file<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    raw_json: &str,
+) -> Result<T, SnapshotLoadError> {
+    serde_json::from_str(raw_json).map_err(|err| SnapshotLoadError::json(path, err))
+}
+
 /// Result of loading a Batfish snapshot directory via [`BatfishSnapshotLoader`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedSnapshot {
@@ -281,10 +304,8 @@ impl BatfishSnapshotLoader {
             canonical_root.join(candidate)
         };
 
-        let meta = fs::symlink_metadata(&joined).map_err(|err| SnapshotLoadError::Io {
-            path: joined.clone(),
-            message: err.to_string(),
-        })?;
+        let meta =
+            fs::symlink_metadata(&joined).map_err(|err| SnapshotLoadError::io(&joined, err))?;
 
         let canonical = fs::canonicalize(&joined).map_err(|err| {
             if meta.file_type().is_symlink() {
@@ -293,10 +314,7 @@ impl BatfishSnapshotLoader {
                     reason: format!("symlink could not be resolved inside snapshot root: {err}"),
                 }
             } else {
-                SnapshotLoadError::Io {
-                    path: joined.clone(),
-                    message: err.to_string(),
-                }
+                SnapshotLoadError::io(&joined, err)
             }
         })?;
 
@@ -376,26 +394,20 @@ impl BatfishSnapshotLoader {
         canonical_root: &Path,
         entry_path: &Path,
     ) -> Result<Option<(PathBuf, u64)>, SnapshotLoadError> {
-        let meta = fs::symlink_metadata(entry_path).map_err(|err| SnapshotLoadError::Io {
-            path: entry_path.to_path_buf(),
-            message: err.to_string(),
-        })?;
+        let meta = fs::symlink_metadata(entry_path)
+            .map_err(|err| SnapshotLoadError::io(entry_path, err))?;
         let file_type = meta.file_type();
         if file_type.is_symlink() {
             let confined = self.confine_path(canonical_root, entry_path)?;
-            let target_meta = fs::metadata(&confined).map_err(|err| SnapshotLoadError::Io {
-                path: confined.clone(),
-                message: err.to_string(),
-            })?;
-            if !target_meta.is_file() {
-                return Ok(None);
-            }
-            return Ok(Some((confined, target_meta.len())));
+            let target_meta =
+                fs::metadata(&confined).map_err(|err| SnapshotLoadError::io(&confined, err))?;
+            return Ok(target_meta
+                .is_file()
+                .then_some((confined, target_meta.len())));
         }
-        if !file_type.is_file() {
-            return Ok(None);
-        }
-        Ok(Some((entry_path.to_path_buf(), meta.len())))
+        Ok(file_type
+            .is_file()
+            .then(|| (entry_path.to_path_buf(), meta.len())))
     }
 
     fn load_configs(
@@ -433,22 +445,8 @@ impl BatfishSnapshotLoader {
                 continue;
             }
 
-            let next_files = projected_files.saturating_add(1);
-            if next_files > self.config.max_files {
-                return Err(SnapshotLoadError::FileLimitExceeded {
-                    limit: self.config.max_files,
-                    attempted: next_files,
-                });
-            }
-            let next_bytes = projected_bytes.saturating_add(file_len);
-            if next_bytes > self.config.max_total_bytes {
-                return Err(SnapshotLoadError::ByteBudgetExceeded {
-                    limit: self.config.max_total_bytes,
-                    attempted: next_bytes,
-                });
-            }
-            projected_files = next_files;
-            projected_bytes = next_bytes;
+            (projected_files, projected_bytes) =
+                check_budget(self.config, projected_files, projected_bytes, file_len)?;
 
             tasks.push(ConfigLoadTask {
                 entry_path,
@@ -549,11 +547,7 @@ impl BatfishSnapshotLoader {
             if raw_json.trim().is_empty() {
                 continue;
             }
-            let parsed: BatfishHostFile =
-                serde_json::from_str(&raw_json).map_err(|err| SnapshotLoadError::Json {
-                    path: confined_file.clone(),
-                    message: err.to_string(),
-                })?;
+            let parsed: BatfishHostFile = parse_json_file(&confined_file, &raw_json)?;
             let iptables_rel = parsed.iptables_file.clone();
             let mut host = build_host_endpoint(&confined_file, parsed)?;
             if let Some(rel_path) = iptables_rel {
@@ -581,41 +575,52 @@ impl BatfishSnapshotLoader {
         Ok(())
     }
 
+    fn for_each_candidate_file(
+        &self,
+        canonical_root: &Path,
+        tracker: &mut BudgetTracker,
+        rel_paths: &[&str],
+        mut on_file: impl FnMut(&Path, &str) -> Result<(), SnapshotLoadError>,
+    ) -> Result<(), SnapshotLoadError> {
+        for rel in rel_paths {
+            let candidate = canonical_root.join(rel);
+            if !candidate.exists() {
+                continue;
+            }
+            let confined = self.confine_path(canonical_root, &candidate)?;
+            if !confined.is_file() {
+                continue;
+            }
+            let raw = tracker.read_utf8_file(&confined)?;
+            on_file(&confined, &raw)?;
+        }
+        Ok(())
+    }
+
     fn load_layer1(
         &self,
         canonical_root: &Path,
         tracker: &mut BudgetTracker,
         snapshot: &mut NetworkSnapshot,
     ) -> Result<(), SnapshotLoadError> {
-        let candidates = [
-            canonical_root.join("batfish/layer1_topology.json"),
-            canonical_root.join("layer1_topology.json"),
-        ];
         let mut layer1 = Layer1Topology::new();
         let mut found = false;
-        for l1_path in candidates {
-            if !l1_path.exists() {
-                continue;
-            }
-            let confined_l1 = self.confine_path(canonical_root, &l1_path)?;
-            if !confined_l1.is_file() {
-                continue;
-            }
-            let raw_json = tracker.read_utf8_file(&confined_l1)?;
-            let parsed: BatfishLayer1File =
-                serde_json::from_str(&raw_json).map_err(|err| SnapshotLoadError::Json {
-                    path: confined_l1,
-                    message: err.to_string(),
-                })?;
-
-            for edge in parsed.edges {
-                layer1.add_edge(Layer1Edge::new(
-                    NodeInterface::new(edge.node1.hostname, edge.node1.interface_name),
-                    NodeInterface::new(edge.node2.hostname, edge.node2.interface_name),
-                ));
-            }
-            found = true;
-        }
+        self.for_each_candidate_file(
+            canonical_root,
+            tracker,
+            &["batfish/layer1_topology.json", "layer1_topology.json"],
+            |confined, raw_json| {
+                let parsed: BatfishLayer1File = parse_json_file(confined, raw_json)?;
+                for edge in parsed.edges {
+                    layer1.add_edge(Layer1Edge::new(
+                        NodeInterface::new(edge.node1.hostname, edge.node1.interface_name),
+                        NodeInterface::new(edge.node2.hostname, edge.node2.interface_name),
+                    ));
+                }
+                found = true;
+                Ok(())
+            },
+        )?;
         if found {
             *snapshot = std::mem::take(snapshot).with_layer1(layer1);
         }
@@ -628,28 +633,20 @@ impl BatfishSnapshotLoader {
         tracker: &mut BudgetTracker,
         snapshot: &mut NetworkSnapshot,
     ) -> Result<(), SnapshotLoadError> {
-        let candidates = [
-            canonical_root.join("batfish/isp_config.json"),
-            canonical_root.join("batfish/isp_configuration.json"),
-            canonical_root.join("isp_config.json"),
-        ];
-        for isp_path in candidates {
-            if !isp_path.exists() {
-                continue;
-            }
-            let confined = self.confine_path(canonical_root, &isp_path)?;
-            if !confined.is_file() {
-                continue;
-            }
-            let raw_json = tracker.read_utf8_file(&confined)?;
-            hier_config_topology::apply_isp_configuration_json(snapshot, &raw_json).map_err(
-                |err| SnapshotLoadError::Json {
-                    path: confined,
-                    message: err.to_string(),
-                },
-            )?;
-        }
-        Ok(())
+        self.for_each_candidate_file(
+            canonical_root,
+            tracker,
+            &[
+                "batfish/isp_config.json",
+                "batfish/isp_configuration.json",
+                "isp_config.json",
+            ],
+            |confined, raw_json| {
+                hier_config_topology::apply_isp_configuration_json(snapshot, raw_json)
+                    .map(|_| ())
+                    .map_err(|err| SnapshotLoadError::json(confined, err))
+            },
+        )
     }
 
     fn load_external_bgp_announcements(
@@ -658,30 +655,22 @@ impl BatfishSnapshotLoader {
         tracker: &mut BudgetTracker,
         snapshot: &mut NetworkSnapshot,
     ) -> Result<(), SnapshotLoadError> {
-        let candidates = [
-            canonical_root.join("batfish/external_bgp_announcements.json"),
-            canonical_root.join("external_bgp_announcements.json"),
-        ];
-        for path in candidates {
-            if !path.exists() {
-                continue;
-            }
-            let confined = self.confine_path(canonical_root, &path)?;
-            if !confined.is_file() {
-                continue;
-            }
-            let raw_json = tracker.read_utf8_file(&confined)?;
-            let parsed: BatfishBgpAnnouncementsFile =
-                serde_json::from_str(&raw_json).map_err(|err| SnapshotLoadError::Json {
-                    path: confined.clone(),
-                    message: err.to_string(),
-                })?;
-            for entry in parsed.announcements {
-                let ann = build_external_bgp_announcement(&confined, entry)?;
-                *snapshot = std::mem::take(snapshot).with_external_bgp_announcement(ann);
-            }
-        }
-        Ok(())
+        self.for_each_candidate_file(
+            canonical_root,
+            tracker,
+            &[
+                "batfish/external_bgp_announcements.json",
+                "external_bgp_announcements.json",
+            ],
+            |confined, raw_json| {
+                let parsed: BatfishBgpAnnouncementsFile = parse_json_file(confined, raw_json)?;
+                for entry in parsed.announcements {
+                    let ann = build_external_bgp_announcement(confined, entry)?;
+                    *snapshot = std::mem::take(snapshot).with_external_bgp_announcement(ann);
+                }
+                Ok(())
+            },
+        )
     }
 
     fn load_runtime_data(
@@ -690,27 +679,16 @@ impl BatfishSnapshotLoader {
         tracker: &mut BudgetTracker,
         snapshot: &mut NetworkSnapshot,
     ) -> Result<(), SnapshotLoadError> {
-        let candidates = [
-            canonical_root.join("batfish/runtime_data.json"),
-            canonical_root.join("runtime_data.json"),
-        ];
-        for path in candidates {
-            if !path.exists() {
-                continue;
-            }
-            let confined = self.confine_path(canonical_root, &path)?;
-            if !confined.is_file() {
-                continue;
-            }
-            let raw_json = tracker.read_utf8_file(&confined)?;
-            let parsed: BatfishRuntimeDataFile =
-                serde_json::from_str(&raw_json).map_err(|err| SnapshotLoadError::Json {
-                    path: confined,
-                    message: err.to_string(),
-                })?;
-            apply_runtime_data(snapshot, &parsed);
-        }
-        Ok(())
+        self.for_each_candidate_file(
+            canonical_root,
+            tracker,
+            &["batfish/runtime_data.json", "runtime_data.json"],
+            |confined, raw_json| {
+                let parsed: BatfishRuntimeDataFile = parse_json_file(confined, raw_json)?;
+                apply_runtime_data(snapshot, &parsed);
+                Ok(())
+            },
+        )
     }
 }
 
@@ -807,33 +785,40 @@ fn map_rancid_vendor(vendor: &str) -> Option<Platform> {
 }
 
 fn is_junos_line(trimmed: &str) -> bool {
-    trimmed.starts_with("set system ")
-        || trimmed.starts_with("set interfaces ")
-        || trimmed.starts_with("set routing-options ")
-        || trimmed.starts_with("set firewall ")
-        || trimmed.starts_with("set protocols ")
-        || trimmed == "system {"
-        || trimmed == "interfaces {"
-        || trimmed == "protocols {"
-        || trimmed == "routing-options {"
-        || trimmed == "policy-options {"
+    const PREFIXES: &[&str] = &[
+        "set system ",
+        "set interfaces ",
+        "set routing-options ",
+        "set firewall ",
+        "set protocols ",
+    ];
+    const EXACT: &[&str] = &[
+        "system {",
+        "interfaces {",
+        "protocols {",
+        "routing-options {",
+        "policy-options {",
+    ];
+    PREFIXES.iter().any(|p| trimmed.starts_with(p)) || EXACT.contains(&trimmed)
 }
 
 fn is_xr_line(trimmed: &str) -> bool {
     trimmed.starts_with("!! IOS XR Configuration")
-        || trimmed == "end-policy"
-        || trimmed == "end-set"
         || trimmed.starts_with("ipv4 address ")
+        || matches!(trimmed, "end-policy" | "end-set")
 }
 
 fn is_nxos_line(trimmed: &str) -> bool {
-    trimmed == "feature bgp"
-        || trimmed == "feature ospf"
-        || trimmed == "feature isis"
-        || trimmed == "feature vpc"
-        || trimmed == "feature nv overlay"
-        || trimmed == "feature fabric forwarding"
-        || trimmed == "nv overlay evpn"
+    const EXACT: &[&str] = &[
+        "feature bgp",
+        "feature ospf",
+        "feature isis",
+        "feature vpc",
+        "feature nv overlay",
+        "feature fabric forwarding",
+        "nv overlay evpn",
+    ];
+    EXACT.contains(&trimmed)
         || trimmed.starts_with("boot nxos ")
         || trimmed.starts_with("fabric forwarding ")
 }
@@ -850,9 +835,9 @@ fn is_arista_line(trimmed: &str) -> bool {
         || trimmed == "transceiver qsfp default-mode 4x10G"
         || trimmed.contains("cEOS")
         || trimmed.contains("EOS-")
-        || has_cidr_token_after(trimmed, "ip address ")
-        || has_cidr_token_after(trimmed, "ip route ")
-        || has_cidr_token_after(trimmed, "network ")
+        || ["ip address ", "ip route ", "network "]
+            .iter()
+            .any(|p| has_cidr_token_after(trimmed, p))
 }
 
 fn has_cidr_token_after(trimmed: &str, prefix: &str) -> bool {
@@ -969,33 +954,34 @@ fn collect_junos_policy_supplements(
         };
         let toks: Vec<&str> = rest.split_whitespace().collect();
         match toks.as_slice() {
-            [pol, "term", term_name, "then", "local-preference", lp_s] => {
-                if let Ok(lp) = lp_s.parse::<u32>() {
+            [
+                pol,
+                "term",
+                term_name,
+                "then",
+                attr @ ("local-preference" | "metric"),
+                val_s,
+            ] => {
+                if let Ok(val) = val_s.parse::<u32>() {
                     let entry = policies.entry((*pol).to_string()).or_default();
                     record_junos_term(entry, term_name);
-                    entry.term_local_pref.insert((*term_name).to_string(), lp);
+                    let map = if *attr == "local-preference" {
+                        &mut entry.term_local_pref
+                    } else {
+                        &mut entry.term_metric
+                    };
+                    map.insert((*term_name).to_string(), val);
                 }
             }
-            [pol, "term", term_name, "then", "metric", med_s] => {
-                if let Ok(med) = med_s.parse::<u32>() {
-                    let entry = policies.entry((*pol).to_string()).or_default();
-                    record_junos_term(entry, term_name);
-                    entry.term_metric.insert((*term_name).to_string(), med);
-                }
-            }
-            [pol, "term", term_name, "then", "accept"] => {
+            [pol, "term", term_name, "then", act @ ("accept" | "reject")] => {
                 let entry = policies.entry((*pol).to_string()).or_default();
                 record_junos_term(entry, term_name);
-                entry
-                    .term_actions
-                    .insert((*term_name).to_string(), RoutePolicyAction::Permit);
-            }
-            [pol, "term", term_name, "then", "reject"] => {
-                let entry = policies.entry((*pol).to_string()).or_default();
-                record_junos_term(entry, term_name);
-                entry
-                    .term_actions
-                    .insert((*term_name).to_string(), RoutePolicyAction::Deny);
+                let action = if *act == "accept" {
+                    RoutePolicyAction::Permit
+                } else {
+                    RoutePolicyAction::Deny
+                };
+                entry.term_actions.insert((*term_name).to_string(), action);
             }
             [pol, "from", "route-filter", cidr_s, "exact"] => {
                 if let Ok(pfx) = cidr_s.parse::<Ipv4Prefix>() {
@@ -1005,17 +991,15 @@ fn collect_junos_policy_supplements(
                     }
                 }
             }
-            [pol, "then", "accept"] => {
+            [pol, "then", act @ ("accept" | "reject")] => {
                 policies
                     .entry((*pol).to_string())
                     .or_default()
-                    .default_action = Some(RoutePolicyAction::Permit);
-            }
-            [pol, "then", "reject"] => {
-                policies
-                    .entry((*pol).to_string())
-                    .or_default()
-                    .default_action = Some(RoutePolicyAction::Deny);
+                    .default_action = Some(if *act == "accept" {
+                    RoutePolicyAction::Permit
+                } else {
+                    RoutePolicyAction::Deny
+                });
             }
             _ => {}
         }
@@ -1289,14 +1273,14 @@ struct LoadedConfigItem {
 }
 
 fn load_single_config_task(task: &ConfigLoadTask) -> Result<LoadedConfigItem, SnapshotLoadError> {
-    let bytes = fs::read(&task.confined_file).map_err(|err| SnapshotLoadError::Io {
-        path: task.confined_file.clone(),
-        message: err.to_string(),
-    })?;
+    let bytes = fs::read(&task.confined_file)
+        .map_err(|err| SnapshotLoadError::io(&task.confined_file, err))?;
     let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    let raw_text = String::from_utf8(bytes).map_err(|err| SnapshotLoadError::Io {
-        path: task.confined_file.clone(),
-        message: format!("file is not valid UTF-8: {err}"),
+    let raw_text = String::from_utf8(bytes).map_err(|err| {
+        SnapshotLoadError::io(
+            &task.confined_file,
+            format!("file is not valid UTF-8: {err}"),
+        )
     })?;
 
     let file_name = task
@@ -1331,29 +1315,20 @@ fn load_single_config_task(task: &ConfigLoadTask) -> Result<LoadedConfigItem, Sn
 
     let platform = detect_platform(&raw_text, Some(file_name));
     let cleaned_text = preprocess_batfish_config(platform, &raw_text);
-    reject_structured_format(&cleaned_text).map_err(|err| SnapshotLoadError::ConfigParse {
+    let parse_err = |err: &dyn fmt::Display| SnapshotLoadError::ConfigParse {
         path: task.confined_file.clone(),
         platform,
         message: err.to_string(),
-    })?;
+    };
+    reject_structured_format(&cleaned_text).map_err(|err| parse_err(&err))?;
     let driver = (*Driver::cached_for_platform(platform)).clone();
     let tree = match parse_tree(driver.clone(), &cleaned_text) {
         Ok(tree) => tree,
         Err(err) if err.to_string().contains("Found a duplicate section") => {
             let merged = merge_duplicate_config_sections(platform, &cleaned_text);
-            parse_tree(driver, &merged).map_err(|retry_err| SnapshotLoadError::ConfigParse {
-                path: task.confined_file.clone(),
-                platform,
-                message: retry_err.to_string(),
-            })?
+            parse_tree(driver, &merged).map_err(|retry_err| parse_err(&retry_err))?
         }
-        Err(err) => {
-            return Err(SnapshotLoadError::ConfigParse {
-                path: task.confined_file.clone(),
-                platform,
-                message: err.to_string(),
-            });
-        }
+        Err(err) => return Err(parse_err(&err)),
     };
     let mut device = lower_tree_model_only(tree).map_err(|err| SnapshotLoadError::ConfigLower {
         path: task.confined_file.clone(),
@@ -1385,20 +1360,35 @@ fn load_single_config_task(task: &ConfigLoadTask) -> Result<LoadedConfigItem, Sn
 }
 
 fn collect_sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, SnapshotLoadError> {
-    let read_dir = fs::read_dir(dir).map_err(|err| SnapshotLoadError::Io {
-        path: dir.to_path_buf(),
-        message: err.to_string(),
-    })?;
     let mut paths = Vec::new();
-    for entry in read_dir {
-        let entry = entry.map_err(|err| SnapshotLoadError::Io {
-            path: dir.to_path_buf(),
-            message: err.to_string(),
-        })?;
-        paths.push(entry.path());
+    for entry in fs::read_dir(dir).map_err(|err| SnapshotLoadError::io(dir, err))? {
+        paths.push(entry.map_err(|err| SnapshotLoadError::io(dir, err))?.path());
     }
     paths.sort();
     Ok(paths)
+}
+
+const fn check_budget(
+    config: SnapshotLoadConfig,
+    files: usize,
+    bytes: u64,
+    add_bytes: u64,
+) -> Result<(usize, u64), SnapshotLoadError> {
+    let next_files = files.saturating_add(1);
+    if next_files > config.max_files {
+        return Err(SnapshotLoadError::FileLimitExceeded {
+            limit: config.max_files,
+            attempted: next_files,
+        });
+    }
+    let next_bytes = bytes.saturating_add(add_bytes);
+    if next_bytes > config.max_total_bytes {
+        return Err(SnapshotLoadError::ByteBudgetExceeded {
+            limit: config.max_total_bytes,
+            attempted: next_bytes,
+        });
+    }
+    Ok((next_files, next_bytes))
 }
 
 struct BudgetTracker {
@@ -1416,63 +1406,36 @@ impl BudgetTracker {
         }
     }
 
-    const fn record_loaded_file(&mut self, actual_len: u64) -> Result<(), SnapshotLoadError> {
-        let next_files = self.files_loaded.saturating_add(1);
-        if next_files > self.config.max_files {
-            return Err(SnapshotLoadError::FileLimitExceeded {
-                limit: self.config.max_files,
-                attempted: next_files,
-            });
-        }
-        let actual_bytes = self.bytes_loaded.saturating_add(actual_len);
-        if actual_bytes > self.config.max_total_bytes {
-            return Err(SnapshotLoadError::ByteBudgetExceeded {
-                limit: self.config.max_total_bytes,
-                attempted: actual_bytes,
-            });
-        }
-        self.files_loaded = next_files;
-        self.bytes_loaded = actual_bytes;
+    fn record_loaded_file(&mut self, actual_len: u64) -> Result<(), SnapshotLoadError> {
+        (self.files_loaded, self.bytes_loaded) = check_budget(
+            self.config,
+            self.files_loaded,
+            self.bytes_loaded,
+            actual_len,
+        )?;
         Ok(())
     }
 
     fn read_utf8_file(&mut self, path: &Path) -> Result<String, SnapshotLoadError> {
-        let next_files = self.files_loaded.saturating_add(1);
-        if next_files > self.config.max_files {
-            return Err(SnapshotLoadError::FileLimitExceeded {
-                limit: self.config.max_files,
-                attempted: next_files,
-            });
-        }
+        let meta = fs::metadata(path).map_err(|err| SnapshotLoadError::io(path, err))?;
+        let _ = check_budget(
+            self.config,
+            self.files_loaded,
+            self.bytes_loaded,
+            meta.len(),
+        )?;
 
-        let meta = fs::metadata(path).map_err(|err| SnapshotLoadError::Io {
-            path: path.to_path_buf(),
-            message: err.to_string(),
-        })?;
-        let projected_bytes = self.bytes_loaded.saturating_add(meta.len());
-        if projected_bytes > self.config.max_total_bytes {
-            return Err(SnapshotLoadError::ByteBudgetExceeded {
-                limit: self.config.max_total_bytes,
-                attempted: projected_bytes,
-            });
-        }
-
-        let bytes = fs::read(path).map_err(|err| SnapshotLoadError::Io {
-            path: path.to_path_buf(),
-            message: err.to_string(),
-        })?;
+        let bytes = fs::read(path).map_err(|err| SnapshotLoadError::io(path, err))?;
         let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let actual_bytes = self.bytes_loaded.saturating_add(actual_len);
-        if actual_bytes > self.config.max_total_bytes {
-            return Err(SnapshotLoadError::ByteBudgetExceeded {
-                limit: self.config.max_total_bytes,
-                attempted: actual_bytes,
-            });
-        }
+        let (next_files, actual_bytes) = check_budget(
+            self.config,
+            self.files_loaded,
+            self.bytes_loaded,
+            actual_len,
+        )?;
 
-        let text = String::from_utf8(bytes).map_err(|err| SnapshotLoadError::Io {
-            path: path.to_path_buf(),
-            message: format!("file is not valid UTF-8: {err}"),
+        let text = String::from_utf8(bytes).map_err(|err| {
+            SnapshotLoadError::io(path, format!("file is not valid UTF-8: {err}"))
         })?;
 
         self.files_loaded = next_files;
@@ -1590,27 +1553,7 @@ pub fn parse_iptables_filter_table(text: &str) -> BTreeMap<String, IpAccessList>
     let mut out = BTreeMap::new();
     for (chain, mut lines) in rules {
         if let Some(&default_action) = policies.get(&chain) {
-            lines.push(AclLine {
-                name: Some("default".to_string()),
-                sequence: None,
-                action: default_action,
-                protocol: IpProtocol::Any,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: Vec::new(),
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
-            });
+            lines.push(base_acl_line("default".to_string(), default_action));
         }
         out.insert(
             chain.clone(),
@@ -1621,6 +1564,30 @@ pub fn parse_iptables_filter_table(text: &str) -> BTreeMap<String, IpAccessList>
         );
     }
     out
+}
+
+const fn base_acl_line(name: String, action: AclAction) -> AclLine {
+    AclLine {
+        name: Some(name),
+        sequence: None,
+        action,
+        protocol: IpProtocol::Any,
+        src_prefix: None,
+        dst_prefix: None,
+        src_ports: Vec::new(),
+        dst_ports: Vec::new(),
+        tcp_flags: None,
+        icmp_type: None,
+        icmp_code: None,
+        log: false,
+        src_object_group: None,
+        dst_object_group: None,
+        service_object_group: None,
+        dscps: Vec::new(),
+        ttl: None,
+        tracked: false,
+        interface_match: None,
+    }
 }
 
 fn parse_iptables_action(token: &str) -> Option<AclAction> {
@@ -1710,31 +1677,13 @@ fn parse_iptables_rule(line: &str) -> Option<(String, AclLine)> {
         }
     }
 
-    let action = action?;
-    Some((
-        chain,
-        AclLine {
-            name: Some(line.to_string()),
-            sequence: None,
-            action,
-            protocol,
-            src_prefix,
-            dst_prefix,
-            src_ports,
-            dst_ports,
-            tcp_flags: None,
-            icmp_type: None,
-            icmp_code: None,
-            log: false,
-            src_object_group: None,
-            dst_object_group: None,
-            service_object_group: None,
-            dscps: Vec::new(),
-            ttl: None,
-            tracked: false,
-            interface_match: None,
-        },
-    ))
+    let mut acl_line = base_acl_line(line.to_string(), action?);
+    acl_line.protocol = protocol;
+    acl_line.src_prefix = src_prefix;
+    acl_line.dst_prefix = dst_prefix;
+    acl_line.src_ports = src_ports;
+    acl_line.dst_ports = dst_ports;
+    Some((chain, acl_line))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1791,41 +1740,31 @@ struct BatfishBgpAnnouncement {
     tag: Option<u32>,
 }
 
+fn parse_ann_field<T: std::str::FromStr>(
+    path: &Path,
+    field: &str,
+    raw: &str,
+) -> Result<T, SnapshotLoadError>
+where
+    T::Err: fmt::Display,
+{
+    raw.parse().map_err(|err| {
+        SnapshotLoadError::json(path, format!("invalid announcement {field} '{raw}': {err}"))
+    })
+}
+
 fn build_external_bgp_announcement(
     path: &Path,
     raw: BatfishBgpAnnouncement,
 ) -> Result<ExternalBgpAnnouncement, SnapshotLoadError> {
-    let network: IpPrefix = raw.network.parse().map_err(|err| SnapshotLoadError::Json {
-        path: path.to_path_buf(),
-        message: format!("invalid announcement network '{}': {err}", raw.network),
-    })?;
-    let next_hop_ip: IpAddr = raw
-        .next_hop_ip
-        .parse()
-        .map_err(|err| SnapshotLoadError::Json {
-            path: path.to_path_buf(),
-            message: format!(
-                "invalid announcement nextHopIp '{}': {err}",
-                raw.next_hop_ip
-            ),
-        })?;
-    let src_ip = match raw.src_ip {
-        Some(ref s) if !s.is_empty() => {
-            Some(s.parse::<IpAddr>().map_err(|err| SnapshotLoadError::Json {
-                path: path.to_path_buf(),
-                message: format!("invalid announcement srcIp '{s}': {err}"),
-            })?)
-        }
+    let network: IpPrefix = parse_ann_field(path, "network", &raw.network)?;
+    let next_hop_ip: IpAddr = parse_ann_field(path, "nextHopIp", &raw.next_hop_ip)?;
+    let src_ip = match raw.src_ip.as_deref() {
+        Some(s) if !s.is_empty() => Some(parse_ann_field(path, "srcIp", s)?),
         _ => None,
     };
-    let originator_ip = match raw.originator_ip {
-        Some(ref s) if !s.is_empty() => {
-            s.parse::<Ipv4Addr>()
-                .map_err(|err| SnapshotLoadError::Json {
-                    path: path.to_path_buf(),
-                    message: format!("invalid announcement originatorIp '{s}': {err}"),
-                })?
-        }
+    let originator_ip = match raw.originator_ip.as_deref() {
+        Some(s) if !s.is_empty() => parse_ann_field(path, "originatorIp", s)?,
         _ => Ipv4Addr::UNSPECIFIED,
     };
 
@@ -1999,74 +1938,39 @@ mod tests {
 
     #[test]
     fn rancid_vendor_mapping_covers_all_platforms() {
-        assert_eq!(map_rancid_vendor("huawei"), Some(Platform::HuaweiVrp));
-        assert_eq!(map_rancid_vendor("procurve"), Some(Platform::HpProcurve));
-        assert_eq!(map_rancid_vendor("comware"), Some(Platform::HpComware5));
-        assert_eq!(map_rancid_vendor("aruba"), Some(Platform::ArubaAoscx));
-        assert_eq!(map_rancid_vendor("srlinux"), Some(Platform::NokiaSrl));
-        assert_eq!(
-            map_rancid_vendor("fastiron"),
-            Some(Platform::RuckusFastiron)
-        );
-        assert_eq!(map_rancid_vendor("unknown-vendor"), None);
+        for (vendor, expected) in [
+            ("huawei", Some(Platform::HuaweiVrp)),
+            ("procurve", Some(Platform::HpProcurve)),
+            ("comware", Some(Platform::HpComware5)),
+            ("aruba", Some(Platform::ArubaAoscx)),
+            ("srlinux", Some(Platform::NokiaSrl)),
+            ("fastiron", Some(Platform::RuckusFastiron)),
+            ("unknown-vendor", None),
+        ] {
+            assert_eq!(map_rancid_vendor(vendor), expected);
+        }
     }
 
     #[test]
     fn host_endpoint_ipv6_vrf_empty_and_invalid_gateway() {
-        let empty = build_host_endpoint(
-            Path::new("h0.json"),
-            BatfishHostFile {
-                hostname: "h0".to_string(),
-                host_interfaces: BTreeMap::new(),
-                iptables_file: None,
-                vrf: None,
-            },
-        )
-        .expect("empty host interfaces");
+        let parse_host = |json_str: &str| {
+            let file: BatfishHostFile = serde_json::from_str(json_str).expect("host json");
+            build_host_endpoint(Path::new("host.json"), file)
+        };
+
+        let empty = parse_host(r#"{"hostname":"h0"}"#).expect("empty host interfaces");
         assert_eq!(empty.interface, "eth0");
 
-        let mut v6_ifaces = BTreeMap::new();
-        v6_ifaces.insert(
-            "eth1".to_string(),
-            BatfishHostInterface {
-                name: Some("eth1".to_string()),
-                prefix: Some("2001:db8:1::10/64".to_string()),
-                gateway: Some("2001:db8:1::1".to_string()),
-                vrf: Some("BLUE".to_string()),
-            },
-        );
-        let v6_host = build_host_endpoint(
-            Path::new("h6.json"),
-            BatfishHostFile {
-                hostname: "h6".to_string(),
-                host_interfaces: v6_ifaces,
-                iptables_file: None,
-                vrf: None,
-            },
+        let v6_host = parse_host(
+            r#"{"hostname":"h6","hostInterfaces":{"eth1":{"name":"eth1","prefix":"2001:db8:1::10/64","gateway":"2001:db8:1::1","vrf":"BLUE"}}}"#,
         )
         .expect("ipv6 host");
         assert_eq!(v6_host.effective_vrf(), "BLUE");
         assert_eq!(v6_host.ipv6_addresses.len(), 1);
         assert!(v6_host.gateway_ipv6.is_some());
 
-        let mut bad_gw_ifaces = BTreeMap::new();
-        bad_gw_ifaces.insert(
-            "eth0".to_string(),
-            BatfishHostInterface {
-                name: None,
-                prefix: Some("192.0.2.10/24".to_string()),
-                gateway: Some("not-an-ip".to_string()),
-                vrf: None,
-            },
-        );
-        let err = build_host_endpoint(
-            Path::new("bad_gw.json"),
-            BatfishHostFile {
-                hostname: "bad".to_string(),
-                host_interfaces: bad_gw_ifaces,
-                iptables_file: None,
-                vrf: None,
-            },
+        let err = parse_host(
+            r#"{"hostname":"bad","hostInterfaces":{"eth0":{"prefix":"192.0.2.10/24","gateway":"not-an-ip"}}}"#,
         )
         .expect_err("invalid gateway must fail");
         assert!(matches!(err, SnapshotLoadError::InvalidHostConfig { .. }));
@@ -2247,28 +2151,14 @@ interface GigabitEthernet0/1
 
     #[test]
     fn detect_platform_recognizes_ios_xr_heuristics() {
-        assert_eq!(
-            detect_platform(
-                "!! IOS XR Configuration version = 6.2.2\nhostname r1\n",
-                None
-            ),
-            Platform::CiscoXr
-        );
-        assert_eq!(
-            detect_platform("route-policy ALLOW\n pass\nend-policy\n", None),
-            Platform::CiscoXr
-        );
-        assert_eq!(
-            detect_platform("prefix-set P1\n 192.0.2.0/24\nend-set\n", None),
-            Platform::CiscoXr
-        );
-        assert_eq!(
-            detect_platform(
-                "interface Loopback0\n ipv4 address 192.0.2.1 255.255.255.255\n",
-                None
-            ),
-            Platform::CiscoXr
-        );
+        for cfg in [
+            "!! IOS XR Configuration version = 6.2.2\nhostname r1\n",
+            "route-policy ALLOW\n pass\nend-policy\n",
+            "prefix-set P1\n 192.0.2.0/24\nend-set\n",
+            "interface Loopback0\n ipv4 address 192.0.2.1 255.255.255.255\n",
+        ] {
+            assert_eq!(detect_platform(cfg, None), Platform::CiscoXr);
+        }
     }
 
     #[test]

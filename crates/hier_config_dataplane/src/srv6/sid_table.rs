@@ -223,29 +223,8 @@ impl Srv6Dataplane {
             return None;
         }
         let entries = self.headends.get(device)?;
-        let mut best: Option<(&Srv6HeadendEntry, u8, bool)> = None;
-        for e in entries {
-            if e.vrf != vrf {
-                continue;
-            }
-            let matches = match (e.prefix, dst_ip) {
-                (IpPrefix::V4(p), IpAddr::V4(a)) => p.contains(a),
-                (IpPrefix::V6(p), IpAddr::V6(a)) => p.contains(a),
-                _ => false,
-            };
-            if !matches {
-                continue;
-            }
-            let color_match = match (color, e.color) {
-                (Some(rc), Some(ec)) if rc == ec => true,
-                (_, None) => false,
-                _ => continue,
-            };
-            let plen = e.prefix.prefix_len();
-            if best.is_none_or(|(_, bp, bc)| (color_match, plen) > (bc, bp)) {
-                best = Some((e, plen, color_match));
-            }
-        }
-        best.map(|(e, _, _)| e)
+        crate::mpls::lfib::lookup_colored_prefix(entries, vrf, dst_ip, color, |e| {
+            (&e.vrf, e.prefix, e.color)
+        })
     }
 }

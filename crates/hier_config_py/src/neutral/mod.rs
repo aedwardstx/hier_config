@@ -26,38 +26,27 @@ pub(crate) use views::{
 };
 
 pub(crate) fn parse_platform_arg(platform_val: &Bound<'_, PyAny>) -> PyResult<Platform> {
-    if let Ok(val) = platform_val.getattr("value")
-        && let Ok(s) = val.extract::<String>()
-    {
-        return s
-            .parse::<Platform>()
-            .map_err(|e| PyValueError::new_err(format!("unknown platform '{s}': {e}")));
-    }
-    if let Ok(s) = platform_val.extract::<String>() {
-        return s
-            .parse::<Platform>()
-            .map_err(|e| PyValueError::new_err(format!("unknown platform '{s}': {e}")));
-    }
-    Err(PyTypeError::new_err(
-        "expected Platform enum or str for platform",
-    ))
+    let raw = platform_val
+        .getattr("value")
+        .ok()
+        .and_then(|val| val.extract::<String>().ok())
+        .or_else(|| platform_val.extract::<String>().ok())
+        .ok_or_else(|| PyTypeError::new_err("expected Platform enum or str for platform"))?;
+    raw.parse::<Platform>()
+        .map_err(|e| PyValueError::new_err(format!("unknown platform '{raw}': {e}")))
 }
 
 pub(crate) fn parse_platform_id_arg(platform_val: &Bound<'_, PyAny>) -> PyResult<PlatformId> {
     if let Ok(plat) = parse_platform_arg(platform_val) {
         return Ok(PlatformId::BuiltIn(plat));
     }
-    if let Ok(val) = platform_val.getattr("name")
-        && let Ok(s) = val.extract::<String>()
-    {
-        return Ok(PlatformId::parse(&s));
-    }
-    if let Ok(s) = platform_val.extract::<String>() {
-        return Ok(PlatformId::parse(&s));
-    }
-    Err(PyTypeError::new_err(
-        "expected Platform enum or str for platform",
-    ))
+    platform_val
+        .getattr("name")
+        .ok()
+        .and_then(|val| val.extract::<String>().ok())
+        .or_else(|| platform_val.extract::<String>().ok())
+        .map(|s| PlatformId::parse(&s))
+        .ok_or_else(|| PyTypeError::new_err("expected Platform enum or str for platform"))
 }
 
 pub(crate) fn platform_to_py_enum(py: Python<'_>, platform: Platform) -> PyResult<Py<PyAny>> {

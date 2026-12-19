@@ -14,11 +14,9 @@
 //! assertions so they serve as a live parity backlog.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
-use hier_config_batfish_compat::BatfishSnapshotLoader;
 use hier_config_core::Platform;
 use hier_config_dataplane::{
     DEFAULT_BGP_LOCAL_PREFERENCE, Dataplane, Flow, FlowDisposition, RouteProtocol, StartLocation,
@@ -44,60 +42,26 @@ use hier_config_topology::{
 // Shared fixture & assertion helpers
 // ---------------------------------------------------------------------------
 
-fn is_readable_corpus(root: &Path) -> bool {
-    fs::read_dir(root.join("projects")).is_ok()
-}
+use crate::common::{
+    find_corpus_with_subdir, has_rib_route as has_rib_prefix,
+    has_rib_route_with_protocol as has_rib_prefix_proto, load_and_converge,
+};
 
 fn find_corpus_dir() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("BATFISH_CORPUS_DIR") {
-        let p = PathBuf::from(env_path);
-        return is_readable_corpus(&p).then_some(p);
-    }
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .ok()?;
-    let direct = workspace_root.join(".cache/batfish-corpus");
-    if is_readable_corpus(&direct) {
-        return Some(direct);
-    }
-    let dot_git = workspace_root.join(".git");
-    if dot_git.is_file()
-        && let Ok(content) = fs::read_to_string(&dot_git)
-        && let Some(gitdir) = content.trim().strip_prefix("gitdir:").map(str::trim)
-    {
-        let gitdir_path = PathBuf::from(gitdir);
-        if let Some(main_repo) = gitdir_path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-        {
-            let candidate = main_repo.join(".cache/batfish-corpus");
-            if is_readable_corpus(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    find_corpus_with_subdir(Some("projects"))
 }
 
 fn load_corpus_rig(corpus: &Path, rel_dir: &str) -> (NetworkSnapshot, Dataplane) {
-    let dir = corpus.join(rel_dir);
-    assert!(dir.is_dir(), "expected corpus rig at {}", dir.display());
-    let loaded = BatfishSnapshotLoader::new()
-        .load(&dir)
-        .unwrap_or_else(|e| panic!("failed to load corpus rig '{rel_dir}': {e}"));
-    let dp = Dataplane::from_snapshot(&loaded.snapshot);
-    assert!(
-        dp.report().converged,
-        "corpus rig '{rel_dir}' did not converge: {:?}",
-        dp.report()
-    );
+    let (loaded, dp) = load_and_converge(corpus, rel_dir);
     (loaded.snapshot, dp)
 }
 
+fn ip4_v4(s: &str) -> Ipv4Addr {
+    s.parse().expect("valid IPv4")
+}
+
 fn ip4(s: &str) -> IpAddr {
-    IpAddr::V4(s.parse::<Ipv4Addr>().expect("valid IPv4"))
+    IpAddr::V4(ip4_v4(s))
 }
 
 fn pfx(s: &str) -> IpPrefix {
@@ -108,19 +72,21 @@ fn pfx4(s: &str) -> Ipv4Prefix {
     s.parse().expect("valid Ipv4Prefix")
 }
 
-fn make_device(hostname: &str, platform: Platform) -> NeutralConfig {
+fn dev(hostname: &str) -> NeutralConfig {
     let mut cfg = NeutralConfig::default();
     cfg.system.hostname = Some(hostname.to_string());
-    cfg.tap_platform(platform)
+    cfg
 }
 
-trait NeutralConfigExt: Sized {
-    fn tap_platform(self, _platform: Platform) -> Self {
-        self
-    }
+fn add_vrf(cfg: &mut NeutralConfig, name: &str) {
+    cfg.vrfs.insert(
+        name.to_string(),
+        NeutralVrf {
+            name: name.to_string(),
+            ..NeutralVrf::default()
+        },
+    );
 }
-
-impl NeutralConfigExt for NeutralConfig {}
 
 fn add_iface(cfg: &mut NeutralConfig, name: &str, addr: &str) {
     let mut iface = NeutralInterface::new(name);
@@ -132,6 +98,13 @@ fn add_iface_in_vrf(cfg: &mut NeutralConfig, name: &str, vrf: &str, addr: &str) 
     let mut iface = NeutralInterface::new(name);
     iface.l3_mut().vrf = Some(vrf.to_string());
     iface.l3_mut().ipv4_addresses.push(pfx4(addr));
+    cfg.interfaces.insert(name.to_string(), iface);
+}
+
+fn add_trunk(cfg: &mut NeutralConfig, name: &str, vlan: u16) {
+    let mut iface = NeutralInterface::new(name);
+    iface.l2_mut().mode = Some(SwitchportMode::Trunk);
+    iface.l2_mut().allowed_vlans.insert(vlan);
     cfg.interfaces.insert(name.to_string(), iface);
 }
 
@@ -148,6 +121,14 @@ fn add_static(cfg: &mut NeutralConfig, prefix: &str, next_hop: StaticRouteNextHo
         color2: None,
         no_resolve: false,
     });
+}
+
+fn add_static_ip(cfg: &mut NeutralConfig, prefix: &str, nh: &str) {
+    add_static(cfg, prefix, StaticRouteNextHop::Ip { address: ip4(nh) });
+}
+
+fn add_static_discard(cfg: &mut NeutralConfig, prefix: &str) {
+    add_static(cfg, prefix, StaticRouteNextHop::Discard);
 }
 
 fn add_bgp_neighbor(
@@ -168,14 +149,31 @@ fn wrap_device(name: &str, platform: Platform, mut model: NeutralConfig) -> Neut
     NeutralDeviceConfig::new(model, ResidualConfig::empty_for_platform(platform))
 }
 
-fn snapshot_from_devices(
-    devices: impl IntoIterator<Item = (String, Platform, NeutralConfig)>,
+fn snap_of(
+    platform: Platform,
+    devices: impl IntoIterator<Item = NeutralConfig>,
 ) -> NetworkSnapshot {
     let mut snap = NetworkSnapshot::new();
-    for (name, platform, cfg) in devices {
+    for cfg in devices {
+        let name = cfg.system.hostname.clone().expect("device hostname");
         snap = snap.with_device(name.clone(), wrap_device(&name, platform, cfg));
     }
     snap
+}
+
+fn ios_snap(devices: impl IntoIterator<Item = NeutralConfig>) -> NetworkSnapshot {
+    snap_of(Platform::CiscoIos, devices)
+}
+
+fn l1_edges(edges: &[(&str, &str, &str, &str)]) -> Layer1Topology {
+    let mut l1 = Layer1Topology::new();
+    for &(n1, i1, n2, i2) in edges {
+        l1.add_edge(Layer1Edge::new(
+            NodeInterface::new(n1, i1),
+            NodeInterface::new(n2, i2),
+        ));
+    }
+    l1
 }
 
 fn converge(snap: &NetworkSnapshot) -> Dataplane {
@@ -189,28 +187,32 @@ fn converge(snap: &NetworkSnapshot) -> Dataplane {
 }
 
 fn icmp_flow(src: &str, dst: &str) -> Flow {
-    Flow {
-        src_ip: ip4(src),
-        dst_ip: ip4(dst),
-        ip_protocol: 1,
-        src_port: 0,
-        dst_port: 0,
-        icmp_type: 8,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::default(),
-    }
+    crate::common::icmp_flow(ip4_v4(src), ip4_v4(dst))
 }
 
 fn tcp_bgp_syn_flow(src: &str, dst: &str) -> Flow {
-    Flow {
-        src_ip: ip4(src),
-        dst_ip: ip4(dst),
-        ip_protocol: 6,
-        src_port: 49152,
-        dst_port: 179,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
+    let mut flow = crate::common::tcp_flow(ip4_v4(src), ip4_v4(dst), 179);
+    flow.tcp_flags = TcpFlags::from_bits(TcpFlags::SYN);
+    flow
+}
+
+fn trace_vrf(dp: &Dataplane, node: &str, vrf: &str, flow: Flow) -> Vec<Trace> {
+    TracerouteEngine::new(dp).trace(&StartLocation::node_vrf(node, vrf), flow)
+}
+
+fn trace_default(dp: &Dataplane, node: &str, flow: Flow) -> Vec<Trace> {
+    trace_vrf(dp, node, DEFAULT_VRF, flow)
+}
+
+fn trace_iface(dp: &Dataplane, node: &str, iface: &str, flow: Flow) -> Vec<Trace> {
+    TracerouteEngine::new(dp).trace(&StartLocation::interface(node, iface), flow)
+}
+
+fn assert_single_trace(traces: &[Trace], disp: FlowDisposition, hops: Option<usize>) {
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].disposition, disp);
+    if let Some(n) = hops {
+        assert_eq!(traces[0].hops.len(), n);
     }
 }
 
@@ -223,181 +225,156 @@ fn last_egress_iface(trace: &Trace) -> Option<&str> {
     })
 }
 
-fn has_rib_prefix(dp: &Dataplane, node: &str, vrf: &str, prefix: &str) -> bool {
-    dp.vrf_rib(node, vrf)
-        .and_then(|r| r.routes_for_prefix(pfx(prefix)))
-        .is_some_and(|routes| !routes.is_empty())
-}
-
-fn has_rib_prefix_proto(
-    dp: &Dataplane,
-    node: &str,
-    vrf: &str,
-    prefix: &str,
-    proto: RouteProtocol,
-) -> bool {
-    dp.vrf_rib(node, vrf)
-        .and_then(|r| r.routes_for_prefix(pfx(prefix)))
-        .is_some_and(|routes| routes.iter().any(|r| r.protocol == proto))
+fn acl_single_line(name: &str, action: AclAction, dst: Option<&str>) -> IpAccessList {
+    let mut line = AclLine::new(action);
+    line.sequence = Some(10);
+    line.protocol = IpProtocol::Any;
+    line.dst_prefix = dst.map(pfx4);
+    IpAccessList {
+        name: name.to_string(),
+        lines: vec![line],
+    }
 }
 
 fn acl_deny_all(name: &str) -> IpAccessList {
-    IpAccessList {
-        name: name.to_string(),
-        lines: vec![AclLine {
-            name: None,
-            sequence: Some(10),
-            action: AclAction::Deny,
-            protocol: IpProtocol::Any,
-            src_prefix: None,
-            dst_prefix: None,
-            src_ports: Vec::new(),
-            dst_ports: Vec::new(),
-            tcp_flags: None,
-            icmp_type: None,
-            icmp_code: None,
-            log: false,
-            src_object_group: None,
-            dst_object_group: None,
-            service_object_group: None,
-            dscps: Vec::new(),
-            ttl: None,
-            tracked: false,
-            interface_match: None,
-        }],
-    }
+    acl_single_line(name, AclAction::Deny, None)
 }
 
 fn acl_permit_dst(name: &str, dst: &str) -> IpAccessList {
-    IpAccessList {
-        name: name.to_string(),
-        lines: vec![AclLine {
-            name: None,
-            sequence: Some(10),
-            action: AclAction::Permit,
-            protocol: IpProtocol::Any,
-            src_prefix: None,
-            dst_prefix: Some(pfx4(dst)),
-            src_ports: Vec::new(),
-            dst_ports: Vec::new(),
-            tcp_flags: None,
-            icmp_type: None,
-            icmp_code: None,
-            log: false,
-            src_object_group: None,
-            dst_object_group: None,
-            service_object_group: None,
-            dscps: Vec::new(),
-            ttl: None,
-            tracked: false,
-            interface_match: None,
-        }],
+    acl_single_line(name, AclAction::Permit, Some(dst))
+}
+
+fn add_lp_policy(cfg: &mut NeutralConfig, name: &str, lp: u32) {
+    let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
+    stmt.set_local_preference = Some(lp);
+    cfg.policy_mut().route_policies.insert(
+        name.to_string(),
+        RoutePolicy {
+            name: name.to_string(),
+            statements: vec![stmt],
+        },
+    );
+}
+
+fn bgp_router(
+    name: &str,
+    ifaces: &[(&str, &str)],
+    asn: u32,
+    router_id: Ipv4Addr,
+    configure_bgp: impl FnOnce(&mut BgpProcess),
+) -> NeutralConfig {
+    let mut cfg = dev(name);
+    for &(iface, addr) in ifaces {
+        add_iface(&mut cfg, iface, addr);
     }
+    let mut bgp = BgpProcess::new(asn);
+    bgp.router_id = Some(router_id);
+    configure_bgp(&mut bgp);
+    cfg.routing.bgp_processes.push(bgp);
+    cfg
 }
 
 // ---------------------------------------------------------------------------
 // 1. BgpWithdrawalTest#testWithdrawals
 // ---------------------------------------------------------------------------
 
+fn build_withdrawal_endpoints(
+    iface0: &str,
+    iface1: &str,
+) -> (NeutralConfig, NeutralConfig, NeutralConfig) {
+    let mut a = bgp_router(
+        "a",
+        &[(iface0, "10.0.1.1/30")],
+        1,
+        Ipv4Addr::new(1, 1, 1, 1),
+        |bgp| {
+            bgp.redistribute_static = true;
+            add_bgp_neighbor(bgp, "10.0.1.2", 2, |_| {});
+        },
+    );
+    add_static_discard(&mut a, "5.5.5.5/32");
+
+    let mut b = bgp_router(
+        "b",
+        &[(iface0, "10.0.4.2/30")],
+        3,
+        Ipv4Addr::new(3, 3, 3, 3),
+        |bgp| {
+            bgp.redistribute_static = true;
+            add_bgp_neighbor(bgp, "10.0.4.1", 5, |_| {});
+        },
+    );
+    add_static_discard(&mut b, "5.5.5.5/32");
+
+    let m2 = bgp_router(
+        "m2",
+        &[(iface0, "10.0.4.1/30"), (iface1, "10.0.3.2/30")],
+        5,
+        Ipv4Addr::new(5, 5, 5, 5),
+        |bgp| {
+            add_bgp_neighbor(bgp, "10.0.4.2", 3, |_| {});
+            add_bgp_neighbor(bgp, "10.0.3.1", 4, |_| {});
+        },
+    );
+    (a, b, m2)
+}
+
 #[test]
 fn test_01_bgp_withdrawal_and_replacement() {
-    // Topology: A(AS1) -- S(AS2) -- M1(AS4) -- M2(AS5) -- B(AS3)
-    //                       |
-    //                     L(AS6)
-    // Both A and B originate 5.5.5.5/32. S prefers routes from M1 via higher
-    // weight (500) despite the longer AS path [4, 5, 3] vs [1].
-    // L initially receives [2, 1] and must end up with ONLY [2, 4, 5, 3].
     let target = pfx("5.5.5.5/32");
+    let (a, b, m2) = build_withdrawal_endpoints("Ethernet0", "Ethernet1");
 
-    let mut a = make_device("a", Platform::CiscoIos);
-    add_iface(&mut a, "Ethernet0", "10.0.1.1/30");
-    add_static(&mut a, "5.5.5.5/32", StaticRouteNextHop::Discard);
-    let mut bgp_a = BgpProcess::new(1);
-    bgp_a.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
-    bgp_a.redistribute_static = true;
-    add_bgp_neighbor(&mut bgp_a, "10.0.1.2", 2, |_| {});
-    a.routing.bgp_processes.push(bgp_a);
+    let m1 = bgp_router(
+        "m1",
+        &[("Ethernet0", "10.0.3.1/30"), ("Ethernet1", "10.0.2.2/30")],
+        4,
+        Ipv4Addr::new(4, 4, 4, 4),
+        |bgp| {
+            add_bgp_neighbor(bgp, "10.0.3.2", 5, |n| n.weight = Some(60));
+            add_bgp_neighbor(bgp, "10.0.2.1", 2, |n| n.weight = Some(50));
+        },
+    );
+    let s = bgp_router(
+        "s",
+        &[
+            ("Ethernet0", "10.0.1.2/30"),
+            ("Ethernet1", "10.0.2.1/30"),
+            ("Ethernet2", "10.0.5.1/30"),
+        ],
+        2,
+        Ipv4Addr::new(2, 2, 2, 2),
+        |bgp| {
+            add_bgp_neighbor(bgp, "10.0.1.1", 1, |_| {});
+            add_bgp_neighbor(bgp, "10.0.2.2", 4, |n| n.weight = Some(500));
+            add_bgp_neighbor(bgp, "10.0.5.2", 6, |_| {});
+        },
+    );
+    let l = bgp_router(
+        "l",
+        &[("Ethernet0", "10.0.5.2/30")],
+        6,
+        Ipv4Addr::new(6, 6, 6, 6),
+        |bgp| add_bgp_neighbor(bgp, "10.0.5.1", 2, |_| {}),
+    );
 
-    let mut b = make_device("b", Platform::CiscoIos);
-    add_iface(&mut b, "Ethernet0", "10.0.4.2/30");
-    add_static(&mut b, "5.5.5.5/32", StaticRouteNextHop::Discard);
-    let mut bgp_b = BgpProcess::new(3);
-    bgp_b.router_id = Some(Ipv4Addr::new(3, 3, 3, 3));
-    bgp_b.redistribute_static = true;
-    add_bgp_neighbor(&mut bgp_b, "10.0.4.1", 5, |_| {});
-    b.routing.bgp_processes.push(bgp_b);
+    let dp = converge(&ios_snap([a, b, m1, m2, s, l]));
 
-    let mut m2 = make_device("m2", Platform::CiscoIos);
-    add_iface(&mut m2, "Ethernet0", "10.0.4.1/30");
-    add_iface(&mut m2, "Ethernet1", "10.0.3.2/30");
-    let mut bgp_m2 = BgpProcess::new(5);
-    bgp_m2.router_id = Some(Ipv4Addr::new(5, 5, 5, 5));
-    add_bgp_neighbor(&mut bgp_m2, "10.0.4.2", 3, |_| {});
-    add_bgp_neighbor(&mut bgp_m2, "10.0.3.1", 4, |_| {});
-    m2.routing.bgp_processes.push(bgp_m2);
-
-    let mut m1 = make_device("m1", Platform::CiscoIos);
-    add_iface(&mut m1, "Ethernet0", "10.0.3.1/30");
-    add_iface(&mut m1, "Ethernet1", "10.0.2.2/30");
-    let mut bgp_m1 = BgpProcess::new(4);
-    bgp_m1.router_id = Some(Ipv4Addr::new(4, 4, 4, 4));
-    // Matches upstream M1 config: prefer M2 (weight 60) over S (weight 50).
-    add_bgp_neighbor(&mut bgp_m1, "10.0.3.2", 5, |n| {
-        n.weight = Some(60);
-    });
-    add_bgp_neighbor(&mut bgp_m1, "10.0.2.1", 2, |n| {
-        n.weight = Some(50);
-    });
-    m1.routing.bgp_processes.push(bgp_m1);
-
-    let mut s = make_device("s", Platform::CiscoIos);
-    add_iface(&mut s, "Ethernet0", "10.0.1.2/30");
-    add_iface(&mut s, "Ethernet1", "10.0.2.1/30");
-    add_iface(&mut s, "Ethernet2", "10.0.5.1/30");
-    let mut bgp_s = BgpProcess::new(2);
-    bgp_s.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
-    add_bgp_neighbor(&mut bgp_s, "10.0.1.1", 1, |_| {});
-    add_bgp_neighbor(&mut bgp_s, "10.0.2.2", 4, |n| {
-        n.weight = Some(500);
-    });
-    add_bgp_neighbor(&mut bgp_s, "10.0.5.2", 6, |_| {});
-    s.routing.bgp_processes.push(bgp_s);
-
-    let mut l = make_device("l", Platform::CiscoIos);
-    add_iface(&mut l, "Ethernet0", "10.0.5.2/30");
-    let mut bgp_l = BgpProcess::new(6);
-    bgp_l.router_id = Some(Ipv4Addr::new(6, 6, 6, 6));
-    add_bgp_neighbor(&mut bgp_l, "10.0.5.1", 2, |_| {});
-    l.routing.bgp_processes.push(bgp_l);
-
-    let snap = snapshot_from_devices([
-        ("a".into(), Platform::CiscoIos, a),
-        ("b".into(), Platform::CiscoIos, b),
-        ("m1".into(), Platform::CiscoIos, m1),
-        ("m2".into(), Platform::CiscoIos, m2),
-        ("s".into(), Platform::CiscoIos, s),
-        ("l".into(), Platform::CiscoIos, l),
-    ]);
-    let dp = converge(&snap);
-
-    // M2 -> [3], M1 -> [5, 3]
-    let m2_route = &dp.bgp_routes("m2", DEFAULT_VRF).expect("m2 bgp")[&target];
-    assert_eq!(m2_route.as_path, vec![3]);
-    let m1_route = &dp.bgp_routes("m1", DEFAULT_VRF).expect("m1 bgp")[&target];
-    assert_eq!(m1_route.as_path, vec![5, 3]);
-
-    // S prefers B->M2->M1 ([4, 5, 3]) and retains A ([1]) as backup.
-    let s_route = &dp.bgp_routes("s", DEFAULT_VRF).expect("s bgp")[&target];
-    assert_eq!(s_route.as_path, vec![4, 5, 3]);
+    for (node, path) in [
+        ("m2", vec![3]),
+        ("m1", vec![5, 3]),
+        ("s", vec![4, 5, 3]),
+        ("l", vec![2, 4, 5, 3]),
+    ] {
+        assert_eq!(
+            dp.bgp_routes(node, DEFAULT_VRF).expect(node)[&target].as_path,
+            path
+        );
+    }
     let s_backups = &dp.backup_bgp_routes("s", DEFAULT_VRF).expect("s backups")[&target];
     assert!(
         s_backups.iter().any(|r| r.as_path == vec![1]),
         "S must keep A's [1] route as backup, got: {s_backups:?}"
     );
-
-    // L must have ONLY B->M2->M1->S ([2, 4, 5, 3]) after A's path is withdrawn.
-    let l_route = &dp.bgp_routes("l", DEFAULT_VRF).expect("l bgp")[&target];
-    assert_eq!(l_route.as_path, vec![2, 4, 5, 3]);
     let l_all = &dp.backup_bgp_routes("l", DEFAULT_VRF).expect("l backups")[&target];
     assert_eq!(
         l_all.len(),
@@ -406,113 +383,60 @@ fn test_01_bgp_withdrawal_and_replacement() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 2. BgpWithdrawalTest#testWithdrawalsWithAddPath
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_02_bgp_withdrawal_with_add_path() {
-    // Same topology as test_01, except S <-> L is iBGP (AS 2) with Add-Path
-    // enabled (`add_path_send` on S, `add_path_receive` on L), and S sets a
-    // lower local-pref (50) on routes learned from A so B->M2->M1 wins.
     let target = pfx("5.5.5.5/32");
+    let (a, b, m2) = build_withdrawal_endpoints("ge-0/0/0.0", "ge-0/0/1.0");
 
-    let mut a = make_device("a", Platform::JuniperJunos);
-    add_iface(&mut a, "ge-0/0/0.0", "10.0.1.1/30");
-    add_static(&mut a, "5.5.5.5/32", StaticRouteNextHop::Discard);
-    let mut bgp_a = BgpProcess::new(1);
-    bgp_a.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
-    bgp_a.redistribute_static = true;
-    add_bgp_neighbor(&mut bgp_a, "10.0.1.2", 2, |_| {});
-    a.routing.bgp_processes.push(bgp_a);
-
-    let mut b = make_device("b", Platform::JuniperJunos);
-    add_iface(&mut b, "ge-0/0/0.0", "10.0.4.2/30");
-    add_static(&mut b, "5.5.5.5/32", StaticRouteNextHop::Discard);
-    let mut bgp_b = BgpProcess::new(3);
-    bgp_b.router_id = Some(Ipv4Addr::new(3, 3, 3, 3));
-    bgp_b.redistribute_static = true;
-    add_bgp_neighbor(&mut bgp_b, "10.0.4.1", 5, |_| {});
-    b.routing.bgp_processes.push(bgp_b);
-
-    let mut m2 = make_device("m2", Platform::JuniperJunos);
-    add_iface(&mut m2, "ge-0/0/0.0", "10.0.4.1/30");
-    add_iface(&mut m2, "ge-0/0/1.0", "10.0.3.2/30");
-    let mut bgp_m2 = BgpProcess::new(5);
-    bgp_m2.router_id = Some(Ipv4Addr::new(5, 5, 5, 5));
-    add_bgp_neighbor(&mut bgp_m2, "10.0.4.2", 3, |_| {});
-    add_bgp_neighbor(&mut bgp_m2, "10.0.3.1", 4, |_| {});
-    m2.routing.bgp_processes.push(bgp_m2);
-
-    let mut m1 = make_device("m1", Platform::JuniperJunos);
-    add_iface(&mut m1, "ge-0/0/0.0", "10.0.3.1/30");
-    add_iface(&mut m1, "ge-0/0/1.0", "10.0.2.2/30");
-    let mut m1_low_lp = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    m1_low_lp.set_local_preference = Some(50);
-    m1.policy_mut().route_policies.insert(
-        "LOW_LP_FROM_S".to_string(),
-        RoutePolicy {
-            name: "LOW_LP_FROM_S".to_string(),
-            statements: vec![m1_low_lp],
+    let mut m1 = bgp_router(
+        "m1",
+        &[("ge-0/0/0.0", "10.0.3.1/30"), ("ge-0/0/1.0", "10.0.2.2/30")],
+        4,
+        Ipv4Addr::new(4, 4, 4, 4),
+        |bgp| {
+            add_bgp_neighbor(bgp, "10.0.3.2", 5, |_| {});
+            add_bgp_neighbor(bgp, "10.0.2.1", 2, |n| {
+                n.import_policy = Some("LOW_LP_FROM_S".to_string());
+            });
         },
     );
-    let mut bgp_m1 = BgpProcess::new(4);
-    bgp_m1.router_id = Some(Ipv4Addr::new(4, 4, 4, 4));
-    add_bgp_neighbor(&mut bgp_m1, "10.0.3.2", 5, |_| {});
-    add_bgp_neighbor(&mut bgp_m1, "10.0.2.1", 2, |n| {
-        n.import_policy = Some("LOW_LP_FROM_S".to_string());
-    });
-    m1.routing.bgp_processes.push(bgp_m1);
+    add_lp_policy(&mut m1, "LOW_LP_FROM_S", 50);
 
-    let mut s = make_device("s", Platform::JuniperJunos);
-    add_iface(&mut s, "ge-0/0/0.0", "10.0.1.2/30");
-    add_iface(&mut s, "ge-0/0/1.0", "10.0.2.1/30");
-    add_iface(&mut s, "ge-0/0/2.0", "10.0.5.1/30");
-    let mut low_lp = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    low_lp.set_local_preference = Some(50);
-    s.policy_mut().route_policies.insert(
-        "LOW_LP".to_string(),
-        RoutePolicy {
-            name: "LOW_LP".to_string(),
-            statements: vec![low_lp],
+    let mut s = bgp_router(
+        "s",
+        &[
+            ("ge-0/0/0.0", "10.0.1.2/30"),
+            ("ge-0/0/1.0", "10.0.2.1/30"),
+            ("ge-0/0/2.0", "10.0.5.1/30"),
+        ],
+        2,
+        Ipv4Addr::new(2, 2, 2, 2),
+        |bgp| {
+            add_bgp_neighbor(bgp, "10.0.1.1", 1, |n| {
+                n.import_policy = Some("LOW_LP".to_string());
+            });
+            add_bgp_neighbor(bgp, "10.0.2.2", 4, |_| {});
+            add_bgp_neighbor(bgp, "10.0.5.2", 2, |n| {
+                n.next_hop_self = true;
+                n.add_path_send = true;
+            });
         },
     );
-    let mut bgp_s = BgpProcess::new(2);
-    bgp_s.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
-    add_bgp_neighbor(&mut bgp_s, "10.0.1.1", 1, |n| {
-        n.import_policy = Some("LOW_LP".to_string());
-    });
-    add_bgp_neighbor(&mut bgp_s, "10.0.2.2", 4, |_| {});
-    add_bgp_neighbor(&mut bgp_s, "10.0.5.2", 2, |n| {
-        n.next_hop_self = true;
-        n.add_path_send = true;
-    });
-    s.routing.bgp_processes.push(bgp_s);
+    add_lp_policy(&mut s, "LOW_LP", 50);
 
-    let mut l = make_device("l", Platform::JuniperJunos);
-    add_iface(&mut l, "ge-0/0/0.0", "10.0.5.2/30");
-    let mut bgp_l = BgpProcess::new(2);
-    bgp_l.router_id = Some(Ipv4Addr::new(6, 6, 6, 6));
-    add_bgp_neighbor(&mut bgp_l, "10.0.5.1", 2, |n| {
-        n.add_path_receive = true;
-    });
-    l.routing.bgp_processes.push(bgp_l);
+    let l = bgp_router(
+        "l",
+        &[("ge-0/0/0.0", "10.0.5.2/30")],
+        2,
+        Ipv4Addr::new(6, 6, 6, 6),
+        |bgp| add_bgp_neighbor(bgp, "10.0.5.1", 2, |n| n.add_path_receive = true),
+    );
 
-    let snap = snapshot_from_devices([
-        ("a".into(), Platform::JuniperJunos, a),
-        ("b".into(), Platform::JuniperJunos, b),
-        ("m1".into(), Platform::JuniperJunos, m1),
-        ("m2".into(), Platform::JuniperJunos, m2),
-        ("s".into(), Platform::JuniperJunos, s),
-        ("l".into(), Platform::JuniperJunos, l),
-    ]);
-    let dp = converge(&snap);
+    let dp = converge(&snap_of(Platform::JuniperJunos, [a, b, m1, m2, s, l]));
 
     let s_route = &dp.bgp_routes("s", DEFAULT_VRF).expect("s bgp")[&target];
     assert_eq!(s_route.as_path, vec![4, 5, 3]);
     assert_eq!(s_route.local_preference, DEFAULT_BGP_LOCAL_PREFERENCE);
-
-    // L is iBGP with S, so AS 2 is not prepended; L must have [4, 5, 3].
     let l_route = &dp.bgp_routes("l", DEFAULT_VRF).expect("l bgp")[&target];
     assert_eq!(l_route.as_path, vec![4, 5, 3]);
     assert!(!l_route.is_ebgp);
@@ -526,66 +450,47 @@ fn test_02_bgp_withdrawal_with_add_path() {
 fn test_03_bgp_forwarding_context_cross_vrf_session() {
     // Two routers each have BGP configured in non-default VRF `MY-VRF`, but
     // the local loopback IPs (10.0.0.1/32, 10.0.0.2/32) live in `default` VRF.
-    let mut r1 = make_device("r1", Platform::JuniperJunos);
-    r1.vrfs.insert(
-        "MY-VRF".to_string(),
-        NeutralVrf {
-            name: "MY-VRF".to_string(),
-            ..NeutralVrf::default()
-        },
+    let make = |name, asn, rid, ge_cidr, lo_ip, peer_lo, peer_ge, peer_as| {
+        let mut r = bgp_router(
+            name,
+            &[("ge-0/0/0.0", ge_cidr), ("lo0.0", &format!("{lo_ip}/32"))],
+            asn,
+            rid,
+            |bgp| {
+                bgp.vrf = "MY-VRF".to_string();
+                add_bgp_neighbor(bgp, peer_lo, peer_as, |n| {
+                    n.local_address = Some(ip4(lo_ip));
+                    n.ebgp_multihop = Some(2);
+                    n.session_vrf = Some(DEFAULT_VRF.to_string());
+                });
+            },
+        );
+        add_vrf(&mut r, "MY-VRF");
+        add_static_ip(&mut r, &format!("{peer_lo}/32"), peer_ge);
+        r
+    };
+    let r1 = make(
+        "r1",
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        "192.168.0.1/30",
+        "10.0.0.1",
+        "10.0.0.2",
+        "192.168.0.2",
+        65002,
     );
-    add_iface(&mut r1, "ge-0/0/0.0", "192.168.0.1/30");
-    add_iface(&mut r1, "lo0.0", "10.0.0.1/32");
-    add_static(
-        &mut r1,
-        "10.0.0.2/32",
-        StaticRouteNextHop::Ip {
-            address: ip4("192.168.0.2"),
-        },
+    let r2 = make(
+        "r2",
+        65002,
+        Ipv4Addr::new(10, 0, 0, 2),
+        "192.168.0.2/30",
+        "10.0.0.2",
+        "10.0.0.1",
+        "192.168.0.1",
+        65001,
     );
-    let mut bgp1 = BgpProcess::new(65001);
-    bgp1.vrf = "MY-VRF".to_string();
-    bgp1.router_id = Some(Ipv4Addr::new(10, 0, 0, 1));
-    add_bgp_neighbor(&mut bgp1, "10.0.0.2", 65002, |n| {
-        n.local_address = Some(ip4("10.0.0.1"));
-        n.ebgp_multihop = Some(2);
-        n.session_vrf = Some(DEFAULT_VRF.to_string());
-    });
-    r1.routing.bgp_processes.push(bgp1);
 
-    let mut r2 = make_device("r2", Platform::JuniperJunos);
-    r2.vrfs.insert(
-        "MY-VRF".to_string(),
-        NeutralVrf {
-            name: "MY-VRF".to_string(),
-            ..NeutralVrf::default()
-        },
-    );
-    add_iface(&mut r2, "ge-0/0/0.0", "192.168.0.2/30");
-    add_iface(&mut r2, "lo0.0", "10.0.0.2/32");
-    add_static(
-        &mut r2,
-        "10.0.0.1/32",
-        StaticRouteNextHop::Ip {
-            address: ip4("192.168.0.1"),
-        },
-    );
-    let mut bgp2 = BgpProcess::new(65002);
-    bgp2.vrf = "MY-VRF".to_string();
-    bgp2.router_id = Some(Ipv4Addr::new(10, 0, 0, 2));
-    add_bgp_neighbor(&mut bgp2, "10.0.0.1", 65001, |n| {
-        n.local_address = Some(ip4("10.0.0.2"));
-        n.ebgp_multihop = Some(2);
-        n.session_vrf = Some(DEFAULT_VRF.to_string());
-    });
-    r2.routing.bgp_processes.push(bgp2);
-
-    let snap = snapshot_from_devices([
-        ("r1".into(), Platform::JuniperJunos, r1),
-        ("r2".into(), Platform::JuniperJunos, r2),
-    ]);
-    let dp = converge(&snap);
-
+    let dp = converge(&snap_of(Platform::JuniperJunos, [r1, r2]));
     let status = BgpSessionStatusQuestion::new().execute(&dp);
     assert_eq!(status.rows().len(), 2);
     for row in status.rows() {
@@ -608,30 +513,30 @@ fn build_ebgp_linear_network(
     deny_into_node3: bool,
 ) -> NetworkSnapshot {
     // node1 (1.0.0.0/31) -- (1.0.0.1/31) node2 (1.0.0.2/31) -- (1.0.0.3/31) node3
-    let mut n1 = make_device("node1", Platform::CiscoIos);
-    add_iface(&mut n1, "Ethernet0", "1.0.0.0/31");
-    add_static(
-        &mut n1,
-        "1.0.0.3/32",
-        StaticRouteNextHop::Ip {
-            address: ip4("1.0.0.1"),
+    let listener_ip = if peer_is_node3 { "1.0.0.3" } else { "1.0.0.1" };
+    let mut n1 = bgp_router(
+        "node1",
+        &[("Ethernet0", "1.0.0.0/31")],
+        1,
+        Ipv4Addr::new(1, 0, 0, 0),
+        |bgp| {
+            bgp.redistribute_static = true;
+            add_bgp_neighbor(bgp, listener_ip, 2, |n| {
+                n.local_address = Some(ip4("1.0.0.0"));
+                n.ebgp_multihop = ebgp_multihop;
+            });
         },
     );
-    add_static(&mut n1, "198.51.100.0/24", StaticRouteNextHop::Discard);
+    add_static_ip(&mut n1, "1.0.0.3/32", "1.0.0.1");
+    add_static_discard(&mut n1, "198.51.100.0/24");
 
-    let mut n2 = make_device("node2", Platform::CiscoIos);
+    let mut n2 = dev("node2");
     add_iface(&mut n2, "Ethernet0", "1.0.0.1/31");
     add_iface(&mut n2, "Ethernet1", "1.0.0.2/31");
 
-    let mut n3 = make_device("node3", Platform::CiscoIos);
+    let mut n3 = dev("node3");
     add_iface(&mut n3, "Ethernet0", "1.0.0.3/31");
-    add_static(
-        &mut n3,
-        "1.0.0.0/32",
-        StaticRouteNextHop::Ip {
-            address: ip4("1.0.0.2"),
-        },
-    );
+    add_static_ip(&mut n3, "1.0.0.0/32", "1.0.0.2");
     if deny_into_node3 {
         n3.security_mut()
             .ipv4_acls
@@ -643,18 +548,8 @@ fn build_ebgp_linear_network(
             .ingress_ipv4_acl = Some("DENY_ALL".to_string());
     }
 
-    let listener_ip = if peer_is_node3 { "1.0.0.3" } else { "1.0.0.1" };
-    let mut bgp1 = BgpProcess::new(1);
-    bgp1.router_id = Some(Ipv4Addr::new(1, 0, 0, 0));
-    bgp1.redistribute_static = true;
-    add_bgp_neighbor(&mut bgp1, listener_ip, 2, |n| {
-        n.local_address = Some(ip4("1.0.0.0"));
-        n.ebgp_multihop = ebgp_multihop;
-    });
-    n1.routing.bgp_processes.push(bgp1);
-
     let mut bgp_listener = BgpProcess::new(2);
-    bgp_listener.router_id = Some(listener_ip.parse::<Ipv4Addr>().expect("valid ip"));
+    bgp_listener.router_id = Some(ip4_v4(listener_ip));
     add_bgp_neighbor(&mut bgp_listener, "1.0.0.0", 1, |n| {
         n.local_address = Some(ip4(listener_ip));
         n.ebgp_multihop = ebgp_multihop;
@@ -665,18 +560,13 @@ fn build_ebgp_linear_network(
         n2.routing.bgp_processes.push(bgp_listener);
     }
 
-    snapshot_from_devices([
-        ("node1".into(), Platform::CiscoIos, n1),
-        ("node2".into(), Platform::CiscoIos, n2),
-        ("node3".into(), Platform::CiscoIos, n3),
-    ])
+    ios_snap([n1, n2, n3])
 }
 
 #[test]
 fn test_04_ebgp_singlehop_success_and_twohop_failure() {
     // Case A: Directly connected single-hop eBGP (node1 <-> node2) succeeds.
-    let snap_direct = build_ebgp_linear_network(false, None, false);
-    let dp_direct = converge(&snap_direct);
+    let dp_direct = converge(&build_ebgp_linear_network(false, None, false));
     assert!(
         has_rib_prefix_proto(
             &dp_direct,
@@ -687,42 +577,30 @@ fn test_04_ebgp_singlehop_success_and_twohop_failure() {
         ),
         "single-hop eBGP between node1 and node2 must exchange routes"
     );
-    let traces_direct = TracerouteEngine::new(&dp_direct).trace(
-        &StartLocation::NodeVrf {
-            node: "node1".into(),
-            vrf: DEFAULT_VRF.into(),
-        },
-        tcp_bgp_syn_flow("1.0.0.0", "1.0.0.1"),
+    assert_single_trace(
+        &trace_default(&dp_direct, "node1", tcp_bgp_syn_flow("1.0.0.0", "1.0.0.1")),
+        FlowDisposition::Accepted,
+        Some(2),
     );
-    assert_eq!(traces_direct.len(), 1);
-    assert_eq!(traces_direct[0].disposition, FlowDisposition::Accepted);
-    assert_eq!(traces_direct[0].hops.len(), 2);
 
     // Case B: Two-hop eBGP without multihop (node1 <-> node3) must NOT establish,
     // even though TCP port 179 is reachable across node2!
-    let snap_twohop = build_ebgp_linear_network(true, None, false);
-    let dp_twohop = converge(&snap_twohop);
+    let dp_twohop = converge(&build_ebgp_linear_network(true, None, false));
     assert!(
         !has_rib_prefix(&dp_twohop, "node3", DEFAULT_VRF, "198.51.100.0/24"),
         "single-hop eBGP must NOT establish across 2 hops"
     );
-    let traces_twohop = TracerouteEngine::new(&dp_twohop).trace(
-        &StartLocation::NodeVrf {
-            node: "node1".into(),
-            vrf: DEFAULT_VRF.into(),
-        },
-        tcp_bgp_syn_flow("1.0.0.0", "1.0.0.3"),
+    assert_single_trace(
+        &trace_default(&dp_twohop, "node1", tcp_bgp_syn_flow("1.0.0.0", "1.0.0.3")),
+        FlowDisposition::Accepted,
+        Some(3),
     );
-    assert_eq!(traces_twohop.len(), 1);
-    assert_eq!(traces_twohop[0].disposition, FlowDisposition::Accepted);
-    assert_eq!(traces_twohop[0].hops.len(), 3);
 }
 
 #[test]
 fn test_05_ebgp_multihop_success_and_acl_blocking_flow() {
     // Case A: eBGP multihop enabled (TTL 2) -> session establishes across node2.
-    let snap_mh = build_ebgp_linear_network(true, Some(2), false);
-    let dp_mh = converge(&snap_mh);
+    let dp_mh = converge(&build_ebgp_linear_network(true, Some(2), false));
     assert!(
         has_rib_prefix_proto(
             &dp_mh,
@@ -733,30 +611,19 @@ fn test_05_ebgp_multihop_success_and_acl_blocking_flow() {
         ),
         "eBGP multihop between node1 and node3 must establish and exchange routes"
     );
-    let traces_ok = TracerouteEngine::new(&dp_mh).trace(
-        &StartLocation::NodeVrf {
-            node: "node1".into(),
-            vrf: DEFAULT_VRF.into(),
-        },
-        tcp_bgp_syn_flow("1.0.0.0", "1.0.0.3"),
+    assert_single_trace(
+        &trace_default(&dp_mh, "node1", tcp_bgp_syn_flow("1.0.0.0", "1.0.0.3")),
+        FlowDisposition::Accepted,
+        Some(3),
     );
-    assert_eq!(traces_ok.len(), 1);
-    assert_eq!(traces_ok[0].disposition, FlowDisposition::Accepted);
-    assert_eq!(traces_ok[0].hops.len(), 3);
 
     // Case B: Deny-all inbound ACL on node3 blocks TCP/179 at node3 (DeniedIn).
-    let snap_acl = build_ebgp_linear_network(true, Some(2), true);
-    let dp_acl = converge(&snap_acl);
-    let traces_denied = TracerouteEngine::new(&dp_acl).trace(
-        &StartLocation::NodeVrf {
-            node: "node1".into(),
-            vrf: DEFAULT_VRF.into(),
-        },
-        tcp_bgp_syn_flow("1.0.0.0", "1.0.0.3"),
+    let dp_acl = converge(&build_ebgp_linear_network(true, Some(2), true));
+    assert_single_trace(
+        &trace_default(&dp_acl, "node1", tcp_bgp_syn_flow("1.0.0.0", "1.0.0.3")),
+        FlowDisposition::DeniedIn,
+        Some(3),
     );
-    assert_eq!(traces_denied.len(), 1);
-    assert_eq!(traces_denied[0].disposition, FlowDisposition::DeniedIn);
-    assert_eq!(traces_denied[0].hops.len(), 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -765,44 +632,41 @@ fn test_05_ebgp_multihop_success_and_acl_blocking_flow() {
 
 #[test]
 fn test_06_ebgp_session_auth_mismatch_and_shutdown() {
-    let mut r1 = make_device("r1", Platform::CiscoIos);
-    add_iface(&mut r1, "Ethernet0", "10.1.0.1/30");
-    add_iface(&mut r1, "Ethernet1", "10.2.0.1/30");
-    add_static(&mut r1, "203.0.113.0/24", StaticRouteNextHop::Discard);
-    let mut bgp1 = BgpProcess::new(65001);
-    bgp1.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
-    bgp1.redistribute_static = true;
-    add_bgp_neighbor(&mut bgp1, "10.1.0.2", 65002, |n| {
-        n.password = Some(SecretValue::new("secret-alpha"));
-    });
-    add_bgp_neighbor(&mut bgp1, "10.2.0.2", 65003, |n| {
-        n.enabled = false;
-    });
-    r1.routing.bgp_processes.push(bgp1);
+    let mut r1 = bgp_router(
+        "r1",
+        &[("Ethernet0", "10.1.0.1/30"), ("Ethernet1", "10.2.0.1/30")],
+        65001,
+        Ipv4Addr::new(1, 1, 1, 1),
+        |bgp| {
+            bgp.redistribute_static = true;
+            add_bgp_neighbor(bgp, "10.1.0.2", 65002, |n| {
+                n.password = Some(SecretValue::new("secret-alpha"));
+            });
+            add_bgp_neighbor(bgp, "10.2.0.2", 65003, |n| n.enabled = false);
+        },
+    );
+    add_static_discard(&mut r1, "203.0.113.0/24");
 
-    let mut r2 = make_device("r2", Platform::CiscoIos);
-    add_iface(&mut r2, "Ethernet0", "10.1.0.2/30");
-    let mut bgp2 = BgpProcess::new(65002);
-    bgp2.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
-    add_bgp_neighbor(&mut bgp2, "10.1.0.1", 65001, |n| {
-        n.password = Some(SecretValue::new("secret-WRONG"));
-    });
-    r2.routing.bgp_processes.push(bgp2);
+    let r2 = bgp_router(
+        "r2",
+        &[("Ethernet0", "10.1.0.2/30")],
+        65002,
+        Ipv4Addr::new(2, 2, 2, 2),
+        |bgp| {
+            add_bgp_neighbor(bgp, "10.1.0.1", 65001, |n| {
+                n.password = Some(SecretValue::new("secret-WRONG"));
+            });
+        },
+    );
+    let r3 = bgp_router(
+        "r3",
+        &[("Ethernet0", "10.2.0.2/30")],
+        65003,
+        Ipv4Addr::new(3, 3, 3, 3),
+        |bgp| add_bgp_neighbor(bgp, "10.2.0.1", 65001, |_| {}),
+    );
 
-    let mut r3 = make_device("r3", Platform::CiscoIos);
-    add_iface(&mut r3, "Ethernet0", "10.2.0.2/30");
-    let mut bgp3 = BgpProcess::new(65003);
-    bgp3.router_id = Some(Ipv4Addr::new(3, 3, 3, 3));
-    add_bgp_neighbor(&mut bgp3, "10.2.0.1", 65001, |_| {});
-    r3.routing.bgp_processes.push(bgp3);
-
-    let snap = snapshot_from_devices([
-        ("r1".into(), Platform::CiscoIos, r1),
-        ("r2".into(), Platform::CiscoIos, r2),
-        ("r3".into(), Platform::CiscoIos, r3),
-    ]);
-    let dp = converge(&snap);
-
+    let dp = converge(&ios_snap([r1, r2, r3]));
     assert!(
         !has_rib_prefix(&dp, "r2", DEFAULT_VRF, "203.0.113.0/24"),
         "mismatched BGP MD5 password must prevent route exchange"
@@ -828,44 +692,33 @@ fn test_07_l1_asymmetric_prunes_redundant_l3_adjacencies() {
     // IP reuse: a1 & a2 both have 10.0.0.1/24; b1 & b2 both have 10.0.0.2/24.
     // Asymmetric L1 topology wires only a1->b1 and a2->b2.
     // L3 topology must contain ONLY a1<->b1 and a2<->b2, never a1<->b2 or a2<->b1.
-    let mut a1 = make_device("a1", Platform::AristaEos);
-    add_iface(&mut a1, "Ethernet1", "10.0.0.1/24");
-    let mut a2 = make_device("a2", Platform::AristaEos);
-    add_iface(&mut a2, "Ethernet1", "10.0.0.1/24");
-    let mut b1 = make_device("b1", Platform::AristaEos);
-    add_iface(&mut b1, "Ethernet1", "10.0.0.2/24");
-    let mut b2 = make_device("b2", Platform::AristaEos);
-    add_iface(&mut b2, "Ethernet1", "10.0.0.2/24");
+    let devs = [
+        ("a1", "10.0.0.1/24"),
+        ("a2", "10.0.0.1/24"),
+        ("b1", "10.0.0.2/24"),
+        ("b2", "10.0.0.2/24"),
+    ]
+    .map(|(name, cidr)| {
+        let mut c = dev(name);
+        add_iface(&mut c, "Ethernet1", cidr);
+        c
+    });
+    let snap = snap_of(Platform::AristaEos, devs).with_layer1(l1_edges(&[
+        ("a1", "Ethernet1", "b1", "Ethernet1"),
+        ("a2", "Ethernet1", "b2", "Ethernet1"),
+    ]));
 
-    let mut snap = snapshot_from_devices([
-        ("a1".into(), Platform::AristaEos, a1),
-        ("a2".into(), Platform::AristaEos, a2),
-        ("b1".into(), Platform::AristaEos, b1),
-        ("b2".into(), Platform::AristaEos, b2),
-    ]);
-    let mut l1 = Layer1Topology::new();
-    l1.add_edge(Layer1Edge::new(
-        NodeInterface::new("a1", "Ethernet1"),
-        NodeInterface::new("b1", "Ethernet1"),
-    ));
-    l1.add_edge(Layer1Edge::new(
-        NodeInterface::new("a2", "Ethernet1"),
-        NodeInterface::new("b2", "Ethernet1"),
-    ));
-    snap = snap.with_layer1(l1);
-
-    let topo = snap.synthesize();
-    let pairs: BTreeSet<(String, String)> = topo
+    let pairs: BTreeSet<(String, String)> = snap
+        .synthesize()
         .layer3
         .edges()
         .iter()
         .map(|e| (e.node1.node.clone(), e.node2.node.clone()))
         .collect();
 
-    assert!(pairs.contains(&("a1".into(), "b1".into())));
-    assert!(pairs.contains(&("b1".into(), "a1".into())));
-    assert!(pairs.contains(&("a2".into(), "b2".into())));
-    assert!(pairs.contains(&("b2".into(), "a2".into())));
+    for expected in [("a1", "b1"), ("b1", "a1"), ("a2", "b2"), ("b2", "a2")] {
+        assert!(pairs.contains(&(expected.0.into(), expected.1.into())));
+    }
     assert!(
         !pairs.contains(&("a1".into(), "b2".into())),
         "a1 must NOT form L3 adjacency with b2: {pairs:?}"
@@ -904,53 +757,34 @@ fn test_08_layer2_vlan_trunk_and_svi_peering() {
     //   <-- L1 --> sw1 (trunk Ethernet1 VLAN 10, trunk Ethernet2 VLAN 10)
     //   <-- L1 --> rtr2 (Vlan10 10.10.0.2/24, trunk Ethernet1 VLAN 10)
     let build = |allow_vlan10_on_sw_e2: bool| -> NetworkSnapshot {
-        let mut rtr1 = make_device("rtr1", Platform::AristaEos);
-        rtr1.switching_mut().vlans.insert(10, NeutralVlan::new(10));
-        let mut e1 = NeutralInterface::new("Ethernet1");
-        e1.l2_mut().mode = Some(SwitchportMode::Trunk);
-        e1.l2_mut().allowed_vlans.insert(10);
-        rtr1.interfaces.insert("Ethernet1".into(), e1);
-        add_iface(&mut rtr1, "Vlan10", "10.10.0.1/24");
-
-        let mut sw1 = make_device("sw1", Platform::AristaEos);
+        let make_rtr = |name, svi_cidr| {
+            let mut r = dev(name);
+            r.switching_mut().vlans.insert(10, NeutralVlan::new(10));
+            add_trunk(&mut r, "Ethernet1", 10);
+            add_iface(&mut r, "Vlan10", svi_cidr);
+            r
+        };
+        let mut sw1 = dev("sw1");
         sw1.switching_mut().vlans.insert(10, NeutralVlan::new(10));
-        let mut sw_e1 = NeutralInterface::new("Ethernet1");
-        sw_e1.l2_mut().mode = Some(SwitchportMode::Trunk);
-        sw_e1.l2_mut().allowed_vlans.insert(10);
-        sw1.interfaces.insert("Ethernet1".into(), sw_e1);
-        let mut sw_e2 = NeutralInterface::new("Ethernet2");
-        sw_e2.l2_mut().mode = Some(SwitchportMode::Trunk);
-        if allow_vlan10_on_sw_e2 {
-            sw_e2.l2_mut().allowed_vlans.insert(10);
-        } else {
-            sw_e2.l2_mut().allowed_vlans.insert(20);
-        }
-        sw1.interfaces.insert("Ethernet2".into(), sw_e2);
+        add_trunk(&mut sw1, "Ethernet1", 10);
+        add_trunk(
+            &mut sw1,
+            "Ethernet2",
+            if allow_vlan10_on_sw_e2 { 10 } else { 20 },
+        );
 
-        let mut rtr2 = make_device("rtr2", Platform::AristaEos);
-        rtr2.switching_mut().vlans.insert(10, NeutralVlan::new(10));
-        let mut r2_e1 = NeutralInterface::new("Ethernet1");
-        r2_e1.l2_mut().mode = Some(SwitchportMode::Trunk);
-        r2_e1.l2_mut().allowed_vlans.insert(10);
-        rtr2.interfaces.insert("Ethernet1".into(), r2_e1);
-        add_iface(&mut rtr2, "Vlan10", "10.10.0.2/24");
-
-        let mut snap = snapshot_from_devices([
-            ("rtr1".into(), Platform::AristaEos, rtr1),
-            ("sw1".into(), Platform::AristaEos, sw1),
-            ("rtr2".into(), Platform::AristaEos, rtr2),
-        ]);
-        let mut l1 = Layer1Topology::new();
-        l1.add_edge(Layer1Edge::new(
-            NodeInterface::new("rtr1", "Ethernet1"),
-            NodeInterface::new("sw1", "Ethernet1"),
-        ));
-        l1.add_edge(Layer1Edge::new(
-            NodeInterface::new("sw1", "Ethernet2"),
-            NodeInterface::new("rtr2", "Ethernet1"),
-        ));
-        snap = snap.with_layer1(l1);
-        snap
+        snap_of(
+            Platform::AristaEos,
+            [
+                make_rtr("rtr1", "10.10.0.1/24"),
+                sw1,
+                make_rtr("rtr2", "10.10.0.2/24"),
+            ],
+        )
+        .with_layer1(l1_edges(&[
+            ("rtr1", "Ethernet1", "sw1", "Ethernet1"),
+            ("sw1", "Ethernet2", "rtr2", "Ethernet1"),
+        ]))
     };
 
     // With VLAN 10 allowed on both trunks, SVI Vlan10 <-> Vlan10 L3 edge comes up!
@@ -981,17 +815,22 @@ fn test_08_layer2_vlan_trunk_and_svi_peering() {
 
 #[test]
 fn test_09_isp_modeling_and_external_reachability() {
-    let mut border = make_device("border1", Platform::CiscoIos);
-    add_iface(&mut border, "GigabitEthernet0/0", "192.0.2.1/30");
-    add_iface(&mut border, "Loopback0", "10.0.0.1/32");
-    add_static(&mut border, "198.51.100.0/24", StaticRouteNextHop::Discard);
-    let mut bgp = BgpProcess::new(65001);
-    bgp.router_id = Some(Ipv4Addr::new(10, 0, 0, 1));
-    bgp.redistribute_static = true;
-    add_bgp_neighbor(&mut bgp, "192.0.2.2", 65100, |_| {});
-    border.routing.bgp_processes.push(bgp);
+    let mut border = bgp_router(
+        "border1",
+        &[
+            ("GigabitEthernet0/0", "192.0.2.1/30"),
+            ("Loopback0", "10.0.0.1/32"),
+        ],
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        |bgp| {
+            bgp.redistribute_static = true;
+            add_bgp_neighbor(bgp, "192.0.2.2", 65100, |_| {});
+        },
+    );
+    add_static_discard(&mut border, "198.51.100.0/24");
 
-    let mut snap = snapshot_from_devices([("border1".into(), Platform::CiscoIos, border)]);
+    let mut snap = ios_snap([border]);
     let isp_cfg = IspConfiguration {
         border_interfaces: vec![BorderInterfaceInfo {
             border_interface: NodeInterfacePair {
@@ -1022,13 +861,7 @@ fn test_09_isp_modeling_and_external_reachability() {
         "border1 must learn default route from modeled ISP"
     );
     // External internet destination 8.8.8.8 must traverse isp_65100 -> internet.
-    let traces = TracerouteEngine::new(&dp).trace(
-        &StartLocation::NodeVrf {
-            node: "border1".into(),
-            vrf: DEFAULT_VRF.into(),
-        },
-        icmp_flow("10.0.0.1", "8.8.8.8"),
-    );
+    let traces = trace_default(&dp, "border1", icmp_flow("10.0.0.1", "8.8.8.8"));
     assert!(
         !traces.is_empty(),
         "expected traceroute to external IP 8.8.8.8"
@@ -1049,57 +882,49 @@ fn test_10_bgp_add_path_duplicate_and_multipath() {
     // Both AS 1 routers originate 10.0.0.0/32. as2border has eBGP multipath +
     // next-hop-self + add-path send to as2leaf.
     let prefix = pfx("10.0.0.0/32");
+    let as1r1 = bgp_as1_originator(
+        "as1r1",
+        Ipv4Addr::new(1, 1, 1, 1),
+        "10.12.1.1/24",
+        "10.12.1.2",
+    );
+    let as1r2 = bgp_as1_originator(
+        "as1r2",
+        Ipv4Addr::new(1, 1, 1, 2),
+        "10.12.2.1/24",
+        "10.12.2.2",
+    );
+    let border = bgp_router(
+        "as2border",
+        &[
+            ("Ethernet0", "10.12.1.2/24"),
+            ("Ethernet1", "10.12.2.2/24"),
+            ("Ethernet2", "10.2.0.1/24"),
+        ],
+        2,
+        Ipv4Addr::new(2, 2, 2, 1),
+        |bb| {
+            bb.maximum_paths = Some(4);
+            add_bgp_neighbor(bb, "10.12.1.1", 1, |_| {});
+            add_bgp_neighbor(bb, "10.12.2.1", 1, |_| {});
+            add_bgp_neighbor(bb, "10.2.0.2", 2, |n| {
+                n.next_hop_self = true;
+                n.add_path_send = true;
+            });
+        },
+    );
+    let leaf = bgp_router(
+        "as2leaf",
+        &[("Ethernet0", "10.2.0.2/24")],
+        2,
+        Ipv4Addr::new(2, 2, 2, 2),
+        |bl| {
+            bl.maximum_paths = Some(4);
+            add_bgp_neighbor(bl, "10.2.0.1", 2, |n| n.add_path_receive = true);
+        },
+    );
 
-    let mut as1r1 = make_device("as1r1", Platform::CiscoIos);
-    add_iface(&mut as1r1, "Ethernet0", "10.12.1.1/24");
-    add_static(&mut as1r1, "10.0.0.0/32", StaticRouteNextHop::Discard);
-    let mut b1 = BgpProcess::new(1);
-    b1.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
-    b1.redistribute_static = true;
-    add_bgp_neighbor(&mut b1, "10.12.1.2", 2, |_| {});
-    as1r1.routing.bgp_processes.push(b1);
-
-    let mut as1r2 = make_device("as1r2", Platform::CiscoIos);
-    add_iface(&mut as1r2, "Ethernet0", "10.12.2.1/24");
-    add_static(&mut as1r2, "10.0.0.0/32", StaticRouteNextHop::Discard);
-    let mut b2 = BgpProcess::new(1);
-    b2.router_id = Some(Ipv4Addr::new(1, 1, 1, 2));
-    b2.redistribute_static = true;
-    add_bgp_neighbor(&mut b2, "10.12.2.2", 2, |_| {});
-    as1r2.routing.bgp_processes.push(b2);
-
-    let mut border = make_device("as2border", Platform::CiscoIos);
-    add_iface(&mut border, "Ethernet0", "10.12.1.2/24");
-    add_iface(&mut border, "Ethernet1", "10.12.2.2/24");
-    add_iface(&mut border, "Ethernet2", "10.2.0.1/24");
-    let mut bb = BgpProcess::new(2);
-    bb.router_id = Some(Ipv4Addr::new(2, 2, 2, 1));
-    bb.maximum_paths = Some(4);
-    add_bgp_neighbor(&mut bb, "10.12.1.1", 1, |_| {});
-    add_bgp_neighbor(&mut bb, "10.12.2.1", 1, |_| {});
-    add_bgp_neighbor(&mut bb, "10.2.0.2", 2, |n| {
-        n.next_hop_self = true;
-        n.add_path_send = true;
-    });
-    border.routing.bgp_processes.push(bb);
-
-    let mut leaf = make_device("as2leaf", Platform::CiscoIos);
-    add_iface(&mut leaf, "Ethernet0", "10.2.0.2/24");
-    let mut bl = BgpProcess::new(2);
-    bl.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
-    bl.maximum_paths = Some(4);
-    add_bgp_neighbor(&mut bl, "10.2.0.1", 2, |n| {
-        n.add_path_receive = true;
-    });
-    leaf.routing.bgp_processes.push(bl);
-
-    let snap = snapshot_from_devices([
-        ("as1r1".into(), Platform::CiscoIos, as1r1),
-        ("as1r2".into(), Platform::CiscoIos, as1r2),
-        ("as2border".into(), Platform::CiscoIos, border),
-        ("as2leaf".into(), Platform::CiscoIos, leaf),
-    ]);
-    let dp = converge(&snap);
+    let dp = converge(&ios_snap([as1r1, as1r2, border, leaf]));
 
     // as2border must have 2 ECMP routes in BGP multipath RIB and main RIB.
     let border_mp = &dp
@@ -1134,89 +959,67 @@ fn test_10_bgp_add_path_duplicate_and_multipath() {
 // 11. BgpAddPathNonEcmpBestTest
 // ---------------------------------------------------------------------------
 
+fn bgp_as1_originator(name: &str, rid: Ipv4Addr, local_cidr: &str, peer_ip: &str) -> NeutralConfig {
+    let mut c = bgp_router(name, &[("Ethernet0", local_cidr)], 1, rid, |b| {
+        b.redistribute_static = true;
+        add_bgp_neighbor(b, peer_ip, 2, |_| {});
+    });
+    add_static_discard(&mut c, "10.0.0.0/32");
+    c
+}
+
 #[test]
 fn test_11_bgp_add_path_non_ecmp_best() {
-    // as2border receives 10.0.0.0/32 from as1r1 (LP=100) and as1r2 (LP=200),
-    // preserving external next-hops toward as2leaf (which has static routes to
-    // 10.12.1.0/24 and 10.12.2.0/24 via as2border).
     let prefix = pfx("10.0.0.0/32");
+    let as1r1 = bgp_as1_originator(
+        "as1r1",
+        Ipv4Addr::new(1, 1, 1, 1),
+        "10.12.1.1/24",
+        "10.12.1.2",
+    );
+    let as1r2 = bgp_as1_originator(
+        "as1r2",
+        Ipv4Addr::new(1, 1, 1, 2),
+        "10.12.2.1/24",
+        "10.12.2.2",
+    );
 
-    let mut as1r1 = make_device("as1r1", Platform::CiscoIos);
-    add_iface(&mut as1r1, "Ethernet0", "10.12.1.1/24");
-    add_static(&mut as1r1, "10.0.0.0/32", StaticRouteNextHop::Discard);
-    let mut b1 = BgpProcess::new(1);
-    b1.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
-    b1.redistribute_static = true;
-    add_bgp_neighbor(&mut b1, "10.12.1.2", 2, |_| {});
-    as1r1.routing.bgp_processes.push(b1);
-
-    let mut as1r2 = make_device("as1r2", Platform::CiscoIos);
-    add_iface(&mut as1r2, "Ethernet0", "10.12.2.1/24");
-    add_static(&mut as1r2, "10.0.0.0/32", StaticRouteNextHop::Discard);
-    let mut b2 = BgpProcess::new(1);
-    b2.router_id = Some(Ipv4Addr::new(1, 1, 1, 2));
-    b2.redistribute_static = true;
-    add_bgp_neighbor(&mut b2, "10.12.2.2", 2, |_| {});
-    as1r2.routing.bgp_processes.push(b2);
-
-    let mut border = make_device("as2border", Platform::CiscoIos);
-    add_iface(&mut border, "Ethernet0", "10.12.1.2/24");
-    add_iface(&mut border, "Ethernet1", "10.12.2.2/24");
-    add_iface(&mut border, "Ethernet2", "10.2.0.1/24");
-    let mut hi_lp = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    hi_lp.set_local_preference = Some(200);
-    border.policy_mut().route_policies.insert(
-        "HI_LP".into(),
-        RoutePolicy {
-            name: "HI_LP".into(),
-            statements: vec![hi_lp],
+    let mut border = bgp_router(
+        "as2border",
+        &[
+            ("Ethernet0", "10.12.1.2/24"),
+            ("Ethernet1", "10.12.2.2/24"),
+            ("Ethernet2", "10.2.0.1/24"),
+        ],
+        2,
+        Ipv4Addr::new(2, 2, 2, 1),
+        |bb| {
+            bb.maximum_paths = Some(4);
+            add_bgp_neighbor(bb, "10.12.1.1", 1, |_| {});
+            add_bgp_neighbor(bb, "10.12.2.1", 1, |n| {
+                n.import_policy = Some("HI_LP".into());
+            });
+            add_bgp_neighbor(bb, "10.2.0.2", 2, |n| n.add_path_send = true);
         },
     );
-    let mut bb = BgpProcess::new(2);
-    bb.router_id = Some(Ipv4Addr::new(2, 2, 2, 1));
-    bb.maximum_paths = Some(4);
-    add_bgp_neighbor(&mut bb, "10.12.1.1", 1, |_| {});
-    add_bgp_neighbor(&mut bb, "10.12.2.1", 1, |n| {
-        n.import_policy = Some("HI_LP".into());
-    });
-    add_bgp_neighbor(&mut bb, "10.2.0.2", 2, |n| {
-        n.add_path_send = true;
-    });
-    border.routing.bgp_processes.push(bb);
+    add_lp_policy(&mut border, "HI_LP", 200);
 
-    let mut leaf = make_device("as2leaf", Platform::CiscoIos);
-    add_iface(&mut leaf, "Ethernet0", "10.2.0.2/24");
-    add_static(
-        &mut leaf,
-        "10.12.1.0/24",
-        StaticRouteNextHop::Ip {
-            address: ip4("10.2.0.1"),
+    let mut leaf = bgp_router(
+        "as2leaf",
+        &[("Ethernet0", "10.2.0.2/24")],
+        2,
+        Ipv4Addr::new(2, 2, 2, 2),
+        |bl| {
+            bl.maximum_paths = Some(4);
+            add_bgp_neighbor(bl, "10.2.0.1", 2, |n| n.add_path_receive = true);
         },
     );
-    add_static(
-        &mut leaf,
-        "10.12.2.0/24",
-        StaticRouteNextHop::Ip {
-            address: ip4("10.2.0.1"),
-        },
-    );
-    let mut bl = BgpProcess::new(2);
-    bl.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
-    bl.maximum_paths = Some(4);
-    add_bgp_neighbor(&mut bl, "10.2.0.1", 2, |n| {
-        n.add_path_receive = true;
-    });
-    leaf.routing.bgp_processes.push(bl);
+    for p in ["10.12.1.0/24", "10.12.2.0/24"] {
+        add_static_ip(&mut leaf, p, "10.2.0.1");
+    }
 
-    let snap = snapshot_from_devices([
-        ("as1r1".into(), Platform::CiscoIos, as1r1),
-        ("as1r2".into(), Platform::CiscoIos, as1r2),
-        ("as2border".into(), Platform::CiscoIos, border),
-        ("as2leaf".into(), Platform::CiscoIos, leaf),
-    ]);
-    let dp = converge(&snap);
+    let dp = converge(&ios_snap([as1r1, as1r2, border, leaf]));
 
-    // as2border picks 10.12.2.1 (LP 200) and keeps 10.12.1.1 as backup.
     let border_best = &dp.bgp_routes("as2border", DEFAULT_VRF).expect("border bgp")[&prefix];
     assert_eq!(border_best.next_hop, ip4("10.12.2.1"));
     assert_eq!(border_best.local_preference, 200);
@@ -1224,150 +1027,114 @@ fn test_11_bgp_add_path_non_ecmp_best() {
         .backup_bgp_routes("as2border", DEFAULT_VRF)
         .expect("border backups")[&prefix];
     assert!(border_all.iter().any(|r| r.next_hop == ip4("10.12.1.1")));
-
-    // as2leaf selects 10.12.2.1 as best.
-    let leaf_best = &dp.bgp_routes("as2leaf", DEFAULT_VRF).expect("leaf bgp")[&prefix];
-    assert_eq!(leaf_best.next_hop, ip4("10.12.2.1"));
+    assert_eq!(
+        dp.bgp_routes("as2leaf", DEFAULT_VRF).expect("leaf bgp")[&prefix].next_hop,
+        ip4("10.12.2.1")
+    );
 }
 
-// ---------------------------------------------------------------------------
-// 12. BgpAddPathUniqueNextHopTest
-// ---------------------------------------------------------------------------
-
-#[allow(clippy::too_many_lines)]
 #[test]
 fn test_12_bgp_add_path_unique_next_hop_via_rr() {
-    // {as1r1, as1r2} <=> as2border1 \
-    //                                as2rr <=> as2leaf
-    //          as1r3 <=> as2border2 /
-    // as2rr reflects 2 unique next-hops (10.0.2.1 and 10.0.2.2) to as2leaf via Add-Path.
     let prefix = pfx("10.0.0.0/32");
-
-    let make_as1 = |name: &str, rid: Ipv4Addr, local_cidr: &str, peer_ip: &str| {
-        let mut c = make_device(name, Platform::CiscoIos);
-        add_iface(&mut c, "Ethernet0", local_cidr);
-        add_static(&mut c, "10.0.0.0/32", StaticRouteNextHop::Discard);
-        let mut b = BgpProcess::new(1);
-        b.router_id = Some(rid);
-        b.redistribute_static = true;
-        add_bgp_neighbor(&mut b, peer_ip, 2, |_| {});
-        c.routing.bgp_processes.push(b);
-        c
-    };
-
-    let as1r1 = make_as1(
+    let as1r1 = bgp_as1_originator(
         "as1r1",
         Ipv4Addr::new(1, 1, 1, 1),
         "10.12.1.1/24",
         "10.12.1.2",
     );
-    let as1r2 = make_as1(
+    let as1r2 = bgp_as1_originator(
         "as1r2",
         Ipv4Addr::new(1, 1, 1, 2),
         "10.12.2.1/24",
         "10.12.2.2",
     );
-    let as1r3 = make_as1(
+    let as1r3 = bgp_as1_originator(
         "as1r3",
         Ipv4Addr::new(1, 1, 1, 3),
         "10.12.3.1/24",
         "10.12.3.2",
     );
 
-    let mut bdr1 = make_device("as2border1", Platform::CiscoIos);
-    add_iface(&mut bdr1, "Ethernet0", "10.12.1.2/24");
-    add_iface(&mut bdr1, "Ethernet1", "10.12.2.2/24");
-    add_iface(&mut bdr1, "Ethernet2", "10.0.2.1/24");
-    let mut bb1 = BgpProcess::new(2);
-    bb1.router_id = Some(Ipv4Addr::new(2, 2, 1, 1));
-    bb1.maximum_paths = Some(4);
-    add_bgp_neighbor(&mut bb1, "10.12.1.1", 1, |_| {});
-    add_bgp_neighbor(&mut bb1, "10.12.2.1", 1, |_| {});
-    add_bgp_neighbor(&mut bb1, "10.0.2.10", 2, |n| {
-        n.next_hop_self = true;
-        n.add_path_send = true;
-    });
-    bdr1.routing.bgp_processes.push(bb1);
-
-    let mut bdr2 = make_device("as2border2", Platform::CiscoIos);
-    add_iface(&mut bdr2, "Ethernet0", "10.12.3.2/24");
-    add_iface(&mut bdr2, "Ethernet1", "10.0.2.2/24");
-    let mut bb2 = BgpProcess::new(2);
-    bb2.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
-    add_bgp_neighbor(&mut bb2, "10.12.3.1", 1, |_| {});
-    add_bgp_neighbor(&mut bb2, "10.0.2.10", 2, |n| {
-        n.next_hop_self = true;
-        n.add_path_send = true;
-    });
-    bdr2.routing.bgp_processes.push(bb2);
-
-    let mut rr = make_device("as2rr", Platform::CiscoIos);
-    add_iface(&mut rr, "Ethernet0", "10.0.2.10/24");
-    add_iface(&mut rr, "Ethernet1", "10.0.3.1/24");
-    let mut brr = BgpProcess::new(2);
-    brr.router_id = Some(Ipv4Addr::new(2, 2, 0, 10));
-    brr.maximum_paths = Some(4);
-    add_bgp_neighbor(&mut brr, "10.0.2.1", 2, |n| {
-        n.route_reflector_client = true;
-        n.add_path_receive = true;
-    });
-    add_bgp_neighbor(&mut brr, "10.0.2.2", 2, |n| {
-        n.route_reflector_client = true;
-        n.add_path_receive = true;
-    });
-    add_bgp_neighbor(&mut brr, "10.0.3.2", 2, |n| {
-        n.route_reflector_client = true;
-        n.add_path_send = true;
-    });
-    rr.routing.bgp_processes.push(brr);
-
-    let mut leaf = make_device("as2leaf", Platform::CiscoIos);
-    add_iface(&mut leaf, "Ethernet0", "10.0.3.2/24");
-    add_static(
-        &mut leaf,
-        "10.0.2.0/24",
-        StaticRouteNextHop::Ip {
-            address: ip4("10.0.3.1"),
+    let bdr1 = bgp_router(
+        "as2border1",
+        &[
+            ("Ethernet0", "10.12.1.2/24"),
+            ("Ethernet1", "10.12.2.2/24"),
+            ("Ethernet2", "10.0.2.1/24"),
+        ],
+        2,
+        Ipv4Addr::new(2, 2, 1, 1),
+        |bb1| {
+            bb1.maximum_paths = Some(4);
+            add_bgp_neighbor(bb1, "10.12.1.1", 1, |_| {});
+            add_bgp_neighbor(bb1, "10.12.2.1", 1, |_| {});
+            add_bgp_neighbor(bb1, "10.0.2.10", 2, |n| {
+                n.next_hop_self = true;
+                n.add_path_send = true;
+            });
         },
     );
-    let mut bl = BgpProcess::new(2);
-    bl.router_id = Some(Ipv4Addr::new(2, 2, 3, 2));
-    bl.maximum_paths = Some(4);
-    add_bgp_neighbor(&mut bl, "10.0.3.1", 2, |n| {
-        n.add_path_receive = true;
-    });
-    leaf.routing.bgp_processes.push(bl);
-
-    let snap = snapshot_from_devices([
-        ("as1r1".into(), Platform::CiscoIos, as1r1),
-        ("as1r2".into(), Platform::CiscoIos, as1r2),
-        ("as1r3".into(), Platform::CiscoIos, as1r3),
-        ("as2border1".into(), Platform::CiscoIos, bdr1),
-        ("as2border2".into(), Platform::CiscoIos, bdr2),
-        ("as2rr".into(), Platform::CiscoIos, rr),
-        ("as2leaf".into(), Platform::CiscoIos, leaf),
-    ]);
-    let dp = converge(&snap);
-
-    let rr_mp = &dp
-        .bgp_multipath_routes("as2rr", DEFAULT_VRF)
-        .expect("as2rr mp")[&prefix];
-    let rr_nhs: BTreeSet<IpAddr> = rr_mp.iter().map(|r| r.next_hop).collect();
-    assert_eq!(
-        rr_nhs,
-        BTreeSet::from([ip4("10.0.2.1"), ip4("10.0.2.2")]),
-        "as2rr must have 2 unique next-hops"
+    let bdr2 = bgp_router(
+        "as2border2",
+        &[("Ethernet0", "10.12.3.2/24"), ("Ethernet1", "10.0.2.2/24")],
+        2,
+        Ipv4Addr::new(2, 2, 2, 2),
+        |bb2| {
+            add_bgp_neighbor(bb2, "10.12.3.1", 1, |_| {});
+            add_bgp_neighbor(bb2, "10.0.2.10", 2, |n| {
+                n.next_hop_self = true;
+                n.add_path_send = true;
+            });
+        },
     );
-
-    let leaf_mp = &dp
-        .bgp_multipath_routes("as2leaf", DEFAULT_VRF)
-        .expect("as2leaf mp")[&prefix];
-    let leaf_nhs: BTreeSet<IpAddr> = leaf_mp.iter().map(|r| r.next_hop).collect();
-    assert_eq!(
-        leaf_nhs,
-        BTreeSet::from([ip4("10.0.2.1"), ip4("10.0.2.2")]),
-        "as2leaf must receive both unique next-hops via Add-Path from as2rr"
+    let rr = bgp_router(
+        "as2rr",
+        &[("Ethernet0", "10.0.2.10/24"), ("Ethernet1", "10.0.3.1/24")],
+        2,
+        Ipv4Addr::new(2, 2, 0, 10),
+        |brr| {
+            brr.maximum_paths = Some(4);
+            for peer in ["10.0.2.1", "10.0.2.2"] {
+                add_bgp_neighbor(brr, peer, 2, |n| {
+                    n.route_reflector_client = true;
+                    n.add_path_receive = true;
+                });
+            }
+            add_bgp_neighbor(brr, "10.0.3.2", 2, |n| {
+                n.route_reflector_client = true;
+                n.add_path_send = true;
+            });
+        },
     );
+    let mut leaf = bgp_router(
+        "as2leaf",
+        &[("Ethernet0", "10.0.3.2/24")],
+        2,
+        Ipv4Addr::new(2, 2, 3, 2),
+        |bl| {
+            bl.maximum_paths = Some(4);
+            add_bgp_neighbor(bl, "10.0.3.1", 2, |n| n.add_path_receive = true);
+        },
+    );
+    add_static_ip(&mut leaf, "10.0.2.0/24", "10.0.3.1");
+
+    let dp = converge(&ios_snap([as1r1, as1r2, as1r3, bdr1, bdr2, rr, leaf]));
+
+    let expected = BTreeSet::from([ip4("10.0.2.1"), ip4("10.0.2.2")]);
+    for (node, msg) in [
+        ("as2rr", "as2rr must have 2 unique next-hops"),
+        (
+            "as2leaf",
+            "as2leaf must receive both unique next-hops via Add-Path from as2rr",
+        ),
+    ] {
+        let nhs: BTreeSet<IpAddr> = dp.bgp_multipath_routes(node, DEFAULT_VRF).expect(node)
+            [&prefix]
+            .iter()
+            .map(|r| r.next_hop)
+            .collect();
+        assert_eq!(nhs, expected, "{msg}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1381,47 +1148,42 @@ fn test_13_bgp_next_hop_ebgp_overwrite_vs_ibgp_preserve_and_nhs() {
     let build = |ebgp: bool, next_hop_self: bool| -> Dataplane {
         let (as1, as2, as3) = if ebgp { (1, 2, 3) } else { (1, 1, 1) };
 
-        let mut r1 = make_device("r1", Platform::CiscoIos);
-        add_iface(&mut r1, "r1_r2", "2.2.2.2/24");
-        add_static(&mut r1, "23.23.23.0/24", StaticRouteNextHop::Discard);
-        let mut b1 = BgpProcess::new(as1);
-        b1.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
-        b1.redistribute_static = true;
-        add_bgp_neighbor(&mut b1, "2.2.2.3", as2, |_| {});
-        r1.routing.bgp_processes.push(b1);
-
-        let mut r2 = make_device("r2", Platform::CiscoIos);
-        add_iface(&mut r2, "r2_r1", "2.2.2.3/24");
-        add_iface(&mut r2, "r2_r3", "3.3.3.3/24");
-        let mut b2 = BgpProcess::new(as2);
-        b2.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
-        add_bgp_neighbor(&mut b2, "2.2.2.2", as1, |_| {});
-        add_bgp_neighbor(&mut b2, "3.3.3.4", as3, |n| {
-            n.route_reflector_client = !ebgp;
-            n.next_hop_self = next_hop_self;
-        });
-        r2.routing.bgp_processes.push(b2);
-
-        let mut r3 = make_device("r3", Platform::CiscoIos);
-        add_iface(&mut r3, "r3_r2", "3.3.3.4/24");
-        add_static(
-            &mut r3,
-            "2.2.2.0/24",
-            StaticRouteNextHop::Ip {
-                address: ip4("3.3.3.3"),
+        let mut r1 = bgp_router(
+            "r1",
+            &[("r1_r2", "2.2.2.2/24")],
+            as1,
+            Ipv4Addr::new(1, 1, 1, 1),
+            |b| {
+                b.redistribute_static = true;
+                add_bgp_neighbor(b, "2.2.2.3", as2, |_| {});
             },
         );
-        let mut b3 = BgpProcess::new(as3);
-        b3.router_id = Some(Ipv4Addr::new(3, 3, 3, 3));
-        add_bgp_neighbor(&mut b3, "3.3.3.3", as2, |_| {});
-        r3.routing.bgp_processes.push(b3);
+        add_static_discard(&mut r1, "23.23.23.0/24");
 
-        let snap = snapshot_from_devices([
-            ("r1".into(), Platform::CiscoIos, r1),
-            ("r2".into(), Platform::CiscoIos, r2),
-            ("r3".into(), Platform::CiscoIos, r3),
-        ]);
-        converge(&snap)
+        let r2 = bgp_router(
+            "r2",
+            &[("r2_r1", "2.2.2.3/24"), ("r2_r3", "3.3.3.3/24")],
+            as2,
+            Ipv4Addr::new(2, 2, 2, 2),
+            |b| {
+                add_bgp_neighbor(b, "2.2.2.2", as1, |_| {});
+                add_bgp_neighbor(b, "3.3.3.4", as3, |n| {
+                    n.route_reflector_client = !ebgp;
+                    n.next_hop_self = next_hop_self;
+                });
+            },
+        );
+
+        let mut r3 = bgp_router(
+            "r3",
+            &[("r3_r2", "3.3.3.4/24")],
+            as3,
+            Ipv4Addr::new(3, 3, 3, 3),
+            |b| add_bgp_neighbor(b, "3.3.3.3", as2, |_| {}),
+        );
+        add_static_ip(&mut r3, "2.2.2.0/24", "3.3.3.3");
+
+        converge(&ios_snap([r1, r2, r3]))
     };
 
     // eBGP default: r2 overwrites next-hop to 3.3.3.3 for r3.
@@ -1461,39 +1223,30 @@ fn test_14_bgp_local_pref_reset_across_ebgp() {
     // across eBGP, so R2 MUST install it with DEFAULT_BGP_LOCAL_PREFERENCE (100).
     let prefix = pfx("100.0.0.0/8");
 
-    let mut r1 = make_device("r1", Platform::CiscoIos);
-    add_iface(&mut r1, "Ethernet0", "10.0.0.1/30");
-    add_static(&mut r1, "100.0.0.0/8", StaticRouteNextHop::Discard);
-    let mut set_lp50 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    set_lp50.set_local_preference = Some(50);
-    r1.policy_mut().route_policies.insert(
-        "SET_LP_50".into(),
-        RoutePolicy {
-            name: "SET_LP_50".into(),
-            statements: vec![set_lp50],
+    let mut r1 = bgp_router(
+        "r1",
+        &[("Ethernet0", "10.0.0.1/30")],
+        400,
+        Ipv4Addr::new(1, 1, 1, 1),
+        |b| {
+            b.redistribute_static = true;
+            add_bgp_neighbor(b, "10.0.0.2", 512, |n| {
+                n.export_policy = Some("SET_LP_50".into());
+            });
         },
     );
-    let mut b1 = BgpProcess::new(400);
-    b1.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
-    b1.redistribute_static = true;
-    add_bgp_neighbor(&mut b1, "10.0.0.2", 512, |n| {
-        n.export_policy = Some("SET_LP_50".into());
-    });
-    r1.routing.bgp_processes.push(b1);
+    add_static_discard(&mut r1, "100.0.0.0/8");
+    add_lp_policy(&mut r1, "SET_LP_50", 50);
 
-    let mut r2 = make_device("r2", Platform::CiscoIos);
-    add_iface(&mut r2, "Ethernet0", "10.0.0.2/30");
-    let mut b2 = BgpProcess::new(512);
-    b2.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
-    add_bgp_neighbor(&mut b2, "10.0.0.1", 400, |_| {});
-    r2.routing.bgp_processes.push(b2);
+    let r2 = bgp_router(
+        "r2",
+        &[("Ethernet0", "10.0.0.2/30")],
+        512,
+        Ipv4Addr::new(2, 2, 2, 2),
+        |b| add_bgp_neighbor(b, "10.0.0.1", 400, |_| {}),
+    );
 
-    let snap = snapshot_from_devices([
-        ("r1".into(), Platform::CiscoIos, r1),
-        ("r2".into(), Platform::CiscoIos, r2),
-    ]);
-    let dp = converge(&snap);
-
+    let dp = converge(&ios_snap([r1, r2]));
     let r2_route = &dp.bgp_routes("r2", DEFAULT_VRF).expect("r2 bgp")[&prefix];
     assert_eq!(
         r2_route.local_preference, DEFAULT_BGP_LOCAL_PREFERENCE,
@@ -1524,35 +1277,43 @@ fn test_15_bgp_route_reflector_client_vs_non_client_split_horizon() {
     //   c1  -> rr -> nc1 (YES)
     //   nc1 -> rr -> c1  (YES)
     //   nc1 -> rr -> nc2 (NO - iBGP split-horizon!)
-    let mut rr = make_device("rr", Platform::CiscoIos);
-    add_iface(&mut rr, "Ethernet1", "172.16.1.1/30");
-    add_iface(&mut rr, "Ethernet2", "172.16.2.1/30");
-    add_iface(&mut rr, "Ethernet3", "172.16.3.1/30");
-    add_iface(&mut rr, "Ethernet4", "172.16.4.1/30");
-    let mut brr = BgpProcess::new(65000);
-    brr.router_id = Some(Ipv4Addr::new(10, 0, 0, 254));
-    for (peer, is_client) in [
-        ("172.16.1.2", true),
-        ("172.16.2.2", true),
-        ("172.16.3.2", false),
-        ("172.16.4.2", false),
-    ] {
-        add_bgp_neighbor(&mut brr, peer, 65000, |n| {
-            n.route_reflector_client = is_client;
-            n.next_hop_self = true;
-        });
-    }
-    rr.routing.bgp_processes.push(brr);
+    let rr = bgp_router(
+        "rr",
+        &[
+            ("Ethernet1", "172.16.1.1/30"),
+            ("Ethernet2", "172.16.2.1/30"),
+            ("Ethernet3", "172.16.3.1/30"),
+            ("Ethernet4", "172.16.4.1/30"),
+        ],
+        65000,
+        Ipv4Addr::new(10, 0, 0, 254),
+        |brr| {
+            for (peer, is_client) in [
+                ("172.16.1.2", true),
+                ("172.16.2.2", true),
+                ("172.16.3.2", false),
+                ("172.16.4.2", false),
+            ] {
+                add_bgp_neighbor(brr, peer, 65000, |n| {
+                    n.route_reflector_client = is_client;
+                    n.next_hop_self = true;
+                });
+            }
+        },
+    );
 
     let make_spoke = |name: &str, rid: u8, cidr: &str, rr_ip: &str, orig_pfx: &str| {
-        let mut c = make_device(name, Platform::CiscoIos);
-        add_iface(&mut c, "Ethernet0", cidr);
-        add_static(&mut c, orig_pfx, StaticRouteNextHop::Discard);
-        let mut b = BgpProcess::new(65000);
-        b.router_id = Some(Ipv4Addr::new(10, 0, 0, rid));
-        b.redistribute_static = true;
-        add_bgp_neighbor(&mut b, rr_ip, 65000, |_| {});
-        c.routing.bgp_processes.push(b);
+        let mut c = bgp_router(
+            name,
+            &[("Ethernet0", cidr)],
+            65000,
+            Ipv4Addr::new(10, 0, 0, rid),
+            |b| {
+                b.redistribute_static = true;
+                add_bgp_neighbor(b, rr_ip, 65000, |_| {});
+            },
+        );
+        add_static_discard(&mut c, orig_pfx);
         c
     };
 
@@ -1561,48 +1322,29 @@ fn test_15_bgp_route_reflector_client_vs_non_client_split_horizon() {
     let nc1 = make_spoke("nc1", 3, "172.16.3.2/30", "172.16.3.1", "10.3.0.0/24");
     let nc2 = make_spoke("nc2", 4, "172.16.4.2/30", "172.16.4.1", "10.4.0.0/24");
 
-    let snap = snapshot_from_devices([
-        ("rr".into(), Platform::CiscoIos, rr),
-        ("c1".into(), Platform::CiscoIos, c1),
-        ("c2".into(), Platform::CiscoIos, c2),
-        ("nc1".into(), Platform::CiscoIos, nc1),
-        ("nc2".into(), Platform::CiscoIos, nc2),
-    ]);
-    let dp = converge(&snap);
+    let dp = converge(&ios_snap([rr, c1, c2, nc1, nc2]));
 
-    // Client-to-client reflection: c2 learns c1's prefix.
-    assert!(has_rib_prefix_proto(
-        &dp,
-        "c2",
-        DEFAULT_VRF,
-        "10.1.0.0/24",
-        RouteProtocol::Ibgp
-    ));
-    // Client-to-non-client reflection: nc1 learns c1's prefix.
-    assert!(has_rib_prefix_proto(
-        &dp,
-        "nc1",
-        DEFAULT_VRF,
-        "10.1.0.0/24",
-        RouteProtocol::Ibgp
-    ));
-    // Non-client-to-client reflection: c1 learns nc1's prefix.
-    assert!(has_rib_prefix_proto(
-        &dp,
-        "c1",
-        DEFAULT_VRF,
-        "10.3.0.0/24",
-        RouteProtocol::Ibgp
-    ));
+    // Client-to-client, client-to-non-client, and non-client-to-client reflection:
+    for (node, pfx_str) in [
+        ("c2", "10.1.0.0/24"),
+        ("nc1", "10.1.0.0/24"),
+        ("c1", "10.3.0.0/24"),
+    ] {
+        assert!(has_rib_prefix_proto(
+            &dp,
+            node,
+            DEFAULT_VRF,
+            pfx_str,
+            RouteProtocol::Ibgp
+        ));
+    }
     // Non-client-to-non-client split horizon: nc2 MUST NOT learn nc1's prefix!
-    assert!(
-        !has_rib_prefix(&dp, "nc2", DEFAULT_VRF, "10.3.0.0/24"),
-        "RR must NOT reflect non-client route to another non-client"
-    );
-    assert!(
-        !has_rib_prefix(&dp, "nc1", DEFAULT_VRF, "10.4.0.0/24"),
-        "RR must NOT reflect non-client route to another non-client"
-    );
+    for (node, pfx_str) in [("nc2", "10.3.0.0/24"), ("nc1", "10.4.0.0/24")] {
+        assert!(
+            !has_rib_prefix(&dp, node, DEFAULT_VRF, pfx_str),
+            "RR must NOT reflect non-client route to another non-client"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1614,81 +1356,74 @@ fn test_16_bgp_dual_route_reflector_loop_prevention() {
     // client1 -- rr1 -- rr2 -- client2 (all AS 65000)
     // Both RRs peer with each other and reflect to their respective clients.
     // Must converge cleanly with zero oscillation and full reachability.
-    let mut c1 = make_device("client1", Platform::CiscoIos);
-    add_iface(&mut c1, "Ethernet0", "10.0.1.2/30");
-    add_static(&mut c1, "192.168.1.0/24", StaticRouteNextHop::Discard);
-    let mut bc1 = BgpProcess::new(65000);
-    bc1.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
-    bc1.redistribute_static = true;
-    add_bgp_neighbor(&mut bc1, "10.0.1.1", 65000, |_| {});
-    c1.routing.bgp_processes.push(bc1);
-
-    let mut rr1 = make_device("rr1", Platform::CiscoIos);
-    add_iface(&mut rr1, "Ethernet0", "10.0.1.1/30");
-    add_iface(&mut rr1, "Ethernet1", "10.0.12.1/30");
-    let mut brr1 = BgpProcess::new(65000);
-    brr1.router_id = Some(Ipv4Addr::new(2, 2, 2, 1));
-    add_bgp_neighbor(&mut brr1, "10.0.1.2", 65000, |n| {
-        n.route_reflector_client = true;
-        n.next_hop_self = true;
-    });
-    add_bgp_neighbor(&mut brr1, "10.0.12.2", 65000, |n| {
-        n.next_hop_self = true;
-    });
-    rr1.routing.bgp_processes.push(brr1);
-
-    let mut rr2 = make_device("rr2", Platform::CiscoIos);
-    add_iface(&mut rr2, "Ethernet0", "10.0.12.2/30");
-    add_iface(&mut rr2, "Ethernet1", "10.0.2.1/30");
-    let mut brr2 = BgpProcess::new(65000);
-    brr2.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
-    add_bgp_neighbor(&mut brr2, "10.0.12.1", 65000, |n| {
-        n.next_hop_self = true;
-    });
-    add_bgp_neighbor(&mut brr2, "10.0.2.2", 65000, |n| {
-        n.route_reflector_client = true;
-        n.next_hop_self = true;
-    });
-    rr2.routing.bgp_processes.push(brr2);
-
-    let mut c2 = make_device("client2", Platform::CiscoIos);
-    add_iface(&mut c2, "Ethernet0", "10.0.2.2/30");
-    add_static(&mut c2, "192.168.2.0/24", StaticRouteNextHop::Discard);
-    let mut bc2 = BgpProcess::new(65000);
-    bc2.router_id = Some(Ipv4Addr::new(3, 3, 3, 3));
-    bc2.redistribute_static = true;
-    add_bgp_neighbor(&mut bc2, "10.0.2.1", 65000, |_| {});
-    c2.routing.bgp_processes.push(bc2);
-
-    let snap = snapshot_from_devices([
-        ("client1".into(), Platform::CiscoIos, c1),
-        ("rr1".into(), Platform::CiscoIos, rr1),
-        ("rr2".into(), Platform::CiscoIos, rr2),
-        ("client2".into(), Platform::CiscoIos, c2),
-    ]);
-    let dp = converge(&snap);
-
-    assert!(has_rib_prefix_proto(
-        &dp,
-        "client2",
-        DEFAULT_VRF,
-        "192.168.1.0/24",
-        RouteProtocol::Ibgp
-    ));
-    assert!(has_rib_prefix_proto(
-        &dp,
+    let mut c1 = bgp_router(
         "client1",
-        DEFAULT_VRF,
-        "192.168.2.0/24",
-        RouteProtocol::Ibgp
-    ));
+        &[("Ethernet0", "10.0.1.2/30")],
+        65000,
+        Ipv4Addr::new(1, 1, 1, 1),
+        |b| {
+            b.redistribute_static = true;
+            add_bgp_neighbor(b, "10.0.1.1", 65000, |_| {});
+        },
+    );
+    add_static_discard(&mut c1, "192.168.1.0/24");
+
+    let rr1 = bgp_router(
+        "rr1",
+        &[("Ethernet0", "10.0.1.1/30"), ("Ethernet1", "10.0.12.1/30")],
+        65000,
+        Ipv4Addr::new(2, 2, 2, 1),
+        |b| {
+            add_bgp_neighbor(b, "10.0.1.2", 65000, |n| {
+                n.route_reflector_client = true;
+                n.next_hop_self = true;
+            });
+            add_bgp_neighbor(b, "10.0.12.2", 65000, |n| n.next_hop_self = true);
+        },
+    );
+
+    let rr2 = bgp_router(
+        "rr2",
+        &[("Ethernet0", "10.0.12.2/30"), ("Ethernet1", "10.0.2.1/30")],
+        65000,
+        Ipv4Addr::new(2, 2, 2, 2),
+        |b| {
+            add_bgp_neighbor(b, "10.0.12.1", 65000, |n| n.next_hop_self = true);
+            add_bgp_neighbor(b, "10.0.2.2", 65000, |n| {
+                n.route_reflector_client = true;
+                n.next_hop_self = true;
+            });
+        },
+    );
+
+    let mut c2 = bgp_router(
+        "client2",
+        &[("Ethernet0", "10.0.2.2/30")],
+        65000,
+        Ipv4Addr::new(3, 3, 3, 3),
+        |b| {
+            b.redistribute_static = true;
+            add_bgp_neighbor(b, "10.0.2.1", 65000, |_| {});
+        },
+    );
+    add_static_discard(&mut c2, "192.168.2.0/24");
+
+    let dp = converge(&ios_snap([c1, rr1, rr2, c2]));
+    for (node, pfx_str) in [("client2", "192.168.1.0/24"), ("client1", "192.168.2.0/24")] {
+        assert!(has_rib_prefix_proto(
+            &dp,
+            node,
+            DEFAULT_VRF,
+            pfx_str,
+            RouteProtocol::Ibgp
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------
 // 17. TrackTest & DataplaneTrackEvaluatorTest
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_lines)]
 #[test]
 fn test_17_track_interface_route_reachability_and_sla_override() {
     // Mirrors upstream TrackTest:
@@ -1700,61 +1435,50 @@ fn test_17_track_interface_route_reachability_and_sla_override() {
     //   10.0.5.0/24 tracks route 10.3.0.0/24 -> NOT installed (iface down)
     //   10.0.6.0/24 tracks interface Ethernet1/3 -> NOT installed (iface down)
     //   10.0.7.0/24 tracks IP SLA 100 -> controlled by TrackEvaluator override!
-    let mut r1 = make_device("r1", Platform::CiscoNxos);
+    let mut r1 = dev("r1");
     add_iface(&mut r1, "Ethernet1/2", "10.2.0.1/24");
-    let mut down_if = NeutralInterface::new("Ethernet1/3");
-    down_if.enabled = Some(false);
-    down_if.l3_mut().ipv4_addresses.push(pfx4("10.3.0.1/24"));
-    r1.interfaces.insert("Ethernet1/3".into(), down_if);
+    add_iface(&mut r1, "Ethernet1/3", "10.3.0.1/24");
+    r1.interfaces.get_mut("Ethernet1/3").expect("e1/3").enabled = Some(false);
 
-    r1.routing.track_objects.insert(
-        2,
-        TrackObject::new(
+    for (id, kind) in [
+        (
             2,
             TrackKind::IpRouteReachability {
                 prefix: pfx("10.2.0.0/24"),
                 vrf: None,
             },
         ),
-    );
-    r1.routing.track_objects.insert(
-        3,
-        TrackObject::new(
+        (
             3,
             TrackKind::InterfaceLineProtocol {
                 interface: "Ethernet1/2".into(),
             },
         ),
-    );
-    r1.routing.track_objects.insert(
-        5,
-        TrackObject::new(
+        (
             5,
             TrackKind::IpRouteReachability {
                 prefix: pfx("10.3.0.0/24"),
                 vrf: None,
             },
         ),
-    );
-    r1.routing.track_objects.insert(
-        6,
-        TrackObject::new(
+        (
             6,
             TrackKind::InterfaceLineProtocol {
                 interface: "Ethernet1/3".into(),
             },
         ),
-    );
-    r1.routing.track_objects.insert(
-        7,
-        TrackObject::new(
+        (
             7,
             TrackKind::IpSlaReachability {
                 sla_id: 100,
                 target: Some(ip4("192.0.2.1")),
             },
         ),
-    );
+    ] {
+        r1.routing
+            .track_objects
+            .insert(id, TrackObject::new(id, kind));
+    }
 
     for (dst, tid) in [
         ("10.0.2.0/24", 2),
@@ -1777,33 +1501,29 @@ fn test_17_track_interface_route_reachability_and_sla_override() {
         });
     }
 
-    let snap = snapshot_from_devices([("r1".into(), Platform::CiscoNxos, r1)]);
+    let snap = snap_of(Platform::CiscoNxos, [r1]);
 
     // Default evaluator (SLA 100 default_up = true).
     let dp_up = converge(&snap);
-    assert!(has_rib_prefix_proto(
-        &dp_up,
-        "r1",
-        DEFAULT_VRF,
-        "10.0.2.0/24",
-        RouteProtocol::Static
-    ));
-    assert!(has_rib_prefix_proto(
-        &dp_up,
-        "r1",
-        DEFAULT_VRF,
-        "10.0.3.0/24",
-        RouteProtocol::Static
-    ));
-    assert!(!has_rib_prefix(&dp_up, "r1", DEFAULT_VRF, "10.0.5.0/24"));
-    assert!(!has_rib_prefix(&dp_up, "r1", DEFAULT_VRF, "10.0.6.0/24"));
-    assert!(has_rib_prefix_proto(
-        &dp_up,
-        "r1",
-        DEFAULT_VRF,
-        "10.0.7.0/24",
-        RouteProtocol::Static
-    ));
+    for (dst, installed) in [
+        ("10.0.2.0/24", true),
+        ("10.0.3.0/24", true),
+        ("10.0.5.0/24", false),
+        ("10.0.6.0/24", false),
+        ("10.0.7.0/24", true),
+    ] {
+        if installed {
+            assert!(has_rib_prefix_proto(
+                &dp_up,
+                "r1",
+                DEFAULT_VRF,
+                dst,
+                RouteProtocol::Static
+            ));
+        } else {
+            assert!(!has_rib_prefix(&dp_up, "r1", DEFAULT_VRF, dst));
+        }
+    }
 
     // Override track 7 to DOWN -> 10.0.7.0/24 must disappear!
     let tracks_down = TrackEvaluator::new().with_override(7, false);
@@ -1825,7 +1545,7 @@ fn test_17_track_interface_route_reachability_and_sla_override() {
 #[test]
 fn test_18_pbr_next_hop_override_drop_and_fib_fallback() {
     let build_pbr_box = || {
-        let mut c1 = make_device("c1", Platform::CiscoNxos);
+        let mut c1 = dev("c1");
         add_iface(&mut c1, "ingress", "3.3.3.1/24");
         add_iface(&mut c1, "exitPBR", "2.2.2.1/24");
         add_iface(&mut c1, "exitRegular", "1.1.1.1/24");
@@ -1863,28 +1583,21 @@ fn test_18_pbr_next_hop_override_drop_and_fib_fallback() {
         c1
     };
 
-    let start = StartLocation::Interface {
-        node: "c1".into(),
-        interface: "ingress".into(),
-    };
-
     // Case 1: With `acceptor` owning 2.2.2.2/24 + Loopback 1.1.1.250/32:
     // - 1.1.1.250 matches PBR entry 10 -> steered out `exitPBR` to `acceptor` (Accepted)!
     // - 1.1.1.200 matches PBR entry 20 -> dropped (NullRouted / DeniedIn)!
     // - 1.1.1.100 does not match PBR -> falls back to regular FIB out `exitRegular`!
-    let mut acceptor = make_device("acceptor", Platform::CiscoIos);
+    let mut acceptor = dev("acceptor");
     add_iface(&mut acceptor, "ToPBRbox", "2.2.2.2/24");
     add_iface(&mut acceptor, "Loopback0", "1.1.1.250/32");
-    let snap_acc = snapshot_from_devices([
-        ("c1".into(), Platform::CiscoNxos, build_pbr_box()),
-        ("acceptor".into(), Platform::CiscoIos, acceptor),
-    ]);
+    let snap_acc = snap_of(Platform::CiscoNxos, [build_pbr_box()]).with_device(
+        "acceptor",
+        wrap_device("acceptor", Platform::CiscoIos, acceptor),
+    );
     let dp_acc = converge(&snap_acc);
-    let eng_acc = TracerouteEngine::new(&dp_acc);
 
-    let t_acc = eng_acc.trace(&start, icmp_flow("3.3.3.99", "1.1.1.250"));
-    assert_eq!(t_acc.len(), 1);
-    assert_eq!(t_acc[0].disposition, FlowDisposition::Accepted);
+    let t_acc = trace_iface(&dp_acc, "c1", "ingress", icmp_flow("3.3.3.99", "1.1.1.250"));
+    assert_single_trace(&t_acc, FlowDisposition::Accepted, None);
     assert_eq!(
         t_acc[0].hops.last().map(|h| h.node.as_str()),
         Some("acceptor")
@@ -1897,19 +1610,15 @@ fn test_18_pbr_next_hop_override_drop_and_fib_fallback() {
         "PBR override must transmit out exitPBR toward acceptor, got: {t_acc:?}"
     );
 
-    let t_fallback = eng_acc.trace(&start, icmp_flow("3.3.3.99", "1.1.1.100"));
-    assert_eq!(t_fallback.len(), 1);
-    assert_eq!(
-        t_fallback[0].disposition,
-        FlowDisposition::DeliveredToSubnet
-    );
+    let t_fallback = trace_iface(&dp_acc, "c1", "ingress", icmp_flow("3.3.3.99", "1.1.1.100"));
+    assert_single_trace(&t_fallback, FlowDisposition::DeliveredToSubnet, None);
     assert_eq!(
         last_egress_iface(&t_fallback[0]),
         Some("exitRegular"),
         "unmatched flow must fall back to regular FIB out exitRegular"
     );
 
-    let t_drop = eng_acc.trace(&start, icmp_flow("3.3.3.99", "1.1.1.200"));
+    let t_drop = trace_iface(&dp_acc, "c1", "ingress", icmp_flow("3.3.3.99", "1.1.1.200"));
     assert_eq!(t_drop.len(), 1);
     assert!(
         matches!(
@@ -1921,11 +1630,14 @@ fn test_18_pbr_next_hop_override_drop_and_fib_fallback() {
 
     // Case 2: Standalone c1 (next-hop 2.2.2.2 has no reachable L3 peer):
     // PBR gracefully falls back to regular FIB out `exitRegular`.
-    let snap_solo = snapshot_from_devices([("c1".into(), Platform::CiscoNxos, build_pbr_box())]);
-    let dp_solo = converge(&snap_solo);
-    let t_solo = TracerouteEngine::new(&dp_solo).trace(&start, icmp_flow("3.3.3.99", "1.1.1.250"));
-    assert_eq!(t_solo.len(), 1);
-    assert_eq!(t_solo[0].disposition, FlowDisposition::DeliveredToSubnet);
+    let dp_solo = converge(&snap_of(Platform::CiscoNxos, [build_pbr_box()]));
+    let t_solo = trace_iface(
+        &dp_solo,
+        "c1",
+        "ingress",
+        icmp_flow("3.3.3.99", "1.1.1.250"),
+    );
+    assert_single_trace(&t_solo, FlowDisposition::DeliveredToSubnet, None);
     assert_eq!(last_egress_iface(&t_solo[0]), Some("exitRegular"));
 }
 
@@ -1935,102 +1647,56 @@ fn test_18_pbr_next_hop_override_drop_and_fib_fallback() {
 
 #[test]
 fn test_19_traceroute_vrf_isolation_and_no_route() {
-    let mut r = make_device("r1", Platform::CiscoIos);
-    for v in ["vrf1", "vrf2"] {
-        r.vrfs.insert(
-            v.into(),
-            NeutralVrf {
-                name: v.into(),
-                ..NeutralVrf::default()
-            },
-        );
-    }
+    let mut r = dev("r1");
+    add_vrf(&mut r, "vrf1");
+    add_vrf(&mut r, "vrf2");
     add_iface_in_vrf(&mut r, "Ethernet1", "vrf1", "1.1.1.1/24");
     add_iface_in_vrf(&mut r, "Ethernet2", "vrf2", "2.2.2.2/24");
     add_iface_in_vrf(&mut r, "Ethernet3", "vrf2", "3.3.3.3/24");
 
-    let snap = snapshot_from_devices([("r1".into(), Platform::CiscoIos, r)]);
-    let dp = converge(&snap);
-    let engine = TracerouteEngine::new(&dp);
+    let dp = converge(&ios_snap([r]));
 
     // dst=3.3.3.3 entering vrf1 -> NoRoute (strict VRF isolation).
-    let t_vrf1 = engine.trace(
-        &StartLocation::Interface {
-            node: "r1".into(),
-            interface: "Ethernet1".into(),
-        },
-        icmp_flow("1.1.1.99", "3.3.3.3"),
+    assert_single_trace(
+        &trace_iface(&dp, "r1", "Ethernet1", icmp_flow("1.1.1.99", "3.3.3.3")),
+        FlowDisposition::NoRoute,
+        None,
     );
-    assert_eq!(t_vrf1.len(), 1);
-    assert_eq!(t_vrf1[0].disposition, FlowDisposition::NoRoute);
-
     // dst=3.3.3.3 entering vrf2 -> Accepted.
-    let t_vrf2 = engine.trace(
-        &StartLocation::Interface {
-            node: "r1".into(),
-            interface: "Ethernet2".into(),
-        },
-        icmp_flow("2.2.2.99", "3.3.3.3"),
+    assert_single_trace(
+        &trace_iface(&dp, "r1", "Ethernet2", icmp_flow("2.2.2.99", "3.3.3.3")),
+        FlowDisposition::Accepted,
+        None,
     );
-    assert_eq!(t_vrf2.len(), 1);
-    assert_eq!(t_vrf2[0].disposition, FlowDisposition::Accepted);
 }
 
 // ---------------------------------------------------------------------------
 // 20. FlowTracerTest & TracerouteEngineTest (blackhole, loop, ECMP diamond)
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_lines)]
 #[test]
 fn test_20_traceroute_blackhole_loop_and_ecmp_diamond() {
     // Part A: Blackhole & Forwarding Loop
-    let mut r1 = make_device("r1", Platform::CiscoIos);
+    let mut r1 = dev("r1");
     add_iface(&mut r1, "Ethernet0", "10.0.0.1/30");
-    add_static(&mut r1, "192.0.2.0/24", StaticRouteNextHop::Discard);
-    add_static(
-        &mut r1,
-        "198.51.100.0/24",
-        StaticRouteNextHop::Ip {
-            address: ip4("10.0.0.2"),
-        },
-    );
+    add_static_discard(&mut r1, "192.0.2.0/24");
+    add_static_ip(&mut r1, "198.51.100.0/24", "10.0.0.2");
 
-    let mut r2 = make_device("r2", Platform::CiscoIos);
+    let mut r2 = dev("r2");
     add_iface(&mut r2, "Ethernet0", "10.0.0.2/30");
-    add_static(
-        &mut r2,
-        "198.51.100.0/24",
-        StaticRouteNextHop::Ip {
-            address: ip4("10.0.0.1"),
-        },
-    );
+    add_static_ip(&mut r2, "198.51.100.0/24", "10.0.0.1");
 
-    let snap_bl = snapshot_from_devices([
-        ("r1".into(), Platform::CiscoIos, r1),
-        ("r2".into(), Platform::CiscoIos, r2),
-    ]);
-    let dp_bl = converge(&snap_bl);
-    let eng_bl = TracerouteEngine::new(&dp_bl);
-
-    let t_null = eng_bl.trace(
-        &StartLocation::NodeVrf {
-            node: "r1".into(),
-            vrf: DEFAULT_VRF.into(),
-        },
-        icmp_flow("10.0.0.1", "192.0.2.1"),
+    let dp_bl = converge(&ios_snap([r1, r2]));
+    assert_single_trace(
+        &trace_default(&dp_bl, "r1", icmp_flow("10.0.0.1", "192.0.2.1")),
+        FlowDisposition::NullRouted,
+        None,
     );
-    assert_eq!(t_null.len(), 1);
-    assert_eq!(t_null[0].disposition, FlowDisposition::NullRouted);
-
-    let t_loop = eng_bl.trace(
-        &StartLocation::NodeVrf {
-            node: "r1".into(),
-            vrf: DEFAULT_VRF.into(),
-        },
-        icmp_flow("10.0.0.1", "198.51.100.1"),
+    assert_single_trace(
+        &trace_default(&dp_bl, "r1", icmp_flow("10.0.0.1", "198.51.100.1")),
+        FlowDisposition::Loop,
+        None,
     );
-    assert_eq!(t_loop.len(), 1);
-    assert_eq!(t_loop[0].disposition, FlowDisposition::Loop);
 
     let loops = DetectLoopsQuestion::new()
         .execute(&dp_bl)
@@ -2041,65 +1707,29 @@ fn test_20_traceroute_blackhole_loop_and_ecmp_diamond() {
     );
 
     // Part B: ECMP Diamond (src -> {mid1, mid2} -> dst)
-    let mut src = make_device("src", Platform::CiscoIos);
+    let mut src = dev("src");
     add_iface(&mut src, "Ethernet0", "10.1.0.1/30");
     add_iface(&mut src, "Ethernet1", "10.2.0.1/30");
-    add_static(
-        &mut src,
-        "10.99.0.0/24",
-        StaticRouteNextHop::Ip {
-            address: ip4("10.1.0.2"),
-        },
-    );
-    add_static(
-        &mut src,
-        "10.99.0.0/24",
-        StaticRouteNextHop::Ip {
-            address: ip4("10.2.0.2"),
-        },
-    );
+    add_static_ip(&mut src, "10.99.0.0/24", "10.1.0.2");
+    add_static_ip(&mut src, "10.99.0.0/24", "10.2.0.2");
 
-    let mut mid1 = make_device("mid1", Platform::CiscoIos);
-    add_iface(&mut mid1, "Ethernet0", "10.1.0.2/30");
-    add_iface(&mut mid1, "Ethernet1", "10.3.0.1/30");
-    add_static(
-        &mut mid1,
-        "10.99.0.0/24",
-        StaticRouteNextHop::Ip {
-            address: ip4("10.3.0.2"),
-        },
-    );
+    let make_mid = |name, e0, e1, nh| {
+        let mut m = dev(name);
+        add_iface(&mut m, "Ethernet0", e0);
+        add_iface(&mut m, "Ethernet1", e1);
+        add_static_ip(&mut m, "10.99.0.0/24", nh);
+        m
+    };
+    let mid1 = make_mid("mid1", "10.1.0.2/30", "10.3.0.1/30", "10.3.0.2");
+    let mid2 = make_mid("mid2", "10.2.0.2/30", "10.4.0.1/30", "10.4.0.2");
 
-    let mut mid2 = make_device("mid2", Platform::CiscoIos);
-    add_iface(&mut mid2, "Ethernet0", "10.2.0.2/30");
-    add_iface(&mut mid2, "Ethernet1", "10.4.0.1/30");
-    add_static(
-        &mut mid2,
-        "10.99.0.0/24",
-        StaticRouteNextHop::Ip {
-            address: ip4("10.4.0.2"),
-        },
-    );
-
-    let mut dst = make_device("dst", Platform::CiscoIos);
+    let mut dst = dev("dst");
     add_iface(&mut dst, "Ethernet0", "10.3.0.2/30");
     add_iface(&mut dst, "Ethernet1", "10.4.0.2/30");
     add_iface(&mut dst, "Loopback0", "10.99.0.1/24");
 
-    let snap_ecmp = snapshot_from_devices([
-        ("src".into(), Platform::CiscoIos, src),
-        ("mid1".into(), Platform::CiscoIos, mid1),
-        ("mid2".into(), Platform::CiscoIos, mid2),
-        ("dst".into(), Platform::CiscoIos, dst),
-    ]);
-    let dp_ecmp = converge(&snap_ecmp);
-    let traces = TracerouteEngine::new(&dp_ecmp).trace(
-        &StartLocation::NodeVrf {
-            node: "src".into(),
-            vrf: DEFAULT_VRF.into(),
-        },
-        icmp_flow("10.1.0.1", "10.99.0.1"),
-    );
+    let dp_ecmp = converge(&ios_snap([src, mid1, mid2, dst]));
+    let traces = trace_default(&dp_ecmp, "src", icmp_flow("10.1.0.1", "10.99.0.1"));
     assert_eq!(
         traces.len(),
         2,
@@ -2123,7 +1753,7 @@ fn test_21_traceroute_dnat_and_acl_interaction() {
     // External client -> fw (outside: 203.0.113.1/24, inside: 10.0.0.1/24) -> server (10.0.0.10/24)
     // Static DNAT rewrites 203.0.113.10/32 -> 10.0.0.10/32 on ingress `outside`.
     // Egress ACL on `inside` permits dst 10.0.0.10/32 (post-DNAT) and denies others.
-    let mut fw = make_device("fw", Platform::CiscoIos);
+    let mut fw = dev("fw");
     add_iface(&mut fw, "outside", "203.0.113.1/24");
     add_iface(&mut fw, "inside", "10.0.0.1/24");
     fw.security_mut().ipv4_acls.insert(
@@ -2153,7 +1783,7 @@ fn test_21_traceroute_dnat_and_acl_interaction() {
         reversible: false,
     });
 
-    let snap = snapshot_from_devices([("fw".into(), Platform::CiscoIos, fw)])
+    let snap = ios_snap([fw])
         .with_host(
             HostEndpoint::new("server", "eth0")
                 .with_ipv4(pfx4("10.0.0.10/24"))
@@ -2166,26 +1796,23 @@ fn test_21_traceroute_dnat_and_acl_interaction() {
         );
 
     let dp = converge(&snap);
-    let eng = TracerouteEngine::new(&dp);
-    let start = StartLocation::Interface {
-        node: "fw".into(),
-        interface: "outside".into(),
-    };
 
     // Traffic to VIP 203.0.113.10 is DNATed to 10.0.0.10, passes egress ACL, and is Accepted on server.
-    let t_ok = eng.trace(&start, icmp_flow("198.51.100.5", "203.0.113.10"));
-    assert_eq!(t_ok.len(), 1);
-    assert_eq!(
-        t_ok[0].disposition,
-        FlowDisposition::Accepted,
-        "DNATed flow to 203.0.113.10 -> 10.0.0.10 must be Accepted: {t_ok:?}"
+    let t_ok = trace_iface(
+        &dp,
+        "fw",
+        "outside",
+        icmp_flow("198.51.100.5", "203.0.113.10"),
     );
+    assert_single_trace(&t_ok, FlowDisposition::Accepted, None);
     assert_eq!(t_ok[0].hops.last().map(|h| h.node.as_str()), Some("server"));
 
     // Traffic directly to 10.0.0.20 is blocked by egress ACL on `inside` (DeniedOut).
-    let t_denied = eng.trace(&start, icmp_flow("198.51.100.5", "10.0.0.20"));
-    assert_eq!(t_denied.len(), 1);
-    assert_eq!(t_denied[0].disposition, FlowDisposition::DeniedOut);
+    assert_single_trace(
+        &trace_iface(&dp, "fw", "outside", icmp_flow("198.51.100.5", "10.0.0.20")),
+        FlowDisposition::DeniedOut,
+        None,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2196,7 +1823,7 @@ fn test_21_traceroute_dnat_and_acl_interaction() {
 fn test_22_evpn_type5_arista_vrf_export_and_import() {
     // Single Arista node with vrf1 (originates 12.12.12.0/24, exports RT 15004:15004)
     // and vrf2 (imports RT 15004:15004) via L3 VNI 15004.
-    let mut leaf = make_device("evpn-type5-arista", Platform::AristaEos);
+    let mut leaf = dev("evpn-type5-arista");
     add_iface(&mut leaf, "Loopback0", "192.168.255.1/32");
 
     let mut vrf1 = NeutralVrf {
@@ -2239,8 +1866,7 @@ fn test_22_evpn_type5_arista_vrf_export_and_import() {
     bgp_vrf1.redistribute_connected = true;
     leaf.routing.bgp_processes.push(bgp_vrf1);
 
-    let snap = snapshot_from_devices([("evpn-type5-arista".into(), Platform::AristaEos, leaf)]);
-    let dp = converge(&snap);
+    let dp = converge(&snap_of(Platform::AristaEos, [leaf]));
 
     // Default VRF must NOT have 12.12.12.0/24 in its main RIB.
     assert!(!has_rib_prefix(
@@ -2290,7 +1916,13 @@ fn build_evpn_nxos_two_vtep_snapshot() -> NetworkSnapshot {
                      peer_underlay: &str,
                      peer_lo: &str,
                      rid: Ipv4Addr| {
-        let mut r = make_device(name, Platform::CiscoNxos);
+        let mut r = bgp_router(
+            name,
+            &[("Ethernet1/1", underlay_cidr), ("Loopback0", lo_cidr)],
+            65001,
+            rid,
+            |b| add_bgp_neighbor(b, peer_underlay, 65001, |_| {}),
+        );
         let mut tenant = NeutralVrf {
             name: "tenant".into(),
             route_distinguisher: Some(format!("{rid}:10001")),
@@ -2300,16 +1932,8 @@ fn build_evpn_nxos_two_vtep_snapshot() -> NetworkSnapshot {
         tenant.export_route_targets.insert("65001:10001".into());
         r.vrfs.insert("tenant".into(), tenant);
 
-        add_iface(&mut r, "Ethernet1/1", underlay_cidr);
-        add_iface(&mut r, "Loopback0", lo_cidr);
         add_iface_in_vrf(&mut r, "Ethernet1/2", "tenant", tenant_cidr);
-        add_static(
-            &mut r,
-            &format!("{peer_lo}/32"),
-            StaticRouteNextHop::Ip {
-                address: ip4(peer_underlay),
-            },
-        );
+        add_static_ip(&mut r, &format!("{peer_lo}/32"), peer_underlay);
 
         let mut vni = VxlanVniConfig::l3(10001, "tenant");
         vni.source_interface = Some("Loopback0".into());
@@ -2318,17 +1942,11 @@ fn build_evpn_nxos_two_vtep_snapshot() -> NetworkSnapshot {
         vni.export_rts.insert("65001:10001".into());
         r.overlays_mut().vxlan_vnis.insert(10001, vni);
 
-        let mut bgp_def = BgpProcess::new(65001);
-        bgp_def.router_id = Some(rid);
-        add_bgp_neighbor(&mut bgp_def, peer_underlay, 65001, |_| {});
-        r.routing.bgp_processes.push(bgp_def);
-
         let mut bgp_t = BgpProcess::new(65001);
         bgp_t.vrf = "tenant".into();
         bgp_t.router_id = Some(rid);
         bgp_t.redistribute_connected = true;
         r.routing.bgp_processes.push(bgp_t);
-
         r
     };
 
@@ -2351,22 +1969,19 @@ fn build_evpn_nxos_two_vtep_snapshot() -> NetworkSnapshot {
         Ipv4Addr::new(10, 0, 4, 2),
     );
 
-    snapshot_from_devices([
-        ("r1".into(), Platform::CiscoNxos, r1),
-        ("r2".into(), Platform::CiscoNxos, r2),
-    ])
-    .with_host(
-        HostEndpoint::new("h1", "i1")
-            .with_ipv4(pfx4("10.0.1.2/24"))
-            .with_gateway_ipv4(Ipv4Addr::new(10, 0, 1, 1))
-            .with_vrf("tenant"),
-    )
-    .with_host(
-        HostEndpoint::new("h2", "i1")
-            .with_ipv4(pfx4("10.0.2.2/24"))
-            .with_gateway_ipv4(Ipv4Addr::new(10, 0, 2, 1))
-            .with_vrf("tenant"),
-    )
+    snap_of(Platform::CiscoNxos, [r1, r2])
+        .with_host(
+            HostEndpoint::new("h1", "i1")
+                .with_ipv4(pfx4("10.0.1.2/24"))
+                .with_gateway_ipv4(Ipv4Addr::new(10, 0, 1, 1))
+                .with_vrf("tenant"),
+        )
+        .with_host(
+            HostEndpoint::new("h2", "i1")
+                .with_ipv4(pfx4("10.0.2.2/24"))
+                .with_gateway_ipv4(Ipv4Addr::new(10, 0, 2, 1))
+                .with_vrf("tenant"),
+        )
 }
 
 #[test]
@@ -2388,14 +2003,12 @@ fn test_23_evpn_type5_nxos_two_vtep_control_plane() {
         "expected local + remote EVPN Type-5 routes on r1 and r2, got: {:?}",
         evpn_tbl.rows()
     );
-    assert!(
-        has_rib_prefix_proto(&dp, "r1", "tenant", "10.0.2.0/24", RouteProtocol::EvpnType5),
-        "r1 tenant VRF must learn 10.0.2.0/24 via EVPN Type-5"
-    );
-    assert!(
-        has_rib_prefix_proto(&dp, "r2", "tenant", "10.0.1.0/24", RouteProtocol::EvpnType5),
-        "r2 tenant VRF must learn 10.0.1.0/24 via EVPN Type-5"
-    );
+    for (node, pfx_str) in [("r1", "10.0.2.0/24"), ("r2", "10.0.1.0/24")] {
+        assert!(
+            has_rib_prefix_proto(&dp, node, "tenant", pfx_str, RouteProtocol::EvpnType5),
+            "{node} tenant VRF must learn {pfx_str} via EVPN Type-5"
+        );
+    }
 
     if let Some(corpus) = find_corpus_dir() {
         let (_csnap, cdp) = load_corpus_rig(
@@ -2404,20 +2017,15 @@ fn test_23_evpn_type5_nxos_two_vtep_control_plane() {
         );
         let routes = RoutesQuestion::new().execute(&cdp);
         assert_ne!(routes.rows().len(), 0);
-        assert!(has_rib_prefix_proto(
-            &cdp,
-            "r1",
-            "tenant",
-            "10.0.2.0/24",
-            RouteProtocol::EvpnType5
-        ));
-        assert!(has_rib_prefix_proto(
-            &cdp,
-            "r2",
-            "tenant",
-            "10.0.1.0/24",
-            RouteProtocol::EvpnType5
-        ));
+        for (node, pfx_str) in [("r1", "10.0.2.0/24"), ("r2", "10.0.1.0/24")] {
+            assert!(has_rib_prefix_proto(
+                &cdp,
+                node,
+                "tenant",
+                pfx_str,
+                RouteProtocol::EvpnType5
+            ));
+        }
     }
 }
 
@@ -2425,13 +2033,7 @@ fn test_23_evpn_type5_nxos_two_vtep_control_plane() {
 fn test_25_gap_evpn_nxos_vtep_data_plane_forwarding() {
     let snap = build_evpn_nxos_two_vtep_snapshot();
     let dp = converge(&snap);
-    let traces = TracerouteEngine::new(&dp).trace(
-        &StartLocation::NodeVrf {
-            node: "h1".into(),
-            vrf: "tenant".into(),
-        },
-        icmp_flow("10.0.1.2", "10.0.2.2"),
-    );
+    let traces = trace_vrf(&dp, "h1", "tenant", icmp_flow("10.0.1.2", "10.0.2.2"));
     assert!(
         traces
             .iter()
@@ -2453,76 +2055,71 @@ fn test_24_bgp_advertise_external_demoted_best_ebgp_path() {
     // still receive r1's eBGP path [65001].
     let prefix = pfx("192.0.2.0/24");
 
-    let mut r1 = make_device("r1", Platform::CiscoIos);
-    add_iface(&mut r1, "Ethernet0", "10.0.12.0/31");
-    add_static(&mut r1, "192.0.2.0/24", StaticRouteNextHop::Discard);
-    let mut b1 = BgpProcess::new(65001);
-    b1.router_id = Some(Ipv4Addr::new(10, 0, 12, 0));
-    b1.redistribute_static = true;
-    add_bgp_neighbor(&mut b1, "10.0.12.1", 65000, |_| {});
-    r1.routing.bgp_processes.push(b1);
+    let make_ext = |name, cidr, asn, rid, peer| {
+        let mut r = bgp_router(name, &[("Ethernet0", cidr)], asn, rid, |b| {
+            b.redistribute_static = true;
+            add_bgp_neighbor(b, peer, 65000, |_| {});
+        });
+        add_static_discard(&mut r, "192.0.2.0/24");
+        r
+    };
+    let r1 = make_ext(
+        "r1",
+        "10.0.12.0/31",
+        65001,
+        Ipv4Addr::new(10, 0, 12, 0),
+        "10.0.12.1",
+    );
+    let r6 = make_ext(
+        "r6",
+        "10.0.36.0/31",
+        65006,
+        Ipv4Addr::new(10, 0, 36, 0),
+        "10.0.36.1",
+    );
 
-    let mut r6 = make_device("r6", Platform::CiscoIos);
-    add_iface(&mut r6, "Ethernet0", "10.0.36.0/31");
-    add_static(&mut r6, "192.0.2.0/24", StaticRouteNextHop::Discard);
-    let mut b6 = BgpProcess::new(65006);
-    b6.router_id = Some(Ipv4Addr::new(10, 0, 36, 0));
-    b6.redistribute_static = true;
-    add_bgp_neighbor(&mut b6, "10.0.36.1", 65000, |_| {});
-    r6.routing.bgp_processes.push(b6);
-
-    let mut r3 = make_device("r3", Platform::CiscoIos);
-    add_iface(&mut r3, "Ethernet0", "10.0.36.1/31");
-    add_iface(&mut r3, "Ethernet1", "10.0.23.1/31");
-    let mut lp200 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    lp200.set_local_preference = Some(200);
-    r3.policy_mut().route_policies.insert(
-        "LP200".into(),
-        RoutePolicy {
-            name: "LP200".into(),
-            statements: vec![lp200],
+    let mut r3 = bgp_router(
+        "r3",
+        &[("Ethernet0", "10.0.36.1/31"), ("Ethernet1", "10.0.23.1/31")],
+        65000,
+        Ipv4Addr::new(3, 3, 3, 3),
+        |b| {
+            add_bgp_neighbor(b, "10.0.36.0", 65006, |n| {
+                n.import_policy = Some("LP200".into());
+            });
+            add_bgp_neighbor(b, "10.0.23.0", 65000, |n| n.next_hop_self = true);
         },
     );
-    let mut b3 = BgpProcess::new(65000);
-    b3.router_id = Some(Ipv4Addr::new(3, 3, 3, 3));
-    add_bgp_neighbor(&mut b3, "10.0.36.0", 65006, |n| {
-        n.import_policy = Some("LP200".into());
-    });
-    add_bgp_neighbor(&mut b3, "10.0.23.0", 65000, |n| {
-        n.next_hop_self = true;
-    });
-    r3.routing.bgp_processes.push(b3);
+    add_lp_policy(&mut r3, "LP200", 200);
 
-    let mut r2 = make_device("r2", Platform::CiscoIos);
-    add_iface(&mut r2, "Ethernet0", "10.0.12.1/31");
-    add_iface(&mut r2, "Ethernet1", "10.0.23.0/31");
-    add_iface(&mut r2, "Ethernet2", "10.0.24.0/31");
-    let mut b2 = BgpProcess::new(65000);
-    b2.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
-    add_bgp_neighbor(&mut b2, "10.0.12.0", 65001, |_| {});
-    add_bgp_neighbor(&mut b2, "10.0.23.1", 65000, |_| {});
-    add_bgp_neighbor(&mut b2, "10.0.24.1", 65000, |n| {
-        n.next_hop_self = true;
-        n.advertise_external = true;
-    });
-    r2.routing.bgp_processes.push(b2);
+    let r2 = bgp_router(
+        "r2",
+        &[
+            ("Ethernet0", "10.0.12.1/31"),
+            ("Ethernet1", "10.0.23.0/31"),
+            ("Ethernet2", "10.0.24.0/31"),
+        ],
+        65000,
+        Ipv4Addr::new(2, 2, 2, 2),
+        |b| {
+            add_bgp_neighbor(b, "10.0.12.0", 65001, |_| {});
+            add_bgp_neighbor(b, "10.0.23.1", 65000, |_| {});
+            add_bgp_neighbor(b, "10.0.24.1", 65000, |n| {
+                n.next_hop_self = true;
+                n.advertise_external = true;
+            });
+        },
+    );
 
-    let mut r4 = make_device("r4", Platform::CiscoIos);
-    add_iface(&mut r4, "Ethernet0", "10.0.24.1/31");
-    let mut b4 = BgpProcess::new(65000);
-    b4.router_id = Some(Ipv4Addr::new(4, 4, 4, 4));
-    add_bgp_neighbor(&mut b4, "10.0.24.0", 65000, |_| {});
-    r4.routing.bgp_processes.push(b4);
+    let r4 = bgp_router(
+        "r4",
+        &[("Ethernet0", "10.0.24.1/31")],
+        65000,
+        Ipv4Addr::new(4, 4, 4, 4),
+        |b| add_bgp_neighbor(b, "10.0.24.0", 65000, |_| {}),
+    );
 
-    let snap = snapshot_from_devices([
-        ("r1".into(), Platform::CiscoIos, r1),
-        ("r2".into(), Platform::CiscoIos, r2),
-        ("r3".into(), Platform::CiscoIos, r3),
-        ("r4".into(), Platform::CiscoIos, r4),
-        ("r6".into(), Platform::CiscoIos, r6),
-    ]);
-    let dp = converge(&snap);
-
+    let dp = converge(&ios_snap([r1, r2, r3, r4, r6]));
     let r4_route = &dp.bgp_routes("r4", DEFAULT_VRF).expect("r4 bgp")[&prefix];
     assert_eq!(r4_route.as_path, vec![65001]);
 }

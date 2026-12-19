@@ -6,57 +6,12 @@
 //! 2. `render_tree(Strict)` round-trips both `model` and `residual`
 //! 3. `emit(lower(emit(model))) == emit(model)` (idempotent second emit)
 
-use hier_config_codecs::{codec_for_platform, lower_tree, lower_tree_model_only_ref, render_tree};
-use hier_config_core::{Platform, Tree};
-use hier_config_ir::{AclAction, IpPrefix, IpProtocol, RenderMode, StpMode};
-use std::net::{IpAddr, Ipv4Addr};
-
-fn tree_lines(tree: &Tree) -> Vec<String> {
-    tree.lines(tree.root, false)
-}
-
-fn assert_all_reversibility_invariants(platform: Platform, raw_cfg: &str) {
-    let codec = codec_for_platform(platform).expect("codec for platform");
-    let tree = Tree::from_str(platform, raw_cfg).expect("parse vendor config");
-    let lowered = lower_tree(&tree).expect("lower vendor config");
-
-    // 1. Model-only reversibility: lower(emit(model)) == model.
-    let emitted = codec
-        .emit(&lowered.neutral, lowered.vendor_ext.as_deref())
-        .expect("emit model");
-    let re_lowered_model = lower_tree_model_only_ref(&emitted).expect("re-lower emitted model");
-    assert_eq!(
-        re_lowered_model.neutral, lowered.neutral,
-        "{platform:?}: lower(emit(model)) != model"
-    );
-
-    // 2. Full lossless Strict round-trip (model + residual).
-    let rendered =
-        render_tree(&lowered, platform, RenderMode::Strict).expect("render strict same-vendor");
-    let round_tripped = lower_tree(&rendered.tree).expect("re-lower strict render");
-    assert_eq!(
-        round_tripped.neutral, lowered.neutral,
-        "{platform:?}: strict round-trip mutated model"
-    );
-    assert_eq!(
-        tree_lines(&round_tripped.residual.tree),
-        tree_lines(&lowered.residual.tree),
-        "{platform:?}: strict round-trip mutated residual"
-    );
-
-    // 3. Idempotent second emit: emit(lower(emit(model))) == emit(model).
-    let second_emit = codec
-        .emit(
-            &re_lowered_model.neutral,
-            re_lowered_model.vendor_ext.as_deref(),
-        )
-        .expect("second emit");
-    assert_eq!(
-        tree_lines(&second_emit),
-        tree_lines(&emitted),
-        "{platform:?}: emit is not idempotent"
-    );
-}
+use crate::common::{
+    assert_full_reversibility, assert_lines_contain_all, assert_zero_residual_and_lossless, ip4,
+    ipv4_acl, ipv6_acl, residual_lines,
+};
+use hier_config_core::Platform;
+use hier_config_ir::{AclAction, IpPrefix, IpProtocol, StpMode};
 
 #[allow(clippy::cognitive_complexity)]
 #[test]
@@ -73,14 +28,7 @@ ip prefix-list BLOCK_PL
 ipv6 prefix-list V6_PL seq 10 permit 2001:db8::/32 ge 48 le 64
 ipv6 prefix-list V6_PL deny ::/0 le 128
 ";
-    let tree = Tree::from_str(Platform::AristaEos, cfg).expect("parse eos prefix-lists");
-    let lowered = lower_tree(&tree).expect("lower eos prefix-lists");
-
-    assert!(
-        lowered.residual.is_empty(),
-        "unexpected residual: {:?}",
-        tree_lines(&lowered.residual.tree)
-    );
+    let lowered = assert_zero_residual_and_lossless(Platform::AristaEos, cfg);
 
     let mixed = &lowered.neutral.policy.prefix_lists["MIXED_PL"];
     assert_eq!(mixed.entries.len(), 3);
@@ -105,8 +53,6 @@ ipv6 prefix-list V6_PL deny ::/0 le 128
     assert_eq!(v6.entries[0].min_prefix_len, Some(48));
     assert_eq!(v6.entries[0].max_prefix_len, Some(64));
     assert_eq!(v6.entries[1].sequence, None);
-
-    assert_all_reversibility_invariants(Platform::AristaEos, cfg);
 }
 
 #[test]
@@ -129,19 +75,10 @@ router bgp 65001
  vrf BGP_ONLY
   neighbor 198.51.100.2 remote-as 65100
 ";
-    let tree = Tree::from_str(Platform::AristaEos, cfg).expect("parse eos vrfs");
-    let lowered = lower_tree(&tree).expect("lower eos vrfs");
-
-    assert!(
-        lowered.residual.is_empty(),
-        "unexpected residual: {:?}",
-        tree_lines(&lowered.residual.tree)
-    );
-    assert!(lowered.neutral.vrfs.contains_key("MGMT"));
-    assert!(lowered.neutral.vrfs.contains_key("TENANT"));
-    assert!(lowered.neutral.vrfs.contains_key("BGP_ONLY"));
-
-    assert_all_reversibility_invariants(Platform::AristaEos, cfg);
+    let lowered = assert_zero_residual_and_lossless(Platform::AristaEos, cfg);
+    for vrf in ["MGMT", "TENANT", "BGP_ONLY"] {
+        assert!(lowered.neutral.vrfs.contains_key(vrf), "{vrf}");
+    }
 }
 
 #[test]
@@ -164,45 +101,28 @@ router bgp 65001
  neighbor 10.0.12.3 send-community large
  neighbor 10.0.12.3 next-hop-self
 ";
-    let tree = Tree::from_str(Platform::AristaEos, cfg).expect("parse eos bgp");
-    let lowered = lower_tree(&tree).expect("lower eos bgp");
-
+    let lowered = assert_full_reversibility(Platform::AristaEos, cfg);
     let bgp = &lowered.neutral.routing.bgp_processes[0];
     let pg = &bgp.peer_groups["SPINE"];
     assert_eq!(pg.update_source.as_deref(), Some("Loopback0"));
-    assert!(pg.send_community);
-    assert!(pg.next_hop_self);
+    assert!(pg.send_community && pg.next_hop_self);
 
-    let nbr2 = &bgp.neighbors[&IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2))];
-    assert_eq!(nbr2.update_source.as_deref(), Some("Loopback0"));
-    assert!(nbr2.send_community);
-    assert!(nbr2.next_hop_self);
-
-    let nbr3 = &bgp.neighbors[&IpAddr::V4(Ipv4Addr::new(10, 0, 12, 3))];
-    assert_eq!(nbr3.update_source.as_deref(), Some("Loopback0"));
-    assert!(nbr3.send_community);
-    assert!(nbr3.next_hop_self);
+    for peer in [ip4(10, 0, 12, 2), ip4(10, 0, 12, 3)] {
+        let nbr = &bgp.neighbors[&peer];
+        assert_eq!(nbr.update_source.as_deref(), Some("Loopback0"));
+        assert!(nbr.send_community && nbr.next_hop_self);
+    }
 
     // Unmodeled BGP knobs (`update wait-install`, `bfd`, `maximum-routes`) are
     // preserved losslessly in residual rather than silently dropped.
-    let residual_lines = tree_lines(&lowered.residual.tree);
-    assert!(
-        residual_lines
-            .iter()
-            .any(|l| l.contains("update wait-install"))
+    assert_lines_contain_all(
+        &residual_lines(&lowered),
+        &[
+            "update wait-install",
+            "neighbor SPINE bfd",
+            "neighbor SPINE maximum-routes 12000",
+        ],
     );
-    assert!(
-        residual_lines
-            .iter()
-            .any(|l| l.contains("neighbor SPINE bfd"))
-    );
-    assert!(
-        residual_lines
-            .iter()
-            .any(|l| l.contains("neighbor SPINE maximum-routes 12000"))
-    );
-
-    assert_all_reversibility_invariants(Platform::AristaEos, cfg);
 }
 
 #[test]
@@ -217,23 +137,15 @@ interface Ethernet1
  no switchport
  ip address 192.0.2.1/30
 ";
-    let tree = Tree::from_str(Platform::AristaEos, cfg).expect("parse eos defaults");
-    let lowered = lower_tree(&tree).expect("lower eos defaults");
-
+    let lowered = assert_full_reversibility(Platform::AristaEos, cfg);
     assert!(
         !lowered.neutral.interfaces.contains_key("defaults"),
         "interface defaults must not create a bogus NeutralInterface"
     );
     assert!(lowered.neutral.interfaces.contains_key("Ethernet1"));
-    let residual_lines = tree_lines(&lowered.residual.tree);
-    assert!(
-        residual_lines
-            .iter()
-            .any(|l| l.trim() == "interface defaults")
-    );
-    assert!(residual_lines.iter().any(|l| l.trim() == "shutdown"));
-
-    assert_all_reversibility_invariants(Platform::AristaEos, cfg);
+    let res = residual_lines(&lowered);
+    assert!(res.iter().any(|l| l.trim() == "interface defaults"));
+    assert!(res.iter().any(|l| l.trim() == "shutdown"));
 }
 
 #[test]
@@ -249,31 +161,18 @@ spanning-tree 3 path-cost 2000
 spanning-tree 3 priority 4
 spanning-tree 4 admin-edge-port bpdu-protection
 ";
-    let tree = Tree::from_str(Platform::HpProcurve, cfg).expect("parse procurve stp");
-    let lowered = lower_tree(&tree).expect("lower procurve stp");
-
-    assert!(
-        lowered.residual.is_empty(),
-        "unexpected residual: {:?}",
-        tree_lines(&lowered.residual.tree)
-    );
+    let lowered = assert_zero_residual_and_lossless(Platform::HpProcurve, cfg);
     let stp = lowered.neutral.stp().expect("stp config");
     assert_eq!(stp.mode, StpMode::RapidPvst);
     assert_eq!(stp.bridge_priority, Some(8192));
 
-    let p1 = lowered.neutral.interfaces["1"].stp().expect("port 1 stp");
-    assert!(p1.portfast);
-    assert!(p1.bpdu_guard);
-
+    for port in ["1", "4"] {
+        let p = lowered.neutral.interfaces[port].stp().expect("port stp");
+        assert!(p.portfast && p.bpdu_guard, "{port}");
+    }
     let p3 = lowered.neutral.interfaces["3"].stp().expect("port 3 stp");
     assert_eq!(p3.cost, Some(2000));
     assert_eq!(p3.port_priority, Some(4));
-
-    let p4 = lowered.neutral.interfaces["4"].stp().expect("port 4 stp");
-    assert!(p4.portfast);
-    assert!(p4.bpdu_guard);
-
-    assert_all_reversibility_invariants(Platform::HpProcurve, cfg);
 }
 
 #[test]
@@ -291,14 +190,7 @@ aaa port-access authenticator active
 aaa port-access authenticator 1-2 client-limit 2
 aaa port-access authenticator 1 control auto
 ";
-    let tree = Tree::from_str(Platform::HpProcurve, cfg).expect("parse procurve nac");
-    let lowered = lower_tree(&tree).expect("lower procurve nac");
-
-    assert!(
-        lowered.residual.is_empty(),
-        "unexpected residual: {:?}",
-        tree_lines(&lowered.residual.tree)
-    );
+    let lowered = assert_zero_residual_and_lossless(Platform::HpProcurve, cfg);
     assert!(lowered.neutral.vlans().is_some_and(|m| m.contains_key(&10)));
     assert!(!lowered.neutral.interfaces.contains_key("Vlan10"));
 
@@ -312,19 +204,14 @@ aaa port-access authenticator 1 control auto
         role.policy.as_deref(),
         Some("10 class ipv4 ALLOW_WEB action permit; 20 class ipv6 DENY_V6 action deny")
     );
-
-    assert!(
-        lowered.neutral.interfaces["1"]
-            .nac_policy()
-            .is_some_and(|n| n.dot1x_enabled)
-    );
-    assert!(
-        lowered.neutral.interfaces["2"]
-            .nac_policy()
-            .is_some_and(|n| n.dot1x_enabled)
-    );
-
-    assert_all_reversibility_invariants(Platform::HpProcurve, cfg);
+    for port in ["1", "2"] {
+        assert!(
+            lowered.neutral.interfaces[port]
+                .nac_policy()
+                .is_some_and(|n| n.dot1x_enabled),
+            "{port}"
+        );
+    }
 }
 
 #[allow(clippy::cognitive_complexity)]
@@ -350,22 +237,15 @@ vlan 10
  ip access-group \"WEB_FILTER\" in
  ipv6 access-group \"V6_EDGE\" in
 ";
-    let tree = Tree::from_str(Platform::HpProcurve, cfg).expect("parse procurve acls");
-    let lowered = lower_tree(&tree).expect("lower procurve acls");
+    let lowered = assert_zero_residual_and_lossless(Platform::HpProcurve, cfg);
 
-    assert!(
-        lowered.residual.is_empty(),
-        "unexpected residual: {:?}",
-        tree_lines(&lowered.residual.tree)
-    );
-
-    let std_acl = &lowered.neutral.ipv4_acls().unwrap()["MGMT_HOSTS"];
+    let std_acl = ipv4_acl(&lowered.neutral, "MGMT_HOSTS");
     assert_eq!(std_acl.lines.len(), 3);
     assert!(std_acl.lines[0].src_prefix.is_some());
     assert!(std_acl.lines[2].src_prefix.is_none());
     assert!(std_acl.lines[2].log);
 
-    let ext_acl = &lowered.neutral.ipv4_acls().unwrap()["WEB_FILTER"];
+    let ext_acl = ipv4_acl(&lowered.neutral, "WEB_FILTER");
     assert_eq!(ext_acl.lines.len(), 3);
     assert_eq!(ext_acl.lines[0].protocol, IpProtocol::Tcp);
     assert_eq!(ext_acl.lines[0].src_ports[0].start(), 1024);
@@ -374,7 +254,7 @@ vlan 10
     assert_eq!(ext_acl.lines[1].dst_ports[0].start(), 53);
     assert!(ext_acl.lines[2].log);
 
-    let v6_acl = &lowered.neutral.ipv6_acls().unwrap()["V6_EDGE"];
+    let v6_acl = ipv6_acl(&lowered.neutral, "V6_EDGE");
     assert_eq!(v6_acl.lines.len(), 3);
     assert_eq!(v6_acl.lines[0].protocol, IpProtocol::Tcp);
     assert_eq!(v6_acl.lines[0].dst_ports[0].start(), 443);
@@ -385,6 +265,4 @@ vlan 10
         lowered.neutral.interfaces["Vlan10"].ingress_ipv6_acl(),
         Some("V6_EDGE")
     );
-
-    assert_all_reversibility_invariants(Platform::HpProcurve, cfg);
 }

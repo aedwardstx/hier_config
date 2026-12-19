@@ -1,27 +1,17 @@
 //! Regression tests for Batfish P1 High-Ease Cisco IOS/XR/ASA & Arista EOS codec issues:
 //! #5462, #8610, #8232, #6322, #8265, #7137, #8645, #8644, #6007, #9015, #8083, #5984, #5223.
 
-use std::net::{IpAddr, Ipv4Addr};
-
-use hier_config_codecs::{lower_tree, parse_cisco_asa_config, render_tree};
-use hier_config_core::{Platform, Tree};
+use crate::common::{
+    has_def, has_dev_ref, has_ref, ip4, ipv4_acl, lower_raw, render_and_relower, svc_group,
+};
+use hier_config_codecs::parse_cisco_asa_config;
+use hier_config_core::Platform;
 use hier_config_ir::{
-    AclAction, IpPrefix, IpProtocol, NatDirection, NatKind, PortRange, RenderMode,
-    StaticRouteNextHop, StructureId, StructureKind,
+    AclAction, IpPrefix, IpProtocol, NatDirection, NatKind, PortRange, StaticRouteNextHop,
+    StructureId, StructureKind,
 };
 
-fn lower_raw(platform: Platform, raw: &str) -> hier_config_ir::NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, raw).expect("parse vendor config");
-    hier_config_codecs::lower_tree_with_opts(
-        &tree,
-        hier_config_ir::LoweringOptions::full().with_retain_provenance(true),
-    )
-    .expect("lower vendor config")
-}
-
-// ---------------------------------------------------------------------------
 // Arista EOS (#5462, #8610, #8232)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn eos_5462_interfaces_without_shutdown_default_enabled() {
@@ -54,15 +44,14 @@ interface Ethernet4
     assert!(ir.neutral.interfaces["Ethernet4"].is_enabled());
 
     // Round-trip preserves enabled state.
-    let rendered = render_tree(&ir, Platform::AristaEos, RenderMode::Strict).expect("render");
-    let ir2 = lower_tree(&rendered.tree).expect("re-lower");
+    let (_, ir2) = render_and_relower(&ir, Platform::AristaEos);
     assert_eq!(
-        ir.neutral.interfaces["Ethernet1"].is_enabled(),
-        ir2.neutral.interfaces["Ethernet1"].is_enabled()
+        ir.neutral.interfaces["Ethernet1"].enabled,
+        ir2.neutral.interfaces["Ethernet1"].enabled
     );
     assert_eq!(
-        ir.neutral.interfaces["Ethernet3"].is_enabled(),
-        ir2.neutral.interfaces["Ethernet3"].is_enabled()
+        ir.neutral.interfaces["Ethernet3"].enabled,
+        ir2.neutral.interfaces["Ethernet3"].enabled
     );
 }
 
@@ -90,7 +79,7 @@ ip route 10.30.0.0 255.255.0.0 Ethernet 1 192.0.2.2
         ir.neutral.routing.static_routes[0].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "Ethernet1".to_string(),
-            address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+            address: ip4(192, 0, 2, 2),
         }
     );
 
@@ -99,7 +88,7 @@ ip route 10.30.0.0 255.255.0.0 Ethernet 1 192.0.2.2
         ir.neutral.routing.static_routes[1].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "Management1".to_string(),
-            address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            address: ip4(198, 51, 100, 1),
         }
     );
     assert_eq!(
@@ -112,14 +101,14 @@ ip route 10.30.0.0 255.255.0.0 Ethernet 1 192.0.2.2
         ir.neutral.routing.static_routes[2].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "Ethernet1".to_string(),
-            address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+            address: ip4(192, 0, 2, 2),
         }
     );
     assert_eq!(
         ir.neutral.routing.static_routes[3].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "Ethernet1".to_string(),
-            address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+            address: ip4(192, 0, 2, 2),
         }
     );
 }
@@ -135,11 +124,7 @@ ip access-list EDGE_IN
    40 deny ip any any ttl range 1 10 tracked log
 ";
     let ir = lower_raw(Platform::AristaEos, cfg);
-    let acl = ir
-        .neutral
-        .ipv4_acls()
-        .and_then(|m| m.get("EDGE_IN"))
-        .expect("EDGE_IN ACL");
+    let acl = ipv4_acl(&ir.neutral, "EDGE_IN");
     assert_eq!(
         acl.lines.len(),
         4,
@@ -160,9 +145,7 @@ ip access-list EDGE_IN
     assert!(acl.lines[3].log);
 }
 
-// ---------------------------------------------------------------------------
 // Cisco IOS / IOS-XE (#6322, #8265, #7137)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn ios_6322_ip_route_permanent_not_misparsed_as_interface() {
@@ -182,14 +165,14 @@ ip route 10.3.0.0 255.255.255.0 permanent
     assert_eq!(
         ir.neutral.routing.static_routes[0].next_hop,
         StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            address: ip4(192, 0, 2, 1),
         }
     );
     assert_eq!(
         ir.neutral.routing.static_routes[1].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "GigabitEthernet0/0".to_string(),
-            address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+            address: ip4(192, 0, 2, 2),
         }
     );
     assert_eq!(
@@ -226,27 +209,10 @@ router isis CORE
  fast-reroute per-prefix level-2 route-map RM_FRR
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
-    let graph = hier_config_ir::StructureGraph::from_device(&ir);
-    let referenced_rms: Vec<&str> = graph
-        .references
-        .iter()
-        .filter(|r| r.target.kind == StructureKind::RoutePolicy)
-        .map(|r| r.target.name.as_str())
-        .collect();
-
-    assert!(
-        referenced_rms.contains(&"RM_CONN"),
-        "redistribute connected route-map must be tracked"
-    );
-    assert!(
-        referenced_rms.contains(&"RM_BGP"),
-        "redistribute bgp route-map must be tracked"
-    );
-    assert!(
-        referenced_rms.contains(&"RM_FRR"),
-        "fast-reroute per-prefix route-map must be tracked"
-    );
-    assert!(!referenced_rms.contains(&"RM_UNUSED"));
+    for rm in ["RM_CONN", "RM_BGP", "RM_FRR"] {
+        assert!(has_dev_ref(&ir, StructureKind::RoutePolicy, rm), "{rm}");
+    }
+    assert!(!has_dev_ref(&ir, StructureKind::RoutePolicy, "RM_UNUSED"));
 }
 
 #[test]
@@ -274,17 +240,12 @@ ip nat inside source route-map NAT_RM pool PUB_POOL vrf CUST reversible
     assert_eq!(r1.vrf.as_deref(), Some("CUST"));
 
     assert!(
-        hier_config_ir::StructureGraph::from_model(&ir.neutral)
-            .references
-            .iter()
-            .any(|r| { r.target == StructureId::new(StructureKind::RoutePolicy, "NAT_RM") }),
+        has_ref(&ir.neutral, StructureKind::RoutePolicy, "NAT_RM"),
         "NAT route-map reference must be recorded"
     );
 }
 
-// ---------------------------------------------------------------------------
 // Cisco IOS-XR (#8645, #8644, #6007)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn xr_8645_extcommunity_set_rt_4byte_asn_and_following_policies_preserved() {
@@ -308,12 +269,7 @@ route-policy MATCH_RT
 end-policy
 ";
     let ir = lower_raw(Platform::CiscoXr, cfg);
-    let rt_set = ir
-        .neutral
-        .policy
-        .community_lists
-        .get("RT_4BYTE")
-        .expect("RT_4BYTE extcommunity-set must be parsed");
+    let rt_set = &ir.neutral.policy.community_lists["RT_4BYTE"];
     let flat_rts: Vec<&str> = rt_set
         .entries
         .iter()
@@ -328,12 +284,7 @@ end-policy
         ir.neutral.policy.prefix_lists.contains_key("AFTER_EXTCOMM"),
         "prefix-set following extcommunity-set must not be dropped"
     );
-    let rp = ir
-        .neutral
-        .policy
-        .route_policies
-        .get("MATCH_RT")
-        .expect("route-policy following extcommunity-set must not be dropped");
+    let rp = &ir.neutral.policy.route_policies["MATCH_RT"];
     assert_eq!(rp.statements[0].match_communities, vec!["RT_4BYTE"]);
 }
 
@@ -378,8 +329,7 @@ router bgp 65001
     assert!(vrf_bgp.redistribute_connected);
 
     // Verify round-trip preserves VRF BGP redistribute connected.
-    let rendered = render_tree(&ir, Platform::CiscoXr, RenderMode::Strict).expect("render");
-    let ir2 = lower_tree(&rendered.tree).expect("re-lower");
+    let (_, ir2) = render_and_relower(&ir, Platform::CiscoXr);
     let vrf_bgp2 = ir2
         .neutral
         .routing
@@ -410,41 +360,24 @@ route-policy ALLOW_DEFAULT
 end-policy
 ";
     let ir = lower_raw(Platform::CiscoXr, cfg);
-    let ps = ir
-        .neutral
-        .policy
-        .prefix_lists
-        .get("DEFAULT_DUAL_STACK")
-        .expect("mixed IPv4/IPv6 prefix-set");
+    let ps = &ir.neutral.policy.prefix_lists["DEFAULT_DUAL_STACK"];
     assert_eq!(ps.entries.len(), 2);
     assert!(matches!(ps.entries[0].prefix, IpPrefix::V4(_)));
     assert!(matches!(ps.entries[1].prefix, IpPrefix::V6(_)));
 
-    let inline_ps = ir
-        .neutral
-        .policy
-        .prefix_lists
-        .get("INLINE_DUAL_STACK")
-        .expect("inline comma-separated dual-stack prefix-set");
+    let inline_ps = &ir.neutral.policy.prefix_lists["INLINE_DUAL_STACK"];
     assert_eq!(inline_ps.entries.len(), 2);
     assert_eq!(inline_ps.entries[0].max_prefix_len, Some(24));
     assert_eq!(inline_ps.entries[1].max_prefix_len, Some(48));
 
-    let rp = ir
-        .neutral
-        .policy
-        .route_policies
-        .get("ALLOW_DEFAULT")
-        .expect("dual-stack route-policy");
+    let rp = &ir.neutral.policy.route_policies["ALLOW_DEFAULT"];
     assert_eq!(
         rp.statements[0].match_prefix_lists,
         vec!["DEFAULT_DUAL_STACK"]
     );
 }
 
-// ---------------------------------------------------------------------------
 // Cisco ASA (#9015, #8083, #5984, #5223)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn asa_9015_object_group_service_tcp_nested_port_object_resolution() {
@@ -461,10 +394,7 @@ object-group service WEB_PORTS tcp
 access-list outside_in extended permit tcp any4 host 192.0.2.10 object-group WEB_PORTS
 ";
     let model = parse_cisco_asa_config(cfg);
-    let acl = model
-        .ipv4_acls()
-        .and_then(|m| m.get("outside_in"))
-        .expect("outside_in ACL");
+    let acl = ipv4_acl(&model, "outside_in");
     assert_eq!(acl.lines.len(), 1);
     let line = &acl.lines[0];
     assert_eq!(line.protocol, IpProtocol::Tcp);
@@ -533,10 +463,7 @@ object-group protocol TCP_UDP_ICMP
 access-list outside_in extended permit object-group TCP_UDP_ICMP any4 host 192.0.2.53 eq domain
 ";
     let model = parse_cisco_asa_config(cfg);
-    let acl = model
-        .ipv4_acls()
-        .and_then(|m| m.get("outside_in"))
-        .expect("outside_in ACL");
+    let acl = ipv4_acl(&model, "outside_in");
     assert_eq!(
         acl.lines.len(),
         3,
@@ -568,36 +495,27 @@ access-list vpn_in extended permit object ip any4 any4
 ";
     let model = parse_cisco_asa_config(cfg);
     for builtin in ["icmp", "tcp", "udp", "ip", "esp", "ah", "gre"] {
+        let _ = svc_group(&model, builtin);
         assert!(
-            model
-                .security
-                .as_deref()
-                .is_some_and(|s| s.service_object_groups.contains_key(builtin)),
-            "built-in ASA service object '{builtin}' must be pre-populated"
-        );
-        assert!(
-            hier_config_ir::StructureGraph::from_model(&model)
-                .defined
-                .contains(&StructureId::new(
-                    StructureKind::ServiceObjectGroup,
-                    builtin
-                )),
+            has_def(&model, StructureKind::ServiceObjectGroup, builtin),
             "built-in ASA service object '{builtin}' must be in defined_structures"
         );
     }
 
     // Zero undefined references for built-in service objects.
     let graph = hier_config_ir::StructureGraph::from_model(&model);
-    let undefined = graph.undefined_references();
+    let undefined: Vec<StructureId> = graph
+        .references
+        .into_iter()
+        .map(|r| r.target)
+        .filter(|t| !graph.defined.contains(t))
+        .collect();
     assert!(
         undefined.is_empty(),
         "built-in service object references must not be flagged undefined: {undefined:?}"
     );
 
-    let acl = model
-        .ipv4_acls()
-        .and_then(|m| m.get("vpn_in"))
-        .expect("vpn_in ACL");
+    let acl = ipv4_acl(&model, "vpn_in");
     let protos: Vec<IpProtocol> = acl.lines.iter().map(|l| l.protocol).collect();
     assert_eq!(
         protos,

@@ -26,7 +26,7 @@ use hier_config_codecs::{
     flatten_panorama_ha_xml_pair, lower_tree, parse_lb_config, parse_linux_network_config,
     parse_palo_alto_config, parse_panorama_export_json, parse_panorama_export_xml, render_tree,
 };
-use hier_config_core::{Platform, Tree};
+use hier_config_core::Platform;
 use hier_config_dataplane::minesweeper::{
     AUTO_AS_PLACEHOLDER, BgpRouteConstraints, BgpSessionContext, PolicyEvalOptions,
     RoutePolicyDirection, search_route_policy, search_route_policy_with_options,
@@ -63,10 +63,7 @@ const fn make_flow(
     }
 }
 
-fn lower_cli(platform: Platform, text: &str) -> NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, text).expect("parse CLI");
-    lower_tree(&tree).expect("lower CLI")
-}
+use crate::common::parse_device as lower_cli;
 
 #[test]
 #[allow(clippy::too_many_lines)]

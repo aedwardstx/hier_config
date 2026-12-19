@@ -1,6 +1,5 @@
-use hier_config_ir::{
-    Ipv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface, SwitchportMode,
-};
+use crate::common::{access_iface, device_with_interfaces, svi_iface, trunk_iface};
+use hier_config_ir::NeutralInterface;
 use hier_config_topology::{
     ArpEntry, DeviceFactBundle, EndpointLocation, InterfaceOperStatus, Layer1Topology,
     Layer2Topology, LldpNeighborEntry, MacTableEntry, NetworkSnapshot, NodeInterface,
@@ -9,43 +8,6 @@ use hier_config_topology::{
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
-
-fn v4(s: &str) -> Ipv4Prefix {
-    s.parse().expect("valid IPv4 prefix")
-}
-
-fn trunk_iface(name: &str, native: Option<u16>, allowed: &[u16]) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Trunk);
-    iface.l2_mut().native_vlan = native;
-    iface.l2_mut().allowed_vlans = allowed.iter().copied().collect();
-    iface
-}
-
-fn access_iface(name: &str, vlan: u16) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Access);
-    iface.l2_mut().access_vlan = Some(vlan);
-    iface
-}
-
-fn svi_iface(name: &str, ipv4: &str) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l3_mut().ipv4_addresses.push(v4(ipv4));
-    iface
-}
-
-fn device_with_interfaces(
-    hostname: &str,
-    interfaces: impl IntoIterator<Item = NeutralInterface>,
-) -> NeutralDeviceConfig {
-    let mut cfg = NeutralConfig::new();
-    cfg.system.hostname = Some(hostname.to_string());
-    for iface in interfaces {
-        cfg.interfaces.insert(iface.name.clone(), iface);
-    }
-    NeutralDeviceConfig::from_model(cfg)
-}
 
 fn two_switch_campus_snapshot() -> NetworkSnapshot {
     let sw1 = device_with_interfaces(

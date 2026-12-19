@@ -5,62 +5,69 @@
 //! - Compact `RouteArena` + `PackedVrfRib` / `PackedBgpTable` storage & `memory_stats()`
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, Tree};
+use hier_config_core::Platform;
 use hier_config_dataplane::{
     BgpRoute, Dataplane, PackedBgpTable, RouteArena, TrackEvaluator,
     compute_device_ribs_with_tracks,
 };
-use hier_config_ir::{
-    BgpOrigin, DEFAULT_VRF, IpPrefix, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig,
-    NeutralInterface, StaticRoute, StaticRouteNextHop,
-};
+use hier_config_ir::{BgpOrigin, DEFAULT_VRF, StaticRouteNextHop};
 use hier_config_topology::NetworkSnapshot;
 
-fn parse_device(platform: Platform, text: &str) -> NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, text).expect("parse vendor config");
-    lower_tree(&tree).expect("config should lower cleanly")
-}
+use crate::common::{
+    from_model, ip4, model_with_ifaces, parse_device, static_route, v4_cidr as v4_prefix,
+};
 
-fn v4_prefix(a: u8, b: u8, c: u8, d: u8, len: u8) -> IpPrefix {
-    IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), len).expect("valid v4 prefix"))
+fn eos_ebgp_node(
+    name: &str,
+    lo: &str,
+    eth_ip: &str,
+    local_as: u32,
+    peer_ip: &str,
+    peer_as: u32,
+) -> String {
+    format!(
+        "\
+hostname {name}
+interface Loopback0
+ ip address {lo}/32
+interface Ethernet1
+ no switchport
+ ip address {eth_ip}/30
+router bgp {local_as}
+ router-id {lo}
+ neighbor {peer_ip} remote-as {peer_as}
+ network {lo}/32
+"
+    )
 }
 
 fn build_bgp_ospf_pair_snapshot() -> NetworkSnapshot {
-    let r1 = "\
-hostname r1
-interface Loopback0
- ip address 192.0.2.1/32
-interface Ethernet1
- no switchport
- ip address 198.51.100.1/30
-router bgp 65001
- router-id 192.0.2.1
- neighbor 198.51.100.2 remote-as 65002
- network 192.0.2.1/32
-";
-    let r2 = "\
-hostname r2
-interface Loopback0
- ip address 192.0.2.2/32
-interface Ethernet1
- no switchport
- ip address 198.51.100.2/30
-router bgp 65002
- router-id 192.0.2.2
- neighbor 198.51.100.1 remote-as 65001
- network 192.0.2.2/32
-";
+    let r1 = eos_ebgp_node(
+        "r1",
+        "192.0.2.1",
+        "198.51.100.1",
+        65001,
+        "198.51.100.2",
+        65002,
+    );
+    let r2 = eos_ebgp_node(
+        "r2",
+        "192.0.2.2",
+        "198.51.100.2",
+        65002,
+        "198.51.100.1",
+        65001,
+    );
     NetworkSnapshot::new()
-        .with_device("r1", parse_device(Platform::AristaEos, r1))
-        .with_device("r2", parse_device(Platform::AristaEos, r2))
+        .with_device("r1", parse_device(Platform::AristaEos, &r1))
+        .with_device("r2", parse_device(Platform::AristaEos, &r2))
 }
 
 fn assert_dataplanes_equivalent(expected: &Dataplane, actual: &Dataplane) {
-    let dst = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+    let dst = ip4(192, 0, 2, 2);
     for node in ["r1", "r2"] {
         assert_eq!(
             expected.vrf_rib(node, DEFAULT_VRF),
@@ -117,7 +124,6 @@ fn from_snapshot_with_topology_and_arc_reuse_and_equivalence() {
         true,
     );
 
-    // Zero re-synthesis of topology and zero deep-clone of snapshot when Arc handles are passed.
     assert!(std::ptr::eq(
         dp_with_topo_eager.topology(),
         topo_arc.as_ref()
@@ -129,7 +135,6 @@ fn from_snapshot_with_topology_and_arc_reuse_and_equivalence() {
     assert!(std::ptr::eq(dp_arc_lazy.topology(), topo_arc.as_ref()));
     assert!(std::ptr::eq(dp_arc_lazy.snapshot(), snap_arc.as_ref()));
 
-    // Lazy constructors defer FIB compilation until queried.
     assert_eq!(dp_with_topo_lazy.compiled_fib_count(), 0);
     assert_eq!(dp_arc_lazy.compiled_fib_count(), 0);
     assert_eq!(dp_with_topo_eager.compiled_fib_count(), 2);
@@ -144,50 +149,30 @@ fn parallel_initial_ribs_match_serial_across_32_devices() {
     let mut snap = NetworkSnapshot::new();
     for i in 0u8..32 {
         let name = format!("dev-{i:02}");
-        let mut cfg = NeutralConfig::new();
-        cfg.system.hostname = Some(name.clone());
+        let mut cfg = model_with_ifaces(
+            &name,
+            &[
+                ("Ethernet0", &format!("10.{i}.0.1/24")),
+                ("Loopback0", &format!("192.0.2.{}/32", i + 1)),
+            ],
+        );
 
-        let mut eth0 = NeutralInterface::new("Ethernet0");
-        eth0.l3_mut()
-            .ipv4_addresses
-            .push(Ipv4Prefix::new(Ipv4Addr::new(10, i, 0, 1), 24).expect("v4"));
-        cfg.interfaces.insert(eth0.name.clone(), eth0);
-
-        let mut lo0 = NeutralInterface::new("Loopback0");
-        lo0.l3_mut()
-            .ipv4_addresses
-            .push(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, i + 1), 32).expect("lo"));
-        cfg.interfaces.insert(lo0.name.clone(), lo0);
-
-        cfg.routing.static_routes.push(StaticRoute {
-            prefix: v4_prefix(203, 0, 113, i.wrapping_mul(4), 30),
-            next_hop: StaticRouteNextHop::InterfaceAndIp {
+        let mut sr1 = static_route(
+            DEFAULT_VRF,
+            &format!("203.0.113.{}/30", i.wrapping_mul(4)),
+            StaticRouteNextHop::InterfaceAndIp {
                 interface: "Ethernet0".to_string(),
-                address: IpAddr::V4(Ipv4Addr::new(10, i, 0, 2)),
+                address: ip4(10, i, 0, 2),
             },
-            vrf: DEFAULT_VRF.to_string(),
-            admin_distance: None,
-            tag: Some(u32::from(i)),
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
-        cfg.routing.static_routes.push(StaticRoute {
-            prefix: v4_prefix(198, 51, 100, i.wrapping_mul(4), 30),
-            next_hop: StaticRouteNextHop::Discard,
-            vrf: DEFAULT_VRF.to_string(),
-            admin_distance: None,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
-
-        snap = snap.with_device(name, NeutralDeviceConfig::from_model(cfg));
+        );
+        sr1.tag = Some(u32::from(i));
+        let sr2 = static_route(
+            DEFAULT_VRF,
+            &format!("198.51.100.{}/30", i.wrapping_mul(4)),
+            StaticRouteNextHop::Discard,
+        );
+        cfg.routing.static_routes.extend([sr1, sr2]);
+        snap = snap.with_device(name, from_model(cfg));
     }
 
     let dp = Dataplane::from_snapshot(&snap);
@@ -207,57 +192,33 @@ fn parallel_initial_ribs_match_serial_across_32_devices() {
 }
 
 fn add_50_clean_bgp_devices(mut snap: NetworkSnapshot) -> NetworkSnapshot {
-    // 25 independent clean eBGP pairs (50 devices total) with distinct /30 links and loopbacks.
     for pair in 0u8..25 {
-        let a_name = format!("clean-{pair:02}-a");
-        let b_name = format!("clean-{pair:02}-b");
+        let (a_name, b_name) = (format!("clean-{pair:02}-a"), format!("clean-{pair:02}-b"));
         let a_as = 65100u32 + u32::from(pair) * 2;
         let b_as = a_as + 1;
-        let a_ip = format!("10.200.{pair}.1");
-        let b_ip = format!("10.200.{pair}.2");
-        let a_lo = format!("10.210.{pair}.1");
-        let b_lo = format!("10.210.{pair}.2");
-
-        let cfg_a = format!(
-            "\
-hostname {a_name}
-interface Loopback0
- ip address {a_lo}/32
-interface Ethernet1
- no switchport
- ip address {a_ip}/30
-router bgp {a_as}
- router-id {a_lo}
- neighbor {b_ip} remote-as {b_as}
- network {a_lo}/32
-"
-        );
-        let cfg_b = format!(
-            "\
-hostname {b_name}
-interface Loopback0
- ip address {b_lo}/32
-interface Ethernet1
- no switchport
- ip address {b_ip}/30
-router bgp {b_as}
- router-id {b_lo}
- neighbor {a_ip} remote-as {a_as}
- network {b_lo}/32
-"
-        );
+        let (a_ip, b_ip) = (format!("10.200.{pair}.1"), format!("10.200.{pair}.2"));
+        let (a_lo, b_lo) = (format!("10.210.{pair}.1"), format!("10.210.{pair}.2"));
         snap = snap
-            .with_device(a_name, parse_device(Platform::AristaEos, &cfg_a))
-            .with_device(b_name, parse_device(Platform::AristaEos, &cfg_b));
+            .with_device(
+                a_name.clone(),
+                parse_device(
+                    Platform::AristaEos,
+                    &eos_ebgp_node(&a_name, &a_lo, &a_ip, a_as, &b_ip, b_as),
+                ),
+            )
+            .with_device(
+                b_name.clone(),
+                parse_device(
+                    Platform::AristaEos,
+                    &eos_ebgp_node(&b_name, &b_lo, &b_ip, b_as, &a_ip, a_as),
+                ),
+            );
     }
     snap
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn dirty_set_convergence_isolates_oscillating_gadget_from_50_clean_nodes() {
-    // Classic 3-router BGP Bad Gadget (osc1, osc2, osc3) anchored at origin osc0,
-    // running alongside 50 completely clean eBGP nodes.
     let osc0 = "\
 hostname osc0
 interface Loopback0
@@ -278,78 +239,71 @@ router bgp 65000
  neighbor 10.10.2.2 remote-as 65002
  neighbor 10.10.3.2 remote-as 65003
 ";
-    let osc1 = "\
-hostname osc1
+    let osc = |idx, e2, e3, hi_p, hi_as, lo_p, lo_as| {
+        format!(
+            "\
+hostname osc{idx}
 interface Ethernet1
  no switchport
- ip address 10.10.1.2/30
+ ip address 10.10.{idx}.2/30
 interface Ethernet2
  no switchport
- ip address 10.11.12.1/30
+ ip address {e2}
 interface Ethernet3
  no switchport
- ip address 10.11.31.2/30
+ ip address {e3}
 route-map PREF_HIGH permit 10
  set local-preference 200
-router bgp 65001
- router-id 10.10.0.1
- neighbor 10.10.1.1 remote-as 65000
- neighbor 10.11.12.2 remote-as 65002
- neighbor 10.11.12.2 route-map PREF_HIGH in
- neighbor 10.11.31.1 remote-as 65003
-";
-    let osc2 = "\
-hostname osc2
-interface Ethernet1
- no switchport
- ip address 10.10.2.2/30
-interface Ethernet2
- no switchport
- ip address 10.11.12.2/30
-interface Ethernet3
- no switchport
- ip address 10.11.23.1/30
-route-map PREF_HIGH permit 10
- set local-preference 200
-router bgp 65002
- router-id 10.10.0.2
- neighbor 10.10.2.1 remote-as 65000
- neighbor 10.11.12.1 remote-as 65001
- neighbor 10.11.23.2 remote-as 65003
- neighbor 10.11.23.2 route-map PREF_HIGH in
-";
-    let osc3 = "\
-hostname osc3
-interface Ethernet1
- no switchport
- ip address 10.10.3.2/30
-interface Ethernet2
- no switchport
- ip address 10.11.23.2/30
-interface Ethernet3
- no switchport
- ip address 10.11.31.1/30
-route-map PREF_HIGH permit 10
- set local-preference 200
-router bgp 65003
- router-id 10.10.0.3
- neighbor 10.10.3.1 remote-as 65000
- neighbor 10.11.23.1 remote-as 65002
- neighbor 10.11.31.2 remote-as 65001
- neighbor 10.11.31.2 route-map PREF_HIGH in
-";
+router bgp {}
+ router-id 10.10.0.{idx}
+ neighbor 10.10.{idx}.1 remote-as 65000
+ neighbor {hi_p} remote-as {hi_as}
+ neighbor {hi_p} route-map PREF_HIGH in
+ neighbor {lo_p} remote-as {lo_as}
+",
+            65000 + idx
+        )
+    };
 
-    let clean_only_snap = add_50_clean_bgp_devices(NetworkSnapshot::new());
-    let clean_dp = Dataplane::from_snapshot(&clean_only_snap);
+    let clean_dp = Dataplane::from_snapshot(&add_50_clean_bgp_devices(NetworkSnapshot::new()));
     assert!(clean_dp.report().converged);
 
-    let combined_snap = add_50_clean_bgp_devices(
-        NetworkSnapshot::new()
-            .with_device("osc0", parse_device(Platform::AristaEos, osc0))
-            .with_device("osc1", parse_device(Platform::AristaEos, osc1))
-            .with_device("osc2", parse_device(Platform::AristaEos, osc2))
-            .with_device("osc3", parse_device(Platform::AristaEos, osc3)),
-    );
+    let mut combined_snap =
+        NetworkSnapshot::new().with_device("osc0", parse_device(Platform::AristaEos, osc0));
+    for (idx, e2, e3, hi_p, hi_as, lo_p, lo_as) in [
+        (
+            1,
+            "10.11.12.1/30",
+            "10.11.31.2/30",
+            "10.11.12.2",
+            65002,
+            "10.11.31.1",
+            65003,
+        ),
+        (
+            2,
+            "10.11.12.2/30",
+            "10.11.23.1/30",
+            "10.11.23.2",
+            65003,
+            "10.11.12.1",
+            65001,
+        ),
+        (
+            3,
+            "10.11.23.2/30",
+            "10.11.31.1/30",
+            "10.11.31.2",
+            65001,
+            "10.11.23.1",
+            65002,
+        ),
+    ] {
+        let cfg = osc(idx, e2, e3, hi_p, hi_as, lo_p, lo_as);
+        combined_snap =
+            combined_snap.with_device(format!("osc{idx}"), parse_device(Platform::AristaEos, &cfg));
+    }
+    let combined_snap = add_50_clean_bgp_devices(combined_snap);
 
     let combined_dp = Dataplane::from_snapshot_with_max_iterations(&combined_snap, 24);
     assert!(!combined_dp.report().converged);
@@ -359,19 +313,16 @@ router bgp 65003
         vec!["osc1".to_string(), "osc2".to_string(), "osc3".to_string()]
     );
 
-    // Every one of the 50 clean nodes converged identically to the clean-only snapshot.
     for pair in 0u8..25 {
         for suffix in ["a", "b"] {
             let name = format!("clean-{pair:02}-{suffix}");
             assert_eq!(
                 combined_dp.vrf_rib(&name, DEFAULT_VRF),
-                clean_dp.vrf_rib(&name, DEFAULT_VRF),
-                "RIB mismatch on clean node {name}"
+                clean_dp.vrf_rib(&name, DEFAULT_VRF)
             );
             assert_eq!(
                 combined_dp.bgp_routes(&name, DEFAULT_VRF),
-                clean_dp.bgp_routes(&name, DEFAULT_VRF),
-                "BGP Loc-RIB mismatch on clean node {name}"
+                clean_dp.bgp_routes(&name, DEFAULT_VRF)
             );
         }
     }
@@ -384,7 +335,7 @@ fn packed_bgp_multi_rib_preserves_rank_order_and_memory_stats_dedup() {
 
     let best = BgpRoute {
         prefix: p,
-        next_hop: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+        next_hop: ip4(198, 51, 100, 1),
         is_ebgp: true,
         weight: 0,
         local_preference: 200,
@@ -395,35 +346,25 @@ fn packed_bgp_multi_rib_preserves_rank_order_and_memory_stats_dedup() {
         communities: BTreeSet::from(["65001:100".to_string()]),
         tag: None,
         origin_router_id: Ipv4Addr::new(192, 0, 2, 1),
-        peer_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+        peer_ip: ip4(198, 51, 100, 1),
         locally_originated: false,
         aggregator: None,
         color: None,
         color2: None,
     };
     let backup = BgpRoute {
-        prefix: p,
-        next_hop: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)),
-        is_ebgp: true,
-        weight: 0,
+        next_hop: ip4(198, 51, 100, 5),
         local_preference: 100,
         as_path: vec![65002, 65001],
-        confed_as_path: Vec::new(),
-        origin: BgpOrigin::Igp,
         med: 50,
         communities: BTreeSet::from(["rt:65002:200".to_string()]),
         tag: Some(9),
         origin_router_id: Ipv4Addr::new(192, 0, 2, 2),
-        peer_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)),
-        locally_originated: false,
-        aggregator: None,
-        color: None,
-        color2: None,
+        peer_ip: ip4(198, 51, 100, 5),
+        ..best.clone()
     };
 
-    let mut multi = BTreeMap::new();
-    multi.insert(p, vec![best.clone(), backup.clone()]);
-
+    let multi = BTreeMap::from([(p, vec![best.clone(), backup.clone()])]);
     let packed = PackedBgpTable::from_bgp_multi_rib(&multi, &mut arena);
     assert_eq!(packed.len(), 2);
     let unpacked = packed.to_bgp_multi_rib(&arena);
@@ -431,12 +372,9 @@ fn packed_bgp_multi_rib_preserves_rank_order_and_memory_stats_dedup() {
     assert_eq!(unpacked[&p][0], best);
     assert_eq!(unpacked[&p][1], backup);
 
-    // Verify Dataplane memory_stats() is deterministic and reads packed storage directly.
-    let snap = build_bgp_ospf_pair_snapshot();
-    let dp = Dataplane::from_snapshot_lazy(&snap);
+    let dp = Dataplane::from_snapshot_lazy(&build_bgp_ospf_pair_snapshot());
     let s1 = dp.memory_stats();
-    let s2 = dp.memory_stats();
-    assert_eq!(s1, s2);
+    assert_eq!(s1, dp.memory_stats());
     assert!(s1.unique_prefixes > 0);
     assert!(s1.unique_path_attrs > 0);
     assert!(s1.packed_route_bytes > 0);

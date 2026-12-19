@@ -47,6 +47,86 @@ impl std::error::Error for PrefixError {}
 
 /// An IPv4 address paired with a validated CIDR prefix length (`0..=32`).
 ///
+macro_rules! impl_ip_prefix {
+    ($name:ident, $addr:ty, $bits:ty, $max_len:expr) => {
+        impl $name {
+            /// Maximum valid CIDR prefix length.
+            pub const MAX_PREFIX_LEN: u8 = $max_len;
+
+            /// Constructs a validated CIDR prefix.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`PrefixError::PrefixLengthOutOfRange`] when `prefix_len > Self::MAX_PREFIX_LEN`.
+            pub const fn new(addr: $addr, prefix_len: u8) -> Result<Self, PrefixError> {
+                if prefix_len > Self::MAX_PREFIX_LEN {
+                    return Err(PrefixError::PrefixLengthOutOfRange {
+                        prefix_len,
+                        max_len: Self::MAX_PREFIX_LEN,
+                    });
+                }
+                Ok(Self { addr, prefix_len })
+            }
+
+            /// Returns the stored address (including any host bits).
+            pub const fn addr(self) -> $addr {
+                self.addr
+            }
+
+            /// Returns the CIDR prefix length.
+            pub const fn prefix_len(self) -> u8 {
+                self.prefix_len
+            }
+
+            /// Returns the subnet mask as a bitmask integer.
+            pub const fn mask_bits(self) -> $bits {
+                if self.prefix_len == 0 {
+                    0
+                } else {
+                    <$bits>::MAX << (Self::MAX_PREFIX_LEN - self.prefix_len)
+                }
+            }
+
+            /// Returns the subnet mask as an address.
+            pub const fn mask(self) -> $addr {
+                <$addr>::from_bits(self.mask_bits())
+            }
+
+            /// Returns the canonical network address with host bits cleared.
+            pub const fn network(self) -> $addr {
+                <$addr>::from_bits(self.addr.to_bits() & self.mask_bits())
+            }
+
+            /// Returns a copy of this prefix with host bits cleared.
+            #[must_use]
+            pub const fn canonical(self) -> Self {
+                Self {
+                    addr: self.network(),
+                    prefix_len: self.prefix_len,
+                }
+            }
+
+            /// Returns `true` if `ip` falls inside this prefix.
+            pub const fn contains(self, ip: $addr) -> bool {
+                (ip.to_bits() & self.mask_bits()) == (self.addr.to_bits() & self.mask_bits())
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_str(self)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let raw = String::deserialize(deserializer)?;
+                raw.parse::<Self>().map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
 /// Unlike a normalized network-only type, `Ipv4Prefix` preserves the host bits
 /// of `addr` so interface addresses (such as `192.0.2.1/24`) round-trip
 /// losslessly while [`Self::network`] computes the canonical masked network.
@@ -56,76 +136,17 @@ pub struct Ipv4Prefix {
     prefix_len: u8,
 }
 
+impl_ip_prefix!(Ipv4Prefix, Ipv4Addr, u32, 32);
+
 impl Ipv4Prefix {
-    /// Maximum valid CIDR prefix length for IPv4.
-    pub const MAX_PREFIX_LEN: u8 = 32;
-
-    /// Constructs a validated IPv4 prefix.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PrefixError::PrefixLengthOutOfRange`] when `prefix_len > 32`.
-    pub const fn new(addr: Ipv4Addr, prefix_len: u8) -> Result<Self, PrefixError> {
-        if prefix_len > Self::MAX_PREFIX_LEN {
-            return Err(PrefixError::PrefixLengthOutOfRange {
-                prefix_len,
-                max_len: Self::MAX_PREFIX_LEN,
-            });
-        }
-        Ok(Self { addr, prefix_len })
-    }
-
-    /// Returns the stored IPv4 address (including any host bits).
-    pub const fn addr(self) -> Ipv4Addr {
-        self.addr
-    }
-
-    /// Returns the CIDR prefix length (`0..=32`).
-    pub const fn prefix_len(self) -> u8 {
-        self.prefix_len
-    }
-
-    /// Returns the IPv4 subnet mask as a `u32` bitmask.
-    pub const fn mask_bits(self) -> u32 {
-        if self.prefix_len == 0 {
-            0
-        } else {
-            u32::MAX << (Self::MAX_PREFIX_LEN - self.prefix_len)
-        }
-    }
-
-    /// Returns the subnet mask as an [`Ipv4Addr`].
-    pub const fn mask(self) -> Ipv4Addr {
-        Ipv4Addr::from_bits(self.mask_bits())
-    }
-
     /// Returns the wildcard (inverse) mask as an [`Ipv4Addr`].
     pub const fn host_mask(self) -> Ipv4Addr {
         Ipv4Addr::from_bits(!self.mask_bits())
     }
 
-    /// Returns the canonical network address with host bits cleared.
-    pub const fn network(self) -> Ipv4Addr {
-        Ipv4Addr::from_bits(self.addr.to_bits() & self.mask_bits())
-    }
-
-    /// Returns a copy of this prefix with host bits cleared.
-    #[must_use]
-    pub const fn canonical(self) -> Self {
-        Self {
-            addr: self.network(),
-            prefix_len: self.prefix_len,
-        }
-    }
-
     /// Returns the broadcast address of this subnet.
     pub const fn broadcast(self) -> Ipv4Addr {
         Ipv4Addr::from_bits(self.addr.to_bits() | !self.mask_bits())
-    }
-
-    /// Returns `true` if `ip` falls inside this prefix.
-    pub const fn contains(self, ip: Ipv4Addr) -> bool {
-        (ip.to_bits() & self.mask_bits()) == (self.addr.to_bits() & self.mask_bits())
     }
 }
 
@@ -148,30 +169,10 @@ impl FromStr for Ipv4Prefix {
             .ok_or(PrefixError::MissingPrefixLength)?;
         let addr_bits = hier_config_simd::parse_ipv4_simd(addr_str.as_bytes())
             .ok_or(PrefixError::InvalidAddress)?;
-        let addr = Ipv4Addr::from_bits(addr_bits);
         let prefix_len = len_str
             .parse::<u8>()
             .map_err(|_| PrefixError::InvalidPrefixLength)?;
-        Self::new(addr, prefix_len)
-    }
-}
-
-impl Serialize for Ipv4Prefix {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for Ipv4Prefix {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        raw.parse::<Self>().map_err(serde::de::Error::custom)
+        Self::new(Ipv4Addr::from_bits(addr_bits), prefix_len)
     }
 }
 
@@ -182,68 +183,7 @@ pub struct Ipv6Prefix {
     prefix_len: u8,
 }
 
-impl Ipv6Prefix {
-    /// Maximum valid CIDR prefix length for IPv6.
-    pub const MAX_PREFIX_LEN: u8 = 128;
-
-    /// Constructs a validated IPv6 prefix.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PrefixError::PrefixLengthOutOfRange`] when `prefix_len > 128`.
-    pub const fn new(addr: Ipv6Addr, prefix_len: u8) -> Result<Self, PrefixError> {
-        if prefix_len > Self::MAX_PREFIX_LEN {
-            return Err(PrefixError::PrefixLengthOutOfRange {
-                prefix_len,
-                max_len: Self::MAX_PREFIX_LEN,
-            });
-        }
-        Ok(Self { addr, prefix_len })
-    }
-
-    /// Returns the stored IPv6 address (including any host bits).
-    pub const fn addr(self) -> Ipv6Addr {
-        self.addr
-    }
-
-    /// Returns the CIDR prefix length (`0..=128`).
-    pub const fn prefix_len(self) -> u8 {
-        self.prefix_len
-    }
-
-    /// Returns the IPv6 subnet mask as a `u128` bitmask.
-    pub const fn mask_bits(self) -> u128 {
-        if self.prefix_len == 0 {
-            0
-        } else {
-            u128::MAX << (Self::MAX_PREFIX_LEN - self.prefix_len)
-        }
-    }
-
-    /// Returns the subnet mask as an [`Ipv6Addr`].
-    pub const fn mask(self) -> Ipv6Addr {
-        Ipv6Addr::from_bits(self.mask_bits())
-    }
-
-    /// Returns the canonical network address with host bits cleared.
-    pub const fn network(self) -> Ipv6Addr {
-        Ipv6Addr::from_bits(self.addr.to_bits() & self.mask_bits())
-    }
-
-    /// Returns a copy of this prefix with host bits cleared.
-    #[must_use]
-    pub const fn canonical(self) -> Self {
-        Self {
-            addr: self.network(),
-            prefix_len: self.prefix_len,
-        }
-    }
-
-    /// Returns `true` if `ip` falls inside this prefix.
-    pub const fn contains(self, ip: Ipv6Addr) -> bool {
-        (ip.to_bits() & self.mask_bits()) == (self.addr.to_bits() & self.mask_bits())
-    }
-}
+impl_ip_prefix!(Ipv6Prefix, Ipv6Addr, u128, 128);
 
 impl fmt::Display for Ipv6Prefix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -266,25 +206,6 @@ impl FromStr for Ipv6Prefix {
             .parse::<u8>()
             .map_err(|_| PrefixError::InvalidPrefixLength)?;
         Self::new(addr, prefix_len)
-    }
-}
-
-impl Serialize for Ipv6Prefix {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for Ipv6Prefix {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        raw.parse::<Self>().map_err(serde::de::Error::custom)
     }
 }
 

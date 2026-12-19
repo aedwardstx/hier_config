@@ -1,6 +1,7 @@
 //! Shared multi-vendor MPLS, `SR-MPLS`, `Flex-Algo`, `LDP`, `RSVP-TE`, `SR-TE`, and `TI-LFA`
 //! lowering and lossless rendering helpers (`#10136`, `#9991`).
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_core::{NodeId, Tree};
@@ -104,6 +105,87 @@ pub fn record_isis_iface_tiebreaker(cfg: &mut IsisInterfaceConfig, tb: TiLfaTieb
     tl.tiebreakers.sort_by_key(|t| t.index);
 }
 
+fn add(tree: &mut Tree, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
+    Ok(tree.add_child(parent, text, false, false)?)
+}
+
+pub(crate) fn lower_block(
+    tree: &Tree,
+    node_id: NodeId,
+    consumed: &mut ConsumedNodes,
+    mut f: impl FnMut(NodeId, &str, &mut ConsumedNodes) -> bool,
+) -> bool {
+    let mut all_ok = true;
+    for cid in tree.arena[node_id].children.iter() {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        if !f(cid, &child.text, consumed) {
+            all_ok = false;
+        }
+    }
+    if all_ok {
+        consumed.mark(node_id);
+    }
+    all_ok
+}
+
+pub(crate) fn lower_leaf_block(
+    tree: &Tree,
+    node_id: NodeId,
+    consumed: &mut ConsumedNodes,
+    mut f: impl FnMut(&[&str]) -> bool,
+) -> bool {
+    lower_block(tree, node_id, consumed, |cid, text, c| {
+        let toks: Vec<&str> = text.split_whitespace().collect();
+        if f(&toks) {
+            c.mark(cid);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn lower_iface_blocks(
+    tree: &Tree,
+    node_id: NodeId,
+    consumed: &mut ConsumedNodes,
+    canon_iface: fn(&str) -> String,
+    mut f: impl FnMut(NodeId, String, &mut ConsumedNodes) -> bool,
+) -> bool {
+    lower_block(tree, node_id, consumed, |cid, text, c| {
+        let Some(raw_if) = text.trim().strip_prefix("interface ") else {
+            return false;
+        };
+        f(cid, canon_iface(raw_if.trim()), c)
+    })
+}
+
+const fn new_rsvp_tunnel(
+    name: String,
+    destination: IpAddr,
+    autoroute_announce: bool,
+) -> RsvpTeTunnel {
+    RsvpTeTunnel {
+        name,
+        destination,
+        source_interface: None,
+        bandwidth_kbps: None,
+        setup_priority: 7,
+        holding_priority: 7,
+        metric_type: TeMetricType::Te,
+        affinity_exclude_any: BTreeSet::new(),
+        affinity_include_any: BTreeSet::new(),
+        affinity_include_all: BTreeSet::new(),
+        cspf: true,
+        fast_reroute: false,
+        autoroute_announce,
+        enabled: true,
+        path_options: Vec::new(),
+    }
+}
+
 /// Lowers IOS-XR top-level MPLS, `segment-routing`, `performance-measurement`, `srlg`,
 /// `mpls ldp`, `mpls traffic-eng`, `rsvp`, and `explicit-path` stanzas (`#10136`).
 pub fn lower_xr_mpls_top_node(
@@ -114,35 +196,24 @@ pub fn lower_xr_mpls_top_node(
     consumed: &mut ConsumedNodes,
     canon_iface: fn(&str) -> String,
 ) -> bool {
-    if text == "segment-routing" {
-        lower_xr_segment_routing(tree, node_id, model, consumed, canon_iface);
-        return true;
+    match text {
+        "segment-routing" => lower_xr_segment_routing(tree, node_id, model, consumed, canon_iface),
+        "performance-measurement" => {
+            lower_xr_perf_measurement(tree, node_id, model, consumed, canon_iface);
+        }
+        "srlg" => lower_xr_srlg(tree, node_id, model, consumed, canon_iface),
+        "mpls ldp" => lower_xr_mpls_ldp(tree, node_id, model, consumed, canon_iface),
+        "mpls traffic-eng" => lower_xr_mpls_te(tree, node_id, model, consumed, canon_iface),
+        "rsvp" => lower_xr_rsvp(tree, node_id, model, consumed, canon_iface),
+        _ => {
+            if let Some(name) = text.strip_prefix("explicit-path name ") {
+                lower_xr_explicit_path(tree, node_id, name.trim(), model, consumed);
+                return true;
+            }
+            return false;
+        }
     }
-    if text == "performance-measurement" {
-        lower_xr_perf_measurement(tree, node_id, model, consumed, canon_iface);
-        return true;
-    }
-    if text == "srlg" {
-        lower_xr_srlg(tree, node_id, model, consumed, canon_iface);
-        return true;
-    }
-    if text == "mpls ldp" {
-        lower_xr_mpls_ldp(tree, node_id, model, consumed, canon_iface);
-        return true;
-    }
-    if text == "mpls traffic-eng" {
-        lower_xr_mpls_te(tree, node_id, model, consumed, canon_iface);
-        return true;
-    }
-    if text == "rsvp" {
-        lower_xr_rsvp(tree, node_id, model, consumed, canon_iface);
-        return true;
-    }
-    if let Some(name) = text.strip_prefix("explicit-path name ") {
-        lower_xr_explicit_path(tree, node_id, name.trim(), model, consumed);
-        return true;
-    }
-    false
+    true
 }
 
 /// Lowers an IOS-XR `interface tunnel-te<N>` stanza into [`RsvpTeTunnel`].
@@ -154,23 +225,11 @@ pub fn lower_xr_tunnel_te(
     consumed: &mut ConsumedNodes,
     canon_iface: fn(&str) -> String,
 ) -> bool {
-    let mut tunnel = RsvpTeTunnel {
-        name: iface_name.to_string(),
-        destination: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        source_interface: None,
-        bandwidth_kbps: None,
-        setup_priority: 7,
-        holding_priority: 7,
-        metric_type: TeMetricType::Te,
-        affinity_exclude_any: std::collections::BTreeSet::new(),
-        affinity_include_any: std::collections::BTreeSet::new(),
-        affinity_include_all: std::collections::BTreeSet::new(),
-        cspf: true,
-        fast_reroute: false,
-        autoroute_announce: false,
-        enabled: true,
-        path_options: Vec::new(),
-    };
+    let mut tunnel = new_rsvp_tunnel(
+        iface_name.to_string(),
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        false,
+    );
     let mut has_dest = false;
     let mut all_ok = true;
 
@@ -258,7 +317,10 @@ fn lower_xr_tunnel_te_leaf(
     }
 }
 
-fn ensure_iface<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut NeutralInterface {
+pub(crate) fn ensure_iface<'a>(
+    model: &'a mut NeutralConfig,
+    name: &str,
+) -> &'a mut NeutralInterface {
     model
         .interfaces
         .entry(name.to_string())
@@ -272,50 +334,29 @@ fn lower_xr_segment_routing(
     consumed: &mut ConsumedNodes,
     canon_iface: fn(&str) -> String,
 ) {
-    let mut all_ok = true;
-    for cid in tree.arena[node_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let toks: Vec<&str> = child.text.split_whitespace().collect();
+    lower_block(tree, node_id, consumed, |cid, text, c| {
+        let toks: Vec<&str> = text.split_whitespace().collect();
         match toks.as_slice() {
-            ["global-block", low_s, high_s] => {
+            [kind @ ("global-block" | "local-block"), low_s, high_s] => {
                 if let (Ok(start), Ok(end)) = (low_s.parse::<u32>(), high_s.parse::<u32>()) {
-                    model.mpls_mut().srgb = Some(LabelBlock::new(start, end));
-                    consumed.mark(cid);
+                    let block = Some(LabelBlock::new(start, end));
+                    if *kind == "global-block" {
+                        model.mpls_mut().srgb = block;
+                    } else {
+                        model.mpls_mut().srlb = block;
+                    }
+                    c.mark(cid);
+                    true
                 } else {
-                    all_ok = false;
+                    false
                 }
             }
-            ["local-block", low_s, high_s] => {
-                if let (Ok(start), Ok(end)) = (low_s.parse::<u32>(), high_s.parse::<u32>()) {
-                    model.mpls_mut().srlb = Some(LabelBlock::new(start, end));
-                    consumed.mark(cid);
-                } else {
-                    all_ok = false;
-                }
-            }
-            ["adjacency-sid"] => {
-                if !lower_xr_sr_adj_sid_block(tree, cid, model, consumed, canon_iface) {
-                    all_ok = false;
-                }
-            }
-            ["srv6"] => {
-                if !crate::srv6_codecs::lower_xr_srv6_block(tree, cid, model, consumed) {
-                    all_ok = false;
-                }
-            }
-            ["traffic-eng"] => {
-                if !lower_xr_sr_te_block(tree, cid, model, consumed) {
-                    all_ok = false;
-                }
-            }
-            _ => all_ok = false,
+            ["adjacency-sid"] => lower_xr_sr_adj_sid_block(tree, cid, model, c, canon_iface),
+            ["srv6"] => crate::srv6_codecs::lower_xr_srv6_block(tree, cid, model, c),
+            ["traffic-eng"] => lower_xr_sr_te_block(tree, cid, model, c),
+            _ => false,
         }
-    }
-    if all_ok {
-        consumed.mark(node_id);
-    }
+    });
 }
 
 fn lower_xr_sr_adj_sid_block(
@@ -325,60 +366,25 @@ fn lower_xr_sr_adj_sid_block(
     consumed: &mut ConsumedNodes,
     canon_iface: fn(&str) -> String,
 ) -> bool {
-    let mut all_ok = true;
-    for cid in tree.arena[block_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let Some(raw_if) = child.text.trim().strip_prefix("interface ") else {
-            all_ok = false;
-            continue;
-        };
-        let ifname = canon_iface(raw_if.trim());
-        let mut if_ok = true;
-        for af_id in tree.arena[cid].children.iter() {
-            let Some(af_node) = tree.get(af_id) else {
-                continue;
-            };
-            let af_line = af_node.text.trim();
-            if af_line == "address-family ipv4 unicast" || af_line == "address-family ipv6 unicast"
+    lower_iface_blocks(tree, block_id, consumed, canon_iface, |cid, ifname, c| {
+        lower_block(tree, cid, c, |af_id, af_text, c| {
+            let af_line = af_text.trim();
+            if af_line != "address-family ipv4 unicast" && af_line != "address-family ipv6 unicast"
             {
-                let mut af_ok = true;
-                for sid_id in tree.arena[af_id].children.iter() {
-                    let Some(sid_node) = tree.get(sid_id) else {
-                        continue;
-                    };
-                    let stoks: Vec<&str> = sid_node.text.split_whitespace().collect();
-                    if let Some(adj_sid) = parse_xr_adj_sid_tokens(&stoks, af_line.contains("ipv6"))
-                    {
-                        ensure_iface(model, &ifname)
-                            .mpls_mut()
-                            .adj_sids
-                            .push(adj_sid);
-                        consumed.mark(sid_id);
-                    } else {
-                        af_ok = false;
-                    }
-                }
-                if af_ok {
-                    consumed.mark(af_id);
-                } else {
-                    if_ok = false;
-                }
-            } else {
-                if_ok = false;
+                return false;
             }
-        }
-        if if_ok {
-            consumed.mark(cid);
-        } else {
-            all_ok = false;
-        }
-    }
-    if all_ok {
-        consumed.mark(block_id);
-    }
-    all_ok
+            let is_v6 = af_line.contains("ipv6");
+            lower_leaf_block(tree, af_id, c, |stoks| {
+                parse_xr_adj_sid_tokens(stoks, is_v6).is_some_and(|adj_sid| {
+                    ensure_iface(model, &ifname)
+                        .mpls_mut()
+                        .adj_sids
+                        .push(adj_sid);
+                    true
+                })
+            })
+        })
+    })
 }
 
 fn parse_xr_adj_sid_tokens(toks: &[&str], is_v6: bool) -> Option<SrAdjSid> {
@@ -419,59 +425,30 @@ fn lower_xr_sr_te_block(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) -> bool {
-    let mut all_ok = true;
-    for cid in tree.arena[te_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let line = child.text.trim();
-        let toks: Vec<&str> = line.split_whitespace().collect();
+    lower_block(tree, te_id, consumed, |cid, text, c| {
+        let toks: Vec<&str> = text.split_whitespace().collect();
         match toks.as_slice() {
-            ["maximum-sid-depth", n_s] => {
-                if let Ok(n) = n_s.parse::<u8>() {
-                    model.mpls_mut().maximum_sid_depth = Some(n);
-                    consumed.mark(cid);
-                } else {
-                    all_ok = false;
-                }
-            }
+            ["maximum-sid-depth", n_s] => n_s.parse::<u8>().is_ok_and(|n| {
+                model.mpls_mut().maximum_sid_depth = Some(n);
+                c.mark(cid);
+                true
+            }),
             ["segment-list", "name", sl_name] | ["segment-list", sl_name] => {
-                if !lower_xr_sr_segment_list(tree, cid, sl_name, model, consumed) {
-                    all_ok = false;
-                }
+                lower_xr_sr_segment_list(tree, cid, sl_name, model, c)
             }
             ["srv6-segment-list", name] => {
-                if !crate::srv6_codecs::lower_xr_srv6_segment_list(tree, cid, name, model, consumed)
-                {
-                    all_ok = false;
-                }
+                crate::srv6_codecs::lower_xr_srv6_segment_list(tree, cid, name, model, c)
             }
             ["srv6-policy", name] => {
-                if !crate::srv6_codecs::lower_xr_srv6_te_policy(tree, cid, name, model, consumed) {
-                    all_ok = false;
-                }
+                crate::srv6_codecs::lower_xr_srv6_te_policy(tree, cid, name, model, c)
             }
-            ["policy", pol_name] => {
-                if !lower_xr_sr_policy(tree, cid, pol_name, model, consumed) {
-                    all_ok = false;
-                }
-            }
-            ["on-demand", "color", color_s] => {
-                if let Ok(color) = color_s.parse::<u32>() {
-                    if !lower_xr_sr_odn(tree, cid, color, model, consumed) {
-                        all_ok = false;
-                    }
-                } else {
-                    all_ok = false;
-                }
-            }
-            _ => all_ok = false,
+            ["policy", pol_name] => lower_xr_sr_policy(tree, cid, pol_name, model, c),
+            ["on-demand", "color", color_s] => color_s
+                .parse::<u32>()
+                .is_ok_and(|color| lower_xr_sr_odn(tree, cid, color, model, c)),
+            _ => false,
         }
-    }
-    if all_ok {
-        consumed.mark(te_id);
-    }
-    all_ok
+    })
 }
 
 fn lower_xr_sr_segment_list(
@@ -482,13 +459,8 @@ fn lower_xr_sr_segment_list(
     consumed: &mut ConsumedNodes,
 ) -> bool {
     let mut segs = Vec::new();
-    let mut all_ok = true;
-    for cid in tree.arena[sl_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let toks: Vec<&str> = child.text.split_whitespace().collect();
-        let parsed = match toks.as_slice() {
+    let all_ok = lower_leaf_block(tree, sl_id, consumed, |toks| {
+        let parsed = match toks {
             ["index", idx_s, "mpls", "label", lbl_s] => idx_s
                 .parse::<u32>()
                 .ok()
@@ -507,20 +479,15 @@ fn lower_xr_sr_segment_list(
                 .map(|(index, address)| SrExplicitSegment::NodeAddress { index, address }),
             _ => None,
         };
-        if let Some(seg) = parsed {
+        parsed.is_some_and(|seg| {
             segs.push(seg);
-            consumed.mark(cid);
-        } else {
-            all_ok = false;
-        }
-    }
+            true
+        })
+    });
     model
         .mpls_mut()
         .sr_segment_lists
         .insert(sl_name.to_string(), segs);
-    if all_ok {
-        consumed.mark(sl_id);
-    }
     all_ok
 }
 
@@ -543,53 +510,50 @@ fn lower_xr_sr_policy(
             continue;
         };
         let toks: Vec<&str> = child.text.split_whitespace().collect();
-        match toks.as_slice() {
+        let ok = match toks.as_slice() {
             ["color", c_s, "end-point", "ipv4" | "ipv6", ep_s] => {
                 if let (Ok(c), Ok(ep)) = (c_s.parse::<u32>(), ep_s.parse::<IpAddr>()) {
                     color = c;
                     endpoint = Some(ep);
                     consumed.mark(cid);
+                    true
                 } else {
-                    all_ok = false;
+                    false
                 }
             }
-            ["binding-sid", "mpls", lbl_s] => {
-                if let Ok(lbl) = lbl_s.parse::<u32>() {
-                    binding_sid = Some(lbl);
-                    consumed.mark(cid);
-                } else {
-                    all_ok = false;
-                }
-            }
+            ["binding-sid", "mpls", lbl_s] => lbl_s.parse::<u32>().is_ok_and(|lbl| {
+                binding_sid = Some(lbl);
+                consumed.mark(cid);
+                true
+            }),
             ["autoroute", "announce"] => {
                 autoroute_announce = true;
                 consumed.mark(cid);
+                true
             }
             ["candidate-paths"] => {
-                if !lower_xr_sr_candidate_paths(tree, cid, &mut candidate_paths, consumed) {
-                    all_ok = false;
-                }
+                lower_xr_sr_candidate_paths(tree, cid, &mut candidate_paths, consumed)
             }
-            _ => all_ok = false,
-        }
+            _ => false,
+        };
+        all_ok &= ok;
     }
 
-    if let Some(ep) = endpoint {
-        model.mpls_mut().sr_policies.push(SrTePolicy {
-            name: pol_name.to_string(),
-            color,
-            endpoint: ep,
-            binding_sid,
-            autoroute_announce,
-            candidate_paths,
-        });
-        if all_ok {
-            consumed.mark(pol_id);
-        }
-        all_ok
-    } else {
-        false
+    let Some(ep) = endpoint else {
+        return false;
+    };
+    model.mpls_mut().sr_policies.push(SrTePolicy {
+        name: pol_name.to_string(),
+        color,
+        endpoint: ep,
+        binding_sid,
+        autoroute_announce,
+        candidate_paths,
+    });
+    if all_ok {
+        consumed.mark(pol_id);
     }
+    all_ok
 }
 
 fn lower_xr_sr_candidate_paths(
@@ -598,28 +562,15 @@ fn lower_xr_sr_candidate_paths(
     out: &mut Vec<SrCandidatePath>,
     consumed: &mut ConsumedNodes,
 ) -> bool {
-    let mut all_ok = true;
-    for cid in tree.arena[cp_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let toks: Vec<&str> = child.text.split_whitespace().collect();
+    lower_block(tree, cp_id, consumed, |cid, text, c| {
+        let toks: Vec<&str> = text.split_whitespace().collect();
         let ["preference", pref_s] = toks.as_slice() else {
-            all_ok = false;
-            continue;
+            return false;
         };
-        let Ok(preference) = pref_s.parse::<u32>() else {
-            all_ok = false;
-            continue;
-        };
-        if !lower_xr_sr_preference_block(tree, cid, preference, out, consumed) {
-            all_ok = false;
-        }
-    }
-    if all_ok {
-        consumed.mark(cp_id);
-    }
-    all_ok
+        pref_s
+            .parse::<u32>()
+            .is_ok_and(|pref| lower_xr_sr_preference_block(tree, cid, pref, out, c))
+    })
 }
 
 fn lower_xr_sr_preference_block(
@@ -629,19 +580,15 @@ fn lower_xr_sr_preference_block(
     out: &mut Vec<SrCandidatePath>,
     consumed: &mut ConsumedNodes,
 ) -> bool {
-    let mut pref_ok = true;
     let mut dynamic_metric = TeMetricType::Igp;
     let mut max_metric = None;
-    let mut exclude_any = std::collections::BTreeSet::new();
-    let mut include_any = std::collections::BTreeSet::new();
-    let mut include_all = std::collections::BTreeSet::new();
+    let mut exclude_any = BTreeSet::new();
+    let mut include_any = BTreeSet::new();
+    let mut include_all = BTreeSet::new();
     let mut is_dynamic = false;
 
-    for scid in tree.arena[cid].children.iter() {
-        let Some(sc) = tree.get(scid) else {
-            continue;
-        };
-        let stoks: Vec<&str> = sc.text.split_whitespace().collect();
+    let pref_ok = lower_block(tree, cid, consumed, |scid, text, c| {
+        let stoks: Vec<&str> = text.split_whitespace().collect();
         match stoks.as_slice() {
             ["explicit", "segment-list", sl_name] => {
                 out.push(SrCandidatePath {
@@ -651,10 +598,11 @@ fn lower_xr_sr_preference_block(
                         weight: 1,
                     },
                 });
-                consumed.mark(scid);
+                c.mark(scid);
+                true
             }
             ["explicit", "segment-list", sl_name, "weight", w_s] => {
-                if let Ok(weight) = w_s.parse::<u32>() {
+                w_s.parse::<u32>().is_ok_and(|weight| {
                     out.push(SrCandidatePath {
                         preference,
                         kind: SrCandidatePathKind::Explicit {
@@ -662,38 +610,25 @@ fn lower_xr_sr_preference_block(
                             weight,
                         },
                     });
-                    consumed.mark(scid);
-                } else {
-                    pref_ok = false;
-                }
+                    c.mark(scid);
+                    true
+                })
             }
             ["dynamic"] => {
                 is_dynamic = true;
-                if !lower_xr_sr_dynamic_block(
-                    tree,
-                    scid,
-                    &mut dynamic_metric,
-                    &mut max_metric,
-                    consumed,
-                ) {
-                    pref_ok = false;
-                }
+                lower_xr_sr_dynamic_block(tree, scid, &mut dynamic_metric, &mut max_metric, c)
             }
-            ["constraints"] => {
-                if !lower_xr_sr_constraints_block(
-                    tree,
-                    scid,
-                    &mut exclude_any,
-                    &mut include_any,
-                    &mut include_all,
-                    consumed,
-                ) {
-                    pref_ok = false;
-                }
-            }
-            _ => pref_ok = false,
+            ["constraints"] => lower_xr_sr_constraints_block(
+                tree,
+                scid,
+                &mut exclude_any,
+                &mut include_any,
+                &mut include_all,
+                c,
+            ),
+            _ => false,
         }
-    }
+    });
     if is_dynamic {
         out.push(SrCandidatePath {
             preference,
@@ -707,9 +642,6 @@ fn lower_xr_sr_preference_block(
             },
         });
     }
-    if pref_ok {
-        consumed.mark(cid);
-    }
     pref_ok
 }
 
@@ -720,147 +652,64 @@ fn lower_xr_sr_dynamic_block(
     max_metric: &mut Option<u64>,
     consumed: &mut ConsumedNodes,
 ) -> bool {
-    let mut all_ok = true;
-    for cid in tree.arena[dyn_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let toks: Vec<&str> = child.text.split_whitespace().collect();
-        match toks.as_slice() {
-            ["metric", "type", mt] | ["metric", mt] => {
-                if let Some(parsed) = TeMetricType::parse_token(mt) {
-                    *metric_type = parsed;
-                    consumed.mark(cid);
-                } else {
-                    all_ok = false;
-                }
-            }
-            ["metric", "margin", ..] => {
-                consumed.mark(cid);
-            }
-            ["bounds", "cumulative", "type", _, v_s] => {
-                if let Ok(v) = v_s.parse::<u64>() {
-                    *max_metric = Some(v);
-                    consumed.mark(cid);
-                } else {
-                    all_ok = false;
-                }
-            }
-            _ => all_ok = false,
-        }
-    }
-    if all_ok {
-        consumed.mark(dyn_id);
-    }
-    all_ok
+    lower_leaf_block(tree, dyn_id, consumed, |toks| match toks {
+        ["metric", "type", mt] | ["metric", mt] => TeMetricType::parse_token(mt).is_some_and(|p| {
+            *metric_type = p;
+            true
+        }),
+        ["metric", "margin", ..] => true,
+        ["bounds", "cumulative", "type", _, v_s] => v_s.parse::<u64>().is_ok_and(|v| {
+            *max_metric = Some(v);
+            true
+        }),
+        _ => false,
+    })
 }
 
 fn lower_xr_sr_constraints_block(
     tree: &Tree,
     c_id: NodeId,
-    exclude_any: &mut std::collections::BTreeSet<String>,
-    include_any: &mut std::collections::BTreeSet<String>,
-    include_all: &mut std::collections::BTreeSet<String>,
+    exclude_any: &mut BTreeSet<String>,
+    include_any: &mut BTreeSet<String>,
+    include_all: &mut BTreeSet<String>,
     consumed: &mut ConsumedNodes,
 ) -> bool {
-    let mut all_ok = true;
-    for cid in tree.arena[c_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let toks: Vec<&str> = child.text.split_whitespace().collect();
-        if toks.as_slice() == ["affinity"] {
-            let mut aff_ok = true;
-            for aid in tree.arena[cid].children.iter() {
-                if !lower_xr_sr_affinity_entry(
-                    tree,
-                    aid,
-                    exclude_any,
-                    include_any,
-                    include_all,
-                    consumed,
-                ) {
-                    aff_ok = false;
+    lower_block(tree, c_id, consumed, |cid, text, c| {
+        if text.trim() != "affinity" {
+            return false;
+        }
+        lower_block(tree, cid, c, |aid, atext, c| {
+            let atoks: Vec<&str> = atext.split_whitespace().collect();
+            let Some((&kind, rest)) = atoks.split_first() else {
+                return false;
+            };
+            let target = match kind {
+                "exclude-any" => &mut *exclude_any,
+                "include-any" => &mut *include_any,
+                "include-all" => &mut *include_all,
+                _ => return false,
+            };
+            match rest {
+                [] => lower_leaf_block(tree, aid, c, |toks| match toks {
+                    ["name", names @ ..] if !names.is_empty() => {
+                        target.extend(names.iter().map(|&n| n.to_string()));
+                        true
+                    }
+                    [single] => {
+                        target.insert((*single).to_string());
+                        true
+                    }
+                    _ => false,
+                }),
+                ["name", names @ ..] | names if !names.is_empty() => {
+                    target.extend(names.iter().map(|&n| n.to_string()));
+                    c.mark(aid);
+                    true
                 }
+                _ => false,
             }
-            if aff_ok {
-                consumed.mark(cid);
-            } else {
-                all_ok = false;
-            }
-        } else {
-            all_ok = false;
-        }
-    }
-    if all_ok {
-        consumed.mark(c_id);
-    }
-    all_ok
-}
-
-fn lower_xr_sr_affinity_entry(
-    tree: &Tree,
-    aid: NodeId,
-    exclude_any: &mut std::collections::BTreeSet<String>,
-    include_any: &mut std::collections::BTreeSet<String>,
-    include_all: &mut std::collections::BTreeSet<String>,
-    consumed: &mut ConsumedNodes,
-) -> bool {
-    let Some(an) = tree.get(aid) else {
-        return true;
-    };
-    let atoks: Vec<&str> = an.text.split_whitespace().collect();
-    let ok = match atoks.as_slice() {
-        ["exclude-any"] => lower_xr_affinity_names_block(tree, aid, exclude_any, consumed),
-        ["include-any"] => lower_xr_affinity_names_block(tree, aid, include_any, consumed),
-        ["include-all"] => lower_xr_affinity_names_block(tree, aid, include_all, consumed),
-        ["exclude-any", "name", names @ ..] | ["exclude-any", names @ ..] if !names.is_empty() => {
-            exclude_any.extend(names.iter().map(|&n| n.to_string()));
-            true
-        }
-        ["include-any", "name", names @ ..] | ["include-any", names @ ..] if !names.is_empty() => {
-            include_any.extend(names.iter().map(|&n| n.to_string()));
-            true
-        }
-        ["include-all", "name", names @ ..] | ["include-all", names @ ..] if !names.is_empty() => {
-            include_all.extend(names.iter().map(|&n| n.to_string()));
-            true
-        }
-        _ => false,
-    };
-    if ok {
-        consumed.mark(aid);
-    }
-    ok
-}
-
-fn lower_xr_affinity_names_block(
-    tree: &Tree,
-    parent_id: NodeId,
-    target: &mut std::collections::BTreeSet<String>,
-    consumed: &mut ConsumedNodes,
-) -> bool {
-    let mut ok = true;
-    for nid in tree.arena[parent_id].children.iter() {
-        let Some(node) = tree.get(nid) else {
-            continue;
-        };
-        let toks: Vec<&str> = node.text.split_whitespace().collect();
-        match toks.as_slice() {
-            ["name", names @ ..] if !names.is_empty() => {
-                for &n in names {
-                    target.insert(n.to_string());
-                }
-                consumed.mark(nid);
-            }
-            [single] => {
-                target.insert((*single).to_string());
-                consumed.mark(nid);
-            }
-            _ => ok = false,
-        }
-    }
-    ok
+        })
+    })
 }
 
 fn lower_xr_rsvp(
@@ -870,46 +719,18 @@ fn lower_xr_rsvp(
     consumed: &mut ConsumedNodes,
     canon_iface: fn(&str) -> String,
 ) {
-    let mut all_ok = true;
-    for cid in tree.arena[node_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        if let Some(raw_if) = child.text.strip_prefix("interface ") {
-            let ifname = canon_iface(raw_if.trim());
-            let mi = ensure_iface(model, &ifname).mpls_mut();
-            mi.mpls_enabled = true;
-            mi.rsvp_enabled = true;
-            let mut if_ok = true;
-            for scid in tree.arena[cid].children.iter() {
-                let Some(sc) = tree.get(scid) else {
-                    continue;
-                };
-                let toks: Vec<&str> = sc.text.split_whitespace().collect();
-                match toks.as_slice() {
-                    ["bandwidth", bw_s, ..] => {
-                        if let Ok(bw) = bw_s.parse::<u64>() {
-                            mi.rsvp_bandwidth_kbps = Some(bw);
-                            consumed.mark(scid);
-                        } else {
-                            if_ok = false;
-                        }
-                    }
-                    _ => if_ok = false,
-                }
-            }
-            if if_ok {
-                consumed.mark(cid);
-            } else {
-                all_ok = false;
-            }
-        } else {
-            all_ok = false;
-        }
-    }
-    if all_ok {
-        consumed.mark(node_id);
-    }
+    lower_iface_blocks(tree, node_id, consumed, canon_iface, |cid, ifname, c| {
+        let mi = ensure_iface(model, &ifname).mpls_mut();
+        mi.mpls_enabled = true;
+        mi.rsvp_enabled = true;
+        lower_leaf_block(tree, cid, c, |toks| match toks {
+            ["bandwidth", bw_s, ..] => bw_s.parse::<u64>().is_ok_and(|bw| {
+                mi.rsvp_bandwidth_kbps = Some(bw);
+                true
+            }),
+            _ => false,
+        })
+    });
 }
 
 fn lower_xr_sr_odn(
@@ -923,56 +744,34 @@ fn lower_xr_sr_odn(
         color,
         metric_type: TeMetricType::Igp,
         max_metric: None,
-        affinity_exclude_any: std::collections::BTreeSet::new(),
-        affinity_include_any: std::collections::BTreeSet::new(),
-        affinity_include_all: std::collections::BTreeSet::new(),
+        affinity_exclude_any: BTreeSet::new(),
+        affinity_include_any: BTreeSet::new(),
+        affinity_include_all: BTreeSet::new(),
         maximum_sid_depth: None,
     };
-    let mut all_ok = true;
-    for cid in tree.arena[odn_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let toks: Vec<&str> = child.text.split_whitespace().collect();
+    let all_ok = lower_block(tree, odn_id, consumed, |cid, text, c| {
+        let toks: Vec<&str> = text.split_whitespace().collect();
         match toks.as_slice() {
             ["dynamic"] => {
-                if !lower_xr_sr_dynamic_block(
-                    tree,
-                    cid,
-                    &mut tmpl.metric_type,
-                    &mut tmpl.max_metric,
-                    consumed,
-                ) {
-                    all_ok = false;
-                }
+                lower_xr_sr_dynamic_block(tree, cid, &mut tmpl.metric_type, &mut tmpl.max_metric, c)
             }
-            ["constraints"] => {
-                if !lower_xr_sr_constraints_block(
-                    tree,
-                    cid,
-                    &mut tmpl.affinity_exclude_any,
-                    &mut tmpl.affinity_include_any,
-                    &mut tmpl.affinity_include_all,
-                    consumed,
-                ) {
-                    all_ok = false;
-                }
-            }
-            ["maximum-sid-depth", n_s] => {
-                if let Ok(n) = n_s.parse::<u8>() {
-                    tmpl.maximum_sid_depth = Some(n);
-                    consumed.mark(cid);
-                } else {
-                    all_ok = false;
-                }
-            }
-            _ => all_ok = false,
+            ["constraints"] => lower_xr_sr_constraints_block(
+                tree,
+                cid,
+                &mut tmpl.affinity_exclude_any,
+                &mut tmpl.affinity_include_any,
+                &mut tmpl.affinity_include_all,
+                c,
+            ),
+            ["maximum-sid-depth", n_s] => n_s.parse::<u8>().is_ok_and(|n| {
+                tmpl.maximum_sid_depth = Some(n);
+                c.mark(cid);
+                true
+            }),
+            _ => false,
         }
-    }
+    });
     model.mpls_mut().sr_odn_colors.insert(color, tmpl);
-    if all_ok {
-        consumed.mark(odn_id);
-    }
     all_ok
 }
 
@@ -983,55 +782,20 @@ fn lower_xr_perf_measurement(
     consumed: &mut ConsumedNodes,
     canon_iface: fn(&str) -> String,
 ) {
-    let mut all_ok = true;
-    for cid in tree.arena[pm_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let Some(raw_if) = child.text.trim().strip_prefix("interface ") else {
-            all_ok = false;
-            continue;
-        };
-        let ifname = canon_iface(raw_if.trim());
-        let mut if_ok = true;
-        for dm_id in tree.arena[cid].children.iter() {
-            let Some(dm) = tree.get(dm_id) else {
-                continue;
-            };
-            if dm.text.trim() == "delay-measurement" {
-                let mut dm_ok = true;
-                for leaf_id in tree.arena[dm_id].children.iter() {
-                    let Some(leaf) = tree.get(leaf_id) else {
-                        continue;
-                    };
-                    let ltoks: Vec<&str> = leaf.text.split_whitespace().collect();
-                    if let ["advertise-delay", us_s] = ltoks.as_slice()
-                        && let Ok(us) = us_s.parse::<u32>()
-                    {
-                        ensure_iface(model, &ifname).mpls_mut().delay_us = Some(us);
-                        consumed.mark(leaf_id);
-                    } else {
-                        dm_ok = false;
-                    }
-                }
-                if dm_ok {
-                    consumed.mark(dm_id);
-                } else {
-                    if_ok = false;
-                }
-            } else {
-                if_ok = false;
+    lower_iface_blocks(tree, pm_id, consumed, canon_iface, |cid, ifname, c| {
+        lower_block(tree, cid, c, |dm_id, dm_text, c| {
+            if dm_text.trim() != "delay-measurement" {
+                return false;
             }
-        }
-        if if_ok {
-            consumed.mark(cid);
-        } else {
-            all_ok = false;
-        }
-    }
-    if all_ok {
-        consumed.mark(pm_id);
-    }
+            lower_leaf_block(tree, dm_id, c, |ltoks| match ltoks {
+                ["advertise-delay", us_s] => us_s.parse::<u32>().is_ok_and(|us| {
+                    ensure_iface(model, &ifname).mpls_mut().delay_us = Some(us);
+                    true
+                }),
+                _ => false,
+            })
+        })
+    });
 }
 
 fn lower_xr_srlg(
@@ -1041,42 +805,18 @@ fn lower_xr_srlg(
     consumed: &mut ConsumedNodes,
     canon_iface: fn(&str) -> String,
 ) {
-    let mut all_ok = true;
-    for cid in tree.arena[srlg_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let Some(raw_if) = child.text.trim().strip_prefix("interface ") else {
-            all_ok = false;
-            continue;
-        };
-        let ifname = canon_iface(raw_if.trim());
-        let mut if_ok = true;
-        for lid in tree.arena[cid].children.iter() {
-            let Some(leaf) = tree.get(lid) else {
-                continue;
-            };
-            let ltoks: Vec<&str> = leaf.text.split_whitespace().collect();
-            match ltoks.as_slice() {
-                ["name" | "value", val] => {
-                    ensure_iface(model, &ifname)
-                        .mpls_mut()
-                        .srlgs
-                        .insert((*val).to_string());
-                    consumed.mark(lid);
-                }
-                _ => if_ok = false,
+    lower_iface_blocks(tree, srlg_id, consumed, canon_iface, |cid, ifname, c| {
+        lower_leaf_block(tree, cid, c, |ltoks| match ltoks {
+            ["name" | "value", val] => {
+                ensure_iface(model, &ifname)
+                    .mpls_mut()
+                    .srlgs
+                    .insert((*val).to_string());
+                true
             }
-        }
-        if if_ok {
-            consumed.mark(cid);
-        } else {
-            all_ok = false;
-        }
-    }
-    if all_ok {
-        consumed.mark(srlg_id);
-    }
+            _ => false,
+        })
+    });
 }
 
 fn lower_xr_mpls_ldp(
@@ -1089,58 +829,35 @@ fn lower_xr_mpls_ldp(
     let ldp = model.mpls_mut().ldp.get_or_insert_with(LdpConfig::default);
     ldp.enabled = true;
     let mut ldp_ifaces = Vec::new();
-    let mut all_ok = true;
-
-    for cid in tree.arena[ldp_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let toks: Vec<&str> = child.text.split_whitespace().collect();
-        match toks.as_slice() {
-            ["router-id", ip_s] => {
-                if let Ok(ip) = ip_s.parse::<Ipv4Addr>() {
-                    ldp.router_id = Some(ip);
-                    consumed.mark(cid);
-                } else {
-                    all_ok = false;
-                }
-            }
-            ["explicit-null"] => {
-                ldp.explicit_null = true;
-                consumed.mark(cid);
-            }
-            ["igp", "sync", "delay", secs_s] => {
-                if let Ok(secs) = secs_s.parse::<u32>() {
-                    ldp.igp_sync_delay_secs = Some(secs);
-                    consumed.mark(cid);
-                } else {
-                    all_ok = false;
-                }
-            }
-            ["interface", raw_if] => {
-                let ifname = canon_iface(raw_if);
-                ldp.interfaces.insert(ifname.clone());
-                ldp_ifaces.push(ifname);
-                consumed.mark(cid);
-            }
-            ["neighbor", ip_s, "targeted"] => {
-                if let Ok(ip) = ip_s.parse::<IpAddr>() {
-                    ldp.targeted_peers.insert(ip);
-                    consumed.mark(cid);
-                } else {
-                    all_ok = false;
-                }
-            }
-            _ => all_ok = false,
+    lower_leaf_block(tree, ldp_id, consumed, |toks| match toks {
+        ["router-id", ip_s] => ip_s.parse::<Ipv4Addr>().is_ok_and(|ip| {
+            ldp.router_id = Some(ip);
+            true
+        }),
+        ["explicit-null"] => {
+            ldp.explicit_null = true;
+            true
         }
-    }
+        ["igp", "sync", "delay", secs_s] => secs_s.parse::<u32>().is_ok_and(|secs| {
+            ldp.igp_sync_delay_secs = Some(secs);
+            true
+        }),
+        ["interface", raw_if] => {
+            let ifname = canon_iface(raw_if);
+            ldp.interfaces.insert(ifname.clone());
+            ldp_ifaces.push(ifname);
+            true
+        }
+        ["neighbor", ip_s, "targeted"] => ip_s.parse::<IpAddr>().is_ok_and(|ip| {
+            ldp.targeted_peers.insert(ip);
+            true
+        }),
+        _ => false,
+    });
     for ifname in ldp_ifaces {
         let m = ensure_iface(model, &ifname).mpls_mut();
         m.mpls_enabled = true;
         m.ldp_enabled = Some(true);
-    }
-    if all_ok {
-        consumed.mark(ldp_id);
     }
 }
 
@@ -1151,52 +868,22 @@ fn lower_xr_mpls_te(
     consumed: &mut ConsumedNodes,
     canon_iface: fn(&str) -> String,
 ) {
-    let mut all_ok = true;
-    for cid in tree.arena[te_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let Some(raw_if) = child.text.trim().strip_prefix("interface ") else {
-            all_ok = false;
-            continue;
-        };
-        let ifname = canon_iface(raw_if.trim());
-        ensure_iface(model, &ifname).mpls_mut().te_enabled = true;
-        ensure_iface(model, &ifname).mpls_mut().mpls_enabled = true;
-        let mut if_ok = true;
-        for lid in tree.arena[cid].children.iter() {
-            let Some(leaf) = tree.get(lid) else {
-                continue;
-            };
-            let ltoks: Vec<&str> = leaf.text.split_whitespace().collect();
-            match ltoks.as_slice() {
-                ["admin-weight", w_s] => {
-                    if let Ok(w) = w_s.parse::<u32>() {
-                        ensure_iface(model, &ifname).mpls_mut().te_metric = Some(w);
-                        consumed.mark(lid);
-                    } else {
-                        if_ok = false;
-                    }
-                }
-                ["attribute-names", names @ ..] if !names.is_empty() => {
-                    let m = ensure_iface(model, &ifname).mpls_mut();
-                    for &n in names {
-                        m.affinities.insert(n.to_string());
-                    }
-                    consumed.mark(lid);
-                }
-                _ => if_ok = false,
+    lower_iface_blocks(tree, te_id, consumed, canon_iface, |cid, ifname, c| {
+        let m = ensure_iface(model, &ifname).mpls_mut();
+        m.te_enabled = true;
+        m.mpls_enabled = true;
+        lower_leaf_block(tree, cid, c, |ltoks| match ltoks {
+            ["admin-weight", w_s] => w_s.parse::<u32>().is_ok_and(|w| {
+                m.te_metric = Some(w);
+                true
+            }),
+            ["attribute-names", names @ ..] if !names.is_empty() => {
+                m.affinities.extend(names.iter().map(|&n| n.to_string()));
+                true
             }
-        }
-        if if_ok {
-            consumed.mark(cid);
-        } else {
-            all_ok = false;
-        }
-    }
-    if all_ok {
-        consumed.mark(te_id);
-    }
+            _ => false,
+        })
+    });
 }
 
 fn lower_xr_explicit_path(
@@ -1207,60 +894,34 @@ fn lower_xr_explicit_path(
     consumed: &mut ConsumedNodes,
 ) {
     let mut hops = Vec::new();
-    let mut all_ok = true;
-    for cid in tree.arena[ep_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let toks: Vec<&str> = child.text.split_whitespace().collect();
-        let parsed = match toks.as_slice() {
-            [
-                "index",
-                idx_s,
-                "next-address",
-                "strict",
-                "ipv4",
-                "unicast",
-                ip_s,
-            ]
-            | ["index", idx_s, "next-address", "strict", ip_s]
-            | ["index", idx_s, "next-address", "ipv4", "unicast", ip_s]
-            | ["index", idx_s, "next-address", ip_s] => idx_s
-                .parse::<u32>()
-                .ok()
-                .zip(ip_s.parse::<IpAddr>().ok())
-                .map(|(index, target)| ExplicitPathHop {
-                    index,
-                    target,
-                    strict: true,
-                }),
-            [
-                "index",
-                idx_s,
-                "next-address",
-                "loose",
-                "ipv4",
-                "unicast",
-                ip_s,
-            ]
-            | ["index", idx_s, "next-address", "loose", ip_s] => idx_s
-                .parse::<u32>()
-                .ok()
-                .zip(ip_s.parse::<IpAddr>().ok())
-                .map(|(index, target)| ExplicitPathHop {
-                    index,
-                    target,
-                    strict: false,
-                }),
+    lower_leaf_block(tree, ep_id, consumed, |toks| {
+        let parsed = match toks {
+            ["index", idx_s, "next-address", rest @ ..] => {
+                let (strict, ip_s) = match rest {
+                    ["strict", "ipv4", "unicast", ip]
+                    | ["strict", ip]
+                    | ["ipv4", "unicast", ip]
+                    | [ip] => (true, *ip),
+                    ["loose", "ipv4", "unicast", ip] | ["loose", ip] => (false, *ip),
+                    _ => return false,
+                };
+                idx_s
+                    .parse::<u32>()
+                    .ok()
+                    .zip(ip_s.parse::<IpAddr>().ok())
+                    .map(|(index, target)| ExplicitPathHop {
+                        index,
+                        target,
+                        strict,
+                    })
+            }
             _ => None,
         };
-        if let Some(hop) = parsed {
+        parsed.is_some_and(|hop| {
             hops.push(hop);
-            consumed.mark(cid);
-        } else {
-            all_ok = false;
-        }
-    }
+            true
+        })
+    });
     hops.sort_by_key(|h| h.index);
     model.mpls_mut().explicit_paths.insert(
         name.to_string(),
@@ -1269,9 +930,6 @@ fn lower_xr_explicit_path(
             hops,
         },
     );
-    if all_ok {
-        consumed.mark(ep_id);
-    }
 }
 
 /// Emits IOS-XR global `segment-routing`, `performance-measurement`, `srlg`, `mpls ldp`,
@@ -1299,43 +957,37 @@ fn emit_xr_perf_measurement_and_srlg(
     let pm_ifaces: Vec<(&str, u32)> = model
         .interfaces
         .iter()
-        .filter_map(|(name, iface)| {
-            iface
-                .mpls()
-                .and_then(|m| m.delay_us)
-                .map(|d| (name.as_str(), d))
-        })
+        .filter_map(|(n, i)| i.mpls().and_then(|m| m.delay_us).map(|d| (n.as_str(), d)))
         .collect();
     if !pm_ifaces.is_empty() {
-        let pm_id = tree.add_child(tree.root, "performance-measurement", false, false)?;
+        let pm_id = add(tree, tree.root, "performance-measurement")?;
         for (ifname, delay_us) in pm_ifaces {
-            let if_id = tree.add_child(pm_id, &format!("interface {ifname}"), false, false)?;
-            let dm_id = tree.add_child(if_id, "delay-measurement", false, false)?;
-            tree.add_child(dm_id, &format!("advertise-delay {delay_us}"), false, false)?;
+            let if_id = add(tree, pm_id, &format!("interface {ifname}"))?;
+            let dm_id = add(tree, if_id, "delay-measurement")?;
+            add(tree, dm_id, &format!("advertise-delay {delay_us}"))?;
         }
     }
 
-    let srlg_ifaces: Vec<(&str, &std::collections::BTreeSet<String>)> = model
+    let srlg_ifaces: Vec<(&str, &BTreeSet<String>)> = model
         .interfaces
         .iter()
-        .filter_map(|(name, iface)| {
-            iface
-                .mpls()
+        .filter_map(|(n, i)| {
+            i.mpls()
                 .filter(|m| !m.srlgs.is_empty())
-                .map(|m| (name.as_str(), &m.srlgs))
+                .map(|m| (n.as_str(), &m.srlgs))
         })
         .collect();
     if !srlg_ifaces.is_empty() {
-        let srlg_id = tree.add_child(tree.root, "srlg", false, false)?;
+        let srlg_id = add(tree, tree.root, "srlg")?;
         for (ifname, srlgs) in srlg_ifaces {
-            let if_id = tree.add_child(srlg_id, &format!("interface {ifname}"), false, false)?;
+            let if_id = add(tree, srlg_id, &format!("interface {ifname}"))?;
             for srlg in srlgs {
-                let line = if srlg.chars().all(|c| c.is_ascii_digit()) {
-                    format!("value {srlg}")
+                let kw = if srlg.chars().all(|c| c.is_ascii_digit()) {
+                    "value"
                 } else {
-                    format!("name {srlg}")
+                    "name"
                 };
-                tree.add_child(if_id, &line, false, false)?;
+                add(tree, if_id, &format!("{kw} {srlg}"))?;
             }
         }
     }
@@ -1358,39 +1010,36 @@ fn emit_xr_segment_routing_section(
     if mpls.srgb.is_none() && mpls.srlb.is_none() && !has_adj && !has_te {
         return Ok(());
     }
-    let sr_id = tree.add_child(tree.root, "segment-routing", false, false)?;
+    let sr_id = add(tree, tree.root, "segment-routing")?;
     if let Some(srgb) = mpls.srgb {
-        tree.add_child(
+        add(
+            tree,
             sr_id,
             &format!("global-block {} {}", srgb.start, srgb.end),
-            false,
-            false,
         )?;
     }
     if let Some(srlb) = mpls.srlb {
-        tree.add_child(
+        add(
+            tree,
             sr_id,
             &format!("local-block {} {}", srlb.start, srlb.end),
-            false,
-            false,
         )?;
     }
     if has_adj {
-        let adj_id = tree.add_child(sr_id, "adjacency-sid", false, false)?;
+        let adj_id = add(tree, sr_id, "adjacency-sid")?;
         for (ifname, iface) in &model.interfaces {
             let Some(m) = iface.mpls().filter(|m| !m.adj_sids.is_empty()) else {
                 continue;
             };
-            let if_id = tree.add_child(adj_id, &format!("interface {ifname}"), false, false)?;
-            let af_id = tree.add_child(if_id, "address-family ipv4 unicast", false, false)?;
+            let if_id = add(tree, adj_id, &format!("interface {ifname}"))?;
+            let af_id = add(tree, if_id, "address-family ipv4 unicast")?;
             for sid in &m.adj_sids {
                 let kind = if sid.is_absolute { "absolute" } else { "index" };
                 let suffix = if sid.protected { "" } else { " unprotected" };
-                tree.add_child(
+                add(
+                    tree,
                     af_id,
                     &format!("adjacency-sid {kind} {}{suffix}", sid.value),
-                    false,
-                    false,
                 )?;
             }
         }
@@ -1406,9 +1055,9 @@ fn emit_xr_sr_te_section(
     sr_id: NodeId,
     mpls: &hier_config_ir::MplsConfig,
 ) -> Result<(), RenderError> {
-    let te_id = tree.add_child(sr_id, "traffic-eng", false, false)?;
+    let te_id = add(tree, sr_id, "traffic-eng")?;
     if let Some(msd) = mpls.maximum_sid_depth {
-        tree.add_child(te_id, &format!("maximum-sid-depth {msd}"), false, false)?;
+        add(tree, te_id, &format!("maximum-sid-depth {msd}"))?;
     }
     emit_xr_sr_segment_lists(tree, te_id, mpls)?;
     emit_xr_sr_policies(tree, te_id, mpls)?;
@@ -1422,8 +1071,7 @@ fn emit_xr_sr_segment_lists(
     mpls: &hier_config_ir::MplsConfig,
 ) -> Result<(), RenderError> {
     for (sl_name, segs) in &mpls.sr_segment_lists {
-        let list_node =
-            tree.add_child(te_id, &format!("segment-list name {sl_name}"), false, false)?;
+        let list_node = add(tree, te_id, &format!("segment-list name {sl_name}"))?;
         for seg in segs {
             let line = match seg {
                 SrExplicitSegment::MplsLabel { index, label } => {
@@ -1437,7 +1085,7 @@ fn emit_xr_sr_segment_lists(
                     format!("index {index} address {fam} {address}")
                 }
             };
-            tree.add_child(list_node, &line, false, false)?;
+            add(tree, list_node, &line)?;
         }
     }
     Ok(())
@@ -1449,33 +1097,27 @@ fn emit_xr_sr_policies(
     mpls: &hier_config_ir::MplsConfig,
 ) -> Result<(), RenderError> {
     for pol in &mpls.sr_policies {
-        let pol_node = tree.add_child(te_id, &format!("policy {}", pol.name), false, false)?;
+        let pol_node = add(tree, te_id, &format!("policy {}", pol.name))?;
         let fam = if pol.endpoint.is_ipv6() {
             "ipv6"
         } else {
             "ipv4"
         };
-        tree.add_child(
+        add(
+            tree,
             pol_node,
             &format!("color {} end-point {fam} {}", pol.color, pol.endpoint),
-            false,
-            false,
         )?;
         if let Some(bsid) = pol.binding_sid {
-            tree.add_child(pol_node, &format!("binding-sid mpls {bsid}"), false, false)?;
+            add(tree, pol_node, &format!("binding-sid mpls {bsid}"))?;
         }
         if pol.autoroute_announce {
-            tree.add_child(pol_node, "autoroute announce", false, false)?;
+            add(tree, pol_node, "autoroute announce")?;
         }
         if !pol.candidate_paths.is_empty() {
-            let cp_node = tree.add_child(pol_node, "candidate-paths", false, false)?;
+            let cp_node = add(tree, pol_node, "candidate-paths")?;
             for cp in &pol.candidate_paths {
-                let pref_node = tree.add_child(
-                    cp_node,
-                    &format!("preference {}", cp.preference),
-                    false,
-                    false,
-                )?;
+                let pref_node = add(tree, cp_node, &format!("preference {}", cp.preference))?;
                 match &cp.kind {
                     SrCandidatePathKind::Explicit {
                         segment_list,
@@ -1486,7 +1128,7 @@ fn emit_xr_sr_policies(
                         } else {
                             format!("explicit segment-list {segment_list} weight {weight}")
                         };
-                        tree.add_child(pref_node, &line, false, false)?;
+                        add(tree, pref_node, &line)?;
                     }
                     SrCandidatePathKind::Dynamic {
                         metric_type,
@@ -1495,12 +1137,11 @@ fn emit_xr_sr_policies(
                         affinity_include_all,
                         ..
                     } => {
-                        let dyn_node = tree.add_child(pref_node, "dynamic", false, false)?;
-                        tree.add_child(
+                        let dyn_node = add(tree, pref_node, "dynamic")?;
+                        add(
+                            tree,
                             dyn_node,
                             &format!("metric type {}", metric_type.as_str()),
-                            false,
-                            false,
                         )?;
                         emit_xr_sr_constraints(
                             tree,
@@ -1523,18 +1164,12 @@ fn emit_xr_sr_odn_colors(
     mpls: &hier_config_ir::MplsConfig,
 ) -> Result<(), RenderError> {
     for tmpl in mpls.sr_odn_colors.values() {
-        let odn_node = tree.add_child(
-            te_id,
-            &format!("on-demand color {}", tmpl.color),
-            false,
-            false,
-        )?;
-        let dyn_node = tree.add_child(odn_node, "dynamic", false, false)?;
-        tree.add_child(
+        let odn_node = add(tree, te_id, &format!("on-demand color {}", tmpl.color))?;
+        let dyn_node = add(tree, odn_node, "dynamic")?;
+        add(
+            tree,
             dyn_node,
             &format!("metric type {}", tmpl.metric_type.as_str()),
-            false,
-            false,
         )?;
         emit_xr_sr_constraints(
             tree,
@@ -1544,7 +1179,7 @@ fn emit_xr_sr_odn_colors(
             &tmpl.affinity_include_all,
         )?;
         if let Some(msd) = tmpl.maximum_sid_depth {
-            tree.add_child(odn_node, &format!("maximum-sid-depth {msd}"), false, false)?;
+            add(tree, odn_node, &format!("maximum-sid-depth {msd}"))?;
         }
     }
     Ok(())
@@ -1553,23 +1188,23 @@ fn emit_xr_sr_odn_colors(
 fn emit_xr_sr_constraints(
     tree: &mut Tree,
     parent_id: NodeId,
-    exclude_any: &std::collections::BTreeSet<String>,
-    include_any: &std::collections::BTreeSet<String>,
-    include_all: &std::collections::BTreeSet<String>,
+    exclude_any: &BTreeSet<String>,
+    include_any: &BTreeSet<String>,
+    include_all: &BTreeSet<String>,
 ) -> Result<(), RenderError> {
     if exclude_any.is_empty() && include_any.is_empty() && include_all.is_empty() {
         return Ok(());
     }
-    let c_id = tree.add_child(parent_id, "constraints", false, false)?;
-    let a_id = tree.add_child(c_id, "affinity", false, false)?;
-    for n in exclude_any {
-        tree.add_child(a_id, &format!("exclude-any name {n}"), false, false)?;
-    }
-    for n in include_any {
-        tree.add_child(a_id, &format!("include-any name {n}"), false, false)?;
-    }
-    for n in include_all {
-        tree.add_child(a_id, &format!("include-all name {n}"), false, false)?;
+    let c_id = add(tree, parent_id, "constraints")?;
+    let a_id = add(tree, c_id, "affinity")?;
+    for (kw, set) in [
+        ("exclude-any", exclude_any),
+        ("include-any", include_any),
+        ("include-all", include_all),
+    ] {
+        for n in set {
+            add(tree, a_id, &format!("{kw} name {n}"))?;
+        }
     }
     Ok(())
 }
@@ -1582,21 +1217,21 @@ fn emit_xr_ldp_and_te_sections(
     if let Some(ldp) = &mpls.ldp
         && ldp.enabled
     {
-        let ldp_id = tree.add_child(tree.root, "mpls ldp", false, false)?;
+        let ldp_id = add(tree, tree.root, "mpls ldp")?;
         if let Some(rid) = ldp.router_id {
-            tree.add_child(ldp_id, &format!("router-id {rid}"), false, false)?;
+            add(tree, ldp_id, &format!("router-id {rid}"))?;
         }
         if ldp.explicit_null {
-            tree.add_child(ldp_id, "explicit-null", false, false)?;
+            add(tree, ldp_id, "explicit-null")?;
         }
         if let Some(delay) = ldp.igp_sync_delay_secs {
-            tree.add_child(ldp_id, &format!("igp sync delay {delay}"), false, false)?;
+            add(tree, ldp_id, &format!("igp sync delay {delay}"))?;
         }
         for ifname in &ldp.interfaces {
-            tree.add_child(ldp_id, &format!("interface {ifname}"), false, false)?;
+            add(tree, ldp_id, &format!("interface {ifname}"))?;
         }
         for peer in &ldp.targeted_peers {
-            tree.add_child(ldp_id, &format!("neighbor {peer} targeted"), false, false)?;
+            add(tree, ldp_id, &format!("neighbor {peer} targeted"))?;
         }
     }
 
@@ -1611,19 +1246,18 @@ fn emit_xr_ldp_and_te_sections(
         })
         .collect();
     if !te_ifaces.is_empty() {
-        let te_id = tree.add_child(tree.root, "mpls traffic-eng", false, false)?;
+        let te_id = add(tree, tree.root, "mpls traffic-eng")?;
         for (ifname, m) in te_ifaces {
-            let if_id = tree.add_child(te_id, &format!("interface {ifname}"), false, false)?;
+            let if_id = add(tree, te_id, &format!("interface {ifname}"))?;
             if let Some(w) = m.te_metric {
-                tree.add_child(if_id, &format!("admin-weight {w}"), false, false)?;
+                add(tree, if_id, &format!("admin-weight {w}"))?;
             }
             if !m.affinities.is_empty() {
                 let joined: Vec<&str> = m.affinities.iter().map(String::as_str).collect();
-                tree.add_child(
+                add(
+                    tree,
                     if_id,
                     &format!("attribute-names {}", joined.join(" ")),
-                    false,
-                    false,
                 )?;
             }
         }
@@ -1636,59 +1270,47 @@ fn emit_xr_explicit_paths_and_tunnels(
     mpls: &hier_config_ir::MplsConfig,
 ) -> Result<(), RenderError> {
     for ep in mpls.explicit_paths.values() {
-        let ep_id = tree.add_child(
-            tree.root,
-            &format!("explicit-path name {}", ep.name),
-            false,
-            false,
-        )?;
+        let ep_id = add(tree, tree.root, &format!("explicit-path name {}", ep.name))?;
         for hop in &ep.hops {
             let mode = if hop.strict { "strict" } else { "loose" };
-            tree.add_child(
+            add(
+                tree,
                 ep_id,
                 &format!("index {} next-address {mode} {}", hop.index, hop.target),
-                false,
-                false,
             )?;
         }
     }
     for tun in &mpls.rsvp_tunnels {
-        let tid = tree.add_child(tree.root, &format!("interface {}", tun.name), false, false)?;
+        let tid = add(tree, tree.root, &format!("interface {}", tun.name))?;
         if let Some(src) = &tun.source_interface {
-            tree.add_child(tid, &format!("ipv4 unnumbered {src}"), false, false)?;
+            add(tree, tid, &format!("ipv4 unnumbered {src}"))?;
         }
-        tree.add_child(
-            tid,
-            &format!("destination {}", tun.destination),
-            false,
-            false,
-        )?;
+        add(tree, tid, &format!("destination {}", tun.destination))?;
         if let Some(bw) = tun.bandwidth_kbps {
-            tree.add_child(tid, &format!("signalled-bandwidth {bw}"), false, false)?;
+            add(tree, tid, &format!("signalled-bandwidth {bw}"))?;
         }
         if tun.setup_priority != 7 || tun.holding_priority != 7 {
-            tree.add_child(
+            add(
+                tree,
                 tid,
                 &format!("priority {} {}", tun.setup_priority, tun.holding_priority),
-                false,
-                false,
             )?;
         }
         if tun.autoroute_announce {
-            tree.add_child(tid, "autoroute announce", false, false)?;
+            add(tree, tid, "autoroute announce")?;
         }
         if tun.fast_reroute {
-            tree.add_child(tid, "fast-reroute", false, false)?;
+            add(tree, tid, "fast-reroute")?;
         }
         if !tun.enabled {
-            tree.add_child(tid, "shutdown", false, false)?;
+            add(tree, tid, "shutdown")?;
         }
         for po in &tun.path_options {
             let line = match &po.explicit_path {
                 Some(ep) => format!("path-option {} explicit name {ep}", po.priority),
                 None => format!("path-option {} dynamic", po.priority),
             };
-            tree.add_child(tid, &line, false, false)?;
+            add(tree, tid, &line)?;
         }
     }
     Ok(())
@@ -1737,53 +1359,32 @@ pub fn lower_ios_eos_mpls_top_node(
         ["mpls", "ldp"] => {
             let ldp = model.mpls_mut().ldp.get_or_insert_with(LdpConfig::default);
             ldp.enabled = true;
-            let mut all_ok = true;
-            for cid in tree.arena[node_id].children.iter() {
-                let Some(child) = tree.get(cid) else {
-                    continue;
-                };
-                let ctoks: Vec<&str> = child.text.split_whitespace().collect();
-                match ctoks.as_slice() {
-                    ["no", "shutdown"] => consumed.mark(cid),
-                    ["router-id", ip_s] => {
-                        if let Ok(ip) = ip_s.parse::<Ipv4Addr>() {
-                            ldp.router_id = Some(ip);
-                            consumed.mark(cid);
-                        } else {
-                            all_ok = false;
-                        }
-                    }
-                    ["explicit-null"] => {
-                        ldp.explicit_null = true;
-                        consumed.mark(cid);
-                    }
-                    _ => all_ok = false,
+            lower_leaf_block(tree, node_id, consumed, |ctoks| match ctoks {
+                ["no", "shutdown"] => true,
+                ["router-id", ip_s] => ip_s.parse::<Ipv4Addr>().is_ok_and(|ip| {
+                    ldp.router_id = Some(ip);
+                    true
+                }),
+                ["explicit-null"] => {
+                    ldp.explicit_null = true;
+                    true
                 }
-            }
-            if all_ok {
-                consumed.mark(node_id);
-            }
+                _ => false,
+            });
             true
         }
         ["segment-routing", "mpls"] => {
-            let mut all_ok = true;
-            for cid in tree.arena[node_id].children.iter() {
-                let Some(child) = tree.get(cid) else {
-                    continue;
-                };
-                let ctoks: Vec<&str> = child.text.split_whitespace().collect();
-                if let ["global-block", low_s, high_s] = ctoks.as_slice()
-                    && let (Ok(low), Ok(high)) = (low_s.parse::<u32>(), high_s.parse::<u32>())
-                {
-                    model.mpls_mut().srgb = Some(LabelBlock::new(low, high));
-                    consumed.mark(cid);
-                } else {
-                    all_ok = false;
+            lower_leaf_block(tree, node_id, consumed, |ctoks| match ctoks {
+                ["global-block", low_s, high_s] => {
+                    if let (Ok(low), Ok(high)) = (low_s.parse::<u32>(), high_s.parse::<u32>()) {
+                        model.mpls_mut().srgb = Some(LabelBlock::new(low, high));
+                        true
+                    } else {
+                        false
+                    }
                 }
-            }
-            if all_ok {
-                consumed.mark(node_id);
-            }
+                _ => false,
+            });
             true
         }
         ["ip", "explicit-path", "name", ep_name, ..] | ["router", "explicit-path", ep_name] => {
@@ -1942,23 +1543,8 @@ fn lower_junos_mpls_lsp_tokens(tokens: &[&str], model: &mut NeutralConfig) -> bo
             if let Some(t) = mpls.rsvp_tunnels.iter_mut().find(|t| t.name == *name) {
                 t.destination = dest;
             } else {
-                mpls.rsvp_tunnels.push(RsvpTeTunnel {
-                    name: (*name).to_string(),
-                    destination: dest,
-                    source_interface: None,
-                    bandwidth_kbps: None,
-                    setup_priority: 7,
-                    holding_priority: 7,
-                    metric_type: TeMetricType::Te,
-                    affinity_exclude_any: std::collections::BTreeSet::new(),
-                    affinity_include_any: std::collections::BTreeSet::new(),
-                    affinity_include_all: std::collections::BTreeSet::new(),
-                    cspf: true,
-                    fast_reroute: false,
-                    autoroute_announce: true,
-                    enabled: true,
-                    path_options: Vec::new(),
-                });
+                mpls.rsvp_tunnels
+                    .push(new_rsvp_tunnel((*name).to_string(), dest, true));
             }
             true
         }),

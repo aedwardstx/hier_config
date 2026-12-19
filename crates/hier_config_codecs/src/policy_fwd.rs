@@ -20,10 +20,12 @@ use std::net::{IpAddr, Ipv4Addr};
 
 const PBR_SEQ_STEP: u32 = 10;
 
-/// Attempts to parse an `object-group <name>` token pair at `tokens[*idx]` for
-/// ACL service/protocol position. Advances `*idx` by 2 on match.
-pub fn parse_acl_service_object_group(tokens: &[&str], idx: &mut usize) -> Option<String> {
-    if tokens.get(*idx).is_some_and(|t| *t == "object-group")
+fn parse_keyword_pair(
+    tokens: &[&str],
+    idx: &mut usize,
+    matches_kw: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    if tokens.get(*idx).is_some_and(|t| matches_kw(t))
         && let Some(name) = tokens.get(*idx + 1)
     {
         *idx += 2;
@@ -32,19 +34,19 @@ pub fn parse_acl_service_object_group(tokens: &[&str], idx: &mut usize) -> Optio
     None
 }
 
+/// Attempts to parse an `object-group <name>` token pair at `tokens[*idx]` for
+/// ACL service/protocol position. Advances `*idx` by 2 on match.
+pub fn parse_acl_service_object_group(tokens: &[&str], idx: &mut usize) -> Option<String> {
+    parse_keyword_pair(tokens, idx, |t| t == "object-group")
+}
+
 /// Attempts to parse a network object-group reference (`object-group <name>`,
 /// NX-OS `addrgroup <name>`, or XR `net-group <name>`) at `tokens[*idx]`.
 /// Advances `*idx` by 2 on match.
 pub fn parse_acl_network_object_group(tokens: &[&str], idx: &mut usize) -> Option<String> {
-    if tokens
-        .get(*idx)
-        .is_some_and(|t| matches!(*t, "object-group" | "addrgroup" | "net-group"))
-        && let Some(name) = tokens.get(*idx + 1)
-    {
-        *idx += 2;
-        return Some((*name).to_string());
-    }
-    None
+    parse_keyword_pair(tokens, idx, |t| {
+        matches!(t, "object-group" | "addrgroup" | "net-group")
+    })
 }
 
 /// Lowers top-level object-group and NAT configuration nodes into `model`.
@@ -385,32 +387,22 @@ fn parse_service_object_entry(tokens: &[&str]) -> Option<ServiceObjectEntry> {
 }
 
 fn parse_port_spec(tokens: &[&str], idx: &mut usize) -> Option<Vec<PortRange>> {
-    match *tokens.get(*idx)? {
-        "eq" => {
-            let port = canonicalize_l4_port(tokens.get(*idx + 1)?)?;
-            *idx += 2;
-            Some(vec![PortRange::single(port)])
-        }
-        "range" => {
-            let lo = canonicalize_l4_port(tokens.get(*idx + 1)?)?;
-            let hi = canonicalize_l4_port(tokens.get(*idx + 2)?)?;
-            *idx += 3;
-            Some(vec![PortRange::new(lo, hi).ok()?])
-        }
-        "gt" => {
-            let port = canonicalize_l4_port(tokens.get(*idx + 1)?)?;
-            *idx += 2;
-            let lo = port.checked_add(1)?;
-            Some(vec![PortRange::new(lo, u16::MAX).ok()?])
-        }
-        "lt" => {
-            let port = canonicalize_l4_port(tokens.get(*idx + 1)?)?;
-            *idx += 2;
-            let hi = port.checked_sub(1)?;
-            Some(vec![PortRange::new(0, hi).ok()?])
-        }
-        _ => None,
+    let op = *tokens.get(*idx)?;
+    if op == "range" {
+        let lo = canonicalize_l4_port(tokens.get(*idx + 1)?)?;
+        let hi = canonicalize_l4_port(tokens.get(*idx + 2)?)?;
+        *idx += 3;
+        return Some(vec![PortRange::new(lo, hi).ok()?]);
     }
+    let port = canonicalize_l4_port(tokens.get(*idx + 1)?)?;
+    let range = match op {
+        "eq" => PortRange::single(port),
+        "gt" => PortRange::new(port.checked_add(1)?, u16::MAX).ok()?,
+        "lt" => PortRange::new(0, port.checked_sub(1)?).ok()?,
+        _ => return None,
+    };
+    *idx += 2;
+    Some(vec![range])
 }
 
 fn lower_nat_pool(
@@ -550,57 +542,39 @@ where
         return true;
     }
 
-    if is_inside && tokens[4] == "list" && tokens.len() >= 8 {
-        let acl_name = tokens[5];
-        let target_kind = tokens[6];
-        let target_val = tokens[7];
+    if is_inside && matches!(tokens[4], "list" | "route-map") && tokens.len() >= 8 {
+        let src_name = tokens[5];
         let (vrf, overload, reversible) = parse_nat_tail(&tokens[8..]);
-        let (pool_name, interface, prefix_name) = match target_kind {
-            "pool" => (Some(target_val.to_string()), None, "nat_inside_pool"),
-            "interface" => (
+        let (pool_name, interface) = match tokens[6] {
+            "pool" => (Some(tokens[7].to_string()), None),
+            "interface" => (None, Some(canonicalize_iface(tokens[7]))),
+            _ => return false,
+        };
+        let (rule_name, _ref_kind, match_acl, match_route_map) = if tokens[4] == "list" {
+            let prefix = if pool_name.is_some() {
+                "nat_inside_pool"
+            } else {
+                "nat_inside_iface"
+            };
+            (
+                format!("{prefix}_{rule_idx}"),
+                StructureKind::Ipv4Acl,
+                Some(src_name.to_string()),
                 None,
-                Some(canonicalize_iface(target_val)),
-                "nat_inside_iface",
-            ),
-            _ => return false,
+            )
+        } else {
+            (
+                format!("nat_inside_route_map:{src_name}:{rule_idx}"),
+                StructureKind::RoutePolicy,
+                None,
+                Some(src_name.to_string()),
+            )
         };
-        model.security_mut().nat_rules.push(NatRule {
-            name: format!("{prefix_name}_{rule_idx}"),
-            direction: NatDirection::Source,
-            kind: NatKind::DynamicPool,
-            match_acl: Some(acl_name.to_string()),
-            match_prefix: None,
-            translated_prefix: None,
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name,
-            interface,
-            vrf,
-            overload,
-            match_route_map: None,
-            reversible,
-        });
-        consumed.mark(node_id);
-        return true;
-    }
-
-    if is_inside && tokens[4] == "route-map" && tokens.len() >= 8 {
-        let rm_name = tokens[5];
-        let target_kind = tokens[6];
-        let target_val = tokens[7];
-        let (vrf, overload, reversible) = parse_nat_tail(&tokens[8..]);
-        let (pool_name, interface) = match target_kind {
-            "pool" => (Some(target_val.to_string()), None),
-            "interface" => (None, Some(canonicalize_iface(target_val))),
-            _ => return false,
-        };
-        let rule_name = format!("nat_inside_route_map:{rm_name}:{rule_idx}");
         model.security_mut().nat_rules.push(NatRule {
             name: rule_name,
             direction: NatDirection::Source,
             kind: NatKind::DynamicPool,
-            match_acl: None,
+            match_acl,
             match_prefix: None,
             translated_prefix: None,
             ip_protocol: None,
@@ -610,7 +584,7 @@ where
             interface,
             vrf,
             overload,
-            match_route_map: Some(rm_name.to_string()),
+            match_route_map,
             reversible,
         });
         consumed.mark(node_id);
@@ -645,16 +619,19 @@ fn parse_nat_tail(tail: &[&str]) -> (Option<String>, bool, bool) {
     (vrf, overload, reversible)
 }
 
+fn add_line(tree: &mut Tree, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
+    Ok(tree.add_child(parent, text, true, true)?)
+}
+
 fn emit_network_object_groups(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     let Some(sec) = model.security.as_deref() else {
         return Ok(());
     };
     for group in sec.network_object_groups.values() {
-        let parent = tree.add_child(
+        let parent = add_line(
+            tree,
             tree.root,
             &format!("object-group network {}", group.name),
-            true,
-            true,
         )?;
         for prefix in &group.prefixes {
             let line = if prefix.prefix_len() == 32 {
@@ -662,10 +639,10 @@ fn emit_network_object_groups(tree: &mut Tree, model: &NeutralConfig) -> Result<
             } else {
                 format!("{} {}", prefix.addr(), prefix.mask())
             };
-            tree.add_child(parent, &line, true, true)?;
+            add_line(tree, parent, &line)?;
         }
         for nested in &group.nested_groups {
-            tree.add_child(parent, &format!("group-object {nested}"), true, true)?;
+            add_line(tree, parent, &format!("group-object {nested}"))?;
         }
     }
     Ok(())
@@ -676,18 +653,16 @@ fn emit_service_object_groups(tree: &mut Tree, model: &NeutralConfig) -> Result<
         return Ok(());
     };
     for group in sec.service_object_groups.values() {
-        let parent = tree.add_child(
+        let parent = add_line(
+            tree,
             tree.root,
             &format!("object-group service {}", group.name),
-            true,
-            true,
         )?;
         for entry in &group.entries {
-            let line = format_service_entry(entry);
-            tree.add_child(parent, &line, true, true)?;
+            add_line(tree, parent, &format_service_entry(entry))?;
         }
         for nested in &group.nested_groups {
-            tree.add_child(parent, &format!("group-object {nested}"), true, true)?;
+            add_line(tree, parent, &format!("group-object {nested}"))?;
         }
     }
     Ok(())
@@ -743,80 +718,62 @@ fn emit_nat_pools(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderEr
         .flat_map(std::collections::BTreeMap::values)
     {
         let mask = prefix_len_to_mask(pool.prefix_len);
-        let line = format!(
-            "ip nat pool {} {} {} netmask {mask}",
-            pool.name, pool.start_ip, pool.end_ip
-        );
-        tree.add_child(tree.root, &line, true, true)?;
+        add_line(
+            tree,
+            tree.root,
+            &format!(
+                "ip nat pool {} {} {} netmask {mask}",
+                pool.name, pool.start_ip, pool.end_ip
+            ),
+        )?;
     }
     Ok(())
 }
 
 fn format_dynamic_pool_nat_line(rule: &NatRule) -> Option<String> {
-    if let Some(acl) = &rule.match_acl {
-        if let Some(pool) = &rule.pool_name {
-            Some(format!("ip nat inside source list {acl} pool {pool}"))
-        } else {
-            rule.interface
-                .as_ref()
-                .map(|iface| format!("ip nat inside source list {acl} interface {iface}"))
-        }
-    } else if let Some(rm_name) = rule.match_route_map.as_deref().or_else(|| {
-        rule.name
-            .strip_prefix("nat_inside_route_map:")
-            .and_then(|s| s.rsplit_once(':').map(|(rm, _)| rm))
-    }) {
-        if let Some(pool) = &rule.pool_name {
-            Some(format!(
-                "ip nat inside source route-map {rm_name} pool {pool}"
-            ))
-        } else {
-            rule.interface
-                .as_ref()
-                .map(|iface| format!("ip nat inside source route-map {rm_name} interface {iface}"))
-        }
+    let matcher = if let Some(acl) = &rule.match_acl {
+        format!("list {acl}")
     } else {
-        None
-    }
+        let rm_name = rule.match_route_map.as_deref().or_else(|| {
+            rule.name
+                .strip_prefix("nat_inside_route_map:")
+                .and_then(|s| s.rsplit_once(':').map(|(rm, _)| rm))
+        })?;
+        format!("route-map {rm_name}")
+    };
+    let target = if let Some(pool) = &rule.pool_name {
+        format!("pool {pool}")
+    } else {
+        format!("interface {}", rule.interface.as_ref()?)
+    };
+    Some(format!("ip nat inside source {matcher} {target}"))
 }
 
 fn emit_nat_rules(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
     for rule in model.nat_rules() {
         let mut line = match (rule.direction, rule.kind) {
-            (NatDirection::Source, NatKind::Static) => {
+            (dir, NatKind::Static) => {
                 let (Some(m), Some(t)) = (rule.match_ipv4_prefix(), rule.translated_ipv4_prefix())
                 else {
                     continue;
                 };
-                if let (Some(proto), Some(mp), Some(tp)) =
-                    (rule.ip_protocol, rule.match_port, rule.translated_port)
-                {
-                    let p = if proto == 17 { "udp" } else { "tcp" };
-                    format!(
-                        "ip nat inside source static {p} {} {mp} {} {tp}",
-                        m.addr(),
-                        t.addr()
-                    )
-                } else {
-                    format!("ip nat inside source static {} {}", m.addr(), t.addr())
-                }
-            }
-            (NatDirection::Destination, NatKind::Static) => {
-                let (Some(m), Some(t)) = (rule.match_ipv4_prefix(), rule.translated_ipv4_prefix())
-                else {
-                    continue;
+                let (side, (ip1, p1), (ip2, p2)) = match dir {
+                    NatDirection::Source => (
+                        "inside",
+                        (m.addr(), rule.match_port),
+                        (t.addr(), rule.translated_port),
+                    ),
+                    NatDirection::Destination => (
+                        "outside",
+                        (t.addr(), rule.translated_port),
+                        (m.addr(), rule.match_port),
+                    ),
                 };
-                if let (Some(proto), Some(mp), Some(tp)) =
-                    (rule.ip_protocol, rule.match_port, rule.translated_port)
-                {
+                if let (Some(proto), Some(port1), Some(port2)) = (rule.ip_protocol, p1, p2) {
                     let p = if proto == 17 { "udp" } else { "tcp" };
-                    format!(
-                        "ip nat outside source static {p} {} {tp} {} {mp}",
-                        t.addr(),
-                        m.addr()
-                    )
+                    format!("ip nat {side} source static {p} {ip1} {port1} {ip2} {port2}")
                 } else {
-                    format!("ip nat outside source static {} {}", t.addr(), m.addr())
+                    format!("ip nat {side} source static {ip1} {ip2}")
                 }
             }
             (NatDirection::Source, NatKind::DynamicPool) => {
@@ -836,7 +793,7 @@ fn emit_nat_rules(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderEr
         if rule.reversible {
             line.push_str(" reversible");
         }
-        tree.add_child(tree.root, &line, true, true)?;
+        add_line(tree, tree.root, &line)?;
     }
     Ok(())
 }
@@ -852,19 +809,22 @@ fn emit_pbr_policies(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
             let seq = entry
                 .sequence
                 .unwrap_or_else(|| ((idx as u32) + 1) * PBR_SEQ_STEP);
-            let header = format!("route-map {} permit {seq}", policy.name);
-            let parent = tree.add_child(tree.root, &header, true, true)?;
+            let parent = add_line(
+                tree,
+                tree.root,
+                &format!("route-map {} permit {seq}", policy.name),
+            )?;
             if let Some(acl) = &entry.match_acl {
-                tree.add_child(parent, &format!("match ip address {acl}"), true, true)?;
+                add_line(tree, parent, &format!("match ip address {acl}"))?;
             }
             if let Some(nh) = entry.set_next_hop {
-                tree.add_child(parent, &format!("set ip next-hop {nh}"), true, true)?;
+                add_line(tree, parent, &format!("set ip next-hop {nh}"))?;
             }
             if let Some(vrf) = &entry.set_next_vrf {
-                tree.add_child(parent, &format!("set vrf {vrf}"), true, true)?;
+                add_line(tree, parent, &format!("set vrf {vrf}"))?;
             }
             if entry.drop {
-                tree.add_child(parent, "set interface Null0", true, true)?;
+                add_line(tree, parent, "set interface Null0")?;
             }
         }
     }
@@ -872,20 +832,16 @@ fn emit_pbr_policies(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
 }
 
 fn parse_route_map_header(text: &str) -> Option<(&str, bool, Option<u32>)> {
-    let rest = text.strip_prefix("route-map ")?;
-    let tokens: Vec<&str> = rest.split_whitespace().collect();
-    match tokens.as_slice() {
-        [name, action] => {
-            let is_permit = action.eq_ignore_ascii_case("permit");
-            Some((name, is_permit, None))
-        }
-        [name, action, seq_s] => {
-            let is_permit = action.eq_ignore_ascii_case("permit");
-            let seq = seq_s.parse::<u32>().ok()?;
-            Some((name, is_permit, Some(seq)))
-        }
-        _ => None,
-    }
+    let tokens: Vec<&str> = text
+        .strip_prefix("route-map ")?
+        .split_whitespace()
+        .collect();
+    let (name, action, seq) = match tokens.as_slice() {
+        [name, action] => (*name, *action, None),
+        [name, action, seq_s] => (*name, *action, Some(seq_s.parse::<u32>().ok()?)),
+        _ => return None,
+    };
+    Some((name, action.eq_ignore_ascii_case("permit"), seq))
 }
 
 fn is_set_interface_null0(text: &str) -> bool {
